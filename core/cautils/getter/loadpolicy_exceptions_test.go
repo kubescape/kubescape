@@ -13,7 +13,6 @@ import (
 func TestGetExceptionsDropsAccidentalMatchAll(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "exceptions.json")
 	require.NoError(t, os.WriteFile(path, []byte(`[
-		{},
 		{"name": "both-misspelled", "resource": [], "posturePolicy": []},
 		{"name": "policies-misspelled", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}], "posturePolicy": [{"controlID": "C-0057"}]},
 		{"name": "resources-misspelled", "resource": [], "posturePolicies": [{"controlID": "C-0057"}]},

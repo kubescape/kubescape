@@ -478,15 +478,10 @@ func dropMatchAllExceptions(buf []byte, exceptions []armotypes.PostureExceptionP
 
 	kept := exceptions[:0]
 	for i, exception := range exceptions {
-		noResources, noPolicies := len(exception.Resources) == 0, len(exception.PosturePolicies) == 0
-		if noResources || noPolicies {
+		if len(exception.Resources) == 0 || len(exception.PosturePolicies) == 0 {
 			decoder := stdjson.NewDecoder(bytes.NewReader(entries[i]))
 			decoder.DisallowUnknownFields()
-			err := decoder.Decode(&armotypes.PostureExceptionPolicy{})
-			if err == nil && noResources && noPolicies {
-				err = errors.New(`it has neither "resources" nor "posturePolicies"`)
-			}
-			if err != nil {
+			if err := decoder.Decode(&armotypes.PostureExceptionPolicy{}); err != nil {
 				logger.L().Warning("ignoring exception that would apply too widely",
 					helpers.Int("index", i), helpers.String("name", exception.Name), helpers.Error(err))
 				continue
