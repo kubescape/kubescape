@@ -42,21 +42,20 @@ func azureReport(t *testing.T, inputs []loadedInput, resultsOnly bool) []byte {
 
 func TestAzureBaselineMigration(t *testing.T) {
 	for _, extra := range []bool{false, true} {
-		// Paths captured from the pre-qualification loader. Both projects
-		// produced one ID, prefixed only when the local root was present.
-		path := "pod.yaml:0"
-		if extra {
-			path = "dev.azure.com/o/r@main/pod.yaml:0"
+		// Replay the previous loader: both projects used the same remote
+		// name. Only an additional root triggered prefixing. The second Pod
+		// then replaced the first in the resource map.
+		old := []loadedInput{azurePod(t, "a", "pod.yaml:0"), azurePod(t, "b", "pod.yaml:0")}
+		for i := range old {
+			name := old[i].remote.legacy
+			old[i].remote = remoteAnchor{legacy: name, qualified: name}
 		}
-		old := []loadedInput{azurePod(t, "b", path)}
 		if extra {
-			// Remote sources stay repository-relative after prefixing.
-			id := old[0].workloads[0].GetID()
-			source := old[0].sources[id]
-			source.RelativePath = "pod.yaml"
-			old[0].sources[id] = source
 			old = append(old, azurePod(t, "", "other.yaml:0"))
 		}
+		anchorInputs(context.Background(), old)
+		require.Equal(t, old[0].workloads[0].GetID(), old[1].workloads[0].GetID())
+		old = old[1:]
 		current := azureProjects(t, extra)
 		legacy := old[0].workloads[0].GetID()
 		for _, input := range current[:2] {
@@ -101,8 +100,10 @@ func TestAzureSingleProjectGainsPeer(t *testing.T) {
 	base := []loadedInput{azurePod(t, "a", "pod.yaml:0")}
 	anchorInputs(context.Background(), base)
 	require.Empty(t, base[0].legacyAzureIDs)
+	require.NotEmpty(t, base[0].azureManifestIDs)
 	head := []loadedInput{azurePod(t, "a", "pod.yaml:1"), azurePod(t, "b", "pod.yaml:1")}
 	anchorInputs(context.Background(), head)
+	require.NotEmpty(t, head[0].legacyAzureIDs)
 	for _, only := range []bool{false, true} {
 		cs, err := diff.ComputeFromJSON(azureReport(t, base, only), azureReport(t, head, only), diff.Options{})
 		require.NoError(t, err)
@@ -110,5 +111,12 @@ func TestAzureSingleProjectGainsPeer(t *testing.T) {
 		require.Len(t, cs.New, 1)
 		require.Equal(t, head[1].workloads[0].GetID(), cs.New[0].ResourceID)
 		require.Empty(t, cs.Resolved)
+		require.Equal(t, head[0].workloads[0].GetID(), cs.Unchanged[0].ResourceID)
+		reverse, err := diff.ComputeFromJSON(azureReport(t, head, only), azureReport(t, base, only), diff.Options{})
+		require.NoError(t, err)
+		require.Empty(t, reverse.New)
+		require.Len(t, reverse.Resolved, 1)
+		require.Equal(t, head[1].workloads[0].GetID(), reverse.Resolved[0].ResourceID)
+		require.Len(t, reverse.Unchanged, 1)
 	}
 }

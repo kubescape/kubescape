@@ -251,13 +251,14 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 	// A new local file can take an Azure workload's old ID. Rebuild
 	// the index so neither that file nor a moved workload overwrites a
 	// control, including when comparing the same scans in reverse.
-	if len(baseToHead) > 0 || len(base.AzureManifestIDs) > 0 && len(head.AzureManifestIDs) > 0 {
+	if len(baseToHead) > 0 || len(base.AzureManifestIDs) > 0 || len(head.AzureManifestIDs) > 0 {
+		reassigned := azureSourceChanges(base, head)
 		aligned := make(map[key]controlEntry, len(baseMap))
 		for k, control := range baseMap {
 			id := k.resourceID
 			if target := baseToHead[id]; target != "" {
 				k.resourceID = target
-			} else if headToBase[id] != "" || differentAzureManifests(base, head, id, id) {
+			} else if headToBase[id] != "" || reassigned[id] || differentAzureManifests(base, head, id, id) {
 				if control.Status.InnerStatus == string(apis.StatusFailed) {
 					classifyBaseFailure(cs, head, k, control, controlEntry{}, false, statusAbsent, baseSeverity, granularity)
 				}
@@ -320,8 +321,10 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 				matches[b] = h
 			}
 		}
-	}
-	if len(base.LegacyAzureResourceIDs) > 0 || len(head.LegacyAzureResourceIDs) > 0 {
+	} else if len(base.LegacyAzureResourceIDs) > 0 || len(head.LegacyAzureResourceIDs) > 0 {
+		// Legacy aliases describe the old loader. When both scans identify
+		// Azure manifests, an unmarked ID belongs to a different resource.
+		// Never let an alias claim either endpoint of a stable match.
 		matchAzureAnchorChanges(base, head, matches, ambiguous)
 	}
 
@@ -355,8 +358,25 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 }
 
 func differentAzureManifests(base, head *scanReport, b, h string) bool {
-	left, right := base.AzureManifestIDs[b], head.AzureManifestIDs[h]
-	return left != "" && right != "" && left != right
+	return len(base.AzureManifestIDs) > 0 && len(head.AzureManifestIDs) > 0 && base.AzureManifestIDs[b] != head.AzureManifestIDs[h]
+}
+
+// An exact ID can pass from a removed Azure workload to a local file.
+// If one report has no Azure metadata, it could also be an older report.
+// Only reject that pairing when the recorded source files differ.
+func azureSourceChanges(base, head *scanReport) map[string]bool {
+	baseHasIDs, headHasIDs := len(base.AzureManifestIDs) > 0, len(head.AzureManifestIDs) > 0
+	if baseHasIDs == headHasIDs {
+		return nil
+	}
+	changed := map[string]bool{}
+	left, right := buildSourcePathMap(base), buildSourcePathMap(head)
+	for id, file := range left {
+		if file != "" && right[id] != "" && file != right[id] && (base.AzureManifestIDs[id] != "" || head.AzureManifestIDs[id] != "") {
+			changed[id] = true
+		}
+	}
+	return changed
 }
 
 // Multiple documents with the same identity in a file cannot be paired
@@ -384,12 +404,6 @@ func matchAzureAnchorChanges(base, head *scanReport, matches map[string]string, 
 	add := func(previous, current map[string]int, aliases map[string]string, reverse bool) {
 		groups := make(map[string][]string)
 		for id, legacy := range aliases {
-			// When both scans identify the project, the legacy path can
-			// describe multiple unrelated projects and must not override it.
-			if !reverse && base.AzureManifestIDs[legacy] != "" && head.AzureManifestIDs[id] != "" ||
-				reverse && head.AzureManifestIDs[legacy] != "" && base.AzureManifestIDs[id] != "" {
-				continue
-			}
 			if previous[id] == 0 && current[id] == 1 && previous[legacy] == 1 && current[legacy] == 0 {
 				groups[legacy] = append(groups[legacy], id)
 			}
