@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -601,6 +602,52 @@ func isReplicasField(path, name string) bool {
 	return strings.HasPrefix(path, "kubernetes_deployment") || strings.HasPrefix(path, "kubernetes_stateful_set")
 }
 
+// ReplicationController uses a provider integer, so an empty string does
+// not have the unset semantics of Deployment and StatefulSet replicas.
+func isReplicationControllerReplicas(path, name string) bool {
+	if name != "replicas" || !strings.HasSuffix(path, ".spec") || strings.Count(path, ".") != 2 {
+		return false
+	}
+	resourceType, _, _ := strings.Cut(path, ".")
+	return resourceType == "kubernetes_replication_controller" || resourceType == "kubernetes_replication_controller_v1"
+}
+
+var replicaDecimal = regexp.MustCompile(`^([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$`)
+
+// replicationControllerReplicaCount checks the decimal digits directly. A
+// fixed-precision conversion can round a long fraction to a whole number.
+func replicationControllerReplicaCount(s string) any {
+	parts := replicaDecimal.FindStringSubmatch(s)
+	if parts == nil || (parts[2] == "" && parts[3] == "") {
+		return s
+	}
+	var exponent int64
+	if parts[4] != "" {
+		var err error
+		exponent, err = strconv.ParseInt(parts[4], 10, 32)
+		if err != nil {
+			return s
+		}
+	}
+
+	digits := strings.TrimLeft(parts[2]+parts[3], "0")
+	if digits == "" {
+		return json.Number("0")
+	}
+	// Shift the decimal point by the exponent, accounting for any trailing
+	// zeros. An int32 needs at most ten digits, even for a huge exponent.
+	significant := strings.TrimRight(digits, "0")
+	zeros := exponent - int64(len(parts[3])) + int64(len(digits)-len(significant))
+	if zeros < 0 || int64(len(significant))+zeros > 10 {
+		return s
+	}
+	n, err := strconv.ParseInt(parts[1]+significant+strings.Repeat("0", int(zeros)), 10, 32)
+	if err != nil {
+		return s
+	}
+	return json.Number(strconv.FormatInt(n, 10))
+}
+
 // isRollingUpdateIntOrStringField reports whether name is max_surge or
 // max_unavailable in the rolling_update block of a Deployment or DaemonSet
 // strategy. The provider declares them as strings and converts them with
@@ -742,6 +789,9 @@ func attributeValueFor(path, name string, val interface{}) interface{} {
 		}
 	}
 	if s, ok := val.(string); ok {
+		if isReplicationControllerReplicas(path, name) {
+			return replicationControllerReplicaCount(s)
+		}
 		if bits, ok := providerIntBits(path, name); ok {
 			if n, err := strconv.ParseInt(s, 10, bits); err == nil {
 				return json.Number(strconv.FormatInt(n, 10))
