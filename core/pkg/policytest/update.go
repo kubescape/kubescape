@@ -37,6 +37,10 @@ func EvaluateCase(ctx context.Context, rule RuleUnderTest, c Case) ([]reporthand
 	if err != nil {
 		return nil, fmt.Errorf("load input: %w", err)
 	}
+	// With no object the rule is never evaluated, so an expected "[]" would pass.
+	if len(resourcesToScan) == 0 {
+		return nil, fmt.Errorf("load input: no Kubernetes object in %s (YAML or JSON files)", filepath.Join(c.Dir, "input"))
+	}
 
 	data, err := LoadCaseData(c.Dir)
 	if err != nil {
