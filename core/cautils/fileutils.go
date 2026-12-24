@@ -304,11 +304,16 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		}
 	}
 
-	helmDirectories, discoveryErrs := listHelmChartDirs(basePath, filter)
+	helmDirectories, discoveryErrs := listHelmChartDirs(basePath, filter, chartRoots...)
 	for _, err := range discoveryErrs {
 		logger.L().Ctx(ctx).Warning("Skipping path while discovering Helm charts", helpers.Error(err))
 	}
-	explicitHelmInput, _ := IsHelmDirectory(basePath)
+	// A Chart.yaml that leads out of chartRoots is not read: the chart is
+	// rejected below, like any other file of it that does.
+	explicitHelmInput := helmChartFileEscapes(chartRoots, basePath)
+	if !explicitHelmInput {
+		explicitHelmInput, _ = IsHelmDirectory(basePath)
+	}
 	if explicitHelmInput && !isPathContainedInAll(chartRoots, basePath) {
 		return nil, nil, nil, fmt.Errorf("%w: Helm chart directory %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, basePath)
 	}
@@ -434,7 +439,7 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		chartName := chart.GetName()
 		prov := chart.Provenance()
 		for k, v := range wls {
-			if !isPathContainedInAll(chartRoots, k) {
+			if !isHelmSourceContainedInAll(chartRoots, k) {
 				continue
 			}
 			sourceToWorkloads[k] = v
@@ -457,6 +462,41 @@ func isPathContainedInAll(roots []string, target string) bool {
 		}
 	}
 	return true
+}
+
+// isHelmSourceContainedInAll is isPathContainedInAll for the source path of a
+// rendered template, which need not be on disk: Helm reads the templates of a
+// packaged dependency (charts/dep-1.0.0.tgz) from the archive and names them
+// <chart>/charts/dep/templates/... For such a path, the part of it that is on
+// disk must resolve to a path inside each of roots.
+func isHelmSourceContainedInAll(roots []string, source string) bool {
+	if isPathContainedInAll(roots, source) {
+		return true
+	}
+	if _, err := os.Lstat(source); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	source, err := filepath.Abs(source)
+	if err != nil {
+		return false
+	}
+	for _, root := range roots {
+		if _, err := pathcontainment.ResolveContainedPath(root, source); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// helmChartFileEscapes reports whether dir has a Chart.yaml that leads out of
+// one of roots. Such a file must not be read, so it is not known whether dir
+// is a chart: it is taken for one that cannot be rendered.
+func helmChartFileEscapes(roots []string, dir string) bool {
+	chartFile := filepath.Join(dir, "Chart.yaml")
+	if _, err := os.Stat(chartFile); err != nil {
+		return false
+	}
+	return !isPathContainedInAll(roots, chartFile)
 }
 
 // logHelmKubeVersion says which Kubernetes version chart is rendered for when --kube-version is
@@ -503,7 +543,9 @@ func pathDepth(path string) int {
 
 // listHelmChartDirs scans a given path (recursively) and returns the directories holding a helm chart.
 // Subcharts are picked up by the same walk, since each carries its own Chart.yaml.
-func listHelmChartDirs(basePath string, filter *PathFilter) ([]string, []error) {
+// A directory whose Chart.yaml leads out of chartRoots is listed with its
+// Chart.yaml unread, for the caller to reject.
+func listHelmChartDirs(basePath string, filter *PathFilter, chartRoots ...string) ([]string, []error) {
 	directories, errs := listDirs(basePath, filter)
 	helmDirectories := make([]string, 0)
 	for _, dir := range directories {
@@ -512,6 +554,10 @@ func listHelmChartDirs(basePath string, filter *PathFilter) ([]string, []error) 
 			continue
 		} else if err != nil {
 			errs = append(errs, fmt.Errorf("failed to inspect Helm chart metadata %q: %w", chartFile, err))
+			continue
+		}
+		if !isPathContainedInAll(chartRoots, chartFile) {
+			helmDirectories = append(helmDirectories, dir)
 			continue
 		}
 		ok, err := IsHelmDirectory(dir)
@@ -1506,9 +1552,14 @@ func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Contex
 	// would report it without its values or chart context. Symlink targets are checked too,
 	// as excludeHelmTemplateFiles does. A template named as the input is still scanned.
 	if !isFile(input) {
+		var chartRoots []string
+		if workspaceDir != "" {
+			chartRoots = []string{workspaceDir}
+		}
+		isUnrendered := func(path string) bool { return isUnrenderedHelmTemplate(path, chartRoots...) }
 		manifestFiles := files[:0]
 		for _, f := range files {
-			if slices.ContainsFunc(pathAliases(f), isUnrenderedHelmTemplate) {
+			if slices.ContainsFunc(pathAliases(f), isUnrendered) {
 				skips = append(skips, SkippedManifest{Path: f, Reason: unrenderedHelmTemplateReason})
 				continue
 			}
@@ -1612,15 +1663,20 @@ func (digests ManifestDigests) loadFiles(rootPath string, filePaths []string) (m
 
 // isUnrenderedHelmTemplate reports whether path lives below the templates/
 // directory of a Helm chart, detected with the same chart-directory check
-// chart discovery uses.
-func isUnrenderedHelmTemplate(path string) bool {
+// chart discovery uses. Like it, a Chart.yaml that leads out of chartRoots is
+// not read, and its directory is taken for a chart.
+func isUnrenderedHelmTemplate(path string, chartRoots ...string) bool {
 	if !strings.Contains(filepath.ToSlash(path), "/templates/") {
 		return false
 	}
 	dir := filepath.Dir(path)
 	for {
 		if filepath.Base(dir) == "templates" {
-			if isChart, err := IsHelmDirectory(filepath.Dir(dir)); err == nil && isChart {
+			chartDir := filepath.Dir(dir)
+			if helmChartFileEscapes(chartRoots, chartDir) {
+				return true
+			}
+			if isChart, err := IsHelmDirectory(chartDir); err == nil && isChart {
 				return true
 			}
 		}

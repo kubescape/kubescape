@@ -1,6 +1,9 @@
 package resourcehandler
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"os"
@@ -49,6 +52,22 @@ func serveRepository(t *testing.T, addFiles ...func(dir string)) {
 	t.Cleanup(func() { client.InstallProtocol("https", githttp.DefaultClient) })
 	// With a token, the clone doesn't ask GitHub first if the repository is public.
 	t.Setenv("GITHUB_TOKEN", "test-token")
+}
+
+// chartArchive returns a packaged Helm chart that has files.
+func chartArchive(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var archive bytes.Buffer
+	compressed := gzip.NewWriter(&archive)
+	packaged := tar.NewWriter(compressed)
+	for name, content := range files {
+		require.NoError(t, packaged.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(content))}))
+		_, err := packaged.Write([]byte(content))
+		require.NoError(t, err)
+	}
+	require.NoError(t, packaged.Close())
+	require.NoError(t, compressed.Close())
+	return archive.Bytes()
 }
 
 // logTo sends the log to a file for the rest of the test and returns a reader
@@ -240,6 +259,7 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.yaml"), fmt.Appendf(nil, pod, "outside"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.txt"), []byte("outside-content"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.helmignore"), []byte("templates/hidden.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.chart"), fmt.Appendf(nil, chart, "outside"), 0o600))
 	values := filepath.Join(outside, "values.yaml")
 	require.NoError(t, os.WriteFile(values, []byte("name: from-values\n"), 0o600))
 	newChart := func(dir, name string) string {
@@ -256,6 +276,13 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(safe, "values.yaml"), []byte("name: default\n"), 0o600))
 		require.NoError(t, os.WriteFile(filepath.Join(safe, "templates", "pod.yaml"), fmt.Appendf(nil, pod, "{{ .Values.name }}"), 0o600))
 		require.NoError(t, os.Symlink("../../../shared/web.txt", filepath.Join(safe, "templates", "shared.yaml")))
+		// Helm reads a packaged dependency from its archive, so the templates
+		// it renders are not files of the clone.
+		require.NoError(t, os.Mkdir(filepath.Join(safe, "charts"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(safe, "charts", "child-0.1.0.tgz"), chartArchive(t, map[string]string{
+			"child/Chart.yaml":         fmt.Sprintf(chart, "child"),
+			"child/templates/pod.yaml": fmt.Sprintf(pod, "packaged"),
+		}), 0o600))
 
 		template := newChart(dir, "template")
 		require.NoError(t, os.Symlink("../../../../outside.yaml", filepath.Join(template, "templates", "outside.yaml")))
@@ -269,6 +296,15 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(ignore, "templates", "hidden.yaml"), fmt.Appendf(nil, pod, "hidden"), 0o600))
 		require.NoError(t, os.WriteFile(filepath.Join(ignore, "templates", "shown.yaml"), fmt.Appendf(nil, pod, "shown"), 0o600))
 		require.NoError(t, os.Symlink("../../../outside.helmignore", filepath.Join(ignore, ".helmignore")))
+
+		// A Chart.yaml that leads out of the clone is not read, whether the
+		// file it leads to is one of a chart or not.
+		for name, target := range map[string]string{"chartfile": "outside.chart", "notchartfile": "outside.yaml"} {
+			chartDir := newChart(dir, name)
+			require.NoError(t, os.Remove(filepath.Join(chartDir, "Chart.yaml")))
+			require.NoError(t, os.Symlink("../../../"+target, filepath.Join(chartDir, "Chart.yaml")))
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "pod.yaml"), fmt.Appendf(nil, pod, name), 0o600))
+		}
 	})
 	helmValueOpts := cautils.HelmValueOptions{ValueFiles: []string{values}}
 
@@ -281,7 +317,7 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 			t.Cleanup(scanInfo.Cleanup)
 			require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
 			clone := cautils.GetClonedPath(link)
-			for _, symlink := range []string{"template/templates/outside.yaml", "files/leak.txt", "ignore/.helmignore"} {
+			for _, symlink := range []string{"template/templates/outside.yaml", "files/leak.txt", "ignore/.helmignore", "chartfile/Chart.yaml", "notchartfile/Chart.yaml"} {
 				require.FileExists(t, filepath.Join(clone, "charts", filepath.FromSlash(symlink)), "the symlink must lead to the file")
 			}
 
@@ -294,9 +330,12 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 			}
 			assert.True(t, names["from-values"], "a values file of the user must still be read")
 			assert.True(t, names["shared"], "a symlink in the clone must still be read")
+			assert.True(t, names["packaged"], "a packaged dependency in the clone must still be read")
 			assert.False(t, names["outside"])
 			assert.False(t, names["files"])
 			assert.False(t, names["shown"], "the .helmignore outside the clone must not be applied")
+			assert.False(t, names["chartfile"])
+			assert.False(t, names["notchartfile"], "a template is not a manifest, whatever the Chart.yaml leads to")
 
 			reasons := map[string]string{}
 			for _, skip := range skipped {
@@ -304,9 +343,12 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 				require.NoError(t, err)
 				reasons[filepath.ToSlash(file)] = skip.Reason
 			}
-			require.Len(t, reasons, 4)
+			require.Len(t, reasons, 6)
 			assert.Contains(t, reasons["charts/template/templates/outside.yaml"], "escapes")
-			for _, file := range []string{"charts/files/templates/configmap.yaml", "charts/ignore/templates/hidden.yaml", "charts/ignore/templates/shown.yaml"} {
+			for _, file := range []string{
+				"charts/files/templates/configmap.yaml", "charts/ignore/templates/hidden.yaml", "charts/ignore/templates/shown.yaml",
+				"charts/chartfile/templates/pod.yaml", "charts/notchartfile/templates/pod.yaml",
+			} {
 				assert.Contains(t, reasons[file], "its chart was not rendered", file)
 			}
 		})
@@ -314,7 +356,7 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 
 	// A link to such a chart itself fails the scan, as a chart that fails to
 	// render does.
-	for _, name := range []string{"template", "files", "ignore"} {
+	for _, name := range []string{"template", "files", "ignore", "chartfile", "notchartfile"} {
 		t.Run(name, func(t *testing.T) {
 			link := "https://github.com/kubescape/kubescape/tree/main/charts/" + name
 			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
