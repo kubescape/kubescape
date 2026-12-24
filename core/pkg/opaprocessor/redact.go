@@ -559,6 +559,9 @@ type argState struct {
 	// such as --profile, which can come anywhere between those words.
 	configureSet   configureSetWord
 	awsOptionValue bool
+	// pendingConfigureSet is set when only aws configure set asks to mask the
+	// next word, so an AWS option there is not the value.
+	pendingConfigureSet bool
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
@@ -859,7 +862,9 @@ func (s *argState) next(word string) {
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
 	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || clientPassword
-	s.pendingSecret = s.nextConfigureSet(word) || s.pendingSecret
+	configureSecret := s.nextConfigureSet(word)
+	s.pendingConfigureSet = configureSecret && !s.pendingSecret
+	s.pendingSecret = s.pendingSecret || configureSecret
 	// An lftp option group ending in c, e or u, such as -du, takes the next
 	// word as its value.
 	var lftpOpt byte
@@ -887,7 +892,8 @@ func (s *argState) next(word string) {
 	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired || s.configureSet == configureSetValue
 	// After --password, true or false is the password. A word starting with
 	// '-' may still be the next flag, as in --password --port 80.
-	s.pendingPassword = s.pendingSecret && isPasswordName(word)
+	// The value of aws configure set is never a switch either.
+	s.pendingPassword = s.pendingSecret && isPasswordName(word) || configureSecret
 	if userOfLftpLogin {
 		s.pendingSecret = true
 		s.pendingClientValue = true
@@ -1263,7 +1269,7 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		var masked string
 		// Quotes don't make an AWS option a value, as in '--profile' ci.
 		option, _, _ := strings.Cut(word, "=")
-		awsOption := state.configureSet == configureSetSecret && isAWSValueOption(option)
+		awsOption := state.pendingConfigureSet && !state.pendingClientValue && isAWSValueOption(option)
 		switch {
 		case state.pendingSecret && !awsOption && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue

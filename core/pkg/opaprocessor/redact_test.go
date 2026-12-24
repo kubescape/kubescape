@@ -1322,7 +1322,13 @@ func TestRedactArg_AWSConfigureSet(t *testing.T) {
 		// After -- the value can look like an option.
 		{"aws configure set aws_secret_access_key -- --" + fake + " --profile ci", "aws configure set aws_secret_access_key -- XXXXXX --profile ci"},
 		{"aws configure set aws_secret_access_key --profile ci -- --profile", "aws configure set aws_secret_access_key --profile ci -- XXXXXX"},
+		// The value can read true or false.
+		{"aws configure set aws_session_token true", "aws configure set aws_session_token XXXXXX"},
+		{"aws configure set aws_session_token --debug 'false' --profile ci", "aws configure set aws_session_token --debug XXXXXX --profile ci"},
+		// A password another flag asks to mask is masked even if it looks like an AWS option.
+		{"redis-server --logfile configure --rename-command set token --require" + "pass '--profile=ci'", "redis-server --logfile configure --rename-command set token --require" + "pass XXXXXX"},
 		// Settings that are not secrets, and other commands, stay.
+		{"aws configure set cli_follow_urlparam false", "aws configure set cli_follow_urlparam false"},
 		{"aws configure set region us-east-1", "aws configure set region us-east-1"},
 		{"aws configure set region us-east-1 && echo token next", "aws configure set region us-east-1 && echo token next"},
 		{"aws configure set web_identity_token_file /var/run/token", "aws configure set web_identity_token_file /var/run/token"},
@@ -1339,6 +1345,12 @@ func TestRedactArg_AWSConfigureSet(t *testing.T) {
 	argv := []string{"configure", "set", "aws_session_token", fake, "--profile", "ci"}
 	redactCommandLine(argv)
 	assert.Equal(t, []string{"configure", "set", "aws_session_token", "XXXXXX", "--profile", "ci"}, argv)
+
+	for _, value := range []string{"true", "false"} {
+		argv = []string{"aws", "configure", "set", "aws_session_token", value}
+		redactCommandLine(argv)
+		assert.Equal(t, []string{"aws", "configure", "set", "aws_session_token", "XXXXXX"}, argv)
+	}
 
 	argv = []string{"configure", "set", "--prof", "ci", "aws_session_token", "--", "--" + fake}
 	redactCommandLine(argv)
