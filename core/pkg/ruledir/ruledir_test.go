@@ -146,6 +146,19 @@ func TestDiscoverFollowsSymlinkedRuleDirectories(t *testing.T) {
 	assert.Equal(t, "local-rule", rules[1].Name)
 }
 
+func TestDiscoverRealRuleDirectoryWinsOverSymlinkToSameRule(t *testing.T) {
+	root := t.TempDir()
+	target := completeRule(t, root, "no-latest")
+	symlinkOrSkip(t, target, filepath.Join(root, "current"))
+
+	rules, err := Discover(root)
+
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	assert.Equal(t, "no-latest", rules[0].Name)
+	assert.Equal(t, target, rules[0].Dir)
+}
+
 func TestDiscoverPathAcceptsARuleDirectoryOrItsParent(t *testing.T) {
 	root := t.TempDir()
 	dir := completeRule(t, root, "approve-csr-v1")

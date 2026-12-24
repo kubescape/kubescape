@@ -53,7 +53,7 @@ func Discover(root string) ([]RuleUnderTest, error) {
 	}
 	var rules []RuleUnderTest
 	for _, entry := range entries {
-		if !entryIsDir(root, entry) {
+		if !ruledir.EntryIsDir(root, entry) {
 			continue
 		}
 		rule, ok, err := loadRule(filepath.Join(root, entry.Name()))
@@ -65,19 +65,6 @@ func Discover(root string) ([]RuleUnderTest, error) {
 		}
 	}
 	return rules, nil
-}
-
-// entryIsDir reports whether entry is a directory or a symlink to one.
-// DirEntry.IsDir does not follow symlinks.
-func entryIsDir(root string, entry os.DirEntry) bool {
-	if entry.IsDir() {
-		return true
-	}
-	if entry.Type()&os.ModeSymlink == 0 {
-		return false
-	}
-	info, err := os.Stat(filepath.Join(root, entry.Name()))
-	return err == nil && info.IsDir()
 }
 
 func loadRule(dir string) (RuleUnderTest, bool, error) {
@@ -189,7 +176,7 @@ func discoverCases(testDir string) ([]Case, error) {
 
 	var cases []Case
 	for _, e := range entries {
-		if !entryIsDir(testDir, e) {
+		if !ruledir.EntryIsDir(testDir, e) {
 			continue
 		}
 		cases = append(cases, Case{Name: e.Name(), Dir: filepath.Join(testDir, e.Name())})

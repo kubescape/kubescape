@@ -163,7 +163,7 @@ func regoFilesIn(dir string) ([]string, error) {
 
 	var files []string
 	for _, entry := range entries {
-		if entryIsDir(dir, entry) || !strings.HasSuffix(entry.Name(), ".rego") {
+		if ruledir.EntryIsDir(dir, entry) || !strings.HasSuffix(entry.Name(), ".rego") {
 			continue
 		}
 		files = append(files, filepath.Join(dir, entry.Name()))
@@ -198,7 +198,7 @@ func yamlFilesIn(dir string) ([]string, error) {
 	}
 
 	for _, entry := range entries {
-		if entryIsDir(dir, entry) {
+		if ruledir.EntryIsDir(dir, entry) {
 			ruleDir := filepath.Join(dir, entry.Name())
 			// As in policy test, a Rego rule directory takes precedence.
 			if ruledir.Is(ruleDir) {
@@ -226,19 +226,6 @@ func yamlFilesIn(dir string) ([]string, error) {
 
 	sort.Strings(files)
 	return files, nil
-}
-
-// entryIsDir reports whether entry is a directory or a symlink to one.
-// DirEntry.IsDir does not follow symlinks.
-func entryIsDir(root string, entry os.DirEntry) bool {
-	if entry.IsDir() {
-		return true
-	}
-	if entry.Type()&os.ModeSymlink == 0 {
-		return false
-	}
-	info, err := os.Stat(filepath.Join(root, entry.Name()))
-	return err == nil && info.IsDir()
 }
 
 // controlFromRuleDir keeps the rule's declared match selectors, so it is only

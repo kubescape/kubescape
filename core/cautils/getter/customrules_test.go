@@ -203,6 +203,18 @@ spec:
 	assert.Equal(t, "custom-disallow-host-network", fw.Controls[0].ControlID)
 }
 
+func TestLoadCustomRules_RealRegoDirectoryAndSymlinkLoadOnce(t *testing.T) {
+	dir := t.TempDir()
+	target := writeRuleDir(t, dir, "no-latest", rbacRuleMetadata)
+	symlinkOrSkip(t, target, filepath.Join(dir, "current"))
+
+	fw, err := LoadCustomRules(dir)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 1)
+	assert.Equal(t, "custom-no-latest", fw.Controls[0].ControlID)
+}
+
 func TestLoadCustomRules_MixedLayouts(t *testing.T) {
 	dir := t.TempDir()
 	writeRuleDir(t, dir, "approve-csr-v1", rbacRuleMetadata)
