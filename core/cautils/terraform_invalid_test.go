@@ -145,9 +145,9 @@ resource "kubernetes_manifest" "settings" {
 	assert.Equal(t, []string{"kubernetes_manifest.settings"}, skips[0].Resources)
 }
 
-// A module is rendered once for each call. The report must not list it once for
-// each call as well, since every entry lowers the coverage score.
-func TestLoadResourcesFromTerraform_ModuleCalledTwiceIsReportedOnce(t *testing.T) {
+// Every call that leaves out resources of a module has its own entry, since each
+// entry lowers the coverage score. The logs name the call.
+func TestLoadResourcesFromTerraform_EachModuleCallIsReported(t *testing.T) {
 	dir := resolvedTempDir(t)
 	for _, folder := range []string{"app", "one", "two", "three"} {
 		require.NoError(t, os.Mkdir(filepath.Join(dir, folder), 0o750))
@@ -179,11 +179,13 @@ resource "kubernetes_manifest" "b" {
 	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"one", "one-b", "three", "three-a", "three-b", "two"}, sortedNames(workloadsByName(t, workloads)))
-	require.Len(t, skips, 1)
+	require.Len(t, skips, 2)
 	assert.Equal(t, filepath.Join(dir, "app"), skips[0].Path)
-	assert.ElementsMatch(t, []string{"kubernetes_manifest.a", "kubernetes_manifest.b"}, skips[0].Resources)
-	assert.Contains(t, skips[0].Reason, "2 Terraform resource(s) not scanned because their manifest is not a valid Kubernetes object")
-	// Only the logs tell the calls apart.
+	assert.Equal(t, []string{"kubernetes_manifest.a"}, skips[0].Resources)
+	assert.Contains(t, skips[0].Reason, "1 Terraform resource(s) not scanned because their manifest is not a valid Kubernetes object")
+	assert.Equal(t, filepath.Join(dir, "app"), skips[1].Path)
+	assert.Equal(t, []string{"kubernetes_manifest.a", "kubernetes_manifest.b"}, skips[1].Resources)
+	assert.Contains(t, skips[1].Reason, "2 Terraform resource(s) not scanned because their manifest is not a valid Kubernetes object")
 	assert.Contains(t, logs(), "first")
 	assert.Contains(t, logs(), "second")
 	assert.NotContains(t, logs(), "third")

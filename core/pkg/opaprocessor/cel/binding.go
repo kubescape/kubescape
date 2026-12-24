@@ -153,7 +153,7 @@ func (s *BindingScope) Covers(obj, namespaceObject map[string]any) (bool, error)
 	matchPolicy := effectiveMatchPolicy(&s.matchResources)
 	var unknown error
 	for i := range s.matchResources.ExcludeResourceRules {
-		switch s.ruleMatches(&s.matchResources.ExcludeResourceRules[i], target, scope, matchPolicy, names, true) {
+		switch s.ruleMatches(&s.matchResources.ExcludeResourceRules[i], target, scope, matchPolicy, names) {
 		case ruleMatch:
 			return false, nil
 		case ruleUnknown:
@@ -163,7 +163,7 @@ func (s *BindingScope) Covers(obj, namespaceObject map[string]any) (bool, error)
 	if len(s.matchResources.ResourceRules) > 0 {
 		included := ruleNoMatch
 		for i := range s.matchResources.ResourceRules {
-			if m := s.ruleMatches(&s.matchResources.ResourceRules[i], target, scope, matchPolicy, names, false); m > included {
+			if m := s.ruleMatches(&s.matchResources.ResourceRules[i], target, scope, matchPolicy, names); m > included {
 				included = m
 			}
 		}
@@ -322,9 +322,8 @@ func servedGroupVersion(target scopedObject) string {
 	return target.gvr.GroupVersion().String()
 }
 
-// resourceMatch decides the resources half of a rule. exclude is set for an
-// excludeResourceRules entry.
-func (s *BindingScope) resourceMatch(rule *admissionregistrationv1.NamedRuleWithOperations, target scopedObject, names resourceNaming, exclude bool) ruleResult {
+// resourceMatch decides the resources half of a rule.
+func (s *BindingScope) resourceMatch(rule *admissionregistrationv1.NamedRuleWithOperations, target scopedObject, names resourceNaming) ruleResult {
 	switch {
 	case !s.knownNames:
 		if matchesResource(rule.Resources, target.resources) {
@@ -338,9 +337,10 @@ func (s *BindingScope) resourceMatch(rule *admissionregistrationv1.NamedRuleWith
 		return ruleMatch
 	case matchesResource(rule.Resources, target.resources):
 		return ruleUnknown
-	// An exclusion naming another resource of the object's own group may still
-	// be naming this kind under the plural it really registers.
-	case exclude && matchesValue(rule.APIGroups, target.gvr.Group) &&
+	// A rule naming another resource of the object's own group may still be
+	// naming this kind under the plural it really registers. That makes both an
+	// inclusion and an exclusion uncertain until the group is known to differ.
+	case matchesValue(rule.APIGroups, target.gvr.Group) &&
 		slices.ContainsFunc(rule.Resources, func(r string) bool { return !strings.Contains(r, "/") || strings.HasSuffix(r, "/*") }):
 		return ruleUnknown
 	}
@@ -362,8 +362,8 @@ func namesResource(allowed []string, name string) bool {
 // suppress a finding. So the scope must be known whenever the rule restricts
 // it, and under the Equivalent matchPolicy a rule naming another group or
 // version of the object's resource is unknown rather than a match.
-func (s *BindingScope) ruleMatches(rule *admissionregistrationv1.NamedRuleWithOperations, target scopedObject, scope objectScope, matchPolicy admissionregistrationv1.MatchPolicyType, names resourceNaming, exclude bool) ruleResult {
-	result := s.resourceMatch(rule, target, names, exclude)
+func (s *BindingScope) ruleMatches(rule *admissionregistrationv1.NamedRuleWithOperations, target scopedObject, scope objectScope, matchPolicy admissionregistrationv1.MatchPolicyType, names resourceNaming) ruleResult {
+	result := s.resourceMatch(rule, target, names)
 	if result == ruleNoMatch ||
 		!matchesOperation(rule.Operations) ||
 		!matchesName(rule.ResourceNames, target.name) {

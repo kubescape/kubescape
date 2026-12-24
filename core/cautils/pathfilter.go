@@ -87,7 +87,7 @@ func NewScanPathFilter(input string, patterns []string, useIgnoreFile bool, dept
 	var combined []string
 	if useIgnoreFile {
 		ignoreFile := filepath.Join(root, IgnoreFileName)
-		filePatterns, err := LoadIgnoreFilePatterns(root)
+		filePatterns, err := loadIgnoreFilePatterns(root, GetClonedPath(input, depthOpt...))
 		if err != nil {
 			return nil, &IgnoreFileError{Path: ignoreFile, Err: err}
 		}
@@ -152,14 +152,24 @@ var (
 // readIgnoreFile returns the contents of the ignore file at path, reading at most
 // getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
 // DefaultMaxFileSize) so that reading remains bounded.
-func readIgnoreFile(path string) ([]byte, error) {
+//
+// clone is the directory of the cloned repository that path is in, or "" for local
+// input. A cloned repository is untrusted, so a symlink out of it is refused.
+func readIgnoreFile(path, clone string) ([]byte, error) {
+	if clone != "" {
+		return filesizelimit.ReadBoundedFileIn(clone, path, ErrIgnoreFileNotRegular, ErrIgnoreFileTooLarge)
+	}
 	return filesizelimit.ReadBoundedFile(path, ErrIgnoreFileNotRegular, ErrIgnoreFileTooLarge)
 }
 
 // LoadIgnoreFilePatterns reads the ignore file at root. A missing file is not an error.
 func LoadIgnoreFilePatterns(root string) ([]string, error) {
+	return loadIgnoreFilePatterns(root, "")
+}
+
+func loadIgnoreFilePatterns(root, clone string) ([]string, error) {
 	path := filepath.Join(root, IgnoreFileName)
-	content, err := readIgnoreFile(path)
+	content, err := readIgnoreFile(path, clone)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -430,6 +440,11 @@ func ignoreRoot(input string, depthOpt ...int) string {
 		return "."
 	}
 	if clonedRepo := GetClonedPath(input, depthOpt...); clonedRepo != "" {
+		// The folder or file the URL names, as the file loader reads it. The
+		// loader reports a path that is not in the clone.
+		if clonedInput, err := ClonedInputPath(input, depthOpt...); err == nil {
+			clonedRepo = clonedInput
+		}
 		input = clonedRepo
 	}
 	if isDir(input) {

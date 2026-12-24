@@ -21,6 +21,7 @@ import (
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
+	"go.yaml.in/yaml/v4"
 )
 
 const (
@@ -97,6 +98,12 @@ type PathLocationResolver struct {
 	// unmatched is why an indexed file's workloads couldn't be matched to its
 	// documents. Its workloads then have no location rather than another's.
 	unmatched error
+	// asRead holds, by document index, a copy of a document taken before the
+	// first path was resolved in it. yq creates the missing nodes of a path it
+	// traverses, so resolving a field a document lacks adds it, empty, to
+	// yamlNodes; RawDocument reads the copy to return the document as read.
+	asReadMu sync.Mutex
+	asRead   map[int]*yqlib.CandidateNode
 }
 
 // Option configures a PathLocationResolver.
@@ -332,6 +339,7 @@ func (l *PathLocationResolver) ResolveLocation(path string, nodeIndex int) (Loca
 		if workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
 			return Location{}, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
 		}
+		l.keepAsRead(workload.Document)
 		item := listItem(l.yamlNodes[workload.Document], workload.Items)
 		if item == nil {
 			return Location{}, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
@@ -367,6 +375,17 @@ func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
 // then the mappings merged in with "<<", in their order. As in yaml.v3, only a
 // "<<" with the merge tag merges: a quoted "<<" is an ordinary key.
 func mappingValue(mapping *yqlib.CandidateNode, key string) *yqlib.CandidateNode {
+	return mappingValueSeen(mapping, key, map[*yqlib.CandidateNode]bool{})
+}
+
+// mappingValueSeen is mappingValue that skips the mappings in seen. Each
+// mapping is searched once, so a mapping that merges itself ends, and anchors
+// that merge the same mapping on many paths stay linear.
+func mappingValueSeen(mapping *yqlib.CandidateNode, key string, seen map[*yqlib.CandidateNode]bool) *yqlib.CandidateNode {
+	if seen[mapping] {
+		return nil
+	}
+	seen[mapping] = true
 	var merged []*yqlib.CandidateNode
 	for k := 0; k+1 < len(mapping.Content); k += 2 {
 		switch name, value := mapping.Content[k], mapping.Content[k+1]; {
@@ -382,12 +401,94 @@ func mappingValue(mapping *yqlib.CandidateNode, key string) *yqlib.CandidateNode
 	}
 	for _, m := range merged {
 		if m = unalias(m); m.Kind == yqlib.MappingNode {
-			if value := mappingValue(m, key); value != nil {
+			if value := mappingValueSeen(m, key, seen); value != nil {
 				return value
 			}
 		}
 	}
 	return nil
+}
+
+// aliasBoundary follows segments from root and returns the node where the path
+// leaves the nodes written for root: an alias, or a mapping whose key only
+// comes from a "<<" merge. The rest of the path is written under the anchor,
+// for another object, so its line would be that object's; and yq, following
+// the path there, would add the missing nodes to the anchor. It returns nil if
+// the path stays in root's own nodes or a segment is missing.
+func aliasBoundary(root *yqlib.CandidateNode, segments []pathparse.Segment) *yqlib.CandidateNode {
+	node := root
+	for _, segment := range segments {
+		if node.Kind == yqlib.AliasNode {
+			return node
+		}
+		if node.Kind != yqlib.MappingNode {
+			return nil
+		}
+		value := ownMappingValue(node, segment.Key)
+		if value == nil {
+			if mappingValue(node, segment.Key) != nil {
+				return node
+			}
+			return nil
+		}
+		node = value
+		if segment.Index >= 0 {
+			if node.Kind == yqlib.AliasNode {
+				return node
+			}
+			if node.Kind != yqlib.SequenceNode || segment.Index >= len(node.Content) {
+				return nil
+			}
+			node = node.Content[segment.Index]
+		}
+	}
+	if node.Kind == yqlib.AliasNode {
+		return node
+	}
+	return nil
+}
+
+// ownMappingValue returns the value of key among the mapping's own keys, not
+// the ones merged into it, or nil.
+func ownMappingValue(mapping *yqlib.CandidateNode, key string) *yqlib.CandidateNode {
+	for k := 0; k+1 < len(mapping.Content); k += 2 {
+		if name := mapping.Content[k]; name.Value == key && !isMergeKey(name) {
+			return mapping.Content[k+1]
+		}
+	}
+	return nil
+}
+
+// isMergeKey reports whether name is a "<<" key with the merge tag.
+func isMergeKey(name *yqlib.CandidateNode) bool {
+	return name.Value == "<<" && name.Tag == "!!merge"
+}
+
+// ownPath follows segments through the keys root's mappings write themselves,
+// as ownMappingValue reads them, and returns the node the path ends on, or nil
+// if a segment is missing. merged reports whether a mapping on the way has a
+// "<<" merge key: yq applies a merge over the keys written before it, so there
+// it may find another object's node for the path.
+func ownPath(root *yqlib.CandidateNode, segments []pathparse.Segment) (node *yqlib.CandidateNode, merged bool) {
+	node = root
+	for _, segment := range segments {
+		if node.Kind != yqlib.MappingNode {
+			return nil, merged
+		}
+		for k := 0; k+1 < len(node.Content); k += 2 {
+			merged = merged || isMergeKey(node.Content[k])
+		}
+		if node = ownMappingValue(node, segment.Key); node == nil {
+			return nil, merged
+		}
+		if segment.Index >= 0 {
+			if node.Kind != yqlib.SequenceNode || segment.Index >= len(node.Content) {
+				return nil, merged
+			}
+			node = node.Content[segment.Index]
+		}
+	}
+	return node, merged
 }
 
 // unalias returns the node an alias stands for, or node itself.
@@ -405,7 +506,22 @@ func (l *PathLocationResolver) ResolveDocumentLocation(path string, docIndex int
 	if docIndex < 0 || docIndex >= len(l.yamlNodes) {
 		return Location{}, fmt.Errorf("document index [%d] out of range [%d]", docIndex, len(l.yamlNodes))
 	}
+	l.keepAsRead(docIndex)
 	return l.resolveIn(path, l.yamlNodes[docIndex])
+}
+
+// keepAsRead copies document docIndex, the first time a path is about to be
+// resolved in it, for RawDocument.
+func (l *PathLocationResolver) keepAsRead(docIndex int) {
+	l.asReadMu.Lock()
+	defer l.asReadMu.Unlock()
+	if _, ok := l.asRead[docIndex]; ok {
+		return
+	}
+	if l.asRead == nil {
+		l.asRead = make(map[int]*yqlib.CandidateNode)
+	}
+	l.asRead[docIndex] = l.yamlNodes[docIndex].Copy()
 }
 
 // resolveIn resolves path in the object at root: a document, or an item of one.
@@ -417,6 +533,17 @@ func (l *PathLocationResolver) resolveIn(path string, root *yqlib.CandidateNode)
 	segments, err := pathparse.ParsePath(path)
 	if err != nil {
 		return Location{}, err
+	}
+	if boundary := aliasBoundary(root, segments); boundary != nil {
+		return Location{Line: boundary.Line, Column: boundary.Column}, nil
+	}
+	own, merged := ownPath(root, segments)
+	if own != nil && own.Line != 0 {
+		return Location{Line: own.Line, Column: own.Column}, nil
+	}
+	if merged {
+		// yq would look for the missing field in the anchor, too.
+		return Location{}, fmt.Errorf("path %q: a field missing beside a \"<<\" merge has no certain line", path)
 	}
 
 	// Walking up drops a parsed segment rather than trimming text off the
@@ -543,22 +670,61 @@ func (l *PathLocationResolver) indexDocumentIdentities() {
 	}
 }
 
-// RawDocument decodes and returns the document at docIndex as a map.
+// RawDocument decodes and returns the document at docIndex as a map, as it
+// was read: without the empty nodes resolving paths in it may have added.
 func (l *PathLocationResolver) RawDocument(docIndex int) (map[string]any, error) {
 	if docIndex < 0 || docIndex >= len(l.yamlNodes) {
 		return nil, fmt.Errorf("document index [%d] out of range [%d]", docIndex, len(l.yamlNodes))
 	}
+	node := l.yamlNodes[docIndex]
+	l.asReadMu.Lock()
+	if asRead, ok := l.asRead[docIndex]; ok {
+		node = asRead
+	}
+	l.asReadMu.Unlock()
 	var doc map[string]any
-	if err := decodeCandidateNode(l.yamlNodes[docIndex], &doc); err != nil {
+	if err := decodeCandidateNode(node, &doc); err != nil {
 		return nil, err
 	}
 	return doc, nil
 }
 
+// decodeCandidateNode decodes node into out, with its aliases and merges
+// resolved as the loader resolves them.
 func decodeCandidateNode(node *yqlib.CandidateNode, out any) error {
 	yamlNode, err := node.MarshalYAML()
 	if err != nil {
 		return err
 	}
+	// MarshalYAML converts an alias without the node it stands for, and
+	// decoding such an alias dereferences nil.
+	if err := linkAliases(yamlNode, map[string]*yaml.Node{}); err != nil {
+		return err
+	}
 	return yamlNode.Decode(out)
+}
+
+// linkAliases points each alias under node at the node of the latest anchor of
+// its name before it, as YAML resolves an alias. The anchor is looked up by
+// name in node itself, not through the yqlib alias: in a copy of a document,
+// that alias still points into the original, which resolving paths may have
+// changed.
+func linkAliases(node *yaml.Node, anchors map[string]*yaml.Node) error {
+	if node.Kind == yaml.AliasNode {
+		target, ok := anchors[node.Value]
+		if !ok {
+			return fmt.Errorf("line %d: alias %q has no anchor before it", node.Line, node.Value)
+		}
+		node.Alias = target
+		return nil
+	}
+	if node.Anchor != "" {
+		anchors[node.Anchor] = node
+	}
+	for _, child := range node.Content {
+		if err := linkAliases(child, anchors); err != nil {
+			return err
+		}
+	}
+	return nil
 }

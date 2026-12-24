@@ -445,11 +445,27 @@ func (l *terraformModuleLoad) addWorkloads(wls map[string][]workloadinterface.IM
 	}
 }
 
+// reportOutsideFiles reports files that were left out because they lead out of
+// the workspace root. A module can be rendered more than once; each file is
+// reported once. The other entries are left alone, since the coverage score
+// counts them.
+func (l *terraformModuleLoad) reportOutsideFiles(files []string) {
+	for _, file := range files {
+		if slices.ContainsFunc(l.skips, func(skip SkippedManifest) bool {
+			return skip.Path == file && skip.Reason == workspaceEscapeReason
+		}) {
+			continue
+		}
+		l.skips = append(l.skips, SkippedManifest{Path: file, Reason: workspaceEscapeReason})
+	}
+}
+
 // reportResourcesLeftOut logs and records the resources of the configuration in
 // dir that errs left out, once for the ones that can't be resolved and once for
 // the ones that are no Kubernetes object. module is the name of the call that
 // rendered dir, empty for a root module: another call to the same module can
-// pass values that leave out nothing.
+// pass values that leave out nothing. Every call that leaves out resources has
+// its own entry, because each entry lowers the coverage score.
 func (l *terraformModuleLoad) reportResourcesLeftOut(dir, module string, errs []error) {
 	var unresolvedErrs, invalidErrs []error
 	for _, err := range errs {
@@ -463,7 +479,7 @@ func (l *terraformModuleLoad) reportResourcesLeftOut(dir, module string, errs []
 	unresolved, _, _ := splitTerraformResourceErrors(unresolvedErrs)
 	if len(unresolved) > 0 {
 		logTerraformResourcesLeftOut(l.ctx, "Scanning Terraform configuration without the resources that use values that can't be resolved", dir, module, unresolved, unresolvedErrs)
-		l.recordResourcesLeftOut(terraformUnresolvedResourcesSkip, dir, unresolved)
+		l.skips = append(l.skips, terraformUnresolvedResourcesSkip(dir, unresolved))
 	}
 	invalid, _, _ := splitTerraformResourceErrors(invalidErrs)
 	if len(invalid) > 0 {
@@ -471,29 +487,9 @@ func (l *terraformModuleLoad) reportResourcesLeftOut(dir, module string, errs []
 		// A resource whose instances have both problems is recorded once.
 		invalid = slices.DeleteFunc(invalid, func(resource string) bool { return slices.Contains(unresolved, resource) })
 		if len(invalid) > 0 {
-			l.recordResourcesLeftOut(terraformInvalidResourcesSkip, dir, invalid)
+			l.skips = append(l.skips, terraformInvalidResourcesSkip(dir, invalid))
 		}
 	}
-}
-
-// recordResourcesLeftOut adds the skip that newSkip makes for resources of dir.
-// A module is rendered once for each call to it, so the resources that an
-// earlier call left out for the same reason are put in the same skip.
-func (l *terraformModuleLoad) recordResourcesLeftOut(newSkip func(string, []string) SkippedManifest, dir string, resources []string) {
-	for i, skip := range l.skips {
-		if len(skip.Resources) == 0 || skip.Path != dir || skip.Reason != newSkip(dir, skip.Resources).Reason {
-			continue
-		}
-		merged := slices.Clone(skip.Resources)
-		for _, resource := range resources {
-			if !slices.Contains(merged, resource) {
-				merged = append(merged, resource)
-			}
-		}
-		l.skips[i] = newSkip(dir, merged)
-		return
-	}
-	l.skips = append(l.skips, newSkip(dir, resources))
 }
 
 // renderRoot renders dir as a root module, then the local modules it calls.
@@ -511,6 +507,7 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 	td := NewTerraformDirectory(dir, l.workspaceDir)
 	td.indexOffsets = l.indexOffsets
 	wls, dirErrs := td.GetWorkloads(dir)
+	l.reportOutsideFiles(td.outsideFiles)
 	maps.Copy(l.locations, td.SourceLocations())
 	if _, ok := onlyTerraformResourceErrors(dirErrs); ok {
 		// Only the resources that use values the scan can't resolve, or that
@@ -641,6 +638,7 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		td.moduleInputs = &inputs
 		td.indexOffsets = l.indexOffsets
 		wls, errs := td.GetWorkloads(call.dir)
+		l.reportOutsideFiles(td.outsideFiles)
 		if _, ok := onlyTerraformResourceErrors(errs); ok {
 			// As for a root module: only the resources that use a value the
 			// call can't resolve are left out, not replaced by the defaults.
