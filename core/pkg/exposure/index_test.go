@@ -590,7 +590,7 @@ func TestNilIndex_SafeReceiverMethods(t *testing.T) {
 
 	route := &gatewayRoute{Kind: "HTTPRoute", Namespace: "ns", Name: "route"}
 	s := &corev1.Service{}
-	confirmed, possible, unresolved := idx.routeReferencesService(route, target, s)
+	confirmed, possible, unresolved, _ := idx.routeReferencesService(route, target, s)
 	if confirmed || possible || unresolved {
 		t.Errorf("routeReferencesService on nil index = (%v, %v, %v), want all false", confirmed, possible, unresolved)
 	}

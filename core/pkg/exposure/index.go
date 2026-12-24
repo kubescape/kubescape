@@ -182,7 +182,7 @@ func (idx *Index) ServiceExposureWithCause(ref ServiceRef) (paths []ExposurePath
 	}
 
 	for _, route := range idx.routesByBackend[ref] {
-		confirmedReference, possibleReference, unresolvedAuthorization := idx.routeReferencesService(route, ref, svc)
+		confirmedReference, possibleReference, unresolvedAuthorization, unresolvedParent := idx.routeReferencesService(route, ref, svc)
 		if !confirmedReference && !possibleReference && !unresolvedAuthorization {
 			continue
 		}
@@ -192,7 +192,7 @@ func (idx *Index) ServiceExposureWithCause(ref ServiceRef) (paths []ExposurePath
 			// app.${DOMAIN}, can still expose the Service once it is filled in.
 			if rejected {
 				why.Hostname = true
-				why.ReferenceGrant = why.ReferenceGrant || (!confirmedReference && !possibleReference)
+				why.ReferenceGrant = why.ReferenceGrant || !confirmedReference && (!possibleReference || unresolvedParent)
 			}
 			continue
 		}
@@ -292,15 +292,17 @@ func backendNamesService(backend *networkingv1.IngressBackend, svc *corev1.Servi
 // authorized; undetermined is true when the route has such a reference but
 // whether it is authorized cannot be told (a cross-namespace backendRef and no
 // grants supplied). A reference that is known unauthorized sets neither.
+// unresolvedParent is true when what cannot be told is whether the backend that
+// carries a request mirror is authorized.
 //
 // Zero-weight backends receive no requests. Only effective core-Service
 // backends count (per Gateway API's group/kind defaults -- a backendRef naming
 // another kind must not produce a Service exposure path however closely its
 // name matches). A backendRef with no Namespace defaults to the route's own
 // namespace, per Gateway API's own defaulting rules.
-func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, svc *corev1.Service) (confirmed, possible, unresolvedAuthorization bool) {
+func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, svc *corev1.Service) (confirmed, possible, unresolvedAuthorization, unresolvedParent bool) {
 	if idx == nil {
-		return false, false, false
+		return false, false, false, false
 	}
 	for _, rule := range route.Rules {
 		for _, backend := range rule.BackendRefs {
@@ -324,13 +326,14 @@ func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, sv
 					confirmed = true
 				} else {
 					possible = true
+					unresolvedParent = unresolvedParent || idx.mirrorParentGrantUndetermined(backend, route)
 				}
 			case referenceUndetermined:
 				unresolvedAuthorization = true
 			}
 		}
 	}
-	return confirmed, possible, unresolvedAuthorization
+	return confirmed, possible, unresolvedAuthorization, unresolvedParent
 }
 
 // referenceVerdict is the outcome of authorizing a route's reference to a
