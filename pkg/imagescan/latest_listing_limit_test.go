@@ -73,7 +73,7 @@ func TestCtxDistributionClient_LatestResponseSize(t *testing.T) {
 func TestCtxDistributionClient_LatestDefaultTimeout(t *testing.T) {
 	client, err := newCtxDistributionClient(t.Context(), distribution.Config{})
 	require.NoError(t, err)
-	assert.Positive(t, client.(*ctxDistributionClient).latestClient.Timeout)
+	assert.Equal(t, 30*time.Second, client.(*ctxDistributionClient).latestClient.Timeout)
 }
 
 func TestCtxDistributionClient_LatestStalledResponse(t *testing.T) {
