@@ -117,6 +117,51 @@ func (c *ScanCoverage) ComputeCoverageScore(totalControls int) {
 		len(c.PolicyDegradations) > 0 || len(c.NotEvaluatedControls) > 0 || len(c.SkippedManifests) > 0
 }
 
+// ForControls returns the coverage of a subset of the scan's controls, such as
+// the controls of one framework. Unevaluated controls and failed GVR pulls that
+// only concern other controls are left out. Partial pulls, policy degradations
+// and skipped manifests are kept, because they affect the scan as a whole.
+func (c ScanCoverage) ForControls(controlIDs map[string]struct{}) ScanCoverage {
+	scoped := ScanCoverage{
+		PartialGVRPulls:    c.PartialGVRPulls,
+		PolicyDegradations: c.PolicyDegradations,
+		SkippedManifests:   c.SkippedManifests,
+	}
+
+	notEvaluated := make(map[string]struct{}, len(c.NotEvaluatedControls))
+	for _, ne := range c.NotEvaluatedControls {
+		if _, ok := controlIDs[ne.ControlID]; ok {
+			scoped.NotEvaluatedControls = append(scoped.NotEvaluatedControls, ne)
+			notEvaluated[ne.ControlID] = struct{}{}
+		}
+	}
+
+	for _, pull := range c.FailedGVRPulls {
+		concerned, silent := false, false
+		for _, controlID := range pull.Controls {
+			if _, ok := controlIDs[controlID]; !ok {
+				continue
+			}
+			concerned = true
+			// Same rule as BuildScanCoverage: the failure is silent when a
+			// control that reads the GVR was still evaluated.
+			if _, ok := notEvaluated[controlID]; !ok {
+				silent = true
+			}
+		}
+		if !concerned {
+			continue
+		}
+		scoped.FailedGVRPulls = append(scoped.FailedGVRPulls, pull)
+		if silent {
+			scoped.SilentFailedGVRCount++
+		}
+	}
+
+	scoped.ComputeCoverageScore(len(controlIDs))
+	return scoped
+}
+
 // PolicyDegradation records a policy input that could not be loaded from its
 // configured source (Kubescape Cloud, ControlInput CRD, regolibrary release,
 // or a local file) and was served from a fallback instead.

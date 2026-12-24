@@ -2153,3 +2153,55 @@ func TestJunit_NilReceiverSafety(t *testing.T) {
 		jp.PrintNextSteps()
 	})
 }
+
+// TestListTestsSuite_CoverageIsPerFramework verifies that each framework's suite
+// carries the coverage of its own controls, not of every control in the scan.
+func TestListTestsSuite_CoverageIsPerFramework(t *testing.T) {
+	control := func(id string) reporthandling.Control {
+		return reporthandling.Control{PortalBase: armotypes.PortalBase{Name: id}, ControlID: id}
+	}
+	session := cautils.NewOPASessionObjMock()
+	session.Policies = []reporthandling.Framework{
+		{PortalBase: armotypes.PortalBase{Name: "NSA"}, Controls: []reporthandling.Control{control("C-0001"), control("C-0002"), control("C-0003")}},
+		{PortalBase: armotypes.PortalBase{Name: "MITRE"}, Controls: []reporthandling.Control{control("C-0003"), control("C-0004"), control("C-0005")}},
+	}
+	// C-0005 is out of the scan's scope, so it must not be counted.
+	session.AllPolicies = &cautils.Policies{Controls: map[string]reporthandling.Control{
+		"C-0001": control("C-0001"), "C-0002": control("C-0002"), "C-0003": control("C-0003"), "C-0004": control("C-0004"),
+	}}
+	passed := func(id string) reportsummary.ControlSummary {
+		return reportsummary.ControlSummary{ControlID: id, Name: id, Status: apis.StatusPassed}
+	}
+	// A severity filter removed C-0002 from the summary. It was still evaluated.
+	session.Report = &reporthandlingv2.PostureReport{
+		SummaryDetails: reportsummary.SummaryDetails{
+			Frameworks: []reportsummary.FrameworkSummary{
+				{Name: "NSA", Controls: reportsummary.ControlSummaries{"C-0001": passed("C-0001"), "C-0003": passed("C-0003")}},
+				{Name: "MITRE", Controls: reportsummary.ControlSummaries{"C-0003": passed("C-0003"), "C-0004": passed("C-0004")}},
+			},
+		},
+	}
+	session.ScanCoverage = cautils.ScanCoverage{
+		NotEvaluatedControls: []cautils.NotEvaluatedControl{{ControlID: "C-0001", Reason: "timed out"}},
+	}
+	session.ScanCoverage.ComputeCoverageScore(4)
+
+	suites := listTestsSuite(session)
+	require.Len(t, suites, 2)
+
+	coverage := func(suite JUnitTestSuite) map[string]string {
+		got := map[string]string{}
+		for _, prop := range suite.Properties {
+			if prop.Name != "complianceScore" {
+				got[prop.Name] = prop.Value
+			}
+		}
+		return got
+	}
+	assert.Equal(t, map[string]string{
+		"coverageScore": "66.67", "evaluatedControls": "2", "totalControls": "3", "degraded": "true",
+	}, coverage(suites[0]))
+	assert.Equal(t, map[string]string{
+		"coverageScore": "100.00", "evaluatedControls": "2", "totalControls": "2", "degraded": "false",
+	}, coverage(suites[1]))
+}

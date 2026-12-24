@@ -250,8 +250,12 @@ func listTestsSuite(results *cautils.OPASessionObj) []JUnitTestSuite {
 		testSuite.Timestamp = timestamp
 		testSuite.ID = i
 		testSuite.Name = xmlsafe.Sanitize(f.Name)
+		coverage := results.ScanCoverage
+		if len(results.Report.SummaryDetails.Frameworks) > 1 && coverage.TotalControls > 0 {
+			coverage = coverage.ForControls(frameworkControlIDs(results, &f))
+		}
 		props := properties(f.GetComplianceScore())
-		props = append(props, coverageProperties(results.ScanCoverage)...)
+		props = append(props, coverageProperties(coverage)...)
 		testSuite.Properties = props
 		cases := testsCases(results, f.GetControls(), f.GetName())
 		testSuite.TestCases = appendSkippedControls(results, cases, skippedControls, f.GetName(), func(controlID string) bool {
@@ -386,6 +390,30 @@ func frameworkContainsControl(results *cautils.OPASessionObj, fwName, controlID 
 		}
 	}
 	return false
+}
+
+// frameworkControlIDs returns the IDs of the framework's controls that are in
+// scope for the scan. They are read from the policies as well as the summary,
+// because a severity filter removes controls from the summary only.
+func frameworkControlIDs(results *cautils.OPASessionObj, f *reportsummary.FrameworkSummary) map[string]struct{} {
+	ids := make(map[string]struct{}, len(f.Controls))
+	for id := range f.Controls {
+		ids[id] = struct{}{}
+	}
+	if results.AllPolicies == nil {
+		return ids
+	}
+	for _, p := range results.Policies {
+		if !strings.EqualFold(p.Name, f.Name) {
+			continue
+		}
+		for _, c := range p.Controls {
+			if _, inScope := results.AllPolicies.Controls[c.ControlID]; inScope {
+				ids[c.ControlID] = struct{}{}
+			}
+		}
+	}
+	return ids
 }
 
 // imageTestsSuites builds a JUnitTestSuites document for an image scan, one testsuite

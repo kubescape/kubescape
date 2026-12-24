@@ -710,3 +710,66 @@ func TestBuildScanCoverage_ScopedToActiveControls(t *testing.T) {
 		assert.False(t, coverage.Degraded)
 	})
 }
+
+func TestScanCoverage_ForControls(t *testing.T) {
+	scope := func(ids ...string) map[string]struct{} {
+		set := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			set[id] = struct{}{}
+		}
+		return set
+	}
+	// C-0001 only reads clusterroles, which could not be listed. C-0002 reads
+	// them too, but was still evaluated through pods.
+	coverage := BuildScanCoverage(
+		map[string]apis.StatusInfo{
+			"rbac.authorization.k8s.io/v1/clusterroles": {InnerStatus: apis.StatusSkipped, InnerInfo: "forbidden"},
+		},
+		map[string][]string{
+			"rbac.authorization.k8s.io/v1/clusterroles": {"C-0001", "C-0002"},
+			"/v1/pods": {"C-0002", "C-0003", "C-0004"},
+		},
+		nil, nil, nil, nil)
+	coverage.ComputeCoverageScore(4)
+	require.Equal(t, 3, coverage.EvaluatedControls)
+	require.Equal(t, 1, coverage.SilentFailedGVRCount)
+
+	t.Run("controls the failure does not concern", func(t *testing.T) {
+		got := coverage.ForControls(scope("C-0003", "C-0004"))
+		assert.Equal(t, 2, got.TotalControls)
+		assert.Equal(t, 2, got.EvaluatedControls)
+		assert.Equal(t, float32(100), got.CoverageScore)
+		assert.False(t, got.Degraded)
+		assert.Empty(t, got.NotEvaluatedControls)
+		assert.Empty(t, got.FailedGVRPulls)
+	})
+
+	t.Run("only the unevaluated control reads the failed GVR", func(t *testing.T) {
+		got := coverage.ForControls(scope("C-0001", "C-0003"))
+		assert.Equal(t, 2, got.TotalControls)
+		assert.Equal(t, 1, got.EvaluatedControls)
+		assert.Zero(t, got.SilentFailedGVRCount)
+		assert.Equal(t, float32(50), got.CoverageScore)
+		assert.True(t, got.Degraded)
+	})
+
+	t.Run("an evaluated control reads the failed GVR", func(t *testing.T) {
+		got := coverage.ForControls(scope("C-0002", "C-0003"))
+		assert.Equal(t, 2, got.EvaluatedControls)
+		assert.Equal(t, 1, got.SilentFailedGVRCount)
+		assert.Equal(t, float32(97), got.CoverageScore)
+		assert.True(t, got.Degraded)
+	})
+
+	t.Run("every control gives the scan's own coverage", func(t *testing.T) {
+		assert.Equal(t, coverage, coverage.ForControls(scope("C-0001", "C-0002", "C-0003", "C-0004")))
+	})
+
+	t.Run("scan-wide gaps lower every subset", func(t *testing.T) {
+		withSkip := coverage
+		withSkip.SkippedManifests = []SkippedManifest{{Path: "bad.yaml"}}
+		got := withSkip.ForControls(scope("C-0003", "C-0004"))
+		assert.Equal(t, float32(95), got.CoverageScore)
+		assert.True(t, got.Degraded)
+	})
+}
