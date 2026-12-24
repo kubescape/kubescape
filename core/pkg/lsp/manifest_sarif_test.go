@@ -9,6 +9,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/core"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -20,6 +21,8 @@ func TestChangedCloneSARIF(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte(pod), 0600))
 	scan, err := realScanner(t).Scan(ctx, core.LocalInput{Paths: []string{dir}})
 	require.NoError(t, err)
+	scan.Session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Repo
+	scan.Session.Metadata.ContextMetadata = reporthandlingv2.ContextMetadata{RepoContextMetadata: &reporthandlingv2.RepoContextMetadata{}}
 	// Model a clone with no public root and a different working-directory file.
 	for id, source := range scan.Session.ResourceSource {
 		scan.Session.CloneRoots[id] = dir

@@ -22,6 +22,11 @@ func (m ManifestDigests) record(path string, data []byte) {
 	m.merge(key, sha256.Sum256(data))
 }
 
+// markUnreliable keeps partial parses ineligible for precise locations.
+func (m ManifestDigests) markUnreliable(path string) {
+	m.merge(manifestKey(path), [sha256.Size]byte{})
+}
+
 // Merge commits evidence only after the loader accepts the input.
 func (m ManifestDigests) Merge(input ManifestDigests) {
 	for key, sum := range input {

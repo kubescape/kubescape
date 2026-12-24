@@ -138,15 +138,15 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
 		})
 	}
 
 	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
-		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab Code Quality")
 		res, _ := opaSessionObj.GetResource(resource.resourceID)
 
 		for _, toPin := range opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls {
@@ -162,7 +162,11 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 			}
 
 			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
-			line := codeQualityLine(opaSessionObj, locationResolver, &evidence, resource.resourceID)
+			line := 1
+			if !resource.privateCheckout {
+				resolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab Code Quality")
+				line = codeQualityLine(opaSessionObj, resolver, &evidence, resource.resourceID)
+			}
 			issues = append(issues, toCodeQualityIssue(ctl, &evidence, res, resource.resourceID, resource.relPath, line, cp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID)))
 		}
 	}

@@ -1555,11 +1555,14 @@ func (digests ManifestDigests) loadFiles(rootPath string, filePaths []string) (m
 			if digests != nil {
 				// Match the path reconstructed from the report source, including
 				// when the repository root was reached through a symlink.
-				digests.record(filepath.Join(rootPath, relPath), f)
+				sourcePath := filepath.Join(rootPath, relPath)
+				if e != nil {
+					digests.markUnreliable(sourcePath)
+				} else {
+					digests.record(sourcePath, f)
+				}
 			}
-		}
 
-		if len(w) != 0 {
 			if _, ok := workloads[path]; !ok {
 				workloads[path] = []workloadinterface.IMetadata{}
 			}

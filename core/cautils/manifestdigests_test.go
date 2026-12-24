@@ -36,3 +36,16 @@ func TestMalformedManifestDoesNotRecordDigest(t *testing.T) {
 	require.NotEmpty(t, errs)
 	require.False(t, digests.Has(path))
 }
+
+func TestPartialManifestLocationsAreUnreliable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "partial.yaml")
+	data := []byte("apiVersion: v1\nkind: Pod\nmetadata: {name: retained}\n---\napiVersion: [broken\n")
+	require.NoError(t, os.WriteFile(path, data, 0600))
+
+	digests := ManifestDigests{}
+	workloads, _, errs := digests.loadFiles(dir, []string{path})
+	require.NotEmpty(t, errs)
+	require.Len(t, workloads[path], 1)
+	require.Error(t, digests.Check(path, data))
+}
