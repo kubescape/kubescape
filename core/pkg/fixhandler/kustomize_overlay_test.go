@@ -819,7 +819,7 @@ resources:
 	assert.Equal(t, 2, patchResult.Files)
 
 	// Verify the patch actually applies cleanly using git apply
-	cmd := exec.Command("git", "apply", "--whitespace=nowarn", "-")
+	cmd := exec.Command("git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-")
 	cmd.Dir = tmpDir
 	cmd.Stdin = strings.NewReader(patchResult.Patch)
 	out, err := cmd.CombinedOutput()

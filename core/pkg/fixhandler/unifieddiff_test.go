@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -21,11 +22,20 @@ func requireTool(t *testing.T, name string) {
 	}
 }
 
+// skipIfNotAFileName skips a case whose name cannot be a file name here: Windows
+// refuses a quote or a control character in one, and reads a backslash as a separator.
+func skipIfNotAFileName(t *testing.T, name string) {
+	t.Helper()
+	if runtime.GOOS == "windows" && strings.ContainsAny(name, "\"\\\t") {
+		t.Skipf("%q is not a file name on Windows", name)
+	}
+}
+
 // applyWithGit applies patch inside dir the way a user would, and fails the
 // test if git refuses it.
 func applyWithGit(t *testing.T, dir, patch string) {
 	t.Helper()
-	cmd := exec.Command("git", "apply", "--whitespace=nowarn", "-")
+	cmd := exec.Command("git", "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-")
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(patch)
 	out, err := cmd.CombinedOutput()
@@ -35,7 +45,7 @@ func applyWithGit(t *testing.T, dir, patch string) {
 // applyWithPatch applies patch inside dir with patch -p1.
 func applyWithPatch(t *testing.T, dir, patch string) {
 	t.Helper()
-	cmd := exec.Command("patch", "-p1")
+	cmd := exec.Command("patch", "-p1", "--binary")
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(patch)
 	out, err := cmd.CombinedOutput()
@@ -158,6 +168,7 @@ func TestUnifiedDiffQuotedNamesWithPatch(t *testing.T) {
 
 	for _, name := range []string{"quote\"d.yaml", "tab\tname.yaml", "back\\slash.yaml"} {
 		t.Run(name, func(t *testing.T) {
+			skipIfNotAFileName(t, name)
 			patch := unifiedDiff(name, diffBase, changed)
 			assert.Equal(t, changed, roundTrip(t, applyWithPatch, name, diffBase, patch))
 		})
@@ -172,6 +183,7 @@ func TestUnifiedDiffFileNames(t *testing.T) {
 
 	for _, name := range []string{"my manifests/web app.yaml", "quote\"d.yaml", "tab\tname.yaml", "back\\slash.yaml", "naïve/ünï.yaml"} {
 		t.Run(name, func(t *testing.T) {
+			skipIfNotAFileName(t, name)
 			patch := unifiedDiff(name, diffBase, changed)
 			assert.Equal(t, changed, roundTrip(t, applyWithGit, name, diffBase, patch))
 		})
@@ -196,7 +208,11 @@ func TestUnifiedDiffCarriesNoMetadata(t *testing.T) {
 			"unexpected line %q", line)
 	}
 	assert.NotContains(t, patch, "index ")
-	assert.NotContains(t, patch, os.Getenv("USER")+"@")
+	for _, name := range []string{"USER", "USERNAME"} {
+		if user := os.Getenv(name); user != "" {
+			assert.NotContains(t, patch, user+"@")
+		}
+	}
 }
 
 // TestUnifiedDiffRandomEdits applies many random edits and requires every one to
