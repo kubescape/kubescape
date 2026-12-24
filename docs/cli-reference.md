@@ -802,6 +802,9 @@ Without such a contract, the default `kubescape scan [path]` uses
 a pipeline on the compliance score, use one of the forms above.
 `--severity-threshold` and `--fail-coverage-below` apply in every view.
 
+For CI pipelines scanning Terraform inputs, see
+[migrating CI pipelines for partial Terraform scans](scan-coverage.md#migrating-ci-pipelines-for-partial-terraform-scans).
+
 For a contract-driven policy scan the threshold is the stricter of the
 contract's `failure.complianceBelow` and an explicit `--compliance-threshold`.
 Selecting `--view security` explicitly keeps the security view's exemption; the
