@@ -134,7 +134,8 @@ func (handler *ResourcesPrioritizationHandler) PrioritizeResources(sessionObj *c
 	if sessionObj.AllPolicies == nil {
 		return fmt.Errorf("expected to find policies map")
 	} else if len(sessionObj.AllPolicies.Controls) == 0 {
-		return fmt.Errorf("expected to find controls in policies map")
+		// No selected control applies to the target, so there is nothing to rank.
+		return nil
 	}
 	allControls := make(map[string]v1alpha1.IAttackTrackControl, len(sessionObj.AllPolicies.Controls))
 	for id := range sessionObj.AllPolicies.Controls {
