@@ -105,7 +105,7 @@ func failedPathValuesWithNormalized(control *resourcesresults.ResourceAssociated
 // ResultWithSeverity wraps Result to include severity in associated controls
 type ResultWithSeverity struct {
 	ResourceID          string                                  `json:"resourceID"`
-	AssociatedControls  []ResourceAssociatedControlWithSeverity `json:"controls"`
+	AssociatedControls  []ResourceAssociatedControlWithSeverity `json:"controls,omitempty"`
 	PrioritizedResource *prioritization.PrioritizedResource     `json:"prioritizedResource,omitempty"`
 }
 
