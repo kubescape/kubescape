@@ -77,8 +77,15 @@ func GetPreReqCmd(ks meta.IKubescape) *cobra.Command {
 // context named by --kube-context, else the file's current-context.
 // common.BuildKubeClient only knows the one file and its current-context.
 func newKubeClient(kubeconfigPath, kubeContext string) (*kubernetes.Clientset, bool) {
-	config, err := rest.InClusterConfig()
-	inCluster := err == nil
+	var (
+		config    *rest.Config
+		err       error
+		inCluster bool
+	)
+	if kubeconfigPath == "" {
+		config, err = rest.InClusterConfig()
+		inCluster = err == nil
+	}
 	if !inCluster {
 		rules := clientcmd.NewDefaultClientConfigLoadingRules()
 		rules.ExplicitPath = kubeconfigPath
