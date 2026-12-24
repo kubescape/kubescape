@@ -211,10 +211,25 @@ func (gp *GitLabSASTPrinter) printImageScan(imageScanData []cautils.ImageScanDat
 		Vulnerabilities: []gitLabVulnerability{},
 	}
 
+	// Grype matches a package once per location, so a library or Go binary present
+	// twice in an image yields two matches. They are one finding with one id.
+	indexByID := make(map[string]int)
+	cves := make(map[string]imageprinter.CVE)
 	for _, data := range imageScanData {
-		cves := extractCVEs(data.Matches, data.Image, nil)
-		for _, cve := range cves {
-			report.Vulnerabilities = append(report.Vulnerabilities, toGitLabImageVulnerability(data.Image, data.Platform, cve))
+		for _, cve := range extractCVEs(data.Matches, data.Image, nil) {
+			id := gitLabImageVulnerabilityID(data.Image, cve.Package, cve.Version, cve.ID, data.Platform)
+			idx, duplicate := indexByID[id]
+			if duplicate {
+				merged := cves[id]
+				mergeDuplicateCVE(&merged, cve)
+				cve = merged
+			} else {
+				idx = len(report.Vulnerabilities)
+				indexByID[id] = idx
+				report.Vulnerabilities = append(report.Vulnerabilities, gitLabVulnerability{})
+			}
+			cves[id] = cve
+			report.Vulnerabilities[idx] = toGitLabImageVulnerability(data.Image, data.Platform, cve)
 		}
 	}
 

@@ -495,6 +495,43 @@ func gitLabImageReportFor(t *testing.T, imageScanData []cautils.ImageScanData) g
 	return report
 }
 
+// Grype reports a package found at two locations of an image as two matches. They
+// share an id, so the report must hold one finding, carrying the higher severity
+// and every fix version whichever match comes first.
+func TestGitLabImageScan_MergesPackageFoundAtSeveralLocations(t *testing.T) {
+	at := func(pkgID, version, severity string, fixVersions ...string) match.Match {
+		return match.Match{
+			Package: grypepkg.Package{ID: grypepkg.ID(pkgID), Name: "stdlib", Version: version},
+			Vulnerability: vulnerability.Vulnerability{
+				Reference: vulnerability.Reference{ID: "CVE-2026-0001", Namespace: "namespace-" + pkgID},
+				Metadata:  &vulnerability.Metadata{ID: "CVE-2026-0001", Severity: severity},
+				Fix:       vulnerability.Fix{Versions: fixVersions, State: vulnerability.FixStateFixed},
+			},
+		}
+	}
+	const app, helper = "app-binary", "helper-binary"
+
+	for name, matches := range map[string]match.Matches{
+		"high first": match.NewMatches(at(app, "go1.22.0", "High", "1.22.5"), at(helper, "go1.22.0", "Low", "1.22.5", "1.23.1")),
+		"low first":  match.NewMatches(at(app, "go1.22.0", "Low", "1.22.5"), at(helper, "go1.22.0", "High", "1.22.5", "1.23.1")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, 2, matches.Count())
+			report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})
+			require.Len(t, report.Vulnerabilities, 1)
+			assert.Equal(t, "High", report.Vulnerabilities[0].Severity)
+			assert.Contains(t, report.Vulnerabilities[0].Description, "(severity: High)")
+			assert.Contains(t, report.Vulnerabilities[0].Description, "Fix available in version(s): 1.22.5, 1.23.1.")
+		})
+	}
+
+	t.Run("different versions stay apart", func(t *testing.T) {
+		matches := match.NewMatches(at(app, "go1.22.0", "High"), at(helper, "go1.21.0", "High"))
+		report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})
+		assert.Len(t, report.Vulnerabilities, 2)
+	})
+}
+
 // TestGitLabImageScan_LocationHasFile guards against #2782's schema violation: the
 // dependency_scanning schema requires location.file, but a container image has no
 // source file path — the image reference itself is used instead.
