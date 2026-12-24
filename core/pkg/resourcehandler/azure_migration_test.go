@@ -205,3 +205,39 @@ func TestAzureConcurrentRefs(t *testing.T) {
 		}
 	}
 }
+
+func TestAzureRefTransition(t *testing.T) {
+	scan := func(index string, peer bool) []loadedInput {
+		inputs := []loadedInput{azurePod(t, "a", "pod.yaml:"+index)}
+		if peer {
+			release := azurePod(t, "a", "pod.yaml:0")
+			repo, err := giturl.NewGitAPI("https://dev.azure.com/o/a/_git/r?version=GBrelease")
+			require.NoError(t, err)
+			release.remote = gitRemoteName(repo)
+			inputs = append(inputs, release)
+		}
+		anchorInputs(context.Background(), inputs)
+		return inputs
+	}
+	for _, only := range []bool{false, true} {
+		for _, g := range []diff.Granularity{diff.GranularityControl, diff.GranularityEvidence} {
+			base, head := scan("0", true), scan("1", false)
+			for _, reverse := range []bool{false, true} {
+				left, right := base, head
+				if reverse {
+					left, right = head, base
+				}
+				cs, err := diff.ComputeFromJSON(azureReport(t, left, only), azureReport(t, right, only), diff.Options{Granularity: g})
+				require.NoError(t, err)
+				require.Len(t, cs.Unchanged, 1)
+				if reverse {
+					require.Len(t, cs.New, 1)
+					require.Empty(t, cs.Resolved)
+				} else {
+					require.Len(t, cs.Resolved, 1)
+					require.Empty(t, cs.New)
+				}
+			}
+		}
+	}
+}

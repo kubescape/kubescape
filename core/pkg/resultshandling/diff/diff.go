@@ -328,10 +328,11 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 		left, right := uniqueAzureIDs(base), uniqueAzureIDs(head)
 		baseRef := &scanReport{AzureManifestIDs: base.AzureRefManifestIDs, Resources: base.Resources, Results: base.Results}
 		headRef := &scanReport{AzureManifestIDs: head.AzureRefManifestIDs, Resources: head.Resources, Results: head.Results}
+		headRefs := uniqueAzureIDs(headRef)
 		for ref, b := range uniqueAzureIDs(baseRef) {
-			h := uniqueAzureIDs(headRef)[ref]
+			h := headRefs[ref]
 			stable := base.AzureManifestIDs[b]
-			if b != "" && h != "" && b != h && stable != "" && stable == head.AzureManifestIDs[h] && left[stable] == "" && right[stable] == "" {
+			if b != "" && h != "" && b != h && stable != "" && stable == head.AzureManifestIDs[h] && (left[stable] == "" || left[stable] == b) && (right[stable] == "" || right[stable] == h) {
 				matches[b] = h
 			}
 		}
