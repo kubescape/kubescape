@@ -202,7 +202,7 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 	s.field(&first, "customerGUID", header.CustomerGUID)
 	s.field(&first, "clusterName", header.ClusterName)
 	s.field(&first, "reportGUID", header.ReportID)
-	s.field(&first, "summaryDetails", withControlsField(header.SummaryDetails))
+	s.field(&first, "summaryDetails", header.SummaryDetails)
 	s.field(&first, "attributes", header.Attributes)
 	s.field(&first, "metadata", header.Metadata)
 	if header.ScanCoverage != nil {
@@ -318,18 +318,6 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 	}
 	s.raw("}\n")
 	return s.err
-}
-
-// withControlsField keeps "controls" in the report when a severity filter left
-// none: diff and --baseline refuse a report without the field.
-func withControlsField(summary reportsummary.SummaryDetails) any {
-	if len(summary.Controls) > 0 {
-		return summary
-	}
-	return struct {
-		reportsummary.SummaryDetails
-		Controls reportsummary.ControlSummaries `json:"controls"`
-	}{summary, reportsummary.ControlSummaries{}}
 }
 
 func convertToPackageScores(packageScores map[string]*imageprinter.PackageScore) map[string]*reportsummary.PackageSummary {

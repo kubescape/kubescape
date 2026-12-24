@@ -105,13 +105,13 @@ func failedPathValuesWithNormalized(control *resourcesresults.ResourceAssociated
 // ResultWithSeverity wraps Result to include severity in associated controls
 type ResultWithSeverity struct {
 	ResourceID          string                                  `json:"resourceID"`
-	AssociatedControls  []ResourceAssociatedControlWithSeverity `json:"controls,omitempty"`
+	AssociatedControls  []ResourceAssociatedControlWithSeverity `json:"controls"`
 	PrioritizedResource *prioritization.PrioritizedResource     `json:"prioritizedResource,omitempty"`
 }
 
 // SummaryDetailsWithSeverity wraps SummaryDetails to include enriched controls
 type SummaryDetailsWithSeverity struct {
-	Controls                  map[string]ControlSummaryWithSeverity `json:"controls,omitempty"`
+	Controls                  map[string]ControlSummaryWithSeverity `json:"controls"`
 	Status                    apis.ScanningStatus                   `json:"status"`
 	Frameworks                []reportsummary.FrameworkSummary      `json:"frameworks"`
 	ResourcesSeverityCounters reportsummary.SeverityCounters        `json:"resourcesSeverityCounters"`
