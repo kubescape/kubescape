@@ -1521,6 +1521,8 @@ Compare two already-produced Kubescape scan report files (JSON) and return what 
 | `head_report` | string | Yes | Path to the current/head Kubescape scan report JSON file |
 | `include_unchanged` | boolean | No | Also list the findings that are the same in both reports (default false). `counts` always gives the number of new, resolved, unchanged and incomparable findings |
 | `min_severity` | string | No | Minimum finding severity to include: `Critical`, `High`, `Medium`, `Low` |
+| `limit` | number | No | Maximum changes returned per bucket (new, resolved, incomparable, and unchanged when included). Default 100, maximum 500. `counts` always gives the full size of every bucket |
+| `offset` | number | No | Number of changes to skip in every bucket. Pass the previous response's `paging.next_offset` to get the next page. Default 0 |
 
 **Example use case:** "What changed between these two Kubescape reports?"
 
