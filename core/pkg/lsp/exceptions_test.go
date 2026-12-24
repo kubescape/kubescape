@@ -429,6 +429,42 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 	})
 }
 
+// The exception the action writes selects an RBAC subject, not the binding its
+// finding is shown in, so the title says that it covers all of them.
+func TestExcludeActionTitle(t *testing.T) {
+	tests := []struct {
+		name    string
+		finding fileFinding
+		want    string
+	}{
+		{
+			name:    "namespaced workload",
+			finding: fileFinding{ControlID: "C-0017", ResourceKind: "Pod", ResourceName: "redis", ResourceNamespace: "default"},
+			want:    "Kubescape: Exclude C-0017 for Pod/redis (default)",
+		},
+		{
+			name:    "workload without a namespace",
+			finding: fileFinding{ControlID: "C-0017", ResourceKind: "Pod", ResourceName: "redis"},
+			want:    "Kubescape: Exclude C-0017 for Pod/redis",
+		},
+		{
+			name:    "service account in a binding",
+			finding: fileFinding{ControlID: "C-0035", ResourceKind: "ServiceAccount", ResourceName: "robot", ResourceNamespace: "prod", RBACSubject: true},
+			want:    "Kubescape: Exclude C-0035 for ServiceAccount/robot (prod) in every binding",
+		},
+		{
+			name:    "user in a binding",
+			finding: fileFinding{ControlID: "C-0035", ResourceKind: "User", ResourceName: "alice", RBACSubject: true},
+			want:    "Kubescape: Exclude C-0035 for User/alice in every binding",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, excludeActionTitle(tt.finding))
+		})
+	}
+}
+
 func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
 	diag := protocol.Diagnostic{
 		Range: protocol.Range{
