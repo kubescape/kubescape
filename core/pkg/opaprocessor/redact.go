@@ -535,6 +535,9 @@ type argState struct {
 	// inside it. otherClient is set once the command names a client besides curl.
 	// After any of them curl's flags are not told apart, which masks more.
 	uncertain, declared, otherClient bool
+	// evaluates is set when the command starts with a word such as ! or then,
+	// so a later expansion can be the command that is run.
+	evaluates bool
 	// atFlag is set when the next word can be a flag of curl: it is not the
 	// value of the flag before it.
 	atFlag bool
@@ -1102,12 +1105,7 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	}
 
 	s.uncertain = s.uncertain || strings.ContainsAny(word, "$`(){}<>*?[")
-	switch word {
-	case "function", "alias", "eval", "source", ".":
-		s.declared = true
-	}
-	// A command such as $INIT can be one of those too.
-	s.declared = s.declared || !s.started && !isAssignment(word) && strings.ContainsAny(word, "$`") || s.started && strings.Contains(word, "(") || strings.Contains(strings.TrimLeft(word, "("), "(")
+	s.declared = s.declared || s.mayDeclare(word)
 	// What follows the -- of kubectl exec is a command of its own, so nothing
 	// named before it, as the container in kubectl exec -c curl, applies there.
 	// Behind a wrapper the command is not known yet, so everything still does.
@@ -1305,6 +1303,51 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	// Only a word that is no flag, a group of flags without a value or an
 	// output file name is surely not followed by its own value.
 	s.atFlag = fileName || !strings.HasPrefix(word, "-") || isCurlFlagGroup(word)
+}
+
+// declaringCommands can change what a later curl runs, themselves or through
+// the code they load. That includes the bash options naming a startup file.
+var declaringCommands = map[string]struct{}{
+	"function": {}, "alias": {}, "eval": {}, "source": {}, ".": {},
+	"trap": {}, "enable": {}, "hash": {}, "--rcfile": {}, "--init-file": {},
+}
+
+// commandPrefixes are the shell words that can have a command after them.
+var commandPrefixes = map[string]struct{}{
+	"if": {}, "then": {}, "elif": {}, "else": {}, "while": {}, "until": {},
+	"do": {}, "case": {}, "time": {}, "command": {}, "builtin": {},
+}
+
+// plainCommandPattern matches the first word of a command that is surely its
+// name, or the [ of a test.
+var plainCommandPattern = regexp.MustCompile(`^(?:[A-Za-z0-9_./-]+|\[\[?)$`)
+
+// mayDeclare reports whether word can declare a function or an alias in the
+// script, so that curl may not be curl after it.
+func (s *argState) mayDeclare(word string) bool {
+	if !s.started && !isAssignment(word) {
+		_, prefix := commandPrefixes[word]
+		s.evaluates = prefix || !plainCommandPattern.MatchString(word)
+	}
+	// The file name in curl -o source is no command.
+	if s.pendingFile || s.pendingCurlUser {
+		return false
+	}
+	// The command can follow the ( of a group or the ) of a case pattern.
+	name := word[strings.LastIndexAny(word, "()")+1:]
+	name, _, _ = strings.Cut(name, "=")
+	if _, ok := declaringCommands[name]; ok {
+		return true
+	}
+	// Bash and sh read these files before the script.
+	if isAssignment(word) && (name == "BASH_ENV" || name == "ENV") {
+		return true
+	}
+	// A command such as $INIT can be a declaring one too.
+	if s.evaluates && strings.ContainsAny(word, "$`") {
+		return true
+	}
+	return s.started && strings.Contains(word, "(") || strings.Contains(strings.TrimLeft(word, "("), "(")
 }
 
 // isOtherClient reports whether name is a command besides curl whose passwords

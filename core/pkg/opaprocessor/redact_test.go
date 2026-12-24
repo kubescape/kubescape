@@ -765,6 +765,20 @@ func TestRedactShell_CurlNotTheCommand(t *testing.T) {
 		{`eval "alias curl='curl -d'"` + "\ncurl -o -ua:" + fake, `eval "alias curl='curl -d'"` + "\ncurl -o -ua:XXXXXX"},
 		{". ./lib.sh; curl -o -ua:" + fake, ". ./lib.sh; curl -o -ua:XXXXXX"},
 		{"$INIT; curl -o -ua:" + fake, "$INIT; curl -o -ua:XXXXXX"},
+		// So can code loaded in a group, after a shell word or at startup.
+		{"(source ./lib.sh; curl -o -ua:" + fake + ")", "(source ./lib.sh; curl -o -ua:XXXXXX)"},
+		{"(. ./lib.sh; curl -o -ua:" + fake + ")", "(. ./lib.sh; curl -o -ua:XXXXXX)"},
+		{"(eval \"$X\"); curl -o -ua:" + fake, "(eval \"$X\"); curl -o -ua:XXXXXX"},
+		{"case $1 in\na)source ./lib.sh;;\nesac\ncurl -o -ua:" + fake, "case $1 in\na)source ./lib.sh;;\nesac\ncurl -o -ua:XXXXXX"},
+		{"INIT=.; ! \"$INIT\" ./lib.sh; curl -o -ua:" + fake, "INIT=.; ! \"$INIT\" ./lib.sh; curl -o -ua:XXXXXX"},
+		{"if true; then $INIT ./lib.sh; fi; curl -o -ua:" + fake, "if true; then $INIT ./lib.sh; fi; curl -o -ua:XXXXXX"},
+		{"builtin $INIT ./lib.sh; curl -o -ua:" + fake, "builtin $INIT ./lib.sh; curl -o -ua:XXXXXX"},
+		{"case $1 in\na) $INIT ./lib.sh ;;\nesac\ncurl -o -ua:" + fake, "case $1 in\na) $INIT ./lib.sh ;;\nesac\ncurl -o -ua:XXXXXX"},
+		{">/dev/null $INIT ./lib.sh; curl -o -ua:" + fake, ">/dev/null $INIT ./lib.sh; curl -o -ua:XXXXXX"},
+		{"BASH_ENV=./lib.sh bash -c 'curl -o -ua:" + fake + "'", "BASH_ENV=./lib.sh bash -c 'curl -o -ua:XXXXXX'"},
+		{"export BASH_ENV=./lib.sh; bash -c 'curl -o -ua:" + fake + "'", "export BASH_ENV=./lib.sh; bash -c 'curl -o -ua:XXXXXX'"},
+		{"bash --rcfile ./lib.sh -ic 'curl -o -ua:" + fake + "'", "bash --rcfile ./lib.sh -ic 'curl -o -ua:XXXXXX'"},
+		{"bash --init-file=./lib.sh -ic 'curl -o -ua:" + fake + "'", "bash --init-file=./lib.sh -ic 'curl -o -ua:XXXXXX'"},
 		// Scripts inside the script run with what it declared.
 		{`curl () { command curl -d "$@"; }; echo $(curl -o -ua:` + fake + ")", `curl () { command curl -d "$@"; }; echo $(curl -o -ua:XXXXXX)`},
 		{`curl () { command curl -d "$@"; }; echo ` + "`curl -o -ua:" + fake + "`", `curl () { command curl -d "$@"; }; echo ` + "`curl -o -ua:XXXXXX`"},
@@ -786,6 +800,9 @@ func TestRedactShell_CurlNotTheCommand(t *testing.T) {
 		{"kubectl exec -c curl pod -- env $CMD -u a:" + fake, "kubectl exec -c curl pod -- env $CMD -u a:XXXXXX"},
 		// Expansions after the flags, and in another command, change nothing.
 		{"echo $HOME; curl -o -sEreport:v2 -u -busername=team $URL", "echo $HOME; curl -o -sEreport:v2 -u -busername=team $URL"},
+		// The file name of curl is no command.
+		{"curl -o source http://a -o -sEreport:v2 http://x", "curl -o source http://a -o -sEreport:v2 http://x"},
+		{"(cd /tmp); curl -o -sEreport:v2 http://x", "(cd /tmp); curl -o -sEreport:v2 http://x"},
 	} {
 		t.Run(tc.in, func(t *testing.T) {
 			assert.Equal(t, tc.want, redactShellAt(tc.in, 0))
