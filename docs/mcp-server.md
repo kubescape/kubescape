@@ -141,6 +141,8 @@ Discover available vulnerability manifests at image and workload levels.
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Filter by namespace |
 | `level` | string | No | Type of manifests: `"image"`, `"workload"`, or `"both"` (default) |
+| `limit` | number | No | Manifests per page (default and maximum: `100`) |
+| `continue` | string | No | Continuation token from the previous response |
 
 **Example Response:**
 ```json
@@ -648,6 +650,7 @@ Discover available security configuration scan results at the workload level.
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Filter by namespace (default: all namespaces). A workload's scan is stored in the workload's namespace; scans of cluster-scoped resources are in `kubescape` |
 | `continue` | string | No | Continuation token from the previous response |
+| `limit` | number | No | Manifests per page (default and maximum: `100`); page with `continue` |
 
 **Example Response:**
 ```json
@@ -675,6 +678,11 @@ Get detailed configuration scan results for a specific workload, including faile
 | `manifest_name` | string | Yes | Name of the configuration manifest |
 | `status` | string | No | Only controls with these statuses, comma-separated: `failed`, `passed`, `skipped` |
 | `min_severity` | string | No | Only controls at or above this severity: `Critical`, `High`, `Medium` or `Low` |
+| `control_id` | string | No | Return one control, e.g. `C-0017`, with a page of its paths instead of the whole result. Not with `status`, `min_severity` or `summary` |
+| `summary` | boolean | No | Return only each control's ID, name, severity and status, a page at a time (default: `false`). Works with `status` and `min_severity` |
+| `limit` | number | No | With `summary`: controls per page; with `control_id`: paths per page (default: `100`, maximum: `500`) |
+| `offset` | number | No | With `summary` or `control_id`: entries to skip; pass the previous `next_offset` (default: `0`) |
+| `object_version` | string | No | The `object_version` from a previous page. If the scan changed since, the call fails with `OBJECT_CHANGED`; start again from `offset: 0` without `object_version` |
 
 #### `list_configuration_security_scan_summaries`
 
@@ -686,6 +694,7 @@ List configuration scan results per resource: the failed controls, most severe f
 | `namespace` | string | No | Namespace to list (default: all namespaces) |
 | `min_severity` | string | No | Only failed controls at or above this severity, and only resources that have one: `Critical`, `High`, `Medium` or `Low`. A page can then be empty while `continue` is set |
 | `continue` | string | No | Continuation token from the previous response |
+| `limit` | number | No | Summaries per page (default and maximum: `100`); page with `continue` |
 
 **Example Response:**
 ```json
@@ -758,6 +767,7 @@ List the container profiles stored in the cluster, without their content. Use `g
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Namespace to list (default: all namespaces). A container's profile is stored in its workload's namespace |
 | `continue` | string | No | Continuation token from the previous response |
+| `limit` | number | No | Profiles per page (default and maximum: `100`); page with `continue` |
 
 **Example Response:**
 
@@ -791,6 +801,8 @@ Get one container profile. By default the whole profile is returned. A busy cont
 | `section` | string | No | Return only this list: `execs`, `opens`, `syscalls`, `capabilities`, `endpoints`, `identifiedCallStacks`, `ingress` or `egress` |
 | `limit` | number | No | With `section`: maximum number of entries to return (default: 100, maximum: 500) |
 | `offset` | number | No | With `section`: number of entries to skip; pass the previous response's `next_offset` to get the next page (default: 0) |
+| `container` | string | No | With `section`, for a profile of several containers: the container to read, by name or as `group/name` |
+| `object_version` | string | No | The `object_version` from a previous page. If the profile changed since, the call fails with `OBJECT_CHANGED`; start again from `offset: 0` without `object_version` |
 
 **Example Response** (`"section": "execs", "limit": 1`):
 
@@ -1524,6 +1536,8 @@ Compare two already-produced Kubescape scan report files (JSON) and return what 
 | `head_report` | string | Yes | Path to the current/head Kubescape scan report JSON file |
 | `include_unchanged` | boolean | No | Also list the findings that are the same in both reports (default false). `counts` always gives the number of new, resolved, unchanged and incomparable findings |
 | `min_severity` | string | No | Minimum finding severity to include: `Critical`, `High`, `Medium`, `Low` |
+| `limit` | number | No | Maximum changes returned per bucket (default: `100`, maximum: `500`). `counts` always reports the full size of every bucket |
+| `offset` | number | No | Changes to skip in every bucket; pass the previous `paging.next_offset` (default: `0`) |
 
 **Example use case:** "What changed between these two Kubescape reports?"
 
@@ -2072,6 +2086,7 @@ List the image SBOMs stored in the cluster, without their content.
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Namespace to list (default: all namespaces) |
 | `continue` | string | No | Continuation token from the previous response |
+| `limit` | number | No | SBOMs per page (default and maximum: `100`); page with `continue` |
 
 **Example Response:**
 ```json
@@ -2101,6 +2116,7 @@ List the packages in an SBOM, sorted by name. File locations, CPEs and cataloger
 | `package_type` | string | No | Only packages of this type, e.g. `deb`, `rpm`, `apk`, `npm`, `python`, `go-module`, `java-archive` |
 | `limit` | number | No | Maximum number of packages to return (default 100, max 500) |
 | `offset` | number | No | Number of packages to skip; use `next_offset` from the previous response |
+| `object_version` | string | No | The `object_version` from a previous page. If the SBOM changed since, the call fails with `OBJECT_CHANGED`; start again from `offset: 0` without `object_version` |
 
 **Example Response** (`name: "ssl"`):
 ```json
