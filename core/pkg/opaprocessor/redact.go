@@ -528,6 +528,12 @@ type argState struct {
 	// curlFirst is set when curl is the command itself, not a word that only
 	// names it, so its flags are read as curl reads them.
 	curlFirst bool
+	// uncertain is set once a word of the command may stand for other words, as
+	// $OPTS or {x,-d} do, or belongs to a redirection. declared is set once the
+	// script declares a function or an alias, which can give curl another
+	// meaning, and otherClient once the command names a client besides curl.
+	// After any of them curl's flags are not told apart, which masks more.
+	uncertain, declared, otherClient bool
 	// atFlag is set when the next word can be a flag of curl: it is not the
 	// value of the flag before it.
 	atFlag bool
@@ -1094,9 +1100,13 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		}
 	}
 
+	s.uncertain = s.uncertain || strings.ContainsAny(word, "$`(){}<>*?[")
+	s.declared = s.declared || word == "function" || word == "alias" || s.started && strings.Contains(word, "(") || strings.Contains(strings.TrimLeft(word, "("), "(")
 	// What follows the -- of kubectl exec is a command of its own, so nothing
 	// named before it, as the container in kubectl exec -c curl, applies there.
-	if s.kubectl == kubectlCommand && !strings.HasPrefix(word, "-") {
+	// Behind a wrapper the command is not known yet, so everything still does.
+	_, wrapped := wrapperCommands[word[strings.LastIndex(word, "/")+1:]]
+	if s.kubectl == kubectlCommand && !strings.HasPrefix(word, "-") && !wrapped && !s.uncertain && !s.declared {
 		s.newCommand()
 	} else if s.kubectl != kubectlNone {
 		s.nextKubectl(word)
@@ -1125,10 +1135,10 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		s.advanceCommand(word, word[strings.LastIndex(word, "/")+1:], assignment)
 	}
 	// The value of an sshpass option, as the password in sshpass -p mysql,
-	// names no client, and neither does the name of curl's output file.
+	// names no client.
 	fileName := s.pendingFile
 	atFlag := s.atFlag
-	if !assignment && !s.sshpassValue && !fileName {
+	if !assignment && !s.sshpassValue {
 		// A command that opens a group, as (docker login ...), is still named.
 		// The openers go first, so a quoted ( after a path stays in the name.
 		name := trimOpeners(word, s.groupOpeners)
@@ -1155,8 +1165,7 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 			s.lftpUser = lftpCommandName
 		default:
 			s.curl = s.curl || name == "curl"
-			// $RUN/curl can expand to another command before its last word.
-			first := (!s.started || afterWrapper) && !strings.ContainsAny(word, "$`")
+			first := !s.started || afterWrapper
 			s.curlFirst = s.curlFirst || name == "curl" && first
 			if name == "kubectl" && first {
 				s.kubectl = kubectlSubcommand
@@ -1179,6 +1188,7 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
 			}
 		}
+		s.otherClient = s.otherClient || isOtherClient(name)
 		// Another run option value, as in -e podman, does not replace a
 		// client chosen as the entrypoint.
 		otherValue := runValue && s.entrypoint && !entrypointValue
@@ -1281,21 +1291,27 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
 		s.pendingUser = ""
 	}
-	// In curl () { ... }, or a case pattern curl ), curl is not run and the
-	// words after it are another command's. After > the word is a file. Quoted
-	// text looks the same here, which only masks more.
-	if strings.ContainsAny(word, "()<>") {
-		s.curlFirst = false
-	}
 	// When another client is named too, as in curl -h mysql -E -pSECRET with
 	// curl a function that runs mysql, that client's password still counts.
-	curlOnly := s.curlFirst && !s.mysql && !s.lftp && len(s.passwordFlags) == 0
+	curlOnly := s.curlFirst && !s.uncertain && !s.declared && !s.otherClient
 	s.pendingFile = curlOnly && atFlag && isCurlFileFlag(word)
 	s.pendingCurlUser = curlOnly && atFlag && s.pendingUser != ""
 	// Only a word that is no flag, a group of flags without a value or an
-	// output file name is surely not followed by its own value. An expansion
-	// such as $OPTS can end in any flag.
-	s.atFlag = fileName || !strings.HasPrefix(word, "-") && !strings.ContainsAny(word, "$`") || isCurlFlagGroup(word)
+	// output file name is surely not followed by its own value.
+	s.atFlag = fileName || !strings.HasPrefix(word, "-") || isCurlFlagGroup(word)
+}
+
+// isOtherClient reports whether name is a command besides curl whose passwords
+// or scripts are masked by its own flags.
+func isOtherClient(name string) bool {
+	if name == "git" || name == "sshpass" {
+		return true
+	}
+	_, user := userPasswordClients[name]
+	_, password := clientPasswordFlags[name]
+	_, attached := attachedPasswordTools[name]
+	_, registry := registryClients[name]
+	return user && name != "curl" || password || attached || registry
 }
 
 // kubectlStage is the part of kubectl exec POD -- COMMAND that comes next.
@@ -1473,7 +1489,7 @@ func groupedOption(word, flags, options string) (option byte, attached string, o
 // its end has no value, so it must not mask the first word of the next one.
 // The next command of an lftp script is still an lftp command.
 func (s *argState) newCommand() {
-	*s = argState{lftpScript: s.lftpScript, groupDepth: s.groupDepth, depth: s.depth}
+	*s = argState{lftpScript: s.lftpScript, groupDepth: s.groupDepth, declared: s.declared, depth: s.depth}
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
@@ -1724,6 +1740,9 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
+			// The & of >& and the | of >| belong to a redirection, so the word
+			// after them is a file and not a command.
+			state.uncertain = last > 0 && strings.IndexByte("<>", script[last-1]) >= 0
 		}
 		source := script[span[0]:span[1]]
 		// The ( and ) of a group are shell syntax, not part of the word, so

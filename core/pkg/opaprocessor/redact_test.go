@@ -752,8 +752,30 @@ func TestRedactShell_CurlNotTheCommand(t *testing.T) {
 		{`RUN="mysql -h"; $RUN/curl -h mysql -E -p` + fake, `RUN="mysql -h"; $RUN/curl -h mysql -E -pXXXXXX`},
 		{"$RUN/curl -o -ua:" + fake, "$RUN/curl -o -ua:XXXXXX"},
 		{"kubectl exec -c curl --tty=true pod -- curl -o -sEreport:v2 http://x", "kubectl exec -c curl --tty=true pod -- curl -o -sEreport:v2 http://x"},
-		// A real curl command after the declaration still reads its own flags.
-		{"curl () { :; }; curl -o -sEreport:v2 -u -busername=team http://x", "curl () { :; }; curl -o -sEreport:v2 -u -busername=team http://x"},
+		// Once curl may be a function or an alias, its flags may be another
+		// client's, also when that client is not named.
+		{`curl() { smbclient "$@"; }; curl //server/share -W smbclient -E -Ubob%` + fake, `curl() { smbclient "$@"; }; curl //server/share -W smbclient -E -Ubob%XXXXXX`},
+		{`curl() { mysql "$@"; }; curl -o mysql -p` + fake, `curl() { mysql "$@"; }; curl -o mysql -pXXXXXX`},
+		{`curl () { "$@"; }; curl -o -ua:` + fake, `curl () { "$@"; }; curl -o -ua:XXXXXX`},
+		{"function curl\n{ :; }\ncurl -o -ua:" + fake, "function curl\n{ :; }\ncurl -o -ua:XXXXXX"},
+		{"alias curl=tool\ncurl -o -ua:" + fake, "alias curl=tool\ncurl -o -ua:XXXXXX"},
+		// Another client is named without a declaration in the script.
+		{"curl //server/share -W smbclient -E -Ubob%" + fake, "curl //server/share -W smbclient -E -Ubob%XXXXXX"},
+		{"curl -o mysql -p" + fake, "curl -o mysql -pXXXXXX"},
+		// An earlier word can expand to a flag that takes the next one.
+		{`OPTS="out -H"; curl -o $OPTS -o -ua:` + fake, `OPTS="out -H"; curl -o $OPTS -o -ua:XXXXXX`},
+		{"curl {x,-d} -o -ua:" + fake, "curl {x,-d} -o -ua:XXXXXX"},
+		{"curl {x,-d} -u -bsid=" + fake, "curl {x,-d} -u -bXXXXXX"},
+		{"curl * -o -ua:" + fake, "curl * -o -ua:XXXXXX"},
+		// The curl after the redirection is a file, and -o is the data.
+		{"curl -d &> curl -o -ua:" + fake, "curl -d &> curl -o -ua:XXXXXX"},
+		{"curl -d >& curl -o -ua:" + fake, "curl -d >& curl -o -ua:XXXXXX"},
+		{"curl -d >| curl -u -bsid=" + fake, "curl -d >| curl -u -bXXXXXX"},
+		// The command run in the container may be the curl named before it.
+		{"kubectl exec -c curl pod -- $CMD -u a:" + fake, "kubectl exec -c curl pod -- $CMD -u a:XXXXXX"},
+		{"kubectl exec -c curl pod -- env $CMD -u a:" + fake, "kubectl exec -c curl pod -- env $CMD -u a:XXXXXX"},
+		// Expansions after the flags, and in another command, change nothing.
+		{"echo $HOME; curl -o -sEreport:v2 -u -busername=team $URL", "echo $HOME; curl -o -sEreport:v2 -u -busername=team $URL"},
 	} {
 		t.Run(tc.in, func(t *testing.T) {
 			assert.Equal(t, tc.want, redactShellAt(tc.in, 0))
