@@ -386,7 +386,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	// evaluator work.
 	if err := rh.attachAttackScenarioReport(scanInfo); err != nil {
 		closeErr := rh.closeConfiguredPrinters()
-		return errors.Join(err, closeErr)
+		return errors.Join(err, rh.scanError, closeErr)
 	}
 
 	if scanInfo.MinSeverity != "" || scanInfo.MaxSeverity != "" {
