@@ -391,12 +391,13 @@ func TestCollectedCoverageResourcesCarryTheObjectForRules(t *testing.T) {
 	assert.False(t, got.Covered)
 	assert.Contains(t, got.Reason, "could not be evaluated", "the annotated plural must reach the rule")
 
-	// Without the object the plural can only be guessed, and the guess misses.
+	// Without the object the plural can only be guessed, but a rule naming
+	// another same-group resource is still uncertain rather than a definite miss.
 	identityOnly := collected
 	identityOnly.Object = nil
 	got = rulesCoverage(t, []unstructured.Unstructured{octopi}, identityOnly, nil)
 	assert.False(t, got.Covered)
-	assert.Equal(t, "binding resourceRules/excludeResourceRules do not match the resource", got.Reason)
+	assert.Contains(t, got.Reason, "could not be evaluated")
 }
 
 // A binding whose rules cannot be decoded is malformed, as one with an

@@ -99,8 +99,9 @@ func TestJSONFormatPrintsTheWholeAnswer(t *testing.T) {
 }
 
 func TestUnsupportedFormatIsRefused(t *testing.T) {
-	_, _, got, err := runCommand(t, sampleAnswer, nil, "--format", "yaml")
+	stdout, _, got, err := runCommand(t, sampleAnswer, nil, "--format", "yaml")
 	require.ErrorContains(t, err, `unsupported format "yaml"`)
+	require.Contains(t, stdout, "Usage:")
 	require.Nil(t, got, "the cluster is not read for a bad flag")
 }
 

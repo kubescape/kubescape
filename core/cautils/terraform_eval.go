@@ -428,12 +428,14 @@ func terraformVarFiles(dir string) []string {
 	return append(base, auto...)
 }
 
-func applyTerraformVarFiles(parser *hclparse.Parser, dir, workspaceDir string, declared map[string]terraformVariable, values map[string]cty.Value) []error {
-	var errs []error
+// applyTerraformVarFiles sets the values of the variable files in dir. It also
+// returns the files it left out because they lead out of workspaceDir.
+func applyTerraformVarFiles(parser *hclparse.Parser, dir, workspaceDir string, declared map[string]terraformVariable, values map[string]cty.Value) (outsideFiles []string, errs []error) {
 	setBy := map[string]string{} // variable → the file whose value is in effect
 	for _, f := range terraformVarFiles(dir) {
 		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, f) {
 			logger.L().Warning("Skipping Terraform variable file outside workspace root", helpers.String("path", f), helpers.String("workspace", workspaceDir))
+			outsideFiles = append(outsideFiles, f)
 			continue
 		}
 		content, err := readTerraformFile(f)
@@ -497,7 +499,7 @@ func applyTerraformVarFiles(parser *hclparse.Parser, dir, workspaceDir string, d
 		delete(values, name)
 		errs = append(errs, fmt.Errorf("%s: variable %q: the variable is not nullable and has no default, so it may not be set to null", setBy[name], name))
 	}
-	return errs
+	return outsideFiles, errs
 }
 
 func resolveLocals(files []*hcl.File, vars map[string]cty.Value) (map[string]cty.Value, map[string]hcl.Expression) {

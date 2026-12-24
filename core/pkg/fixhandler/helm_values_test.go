@@ -959,3 +959,34 @@ func TestWriteHelmValuesFile_RefusesCapabilityBasedConditions(t *testing.T) {
 		})
 	}
 }
+
+func TestVerifyTemplateInputsEstablished_RejectsTraversalAndSymlink(t *testing.T) {
+	base := t.TempDir()
+	chartDir := filepath.Join(base, "chart")
+	templatesDir := filepath.Join(chartDir, "templates")
+	require.NoError(t, os.MkdirAll(templatesDir, 0o755))
+
+	outsideFile := filepath.Join(base, "outside.yaml")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("{{- if .Values.secretFlag }}\nkind: ConfigMap\n{{- end }}\n"), 0o600))
+
+	symlinkTemplate := filepath.Join(templatesDir, "escape.yaml")
+	require.NoError(t, os.Symlink(outsideFile, symlinkTemplate))
+
+	t.Run("relative path traversal outside chart", func(t *testing.T) {
+		err := verifyTemplateInputsEstablished(HelmFixSuggestion{
+			ChartPath:    chartDir,
+			TemplateFile: "../outside.yaml",
+		}, map[string]bool{})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "secretFlag")
+	})
+
+	t.Run("symlink escaping chart", func(t *testing.T) {
+		err := verifyTemplateInputsEstablished(HelmFixSuggestion{
+			ChartPath:    chartDir,
+			TemplateFile: "templates/escape.yaml",
+		}, map[string]bool{})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "secretFlag")
+	})
+}

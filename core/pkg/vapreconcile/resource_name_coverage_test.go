@@ -71,6 +71,9 @@ func TestCoverageTreatsUnverifiedResourceNamesAsUncertain(t *testing.T) {
 	}{
 		{name: "included by a guessed plural", constraints: include(named("example.com", "workerpools")), resource: pool(""), reason: policyRulesUncertain},
 		{name: "included by a guess that differs in separators", constraints: include(named("example.com", "worker-pools")), resource: pool(""), reason: policyRulesUncertain},
+		{name: "included by another name in the same group", constraints: include(named("example.com", "wpools")), resource: pool(""), reason: policyRulesUncertain},
+		{name: "included by another name in every group", constraints: include(named("*", "wpools")), resource: pool(""), reason: policyRulesUncertain},
+		{name: "an inclusion in another group is irrelevant", constraints: include(named("other.com", "wpools")), resource: pool(""), reason: policyRulesMiss},
 		{name: "excluded by a guessed plural", constraints: exclude(named("example.com", "workerpools")), resource: pool(""), reason: policyRulesUncertain},
 		{name: "excluded by another name in the same group", constraints: exclude(named("example.com", "wpools")), resource: pool(""), reason: policyRulesUncertain},
 		{name: "excluded by another name in every group", constraints: exclude(named("*", "wpools")), resource: pool(""), reason: policyRulesUncertain},

@@ -76,7 +76,8 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			opts.format = strings.ToLower(strings.TrimSpace(opts.format))
 			if opts.format != formatTable && opts.format != formatJSON {
-				return fmt.Errorf("unsupported format %q: use %s or %s", opts.format, formatTable, formatJSON)
+				err := fmt.Errorf("unsupported format %q: use %s or %s", opts.format, formatTable, formatJSON)
+				return cmd.FlagErrorFunc()(cmd, err)
 			}
 			opts.limitSet = cmd.Flags().Changed("limit")
 			opts.topFindingsSet = cmd.Flags().Changed("top-findings")

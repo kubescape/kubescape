@@ -606,7 +606,13 @@ func verifyTemplateInputsEstablished(s HelmFixSuggestion, overridden map[string]
 	if s.TemplateFile == "" || s.ChartPath == "" {
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(s.ChartPath, filepath.FromSlash(s.TemplateFile)))
+	root, err := os.OpenRoot(s.ChartPath)
+	if err != nil {
+		return fmt.Errorf("failed to open Helm chart %q to establish the scan-time inputs: %w", s.ChartPath, err)
+	}
+	defer root.Close()
+	relTemplate := filepath.FromSlash(s.TemplateFile)
+	raw, err := readRegularFileFromRoot(root, relTemplate, filepath.Join(s.ChartPath, relTemplate))
 	if err != nil {
 		return fmt.Errorf("failed to read Helm template %q to establish the scan-time inputs: %w", s.TemplateFile, err)
 	}
@@ -945,6 +951,33 @@ type pendingHelmValue struct {
 	valuesPath string
 }
 
+// warnUnverifiedHelmValues names every correlated key that is not in the file,
+// and every key that is in it for another resource but could not be checked on
+// this one. The file and the exit code do not show either.
+func warnUnverifiedHelmValues(correlated []pendingHelmValue, ambiguous map[*reporthandling.Resource]error, verified map[string]string, path string) {
+	warned := make(map[string]bool)
+	for _, p := range correlated {
+		_, written := verified[p.valuesPath]
+		err := ambiguous[p.suggestion.Resource]
+		name := helmSuggestionResourceName(p.suggestion)
+		var msg string
+		switch {
+		case written && err == nil:
+			continue
+		case written:
+			msg = fmt.Sprintf(".Values.%s is in %q for another resource, but was not checked on %s: %v", p.valuesPath, path, name, err)
+		case err != nil:
+			msg = fmt.Sprintf("leaving .Values.%s of %s out of %q: %v", p.valuesPath, name, path, err)
+		default:
+			msg = fmt.Sprintf("leaving .Values.%s of %s out of %q: the chart did not render the expected fix with it", p.valuesPath, name, path)
+		}
+		if !warned[msg] {
+			warned[msg] = true
+			logger.L().Warning(msg)
+		}
+	}
+}
+
 // WriteHelmValuesFile writes the correlated .Values edits from every Helm
 // suggestion into path as one YAML snippet, so a user who opted in with
 // --output-helm-values gets a file to review instead of copying the printed
@@ -1014,13 +1047,13 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 				return err
 			}
 			ambiguous[p.suggestion.Resource] = err
-			logger.L().Warning(fmt.Sprintf("leaving the Helm values of %s out of %q: %v", helmSuggestionResourceName(p.suggestion), path, err))
 			continue
 		}
 		if p.suggestion.Resource != nil {
 			checkedFidelity[p.suggestion.Resource] = true
 		}
 	}
+	correlated := pending
 	if len(ambiguous) > 0 {
 		kept := pending[:0:0]
 		var firstErr error
@@ -1152,21 +1185,28 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 	if err := writeFileReplacing(path, content+"\n"); err != nil {
 		return fmt.Errorf("failed to write Helm values file %q: %w", path, err)
 	}
+	warnUnverifiedHelmValues(correlated, ambiguous, verified, path)
 	return nil
 }
 
 // helmSuggestionResourceName names a suggestion's resource as Kind/name, or
-// Kind with generateName prefix when it has no name.
+// Kind with generateName prefix when it has no name, and adds its namespace.
 func helmSuggestionResourceName(s HelmFixSuggestion) string {
-	name := s.Resource.GetName()
-	if name == "" {
+	if s.Resource == nil {
+		return s.TemplateFile
+	}
+	name := s.Resource.GetKind() + "/" + s.Resource.GetName()
+	if s.Resource.GetName() == "" {
 		if metadata, ok := s.Resource.GetObject()["metadata"].(map[string]interface{}); ok {
 			if generateName, ok := metadata["generateName"].(string); ok && generateName != "" {
-				return fmt.Sprintf("%s with generateName %q", s.Resource.GetKind(), generateName)
+				name = fmt.Sprintf("%s with generateName %q", s.Resource.GetKind(), generateName)
 			}
 		}
 	}
-	return s.Resource.GetKind() + "/" + name
+	if ns := s.Resource.GetNamespace(); ns != "" {
+		name += " in namespace " + ns
+	}
+	return name
 }
 
 // writeFileReplacing writes data to path by writing a sibling temporary file

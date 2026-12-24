@@ -6,9 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	nethttp "net/http"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +25,7 @@ import (
 	giturl "github.com/kubescape/go-git-url"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 )
 
 const (
@@ -503,6 +508,95 @@ func ReleaseClonedRepo(path string, depthOpt ...int) error {
 	return nil
 }
 
+// CheckInputURL returns an error for an HTTP(S) URL that is no repository
+// Kubescape can clone. Such an input would be read as a local path, and the
+// errors about that path repeat the URL with its credentials.
+func CheckInputURL(input string) error {
+	if !isHTTPURL(strings.ToLower(input)) {
+		return nil
+	}
+	if _, err := giturl.NewGitURL(input); err != nil {
+		return fmt.Errorf("%q is not a link to a repository on GitHub, GitLab, Bitbucket or Azure DevOps", DisplayInput(input))
+	}
+	return nil
+}
+
+// DisplayInputs returns DisplayInput of every input.
+func DisplayInputs(inputs []string) []string {
+	display := make([]string, len(inputs))
+	for i, input := range inputs {
+		display[i] = DisplayInput(input)
+	}
+	return display
+}
+
+// IsInputHidden reports whether DisplayInput left out more of an input than its
+// credentials. Such an input can be printed, but not scanned.
+func IsInputHidden(display string) bool {
+	_, rest, isURL := strings.Cut(display, "://")
+	return isURL && (rest == hiddenInput || strings.HasPrefix(rest, hiddenInput+"@"))
+}
+
+// displayCloneURL is DisplayInput for the address a repository is cloned from.
+// The address has no user info any more, which DisplayInput needs to tell a
+// password from a folder such as @scope. It has no folders either, so an '@' in
+// its path is taken for the end of a password with a raw '/'.
+func displayCloneURL(cloneURL string) string {
+	display := DisplayInput(cloneURL)
+	scheme, rest, _ := strings.Cut(display, "://")
+	if at := strings.LastIndex(rest, "@"); at > strings.Index(rest, "/") {
+		return scheme + "://" + hiddenInput + rest[at:]
+	}
+	return display
+}
+
+// urlInErrorPattern matches the URLs in an error text. Go quotes a URL with %q
+// when it can contain spaces.
+var urlInErrorPattern = regexp.MustCompile(`(?i)"https?://(?:[^"\\]|\\.)*"|https?://[^\s"]+`)
+
+// cloneError is an error of a clone with a text that has no credentials. The
+// original error can only be compared with errors.Is, so that nothing prints it.
+type cloneError struct {
+	text string
+	err  error
+}
+
+func (e *cloneError) Error() string { return e.text }
+
+func (e *cloneError) Is(target error) bool { return errors.Is(e.err, target) }
+
+// hideCredentialsInCloneError returns err, an error of cloneRepo for input, with
+// a text to print. go-git and net/http repeat the address of the clone in many
+// kinds of errors, and not all of them can be unwrapped, so the text is changed
+// and not the errors.
+func hideCredentialsInCloneError(err error, input string, gitURL giturl.IGitAPI) error {
+	if !IsInputHidden(DisplayInput(input)) {
+		return &cloneError{err: err, text: urlInErrorPattern.ReplaceAllStringFunc(err.Error(), func(address string) string {
+			if unquoted, unquoteErr := strconv.Unquote(address); unquoteErr == nil {
+				return strconv.Quote(displayCloneURL(unquoted))
+			}
+			return displayCloneURL(address)
+		})}
+	}
+	// It is not clear where the user info of the link ends. The names of the
+	// repository and the branch, which errors have as well, can be a part of the
+	// password, so only reasons with a fixed text are shown.
+	for _, reason := range []error{
+		getProviderError(gitURL),
+		context.Canceled,
+		context.DeadlineExceeded,
+		transport.ErrRepositoryNotFound,
+		transport.ErrEmptyRemoteRepository,
+		transport.ErrAuthenticationRequired,
+		transport.ErrAuthorizationFailed,
+	} {
+		if errors.Is(err, reason) || err.Error() == reason.Error() {
+			return &cloneError{err: err, text: reason.Error()}
+		}
+	}
+	return &cloneError{err: err, text: "the reason is not shown, because it can contain a part of the password in the link"}
+}
+
 // CloneGitRepoContext clones a git repository using the provided context and optional depth.
 func CloneGitRepoContext(ctx context.Context, path *string, depthOpt ...int) (string, error) {
 	depth := DefaultGitCloneDepth
@@ -516,13 +610,21 @@ func CloneGitRepoContext(ctx context.Context, path *string, depthOpt ...int) (st
 		return "", err
 	}
 
+	// GetURL has no user info, but the host and path can hold it when a password
+	// has a raw '/'.
+	repoURL := displayCloneURL(gitURL.GetURL().String())
+	if display := DisplayInput(*path); IsInputHidden(display) {
+		repoURL = display
+	}
+
 	// Clone git repository if needed
-	logger.L().Start("cloning", helpers.String("repository url", gitURL.GetURL().String()))
+	logger.L().Start("cloning", helpers.String("repository url", repoURL))
 
 	clonedDir, err = cloneRepo(ctx, gitURL, depth)
 	if err != nil {
-		logger.L().StopError("failed to clone git repo", helpers.String("url", gitURL.GetURL().String()), helpers.Error(err))
-		return "", fmt.Errorf("failed to clone git repo '%s',  %w", gitURL.GetURL().String(), err)
+		err = hideCredentialsInCloneError(err, *path, gitURL)
+		logger.L().StopError("failed to clone git repo", helpers.String("url", repoURL), helpers.Error(err))
+		return "", fmt.Errorf("failed to clone git repo '%s',  %w", repoURL, err)
 	}
 	*path = clonedDir
 
@@ -574,4 +676,58 @@ func GetClonedPath(path string, depthOpt ...int) string {
 		return ""
 	}
 	return p
+}
+
+// ClonedInputPath returns the local path a cloned repository URL points at:
+// the folder or file the URL names inside the clone, such as web/guestbook for
+// https://github.com/kubernetes/examples/tree/master/web/guestbook, or the
+// clone itself when the URL names no path. It returns "" when the URL was not
+// cloned, and an error when the named path is not in the clone or leads out
+// of it.
+func ClonedInputPath(input string, depthOpt ...int) (string, error) {
+	clonedRepo := GetClonedPath(input, depthOpt...)
+	if clonedRepo == "" {
+		return "", nil
+	}
+	gitURL, err := giturl.NewGitAPI(input)
+	if err != nil {
+		return clonedRepo, nil
+	}
+	subPath := gitURLSubPath(gitURL)
+	if subPath == "" {
+		return clonedRepo, nil
+	}
+	// The input can carry credentials, as user info or in its query. Errors name
+	// the repository by its parsed URL, which has neither.
+	repoURL := gitURL.GetURL().String()
+	// Clean the path first, so that the containment check and the loader see
+	// the same path. Checked as written, link/../.. follows the symlink before
+	// going up, while filepath.Join drops link/.. without looking at it.
+	rel := filepath.Clean(filepath.FromSlash(subPath))
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q in %s: %w", subPath, repoURL, pathcontainment.ErrPathEscapesWorkspace)
+	}
+	if _, err := pathcontainment.ResolveContainedPath(clonedRepo, rel); err != nil {
+		return "", fmt.Errorf("path %q in %s: %w", subPath, repoURL, err)
+	}
+	// The clone's own spelling of its path is kept, since the loader computes
+	// relative paths against it.
+	target := filepath.Join(clonedRepo, rel)
+	if _, err := os.Stat(target); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("path %q is not in the repository %s", subPath, repoURL)
+		}
+		return "", fmt.Errorf("path %q in %s: %w", subPath, repoURL, err)
+	}
+	return target, nil
+}
+
+// gitURLSubPath returns the folder or file a repository URL names, relative to
+// the repository root, or "" when it names the whole repository. A commit link
+// carries its SHA where other links carry a path, so it names no path.
+func gitURLSubPath(gitURL giturl.IGitAPI) string {
+	if gitURL.GetBranchName() == "commit" && isCommitSHA(gitURL.GetPath()) {
+		return ""
+	}
+	return strings.Trim(gitURL.GetPath(), "/")
 }

@@ -1106,7 +1106,28 @@ func resolveFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *
 	if location, ok := lookupDocumentLocation(opaSessionObj, locationResolver, resourceID); ok {
 		return location
 	}
+	if location, ok := lookupOriginFileLocation(opaSessionObj, locationResolver, ac, resourceID); ok {
+		return location
+	}
 	return locationresolver.Location{Line: 1, Column: 1}
+}
+
+// lookupOriginFileLocation is lookupFixLocation and then lookupDocumentLocation
+// for a resource Kustomize or Helm rendered, which has no document index: its
+// paths are resolved in the manifest file it came from, as the evidence lines
+// of the pretty printer are. A field an overlay or template composed has no
+// line there, so it falls through like any path that does not resolve.
+func lookupOriginFileLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) (locationresolver.Location, bool) {
+	locate := originFileLocator(opaSessionObj, locationResolver, resourceID)
+	if locate == nil {
+		return locationresolver.Location{}, false
+	}
+	if fixPaths := AssistedRemediationPathsToString(ac); len(fixPaths) > 0 && fixPaths[0] != "" {
+		if location, ok := locate(fixPaths[0]); ok {
+			return location, true
+		}
+	}
+	return locate("kind")
 }
 
 // lookupDocumentLocation returns the location of the kind key in the resource's own
