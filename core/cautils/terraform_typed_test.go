@@ -3,6 +3,7 @@ package cautils
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -783,6 +784,7 @@ resource "`+resourceType+`" "web" {
 }
 
 func TestTerraformDirectory_ReplicationControllerReplicas(t *testing.T) {
+	almostTwo := "2." + strings.Repeat("0", 160) + "1"
 	for _, resourceType := range []string{"kubernetes_replication_controller", "kubernetes_replication_controller_v1"} {
 		for _, tc := range []struct {
 			name string
@@ -794,6 +796,9 @@ func TestTerraformDirectory_ReplicationControllerReplicas(t *testing.T) {
 			{"resolved", "local.replicas", json.Number("3")},
 			{"zero", `"0"`, json.Number("0")},
 			{"whole decimal", `"2.0"`, json.Number("2")},
+			{"whole exponent", `"20e-1"`, json.Number("2")},
+			{"large exponent", `"1e100000000"`, "1e100000000"},
+			{"precise fraction", `"` + almostTwo + `"`, almostTwo},
 			{"empty", `""`, ""},
 			{"invalid", `"many"`, "many"},
 			{"fraction", `"1.5"`, "1.5"},

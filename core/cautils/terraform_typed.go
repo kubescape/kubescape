@@ -4,8 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"math/big"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -613,6 +612,42 @@ func isReplicationControllerReplicas(path, name string) bool {
 	return resourceType == "kubernetes_replication_controller" || resourceType == "kubernetes_replication_controller_v1"
 }
 
+var replicaDecimal = regexp.MustCompile(`^([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$`)
+
+// replicationControllerReplicaCount checks the decimal digits directly. A
+// fixed-precision conversion can round a long fraction to a whole number.
+func replicationControllerReplicaCount(s string) any {
+	parts := replicaDecimal.FindStringSubmatch(s)
+	if parts == nil || (parts[2] == "" && parts[3] == "") {
+		return s
+	}
+	var exponent int64
+	if parts[4] != "" {
+		var err error
+		exponent, err = strconv.ParseInt(parts[4], 10, 32)
+		if err != nil {
+			return s
+		}
+	}
+
+	digits := strings.TrimLeft(parts[2]+parts[3], "0")
+	if digits == "" {
+		return json.Number("0")
+	}
+	// Shift the decimal point by the exponent, accounting for any trailing
+	// zeros. An int32 needs at most ten digits, even for a huge exponent.
+	significant := strings.TrimRight(digits, "0")
+	zeros := exponent - int64(len(parts[3])) + int64(len(digits)-len(significant))
+	if zeros < 0 || int64(len(significant))+zeros > 10 {
+		return s
+	}
+	n, err := strconv.ParseInt(parts[1]+significant+strings.Repeat("0", int(zeros)), 10, 32)
+	if err != nil {
+		return s
+	}
+	return json.Number(strconv.FormatInt(n, 10))
+}
+
 // isRollingUpdateIntOrStringField reports whether name is max_surge or
 // max_unavailable in the rolling_update block of a Deployment or DaemonSet
 // strategy. The provider declares them as strings and converts them with
@@ -755,15 +790,7 @@ func attributeValueFor(path, name string, val interface{}) interface{} {
 	}
 	if s, ok := val.(string); ok {
 		if isReplicationControllerReplicas(path, name) {
-			// Terraform converts the string to a number before the provider
-			// receives it. Only whole numbers that fit the API field are valid.
-			if number, err := cty.ParseNumberVal(s); err == nil {
-				n, accuracy := number.AsBigFloat().Int64()
-				if accuracy == big.Exact && n >= math.MinInt32 && n <= math.MaxInt32 {
-					return json.Number(strconv.FormatInt(n, 10))
-				}
-			}
-			return val
+			return replicationControllerReplicaCount(s)
 		}
 		if bits, ok := providerIntBits(path, name); ok {
 			if n, err := strconv.ParseInt(s, 10, bits); err == nil {
