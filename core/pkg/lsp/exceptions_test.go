@@ -1334,7 +1334,8 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		})
 
 		// Delete the UTF-16 file on disk while the editor keeps the buffer open.
-		require.NoError(t, os.Remove(exceptionsPath))
+		// Windows refuses while the server is still reading it, so retry.
+		require.Eventually(t, func() bool { return os.Remove(exceptionsPath) == nil }, 5*time.Second, 10*time.Millisecond)
 
 		// Limit allows UTF-8 size but is 1 byte below the UTF-16 size: must withhold.
 		maxExceptionsFileBytes = exactUTF16Size - 1
@@ -3348,7 +3349,11 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 
 		resolveResp := sData.call("codeAction/resolve", dataAction)
 		require.Nil(t, resolveResp["error"])
-		resolvedDocChanges := resolveResp["result"].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+		resolved := resolveResp["result"].(map[string]any)
+		for _, property := range []string{"title", "kind", "diagnostics", "isPreferred", "data"} {
+			assert.Equal(t, dataAction[property], resolved[property], "codeAction/resolve must keep the action's %q", property)
+		}
+		resolvedDocChanges := resolved["edit"].(map[string]any)["documentChanges"].([]any)
 		require.NoError(t, applyWorkspaceDocumentChanges(t, rootData, uriFromPath(exceptionsDataPath), resolvedDocChanges))
 
 		finalBytes, err := os.ReadFile(exceptionsDataPath)
@@ -3389,4 +3394,40 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 		textDoc := docChanges[0].(map[string]any)["textDocument"].(map[string]any)
 		assert.EqualValues(t, 7, textDoc["version"], "open document must retain direct version guard")
 	})
+}
+
+func TestLoadExceptionsSnapshot_FileCreatedAfterReadFoundItMissing(t *testing.T) {
+	exceptionsPath := filepath.Join(t.TempDir(), "exceptions.json")
+	noOpenDocs := func(string) (document, bool) { return document{}, false }
+
+	origRead := readPolicyFile
+	t.Cleanup(func() { readPolicyFile = origRead })
+	readPolicyFile = func(path string) ([]byte, error) {
+		data, err := origRead(path)
+		// Another writer creates a regular policy file right after the read.
+		require.NoError(t, os.WriteFile(path, []byte("[]\n"), 0o600))
+		return data, err
+	}
+
+	_, err := loadExceptionsSnapshot(exceptionsPath, noOpenDocs, true, true)
+	require.ErrorIs(t, err, errExceptionsFileAppeared)
+	assert.NotContains(t, err.Error(), "symlink", "a regular file is not a dangling symlink")
+}
+
+func TestCheckExceptionsPathMissing(t *testing.T) {
+	dir := t.TempDir()
+
+	assert.NoError(t, checkExceptionsPathMissing(filepath.Join(dir, "missing.json")))
+
+	regular := filepath.Join(dir, "regular.json")
+	require.NoError(t, os.WriteFile(regular, []byte("[]\n"), 0o600))
+	assert.ErrorIs(t, checkExceptionsPathMissing(regular), errExceptionsFileAppeared)
+
+	dangling := filepath.Join(dir, "dangling.json")
+	if err := os.Symlink(filepath.Join(dir, "target.json"), dangling); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	err := checkExceptionsPathMissing(dangling)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dangling symlink")
 }

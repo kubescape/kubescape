@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,6 +27,8 @@ var typedResourceGVK = map[string]struct{ apiVersion, kind string }{
 	"kubernetes_daemonset":                  {"apps/v1", "DaemonSet"},
 	"kubernetes_daemon_set":                 {"apps/v1", "DaemonSet"},
 	"kubernetes_daemon_set_v1":              {"apps/v1", "DaemonSet"},
+	"kubernetes_replication_controller":     {"v1", "ReplicationController"},
+	"kubernetes_replication_controller_v1":  {"v1", "ReplicationController"},
 	"kubernetes_pod":                        {"v1", "Pod"},
 	"kubernetes_pod_v1":                     {"v1", "Pod"},
 	"kubernetes_service":                    {"v1", "Service"},
@@ -479,6 +482,45 @@ func isPodAffinityRequiredBlock(path, blockType string) bool {
 	return strings.HasSuffix(path, ".pod_affinity") || strings.HasSuffix(path, ".pod_anti_affinity")
 }
 
+// projectedSourceBlocks are the blocks a projected volume's sources block can
+// hold, in the order the provider expands them.
+var projectedSourceBlocks = []string{"secret", "config_map", "downward_api", "service_account_token"}
+
+// isProjectedSourcesBlock reports whether blockType is the sources block of a
+// projected volume.
+func isProjectedSourcesBlock(path, blockType string) bool {
+	return blockType == "sources" && strings.HasSuffix(path, ".projected")
+}
+
+// projectedSources converts the sources blocks of a projected volume. One
+// sources block can hold several secret, config_map, downward_api and
+// service_account_token blocks, but a VolumeProjection holds a single source,
+// so the provider sends each of them as its own entry of sources. A block type
+// the provider doesn't have yet, such as cluster_trust_bundle, is kept the same
+// way after them rather than left out of the scan.
+func (c *terraformBodyConverter) projectedSources(blocks []terraformBlock, path string, node *terraformSourceNode) []interface{} {
+	sources := []interface{}{}
+	for _, b := range blocks {
+		byType := map[string][]terraformBlock{}
+		var otherTypes []string
+		for _, source := range c.blocks(b.Body, b.evalCtx, path, b.generated) {
+			if _, seen := byType[source.Type]; !seen && !slices.Contains(projectedSourceBlocks, source.Type) {
+				otherTypes = append(otherTypes, source.Type)
+			}
+			byType[source.Type] = append(byType[source.Type], source)
+		}
+		for _, blockType := range slices.Concat(projectedSourceBlocks, otherTypes) {
+			field := fieldNameFor(blockType)
+			for _, source := range byType[blockType] {
+				item := node.item(source.TypeRange)
+				value := c.bodyToMap(source.Body, source.evalCtx, path+"."+blockType, false, source.generated, item.field(field, source.TypeRange))
+				sources = append(sources, map[string]interface{}{field: value})
+			}
+		}
+	}
+	return sources
+}
+
 func isNestedHPAMetricBlock(path, blockType string) bool {
 	if blockType != "metric" {
 		return false
@@ -833,6 +875,10 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			field, isRepeatable = "port", false
 		}
 		child := parent.field(field, blocks[0].TypeRange)
+		if isProjectedSourcesBlock(path, blockType) {
+			out[field] = c.projectedSources(blocks, path+"."+blockType, child)
+			continue
+		}
 		if isRepeatable {
 			var arr []interface{}
 			for _, b := range blocks {
@@ -1039,7 +1085,7 @@ func podSpecBlockPath(kind string) string {
 	switch kind {
 	case "Pod":
 		return "spec"
-	case "Deployment", "StatefulSet", "DaemonSet", "Job":
+	case "Deployment", "StatefulSet", "DaemonSet", "ReplicationController", "Job":
 		return "spec.template.spec"
 	case "CronJob":
 		return "spec.job_template.spec.template.spec"

@@ -712,6 +712,76 @@ resource "kubernetes_daemon_set_v1" "agent" {
 	assert.Equal(t, json.Number("2"), daemonSetRollingUpdate["maxUnavailable"])
 }
 
+func TestExtractTypedResourcesReplicationController(t *testing.T) {
+	for _, resourceType := range []string{"kubernetes_replication_controller", "kubernetes_replication_controller_v1"} {
+		t.Run(resourceType, func(t *testing.T) {
+			byName := typedManifestsByName(t, `
+resource "`+resourceType+`" "web" {
+  metadata {
+    name   = "web"
+    labels = { app = "web" }
+  }
+  spec {
+    replicas          = 2
+    min_ready_seconds = 5
+    selector          = { app = "web" }
+    template {
+      metadata {
+        labels = { app = "web" }
+      }
+      spec {
+        container {
+          name  = "web"
+          image = "nginx:1.27.2"
+          port {
+            container_port = 80
+          }
+        }
+      }
+    }
+  }
+  timeouts {
+    create = "5m"
+  }
+}
+`)
+
+			require.Contains(t, byName, "ReplicationController/web")
+			assert.Equal(t, map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "ReplicationController",
+				"metadata": map[string]interface{}{
+					"name":      "web",
+					"namespace": "default",
+					"labels":    map[string]interface{}{"app": "web"},
+				},
+				"spec": map[string]interface{}{
+					"replicas":        json.Number("2"),
+					"minReadySeconds": json.Number("5"),
+					"selector":        map[string]interface{}{"app": "web"},
+					"template": map[string]interface{}{
+						"metadata": map[string]interface{}{
+							"labels": map[string]interface{}{"app": "web"},
+						},
+						"spec": map[string]interface{}{
+							"automountServiceAccountToken": true,
+							"containers": []interface{}{
+								map[string]interface{}{
+									"name":  "web",
+									"image": "nginx:1.27.2",
+									"ports": []interface{}{
+										map[string]interface{}{"containerPort": json.Number("80")},
+									},
+								},
+							},
+						},
+					},
+				},
+			}, byName["ReplicationController/web"])
+		})
+	}
+}
+
 func TestExtractTypedResourcesVersionedRBAC(t *testing.T) {
 	src := `
 resource "kubernetes_role_v1" "reader" {

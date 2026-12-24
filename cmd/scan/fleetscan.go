@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -344,16 +345,25 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 	return nil
 }
 
+var (
+	lstatPath       = os.Lstat
+	readlinkPath    = os.Readlink
+	driveWorkingDir = func(volume string) (string, error) {
+		return filepath.Abs(volume + ".")
+	}
+)
+
 // resolvePath returns the file a create at path would actually land on,
 // whether or not anything exists there yet.
 //
 // It walks the components left to right and resolves each one as the kernel
 // does when it opens the path, because the order matters and no amount of
-// string tidying reproduces it. filepath.Abs and filepath.Clean collapse
-// "link/.." lexically, dropping the link before it is ever followed, while an
-// open resolves "link" to its target first and only then applies "..". For a
-// link pointing at target/sub the two disagree completely: cleaning says the
-// directory holding the link, the kernel says target.
+// string tidying reproduces it. On POSIX, filepath.Abs and filepath.Clean
+// collapse "link/.." lexically, dropping the link before it is ever followed,
+// while an open resolves "link" to its target first and only then applies "..".
+// On Windows, Win32 normalizes ordinary (non-\\?\) paths lexically before
+// opening them, so resolvePath collapses "." and ".." before walking symlinks
+// to match os.OpenRoot in WriteFileAtomically.
 //
 // A component that does not exist is taken as itself. The fleet report's
 // directory is created before the write, so a missing directory here is one
@@ -365,22 +375,22 @@ func resolvePath(path string) (string, error) {
 	anchor := path
 	remaining := splitPath(path)
 	if !filepath.IsAbs(path) {
-		cwd, err := os.Getwd()
+		var prefix []string
+		var err error
+		anchor, prefix, err = relativeBaseAndComponents(path)
 		if err != nil {
 			return "", err
 		}
-		anchor = cwd
-		// On Windows, \reports\fleet.json starts at the root of the current
-		// drive: only the volume comes from the working directory. Otherwise the
-		// components are concatenated rather than the paths, because
-		// filepath.Join would clean the result and undo the very distinction
-		// this function exists to preserve.
-		if !rootedOnCurrentVolume(path) {
-			remaining = append(splitPath(cwd), remaining...)
-		}
+		remaining = append(prefix, remaining...)
 	}
 
 	resolved := rootOf(anchor)
+	if runtime.GOOS == "windows" && !strings.HasPrefix(path, `\\?\`) && !strings.HasPrefix(path, `\\.\`) {
+		// Win32 lexically normalizes "." and ".." in ordinary paths before opening
+		// (matching os.OpenRoot in WriteFileAtomically), so a parent link followed
+		// by ".." is collapsed before the link is followed.
+		remaining = collapseDotDot(remaining)
+	}
 	hops := 0
 
 	for len(remaining) > 0 {
@@ -391,12 +401,20 @@ func resolvePath(path string) (string, error) {
 		case ".", "":
 			continue
 		case "..":
+			// On POSIX, traversing ".." through a regular file fails with ENOTDIR.
+			// On Windows, Win32 normalizes "a\.." lexically before opening so the
+			// writer (os.OpenRoot) succeeds even when "a" is a regular file.
+			if runtime.GOOS != "windows" {
+				if info, err := lstatPath(resolved); err == nil && info.Mode().IsRegular() {
+					return "", fmt.Errorf("%q is not a directory", resolved)
+				}
+			}
 			resolved = filepath.Dir(resolved)
 			continue
 		}
 
 		next := filepath.Join(resolved, component)
-		info, err := os.Lstat(next)
+		info, err := lstatPath(next)
 		if err != nil || info.Mode()&os.ModeSymlink == 0 {
 			resolved = next
 			continue
@@ -406,12 +424,17 @@ func resolvePath(path string) (string, error) {
 		if hops > maxHops {
 			return "", fmt.Errorf("too many levels of symbolic links resolving %q", path)
 		}
-		target, err := os.Readlink(next)
+		target, err := readlinkPath(next)
 		if err != nil {
 			return "", err
 		}
-		if filepath.IsAbs(target) {
+		switch {
+		case filepath.IsAbs(target):
 			resolved = rootOf(target)
+		case rootedOnCurrentVolume(target):
+			// On Windows, a rooted symlink target (\dir\file) starts at the
+			// root of the link's own volume rather than its parent directory.
+			resolved = rootOf(next)
 		}
 		// Splice the link's own components in front of what is left, so a ".."
 		// that followed the link is applied to where the link actually led.
@@ -419,6 +442,33 @@ func resolvePath(path string) (string, error) {
 	}
 
 	return resolved, nil
+}
+
+// relativeBaseAndComponents resolves the base anchor and leading path
+// components for a non-absolute path. On Windows, a path carrying a drive
+// volume (e.g. D:report.json) anchors at that drive's current working
+// directory rather than the process working directory's drive.
+func relativeBaseAndComponents(path string) (anchor string, prefix []string, err error) {
+	if volume := filepath.VolumeName(path); volume != "" {
+		driveCwd, err := driveWorkingDir(volume)
+		if err != nil {
+			return "", nil, err
+		}
+		return driveCwd, splitPath(driveCwd), nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", nil, err
+	}
+	// On Windows, \reports\fleet.json starts at the root of the current
+	// drive: only the volume comes from the working directory. Otherwise the
+	// components are concatenated rather than the paths, because
+	// filepath.Join would clean the result and undo the very distinction
+	// this function exists to preserve.
+	if rootedOnCurrentVolume(path) {
+		return cwd, nil, nil
+	}
+	return cwd, splitPath(cwd), nil
 }
 
 // rootedOnCurrentVolume reports whether path names the root of the current
@@ -437,6 +487,25 @@ func splitPath(path string) []string {
 	})
 }
 
+// collapseDotDot lexically resolves "." and ".." segments, discarding leading
+// ".." segments so paths stay anchored at the volume root.
+func collapseDotDot(components []string) []string {
+	collapsed := make([]string, 0, len(components))
+	for _, component := range components {
+		switch component {
+		case ".", "":
+			continue
+		case "..":
+			if len(collapsed) > 0 {
+				collapsed = collapsed[:len(collapsed)-1]
+			}
+		default:
+			collapsed = append(collapsed, component)
+		}
+	}
+	return collapsed
+}
+
 // rootOf returns the anchor a walk over path starts from: the volume name plus
 // separator on Windows, and the separator elsewhere.
 func rootOf(path string) string {
@@ -451,7 +520,17 @@ func rootOf(path string) string {
 // dangling link, a parent that is not a directory, means the same thing to the
 // identity check: there is no existing file here to compare against.
 func existingFileTarget(path string) (os.FileInfo, bool) {
-	resolved, err := filepath.EvalSymlinks(path)
+	var (
+		resolved string
+		err      error
+	)
+	if runtime.GOOS == "windows" {
+		resolved, err = resolvePath(path)
+	} else {
+		// Keep filepath.EvalSymlinks on POSIX so relative lookups continue to
+		// work if an ancestor directory loses search (+x) permission.
+		resolved, err = filepath.EvalSymlinks(path)
+	}
 	if err != nil {
 		return nil, false
 	}
@@ -886,6 +965,18 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", kubeContext, err)
 		}
+		// The printers add a format extension or a CSV companion suffix to
+		// this name, so the bound has to cover what they write.
+		// Hashing an overlong name can drop an extension it had, which makes
+		// the printers append more, so measure again until the bound holds.
+		reserved := 0
+		for suffix := printerSuffixBytes(path, formats, scanImages); suffix > reserved; suffix = printerSuffixBytes(path, formats, scanImages) {
+			reserved = suffix
+			path, err = perContextOutputPathWithSuffix(output, kubeContext, reserved)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", kubeContext, err)
+			}
+		}
 		paths[kubeContext] = path
 		if path == os.DevNull {
 			// Every context discarding to the same sink is what was asked
@@ -919,6 +1010,19 @@ func perContextOutputPaths(output string, kubeContexts, formats []string, scanIm
 	}
 
 	return paths, nil
+}
+
+// printerSuffixBytes returns how many bytes the longest file name the printers
+// write for path has beyond path's own name.
+func printerSuffixBytes(path string, formats []string, scanImages bool) int {
+	own := len(filepath.Base(path))
+	suffix := 0
+	for _, destination := range printerDestinations(path, formats, scanImages) {
+		if extra := len(filepath.Base(destination)) - own; extra > suffix {
+			suffix = extra
+		}
+	}
+	return suffix
 }
 
 // outputCollisionKey is the form two report paths are compared in. Case and
@@ -964,6 +1068,13 @@ func fleetOutputFile(output string, formats []string) string {
 // contexts should use perContextOutputPaths instead, which also rejects
 // collisions between two different contexts' derived paths.
 func perContextOutputPath(output, kubeContext string) (string, error) {
+	return perContextOutputPathWithSuffix(output, kubeContext, 0)
+}
+
+// perContextOutputPathWithSuffix is perContextOutputPath for a report whose
+// printer appends suffix more bytes to the file name, as a format extension
+// or the CSV image companion does. They count toward the filename limit.
+func perContextOutputPathWithSuffix(output, kubeContext string, suffix int) (string, error) {
 	if strings.TrimSpace(kubeContext) == "" {
 		return "", fmt.Errorf("empty kube context name")
 	}
@@ -1004,14 +1115,14 @@ func perContextOutputPath(output, kubeContext string) (string, error) {
 	// A 255-byte budget also conservatively bounds Windows UTF-16 components.
 	const maxFilenameBytes = 255
 
-	if len(stem)+1+len(sanitized)+len(ext) > maxFilenameBytes {
+	if len(stem)+1+len(sanitized)+len(ext)+suffix > maxFilenameBytes {
 		// Use the original context for a stable, collision-resistant identity.
 		// "%h" cannot occur in a normally encoded context because literal
 		// percent characters are escaped and encoded bytes use hexadecimal.
 		digest := sha256.Sum256([]byte(kubeContext))
 		sanitized = fmt.Sprintf("%%h%x", digest)
 
-		if len(stem)+1+len(sanitized)+len(ext) > maxFilenameBytes {
+		if len(stem)+1+len(sanitized)+len(ext)+suffix > maxFilenameBytes {
 			return "", fmt.Errorf(
 				"output filename %q leaves insufficient space for a bounded per-context report filename (maximum %d bytes); use a shorter output basename",
 				base, maxFilenameBytes,

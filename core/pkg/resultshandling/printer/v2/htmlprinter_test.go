@@ -472,6 +472,7 @@ func TestHtmlPrinter_ActionPrint_NilReport(t *testing.T) {
 
 	hp := NewHtmlPrinter(false)
 	require.NoError(t, hp.SetWriter(ctx, out))
+	t.Cleanup(func() { _ = hp.CloseWriter() })
 
 	session := &cautils.OPASessionObj{Report: nil}
 	assert.NotPanics(t, func() {

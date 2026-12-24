@@ -2023,3 +2023,200 @@ func TestFix_OutputKustomizeInteractiveDeclineNo(t *testing.T) {
 	assert.Equal(t, string(origKust), string(content))
 	assert.NoFileExists(t, filepath.Join(kustDir, "base.yaml"))
 }
+
+// TestFix_HelmValuesRefusesAFixedCopyDestination: one run can write a Helm
+// values file and fixed copies. When the values path is a copy's destination,
+// both exports want the same file: the run is refused before either is
+// written, instead of the copy replacing the values YAML.
+func TestFix_HelmValuesRefusesAFixedCopyDestination(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildFixableReport(t, dir)
+	outputDir := filepath.Join(t.TempDir(), "fixed")
+	colliding := filepath.Join(outputDir, "deploy.yaml")
+
+	ks := &Kubescape{Ctx: context.Background()}
+	err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir, HelmValuesFile: colliding})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "different path")
+	assert.NoFileExists(t, colliding, "nothing is written when the two exports collide")
+	assert.NoFileExists(t, filepath.Join(dir, "deploy.yaml.bak"))
+}
+
+// TestCheckCompanionCollisionsRefusesTwoOutputsOfOneRun: the values file and a
+// post-renderer script can name the same file. The run is refused before any
+// of them is written.
+func TestCheckCompanionCollisionsRefusesTwoOutputsOfOneRun(t *testing.T) {
+	dir := t.TempDir()
+	fixInfo := &metav1.FixInfo{
+		KustomizeDir:    dir,
+		PostRendererDir: dir,
+		HelmValuesFile:  filepath.Join(dir, "renderer.sh"),
+	}
+
+	err := checkCompanionCollisions(fixInfo, nil, nil, nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "renderer.sh")
+}
+
+// TestCheckCompanionCollisionsRefusesAValuesFileOnAFixedCopy: the values file
+// must not name a destination the fixed copies write.
+func TestCheckCompanionCollisionsRefusesAValuesFileOnAFixedCopy(t *testing.T) {
+	dir := t.TempDir()
+	fixInfo := &metav1.FixInfo{HelmValuesFile: filepath.Join(dir, "deploy.yaml")}
+	fixedCopies := map[string]string{"deploy.yaml": filepath.Join(dir, "deploy.yaml")}
+
+	err := checkCompanionCollisions(fixInfo, nil, fixedCopies, nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fixed copy")
+}
+
+func TestCheckCompanionCollisionsRefusesAnOverlayPatchOnTheValuesFile(t *testing.T) {
+	dir := t.TempDir()
+	valuesFile := filepath.Join(dir, "patches", "deploy-patch.yaml")
+	fixInfo := &metav1.FixInfo{HelmValuesFile: valuesFile}
+
+	err := checkCompanionCollisions(fixInfo, nil, nil, []string{valuesFile})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--output-helm-values")
+}
+
+func TestCheckCompanionCollisionsAllowsAnOverlayPatchBesideAFixedCopy(t *testing.T) {
+	dir := t.TempDir()
+	fixInfo := &metav1.FixInfo{HelmValuesFile: filepath.Join(dir, "values.yaml")}
+	// The overlay patch is written under --output-dir, beside the fixed copies
+	// of the same tree; that is its normal destination, not a collision.
+	fixedCopies := map[string]string{
+		"deploy.yaml": filepath.Join(dir, "deploy.yaml"),
+	}
+	overlayOutputs := []string{filepath.Join(dir, "patches", "deploy-patch.yaml")}
+
+	assert.NoError(t, checkCompanionCollisions(fixInfo, nil, fixedCopies, overlayOutputs))
+}
+
+// TestCheckCompanionCollisionsAllowsDistinctOutputs keeps the valid case
+// working: a values file, a patch and a fixed copy in different files.
+func TestCheckCompanionCollisionsAllowsDistinctOutputs(t *testing.T) {
+	dir := t.TempDir()
+	fixInfo := &metav1.FixInfo{
+		HelmValuesFile: filepath.Join(dir, "values.yaml"),
+		OutputPatch:    filepath.Join(dir, "changes.diff"),
+	}
+	fixedCopies := map[string]string{"deploy.yaml": filepath.Join(dir, "deploy.yaml")}
+
+	assert.NoError(t, checkCompanionCollisions(fixInfo, nil, fixedCopies, nil))
+}
+
+// End-to-end: a chart scanned with non-default Helm values (--set mode=production)
+// must not be verified against defaults. fix refuses until the same scan-time
+// options are supplied, then writes the verified override.
+func TestFix_HelmValuesRequiresScanRenderOptions(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Chart.yaml"), []byte("apiVersion: v2\nname: demo-chart\nversion: 0.1.0\n"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "values.yaml"), []byte("mode: development\nsecurityContext:\n  privileged: true\n"), 0600))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "templates"), 0750))
+	deploymentYaml := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-helm
+  namespace: default
+spec:
+  replicas: {{ if eq .Values.mode "production" }}3{{ else }}1{{ end }}
+  template:
+    spec:
+      containers:
+      - name: demo
+        image: nginx
+        securityContext:
+          privileged: {{ .Values.securityContext.privileged }}
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "templates", "deployment.yaml"), []byte(deploymentYaml), 0600))
+
+	helmObj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "demo-helm", "namespace": "default"},
+		"spec": map[string]any{
+			"replicas": float64(3),
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{
+						map[string]any{
+							"name":            "demo",
+							"image":           "nginx",
+							"securityContext": map[string]any{"privileged": true},
+						},
+					},
+				},
+			},
+		},
+	}
+	helmRes := reporthandling.Resource{
+		Object: helmObj,
+		Source: &reporthandling.Source{
+			FileType:         reporthandling.SourceTypeHelmChart,
+			HelmPath:         dir,
+			HelmChartName:    "demo-chart",
+			HelmTemplateFile: "templates/deployment.yaml",
+			HelmValuesPaths:  []string{"mode", "securityContext.privileged"},
+		},
+	}
+	helmRes.ResourceID = helmRes.GetID()
+	report := &reporthandlingv2.PostureReport{
+		Metadata: reporthandlingv2.Metadata{
+			ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Directory},
+			ContextMetadata: reporthandlingv2.ContextMetadata{
+				DirectoryContextMetadata: &reporthandlingv2.DirectoryContextMetadata{BasePath: dir},
+			},
+		},
+		Resources: []reporthandling.Resource{helmRes},
+		Results: []resourcesresults.Result{
+			{
+				ResourceID: helmRes.ResourceID,
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{
+						ControlID: "C-0057",
+						Name:      "Privileged container",
+						Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+						ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+							{
+								Name:   "rule-privileged",
+								Status: apis.StatusFailed,
+								Paths: []armotypes.PosturePaths{
+									{FixPath: armotypes.FixPath{Path: "spec.template.spec.containers[0].securityContext.privileged", Value: "false"}},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	reportPath := writeReportFile(t, dir, report)
+	out := filepath.Join(t.TempDir(), "proposed-values.yaml")
+
+	ks := &Kubescape{Ctx: context.Background()}
+	err := ks.Fix(&metav1.FixInfo{
+		ReportFile:       reportPath,
+		HelmValuesFile:   out,
+		NoConfirm:        true,
+		HelmValueOptions: cautils.HelmValueOptions{},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "does not match the scan report")
+	assert.NoFileExists(t, out)
+
+	err = ks.Fix(&metav1.FixInfo{
+		ReportFile:       reportPath,
+		HelmValuesFile:   out,
+		NoConfirm:        true,
+		HelmValueOptions: cautils.HelmValueOptions{Values: []string{"mode=production"}},
+	})
+	require.NoError(t, err)
+	content, readErr := os.ReadFile(out)
+	require.NoError(t, readErr)
+	assert.Contains(t, string(content), "privileged: false")
+}

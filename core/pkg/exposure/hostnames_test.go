@@ -2,6 +2,7 @@ package exposure
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -42,6 +43,21 @@ func TestListenerRouteHostnameIntersection(t *testing.T) {
 		{"route wildcard rejects empty prefix", ".example.com", []string{"*.example.com"}, nil},
 		{"degenerate wildcard pattern rejected", "*.", []string{"."}, nil},
 		{"degenerate wildcard does not match trailing dot", "*.", []string{"app.example.com."}, nil},
+		{"degenerate wildcard exact match rejected", "*.", []string{"*."}, nil},
+		{"degenerate wildcard listener with unrestricted route rejected", "*.", nil, nil},
+		{"empty leading label exact match rejected", ".example.com", []string{".example.com"}, nil},
+		{"unrestricted listener rejects malformed route hosts", "", []string{".example.com", "*.", "a.*.example.com", "a..example.com"}, nil},
+		{"wildcard rejects double leading dot", "*.example.com", []string{"..example.com"}, nil},
+		{"wildcard rejects empty leading label before subdomain", "*.example.com", []string{".a.example.com"}, nil},
+		{"wildcard rejects non-leftmost wildcard", "*.example.com", []string{"a.*.example.com"}, nil},
+		{"wildcard rejects double wildcard", "*.example.com", []string{"*.*.example.com"}, nil},
+		{"wildcard rejects empty label in pattern", "*..example.com", []string{"a..example.com"}, nil},
+		{"route rejects characters outside a hostname", "*.example.com", []string{"a/b.example.com", "a_b.example.com", "a:80.example.com", "é.example.com"}, nil},
+		{"route rejects hyphen at a label edge", "*.example.com", []string{"-a.example.com", "a-.example.com"}, nil},
+		{"listener rejects characters outside a hostname", "a/b.example.com", nil, nil},
+		{"hyphens and digits inside labels accepted", "*.example.com", []string{"a-1.2b.example.com"}, []string{"a-1.2b.example.com"}},
+		{"longest hostname accepted", "", []string{strings.Repeat("a.", 126) + "a"}, []string{strings.Repeat("a.", 126) + "a"}},
+		{"overlong hostname rejected", "", []string{strings.Repeat("a.", 126) + "aa"}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := listenerRouteHostnames(tt.listener, tt.route); !reflect.DeepEqual(got, tt.want) {
@@ -79,8 +95,9 @@ func TestServiceExposure_GatewayHostnameAdmission(t *testing.T) {
 					gw := gateway{Namespace: "ns", Name: "gw", Listeners: []listener{{Name: "web", Hostname: tt.listener}}}
 					idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
 					paths, unclear := idx.ServiceExposure(ref("ns", "app"))
-					if unclear {
-						t.Fatal("same-namespace admission should be determinable")
+					// A rejected hostname yields no path but is not a clear no.
+					if unclear != (tt.name == "wildcard empty prefix is not exposure") {
+						t.Fatalf("unclear=%v for paths %+v", unclear, paths)
 					}
 					var hosts []string
 					for _, path := range paths {
@@ -210,11 +227,11 @@ func TestGatewayHostnames_UncollectedGatewayRemainsConservative(t *testing.T) {
 	}
 	gw := gateway{Namespace: "ns", Name: "known", Listeners: []listener{{Name: "web", Hostname: "unrelated.example.org"}}}
 	idx := NewIndex(nil, nil, nil, []gateway{gw}, nil)
-	if got := idx.attachedRouteHostnames(&route); !reflect.DeepEqual(got, route.Hostnames) {
+	if got, _ := idx.attachedRouteHostnames(&route); !reflect.DeepEqual(got, route.Hostnames) {
 		t.Fatalf("uncollected Gateway lost possible hosts: %v", got)
 	}
 	route.Hostnames = nil
-	if got := idx.attachedRouteHostnames(&route); !reflect.DeepEqual(got, []string{""}) {
+	if got, _ := idx.attachedRouteHostnames(&route); !reflect.DeepEqual(got, []string{""}) {
 		t.Fatalf("uncollected Gateway lost unrestricted path: %v", got)
 	}
 }
@@ -320,8 +337,9 @@ func TestGatewayHostnames_UnstructuredScanBoundary_DefensiveHandling(t *testing.
 			}
 			idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, routes, gateways, nil)
 			paths, unclear := idx.ServiceExposure(ref("ns", "app"))
-			if unclear {
-				t.Fatal("same-namespace exposure should be determinable")
+			// A rejected hostname yields no path but is not a clear no.
+			if unclear != (tc.want == nil) {
+				t.Fatalf("unclear=%v for paths %+v", unclear, paths)
 			}
 			var hosts []string
 			for _, p := range paths {
@@ -415,5 +433,36 @@ func TestGatewayHostnames_ConfirmedHostSurvivesPossibleAnyHostParent(t *testing.
 	}
 	if paths[1].Host != "" || !paths[1].Possible {
 		t.Fatalf("uncollected parent should remain possible any-host: %+v", paths)
+	}
+}
+
+// An invalid hostname makes the answer unclear. A valid one that no listener
+// accepts is a plain no.
+func TestServiceExposure_RejectedHostnameIsUnclear(t *testing.T) {
+	for _, tc := range []struct {
+		name, listener, route string
+		unclear               bool
+	}{
+		{"unrendered route hostname", "", "app.${CLUSTER_DOMAIN}", true},
+		{"unrendered route under a wildcard listener", "*.example.com", "app.${CLUSTER_DOMAIN}", true},
+		{"invalid listener hostname", "app.${CLUSTER_DOMAIN}", "app.example.com", true},
+		{"valid mismatch", "*.example.com", "app.other.com", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := gatewayRoute{
+				Kind: "HTTPRoute", Namespace: "ns", Name: "route",
+				Hostnames:  []string{tc.route},
+				ParentRefs: []parentRef{{Name: "gw"}},
+				Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app"}}}},
+			}
+			gw := gateway{Namespace: "ns", Name: "gw", Listeners: []listener{{Name: "web", Protocol: "HTTP", Hostname: tc.listener}}}
+			idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
+
+			paths, unclear := idx.ServiceExposure(ref("ns", "app"))
+
+			if len(paths) != 0 || unclear != tc.unclear {
+				t.Fatalf("paths=%+v unclear=%v, want no paths and unclear=%v", paths, unclear, tc.unclear)
+			}
+		})
 	}
 }

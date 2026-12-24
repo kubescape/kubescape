@@ -6,8 +6,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -32,22 +34,38 @@ func NewClient(timeout time.Duration) *http.Client {
 	}
 }
 
+func validEndpointPort(u *url.URL) bool {
+	port := u.Port()
+	if port == "" {
+		return true
+	}
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && portNum > 0
+}
+
 // SafeTarget returns only non-secret endpoint components suitable for logs.
 func SafeTarget(endpoint string) string {
 	u, err := url.Parse(endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || !validEndpointPort(u) {
 		return "invalid endpoint"
 	}
 	host := u.Hostname()
 	if port := u.Port(); port != "" {
-		host += ":" + port
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
 	}
 	return u.Scheme + "://" + host
 }
 
 func validateEndpoint(endpoint string) (*url.URL, error) {
 	u, err := url.Parse(endpoint)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" || !validEndpointPort(u) {
 		return nil, fmt.Errorf("invalid notification endpoint")
 	}
 	return u, nil

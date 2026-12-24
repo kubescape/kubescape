@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func onlineBoutiquePath() string {
@@ -300,15 +302,111 @@ func TestResolveLocationWithoutWorkloadsAndInAList(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 3, location.Line)
 
-	list := "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Pod\n  metadata:\n    name: x\n"
-	_, err = newWorkloadResolverFor(t, list).ResolveLocation("metadata.name", 0)
-	assert.ErrorContains(t, err, "inside a List")
+	// A workload that can't be placed in the file has no location.
+	path := filepath.Join(t.TempDir(), "d.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("apiVersion: v1\nkind: List\nitems: []\n"), 0o600))
+	resolver, err := NewPathLocationResolver(path, IndexedByWorkload(func([]byte) ([]WorkloadDocument, error) {
+		return []WorkloadDocument{{Document: -1}, {Document: 0, Items: []int{0}}}, nil
+	}))
+	require.NoError(t, err)
+	for i := range 2 {
+		_, err = resolver.ResolveLocation("metadata.name", i)
+		assert.ErrorContains(t, err, "can't be placed in the file")
+	}
 
 	// Nor has a workload of a file the loader splits differently from the
 	// decoder, here at lone CR line breaks.
 	loneCR := "values: true\r---\rapiVersion: v1\rkind: Pod\rmetadata:\r  name: a\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: b\n"
 	_, err = newWorkloadResolverFor(t, loneCR).ResolveLocation("metadata.name", 0)
 	assert.ErrorContains(t, err, "the loader reads")
+}
+
+// A workload inside a List or a YAML list is placed in its own item, and its
+// paths are resolved there rather than at the top of the file.
+func TestResolveLocationInAList(t *testing.T) {
+	pod := func(name, indent string) string {
+		return strings.ReplaceAll("apiVersion: v1\nkind: Pod\nmetadata:\n  name: "+name+"\nspec:\n  containers:\n  - name: c\n    image: nginx\n    securityContext:\n      privileged: true", "\n", "\n"+indent)
+	}
+	tests := []struct {
+		name     string
+		content  string
+		workload int
+		wantLine int
+	}{
+		{name: "the first item of a List", content: "# comment\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n- " + pod("y", "  ") + "\n", workload: 0, wantLine: 14},
+		{name: "the second item of a List", content: "# comment\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n- " + pod("y", "  ") + "\n", workload: 1, wantLine: 24},
+		{name: "a List after another document", content: pod("a", "") + "\n---\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n", workload: 1, wantLine: 24},
+		{name: "a List in a List", content: "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: List\n  items:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 16},
+		{name: "a YAML list", content: "- replicaCount: 1\n- " + pod("x", "  ") + "\n", workload: 0, wantLine: 11},
+		{name: "items merged in after a List's own", content: "apiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n<<:\n  items:\n  - " + pod("y", "    ") + "\n", workload: 0, wantLine: 13},
+		{name: "a List merged from several mappings", content: "apiVersion: v1\nkind: List\n<<:\n- {}\n- items:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 15},
+		{name: "a JSON List", content: `{"apiVersion":"v1","kind":"List","items":[` + "\n" + `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"x"},"spec":{"containers":[{"name":"c","image":"nginx"}]}},` + "\n" + `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"y"},"spec":{"containers":[{"name":"c","image":"nginx","securityContext":{"privileged":true}}]}}` + "\n]}\n", workload: 1, wantLine: 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			location, err := newWorkloadResolverFor(t, tt.content).ResolveLocation("spec.containers[0].securityContext.privileged", tt.workload)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLine, location.Line)
+		})
+	}
+}
+
+// A List the loader rejects as a whole yields no workload, so no path of its
+// items may be given to a workload read after it. Here the loader drops the
+// first List for its item with a numeric kind, and reads only "real", whose
+// null kind it restores from its PodList.
+func TestResolveLocationAfterARejectedList(t *testing.T) {
+	content := `- apiVersion: v1
+  kind: List
+  items:
+  - apiVersion: v1
+    kind: Pod
+    metadata:
+      name: ghost
+  - apiVersion: v1
+    kind: 42
+- apiVersion: v1
+  kind: PodList
+  items:
+  - apiVersion: v1
+    kind: null
+    metadata:
+      name: real
+`
+	workloads, _ := cautils.ReadFile([]byte(content), cautils.YAML_FILE_FORMAT)
+	require.Len(t, workloads, 1)
+	require.Equal(t, "real", workloads[0].GetName())
+
+	location, err := newWorkloadResolverFor(t, content).ResolveLocation("metadata.name", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 16, location.Line, "real's name, not ghost's on line 7")
+}
+
+// A quoted "<<" is an ordinary key, not a merge, so the loader reads only
+// "real" here, from the second mapping merged into the List.
+func TestResolveLocationInAListWithAQuotedMergeKey(t *testing.T) {
+	content := `apiVersion: v1
+kind: List
+<<:
+- "<<":
+    items:
+    - apiVersion: v1
+      kind: Pod
+      metadata:
+        name: ghost
+- items:
+  - apiVersion: v1
+    kind: Pod
+    metadata:
+      name: real
+`
+	workloads, _ := cautils.ReadFile([]byte(content), cautils.YAML_FILE_FORMAT)
+	require.Len(t, workloads, 1)
+	require.Equal(t, "real", workloads[0].GetName())
+
+	location, err := newWorkloadResolverFor(t, content).ResolveLocation("metadata.name", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 14, location.Line, "real's name, not ghost's on line 9")
 }
 
 // newWorkloadResolverFor is newResolverFor indexed by workload, as the
@@ -320,6 +418,26 @@ func newWorkloadResolverFor(t *testing.T, manifest string) *PathLocationResolver
 	resolver, err := NewPathLocationResolver(path, IndexedByWorkload(cautils.WorkloadDocuments))
 	require.NoError(t, err)
 	return resolver
+}
+
+// Resolving a path a document lacks makes yq add its missing nodes to the
+// document, empty. RawDocument still returns the document as it was read, so
+// a caller comparing it with the rendered object doesn't take the field for
+// one the file sets.
+func TestRawDocumentAfterResolvingAMissingPath(t *testing.T) {
+	manifest := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: x\nspec:\n  containers:\n  - name: c\n"
+	resolver := newResolverFor(t, manifest)
+	asRead, err := resolver.RawDocument(0)
+	require.NoError(t, err)
+
+	_, err = resolver.ResolveDocumentLocation("spec.containers[0].securityContext.privileged", 0)
+	require.NoError(t, err)
+	_, err = resolver.ResolveLocation("spec.automountServiceAccountToken", 0)
+	require.NoError(t, err)
+
+	after, err := resolver.RawDocument(0)
+	require.NoError(t, err)
+	assert.Equal(t, asRead, after)
 }
 
 func TestFindDocumentIndexAndRawDocument(t *testing.T) {
@@ -608,4 +726,397 @@ func encodeUTF16(text string, order binary.AppendByteOrder, bom string) string {
 		out = order.AppendUint16(out, unit)
 	}
 	return string(out)
+}
+
+// aliasedDeployment anchors its container as &base and reuses it as the init
+// container: privileged is on line 14, and the init container is the alias on
+// line 16.
+const aliasedDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - *base
+`
+
+// mergedDeployment merges the anchored container into the init container,
+// which sets its own name on line 17.
+const mergedDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - <<: *base
+        name: init
+`
+
+// metadataAliasDeployment uses an alias inside metadata, which the identity
+// index decodes.
+const metadataAliasDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: &name demo
+  namespace: default
+  labels:
+    app: *name
+spec:
+  template:
+    spec:
+      containers:
+      - name: app
+        image: nginx:1
+`
+
+const plainConfigMap = `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: settings
+  namespace: default
+data:
+  key: value
+`
+
+// decodedAsYAML decodes one document with yaml.v3, which resolves aliases and
+// merges as the loader does.
+func decodedAsYAML(t *testing.T, document string) map[string]any {
+	t.Helper()
+	var doc map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(document), &doc))
+	return doc
+}
+
+// yqlib converts an alias to a yaml node without its anchor, and decoding that
+// node panicked: RawDocument and the identity index decode every document. The
+// aliases are now resolved, so a document with anchors decodes as it reads.
+func TestRawDocumentAndFindDocumentIndexWithAliases(t *testing.T) {
+	tests := []struct {
+		name      string
+		documents []string
+	}{
+		{name: "a container reused with an alias", documents: []string{aliasedDeployment}},
+		{name: "a container merged with <<", documents: []string{mergedDeployment}},
+		{name: "an alias inside metadata", documents: []string{metadataAliasDeployment}},
+		{name: "aliases only in the second document", documents: []string{plainConfigMap, aliasedDeployment}},
+		{name: "aliases only in the first document", documents: []string{mergedDeployment, plainConfigMap}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newResolverFor(t, strings.Join(tt.documents, "---\n"))
+			for i, document := range tt.documents {
+				want := decodedAsYAML(t, document)
+				metadata := want["metadata"].(map[string]any)
+
+				var index int
+				var found bool
+				require.NotPanics(t, func() {
+					index, found = resolver.FindDocumentIndex(want["kind"].(string), metadata["name"].(string), metadata["namespace"].(string))
+				})
+				require.True(t, found)
+				assert.Equal(t, i, index)
+
+				var got map[string]any
+				var err error
+				require.NotPanics(t, func() { got, err = resolver.RawDocument(i) })
+				require.NoError(t, err)
+				assert.Equal(t, want, got)
+			}
+		})
+	}
+}
+
+// RawDocument reads a copy of the document once a path was resolved in it.
+// The copy's aliases still point into the document yq walked, so they must
+// resolve within the copy.
+func TestRawDocumentWithAliasesAfterResolvingAMissingPath(t *testing.T) {
+	resolver := newResolverFor(t, mergedDeployment)
+
+	_, err := resolver.ResolveDocumentLocation("spec.template.spec.containers[0].securityContext.runAsNonRoot", 0)
+	require.NoError(t, err)
+
+	var got map[string]any
+	require.NotPanics(t, func() { got, err = resolver.RawDocument(0) })
+	require.NoError(t, err)
+	assert.Equal(t, decodedAsYAML(t, mergedDeployment), got)
+}
+
+// A field the init container takes from an anchor, through an alias or a
+// merge, is written under the other container. It resolves to the init
+// container's own node, never to the other container's line.
+func TestResolveLocationDoesNotFollowAnAliasIntoAnotherContainer(t *testing.T) {
+	tests := []struct {
+		name     string
+		manifest string
+		doc      int
+		path     string
+		wantLine int
+	}{
+		{name: "the anchored container's own field", manifest: aliasedDeployment, path: "spec.template.spec.containers[0].securityContext.privileged", wantLine: 14},
+		{name: "a field through the alias", manifest: aliasedDeployment, path: "spec.template.spec.initContainers[0].securityContext.privileged", wantLine: 16},
+		{name: "the alias itself", manifest: aliasedDeployment, path: "spec.template.spec.initContainers[0]", wantLine: 16},
+		{name: "a field missing behind the alias", manifest: aliasedDeployment, path: "spec.template.spec.initContainers[0].securityContext.runAsNonRoot", wantLine: 16},
+		{name: "a field through the merge", manifest: mergedDeployment, path: "spec.template.spec.initContainers[0].securityContext.privileged", wantLine: 16},
+		{name: "a field the merging container sets", manifest: mergedDeployment, path: "spec.template.spec.initContainers[0].name", wantLine: 17},
+		{name: "the anchored container in the merge file", manifest: mergedDeployment, path: "spec.template.spec.containers[0].securityContext.privileged", wantLine: 14},
+		{name: "a field in the second document after aliases in the first", manifest: aliasedDeployment + "---\n" + plainConfigMap, doc: 1, path: "data.key", wantLine: 24},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newResolverFor(t, tt.manifest)
+			location, err := resolver.ResolveDocumentLocation(tt.path, tt.doc)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLine, location.Line)
+
+			location, err = resolver.ResolveLocation(tt.path, tt.doc)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLine, location.Line)
+		})
+	}
+}
+
+// mergeBeforeKeysDeployment writes the init container's own keys before its
+// "<<" merge (name on 16, image on 17), and mergeAfterKeysDeployment after it
+// (name on 17, image on 18). The anchored container sets name on 11, image on
+// 12 and privileged on 14.
+const mergeBeforeKeysDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - name: init
+        image: busybox
+        <<: *base
+`
+
+const mergeAfterKeysDeployment = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+      - &base
+        name: app
+        image: nginx:1
+        securityContext:
+          privileged: true
+      initContainers:
+      - <<: *base
+        name: init
+        image: busybox
+`
+
+// mergeSequencePod merges two anchors into the init container (line 16).
+const mergeSequencePod = `apiVersion: v1
+kind: Pod
+metadata:
+  name: sequence
+spec:
+  containers:
+  - &a
+    name: app
+    image: nginx:1
+  - &b
+    name: sidecar
+    securityContext:
+      privileged: true
+  initContainers:
+  - name: init
+    <<: [*a, *b]
+`
+
+// nestedMergePod chains merges: mid merges base, and the first init container
+// merges mid. The second init container merges inside its securityContext,
+// whose mapping starts on line 20.
+const nestedMergePod = `apiVersion: v1
+kind: Pod
+metadata:
+  name: nested
+spec:
+  containers:
+  - &base
+    name: app
+    securityContext: &sc
+      privileged: true
+      runAsUser: 0
+  - &mid
+    name: mid
+    <<: *base
+  initContainers:
+  - name: init
+    <<: *mid
+  - name: init2
+    securityContext:
+      runAsUser: 1000
+      <<: *sc
+`
+
+// yq applies a "<<" merge after the keys written before it, so for those keys
+// it returned the anchored container's node. A key the mapping writes itself
+// now gets its own line in either order, and a key only a merge provides gets
+// the line of the mapping that merges it, never the anchor's.
+func TestResolveLocationOfExplicitKeysBesideAMerge(t *testing.T) {
+	const initContainer = "spec.template.spec.initContainers[0]."
+	tests := []struct {
+		name     string
+		manifest string
+		path     string
+		wantLine int
+	}{
+		{name: "name before the merge", manifest: mergeBeforeKeysDeployment, path: initContainer + "name", wantLine: 16},
+		{name: "image before the merge", manifest: mergeBeforeKeysDeployment, path: initContainer + "image", wantLine: 17},
+		{name: "a field only the anchor has, keys before the merge", manifest: mergeBeforeKeysDeployment, path: initContainer + "securityContext.privileged", wantLine: 16},
+		{name: "name after the merge", manifest: mergeAfterKeysDeployment, path: initContainer + "name", wantLine: 17},
+		{name: "image after the merge", manifest: mergeAfterKeysDeployment, path: initContainer + "image", wantLine: 18},
+		{name: "a field only the anchor has, keys after the merge", manifest: mergeAfterKeysDeployment, path: initContainer + "securityContext.privileged", wantLine: 16},
+		{name: "the anchored container keeps its own line", manifest: mergeBeforeKeysDeployment, path: "spec.template.spec.containers[0].name", wantLine: 11},
+		{name: "a merge sequence: an own key", manifest: mergeSequencePod, path: "spec.initContainers[0].name", wantLine: 15},
+		{name: "a merge sequence: a key from the first anchor", manifest: mergeSequencePod, path: "spec.initContainers[0].image", wantLine: 15},
+		{name: "a merge sequence: a key from the second anchor", manifest: mergeSequencePod, path: "spec.initContainers[0].securityContext.privileged", wantLine: 15},
+		{name: "a nested merge: an own key", manifest: nestedMergePod, path: "spec.initContainers[0].name", wantLine: 16},
+		{name: "a nested merge: a key two merges away", manifest: nestedMergePod, path: "spec.initContainers[0].securityContext.privileged", wantLine: 16},
+		{name: "a nested merge: the middle container's own key", manifest: nestedMergePod, path: "spec.containers[1].name", wantLine: 13},
+		{name: "a merge inside securityContext: an own key", manifest: nestedMergePod, path: "spec.initContainers[1].securityContext.runAsUser", wantLine: 20},
+		{name: "a merge inside securityContext: a merged key", manifest: nestedMergePod, path: "spec.initContainers[1].securityContext.privileged", wantLine: 20},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newResolverFor(t, tt.manifest)
+			location, err := resolver.ResolveDocumentLocation(tt.path, 0)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLine, location.Line)
+
+			location, err = resolver.ResolveLocation(tt.path, 0)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLine, location.Line)
+		})
+	}
+}
+
+// When a field is missing from a mapping on a path that passes a "<<" merge,
+// yq may look for it in the anchor instead. That line isn't certain, so
+// resolving it is an error and callers fall back, rather than give the
+// anchored container's line.
+func TestResolveLocationOfAMissingFieldBesideAMergeIsAnError(t *testing.T) {
+	manifest := `apiVersion: v1
+kind: Pod
+metadata:
+  name: uncertain
+spec:
+  containers:
+  - &base
+    name: app
+    securityContext:
+      privileged: true
+  initContainers:
+  - name: init
+    securityContext:
+      runAsUser: 1000
+    <<: *base
+`
+	resolver := newResolverFor(t, manifest)
+	for _, path := range []string{
+		"spec.initContainers[0].securityContext.privileged",
+		"spec.initContainers[0].securityContext.runAsNonRoot",
+	} {
+		_, err := resolver.ResolveDocumentLocation(path, 0)
+		assert.Error(t, err, path)
+	}
+
+	// Paths that stay in own nodes, or pass no merge, still resolve, also
+	// after the failed lookups: they must not have added nodes to the anchor.
+	location, err := resolver.ResolveDocumentLocation("spec.initContainers[0].securityContext.runAsUser", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 14, location.Line)
+	location, err = resolver.ResolveDocumentLocation("spec.containers[0].securityContext.runAsNonRoot", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 10, location.Line, "the missing field's securityContext, as before")
+	asRead, err := resolver.RawDocument(0)
+	require.NoError(t, err)
+	assert.Equal(t, decodedAsYAML(t, manifest), asRead)
+}
+
+// diamondMergeManifest chains depth anchors, each merging the one below it
+// twice, and merges the top one into spec. A key none of them has makes a
+// lookup that follows every merge path take 2^depth steps.
+func diamondMergeManifest(depth int) string {
+	var b strings.Builder
+	b.WriteString("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: diamond\nanchors:\n  l0: &l0\n    base: true\n")
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&b, "  l%d: &l%d\n    <<: [*l%d, *l%d]\n", i, i, i-1, i-1)
+	}
+	fmt.Fprintf(&b, "spec:\n  <<: *l%d\n  own: true\n", depth)
+	return b.String()
+}
+
+// Looking up a key beside a merge visits each merged mapping once, so anchors
+// that merge the same mapping on several paths don't make it exponential.
+func TestResolveLocationBesideADiamondOfMergesIsBounded(t *testing.T) {
+	resolver := newResolverFor(t, diamondMergeManifest(30))
+
+	type result struct {
+		location Location
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		location, err := resolver.ResolveDocumentLocation("spec.missing.field", 0)
+		done <- result{location, err}
+	}()
+	select {
+	case got := <-done:
+		// The field is missing beside a merge: no certain line.
+		assert.Error(t, got.err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("resolving a missing key beside 30 levels of merges did not finish in 10s")
+	}
+
+	// A key the anchors do provide still resolves to the mapping that merges
+	// it: line 69, "<<: *l30".
+	location, err := resolver.ResolveDocumentLocation("spec.base", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 69, location.Line)
+}
+
+// A mapping that merges itself must not make the lookup recurse forever.
+func TestResolveLocationInAMappingThatMergesItself(t *testing.T) {
+	manifest := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: self\nspec: &a\n  k: v\n  <<: *a\n"
+	resolver := newResolverFor(t, manifest)
+
+	_, err := resolver.ResolveDocumentLocation("spec.missing", 0)
+	assert.Error(t, err)
+	location, err := resolver.ResolveDocumentLocation("spec.k", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 6, location.Line)
 }

@@ -111,6 +111,11 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 				return nil
 			}
 			if cmd.Name() == "image" {
+				if listOnly, err := cmd.Flags().GetBool("list-only"); err == nil && listOnly {
+					originalStdout := os.Stdout
+					defer func() { os.Stdout = originalStdout }()
+					os.Stdout = os.Stderr
+				}
 				if scanContractPath != "" || commandFlagChanged(cmd, "scan-contract") {
 					return fmt.Errorf("--scan-contract is supported for posture scans, not image scans")
 				}

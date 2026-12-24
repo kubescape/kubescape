@@ -143,3 +143,43 @@ func TestPerContextOutputPathLongFilenameDiscard(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, os.DevNull, got)
 }
+
+// A printer adds the format extension, and for CSV image scans a companion
+// suffix, to the derived name. The bound has to cover the name it writes.
+func TestPerContextOutputPathsBoundsWrittenFilename(t *testing.T) {
+	tests := []struct {
+		name       string
+		formats    []string
+		scanImages bool
+		context    string
+		keepName   bool
+	}{
+		{name: "extension_added", formats: []string{"json"}, context: strings.Repeat("a", 244)},
+		{name: "extension_fits", formats: []string{"json"}, context: strings.Repeat("a", 243), keepName: true},
+		{name: "csv_image_companion", formats: []string{"csv"}, scanImages: true, context: strings.Repeat("a", 230)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			paths, err := perContextOutputPaths(filepath.Join("reports", "report"), []string{tt.context}, tt.formats, tt.scanImages)
+			require.NoError(t, err)
+
+			destinations := printerDestinations(paths[tt.context], tt.formats, tt.scanImages)
+			require.NotEmpty(t, destinations, "the check needs the files the printers write")
+			for _, destination := range destinations {
+				require.LessOrEqual(t, len(filepath.Base(destination)), 255, "written filename %q is over the limit", destination)
+			}
+			if tt.keepName {
+				require.Equal(t, filepath.Join("reports", "report."+tt.context), paths[tt.context])
+			}
+		})
+	}
+}
+
+// Hashing drops the ".csv" a context gave the name, so the printer adds it back
+// and writes a longer companion than the one first measured. A basename with no
+// room for that is refused before the scan rather than at write time.
+func TestPerContextOutputPathsMeasuresHashedName(t *testing.T) {
+	context := strings.Repeat("a", 66) + ".csv"
+	_, err := perContextOutputPaths(filepath.Join("reports", strings.Repeat("r", 169)), []string{context}, []string{"csv"}, true)
+	require.ErrorContains(t, err, "use a shorter output basename")
+}

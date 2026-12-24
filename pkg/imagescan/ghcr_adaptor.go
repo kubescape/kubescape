@@ -301,23 +301,56 @@ func nextLinkURL(linkHeaders []string) (string, bool) {
 	return "", false
 }
 
+// hasNextRel reports whether a link's parameters make it the next page of the
+// current response, following RFC 8288: only the first rel parameter counts
+// (section 3.3), quoted values are unescaped (RFC 9110 quoted-pair), and a link
+// with a non-empty anchor describes another context (section 3.2), so it is
+// not pagination for this response.
 func hasNextRel(paramsPart string) bool {
+	var rel string
+	relSeen := false
 	for _, param := range splitRFC8288Header(paramsPart, ';') {
 		name, rawVal, ok := strings.Cut(param, "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(name), "rel") {
+		if !ok {
 			continue
 		}
-		val := strings.TrimSpace(rawVal)
-		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
-			val = strings.ReplaceAll(val[1:len(val)-1], `\"`, `"`)
-		}
-		for _, rel := range strings.Fields(val) {
-			if strings.EqualFold(rel, "next") {
-				return true
+		val := unquoteRFC8288(strings.TrimSpace(rawVal))
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "anchor":
+			if val != "" {
+				return false
+			}
+		case "rel":
+			if !relSeen {
+				rel, relSeen = val, true
 			}
 		}
 	}
+	for _, r := range strings.Fields(rel) {
+		if strings.EqualFold(r, "next") {
+			return true
+		}
+	}
 	return false
+}
+
+// unquoteRFC8288 returns a parameter value without its quotes, turning each
+// quoted-pair (a backslash and the character after it) into that character.
+// An unquoted token is returned as is.
+func unquoteRFC8288(val string) string {
+	if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
+		return val
+	}
+	inner := val[1 : len(val)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\\' && i+1 < len(inner) {
+			i++
+		}
+		b.WriteByte(inner[i])
+	}
+	return b.String()
 }
 
 func splitRFC8288Header(s string, sep byte) []string {
