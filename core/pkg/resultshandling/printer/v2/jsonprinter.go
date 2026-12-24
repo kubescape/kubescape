@@ -269,6 +269,9 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 		}
 		s.field(&first, "azureManifestIDs", ids)
 	}
+	if len(opaSessionObj.AzureRefManifestIDs) > 0 && !opaSessionObj.SourcePathsAnonymized {
+		s.field(&first, "azureRefManifestIDs", reportAzureIDs(opaSessionObj, opaSessionObj.AzureRefManifestIDs))
+	}
 	if len(opaSessionObj.NamespaceSummaries) > 0 {
 		s.field(&first, "namespaceSummaries", opaSessionObj.NamespaceSummaries)
 	}

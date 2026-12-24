@@ -115,6 +115,7 @@ func containsCiphertext(data []byte) bool {
 // identity, severity, scope, and evaluation completeness. Unknown fields from
 // newer Kubescape versions remain forward compatible.
 type scanReport struct {
+	AzureRefManifestIDs    map[string]string `json:"azureRefManifestIDs,omitempty"`
 	AzureManifestIDs       map[string]string `json:"azureManifestIDs,omitempty"`
 	LegacyAzureResourceIDs map[string]string `json:"legacyAzureResourceIDs,omitempty"`
 	Resources              []resourceEntry   `json:"resources,omitempty"`
@@ -459,6 +460,11 @@ func parseReport(data []byte) (*scanReport, error) {
 	if metadataJSON, exists := topLevel["metadata"]; exists && !isJSONNull(metadataJSON) {
 		if err := json.Unmarshal(metadataJSON, &report.Metadata); err != nil {
 			return nil, fmt.Errorf("invalid report metadata: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureRefManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureRefManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureRefManifestIDs: %w", err)
 		}
 	}
 	if ids, ok := topLevel["azureManifestIDs"]; ok {

@@ -63,6 +63,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	// A non-nil empty map records that this file scan found no Azure
 	// manifests. Older reports without the field carry no such evidence.
 	sessionObj.AzureManifestIDs = make(map[string]string)
+	sessionObj.AzureRefManifestIDs = make(map[string]string)
 	var inputs []loadedInput
 	var inputErrors []error
 	helmRendered := false
@@ -149,6 +150,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 			}
 		}
 		maps.Copy(sessionObj.AzureManifestIDs, input.azureManifestIDs)
+		maps.Copy(sessionObj.AzureRefManifestIDs, input.azureRefManifestIDs)
 		if len(input.legacyAzureIDs) != 0 {
 			if sessionObj.LegacyAzureResourceIDs == nil {
 				sessionObj.LegacyAzureResourceIDs = make(map[string]string)
@@ -319,12 +321,13 @@ const terraformFileType = "Terraform"
 // of the other inputs.
 type loadedInput struct {
 	cloneRoot string
-	root             string       // local root its paths are reported against; "" when it has none
-	remote           remoteAnchor // zero for a local input
-	legacyAzureIDs   map[string]string
-	azureManifestIDs map[string]string
-	sources          map[string]reporthandling.Source
-	workloads        []workloadinterface.IMetadata
+	root                string       // local root its paths are reported against; "" when it has none
+	remote              remoteAnchor // zero for a local input
+	legacyAzureIDs      map[string]string
+	azureManifestIDs    map[string]string
+	azureRefManifestIDs map[string]string
+	sources             map[string]reporthandling.Source
+	workloads           []workloadinterface.IMetadata
 	// terraformLocations is the Terraform resource block of each resource
 	// converted from a .tf file, by resource ID.
 	terraformLocations map[string]cautils.SourceLocation
@@ -519,6 +522,11 @@ func rekeyPlainManifests(input *loadedInput, prefix string, prefixes map[remoteM
 				input.azureManifestIDs = make(map[string]string)
 			}
 			input.azureManifestIDs[id] = lw.GetID()
+			lw.SetPath(filepath.ToSlash(filepath.Join(input.remote.qualified, file)))
+			if input.azureRefManifestIDs == nil {
+				input.azureRefManifestIDs = make(map[string]string)
+			}
+			input.azureRefManifestIDs[id] = lw.GetID()
 			lw.SetPath(final)
 		}
 		rebased[id] = rebase(source)

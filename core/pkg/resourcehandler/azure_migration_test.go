@@ -16,11 +16,13 @@ func azureReport(t *testing.T, inputs []loadedInput, resultsOnly bool) []byte {
 	t.Helper()
 	aliases := map[string]string{}
 	stable := map[string]string{}
+	refs := map[string]string{}
 	var resources []*reporthandling.Resource
 	var results []map[string]any
 	for _, input := range inputs {
 		maps.Copy(aliases, input.legacyAzureIDs)
 		maps.Copy(stable, input.azureManifestIDs)
+		maps.Copy(refs, input.azureRefManifestIDs)
 		pod := input.workloads[0]
 		if !resultsOnly {
 			resource := reporthandling.NewResourceIMetadata(pod)
@@ -42,6 +44,9 @@ func azureReport(t *testing.T, inputs []loadedInput, resultsOnly bool) []byte {
 	}
 	if len(aliases) > 0 {
 		body["legacyAzureResourceIDs"] = aliases
+	}
+	if len(refs) > 0 {
+		body["azureRefManifestIDs"] = refs
 	}
 	if len(stable) > 0 {
 		body["azureManifestIDs"] = stable
@@ -176,6 +181,27 @@ func TestAzureDuplicateDocumentsGainPeer(t *testing.T) {
 			require.ElementsMatch(t, []string{head[2].workloads[0].GetID(), head[3].workloads[0].GetID()}, []string{cs.New[0].ResourceID, cs.New[1].ResourceID})
 			require.Empty(t, cs.Resolved)
 			require.Empty(t, cs.Incomparable)
+		}
+	}
+}
+
+func TestAzureConcurrentRefs(t *testing.T) {
+	scan := func(index string) []loadedInput {
+		inputs := []loadedInput{azurePod(t, "a", "pod.yaml:"+index), azurePod(t, "a", "pod.yaml:0")}
+		repo, err := giturl.NewGitAPI("https://dev.azure.com/o/a/_git/r?version=GBrelease")
+		require.NoError(t, err)
+		inputs[1].remote = gitRemoteName(repo)
+		anchorInputs(context.Background(), inputs)
+		return inputs
+	}
+	for _, only := range []bool{false, true} {
+		base, head := scan("0"), scan("1")
+		for _, g := range []diff.Granularity{diff.GranularityControl, diff.GranularityEvidence} {
+			cs, err := diff.ComputeFromJSON(azureReport(t, base, only), azureReport(t, head, only), diff.Options{Granularity: g})
+			require.NoError(t, err)
+			require.Len(t, cs.Unchanged, 2)
+			require.Empty(t, cs.New)
+			require.Empty(t, cs.Resolved)
 		}
 	}
 }

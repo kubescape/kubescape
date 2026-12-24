@@ -322,6 +322,20 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 			}
 		}
 	}
+	// Ref-qualified identities disambiguate concurrent refs only when the
+	// repository-level identity has multiple candidates on both sides.
+	if len(base.AzureRefManifestIDs) > 0 && len(head.AzureRefManifestIDs) > 0 {
+		left, right := uniqueAzureIDs(base), uniqueAzureIDs(head)
+		baseRef := &scanReport{AzureManifestIDs: base.AzureRefManifestIDs, Resources: base.Resources, Results: base.Results}
+		headRef := &scanReport{AzureManifestIDs: head.AzureRefManifestIDs, Resources: head.Resources, Results: head.Results}
+		for ref, b := range uniqueAzureIDs(baseRef) {
+			h := uniqueAzureIDs(headRef)[ref]
+			stable := base.AzureManifestIDs[b]
+			if b != "" && h != "" && b != h && stable != "" && stable == head.AzureManifestIDs[h] && left[stable] == "" && right[stable] == "" {
+				matches[b] = h
+			}
+		}
+	}
 	claimedHeads := make(map[string]bool, len(matches))
 	for _, headID := range matches {
 		claimedHeads[headID] = true
