@@ -1506,7 +1506,7 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 		assert.Equal(t, "TEST-2", reports[0].Vulnerabilities[1].ID)
 	})
 
-	t.Run("duplicate vulnerability id across active pages signals unstable result", func(t *testing.T) {
+	t.Run("duplicate active IDs recover titles without moving scan evidence", func(t *testing.T) {
 		var calls []string
 		adaptor := NewGitlabAdaptor()
 		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
@@ -1519,14 +1519,19 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 			case "":
 				return []byte(`{"data":{"project":{"vulnerabilities":{
 					"pageInfo":{"hasNextPage":true,"endCursor":"page-2"},
-					"nodes":[{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}}]
+					"nodes":[
+						{"id":"vuln-1","title":"  ","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-2","title":null,"location":{"image":"registry.gitlab.com/example/app:v2"}},
+						{"id":"vuln-3","title":"TEST-3","location":{"image":"registry.gitlab.com/example/app:v2"}}
+					]
 				}}}}`), nil
 			case "page-2":
 				return []byte(`{"data":{"project":{"vulnerabilities":{
 					"pageInfo":{"hasNextPage":true,"endCursor":"page-3"},
 					"nodes":[
 						{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}},
-						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}}
+						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-3","title":"TEST-3","location":{"image":"registry.gitlab.com/example/app:v2"}}
 					]
 				}}}}`), nil
 			default:
@@ -1534,10 +1539,13 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 			}
 		}}
 
-		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images)
 		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
 		assert.Equal(t, []string{"active:", "active:page-2"}, calls)
-		require.Len(t, reports, 1)
+		require.Len(t, reports, 2)
+		assert.Equal(t, ScanStatusScanned, reports[1].Status)
+		require.Len(t, reports[1].Vulnerabilities, 1)
+		assert.Equal(t, "TEST-3", reports[1].Vulnerabilities[0].ID)
 		require.Len(t, reports[0].Vulnerabilities, 2)
 		assert.Equal(t, "TEST-1", reports[0].Vulnerabilities[0].ID)
 		assert.Equal(t, "TEST-2", reports[0].Vulnerabilities[1].ID)
