@@ -1505,6 +1505,10 @@ func transformResourceMetadata(
 		resource.SetName(name)
 	}
 
+	if err := transformGenerateName(resource, transformer); err != nil {
+		return err
+	}
+
 	if rawNamespace := resource.GetNamespace(); rawNamespace != "" {
 		trimmedNamespace := strings.TrimSpace(rawNamespace)
 		if trimmedNamespace == "" {
@@ -1519,6 +1523,28 @@ func transformResourceMetadata(
 		}
 	}
 
+	return nil
+}
+
+// transformGenerateName transforms metadata.generateName with the prefix
+// metadata.name uses, since a resource without a name is named by it. A
+// resource without a generateName is left as it is.
+func transformGenerateName(resource workloadinterface.IMetadata, transformer Transformer) error {
+	obj := resource.GetObject()
+	metadata, ok := obj["metadata"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	generateName, ok := metadata["generateName"].(string)
+	if !ok || generateName == "" {
+		return nil
+	}
+	transformed, err := transformValue(transformer, "res", generateName)
+	if err != nil {
+		return err
+	}
+	metadata["generateName"] = transformed
+	resource.SetObject(obj)
 	return nil
 }
 
