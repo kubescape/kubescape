@@ -530,8 +530,9 @@ type argState struct {
 	curlFirst bool
 	// uncertain is set once a word of the command may stand for other words, as
 	// $OPTS or {x,-d} do, or belongs to a redirection. declared is set once the
-	// script declares a function or an alias, which can give curl another
-	// meaning, and otherClient once the command names a client besides curl.
+	// script may have declared a function or an alias, which can give curl
+	// another meaning, also in code it evaluates or sources and in the scripts
+	// inside it. otherClient is set once the command names a client besides curl.
 	// After any of them curl's flags are not told apart, which masks more.
 	uncertain, declared, otherClient bool
 	// atFlag is set when the next word can be a flag of curl: it is not the
@@ -1101,7 +1102,12 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	}
 
 	s.uncertain = s.uncertain || strings.ContainsAny(word, "$`(){}<>*?[")
-	s.declared = s.declared || word == "function" || word == "alias" || s.started && strings.Contains(word, "(") || strings.Contains(strings.TrimLeft(word, "("), "(")
+	switch word {
+	case "function", "alias", "eval", "source", ".":
+		s.declared = true
+	}
+	// A command such as $INIT can be one of those too.
+	s.declared = s.declared || !s.started && !isAssignment(word) && strings.ContainsAny(word, "$`") || s.started && strings.Contains(word, "(") || strings.Contains(strings.TrimLeft(word, "("), "(")
 	// What follows the -- of kubectl exec is a command of its own, so nothing
 	// named before it, as the container in kubectl exec -c curl, applies there.
 	// Behind a wrapper the command is not known yet, so everything still does.
@@ -1372,9 +1378,21 @@ func (s *argState) nextKubectl(word string) {
 	}
 }
 
-// isCurlFlagGroup reports whether word is a group of curl short options that
-// take no value, such as -s or -sSL.
+// curlLongFlags are common long options of curl that take no value.
+var curlLongFlags = map[string]struct{}{
+	"--compressed": {}, "--create-dirs": {}, "--fail": {},
+	"--fail-with-body": {}, "--globoff": {}, "--head": {}, "--http1.1": {},
+	"--http2": {}, "--include": {}, "--insecure": {}, "--location": {},
+	"--no-progress-meter": {}, "--progress-bar": {}, "--remote-time": {},
+	"--show-error": {}, "--silent": {}, "--verbose": {},
+}
+
+// isCurlFlagGroup reports whether word is a curl option that takes no value,
+// such as --silent, or a group of short ones, such as -s or -sSL.
 func isCurlFlagGroup(word string) bool {
+	if _, ok := curlLongFlags[word]; ok {
+		return true
+	}
 	return len(word) > 1 && word[0] == '-' && strings.Trim(word[1:], curlFlags) == ""
 }
 
@@ -1531,7 +1549,8 @@ func (s *argState) redactScriptArg(word string) string {
 			return redactShellAt(name, s.depth+1) + "=" + redactWordAt(value, s.depth+1)
 		}
 	}
-	return redactShellAt(word, s.depth+1)
+	// A child shell can inherit the functions of the script around it.
+	return redactShellStateAt(word, argState{declared: s.declared || s.uncertain}, s.depth+1)
 }
 
 // redactToolArg masks the password and cookie flags of a few common clients,
@@ -1721,8 +1740,10 @@ func isAssignment(arg string) bool {
 // redactShell masks secrets in a shell script, word by word, so that quoted
 // values with spaces or escaped quotes are masked whole. The script passed to
 // a -c flag, as in sh -c 'TOKEN=x && ./run', is redacted as a script itself.
+//
+// A script inside another, as in $(...), runs with what the outer one declared.
 func redactShellAt(script string, depth int) string {
-	return redactShellStateAt(script, argState{depth: depth}, depth)
+	return redactShellStateAt(script, argState{declared: depth > 0}, depth)
 }
 
 func redactShellStateAt(script string, state argState, depth int) string {

@@ -704,6 +704,8 @@ func TestRedactCommandLine_CurlLookalikes(t *testing.T) {
 		{[]string{"curl", "-so", "-uout:v2", "http://x"}, []string{"curl", "-so", "-uout:v2", "http://x"}},
 		{[]string{"kubectl", "exec", "pod", "--", "curl", "-o", "-sEreport:v2", "http://x"}, []string{"kubectl", "exec", "pod", "--", "curl", "-o", "-sEreport:v2", "http://x"}},
 		{[]string{"curl", "-u", "-busername=team", "http://x"}, []string{"curl", "-u", "-busername=team", "http://x"}},
+		{[]string{"curl", "--silent", "--location", "-o", "-sEreport:v2", "http://x"}, []string{"curl", "--silent", "--location", "-o", "-sEreport:v2", "http://x"}},
+		{[]string{"curl", "--header", "-o", "-ua:" + fake}, []string{"curl", "--header", "-o", "-ua:XXXXXX"}},
 		{[]string{"kubectl", "exec", "-c", "curl", "pod", "--", "curl", "-u", "a:" + fake}, []string{"kubectl", "exec", "-c", "curl", "pod", "--", "curl", "-u", "a:XXXXXX"}},
 		{[]string{"kubectl", "exec", "-c", "curl", "pod", "curl", "-u", "a:" + fake}, []string{"kubectl", "exec", "-c", "curl", "pod", "curl", "-u", "a:XXXXXX"}},
 		{[]string{"kubectl", "exec", "pod", "sudo", "-n", "curl", "-u", "a:" + fake}, []string{"kubectl", "exec", "pod", "sudo", "-n", "curl", "-u", "a:XXXXXX"}},
@@ -759,6 +761,14 @@ func TestRedactShell_CurlNotTheCommand(t *testing.T) {
 		{`curl () { "$@"; }; curl -o -ua:` + fake, `curl () { "$@"; }; curl -o -ua:XXXXXX`},
 		{"function curl\n{ :; }\ncurl -o -ua:" + fake, "function curl\n{ :; }\ncurl -o -ua:XXXXXX"},
 		{"alias curl=tool\ncurl -o -ua:" + fake, "alias curl=tool\ncurl -o -ua:XXXXXX"},
+		// The declaration can be in evaluated or sourced code.
+		{`eval "alias curl='curl -d'"` + "\ncurl -o -ua:" + fake, `eval "alias curl='curl -d'"` + "\ncurl -o -ua:XXXXXX"},
+		{". ./lib.sh; curl -o -ua:" + fake, ". ./lib.sh; curl -o -ua:XXXXXX"},
+		{"$INIT; curl -o -ua:" + fake, "$INIT; curl -o -ua:XXXXXX"},
+		// Scripts inside the script run with what it declared.
+		{`curl () { command curl -d "$@"; }; echo $(curl -o -ua:` + fake + ")", `curl () { command curl -d "$@"; }; echo $(curl -o -ua:XXXXXX)`},
+		{`curl () { command curl -d "$@"; }; echo ` + "`curl -o -ua:" + fake + "`", `curl () { command curl -d "$@"; }; echo ` + "`curl -o -ua:XXXXXX`"},
+		{`curl () { command curl -d "$@"; }; export -f curl; bash -c 'curl -o -ua:` + fake + "'", `curl () { command curl -d "$@"; }; export -f curl; bash -c 'curl -o -ua:XXXXXX'`},
 		// Another client is named without a declaration in the script.
 		{"curl //server/share -W smbclient -E -Ubob%" + fake, "curl //server/share -W smbclient -E -Ubob%XXXXXX"},
 		{"curl -o mysql -p" + fake, "curl -o mysql -pXXXXXX"},
