@@ -10,6 +10,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/pkg/rbacgraph"
 	"github.com/stretchr/testify/require"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -39,10 +40,15 @@ func TestAnalyzeRBACEscalationPaths_IncludesEvidenceBackedEffectiveAccess(t *tes
 	ksServer := newRBACEscalationTestServer(t,
 		unstructuredServiceAccount("prod", "api"),
 		unstructuredRole("prod", "pod-reader", unstructuredPolicyRule([]string{""}, []string{"pods"}, []string{"get", "list"}, nil)),
-		unstructuredClusterRole("ns-edit", unstructuredPolicyRule([]string{"*"}, []string{"*"}, []string{"*"}, nil)),
+		unstructuredClusterRole("ns-mixed",
+			unstructuredPolicyRule([]string{"apps"}, []string{"deployments"}, []string{"get"}, nil),
+			unstructuredPolicyRule([]string{""}, []string{"nodes"}, []string{"list"}, nil),
+			map[string]any{"verbs": []any{"get"}, "nonResourceURLs": []any{"/metrics"}},
+			unstructuredPolicyRule([]string{"example.com"}, []string{"widgets"}, []string{"get"}, nil),
+		),
 		unstructuredClusterRole("auth-reader", unstructuredPolicyRule([]string{""}, []string{"configmaps"}, []string{"get"}, nil)),
 		unstructuredRoleBindingWithSubjects("prod", "rb-pods", "Role", "pod-reader", map[string]any{"kind": "ServiceAccount", "namespace": "prod", "name": "api"}),
-		unstructuredRoleBindingWithSubjects("prod", "rb-edit", "ClusterRole", "ns-edit", map[string]any{"kind": "ServiceAccount", "namespace": "prod", "name": "api"}),
+		unstructuredRoleBindingWithSubjects("prod", "rb-mixed", "ClusterRole", "ns-mixed", map[string]any{"kind": "ServiceAccount", "namespace": "prod", "name": "api"}),
 		unstructuredRoleBindingWithSubjects("prod", "rb-missing", "Role", "deleted-role", map[string]any{"kind": "ServiceAccount", "namespace": "prod", "name": "api"}),
 		func() *unstructured.Unstructured {
 			crb := unstructuredClusterRoleBinding("crb-auth", "auth-reader", "", "")
@@ -68,7 +74,16 @@ func TestAnalyzeRBACEscalationPaths_IncludesEvidenceBackedEffectiveAccess(t *tes
 	require.Equal(t, float64(4), ea["returned_grants"])
 	require.Equal(t, false, ea["grants_truncated"])
 	require.Equal(t, float64(1), ea["unresolved_count"])
+	require.Equal(t, false, ea["evaluation_truncated"])
+	require.Equal(t, false, ea["output_truncated"])
+
+	// Effective permissions: only pods (prod), apps/deployments (prod), configmaps (cluster-wide).
 	require.Equal(t, float64(3), ea["total_permissions"])
+	require.Equal(t, float64(3), ea["returned_permissions"])
+	// Cluster-scoped nodes & nonResourceURL /metrics under RoleBinding are separated as inapplicable.
+	require.Equal(t, float64(2), ea["returned_inapplicable_permissions"])
+	// CRD example.com/widgets under RoleBinding is separated as unknown.
+	require.Equal(t, float64(1), ea["returned_unknown_permissions"])
 
 	grants := ea["grants"].([]any)
 	byBinding := map[string]map[string]any{}
@@ -78,20 +93,17 @@ func TestAnalyzeRBACEscalationPaths_IncludesEvidenceBackedEffectiveAccess(t *tes
 		byBinding[b["name"].(string)] = g
 	}
 
-	// RoleBinding -> ClusterRole stays namespace-scoped.
-	editGrant := byBinding["rb-edit"]
-	require.Equal(t, "namespace", editGrant["scope_kind"])
-	require.Equal(t, "prod", editGrant["scope"])
-	require.Equal(t, "direct", editGrant["grant_source"])
-	require.Equal(t, true, editGrant["resolved"])
+	mixedGrant := byBinding["rb-mixed"]
+	require.Equal(t, "namespace", mixedGrant["scope_kind"])
+	require.Equal(t, "prod", mixedGrant["scope"])
+	require.Equal(t, "mixed", mixedGrant["applicability"])
+	require.Equal(t, true, mixedGrant["resolved"])
 
-	// Unresolved role ref is surfaced without fabricated permissions.
 	missingGrant := byBinding["rb-missing"]
 	require.Equal(t, false, missingGrant["resolved"])
 	require.Equal(t, "unresolved", missingGrant["resolution_status"])
 	require.Empty(t, missingGrant["rules"])
 
-	// Implicit group grant is distinguished from direct grants.
 	authGrant := byBinding["crb-auth"]
 	require.Equal(t, "cluster", authGrant["scope_kind"])
 	require.Equal(t, "cluster-wide", authGrant["scope"])
@@ -100,7 +112,72 @@ func TestAnalyzeRBACEscalationPaths_IncludesEvidenceBackedEffectiveAccess(t *tes
 	require.Equal(t, true, matched["implicit_group"])
 }
 
-func TestBuildEffectiveAccessSummary_TruncatesLargeResults(t *testing.T) {
+func TestAnalyzeRBACEscalationPaths_BoundsWideRoleAndRepeatedBindings(t *testing.T) {
+	names := make([]string, 10000)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%05d", i)
+	}
+	objs := []runtime.Object{
+		unstructuredClusterRole("wide", unstructuredPolicyRule([]string{""}, []string{"secrets"}, []string{"get"}, names)),
+	}
+	for i := 0; i < 100; i++ {
+		crb := unstructuredClusterRoleBinding(fmt.Sprintf("crb-%03d", i), "wide", "", "")
+		crb.Object["subjects"] = []any{map[string]any{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "alice"}}
+		objs = append(objs, crb)
+	}
+	ksServer := newRBACEscalationTestServer(t, objs...)
+
+	result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_rbac_escalation_paths", map[string]any{
+		"subject_kind": "User",
+		"name":         "alice",
+	}))
+	require.False(t, result.IsError)
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &parsed))
+	ea := parsed["effective_access"].(map[string]any)
+	require.Equal(t, true, ea["evaluation_truncated"])
+	require.NotContains(t, ea, "total_grants", "exact totals must be omitted when evaluation truncated")
+	require.NotContains(t, ea, "total_permissions", "exact totals must be omitted when evaluation truncated")
+	trunc := ea["truncation"].(map[string]any)
+	require.Equal(t, true, trunc["truncated"])
+	require.Contains(t, trunc["reasons"], "max_values_per_field")
+	require.Contains(t, trunc["reasons"], "max_total_values")
+
+	// Verify total nested rule strings across the entire serialized payload are strictly bounded.
+	totalVals := countSummaryRuleValues(ea)
+	require.LessOrEqual(t, totalVals, maxEffectiveAccessTotalValues)
+}
+
+func countSummaryRuleValues(ea map[string]any) int {
+	countRule := func(r map[string]any) int {
+		n := 0
+		for _, k := range []string{"api_groups", "resources", "resource_names", "verbs", "non_resource_urls"} {
+			if vals, ok := r[k].([]any); ok {
+				n += len(vals)
+			}
+		}
+		return n
+	}
+	total := 0
+	for _, g := range ea["grants"].([]any) {
+		for _, r := range g.(map[string]any)["rules"].([]any) {
+			total += countRule(r.(map[string]any))
+		}
+	}
+	for _, bucket := range []string{"permissions", "inapplicable_permissions", "unknown_permissions"} {
+		for _, p := range ea[bucket].([]any) {
+			total += countRule(p.(map[string]any)["rule"].(map[string]any))
+		}
+	}
+	return total
+}
+
+func TestBuildEffectiveAccessSummary_TruncatesOutputAndNestedValues(t *testing.T) {
+	wideNames := make([]string, maxEffectiveAccessValuesPerField+100)
+	for i := range wideNames {
+		wideNames[i] = fmt.Sprintf("n-%04d", i)
+	}
 	var res rbacgraph.EffectiveAccessResult
 	res.Subject = rbacgraph.Subject{Kind: rbacgraph.KindUser, Name: "alice"}
 	for i := 0; i < maxEffectiveAccessGrants+5; i++ {
@@ -111,6 +188,9 @@ func TestBuildEffectiveAccessSummary_TruncatesLargeResults(t *testing.T) {
 			GrantSource:      rbacgraph.GrantSourceDirect,
 			Resolved:         true,
 			ResolutionStatus: rbacgraph.ResolutionResolved,
+			Rules: []rbacv1.PolicyRule{{
+				APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}, ResourceNames: wideNames,
+			}},
 		})
 	}
 	var ev []rbacgraph.PermissionEvidence
@@ -123,23 +203,27 @@ func TestBuildEffectiveAccessSummary_TruncatesLargeResults(t *testing.T) {
 	}
 	for i := 0; i < maxEffectiveAccessPermissions+4; i++ {
 		res.Permissions = append(res.Permissions, rbacgraph.EffectivePermission{
-			ScopeKind:   rbacgraph.ScopeCluster,
-			GrantSource: rbacgraph.GrantSourceDirect,
-			Evidence:    ev,
+			ScopeKind:     rbacgraph.ScopeCluster,
+			Applicability: rbacgraph.ApplicabilityApplicable,
+			GrantSource:   rbacgraph.GrantSourceDirect,
+			Evidence:      ev,
 		})
 	}
 
 	summary := buildEffectiveAccessSummary(res)
-	require.Equal(t, maxEffectiveAccessGrants+5, summary["total_grants"])
+	require.Equal(t, true, summary["output_truncated"])
 	require.Equal(t, maxEffectiveAccessGrants, summary["returned_grants"])
 	require.Equal(t, true, summary["grants_truncated"])
-	require.Equal(t, maxEffectiveAccessPermissions+4, summary["total_permissions"])
 	require.Equal(t, maxEffectiveAccessPermissions, summary["returned_permissions"])
 	require.Equal(t, true, summary["permissions_truncated"])
 
+	firstGrant := summary["grants"].([]map[string]any)[0]
+	firstRule := firstGrant["rules"].([]map[string]any)[0]
+	require.Equal(t, true, firstRule["values_truncated"])
+	require.Len(t, firstRule["resource_names"].([]string), maxEffectiveAccessValuesPerField)
+
 	firstPerm := summary["permissions"].([]map[string]any)[0]
 	require.Equal(t, true, firstPerm["evidence_truncated"])
-	require.Equal(t, maxEffectiveAccessEvidence+3, firstPerm["total_evidence"])
 	require.Len(t, firstPerm["evidence"].([]map[string]any), maxEffectiveAccessEvidence)
 }
 
@@ -152,7 +236,6 @@ func TestAnalyzeRBACEscalationPaths_InvalidAndForbiddenRequestsDoNotLeakData(t *
 		return true, nil, apierrors.NewForbidden(roleGVR.GroupResource(), "", errors.New("denied"))
 	})
 
-	// Invalid request must fail before touching Kubernetes API.
 	invalid := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_rbac_escalation_paths", map[string]any{
 		"subject_kind": "ServiceAccount",
 		"name":         "api",
@@ -160,7 +243,6 @@ func TestAnalyzeRBACEscalationPaths_InvalidAndForbiddenRequestsDoNotLeakData(t *
 	require.True(t, invalid.IsError)
 	require.Equal(t, int32(0), listCalls.Load(), "invalid request must not trigger cluster queries")
 
-	// Forbidden cluster read must return RBAC_DENIED without effective_access payload.
 	denied := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_rbac_escalation_paths", map[string]any{
 		"subject_kind": "ServiceAccount",
 		"namespace":    "prod",

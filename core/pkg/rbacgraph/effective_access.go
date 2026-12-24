@@ -2,11 +2,14 @@ package rbacgraph
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/authentication/serviceaccount"
 	"k8s.io/apiserver/pkg/authentication/user"
 )
@@ -22,6 +25,71 @@ const (
 	// treated as cluster-wide access.
 	ScopeUnknown ScopeKind = "unknown"
 )
+
+// Applicability describes whether a resolved policy rule can actually authorize
+// requests at the binding's scope.
+type Applicability string
+
+const (
+	ApplicabilityApplicable   Applicability = "applicable"
+	ApplicabilityInapplicable Applicability = "inapplicable"
+	ApplicabilityUnknown      Applicability = "unknown"
+	// ApplicabilityMixed is used only on EffectiveAccessGrant summaries when a
+	// single binding resolves rules falling into more than one applicability
+	// category. Individual EffectivePermission entries are never mixed.
+	ApplicabilityMixed Applicability = "mixed"
+)
+
+// ResourceScope identifies whether a Kubernetes (apiGroup, resource) pair is
+// namespace-scoped, cluster-scoped, or unknown (e.g. CRDs, wildcards, or
+// unavailable discovery metadata).
+type ResourceScope int
+
+const (
+	ResourceScopeUnknown ResourceScope = iota
+	ResourceScopeNamespaced
+	ResourceScopeCluster
+)
+
+// ResourceScopeResolver reports the API scope of a (apiGroup, resource) pair.
+// Subresources (e.g. pods/log) inherit the scope of their parent resource.
+type ResourceScopeResolver func(apiGroup, resource string) ResourceScope
+
+// DefaultResourceScopeResolver resolves built-in Kubernetes resource scopes
+// using k8s-interface's discovery table (populated from the live cluster when
+// initialized, or its built-in table otherwise). Wildcards, unknown CRDs, and
+// unrecognized (group, resource) pairs return ResourceScopeUnknown.
+func DefaultResourceScopeResolver(apiGroup, resource string) ResourceScope {
+	base, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(resource)), "/")
+	if base == "" || base == "*" || apiGroup == "*" {
+		return ResourceScopeUnknown
+	}
+	gvs, ok := k8sinterface.GetResourceFromGroupMapping(base)
+	if !ok || len(gvs) == 0 {
+		return ResourceScopeUnknown
+	}
+	var sawNamespaced, sawCluster bool
+	for _, gv := range gvs {
+		group, version, found := strings.Cut(gv, "/")
+		if !found || group != apiGroup {
+			continue
+		}
+		gvr := schema.GroupVersionResource{Group: group, Version: version, Resource: base}
+		if k8sinterface.IsNamespaceScope(&gvr) {
+			sawNamespaced = true
+		} else {
+			sawCluster = true
+		}
+	}
+	switch {
+	case sawNamespaced && !sawCluster:
+		return ResourceScopeNamespaced
+	case sawCluster && !sawNamespaced:
+		return ResourceScopeCluster
+	default:
+		return ResourceScopeUnknown
+	}
+}
 
 // GrantSource describes whether a binding matched the queried identity
 // directly or only through a Kubernetes implicit Group subject.
@@ -43,6 +111,95 @@ const (
 	ResolutionMissingNamespace ResolutionStatus = "missing-namespace"
 )
 
+// TruncationReason identifies why EffectiveAccess evaluation or output stopped
+// early.
+type TruncationReason string
+
+const (
+	TruncationReasonBindingsExamined TruncationReason = "max_bindings_examined"
+	TruncationReasonGrants           TruncationReason = "max_grants"
+	TruncationReasonRulesExamined    TruncationReason = "max_rules_examined"
+	TruncationReasonPermissions      TruncationReason = "max_permissions"
+	TruncationReasonEvidence         TruncationReason = "max_evidence"
+	TruncationReasonValuesPerField   TruncationReason = "max_values_per_field"
+	TruncationReasonTotalValues      TruncationReason = "max_total_values"
+	TruncationReasonContextCanceled  TruncationReason = "context_canceled"
+)
+
+// TruncationInfo records whether evaluation hit a budget or cancellation limit
+// and which limits fired. A truncated result must never be read as complete
+// or as proof that a subject lacks permissions.
+type TruncationInfo struct {
+	Truncated bool               `json:"truncated"`
+	Reasons   []TruncationReason `json:"reasons,omitempty"`
+}
+
+func (t *TruncationInfo) mark(reason TruncationReason) {
+	t.Truncated = true
+	if !slices.Contains(t.Reasons, reason) {
+		t.Reasons = append(t.Reasons, reason)
+	}
+}
+
+// EvaluationBudget bounds both computation and retained output during
+// EffectiveAccess evaluation. Any field <= 0 falls back to
+// DefaultEvaluationBudget so zero-value structs cannot bypass bounds.
+type EvaluationBudget struct {
+	MaxBindingsExamined int
+	MaxGrants           int
+	MaxRulesExamined    int
+	MaxPermissions      int // shared across applicable, inapplicable, and unknown buckets
+	MaxEvidence         int // per deduplicated permission entry
+	MaxValuesPerField   int // per PolicyRule string slice
+	MaxTotalValues      int // total nested rule string values across grants and permissions
+}
+
+// DefaultEvaluationBudget returns the repository's bounded defaults for
+// single-subject effective-access analysis.
+func DefaultEvaluationBudget() EvaluationBudget {
+	return EvaluationBudget{
+		MaxBindingsExamined: 1000,
+		MaxGrants:           100,
+		MaxRulesExamined:    1000,
+		MaxPermissions:      100,
+		MaxEvidence:         20,
+		MaxValuesPerField:   64,
+		MaxTotalValues:      2000,
+	}
+}
+
+func normalizeBudget(b EvaluationBudget) EvaluationBudget {
+	def := DefaultEvaluationBudget()
+	if b.MaxBindingsExamined <= 0 {
+		b.MaxBindingsExamined = def.MaxBindingsExamined
+	}
+	if b.MaxGrants <= 0 {
+		b.MaxGrants = def.MaxGrants
+	}
+	if b.MaxRulesExamined <= 0 {
+		b.MaxRulesExamined = def.MaxRulesExamined
+	}
+	if b.MaxPermissions <= 0 {
+		b.MaxPermissions = def.MaxPermissions
+	}
+	if b.MaxEvidence <= 0 {
+		b.MaxEvidence = def.MaxEvidence
+	}
+	if b.MaxValuesPerField <= 0 {
+		b.MaxValuesPerField = def.MaxValuesPerField
+	}
+	if b.MaxTotalValues <= 0 {
+		b.MaxTotalValues = def.MaxTotalValues
+	}
+	return b
+}
+
+// EffectiveAccessOptions configures EffectiveAccessWithOptions.
+type EffectiveAccessOptions struct {
+	Budget        EvaluationBudget
+	ResourceScope ResourceScopeResolver
+}
+
 // ObjectRef identifies a Kubernetes RBAC source object as evidence.
 type ObjectRef struct {
 	APIVersion string `json:"api_version,omitempty"`
@@ -62,18 +219,26 @@ type MatchedSubject struct {
 	ImplicitGroup      bool   `json:"implicit_group,omitempty"`
 }
 
-// EffectiveAccessGrant represents one binding-level link in the chain:
+// EffectiveAccessGrant represents one binding-level link of raw provenance:
 // Subject -> Binding -> Role -> Scope -> Rules.
+//
+// Rules holds the bounded, canonical rules resolved from the referenced role.
+// Check Applicability (and EffectiveAccessResult.Permissions vs
+// InapplicablePermissions vs UnknownPermissions) to determine which rules can
+// actually be exercised at the binding's scope.
 type EffectiveAccessGrant struct {
-	Binding          ObjectRef           `json:"binding"`
-	RoleRef          RoleTarget          `json:"role_ref"`
-	ScopeKind        ScopeKind           `json:"scope_kind"`
-	Scope            string              `json:"scope,omitempty"`
-	GrantSource      GrantSource         `json:"grant_source"`
-	MatchedSubjects  []MatchedSubject    `json:"matched_subjects"`
-	Resolved         bool                `json:"resolved"`
-	ResolutionStatus ResolutionStatus    `json:"resolution_status"`
-	Rules            []rbacv1.PolicyRule `json:"rules,omitempty"`
+	Binding             ObjectRef           `json:"binding"`
+	RoleRef             RoleTarget          `json:"role_ref"`
+	ScopeKind           ScopeKind           `json:"scope_kind"`
+	Scope               string              `json:"scope,omitempty"`
+	GrantSource         GrantSource         `json:"grant_source"`
+	MatchedSubjects     []MatchedSubject    `json:"matched_subjects"`
+	Resolved            bool                `json:"resolved"`
+	ResolutionStatus    ResolutionStatus    `json:"resolution_status"`
+	Applicability       Applicability       `json:"applicability,omitempty"`
+	Rules               []rbacv1.PolicyRule `json:"rules,omitempty"`
+	RulesTruncated      bool                `json:"rules_truncated,omitempty"`
+	TruncatedRuleFields []string            `json:"truncated_rule_fields,omitempty"`
 }
 
 // PermissionEvidence identifies a binding and referenced role supporting an
@@ -84,32 +249,52 @@ type PermissionEvidence struct {
 	GrantSource GrantSource `json:"grant_source"`
 }
 
-// EffectivePermission is a deduplicated permission granted at a specific scope,
-// together with all collected binding->role evidence backing it.
+// EffectivePermission is a deduplicated permission entry at a specific scope
+// with an explicit Applicability classification and supporting binding->role
+// evidence.
 //
 // Per Kubernetes RBAC semantics, "*" is a wildcard in APIGroups and Verbs, and
 // "*" or "*/<subresource>" is a wildcard in Resources. ResourceNames has no
 // wildcard: ["*"] matches only an object literally named "*".
+// When TruncatedFields is non-empty, wildcard flags reflect only the retained
+// rule values.
 type EffectivePermission struct {
 	ScopeKind         ScopeKind            `json:"scope_kind"`
 	Scope             string               `json:"scope,omitempty"`
+	Applicability     Applicability        `json:"applicability"`
 	Rule              rbacv1.PolicyRule    `json:"rule"`
+	TruncatedFields   []string             `json:"truncated_fields,omitempty"`
 	WildcardAPIGroups bool                 `json:"wildcard_api_groups,omitempty"`
 	WildcardResources bool                 `json:"wildcard_resources,omitempty"`
 	WildcardVerbs     bool                 `json:"wildcard_verbs,omitempty"`
 	GrantSource       GrantSource          `json:"grant_source"`
 	Evidence          []PermissionEvidence `json:"evidence"`
+	EvidenceTruncated bool                 `json:"evidence_truncated,omitempty"`
 }
 
 // EffectiveAccessResult reports the direct, evidence-backed RBAC access of a
-// single Subject from the collected cluster snapshot. It does not perform
-// escalation closure (use AnalyzeEscalation for multi-hop paths) and does not
-// infer external identity-provider or employee-directory relationships.
+// single Subject from the collected cluster snapshot.
+//
+// Permissions contains ONLY rules demonstrably applicable at the binding's
+// scope. Cluster-scoped resource rules and non-resource URL rules referenced by
+// a RoleBinding are separated into InapplicablePermissions; wildcard, CRD, and
+// otherwise unresolvable-scope rules under a RoleBinding are separated into
+// UnknownPermissions.
+//
+// It does not perform escalation closure (use AnalyzeEscalation for multi-hop
+// paths) and does not infer external identity-provider or employee-directory
+// relationships.
 type EffectiveAccessResult struct {
-	Subject         Subject                `json:"subject"`
-	Grants          []EffectiveAccessGrant `json:"grants"`
-	Permissions     []EffectivePermission  `json:"permissions"`
-	UnresolvedCount int                    `json:"unresolved_count"`
+	Subject                 Subject                `json:"subject"`
+	Grants                  []EffectiveAccessGrant `json:"grants"`
+	Permissions             []EffectivePermission  `json:"permissions"`
+	InapplicablePermissions []EffectivePermission  `json:"inapplicable_permissions,omitempty"`
+	UnknownPermissions      []EffectivePermission  `json:"unknown_permissions,omitempty"`
+	UnresolvedCount         int                    `json:"unresolved_count"`
+	BindingsExamined        int                    `json:"bindings_examined"`
+	RulesExamined           int                    `json:"rules_examined"`
+	TotalValues             int                    `json:"total_values"`
+	Truncation              TruncationInfo         `json:"truncation"`
 }
 
 // matchBindingSubject reports whether a single binding Subject entry matches
@@ -182,196 +367,659 @@ func isValidSubject(s Subject) bool {
 	}
 }
 
-// EffectiveAccess computes the direct, evidence-backed RBAC access chain for
-// subject in a single pass over the indexed bindings. It never mutates the
-// Index or input objects, so concurrent calls on the same Index are safe.
-//
-// RoleBinding references to a ClusterRole preserve the RoleBinding's namespace
-// scope (never elevated to cluster scope). Missing or invalid role references
-// are preserved as unresolved grants with no synthesized rules.
+type boundedRule struct {
+	rule            rbacv1.PolicyRule
+	truncatedFields []string
+	valueCount      int
+}
+
+type scopedRuleChunk struct {
+	applicability   Applicability
+	rule            rbacv1.PolicyRule
+	truncatedFields []string
+	valueCount      int
+}
+
+type roleScopeKey struct {
+	roleRef   RoleTarget
+	scopeKind ScopeKind
+	scope     string
+}
+
+type expandedRuleRef struct {
+	applicability Applicability
+	pos           int
+}
+
+type permEntry struct {
+	key  string
+	perm EffectivePermission
+}
+
+type groupResourceKey struct {
+	group    string
+	resource string
+}
+
+// EffectiveAccess computes the bounded, scope-aware, evidence-backed RBAC
+// access for subject using DefaultEvaluationBudget and
+// DefaultResourceScopeResolver.
 func (idx *Index) EffectiveAccess(subject Subject) EffectiveAccessResult {
+	return idx.EffectiveAccessWithOptions(context.Background(), subject, EffectiveAccessOptions{})
+}
+
+// EffectiveAccessWithOptions computes the direct, scope-aware, evidence-backed
+// RBAC access chain for subject while enforcing opts.Budget during traversal
+// and expansion (not only at serialization) and honoring ctx cancellation.
+//
+// It uses the Index's subject-indexed binding maps rather than scanning every
+// binding in the cluster, caches canonicalized roles per call, and caches
+// expanded permission positions per (RoleRef, ScopeKind, Scope) so repeated
+// bindings append evidence without re-encoding wide rule keys.
+//
+// It never mutates the Index or input objects, so concurrent calls on the same
+// Index are safe.
+func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subject, opts EffectiveAccessOptions) EffectiveAccessResult {
 	res := EffectiveAccessResult{Subject: subject}
 	if idx == nil || !isValidSubject(subject) {
 		return res
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	budget := normalizeBudget(opts.Budget)
+	resolver := opts.ResourceScope
+	if resolver == nil {
+		resolver = DefaultResourceScopeResolver
+	}
+
+	// Per-call caches isolate all mutable state to this request.
+	scopeCache := make(map[groupResourceKey]ResourceScope)
+	resolveScope := func(apiGroup, resource string) ResourceScope {
+		k := groupResourceKey{group: apiGroup, resource: resource}
+		if s, ok := scopeCache[k]; ok {
+			return s
+		}
+		s := resolver(apiGroup, resource)
+		scopeCache[k] = s
+		return s
+	}
 
 	seenBindings := make(map[ObjectRef]bool)
-	canonicalByRole := make(map[RoleTarget][]rbacv1.PolicyRule)
-	permIndex := make(map[string]int)
-	type permEntry struct {
-		key  string
-		perm EffectivePermission
-	}
-	var perms []permEntry
+	canonicalByRole := make(map[RoleTarget]canonicalRole)
 	var keyBuf strings.Builder
 
-	canonicalRulesFor := func(target RoleTarget, rules []rbacv1.PolicyRule) []rbacv1.PolicyRule {
+	type pendingGrant struct {
+		grant EffectiveAccessGrant
+		rules []boundedRule // resolved, bounded canonical rules (pre-total-value gating)
+	}
+	var grants []pendingGrant
+
+	subjectKeys := directBindingSubjectKeys(subject)
+	stopTraversal := false
+
+	checkCanceled := func() bool {
+		if ctx.Err() != nil {
+			res.Truncation.mark(TruncationReasonContextCanceled)
+			stopTraversal = true
+			return true
+		}
+		return false
+	}
+
+	canonicalRulesFor := func(target RoleTarget, rules []rbacv1.PolicyRule) canonicalRole {
 		if len(rules) == 0 {
-			return nil
+			return canonicalRole{}
 		}
 		if cached, ok := canonicalByRole[target]; ok {
 			return cached
 		}
-		canon := canonicalizeRulesWithBuf(rules, &keyBuf)
-		canonicalByRole[target] = canon
-		return canon
+		remainingRules := budget.MaxRulesExamined - res.RulesExamined
+		if remainingRules <= 0 {
+			res.Truncation.mark(TruncationReasonRulesExamined)
+			return canonicalRole{truncated: true}
+		}
+		cr := canonicalizeRulesBounded(rules, remainingRules, budget.MaxValuesPerField, &keyBuf)
+		res.RulesExamined += cr.examined
+		if cr.truncated {
+			res.Truncation.mark(TruncationReasonRulesExamined)
+		}
+		if cr.valuesTruncated {
+			res.Truncation.mark(TruncationReasonValuesPerField)
+		}
+		canonicalByRole[target] = cr
+		return cr
 	}
 
-	addGrant := func(grant EffectiveAccessGrant) {
-		key := ObjectRef{Kind: grant.Binding.Kind, Namespace: grant.Binding.Namespace, Name: grant.Binding.Name}
-		if seenBindings[key] {
+	visitGrant := func(grant EffectiveAccessGrant, resolvedRules []rbacv1.PolicyRule, roleTarget RoleTarget, validForLookup bool) {
+		if len(grants) >= budget.MaxGrants {
+			res.Truncation.mark(TruncationReasonGrants)
+			stopTraversal = true
 			return
 		}
-		seenBindings[key] = true
-		if !grant.Resolved {
+		pg := pendingGrant{grant: grant}
+		if validForLookup && grant.Resolved && len(resolvedRules) > 0 {
+			cr := canonicalRulesFor(roleTarget, resolvedRules)
+			pg.rules = cr.rules
+			pg.grant.RulesTruncated = cr.truncated
+			if len(cr.truncatedFields) > 0 {
+				pg.grant.TruncatedRuleFields = cr.truncatedFields
+			}
+		}
+		if !pg.grant.Resolved {
 			res.UnresolvedCount++
 		}
-		res.Grants = append(res.Grants, grant)
+		grants = append(grants, pg)
 	}
 
-	for _, crb := range idx.clusterRoleBindings {
-		matched, source := matchSubjects(crb.Subjects, "", subject)
-		if len(matched) == 0 {
-			continue
+	for _, subjectKey := range subjectKeys {
+		if stopTraversal || checkCanceled() {
+			break
 		}
-		bindingRef := bindingObjectRef(crb.APIVersion, "ClusterRoleBinding", "", crb.Name)
-		roleRef := RoleTarget{Kind: crb.RoleRef.Kind, Name: crb.RoleRef.Name}
-		grant := EffectiveAccessGrant{
-			Binding:         bindingRef,
-			RoleRef:         roleRef,
-			ScopeKind:       ScopeCluster,
-			GrantSource:     source,
-			MatchedSubjects: matched,
-		}
-		if crb.RoleRef.Kind != "ClusterRole" || crb.RoleRef.Name == "" || (crb.RoleRef.APIGroup != "" && crb.RoleRef.APIGroup != rbacv1.GroupName) {
-			grant.ResolutionStatus = ResolutionInvalidRoleRef
-			addGrant(grant)
-			continue
-		}
-		cr, ok := idx.clusterRoles[crb.RoleRef.Name]
-		if !ok {
-			grant.ResolutionStatus = ResolutionUnresolved
-			addGrant(grant)
-			continue
-		}
-		grant.Resolved = true
-		grant.ResolutionStatus = ResolutionResolved
-		grant.Rules = canonicalRulesFor(roleRef, cr.Rules)
-		addGrant(grant)
-	}
+		for _, crb := range idx.clusterRoleBindingsBySubject[subjectKey] {
+			if checkCanceled() {
+				break
+			}
+			if res.BindingsExamined >= budget.MaxBindingsExamined {
+				res.Truncation.mark(TruncationReasonBindingsExamined)
+				stopTraversal = true
+				break
+			}
+			res.BindingsExamined++
+			bindingRef := bindingObjectRef(crb.APIVersion, "ClusterRoleBinding", "", crb.Name)
+			dedupKey := ObjectRef{Kind: bindingRef.Kind, Namespace: bindingRef.Namespace, Name: bindingRef.Name}
+			if seenBindings[dedupKey] {
+				continue
+			}
+			seenBindings[dedupKey] = true
 
-	for _, rb := range idx.roleBindings {
-		matched, source := matchSubjects(rb.Subjects, rb.Namespace, subject)
-		if len(matched) == 0 {
-			continue
-		}
-		bindingRef := bindingObjectRef(rb.APIVersion, "RoleBinding", rb.Namespace, rb.Name)
-		roleRef := RoleTarget{Kind: rb.RoleRef.Kind, Name: rb.RoleRef.Name}
-		if rb.RoleRef.Kind == "Role" {
-			roleRef.Namespace = rb.Namespace
-		}
-		grant := EffectiveAccessGrant{
-			Binding:         bindingRef,
-			RoleRef:         roleRef,
-			ScopeKind:       ScopeNamespace,
-			Scope:           rb.Namespace,
-			GrantSource:     source,
-			MatchedSubjects: matched,
-		}
-		if rb.Namespace == "" {
-			// Never treat a namespace-less RoleBinding as cluster-wide.
-			grant.ScopeKind = ScopeUnknown
-			grant.ResolutionStatus = ResolutionMissingNamespace
-			addGrant(grant)
-			continue
-		}
-		if rb.RoleRef.Name == "" || (rb.RoleRef.APIGroup != "" && rb.RoleRef.APIGroup != rbacv1.GroupName) {
-			grant.ResolutionStatus = ResolutionInvalidRoleRef
-			addGrant(grant)
-			continue
-		}
-		switch rb.RoleRef.Kind {
-		case "Role":
-			r, ok := idx.roles[roleKey(rb.Namespace, rb.RoleRef.Name)]
+			matched, source := matchSubjects(crb.Subjects, "", subject)
+			if len(matched) == 0 {
+				continue
+			}
+			roleRef := RoleTarget{Kind: crb.RoleRef.Kind, Name: crb.RoleRef.Name}
+			grant := EffectiveAccessGrant{
+				Binding:         bindingRef,
+				RoleRef:         roleRef,
+				ScopeKind:       ScopeCluster,
+				GrantSource:     source,
+				MatchedSubjects: matched,
+			}
+			if crb.RoleRef.Kind != "ClusterRole" || crb.RoleRef.Name == "" || (crb.RoleRef.APIGroup != "" && crb.RoleRef.APIGroup != rbacv1.GroupName) {
+				grant.ResolutionStatus = ResolutionInvalidRoleRef
+				visitGrant(grant, nil, roleRef, false)
+				continue
+			}
+			cr, ok := idx.clusterRoles[crb.RoleRef.Name]
 			if !ok {
 				grant.ResolutionStatus = ResolutionUnresolved
-				addGrant(grant)
+				visitGrant(grant, nil, roleRef, false)
 				continue
 			}
 			grant.Resolved = true
 			grant.ResolutionStatus = ResolutionResolved
-			grant.Rules = canonicalRulesFor(roleRef, r.Rules)
-		case "ClusterRole":
-			cr, ok := idx.clusterRoles[rb.RoleRef.Name]
-			if !ok {
-				grant.ResolutionStatus = ResolutionUnresolved
-				addGrant(grant)
-				continue
+			visitGrant(grant, cr.Rules, roleRef, true)
+			if stopTraversal {
+				break
 			}
-			grant.Resolved = true
-			grant.ResolutionStatus = ResolutionResolved
-			// Scope stays rb.Namespace (RoleBinding->ClusterRole is namespace-confined).
-			grant.Rules = canonicalRulesFor(roleRef, cr.Rules)
-		default:
-			grant.ResolutionStatus = ResolutionInvalidRoleRef
 		}
-		addGrant(grant)
 	}
 
-	// Sort grants deterministically before building Permissions so evidence
+	for _, subjectKey := range subjectKeys {
+		if stopTraversal || checkCanceled() {
+			break
+		}
+		for _, rb := range idx.roleBindingsBySubject[subjectKey] {
+			if checkCanceled() {
+				break
+			}
+			if res.BindingsExamined >= budget.MaxBindingsExamined {
+				res.Truncation.mark(TruncationReasonBindingsExamined)
+				stopTraversal = true
+				break
+			}
+			res.BindingsExamined++
+			bindingRef := bindingObjectRef(rb.APIVersion, "RoleBinding", rb.Namespace, rb.Name)
+			dedupKey := ObjectRef{Kind: bindingRef.Kind, Namespace: bindingRef.Namespace, Name: bindingRef.Name}
+			if seenBindings[dedupKey] {
+				continue
+			}
+			seenBindings[dedupKey] = true
+
+			matched, source := matchSubjects(rb.Subjects, rb.Namespace, subject)
+			if len(matched) == 0 {
+				continue
+			}
+			roleRef := RoleTarget{Kind: rb.RoleRef.Kind, Name: rb.RoleRef.Name}
+			if rb.RoleRef.Kind == "Role" {
+				roleRef.Namespace = rb.Namespace
+			}
+			grant := EffectiveAccessGrant{
+				Binding:         bindingRef,
+				RoleRef:         roleRef,
+				ScopeKind:       ScopeNamespace,
+				Scope:           rb.Namespace,
+				GrantSource:     source,
+				MatchedSubjects: matched,
+			}
+			if rb.Namespace == "" {
+				// Never treat a namespace-less RoleBinding as cluster-wide.
+				grant.ScopeKind = ScopeUnknown
+				grant.ResolutionStatus = ResolutionMissingNamespace
+				visitGrant(grant, nil, roleRef, false)
+				continue
+			}
+			if rb.RoleRef.Name == "" || (rb.RoleRef.APIGroup != "" && rb.RoleRef.APIGroup != rbacv1.GroupName) {
+				grant.ResolutionStatus = ResolutionInvalidRoleRef
+				visitGrant(grant, nil, roleRef, false)
+				continue
+			}
+			switch rb.RoleRef.Kind {
+			case "Role":
+				r, ok := idx.roles[roleKey(rb.Namespace, rb.RoleRef.Name)]
+				if !ok {
+					grant.ResolutionStatus = ResolutionUnresolved
+					visitGrant(grant, nil, roleRef, false)
+					continue
+				}
+				grant.Resolved = true
+				grant.ResolutionStatus = ResolutionResolved
+				visitGrant(grant, r.Rules, roleRef, true)
+			case "ClusterRole":
+				cr, ok := idx.clusterRoles[rb.RoleRef.Name]
+				if !ok {
+					grant.ResolutionStatus = ResolutionUnresolved
+					visitGrant(grant, nil, roleRef, false)
+					continue
+				}
+				grant.Resolved = true
+				grant.ResolutionStatus = ResolutionResolved
+				// Scope stays rb.Namespace (RoleBinding->ClusterRole is namespace-confined).
+				visitGrant(grant, cr.Rules, roleRef, true)
+			default:
+				grant.ResolutionStatus = ResolutionInvalidRoleRef
+				visitGrant(grant, nil, roleRef, false)
+			}
+			if stopTraversal {
+				break
+			}
+		}
+	}
+
+	// Sort grants deterministically before expanding permissions so evidence
 	// ordering is stable regardless of input slice ordering.
-	slices.SortFunc(res.Grants, compareGrants)
+	slices.SortFunc(grants, func(a, b pendingGrant) int {
+		return compareGrants(a.grant, b.grant)
+	})
 
-	for _, g := range res.Grants {
-		if !g.Resolved || len(g.Rules) == 0 {
-			continue
-		}
-		// Because Grants are deduplicated by binding ref and each grant's Rules
-		// are deduplicated, every (grant, rule) pair is visited at most once.
-		ev := PermissionEvidence{
-			Binding:     g.Binding,
-			RoleRef:     g.RoleRef,
-			GrantSource: g.GrantSource,
-		}
-		for _, rule := range g.Rules {
-			k := scopedRuleKeyWithBuf(&keyBuf, g.ScopeKind, g.Scope, rule)
-			pos, exists := permIndex[k]
-			if !exists {
-				pos = len(perms)
-				permIndex[k] = pos
-				perms = append(perms, permEntry{
-					key: k,
-					perm: EffectivePermission{
-						ScopeKind:         g.ScopeKind,
-						Scope:             g.Scope,
-						Rule:              rule,
-						WildcardAPIGroups: slices.Contains(rule.APIGroups, "*"),
-						WildcardResources: hasWildcardResource(rule.Resources),
-						WildcardVerbs:     slices.Contains(rule.Verbs, "*"),
-						GrantSource:       g.GrantSource,
-						Evidence:          []PermissionEvidence{ev},
-					},
-				})
-				continue
-			}
-			if g.GrantSource == GrantSourceDirect {
-				perms[pos].perm.GrantSource = GrantSourceDirect
-			}
-			perms[pos].perm.Evidence = append(perms[pos].perm.Evidence, ev)
+	var applicableEntries, inapplicableEntries, unknownEntries []permEntry
+	permIndex := make(map[string]int)
+	expandedByRoleScope := make(map[roleScopeKey][]expandedRuleRef)
+
+	bucketSlice := func(app Applicability) *[]permEntry {
+		switch app {
+		case ApplicabilityApplicable:
+			return &applicableEntries
+		case ApplicabilityInapplicable:
+			return &inapplicableEntries
+		default:
+			return &unknownEntries
 		}
 	}
+	totalPermEntries := func() int {
+		return len(applicableEntries) + len(inapplicableEntries) + len(unknownEntries)
+	}
 
-	// Sort using precomputed scoped-rule keys to avoid re-encoding during sort.
-	slices.SortFunc(perms, func(a, b permEntry) int {
+	appendEvidence := func(ref expandedRuleRef, ev PermissionEvidence) {
+		slice := bucketSlice(ref.applicability)
+		p := &(*slice)[ref.pos].perm
+		if ev.GrantSource == GrantSourceDirect {
+			p.GrantSource = GrantSourceDirect
+		}
+		if len(p.Evidence) >= budget.MaxEvidence {
+			p.EvidenceTruncated = true
+			res.Truncation.mark(TruncationReasonEvidence)
+			return
+		}
+		p.Evidence = append(p.Evidence, ev)
+	}
+
+	// Cache applicability summary per (RoleRef, ScopeKind, Scope) so repeated
+	// bindings to the same role reuse classification without recomputation.
+	applicabilityByRoleScope := make(map[roleScopeKey]Applicability)
+	res.Grants = make([]EffectiveAccessGrant, 0, len(grants))
+
+	for i := range grants {
+		if ctx.Err() != nil {
+			res.Truncation.mark(TruncationReasonContextCanceled)
+			break
+		}
+		pg := &grants[i]
+		g := &pg.grant
+
+		// Populate raw grant rules within the shared TotalValues budget.
+		if g.Resolved && len(pg.rules) > 0 {
+			for _, br := range pg.rules {
+				if res.TotalValues+br.valueCount > budget.MaxTotalValues {
+					g.RulesTruncated = true
+					res.Truncation.mark(TruncationReasonTotalValues)
+					break
+				}
+				res.TotalValues += br.valueCount
+				g.Rules = append(g.Rules, br.rule)
+			}
+		}
+
+		if g.Resolved && len(pg.rules) > 0 {
+			ev := PermissionEvidence{
+				Binding:     g.Binding,
+				RoleRef:     g.RoleRef,
+				GrantSource: g.GrantSource,
+			}
+			rsKey := roleScopeKey{roleRef: g.RoleRef, scopeKind: g.ScopeKind, scope: g.Scope}
+			if cachedRefs, ok := expandedByRoleScope[rsKey]; ok {
+				for _, ref := range cachedRefs {
+					if res.RulesExamined >= budget.MaxRulesExamined {
+						res.Truncation.mark(TruncationReasonRulesExamined)
+						break
+					}
+					res.RulesExamined++
+					appendEvidence(ref, ev)
+				}
+				g.Applicability = applicabilityByRoleScope[rsKey]
+			} else {
+				var seenApp, seenInapp, seenUnknown bool
+				var refs []expandedRuleRef
+				cacheComplete := true
+				seenRuleIdx := make(map[expandedRuleRef]bool)
+				pairBudgetLeft := budget.MaxRulesExamined - res.RulesExamined
+				if pairBudgetLeft < 0 {
+					pairBudgetLeft = 0
+				}
+
+				for _, br := range pg.rules {
+					if ctx.Err() != nil {
+						res.Truncation.mark(TruncationReasonContextCanceled)
+						cacheComplete = false
+						break
+					}
+					chunks, pairsUsed, pairTruncated := classifyRuleChunks(g.ScopeKind, br, resolveScope, pairBudgetLeft)
+					res.RulesExamined += pairsUsed
+					pairBudgetLeft -= pairsUsed
+					if pairTruncated {
+						res.Truncation.mark(TruncationReasonRulesExamined)
+						cacheComplete = false
+					}
+					for _, chunk := range chunks {
+						switch chunk.applicability {
+						case ApplicabilityApplicable:
+							seenApp = true
+						case ApplicabilityInapplicable:
+							seenInapp = true
+						default:
+							seenUnknown = true
+						}
+						k := scopedApplicabilityRuleKeyWithBuf(&keyBuf, g.ScopeKind, g.Scope, chunk.applicability, chunk.rule)
+						if pos, exists := permIndex[k]; exists {
+							ref := expandedRuleRef{applicability: chunk.applicability, pos: pos}
+							if !seenRuleIdx[ref] {
+								seenRuleIdx[ref] = true
+								refs = append(refs, ref)
+								appendEvidence(ref, ev)
+							}
+							continue
+						}
+						if totalPermEntries() >= budget.MaxPermissions {
+							res.Truncation.mark(TruncationReasonPermissions)
+							cacheComplete = false
+							continue
+						}
+						if res.TotalValues+chunk.valueCount > budget.MaxTotalValues {
+							res.Truncation.mark(TruncationReasonTotalValues)
+							cacheComplete = false
+							continue
+						}
+						res.TotalValues += chunk.valueCount
+						slice := bucketSlice(chunk.applicability)
+						pos := len(*slice)
+						permIndex[k] = pos
+						*slice = append(*slice, permEntry{
+							key: k,
+							perm: EffectivePermission{
+								ScopeKind:         g.ScopeKind,
+								Scope:             g.Scope,
+								Applicability:     chunk.applicability,
+								Rule:              chunk.rule,
+								TruncatedFields:   chunk.truncatedFields,
+								WildcardAPIGroups: slices.Contains(chunk.rule.APIGroups, "*"),
+								WildcardResources: hasWildcardResource(chunk.rule.Resources),
+								WildcardVerbs:     slices.Contains(chunk.rule.Verbs, "*"),
+								GrantSource:       g.GrantSource,
+								Evidence:          []PermissionEvidence{ev},
+							},
+						})
+						ref := expandedRuleRef{applicability: chunk.applicability, pos: pos}
+						seenRuleIdx[ref] = true
+						refs = append(refs, ref)
+					}
+				}
+				app := combineApplicability(seenApp, seenInapp, seenUnknown)
+				g.Applicability = app
+				if cacheComplete && !g.RulesTruncated {
+					applicabilityByRoleScope[rsKey] = app
+					expandedByRoleScope[rsKey] = refs
+				}
+			}
+		}
+
+		res.Grants = append(res.Grants, *g)
+	}
+
+	res.Permissions = finalizePermEntries(applicableEntries)
+	res.InapplicablePermissions = finalizePermEntries(inapplicableEntries)
+	res.UnknownPermissions = finalizePermEntries(unknownEntries)
+	return res
+}
+
+func combineApplicability(hasApp, hasInapp, hasUnknown bool) Applicability {
+	count := 0
+	if hasApp {
+		count++
+	}
+	if hasInapp {
+		count++
+	}
+	if hasUnknown {
+		count++
+	}
+	if count == 0 {
+		return ""
+	}
+	if count > 1 {
+		return ApplicabilityMixed
+	}
+	switch {
+	case hasApp:
+		return ApplicabilityApplicable
+	case hasInapp:
+		return ApplicabilityInapplicable
+	default:
+		return ApplicabilityUnknown
+	}
+}
+
+func finalizePermEntries(entries []permEntry) []EffectivePermission {
+	if len(entries) == 0 {
+		return nil
+	}
+	slices.SortFunc(entries, func(a, b permEntry) int {
 		return cmp.Compare(a.key, b.key)
 	})
-	if len(perms) > 0 {
-		res.Permissions = make([]EffectivePermission, len(perms))
-		for i, pe := range perms {
-			res.Permissions[i] = pe.perm
+	out := make([]EffectivePermission, len(entries))
+	for i, pe := range entries {
+		out[i] = pe.perm
+	}
+	return out
+}
+
+// classifyRuleChunks splits a bounded canonical PolicyRule into
+// applicability-homogeneous chunks for the given binding scope.
+//
+// Per k8s.io/api/rbac/v1.PolicyRule.NonResourceURLs, non-resource URL rules
+// are effective ONLY through a ClusterRoleBinding; under a RoleBinding they
+// are always classified as ApplicabilityInapplicable.
+//
+// Under a RoleBinding, each (apiGroup, resource) pair is checked against
+// resolveScope. Pairs whose scope cannot be established (wildcards, CRDs,
+// truncated group/resource lists, or missing discovery data) are classified as
+// ApplicabilityUnknown and are never promoted to effective Permissions.
+func classifyRuleChunks(scopeKind ScopeKind, br boundedRule, resolveScope ResourceScopeResolver, pairBudget int) ([]scopedRuleChunk, int, bool) {
+	r := br.rule
+	if scopeKind == ScopeCluster {
+		return []scopedRuleChunk{{
+			applicability:   ApplicabilityApplicable,
+			rule:            r,
+			truncatedFields: br.truncatedFields,
+			valueCount:      br.valueCount,
+		}}, 0, false
+	}
+
+	var chunks []scopedRuleChunk
+	if len(r.NonResourceURLs) > 0 {
+		nrRule := rbacv1.PolicyRule{
+			Verbs:           r.Verbs,
+			NonResourceURLs: r.NonResourceURLs,
+		}
+		chunks = append(chunks, scopedRuleChunk{
+			applicability:   ApplicabilityInapplicable,
+			rule:            nrRule,
+			truncatedFields: filterFields(br.truncatedFields, "verbs", "non_resource_urls"),
+			valueCount:      policyRuleValueCount(nrRule),
+		})
+	}
+
+	hasResourceFields := len(r.APIGroups) > 0 || len(r.Resources) > 0 || len(r.ResourceNames) > 0
+	if !hasResourceFields {
+		return chunks, 0, false
+	}
+
+	resTruncatedFields := filterFields(br.truncatedFields, "api_groups", "resources", "resource_names", "verbs")
+	resRule := rbacv1.PolicyRule{
+		Verbs:         r.Verbs,
+		APIGroups:     r.APIGroups,
+		Resources:     r.Resources,
+		ResourceNames: r.ResourceNames,
+	}
+
+	// Missing apiGroups/resources or truncated apiGroups/resources prevents a
+	// trustworthy scope determination for the resource portion.
+	if len(r.APIGroups) == 0 || len(r.Resources) == 0 ||
+		slices.Contains(br.truncatedFields, "api_groups") || slices.Contains(br.truncatedFields, "resources") {
+		chunks = append(chunks, scopedRuleChunk{
+			applicability:   ApplicabilityUnknown,
+			rule:            resRule,
+			truncatedFields: resTruncatedFields,
+			valueCount:      policyRuleValueCount(resRule),
+		})
+		return chunks, 0, false
+	}
+
+	// Check pair-expansion budget to prevent |APIGroups|*|Resources| blowup.
+	pairsNeeded := len(r.APIGroups) * len(r.Resources)
+	if pairsNeeded > pairBudget {
+		chunks = append(chunks, scopedRuleChunk{
+			applicability:   ApplicabilityUnknown,
+			rule:            resRule,
+			truncatedFields: resTruncatedFields,
+			valueCount:      policyRuleValueCount(resRule),
+		})
+		return chunks, 0, true
+	}
+
+	type groupBucket struct {
+		applicability Applicability
+		resources     []string
+	}
+	// Classify per (group, applicability) and merge groups sharing the exact
+	// same resource list + applicability so common multi-group rules stay compact.
+	type mergedKey struct {
+		applicability Applicability
+		resourcesKey  string
+	}
+	type mergedValue struct {
+		groups    []string
+		resources []string
+	}
+	merged := make(map[mergedKey]*mergedValue)
+	var mergedOrder []mergedKey
+	var buf strings.Builder
+
+	for _, group := range r.APIGroups {
+		var appRes, inappRes, unkRes []string
+		for _, resource := range r.Resources {
+			switch resolveScope(group, resource) {
+			case ResourceScopeNamespaced:
+				appRes = append(appRes, resource)
+			case ResourceScopeCluster:
+				inappRes = append(inappRes, resource)
+			default:
+				unkRes = append(unkRes, resource)
+			}
+		}
+		for _, gb := range []groupBucket{
+			{ApplicabilityApplicable, appRes},
+			{ApplicabilityInapplicable, inappRes},
+			{ApplicabilityUnknown, unkRes},
+		} {
+			if len(gb.resources) == 0 {
+				continue
+			}
+			buf.Reset()
+			writeSliceToken(&buf, gb.resources)
+			mk := mergedKey{applicability: gb.applicability, resourcesKey: buf.String()}
+			mv, ok := merged[mk]
+			if !ok {
+				mv = &mergedValue{resources: gb.resources}
+				merged[mk] = mv
+				mergedOrder = append(mergedOrder, mk)
+			}
+			mv.groups = append(mv.groups, group)
 		}
 	}
-	return res
+
+	for _, mk := range mergedOrder {
+		mv := merged[mk]
+		cr := rbacv1.PolicyRule{
+			Verbs:         r.Verbs,
+			APIGroups:     canonicalSlice(mv.groups),
+			Resources:     mv.resources,
+			ResourceNames: r.ResourceNames,
+		}
+		chunks = append(chunks, scopedRuleChunk{
+			applicability:   mk.applicability,
+			rule:            cr,
+			truncatedFields: resTruncatedFields,
+			valueCount:      policyRuleValueCount(cr),
+		})
+	}
+	return chunks, pairsNeeded, false
+}
+
+func filterFields(fields []string, keep ...string) []string {
+	if len(fields) == 0 {
+		return nil
+	}
+	var out []string
+	for _, f := range fields {
+		if slices.Contains(keep, f) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func policyRuleValueCount(r rbacv1.PolicyRule) int {
+	return len(r.APIGroups) + len(r.Resources) + len(r.ResourceNames) + len(r.Verbs) + len(r.NonResourceURLs)
 }
 
 func bindingObjectRef(apiVersion, kind, namespace, name string) ObjectRef {
@@ -437,13 +1085,63 @@ func hasWildcardResource(resources []string) bool {
 	return false
 }
 
-func canonicalizeRule(r rbacv1.PolicyRule) rbacv1.PolicyRule {
-	return rbacv1.PolicyRule{
-		Verbs:           canonicalSlice(r.Verbs),
-		APIGroups:       canonicalSlice(r.APIGroups),
-		Resources:       canonicalSlice(r.Resources),
-		ResourceNames:   canonicalSlice(r.ResourceNames),
-		NonResourceURLs: canonicalSlice(r.NonResourceURLs),
+type canonicalRole struct {
+	rules           []boundedRule
+	examined        int
+	truncated       bool
+	valuesTruncated bool
+	truncatedFields []string
+}
+
+func boundedCanonicalSlice(in []string, maxValues int) (out []string, truncated bool) {
+	if len(in) == 0 {
+		return nil, false
+	}
+	if len(in) > maxValues {
+		// Cap before cloning/sorting so a single oversized rule slice cannot
+		// consume unbounded CPU or memory.
+		truncated = true
+		in = in[:maxValues]
+	}
+	out = slices.Clone(in)
+	slices.Sort(out)
+	return slices.Compact(out), truncated
+}
+
+func canonicalizeRuleBounded(r rbacv1.PolicyRule, maxValues int) boundedRule {
+	var truncFields []string
+	verbs, vt := boundedCanonicalSlice(r.Verbs, maxValues)
+	if vt {
+		truncFields = append(truncFields, "verbs")
+	}
+	apiGroups, at := boundedCanonicalSlice(r.APIGroups, maxValues)
+	if at {
+		truncFields = append(truncFields, "api_groups")
+	}
+	resources, rt := boundedCanonicalSlice(r.Resources, maxValues)
+	if rt {
+		truncFields = append(truncFields, "resources")
+	}
+	resourceNames, nt := boundedCanonicalSlice(r.ResourceNames, maxValues)
+	if nt {
+		truncFields = append(truncFields, "resource_names")
+	}
+	nonResourceURLs, ut := boundedCanonicalSlice(r.NonResourceURLs, maxValues)
+	if ut {
+		truncFields = append(truncFields, "non_resource_urls")
+	}
+	canon := rbacv1.PolicyRule{
+		Verbs:           verbs,
+		APIGroups:       apiGroups,
+		Resources:       resources,
+		ResourceNames:   resourceNames,
+		NonResourceURLs: nonResourceURLs,
+	}
+	slices.Sort(truncFields)
+	return boundedRule{
+		rule:            canon,
+		truncatedFields: truncFields,
+		valueCount:      policyRuleValueCount(canon),
 	}
 }
 
@@ -456,41 +1154,87 @@ func canonicalSlice(in []string) []string {
 	return slices.Compact(out)
 }
 
-func canonicalizeRulesWithBuf(rules []rbacv1.PolicyRule, buf *strings.Builder) []rbacv1.PolicyRule {
+func canonicalizeRulesBounded(rules []rbacv1.PolicyRule, maxRules int, maxValuesPerField int, buf *strings.Builder) canonicalRole {
 	if len(rules) == 0 {
-		return nil
+		return canonicalRole{}
+	}
+	limit := len(rules)
+	truncated := false
+	if limit > maxRules {
+		limit = maxRules
+		truncated = true
 	}
 	type keyedRule struct {
-		key  string
-		rule rbacv1.PolicyRule
+		key string
+		br  boundedRule
 	}
-	seen := make(map[string]bool, len(rules))
-	keyed := make([]keyedRule, 0, len(rules))
-	for _, r := range rules {
-		canon := canonicalizeRule(r)
+	seen := make(map[string]keyedRule, limit)
+	var truncFieldSet map[string]bool
+	valuesTruncated := false
+
+	for _, r := range rules[:limit] {
+		br := canonicalizeRuleBounded(r, maxValuesPerField)
+		if len(br.truncatedFields) > 0 {
+			valuesTruncated = true
+			if truncFieldSet == nil {
+				truncFieldSet = make(map[string]bool, len(br.truncatedFields))
+			}
+			for _, f := range br.truncatedFields {
+				truncFieldSet[f] = true
+			}
+		}
 		buf.Reset()
-		writePolicyRuleKey(buf, canon)
+		writePolicyRuleKey(buf, br.rule)
 		k := buf.String()
-		if seen[k] {
+		if existing, exists := seen[k]; exists {
+			if len(br.truncatedFields) > 0 {
+				existing.br.truncatedFields = unionSortedStrings(existing.br.truncatedFields, br.truncatedFields)
+				seen[k] = existing
+			}
 			continue
 		}
-		seen[k] = true
-		keyed = append(keyed, keyedRule{key: k, rule: canon})
+		seen[k] = keyedRule{key: k, br: br}
+	}
+
+	keyed := make([]keyedRule, 0, len(seen))
+	for _, kr := range seen {
+		keyed = append(keyed, kr)
 	}
 	slices.SortFunc(keyed, func(a, b keyedRule) int {
 		return cmp.Compare(a.key, b.key)
 	})
-	out := make([]rbacv1.PolicyRule, len(keyed))
+	out := make([]boundedRule, len(keyed))
 	for i, kr := range keyed {
-		out[i] = kr.rule
+		out[i] = kr.br
 	}
-	return out
+	var truncFields []string
+	if len(truncFieldSet) > 0 {
+		truncFields = make([]string, 0, len(truncFieldSet))
+		for f := range truncFieldSet {
+			truncFields = append(truncFields, f)
+		}
+		slices.Sort(truncFields)
+	}
+	return canonicalRole{
+		rules:           out,
+		examined:        limit,
+		truncated:       truncated,
+		valuesTruncated: valuesTruncated,
+		truncatedFields: truncFields,
+	}
 }
 
-func scopedRuleKeyWithBuf(buf *strings.Builder, scopeKind ScopeKind, scope string, r rbacv1.PolicyRule) string {
+func unionSortedStrings(a, b []string) []string {
+	out := append(slices.Clone(a), b...)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func scopedApplicabilityRuleKeyWithBuf(buf *strings.Builder, scopeKind ScopeKind, scope string, app Applicability, r rbacv1.PolicyRule) string {
 	buf.Reset()
 	writeStringToken(buf, string(scopeKind))
 	writeStringToken(buf, scope)
+	writeStringToken(buf, string(app))
 	writePolicyRuleKey(buf, r)
 	return buf.String()
 }

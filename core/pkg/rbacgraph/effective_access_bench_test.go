@@ -45,28 +45,93 @@ func buildBenchmarkIndex(rolesCount, bindingsCount, rulesPerRole int) *Index {
 	return NewIndex(roles, clusterRoles, roleBindings, clusterRoleBindings, nil)
 }
 
-func BenchmarkEffectiveAccess(b *testing.B) {
-	for _, tc := range []struct {
-		name         string
-		roles        int
-		bindings     int
-		rulesPerRole int
-	}{
-		{name: "small_50r_100b_2rules", roles: 50, bindings: 100, rulesPerRole: 2},
-		{name: "medium_200r_1000b_5rules", roles: 200, bindings: 1000, rulesPerRole: 5},
-		{name: "large_500r_5000b_5rules", roles: 500, bindings: 5000, rulesPerRole: 5},
-	} {
-		idx := buildBenchmarkIndex(tc.roles, tc.bindings, tc.rulesPerRole)
-		target := sa("ns-0", "sa-0")
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			for i := 0; i < b.N; i++ {
-				res := idx.EffectiveAccess(target)
-				if len(res.Grants) == 0 {
-					b.Fatal("expected grants")
-				}
-			}
-		})
+func BenchmarkEffectiveAccessNarrow(b *testing.B) {
+	idx := NewIndex(
+		[]rbacv1.Role{role("prod", "reader", rule([]string{""}, []string{"pods", "configmaps"}, []string{"get", "list"}, nil))},
+		nil,
+		[]rbacv1.RoleBinding{roleBinding("prod", "rb-reader", "Role", "reader", saSubject("prod", "api"))},
+		nil,
+		nil,
+	)
+	target := sa("prod", "api")
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		res := idx.EffectiveAccess(target)
+		if len(res.Permissions) != 1 {
+			b.Fatal("expected 1 permission")
+		}
+	}
+}
+
+func BenchmarkEffectiveAccessWideRole(b *testing.B) {
+	names := make([]string, 10000)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%05d", i)
+	}
+	idx := NewIndex(
+		nil,
+		[]rbacv1.ClusterRole{clusterRole("wide", rule([]string{""}, []string{"secrets"}, []string{"get"}, names))},
+		nil,
+		[]rbacv1.ClusterRoleBinding{clusterRoleBinding("crb-wide", "wide", userSubject("alice"))},
+		nil,
+	)
+	target := Subject{Kind: KindUser, Name: "alice"}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		res := idx.EffectiveAccess(target)
+		if !res.Truncation.Truncated {
+			b.Fatal("expected truncation")
+		}
+	}
+}
+
+func BenchmarkEffectiveAccessRepeatedBindings(b *testing.B) {
+	names := make([]string, 10000)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%05d", i)
+	}
+	bindings := make([]rbacv1.ClusterRoleBinding, 100)
+	for i := range bindings {
+		bindings[i] = clusterRoleBinding(fmt.Sprintf("crb-%03d", i), "wide", userSubject("alice"))
+	}
+	idx := NewIndex(
+		nil,
+		[]rbacv1.ClusterRole{clusterRole("wide", rule([]string{""}, []string{"secrets"}, []string{"get"}, names))},
+		nil,
+		bindings,
+		nil,
+	)
+	target := Subject{Kind: KindUser, Name: "alice"}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		res := idx.EffectiveAccess(target)
+		if !res.Truncation.Truncated {
+			b.Fatal("expected truncation")
+		}
+	}
+}
+
+func BenchmarkEffectiveAccessManyRoles(b *testing.B) {
+	idx := buildBenchmarkIndex(200, 1000, 5)
+	target := sa("ns-0", "sa-0")
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		res := idx.EffectiveAccess(target)
+		if len(res.Grants) == 0 {
+			b.Fatal("expected grants")
+		}
+	}
+}
+
+func BenchmarkEffectiveAccessBudgetExhaustion(b *testing.B) {
+	idx := buildBenchmarkIndex(500, 5000, 5)
+	target := sa("ns-0", "sa-0")
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		res := idx.EffectiveAccess(target)
+		if !res.Truncation.Truncated {
+			b.Fatal("expected truncation")
+		}
 	}
 }
 

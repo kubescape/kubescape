@@ -1,7 +1,9 @@
 package rbacgraph
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"sync"
 	"testing"
@@ -20,8 +22,8 @@ func TestEffectiveAccess_RoleBindingToRole(t *testing.T) {
 	)
 
 	res := idx.EffectiveAccess(sa("prod", "api"))
-	if res.UnresolvedCount != 0 {
-		t.Fatalf("UnresolvedCount = %d, want 0", res.UnresolvedCount)
+	if res.UnresolvedCount != 0 || res.Truncation.Truncated {
+		t.Fatalf("UnresolvedCount=%d Truncated=%+v, want 0/false", res.UnresolvedCount, res.Truncation)
 	}
 	if len(res.Grants) != 1 {
 		t.Fatalf("len(Grants) = %d, want 1", len(res.Grants))
@@ -36,8 +38,8 @@ func TestEffectiveAccess_RoleBindingToRole(t *testing.T) {
 	if g.ScopeKind != ScopeNamespace || g.Scope != "prod" {
 		t.Errorf("Scope = %s/%q, want namespace/prod", g.ScopeKind, g.Scope)
 	}
-	if g.GrantSource != GrantSourceDirect {
-		t.Errorf("GrantSource = %q, want direct", g.GrantSource)
+	if g.GrantSource != GrantSourceDirect || g.Applicability != ApplicabilityApplicable {
+		t.Errorf("GrantSource=%q Applicability=%q, want direct/applicable", g.GrantSource, g.Applicability)
 	}
 	if !g.Resolved || g.ResolutionStatus != ResolutionResolved {
 		t.Errorf("Resolved/Status = %v/%q, want true/resolved", g.Resolved, g.ResolutionStatus)
@@ -45,15 +47,21 @@ func TestEffectiveAccess_RoleBindingToRole(t *testing.T) {
 	if len(g.Rules) != 1 || !slices.Equal(g.Rules[0].Verbs, []string{"get", "list"}) {
 		t.Errorf("Rules = %+v, want [get list] on pods", g.Rules)
 	}
-	if len(res.Permissions) != 1 || len(res.Permissions[0].Evidence) != 1 {
-		t.Fatalf("Permissions = %+v, want 1 permission with 1 evidence entry", res.Permissions)
+	if len(res.Permissions) != 1 || res.Permissions[0].Applicability != ApplicabilityApplicable || len(res.Permissions[0].Evidence) != 1 {
+		t.Fatalf("Permissions = %+v, want 1 applicable permission with 1 evidence entry", res.Permissions)
+	}
+	if len(res.InapplicablePermissions) != 0 || len(res.UnknownPermissions) != 0 {
+		t.Fatalf("unexpected inapplicable=%+v unknown=%+v", res.InapplicablePermissions, res.UnknownPermissions)
 	}
 }
 
 func TestEffectiveAccess_RoleBindingToClusterRolePreservesNamespaceScope(t *testing.T) {
 	idx := NewIndex(
 		nil,
-		[]rbacv1.ClusterRole{clusterRole("edit", rule([]string{"*"}, []string{"*"}, []string{"*"}, nil))},
+		[]rbacv1.ClusterRole{clusterRole("edit",
+			rule([]string{"apps"}, []string{"deployments"}, []string{"*"}, nil),
+			rule([]string{"*"}, []string{"*"}, []string{"*"}, nil),
+		)},
 		[]rbacv1.RoleBinding{roleBinding("staging", "edit-staging", "ClusterRole", "edit", saSubject("staging", "deployer"))},
 		nil,
 		nil,
@@ -70,15 +78,187 @@ func TestEffectiveAccess_RoleBindingToClusterRolePreservesNamespaceScope(t *test
 	if g.RoleRef != (RoleTarget{Kind: "ClusterRole", Namespace: "", Name: "edit"}) {
 		t.Errorf("RoleRef = %+v, want ClusterRole edit with empty namespace", g.RoleRef)
 	}
+	if g.Applicability != ApplicabilityMixed {
+		t.Errorf("grant Applicability = %q, want mixed", g.Applicability)
+	}
+	// apps/deployments is demonstrably namespaced -> Permissions.
 	if len(res.Permissions) != 1 {
-		t.Fatalf("len(Permissions) = %d, want 1", len(res.Permissions))
+		t.Fatalf("len(Permissions) = %d, want 1 (apps/deployments)", len(res.Permissions))
 	}
 	p := res.Permissions[0]
-	if p.ScopeKind != ScopeNamespace || p.Scope != "staging" {
-		t.Errorf("Permission Scope = %s/%q, want namespace/staging", p.ScopeKind, p.Scope)
+	if p.ScopeKind != ScopeNamespace || p.Scope != "staging" || !p.WildcardVerbs {
+		t.Errorf("Permission = %+v, want namespace/staging wildcard verbs", p)
 	}
-	if !p.WildcardAPIGroups || !p.WildcardResources || !p.WildcardVerbs {
-		t.Errorf("wildcards = (%v, %v, %v), want all true", p.WildcardAPIGroups, p.WildcardResources, p.WildcardVerbs)
+	// */*/* under a RoleBinding has unknown scope -> UnknownPermissions (not falsely effective).
+	if len(res.UnknownPermissions) != 1 {
+		t.Fatalf("len(UnknownPermissions) = %d, want 1 (*/*/*)", len(res.UnknownPermissions))
+	}
+	u := res.UnknownPermissions[0]
+	if u.Applicability != ApplicabilityUnknown || !u.WildcardAPIGroups || !u.WildcardResources || !u.WildcardVerbs {
+		t.Errorf("UnknownPermission = %+v, want unknown with all wildcard flags", u)
+	}
+}
+
+func TestEffectiveAccess_ApplicabilityMatrix(t *testing.T) {
+	tests := []struct {
+		name            string
+		roles           []rbacv1.Role
+		clusterRoles    []rbacv1.ClusterRole
+		roleBindings    []rbacv1.RoleBinding
+		clusterBindings []rbacv1.ClusterRoleBinding
+		wantGrantApp    Applicability
+		wantApp         []rbacv1.PolicyRule
+		wantInapp       []rbacv1.PolicyRule
+		wantUnknown     []rbacv1.PolicyRule
+		wantScopeKind   ScopeKind
+		wantScope       string
+	}{
+		{
+			name:          "RoleBinding to Role namespaced resource",
+			roles:         []rbacv1.Role{role("prod", "r", rule([]string{""}, []string{"pods"}, []string{"get"}, nil))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "Role", "r", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityApplicable,
+			wantApp:       []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:          "RoleBinding to ClusterRole namespaced resource",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{"apps"}, []string{"deployments"}, []string{"get"}, nil))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityApplicable,
+			wantApp:       []rbacv1.PolicyRule{{APIGroups: []string{"apps"}, Resources: []string{"deployments"}, Verbs: []string{"get"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:          "RoleBinding to ClusterRole cluster-scoped resource is inapplicable",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"nodes"}, []string{"get", "list"}, nil))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityInapplicable,
+			wantInapp:     []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"get", "list"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name: "RoleBinding to ClusterRole non-resource URL is inapplicable",
+			clusterRoles: []rbacv1.ClusterRole{clusterRole("cr", rbacv1.PolicyRule{
+				Verbs: []string{"get"}, NonResourceURLs: []string{"/metrics"},
+			})},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityInapplicable,
+			wantInapp:     []rbacv1.PolicyRule{{Verbs: []string{"get"}, NonResourceURLs: []string{"/metrics"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:            "ClusterRoleBinding namespaced resource is cluster-wide",
+			clusterRoles:    []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"secrets"}, []string{"get"}, nil))},
+			clusterBindings: []rbacv1.ClusterRoleBinding{clusterRoleBinding("crb", "cr", userSubject("alice"))},
+			wantGrantApp:    ApplicabilityApplicable,
+			wantApp:         []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}}},
+			wantScopeKind:   ScopeCluster,
+		},
+		{
+			name:            "ClusterRoleBinding cluster-scoped resource is cluster-wide",
+			clusterRoles:    []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"nodes"}, []string{"list"}, nil))},
+			clusterBindings: []rbacv1.ClusterRoleBinding{clusterRoleBinding("crb", "cr", userSubject("alice"))},
+			wantGrantApp:    ApplicabilityApplicable,
+			wantApp:         []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"list"}}},
+			wantScopeKind:   ScopeCluster,
+		},
+		{
+			name: "ClusterRoleBinding non-resource URL is cluster-wide",
+			clusterRoles: []rbacv1.ClusterRole{clusterRole("cr", rbacv1.PolicyRule{
+				Verbs: []string{"get"}, NonResourceURLs: []string{"/healthz"},
+			})},
+			clusterBindings: []rbacv1.ClusterRoleBinding{clusterRoleBinding("crb", "cr", userSubject("alice"))},
+			wantGrantApp:    ApplicabilityApplicable,
+			wantApp:         []rbacv1.PolicyRule{{Verbs: []string{"get"}, NonResourceURLs: []string{"/healthz"}}},
+			wantScopeKind:   ScopeCluster,
+		},
+		{
+			name:          "RoleBinding mixed namespaced cluster-scoped and unknown CRD splits cleanly",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"pods", "nodes", "widgets"}, []string{"get"}, []string{"special"}))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityMixed,
+			wantApp:       []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, ResourceNames: []string{"special"}, Verbs: []string{"get"}}},
+			wantInapp:     []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"nodes"}, ResourceNames: []string{"special"}, Verbs: []string{"get"}}},
+			wantUnknown:   []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"widgets"}, ResourceNames: []string{"special"}, Verbs: []string{"get"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name: "RoleBinding mixed resource and non-resource URL splits cleanly",
+			clusterRoles: []rbacv1.ClusterRole{clusterRole("cr", rbacv1.PolicyRule{
+				APIGroups: []string{""}, Resources: []string{"pods"}, NonResourceURLs: []string{"/metrics"}, Verbs: []string{"get"},
+			})},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityMixed,
+			wantApp:       []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"get"}}},
+			wantInapp:     []rbacv1.PolicyRule{{Verbs: []string{"get"}, NonResourceURLs: []string{"/metrics"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:          "RoleBinding subresources inherit parent scope and wildcard subresource is unknown",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"pods/log", "nodes/proxy", "*/status"}, []string{"get"}, nil))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityMixed,
+			wantApp:       []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods/log"}, Verbs: []string{"get"}}},
+			wantInapp:     []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"nodes/proxy"}, Verbs: []string{"get"}}},
+			wantUnknown:   []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"*/status"}, Verbs: []string{"get"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:          "RoleBinding wildcard apiGroup is unknown",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{"*"}, []string{"pods"}, []string{"get"}, nil))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityUnknown,
+			wantUnknown:   []rbacv1.PolicyRule{{APIGroups: []string{"*"}, Resources: []string{"pods"}, Verbs: []string{"get"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:          "RoleBinding unknown CRD is unknown",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{"example.com"}, []string{"widgets"}, []string{"get"}, nil))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityUnknown,
+			wantUnknown:   []rbacv1.PolicyRule{{APIGroups: []string{"example.com"}, Resources: []string{"widgets"}, Verbs: []string{"get"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := NewIndex(tc.roles, tc.clusterRoles, tc.roleBindings, tc.clusterBindings, nil)
+			res := idx.EffectiveAccess(Subject{Kind: KindUser, Name: "alice"})
+			if len(res.Grants) != 1 {
+				t.Fatalf("len(Grants) = %d, want 1", len(res.Grants))
+			}
+			g := res.Grants[0]
+			if g.Applicability != tc.wantGrantApp {
+				t.Errorf("grant.Applicability = %q, want %q", g.Applicability, tc.wantGrantApp)
+			}
+			if g.ScopeKind != tc.wantScopeKind || g.Scope != tc.wantScope {
+				t.Errorf("grant scope = %s/%q, want %s/%q", g.ScopeKind, g.Scope, tc.wantScopeKind, tc.wantScope)
+			}
+			assertPermRules(t, "Permissions", res.Permissions, ApplicabilityApplicable, tc.wantScopeKind, tc.wantScope, tc.wantApp)
+			assertPermRules(t, "InapplicablePermissions", res.InapplicablePermissions, ApplicabilityInapplicable, tc.wantScopeKind, tc.wantScope, tc.wantInapp)
+			assertPermRules(t, "UnknownPermissions", res.UnknownPermissions, ApplicabilityUnknown, tc.wantScopeKind, tc.wantScope, tc.wantUnknown)
+		})
+	}
+}
+
+func assertPermRules(t *testing.T, label string, got []EffectivePermission, wantApp Applicability, wantScopeKind ScopeKind, wantScope string, wantRules []rbacv1.PolicyRule) {
+	t.Helper()
+	if len(got) != len(wantRules) {
+		t.Fatalf("%s len = %d (%+v), want %d (%+v)", label, len(got), got, len(wantRules), wantRules)
+	}
+	for i := range got {
+		if got[i].Applicability != wantApp || got[i].ScopeKind != wantScopeKind || got[i].Scope != wantScope {
+			t.Errorf("%s[%d] metadata = (%q, %s, %q), want (%q, %s, %q)", label, i, got[i].Applicability, got[i].ScopeKind, got[i].Scope, wantApp, wantScopeKind, wantScope)
+		}
+		if !slices.Equal(got[i].Rule.APIGroups, wantRules[i].APIGroups) ||
+			!slices.Equal(got[i].Rule.Resources, wantRules[i].Resources) ||
+			!slices.Equal(got[i].Rule.ResourceNames, wantRules[i].ResourceNames) ||
+			!slices.Equal(got[i].Rule.Verbs, wantRules[i].Verbs) ||
+			!slices.Equal(got[i].Rule.NonResourceURLs, wantRules[i].NonResourceURLs) {
+			t.Errorf("%s[%d].Rule = %+v, want %+v", label, i, got[i].Rule, wantRules[i])
+		}
 	}
 }
 
@@ -127,7 +307,6 @@ func TestEffectiveAccess_MultipleBindingsAndDeduplicationPreservesEvidence(t *te
 	if len(res.Grants) != 2 {
 		t.Fatalf("len(Grants) = %d, want 2", len(res.Grants))
 	}
-	// Sorted by binding name: rb-direct, rb-group.
 	if res.Grants[0].Binding.Name != "rb-direct" || res.Grants[0].GrantSource != GrantSourceDirect {
 		t.Errorf("Grants[0] = %s (%s), want rb-direct (direct)", res.Grants[0].Binding.Name, res.Grants[0].GrantSource)
 	}
@@ -143,7 +322,6 @@ func TestEffectiveAccess_MultipleBindingsAndDeduplicationPreservesEvidence(t *te
 	if !res.Grants[1].MatchedSubjects[0].ImplicitGroup {
 		t.Errorf("expected ImplicitGroup=true for system:serviceaccounts:prod")
 	}
-	// Across both bindings, Permissions deduplicates to 1 entry with BOTH evidences.
 	if len(res.Permissions) != 1 {
 		t.Fatalf("len(Permissions) = %d, want 1 deduplicated permission", len(res.Permissions))
 	}
@@ -170,9 +348,7 @@ func TestEffectiveAccess_SubjectsAndImplicitGroups(t *testing.T) {
 			clusterRole("group-role", rule([]string{""}, []string{"deployments"}, []string{"get"}, nil)),
 		},
 		[]rbacv1.RoleBinding{
-			// Unqualified SA subject defaults to binding namespace.
 			roleBinding("dev", "rb-unqualified-sa", "Role", "dev-role", rbacv1.Subject{Kind: "ServiceAccount", Name: "worker"}),
-			// User subject carrying SA username matches SA directly.
 			roleBinding("dev", "rb-sa-username", "Role", "dev-role", userSubject("system:serviceaccount:dev:worker")),
 		},
 		[]rbacv1.ClusterRoleBinding{
@@ -184,7 +360,6 @@ func TestEffectiveAccess_SubjectsAndImplicitGroups(t *testing.T) {
 		nil,
 	)
 
-	// ServiceAccount dev/worker gets unqualified SA binding (with EffectiveNamespace), username match, and system:authenticated.
 	saRes := idx.EffectiveAccess(sa("dev", "worker"))
 	if len(saRes.Grants) != 3 {
 		t.Fatalf("SA grants = %d, want 3 (unqualified CRB must not match): %+v", len(saRes.Grants), saRes.Grants)
@@ -208,13 +383,11 @@ func TestEffectiveAccess_SubjectsAndImplicitGroups(t *testing.T) {
 		}
 	}
 
-	// system:anonymous gets system:unauthenticated only, NOT system:authenticated.
 	anonRes := idx.EffectiveAccess(Subject{Kind: KindUser, Name: "system:anonymous"})
 	if len(anonRes.Grants) != 1 || anonRes.Grants[0].Binding.Name != "crb-anon" || anonRes.Grants[0].GrantSource != GrantSourceGroup {
 		t.Fatalf("anonymous grants = %+v, want only crb-anon (group)", anonRes.Grants)
 	}
 
-	// Direct query for Group developers returns crb-devs as direct to that queried group.
 	grpRes := idx.EffectiveAccess(Subject{Kind: KindGroup, Name: "developers"})
 	if len(grpRes.Grants) != 1 || grpRes.Grants[0].Binding.Name != "crb-devs" || grpRes.Grants[0].GrantSource != GrantSourceDirect {
 		t.Fatalf("group grants = %+v, want only crb-devs (direct)", grpRes.Grants)
@@ -229,7 +402,6 @@ func TestEffectiveAccess_WildcardsAndLiteralResourceNames(t *testing.T) {
 			clusterRole("wild-res", rule([]string{""}, []string{"*"}, []string{"get"}, nil)),
 			clusterRole("wild-subres", rule([]string{""}, []string{"*/status"}, []string{"get"}, nil)),
 			clusterRole("wild-group", rule([]string{"*"}, []string{"deployments"}, []string{"get"}, nil)),
-			// ResourceNames ["*"] is literal in Kubernetes RBAC, NOT a wildcard.
 			clusterRole("literal-name", rule([]string{""}, []string{"secrets"}, []string{"get"}, []string{"*"})),
 		},
 		nil,
@@ -270,7 +442,7 @@ func TestEffectiveAccess_WildcardsAndLiteralResourceNames(t *testing.T) {
 
 func TestEffectiveAccess_UnresolvedEmptyAndInvalidData(t *testing.T) {
 	idx := NewIndex(
-		[]rbacv1.Role{role("ns-a", "empty-role")}, // empty rule list
+		[]rbacv1.Role{role("ns-a", "empty-role")},
 		[]rbacv1.ClusterRole{clusterRole("secret-role", rule([]string{""}, []string{"secrets"}, []string{"get"}, nil))},
 		[]rbacv1.RoleBinding{
 			roleBinding("ns-a", "rb-empty", "Role", "empty-role", userSubject("alice")),
@@ -296,7 +468,6 @@ func TestEffectiveAccess_UnresolvedEmptyAndInvalidData(t *testing.T) {
 		},
 		nil,
 	)
-	// Override apigroup on rb-bad-apigroup to test invalid roleRef APIGroup.
 	for i := range idx.roleBindings {
 		if idx.roleBindings[i].Name == "rb-bad-apigroup" {
 			idx.roleBindings[i].RoleRef.APIGroup = "example.com"
@@ -334,7 +505,6 @@ func TestEffectiveAccess_UnresolvedEmptyAndInvalidData(t *testing.T) {
 		}
 	}
 
-	// Nil index and invalid subjects must return empty results safely.
 	var nilIdx *Index
 	if got := nilIdx.EffectiveAccess(Subject{Kind: KindUser, Name: "alice"}); len(got.Grants) != 0 || len(got.Permissions) != 0 {
 		t.Errorf("nil index returned %+v", got)
@@ -371,6 +541,111 @@ func TestEffectiveAccess_NamespaceSeparation(t *testing.T) {
 	p := res.Permissions[0]
 	if p.ScopeKind != ScopeNamespace || p.Scope != "ns-a" || !slices.Equal(p.Rule.Resources, []string{"secrets"}) {
 		t.Errorf("got %+v, want secrets scoped strictly to ns-a", p)
+	}
+}
+
+func TestEffectiveAccess_WideRoleAndRepeatedBindingsAreBounded(t *testing.T) {
+	names := make([]string, 10000)
+	for i := range names {
+		names[i] = fmt.Sprintf("secret-%05d", i)
+	}
+	cr := clusterRole("wide", rule([]string{""}, []string{"secrets"}, []string{"get"}, names))
+	bindings := make([]rbacv1.ClusterRoleBinding, 100)
+	for i := range bindings {
+		bindings[i] = clusterRoleBinding(fmt.Sprintf("crb-%03d", i), "wide", userSubject("alice"))
+	}
+	idx := NewIndex(nil, []rbacv1.ClusterRole{cr}, nil, bindings, nil)
+
+	budget := DefaultEvaluationBudget()
+	res := idx.EffectiveAccess(Subject{Kind: KindUser, Name: "alice"})
+	if !res.Truncation.Truncated {
+		t.Fatal("expected truncation for 10,000 resource names x 100 bindings")
+	}
+	if !slices.Contains(res.Truncation.Reasons, TruncationReasonValuesPerField) {
+		t.Errorf("reasons = %v, want %q", res.Truncation.Reasons, TruncationReasonValuesPerField)
+	}
+	if !slices.Contains(res.Truncation.Reasons, TruncationReasonTotalValues) {
+		t.Errorf("reasons = %v, want %q", res.Truncation.Reasons, TruncationReasonTotalValues)
+	}
+	if !slices.Contains(res.Truncation.Reasons, TruncationReasonEvidence) {
+		t.Errorf("reasons = %v, want %q", res.Truncation.Reasons, TruncationReasonEvidence)
+	}
+	if res.TotalValues > budget.MaxTotalValues {
+		t.Errorf("TotalValues = %d exceeds MaxTotalValues = %d", res.TotalValues, budget.MaxTotalValues)
+	}
+	if len(res.Permissions) != 1 {
+		t.Fatalf("len(Permissions) = %d, want 1 deduplicated permission", len(res.Permissions))
+	}
+	p := res.Permissions[0]
+	if len(p.Rule.ResourceNames) > budget.MaxValuesPerField {
+		t.Errorf("permission resourceNames = %d exceeds %d", len(p.Rule.ResourceNames), budget.MaxValuesPerField)
+	}
+	if !slices.Contains(p.TruncatedFields, "resource_names") {
+		t.Errorf("TruncatedFields = %v, want resource_names", p.TruncatedFields)
+	}
+	if len(p.Evidence) != budget.MaxEvidence || !p.EvidenceTruncated {
+		t.Errorf("Evidence len=%d truncated=%v, want %d/true", len(p.Evidence), p.EvidenceTruncated, budget.MaxEvidence)
+	}
+}
+
+func TestEffectiveAccessWithOptions_BudgetBoundaries(t *testing.T) {
+	makeCluster := func(n int) *Index {
+		roles := make([]rbacv1.ClusterRole, n)
+		bindings := make([]rbacv1.ClusterRoleBinding, n)
+		for i := 0; i < n; i++ {
+			roles[i] = clusterRole(fmt.Sprintf("cr-%02d", i), rule([]string{""}, []string{fmt.Sprintf("res-%02d", i)}, []string{"get"}, nil))
+			bindings[i] = clusterRoleBinding(fmt.Sprintf("crb-%02d", i), fmt.Sprintf("cr-%02d", i), userSubject("alice"))
+		}
+		return NewIndex(nil, roles, nil, bindings, nil)
+	}
+
+	const limit = 3
+	for _, tc := range []struct {
+		n         int
+		wantTrunc bool
+	}{
+		{n: limit - 1, wantTrunc: false},
+		{n: limit, wantTrunc: false},
+		{n: limit + 1, wantTrunc: true},
+	} {
+		t.Run(fmt.Sprintf("grants_and_permissions_%d", tc.n), func(t *testing.T) {
+			idx := makeCluster(tc.n)
+			res := idx.EffectiveAccessWithOptions(context.Background(), Subject{Kind: KindUser, Name: "alice"}, EffectiveAccessOptions{
+				Budget: EvaluationBudget{MaxGrants: limit, MaxPermissions: limit},
+			})
+			if res.Truncation.Truncated != tc.wantTrunc {
+				t.Errorf("Truncated = %v (%v), want %v", res.Truncation.Truncated, res.Truncation.Reasons, tc.wantTrunc)
+			}
+			if len(res.Grants) > limit || len(res.Permissions) > limit {
+				t.Errorf("exceeded limit %d: grants=%d perms=%d", limit, len(res.Grants), len(res.Permissions))
+			}
+		})
+	}
+
+	// Truncated resources list under RoleBinding must be classified unknown, not applicable.
+	idx := NewIndex(
+		nil,
+		[]rbacv1.ClusterRole{clusterRole("many-res", rule([]string{""}, []string{"pods", "configmaps", "nodes"}, []string{"get"}, nil))},
+		[]rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "many-res", userSubject("alice"))},
+		nil,
+		nil,
+	)
+	res := idx.EffectiveAccessWithOptions(context.Background(), Subject{Kind: KindUser, Name: "alice"}, EffectiveAccessOptions{
+		Budget: EvaluationBudget{MaxValuesPerField: 2},
+	})
+	if len(res.Permissions) != 0 || len(res.UnknownPermissions) != 1 {
+		t.Fatalf("truncated resources must stay unknown: app=%+v unk=%+v", res.Permissions, res.UnknownPermissions)
+	}
+	if !res.Truncation.Truncated || !slices.Contains(res.Truncation.Reasons, TruncationReasonValuesPerField) {
+		t.Errorf("expected max_values_per_field truncation, got %+v", res.Truncation)
+	}
+
+	// Context cancellation stops evaluation early and records context_canceled.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceled := makeCluster(5).EffectiveAccessWithOptions(ctx, Subject{Kind: KindUser, Name: "alice"}, EffectiveAccessOptions{})
+	if !canceled.Truncation.Truncated || !slices.Contains(canceled.Truncation.Reasons, TruncationReasonContextCanceled) {
+		t.Errorf("expected context_canceled truncation, got %+v", canceled.Truncation)
 	}
 }
 

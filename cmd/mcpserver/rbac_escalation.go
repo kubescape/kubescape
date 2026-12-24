@@ -106,7 +106,7 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 
 			start := rbacgraph.Subject{Kind: kind, Namespace: namespace, Name: name}
 			result := idx.AnalyzeEscalation(start)
-			effectiveAccess := idx.EffectiveAccess(start)
+			effectiveAccess := idx.EffectiveAccessWithOptions(ctx, start, rbacgraph.EffectiveAccessOptions{})
 
 			out := map[string]any{
 				"subject":                  start.String(),
