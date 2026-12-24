@@ -115,11 +115,12 @@ func containsCiphertext(data []byte) bool {
 // identity, severity, scope, and evaluation completeness. Unknown fields from
 // newer Kubescape versions remain forward compatible.
 type scanReport struct {
-	Resources      []resourceEntry `json:"resources,omitempty"`
-	Results        []resultEntry   `json:"results"`
-	SummaryDetails summaryDetails  `json:"summaryDetails"`
-	Metadata       reportMetadata  `json:"metadata,omitempty"`
-	ScanCoverage   scanCoverage    `json:"scanCoverage,omitempty"`
+	LegacyAzureResourceIDs map[string]string `json:"legacyAzureResourceIDs,omitempty"`
+	Resources              []resourceEntry   `json:"resources,omitempty"`
+	Results                []resultEntry     `json:"results"`
+	SummaryDetails         summaryDetails    `json:"summaryDetails"`
+	Metadata               reportMetadata    `json:"metadata,omitempty"`
+	ScanCoverage           scanCoverage      `json:"scanCoverage,omitempty"`
 }
 
 type resourceEntry struct {
@@ -446,6 +447,11 @@ func parseReport(data []byte) (*scanReport, error) {
 	if metadataJSON, exists := topLevel["metadata"]; exists && !isJSONNull(metadataJSON) {
 		if err := json.Unmarshal(metadataJSON, &report.Metadata); err != nil {
 			return nil, fmt.Errorf("invalid report metadata: %w", err)
+		}
+	}
+	if aliasesJSON, ok := topLevel["legacyAzureResourceIDs"]; ok {
+		if err := json.Unmarshal(aliasesJSON, &report.LegacyAzureResourceIDs); err != nil {
+			return nil, fmt.Errorf("invalid legacyAzureResourceIDs: %w", err)
 		}
 	}
 	if resourcesJSON, exists := topLevel["resources"]; exists && !isJSONNull(resourcesJSON) {

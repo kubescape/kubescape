@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -20,6 +21,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -33,6 +35,37 @@ var _ printer.IPrinter = &JsonPrinter{}
 
 type JsonPrinter struct {
 	writer *os.File
+}
+
+// reportLegacyAzureIDs includes the pre-qualification IDs of RBAC vectors,
+// whose IDs are the sorted IDs of their related manifests plus the subject.
+func reportLegacyAzureIDs(session *cautils.OPASessionObj) map[string]string {
+	aliases := maps.Clone(session.LegacyAzureResourceIDs)
+	for _, result := range session.ResourcesResult {
+		id := result.ResourceID
+		resource, _ := session.GetResource(id)
+		subject, ok := resource.(*objectsenvelopes.RegoResponseVectorObject)
+		if !ok {
+			continue
+		}
+		parts := []string{fmt.Sprintf("%s/%s/%s/%s", subject.GetApiVersion(), subject.GetNamespace(), subject.GetKind(), subject.GetName())}
+		changed := false
+		for _, related := range subject.GetRelatedObjects() {
+			if related == nil {
+				continue
+			}
+			id := related.GetID()
+			if legacy, ok := session.LegacyAzureResourceIDs[id]; ok {
+				id, changed = legacy, true
+			}
+			parts = append(parts, id)
+		}
+		if changed {
+			sort.Strings(parts)
+			aliases[id] = strings.Join(parts, "/")
+		}
+	}
+	return aliases
 }
 
 func NewJsonPrinter() *JsonPrinter {
@@ -225,6 +258,9 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 	}
 	if opaSessionObj.ExceptionAudit != nil {
 		s.field(&first, "exceptionAudit", opaSessionObj.ExceptionAudit)
+	}
+	if len(opaSessionObj.LegacyAzureResourceIDs) != 0 && !opaSessionObj.SourcePathsAnonymized {
+		s.field(&first, "legacyAzureResourceIDs", reportLegacyAzureIDs(opaSessionObj))
 	}
 	if len(opaSessionObj.NamespaceSummaries) > 0 {
 		s.field(&first, "namespaceSummaries", opaSessionObj.NamespaceSummaries)

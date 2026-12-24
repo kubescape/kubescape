@@ -1659,7 +1659,7 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		return filepath.Join(string(filepath.Separator), filepath.FromSlash(path))
 	}
 	// pods builds an input holding a default/app Pod for each recorded path.
-	pods := func(root, remote string, paths ...string) loadedInput {
+	pods := func(root string, remote remoteAnchor, paths ...string) loadedInput {
 		input := loadedInput{root: root, remote: remote, sources: map[string]reporthandling.Source{}}
 		for _, p := range paths {
 			lw := localworkload.NewLocalWorkload(map[string]interface{}{
@@ -1675,7 +1675,7 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		return input
 	}
 	// remote is the name a cloned Azure DevOps link gets.
-	remote := func(link string) string {
+	remote := func(link string) remoteAnchor {
 		gitURL, err := giturl.NewGitAPI("https://dev.azure.com/o/" + link)
 		require.NoError(t, err)
 		return gitRemoteName(gitURL)
@@ -1701,17 +1701,17 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 	}{
 		{
 			name:   "local roots share a parent",
-			inputs: []loadedInput{pods(abs("w/dev"), "", "pod.yaml:0"), pods(abs("w/prod"), "", "pod.yaml:0")},
+			inputs: []loadedInput{pods(abs("w/dev"), remoteAnchor{}, "pod.yaml:0"), pods(abs("w/prod"), remoteAnchor{}, "pod.yaml:0")},
 			want:   []entry{{"dev/pod.yaml:0", abs("w"), "dev/pod.yaml"}, {"prod/pod.yaml:0", abs("w"), "prod/pod.yaml"}},
 		},
 		{
 			name:   "local root beside a cloned repository",
-			inputs: []loadedInput{pods(abs("w"), "", "dev/pod.yaml:0"), pods("", "github.com/o/r", "dev/pod.yaml:0")},
+			inputs: []loadedInput{pods(abs("w"), remoteAnchor{}, "dev/pod.yaml:0"), pods("", remoteAnchor{legacy: "github.com/o/r", qualified: "github.com/o/r"}, "dev/pod.yaml:0")},
 			want:   []entry{{"dev/pod.yaml:0", abs("w"), "dev/pod.yaml"}, {"github.com/o/r/dev/pod.yaml:0", "", "dev/pod.yaml"}},
 		},
 		{
 			name:   "two cloned repositories",
-			inputs: []loadedInput{pods("", "github.com/o/a", "pod.yaml:0"), pods("", "github.com/o/b", "pod.yaml:0")},
+			inputs: []loadedInput{pods("", remoteAnchor{legacy: "github.com/o/a", qualified: "github.com/o/a"}, "pod.yaml:0"), pods("", remoteAnchor{legacy: "github.com/o/b", qualified: "github.com/o/b"}, "pod.yaml:0")},
 			want:   []entry{{"github.com/o/a/pod.yaml:0", "", "pod.yaml"}, {"github.com/o/b/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
@@ -1722,27 +1722,36 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		{
 			name:   "a tag and a branch named after its full ref",
 			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r?version=GBrefs/tags/v1"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs%2Ftags%2Fv1/pod.yaml:0", "", "pod.yaml"}},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "Azure branch with unrelated root retains legacy ID",
-			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "pod.yaml:0"), pods("", "github.com/o/other", "pod.yaml:0")},
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "pod.yaml:0"), pods("", remoteAnchor{legacy: "github.com/o/other", qualified: "github.com/o/other"}, "pod.yaml:0")},
 			want:   []entry{{"dev.azure.com/o/r@main/pod.yaml:0", "", "pod.yaml"}, {"github.com/o/other/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
+			name: "Azure slash refs with unrelated root keep historical paths",
+			inputs: []loadedInput{
+				pods("", remote("a/_git/r?version=GBfeature/x"), "pod.yaml:0"),
+				pods("", remote("b/_git/r?version=GTrelease/v1"), "pod.yaml:0"),
+				pods("", remoteAnchor{legacy: "github.com/o/other", qualified: "github.com/o/other"}, "pod.yaml:0"),
+			},
+			want: []entry{{"dev.azure.com/o/r@feature/x/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r@tag~release/v1/pod.yaml:0", "", "pod.yaml"}, {"github.com/o/other/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
 			name:   "Azure explicit branches in different projects",
-			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "pod.yaml:0"), pods("", remote("b/_git/r?version=GBmain"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o~a/r@main/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r@main/pod.yaml:0", "", "pod.yaml"}},
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "pod.yaml:0", "unique.yaml:0"), pods("", remote("b/_git/r?version=GBmain"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@main/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@main/unique.yaml:0", "", "unique.yaml"}, {"dev.azure.com/o~b/r@main/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "Azure branch path cannot join with a manifest path",
 			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "x/pod.yaml:0"), pods("", remote("b/_git/r?version=GBmain/x"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o/r@main/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o/r@main%2Fx/pod.yaml:0", "", "pod.yaml"}},
+			want:   []entry{{"dev.azure.com/o~a/r@main/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~b/r@main%2Fx/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "Azure branch paths within one project",
 			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "x/pod.yaml:0"), pods("", remote("a/_git/r?version=GBmain/x"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o/r@main/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o/r@main%2Fx/pod.yaml:0", "", "pod.yaml"}},
+			want:   []entry{{"dev.azure.com/o~a/r@main/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~a/r@main%2Fx/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "Azure default branches in different projects",
@@ -1757,21 +1766,21 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		{
 			name:   "repository name cannot join with a tag name",
 			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r@tag~v1"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r%40tag~v1/pod.yaml:0", "", "pod.yaml"}},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@tag~v1/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "tags in two projects whose name and path join alike",
 			inputs: []loadedInput{pods("", remote("a/_git/r?version=GTv1"), "x/pod.yaml:0"), pods("", remote("b/_git/r?version=GTv1/x"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1%2Fx/pod.yaml:0", "", "pod.yaml"}},
+			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1/x/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "one cloned repository read twice",
-			inputs: []loadedInput{pods("", "github.com/o/r", "dev/pod.yaml:0"), pods("", "github.com/o/r", "prod/pod.yaml:0")},
+			inputs: []loadedInput{pods("", remoteAnchor{legacy: "github.com/o/r", qualified: "github.com/o/r"}, "dev/pod.yaml:0"), pods("", remoteAnchor{legacy: "github.com/o/r", qualified: "github.com/o/r"}, "prod/pod.yaml:0")},
 			want:   []entry{{"dev/pod.yaml:0", "", "dev/pod.yaml"}, {"prod/pod.yaml:0", "", "prod/pod.yaml"}},
 		},
 		{
 			name:   "one local root",
-			inputs: []loadedInput{pods(abs("w"), "", "dev/pod.yaml:0"), pods(abs("w"), "", "prod/pod.yaml:0")},
+			inputs: []loadedInput{pods(abs("w"), remoteAnchor{}, "dev/pod.yaml:0"), pods(abs("w"), remoteAnchor{}, "prod/pod.yaml:0")},
 			want:   []entry{{"dev/pod.yaml:0", abs("w"), "dev/pod.yaml"}, {"prod/pod.yaml:0", abs("w"), "prod/pod.yaml"}},
 		},
 	} {
@@ -1796,7 +1805,7 @@ func TestGitRemoteNameNamesTheTag(t *testing.T) {
 	name := func(query string) string {
 		gitURL, err := giturl.NewGitAPI(repoURL + query)
 		require.NoError(t, err)
-		return gitRemoteName(gitURL)
+		return gitRemoteName(gitURL).qualified
 	}
 
 	repo := name("")

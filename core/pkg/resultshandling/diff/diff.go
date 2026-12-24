@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"path"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -270,7 +269,7 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 		// A path hash can change when a formerly merged resource splits
 		// into project-specific IDs. Missing IDs alone cannot prove a change.
 		if ambiguous[controlKey.resourceID] {
-			const reason = "multiple resources share the same manifest path and workload identity"
+			const reason = "multiple resources share a legacy Azure manifest ID"
 			if baseStatus == string(apis.StatusFailed) {
 				appendFindings(&cs.Incomparable, findingsForControl(baseKey, baseControl, baseSeverity[controlKey.controlID], granularity), baseStatus, headStatus, reason)
 			}
@@ -295,52 +294,90 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 	return cs
 }
 
-// matchLocalManifestIDs pairs shifted IDs only when both reports identify one
-// resource in the same file. Exact IDs take precedence over these matches.
+// matchLocalManifestIDs reconciles recorded Azure ID transitions and unique
+// local manifest document shifts. Exact IDs take precedence.
 func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[string]bool) {
-	if len(base.Resources) == 0 || len(head.Resources) == 0 {
-		return nil, nil
-	}
-	headManifestIDs := localManifestIDs(head)
-	if len(headManifestIDs) == 0 {
-		return nil, nil
-	}
 	matches := make(map[string]string)
 	ambiguous := make(map[string]bool)
+	if len(base.LegacyAzureResourceIDs) > 0 || len(head.LegacyAzureResourceIDs) > 0 {
+		matchAzureAnchorChanges(base, head, matches, ambiguous)
+	}
+
+	claimedHeads := make(map[string]bool, len(matches))
+	for _, headID := range matches {
+		claimedHeads[headID] = true
+	}
 	var baseIDs, headIDs map[string]int
+	headManifestIDs := localManifestIDs(head)
 	for identity, left := range localManifestIDs(base) {
 		right := headManifestIDs[identity]
-		if len(right) == 0 || (len(left) == 1 && len(right) == 1 && left[0] == right[0]) {
+		if len(left) != 1 || len(right) != 1 || left[0] == right[0] {
+			continue
+		}
+		b, h := left[0], right[0]
+		if ambiguous[b] || ambiguous[h] || matches[b] != "" || claimedHeads[h] || base.LegacyAzureResourceIDs[b] != "" || head.LegacyAzureResourceIDs[h] != "" {
 			continue
 		}
 		if baseIDs == nil {
 			baseIDs, headIDs = originalManifestIDCounts(base), originalManifestIDCounts(head)
 		}
-		if len(left) == 1 && len(right) == 1 {
-			b, h := left[0], right[0]
-			if baseIDs[b] == 1 && headIDs[h] == 1 && headIDs[b] == 0 && baseIDs[h] == 0 {
-				matches[b] = h
-			}
-			continue
-		}
-
-		// Splits and merges change every ID in the group. A surviving exact
-		// ID indicates ordinary additions or removals in an existing group.
-		if len(left) != 1 && len(right) != 1 {
-			continue
-		}
-		if slices.ContainsFunc(left, func(id string) bool { return headIDs[id] != 0 }) ||
-			slices.ContainsFunc(right, func(id string) bool { return baseIDs[id] != 0 }) {
-			continue
-		}
-		for _, id := range left {
-			ambiguous[id] = true
-		}
-		for _, id := range right {
-			ambiguous[id] = true
+		if baseIDs[b] == 1 && headIDs[h] == 1 && headIDs[b] == 0 && baseIDs[h] == 0 {
+			matches[b] = h
 		}
 	}
 	return matches, ambiguous
+}
+
+// Match only explicitly recorded Azure anchor changes. Identical relative paths
+// and workload names alone do not distinguish a split from unrelated changes.
+func matchAzureAnchorChanges(base, head *scanReport, matches map[string]string, ambiguous map[string]bool) {
+	baseIDs, headIDs := manifestIDsWithEvidence(base), manifestIDsWithEvidence(head)
+	add := func(previous, current map[string]int, aliases map[string]string, reverse bool) {
+		groups := make(map[string][]string)
+		for id, legacy := range aliases {
+			if previous[id] == 0 && current[id] == 1 && previous[legacy] == 1 && current[legacy] == 0 {
+				groups[legacy] = append(groups[legacy], id)
+			}
+		}
+		for legacy, qualified := range groups {
+			if len(qualified) == 1 {
+				if reverse {
+					matches[qualified[0]] = legacy
+				} else {
+					matches[legacy] = qualified[0]
+				}
+				continue
+			}
+			ambiguous[legacy] = true
+			for _, id := range qualified {
+				ambiguous[id] = true
+			}
+		}
+	}
+	add(baseIDs, headIDs, head.LegacyAzureResourceIDs, false)
+	add(headIDs, baseIDs, base.LegacyAzureResourceIDs, true)
+}
+
+func manifestIDsWithEvidence(report *scanReport) map[string]int {
+	ids := originalManifestIDCounts(report)
+	note := func(id string) {
+		if id != "" && ids[id] == 0 {
+			ids[id] = 1
+		}
+	}
+	for _, result := range report.Results {
+		for _, control := range result.AssociatedControls {
+			for _, rule := range control.Rules {
+				for _, id := range rule.RelatedResourcesIDs {
+					note(id)
+				}
+				for _, path := range rule.Paths {
+					note(path.ResourceID)
+				}
+			}
+		}
+	}
+	return ids
 }
 
 func originalManifestIDCounts(report *scanReport) map[string]int {

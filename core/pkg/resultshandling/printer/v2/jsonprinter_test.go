@@ -611,6 +611,23 @@ func TestEnrichResultsWithSeverity_NoResourceMatchLeavesEvidenceNil(t *testing.T
 
 // The reference uses the established report conversion on an independent
 // fixture: FinalizeResults mutates defaults and shared control slice order.
+func TestConfigurationJSONAzureAliasesWithResultsOnly(t *testing.T) {
+	session := configurationOutputFixture(t, 1)
+	session.OmitRawResources = true
+	session.LegacyAzureResourceIDs = map[string]string{"resource-000000": "legacy-resource"}
+	var output bytes.Buffer
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	var body map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(output.Bytes(), &body))
+	assert.NotContains(t, body, "resources")
+	assert.JSONEq(t, `{"resource-000000":"legacy-resource"}`, string(body["legacyAzureResourceIDs"]))
+
+	session.SourcePathsAnonymized = true
+	output.Reset()
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	assert.NotContains(t, output.String(), "legacy-resource")
+}
+
 func TestConfigurationJSONStreamingMatchesConversion(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

@@ -198,30 +198,49 @@ func TestCompute_ManifestIdentitySplit(t *testing.T) {
 	subject := func(id string) resourceEntry {
 		return resourceEntry{ResourceID: id, Source: &resourceSourceInfo{RelativePath: "rbac.yaml"}, Object: subjectObject("everything-to-alice")}
 	}
+	legacyID := "path=4/api=/v1/staging/Pod/demo"
+	c, d := "path=5/api=/v1/staging/Pod/demo", "path=6/api=/v1/staging/Pod/demo"
+	subjectAlt := strings.Replace(subjectHeadID, "3330142926", "3346920545", 1)
+	resultsOnly := func(r scanReport) scanReport {
+		r.Resources = nil
+		return r
+	}
 	for _, tc := range []struct {
-		name       string
-		base, head scanReport
+		name              string
+		legacy, qualified scanReport
+		aliases           map[string]string
 	}{
-		{"upgrade", report(old), report(a, b)},
-		{"rollback", report(a, b), report(old)},
-		{"subject split", subjectScan(subject(subjectBaseID)), subjectScan(
-			subject(subjectHeadID), subject(strings.Replace(subjectHeadID, "3330142926", "3346920545", 1)),
-		)},
+		{"split", report(old), report(a, b), map[string]string{a: old, b: old}},
+		{"results only", resultsOnly(report(old)), resultsOnly(report(a, b)), map[string]string{a: old, b: old}},
+		{"two simultaneous splits", report(old, legacyID), report(a, b, c, d), map[string]string{a: old, b: old, c: legacyID, d: legacyID}},
+		{"subject split", subjectScan(subject(subjectBaseID)), subjectScan(subject(subjectHeadID), subject(subjectAlt)),
+			map[string]string{subjectHeadID: subjectBaseID, subjectAlt: subjectBaseID}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base, head := writeTempReport(t, tc.base), writeTempReport(t, tc.head)
-			for _, granularity := range []Granularity{GranularityControl, GranularityEvidence} {
-				cs, err := ComputeWithOptions(base, head, Options{Granularity: granularity})
-				require.NoError(t, err)
-				assert.Empty(t, cs.New)
-				assert.Empty(t, cs.Resolved)
-				assert.Empty(t, cs.Unchanged)
-				seen := make(map[string]bool)
-				for _, change := range cs.Incomparable {
-					seen[change.ResourceID] = true
-					assert.Contains(t, change.Reason, "multiple resources")
+			legacy := writeTempReport(t, tc.legacy)
+			raw, err := json.Marshal(tc.qualified)
+			require.NoError(t, err)
+			var qualifiedReport map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &qualifiedReport))
+			qualifiedReport["legacyAzureResourceIDs"], err = json.Marshal(tc.aliases)
+			require.NoError(t, err)
+			raw, err = json.Marshal(qualifiedReport)
+			require.NoError(t, err)
+			qualified := writeRawReport(t, string(raw))
+			for _, pair := range [][2]string{{legacy, qualified}, {qualified, legacy}} {
+				for _, granularity := range []Granularity{GranularityControl, GranularityEvidence} {
+					cs, err := ComputeWithOptions(pair[0], pair[1], Options{Granularity: granularity})
+					require.NoError(t, err)
+					assert.Empty(t, cs.New)
+					assert.Empty(t, cs.Resolved)
+					assert.Empty(t, cs.Unchanged)
+					seen := make(map[string]bool)
+					for _, change := range cs.Incomparable {
+						seen[change.ResourceID] = true
+						assert.Contains(t, change.Reason, "multiple resources")
+					}
+					require.Len(t, seen, len(tc.legacy.Results)+len(tc.qualified.Results))
 				}
-				require.Len(t, seen, 3, "both sides of the identity transition must be reported")
 			}
 		})
 	}
@@ -244,6 +263,20 @@ func TestCompute_ManifestIdentitySplit(t *testing.T) {
 		assert.Len(t, cs.Unchanged, 1)
 		assert.Empty(t, cs.New)
 		assert.Empty(t, cs.Incomparable)
+	})
+	t.Run("passing replacements without migration", func(t *testing.T) {
+		base, head := report(old), report(a, b)
+		for i, id := range []string{a, b} {
+			head.Results[i] = makeResult(id, makeControl("C-0017", "Immutable container filesystem", "passed"))
+		}
+		for _, granularity := range []Granularity{GranularityControl, GranularityEvidence} {
+			cs, err := ComputeWithOptions(writeTempReport(t, base), writeTempReport(t, head), Options{Granularity: granularity})
+			require.NoError(t, err)
+			require.Len(t, cs.Resolved, 1)
+			assert.Equal(t, old, cs.Resolved[0].ResourceID)
+			assert.Empty(t, cs.Incomparable)
+			assert.Empty(t, cs.New)
+		}
 	})
 }
 

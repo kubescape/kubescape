@@ -58,6 +58,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	sessionObj.CloneRoots = make(map[string]string)
 	sessionObj.CloneIdentities = make(map[string]string)
 	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
+	sessionObj.LegacyAzureResourceIDs = nil
 	var inputs []loadedInput
 	var inputErrors []error
 	helmRendered := false
@@ -142,6 +143,12 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 					sessionObj.CloneRoots[id] = input.cloneRoot
 				}
 			}
+		}
+		if len(input.legacyAzureIDs) != 0 {
+			if sessionObj.LegacyAzureResourceIDs == nil {
+				sessionObj.LegacyAzureResourceIDs = make(map[string]string)
+			}
+			maps.Copy(sessionObj.LegacyAzureResourceIDs, input.legacyAzureIDs)
 		}
 		if len(input.terraformLocations) > 0 {
 			if sessionObj.TerraformSourceLocations == nil {
@@ -307,10 +314,11 @@ const terraformFileType = "Terraform"
 // of the other inputs.
 type loadedInput struct {
 	cloneRoot string
-	root      string // local root its paths are reported against; "" when it has none
-	remote    string // stable name of a cloned remote repository; "" for a local input
-	sources   map[string]reporthandling.Source
-	workloads []workloadinterface.IMetadata
+	root           string       // local root its paths are reported against; "" when it has none
+	remote         remoteAnchor // zero for a local input
+	legacyAzureIDs map[string]string
+	sources        map[string]reporthandling.Source
+	workloads      []workloadinterface.IMetadata
 	// terraformLocations is the Terraform resource block of each resource
 	// converted from a .tf file, by resource ID.
 	terraformLocations map[string]cautils.SourceLocation
@@ -336,44 +344,30 @@ type loadedInput struct {
 func anchorInputs(ctx context.Context, inputs []loadedInput) {
 	anchors := make(map[[2]string]struct{}, len(inputs))
 	for _, input := range inputs {
-		if input.root != "" || input.remote != "" {
-			anchors[[2]string{input.root, input.remote}] = struct{}{}
+		if input.root != "" || input.remote.qualified != "" {
+			anchors[[2]string{input.root, input.remote.qualified}] = struct{}{}
 		}
 	}
 	if len(anchors) < 2 {
 		return
 	}
 
-	// Compare the encoded prefixes so a ref cannot absorb a manifest path
-	// segment. Keep established IDs where project qualification is unnecessary.
-	legacyOwners := make(map[string]string)
-	collisions := make(map[string]bool)
-	for _, input := range inputs {
-		legacy := legacyRemoteName(input.remote)
-		if previous, ok := legacyOwners[legacy]; ok && previous != input.remote {
-			collisions[legacy] = true
-		}
-		legacyOwners[legacy] = input.remote
-	}
+	qualified := collidingRemoteManifests(inputs)
 
 	shared := sharedRoot(ctx, inputs)
 	for i := range inputs {
 		input := &inputs[i]
 		switch {
-		case input.remote != "":
+		case input.remote.qualified != "":
 			// The sources stay relative to their own repository.
-			prefix := legacyRemoteName(input.remote)
-			if collisions[prefix] {
-				prefix = input.remote
-			}
-			rekeyPlainManifests(input, prefix, func(source reporthandling.Source) reporthandling.Source { return source })
+			rekeyPlainManifests(input, input.remote.legacy, qualified, func(source reporthandling.Source) reporthandling.Source { return source })
 		case shared != "" && input.root != "" && input.root != shared:
 			prefix, err := filepath.Rel(shared, input.root)
 			if err != nil {
 				continue
 			}
 			root := input.root
-			rekeyPlainManifests(input, prefix, func(source reporthandling.Source) reporthandling.Source {
+			rekeyPlainManifests(input, prefix, nil, func(source reporthandling.Source) reporthandling.Source {
 				if source.Path == root && !filepath.IsAbs(source.RelativePath) {
 					source.Path = shared
 					source.RelativePath = filepath.Join(prefix, source.RelativePath)
@@ -384,9 +378,67 @@ func anchorInputs(ctx context.Context, inputs []loadedInput) {
 	}
 }
 
+type remoteManifest struct {
+	remote         remoteAnchor
+	path, identity string
+}
+
+// collidingRemoteManifests qualifies only manifests that would otherwise share
+// an ID across remotes. Check again after promotion, since a qualified name can
+// match another manifest's legacy spelling.
+func collidingRemoteManifests(inputs []loadedInput) map[remoteManifest]bool {
+	var canQualify bool
+	for _, input := range inputs {
+		canQualify = canQualify || input.remote.qualified != input.remote.legacy
+	}
+	if !canQualify {
+		return nil
+	}
+
+	qualified := make(map[remoteManifest]bool)
+	for _, input := range inputs {
+		if input.remote.qualified == "" {
+			continue
+		}
+		for _, workload := range input.workloads {
+			lw, ok := workload.(*localworkload.LocalWorkload)
+			if ok && isPlainManifest(input.sources[lw.GetID()]) {
+				qualified[remoteManifest{input.remote, lw.GetPath(), lw.BaseObject.GetID()}] = false
+			}
+		}
+	}
+
+	for {
+		owners := make(map[[2]string]remoteManifest)
+		promote := make(map[remoteManifest]bool)
+		for manifest, isQualified := range qualified {
+			prefix := manifest.remote.legacy
+			if isQualified {
+				prefix = manifest.remote.qualified
+			}
+			key := [2]string{filepath.Join(prefix, manifest.path), manifest.identity}
+			if owner, exists := owners[key]; exists && owner != manifest {
+				for _, candidate := range []remoteManifest{owner, manifest} {
+					if !qualified[candidate] && candidate.remote.legacy != candidate.remote.qualified {
+						promote[candidate] = true
+					}
+				}
+			} else {
+				owners[key] = manifest
+			}
+		}
+		if len(promote) == 0 {
+			return qualified
+		}
+		for manifest := range promote {
+			qualified[manifest] = true
+		}
+	}
+}
+
 // rekeyPlainManifests records the plain manifests of input below prefix, which
 // changes their IDs, and passes every source through rebase.
-func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reporthandling.Source) reporthandling.Source) {
+func rekeyPlainManifests(input *loadedInput, prefix string, qualified map[remoteManifest]bool, rebase func(reporthandling.Source) reporthandling.Source) {
 	// Re-keyed entries go into a new map, so a new ID can never overwrite an old
 	// one that is still to be visited.
 	rebased := make(map[string]reporthandling.Source, len(input.sources))
@@ -404,7 +456,20 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 		if !ok || !isPlainManifest(source) {
 			continue
 		}
-		lw.SetPath(filepath.Join(prefix, lw.GetPath()))
+		originalPath := lw.GetPath()
+		if qualified[remoteManifest{input.remote, originalPath, lw.BaseObject.GetID()}] {
+			lw.SetPath(filepath.Join(prefix, originalPath))
+			legacyID := lw.GetID()
+			lw.SetPath(filepath.Join(input.remote.qualified, originalPath))
+			if id := lw.GetID(); id != legacyID {
+				if input.legacyAzureIDs == nil {
+					input.legacyAzureIDs = make(map[string]string)
+				}
+				input.legacyAzureIDs[id] = legacyID
+			}
+		} else {
+			lw.SetPath(filepath.Join(prefix, originalPath))
+		}
 		rebased[lw.GetID()] = rebase(source)
 	}
 	input.sources = rebased
@@ -560,7 +625,7 @@ func splitTerraformWorkloadPath(workloadPath string) (string, int, bool) {
 func logicalRemoteName(gitURL giturl.IGitAPI) string {
 	sha := cautils.GitURLCommit(gitURL)
 	if sha == "" && (gitURL.GetProvider() != "azure" || cautils.GitURLTag(gitURL) != "") {
-		return gitRemoteName(gitURL)
+		return gitRemoteName(gitURL).legacy
 	}
 	owner := gitURL.GetOwnerName()
 	if project, ok := gitURL.(interface{ GetProjectName() string }); ok && gitURL.GetProvider() == "azure" {
@@ -576,51 +641,39 @@ func logicalRemoteName(gitURL giturl.IGitAPI) string {
 	return name
 }
 
-// Keep the separators outside the encoded Azure name components. Escape
-// percent first so a literal escape sequence stays distinct from its decoding.
+type remoteAnchor struct {
+	legacy, qualified string
+}
+
+// Escape percent so a literal escape sequence stays distinct from its decoding.
 var azureAnchorComponent = strings.NewReplacer("%", "%25", "/", "%2F", "\\", "%5C", "@", "%40")
 var azureAnchorOwner = strings.NewReplacer("%", "%25", "/", "%2F", "\\", "%5C", "~", "%7E")
 
-// gitRemoteName names the repository and the branch or tag that gitURL
-// selects. Inputs with different names keep different resource IDs, so a tag
-// must not get the name of another tag or of a branch:
-//   - No ref name holds a "~", so "@tag~v1" is never a branch, not even one
-//     named refs/tags/v1.
-//   - Azure DevOps repository names are unique within a project only, so the
-//     project is part of the name.
-//
-// Only multi-root scans use this prefix. Single-root IDs remain relative.
-func gitRemoteName(gitURL giturl.IGitAPI) string {
-	owner, repo := gitURL.GetOwnerName(), gitURL.GetRepoName()
-	branch, tag := gitURL.GetBranchName(), cautils.GitURLTag(gitURL)
+func gitRemoteName(gitURL giturl.IGitAPI) remoteAnchor {
+	host, owner, repo := gitURL.GetHostName(), gitURL.GetOwnerName(), gitURL.GetRepoName()
+	refMarker, ref := "", ""
+	if branch := gitURL.GetBranchName(); branch != "" {
+		refMarker, ref = "@", branch
+	} else if tag := cautils.GitURLTag(gitURL); tag != "" {
+		refMarker, ref = "@tag~", tag
+	}
+	legacyOwner := owner
 	if azureURL, ok := gitURL.(*azure.AzureURL); ok {
+		project := azureURL.GetProjectName()
 		owner = azureAnchorOwner.Replace(owner)
-		if project := azureURL.GetProjectName(); project != "" {
+		if project != "" {
 			owner += "~" + azureAnchorOwner.Replace(project)
 		}
-		repo = azureAnchorComponent.Replace(repo)
-		branch = azureAnchorComponent.Replace(branch)
-		tag = azureAnchorComponent.Replace(tag)
+		if refMarker == "@tag~" {
+			legacyOwner += "~" + project
+		}
+		return remoteAnchor{
+			legacy:    path.Join(host, legacyOwner, repo) + refMarker + ref,
+			qualified: path.Join(host, owner, azureAnchorComponent.Replace(repo)) + refMarker + azureAnchorComponent.Replace(ref),
+		}
 	}
-	ref := ""
-	if branch != "" {
-		ref = "@" + branch
-	} else if tag != "" {
-		ref = "@tag~" + tag
-	}
-	return path.Join(gitURL.GetHostName(), owner, repo) + ref
-}
-
-// legacyRemoteName removes the Azure project for branch and default-branch names.
-func legacyRemoteName(remote string) string {
-	parts := strings.SplitN(remote, "/", 3)
-	if len(parts) != 3 || strings.Contains(parts[2], "@tag~") {
-		return remote
-	}
-	if owner, _, ok := strings.Cut(parts[1], "~"); ok {
-		return parts[0] + "/" + owner + "/" + parts[2]
-	}
-	return remote
+	name := path.Join(host, owner, repo) + refMarker + ref
+	return remoteAnchor{legacy: name, qualified: name}
 }
 
 // isPlainManifest reports whether source is a YAML or JSON file read as is,
