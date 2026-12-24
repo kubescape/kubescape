@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -1222,6 +1223,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 		}
 
 		dropShadowedPlaceholders(rfi.YamlExpressions)
+		dropWeakerPodSecurityLevels(rfi.YamlExpressions)
 
 		// Reconcile tentative-unfixed entries against the final set of planned
 		// YamlExpressions for this resource: a control's failed paths may be
@@ -2451,6 +2453,29 @@ func mergeDropElementWrites(exprs map[string]armotypes.FixPath, profileFix FixSu
 	return merged
 }
 
+// podSecurityEnforceKey is the namespace label that sets the level Pod Security
+// Admission enforces, as normalizeFixPath writes it.
+const podSecurityEnforceKey = `"pod-security.kubernetes.io/enforce"`
+
+// dropWeakerPodSecurityLevels keeps only the strictest level planned for a
+// namespace's Pod Security label. Some controls ask for "baseline" and others
+// for "restricted" on the same label. The restricted level includes every check
+// of the baseline one, so it passes both, while baseline fails the others.
+func dropWeakerPodSecurityLevels(exprs map[string]armotypes.FixPath) {
+	setsLevel := func(fp armotypes.FixPath, level string) bool {
+		path, ok := normalizeFixPath(fp.Path)
+		return ok && strings.HasSuffix(path, "."+podSecurityEnforceKey) && fp.Value == level
+	}
+	restricted := false
+	for _, fp := range exprs {
+		restricted = restricted || setsLevel(fp, "restricted")
+	}
+	if !restricted {
+		return
+	}
+	maps.DeleteFunc(exprs, func(_ string, fp armotypes.FixPath) bool { return setsLevel(fp, "baseline") })
+}
+
 // dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)
 // that would break or undo another planned fix for the same resource:
 //   - a fix under the placeholder's path: the placeholder is written as a
@@ -2707,6 +2732,25 @@ func sortedYamlExpressions(resource *ResourceFixInfo) []string {
 // such as strenv() or load_str()) is expression syntax, not a path.
 var safeFixPath = regexp.MustCompile(`^(?:[A-Za-z0-9_/-]+|"[^"\\]*")(?:\[(?:\d+|\*)\])*(?:\.(?:[A-Za-z0-9_/-]+|"[^"\\]*")(?:\[(?:\d+|\*)\])*)*$`)
 
+// bracketedMetadataKey matches a label or annotation key written in brackets.
+// Unquoted digits are left alone: they are an index.
+var bracketedMetadataKey = regexp.MustCompile(`(^|\.)(labels|annotations)\[(?:([0-9]*[A-Za-z_./-][A-Za-z0-9_./-]*)|'([^'"\\]+)'|"([^"\\]+)")\]`)
+
+// normalizeFixPath returns fixPath in the grammar of safeFixPath, or false when
+// it is not a plain yaml path.
+//
+// Rules write a label or annotation key in brackets, as in
+// metadata.labels[pod-security.kubernetes.io/enforce], where the grammar takes
+// an index. The key is rewritten to its quoted form,
+// metadata.labels."pod-security.kubernetes.io/enforce". The whole result is
+// checked, so nothing else in a crafted path can pass along with the key.
+func normalizeFixPath(fixPath string) (string, bool) {
+	if !safeFixPath.MatchString(fixPath) {
+		fixPath = bracketedMetadataKey.ReplaceAllString(fixPath, `${1}${2}."${3}${4}${5}"`)
+	}
+	return fixPath, safeFixPath.MatchString(fixPath)
+}
+
 // safeSequenceValue matches a flow sequence of plain scalars, which is the
 // only shape of value that may be spliced into the expression unquoted.
 var safeSequenceValue = regexp.MustCompile(`^\[\s*(?:(?:"[^"\\]*"|-?\d+(?:\.\d+)?|true|false)(?:\s*,\s*(?:"[^"\\]*"|-?\d+(?:\.\d+)?|true|false))*\s*)?\]$`)
@@ -2726,7 +2770,8 @@ var safeSequenceValue = regexp.MustCompile(`^\[\s*(?:(?:"[^"\\]*"|-?\d+(?:\.\d+)
 // back to disk. Validating both operands against a path/scalar grammar keeps a
 // crafted report from steering the expression.
 func FixPathToValidYamlExpression(fixPath, value string, documentIndexInYaml int) string {
-	if !safeFixPath.MatchString(fixPath) {
+	fixPath, ok := normalizeFixPath(fixPath)
+	if !ok {
 		return ""
 	}
 

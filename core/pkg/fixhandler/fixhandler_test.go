@@ -560,6 +560,13 @@ func TestFixPathToValidYamlExpression_RejectsExpressionSyntax(t *testing.T) {
 		`spec.hostNetwork = "x"`,
 		`spec.containers[0 | 1].image`,
 		"spec.hostNetwork\n| del(.metadata)",
+		`metadata.labels[a.b/c] |= strenv(X) | select(di==0).metadata.labels[d]`,
+		`metadata.labels[strenv(X)]`,
+		`metadata.labels[a.b/c]=x`,
+		`.metadata.labels[a.b/c]`,
+		`metadata.labels['a" | strenv(X) | "b']`,
+		`metadata.labels['a\']`,
+		`metadata.labels[a.b/c`,
 	}
 	for _, fixPath := range hostilePaths {
 		t.Run(fixPath, func(t *testing.T) {
@@ -583,6 +590,10 @@ func TestFixPathToValidYamlExpression_KeepsPlainPaths(t *testing.T) {
 		{"spec.containers[0].image", "nginx:1.28", `select(di==0).spec.containers[0].image |= "nginx:1.28"`},
 		{"metadata.annotations.foo/bar", "hello", `select(di==0).metadata.annotations.foo/bar |= "hello"`},
 		{`metadata.annotations."foo.bar/baz"`, "hello", `select(di==0).metadata.annotations."foo.bar/baz" |= "hello"`},
+		{"metadata.labels[pod-security.kubernetes.io/enforce]", "baseline", `select(di==0).metadata.labels."pod-security.kubernetes.io/enforce" |= "baseline"`},
+		{"spec.template.metadata.labels[app]", "web", `select(di==0).spec.template.metadata.labels."app" |= "web"`},
+		{`metadata.annotations['a.b/c']`, "x", `select(di==0).metadata.annotations."a.b/c" |= "x"`},
+		{`metadata.annotations["0"]`, "x", `select(di==0).metadata.annotations."0" |= "x"`},
 		{"spec.containers[*].image", "nginx:1.28", `select(di==0).spec.containers[*].image |= "nginx:1.28"`},
 		{"spec.containers[0].securityContext.capabilities.drop", `["ALL","NET_RAW"]`, `select(di==0).spec.containers[0].securityContext.capabilities.drop |= ["ALL","NET_RAW"]`},
 	}
@@ -627,6 +638,47 @@ func TestFixPathToValidYamlExpression_QuotesSequenceLookalikeValues(t *testing.T
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, FixPathToValidYamlExpression("spec.x", tt.value, 0))
+		})
+	}
+}
+
+// The Pod Security controls (C-0192 to C-0204) name the namespace label in
+// brackets, and disagree on the level.
+func TestPrepareResourcesToFix_PodSecurityLabel(t *testing.T) {
+	const path = "metadata.labels[pod-security.kubernetes.io/enforce]"
+	tests := []struct {
+		name, file, content, want string
+		levels                    []string
+	}{
+		{"no labels", "ns.yaml", "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n",
+			"apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n  labels:\n    pod-security.kubernetes.io/enforce: baseline\n", []string{"baseline"}},
+		{"strictest level wins", "ns.yaml", "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n  labels:\n    pod-security.kubernetes.io/enforce: privileged # why\n    team: a\n",
+			"apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n  labels:\n    pod-security.kubernetes.io/enforce: restricted # why\n    team: a\n", []string{"restricted", "baseline"}},
+		{"json", "ns.json", `{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"prod","labels":{"pod-security.kubernetes.io/enforce":"privileged"}}}`,
+			`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"prod","labels":{"pod-security.kubernetes.io/enforce":"restricted"}}}`, []string{"baseline", "restricted"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			manifest := writeManifest(t, dir, tt.file, tt.content)
+			res := buildResource(t, dir, filepath.Base(manifest), "Namespace", "prod", 0)
+			obj := res.GetObject()
+			obj["apiVersion"] = "v1"
+			delete(obj["metadata"].(map[string]any), "namespace")
+			var controls []resourcesresults.ResourceAssociatedControl
+			for i, level := range tt.levels {
+				controls = append(controls, failedControl(fmt.Sprintf("C-%d", i), "pss", failedRuleWithFix(path, level)))
+			}
+			h := newHandlerForResources(dir, []resourcesresults.Result{{ResourceID: res.GetID(), RawResource: res, AssociatedControls: controls}}, nil, false)
+
+			toFix := h.PrepareResourcesToFix(context.Background())
+			require.Len(t, toFix, 1)
+			assert.Len(t, toFix[0].YamlExpressions, 1)
+			assert.Empty(t, h.UnfixedControls())
+
+			got, _, err := ApplyFixesInPlace(context.Background(), manifest, tt.content, toFix)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
