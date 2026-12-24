@@ -328,10 +328,17 @@ const (
 	PathKindMetadataParent
 )
 
+// IsTemplateKey reports whether a field holds a template with metadata of its own,
+// such as template or the jobTemplate of a CronJob. The name in a
+// volumeClaimTemplate is a volume name, which volumeMounts refer to.
+func IsTemplateKey(key string) bool {
+	return key == "template" || strings.HasSuffix(key, "Template") && key != "volumeClaimTemplate"
+}
+
 // ClassifyMetadataPath inspects path's parsed segments and classifies whether it
 // targets a Kubernetes ObjectMeta identifier (name, namespace, labels, annotations)
 // or the metadata parent object itself. It restricts classification to actual
-// metadata locations (resource root or workload pod template), avoiding false
+// metadata locations (resource root or a template), avoiding false
 // matches on ConfigMap or Secret data keys such as data["metadata"].
 func ClassifyMetadataPath(path string) PathKind {
 	segments, err := ParsePath(path)
@@ -345,8 +352,8 @@ func ClassifyMetadataPath(path string) PathKind {
 	for i, seg := range segments {
 		if seg.Key == "metadata" {
 			// A metadata segment is only an ObjectMeta if at the resource root
-			// (metadata...) or under a pod template (...template.metadata...).
-			if i != 0 && segments[i-1].Key != "template" {
+			// (metadata...) or under a template (...template.metadata...).
+			if i != 0 && !IsTemplateKey(segments[i-1].Key) {
 				continue
 			}
 			if i == len(segments)-1 {

@@ -621,6 +621,7 @@ func DecryptResourceSource(
 //   - Name
 //   - GenerateName
 //   - Namespace
+//   - the same fields of its templates (see RewriteTemplateNames)
 func DecryptResourceMetadata(
 	resource workloadinterface.IMetadata,
 	dek *ReportKey,
@@ -675,6 +676,12 @@ func DecryptResourceMetadata(
 		}
 
 		resource.SetNamespace(namespace)
+	}
+
+	if err := RewriteTemplateNames(resource, func(_, value string) (string, error) {
+		return decryptIfEncrypted(value, dek)
+	}); err != nil {
+		return fmt.Errorf("failed to decrypt template metadata: %w", err)
 	}
 
 	return decryptRegoRelatedObjects(resource, func(obj workloadinterface.IMetadata) error {
