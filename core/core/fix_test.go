@@ -2332,6 +2332,28 @@ func TestFix_ClusterOutputDirWithEarlierManifestsNamesOnlyThisRun(t *testing.T) 
 	out := logs()
 	assert.Contains(t, out, "not from this run")
 	assert.Contains(t, out, filepath.Base(stale))
-	assert.Contains(t, out, applyCommand([]string{written}))
-	assert.NotContains(t, out, "kubectl apply -f "+outputDir+"\n")
+	quote := "'"
+	if runtime.GOOS == "windows" {
+		quote = `"`
+	}
+	assert.Contains(t, out, "apply only those with: kubectl apply -f "+quote+written+quote)
+	assert.NotContains(t, out, "kubectl apply -f "+quote+outputDir+quote)
+}
+
+// The printed command is meant to be copied, so the shell must read the
+// directory as one word.
+func TestFix_ClusterOutputDirApplyHintIsQuoted(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildClusterReportFrom(t, dir, "v4.0.24")
+	outputDir := filepath.Join(dir, "my fixes")
+
+	logs := captureLoggerOutput(t)
+	ks := NewKubescape(context.Background())
+	require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir, NoConfirm: true}))
+
+	quote := "'"
+	if runtime.GOOS == "windows" {
+		quote = `"`
+	}
+	assert.Contains(t, logs(), "then apply with: kubectl apply -f "+quote+outputDir+quote)
 }

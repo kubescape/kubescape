@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -199,17 +201,35 @@ func foreignManifests(dir string, written []string) ([]string, error) {
 	return foreign, nil
 }
 
-// applyCommand returns the kubectl command that applies the files of paths.
-func applyCommand(paths []string) string {
+// applyCommand returns the kubectl command that applies the files or
+// directories of paths, quoted for the shells of goos. It reports false when a
+// path cannot be quoted so that kubectl surely reads that path and no other.
+func applyCommand(goos string, paths ...string) (string, bool) {
 	var b strings.Builder
 	b.WriteString("kubectl apply")
 	for _, path := range paths {
-		if strings.ContainsRune(path, ' ') {
-			path = `"` + path + `"`
+		path = filepath.Clean(path)
+		// kubectl splits the value of -f at commas and reads '"' as CSV
+		// quoting, whatever the shell does.
+		if strings.ContainsAny(path, `,"`) || strings.ContainsFunc(path, unicode.IsControl) {
+			return "", false
 		}
-		b.WriteString(" -f " + path)
+		if path == "-" {
+			path = "./-" // -f - reads standard input
+		}
+		if goos == "windows" {
+			// Only double quotes work in both cmd and PowerShell, and these
+			// keep a meaning inside them. PowerShell also ends the string at
+			// a typographic double quote.
+			if strings.ContainsAny(path, "$`%!\u201c\u201d\u201e") {
+				return "", false
+			}
+			b.WriteString(` -f "` + path + `"`)
+			continue
+		}
+		b.WriteString(" -f '" + strings.ReplaceAll(path, "'", `'\''`) + "'")
 	}
-	return b.String()
+	return b.String(), true
 }
 
 // prepareOutputDir creates the --output-dir directory and, unless noConfirm is
@@ -277,15 +297,23 @@ func (ks *Kubescape) emitClusterFixes(handler *fixhandler.FixHandler, resourcesT
 			return fmt.Errorf("failed to read output directory %q: %w", fixInfo.OutputDir, err)
 		}
 		if len(foreign) == 0 {
-			logger.L().Info(fmt.Sprintf("Wrote %d patched manifest(s) to %s. Review them, then apply with: kubectl apply -f %s",
-				len(written), fixInfo.OutputDir, fixInfo.OutputDir))
+			next := "then apply that directory with kubectl"
+			if command, ok := applyCommand(runtime.GOOS, fixInfo.OutputDir); ok {
+				next = "then apply with: " + command
+			}
+			logger.L().Info(fmt.Sprintf("Wrote %d patched manifest(s) to %s. Review them, %s",
+				len(written), fixInfo.OutputDir, next))
 		} else {
 			// Applying the directory would apply these too, and one of them
 			// can be the earlier manifest of a resource skipped this time.
 			logger.L().Warning(fmt.Sprintf("%s holds files that are not from this run, do not apply the whole directory: %s",
 				fixInfo.OutputDir, strings.Join(foreign, ", ")))
-			logger.L().Info(fmt.Sprintf("Wrote %d patched manifest(s) to %s. Review them, then apply only those with: %s",
-				len(written), fixInfo.OutputDir, applyCommand(written)))
+			next := fmt.Sprintf("then apply only those with kubectl: %q", written)
+			if command, ok := applyCommand(runtime.GOOS, written...); ok {
+				next = "then apply only those with: " + command
+			}
+			logger.L().Info(fmt.Sprintf("Wrote %d patched manifest(s) to %s. Review them, %s",
+				len(written), fixInfo.OutputDir, next))
 		}
 	}
 
