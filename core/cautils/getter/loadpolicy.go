@@ -478,18 +478,40 @@ func dropMatchAllExceptions(buf []byte, exceptions []armotypes.PostureExceptionP
 
 	kept := exceptions[:0]
 	for i, exception := range exceptions {
-		if len(exception.Resources) == 0 || len(exception.PosturePolicies) == 0 {
-			decoder := stdjson.NewDecoder(bytes.NewReader(entries[i]))
-			decoder.DisallowUnknownFields()
-			if err := decoder.Decode(&armotypes.PostureExceptionPolicy{}); err != nil {
-				logger.L().Warning("ignoring exception that would apply too widely",
-					helpers.Int("index", i), helpers.String("name", exception.Name), helpers.Error(err))
-				continue
-			}
+		if err := checkExceptionFields(entries[i], exception); err != nil {
+			logger.L().Warning("ignoring exception that would apply too widely",
+				helpers.Int("index", i), helpers.String("name", exception.Name), helpers.Error(err))
+			continue
 		}
 		kept = append(kept, exception)
 	}
 	return kept, nil
+}
+
+// checkExceptionFields rejects unknown fields where they widen an exception: a
+// posture policy with a misspelled key matches every control, and so does a
+// misspelled list name.
+func checkExceptionFields(entry []byte, exception armotypes.PostureExceptionPolicy) error {
+	strict := func(data []byte, into any) error {
+		decoder := stdjson.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		return decoder.Decode(into)
+	}
+	if len(exception.Resources) == 0 || len(exception.PosturePolicies) == 0 {
+		return strict(entry, &armotypes.PostureExceptionPolicy{})
+	}
+	var nested struct {
+		PosturePolicies []stdjson.RawMessage `json:"posturePolicies"`
+	}
+	if err := stdjson.Unmarshal(entry, &nested); err != nil {
+		return err
+	}
+	for _, posturePolicy := range nested.PosturePolicies {
+		if err := strict(posturePolicy, &armotypes.PosturePolicy{}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetControlsInputs retrieves the map of control configs.

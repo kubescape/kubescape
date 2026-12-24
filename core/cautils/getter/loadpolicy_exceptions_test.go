@@ -16,6 +16,7 @@ func TestGetExceptionsDropsAccidentalMatchAll(t *testing.T) {
 		{"name": "both-misspelled", "resource": [], "posturePolicy": []},
 		{"name": "policies-misspelled", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}], "posturePolicy": [{"controlID": "C-0057"}]},
 		{"name": "resources-misspelled", "resource": [], "posturePolicies": [{"controlID": "C-0057"}]},
+		{"name": "control-id-misspelled", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}], "posturePolicies": [{"controlIDs": "C-0057"}]},
 		{"name": "resources-only", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}]},
 		{"name": "policies-only", "posturePolicies": [{"controlID": "C-0057"}]},
 		{"name": "extra-key", "note": "x", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}], "posturePolicies": [{"controlID": "C-0057"}]}
