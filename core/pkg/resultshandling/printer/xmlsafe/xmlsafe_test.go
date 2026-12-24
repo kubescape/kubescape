@@ -6,6 +6,39 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestIsIllegalChar(t *testing.T) {
+	tests := []struct {
+		name string
+		r    rune
+		want bool
+	}{
+		{name: "negative value", r: -1, want: true},
+		{name: "NUL", r: 0x00, want: true},
+		{name: "tab", r: '\t', want: false},
+		{name: "newline", r: '\n', want: false},
+		{name: "carriage return", r: '\r', want: false},
+		{name: "first non-whitespace C0 control", r: 0x01, want: true},
+		{name: "last C0 control", r: 0x1f, want: true},
+		{name: "space", r: 0x20, want: false},
+		{name: "DEL", r: 0x7f, want: false},
+		{name: "last before surrogates", r: 0xD7FF, want: false},
+		{name: "first surrogate", r: 0xD800, want: true},
+		{name: "last surrogate", r: 0xDFFF, want: true},
+		{name: "first after surrogates", r: 0xE000, want: false},
+		{name: "replacement character", r: 0xFFFD, want: false},
+		{name: "first noncharacter", r: 0xFFFE, want: true},
+		{name: "last noncharacter", r: 0xFFFF, want: true},
+		{name: "first supplementary code point", r: 0x10000, want: false},
+		{name: "last XML 1.0 code point", r: 0x10FFFF, want: false},
+		{name: "above XML 1.0 maximum", r: 0x110000, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsIllegalChar(tt.r))
+		})
+	}
+}
+
 func TestSanitize(t *testing.T) {
 	tests := []struct {
 		name  string
