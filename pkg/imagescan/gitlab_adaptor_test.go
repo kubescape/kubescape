@@ -1348,7 +1348,7 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 		}
 	})
 
-	t.Run("repeated ID with a missing image keeps later evidence and stops pagination", func(t *testing.T) {
+	t.Run("repeated IDs recover missing images and titles before stopping pagination", func(t *testing.T) {
 		adaptor := NewGitlabAdaptor()
 		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
 			if query == gitLabActiveVulnerabilityQuery {
@@ -1358,16 +1358,22 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 			switch after {
 			case "":
 				return []byte(`{
-					"errors":[{"message":"title unavailable","path":["project","vulnerabilities","nodes",0,"title"]}],
+					"errors":[{"message":"title unavailable","path":["project","vulnerabilities","nodes",1,"title"]}],
 					"data":{"project":{"vulnerabilities":{
 						"pageInfo":{"hasNextPage":true,"endCursor":"page-2"},
-						"nodes":[{"id":"vuln-1","state":"RESOLVED","location":null}]
+						"nodes":[
+							{"id":"vuln-1","state":"RESOLVED","location":null},
+							{"id":"vuln-2","state":"DETECTED","title":null,"location":{"image":"registry.gitlab.com/example/app:v2"}}
+						]
 					}}}
 				}`), nil
 			case "page-2":
 				return []byte(`{"data":{"project":{"vulnerabilities":{
 					"pageInfo":{"hasNextPage":true,"endCursor":"page-3"},
-					"nodes":[{"id":"vuln-1","state":"RESOLVED","location":{"image":"registry.gitlab.com/example/app:v1"}}]
+					"nodes":[
+						{"id":"vuln-1","state":"RESOLVED","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","severity":"HIGH","location":{"image":"registry.gitlab.com/example/app:v2"}}
+					]
 				}}}}`), nil
 			default:
 				t.Errorf("unexpected cursor %q", after)
@@ -1375,12 +1381,15 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 			}
 		}}
 
-		reports, err := adaptor.GetImagesVulnerabilities(t.Context(), images[:1])
+		reports, err := adaptor.GetImagesVulnerabilities(t.Context(), images)
 		require.ErrorContains(t, err, "title unavailable")
 		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
-		require.Len(t, reports, 1)
+		require.Len(t, reports, 2)
 		assert.Equal(t, ScanStatusScanned, reports[0].Status)
 		assert.Empty(t, reports[0].Vulnerabilities)
+		assert.Equal(t, ScanStatusScanned, reports[1].Status)
+		require.Len(t, reports[1].Vulnerabilities, 1)
+		assert.Equal(t, "TEST-2", reports[1].Vulnerabilities[0].ID)
 	})
 
 	t.Run("a pageInfo error stops the fallback even alongside a metadata error", func(t *testing.T) {

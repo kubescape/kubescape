@@ -431,24 +431,32 @@ func gitLabDuplicateVulnerabilityIDError(id string) error {
 	return fmt.Errorf("gitlab vulnerability pagination returned duplicate vulnerability id %q, result may be unstable", id)
 }
 
-// Remember every ID, even when a partial node lacks an image. The map value
-// records whether we kept a usable node, so a later copy can still supply the
-// missing evidence while also flagging the unstable pagination.
-func appendUniqueGitLabNodes(nodes []gitlabVulnerabilityNode, seen map[string]bool, page []gitlabVulnerabilityNode, requireTitle bool) ([]gitlabVulnerabilityNode, string) {
+// Track each ID's position in nodes, or -1 if no usable copy has arrived.
+// A repeated ID still signals unstable pagination even if it fills a gap.
+func appendUniqueGitLabNodes(nodes []gitlabVulnerabilityNode, seen map[string]int, page []gitlabVulnerabilityNode, requireTitle bool) ([]gitlabVulnerabilityNode, string) {
 	var duplicateID string
 	for _, node := range page {
 		usable := strings.TrimSpace(node.Location.Image) != "" && (!requireTitle || strings.TrimSpace(node.Title) != "")
 		id := strings.TrimSpace(node.ID)
 		if id != "" {
-			if kept, exists := seen[id]; exists {
+			if pos, exists := seen[id]; exists {
 				if duplicateID == "" {
 					duplicateID = id
 				}
-				if kept {
+				if pos >= 0 {
+					// An image alone is scan evidence. Prefer a complete finding
+					// when a later copy also supplies the missing title.
+					if usable && strings.TrimSpace(nodes[pos].Title) == "" && strings.TrimSpace(node.Title) != "" {
+						nodes[pos] = node
+					}
 					continue
 				}
 			}
-			seen[id] = usable
+			if !usable {
+				seen[id] = -1
+				continue
+			}
+			seen[id] = len(nodes)
 		}
 		if usable {
 			nodes = append(nodes, node)
@@ -496,7 +504,7 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 	fallback := query == gitLabFallbackVulnerabilityQuery
 	var fetchErr, metadataErr error
 	seenCursors := make(map[string]struct{})
-	seenIDs := make(map[string]bool)
+	seenIDs := make(map[string]int)
 	pagesFetched := 0
 
 	for hasNextPage {
