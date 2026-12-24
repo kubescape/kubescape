@@ -782,6 +782,46 @@ resource "`+resourceType+`" "web" {
 	}
 }
 
+func TestTerraformDirectory_ReplicationControllerReplicas(t *testing.T) {
+	for _, resourceType := range []string{"kubernetes_replication_controller", "kubernetes_replication_controller_v1"} {
+		for _, tc := range []struct {
+			name string
+			expr string
+			want any
+		}{
+			{"literal", "2", json.Number("2")},
+			{"quoted", `"2"`, json.Number("2")},
+			{"resolved", "local.replicas", json.Number("3")},
+			{"zero", `"0"`, json.Number("0")},
+			{"whole decimal", `"2.0"`, json.Number("2")},
+			{"empty", `""`, ""},
+			{"invalid", `"many"`, "many"},
+			{"fraction", `"1.5"`, "1.5"},
+			{"overflow", `"2147483648"`, "2147483648"},
+			{"unresolved", "var.missing", nil},
+		} {
+			t.Run(resourceType+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeTerraformFiles(t, dir, map[string]string{"main.tf": `
+locals { replicas = "003" }
+resource "` + resourceType + `" "web" {
+  metadata { name = "web" }
+  spec { replicas = ` + tc.expr + ` }
+}
+`})
+				obj, errs := terraformObject(t, dir)
+				if tc.want == nil {
+					require.NotEmpty(t, errs)
+					require.Nil(t, obj)
+					return
+				}
+				require.Empty(t, errs)
+				assert.Equal(t, tc.want, obj["spec"].(map[string]interface{})["replicas"])
+			})
+		}
+	}
+}
+
 func TestExtractTypedResourcesVersionedRBAC(t *testing.T) {
 	src := `
 resource "kubernetes_role_v1" "reader" {

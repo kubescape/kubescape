@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"slices"
 	"strconv"
 	"strings"
@@ -601,6 +603,16 @@ func isReplicasField(path, name string) bool {
 	return strings.HasPrefix(path, "kubernetes_deployment") || strings.HasPrefix(path, "kubernetes_stateful_set")
 }
 
+// ReplicationController uses a provider integer, so an empty string does
+// not have the unset semantics of Deployment and StatefulSet replicas.
+func isReplicationControllerReplicas(path, name string) bool {
+	if name != "replicas" || !strings.HasSuffix(path, ".spec") || strings.Count(path, ".") != 2 {
+		return false
+	}
+	resourceType, _, _ := strings.Cut(path, ".")
+	return resourceType == "kubernetes_replication_controller" || resourceType == "kubernetes_replication_controller_v1"
+}
+
 // isRollingUpdateIntOrStringField reports whether name is max_surge or
 // max_unavailable in the rolling_update block of a Deployment or DaemonSet
 // strategy. The provider declares them as strings and converts them with
@@ -742,6 +754,17 @@ func attributeValueFor(path, name string, val interface{}) interface{} {
 		}
 	}
 	if s, ok := val.(string); ok {
+		if isReplicationControllerReplicas(path, name) {
+			// Terraform converts the string to a number before the provider
+			// receives it. Only whole numbers that fit the API field are valid.
+			if number, err := cty.ParseNumberVal(s); err == nil {
+				n, accuracy := number.AsBigFloat().Int64()
+				if accuracy == big.Exact && n >= math.MinInt32 && n <= math.MaxInt32 {
+					return json.Number(strconv.FormatInt(n, 10))
+				}
+			}
+			return val
+		}
 		if bits, ok := providerIntBits(path, name); ok {
 			if n, err := strconv.ParseInt(s, 10, bits); err == nil {
 				return json.Number(strconv.FormatInt(n, 10))
