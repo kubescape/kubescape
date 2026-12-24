@@ -105,7 +105,7 @@ func (cp *GitLabContainerScanningPrinter) ActionPrint(ctx context.Context, _ *ca
 		Vulnerabilities: []gitLabContainerVulnerability{},
 	}
 	seen := make(map[string]int)
-	fixes := make(map[string][]string)
+	mergedCVEs := make(map[string]imageprinter.CVE)
 	for i := range imageScanData {
 		data := &imageScanData[i]
 		image := normalizeImageRef(data.Image)
@@ -113,16 +113,15 @@ func (cp *GitLabContainerScanningPrinter) ActionPrint(ctx context.Context, _ *ca
 		for _, cve := range extractCVEs(data.Matches, data.Image, nil) {
 			vulnerability := toGitLabContainerVulnerability(image, data.Platform, operatingSystem, cve)
 			if idx, duplicate := seen[vulnerability.ID]; duplicate {
-				if len(cve.FixVersions) > 0 {
-					merged := mergeFixVersions(fixes[vulnerability.ID], cve.FixVersions)
-					fixes[vulnerability.ID] = merged
-					report.Vulnerabilities[idx].Solution = gitLabSolution(cve.Package, merged)
-				}
+				merged := mergedCVEs[vulnerability.ID]
+				mergeGitLabContainerDuplicate(&merged, cve, data.Platform, &report.Vulnerabilities[idx])
+				mergedCVEs[vulnerability.ID] = merged
 				continue
 			}
 			seen[vulnerability.ID] = len(report.Vulnerabilities)
-			fixes[vulnerability.ID] = mergeFixVersions(nil, cve.FixVersions)
-			vulnerability.Solution = gitLabSolution(cve.Package, fixes[vulnerability.ID])
+			cve.FixVersions = mergeFixVersions(nil, cve.FixVersions)
+			mergedCVEs[vulnerability.ID] = cve
+			vulnerability.Solution = gitLabSolution(cve.Package, cve.FixVersions)
 			report.Vulnerabilities = append(report.Vulnerabilities, vulnerability)
 		}
 	}
@@ -252,12 +251,62 @@ func gitLabSolution(pkg string, fixVersions []string) string {
 	return fmt.Sprintf("Upgrade %s to version %s.", pkg, strings.Join(fixVersions, ", "))
 }
 
-func toGitLabContainerVulnerability(image, platform, operatingSystem string, cve imageprinter.CVE) gitLabContainerVulnerability {
-	severity := mapGitLabSeverity(cve.Severity)
-	description := fmt.Sprintf("Package %s version %s is affected by %s (severity: %s).", cve.Package, cve.Version, cve.ID, severity)
+func gitLabContainerDescription(pkg, version, cveID, severity, platform string) string {
+	description := fmt.Sprintf("Package %s version %s is affected by %s (severity: %s).", pkg, version, cveID, severity)
 	if platform != "" {
 		description += fmt.Sprintf(" Scanned platform: %s.", platform)
 	}
+	return description
+}
+
+func gitLabSeverityRank(severity string) int {
+	switch severity {
+	case "Critical":
+		return 5
+	case "High":
+		return 4
+	case "Medium":
+		return 3
+	case "Low":
+		return 2
+	case "Info":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// mergeGitLabContainerDuplicate combines metadata from duplicate container vulnerability
+// records so higher severity, fix versions, and KEV/EPSS signals are preserved regardless of input order.
+func mergeGitLabContainerDuplicate(existing *imageprinter.CVE, incoming imageprinter.CVE, platform string, dst *gitLabContainerVulnerability) {
+	if len(incoming.FixVersions) > 0 {
+		existing.FixVersions = mergeFixVersions(existing.FixVersions, incoming.FixVersions)
+		dst.Solution = gitLabSolution(existing.Package, existing.FixVersions)
+	}
+
+	incomingSeverity := mapGitLabSeverity(incoming.Severity)
+	existingSeverity := mapGitLabSeverity(existing.Severity)
+	if gitLabSeverityRank(incomingSeverity) > gitLabSeverityRank(existingSeverity) {
+		existing.Severity = incoming.Severity
+		dst.Severity = incomingSeverity
+		dst.Description = gitLabContainerDescription(existing.Package, existing.Version, existing.ID, incomingSeverity, platform)
+	}
+
+	if incoming.KEVKnown && (!existing.KEVKnown || (incoming.KEV && !existing.KEV)) {
+		existing.KEVKnown = true
+		existing.KEV = incoming.KEV
+	}
+	if incoming.EPSS != nil && (existing.EPSS == nil ||
+		incoming.EPSS.Score > existing.EPSS.Score ||
+		(incoming.EPSS.Score == existing.EPSS.Score && incoming.EPSS.Percentile > existing.EPSS.Percentile)) {
+		existing.EPSS = incoming.EPSS
+	}
+	dst.Details = gitLabExploitDetails(*existing)
+}
+
+func toGitLabContainerVulnerability(image, platform, operatingSystem string, cve imageprinter.CVE) gitLabContainerVulnerability {
+	severity := mapGitLabSeverity(cve.Severity)
+	description := gitLabContainerDescription(cve.Package, cve.Version, cve.ID, severity, platform)
 
 	return gitLabContainerVulnerability{
 		ID:          gitLabImageVulnerabilityID(image, cve.Package, cve.Version, cve.ID, platform),

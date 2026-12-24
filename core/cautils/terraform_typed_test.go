@@ -3,6 +3,7 @@ package cautils
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -96,6 +97,8 @@ func TestAttributeNameFor(t *testing.T) {
 	assert.Equal(t, "protocol", attributeNameFor("protocol"))
 	assert.Equal(t, "diskURI", attributeNameFor("data_disk_uri"))
 	assert.Equal(t, "targetWWNs", attributeNameFor("target_ww_ns"))
+	assert.Equal(t, "runAsUserName", attributeNameFor("run_as_username"))
+	assert.Equal(t, "endpoints", attributeNameFor("endpoints_name"))
 }
 
 func TestAttributeValueFor(t *testing.T) {
@@ -238,6 +241,13 @@ func TestAttributeValueFor(t *testing.T) {
 			attrName: "port",
 			in:       "",
 			want:     "",
+		},
+		{
+			name:     "nested replicas in a ReplicationController pod spec stays a string",
+			path:     "kubernetes_replication_controller.web.spec.template.spec",
+			attrName: "replicas",
+			in:       "2",
+			want:     "2",
 		},
 		{
 			name:     "quoted numeric min_available in PDB converts to json.Number",
@@ -494,6 +504,54 @@ resource "kubernetes_pod_v1" "host" {
 	assert.Equal(t, "0.0.0.0", ports[0].(map[string]interface{})["hostIP"])
 }
 
+// The provider's windows_options.run_as_username is runAsUserName in
+// Kubernetes, and glusterfs.endpoints_name is endpoints. Camel-casing alone
+// gives runAsUsername and endpointsName, so C-0211 (set-runasusername-value)
+// reported a Windows pod that sets the user name as not setting it. The keys
+// are checked directly: encoding/json matches field names case-insensitively,
+// so decoding into corev1.Pod would accept runAsUsername.
+func TestExtractTypedResourcesRenamedProviderFields(t *testing.T) {
+	src := `
+resource "kubernetes_pod_v1" "win" {
+  metadata {
+    name = "win"
+  }
+  spec {
+    security_context {
+      windows_options {
+        run_as_username = "ContainerUser"
+      }
+    }
+    volume {
+      name = "data"
+      glusterfs {
+        endpoints_name = "glusterfs-cluster"
+        path           = "kube_vol"
+      }
+    }
+    container {
+      name  = "app"
+      image = "mcr.microsoft.com/windows/nanoserver:ltsc2022"
+    }
+  }
+}
+`
+	manifests, errs := extractTypedResources(parseTypedHCL(t, src), &hcl.EvalContext{})
+
+	require.Empty(t, errs)
+	require.Len(t, manifests, 1)
+	spec, ok := manifests[0]["spec"].(map[string]interface{})
+	require.True(t, ok)
+
+	windowsOptions, ok := spec["securityContext"].(map[string]interface{})["windowsOptions"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, map[string]interface{}{"runAsUserName": "ContainerUser"}, windowsOptions)
+
+	glusterfs, ok := spec["volumes"].([]interface{})[0].(map[string]interface{})["glusterfs"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, map[string]interface{}{"endpoints": "glusterfs-cluster", "path": "kube_vol"}, glusterfs)
+}
+
 // A downward API volume is downwardAPI in the pod spec. Controls key on it: the
 // mount security rule exempts a mount of one as read-only by volume.downwardAPI,
 // so under another name the mount was reported as writable.
@@ -535,6 +593,248 @@ resource "kubernetes_pod_v1" "info" {
 	volume := volumes[0].(map[string]interface{})
 	assert.Contains(t, volume, "downwardAPI")
 	assert.NotContains(t, volume, "downwardApi")
+}
+
+// The provider declares replicas, the rolling update max_surge and
+// max_unavailable, and toleration_seconds as strings and parses them into
+// numbers: replicas and toleration_seconds with strconv.ParseInt, leaving them
+// unset when "", and the rolling update limits with intstr.Parse, which keeps
+// a percentage as a string. terraform show and imported configurations write
+// them quoted.
+func TestExtractTypedResourcesStringTypedNumberFields(t *testing.T) {
+	src := `
+resource "kubernetes_deployment_v1" "app" {
+  metadata {
+    name = "app"
+  }
+  spec {
+    replicas = "3"
+    selector {
+      match_labels = { app = "app" }
+    }
+    strategy {
+      type = "RollingUpdate"
+      rolling_update {
+        max_surge       = "1"
+        max_unavailable = "25%"
+      }
+    }
+    template {
+      metadata {
+        labels = { app = "app" }
+      }
+      spec {
+        toleration {
+          key                = "node.kubernetes.io/unreachable"
+          operator           = "Exists"
+          effect             = "NoExecute"
+          toleration_seconds = "300"
+        }
+        toleration {
+          key                = "dedicated"
+          operator           = "Exists"
+          toleration_seconds = ""
+        }
+        container {
+          name  = "app"
+          image = "nginx"
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_stateful_set_v1" "db" {
+  metadata {
+    name = "db"
+  }
+  spec {
+    replicas     = ""
+    service_name = "db"
+    selector {
+      match_labels = { app = "db" }
+    }
+    template {
+      metadata {
+        labels = { app = "db" }
+      }
+      spec {
+        container {
+          name  = "db"
+          image = "postgres"
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_daemon_set_v1" "agent" {
+  metadata {
+    name = "agent"
+  }
+  spec {
+    selector {
+      match_labels = { app = "agent" }
+    }
+    strategy {
+      type = "RollingUpdate"
+      rolling_update {
+        max_unavailable = "2"
+      }
+    }
+    template {
+      metadata {
+        labels = { app = "agent" }
+      }
+      spec {
+        container {
+          name  = "agent"
+          image = "busybox"
+        }
+      }
+    }
+  }
+}
+`
+	manifests, errs := extractTypedResources(parseTypedHCL(t, src), &hcl.EvalContext{})
+	require.Empty(t, errs)
+	require.Len(t, manifests, 3)
+	byKind := map[string]map[string]interface{}{}
+	for _, m := range manifests {
+		byKind[m["kind"].(string)] = m["spec"].(map[string]interface{})
+	}
+
+	deployment := byKind["Deployment"]
+	assert.Equal(t, json.Number("3"), deployment["replicas"])
+	rollingUpdate := deployment["strategy"].(map[string]interface{})["rollingUpdate"].(map[string]interface{})
+	assert.Equal(t, json.Number("1"), rollingUpdate["maxSurge"])
+	assert.Equal(t, "25%", rollingUpdate["maxUnavailable"])
+	tolerations := deployment["template"].(map[string]interface{})["spec"].(map[string]interface{})["tolerations"].([]interface{})
+	require.Len(t, tolerations, 2)
+	assert.Equal(t, json.Number("300"), tolerations[0].(map[string]interface{})["tolerationSeconds"])
+	assert.NotContains(t, tolerations[1].(map[string]interface{}), "tolerationSeconds")
+
+	assert.NotContains(t, byKind["StatefulSet"], "replicas")
+
+	daemonSetRollingUpdate := byKind["DaemonSet"]["updateStrategy"].(map[string]interface{})["rollingUpdate"].(map[string]interface{})
+	assert.Equal(t, json.Number("2"), daemonSetRollingUpdate["maxUnavailable"])
+}
+
+func TestExtractTypedResourcesReplicationController(t *testing.T) {
+	for _, resourceType := range []string{"kubernetes_replication_controller", "kubernetes_replication_controller_v1"} {
+		t.Run(resourceType, func(t *testing.T) {
+			byName := typedManifestsByName(t, `
+resource "`+resourceType+`" "web" {
+  metadata {
+    name   = "web"
+    labels = { app = "web" }
+  }
+  spec {
+    replicas          = 2
+    min_ready_seconds = 5
+    selector          = { app = "web" }
+    template {
+      metadata {
+        labels = { app = "web" }
+      }
+      spec {
+        container {
+          name  = "web"
+          image = "nginx:1.27.2"
+          port {
+            container_port = 80
+          }
+        }
+      }
+    }
+  }
+  timeouts {
+    create = "5m"
+  }
+}
+`)
+
+			require.Contains(t, byName, "ReplicationController/web")
+			assert.Equal(t, map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "ReplicationController",
+				"metadata": map[string]interface{}{
+					"name":      "web",
+					"namespace": "default",
+					"labels":    map[string]interface{}{"app": "web"},
+				},
+				"spec": map[string]interface{}{
+					"replicas":        json.Number("2"),
+					"minReadySeconds": json.Number("5"),
+					"selector":        map[string]interface{}{"app": "web"},
+					"template": map[string]interface{}{
+						"metadata": map[string]interface{}{
+							"labels": map[string]interface{}{"app": "web"},
+						},
+						"spec": map[string]interface{}{
+							"automountServiceAccountToken": true,
+							"containers": []interface{}{
+								map[string]interface{}{
+									"name":  "web",
+									"image": "nginx:1.27.2",
+									"ports": []interface{}{
+										map[string]interface{}{"containerPort": json.Number("80")},
+									},
+								},
+							},
+						},
+					},
+				},
+			}, byName["ReplicationController/web"])
+		})
+	}
+}
+
+func TestTerraformDirectory_ReplicationControllerReplicas(t *testing.T) {
+	almostTwo := "2." + strings.Repeat("0", 160) + "1"
+	for _, resourceType := range []string{"kubernetes_replication_controller", "kubernetes_replication_controller_v1"} {
+		for _, tc := range []struct {
+			name string
+			expr string
+			want any
+		}{
+			{"literal", "2", json.Number("2")},
+			{"quoted", `"2"`, json.Number("2")},
+			{"resolved", "local.replicas", json.Number("3")},
+			{"zero", `"0"`, json.Number("0")},
+			{"whole decimal", `"2.0"`, json.Number("2")},
+			{"whole exponent", `"20e-1"`, json.Number("2")},
+			{"large exponent", `"1e100000000"`, "1e100000000"},
+			{"precise fraction", `"` + almostTwo + `"`, almostTwo},
+			{"empty", `""`, ""},
+			{"invalid", `"many"`, "many"},
+			{"fraction", `"1.5"`, "1.5"},
+			{"maximum int32", `"2147483647"`, json.Number("2147483647")},
+			{"minimum int32", `"-2147483648"`, json.Number("-2147483648")},
+			{"overflow", `"2147483648"`, "2147483648"},
+			{"underflow", `"-2147483649"`, "-2147483649"},
+			{"unresolved", "var.missing", nil},
+		} {
+			t.Run(resourceType+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeTerraformFiles(t, dir, map[string]string{"main.tf": `
+locals { replicas = "003" }
+resource "` + resourceType + `" "web" {
+  metadata { name = "web" }
+  spec { replicas = ` + tc.expr + ` }
+}
+`})
+				obj, errs := terraformObject(t, dir)
+				if tc.want == nil {
+					require.NotEmpty(t, errs)
+					require.Nil(t, obj)
+					return
+				}
+				require.Empty(t, errs)
+				assert.Equal(t, tc.want, obj["spec"].(map[string]interface{})["replicas"])
+			})
+		}
+	}
 }
 
 func TestExtractTypedResourcesVersionedRBAC(t *testing.T) {

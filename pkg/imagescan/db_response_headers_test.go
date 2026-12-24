@@ -182,3 +182,19 @@ func TestRedirectCheckTransport_MalformedProxyAnswerIsNotShown(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactDBError_DecodedURLTextIsNotAMalformedResponse(t *testing.T) {
+	for name, tt := range map[string]struct{ in, want string }{
+		"invalid pseudo-header":   {"no checksum found in: http://host/sums?key=invalid pseudo-header", "no checksum found in: <url>"},
+		"duplicate pseudo-header": {"no checksum found in: http://host/sums?key=duplicate pseudo-header", "no checksum found in: <url>"},
+		"invalid header field":    {"invalid source string: http://host/db?key=invalid header field", "invalid source string: <url>"},
+		"malformed HTTP":          {"invalid source string: http://host/db?key=malformed HTTP", "invalid source string: <url>"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := redactDBError(errors.New(tt.in))
+			require.EqualError(t, err, tt.want)
+			assert.NotEqual(t, errMalformedDBResponse, err)
+			assert.NotContains(t, err.Error(), "host")
+		})
+	}
+}

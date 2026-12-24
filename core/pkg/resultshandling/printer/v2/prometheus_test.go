@@ -827,3 +827,47 @@ func TestPrometheusPrinter_NilReceiverSafety(t *testing.T) {
 		assert.NoError(t, err)
 	})
 }
+
+func TestPrometheusSetImageVulnerabilities_DeduplicatesSeriesAndKEVCasing(t *testing.T) {
+	imageData := []cautils.ImageScanData{
+		{
+			Image:    "nginx:1.25",
+			Platform: "linux/amd64",
+			Matches: match.NewMatches(match.Match{
+				Package: grypepkg.Package{ID: "pkg-1", Name: "openssl", Version: "3.0.0"},
+				Vulnerability: vulnerability.Vulnerability{
+					Fix: vulnerability.Fix{State: vulnerability.FixStateFixed},
+					Metadata: &vulnerability.Metadata{
+						ID:             "CVE-2020-15999",
+						Severity:       "high",
+						KnownExploited: []vulnerability.KnownExploited{{CVE: "CVE-2020-15999"}},
+					},
+				},
+			}),
+		},
+		{
+			Image:    " nginx:1.25 ",
+			Platform: " linux/amd64 ",
+			Matches: match.NewMatches(match.Match{
+				Package: grypepkg.Package{ID: "pkg-2", Name: "curl", Version: "8.0.0"},
+				Vulnerability: vulnerability.Vulnerability{
+					Fix: vulnerability.Fix{State: vulnerability.FixStateNotFixed},
+					Metadata: &vulnerability.Metadata{
+						ID:       "CVE-2026-0002",
+						Severity: "High",
+					},
+				},
+			}),
+		},
+	}
+
+	m := &Metrics{isImageScan: true}
+	m.setImageVulnerabilities(imageData)
+	output := m.String()
+
+	assert.Empty(t, duplicateSeries(output), "output:\n%s", output)
+	labels := `{image="nginx:1.25",platform="linux/amd64",severity="High"}`
+	assert.Contains(t, output, "kubescape_image_count_cve"+labels+" 2\n")
+	assert.Contains(t, output, "kubescape_image_count_cve_fixable"+labels+" 1\n")
+	assert.Contains(t, output, "kubescape_image_count_cve_kev"+labels+" 1\n")
+}

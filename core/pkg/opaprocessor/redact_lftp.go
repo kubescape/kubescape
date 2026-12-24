@@ -52,7 +52,9 @@ func lftpHeredocEdits(script string, r *syntax.Redirect, mask func(string) []lft
 	body := lftpWordSource(script, r.Hdoc)
 	// The parser's source span includes the closing delimiter.
 	body = body[:strings.LastIndexByte(body, '\n')+1]
-	quoted := strings.ContainsAny(lftpWordSource(script, r.Word), "'\"\\")
+	// A backslash-newline joins delimiter lines without quoting the word.
+	delimiter := strings.ReplaceAll(lftpWordSource(script, r.Word), "\\\n", "")
+	quoted := strings.ContainsAny(delimiter, "'\"\\")
 	stripTabs := r.Op == syntax.DashHdoc
 
 	var offsets []int
@@ -60,7 +62,7 @@ func lftpHeredocEdits(script string, r *syntax.Redirect, mask func(string) []lft
 		// Each emitted byte points to its first source byte, including
 		// the backslash of an escape. One extra offset maps the end.
 		var text strings.Builder
-		offsets = make([]int, 0, len(body)+1)
+		offsets = make([]int, 0, len(body))
 		lineStart := true
 		for i := 0; i < len(body); i++ {
 			if stripTabs && lineStart && body[i] == '\t' {
@@ -144,7 +146,7 @@ func (o *lftpOutput) write(value string, word *syntax.Word) {
 // lftpScriptEdits uses actual token positions, not a diff of the rendered
 // and redacted strings. Protect URL matches before finding shell boundaries,
 // while keeping offsets unchanged for the mapping back to source.
-func lftpScriptEdits(input string) []lftpEdit {
+func lftpScriptEdits(input string, depth int) []lftpEdit {
 	var urlEdits []lftpEdit
 	protected := []byte(input)
 	for _, pattern := range []*regexp.Regexp{urlPasswordPattern, urlTokenPattern} {
@@ -157,7 +159,7 @@ func lftpScriptEdits(input string) []lftpEdit {
 			copy(protected[start:end], strings.Repeat("X", end-start))
 		}
 	}
-	tokens := redactShellWords(string(protected), argState{lftpScript: true})
+	tokens := redactShellWords(string(protected), argState{lftpScript: true, depth: depth})
 	// A token edit supersedes a contained URL edit: only project each
 	// original byte range once.
 	result := slices.Clone(tokens)

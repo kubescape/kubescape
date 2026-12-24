@@ -505,13 +505,17 @@ func (s *watchSession) scanOnce(ctx context.Context) error {
 }
 
 // isInputError reports whether a scan failed on what it was given to read: no
-// manifest yet, one that does not parse, or no Kubernetes object in the files.
-// An edit to a manifest mends each of them, so the watch keeps watching, even
-// when the first scan is the one that failed.
+// manifest yet, one that does not parse, no Kubernetes object in the files, none
+// that the selected controls read, or none in the namespaces or of the kinds the
+// scan is limited to. An edit to a manifest mends each of them, so the watch
+// keeps watching, even when the first scan is the one that failed.
 func isInputError(err error) bool {
 	return errors.Is(err, cautils.ErrNoManifestFiles) ||
 		errors.Is(err, cautils.ErrManifestsNotLoaded) ||
-		errors.Is(err, resourcehandler.ErrNoScannableResources)
+		errors.Is(err, resourcehandler.ErrNoScannableResources) ||
+		errors.Is(err, resourcehandler.ErrNamespaceFilterLeftNothing) ||
+		errors.Is(err, resourcehandler.ErrKindFilterLeftNothing) ||
+		errors.Is(err, resourcehandler.ErrNoScanTargets)
 }
 
 // report says what a scan found, in terms of the baseline it was compared with.

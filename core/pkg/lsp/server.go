@@ -8,6 +8,7 @@ package lsp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"go.lsp.dev/jsonrpc2"
 	"go.lsp.dev/protocol"
+	"go.lsp.dev/uri"
 )
 
 type state int
@@ -44,13 +46,14 @@ type server struct {
 
 	docs *documentStore
 
-	mu                      sync.Mutex
-	state                   state
-	roots                   []string
-	supportsDocumentChanges bool
-	supportsCreateFile      bool
-	coord                   *coordinator
-	stop                    context.CancelFunc // ends the coordinator
+	mu                            sync.Mutex
+	state                         state
+	roots                         []string
+	supportsDocumentChanges       bool
+	supportsCreateFile            bool
+	supportsResolveCodeActionEdit bool
+	coord                         *coordinator
+	stop                          context.CancelFunc // ends the coordinator
 
 	// life is the context of the session, which carries the client; the
 	// coordinator's lifetime is derived from it, not from a request's.
@@ -83,6 +86,7 @@ var supported = map[string]bool{
 	protocol.MethodTextDocumentDidClose:               true,
 	protocol.MethodTextDocumentHover:                  true,
 	protocol.MethodTextDocumentCodeAction:             true,
+	protocol.MethodCodeActionResolve:                  true,
 	protocol.MethodWorkspaceDidChangeWorkspaceFolders: true,
 	protocol.MethodWorkspaceDidChangeConfiguration:    true,
 	protocol.MethodWorkspaceDidChangeWatchedFiles:     true,
@@ -119,6 +123,9 @@ func (s *server) handler() jsonrpc2.Handler {
 				return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "the server is shut down: only exit is accepted")
 			}
 		}
+		if method == protocol.MethodTextDocumentDidOpen {
+			ctx = withClientDocumentURI(ctx, req.Params())
+		}
 		result, err := dispatch(ctx, req)
 		if err != nil && !req.IsCall() {
 			// A notification has no response to carry an error, and one returned
@@ -135,6 +142,40 @@ func (s *server) handler() jsonrpc2.Handler {
 	}
 }
 
+// clientDocumentURIKey carries textDocument.uri of a didOpen exactly as the
+// client sent it.
+type clientDocumentURIKey struct{}
+
+// withClientDocumentURI keeps the document URI of a didOpen as the client wrote
+// it. go.lsp.dev/uri rewrites every URI it decodes into VS Code's form ("@"
+// becomes "%40", "file:///C:/" becomes "file:///c%3A/"), and a client that uses
+// another form would not recognize the diagnostics and edits sent back for it.
+// The LSP specification asks each side to answer in the form the other uses.
+func withClientDocumentURI(ctx context.Context, params []byte) context.Context {
+	var p struct {
+		TextDocument struct {
+			URI string `json:"uri"`
+		} `json:"textDocument"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.TextDocument.URI == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, clientDocumentURIKey{}, p.TextDocument.URI)
+}
+
+// clientDocumentURI is the URI to publish for a document the client opened as
+// decoded: the client's own spelling of it when that names the same document.
+func clientDocumentURI(ctx context.Context, decoded uri.URI) string {
+	raw, _ := ctx.Value(clientDocumentURIKey{}).(string)
+	if raw == "" {
+		return string(decoded)
+	}
+	if parsed, err := uri.Parse(raw); err != nil || parsed != decoded {
+		return string(decoded)
+	}
+	return raw
+}
+
 func notInitialized() error {
 	return jsonrpc2.NewError(jsonrpc2.ServerNotInitialized, "the server is not initialized")
 }
@@ -148,12 +189,14 @@ func (s *server) Initialize(_ context.Context, params *protocol.InitializeParams
 	s.roots = workspaceRoots(params)
 	s.supportsDocumentChanges = clientSupportsDocumentChanges(params)
 	s.supportsCreateFile = clientSupportsCreateFile(params)
+	s.supportsResolveCodeActionEdit = clientSupportsResolveCodeActionEdit(params)
 	s.state = stateStarting
 
 	save := protocol.Boolean(true) // a save is reported, without its text
 	full := protocol.TextDocumentSyncKindFull
 	open := true
 	hover := protocol.Boolean(true)
+	resolveProvider := true
 	foldersSupported := true
 	return &protocol.InitializeResult{
 		Capabilities: protocol.ServerCapabilities{
@@ -168,6 +211,7 @@ func (s *server) Initialize(_ context.Context, params *protocol.InitializeParams
 					codeActionKindQuickFixKubescape,
 					codeActionKindSourceFixAllKubescape,
 				},
+				ResolveProvider: &resolveProvider,
 			},
 			Workspace: &protocol.WorkspaceOptions{
 				WorkspaceFolders: &protocol.WorkspaceFoldersServerCapabilities{
@@ -242,6 +286,23 @@ func (s *server) canCreateFiles() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.supportsCreateFile
+}
+
+func clientSupportsResolveCodeActionEdit(params *protocol.InitializeParams) bool {
+	if params == nil || params.Capabilities.TextDocument == nil || params.Capabilities.TextDocument.CodeAction == nil {
+		return false
+	}
+	ca := params.Capabilities.TextDocument.CodeAction
+	if ca.DataSupport == nil || !*ca.DataSupport {
+		return false
+	}
+	return slices.Contains(ca.ResolveSupport.Properties, "edit")
+}
+
+func (s *server) canResolveCodeActionEdit() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.supportsResolveCodeActionEdit
 }
 
 func (s *server) isExceptionsPath(path string) bool {
@@ -325,7 +386,7 @@ func (s *server) Exit(context.Context) error {
 
 var didOpenBeforeReverifyHook func(path string)
 
-func (s *server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocumentParams) error {
+func (s *server) DidOpen(ctx context.Context, params *protocol.DidOpenTextDocumentParams) error {
 	if s.ready() == nil {
 		return nil
 	}
@@ -339,7 +400,7 @@ func (s *server) DidOpen(_ context.Context, params *protocol.DidOpenTextDocument
 	// restores one after a restart. Its lines aren't the file's, so it is left
 	// as it is until it is saved, like a document changed since its last save.
 	dirty := !matchesDisk(path, item.Text)
-	s.docs.openWithText(string(item.URI), path, item.Text, item.Version, dirty)
+	s.docs.openWithText(clientDocumentURI(ctx, item.URI), path, item.Text, item.Version, dirty)
 	if didOpenBeforeReverifyHook != nil {
 		didOpenBeforeReverifyHook(path)
 	}
@@ -440,16 +501,17 @@ func (s *server) DidSave(_ context.Context, params *protocol.DidSaveTextDocument
 			_, savedMatchesDisk = s.docs.savedWithText(path, params.Text)
 		} else {
 			data, readErr := readBounded(path)
-			diskText := ""
-			diskOK := readErr == nil
-			if diskOK {
+			if readErr == nil {
 				if decoded, decErr := textencoding.DecodeUTF16(data); decErr == nil {
-					diskText = string(decoded)
+					_, _, savedMatchesDisk = s.docs.savedWithDiskCheck(path, string(decoded), true)
 				} else {
-					diskOK = false
+					// Disk holds undecodable bytes (for example UTF-32LE or invalid UTF-16);
+					// keep the open buffer dirty and preserve its unverified encoding state.
+					s.docs.markDirty(path)
 				}
+			} else {
+				_, _, savedMatchesDisk = s.docs.savedWithDiskCheck(path, "", false)
 			}
-			_, _, savedMatchesDisk = s.docs.savedWithDiskCheck(path, diskText, diskOK)
 		}
 		if savedMatchesDisk {
 			enc, utf8BOM, err := probeExceptionsEncoding(s.exceptionsPath)

@@ -103,6 +103,7 @@ type OPAProcessor struct {
 	preparedQueries        map[string]rego.PreparedEvalQuery
 	preparedMu             sync.RWMutex
 	mu                     sync.Mutex
+	evaluated              bool // set once evaluation/finalization begins
 	// ControlTimeout, when non-zero, bounds the evaluation time of a single
 	// control. If exceeded, the control is recorded as not evaluated instead
 	// of stalling or aborting the whole scan.
@@ -278,6 +279,12 @@ func (opap *OPAProcessor) effectivePolicies() ([]reporthandling.Framework, error
 	return filterFrameworkControls(opap.Policies, split(opap.SkipControls), split(opap.IncludeControls))
 }
 
+// HasEvaluated reports whether evaluation/finalization has run. A
+// policy-selection failure (effectivePolicies) returns before it is set,
+// which lets callers tell "evaluated nothing" apart from "evaluated, then
+// failed" without inspecting report internals.
+func (opap *OPAProcessor) HasEvaluated() bool { return opap.evaluated }
+
 func (opap *OPAProcessor) ProcessRulesListener(ctx context.Context, progressListener IJobProgressNotificationClient) error {
 	scanningScope := cautils.GetScanningScope(opap.Metadata.ContextMetadata)
 
@@ -285,6 +292,7 @@ func (opap *OPAProcessor) ProcessRulesListener(ctx context.Context, progressList
 	if err != nil {
 		return err
 	}
+	opap.evaluated = true
 	opap.AllPolicies = convertFrameworksToPolicies(frameworks, opap.ExcludedRules, scanningScope)
 
 	ConvertFrameworksToSummaryDetails(&opap.Report.SummaryDetails, frameworks, opap.AllPolicies)
@@ -352,6 +360,27 @@ func countScanTargets(batch *cautils.ResourceBatch) int {
 // namespace batch at a time), not total memory: the producer holds the whole
 // cluster while collecting, and this method retains every resource in
 // AllResources for downstream stages.
+// ResourceStreamError marks an error sent by the asynchronous resource
+// producer, so callers can tell a collection failure from an evaluation
+// failure after streaming has started.
+type ResourceStreamError struct {
+	Err error
+}
+
+func (e *ResourceStreamError) Error() string {
+	if e == nil || e.Err == nil {
+		return "resource streaming failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *ResourceStreamError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 func (opap *OPAProcessor) ProcessWithStreaming(ctx context.Context, batchChan <-chan *cautils.ResourceBatch, errChan <-chan error, progressListener IJobProgressNotificationClient, expectedNamespaceBatches int) error {
 	ctx, span := otel.Tracer("").Start(ctx, "OPAProcessor.ProcessWithStreaming")
 	defer span.End()
@@ -388,7 +417,7 @@ func (opap *OPAProcessor) ProcessWithStreaming(ctx context.Context, batchChan <-
 				select {
 				case err, ok := <-errChan:
 					if ok && err != nil {
-						return fmt.Errorf("batch channel closed without resident batch: %w", err)
+						return fmt.Errorf("batch channel closed without resident batch: %w", &ResourceStreamError{Err: err})
 					}
 					// errChan closed without error — no resident batch was ever sent.
 					return fmt.Errorf("batch channel closed without resident batch")
@@ -408,9 +437,11 @@ func (opap *OPAProcessor) ProcessWithStreaming(ctx context.Context, batchChan <-
 				errChan = nil
 				continue
 			}
-			return err
+			return &ResourceStreamError{Err: err}
 		case <-ctx.Done():
-			return ctx.Err()
+			// No batch arrived yet, so cancellation happened during collection:
+			// mark it a resource-stream failure rather than a processing one.
+			return &ResourceStreamError{Err: ctx.Err()}
 		}
 	}
 haveResident:
@@ -515,7 +546,7 @@ haveResident:
 				errChan = nil
 				continue
 			}
-			return err
+			return &ResourceStreamError{Err: err}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -526,7 +557,7 @@ done:
 	select {
 	case err, ok := <-errChan:
 		if ok && err != nil {
-			return err
+			return &ResourceStreamError{Err: err}
 		}
 	default:
 	}
@@ -2258,41 +2289,33 @@ func (opap *OPAProcessor) reweightComplianceScores() {
 	for ctrlID := range notEvaluated {
 		opap.ZeroScoredControls[ctrlID] = struct{}{}
 	}
-	var sum float32
-	var count int
-	for ctrlID := range opap.Report.SummaryDetails.Controls {
-		if _, ok := notEvaluated[ctrlID]; !ok {
-			if ctrl := opap.Report.SummaryDetails.Controls.GetControl(reportsummary.EControlCriteriaID, ctrlID); ctrl != nil {
+	// Controls that were not evaluated count as 0, and so does any control
+	// without a positive score.
+	scored := func(controls reportsummary.ControlSummaries) func(string) float32 {
+		return func(ctrlID string) float32 {
+			if _, ok := notEvaluated[ctrlID]; ok {
+				return 0
+			}
+			if ctrl := controls.GetControl(reportsummary.EControlCriteriaID, ctrlID); ctrl != nil {
 				if score := ctrl.GetComplianceScore(); score > 0 {
-					sum += score
+					return score
 				}
 			}
+			return 0
 		}
-		count++
 	}
-	if count > 0 {
-		opap.Report.SummaryDetails.ComplianceScore = sum / float32(count)
-	} else {
-		opap.Report.SummaryDetails.ComplianceScore = 0
+	controlIDs := func(controls reportsummary.ControlSummaries) []string {
+		ids := make([]string, 0, len(controls))
+		for ctrlID := range controls {
+			ids = append(ids, ctrlID)
+		}
+		return ids
 	}
+	opap.Report.SummaryDetails.ComplianceScore = cautils.MeanScore(
+		controlIDs(opap.Report.SummaryDetails.Controls), scored(opap.Report.SummaryDetails.Controls))
 	for i := range opap.Report.SummaryDetails.Frameworks {
-		var fsum float32
-		var fcount int
-		for ctrlID := range opap.Report.SummaryDetails.Frameworks[i].Controls {
-			if _, ok := notEvaluated[ctrlID]; !ok {
-				if ctrl := opap.Report.SummaryDetails.Frameworks[i].Controls.GetControl(reportsummary.EControlCriteriaID, ctrlID); ctrl != nil {
-					if score := ctrl.GetComplianceScore(); score > 0 {
-						fsum += score
-					}
-				}
-			}
-			fcount++
-		}
-		if fcount > 0 {
-			opap.Report.SummaryDetails.Frameworks[i].ComplianceScore = fsum / float32(fcount)
-		} else {
-			opap.Report.SummaryDetails.Frameworks[i].ComplianceScore = 0
-		}
+		controls := opap.Report.SummaryDetails.Frameworks[i].Controls
+		opap.Report.SummaryDetails.Frameworks[i].ComplianceScore = cautils.MeanScore(controlIDs(controls), scored(controls))
 	}
 }
 
@@ -3058,39 +3081,10 @@ func (opap *OPAProcessor) makeRegoDeps(configInputs []reporthandling.ControlConf
 	}
 }
 
-// skipObject reports whether the namespace selectors leave obj out of the scan.
-// A namespaced object is judged by its namespace. A Namespace object has none in
-// its metadata, so it is judged by its own name, as the cluster collector does
-// with a metadata.name field selector. Any other cluster-scoped object is never
-// filtered.
+// skipObject reports whether the namespace selectors leave obj out of the scan;
+// see cautils.NamespaceFilterSkips.
 func (opap *OPAProcessor) skipObject(obj workloadinterface.IMetadata) bool {
-	if ns := obj.GetNamespace(); ns != "" {
-		return opap.skipNamespace(ns)
-	}
-	if obj.GetKind() == "Namespace" && obj.GetApiVersion() == "v1" {
-		return opap.skipNamespace(obj.GetName())
-	}
-	return false
-}
-
-func (opap *OPAProcessor) skipNamespace(ns string) bool {
-	if ns == "" {
-		// Cluster-scoped resources are never filtered by namespace selectors.
-		return false
-	}
-
-	if includeNamespaces := opap.includeNamespaces; len(includeNamespaces) > 0 {
-		if !slices.Contains(includeNamespaces, ns) {
-			// skip ns not in IncludeNamespaces
-			return true
-		}
-	} else if excludeNamespaces := opap.excludeNamespaces; len(excludeNamespaces) > 0 {
-		if slices.Contains(excludeNamespaces, ns) {
-			// skip ns in ExcludeNamespaces
-			return true
-		}
-	}
-	return false
+	return cautils.NamespaceFilterSkips(obj, opap.includeNamespaces, opap.excludeNamespaces)
 }
 
 func split(namespaces string) []string {

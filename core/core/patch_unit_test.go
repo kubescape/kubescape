@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -236,4 +237,149 @@ func TestBuildPatchedImageName_DigestPinned(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunWithTimeoutGrace(t *testing.T) {
+	t.Run("completes successfully before timeout", func(t *testing.T) {
+		err := runWithTimeoutGrace(context.Background(), time.Second, time.Second, func(ctx context.Context) error {
+			return nil
+		})
+		require.NoError(t, err)
+	})
+
+	t.Run("returns worker error unchanged before timeout", func(t *testing.T) {
+		workerErr := errors.New("invalid image manifest")
+		err := runWithTimeoutGrace(context.Background(), time.Second, time.Second, func(ctx context.Context) error {
+			return workerErr
+		})
+		require.ErrorIs(t, err, workerErr)
+	})
+
+	t.Run("returns nil when worker succeeds concurrently with cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		for range 25 {
+			err := runWithTimeoutGrace(ctx, time.Second, time.Second, func(ctx context.Context) error {
+				return nil
+			})
+			require.NoError(t, err)
+		}
+	})
+
+	t.Run("timeout with early cleanup returns promptly and preserves DeadlineExceeded", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cleanupDone := make(chan struct{})
+		done := make(chan error, 1)
+		received := false
+		t.Cleanup(func() {
+			cancel()
+			<-cleanupDone
+			if !received {
+				<-done
+			}
+		})
+
+		// Use a 5s gracePeriod so returning within 2s proves early return after
+		// cleanup without relying on a tight wall-clock bound.
+		go func() {
+			done <- runWithTimeoutGrace(ctx, 10*time.Millisecond, 5*time.Second, func(timeoutCtx context.Context) error {
+				<-timeoutCtx.Done()
+				close(cleanupDone)
+				return errors.New("transport closed without wrapping context error")
+			})
+		}()
+
+		<-cleanupDone
+		var err error
+		select {
+		case err = <-done:
+			received = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("runWithTimeoutGrace did not return promptly after cleanup completed (waited toward 5s grace period)")
+		}
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "patch exceeded timeout")
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("cancellation with early cleanup returns promptly and preserves Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{})
+		cleanupDone := make(chan struct{})
+		done := make(chan error, 1)
+		received := false
+		t.Cleanup(func() {
+			cancel()
+			<-cleanupDone
+			if !received {
+				<-done
+			}
+		})
+
+		go func() {
+			done <- runWithTimeoutGrace(ctx, 5*time.Second, 5*time.Second, func(timeoutCtx context.Context) error {
+				close(started)
+				<-timeoutCtx.Done()
+				close(cleanupDone)
+				return errors.New("aborted without wrapping context error")
+			})
+		}()
+
+		<-started
+		cancel()
+		<-cleanupDone
+		var err error
+		select {
+		case err = <-done:
+			received = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("runWithTimeoutGrace did not return promptly after cleanup completed (waited toward 5s grace period)")
+		}
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "patch canceled")
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("race with already-canceled context and non-wrapping worker error preserves cause", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		for range 25 {
+			err := runWithTimeoutGrace(ctx, time.Second, time.Second, func(timeoutCtx context.Context) error {
+				return errors.New("non-context worker error")
+			})
+			require.Error(t, err)
+			assert.ErrorIs(t, err, context.Canceled)
+		}
+	})
+
+	// Not parallel: overrides the package-level runWithTimeoutGraceWorkerDone hook.
+	t.Run("grace expiry returns on stalled worker and buffered channel lets wrapper goroutine exit", func(t *testing.T) {
+		started := make(chan struct{})
+		releaseWorker := make(chan struct{})
+		wrapperExited := make(chan struct{})
+
+		origWorkerDone := runWithTimeoutGraceWorkerDone
+		t.Cleanup(func() { runWithTimeoutGraceWorkerDone = origWorkerDone })
+		runWithTimeoutGraceWorkerDone = func() { close(wrapperExited) }
+
+		err := runWithTimeoutGrace(context.Background(), 10*time.Millisecond, 20*time.Millisecond, func(ctx context.Context) error {
+			close(started)
+			<-releaseWorker
+			return errors.New("late worker error")
+		})
+		<-started
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "patch exceeded timeout")
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+		// The hook runs after the wrapper's send on ch, so the goroutine can no longer block.
+		close(releaseWorker)
+		select {
+		case <-wrapperExited:
+		case <-time.After(2 * time.Second):
+			t.Fatal("wrapper goroutine did not exit after grace expiry (blocked sending result?)")
+		}
+	})
 }

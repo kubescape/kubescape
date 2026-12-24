@@ -90,6 +90,9 @@ func (g *CRDExceptionsGetter) GetExceptions(ctx context.Context, _ string) ([]ar
 	}
 
 	processFunc := func(list *unstructured.UnstructuredList, kind string) error {
+		if list == nil {
+			return fmt.Errorf("%s list is nil", kind)
+		}
 		for i := range list.Items {
 			policies, convErr := convertCRDObjectToPosturePoliciesWithNamespaceResolver(ctx, &list.Items[i], kind, namespaceSelectors.resolve)
 			if convErr != nil {
@@ -125,10 +128,19 @@ func (g *CRDExceptionsGetter) GetExceptions(ctx context.Context, _ string) ([]ar
 }
 
 func listCRDsWithPagination(ctx context.Context, gvr schema.GroupVersionResource, dynamicClient dynamic.Interface, processFunc func(*unstructured.UnstructuredList) error) error {
+	if dynamicClient == nil {
+		return fmt.Errorf("failed to list %s CRDs: kubernetes dynamic client is nil", gvr.Resource)
+	}
 	err := ListWithPagination(ctx, func(opts metav1.ListOptions) (string, error) {
 		list, err := dynamicClient.Resource(gvr).List(ctx, opts)
 		if err != nil {
 			return "", err
+		}
+		if list == nil {
+			if opts.Continue != "" {
+				return "", fmt.Errorf("nil list page after continuation token %q", opts.Continue)
+			}
+			return "", fmt.Errorf("nil list page")
 		}
 		if err := processFunc(list); err != nil {
 			return "", err

@@ -881,13 +881,28 @@ func loadParityRules(t *testing.T, names []string) []reporthandling.PolicyRule {
 
 // parityCases collects the regolibrary rule tests for a control's rules. A case
 // is either a directory of manifests (test/<case>/input/) or a single file
-// (test/<case>/input.yaml), which is how regolibrary writes them.
+// (test/<case>/input.yaml), which is how regolibrary writes them. Anything else
+// fails the test rather than being skipped: a skipped case would let the
+// control pass on the cases that did load.
 func parityCases(t *testing.T, ruleNames []string) []parityCase {
 	t.Helper()
 
-	var cases []parityCase
+	cases, unread := parityCasesIn(t, regoCELParityRulesDir, ruleNames)
+	require.Empty(t, unread, "the harness cannot read these fixtures, so they would not run; "+
+		"a case keeps its manifests in input/ or in a single input.yaml (see testdata/regocelparity/README.md)")
+	return cases
+}
+
+// parityCasesIn reads the cases under rulesDir and returns, next to them, the
+// paths it could not read: a case directory with no input/, input.yaml or
+// input.json, and a manifest kept directly in a case directory beside its
+// input. regolibrary has written the second layout (the README's
+// workload_passed cases), and a refresh with cp -r brings it back.
+func parityCasesIn(t *testing.T, rulesDir string, ruleNames []string) (cases []parityCase, unread []string) {
+	t.Helper()
+
 	for _, ruleName := range ruleNames {
-		testDir := filepath.Join(regoCELParityRulesDir, ruleName, "test")
+		testDir := filepath.Join(rulesDir, ruleName, "test")
 		entries, err := os.ReadDir(testDir)
 		if os.IsNotExist(err) {
 			continue
@@ -899,8 +914,10 @@ func parityCases(t *testing.T, ruleNames []string) []parityCase {
 				continue
 			}
 			caseDir := filepath.Join(testDir, entry.Name())
+			unread = append(unread, strayCaseManifests(t, caseDir)...)
 			objects := readCaseObjects(t, caseDir)
 			if len(objects) == 0 {
+				unread = append(unread, caseDir)
 				continue
 			}
 			cases = append(cases, parityCase{
@@ -909,7 +926,50 @@ func parityCases(t *testing.T, ruleNames []string) []parityCase {
 			})
 		}
 	}
-	return cases
+	return cases, unread
+}
+
+// strayCaseManifests lists the manifests in a case directory that
+// readCaseObjects does not read: any .yaml, .yml or .json file there other
+// than the selected input.yaml or input.json, and those two as well when
+// input/ exists, since input/ is read instead. input.yaml takes precedence
+// over input.json when both are present, so input.json is reported then.
+// regolibrary's expected.json and data.json are not manifests; the refresh
+// deletes them (see the README).
+func strayCaseManifests(t *testing.T, caseDir string) []string {
+	t.Helper()
+
+	entries, err := os.ReadDir(caseDir)
+	require.NoError(t, err)
+
+	hasInputDir := false
+	hasInputYAML := false
+	for _, entry := range entries {
+		if entry.IsDir() && entry.Name() == "input" {
+			hasInputDir = true
+		}
+		if !entry.IsDir() && entry.Name() == "input.yaml" {
+			hasInputYAML = true
+		}
+	}
+
+	var stray []string
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case entry.IsDir(), name == "expected.json", name == "data.json":
+			continue
+		case name == "input.yaml" && !hasInputDir:
+			continue
+		case name == "input.json" && !hasInputDir && !hasInputYAML:
+			continue
+		}
+		switch filepath.Ext(name) {
+		case ".yaml", ".yml", ".json":
+			stray = append(stray, filepath.Join(caseDir, name))
+		}
+	}
+	return stray
 }
 
 func readCaseObjects(t *testing.T, caseDir string) []map[string]any {

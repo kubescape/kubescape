@@ -1,0 +1,22 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: secret-rotator
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["update"]
+  resourceNames: ["app-tls"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: secret-rotator-crb
+subjects:
+- kind: ServiceAccount
+  name: ci-bot
+  namespace: ci
+roleRef:
+  kind: ClusterRole
+  name: secret-rotator
+  apiGroup: rbac.authorization.k8s.io

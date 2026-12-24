@@ -123,6 +123,9 @@ func TestLftpStdinHeredocSource(t *testing.T) {
 	const login = "user demo " + fake
 	const continued = "us\\\\\ner demo " + fake
 	for _, tc := range []struct{ in, want string }{
+		{"lftp <<EO\\\nF\n" + continued + "\nEOF\n", "lftp <<EO\\\nF\nus\\\\\ner demo XXXXXX\nEOF\n"},
+		{"cat <<EO\\\nF | lftp\n" + continued + "\nEOF\n", "cat <<EO\\\nF | lftp\nus\\\\\ner demo XXXXXX\nEOF\n"},
+		{"lftp <<E'O'\\\nF\n" + continued + "\nEOF\n", ""},
 		// The second backslash survives when any part of the delimiter
 		// is quoted. It prevents the lftp command word from continuing.
 		{"lftp <<'EOF'\n" + continued + "\nEOF\n", ""},

@@ -794,6 +794,53 @@ func TestViewCachedConfig_EmptyTextSaysNothingIsSet(t *testing.T) {
 	})
 }
 
+func TestCachedConfigUpdatesRefuseAnUnreadableFile(t *testing.T) {
+	const unreadable = `{"accountID":"11111111-2222-3333-4444-555555555555","accessKey":"keep-me",}`
+
+	updates := map[string]func(ks *Kubescape) error{
+		"set": func(ks *Kubescape) error { return ks.SetCachedConfig(&metav1.SetConfig{ClusterName: "other"}) },
+		"delete": func(ks *Kubescape) error {
+			return ks.DeleteCachedConfig(&metav1.DeleteConfig{Keys: []string{"clusterName"}})
+		},
+	}
+	for name, update := range updates {
+		t.Run(name, func(t *testing.T) {
+			isolateCachedConfigTest(t)
+			path := cautils.ConfigFileFullPath()
+			require.NoError(t, os.WriteFile(path, []byte(unreadable), 0o600))
+
+			err := update(NewKubescape(context.Background()))
+
+			require.ErrorIs(t, err, cautils.ErrCachedConfigUnreadable)
+			assert.Contains(t, err.Error(), path)
+			got, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			assert.Equal(t, unreadable, string(got), "the file must be left as it was")
+		})
+	}
+
+	t.Run("delete everything still removes the file", func(t *testing.T) {
+		isolateCachedConfigTest(t)
+		path := cautils.ConfigFileFullPath()
+		require.NoError(t, os.WriteFile(path, []byte(unreadable), 0o600))
+
+		require.NoError(t, NewKubescape(context.Background()).DeleteCachedConfig(&metav1.DeleteConfig{}))
+		_, err := os.Stat(path)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("a readable file is still updated", func(t *testing.T) {
+		isolateCachedConfigTest(t)
+		ks := NewKubescape(context.Background())
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{Account: "test-account"}))
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{ClusterName: "other"}))
+
+		got := readPersistedConfig(t)
+		assert.Equal(t, "test-account", got.AccountID)
+		assert.Equal(t, "other", got.ClusterName)
+	})
+}
+
 func TestDeleteCachedConfig_ReportsRemovalOnlyAfterPersist(t *testing.T) {
 	const warning = "was removed"
 	const accountID = "test-account"

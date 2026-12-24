@@ -166,6 +166,29 @@ func TestRewriteNetworkIdentifiers_PodSpecs(t *testing.T) {
 		assert.Equal(t, "res:worker-02", nestedPodSpec["nodeName"])
 		assert.Equal(t, "host:batch-runner", nestedPodSpec["hostname"])
 	})
+
+	t.Run("Deployment pod template", func(t *testing.T) {
+		templatePodSpec := map[string]any{
+			"nodeName":   "worker-03",
+			"hostname":   "web-7f8c",
+			"subdomain":  "api.internal",
+			"containers": []any{map[string]any{"name": "app"}},
+		}
+		deployment := workloadinterface.NewWorkloadObj(map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": templatePodSpec,
+				},
+			},
+		})
+
+		require.NoError(t, RewriteNetworkIdentifiers(deployment, tagRewrite))
+		assert.Equal(t, "res:worker-03", templatePodSpec["nodeName"])
+		assert.Equal(t, "host:web-7f8c", templatePodSpec["hostname"])
+		assert.Equal(t, "host:api.internal", templatePodSpec["subdomain"])
+	})
 }
 
 func TestRewriteNetworkIdentifiers_Service(t *testing.T) {
@@ -446,6 +469,18 @@ func TestDecryptNetworkIdentifiers(t *testing.T) {
 		})
 
 		err = DecryptNetworkIdentifiers(svc, wrongKey)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to rewrite clusterIP")
+	})
+
+	t.Run("malformed ciphertext returns error", func(t *testing.T) {
+		svc := workloadinterface.NewWorkloadObj(map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Service",
+			"spec":       map[string]any{"clusterIP": "ENC[AES256_GCM,invalid]"},
+		})
+
+		err := DecryptNetworkIdentifiers(svc, reportKey)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to rewrite clusterIP")
 	})

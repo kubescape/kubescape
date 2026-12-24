@@ -3,13 +3,44 @@ package imagescan
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+var gitlabTagsFirstArgPattern = regexp.MustCompile(`\btags\s*\([^)]*\bfirst\s*:\s*(\d+|\$[A-Za-z_][A-Za-z0-9_]*)`)
+
+func parseGitlabTagsFirstArg(query string, variables map[string]any) (int, error) {
+	m := gitlabTagsFirstArgPattern.FindStringSubmatch(query)
+	if len(m) < 2 {
+		return 0, fmt.Errorf("tags query missing first argument: %q", query)
+	}
+	raw := m[1]
+	if varName, ok := strings.CutPrefix(raw, "$"); ok {
+		val, exists := variables[varName]
+		if !exists {
+			return 0, fmt.Errorf("tags query variable $%s not provided", varName)
+		}
+		num, ok := val.(float64)
+		if !ok || num != float64(int(num)) || int(num) <= 0 {
+			return 0, fmt.Errorf("tags query variable $%s has invalid value %#v", varName, val)
+		}
+		return int(num), nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("tags query has invalid first argument %q", raw)
+	}
+	return n, nil
+}
 
 func TestGitlabAdaptor_ListImages(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -73,11 +104,29 @@ func TestGitlabAdaptor_ListImages(t *testing.T) {
 }
 
 func TestGitlabAdaptor_ListImagesTagPaginationOver20(t *testing.T) {
+	const (
+		totalTags                   = 25
+		gitlabTagConnectionMaxNodes = 20
+	)
+	allTags := make([]string, totalTags)
+	expectedImages := make([]string, totalTags)
+	for i := range totalTags {
+		tag := "v" + string(rune('a'+i))
+		allTags[i] = tag
+		expectedImages[i] = "registry.example.com/my-group/big:" + tag
+	}
+
+	var (
+		mu                 sync.Mutex
+		requestedPageSizes []int
+		handlerErr         error
+	)
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var body struct {
-			Query     string                 `json:"query"`
-			Variables map[string]interface{} `json:"variables"`
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body.Variables != nil && body.Variables["fullPath"] == "my-group/big" {
@@ -96,33 +145,72 @@ func TestGitlabAdaptor_ListImagesTagPaginationOver20(t *testing.T) {
 			return
 		}
 		if body.Variables != nil && body.Variables["id"] == "gid://gitlab/ContainerRepository/2" {
-			cursor, _ := body.Variables["tagCursor"].(string)
-			if cursor == "" {
-				var nodes []map[string]any
-				for i := 1; i <= 20; i++ {
-					nodes = append(nodes, map[string]any{"name": "v" + string(rune('a'+i-1))})
+			first, err := parseGitlabTagsFirstArg(body.Query, body.Variables)
+			if err != nil {
+				mu.Lock()
+				if handlerErr == nil {
+					handlerErr = err
 				}
+				mu.Unlock()
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"data": map[string]any{
-						"containerRepository": map[string]any{
-							"tags": map[string]any{
-								"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "cursor-20"},
-								"nodes":    nodes,
-							},
-						},
-					},
+					"errors": []map[string]any{{"message": err.Error()}},
 				})
 				return
 			}
-			var nodes []map[string]any
-			for i := 21; i <= 25; i++ {
-				nodes = append(nodes, map[string]any{"name": "v" + string(rune('a'+i-1))})
+
+			offset := 0
+			if cursor, _ := body.Variables["tagCursor"].(string); cursor != "" {
+				rawOffset, ok := strings.CutPrefix(cursor, "cursor-")
+				if !ok {
+					err = fmt.Errorf("unexpected tagCursor %q", cursor)
+				} else {
+					offset, err = strconv.Atoi(rawOffset)
+				}
+				if err != nil || offset < 0 || offset > len(allTags) {
+					if err == nil {
+						err = fmt.Errorf("tagCursor offset %d out of range", offset)
+					}
+					mu.Lock()
+					if handlerErr == nil {
+						handlerErr = err
+					}
+					mu.Unlock()
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"errors": []map[string]any{{"message": err.Error()}},
+					})
+					return
+				}
 			}
+
+			mu.Lock()
+			requestedPageSizes = append(requestedPageSizes, first)
+			mu.Unlock()
+
+			// Model GitLab's registry-backed ExternallyPaginatedArrayConnection:
+			// the backend fetches up to `first` tags and sets pageInfo/endCursor
+			// from that backend page, while the GraphQL connection caps returned
+			// nodes at 20—silently omitting tags when `first` exceeds 20.
+			registryEnd := min(offset+first, len(allTags))
+			hasNextPage := registryEnd < len(allTags)
+			endCursor := ""
+			if hasNextPage {
+				endCursor = fmt.Sprintf("cursor-%d", registryEnd)
+			}
+
+			pageTags := allTags[offset:registryEnd]
+			if len(pageTags) > gitlabTagConnectionMaxNodes {
+				pageTags = pageTags[:gitlabTagConnectionMaxNodes]
+			}
+			nodes := make([]map[string]any, 0, len(pageTags))
+			for _, tag := range pageTags {
+				nodes = append(nodes, map[string]any{"name": tag})
+			}
+
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
 					"containerRepository": map[string]any{
 						"tags": map[string]any{
-							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"pageInfo": map[string]any{"hasNextPage": hasNextPage, "endCursor": endCursor},
 							"nodes":    nodes,
 						},
 					},
@@ -145,7 +233,19 @@ func TestGitlabAdaptor_ListImagesTagPaginationOver20(t *testing.T) {
 
 	images, err := adaptor.ListImages(context.Background(), "my-group/big")
 	require.NoError(t, err)
-	assert.Len(t, images, 25)
+
+	mu.Lock()
+	gotErr := handlerErr
+	gotPageSizes := append([]int(nil), requestedPageSizes...)
+	mu.Unlock()
+
+	require.NoError(t, gotErr)
+	require.Len(t, gotPageSizes, 2, "expected two tag pages to enumerate 25 tags")
+	for _, size := range gotPageSizes {
+		assert.Greater(t, size, 0)
+		assert.LessOrEqual(t, size, gitlabTagConnectionMaxNodes, "tags query page size must not exceed GitLab's 20-node connection limit")
+	}
+	assert.Equal(t, expectedImages, images)
 }
 
 func TestGitlabAdaptor_ListImages_NullAndInvalidPagination(t *testing.T) {

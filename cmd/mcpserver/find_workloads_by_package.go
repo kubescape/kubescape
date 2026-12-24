@@ -23,7 +23,8 @@ const findWorkloadsByPackageNote = "One row per workload container, installed pa
 	"A package matches by its installed name or by a source (upstream) package name, so openssl also finds libssl3 on Debian/Ubuntu. " +
 	"The tool reads the vulnerability reports Kubescape stored, which list packages with a recorded vulnerability, not every installed package: " +
 	"a package with no recorded vulnerability has no row, and an empty answer does not prove that no workload runs the package. " +
-	"vulnerabilities counts each vulnerability Kubescape stored for the package once, whatever its severity. " +
+	"vulnerabilities counts each vulnerability Kubescape stored and could attribute to the package once, whatever its severity; " +
+	"namespace-less findings are omitted when several package namespaces make attribution ambiguous, in which case warnings notes the exclusion and ambiguous_findings_excluded is set to true on any row to which an omitted finding might belong (meaning its count may be incomplete, not that the finding necessarily belongs to that row). " +
 	"loaded is yes when at least one of them is in the container's filtered (relevancy) report, " +
 	"no when none is and that report was made from the container's completed runtime profile, " +
 	"and unknown when relevancy is off, the container has only its image's report, the filtered report was written before runtime profiling completed, or package attribution is ambiguous."
@@ -45,9 +46,9 @@ func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 		packageName, toolErr := mcpRequiredStringArg(args, "package")
 		if toolErr != nil {

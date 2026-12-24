@@ -269,8 +269,9 @@ func mapGitLabSeverity(severity string) string {
 // toGitLabImageVulnerability maps a CVE found in an image to a GitLab Dependency Scanning vulnerability
 func toGitLabImageVulnerability(image, platform string, cve imageprinter.CVE) gitLabVulnerability {
 	message := fmt.Sprintf("%s in %s %s", cve.ID, cve.Package, cve.Version)
+	severity := mapGitLabSeverity(cve.Severity)
 
-	description := fmt.Sprintf("Package %s version %s is affected by %s (severity: %s).", cve.Package, cve.Version, cve.ID, cve.Severity)
+	description := fmt.Sprintf("Package %s version %s is affected by %s (severity: %s).", cve.Package, cve.Version, cve.ID, severity)
 	if platform != "" {
 		description += fmt.Sprintf(" Scanned platform: %s.", platform)
 	}
@@ -286,7 +287,7 @@ func toGitLabImageVulnerability(image, platform string, cve imageprinter.CVE) gi
 		Name:        message,
 		Message:     message,
 		Description: description,
-		Severity:    mapGitLabSeverity(cve.Severity),
+		Severity:    severity,
 		Scanner:     gitLabScannerRef{ID: gitLabScannerID, Name: gitLabScannerName},
 		Location: gitLabLocation{
 			File: image,

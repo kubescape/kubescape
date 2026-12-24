@@ -85,7 +85,9 @@ metadata:
 	}
 }
 
-// Index-style access: (index .Values "foo" "bar.baz") flattens to foo.bar.baz.
+// Index-style access: (index .Values "global" "registry") becomes
+// global.registry. A key that itself contains a dot is kept as a quoted
+// display segment so the candidate is still listed.
 func TestExtract_IndexAccess(t *testing.T) {
 	c := newChart("app", tmpl("templates/cm.yaml", `
 apiVersion: v1
@@ -93,9 +95,10 @@ kind: ConfigMap
 data:
   k: {{ index .Values "global" "registry" }}
   n: {{ .Values.replicaCount }}
+  d: {{ index .Values "foo.bar" "baz" }}
 `))
 	got := Extract(c)["app/templates/cm.yaml"]
-	want := []string{"global.registry", "replicaCount"}
+	want := []string{`"foo.bar".baz`, "global.registry", "replicaCount"}
 	if !reflect.DeepEqual(got.ValuesPaths, want) {
 		t.Errorf("ValuesPaths = %v, want %v", got.ValuesPaths, want)
 	}

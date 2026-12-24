@@ -237,9 +237,7 @@ func (a *HarborAdaptor) GetImagesScanStatus(ctx context.Context, imageIDs []Cont
 		}
 
 		status.IsScanAvailable, status.LastScanDate = latestSuccessfulHarborScan(artifact.ScanOverview)
-		if status.IsScanAvailable {
-			status.Status = ScanStatusScanned
-		}
+		status.Status = mapHarborScanStatus(artifact.ScanOverview)
 
 		return status, nil
 	})
@@ -267,6 +265,41 @@ func latestSuccessfulHarborScan(overviews map[string]harborScanOverview) (bool, 
 	}
 
 	return available, latest
+}
+
+// mapHarborScanStatus folds every report's job status into one ScanStatus. Any
+// success wins, then an in-progress job (it may still succeed), then a failure.
+func mapHarborScanStatus(overviews map[string]harborScanOverview) ScanStatus {
+	var scanned, queued, failed, unknown bool
+	for _, overview := range overviews {
+		// Same predicate as latestSuccessfulHarborScan, so scanned == IsScanAvailable.
+		if strings.EqualFold(overview.ScanStatus, "Success") {
+			scanned = true
+			continue
+		}
+		switch strings.ToLower(overview.ScanStatus) {
+		case "pending", "running", "scheduled":
+			queued = true
+		case "error", "stopped":
+			failed = true
+		case "": // no job recorded for this report
+		default:
+			unknown = true
+		}
+	}
+
+	switch {
+	case scanned:
+		return ScanStatusScanned
+	case queued:
+		return ScanStatusQueued
+	case failed:
+		return ScanStatusFailed
+	case unknown:
+		return ScanStatusUnknown
+	default:
+		return ""
+	}
 }
 
 // GetImagesVulnerabilities retrieves the vulnerability reports for a list of image identifiers.

@@ -266,14 +266,14 @@ func mdWriteFailedSection(ctx context.Context, w io.Writer, controls []reportsum
 				ew.printf("| %s | — | — |\n", mdEscapeCell(id))
 				continue
 			}
-			namespace := res.GetNamespace()
-			if namespace == "" {
-				namespace = `\<cluster-scoped\>`
+			namespace := `\<cluster-scoped\>`
+			if ns := res.GetNamespace(); ns != "" {
+				namespace = mdEscapeCell(ns)
 			}
 			ew.printf("| %s | %s | %s |\n",
 				mdEscapeCell(res.GetName()),
 				mdEscapeCell(res.GetKind()),
-				mdEscapeCell(namespace),
+				namespace,
 			)
 		}
 		ew.printf("\n")
@@ -512,18 +512,41 @@ func sanitizeText(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// mdEscapeCell neutralizes pipe delimiters and line breaks (\r\n, \n, \r),
-// and strips control characters (C0 except tab, and C1) so table cell contents
-// cannot break out of Markdown table rows or inject control codes (CWE-150).
+// mdCellReplacer encodes every character that can start inline Markdown or
+// HTML as a character reference, so that names from scanned files are shown
+// as text: no code span, emphasis, strikethrough, link, image, autolink or
+// HTML tag can form, and a pipe cannot end a table cell. A character
+// reference is always shown as the character it stands for, so a backslash
+// in the text cannot cancel it the way it would cancel a "\" escape. The
+// replacer makes a single pass, so the "&" it writes is not encoded again.
+var mdCellReplacer = strings.NewReplacer(
+	`\`, "&#92;",
+	"`", "&#96;",
+	"*", "&#42;",
+	"_", "&#95;",
+	"[", "&#91;",
+	"]", "&#93;",
+	"!", "&#33;",
+	"~", "&#126;",
+	"<", "&lt;",
+	">", "&gt;",
+	"&", "&amp;",
+	"|", "&#124;",
+)
+
+// mdEscapeCell neutralizes pipe delimiters, line breaks (\r\n, \n, \r) and
+// HTML, and strips control characters (C0 except tab, and C1) so table cell
+// contents cannot break out of Markdown table rows or inject control codes or
+// markup (CWE-150 / CWE-116).
 func mdEscapeCell(s string) string {
-	s = strings.ReplaceAll(s, "|", "\\|")
-	return sanitizeText(s)
+	return mdCellReplacer.Replace(sanitizeText(s))
 }
 
 // mdEscapeCodeCell neutralizes cell boundaries and replaces backticks with single quotes
 // so contents cannot break out of backtick-delimited code spans in table cells (CWE-150 / CWE-116).
+// A code span shows "<" and "&" as they are, so they are not encoded here.
 func mdEscapeCodeCell(s string) string {
-	return strings.ReplaceAll(mdEscapeCell(s), "`", "'")
+	return strings.ReplaceAll(sanitizeText(strings.ReplaceAll(s, "|", `\|`)), "`", "'")
 }
 
 func mdBlockquote(s string) string {
