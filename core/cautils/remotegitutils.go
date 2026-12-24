@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"io/fs"
 	nethttp "net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -281,7 +281,7 @@ func executeClone(ctx context.Context, gitURL giturl.IGitAPI, cloneURL, commitSH
 		// If the repository is public, no authentication is needed
 		public, err := isGitRepoPublic(ctx, cloneURL)
 		if err != nil {
-			return "", hideCredentialsInCloneError(err)
+			return "", err
 		}
 		if !public {
 			return "", getProviderError(gitURL)
@@ -320,7 +320,7 @@ func executeClone(ctx context.Context, gitURL giturl.IGitAPI, cloneURL, commitSH
 		}
 	}
 	if err != nil {
-		return "", fmt.Errorf("failed to clone %s: %w", gitURL.GetRepoName(), hideCredentialsInCloneError(err))
+		return "", fmt.Errorf("failed to clone %s: %w", gitURL.GetRepoName(), err)
 	}
 	// go-git v5.19.3 applies context only to transport operations, so PlainCloneContext
 	// can return nil error even when ctx was cancelled during checkout.
@@ -550,14 +550,51 @@ func displayCloneURL(cloneURL string) string {
 	return display
 }
 
-// hideCredentialsInCloneError changes the address in an error of net/http to
-// the form to print.
-func hideCredentialsInCloneError(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		urlErr.URL = displayCloneURL(urlErr.URL)
+// urlInErrorPattern matches the URLs in an error text. Go quotes a URL with %q
+// when it can contain spaces.
+var urlInErrorPattern = regexp.MustCompile(`(?i)"https?://(?:[^"\\]|\\.)*"|https?://[^\s"]+`)
+
+// cloneError is an error of a clone with a text that has no credentials. The
+// original error can only be compared with errors.Is, so that nothing prints it.
+type cloneError struct {
+	text string
+	err  error
+}
+
+func (e *cloneError) Error() string { return e.text }
+
+func (e *cloneError) Is(target error) bool { return errors.Is(e.err, target) }
+
+// hideCredentialsInCloneError returns err, an error of cloneRepo for input, with
+// a text to print. go-git and net/http repeat the address of the clone in many
+// kinds of errors, and not all of them can be unwrapped, so the text is changed
+// and not the errors.
+func hideCredentialsInCloneError(err error, input string, gitURL giturl.IGitAPI) error {
+	if !IsInputHidden(DisplayInput(input)) {
+		return &cloneError{err: err, text: urlInErrorPattern.ReplaceAllStringFunc(err.Error(), func(address string) string {
+			if unquoted, unquoteErr := strconv.Unquote(address); unquoteErr == nil {
+				return strconv.Quote(displayCloneURL(unquoted))
+			}
+			return displayCloneURL(address)
+		})}
 	}
-	return err
+	// It is not clear where the user info of the link ends. The names of the
+	// repository and the branch, which errors have as well, can be a part of the
+	// password, so only reasons with a fixed text are shown.
+	for _, reason := range []error{
+		getProviderError(gitURL),
+		context.Canceled,
+		context.DeadlineExceeded,
+		transport.ErrRepositoryNotFound,
+		transport.ErrEmptyRemoteRepository,
+		transport.ErrAuthenticationRequired,
+		transport.ErrAuthorizationFailed,
+	} {
+		if errors.Is(err, reason) || err.Error() == reason.Error() {
+			return &cloneError{err: err, text: reason.Error()}
+		}
+	}
+	return &cloneError{err: err, text: "the reason is not shown, because it can contain a part of the password in the link"}
 }
 
 // CloneGitRepoContext clones a git repository using the provided context and optional depth.
@@ -576,12 +613,16 @@ func CloneGitRepoContext(ctx context.Context, path *string, depthOpt ...int) (st
 	// GetURL has no user info, but the host and path can hold it when a password
 	// has a raw '/'.
 	repoURL := displayCloneURL(gitURL.GetURL().String())
+	if display := DisplayInput(*path); IsInputHidden(display) {
+		repoURL = display
+	}
 
 	// Clone git repository if needed
 	logger.L().Start("cloning", helpers.String("repository url", repoURL))
 
 	clonedDir, err = cloneRepo(ctx, gitURL, depth)
 	if err != nil {
+		err = hideCredentialsInCloneError(err, *path, gitURL)
 		logger.L().StopError("failed to clone git repo", helpers.String("url", repoURL), helpers.Error(err))
 		return "", fmt.Errorf("failed to clone git repo '%s',  %w", repoURL, err)
 	}
