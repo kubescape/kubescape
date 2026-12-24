@@ -292,7 +292,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			}
 
 			if listOnly {
-				return writeRegistryImageList(listOutput, scanInfo.Format, images)
+				return errors.Join(writeRegistryImageList(listOutput, scanInfo.Format, images), listingErr)
 			}
 
 			imgScanInfo := &metav1.ImageScanInfo{
