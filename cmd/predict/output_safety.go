@@ -12,6 +12,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 )
 
+var beforePreflightAliasStat func(string)
+
 type predictOutputPreflight struct {
 	hasSnapshot bool
 	existed     bool
@@ -32,14 +34,30 @@ func validatePSSOutputWithPreflight(output string, paths []string, stdin io.Read
 	if output == "" {
 		return predictOutputPreflight{}, nil
 	}
-	effectiveOutput, destination, err := resolvePSSOutputTarget(output)
-	if isNotExistError(err) {
-		return predictOutputPreflight{hasSnapshot: true, existed: false}, nil
-	}
+	effectiveOutput, err := resolvePSSOutputPath(output)
 	if err != nil {
 		return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
 	}
 	target, existed, targetErr := capturePredictOutputTarget(effectiveOutput)
+	if !existed && targetErr == nil {
+		return predictOutputPreflight{hasSnapshot: true, existed: false}, nil
+	}
+	if beforePreflightAliasStat != nil {
+		beforePreflightAliasStat(effectiveOutput)
+	}
+	destination, err := os.Stat(effectiveOutput)
+	if isNotExistError(err) {
+		if targetErr != nil {
+			return predictOutputPreflight{}, targetErr
+		}
+		return predictOutputPreflight{}, fmt.Errorf("refusing to write output to changed path %q", output)
+	}
+	if err != nil {
+		return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
+	}
+	if targetErr == nil && existed && !samePredictOutputFileInfo(target, destination) {
+		return predictOutputPreflight{}, fmt.Errorf("refusing to write output to changed path %q", output)
+	}
 	check := func(source string, info os.FileInfo) error {
 		if os.SameFile(destination, info) {
 			return fmt.Errorf("PSS output %q would overwrite input manifest %q; choose a different output file", output, source)
@@ -128,16 +146,19 @@ func statPSSOutputDestination(output string) (os.FileInfo, error) {
 	return info, err
 }
 
-func resolvePSSOutputTarget(output string) (string, os.FileInfo, error) {
-	info, err := os.Stat(output)
-	if !isNotExistError(err) {
-		return output, info, err
+func resolvePSSOutputPath(output string) (string, error) {
+	if _, err := os.Lstat(output); !isNotExistError(err) {
+		return output, err
 	}
-	resolved, err := resolveEffectivePSSOutputPath(output)
+	return resolveEffectivePSSOutputPath(output)
+}
+
+func resolvePSSOutputTarget(output string) (string, os.FileInfo, error) {
+	resolved, err := resolvePSSOutputPath(output)
 	if err != nil {
 		return "", nil, err
 	}
-	info, err = os.Stat(resolved)
+	info, err := os.Stat(resolved)
 	return resolved, info, err
 }
 

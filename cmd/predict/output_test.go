@@ -1366,4 +1366,21 @@ func TestWriteOutput_NestedDirectoryAndPermissions(t *testing.T) {
 		require.NoError(t, readErr)
 		assert.Equal(t, "apiVersion: v1\nkind: Pod\n", string(data))
 	})
+
+	t.Run("rejects destination replaced between preflight capture and alias stat", func(t *testing.T) {
+		baseDir := t.TempDir()
+		reportPath := filepath.Join(baseDir, "report.json")
+		require.NoError(t, writeOutput(res, "json", reportPath, false))
+
+		origHook := beforePreflightAliasStat
+		t.Cleanup(func() { beforePreflightAliasStat = origHook })
+		beforePreflightAliasStat = func(path string) {
+			_ = os.Remove(path)
+			_ = os.WriteFile(path, []byte("apiVersion: v1\nkind: Pod\n"), 0o600)
+		}
+
+		_, err := validatePSSOutputWithPreflight(reportPath, []string{baseDir}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "changed path")
+	})
 }

@@ -209,26 +209,12 @@ func publishPredictOutputFile(outputFile string, data []byte, preflight predictO
 		return nil
 	}
 
-	if err := os.Link(tmpPath, outputFile); err == nil {
-		return nil
-	} else if os.IsExist(err) {
-		return fmt.Errorf("refusing to overwrite output path %q created concurrently: %w", outputFile, err)
-	}
-
-	latestTarget, latestExisted, err := capturePredictOutputTarget(outputFile)
-	if err != nil {
-		return err
-	}
-	if err := verifyPredictOutputPreflight(outputFile, preflight, latestTarget, latestExisted); err != nil {
-		return err
-	}
-	if latestExisted {
-		return fmt.Errorf("refusing to overwrite output path %q created concurrently", outputFile)
-	}
-	if err := os.Rename(tmpPath, outputFile); err != nil {
+	if err := os.Link(tmpPath, outputFile); err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("refusing to overwrite output path %q created concurrently: %w", outputFile, err)
+		}
 		return fmt.Errorf("cannot publish output file %q: %w", outputFile, err)
 	}
-	cleanupTmp = false
 	return nil
 }
 

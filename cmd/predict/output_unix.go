@@ -22,6 +22,10 @@ func samePredictOutputTarget(a, b predictOutputTarget) bool {
 		a.info.ModTime().Equal(b.info.ModTime())
 }
 
+func samePredictOutputFileInfo(target predictOutputTarget, info os.FileInfo) bool {
+	return samePredictOutputTarget(target, predictOutputTarget{info: info})
+}
+
 func capturePredictOutputTarget(path string) (predictOutputTarget, bool, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
