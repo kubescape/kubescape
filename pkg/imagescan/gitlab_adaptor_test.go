@@ -1363,7 +1363,7 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 						"pageInfo":{"hasNextPage":true,"endCursor":"page-2"},
 						"nodes":[
 							{"id":"vuln-1","state":"RESOLVED","location":null},
-							{"id":"vuln-2","state":"DETECTED","title":null,"location":{"image":"registry.gitlab.com/example/app:v2"}}
+							{"id":"vuln-2","state":"DETECTED","title":null,"location":{"image":"registry.gitlab.com/example/app:v3"}}
 						]
 					}}}
 				}`), nil
@@ -1381,15 +1381,20 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 			}
 		}}
 
-		reports, err := adaptor.GetImagesVulnerabilities(t.Context(), images)
+		// The second ID has a different image on each page. Only the later
+		// image has a finding, but both images have evidence of a scan.
+		allImages := append(images, ContainerImageIdentifier{Repository: "example/app", Tag: "v3"})
+		reports, err := adaptor.GetImagesVulnerabilities(t.Context(), allImages)
 		require.ErrorContains(t, err, "title unavailable")
 		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
-		require.Len(t, reports, 2)
+		require.Len(t, reports, 3)
 		assert.Equal(t, ScanStatusScanned, reports[0].Status)
 		assert.Empty(t, reports[0].Vulnerabilities)
 		assert.Equal(t, ScanStatusScanned, reports[1].Status)
 		require.Len(t, reports[1].Vulnerabilities, 1)
 		assert.Equal(t, "TEST-2", reports[1].Vulnerabilities[0].ID)
+		assert.Equal(t, ScanStatusScanned, reports[2].Status)
+		assert.Empty(t, reports[2].Vulnerabilities)
 	})
 
 	t.Run("a pageInfo error stops the fallback even alongside a metadata error", func(t *testing.T) {

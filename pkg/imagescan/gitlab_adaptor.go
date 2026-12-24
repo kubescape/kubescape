@@ -431,35 +431,29 @@ func gitLabDuplicateVulnerabilityIDError(id string) error {
 	return fmt.Errorf("gitlab vulnerability pagination returned duplicate vulnerability id %q, result may be unstable", id)
 }
 
-// Track each ID's position in nodes, or -1 if no usable copy has arrived.
-// A repeated ID still signals unstable pagination even if it fills a gap.
-func appendUniqueGitLabNodes(nodes []gitlabVulnerabilityNode, seen map[string]int, page []gitlabVulnerabilityNode, requireTitle bool) ([]gitlabVulnerabilityNode, string) {
+// Track every ID for pagination stability. Its value says whether we already
+// kept a finding, independently of the images that have scan evidence.
+func (r *gitlabGraphQLResponse) appendUniqueGitLabNodes(nodes []gitlabVulnerabilityNode, seen map[string]bool, fallback bool) ([]gitlabVulnerabilityNode, string) {
 	var duplicateID string
-	for _, node := range page {
-		usable := strings.TrimSpace(node.Location.Image) != "" && (!requireTitle || strings.TrimSpace(node.Title) != "")
+	requireTitle := fallback || len(r.Errors) > 0
+	for _, node := range r.Data.Project.Vulnerabilities.Nodes {
 		id := strings.TrimSpace(node.ID)
+		kept, repeated := seen[id]
+		hasImage := strings.TrimSpace(node.Location.Image) != ""
+		usable := hasImage && (!requireTitle || strings.TrimSpace(node.Title) != "")
 		if id != "" {
-			if pos, exists := seen[id]; exists {
-				if duplicateID == "" {
-					duplicateID = id
-				}
-				if pos >= 0 {
-					// An image alone is scan evidence. Prefer a complete finding
-					// when a later copy also supplies the missing title.
-					if usable && strings.TrimSpace(nodes[pos].Title) == "" && strings.TrimSpace(node.Title) != "" {
-						nodes[pos] = node
-					}
-					continue
-				}
+			if repeated && duplicateID == "" {
+				duplicateID = id
 			}
-			if !usable {
-				seen[id] = -1
-				continue
-			}
-			seen[id] = len(nodes)
+			seen[id] = kept || usable
 		}
-		if usable {
+
+		if usable && !kept {
 			nodes = append(nodes, node)
+		} else if fallback && hasImage {
+			// A missing title or repeated ID must not erase evidence for
+			// this image or count a second finding for the same ID.
+			nodes = append(nodes, gitlabVulnerabilityNode{Location: node.Location})
 		}
 	}
 	return nodes, duplicateID
@@ -504,7 +498,7 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 	fallback := query == gitLabFallbackVulnerabilityQuery
 	var fetchErr, metadataErr error
 	seenCursors := make(map[string]struct{})
-	seenIDs := make(map[string]int)
+	seenIDs := make(map[string]bool)
 	pagesFetched := 0
 
 	for hasNextPage {
@@ -563,9 +557,7 @@ func (a *GitlabAdaptor) fetchGitLabVulnerabilityPages(
 		// Seeing one twice across pages means pagination shifted under us, so
 		// keep each unique node, stop, and report an unstable listing.
 		var duplicateID string
-		// Partial active findings need a title. Fallback evidence only needs an image.
-		requireTitle := len(resp.Errors) > 0 && !fallback
-		nodes, duplicateID = appendUniqueGitLabNodes(nodes, seenIDs, resp.Data.Project.Vulnerabilities.Nodes, requireTitle)
+		nodes, duplicateID = resp.appendUniqueGitLabNodes(nodes, seenIDs, fallback)
 		if duplicateID != "" {
 			fetchErr = errors.Join(fetchErr, gitLabDuplicateVulnerabilityIDError(duplicateID))
 			logger.L().Warning("stopping unstable gitlab vulnerability pagination", helpers.Error(fetchErr))
