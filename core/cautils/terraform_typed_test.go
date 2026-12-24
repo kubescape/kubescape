@@ -243,6 +243,13 @@ func TestAttributeValueFor(t *testing.T) {
 			want:     "",
 		},
 		{
+			name:     "nested replicas in a ReplicationController pod spec stays a string",
+			path:     "kubernetes_replication_controller.web.spec.template.spec",
+			attrName: "replicas",
+			in:       "2",
+			want:     "2",
+		},
+		{
 			name:     "quoted numeric min_available in PDB converts to json.Number",
 			path:     "kubernetes_pod_disruption_budget.pdb.spec",
 			attrName: "min_available",
@@ -802,7 +809,10 @@ func TestTerraformDirectory_ReplicationControllerReplicas(t *testing.T) {
 			{"empty", `""`, ""},
 			{"invalid", `"many"`, "many"},
 			{"fraction", `"1.5"`, "1.5"},
+			{"maximum int32", `"2147483647"`, json.Number("2147483647")},
+			{"minimum int32", `"-2147483648"`, json.Number("-2147483648")},
 			{"overflow", `"2147483648"`, "2147483648"},
+			{"underflow", `"-2147483649"`, "-2147483649"},
 			{"unresolved", "var.missing", nil},
 		} {
 			t.Run(resourceType+"/"+tc.name, func(t *testing.T) {
