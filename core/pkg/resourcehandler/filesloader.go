@@ -2,13 +2,14 @@ package resourcehandler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -390,12 +391,14 @@ func separateTerraformRenders(inputs []loadedInput) {
 		return
 	}
 	earlier := map[string]*localworkload.LocalWorkload{} // by ID
-	sameName := map[string][]string{}                    // IDs by file and object
+	sameObject := map[[sha256.Size]byte][]string{}       // IDs by file and object
+	nextNumber := map[string]int{}                       // by file, where to look for a free one
 	for i := range inputs {
 		input := &inputs[i]
 		newIDs := map[string]string{} // by the ID the input was loaded with
 		used := map[string]*localworkload.LocalWorkload{}
 		var usedIDs []string // in the order of the workloads
+		digests := map[*localworkload.LocalWorkload][sha256.Size]byte{}
 		sources := map[string]reporthandling.Source{}
 		locations := map[string]cautils.SourceLocation{}
 		for _, w := range input.workloads {
@@ -412,18 +415,23 @@ func separateTerraformRenders(inputs []loadedInput) {
 			if !ok {
 				continue
 			}
-			name := file + "\n" + lw.BaseObject.GetID()
+			digest, err := digestExceptPath(file, lw)
+			if err != nil {
+				continue // unreachable, the object was made from JSON
+			}
+			digests[lw] = digest
 			isFree := func(id string) bool { return used[id] == nil && earlier[id] == nil }
 			if newID, ok := newIDs[oldID]; ok {
 				// Objects of one input that share an ID go on sharing it.
 				lw.SetPath(used[newID].GetPath())
-			} else if same := slices.IndexFunc(sameName[name], func(id string) bool {
-				return used[id] == nil && equalExceptPath(earlier[id], lw)
+			} else if same := slices.IndexFunc(sameObject[digest], func(id string) bool {
+				return used[id] == nil
 			}); same >= 0 {
-				lw.SetPath(earlier[sameName[name][same]].GetPath())
+				lw.SetPath(earlier[sameObject[digest][same]].GetPath())
 			} else {
 				for !isFree(lw.GetID()) {
-					number++
+					number = max(number+1, nextNumber[file])
+					nextNumber[file] = number + 1
 					lw.SetPath(fmt.Sprintf("%s:%d", file, number))
 				}
 			}
@@ -446,24 +454,22 @@ func separateTerraformRenders(inputs []loadedInput) {
 		maps.Copy(input.terraformLocations, locations)
 		for _, id := range usedIDs {
 			if earlier[id] == nil {
-				file, _, _ := splitTerraformWorkloadPath(used[id].GetPath())
-				name := file + "\n" + used[id].BaseObject.GetID()
-				sameName[name] = append(sameName[name], id)
+				digest := digests[used[id]]
+				sameObject[digest] = append(sameObject[digest], id)
 			}
 			earlier[id] = used[id]
 		}
 	}
 }
 
-// equalExceptPath reports whether two resources differ in nothing but the path
-// that their IDs are derived from.
-func equalExceptPath(a, b *localworkload.LocalWorkload) bool {
-	withoutPath := func(lw *localworkload.LocalWorkload) map[string]interface{} {
-		object := maps.Clone(lw.GetObject())
-		delete(object, localworkload.PathKey)
-		return object
-	}
-	return reflect.DeepEqual(withoutPath(a), withoutPath(b))
+// digestExceptPath returns the digest of a Terraform file and of a resource
+// rendered from it, without the path that the ID of the resource is derived
+// from. Resources with the same digest are the same object.
+func digestExceptPath(file string, lw *localworkload.LocalWorkload) ([sha256.Size]byte, error) {
+	object := maps.Clone(lw.GetObject())
+	delete(object, localworkload.PathKey)
+	content, err := json.Marshal([]any{file, object}) // sorts the keys of maps
+	return sha256.Sum256(content), err
 }
 
 // splitTerraformWorkloadPath splits the path of a resource from a Terraform
