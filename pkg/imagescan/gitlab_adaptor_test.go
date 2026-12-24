@@ -1309,6 +1309,70 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 		assert.Empty(t, reports[1].Vulnerabilities)
 	})
 
+	t.Run("metadata error preserves later scan evidence and reports incomplete findings", func(t *testing.T) {
+		var cursors []string
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
+			if query == gitLabActiveVulnerabilityQuery {
+				return []byte(activeEmpty), nil
+			}
+			require.Equal(t, gitLabFallbackVulnerabilityQuery, query)
+			after, _ := variables["after"].(string)
+			cursors = append(cursors, after)
+			switch after {
+			case "":
+				return []byte(`{
+					"errors":[{"message":"title unavailable","path":["project","vulnerabilities","nodes",0,"title"]}],
+					"data":{"project":{"vulnerabilities":{
+						"pageInfo":{"hasNextPage":true,"endCursor":"page-2"},
+						"nodes":[{"id":"vuln-1","state":"RESOLVED","title":null,"location":{"image":"registry.gitlab.com/example/app:v1"}}]
+					}}}
+				}`), nil
+			case "page-2":
+				return []byte(`{"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":false},
+					"nodes":[{"id":"vuln-2","state":"DISMISSED","location":{"image":"registry.gitlab.com/example/app:v2"}}]
+				}}}}`), nil
+			default:
+				return nil, fmt.Errorf("unexpected cursor %q", after)
+			}
+		}}
+
+		reports, err := adaptor.GetImagesVulnerabilities(t.Context(), images)
+		require.ErrorContains(t, err, "title unavailable")
+		assert.Equal(t, []string{"", "page-2"}, cursors)
+		require.Len(t, reports, 2)
+		for _, report := range reports {
+			assert.Equal(t, ScanStatusScanned, report.Status, report.ImageID.Tag)
+			assert.Empty(t, report.Vulnerabilities)
+		}
+	})
+
+	t.Run("a pageInfo error stops the fallback even alongside a metadata error", func(t *testing.T) {
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
+			if query == gitLabActiveVulnerabilityQuery {
+				return []byte(activeEmpty), nil
+			}
+			require.NotContains(t, variables, "after")
+			return []byte(`{
+				"errors":[
+					{"message":"description unavailable","path":["project","vulnerabilities","nodes",0,"description"]},
+					{"message":"bad cursor","path":["project","vulnerabilities","pageInfo","endCursor"]}
+				],
+				"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":true,"endCursor":"unsafe"},
+					"nodes":[{"id":"vuln-1","state":"RESOLVED","location":{"image":"registry.gitlab.com/example/app:v1"}}]
+				}}}
+			}`), nil
+		}}
+
+		reports, err := adaptor.GetImagesVulnerabilities(t.Context(), images[:1])
+		require.ErrorContains(t, err, "description unavailable")
+		require.Len(t, reports, 1)
+		assert.Equal(t, ScanStatusScanned, reports[0].Status)
+	})
+
 	t.Run("partial union response keeps evidence and signals error", func(t *testing.T) {
 		var calls []string
 		adaptor := NewGitlabAdaptor()
