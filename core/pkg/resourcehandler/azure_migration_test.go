@@ -6,6 +6,7 @@ import (
 	"maps"
 	"testing"
 
+	giturl "github.com/kubescape/go-git-url"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/require"
@@ -32,10 +33,20 @@ func azureReport(t *testing.T, inputs []loadedInput, resultsOnly bool) []byte {
 			"controls":   []map[string]any{{"controlID": "C-0017", "status": map[string]string{"status": "failed"}}},
 		})
 	}
-	data, err := json.Marshal(map[string]any{
-		"azureManifestIDs": stable, "legacyAzureResourceIDs": aliases, "resources": resources, "results": results,
+	body := map[string]any{
+		"results":        results,
 		"summaryDetails": map[string]any{"controls": map[string]any{}},
-	})
+	}
+	if !resultsOnly {
+		body["resources"] = resources
+	}
+	if len(aliases) > 0 {
+		body["legacyAzureResourceIDs"] = aliases
+	}
+	if len(stable) > 0 {
+		body["azureManifestIDs"] = stable
+	}
+	data, err := json.Marshal(body)
 	require.NoError(t, err)
 	return data
 }
@@ -118,5 +129,53 @@ func TestAzureSingleProjectGainsPeer(t *testing.T) {
 		require.Len(t, reverse.Resolved, 1)
 		require.Equal(t, head[1].workloads[0].GetID(), reverse.Resolved[0].ResourceID)
 		require.Len(t, reverse.Unchanged, 1)
+	}
+}
+
+func TestAzureSingleRootRefChange(t *testing.T) {
+	scan := func(project, ref string) []loadedInput {
+		repo, err := giturl.NewGitAPI("https://dev.azure.com/o/" + project + "/_git/r?version=" + ref)
+		require.NoError(t, err)
+		inputs := []loadedInput{azurePod(t, project, "pod.yaml:0")}
+		inputs[0].remote = gitRemoteName(repo)
+		anchorInputs(context.Background(), inputs)
+		return inputs
+	}
+	for _, only := range []bool{false, true} {
+		base := azureReport(t, scan("a", "GBmain"), only)
+		for _, ref := range []string{"GBfeature/x", "GTv1"} {
+			cs, err := diff.ComputeFromJSON(base, azureReport(t, scan("a", ref), only), diff.Options{})
+			require.NoError(t, err)
+			require.Len(t, cs.Unchanged, 1)
+			require.Empty(t, cs.New)
+			require.Empty(t, cs.Resolved)
+		}
+		cs, err := diff.ComputeFromJSON(base, azureReport(t, scan("b", "GBmain"), only), diff.Options{})
+		require.NoError(t, err)
+		require.Len(t, cs.New, 1)
+		require.Len(t, cs.Resolved, 1)
+	}
+}
+
+func TestAzureDuplicateDocumentsGainPeer(t *testing.T) {
+	scan := func(peer bool) []loadedInput {
+		inputs := []loadedInput{azurePod(t, "a", "pod.yaml:0"), azurePod(t, "a", "pod.yaml:1")}
+		if peer {
+			inputs = append(inputs, azurePod(t, "b", "pod.yaml:0"), azurePod(t, "b", "pod.yaml:1"))
+		}
+		anchorInputs(context.Background(), inputs)
+		return inputs
+	}
+	base, head := scan(false), scan(true)
+	for _, only := range []bool{false, true} {
+		for _, g := range []diff.Granularity{diff.GranularityControl, diff.GranularityEvidence} {
+			cs, err := diff.ComputeFromJSON(azureReport(t, base, only), azureReport(t, head, only), diff.Options{Granularity: g})
+			require.NoError(t, err)
+			require.Len(t, cs.Unchanged, 2)
+			require.Len(t, cs.New, 2)
+			require.ElementsMatch(t, []string{head[2].workloads[0].GetID(), head[3].workloads[0].GetID()}, []string{cs.New[0].ResourceID, cs.New[1].ResourceID})
+			require.Empty(t, cs.Resolved)
+			require.Empty(t, cs.Incomparable)
+		}
 	}
 }

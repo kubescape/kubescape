@@ -24,6 +24,7 @@ type findingFingerprint struct {
 	evidenceType       string
 	path               string
 	evidenceResourceID string
+	evidenceManifestID string
 }
 
 type finding struct {
@@ -144,7 +145,7 @@ func deduplicateFindings(findings []finding) []finding {
 	if len(findings) < 2 {
 		return findings
 	}
-	byFingerprint := indexFindings(findings, nil)
+	byFingerprint := indexFindings(findings, nil, nil)
 	result := make([]finding, 0, len(byFingerprint))
 	for _, item := range byFingerprint {
 		result = append(result, item)
@@ -165,11 +166,14 @@ func deduplicateFindings(findings []finding) []finding {
 	return result
 }
 
-func indexFindings(findings []finding, resourceAliases map[string]string) map[findingFingerprint]finding {
+func indexFindings(findings []finding, resourceAliases, manifestIDs map[string]string) map[findingFingerprint]finding {
 	indexed := make(map[findingFingerprint]finding, len(findings))
 	for _, item := range findings {
 		// Only the comparison key changes. The finding keeps its report's IDs.
 		fingerprint := item.fingerprint
+		// An evidence ID can be reused by a local file even when the
+		// resource carrying the control has not changed.
+		fingerprint.evidenceManifestID = manifestIDs[fingerprint.evidenceResourceID]
 		if id, ok := resourceAliases[fingerprint.resourceID]; ok {
 			fingerprint.resourceID = id
 		}

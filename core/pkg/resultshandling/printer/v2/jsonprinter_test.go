@@ -627,8 +627,18 @@ func TestConfigurationJSONAzureAliasesWithResultsOnly(t *testing.T) {
 	session.SourcePathsAnonymized = true
 	output.Reset()
 	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	assert.NotContains(t, output.String(), "azureManifestIDs")
 	assert.NotContains(t, output.String(), "stable-resource")
 	assert.NotContains(t, output.String(), "legacy-resource")
+
+	session.SourcePathsAnonymized = false
+	session.AzureManifestIDs = map[string]string{}
+	session.LegacyAzureResourceIDs = nil
+	output.Reset()
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	body = nil
+	require.NoError(t, json.Unmarshal(output.Bytes(), &body))
+	assert.JSONEq(t, "{}", string(body["azureManifestIDs"]))
 }
 
 func TestConfigurationJSONStreamingMatchesConversion(t *testing.T) {

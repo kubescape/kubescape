@@ -60,7 +60,9 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	sessionObj.CloneIdentities = make(map[string]string)
 	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
 	sessionObj.LegacyAzureResourceIDs = nil
-	sessionObj.AzureManifestIDs = nil
+	// A non-nil empty map records that this file scan found no Azure
+	// manifests. Older reports without the field carry no such evidence.
+	sessionObj.AzureManifestIDs = make(map[string]string)
 	var inputs []loadedInput
 	var inputErrors []error
 	helmRendered := false
@@ -146,12 +148,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			}
 		}
-		if len(input.azureManifestIDs) != 0 {
-			if sessionObj.AzureManifestIDs == nil {
-				sessionObj.AzureManifestIDs = make(map[string]string)
-			}
-			maps.Copy(sessionObj.AzureManifestIDs, input.azureManifestIDs)
-		}
+		maps.Copy(sessionObj.AzureManifestIDs, input.azureManifestIDs)
 		if len(input.legacyAzureIDs) != 0 {
 			if sessionObj.LegacyAzureResourceIDs == nil {
 				sessionObj.LegacyAzureResourceIDs = make(map[string]string)
@@ -515,7 +512,9 @@ func rekeyPlainManifests(input *loadedInput, prefix string, prefixes map[remoteM
 				file = originalPath
 			}
 			final := lw.GetPath()
-			lw.SetPath(filepath.ToSlash(filepath.Join(input.remote.qualified, file)))
+			// The selected ref can change between baseline and head. Keep
+			// it in the scan path, but compare the file within its repository.
+			lw.SetPath(filepath.ToSlash(filepath.Join(input.remote.repository, file)))
 			if input.azureManifestIDs == nil {
 				input.azureManifestIDs = make(map[string]string)
 			}
@@ -696,6 +695,7 @@ func logicalRemoteName(gitURL giturl.IGitAPI) string {
 type remoteAnchor struct {
 	azure bool
 	legacy, qualified string
+	repository string
 }
 
 // Escape percent so a literal escape sequence stays distinct from its decoding.
@@ -720,10 +720,12 @@ func gitRemoteName(gitURL giturl.IGitAPI) remoteAnchor {
 		if refMarker == "@tag~" {
 			legacyOwner += "~" + project
 		}
+		repository := path.Join(host, owner, azureAnchorComponent.Replace(repo))
 		return remoteAnchor{
-			azure:     true,
-			legacy:    path.Join(host, legacyOwner, repo) + refMarker + ref,
-			qualified: path.Join(host, owner, azureAnchorComponent.Replace(repo)) + refMarker + azureAnchorComponent.Replace(ref),
+			repository: repository,
+			azure:      true,
+			legacy:     path.Join(host, legacyOwner, repo) + refMarker + ref,
+			qualified:  repository + refMarker + azureAnchorComponent.Replace(ref),
 		}
 	}
 	name := path.Join(host, owner, repo) + refMarker + ref

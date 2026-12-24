@@ -321,16 +321,13 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 				matches[b] = h
 			}
 		}
-	} else if len(base.LegacyAzureResourceIDs) > 0 || len(head.LegacyAzureResourceIDs) > 0 {
-		// Legacy aliases describe the old loader. When both scans identify
-		// Azure manifests, an unmarked ID belongs to a different resource.
-		// Never let an alias claim either endpoint of a stable match.
-		matchAzureAnchorChanges(base, head, matches, ambiguous)
 	}
-
 	claimedHeads := make(map[string]bool, len(matches))
 	for _, headID := range matches {
 		claimedHeads[headID] = true
+	}
+	if len(base.LegacyAzureResourceIDs) > 0 || len(head.LegacyAzureResourceIDs) > 0 {
+		matchAzureAnchorChanges(base, head, matches, claimedHeads, ambiguous)
 	}
 	var baseIDs, headIDs map[string]int
 	headManifestIDs := localManifestIDs(head)
@@ -358,14 +355,16 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 }
 
 func differentAzureManifests(base, head *scanReport, b, h string) bool {
-	return len(base.AzureManifestIDs) > 0 && len(head.AzureManifestIDs) > 0 && base.AzureManifestIDs[b] != head.AzureManifestIDs[h]
+	// An explicit empty object means a file scan with no Azure workloads.
+	// A missing field (nil) is an older or anonymized report.
+	return base.AzureManifestIDs != nil && head.AzureManifestIDs != nil && base.AzureManifestIDs[b] != head.AzureManifestIDs[h]
 }
 
 // An exact ID can pass from a removed Azure workload to a local file.
 // If one report has no Azure metadata, it could also be an older report.
 // Only reject that pairing when the recorded source files differ.
 func azureSourceChanges(base, head *scanReport) map[string]bool {
-	baseHasIDs, headHasIDs := len(base.AzureManifestIDs) > 0, len(head.AzureManifestIDs) > 0
+	baseHasIDs, headHasIDs := base.AzureManifestIDs != nil, head.AzureManifestIDs != nil
 	if baseHasIDs == headHasIDs {
 		return nil
 	}
@@ -380,7 +379,7 @@ func azureSourceChanges(base, head *scanReport) map[string]bool {
 }
 
 // Multiple documents with the same identity in a file cannot be paired
-// by their index-independent ID. Leave them to exact matching.
+// by their index-independent ID. Leave them to exact and legacy ID matching.
 func uniqueAzureIDs(report *scanReport) map[string]string {
 	byManifest := make(map[string]string)
 	for id, count := range manifestIDsWithEvidence(report) {
@@ -399,11 +398,20 @@ func uniqueAzureIDs(report *scanReport) map[string]string {
 
 // Match only explicitly recorded Azure anchor changes. Identical relative paths
 // and workload names alone do not distinguish a split from unrelated changes.
-func matchAzureAnchorChanges(base, head *scanReport, matches map[string]string, ambiguous map[string]bool) {
+func matchAzureAnchorChanges(base, head *scanReport, matches map[string]string, claimedHeads, ambiguous map[string]bool) {
 	baseIDs, headIDs := manifestIDsWithEvidence(base), manifestIDsWithEvidence(head)
 	add := func(previous, current map[string]int, aliases map[string]string, reverse bool) {
 		groups := make(map[string][]string)
 		for id, legacy := range aliases {
+			// A duplicate stable identity can still have a unique legacy ID
+			// per document. Reserve both endpoints of every stronger match.
+			b, h := legacy, id
+			if reverse {
+				b, h = h, b
+			}
+			if matches[b] != "" || claimedHeads[h] || ambiguous[b] || ambiguous[h] || differentAzureManifests(base, head, b, h) {
+				continue
+			}
 			if previous[id] == 0 && current[id] == 1 && previous[legacy] == 1 && current[legacy] == 0 {
 				groups[legacy] = append(groups[legacy], id)
 			}
@@ -412,8 +420,10 @@ func matchAzureAnchorChanges(base, head *scanReport, matches map[string]string, 
 			if len(qualified) == 1 {
 				if reverse {
 					matches[qualified[0]] = legacy
+					claimedHeads[legacy] = true
 				} else {
 					matches[legacy] = qualified[0]
+					claimedHeads[qualified[0]] = true
 				}
 				continue
 			}
@@ -652,8 +662,12 @@ func compareFailedPair(cs *ChangeSet, base, head *scanReport, baseKey, headKey k
 		return
 	}
 
-	baseByFingerprint := indexFindings(baseFindings, baseToHead)
-	headByFingerprint := indexFindings(headFindings, nil)
+	var baseIDs, headIDs map[string]string
+	if base.AzureManifestIDs != nil && head.AzureManifestIDs != nil {
+		baseIDs, headIDs = base.AzureManifestIDs, head.AzureManifestIDs
+	}
+	baseByFingerprint := indexFindings(baseFindings, baseToHead, baseIDs)
+	headByFingerprint := indexFindings(headFindings, nil, headIDs)
 	for fingerprint, finding := range headByFingerprint {
 		if _, exists := baseByFingerprint[fingerprint]; exists {
 			cs.Unchanged = append(cs.Unchanged, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), ""))
