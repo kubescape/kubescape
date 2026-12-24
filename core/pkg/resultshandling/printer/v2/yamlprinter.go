@@ -57,9 +57,6 @@ func (yp *YamlPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 	if yp == nil {
 		return fmt.Errorf("failed to write yaml results: printer is nil")
 	}
-	if err := printer.PrepareOutput(yp.writer); err != nil {
-		return err
-	}
 	var err error
 
 	if opaSessionObj != nil && opaSessionObj.Report != nil {
@@ -87,12 +84,7 @@ func printImageScanningYaml(imageScanData []cautils.ImageScanData, yp *YamlPrint
 		if err := presentImageScan(imageScanData[0], &buf); err != nil {
 			return fmt.Errorf("failed to create document: %w", err)
 		}
-		yamlData, err := yaml.JSONToYAML(buf.Bytes())
-		if err != nil {
-			return fmt.Errorf("failed to convert json to yaml: %w", err)
-		}
-		_, err = yp.writer.Write(yamlData)
-		return err
+		return yp.writeJSONAsYAML(buf.Bytes())
 	}
 
 	documents := make([]json.RawMessage, 0, len(imageScanData))
@@ -109,13 +101,7 @@ func printImageScanningYaml(imageScanData []cautils.ImageScanData, yp *YamlPrint
 		return fmt.Errorf("failed to marshal multi-image json output: %w", err)
 	}
 
-	yamlData, err := yaml.JSONToYAML(encoded)
-	if err != nil {
-		return fmt.Errorf("failed to convert multi-image json to yaml: %w", err)
-	}
-
-	_, err = yp.writer.Write(yamlData)
-	return err
+	return yp.writeJSONAsYAML(encoded)
 }
 
 func printConfigurationsScanningYaml(opaSessionObj *cautils.OPASessionObj, imageScanData []cautils.ImageScanData, yp *YamlPrinter) error {
@@ -143,13 +129,39 @@ func printConfigurationsScanningYaml(opaSessionObj *cautils.OPASessionObj, image
 	reportWithSeverity.ExceptionAudit = opaSessionObj.ExceptionAudit
 	reportWithSeverity.NamespaceSummaries = opaSessionObj.NamespaceSummaries
 
-	r, err := yaml.Marshal(reportWithSeverity)
+	encoded, err := json.Marshal(reportWithSeverity)
 	if err != nil {
 		return err
 	}
-	_, err = yp.writer.Write(r)
+	return yp.writeJSONAsYAML(encoded)
+}
 
+// writeJSONAsYAML converts first and only then empties the output file, so that
+// a failed conversion leaves an earlier report in place.
+func (yp *YamlPrinter) writeJSONAsYAML(data []byte) error {
+	yamlData, err := yaml.JSONToYAML(escapeForYAML(data))
+	if err != nil {
+		return fmt.Errorf("failed to convert json to yaml: %w", err)
+	}
+	if err := printer.PrepareOutput(yp.writer); err != nil {
+		return err
+	}
+	_, err = yp.writer.Write(yamlData)
 	return err
+}
+
+// escapeForYAML writes as \uXXXX the characters that encoding/json leaves raw
+// but the YAML parser rejects or folds. In JSON they only occur inside strings.
+func escapeForYAML(data []byte) []byte {
+	var out bytes.Buffer
+	for _, r := range string(data) {
+		if (r >= 0x7f && r <= 0x9f) || r == 0xfffe || r == 0xffff {
+			fmt.Fprintf(&out, `\u%04x`, r)
+			continue
+		}
+		out.WriteRune(r)
+	}
+	return out.Bytes()
 }
 
 func (yp *YamlPrinter) PrintNextSteps() {
