@@ -464,51 +464,110 @@ func isPathContainedInAll(roots []string, target string) bool {
 	return true
 }
 
-// isHelmSourceContainedInAll is isPathContainedInAll for the source path of a
-// rendered template, which need not be on disk: Helm reads the templates of a
-// packaged dependency (charts/dep-1.0.0.tgz) from the archive and names them
-// <chart>/charts/dep/templates/... For such a path, the part of it that is on
-// disk must resolve to a path inside each of roots.
+// isHelmSourceContainedInAll is isPathContainedInAll for a path that need not
+// be on disk, such as the source path of a rendered template: Helm reads the
+// templates of a packaged dependency (charts/dep-1.0.0.tgz) from the archive
+// and names them <chart>/charts/dep/templates/... For such a path, the part
+// of it that is on disk must resolve to a path inside each of roots.
 func isHelmSourceContainedInAll(roots []string, source string) bool {
 	if isPathContainedInAll(roots, source) {
 		return true
 	}
-	if _, err := os.Lstat(source); !errors.Is(err, os.ErrNotExist) {
-		return false
+	onDisk, err := resolveOnDisk(source)
+	return err == nil && isPathContainedInAll(roots, onDisk)
+}
+
+// maxPathLinks bounds the links followed to resolve one path, as
+// filepath.EvalSymlinks and pathcontainment do.
+const maxPathLinks = 255
+
+// resolveOnDisk follows path the way the file system does, every link before
+// the ".." after it, and returns the last place on disk it reaches. That is
+// the file or directory path leads to or, when path names something that is
+// not there, the last one on the way to it. A name below a file is not there
+// either. Links that never end are syscall.ELOOP. Nothing is opened.
+//
+// pathcontainment resolves the same way, but stops with an error at a link
+// to a missing file and at a name below a file.
+func resolveOnDisk(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		// Not filepath.Join, which removes ".." before the links are followed.
+		path = wd + string(filepath.Separator) + path
 	}
-	source, err := filepath.Abs(source)
-	if err != nil {
-		return false
+	split := func(p string) []string {
+		return strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == filepath.Separator })
 	}
-	for _, root := range roots {
-		if _, err := pathcontainment.ResolveContainedPath(root, source); err != nil {
-			return false
+	volume := filepath.VolumeName(path)
+	onDisk := volume + string(filepath.Separator)
+	names := split(path[len(volume):])
+	missing := 0 // names walked below onDisk that are not on disk
+	for links := 0; len(names) > 0; {
+		name := names[0]
+		names = names[1:]
+		switch {
+		case name == ".":
+		case name == ".." && missing > 0:
+			missing--
+		case name == "..":
+			onDisk = filepath.Dir(onDisk)
+		case missing > 0:
+			missing++
+		default:
+			next := filepath.Join(onDisk, name)
+			if target, err := os.Readlink(next); err == nil {
+				if links++; links > maxPathLinks {
+					return "", &os.PathError{Op: "readlink", Path: path, Err: syscall.ELOOP}
+				}
+				if target != "" && (filepath.IsAbs(target) || os.IsPathSeparator(target[0])) {
+					// Absolute, or rooted on the volume of the link (\dir on Windows).
+					if targetVolume := filepath.VolumeName(target); targetVolume != "" {
+						onDisk, target = targetVolume, target[len(targetVolume):]
+					}
+					onDisk = filepath.VolumeName(onDisk) + string(filepath.Separator)
+				}
+				names = append(split(target), names...)
+				continue
+			}
+			if _, err := os.Lstat(next); err == nil {
+				onDisk = next
+			} else if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				missing++
+			} else {
+				return "", err
+			}
 		}
 	}
-	return true
+	return onDisk, nil
 }
 
 // helmChartFileEscapes reports whether dir has a Chart.yaml that leads out of
 // one of roots. Such a file must not be read, so it is not known whether dir
-// is a chart: it is taken for one that cannot be rendered. A link to a file
-// that does not exist leads out too when that file would be outside: whether
-// a file outside is there must not change the scan.
+// is a chart: it is taken for one that cannot be rendered.
+//
+// One rule decides it. Where the Chart.yaml leads is what resolveOnDisk
+// returns for it: the file its links lead to or, when they lead to no file,
+// the last place on disk on the way to where that file would be. The
+// Chart.yaml leads out when that place is outside a root, so a file outside
+// the roots changes nothing by being there or not. Links that never end lead
+// nowhere and nothing is read through them: they are no escape, and the
+// Chart.yaml fails to be inspected as it does without roots.
 func helmChartFileEscapes(roots []string, dir string) bool {
 	if len(roots) == 0 {
 		return false
 	}
 	chartFile := filepath.Join(dir, "Chart.yaml")
-	if _, err := os.Stat(chartFile); err == nil {
-		return !isPathContainedInAll(roots, chartFile)
-	}
-	target, err := os.Readlink(chartFile)
-	if err != nil {
+	if _, err := os.Lstat(chartFile); err != nil || isPathContainedInAll(roots, chartFile) {
 		return false
 	}
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(dir, target)
+	onDisk, err := resolveOnDisk(chartFile)
+	if err != nil {
+		return !errors.Is(err, syscall.ELOOP)
 	}
-	return !isHelmSourceContainedInAll(roots, target)
+	return !isPathContainedInAll(roots, onDisk)
 }
 
 // logHelmKubeVersion says which Kubernetes version chart is rendered for when --kube-version is
