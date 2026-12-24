@@ -45,6 +45,8 @@ kubectl apply -f ks-deployment.yaml
 > - Namespace
 > - Resource limits
 > - Service account permissions
+>
+> The manifest also installs the authentication bindings the server requires (`POD_NAMESPACE` and `system:auth-delegator` for `kubescape-discovery`) and a `kubescape-client` service account for API callers. See [API Usage](#api-usage).
 
 ### 2. Verify Deployment
 
@@ -70,10 +72,19 @@ kubectl get svc kubescape -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
 
 ## API Usage
 
+Every `/v1/*` route except `/v1/metrics` requires a Kubernetes service-account token in the `Authorization: Bearer <token>` header. The manifest creates a `kubescape-client` client service account with the RBAC permissions the examples below need (`POST /v1/scan`, `GET /v1/status`, and read/delete on results). Create a token for your current session:
+
+```bash
+TOKEN=$(kubectl create token kubescape-client -n kubescape --audience kubescape.io)
+```
+
+If the server sets a custom `KS_API_AUDIENCE`, pass that value to `--audience` instead. See [API authentication](../../README.md#api-authentication) for the full permission table.
+
 ### Trigger a Scan
 
 ```bash
 curl --header "Content-Type: application/json" \
+  --header "Authorization: Bearer $TOKEN" \
   --request POST \
   --data '{
     "account": "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX",
@@ -96,6 +107,7 @@ curl --header "Content-Type: application/json" \
 
 ```bash
 curl --header "Content-Type: application/json" \
+  --header "Authorization: Bearer $TOKEN" \
   --request POST \
   --data '{"targetType": "framework", "targetNames": ["nsa"]}' \
   "http://127.0.0.1:8080/v1/scan?wait=true" \
@@ -105,29 +117,36 @@ curl --header "Content-Type: application/json" \
 ### Check Scan Status
 
 ```bash
-curl --request GET "http://127.0.0.1:8080/v1/status?id=scan-12345"
+curl --header "Authorization: Bearer $TOKEN" \
+  --request GET "http://127.0.0.1:8080/v1/status?id=scan-12345"
 ```
 
 ### Get Scan Results
 
 ```bash
-curl --request GET "http://127.0.0.1:8080/v1/results?id=scan-12345" -o results.json
+curl --header "Authorization: Bearer $TOKEN" \
+  --request GET "http://127.0.0.1:8080/v1/results?id=scan-12345&keep=true" -o results.json
 ```
+
+`keep=true` leaves the cached result in place; `kubescape-client` also has `delete` on `scanresults`, so removing the result with the same GET without `keep=true` is allowed.
 
 ### Get Latest Results
 
 ```bash
-curl --request GET http://127.0.0.1:8080/v1/results -o results.json
+curl --header "Authorization: Bearer $TOKEN" \
+  --request GET "http://127.0.0.1:8080/v1/results?keep=true" -o results.json
 ```
 
 ### Delete Cached Results
 
 ```bash
 # Delete specific results
-curl --request DELETE "http://127.0.0.1:8080/v1/results?id=scan-12345"
+curl --header "Authorization: Bearer $TOKEN" \
+  --request DELETE "http://127.0.0.1:8080/v1/results?id=scan-12345"
 
 # Delete all cached results
-curl --request DELETE "http://127.0.0.1:8080/v1/results?all=true"
+curl --header "Authorization: Bearer $TOKEN" \
+  --request DELETE "http://127.0.0.1:8080/v1/results?all=true"
 ```
 
 ---
@@ -176,11 +195,15 @@ Configure the microservice using environment variables in your deployment:
 
 ```bash
 #!/bin/bash
+# Create a short-lived token for the client service account
+TOKEN=$(kubectl create token kubescape-client -n kubescape --audience "${KS_API_AUDIENCE:-kubescape.io}")
+
 # Trigger scan and wait for results
 RESULT=$(curl -s --header "Content-Type: application/json" \
+  --header "Authorization: Bearer $TOKEN" \
   --request POST \
   --data '{"targetType": "framework", "targetNames": ["nsa"]}' \
-  "http://kubescape:8080/v1/scan?wait=true")
+  "http://kubescape.kubescape.svc:8080/v1/scan?wait=true")
 
 # Extract compliance score
 SCORE=$(echo $RESULT | jq '.response.summaryDetails.complianceScore')
@@ -201,12 +224,14 @@ apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: kubescape-scheduled-scan
+  namespace: kubescape
 spec:
   schedule: "0 */6 * * *"  # Every 6 hours
   jobTemplate:
     spec:
       template:
         spec:
+          serviceAccountName: kubescape-client
           containers:
           - name: scanner
             image: curlimages/curl
@@ -216,7 +241,20 @@ spec:
             - |
               curl -X POST http://kubescape:8080/v1/scan \
                 -H "Content-Type: application/json" \
+                -H "Authorization: Bearer $(cat /var/run/secrets/kubescape.io/api-token/token)" \
                 -d '{"targetType": "framework", "targetNames": ["nsa", "mitre"]}'
+            volumeMounts:
+            - name: api-token
+              mountPath: /var/run/secrets/kubescape.io/api-token
+              readOnly: true
+          volumes:
+          - name: api-token
+            projected:
+              sources:
+              - serviceAccountToken:
+                  audience: kubescape.io
+                  expirationSeconds: 3600
+                  path: token
           restartPolicy: OnFailure
 ```
 
@@ -243,13 +281,15 @@ For large clusters, use asynchronous scanning:
 
 ```bash
 # Trigger scan (returns immediately)
-curl -X POST http://127.0.0.1:8080/v1/scan \
-  -H "Content-Type: application/json" \
+curl --header "Content-Type: application/json" \
+  --header "Authorization: Bearer $TOKEN" \
+  --request POST http://127.0.0.1:8080/v1/scan \
   -d '{"targetType": "framework", "targetNames": ["nsa"]}'
 
 # Poll for status
 while true; do
-  STATUS=$(curl -s http://127.0.0.1:8080/v1/status | jq -r '.type')
+  STATUS=$(curl -s --header "Authorization: Bearer $TOKEN" \
+    "http://127.0.0.1:8080/v1/status?id=scan-12345" | jq -r '.type')
   if [ "$STATUS" != "busy" ]; then
     break
   fi
@@ -257,12 +297,13 @@ while true; do
 done
 
 # Get results
-curl http://127.0.0.1:8080/v1/results -o results.json
+curl --header "Authorization: Bearer $TOKEN" \
+  "http://127.0.0.1:8080/v1/results?id=scan-12345&keep=true" -o results.json
 ```
 
 ### Permission Errors
 
-Ensure the service account has sufficient RBAC permissions to read cluster resources.
+Ensure the service account has sufficient RBAC permissions to read cluster resources. For API calls, also check that the request carries a token created for the `kubescape.io` audience (or `KS_API_AUDIENCE`) and that its service account has the required `kubescape.io` role bindings. `401` means the token is missing or invalid; `403` means the service account lacks the permission. The server's own `kubescape-discovery` service account needs `system:auth-delegator`, which `ks-deployment.yaml` binds, or the server exits during startup.
 
 ---
 
