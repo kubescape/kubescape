@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,6 +120,37 @@ func TestMissingPathInRepositoryLinkIsReportedWithoutCredentials(t *testing.T) {
 			assert.Contains(t, logs(), name)
 			assert.NotContains(t, logs(), "dummy")
 		})
+	}
+}
+
+func TestTerraformFileScanScope(t *testing.T) {
+	var local string
+	serveRepository(t, func(dir string) {
+		deploy := filepath.Join(dir, "deploy")
+		local = writeTerraformFixture(t, deploy, `module "web" { source = "./web" }`)
+		require.NoError(t, os.WriteFile(filepath.Join(deploy, "pods.tf"), []byte(terraformPodFixture), 0o600))
+		for _, name := range []string{"web", "other"} {
+			module := filepath.Join(deploy, name)
+			require.NoError(t, os.Mkdir(module, 0o750))
+			writeTerraformFixture(t, module, strings.ReplaceAll(terraformPodFixture, "terraform-pod", name))
+		}
+	})
+
+	const link = "https://github.com/kubescape/kubescape/blob/main/deploy/main.tf"
+	scan := &cautils.ScanInfo{InputPatterns: []string{link}}
+	t.Cleanup(scan.Cleanup)
+	require.NoError(t, scan.MaterializeRemoteInputs(t.Context()))
+	for _, input := range []string{local, link} {
+		sources, workloads, skipped, err := getResourcesFromPath(t.Context(), input, cautils.HelmValueOptions{}, nil)
+		require.NoError(t, err)
+		assert.Empty(t, skipped)
+		var paths []string
+		for _, workload := range workloads {
+			paths = append(paths, filepath.ToSlash(sources[workload.GetID()].RelativePath))
+		}
+		// The sibling file and called module contribute resources. The unrelated
+		// module and the YAML file next to main.tf are outside the file scan.
+		assert.ElementsMatch(t, []string{"deploy/pods.tf", "deploy/web/main.tf"}, paths, input)
 	}
 }
 

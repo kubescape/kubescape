@@ -29,8 +29,23 @@ kubescape scan [target] [flags]
 ### Target Types
 
 - No target: Scans the current cluster
-- Path: Scans local YAML files, Helm charts, or Kustomize directories
-- URL: Scans a Git repository
+- Path: Scans local YAML files, Helm charts, Kustomize directories, or Terraform modules
+- URL: Scans a Git repository or a folder or file in it
+
+#### Terraform file scope
+
+A local `.tf` path and a Git link to that file both select its enclosing
+Terraform module. Kubescape renders the other `.tf` files in the same directory
+and follows local module calls within the scan scope. For example, if
+`deploy/main.tf` calls `./web`, scanning `deploy/main.tf` can report resources
+from both `deploy/pods.tf` and `deploy/web/main.tf`. An uncalled module in
+`deploy/other/` is left out. Scanning the directory `deploy/` instead discovers
+Terraform modules recursively, including `other/`.
+
+When comparing scans, keep the same target and check the source of each
+reported resource (`resources[].source.relativePath` in JSON v2) and any
+skipped modules. Switching from a directory to a file can remove a workload
+from the report while its finding remains unresolved.
 
 ### Flags
 
