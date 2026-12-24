@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/anchore/grype/grype/match"
@@ -366,138 +367,123 @@ func TestScanImage_StalledMirrorAbortsAndAllowsRetry(t *testing.T) {
 	assert.Equal(t, int32(2), requests.Load(), "second scan must retry DB initialization rather than reusing failed state")
 }
 
-// stalledMirrorServer returns a server whose image scanner initialization
-// waits for a mirror that does not answer until release is called.
-func stalledMirrorServer(t *testing.T, scanner imageScanner) (ksServer *KubescapeMcpserver, requests *atomic.Int32, release func()) {
-	t.Helper()
+// stalledMirrorServer returns a server whose image scanner initialization waits,
+// like for a mirror that does not answer, until release is called.
+func stalledMirrorServer(scanner imageScanner) (ksServer *KubescapeMcpserver, inits *atomic.Int32, release func()) {
 	answer := make(chan struct{})
-	var once sync.Once
-	release = func() { once.Do(func() { close(answer) }) }
-	requests = &atomic.Int32{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		select {
-		case <-answer:
-		case <-r.Context().Done():
-		}
-	}))
-	t.Cleanup(srv.Close)
-	t.Cleanup(release) // runs first: Close waits for the open request
-
+	inits = &atomic.Int32{}
 	ksServer = &KubescapeMcpserver{
 		imageScanInit: func(ctx context.Context) (imageScanner, error) {
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
-			if err != nil {
-				return nil, err
+			inits.Add(1)
+			select {
+			case <-answer:
+				return scanner, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
-			resp, err := srv.Client().Do(req)
-			if err != nil {
-				return nil, err
-			}
-			return scanner, resp.Body.Close()
 		},
 	}
-	return ksServer, requests, release
-}
-
-// waitForSharedScans waits until n different scans are in flight.
-func waitForSharedScans(t *testing.T, ksServer *KubescapeMcpserver, n int) {
-	t.Helper()
-	require.Eventually(t, func() bool {
-		ksServer.scanCtxMu.Lock()
-		defer ksServer.scanCtxMu.Unlock()
-		return len(ksServer.scanCtxs) == n
-	}, 5*time.Second, 5*time.Millisecond)
+	return ksServer, inits, sync.OnceFunc(func() { close(answer) })
 }
 
 // Image scans waiting for the vulnerability database must leave the scan slots
 // to scans that do not need it.
 func TestScanImage_StalledMirrorDoesNotBlockOtherScans(t *testing.T) {
-	scanner := &fakeImageScanner{data: &cautils.ImageScanData{Matches: match.NewMatches()}}
-	ksServer, requests, release := stalledMirrorServer(t, scanner)
+	synctest.Test(t, func(t *testing.T) {
+		scanner := &fakeImageScanner{data: &cautils.ImageScanData{Matches: match.NewMatches()}}
+		ksServer, inits, release := stalledMirrorServer(scanner)
+		defer release()
 
-	images := []string{"python:3.11-slim", "nginx:1.27"}
-	results := make(chan *mcp.CallToolResult, len(images))
-	for _, image := range images {
-		go func() {
-			res, _ := ksServer.callScanImage(context.Background(), map[string]any{"image": image})
-			results <- res
-		}()
-	}
-	waitForSharedScans(t, ksServer, len(images))
-	require.Eventually(t, func() bool { return requests.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
-	// Give both scans time to take a slot, which they must not do yet.
-	time.Sleep(50 * time.Millisecond)
+		images := []string{"python:3.11-slim", "nginx:1.27"}
+		results := make(chan *mcp.CallToolResult, len(images))
+		for _, image := range images {
+			go func() {
+				res, _ := ksServer.callScanImage(context.Background(), map[string]any{"image": image})
+				results <- res
+			}()
+		}
+		// Both scans have gone as far as they can without the scanner.
+		synctest.Wait()
+		require.Equal(t, int32(1), inits.Load(), "both scans must share one initialization")
+		require.Len(t, ksServer.scanCtxs, len(images))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	got, err := ksServer.doScanChan(ctx, "manifest", func(context.Context) (interface{}, error) { return "scanned", nil })
-	require.NoError(t, err, "a manifest scan must not wait for the mirror")
-	assert.Equal(t, "scanned", got)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		got, err := ksServer.doScanChan(ctx, "manifest", func(context.Context) (interface{}, error) { return "scanned", nil })
+		require.NoError(t, err, "a manifest scan must not wait for the mirror")
+		assert.Equal(t, "scanned", got)
+		require.True(t, ksServer.getScanSem().TryAcquire(2), "no scan may hold a slot while it waits for the mirror")
+		ksServer.getScanSem().Release(2)
 
-	release()
-	for range images {
-		res := <-results
-		require.NotNil(t, res)
-		assert.False(t, res.IsError, toolResultText(t, res))
-	}
-	assert.Equal(t, int32(1), requests.Load(), "both scans must share one initialization")
-	scanner.mu.Lock()
-	defer scanner.mu.Unlock()
-	assert.Equal(t, len(images), scanner.calls)
+		release()
+		for range images {
+			res := <-results
+			require.NotNil(t, res)
+			assert.False(t, res.IsError, toolResultText(t, res))
+		}
+		assert.Equal(t, int32(1), inits.Load())
+		assert.Equal(t, len(images), scanner.calls)
+	})
 }
 
 // A caller that gives up while the mirror stalls ends its scan, but not the
 // initialization other scans share.
 func TestScanImage_CancelWhileMirrorStalls(t *testing.T) {
-	scanner := &fakeImageScanner{data: &cautils.ImageScanData{Matches: match.NewMatches()}}
-	ksServer, requests, release := stalledMirrorServer(t, scanner)
+	synctest.Test(t, func(t *testing.T) {
+		scanner := &fakeImageScanner{data: &cautils.ImageScanData{Matches: match.NewMatches()}}
+		ksServer, inits, release := stalledMirrorServer(scanner)
+		defer release()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	canceled := make(chan *mcp.CallToolResult, 1)
-	go func() {
-		res, _ := ksServer.callScanImage(ctx, map[string]any{"image": "python:3.11-slim"})
-		canceled <- res
-	}()
-	require.Eventually(t, func() bool { return requests.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
-	cancel()
-	res := <-canceled
-	require.NotNil(t, res)
-	assert.True(t, res.IsError)
-	waitForSharedScans(t, ksServer, 0)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		canceled := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			res, _ := ksServer.callScanImage(ctx, map[string]any{"image": "python:3.11-slim"})
+			canceled <- res
+		}()
+		synctest.Wait()
+		require.Equal(t, int32(1), inits.Load())
+		cancel()
+		res := <-canceled
+		require.NotNil(t, res)
+		assert.True(t, res.IsError)
+		synctest.Wait()
+		require.Empty(t, ksServer.scanCtxs)
 
-	release()
-	res, err := ksServer.callScanImage(context.Background(), map[string]any{"image": "nginx:1.27"})
-	require.NoError(t, err)
-	assert.False(t, res.IsError, toolResultText(t, res))
-	assert.Equal(t, int32(1), requests.Load(), "the shared initialization must survive the canceled scan")
-	scanner.mu.Lock()
-	defer scanner.mu.Unlock()
-	assert.Equal(t, "nginx:1.27", scanner.lastImage)
-	assert.Equal(t, 1, scanner.calls)
+		release()
+		res, err := ksServer.callScanImage(context.Background(), map[string]any{"image": "nginx:1.27"})
+		require.NoError(t, err)
+		assert.False(t, res.IsError, toolResultText(t, res))
+		assert.Equal(t, int32(1), inits.Load(), "the shared initialization must survive the canceled scan")
+		assert.Equal(t, "nginx:1.27", scanner.lastImage)
+		assert.Equal(t, 1, scanner.calls)
+	})
 }
 
 // Once the scanner is ready, image scans still share the scan slots.
 func TestScanImage_KeepsTheScanLimit(t *testing.T) {
-	scanner := &fakeImageScanner{data: &cautils.ImageScanData{Matches: match.NewMatches()}}
-	ksServer := &KubescapeMcpserver{imageScanSvc: scanner}
-	require.True(t, ksServer.getScanSem().TryAcquire(2))
+	synctest.Test(t, func(t *testing.T) {
+		scanner := &fakeImageScanner{data: &cautils.ImageScanData{Matches: match.NewMatches()}}
+		ksServer := &KubescapeMcpserver{imageScanSvc: scanner}
+		require.True(t, ksServer.getScanSem().TryAcquire(2))
 
-	done := make(chan *mcp.CallToolResult, 1)
-	go func() {
-		res, _ := ksServer.callScanImage(context.Background(), map[string]any{"image": "python:3.11-slim"})
-		done <- res
-	}()
-	select {
-	case <-done:
-		t.Fatal("the image scan ran without a scan slot")
-	case <-time.After(50 * time.Millisecond):
-	}
-	ksServer.getScanSem().Release(2)
-	res := <-done
-	require.NotNil(t, res)
-	assert.False(t, res.IsError, toolResultText(t, res))
+		done := make(chan *mcp.CallToolResult, 1)
+		go func() {
+			res, _ := ksServer.callScanImage(context.Background(), map[string]any{"image": "python:3.11-slim"})
+			done <- res
+		}()
+		// The scanner is ready and answers at once, so only the slots can keep
+		// the scan from finishing.
+		synctest.Wait()
+		require.Empty(t, done, "the image scan ran without a scan slot")
+		require.Zero(t, scanner.calls)
+
+		ksServer.getScanSem().Release(2)
+		res := <-done
+		require.NotNil(t, res)
+		assert.False(t, res.IsError, toolResultText(t, res))
+		assert.Equal(t, 1, scanner.calls)
+	})
 }
 
 func TestScanImage_SingleflightCoalescing(t *testing.T) {
