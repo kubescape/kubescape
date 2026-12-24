@@ -336,8 +336,11 @@ func TestYAMLTreeEditor_InsertAfterEmptyScalarWithProperties(t *testing.T) {
 		"c:\n  s: !!str\n":                 "c:\n  s: !!str\n  z: true\n",
 		"c:\n  s: !!str":                   "c:\n  s: !!str\n  z: true",
 		"c:\n  s: &a\nafter: x\n":          "c:\n  s: &a\n  z: true\nafter: x\n",
-		"c: {s: !!str , b: 1}\nafter: x\n": "c: {s: !!str , b: 1, z: true}\nafter: x\n",
-		"c: {b: 1, s: !!str }\nafter: x\n": "c: {b: 1, s: !!str , z: true}\nafter: x\n",
+		// a comment may stand between the properties
+		"c:\n  s: !!str # why\n    &a\nafter: x\n": "c:\n  s: !!str # why\n    &a\n  z: true\nafter: x\n",
+		"c:\n  s: &a # why\n    !!str\nafter: x\n": "c:\n  s: &a # why\n    !!str\n  z: true\nafter: x\n",
+		"c: {s: !!str , b: 1}\nafter: x\n":         "c: {s: !!str , b: 1, z: true}\nafter: x\n",
+		"c: {b: 1, s: !!str }\nafter: x\n":         "c: {b: 1, s: !!str , z: true}\nafter: x\n",
 	}
 	for input, want := range tests {
 		t.Run(input, func(t *testing.T) {
@@ -378,6 +381,44 @@ func TestYAMLTreeEditor_InsertAfterUnterminatedBlockScalar(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "c:\n  s: "+want+"\n  z: true", got)
 			requireSameScalar(t, input, got)
+		})
+	}
+}
+
+// A comment may stand between a scalar and the tag or anchor before it.
+func TestYAMLTreeEditor_InsertAfterScalarWithCommentedProperties(t *testing.T) {
+	for _, scalar := range []string{"!!str # why\n    b", "&a # why\n\n    # more\n    b\n    c", "!!str # why\n    \"b\"", "&a # why\n    !!str # more\n    b"} {
+		t.Run(scalar, func(t *testing.T) {
+			input := "c:\n  s: " + scalar + "\n"
+			got, err := ApplyFixToContent(context.Background(), input, `select(di==0).c.z |= true`)
+			require.NoError(t, err)
+			require.Equal(t, input+"  z: true\n", got)
+			requireSameScalar(t, input, got)
+		})
+	}
+}
+
+// The parser also breaks lines at the Unicode line breaks.
+func TestYAMLTreeEditor_InsertAfterScalarBrokenAtUnicodeBreak(t *testing.T) {
+	for _, scalar := range []string{"a\u0085    b", "a\u0085\u0085    b", "a\n\u0085    b", "a\u2028    b", "a\u2029\n    b", "a\n\u2028    b"} {
+		t.Run(scalar, func(t *testing.T) {
+			input := "c:\n  s: " + scalar + "\n"
+			got, err := ApplyFixToContent(context.Background(), input, `select(di==0).c.z |= true`)
+			require.NoError(t, err)
+			require.Equal(t, input+"  z: true\n", got)
+			requireSameScalar(t, input, got)
+		})
+	}
+}
+
+// Removing the last key keeps the line break before it when the file ends in a
+// carriage return, so the value before the key stays the same.
+func TestYAMLTreeEditor_RemoveLastKeyBeforeFinalCR(t *testing.T) {
+	for _, before := range []string{"c:\r  s: |\r    a\r", "c:\n  s: |\n    a\r", "c:\r  s: a\r"} {
+		t.Run(before, func(t *testing.T) {
+			got, err := ApplyFixToContent(context.Background(), before+"  z: true\r", `del(select(di==0).c.z)`)
+			require.NoError(t, err)
+			require.Equal(t, before, got)
 		})
 	}
 }

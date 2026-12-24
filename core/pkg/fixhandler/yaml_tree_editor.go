@@ -636,11 +636,25 @@ func (s *yamlSource) tokenStart(at int) int {
 		for at < len(s.text) && !strings.ContainsRune(" \t\r\n", rune(s.text[at])) {
 			at++
 		}
-		for at < len(s.text) && strings.ContainsRune(" \t\r\n", rune(s.text[at])) {
-			at++
-		}
+		at = s.skipBlank(at)
 	}
 	return at
+}
+
+// skipBlank returns the offset of the first text at or after offset that is
+// neither blank nor a comment.
+func (s *yamlSource) skipBlank(offset int) int {
+	for offset < len(s.text) {
+		switch s.text[offset] {
+		case ' ', '\t', '\r', '\n':
+			offset++
+		case '#':
+			offset = s.lineEnd(offset)
+		default:
+			return offset
+		}
+	}
+	return offset
 }
 
 // propertiesEnd returns where the tag and anchor of the empty plain scalar at
@@ -657,7 +671,7 @@ func (s *yamlSource) propertiesEnd(offset int, n *yaml.Node) int {
 		if width := strings.IndexAny(s.text[at:], " \t\r\n"); width >= 0 {
 			end = at + width
 		}
-		at = end + len(s.text[end:]) - len(strings.TrimLeft(s.text[end:], " \t\r\n"))
+		at = s.skipBlank(end)
 	}
 	return end
 }
@@ -755,8 +769,15 @@ func (s *yamlSource) plainLineEnd(offset int, inFlow bool) int {
 		}
 		end++
 	}
+	if width := strings.IndexAny(s.text[offset:end], unicodeLineBreaks); width >= 0 {
+		end = offset + width
+	}
 	return offset + len(strings.TrimRight(s.text[offset:end], " \t"))
 }
+
+// unicodeLineBreaks are the characters besides CR and LF that the parser breaks
+// a line at: next line, line separator and paragraph separator.
+const unicodeLineBreaks = "\u0085\u2028\u2029"
 
 // plainScalarEnd returns the end of the plain scalar at offset. A plain scalar
 // may continue on the following lines, so its lines are folded the way the
@@ -774,28 +795,36 @@ func (s *yamlSource) plainScalarEnd(offset int, n *yaml.Node) (int, bool) {
 		if matched == len(n.Value) {
 			return end, true
 		}
-		breaks := 0
+		// The line breaks up to the next text, as the parser reads them: a line
+		// or paragraph separator stays as it is, any other becomes a line feed.
+		var breaks []string
 		next := end
-		for next < len(s.text) && strings.IndexByte(" \t\r\n", s.text[next]) >= 0 {
-			// A carriage return breaks the line too, once together with the
-			// line feed after it.
-			if s.text[next] == '\n' || (s.text[next] == '\r' && !strings.HasPrefix(s.text[next+1:], "\n")) {
-				breaks++
+		for next < len(s.text) {
+			ch, width := utf8.DecodeRuneInString(s.text[next:])
+			if ch == '\u2028' || ch == '\u2029' {
+				breaks = append(breaks, string(ch))
+			} else if ch == '\n' || ch == '\u0085' || (ch == '\r' && !strings.HasPrefix(s.text[next+1:], "\n")) {
+				breaks = append(breaks, "\n")
+			} else if ch != ' ' && ch != '\t' && ch != '\r' {
+				break
 			}
-			next++
+			next += width
 		}
-		if breaks == 0 || next == len(s.text) {
+		if len(breaks) == 0 || next == len(s.text) {
 			return 0, false
 		}
 		end = s.plainLineEnd(next, inFlow)
 		if end == next {
 			return 0, false
 		}
-		// One line break folds to a space; blank lines are kept as breaks.
-		fold := " "
-		if breaks > 1 {
-			fold = strings.Repeat("\n", breaks-1)
+		// One line feed folds to a space; blank lines are kept as breaks.
+		if breaks[0] == "\n" {
+			breaks = breaks[1:]
+			if len(breaks) == 0 {
+				breaks = []string{" "}
+			}
 		}
+		fold := strings.Join(breaks, "")
 		folded = fold + s.text[next:end]
 	}
 }
@@ -1057,9 +1086,9 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 		start = s.lines[n.Line-1]
 		end = s.afterLine(end)
 		// Keep the file's final-newline convention when removing its last item.
-		if end == len(s.text) && !strings.HasSuffix(s.text, "\n") && start > 0 {
+		if end == len(s.text) && !isLineBreak(s.text[end-1]) && start > 0 {
 			start--
-			if start > 0 && s.text[start-1] == '\r' {
+			if start > 0 && s.text[start] == '\n' && s.text[start-1] == '\r' {
 				start--
 			}
 		}
