@@ -106,6 +106,7 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 
 			start := rbacgraph.Subject{Kind: kind, Namespace: namespace, Name: name}
 			result := idx.AnalyzeEscalation(start)
+			effectiveAccess := idx.EffectiveAccess(start)
 
 			out := map[string]any{
 				"subject":                  start.String(),
@@ -113,6 +114,7 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 				"reached":                  buildReachedSummaries(result.Reached),
 				"unbounded_findings":       buildUnboundedSummaries(result.Unbounded),
 				"grants":                   grantSummaries(result.Granted),
+				"effective_access":         buildEffectiveAccessSummary(effectiveAccess),
 			}
 			if result.Truncated {
 				out["truncated"] = "the search hit its safety bound before confirming cluster_admin_equivalent one way or the other -- this result may be an incomplete negative, not a confirmed one"

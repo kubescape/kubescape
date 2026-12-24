@@ -1394,6 +1394,8 @@ It also records one path to each identity it reaches: the first one it finds. Ot
 
 RBAC objects that could not be read are listed in `decode_warnings`.
 
+The response also includes an `effective_access` field with direct, evidence-backed RBAC access (`Subject -> Binding -> Role -> Scope -> Permissions`). It connects the queried subject to each matching `RoleBinding` or `ClusterRoleBinding`, its referenced `Role` or `ClusterRole`, the resulting scope (`cluster` or `namespace`; `unknown` for a malformed namespace-less `RoleBinding`), the grant source (`direct` vs Kubernetes implicit `group` membership such as `system:serviceaccounts`, `system:serviceaccounts:<namespace>`, `system:authenticated`, or `system:unauthenticated`), deduplicated policy rules, wildcard indicators (`wildcard_api_groups`, `wildcard_resources`, `wildcard_verbs`; `resourceNames: ["*"]` is matched literally and is not a wildcard), and evidence references to the source Kubernetes objects. Missing or invalid role references are reported with `resolved: false` and `resolution_status` (`unresolved`, `invalid-role-ref`, or `missing-namespace`) without synthesizing permissions. `effective_access` is static snapshot analysis only: it does not infer external identity-provider or employee-directory relationships or evaluate admission controllers. Responses bound `grants` and `permissions` to 100 entries each (`total_*`, `returned_*`, `*_truncated`), rules per grant to 100 (`rules_truncated`, `total_rules`), and evidence references per permission to 20 (`evidence_truncated`, `total_evidence`).
+
 **Parameters:**
 
 | Parameter | Type | Required | Description |
