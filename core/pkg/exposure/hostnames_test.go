@@ -474,3 +474,49 @@ func TestServiceExposure_RejectedHostnameIsUnclear(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceExposure_MixedValidAndRejectedHostnamesRemainUnclear(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		hosts     []string
+		listeners []listener
+	}{
+		{
+			name:      "route has valid and rejected hostnames",
+			hosts:     []string{"app.example.com", "app.${CLUSTER_DOMAIN}"},
+			listeners: []listener{{Name: "web", Protocol: "HTTP", Hostname: "*.example.com"}},
+		},
+		{
+			name:  "listener has valid and invalid hostnames",
+			hosts: []string{"app.example.com"},
+			listeners: []listener{
+				{Name: "valid", Protocol: "HTTP", Hostname: "app.example.com"},
+				{Name: "invalid", Protocol: "HTTP", Hostname: "app.${CLUSTER_DOMAIN}"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := gatewayRoute{
+				Kind: "HTTPRoute", Namespace: "ns", Name: "route",
+				Hostnames:  tc.hosts,
+				ParentRefs: []parentRef{{Name: "gw"}},
+				Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app", Port: int32Ptr(80)}}}},
+			}
+			gw := gateway{Namespace: "ns", Name: "gw", Listeners: tc.listeners}
+			service := svc("ns", "app", corev1.ServiceTypeClusterIP)
+			service.Spec.Ports = []corev1.ServicePort{{Port: 80}}
+			idx := NewIndex([]corev1.Service{service}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
+
+			paths, why := idx.ServiceExposureWithCause(ref("ns", "app"))
+			if why != (Uncertainty{Hostname: true}) {
+				t.Fatalf("why = %+v, want hostname uncertainty", why)
+			}
+			if len(paths) != 1 || paths[0].Host != "app.example.com" || paths[0].Possible {
+				t.Fatalf("paths = %+v, want one confirmed app.example.com path", paths)
+			}
+			if _, unclear := idx.ServiceExposure(ref("ns", "app")); !unclear {
+				t.Fatal("mixed valid and rejected hostnames must remain unclear")
+			}
+		})
+	}
+}
