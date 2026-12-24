@@ -1155,8 +1155,10 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 			s.lftpUser = lftpCommandName
 		default:
 			s.curl = s.curl || name == "curl"
-			s.curlFirst = s.curlFirst || name == "curl" && (!s.started || afterWrapper)
-			if name == "kubectl" && (!s.started || afterWrapper) {
+			// $RUN/curl can expand to another command before its last word.
+			first := (!s.started || afterWrapper) && !strings.ContainsAny(word, "$`")
+			s.curlFirst = s.curlFirst || name == "curl" && first
+			if name == "kubectl" && first {
 				s.kubectl = kubectlSubcommand
 			}
 			s.lftp = s.lftp || name == "lftp"
@@ -1285,8 +1287,11 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	if strings.ContainsAny(word, "()<>") {
 		s.curlFirst = false
 	}
-	s.pendingFile = s.curlFirst && atFlag && isCurlFileFlag(word)
-	s.pendingCurlUser = s.curlFirst && atFlag && s.pendingUser != ""
+	// When another client is named too, as in curl -h mysql -E -pSECRET with
+	// curl a function that runs mysql, that client's password still counts.
+	curlOnly := s.curlFirst && !s.mysql && !s.lftp && len(s.passwordFlags) == 0
+	s.pendingFile = curlOnly && atFlag && isCurlFileFlag(word)
+	s.pendingCurlUser = curlOnly && atFlag && s.pendingUser != ""
 	// Only a word that is no flag, a group of flags without a value or an
 	// output file name is surely not followed by its own value. An expansion
 	// such as $OPTS can end in any flag.
@@ -1332,7 +1337,7 @@ func (s *argState) nextKubectl(word string) {
 	if s.kubectl != kubectlCommand && strings.HasPrefix(word, "-") && word != "--" {
 		name, _, attached := strings.Cut(word, "=")
 		_, takesValue := kubectlValueOptions[name]
-		if _, flag := kubectlFlags[word]; !flag && !takesValue {
+		if _, flag := kubectlFlags[name]; !flag && !takesValue {
 			s.kubectl = kubectlNone
 			return
 		}

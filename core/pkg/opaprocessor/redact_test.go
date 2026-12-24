@@ -748,6 +748,10 @@ func TestRedactShell_CurlNotTheCommand(t *testing.T) {
 		{"case $1 in\ncurl ) mysql -E -p" + fake + " ;;\nesac", "case $1 in\ncurl ) mysql -E -pXXXXXX ;;\nesac"},
 		{"curl > -o -ua:" + fake + " http://x", "curl > -o -ua:XXXXXX http://x"},
 		{"curl $OPTS -o -ua:" + fake + " http://x", "curl $OPTS -o -ua:XXXXXX http://x"},
+		{`curl() { mysql "$@"; }; curl -h mysql -E -p` + fake, `curl() { mysql "$@"; }; curl -h mysql -E -pXXXXXX`},
+		{`RUN="mysql -h"; $RUN/curl -h mysql -E -p` + fake, `RUN="mysql -h"; $RUN/curl -h mysql -E -pXXXXXX`},
+		{"$RUN/curl -o -ua:" + fake, "$RUN/curl -o -ua:XXXXXX"},
+		{"kubectl exec -c curl --tty=true pod -- curl -o -sEreport:v2 http://x", "kubectl exec -c curl --tty=true pod -- curl -o -sEreport:v2 http://x"},
 		// A real curl command after the declaration still reads its own flags.
 		{"curl () { :; }; curl -o -sEreport:v2 -u -busername=team http://x", "curl () { :; }; curl -o -sEreport:v2 -u -busername=team http://x"},
 	} {
