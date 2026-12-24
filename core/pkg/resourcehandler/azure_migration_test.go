@@ -230,11 +230,14 @@ func TestAzureRefTransition(t *testing.T) {
 				cs, err := diff.ComputeFromJSON(azureReport(t, left, only), azureReport(t, right, only), diff.Options{Granularity: g})
 				require.NoError(t, err)
 				require.Len(t, cs.Unchanged, 1)
+				require.Equal(t, right[0].workloads[0].GetID(), cs.Unchanged[0].ResourceID)
 				if reverse {
 					require.Len(t, cs.New, 1)
+					require.Equal(t, base[1].workloads[0].GetID(), cs.New[0].ResourceID)
 					require.Empty(t, cs.Resolved)
 				} else {
 					require.Len(t, cs.Resolved, 1)
+					require.Equal(t, base[1].workloads[0].GetID(), cs.Resolved[0].ResourceID)
 					require.Empty(t, cs.New)
 				}
 			}
