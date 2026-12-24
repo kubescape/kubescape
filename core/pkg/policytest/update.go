@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -196,6 +197,19 @@ func splitPathComponents(path string) []string {
 	return components
 }
 
+// sameDestination compares resolved destinations. Existing files are compared
+// by identity, while missing paths need Windows case folding because the final
+// filename spelling is not canonicalized by the filesystem.
+func sameDestination(a, b string, aInfo, bInfo os.FileInfo) bool {
+	if a == b {
+		return true
+	}
+	if aInfo != nil && bInfo != nil {
+		return os.SameFile(aInfo, bInfo)
+	}
+	return aInfo == nil && bInfo == nil && runtime.GOOS == "windows" && strings.EqualFold(a, b)
+}
+
 // CheckUpdateDestinations rejects selected updates that would write to an
 // expected.json resolved to by another discovered logical case, either through
 // a symlinked path or a hard link. Symlinked case directories are valid for
@@ -250,8 +264,7 @@ func CheckUpdateDestinations(allRules, selectedRules []RuleUnderTest) error {
 			if other.label == target.label {
 				continue
 			}
-			if other.destination == target.destination ||
-				(target.info != nil && other.info != nil && os.SameFile(target.info, other.info)) {
+			if sameDestination(target.destination, other.destination, target.info, other.info) {
 				sharedWith = append(sharedWith, other.label)
 			}
 		}

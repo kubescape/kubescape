@@ -327,6 +327,29 @@ func TestCheckUpdateDestinationsCanonicalizesWindowsParentCase(t *testing.T) {
 	assert.Contains(t, updateErr.Error(), "rule-b/flagged")
 }
 
+func TestCheckUpdateDestinationsFoldsWindowsMissingFilenameCase(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("filename case folding is Windows-specific")
+	}
+	root := t.TempDir()
+	selectedCase := filepath.Join(root, "rule-a", "test", "flagged")
+	unselectedCase := filepath.Join(root, "rule-b", "test", "flagged")
+	require.NoError(t, os.MkdirAll(selectedCase, 0o750))
+	require.NoError(t, os.MkdirAll(unselectedCase, 0o750))
+	target := filepath.Join(unselectedCase, "EXPECTED.JSON")
+	symlinkOrSkip(t, target, filepath.Join(selectedCase, expectedFileName))
+
+	allRules := []RuleUnderTest{
+		{Name: "rule-a", Cases: []Case{{Name: "flagged", Dir: selectedCase}}},
+		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: unselectedCase}}},
+	}
+	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/flagged$"))
+	updateErr := CheckUpdateDestinations(allRules, selected)
+	require.Error(t, updateErr)
+	assert.Contains(t, updateErr.Error(), "rule-a/flagged")
+	assert.Contains(t, updateErr.Error(), "rule-b/flagged")
+}
+
 func TestCheckUpdateDestinationsRejectsHardLinkedBaseline(t *testing.T) {
 	root := t.TempDir()
 	ruleACase := filepath.Join(root, "rule-a", "test", "flagged")
