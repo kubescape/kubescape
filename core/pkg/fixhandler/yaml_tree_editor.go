@@ -1110,7 +1110,7 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 		end = s.afterLine(end)
 		// Keep the file's final-newline convention when removing its last item.
 		// The line break of a block scalar before it is part of that value.
-		if end == len(s.text) && !endsInLineBreak(s.text[:end]) && start > 0 && !(index > 0 && endsInBlockScalar(parent.Content[index-1])) {
+		if end == len(s.text) && !endsInLineBreak(s.text[:end]) && start > 0 && (index == 0 || !endsInBlockScalar(parent.Content[index-1])) {
 			start = len(trimLineBreak(s.text[:start]))
 		}
 	}
