@@ -787,8 +787,12 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 		logger.L().Debug("control not found in summary details, skipping", helpers.String("controlID", ac.GetID()))
 		return nil, false
 	}
-	location := resolveFixLocation(opaSessionObj, locationResolver, &ac, resource.resourceID)
-	reviewPathLocations := resolveReviewPathLocations(opaSessionObj, locationResolver, &ac, resource.resourceID)
+	location := locationresolver.Location{Line: 1, Column: 1}
+	var reviewPathLocations map[string]locationresolver.Location
+	if !resource.privateCheckout {
+		location = resolveFixLocation(opaSessionObj, locationResolver, &ac, resource.resourceID)
+		reviewPathLocations = resolveReviewPathLocations(opaSessionObj, locationResolver, &ac, resource.resourceID)
+	}
 	rsrc, _ := opaSessionObj.GetResource(resource.resourceID)
 	var prioritized *prioritization.PrioritizedResource
 	if opaSessionObj.ResourcesPrioritized != nil {
