@@ -63,6 +63,8 @@ type scannedResource struct {
 	absPath string
 	// isVirtual marks resources synthesized without a local manifest file (e.g. cluster scans).
 	isVirtual bool
+	// A private checkout is not bound to the checkout consuming the report.
+	privateCheckout bool
 }
 
 // groupByManifest orders failed resources so every resource of one manifest is

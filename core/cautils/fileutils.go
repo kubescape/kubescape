@@ -1551,7 +1551,7 @@ func (digests ManifestDigests) loadFiles(rootPath string, filePaths []string) (m
 			errs = append(errs, fmt.Errorf("failed to parse %q: %w", filePaths[i], e))
 			skips = append(skips, SkippedManifest{Path: filePaths[i], Reason: "parse error: " + e.Error()})
 		}
-		if e == nil && len(w) != 0 {
+		if len(w) != 0 {
 			if digests != nil {
 				// Match the path reconstructed from the report source, including
 				// when the repository root was reached through a symlink.

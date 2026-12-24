@@ -537,9 +537,10 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: manifestRoot(opaSessionObj, resourceID, resourceSource, basePath) != effectiveBasePath(resourceSource, basePath),
 		})
 	}
 
@@ -563,6 +564,9 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 	shortlist := make([]candidate, 0, githubActionsMaxAnnotations)
 	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
+		if resource.privateCheckout {
+			continue
+		}
 		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitHub Actions")
 
 		for _, toPin := range opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls {

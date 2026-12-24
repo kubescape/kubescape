@@ -37,6 +37,11 @@ func (m ManifestDigests) merge(key string, sum [sha256.Size]byte) {
 	m[key] = sum
 }
 
+// Forget removes provenance for a file consumed by a different loader.
+func (m ManifestDigests) Forget(path string) {
+	delete(m, manifestKey(path))
+}
+
 // Has reports whether a file was scanned as a plain manifest.
 func (m ManifestDigests) Has(path string) bool {
 	_, ok := m[manifestKey(path)]

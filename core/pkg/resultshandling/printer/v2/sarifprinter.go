@@ -896,10 +896,11 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
-			isVirtual:  isVirtual,
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: manifestRoot(opaSessionObj, resourceID, resourceSource, basePath) != effectiveBasePath(resourceSource, basePath),
+			isVirtual:       isVirtual,
 		})
 	}
 
@@ -969,7 +970,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 		}
 		var cache *fixReportCache
 		var locationResolver *locationresolver.PathLocationResolver
-		if !resource.isVirtual {
+		if !resource.isVirtual && !resource.privateCheckout {
 			cache = caches.get(resource.absPath)
 			locationResolver = cache.locationResolver(resource.absPath, "SARIF")
 		}
@@ -1523,7 +1524,11 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 			if !found {
 				continue
 			}
-			resolver := cache.locationResolver(filepath.Join(manifestRoot(opaSessionObj, object.GetID(), source, basePath), source.RelativePath), "SARIF")
+			root := manifestRoot(opaSessionObj, object.GetID(), source, basePath)
+			if root != effectiveBasePath(source, basePath) {
+				continue
+			}
+			resolver := cache.locationResolver(filepath.Join(root, source.RelativePath), "SARIF")
 			if resolver == nil {
 				continue
 			}

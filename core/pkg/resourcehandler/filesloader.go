@@ -938,6 +938,11 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		// reliably remove the corresponding raw input. Exclude only paths covered by
 		// successful builds; broken nested configurations retain their raw fallback.
 		if kustomizeResult.OwnsPlainFile(source) {
+			rel, err := cautils.RelativeToRoot(repoRoot, source)
+			if err != nil {
+				rel = source
+			}
+			digests.Forget(filepath.Join(repoRoot, rel))
 			continue
 		}
 		workloads = append(workloads, ws...)

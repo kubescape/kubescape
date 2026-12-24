@@ -50,11 +50,11 @@ func TestChangedCloneSARIF(t *testing.T) {
 		return report.Runs[0].Results[0]
 	}
 	before := read()
-	require.Greater(t, before.Locations[0].PhysicalLocation.Region.StartLine, 1)
+	require.Equal(t, 1, before.Locations[0].PhysicalLocation.Region.StartLine)
 	const logical = "kubescapeLogicalFindingFingerprint"
 	const precise = "kubescapeFindingFingerprint"
 	require.NotEmpty(t, before.PartialFingerprints[logical])
-	require.NotEmpty(t, before.PartialFingerprints[precise])
+	require.NotContains(t, before.PartialFingerprints, precise)
 	require.NoError(t, os.WriteFile(path, []byte(pod+"\n# changed\n"), 0600))
 	after := read()
 	require.Equal(t, 1, after.Locations[0].PhysicalLocation.Region.StartLine)
