@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/kubescape/v4/cmd/vap"
@@ -30,7 +31,18 @@ func (ksServer *KubescapeMcpserver) CreateAdmissionPolicyBinding(ctx context.Con
 	return createAdmissionPolicyBinding(arguments), nil
 }
 
+// A dropped argument widens a binding (no namespace, action Deny), so reject it.
+var admissionPolicyBindingArgs = []string{
+	"binding_name", "policy_name", "control_id", "parameter_reference",
+	"validation_actions", "namespaces", "labels", "resource_rules",
+}
+
 func createAdmissionPolicyBinding(arguments map[string]any) *mcp.CallToolResult {
+	for name := range arguments {
+		if !slices.Contains(admissionPolicyBindingArgs, name) {
+			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("unknown argument %q", name), map[string]any{"argument": name})
+		}
+	}
 	bindingName, toolErr := mcpRequiredStringArg(arguments, "binding_name")
 	if toolErr != nil {
 		return toolErr
