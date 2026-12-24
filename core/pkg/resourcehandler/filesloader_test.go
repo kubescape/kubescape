@@ -1741,7 +1741,7 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		{
 			name:   "Azure explicit branches in different projects",
 			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "pod.yaml:0", "unique.yaml:0"), pods("", remote("b/_git/r?version=GBmain"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o~a/r@main/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@main/unique.yaml:0", "", "unique.yaml"}, {"dev.azure.com/o~b/r@main/pod.yaml:0", "", "pod.yaml"}},
+			want:   []entry{{"dev.azure.com/o~a/r@main/pod.yaml:0", "", "pod.yaml"}, {"unique.yaml:0", "", "unique.yaml"}, {"dev.azure.com/o~b/r@main/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "Azure branch path cannot join with a manifest path",

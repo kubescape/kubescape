@@ -315,7 +315,7 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 			continue
 		}
 		b, h := left[0], right[0]
-		if ambiguous[b] || ambiguous[h] || matches[b] != "" || claimedHeads[h] || base.LegacyAzureResourceIDs[b] != "" || head.LegacyAzureResourceIDs[h] != "" {
+		if ambiguous[b] || ambiguous[h] || matches[b] != "" || claimedHeads[h] {
 			continue
 		}
 		if baseIDs == nil {
@@ -393,8 +393,8 @@ func originalManifestIDCounts(report *scanReport) map[string]int {
 	return ids
 }
 
-func localManifestIDs(report *scanReport) map[[2]string][]string {
-	ids := make(map[[2]string][]string)
+func localManifestIDs(report *scanReport) map[[3]string][]string {
+	ids := make(map[[3]string][]string)
 	for _, resource := range report.Resources {
 		if resource.Source == nil {
 			continue
@@ -407,7 +407,24 @@ func localManifestIDs(report *scanReport) map[[2]string][]string {
 		if !ok {
 			continue
 		}
-		key := [2]string{file, identity}
+		// Relative paths alone cannot distinguish Azure projects. Match
+		// aliased workloads only within the same anchored file across index shifts.
+		var anchored string
+		if report.LegacyAzureResourceIDs[resource.ResourceID] != "" {
+			if resource.Object == nil {
+				continue
+			}
+			path := resource.Object.SourcePath
+			i := strings.LastIndexByte(path, ':')
+			if i <= 0 {
+				continue
+			}
+			if _, err := strconv.ParseUint(path[i+1:], 10, 64); err != nil {
+				continue
+			}
+			anchored = path[:i]
+		}
+		key := [3]string{file, identity, anchored}
 		ids[key] = append(ids[key], resource.ResourceID)
 	}
 	return ids

@@ -1,6 +1,7 @@
 package resourcehandler
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -343,24 +344,29 @@ type loadedInput struct {
 // merge.
 func anchorInputs(ctx context.Context, inputs []loadedInput) {
 	anchors := make(map[[2]string]struct{}, len(inputs))
+	legacyAnchors := make(map[[2]string]struct{}, len(inputs))
 	for _, input := range inputs {
 		if input.root != "" || input.remote.qualified != "" {
 			anchors[[2]string{input.root, input.remote.qualified}] = struct{}{}
+			legacyAnchors[[2]string{input.root, input.remote.legacy}] = struct{}{}
 		}
 	}
 	if len(anchors) < 2 {
 		return
 	}
 
-	qualified := collidingRemoteManifests(inputs)
-
+	// The old loader left paths untouched when all projects shared a
+	// single anchor. Start with exactly those IDs, including local rebasing.
+	single := len(legacyAnchors) < 2
 	shared := sharedRoot(ctx, inputs)
 	for i := range inputs {
 		input := &inputs[i]
 		switch {
+		case input.remote.azure:
+			// Reserve all other inputs' final IDs before choosing Azure paths.
+			continue
 		case input.remote.qualified != "":
-			// The sources stay relative to their own repository.
-			rekeyPlainManifests(input, input.remote.legacy, qualified, func(source reporthandling.Source) reporthandling.Source { return source })
+			rekeyPlainManifests(input, input.remote.legacy, nil, unchangedSource)
 		case shared != "" && input.root != "" && input.root != shared:
 			prefix, err := filepath.Rel(shared, input.root)
 			if err != nil {
@@ -376,6 +382,22 @@ func anchorInputs(ctx context.Context, inputs []loadedInput) {
 			})
 		}
 	}
+	prefixes := azureManifestPrefixes(inputs, single)
+	for i := range inputs {
+		input := &inputs[i]
+		if input.remote.azure {
+			rekeyPlainManifests(input, input.remote.legacyPrefix(single), prefixes, unchangedSource)
+		}
+	}
+}
+
+func unchangedSource(source reporthandling.Source) reporthandling.Source { return source }
+
+func (r remoteAnchor) legacyPrefix(single bool) string {
+	if single {
+		return ""
+	}
+	return r.legacy
 }
 
 type remoteManifest struct {
@@ -383,62 +405,65 @@ type remoteManifest struct {
 	path, identity string
 }
 
-// collidingRemoteManifests qualifies only manifests that would otherwise share
-// an ID across remotes. Check again after promotion, since a qualified name can
-// match another manifest's legacy spelling.
-func collidingRemoteManifests(inputs []loadedInput) map[remoteManifest]bool {
-	var canQualify bool
-	for _, input := range inputs {
-		canQualify = canQualify || input.remote.qualified != input.remote.legacy
-	}
-	if !canQualify {
+// Reserve every existing ID before qualifying collisions. A local manifest
+// may already occupy even the project-qualified path.
+func azureManifestPrefixes(inputs []loadedInput, single bool) map[remoteManifest]string {
+	if !slices.ContainsFunc(inputs, func(input loadedInput) bool { return input.remote.azure }) {
 		return nil
 	}
-
-	qualified := make(map[remoteManifest]bool)
+	reserved := map[string]int{}
+	manifests := map[remoteManifest]*localworkload.LocalWorkload{}
+	var collisions []remoteManifest
 	for _, input := range inputs {
-		if input.remote.qualified == "" {
-			continue
-		}
-		for _, workload := range input.workloads {
-			lw, ok := workload.(*localworkload.LocalWorkload)
-			if ok && isPlainManifest(input.sources[lw.GetID()]) {
-				qualified[remoteManifest{input.remote, lw.GetPath(), lw.BaseObject.GetID()}] = false
+		for _, w := range input.workloads {
+			lw, ok := w.(*localworkload.LocalWorkload)
+			if !input.remote.azure || !ok || !isPlainManifest(input.sources[w.GetID()]) {
+				reserved[w.GetID()]++
+				continue
 			}
+			m := remoteManifest{input.remote, lw.GetPath(), lw.BaseObject.GetID()}
+			if _, seen := manifests[m]; seen {
+				continue
+			}
+			manifests[m] = lw
+			if prefix := input.remote.legacyPrefix(single); prefix != "" {
+				lw.SetPath(filepath.Join(prefix, m.path))
+			}
+			reserved[lw.GetID()]++
 		}
 	}
-
-	for {
-		owners := make(map[[2]string]remoteManifest)
-		promote := make(map[remoteManifest]bool)
-		for manifest, isQualified := range qualified {
-			prefix := manifest.remote.legacy
-			if isQualified {
-				prefix = manifest.remote.qualified
-			}
-			key := [2]string{filepath.Join(prefix, manifest.path), manifest.identity}
-			if owner, exists := owners[key]; exists && owner != manifest {
-				for _, candidate := range []remoteManifest{owner, manifest} {
-					if !qualified[candidate] && candidate.remote.legacy != candidate.remote.qualified {
-						promote[candidate] = true
-					}
-				}
-			} else {
-				owners[key] = manifest
-			}
+	for m, lw := range manifests {
+		if reserved[lw.GetID()] > 1 {
+			collisions = append(collisions, m)
 		}
-		if len(promote) == 0 {
-			return qualified
-		}
-		for manifest := range promote {
-			qualified[manifest] = true
-		}
+		lw.SetPath(m.path)
 	}
+	// Resolve competing candidates in a stable order, independent of input order.
+	slices.SortFunc(collisions, func(a, b remoteManifest) int {
+		return cmp.Or(cmp.Compare(a.remote.qualified, b.remote.qualified), cmp.Compare(a.path, b.path), cmp.Compare(a.identity, b.identity))
+	})
+	prefixes := make(map[remoteManifest]string, len(collisions))
+	for _, m := range collisions {
+		lw := manifests[m]
+		prefix := m.remote.qualified
+		for n := 1; ; n++ {
+			lw.SetPath(filepath.Join(prefix, m.path))
+			id := lw.GetID()
+			if reserved[id] == 0 {
+				reserved[id]++
+				prefixes[m] = prefix
+				break
+			}
+			prefix = filepath.Join(fmt.Sprintf("~azure-%d", n), m.remote.qualified)
+		}
+		lw.SetPath(m.path)
+	}
+	return prefixes
 }
 
 // rekeyPlainManifests records the plain manifests of input below prefix, which
 // changes their IDs, and passes every source through rebase.
-func rekeyPlainManifests(input *loadedInput, prefix string, qualified map[remoteManifest]bool, rebase func(reporthandling.Source) reporthandling.Source) {
+func rekeyPlainManifests(input *loadedInput, prefix string, prefixes map[remoteManifest]string, rebase func(reporthandling.Source) reporthandling.Source) {
 	// Re-keyed entries go into a new map, so a new ID can never overwrite an old
 	// one that is still to be visited.
 	rebased := make(map[string]reporthandling.Source, len(input.sources))
@@ -457,18 +482,16 @@ func rekeyPlainManifests(input *loadedInput, prefix string, qualified map[remote
 			continue
 		}
 		originalPath := lw.GetPath()
-		if qualified[remoteManifest{input.remote, originalPath, lw.BaseObject.GetID()}] {
+		if prefix != "" {
 			lw.SetPath(filepath.Join(prefix, originalPath))
+		}
+		if final, ok := prefixes[remoteManifest{input.remote, originalPath, lw.BaseObject.GetID()}]; ok && final != prefix {
 			legacyID := lw.GetID()
-			lw.SetPath(filepath.Join(input.remote.qualified, originalPath))
-			if id := lw.GetID(); id != legacyID {
-				if input.legacyAzureIDs == nil {
-					input.legacyAzureIDs = make(map[string]string)
-				}
-				input.legacyAzureIDs[id] = legacyID
+			lw.SetPath(filepath.Join(final, originalPath))
+			if input.legacyAzureIDs == nil {
+				input.legacyAzureIDs = make(map[string]string)
 			}
-		} else {
-			lw.SetPath(filepath.Join(prefix, originalPath))
+			input.legacyAzureIDs[lw.GetID()] = legacyID
 		}
 		rebased[lw.GetID()] = rebase(source)
 	}
@@ -642,6 +665,7 @@ func logicalRemoteName(gitURL giturl.IGitAPI) string {
 }
 
 type remoteAnchor struct {
+	azure bool
 	legacy, qualified string
 }
 
@@ -668,6 +692,7 @@ func gitRemoteName(gitURL giturl.IGitAPI) remoteAnchor {
 			legacyOwner += "~" + project
 		}
 		return remoteAnchor{
+			azure:     true,
 			legacy:    path.Join(host, legacyOwner, repo) + refMarker + ref,
 			qualified: path.Join(host, owner, azureAnchorComponent.Replace(repo)) + refMarker + azureAnchorComponent.Replace(ref),
 		}

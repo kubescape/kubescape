@@ -138,9 +138,10 @@ type resourceSourceInfo struct {
 
 // relatedObjectsRef keeps what identifies a subject (an RBAC user, group or
 // service account) and the objects related to it: its resource ID joins their
-// IDs, so a local manifest's path hashes end up inside it. Other objects are
-// left empty.
+// IDs, so a local manifest's path hashes end up inside it. Local workloads
+// also carry the anchored source path, including the document index.
 type relatedObjectsRef struct {
+	SourcePath     string
 	Ref            objectRef
 	RelatedObjects []objectRef
 }
@@ -166,12 +167,13 @@ func (r relatedObjectsRef) MarshalJSON() ([]byte, error) {
 		Metadata   metadata `json:"metadata"`
 	}
 	out := struct {
+		SourcePath     string    `json:"sourcePath,omitempty"`
 		APIVersion     string    `json:"apiVersion,omitempty"`
 		Kind           string    `json:"kind,omitempty"`
 		Name           string    `json:"name,omitempty"`
 		Namespace      string    `json:"namespace,omitempty"`
 		RelatedObjects []related `json:"relatedObjects,omitempty"`
-	}{APIVersion: r.Ref.APIVersion, Kind: r.Ref.Kind, Name: r.Ref.Name, Namespace: r.Ref.Namespace}
+	}{SourcePath: r.SourcePath, APIVersion: r.Ref.APIVersion, Kind: r.Ref.Kind, Name: r.Ref.Name, Namespace: r.Ref.Namespace}
 	for _, object := range r.RelatedObjects {
 		out.RelatedObjects = append(out.RelatedObjects, related{
 			APIVersion: object.APIVersion, Kind: object.Kind,
@@ -198,10 +200,15 @@ func (r *relatedObjectsRef) UnmarshalJSON(data []byte) error {
 	}
 	var raw struct {
 		object
+		SourcePath     string   `json:"sourcePath"`
 		RelatedObjects []object `json:"relatedObjects"`
 	}
 	*r = relatedObjectsRef{}
-	if err := json.Unmarshal(data, &raw); err != nil || len(raw.RelatedObjects) == 0 {
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	r.SourcePath = raw.SourcePath
+	if len(raw.RelatedObjects) == 0 {
 		return nil
 	}
 	// The subject's fields are top-level, as in opa-utils' RegoResponseVectorObject.
