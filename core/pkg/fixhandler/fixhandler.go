@@ -1297,8 +1297,10 @@ func (h *FixHandler) addCoveringFixes(rfi *ResourceFixInfo, documentIndex int, c
 //
 // A file yielding fewer documents than the resources read from it is wrapped.
 // The count comes from every resource the scan recorded, not from the failing
-// ones: a List whose other members passed is still a List.  Genuine
-// multi-document YAML has one document per resource and is untouched.
+// ones: a List whose other members passed is still a List. A List of a single
+// item has as many documents as resources, so its document is recognised by its
+// shape instead. Genuine multi-document YAML has one document per resource and
+// is untouched.
 func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []ResourceFixInfo, resourcesPerFile map[string]int, resourcesPerDoc map[fileDocKey]int) []ResourceFixInfo {
 	type fileDocInfo struct {
 		checked     bool
@@ -1316,7 +1318,7 @@ func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []
 		}
 		filePath := resourcesToFix[i].FilePath
 		resources := resourcesPerFile[resourcesToFix[i].fileKey]
-		if fileInfo[filePath].checked || resources < 2 {
+		if fileInfo[filePath].checked {
 			continue
 		}
 		documents, wrappedDocs, err := inspectDocumentsWithRoot(ctx, filePath, h.sourceRoot)
@@ -1326,7 +1328,7 @@ func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []
 		}
 		fileInfo[filePath] = fileDocInfo{
 			checked:     true,
-			hasWrapped:  documents < resources || len(wrappedDocs) > 0,
+			hasWrapped:  resources > 1 && (documents < resources || len(wrappedDocs) > 0),
 			totalDocs:   documents,
 			wrappedDocs: wrappedDocs,
 		}
@@ -1342,16 +1344,23 @@ func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []
 		info := fileInfo[rfi.FilePath]
 		docCount := resourcesPerDoc[fileDocKey{rfi.fileKey, rfi.DocumentIndex}]
 		isWrappedDoc := docCount > 1 || (info.checked && info.hasWrapped && (rfi.DocumentIndex < 0 || rfi.DocumentIndex >= info.totalDocs || info.wrappedDocs[rfi.DocumentIndex]))
-		if !isWrappedDoc {
+		// The only resource of its file: a document index that no longer matches
+		// is left to the apply step, which names the resource it expected.
+		onlyItem := !isWrappedDoc && info.wrappedDocs[rfi.DocumentIndex]
+		if !isWrappedDoc && !onlyItem {
 			kept = append(kept, rfi)
 			continue
 		}
 
+		reason := "skipped: the file declares several resources in one document or changed since the scan; re-scan if it changed"
+		if onlyItem {
+			reason = "skipped: the resource is an item of a list document (such as kind: List), which fix does not edit"
+		}
 		h.fixedControlsCount -= rfi.fixedCount
 		h.withdrawFixedControls(rfi.fixedControls)
 		h.withdrawPartialControls(rfi.failedControls)
 		for _, unfixed := range rfi.failedControls {
-			unfixed.Reason = "skipped: the file declares several resources in one document or changed since the scan; re-scan if it changed"
+			unfixed.Reason = reason
 			h.unfixedControls = append(h.unfixedControls, unfixed)
 		}
 	}

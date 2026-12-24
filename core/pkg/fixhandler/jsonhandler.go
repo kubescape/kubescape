@@ -234,12 +234,35 @@ func isWrappedDocumentNode(node *yqlib.CandidateNode) bool {
 	if node.Kind != yqlib.MappingNode {
 		return false
 	}
-	for i := 0; i+1 < len(node.Content); i += 2 {
-		if node.Content[i].Value == "kind" && node.Content[i+1].Value == "List" {
-			return true
+	// Same rule as the YAML editor's isListWrapperMap: a typed list such as a
+	// DeploymentList wraps its items unless it is named, which makes it an
+	// object of a kind that merely ends in List.
+	kind := mappingValue(node, "kind")
+	if kind == nil || !strings.HasSuffix(kind.Value, "List") {
+		return false
+	}
+	if kind.Value == "List" {
+		return true
+	}
+	metadata := mappingValue(node, "metadata")
+	for _, key := range []string{"name", "generateName"} {
+		if name := mappingValue(metadata, key); name != nil && name.Value != "" {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+func mappingValue(node *yqlib.CandidateNode, key string) *yqlib.CandidateNode {
+	if node == nil || node.Kind != yqlib.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == key {
+			return node.Content[i+1]
+		}
+	}
+	return nil
 }
 
 // restoreJSONNumberLiterals recovers the source text after yq's float64 decode.
