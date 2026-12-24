@@ -162,7 +162,7 @@ definitions:
       type: object
     description: The status of a scan. Same fields as a Scan Response, plus the outcome of a scan that is no longer busy.
   ErrorResponse:
-    description: An error response returned by /v1/metrics
+    description: An error response with a string message
     properties:
       id:
         description: ID of the scan (empty when the request fails before scan execution)
@@ -341,7 +341,9 @@ paths:
         "400":
           $ref: '#/responses/scanResponseBadRequest'
         "500":
-          $ref: '#/responses/scanResponseInternalServerError'
+          description: Failed to delete one or more scan results
+          schema:
+            $ref: '#/definitions/ErrorResponse'
       summary: Deletes results of a scan
       tags:
       - scanning

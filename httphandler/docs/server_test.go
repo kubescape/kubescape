@@ -123,7 +123,7 @@ func TestServeOpenAPISpec_MetricsEndpointContract(t *testing.T) {
 	assert.Contains(t, metricsPath.Get.Responses, "503")
 }
 
-func TestServeOpenAPISpec_MetricsErrorSchemasMatchPayloads(t *testing.T) {
+func TestServeOpenAPISpec_ErrorSchemasMatchPayloads(t *testing.T) {
 	type schemaProperty struct {
 		Type string   `yaml:"type"`
 		Enum []string `yaml:"enum"`
@@ -133,17 +133,19 @@ func TestServeOpenAPISpec_MetricsErrorSchemasMatchPayloads(t *testing.T) {
 		Required   []string                  `yaml:"required"`
 		Properties map[string]schemaProperty `yaml:"properties"`
 	}
+	type operation struct {
+		Responses map[string]struct {
+			Headers map[string]schemaProperty `yaml:"headers"`
+			Schema  struct {
+				Ref string `yaml:"$ref"`
+			} `yaml:"schema"`
+		} `yaml:"responses"`
+	}
 	var spec struct {
 		Definitions map[string]schemaDef `yaml:"definitions"`
 		Paths       map[string]struct {
-			Get struct {
-				Responses map[string]struct {
-					Headers map[string]schemaProperty `yaml:"headers"`
-					Schema  struct {
-						Ref string `yaml:"$ref"`
-					} `yaml:"schema"`
-				} `yaml:"responses"`
-			} `yaml:"get"`
+			Get    operation `yaml:"get"`
+			Delete operation `yaml:"delete"`
 		} `yaml:"paths"`
 	}
 	require.NoError(t, yaml.Unmarshal(specJSONBytes, &spec))
@@ -152,6 +154,10 @@ func TestServeOpenAPISpec_MetricsErrorSchemasMatchPayloads(t *testing.T) {
 	scanResp, ok := spec.Definitions["Response"]
 	require.True(t, ok, "spec must define Response")
 	assert.Equal(t, "object", scanResp.Properties["response"].Type)
+
+	deleteError := spec.Paths["/v1/results"].Delete.Responses["500"]
+	require.Equal(t, "#/definitions/ErrorResponse", deleteError.Schema.Ref)
+	assert.Equal(t, "string", spec.Definitions["ErrorResponse"].Properties["response"].Type)
 
 	representativePayloads := map[string]string{
 		"400": `{"id":"","response":"failed to parse query params, reason: schema: invalid path \"bad\"","type":"error"}`,
