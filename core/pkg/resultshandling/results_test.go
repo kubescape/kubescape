@@ -58,11 +58,13 @@ func (dr *DummyReporter) DisplayMessage()                         {}
 func (dr *DummyReporter) GetURL() string                          { return "" }
 
 type capturingReporter struct {
-	cves   []reportsummary.CVESummary
-	images []string
+	cves      []reportsummary.CVESummary
+	images    []string
+	submitted bool
 }
 
 func (r *capturingReporter) Submit(_ context.Context, data *cautils.OPASessionObj) error {
+	r.submitted = true
 	r.cves = append([]reportsummary.CVESummary(nil), data.Report.SummaryDetails.Vulnerabilities.CVESummary...)
 	r.images = append([]string(nil), data.Report.SummaryDetails.Vulnerabilities.Images...)
 	return nil
@@ -161,6 +163,51 @@ func TestResultsHandlerHandleResultsImageScanNilScanData(t *testing.T) {
 	assert.Equal(t, 1, outputPrinter.ActionPrintCalls)
 	// ...but the compliance score is skipped, as it requires ScanData.
 	assert.Equal(t, 0, outputPrinter.ScoreCalls)
+}
+
+// Partial results have no agreed artifact representation. HandleResults must
+// not publish them through printers (which would write an ordinary report and
+// scores with no completion marker), notify or submit as if the scan completed.
+func TestResultsHandlerPartialResultsAreNotPublished(t *testing.T) {
+	notifications := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		notifications++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	reporter := &capturingReporter{}
+	uiPrinter := &SpyPrinter{}
+	outputPrinter := &SpyPrinter{}
+	jsonOut := filepath.Join(t.TempDir(), "report.json")
+	jsonPrinter := printerv2.NewJsonPrinter()
+	require.NoError(t, jsonPrinter.SetWriter(context.Background(), jsonOut))
+	handler := NewResultsHandler(reporter, []printer.IPrinter{outputPrinter, jsonPrinter}, uiPrinter)
+	handler.SetData(cautils.NewOPASessionObjMock())
+	partialErr := errors.New("evaluation interrupted")
+	handler.MarkPartial(partialErr)
+	require.True(t, handler.IsPartial())
+	require.ErrorIs(t, handler.GetScanError(), partialErr)
+
+	scanInfo := &cautils.ScanInfo{NotifyURLs: []string{server.URL}}
+	scanInfo.Submit.SetBool(true)
+	err := handler.HandleResults(context.Background(), scanInfo)
+
+	require.ErrorIs(t, err, partialErr)
+	assert.Contains(t, err.Error(), "scan results are partial; output was not written")
+	assert.Equal(t, 0, uiPrinter.ActionPrintCalls, "partial results must not be rendered")
+	assert.Equal(t, 0, outputPrinter.ActionPrintCalls, "partial results must not be rendered")
+	assert.Equal(t, 0, outputPrinter.ScoreCalls)
+	contents, readErr := os.ReadFile(jsonOut)
+	if readErr == nil {
+		assert.Empty(t, contents, "the rendered JSON artifact must not contain a complete-looking report")
+		assert.NotContains(t, string(contents), "complianceScore")
+		assert.NotContains(t, string(contents), "summaryDetails")
+	} else {
+		require.ErrorIs(t, readErr, os.ErrNotExist, "a partial scan must not leave a rendered JSON artifact")
+	}
+	assert.Equal(t, 0, notifications, "a partial summary must not be delivered as complete")
+	assert.False(t, reporter.submitted, "partial results must not be submitted as a complete report")
 }
 
 func TestResultsHandlerNotifyIsBestEffortAndDeliversOnlySummary(t *testing.T) {

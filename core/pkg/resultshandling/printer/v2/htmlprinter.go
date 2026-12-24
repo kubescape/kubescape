@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	v5 "github.com/anchore/grype/grype/db/v5"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -130,10 +131,32 @@ func newHTMLReportTemplate() *template.Template {
 		"sortCVEsByRisk":          imageprinter.SortedCVEs,
 		"formatKEV":               imageprinter.FormatKEV,
 		"formatEPSS":              imageprinter.FormatEPSS,
+		"formatFixedIn":           formatHTMLFixedIn,
 	}
 	return template.Must(
 		template.New("htmlReport").Funcs(tplFuncMap).Parse(reportTemplate),
 	)
+}
+
+func formatHTMLFixedIn(cve imageprinter.CVE) string {
+	var versions []string
+	for _, v := range cve.FixVersions {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			versions = append(versions, trimmed)
+		}
+	}
+	if len(versions) > 0 {
+		return strings.Join(versions, ", ")
+	}
+	trimmedState := strings.TrimSpace(cve.FixedState)
+	switch strings.ToLower(trimmedState) {
+	case strings.ToLower(string(v5.FixedState)):
+		return "fixed"
+	case strings.ToLower(string(v5.WontFixState)):
+		return trimmedState
+	default:
+		return ""
+	}
 }
 
 // sortHTMLResourceTableView returns a copy of resourceTableView sorted deterministically:

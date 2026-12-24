@@ -56,3 +56,27 @@ func TestRecoverFunc_WithIntPanic(t *testing.T) {
 	assert.NotEmpty(t, recorder.Body.String())
 	assert.Contains(t, recorder.Body.String(), "42")
 }
+
+func TestRecoverFunc_ContentTypeAndNilWriter(t *testing.T) {
+	t.Run("sets application/json Content-Type on panic response", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		func() {
+			defer RecoverFunc(recorder)
+			panic("boom")
+		}()
+
+		resp := recorder.Result()
+		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+		assert.JSONEq(t, `"boom"`, recorder.Body.String())
+	})
+
+	t.Run("does not secondary-panic when ResponseWriter is nil", func(t *testing.T) {
+		assert.NotPanics(t, func() {
+			func() {
+				defer RecoverFunc(nil)
+				panic("boom")
+			}()
+		})
+	})
+}

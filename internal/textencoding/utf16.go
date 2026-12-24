@@ -17,6 +17,7 @@ var ErrInvalidUTF16 = errors.New("invalid UTF-16 text")
 var (
 	utf16LEBOM = []byte{0xFF, 0xFE}
 	utf16BEBOM = []byte{0xFE, 0xFF}
+	utf32LEBOM = []byte{0xFF, 0xFE, 0x00, 0x00}
 )
 
 // DecodeUTF16 returns data as UTF-8, without the byte order mark, when it starts
@@ -29,6 +30,10 @@ var (
 func DecodeUTF16(data []byte) ([]byte, error) {
 	var order binary.ByteOrder
 	switch {
+	case bytes.HasPrefix(data, utf32LEBOM):
+		// UTF-32LE shares the 0xFF 0xFE prefix with UTF-16LE; reject it rather
+		// than silently decoding it into NUL-padded UTF-16LE text.
+		return nil, ErrInvalidUTF16
 	case bytes.HasPrefix(data, utf16LEBOM):
 		order = binary.LittleEndian
 	case bytes.HasPrefix(data, utf16BEBOM):
@@ -50,6 +55,8 @@ func DecodeUTF16(data []byte) ([]byte, error) {
 func EncodeLike(text string, original []byte) (string, error) {
 	var order unicode.Endianness
 	switch {
+	case bytes.HasPrefix(original, utf32LEBOM):
+		return text, nil
 	case bytes.HasPrefix(original, utf16LEBOM):
 		order = unicode.LittleEndian
 	case bytes.HasPrefix(original, utf16BEBOM):

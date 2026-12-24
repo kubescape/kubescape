@@ -21,6 +21,7 @@ const (
 	defaultGHCRRetryBackoff  = 500 * time.Millisecond
 	ghcrPerPage              = 100
 	maxGHCRPaginatedPackages = 10000
+	maxGHCRPaginationPages   = 10000
 )
 
 // GHCRAdaptorConfig configures a GHCRAdaptor instance.
@@ -236,11 +237,14 @@ func fetchGHCRPages[T any](ctx context.Context, a *GHCRAdaptor, sess ghcrSession
 			return nil, err
 		}
 		all = append(all, batch...)
-		if len(batch) < ghcrPerPage || !hasNextPage(headers.Get("Link")) {
+		if len(batch) < ghcrPerPage || !hasNextLink(headers.Values("Link")) {
 			break
 		}
 		if maxItems > 0 && page*ghcrPerPage >= maxItems {
 			return nil, errors.New(limitErrMsg)
+		}
+		if page >= maxGHCRPaginationPages {
+			return nil, fmt.Errorf("GHCR pagination exceeded %d pages", maxGHCRPaginationPages)
 		}
 	}
 	return all, nil
@@ -269,8 +273,125 @@ func (a *GHCRAdaptor) listPackagesWithSession(ctx context.Context, sess ghcrSess
 	)
 }
 
-func hasNextPage(linkHeader string) bool {
-	return strings.Contains(linkHeader, `rel="next"`)
+func hasNextLink(linkHeaders []string) bool {
+	_, ok := nextLinkURL(linkHeaders)
+	return ok
+}
+
+func nextLinkURL(linkHeaders []string) (string, bool) {
+	for _, header := range linkHeaders {
+		for _, entry := range splitRFC8288Header(header, ',') {
+			entry = strings.TrimSpace(entry)
+			if !strings.HasPrefix(entry, "<") {
+				continue
+			}
+			gtIdx := strings.IndexByte(entry, '>')
+			if gtIdx <= 1 {
+				continue
+			}
+			target := strings.TrimSpace(entry[1:gtIdx])
+			if target == "" {
+				continue
+			}
+			if hasNextRel(entry[gtIdx+1:]) {
+				return target, true
+			}
+		}
+	}
+	return "", false
+}
+
+// hasNextRel reports whether a link's parameters make it the next page of the
+// current response, following RFC 8288: only the first rel parameter counts
+// (section 3.3), quoted values are unescaped (RFC 9110 quoted-pair), and a link
+// with a non-empty anchor describes another context (section 3.2), so it is
+// not pagination for this response.
+func hasNextRel(paramsPart string) bool {
+	var rel string
+	relSeen := false
+	for _, param := range splitRFC8288Header(paramsPart, ';') {
+		name, rawVal, ok := strings.Cut(param, "=")
+		if !ok {
+			continue
+		}
+		val := unquoteRFC8288(strings.TrimSpace(rawVal))
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "anchor":
+			if val != "" {
+				return false
+			}
+		case "rel":
+			if !relSeen {
+				rel, relSeen = val, true
+			}
+		}
+	}
+	for _, r := range strings.Fields(rel) {
+		if strings.EqualFold(r, "next") {
+			return true
+		}
+	}
+	return false
+}
+
+// unquoteRFC8288 returns a parameter value without its quotes, turning each
+// quoted-pair (a backslash and the character after it) into that character.
+// An unquoted token is returned as is.
+func unquoteRFC8288(val string) string {
+	if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
+		return val
+	}
+	inner := val[1 : len(val)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\\' && i+1 < len(inner) {
+			i++
+		}
+		b.WriteByte(inner[i])
+	}
+	return b.String()
+}
+
+func splitRFC8288Header(s string, sep byte) []string {
+	var parts []string
+	start := 0
+	inAngles := false
+	inQuotes := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuotes = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			if !inAngles {
+				inQuotes = true
+			}
+		case '<':
+			inAngles = true
+		case '>':
+			inAngles = false
+		case sep:
+			if !inAngles {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
 }
 
 // ListPackageVersions lists all versions for a container package.

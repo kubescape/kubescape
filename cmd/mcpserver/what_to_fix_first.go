@@ -67,57 +67,67 @@ func createWhatToFixFirstTool(ksServer *KubescapeMcpserver) {
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
+		if !ok && request.Params.Arguments != nil {
+			return mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil), nil
+		}
+		if args == nil {
 			args = map[string]any{}
 		}
-		namespace, toolErr := mcpStringArg(args, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		minSeverity := vulnexposure.SeverityHigh
-		rawSeverity, toolErr := mcpStringArg(args, "min_severity")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if rawSeverity != "" {
-			minSeverity = vulnexposure.ParseSeverity(rawSeverity)
-			if minSeverity == vulnexposure.SeverityUnknown {
-				return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("min_severity must be one of Critical, High, Medium, Low, Negligible (got %q)", rawSeverity), map[string]any{"argument": "min_severity", "supported_values": []string{"Critical", "High", "Medium", "Low", "Negligible"}}), nil
-			}
-		}
-		limit, toolErr := boundedIntArg(args, "limit", whatToFixFirstDefaultLimit, 1, whatToFixFirstMaxLimit)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		topFindings, toolErr := boundedIntArg(args, "top_findings", whatToFixFirstDefaultTopFindings, 0, whatToFixFirstMaxTopFindings)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		exposureFilter, toolErr := exposureFilterArg(args)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		loadedOnly, toolErr := mcpBoolArg(args, "loaded_only")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		fixableOnly, toolErr := mcpBoolArg(args, "fixable_only")
-		if toolErr != nil {
-			return toolErr, nil
-		}
+		return ksServer.callWhatToFixFirst(ctx, args), nil
+	})
+}
 
-		params := url.Values{
-			"namespace":    {namespace},
-			"min_severity": {fmt.Sprint(minSeverity)},
-			"exposure":     {strings.Join(exposureFilter, ",")},
-			"loaded_only":  {strconv.FormatBool(loadedOnly)},
-			"fixable_only": {strconv.FormatBool(fixableOnly)},
-			"limit":        {strconv.Itoa(limit)},
-			"top_findings": {strconv.Itoa(topFindings)},
+// callWhatToFixFirst validates the what_to_fix_first arguments and answers.
+// The MCP tool and the CLI's prioritize command both go through it, so they
+// accept the same arguments and give the same answer.
+func (ksServer *KubescapeMcpserver) callWhatToFixFirst(ctx context.Context, args map[string]any) *mcp.CallToolResult {
+	namespace, toolErr := mcpStringArg(args, "namespace")
+	if toolErr != nil {
+		return toolErr
+	}
+	minSeverity := vulnexposure.SeverityHigh
+	rawSeverity, toolErr := mcpStringArg(args, "min_severity")
+	if toolErr != nil {
+		return toolErr
+	}
+	if rawSeverity != "" {
+		minSeverity = vulnexposure.ParseSeverity(rawSeverity)
+		if minSeverity == vulnexposure.SeverityUnknown {
+			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("min_severity must be one of Critical, High, Medium, Low, Negligible (got %q)", rawSeverity), map[string]any{"argument": "min_severity", "supported_values": []string{"Critical", "High", "Medium", "Low", "Negligible"}})
 		}
-		return ksServer.doAnalysis(ctx, "what_to_fix_first", params, func(ctx context.Context) *mcp.CallToolResult {
-			return ksServer.whatToFixFirst(ctx, namespace, minSeverity, rankingFilters{exposure: exposureFilter, loadedOnly: loadedOnly, fixableOnly: fixableOnly}, limit, topFindings)
-		}), nil
+	}
+	limit, toolErr := boundedIntArg(args, "limit", whatToFixFirstDefaultLimit, 1, whatToFixFirstMaxLimit)
+	if toolErr != nil {
+		return toolErr
+	}
+	topFindings, toolErr := boundedIntArg(args, "top_findings", whatToFixFirstDefaultTopFindings, 0, whatToFixFirstMaxTopFindings)
+	if toolErr != nil {
+		return toolErr
+	}
+	exposureFilter, toolErr := exposureFilterArg(args)
+	if toolErr != nil {
+		return toolErr
+	}
+	loadedOnly, toolErr := mcpBoolArg(args, "loaded_only")
+	if toolErr != nil {
+		return toolErr
+	}
+	fixableOnly, toolErr := mcpBoolArg(args, "fixable_only")
+	if toolErr != nil {
+		return toolErr
+	}
+
+	params := url.Values{
+		"namespace":    {namespace},
+		"min_severity": {fmt.Sprint(minSeverity)},
+		"exposure":     {strings.Join(exposureFilter, ",")},
+		"loaded_only":  {strconv.FormatBool(loadedOnly)},
+		"fixable_only": {strconv.FormatBool(fixableOnly)},
+		"limit":        {strconv.Itoa(limit)},
+		"top_findings": {strconv.Itoa(topFindings)},
+	}
+	return ksServer.doAnalysis(ctx, "what_to_fix_first", params, func(ctx context.Context) *mcp.CallToolResult {
+		return ksServer.whatToFixFirst(ctx, namespace, minSeverity, rankingFilters{exposure: exposureFilter, loadedOnly: loadedOnly, fixableOnly: fixableOnly}, limit, topFindings)
 	})
 }
 
@@ -472,6 +482,10 @@ func rankingPreamble(namespace string, minSeverity vulnexposure.Severity, filter
 // workload container with a summary and no report of its own is ranked from
 // its image's report, with "unknown" for every finding.
 func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
+	return findingsWithFullReportIndexer(items, summaries, namespace, minSeverity, indexFullReport)
+}
+
+func findingsWithFullReportIndexer(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity, buildIndex func(*storagev1beta1.VulnerabilityManifest) fullReportIndex) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
 	fullByImage := map[string]*storagev1beta1.VulnerabilityManifest{}
 	filteredByImage := map[string]int{}
 	for i := range items {
@@ -528,7 +542,7 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 		}
 		fullIndex, indexed := sharedFullIndexes[full]
 		if !indexed {
-			fullIndex = indexFullReport(full.Spec.Payload.Matches)
+			fullIndex = buildIndex(full)
 			if filteredByImage[m.Annotations[manifestImageIDAnnotation]] > 1 {
 				sharedFullIndexes[full] = fullIndex
 			}
@@ -652,7 +666,8 @@ func newReportPair(filtered []storagev1beta1.Match, full fullReportIndex) report
 	return p
 }
 
-func indexFullReport(full []storagev1beta1.Match) fullReportIndex {
+func indexFullReport(report *storagev1beta1.VulnerabilityManifest) fullReportIndex {
+	full := report.Spec.Payload.Matches
 	p := fullReportIndex{
 		inFull:   make(map[[5]string]bool, len(full)),
 		fullPURL: make(map[[3]string]map[string]bool),

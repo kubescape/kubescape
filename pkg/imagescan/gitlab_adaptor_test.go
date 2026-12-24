@@ -1087,6 +1087,8 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_PreservesScannedStatusForResolve
 				continue
 			}
 			nodes = append(nodes, map[string]any{
+				"id":       f.title,
+				"state":    f.state,
 				"title":    f.title,
 				"severity": f.severity,
 				"location": map[string]any{"image": f.image},
@@ -1174,7 +1176,7 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_PropagatesInactiveStateLookupErr
 			}
 		}
 
-		if slicesContains(states, GitlabVulnerabilityStateDetected) {
+		if !slicesContains(states, GitlabVulnerabilityStateResolved) && !slicesContains(states, GitlabVulnerabilityStateDismissed) {
 			resp, err := json.Marshal(map[string]any{
 				"data": map[string]any{
 					"project": map[string]any{
@@ -1200,7 +1202,12 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_PropagatesInactiveStateLookupErr
 						"vulnerabilities": map[string]any{
 							"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "inactive-p2"},
 							"nodes": []map[string]any{
-								{"location": map[string]any{"image": "registry.gitlab.com/group/app:dismissed-only"}},
+								{
+									"id":       "dismissed-1",
+									"state":    GitlabVulnerabilityStateDismissed,
+									"title":    "CVE-2025-2001",
+									"location": map[string]any{"image": "registry.gitlab.com/group/app:dismissed-only"},
+								},
 							},
 						},
 					},
@@ -1233,71 +1240,260 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_PropagatesInactiveStateLookupErr
 }
 
 type scriptedGitLabLookup struct {
-	mockGitlabAPI
-	fetch func(states []string) []byte
+	lookup func(query string, variables map[string]interface{}) ([]byte, error)
 }
 
-func (s *scriptedGitLabLookup) DoGraphQL(ctx context.Context, query string, variables map[string]interface{}) ([]byte, error) {
+func (s *scriptedGitLabLookup) DoGraphQL(_ context.Context, query string, variables map[string]interface{}) ([]byte, error) {
 	if strings.Contains(query, "ResolveRegistryProject") {
-		return s.mockGitlabAPI.DoGraphQL(ctx, query, variables)
-	}
-	states, _ := variables["states"].([]string)
-	return s.fetch(states), nil
-}
-
-func TestGitlabAdaptor_GetImagesVulnerabilities_ReconcilesScanEvidence(t *testing.T) {
-	const empty = `{"data":{"project":{"vulnerabilities":{"nodes":[]}}}}`
-	const reopened = `{"data":{"project":{"vulnerabilities":{"nodes":[{"title":"TEST-REOPENED","location":{"image":"registry.gitlab.com/example/app:v1"}}]}}}}`
-	const recheckMixed = `{"errors":[{"message":"incomplete fixture page"}],"data":{"project":{"vulnerabilities":{"nodes":[{"title":"TEST-REOPENED","location":{"image":"registry.gitlab.com/example/app:v1"}},{"location":{"image":"registry.gitlab.com/example/app:v2"}}]}}}}`
-	const mixed = `{"errors":[{"message":"incomplete fixture page"}],"data":{"project":{"vulnerabilities":{"nodes":[null,{"location":{"image":"registry.gitlab.com/example/app:v1"}},{"location":{"image":"registry.gitlab.com/example/other:v2"}}]}}}}`
-	for _, tc := range []struct {
-		name         string
-		inactive     string
-		recheck      string
-		wantStates   []string
-		wantScanned  bool
-		wantFindings int
-		wantErr      bool
-	}{
-		{name: "reopened", inactive: empty, recheck: reopened, wantStates: []string{"active", "inactive", "active"}, wantScanned: true, wantFindings: 1},
-		{name: "partial inactive evidence", inactive: mixed, wantStates: []string{"active", "inactive"}, wantScanned: true, wantErr: true},
-		{name: "partial active recheck", inactive: empty, recheck: recheckMixed, wantStates: []string{"active", "inactive", "active"}, wantScanned: true, wantFindings: 1, wantErr: true},
-		{name: "no evidence", inactive: empty, recheck: empty, wantStates: []string{"active", "inactive", "active"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var calls []string
-			adaptor := NewGitlabAdaptor()
-			adaptor.client = &scriptedGitLabLookup{
-				mockGitlabAPI: mockGitlabAPI{responses: map[string][]byte{"example/app": nil}},
-				fetch: func(states []string) []byte {
-					if slicesContains(states, GitlabVulnerabilityStateResolved) {
-						calls = append(calls, "inactive")
-						return []byte(tc.inactive)
-					}
-					calls = append(calls, "active")
-					if len(calls) == 1 {
-						return []byte(empty)
-					}
-					return []byte(tc.recheck)
-				},
-			}
-			reports, err := adaptor.GetImagesVulnerabilities(context.Background(), []ContainerImageIdentifier{
-				{Repository: "example/app", Tag: "v1"},
-				{Repository: "example/app", Tag: "v2"},
-			})
-			require.Len(t, reports, 2)
-			t.Logf("requests=%v scoped_status=%q findings=%d unmatched_status=%q error=%v",
-				calls, reports[0].Status, len(reports[0].Vulnerabilities), reports[1].Status, err != nil)
-			assert.Equal(t, tc.wantStates, calls)
-			assert.Equal(t, tc.wantScanned, reports[0].Status == ScanStatusScanned)
-			assert.Len(t, reports[0].Vulnerabilities, tc.wantFindings)
-			assert.Empty(t, reports[1].Status)
-			assert.Empty(t, reports[1].Vulnerabilities)
-			if tc.wantErr {
-				require.ErrorContains(t, err, "incomplete fixture page")
-			} else {
-				require.NoError(t, err)
-			}
+		fullPath, _ := variables["fullPath"].(string)
+		return json.Marshal(map[string]any{
+			"data": map[string]any{
+				"project": map[string]any{"fullPath": fullPath},
+			},
 		})
 	}
+	return s.lookup(query, variables)
+}
+
+func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *testing.T) {
+	const activeEmpty = `{"data":{"project":{"vulnerabilities":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`
+	const fallbackEmpty = `{"data":{"project":{"vulnerabilities":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}`
+
+	images := []ContainerImageIdentifier{
+		{Repository: "example/app", Tag: "v1"},
+		{Repository: "example/app", Tag: "v2"},
+	}
+
+	t.Run("one union lookup classifies selected findings and inactive evidence", func(t *testing.T) {
+		var calls []string
+		var fallbackStates []string
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
+			switch query {
+			case gitLabActiveVulnerabilityQuery:
+				calls = append(calls, "active")
+				return []byte(activeEmpty), nil
+			case gitLabFallbackVulnerabilityQuery:
+				calls = append(calls, "fallback")
+				fallbackStates, _ = variables["states"].([]string)
+				return []byte(`{
+					"data":{"project":{"vulnerabilities":{
+						"pageInfo":{"hasNextPage":false,"endCursor":""},
+						"nodes":[
+							{"id":"vuln-1","state":"DETECTED","title":"TEST-OPENED","severity":"HIGH","location":{"image":"registry.gitlab.com/example/app:v1"}},
+							{"id":"vuln-2","state":"DISMISSED","title":"TEST-DISMISSED","severity":"LOW","location":{"image":"registry.gitlab.com/example/app:v2"}}
+						]
+					}}}
+				}`), nil
+			default:
+				return nil, fmt.Errorf("unexpected query")
+			}
+		}}
+
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images)
+		require.NoError(t, err)
+		require.Len(t, reports, 2)
+		assert.Equal(t, []string{"active", "fallback"}, calls)
+		assert.Equal(t, []string{
+			GitlabVulnerabilityStateDetected,
+			GitlabVulnerabilityStateConfirmed,
+			GitlabVulnerabilityStateResolved,
+			GitlabVulnerabilityStateDismissed,
+		}, fallbackStates)
+
+		assert.Equal(t, ScanStatusScanned, reports[0].Status)
+		require.Len(t, reports[0].Vulnerabilities, 1)
+		assert.Equal(t, "TEST-OPENED", reports[0].Vulnerabilities[0].ID)
+
+		assert.Equal(t, ScanStatusScanned, reports[1].Status)
+		assert.Empty(t, reports[1].Vulnerabilities)
+	})
+
+	t.Run("partial union response keeps evidence and signals error", func(t *testing.T) {
+		var calls []string
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, _ map[string]interface{}) ([]byte, error) {
+			switch query {
+			case gitLabActiveVulnerabilityQuery:
+				calls = append(calls, "active")
+				return []byte(activeEmpty), nil
+			case gitLabFallbackVulnerabilityQuery:
+				calls = append(calls, "fallback")
+				return []byte(`{
+					"errors":[{"message":"incomplete fixture page"}],
+					"data":{"project":{"vulnerabilities":{
+						"pageInfo":{"hasNextPage":false,"endCursor":""},
+						"nodes":[
+							null,
+							{"id":"vuln-1","state":"CONFIRMED","title":"TEST-OPENED","location":{"image":"registry.gitlab.com/example/app:v1"}},
+							{"id":"vuln-2","state":"RESOLVED","location":{"image":"registry.gitlab.com/example/app:v2"}},
+							{"id":"vuln-4","state":null,"title":"TEST-NULL-STATE","location":{"image":"registry.gitlab.com/example/app:v2"}},
+							{"id":"vuln-3","state":"DETECTED","title":"OTHER","location":{"image":"registry.gitlab.com/example/other:v3"}}
+						]
+					}}}
+				}`), nil
+			default:
+				return nil, fmt.Errorf("unexpected query")
+			}
+		}}
+
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images)
+		require.ErrorContains(t, err, "incomplete fixture page")
+		assert.Equal(t, []string{"active", "fallback"}, calls)
+		require.Len(t, reports, 2)
+
+		assert.Equal(t, ScanStatusScanned, reports[0].Status)
+		require.Len(t, reports[0].Vulnerabilities, 1)
+		assert.Equal(t, "TEST-OPENED", reports[0].Vulnerabilities[0].ID)
+
+		assert.Equal(t, ScanStatusScanned, reports[1].Status)
+		assert.Empty(t, reports[1].Vulnerabilities)
+	})
+
+	t.Run("duplicate vulnerability id across fallback pages signals unstable result", func(t *testing.T) {
+		var calls []string
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
+			if query == gitLabActiveVulnerabilityQuery {
+				calls = append(calls, "active")
+				return []byte(activeEmpty), nil
+			}
+			if query != gitLabFallbackVulnerabilityQuery {
+				return nil, fmt.Errorf("unexpected query")
+			}
+			after, _ := variables["after"].(string)
+			calls = append(calls, "fallback:"+after)
+			switch after {
+			case "":
+				return []byte(`{"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":true,"endCursor":"page-2"},
+					"nodes":[{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}}]
+				}}}}`), nil
+			case "page-2":
+				return []byte(`{"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":true,"endCursor":"page-3"},
+					"nodes":[
+						{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}}
+					]
+				}}}}`), nil
+			default:
+				return nil, fmt.Errorf("unexpected cursor %q", after)
+			}
+		}}
+
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
+		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
+		require.ErrorContains(t, err, "unstable")
+		assert.Equal(t, []string{"active", "fallback:", "fallback:page-2"}, calls)
+		require.Len(t, reports, 1)
+		assert.Equal(t, ScanStatusScanned, reports[0].Status)
+		require.Len(t, reports[0].Vulnerabilities, 2)
+		assert.Equal(t, "TEST-1", reports[0].Vulnerabilities[0].ID)
+		assert.Equal(t, "TEST-2", reports[0].Vulnerabilities[1].ID)
+	})
+
+	t.Run("duplicate vulnerability id across active pages signals unstable result", func(t *testing.T) {
+		var calls []string
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
+			if query != gitLabActiveVulnerabilityQuery {
+				return nil, fmt.Errorf("unexpected query")
+			}
+			after, _ := variables["after"].(string)
+			calls = append(calls, "active:"+after)
+			switch after {
+			case "":
+				return []byte(`{"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":true,"endCursor":"page-2"},
+					"nodes":[{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}}]
+				}}}}`), nil
+			case "page-2":
+				return []byte(`{"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":true,"endCursor":"page-3"},
+					"nodes":[
+						{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}}
+					]
+				}}}}`), nil
+			default:
+				return nil, fmt.Errorf("unexpected cursor %q", after)
+			}
+		}}
+
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
+		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
+		assert.Equal(t, []string{"active:", "active:page-2"}, calls)
+		require.Len(t, reports, 1)
+		require.Len(t, reports[0].Vulnerabilities, 2)
+		assert.Equal(t, "TEST-1", reports[0].Vulnerabilities[0].ID)
+		assert.Equal(t, "TEST-2", reports[0].Vulnerabilities[1].ID)
+	})
+
+	t.Run("duplicate vulnerability id on partial error page keeps unique findings", func(t *testing.T) {
+		var calls []string
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
+			if query == gitLabActiveVulnerabilityQuery {
+				calls = append(calls, "active")
+				return []byte(activeEmpty), nil
+			}
+			if query != gitLabFallbackVulnerabilityQuery {
+				return nil, fmt.Errorf("unexpected query")
+			}
+			after, _ := variables["after"].(string)
+			calls = append(calls, "fallback:"+after)
+			switch after {
+			case "":
+				return []byte(`{"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":true,"endCursor":"page-2"},
+					"nodes":[{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}}]
+				}}}}`), nil
+			case "page-2":
+				return []byte(`{"errors":[{"message":"partial fallback error"}],"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":true,"endCursor":"page-3"},
+					"nodes":[
+						{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}}
+					]
+				}}}}`), nil
+			default:
+				return nil, fmt.Errorf("unexpected cursor %q", after)
+			}
+		}}
+
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
+		require.ErrorContains(t, err, "partial fallback error")
+		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
+		require.ErrorContains(t, err, "unstable")
+		assert.Equal(t, []string{"active", "fallback:", "fallback:page-2"}, calls)
+		require.Len(t, reports, 1)
+		require.Len(t, reports[0].Vulnerabilities, 2)
+		assert.Equal(t, "TEST-1", reports[0].Vulnerabilities[0].ID)
+		assert.Equal(t, "TEST-2", reports[0].Vulnerabilities[1].ID)
+	})
+
+	t.Run("no evidence leaves status unset", func(t *testing.T) {
+		var calls []string
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, _ map[string]interface{}) ([]byte, error) {
+			switch query {
+			case gitLabActiveVulnerabilityQuery:
+				calls = append(calls, "active")
+				return []byte(activeEmpty), nil
+			case gitLabFallbackVulnerabilityQuery:
+				calls = append(calls, "fallback")
+				return []byte(fallbackEmpty), nil
+			default:
+				return nil, fmt.Errorf("unexpected query")
+			}
+		}}
+
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
+		require.NoError(t, err)
+		assert.Equal(t, []string{"active", "fallback"}, calls)
+		require.Len(t, reports, 1)
+		assert.Empty(t, reports[0].Status)
+		assert.Empty(t, reports[0].Vulnerabilities)
+	})
 }

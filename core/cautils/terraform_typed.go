@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,6 +28,8 @@ var typedResourceGVK = map[string]struct{ apiVersion, kind string }{
 	"kubernetes_daemonset":                  {"apps/v1", "DaemonSet"},
 	"kubernetes_daemon_set":                 {"apps/v1", "DaemonSet"},
 	"kubernetes_daemon_set_v1":              {"apps/v1", "DaemonSet"},
+	"kubernetes_replication_controller":     {"v1", "ReplicationController"},
+	"kubernetes_replication_controller_v1":  {"v1", "ReplicationController"},
 	"kubernetes_pod":                        {"v1", "Pod"},
 	"kubernetes_pod_v1":                     {"v1", "Pod"},
 	"kubernetes_service":                    {"v1", "Service"},
@@ -272,6 +276,12 @@ func attributeNameFor(name string) string {
 		return "targetWWNs"
 	case "timezone":
 		return "timeZone"
+	case "run_as_username":
+		// windows_options in a pod security_context.
+		return "runAsUserName"
+	case "endpoints_name":
+		// glusterfs volume source.
+		return "endpoints"
 	}
 	if name == "storage_provisioner" {
 		return "provisioner"
@@ -473,6 +483,45 @@ func isPodAffinityRequiredBlock(path, blockType string) bool {
 	return strings.HasSuffix(path, ".pod_affinity") || strings.HasSuffix(path, ".pod_anti_affinity")
 }
 
+// projectedSourceBlocks are the blocks a projected volume's sources block can
+// hold, in the order the provider expands them.
+var projectedSourceBlocks = []string{"secret", "config_map", "downward_api", "service_account_token"}
+
+// isProjectedSourcesBlock reports whether blockType is the sources block of a
+// projected volume.
+func isProjectedSourcesBlock(path, blockType string) bool {
+	return blockType == "sources" && strings.HasSuffix(path, ".projected")
+}
+
+// projectedSources converts the sources blocks of a projected volume. One
+// sources block can hold several secret, config_map, downward_api and
+// service_account_token blocks, but a VolumeProjection holds a single source,
+// so the provider sends each of them as its own entry of sources. A block type
+// the provider doesn't have yet, such as cluster_trust_bundle, is kept the same
+// way after them rather than left out of the scan.
+func (c *terraformBodyConverter) projectedSources(blocks []terraformBlock, path string, node *terraformSourceNode) []interface{} {
+	sources := []interface{}{}
+	for _, b := range blocks {
+		byType := map[string][]terraformBlock{}
+		var otherTypes []string
+		for _, source := range c.blocks(b.Body, b.evalCtx, path, b.generated) {
+			if _, seen := byType[source.Type]; !seen && !slices.Contains(projectedSourceBlocks, source.Type) {
+				otherTypes = append(otherTypes, source.Type)
+			}
+			byType[source.Type] = append(byType[source.Type], source)
+		}
+		for _, blockType := range slices.Concat(projectedSourceBlocks, otherTypes) {
+			field := fieldNameFor(blockType)
+			for _, source := range byType[blockType] {
+				item := node.item(source.TypeRange)
+				value := c.bodyToMap(source.Body, source.evalCtx, path+"."+blockType, false, source.generated, item.field(field, source.TypeRange))
+				sources = append(sources, map[string]interface{}{field: value})
+			}
+		}
+	}
+	return sources
+}
+
 func isNestedHPAMetricBlock(path, blockType string) bool {
 	if blockType != "metric" {
 		return false
@@ -540,6 +589,103 @@ func isJobTTLField(path, name string) bool {
 		return false
 	}
 	return strings.HasPrefix(path, "kubernetes_job") || strings.HasPrefix(path, "kubernetes_cron_job")
+}
+
+// isReplicasField reports whether name is replicas in a Deployment or
+// StatefulSet spec. The provider declares it as a string, so that 0 can be
+// told apart from unset, and parses it with strconv.ParseInt; "" leaves it
+// unset.
+func isReplicasField(path, name string) bool {
+	if name != "replicas" || !strings.HasSuffix(path, ".spec") || strings.Count(path, ".") != 2 {
+		return false
+	}
+	return strings.HasPrefix(path, "kubernetes_deployment") || strings.HasPrefix(path, "kubernetes_stateful_set")
+}
+
+// ReplicationController uses a provider integer, so an empty string does
+// not have the unset semantics of Deployment and StatefulSet replicas.
+func isReplicationControllerReplicas(path, name string) bool {
+	if name != "replicas" || !strings.HasSuffix(path, ".spec") || strings.Count(path, ".") != 2 {
+		return false
+	}
+	resourceType, _, _ := strings.Cut(path, ".")
+	return resourceType == "kubernetes_replication_controller" || resourceType == "kubernetes_replication_controller_v1"
+}
+
+var replicaDecimal = regexp.MustCompile(`^([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$`)
+
+// replicationControllerReplicaCount checks the decimal digits directly. A
+// fixed-precision conversion can round a long fraction to a whole number.
+func replicationControllerReplicaCount(s string) any {
+	parts := replicaDecimal.FindStringSubmatch(s)
+	if parts == nil || (parts[2] == "" && parts[3] == "") {
+		return s
+	}
+	var exponent int64
+	if parts[4] != "" {
+		var err error
+		exponent, err = strconv.ParseInt(parts[4], 10, 32)
+		if err != nil {
+			return s
+		}
+	}
+
+	digits := strings.TrimLeft(parts[2]+parts[3], "0")
+	if digits == "" {
+		return json.Number("0")
+	}
+	// Shift the decimal point by the exponent, accounting for any trailing
+	// zeros. An int32 needs at most ten digits, even for a huge exponent.
+	significant := strings.TrimRight(digits, "0")
+	zeros := exponent - int64(len(parts[3])) + int64(len(digits)-len(significant))
+	if zeros < 0 || int64(len(significant))+zeros > 10 {
+		return s
+	}
+	n, err := strconv.ParseInt(parts[1]+significant+strings.Repeat("0", int(zeros)), 10, 32)
+	if err != nil {
+		return s
+	}
+	return json.Number(strconv.FormatInt(n, 10))
+}
+
+// isRollingUpdateIntOrStringField reports whether name is max_surge or
+// max_unavailable in the rolling_update block of a Deployment or DaemonSet
+// strategy. The provider declares them as strings and converts them with
+// intstr.Parse, so "1" is the number 1 and "25%" stays a string.
+func isRollingUpdateIntOrStringField(path, name string) bool {
+	if name != "max_surge" && name != "max_unavailable" {
+		return false
+	}
+	return strings.HasSuffix(path, ".spec.strategy.rolling_update")
+}
+
+// isTolerationSecondsField reports whether name is toleration_seconds in a
+// pod toleration. The provider declares it as a string and parses it with
+// strconv.ParseInt; "" leaves it unset.
+func isTolerationSecondsField(path, name string) bool {
+	return name == "toleration_seconds" && (strings.HasSuffix(path, ".toleration") || path == "toleration")
+}
+
+// isEmptyUnsetField covers the string-typed numeric fields whose empty value
+// the provider treats as unset.
+func isEmptyUnsetField(path, name string) bool {
+	return isSecurityContextIDField(path, name) || isReplicasField(path, name) || isTolerationSecondsField(path, name)
+}
+
+// providerIntBits reports the bit size of the integer the provider parses
+// replicas, the rolling update limits and toleration seconds into. It parses
+// replicas and toleration seconds with strconv.ParseInt and the rolling update
+// limits with intstr.Parse, which holds an int32; both accept a leading sign,
+// so "+3" is 3 and "-1" is -1, and anything else, such as "25%", is not a
+// number.
+func providerIntBits(path, name string) (int, bool) {
+	switch {
+	case isReplicasField(path, name), isRollingUpdateIntOrStringField(path, name):
+		return 32, true
+	case isTolerationSecondsField(path, name):
+		return 64, true
+	}
+	return 0, false
 }
 
 // isStringTypedNumberField covers the provider's string-typed fields that hold
@@ -631,15 +777,26 @@ func terraformBoolString(s string) (bool, bool) {
 }
 
 func attributeValueFor(path, name string, val interface{}) interface{} {
-	// The provider keeps the security context IDs in strings so that "" can
-	// leave them unset: it sets runAsUser, runAsGroup and fsGroup only from a
-	// non-empty value.
-	if s, ok := val.(string); ok && s == "" && isSecurityContextIDField(path, name) {
+	// The provider keeps the security context IDs, replicas and toleration
+	// seconds in strings so that "" can leave them unset: it sets them only
+	// from a non-empty value.
+	if s, ok := val.(string); ok && s == "" && isEmptyUnsetField(path, name) {
 		return nil
 	}
 	if s, ok := val.(string); ok && isVolumeFileModeField(path, name) {
 		if mode, err := strconv.ParseInt(s, 8, 32); err == nil {
 			return json.Number(strconv.FormatInt(mode, 10))
+		}
+	}
+	if s, ok := val.(string); ok {
+		if isReplicationControllerReplicas(path, name) {
+			return replicationControllerReplicaCount(s)
+		}
+		if bits, ok := providerIntBits(path, name); ok {
+			if n, err := strconv.ParseInt(s, 10, bits); err == nil {
+				return json.Number(strconv.FormatInt(n, 10))
+			}
+			return val
 		}
 	}
 	if s, ok := val.(string); ok && (isConvertiblePortField(path, name) || isStringTypedNumberField(path, name) || isPDBIntOrStringField(path, name) || isEndpointSlicePortField(path, name)) && isDigitOnly(s) {
@@ -768,6 +925,10 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			field, isRepeatable = "port", false
 		}
 		child := parent.field(field, blocks[0].TypeRange)
+		if isProjectedSourcesBlock(path, blockType) {
+			out[field] = c.projectedSources(blocks, path+"."+blockType, child)
+			continue
+		}
 		if isRepeatable {
 			var arr []interface{}
 			for _, b := range blocks {
@@ -974,7 +1135,7 @@ func podSpecBlockPath(kind string) string {
 	switch kind {
 	case "Pod":
 		return "spec"
-	case "Deployment", "StatefulSet", "DaemonSet", "Job":
+	case "Deployment", "StatefulSet", "DaemonSet", "ReplicationController", "Job":
 		return "spec.template.spec"
 	case "CronJob":
 		return "spec.job_template.spec.template.spec"

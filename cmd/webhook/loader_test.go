@@ -545,6 +545,66 @@ func TestAnalyzeLocalInputs_EmptyListWithNullItems(t *testing.T) {
 	})
 }
 
+func TestAnalyzeLocalInputs_SymlinkParentTraversal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves \"..\" lexically before following symlinks")
+	}
+
+	t.Run("file and webhook directory resolved through symlink followed by ..", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		childDir := filepath.Join(realDir, "child")
+		whDir := filepath.Join(realDir, "webhooks")
+		workDir := filepath.Join(root, "work")
+		require.NoError(t, os.MkdirAll(childDir, 0o755))
+		require.NoError(t, os.MkdirAll(whDir, 0o755))
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+
+		require.NoError(t, os.WriteFile(filepath.Join(realDir, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: real-web\n  namespace: default\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(workDir, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: decoy-web\n  namespace: default\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(whDir, "wh.yaml"), []byte(sampleValidatingWebhook), 0o600))
+
+		linkPath := filepath.Join(workDir, "link")
+		if err := os.Symlink(childDir, linkPath); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		podViaLink := linkPath + "/../pod.yaml"
+		whDirViaLink := linkPath + "/../webhooks"
+		rep, files, err := analyzeLocalInputs(nil, []string{podViaLink}, []string{whDirViaLink})
+		require.NoError(t, err)
+		assert.Len(t, files, 2)
+		require.Len(t, rep.Analysis.Workloads, 1)
+		assert.Equal(t, "real-web", rep.Analysis.Workloads[0].Name)
+		assert.Equal(t, 1, rep.Analysis.ValidatingConfigurations)
+	})
+
+	t.Run("deduplicates symlink/.. alias against direct manifest path", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		childDir := filepath.Join(realDir, "child")
+		workDir := filepath.Join(root, "work")
+		require.NoError(t, os.MkdirAll(childDir, 0o755))
+		require.NoError(t, os.MkdirAll(workDir, 0o755))
+
+		realPod := filepath.Join(realDir, "pod.yaml")
+		require.NoError(t, os.WriteFile(realPod, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: real-web\n  namespace: default\n"), 0o600))
+		whFile := filepath.Join(root, "wh.yaml")
+		require.NoError(t, os.WriteFile(whFile, []byte(sampleValidatingWebhook), 0o600))
+
+		linkPath := filepath.Join(workDir, "link")
+		if err := os.Symlink(childDir, linkPath); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		rep, files, err := analyzeLocalInputs(nil, []string{realPod, linkPath + "/../pod.yaml"}, []string{whFile})
+		require.NoError(t, err)
+		assert.Len(t, files, 2)
+		require.Len(t, rep.Analysis.Workloads, 1)
+		assert.Equal(t, "real-web", rep.Analysis.Workloads[0].Name)
+	})
+}
+
 func jsonStream(objects int) string {
 	var b strings.Builder
 	for i := 0; i < objects; i++ {

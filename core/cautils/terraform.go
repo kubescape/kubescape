@@ -4,11 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strings"
-	"syscall"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -16,6 +13,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/zclconf/go-cty/cty"
@@ -34,71 +32,11 @@ var (
 	ErrTerraformFileTooLarge = errors.New("terraform file exceeds maximum size limit")
 )
 
-// openTerraformFile opens path for reading and rejects anything but a regular file.
-// A pre-open stat check prevents opening device nodes (e.g. tape or character devices).
-// O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
-// validation ensures a path swapped after stat cannot slip past.
-func openTerraformFile(path string) (*os.File, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, os.ErrNotExist
-	}
-	cleaned := filepath.Clean(path)
-	statInfo, err := os.Stat(cleaned)
-	if err != nil {
-		return nil, err
-	}
-	if statInfo.IsDir() {
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrTerraformFileNotRegular)
-	}
-	if !statInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %q", ErrTerraformFileNotRegular, path)
-	}
-
-	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, err
-	}
-	if info.IsDir() {
-		file.Close()
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrTerraformFileNotRegular)
-	}
-	if !info.Mode().IsRegular() {
-		file.Close()
-		return nil, fmt.Errorf("%w: %q", ErrTerraformFileNotRegular, path)
-	}
-	return file, nil
-}
-
 // readTerraformFile returns the contents of the Terraform file at path, reading at most
 // getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
 // DefaultMaxFileSize) so that reading remains bounded.
 func readTerraformFile(path string) ([]byte, error) {
-	file, err := openTerraformFile(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	limit := getMaxFileSize()
-
-	info, err := file.Stat()
-	if err == nil && info.Size() > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrTerraformFileTooLarge, path, limit)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrTerraformFileTooLarge, path, limit)
-	}
-	return data, nil
+	return filesizelimit.ReadBoundedFile(path, ErrTerraformFileNotRegular, ErrTerraformFileTooLarge)
 }
 
 func isTerraformDirectory(path string) bool {
@@ -134,6 +72,9 @@ type TerraformDirectory struct {
 	// moduleCalls are the module blocks with a local source found by the
 	// last GetWorkloads call.
 	moduleCalls []terraformModuleCall
+	// outsideFiles are the files the last GetWorkloads call left out because
+	// they lead out of workspaceDir.
+	outsideFiles []string
 	// indexOffsets continue the workload index of each file across renders
 	// of the same module, so every call keeps its own workload paths.
 	indexOffsets map[string]int
@@ -155,6 +96,7 @@ func NewTerraformDirectory(path string, workspaceOpt ...string) *TerraformDirect
 func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadinterface.IMetadata, []error) {
 	td.sourceLocations = make(map[string]SourceLocation)
 	td.moduleCalls = nil
+	td.outsideFiles = nil
 	path = filepath.Clean(path)
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -176,6 +118,7 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 		f := filepath.Join(path, entry.Name())
 		if td.workspaceDir != "" && !pathcontainment.IsPathContained(td.workspaceDir, f) {
 			logger.L().Warning("Skipping Terraform file outside workspace root", helpers.String("path", f), helpers.String("workspace", td.workspaceDir))
+			td.outsideFiles = append(td.outsideFiles, f)
 			continue
 		}
 		// Let the reader report invalid .tf entries, including directories.
@@ -210,7 +153,9 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 	if td.moduleInputs != nil {
 		errs = append(errs, applyTerraformModuleInputs(*td.moduleInputs, declared, varDefaults)...)
 	} else if len(files) > 0 {
-		errs = append(errs, applyTerraformVarFiles(parser, path, td.workspaceDir, declared, varDefaults)...)
+		outsideFiles, varFileErrs := applyTerraformVarFiles(parser, path, td.workspaceDir, declared, varDefaults)
+		td.outsideFiles = append(td.outsideFiles, outsideFiles...)
+		errs = append(errs, varFileErrs...)
 	}
 	locals, localExpressions := resolveLocals(files, varDefaults)
 	evalCtx := newTerraformEvalContext(varDefaults, locals)

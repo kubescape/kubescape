@@ -805,47 +805,45 @@ func assistedRemediationPaths(control *resourcesresults.ResourceAssociatedContro
 	// showSecrets extracts values for all paths including sensitive ones - the
 	// caller explicitly opted in.
 	fixPaths := fixPathsToStringFiltered(control, kind, showSecrets)
-	deletePaths := deletePathsToString(control)
-	if deleteValues {
-		deletePaths = deletePathsWithCurrentValues(control, resource, showSecrets, preserved)
-	}
+	var deletePaths []string
 	var enrichedReview []string
-	switch {
-	case deleteValues:
-		enrichedReview = reviewPathsForEvidence(control, resource, showSecrets, preserved)
-	case showSecrets:
-		enrichedReview = reviewPathsWithCurrentValuesUnredacted(control, resource, preserved)
-	default:
-		enrichedReview = reviewPathsWithCurrentValuesRedacted(control, resource)
+	if deleteValues {
+		var obj map[string]any
+		var normalized bool
+		deletePaths, obj, normalized = evidencePathsForField(control, resource, func(p armotypes.PosturePaths) string { return p.DeletePath }, showSecrets, preserved, obj, normalized)
+		enrichedReview, _, _ = evidencePathsForField(control, resource, func(p armotypes.PosturePaths) string { return p.ReviewPath }, showSecrets, preserved, obj, normalized)
+	} else {
+		deletePaths = deletePathsToString(control)
+		if showSecrets {
+			enrichedReview = reviewPathsWithCurrentValuesUnredacted(control, resource, preserved)
+		} else {
+			enrichedReview = reviewPathsWithCurrentValuesRedacted(control, resource)
+		}
 	}
 	paths := append(fixPaths, append(deletePaths, enrichedReview...)...)
 	return deduplicatePaths(paths)
 }
 
-// deletePathsWithCurrentValues is deletePathsToString with " (current: <value>)"
-// appended to each delete path that resolves against the resource's object.
-//
-// Redaction follows the rest of the evidence output. A path that is sensitive
-// by name shows redactedValue, but only when it resolves: an absent field has
-// no value to hide, and "[redacted]" on it would claim one. Any other path is
-// read with extractRedactedValueAtPath, so a delete path that selects an
-// object or list (a whole securityContext, say) has its credential-shaped
-// descendants masked rather than printed. A path that does not resolve is
-// marked unresolvedValue (see evidenceSuffix).
-func deletePathsWithCurrentValues(control *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, showSecrets bool, preserved map[string]string) []string {
+// evidencePathsForField extracts the path selected by getPath for each rule in
+// control and appends evidenceSuffix, lazily normalizing resource.GetObject()
+// at most once when a non-empty path is encountered.
+func evidencePathsForField(control *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, getPath func(armotypes.PosturePaths) string, showSecrets bool, preserved map[string]string, obj map[string]any, normalized bool) ([]string, map[string]any, bool) {
 	var paths []string
-	obj := normalizeForPathExtraction(resource.GetObject())
 	kind := resource.GetKind()
 	for j := range control.ResourceAssociatedRules {
 		for k := range control.ResourceAssociatedRules[j].Paths {
-			p := control.ResourceAssociatedRules[j].Paths[k].DeletePath
+			p := getPath(control.ResourceAssociatedRules[j].Paths[k])
 			if p == "" {
 				continue
+			}
+			if !normalized {
+				obj = normalizeForPathExtraction(resource.GetObject())
+				normalized = true
 			}
 			paths = append(paths, p+evidenceSuffix(kind, obj, p, showSecrets, preserved))
 		}
 	}
-	return paths
+	return paths, obj, normalized
 }
 
 // currentValueSuffix returns " (current: <value>)" for path, or "" when the
@@ -901,18 +899,7 @@ func evidenceSuffix(kind string, obj map[string]any, path string, showSecrets bo
 // keep reviewPathsWithCurrentValuesRedacted and its Unredacted twin, which
 // leave such a path bare.
 func reviewPathsForEvidence(control *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, showSecrets bool, preserved map[string]string) []string {
-	var paths []string
-	obj := normalizeForPathExtraction(resource.GetObject())
-	kind := resource.GetKind()
-	for j := range control.ResourceAssociatedRules {
-		for k := range control.ResourceAssociatedRules[j].Paths {
-			p := control.ResourceAssociatedRules[j].Paths[k].ReviewPath
-			if p == "" {
-				continue
-			}
-			paths = append(paths, p+evidenceSuffix(kind, obj, p, showSecrets, preserved))
-		}
-	}
+	paths, _, _ := evidencePathsForField(control, resource, func(p armotypes.PosturePaths) string { return p.ReviewPath }, showSecrets, preserved, nil, false)
 	return paths
 }
 

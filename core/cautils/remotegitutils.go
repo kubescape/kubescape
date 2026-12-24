@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	nethttp "net/http"
 	"os"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +24,7 @@ import (
 	giturl "github.com/kubescape/go-git-url"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 )
 
 const (
@@ -66,6 +70,16 @@ func extractCommitSHA(gitURL giturl.IGitAPI) string {
 	return ""
 }
 
+// GitURLTag returns the tag named by a URL that marks its ref as a tag, such
+// as an Azure DevOps ?version=GT<tag> link, or "" for any other URL. IGitURL
+// has no tag getter, so the parsers that read tags expose it on their own.
+func GitURLTag(gitURL giturl.IGitAPI) string {
+	if tagged, ok := gitURL.(interface{ GetTag() string }); ok {
+		return tagged.GetTag()
+	}
+	return ""
+}
+
 // hashRepoURL returns a hex-encoded SHA-256 digest of the given repository URL.
 func hashRepoURL(repoURL string) string {
 	h := sha256.New()
@@ -73,13 +87,18 @@ func hashRepoURL(repoURL string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// repoBaseKey returns a hash key identifying the repository URL and branch or commit SHA.
+// repoBaseKey returns a hash key identifying the repository URL and branch, tag or commit SHA.
 func repoBaseKey(gitURL giturl.IGitAPI) string {
 	cloneURL := gitURL.GetHttpCloneURL()
 	if commitSHA := extractCommitSHA(gitURL); commitSHA != "" {
 		return hashRepoURL(cloneURL + "\x00" + commitSHA)
 	}
 	if gitURL.GetBranchName() == "" {
+		if tag := GitURLTag(gitURL); tag != "" {
+			// A branch may be named refs/tags/<tag>, and no ref name holds a
+			// NUL, so the extra field keeps tag keys apart from branch keys.
+			return hashRepoURL(cloneURL + "\x00tag\x00" + tag)
+		}
 		return hashRepoURL(cloneURL)
 	}
 	return hashRepoURL(cloneURL + "\x00" + gitURL.GetBranchName())
@@ -281,6 +300,9 @@ func executeClone(ctx context.Context, gitURL giturl.IGitAPI, cloneURL, commitSH
 		}
 		if gitURL.GetBranchName() != "" {
 			cloneOpts.ReferenceName = plumbing.NewBranchReferenceName(gitURL.GetBranchName())
+			cloneOpts.SingleBranch = true
+		} else if tag := GitURLTag(gitURL); tag != "" {
+			cloneOpts.ReferenceName = plumbing.NewTagReferenceName(tag)
 			cloneOpts.SingleBranch = true
 		}
 	}
@@ -556,4 +578,58 @@ func GetClonedPath(path string, depthOpt ...int) string {
 		return ""
 	}
 	return p
+}
+
+// ClonedInputPath returns the local path a cloned repository URL points at:
+// the folder or file the URL names inside the clone, such as web/guestbook for
+// https://github.com/kubernetes/examples/tree/master/web/guestbook, or the
+// clone itself when the URL names no path. It returns "" when the URL was not
+// cloned, and an error when the named path is not in the clone or leads out
+// of it.
+func ClonedInputPath(input string, depthOpt ...int) (string, error) {
+	clonedRepo := GetClonedPath(input, depthOpt...)
+	if clonedRepo == "" {
+		return "", nil
+	}
+	gitURL, err := giturl.NewGitAPI(input)
+	if err != nil {
+		return clonedRepo, nil
+	}
+	subPath := gitURLSubPath(gitURL)
+	if subPath == "" {
+		return clonedRepo, nil
+	}
+	// The input can carry credentials, as user info or in its query. Errors name
+	// the repository by its parsed URL, which has neither.
+	repoURL := gitURL.GetURL().String()
+	// Clean the path first, so that the containment check and the loader see
+	// the same path. Checked as written, link/../.. follows the symlink before
+	// going up, while filepath.Join drops link/.. without looking at it.
+	rel := filepath.Clean(filepath.FromSlash(subPath))
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q in %s: %w", subPath, repoURL, pathcontainment.ErrPathEscapesWorkspace)
+	}
+	if _, err := pathcontainment.ResolveContainedPath(clonedRepo, rel); err != nil {
+		return "", fmt.Errorf("path %q in %s: %w", subPath, repoURL, err)
+	}
+	// The clone's own spelling of its path is kept, since the loader computes
+	// relative paths against it.
+	target := filepath.Join(clonedRepo, rel)
+	if _, err := os.Stat(target); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("path %q is not in the repository %s", subPath, repoURL)
+		}
+		return "", fmt.Errorf("path %q in %s: %w", subPath, repoURL, err)
+	}
+	return target, nil
+}
+
+// gitURLSubPath returns the folder or file a repository URL names, relative to
+// the repository root, or "" when it names the whole repository. A commit link
+// carries its SHA where other links carry a path, so it names no path.
+func gitURLSubPath(gitURL giturl.IGitAPI) string {
+	if gitURL.GetBranchName() == "commit" && isCommitSHA(gitURL.GetPath()) {
+		return ""
+	}
+	return strings.Trim(gitURL.GetPath(), "/")
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/armosec/armoapi-go/apis"
@@ -139,6 +140,10 @@ func TestWaitForOperatorCommands_ReportsError(t *testing.T) {
 }
 
 func TestWaitForOperatorCommands_Timeout(t *testing.T) {
+	synctest.Test(t, testWaitForOperatorCommandsTimeout)
+}
+
+func testWaitForOperatorCommandsTimeout(t *testing.T) {
 	dyn := newFakeOperatorCommandClient(t)
 	names, err := CreateOperatorCommands(context.Background(), dyn, "kubescape",
 		apis.Commands{Commands: []apis.Command{{CommandName: apis.TypeRunKubescape}}})
@@ -152,6 +157,10 @@ func TestWaitForOperatorCommands_Timeout(t *testing.T) {
 }
 
 func TestWaitForOperatorCommands_TimeoutAfterStarted(t *testing.T) {
+	synctest.Test(t, testWaitForOperatorCommandsTimeoutAfterStarted)
+}
+
+func testWaitForOperatorCommandsTimeoutAfterStarted(t *testing.T) {
 	dyn := newFakeOperatorCommandClient(t)
 	names, err := CreateOperatorCommands(context.Background(), dyn, "kubescape",
 		apis.Commands{Commands: []apis.Command{{CommandName: apis.TypeRunKubescape}}})
@@ -173,6 +182,10 @@ func shortPollInterval(t *testing.T) {
 }
 
 func TestWaitForOperatorCommands_PendingThenCompleted(t *testing.T) {
+	synctest.Test(t, testWaitForOperatorCommandsPendingThenCompleted)
+}
+
+func testWaitForOperatorCommandsPendingThenCompleted(t *testing.T) {
 	shortPollInterval(t)
 	dyn := newFakeOperatorCommandClient(t)
 	names, err := CreateOperatorCommands(context.Background(), dyn, "kubescape",
@@ -206,6 +219,10 @@ func TestWaitForOperatorCommands_NotFoundMidWait(t *testing.T) {
 }
 
 func TestWaitForOperatorCommands_CancelMidWait(t *testing.T) {
+	synctest.Test(t, testWaitForOperatorCommandsCancelMidWait)
+}
+
+func testWaitForOperatorCommandsCancelMidWait(t *testing.T) {
 	shortPollInterval(t)
 	dyn := newFakeOperatorCommandClient(t)
 	names, err := CreateOperatorCommands(context.Background(), dyn, "kubescape",
@@ -223,6 +240,10 @@ func TestWaitForOperatorCommands_CancelMidWait(t *testing.T) {
 }
 
 func TestWaitForOperatorCommands_RetriesTransientGetErrors(t *testing.T) {
+	synctest.Test(t, testWaitForOperatorCommandsRetriesTransientGetErrors)
+}
+
+func testWaitForOperatorCommandsRetriesTransientGetErrors(t *testing.T) {
 	shortPollInterval(t)
 	dyn := newFakeOperatorCommandClient(t)
 	names, err := CreateOperatorCommands(context.Background(), dyn, "kubescape",

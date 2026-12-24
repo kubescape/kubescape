@@ -3,6 +3,9 @@ package resourcehandler
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -102,6 +105,49 @@ func TestCollectResources(t *testing.T) {
 			wantErr:  "kind filter (--include-kinds Sandbox --exclude-kinds Job) left nothing to evaluate",
 		},
 		{
+			name: "names the include-namespaces filter that left nothing to scan",
+			handler: collectResourcesMock{
+				k8sResources: cautils.K8SResources{"apps/v1/deployments": []string{"web"}},
+				allResources: map[string]workloadinterface.IMetadata{"web": testObject("apps/v1", "Deployment", "web", "prod")},
+			},
+			scanInfo: &cautils.ScanInfo{IncludeNamespaces: "prdo"},
+			wantErr:  "no resources found to scan: the namespace filter (--include-namespaces prdo) left nothing to evaluate",
+		},
+		{
+			name: "names the exclude-namespaces filter that left nothing to scan",
+			handler: collectResourcesMock{
+				k8sResources: cautils.K8SResources{"v1/namespaces": []string{"ns"}, "apps/v1/deployments": []string{"web"}},
+				allResources: map[string]workloadinterface.IMetadata{
+					"ns":  testObject("v1", "Namespace", "prod", ""),
+					"web": testObject("apps/v1", "Deployment", "web", "prod"),
+				},
+			},
+			scanInfo: &cautils.ScanInfo{ExcludedNamespaces: "prod"},
+			wantErr:  "no resources found to scan: the namespace filter (--exclude-namespaces prod) left nothing to evaluate",
+		},
+		{
+			name: "keeps a scan whose namespace filter matches a resource",
+			handler: collectResourcesMock{
+				k8sResources: cautils.K8SResources{"apps/v1/deployments": []string{"web", "api"}},
+				allResources: map[string]workloadinterface.IMetadata{
+					"web": testObject("apps/v1", "Deployment", "web", "prod"),
+					"api": testObject("apps/v1", "Deployment", "api", "dev"),
+				},
+			},
+			scanInfo: &cautils.ScanInfo{IncludeNamespaces: "prod"},
+		},
+		{
+			name: "keeps a scan whose cluster-scoped resources the namespace filter cannot exclude",
+			handler: collectResourcesMock{
+				k8sResources: cautils.K8SResources{"rbac.authorization.k8s.io/v1/clusterroles": []string{"role"}, "apps/v1/deployments": []string{"web"}},
+				allResources: map[string]workloadinterface.IMetadata{
+					"role": testObject("rbac.authorization.k8s.io/v1", "ClusterRole", "role", ""),
+					"web":  testObject("apps/v1", "Deployment", "web", "prod"),
+				},
+			},
+			scanInfo: &cautils.ScanInfo{IncludeNamespaces: "prdo"},
+		},
+		{
 			name: "ignores unknown cloud provider",
 			handler: collectResourcesMock{
 				k8sResources:  cautils.K8SResources{"v1/configmaps": []string{"cm-1"}},
@@ -129,6 +175,16 @@ func TestCollectResources(t *testing.T) {
 			err := CollectResources(context.Background(), tt.handler, session, scanInfo)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
+				if strings.Contains(tt.wantErr, "namespace filter") {
+					require.ErrorIs(t, err, ErrNamespaceFilterLeftNothing)
+				} else {
+					require.NotErrorIs(t, err, ErrNamespaceFilterLeftNothing)
+				}
+				if strings.Contains(tt.wantErr, "kind filter") {
+					require.ErrorIs(t, err, ErrKindFilterLeftNothing)
+				} else {
+					require.NotErrorIs(t, err, ErrKindFilterLeftNothing)
+				}
 			} else {
 				require.NoError(t, err)
 			}
@@ -174,4 +230,100 @@ func TestCollectResources_RequestedControlsScope(t *testing.T) {
 		session.Metadata.ContextMetadata.ClusterContextMetadata.ContextName = "arn:aws:eks:us-east-1:123456789012:cluster/production"
 		require.NoError(t, CollectResources(context.Background(), eksHandler, session, &cautils.ScanInfo{}))
 	})
+}
+
+func testObject(apiVersion, kind, name, namespace string) workloadinterface.IMetadata {
+	metadata := map[string]any{"name": name}
+	if namespace != "" {
+		metadata["namespace"] = namespace
+	}
+	return workloadinterface.NewWorkloadObj(map[string]any{"apiVersion": apiVersion, "kind": kind, "metadata": metadata})
+}
+
+// A file scan applies the namespace filters only while evaluating, so a filter
+// that matches no manifest must be rejected here, as on the eager path, instead
+// of reporting every control as passed.
+func TestFileResourceHandlerStreamRejectsNamespaceFilterThatLeavesNothing(t *testing.T) {
+	manifestPath := filepath.Join(t.TempDir(), "pod.yaml")
+	require.NoError(t, os.WriteFile(manifestPath, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: prod\nspec:\n  containers:\n  - name: web\n    image: nginx:1.27\n"), 0o600))
+
+	for _, tc := range []struct {
+		name, include string
+		wantErr       bool
+	}{
+		{name: "no namespace matches", include: "prdo", wantErr: true},
+		{name: "namespace matches", include: "prod"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{manifestPath}, IncludeNamespaces: tc.include}
+			framework := *mockFramework("test-framework", []reporthandling.Control{
+				mockControl("test-control", []reporthandling.PolicyRule{
+					mockRule("test-rule", []reporthandling.RuleMatchObjects{{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}}}, ""),
+				}),
+			})
+			session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, scanInfo, nil)
+			batchChan, errChan, _, err := NewFileResourceHandler().StreamResourcesBatches(context.Background(), session, scanInfo)
+			batches, streamErrs := drainFileResourceStream(batchChan, errChan, err)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "the namespace filter (--include-namespaces prdo) left nothing to evaluate")
+				require.ErrorIs(t, err, ErrNamespaceFilterLeftNothing)
+				assert.Empty(t, batches)
+				return
+			}
+			require.Empty(t, streamErrs)
+			require.Len(t, batches, 1)
+			assert.Len(t, batches[0].AllResources, 1)
+		})
+	}
+}
+
+// A streamed file scan must reject an input that leaves nothing to scan, as the
+// eager path does, instead of reporting every control as passed.
+func TestFileResourceHandlerStreamRejectsEmptyScan(t *testing.T) {
+	const pod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: prod\nspec:\n  containers:\n  - name: web\n    image: nginx:1.27\n"
+	const configMap = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: config\n  namespace: prod\n"
+
+	for _, tc := range []struct {
+		name, manifest string
+		include        string
+		exclude        string
+		wantErr        string
+	}{
+		{name: "no included kind matches", manifest: pod, include: "Service", wantErr: "no resources found to scan: the kind filter (--include-kinds Service) left nothing to evaluate"},
+		{name: "every kind is excluded", manifest: pod, exclude: "Pod", wantErr: "no resources found to scan: the kind filter (--exclude-kinds Pod) left nothing to evaluate"},
+		{name: "no resource a control reads", manifest: configMap, wantErr: "no resources found to scan"},
+		{name: "included kind matches", manifest: pod, include: "Pod"},
+		{name: "no filter", manifest: pod},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifestPath := filepath.Join(t.TempDir(), "manifest.yaml")
+			require.NoError(t, os.WriteFile(manifestPath, []byte(tc.manifest), 0o600))
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{manifestPath}, IncludeKinds: tc.include, ExcludeKinds: tc.exclude}
+			newSession := func() *cautils.OPASessionObj {
+				framework := *mockFramework("test-framework", []reporthandling.Control{
+					mockControl("test-control", []reporthandling.PolicyRule{
+						mockRule("test-rule", []reporthandling.RuleMatchObjects{{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}}}, ""),
+					}),
+				})
+				return cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, scanInfo, nil)
+			}
+
+			eagerErr := CollectResources(context.Background(), NewFileResourceHandler(), newSession(), scanInfo)
+			batchChan, errChan, _, err := NewFileResourceHandler().StreamResourcesBatches(context.Background(), newSession(), scanInfo)
+			batches, streamErrs := drainFileResourceStream(batchChan, errChan, err)
+
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				require.EqualError(t, eagerErr, tc.wantErr, "both paths reject the same input")
+				assert.Equal(t, tc.include+tc.exclude != "", errors.Is(err, ErrKindFilterLeftNothing))
+				assert.Equal(t, tc.include+tc.exclude == "", errors.Is(err, ErrNoScanTargets))
+				assert.Empty(t, batches)
+				return
+			}
+			require.NoError(t, eagerErr)
+			require.Empty(t, streamErrs)
+			require.Len(t, batches, 1)
+			assert.Len(t, batches[0].AllResources, 1)
+		})
+	}
 }

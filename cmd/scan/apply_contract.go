@@ -125,7 +125,7 @@ func normalizedView(view string) string {
 // valid runner values, but must not replace malformed values before the normal
 // scan validation gets a chance to reject them.
 func validateExplicitRunnerGateFloors(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error {
-	if commandFlagChanged(cmd, "severity-threshold") && scanInfo.FailThresholdSeverity != "" {
+	if commandFlagChanged(cmd, "severity-threshold") {
 		if err := shared.ValidateSeverity(scanInfo.FailThresholdSeverity); err != nil {
 			return err
 		}

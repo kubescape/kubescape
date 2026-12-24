@@ -60,6 +60,22 @@ kubescape mcpserver --workspace /path/to/project
 
 When workspace containment is enabled, local scanning tools (`scan_local_iac`, `scan_local_iac_controls`, and `scan_workload` with `path`) validate that all scanned files and targets remain within the workspace boundary. Any attempt to traverse out of the workspace via parent directory references (`../`) or escaping symlinks is immediately rejected with an `INVALID_ARGUMENT` error. If omitted, the server operates in unconstrained mode and logs a warning on startup.
 
+### Windows workspace paths when upgrading
+
+A workspace path that starts with a single slash or backslash and has no drive
+letter is relative to the root of the process's current drive, not its current
+directory. An older version could select a different directory for this
+spelling. The MCP server warns at startup if it sees this setting.
+
+Before upgrading, check which directory you intend to allow. Update
+`--workspace` or `KUBESCAPE_WORKSPACE_DIR` to that directory's
+drive-qualified absolute path, then restart the server. For example, in
+PowerShell:
+
+```powershell
+kubescape mcpserver --workspace 'C:\Projects\my-app'
+```
+
 To serve clients over HTTP instead, use the SSE transport. It listens on `127.0.0.1` only, on port 8080 unless `--port` says otherwise, and answers `403` to a request whose `Origin` header names another site. Clients that send no `Origin`, such as CLIs, are unaffected:
 
 ```bash
@@ -168,6 +184,7 @@ A workload's filtered report (`list_vulnerability_manifests` with `level: worklo
 | `include_details` | boolean | No | Add `description`, `cvss`, `urls`, `advisories` and `data_source` to each entry (default: `false`) |
 | `limit` | number | No | Entries per page, 1–500 (default: `100`) |
 | `offset` | number | No | Entries to skip; pass the previous `next_offset` (default: `0`) |
+| `object_version` | string | No | The `object_version` from a previous page. If the manifest changed since, for example after a rescan, the tool returns `OBJECT_CHANGED` instead of mixing versions; to restart, call again with `offset: 0` and omit `object_version`, then use the `object_version` returned by the new first page |
 
 **Example Response:**
 ```json
@@ -201,7 +218,7 @@ Successful responses include the shared [vulnerability summary](#vulnerability-s
 
 #### `list_vulnerability_matches_for_cve`
 
-Get detailed information about a specific CVE in a manifest, including affected packages and fix information.
+Get detailed information about a specific CVE in a manifest, including affected packages and fix information. Results come in pages, ordered by package (name, version, type, PURL) and then by vulnerability namespace and data source. The response includes `cve_id`, `total`, `returned`, `truncated`, `matches`, `next_offset` when more matches remain, and `object_version`.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -209,6 +226,9 @@ Get detailed information about a specific CVE in a manifest, including affected 
 | `namespace` | string | No | Namespace of the manifest (default: `"kubescape"`) |
 | `manifest_name` | string | Yes | Name of the manifest |
 | `cve_id` | string | Yes | CVE identifier (e.g., `"CVE-2023-12345"`) |
+| `limit` | number | No | Matches per page, 1–100 (default: `20`) |
+| `offset` | number | No | Matches to skip; pass the previous `next_offset` (default: `0`) |
+| `object_version` | string | No | The `object_version` from a previous page. If the manifest changed since, for example after a rescan, the tool returns `OBJECT_CHANGED` instead of mixing versions; to restart, call again with `offset: 0` and omit `object_version`, then use the `object_version` returned by the new first page |
 
 #### `analyze_vulnerability_exposure`
 
@@ -222,14 +242,23 @@ StatefulSets with at least one CVE meeting `min_severity` use the labels of live
 
 If no owned nonterminal Pods are present, analysis uses the pod template and generated identity labels. When NetworkPolicy exposure depends on Pod index generation, it reports the widest result with an uncertainty warning. Fallback external exposure keeps the union of paths with and without index generation and warns if those path sets differ. Observed Pod labels determine Service matches directly, without an index-generation warning.
 
+Results come in pages and carry `total`, `returned`, `truncated`, and `findings`; when `truncated` is `true`, `next_offset` is included for the next page. With `include_details`, each finding includes the CVE `description` when it is non-empty.
+
+Each new analysis recomputes findings from workloads, vulnerability reports, and exposure resources such as Services and NetworkPolicies. Pages do not share a snapshot. Changes between pages can cause a finding to appear twice or be skipped. Identical concurrent requests share one analysis. Because the server matches requests by `offset` as well as the other arguments, even a later page can reuse data read before a change.
+
+Check warnings on every page for incomplete reads, such as unresolved workloads or missing reports. If reads are incomplete, resolve the failures before retrying. If resources changed or reads were incomplete, wait for the resources to stabilize. At every offset you may request, wait for all matching requests that started before stabilization to finish. Then restart at `offset: 0`. Keep the resources stable and use the same filters throughout.
+
 **Parameters:**
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Restrict to one namespace (default: cluster-wide) |
 | `min_severity` | string | No | Minimum severity: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `limit` | number | No | Findings per page, 1–500 (default: `100`) |
+| `offset` | number | No | Findings to skip; pass the previous `next_offset` (default: `0`) |
+| `include_details` | boolean | No | Add the CVE `description` to each finding (default: `false`) |
 | `include_identity` | boolean | No | Add the `identity` section described below (default `false`) |
 
-When `include_identity` is omitted, `null`, or `false`, the response is exactly what it was before the option existed: `findings` and, if there are any, `warnings`. A value that is not a boolean returns an `INVALID_ARGUMENT` error.
+When `include_identity` is omitted, `null`, or `false`, no identity keys are added: the response keeps its findings, paging fields, and warnings. A value that is not a boolean returns an `INVALID_ARGUMENT` error.
 
 ##### Identity context (`include_identity: true`)
 
@@ -421,6 +450,26 @@ Exposure is `unknown`, with a `reason`, when a source of external exposure could
 | `top_findings` | number | No | Findings to list per workload, 0 to 20 (default 3). The `findings` counts always cover every finding. |
 
 When the ranking has more workloads than `limit`, `truncated` is `true` and `narrow_with` gives the number of workloads per namespace, so a client can ask about one namespace instead of raising `limit`.
+
+**From the command line:** `kubescape prioritize` gives the same answer as this tool, as a table or as JSON, without an MCP client. It reads the same stored reports, so it needs the same access to the cluster, and it never starts a scan.
+
+```sh
+kubescape prioritize --namespace shop --min-severity Critical --loaded-only --fixable-only
+kubescape prioritize --exposure external,open --format json
+```
+
+| Flag | Tool parameter |
+|------|----------------|
+| `--namespace`, `-n` | `namespace` |
+| `--min-severity` | `min_severity` |
+| `--exposure` | `exposure` (comma-separated) |
+| `--loaded-only` | `loaded_only` |
+| `--fixable-only` | `fixable_only` |
+| `--limit` | `limit` |
+| `--top-findings` | `top_findings` |
+| `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
+
+The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Warnings go to standard error, so the table or JSON on standard output can be piped.
 
 **Example response (shortened):**
 ```json
@@ -1338,6 +1387,8 @@ The search has two stopping points, so the result is not always a full list:
 
 - It stops as soon as it confirms cluster-admin-equivalent power (`"cluster_admin_equivalent": true`); `reached` then lists only what was found up to that point.
 - It stops after 20,000 steps. The response then has a `truncated` field, and `"cluster_admin_equivalent": false` is not conclusive.
+
+A path can also depend on creating a binding under a specific name. If that name cannot be confirmed as available, because another step needs it or some bindings could not be read, the step is listed in `unbounded_findings` with `permissions_unconfirmed`. When cluster-admin could be reached if the name were available, the response has an `undecided` field, and `"cluster_admin_equivalent": false` is not conclusive.
 
 It also records one path to each identity it reaches: the first one it finds. Other routes to the same identity are not listed. For example, if Alice can impersonate Charlie both directly and through Bob, only one of these routes is shown, and removing it can leave the other one open.
 

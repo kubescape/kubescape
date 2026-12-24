@@ -213,6 +213,22 @@ func TestResolveResourceSource_Cluster(t *testing.T) {
 		assert.Contains(t, src.skipReason, "redact container environment variables")
 	})
 
+	t.Run("a workload whose only configuration was envFrom is skipped", func(t *testing.T) {
+		// The scan removes envFrom and, with no env on the container, nothing
+		// else shows it was there. It leaves one entry with only the
+		// placeholder prefix, so the fix is declined instead of a manifest that
+		// drops the live envFrom when applied over a client-side apply.
+		res := clusterResource("Deployment", "envfrom-only")
+		containers := res.Object.(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+		containers[0].(map[string]any)["envFrom"] = []any{
+			map[string]any{"prefix": "XXXXXX"},
+		}
+
+		src := h.resolveResourceSource(context.Background(), res)
+		assert.False(t, src.inMemory)
+		assert.Contains(t, src.skipReason, "redact container environment variables")
+	})
+
 	t.Run("a Secret is skipped", func(t *testing.T) {
 		res := &reporthandling.Resource{
 			ResourceID: "/v1/default/Secret/creds",

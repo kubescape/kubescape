@@ -185,7 +185,7 @@ resource "kubernetes_manifest" "web" {
 }
 
 resource "kubernetes_manifest" "decoded" {
-  manifest = yamldecode("{apiVersion: v1, kind: Pod, metadata: {name: decoded}}")
+  manifest = yamldecode(file("${path.module}/pod.yaml"))
 }
 
 resource "kubernetes_manifest" "custom_image" {

@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/hostsensorutils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -477,6 +478,73 @@ func TestGetUIPrinterAttackScenarioFormattedStdoutIsSilent(t *testing.T) {
 	assert.Equal(t, "*printer.AttackScenarioPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String())
 }
 
+func TestGetUIPrinterFormattedStdoutIsSilentAcrossViewsAndScanTypes(t *testing.T) {
+	previousLevel := logger.L().GetLevel()
+	t.Cleanup(func() { logger.L().SetLevel(previousLevel) })
+	logger.L().SetLevel(helpers.InfoLevel.String())
+
+	stdoutOutputs := []string{"", os.Stdout.Name(), "  " + os.Stdout.Name() + "  "}
+	formats := []string{"json", "sarif", "pretty-printer", "yaml"}
+	scanTypes := []cautils.ScanTypes{
+		cautils.ScanTypeCluster,
+		cautils.ScanTypeRepo,
+		cautils.ScanTypeImage,
+	}
+	views := []string{
+		"",
+		string(cautils.ResourceViewType),
+		string(cautils.ControlViewType),
+		string(cautils.AttackScenarioViewType),
+	}
+
+	for _, scanType := range scanTypes {
+		for _, view := range views {
+			for _, format := range formats {
+				for _, output := range stdoutOutputs {
+					scanInfo := &cautils.ScanInfo{
+						View:   view,
+						Format: format,
+						Output: output,
+					}
+					scanInfo.SetScanType(scanType)
+					assert.Equal(
+						t,
+						"*printer.SilentPrinter",
+						reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String(),
+						"expected SilentPrinter for scanType=%q view=%q format=%q output=%q",
+						scanType, view, format, output,
+					)
+				}
+			}
+		}
+	}
+
+	fileOutput := filepath.Join(t.TempDir(), "report.json")
+	for _, nonFileSink := range []string{fileOutput, "   "} {
+		for _, view := range []string{"", string(cautils.ResourceViewType), string(cautils.ControlViewType)} {
+			scanInfo := &cautils.ScanInfo{
+				View:   view,
+				Format: "json",
+				Output: nonFileSink,
+			}
+			assert.Equal(
+				t,
+				"*printer.PrettyPrinter",
+				reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String(),
+				"expected PrettyPrinter for file output %q and view %q",
+				nonFileSink, view,
+			)
+		}
+	}
+
+	unformattedStdout := &cautils.ScanInfo{
+		View:   string(cautils.ResourceViewType),
+		Format: "",
+		Output: os.Stdout.Name(),
+	}
+	assert.Equal(t, "*printer.PrettyPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), unformattedStdout, "test-cluster")).String())
+}
+
 func TestGetSensorHandler(t *testing.T) {
 	t.Parallel()
 
@@ -932,4 +1000,35 @@ func TestClusterConnectionError_CarriesTheReason(t *testing.T) {
 	err := clusterConnectionError()
 	require.ErrorIs(t, err, ErrClusterConnection)
 	assert.Contains(t, err.Error(), loadErr.Error(), "the reason the kubeconfig could not be loaded has to reach the operator")
+}
+
+// --label-selector only filters resources collected from a cluster. A file,
+// directory or repository scan ignores it, so the scan warns instead of
+// silently reporting every resource, as it does for --exclude-path on a
+// cluster scan.
+func TestGetResourceHandlerWarnsLabelSelectorOnFileScan(t *testing.T) {
+	const warning = "--label-selector has no effect on a file, directory or repository scan"
+	cases := []struct {
+		name          string
+		labelSelector string
+		wantWarning   bool
+	}{
+		{name: "label selector", labelSelector: "app=web", wantWarning: true},
+		{name: "no label selector", labelSelector: "", wantWarning: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			readLog := captureLoggerOutput(t)
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{"app.yaml"}, LabelSelector: tc.labelSelector}
+
+			handler := getResourceHandler(context.Background(), scanInfo, &TenantConfigMock{}, nil, nil)
+
+			assert.IsType(t, &resourcehandler.FileResourceHandler{}, handler)
+			if tc.wantWarning {
+				assert.Contains(t, readLog(), warning)
+			} else {
+				assert.NotContains(t, readLog(), "--label-selector")
+			}
+		})
+	}
 }

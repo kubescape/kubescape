@@ -281,7 +281,7 @@ func TestStreamingScanHonorsNoClusterAccess(t *testing.T) {
 			pointKubeconfigAt(t, server.URL)
 			scanInfo := &cautils.ScanInfo{NoClusterAccess: tc.noClusterAccess}
 
-			err := collectAndProcessResourcesWithStreaming(context.Background(), &streamingCancelMock{}, cautils.NewOPASessionObjMock(), scanInfo, "cluster", "", "", false, time.Second, 10)
+			_, err := collectAndProcessResourcesWithStreaming(context.Background(), &streamingCancelMock{}, cautils.NewOPASessionObjMock(), scanInfo, "cluster", "", "", false, time.Second, 10)
 
 			require.NoError(t, err)
 			if tc.reachesCluster {
