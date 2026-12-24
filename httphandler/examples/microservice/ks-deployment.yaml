@@ -40,6 +40,54 @@ subjects:
   name: kubescape-discovery
   namespace: kubescape
 ---
+# Lets the server create TokenReviews and SubjectAccessReviews to authenticate API callers
+kind: ClusterRoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: kubescape-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: kubescape-discovery
+  namespace: kubescape
+---
+# ------------------- API client Service Account & Role ------------------- #
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubescape-client
+  namespace: kubescape
+---
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: kubescape-client
+  namespace: kubescape
+rules:
+- apiGroups: ["kubescape.io"]
+  resources: ["scans"]
+  verbs: ["create", "get", "delete"]
+- apiGroups: ["kubescape.io"]
+  resources: ["scanresults"]
+  verbs: ["get", "delete"]
+---
+kind: RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: kubescape-client
+  namespace: kubescape
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kubescape-client
+subjects:
+- kind: ServiceAccount
+  name: kubescape-client
+  namespace: kubescape
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -94,6 +142,10 @@ spec:
         image: quay.io/kubescape/kubescape:latest
         imagePullPolicy: Always
         env:
+        - name: POD_NAMESPACE # required for API authentication
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
         - name: KS_DEFAULT_CONFIGMAP_NAMESPACE
           valueFrom:
             fieldRef:

@@ -50,33 +50,41 @@ kubectl apply -f ks-deployment.yaml
 
 ```bash
 # Check pod status
-kubectl get pods -l app=kubescape
+kubectl get pods -n kubescape -l app=kubescape
 
 # Check service
-kubectl get svc kubescape
+kubectl get svc -n kubescape kubescape
 ```
 
 ### 3. Access the Service
 
 ```bash
 # Port-forward for local access
-kubectl port-forward svc/kubescape 8080:8080
+kubectl port-forward -n kubescape svc/kubescape 8080:8080
 
 # Or get the external IP (if using LoadBalancer)
-kubectl get svc kubescape -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+kubectl get svc -n kubescape kubescape -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
 ```
 
 ---
 
 ## API Usage
 
+The API requires a Kubernetes service-account token with the audience `kubescape.io`. `ks-deployment.yaml` creates a `kubescape-client` service account that may trigger scans and read or delete results. Create a token for it, and send it with every request:
+
+```bash
+TOKEN=$(kubectl create token kubescape-client -n kubescape --audience kubescape.io)
+```
+
+See [API authentication](../../README.md#api-authentication) for the permission each route needs.
+
 ### Trigger a Scan
 
 ```bash
-curl --header "Content-Type: application/json" \
+curl --header "Authorization: Bearer $TOKEN" \
+  --header "Content-Type: application/json" \
   --request POST \
   --data '{
-    "account": "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX",
     "targetType": "framework",
     "targetNames": ["nsa", "mitre"]
   }' \
@@ -95,7 +103,8 @@ curl --header "Content-Type: application/json" \
 ### Trigger Scan and Wait for Results
 
 ```bash
-curl --header "Content-Type: application/json" \
+curl --header "Authorization: Bearer $TOKEN" \
+  --header "Content-Type: application/json" \
   --request POST \
   --data '{"targetType": "framework", "targetNames": ["nsa"]}' \
   "http://127.0.0.1:8080/v1/scan?wait=true" \
@@ -105,29 +114,29 @@ curl --header "Content-Type: application/json" \
 ### Check Scan Status
 
 ```bash
-curl --request GET "http://127.0.0.1:8080/v1/status?id=scan-12345"
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/status?id=scan-12345"
 ```
 
 ### Get Scan Results
 
 ```bash
-curl --request GET "http://127.0.0.1:8080/v1/results?id=scan-12345" -o results.json
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=scan-12345" -o results.json
 ```
 
 ### Get Latest Results
 
 ```bash
-curl --request GET http://127.0.0.1:8080/v1/results -o results.json
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/results -o results.json
 ```
 
 ### Delete Cached Results
 
 ```bash
 # Delete specific results
-curl --request DELETE "http://127.0.0.1:8080/v1/results?id=scan-12345"
+curl --request DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=scan-12345"
 
 # Delete all cached results
-curl --request DELETE "http://127.0.0.1:8080/v1/results?all=true"
+curl --request DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?all=true"
 ```
 
 ---
@@ -138,8 +147,6 @@ curl --request DELETE "http://127.0.0.1:8080/v1/results?all=true"
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `account` | string | Kubescape SaaS account ID (optional) |
-| `accessKey` | string | Kubescape SaaS access key (optional) |
 | `targetType` | string | `"framework"` (default) or `"control"` |
 | `targetNames` | array | List of frameworks/controls to scan |
 | `excludedNamespaces` | array | Namespaces to exclude |
@@ -147,6 +154,8 @@ curl --request DELETE "http://127.0.0.1:8080/v1/results?all=true"
 | `format` | string | Output format (default: `"json"`) |
 | `keepLocal` | boolean | Don't submit results to backend |
 | `useCachedArtifacts` | boolean | Use cached artifacts (offline mode) |
+
+The SaaS account is configured on the server (`KS_ACCOUNT_ID` / `KS_ACCESS_KEY`); `account` and `accessKey` in the request body are ignored.
 
 ### Query Parameters
 
@@ -176,8 +185,9 @@ Configure the microservice using environment variables in your deployment:
 
 ```bash
 #!/bin/bash
-# Trigger scan and wait for results
-RESULT=$(curl -s --header "Content-Type: application/json" \
+# Trigger scan and wait for results ($TOKEN as above)
+RESULT=$(curl -s --header "Authorization: Bearer $TOKEN" \
+  --header "Content-Type: application/json" \
   --request POST \
   --data '{"targetType": "framework", "targetNames": ["nsa"]}' \
   "http://kubescape:8080/v1/scan?wait=true")
@@ -201,20 +211,34 @@ apiVersion: batch/v1
 kind: CronJob
 metadata:
   name: kubescape-scheduled-scan
+  namespace: kubescape
 spec:
   schedule: "0 */6 * * *"  # Every 6 hours
   jobTemplate:
     spec:
       template:
         spec:
+          serviceAccountName: kubescape-client
+          volumes:
+          - name: token
+            projected:
+              sources:
+              - serviceAccountToken:
+                  audience: kubescape.io
+                  path: token
           containers:
           - name: scanner
             image: curlimages/curl
+            volumeMounts:
+            - name: token
+              mountPath: /var/run/secrets/kubescape
+              readOnly: true
             command:
             - /bin/sh
             - -c
             - |
               curl -X POST http://kubescape:8080/v1/scan \
+                -H "Authorization: Bearer $(cat /var/run/secrets/kubescape/token)" \
                 -H "Content-Type: application/json" \
                 -d '{"targetType": "framework", "targetNames": ["nsa", "mitre"]}'
           restartPolicy: OnFailure
@@ -228,13 +252,13 @@ spec:
 
 ```bash
 # Check pod logs
-kubectl logs -l app=kubescape
+kubectl logs -n kubescape -l app=kubescape
 
 # Check service endpoints
-kubectl get endpoints kubescape
+kubectl get endpoints -n kubescape kubescape
 
 # Verify network policies
-kubectl get networkpolicies
+kubectl get networkpolicies -n kubescape
 ```
 
 ### Scan Times Out
@@ -244,12 +268,13 @@ For large clusters, use asynchronous scanning:
 ```bash
 # Trigger scan (returns immediately)
 curl -X POST http://127.0.0.1:8080/v1/scan \
+  -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"targetType": "framework", "targetNames": ["nsa"]}'
 
 # Poll for status
 while true; do
-  STATUS=$(curl -s http://127.0.0.1:8080/v1/status | jq -r '.type')
+  STATUS=$(curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/status | jq -r '.type')
   if [ "$STATUS" != "busy" ]; then
     break
   fi
@@ -257,7 +282,7 @@ while true; do
 done
 
 # Get results
-curl http://127.0.0.1:8080/v1/results -o results.json
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/results -o results.json
 ```
 
 ### Permission Errors
