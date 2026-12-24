@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"unicode"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -65,7 +66,7 @@ func (yp *YamlPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 		err = printImageScanningYaml(imageScanData, yp)
 	} else if opaSessionObj != nil {
 		err = printConfigurationsScanningYaml(opaSessionObj, imageScanData, yp)
-	} else {
+	} else if err = printer.PrepareOutput(yp.writer); err == nil {
 		err = fmt.Errorf("no data provided")
 	}
 
@@ -155,7 +156,7 @@ func (yp *YamlPrinter) writeJSONAsYAML(data []byte) error {
 func escapeForYAML(data []byte) []byte {
 	var out bytes.Buffer
 	for _, r := range string(data) {
-		if (r >= 0x7f && r <= 0x9f) || r == 0xfffe || r == 0xffff {
+		if (r >= 0x7f && r <= 0x9f) || (r <= 0xffff && unicode.Is(unicode.Noncharacter_Code_Point, r)) {
 			fmt.Fprintf(&out, `\u%04x`, r)
 			continue
 		}
