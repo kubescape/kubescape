@@ -340,6 +340,8 @@ paths:
           $ref: '#/responses/scanResponse'
         "400":
           $ref: '#/responses/scanResponseBadRequest'
+        "500":
+          $ref: '#/responses/scanResponseInternalServerError'
       summary: Deletes results of a scan
       tags:
       - scanning
