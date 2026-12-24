@@ -282,7 +282,7 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 
 		switch {
 		case baseStatus == string(apis.StatusFailed) && headStatus == string(apis.StatusFailed):
-			compareFailedPair(cs, base, head, baseKey, controlKey, baseControl, headControl, baseSeverity, headSeverity, granularity, baseToHead)
+			compareFailedPair(cs, base, head, baseKey, controlKey, baseControl, headControl, baseSeverity, headSeverity, granularity, baseToHead, ambiguous)
 		case headStatus == string(apis.StatusFailed):
 			classifyHeadFailure(cs, base, controlKey, baseControl, headControl, inBase, baseStatus, headSeverity, granularity)
 		case baseStatus == string(apis.StatusFailed):
@@ -503,7 +503,7 @@ func normalizeRepoRelativePath(raw string) (string, bool) {
 	return cleaned, true
 }
 
-func compareFailedPair(cs *ChangeSet, base, head *scanReport, baseKey, headKey key, baseControl, headControl controlEntry, baseSeverity, headSeverity map[string]string, granularity Granularity, baseToHead map[string]string) {
+func compareFailedPair(cs *ChangeSet, base, head *scanReport, baseKey, headKey key, baseControl, headControl controlEntry, baseSeverity, headSeverity map[string]string, granularity Granularity, baseToHead map[string]string, ambiguous map[string]bool) {
 	baseFindings := findingsForControl(baseKey, baseControl, baseSeverity[baseKey.controlID], granularity)
 	headFindings := findingsForControl(headKey, headControl, headSeverity[headKey.controlID], granularity)
 
@@ -520,6 +520,10 @@ func compareFailedPair(cs *ChangeSet, base, head *scanReport, baseKey, headKey k
 		if _, exists := baseByFingerprint[fingerprint]; exists {
 			cs.Unchanged = append(cs.Unchanged, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), ""))
 		} else {
+			if ambiguous[fingerprint.evidenceResourceID] {
+				cs.Incomparable = append(cs.Incomparable, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), "evidence refers to an ambiguous manifest ID"))
+				continue
+			}
 			if reason := existingFailureNewRisk(base, baseControl, headKey.controlID, finding.fingerprint.ruleName); reason != "" {
 				cs.Incomparable = append(cs.Incomparable, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), reason))
 				continue
@@ -529,6 +533,10 @@ func compareFailedPair(cs *ChangeSet, base, head *scanReport, baseKey, headKey k
 	}
 	for fingerprint, finding := range baseByFingerprint {
 		if _, exists := headByFingerprint[fingerprint]; !exists {
+			if ambiguous[fingerprint.evidenceResourceID] {
+				cs.Incomparable = append(cs.Incomparable, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), "evidence refers to an ambiguous manifest ID"))
+				continue
+			}
 			if reason := existingFailureResolutionRisk(head, headControl, headKey.controlID, finding.fingerprint.ruleName); reason != "" {
 				cs.Incomparable = append(cs.Incomparable, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), reason))
 				continue

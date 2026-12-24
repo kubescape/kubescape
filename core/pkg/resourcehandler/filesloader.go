@@ -344,13 +344,28 @@ func anchorInputs(ctx context.Context, inputs []loadedInput) {
 		return
 	}
 
+	// Keep established IDs unless two project-qualified names share a legacy name.
+	legacyOwners := make(map[string]string)
+	collisions := make(map[string]bool)
+	for _, input := range inputs {
+		legacy := legacyRemoteName(input.remote)
+		if previous, ok := legacyOwners[legacy]; ok && previous != input.remote {
+			collisions[legacy] = true
+		}
+		legacyOwners[legacy] = input.remote
+	}
+
 	shared := sharedRoot(ctx, inputs)
 	for i := range inputs {
 		input := &inputs[i]
 		switch {
 		case input.remote != "":
 			// The sources stay relative to their own repository.
-			rekeyPlainManifests(input, input.remote, func(source reporthandling.Source) reporthandling.Source { return source })
+			prefix := legacyRemoteName(input.remote)
+			if collisions[prefix] {
+				prefix = input.remote
+			}
+			rekeyPlainManifests(input, prefix, func(source reporthandling.Source) reporthandling.Source { return source })
 		case shared != "" && input.root != "" && input.root != shared:
 			prefix, err := filepath.Rel(shared, input.root)
 			if err != nil {
@@ -580,6 +595,18 @@ func gitRemoteName(gitURL giturl.IGitAPI) string {
 		owner += "~" + repo.GetProjectName()
 	}
 	return path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName()) + ref
+}
+
+// legacyRemoteName removes the Azure project for branch and default-branch names.
+func legacyRemoteName(remote string) string {
+	parts := strings.SplitN(remote, "/", 3)
+	if len(parts) != 3 || strings.Contains(parts[2], "@tag~") {
+		return remote
+	}
+	if owner, _, ok := strings.Cut(parts[1], "~"); ok {
+		return parts[0] + "/" + owner + "/" + parts[2]
+	}
+	return remote
 }
 
 // isPlainManifest reports whether source is a YAML or JSON file read as is,

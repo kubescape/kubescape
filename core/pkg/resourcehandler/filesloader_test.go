@@ -1722,7 +1722,12 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		{
 			name:   "a tag and a branch named after its full ref",
 			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r?version=GBrefs/tags/v1"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~p/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "Azure branch with unrelated root retains legacy ID",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "pod.yaml:0"), pods("", "github.com/o/other", "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o/r@main/pod.yaml:0", "", "pod.yaml"}, {"github.com/o/other/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "Azure explicit branches in different projects",
