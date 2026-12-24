@@ -1080,6 +1080,8 @@ Run an on-demand container image vulnerability scan against a remote registry im
 
 During shared image scanner initialization, the mirror has up to 30 seconds to return `latest.json`. An earlier initialization deadline shortens that window. An individual scan can stop waiting without canceling the shared request. The entire listing body, including any bytes after the first JSON value, must fit in 4 MiB. The database archive has a separate download timeout and is exempt from this size limit.
 
+If an update fails and a cached database is usable, scans waiting on that update can still finish. Their responses include `degraded: true` and a warning about the cached database. The next scan retries the update once those scans release the database. A successful initialization is shared across subsequent scans.
+
 When `async` is `true` (or when a scan exceeds the short synchronous wait window), `scan_image` returns `"status": "running"` with a `scan_id`. Pass that `scan_id` to `get_scan_results` with `offset` and `limit` to poll for completion and page through filtered vulnerabilities. Explicit `async: true` requests require an active MCP session (ownerless callers receive `INVALID_ARGUMENT` when `async` is `true`). If a scan result exceeds the 32 MiB result cache budget, `get_scan_results` returns summary totals and `pagination_warning` without vulnerability pages or `next_offset`; retry with a higher `min_severity` or with `only_fixable` enabled to narrow the result set.
 
 | Parameter | Type | Required | Description |

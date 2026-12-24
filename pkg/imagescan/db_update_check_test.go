@@ -87,6 +87,29 @@ func TestNewVulnerabilityDBWithContext_FailedUpdateCheckWarnsAndUsesTheCache(t *
 	}
 }
 
+func TestRemoteOnlyScanService_OversizedListingFallsBackUntilRetry(t *testing.T) {
+	installCfg, description := cachedVulnerabilityDB(t)
+	var calls atomic.Int32
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		latest := distribution.LatestDocument{Archive: distribution.Archive{Description: description, Path: "db.tar.zst", Checksum: "sha256:0"}}
+		assert.NoError(t, latest.Write(w))
+		if calls.Add(1) == 1 {
+			_, _ = w.Write([]byte(strings.Repeat(" ", 4<<20)))
+		}
+	}))
+	defer mirror.Close()
+
+	for _, failed := range []bool{true, false} {
+		svc, err := NewRemoteOnlyScanServiceWithContext(t.Context(), distribution.Config{LatestURL: mirror.URL + "/latest.json"}, installCfg)
+		require.NoError(t, err)
+		assert.NoError(t, svc.VulnDBStatus().Error)
+		assert.Equal(t, failed, svc.DBUpdateFailed())
+		assert.Equal(t, !failed, checkRecorded(t, installCfg))
+		svc.Close()
+	}
+	assert.EqualValues(t, 2, calls.Load())
+}
+
 func TestNewVulnerabilityDBWithContext_SuccessfulUpdateCheckIsRecorded(t *testing.T) {
 	installCfg, description := cachedVulnerabilityDB(t)
 	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

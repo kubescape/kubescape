@@ -34,6 +34,8 @@ type fakeImageScanner struct {
 	data         *cautils.ImageScanData
 	err          error
 	dbStatus     *vulnerability.ProviderStatus
+	updateFailed bool
+	closed       atomic.Int32
 	gate         chan struct{}
 }
 
@@ -60,6 +62,9 @@ func (f *fakeImageScanner) ScanWithOptions(ctx context.Context, userInput string
 func (f *fakeImageScanner) VulnDBStatus() *vulnerability.ProviderStatus {
 	return f.dbStatus
 }
+
+func (f *fakeImageScanner) DBUpdateFailed() bool { return f.updateFailed }
+func (f *fakeImageScanner) Close()               { f.closed.Add(1) }
 
 func makeTestMatch(id, sev, pkgName, pkgVer string, fixState vulnerability.FixState, fixedVers []string, isKEV bool, epss float64) match.Match {
 	var kevs []vulnerability.KnownExploited
@@ -323,6 +328,69 @@ func TestScanImage_InitRemoteImageScannerHonoursContextDeadline(t *testing.T) {
 	svc, err := initRemoteImageScanner(ctx)
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, svc)
+}
+
+func TestScanImage_RetriesAfterCachedDBFallback(t *testing.T) {
+	data := &cautils.ImageScanData{Image: "app:v1", Matches: match.NewMatches()}
+	fallback := &fakeImageScanner{data: data, updateFailed: true}
+	healthy := &fakeImageScanner{data: data}
+	var loads atomic.Int32
+	srv := &KubescapeMcpserver{
+		imageScanInit: func(context.Context) (imageScanner, error) {
+			if loads.Add(1) == 1 {
+				return fallback, nil
+			}
+			return healthy, nil
+		},
+	}
+
+	args := scanImageArgs{image: data.Image}
+	first, err := srv.runImageScan(t.Context(), args)
+	require.NoError(t, err)
+	assert.True(t, first.Degraded)
+	assert.Contains(t, first.Warning, "cached vulnerability database")
+
+	for range 2 {
+		result, err := srv.runImageScan(t.Context(), args)
+		require.NoError(t, err)
+		assert.False(t, result.Degraded)
+		assert.Empty(t, result.Warning)
+	}
+	assert.EqualValues(t, 1, fallback.closed.Load())
+	assert.Zero(t, healthy.closed.Load())
+	assert.EqualValues(t, 2, loads.Load(), "retry the failed update once and reuse the healthy scanner")
+}
+
+func TestScanImage_CanceledWaiterReleasesFallback(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	unblock := make(chan struct{})
+	fallback := &fakeImageScanner{updateFailed: true}
+	srv := &KubescapeMcpserver{
+		imageScanInit: func(context.Context) (imageScanner, error) {
+			cancel() // Leave the shared initialization without any waiters.
+			<-unblock
+			return fallback, nil
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := srv.runImageScan(ctx, scanImageArgs{image: "app:v1"})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Error("canceled caller blocked on shared initialization")
+	}
+	close(unblock)
+	select {
+	case <-srv.work.idle():
+		assert.EqualValues(t, 1, fallback.closed.Load())
+	case <-time.After(time.Second):
+		t.Fatal("fallback scanner still waiting for a canceled caller")
+	}
 }
 
 func TestScanImage_StalledMirrorAbortsAndAllowsRetry(t *testing.T) {
