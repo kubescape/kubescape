@@ -283,6 +283,91 @@ func TestYAMLTreeEditor_Errors(t *testing.T) {
 	}
 }
 
+// The new key goes after the last value of c, so the edit is only right if the
+// end of that value is found. Nothing else in the file may change.
+func TestYAMLTreeEditor_InsertAfterMultilineScalar(t *testing.T) {
+	const next = "---\nkind: Service\n"
+	tests := []struct{ name, scalar, rest string }{
+		{"literal", "|\n    set -e\n    exec app\n", next},
+		{"literal with one line", "|\n    exec app\n", next},
+		{"literal with three lines", "|\n    a\n    b\n    c\n", next},
+		{"literal with blank lines", "|\n\n    a\n\n\n    b\n", next},
+		{"literal holding a marker", "|\n    a\n    ---\n    b\n", next},
+		{"literal, strip", "|-\n    a\n    b\n", next},
+		{"literal, keep", "|+\n    a\n    b\n\n\n", next},
+		{"literal, empty", "|\n", next},
+		{"literal, only kept breaks", "|+\n\n\n", next},
+		{"literal, indentation indicator", "|2\n      a\n    b\n", next},
+		{"literal, indentation indicator and strip", "|2-\n      a\n    b\n", next},
+		{"literal with a comment on its header", "| # script\n    a\n    b\n", next},
+		{"folded", ">\n    a\n    b\n\n      c\n    d\n", next},
+		{"plain over two lines", "a\n    b\n", next},
+		{"plain with a blank line", "a\n\n    b\n    c\n", next},
+		{"plain with a comment after it", "a\n    b # why\n", next},
+		{"quoted over two lines", "\"a\n    b\"\n", next},
+		{"literal before a comment", "|\n    a\n    b\n", "# next\n" + next},
+		{"literal before the end of the document", "|\n    a\n    b\n", "...\n" + next},
+		{"literal before a blank line", "|\n    a\n    b\n", "\n" + next},
+		{"literal at the end of the file", "|\n    a\n    b\n", ""},
+	}
+	for _, tt := range tests {
+		for _, nl := range []string{"\n", "\r\n"} {
+			t.Run(tt.name+map[string]string{"\n": "", "\r\n": ", CRLF"}[nl], func(t *testing.T) {
+				head := "kind: Pod\nc:\n  s: " + tt.scalar
+				lines := strings.NewReplacer("\n", nl)
+				input := lines.Replace(head + tt.rest)
+				got, err := ApplyFixToContent(context.Background(), input, `select(di==0).c.z |= true`)
+				require.NoError(t, err)
+				require.Equal(t, lines.Replace(head+"  z: true\n"+tt.rest), got)
+				requireSameScalar(t, input, got)
+			})
+		}
+	}
+}
+
+// Without a final line break the scalar's value has none either, and the break
+// written before the new key must not give it one.
+func TestYAMLTreeEditor_InsertAfterUnterminatedBlockScalar(t *testing.T) {
+	tests := map[string]string{
+		"|\n    a\n    b":    "|-\n    a\n    b",
+		"|-\n    a\n    b":   "|-\n    a\n    b",
+		"|+\n    a\n    b":   "|-\n    a\n    b",
+		"|2\n      a\n    b": "|2-\n      a\n    b",
+		">\n    a\n    b":    ">-\n    a\n    b",
+	}
+	for scalar, want := range tests {
+		t.Run(scalar, func(t *testing.T) {
+			input := "c:\n  s: " + scalar
+			got, err := ApplyFixToContent(context.Background(), input, `select(di==0).c.z |= true`)
+			require.NoError(t, err)
+			require.Equal(t, "c:\n  s: "+want+"\n  z: true", got)
+			requireSameScalar(t, input, got)
+		})
+	}
+}
+
+func TestYAMLTreeEditor_InsertAfterUnterminatedBlankLine(t *testing.T) {
+	input := "c:\n  s: |+\n    a\n\n    "
+	got, err := ApplyFixToContent(context.Background(), input, `select(di==0).c.z |= true`)
+	require.NoError(t, err)
+	require.Equal(t, "c:\n  s: |+\n    a\n\n  z: true", got)
+	requireSameScalar(t, input, got)
+}
+
+func requireSameScalar(t *testing.T, before, after string) {
+	t.Helper()
+	var b, a struct {
+		C struct {
+			S string
+			Z bool
+		}
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(before), &b))
+	require.NoError(t, yaml.Unmarshal([]byte(after), &a))
+	require.Equal(t, b.C.S, a.C.S)
+	require.True(t, a.C.Z)
+}
+
 func TestYAMLTreeEditor_FileFailureIsAtomic(t *testing.T) {
 	dir := t.TempDir()
 	bad, good := filepath.Join(dir, "bad.yaml"), filepath.Join(dir, "good.yaml")
