@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	giturl "github.com/kubescape/go-git-url"
+	azure "github.com/kubescape/go-git-url/azureparser/v1"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -567,17 +568,16 @@ func logicalRemoteName(gitURL giturl.IGitAPI) string {
 //   - Azure DevOps repository names are unique within a project only, so the
 //     project is part of the name.
 //
-// Names without a tag leave the project out, which keeps their IDs the same
-// from one release to the next.
+// Only multi-root scans use this prefix. Single-root IDs remain relative.
 func gitRemoteName(gitURL giturl.IGitAPI) string {
 	owner, ref := gitURL.GetOwnerName(), ""
 	if branch := gitURL.GetBranchName(); branch != "" {
 		ref = "@" + branch
 	} else if tag := cautils.GitURLTag(gitURL); tag != "" {
 		ref = "@tag~" + tag
-		if inProject, ok := gitURL.(interface{ GetProjectName() string }); ok {
-			owner += "~" + inProject.GetProjectName()
-		}
+	}
+	if repo, ok := gitURL.(*azure.AzureURL); ok && repo.GetProjectName() != "" {
+		owner += "~" + repo.GetProjectName()
 	}
 	return path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName()) + ref
 }

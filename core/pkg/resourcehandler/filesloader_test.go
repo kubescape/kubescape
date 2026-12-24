@@ -1722,7 +1722,17 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		{
 			name:   "a tag and a branch named after its full ref",
 			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r?version=GBrefs/tags/v1"), "pod.yaml:0")},
-			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~p/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "Azure explicit branches in different projects",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "pod.yaml:0"), pods("", remote("b/_git/r?version=GBmain"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@main/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r@main/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "Azure default branches in different projects",
+			inputs: []loadedInput{pods("", remote("a/_git/r"), "pod.yaml:0"), pods("", remote("b/_git/r"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
 			name:   "the same tag of same-named repositories in two projects",
@@ -1770,7 +1780,7 @@ func TestGitRemoteNameNamesTheTag(t *testing.T) {
 	}
 
 	repo := name("")
-	assert.Equal(t, "dev.azure.com/o/r", repo)
+	assert.Equal(t, "dev.azure.com/o~p/r", repo)
 	assert.Equal(t, repo+"@main", name("?version=GBmain"))
 	assert.Equal(t, "dev.azure.com/o~p/r@tag~v1.0.0", name("?version=GTv1.0.0"))
 	assert.NotEqual(t, name("?version=GTv1.0.0"), name("?version=GTv1.0.1"))
