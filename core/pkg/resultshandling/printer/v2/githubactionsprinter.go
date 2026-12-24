@@ -540,7 +540,7 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 			resourceID:      resourceID,
 			relPath:         filepath.ToSlash(relPath),
 			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
-			privateCheckout: manifestRoot(opaSessionObj, resourceID, resourceSource, basePath) != effectiveBasePath(resourceSource, basePath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
 		})
 	}
 

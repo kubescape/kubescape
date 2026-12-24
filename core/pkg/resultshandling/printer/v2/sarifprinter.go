@@ -903,7 +903,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 			resourceID:      resourceID,
 			relPath:         filepath.ToSlash(relPath),
 			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
-			privateCheckout: manifestRoot(opaSessionObj, resourceID, resourceSource, basePath) != effectiveBasePath(resourceSource, basePath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
 			isVirtual:       isVirtual,
 		})
 	}
@@ -1529,7 +1529,7 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 				continue
 			}
 			root := manifestRoot(opaSessionObj, object.GetID(), source, basePath)
-			if root != effectiveBasePath(source, basePath) {
+			if privateManifestRoot(opaSessionObj, object.GetID(), source) != "" {
 				continue
 			}
 			resolver := cache.locationResolver(filepath.Join(root, source.RelativePath), "SARIF")
@@ -1580,6 +1580,13 @@ func getBasePathFromMetadata(opaSessionObj *cautils.OPASessionObj) string {
 // manifestRoot resolves private checkout paths only for disk reads. Reported
 // sources and artifact URIs must never contain a temporary checkout path.
 func manifestRoot(session *cautils.OPASessionObj, id string, source reporthandling.Source, base string) string {
+	if root := privateManifestRoot(session, id, source); root != "" {
+		return root
+	}
+	return effectiveBasePath(source, base)
+}
+
+func privateManifestRoot(session *cautils.OPASessionObj, id string, source reporthandling.Source) string {
 	if source.Path == "" && !session.SourcePathsAnonymized && len(session.CloneRoots) != 0 {
 		if session.ResourceSource[id].RelativePath == "" {
 			resource, _ := session.GetResource(id)
@@ -1587,11 +1594,9 @@ func manifestRoot(session *cautils.OPASessionObj, id string, source reporthandli
 				id = binding.GetID()
 			}
 		}
-		if root := session.CloneRoots[id]; root != "" {
-			return root
-		}
+		return session.CloneRoots[id]
 	}
-	return effectiveBasePath(source, base)
+	return ""
 }
 
 // effectiveBasePath returns the root a resource's RelativePath resolves against. The
