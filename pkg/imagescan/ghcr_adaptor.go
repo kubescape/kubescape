@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,7 +22,24 @@ const (
 	defaultGHCRRetryBackoff  = 500 * time.Millisecond
 	ghcrPerPage              = 100
 	maxGHCRPaginatedPackages = 10000
+	maxGHCRPaginationPages   = 10000
 )
+
+var errGHCRPaginationCeiling = fmt.Errorf("GHCR pagination exceeded %d pages", maxGHCRPaginationPages)
+
+// GHCRIncompleteListingError identifies packages whose version listings reached
+// the page limit. The image references returned with this error are incomplete.
+type GHCRIncompleteListingError struct {
+	Packages []string
+}
+
+func (e *GHCRIncompleteListingError) Error() string {
+	return fmt.Sprintf("GHCR image listing incomplete for %s: %v", strings.Join(e.Packages, ", "), errGHCRPaginationCeiling)
+}
+
+func (e *GHCRIncompleteListingError) Unwrap() error {
+	return errGHCRPaginationCeiling
+}
 
 // GHCRAdaptorConfig configures a GHCRAdaptor instance.
 type GHCRAdaptorConfig struct {
@@ -236,11 +254,14 @@ func fetchGHCRPages[T any](ctx context.Context, a *GHCRAdaptor, sess ghcrSession
 			return nil, err
 		}
 		all = append(all, batch...)
-		if len(batch) < ghcrPerPage || !hasNextPage(headers.Get("Link")) {
+		if len(batch) < ghcrPerPage || !hasNextLink(headers.Values("Link")) {
 			break
 		}
 		if maxItems > 0 && page*ghcrPerPage >= maxItems {
 			return nil, errors.New(limitErrMsg)
+		}
+		if page >= maxGHCRPaginationPages {
+			return all, errGHCRPaginationCeiling
 		}
 	}
 	return all, nil
@@ -269,8 +290,125 @@ func (a *GHCRAdaptor) listPackagesWithSession(ctx context.Context, sess ghcrSess
 	)
 }
 
-func hasNextPage(linkHeader string) bool {
-	return strings.Contains(linkHeader, `rel="next"`)
+func hasNextLink(linkHeaders []string) bool {
+	_, ok := nextLinkURL(linkHeaders)
+	return ok
+}
+
+func nextLinkURL(linkHeaders []string) (string, bool) {
+	for _, header := range linkHeaders {
+		for _, entry := range splitRFC8288Header(header, ',') {
+			entry = strings.TrimSpace(entry)
+			if !strings.HasPrefix(entry, "<") {
+				continue
+			}
+			gtIdx := strings.IndexByte(entry, '>')
+			if gtIdx <= 1 {
+				continue
+			}
+			target := strings.TrimSpace(entry[1:gtIdx])
+			if target == "" {
+				continue
+			}
+			if hasNextRel(entry[gtIdx+1:]) {
+				return target, true
+			}
+		}
+	}
+	return "", false
+}
+
+// hasNextRel reports whether a link's parameters make it the next page of the
+// current response, following RFC 8288: only the first rel parameter counts
+// (section 3.3), quoted values are unescaped (RFC 9110 quoted-pair), and a link
+// with a non-empty anchor describes another context (section 3.2), so it is
+// not pagination for this response.
+func hasNextRel(paramsPart string) bool {
+	var rel string
+	relSeen := false
+	for _, param := range splitRFC8288Header(paramsPart, ';') {
+		name, rawVal, ok := strings.Cut(param, "=")
+		if !ok {
+			continue
+		}
+		val := unquoteRFC8288(strings.TrimSpace(rawVal))
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "anchor":
+			if val != "" {
+				return false
+			}
+		case "rel":
+			if !relSeen {
+				rel, relSeen = val, true
+			}
+		}
+	}
+	for _, r := range strings.Fields(rel) {
+		if strings.EqualFold(r, "next") {
+			return true
+		}
+	}
+	return false
+}
+
+// unquoteRFC8288 returns a parameter value without its quotes, turning each
+// quoted-pair (a backslash and the character after it) into that character.
+// An unquoted token is returned as is.
+func unquoteRFC8288(val string) string {
+	if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
+		return val
+	}
+	inner := val[1 : len(val)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\\' && i+1 < len(inner) {
+			i++
+		}
+		b.WriteByte(inner[i])
+	}
+	return b.String()
+}
+
+func splitRFC8288Header(s string, sep byte) []string {
+	var parts []string
+	start := 0
+	inAngles := false
+	inQuotes := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inQuotes = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			if !inAngles {
+				inQuotes = true
+			}
+		case '<':
+			inAngles = true
+		case '>':
+			inAngles = false
+		case sep:
+			if !inAngles {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
 }
 
 // ListPackageVersions lists all versions for a container package.
@@ -291,7 +429,11 @@ func (a *GHCRAdaptor) ListPackageVersions(ctx context.Context, owner string, isO
 			return nil, err
 		}
 	}
-	return a.listPackageVersionsWithSession(ctx, sess, owner, isOrg, pkgName, useAuthUserRoute)
+	versions, err := a.listPackageVersionsWithSession(ctx, sess, owner, isOrg, pkgName, useAuthUserRoute)
+	if err != nil {
+		return nil, err
+	}
+	return versions, nil
 }
 
 func (a *GHCRAdaptor) listPackageVersionsWithSession(ctx context.Context, sess ghcrSession, owner string, isOrg bool, pkgName string, useAuthUserRoute bool) ([]GHCRPackageVersion, error) {
@@ -302,7 +444,7 @@ func (a *GHCRAdaptor) listPackageVersionsWithSession(ctx context.Context, sess g
 		scope = "orgs"
 	}
 	// GitHub's package-version API specifies per_page without a 10,000-item cap,
-	// so pagination stops only on a short page or when Link lacks rel="next".
+	// so pagination stops on a short page, when Link lacks rel="next", or at the page ceiling.
 	return fetchGHCRPages[GHCRPackageVersion](ctx, a, sess, 0, "", func(page int) string {
 		if useAuthUserRoute {
 			return fmt.Sprintf("/user/packages/container/%s/versions?per_page=%d&page=%d",
@@ -331,11 +473,14 @@ func (a *GHCRAdaptor) isAuthenticatedUserWithSession(ctx context.Context, sess g
 
 // ListImages enumerates all tagged container image references (e.g. ghcr.io/org/pkg:tag)
 // for the given organization or user, skipping untagged versions.
+// See ListImagesWithFilters for the partial result returned at the version page limit.
 func (a *GHCRAdaptor) ListImages(ctx context.Context, owner string, isOrg bool) ([]string, error) {
 	return a.ListImagesWithFilters(ctx, owner, isOrg, RegistryFilters{})
 }
 
 // ListImagesWithFilters enumerates tagged images matching the supplied filters.
+// If a package reaches the version page limit, it returns the discovered images
+// along with a GHCRIncompleteListingError.
 func (a *GHCRAdaptor) ListImagesWithFilters(ctx context.Context, owner string, isOrg bool, filters RegistryFilters) ([]string, error) {
 	if err := filters.Validate(); err != nil {
 		return nil, err
@@ -363,13 +508,17 @@ func (a *GHCRAdaptor) ListImagesWithFilters(ctx context.Context, owner string, i
 
 	seen := make(map[string]struct{})
 	var images []string
+	var incompletePackages []string
 	for _, pkg := range pkgs {
 		if !filters.MatchesPackage(pkg.Name) {
 			continue
 		}
 		versions, err := a.listPackageVersionsWithSession(ctx, sess, owner, isOrg, pkg.Name, useAuthUserRoute)
 		if err != nil {
-			return nil, err
+			if !errors.Is(err, errGHCRPaginationCeiling) {
+				return nil, err
+			}
+			incompletePackages = append(incompletePackages, owner+"/"+pkg.Name)
 		}
 		for _, ver := range versions {
 			for _, tag := range ver.Metadata.Container.Tags {
@@ -386,6 +535,10 @@ func (a *GHCRAdaptor) ListImagesWithFilters(ctx context.Context, owner string, i
 		}
 	}
 	sort.Strings(images)
+	if len(incompletePackages) > 0 {
+		sort.Strings(incompletePackages)
+		return images, &GHCRIncompleteListingError{Packages: slices.Compact(incompletePackages)}
+	}
 	return images, nil
 }
 

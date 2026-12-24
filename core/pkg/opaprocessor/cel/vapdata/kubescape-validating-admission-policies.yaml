@@ -351,12 +351,12 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.memory))) && quantity(string(params.settings.memoryRequestMin)).compareTo(quantity(string(container.resources.requests.memory))) != 1 && quantity(string(params.settings.memoryRequestMax)).compareTo(quantity(string(container.resources.requests.memory))) != -1 ))
+      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.memory))) && quantity(string(params.settings.memoryRequestMin)).compareTo(quantity(string(container.resources.requests.memory))) != 1 && (params.settings.memoryRequestMax == "" || quantity(string(params.settings.memoryRequestMax)).compareTo(quantity(string(container.resources.requests.memory))) != -1) ))
     messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
       with memory request not set or they are not in the specified range! (see more
       at https://kubescape.io/docs/controls/c-0004/)"
   - expression: |
-      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.limits)) || !(has(container.resources.limits.memory))) && quantity(string(params.settings.memoryLimitMin)).compareTo(quantity(string(container.resources.limits.memory))) != 1 && quantity(string(params.settings.memoryLimitMax)).compareTo(quantity(string(container.resources.limits.memory))) != -1 ))
+      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.limits)) || !(has(container.resources.limits.memory))) && quantity(string(params.settings.memoryLimitMin)).compareTo(quantity(string(container.resources.limits.memory))) != 1 && (params.settings.memoryLimitMax == "" || quantity(string(params.settings.memoryLimitMax)).compareTo(quantity(string(container.resources.limits.memory))) != -1) ))
     messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
       with memory limit not set or they are not in the specified range! (see more
       at https://kubescape.io/docs/controls/c-0004/)"
@@ -633,6 +633,16 @@ spec:
       )
     messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
       which have the capability to run as root! (see more at https://kubescape.io/docs/controls/c-0013/)"
+  - expression: |
+      variables.podSpec.?os.?name.orValue('') == 'windows' || variables.containers.all(container,
+
+        container.?securityContext.?runAsGroup.orValue(
+          variables.podSecurityContext.?runAsGroup.orValue(0)
+        ) > 0
+      )
+    messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
+      whose runAsGroup is not set or is 0, so they can run with the root group! (see
+      more at https://kubescape.io/docs/controls/c-0013/)"
   variables:
   - expression: |
       object.kind == 'Pod'
@@ -1653,7 +1663,7 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.cpu))) && quantity(string(params.settings.cpuRequestMin)).compareTo(quantity(string(container.resources.requests.cpu))) != 1 && quantity(string(params.settings.cpuRequestMax)).compareTo(quantity(string(container.resources.requests.cpu))) != -1) && (!(!(has(container.resources.limits)) || !(has(container.resources.limits.cpu))) && quantity(string(params.settings.cpuLimitMin)).compareTo(quantity(string(container.resources.limits.cpu))) != 1 && quantity(string(params.settings.cpuLimitMax)).compareTo(quantity(string(container.resources.limits.cpu))) != -1))
+      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.cpu))) && quantity(string(params.settings.cpuRequestMin)).compareTo(quantity(string(container.resources.requests.cpu))) != 1 && (!has(params.settings.cpuRequestMax) || quantity(string(params.settings.cpuRequestMax)).compareTo(quantity(string(container.resources.requests.cpu))) != -1)) && (!(!(has(container.resources.limits)) || !(has(container.resources.limits.cpu))) && quantity(string(params.settings.cpuLimitMin)).compareTo(quantity(string(container.resources.limits.cpu))) != 1 && (!has(params.settings.cpuLimitMax) || quantity(string(params.settings.cpuLimitMax)).compareTo(quantity(string(container.resources.limits.cpu))) != -1)))
     messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
       with cpu limit or request not set or they are not in the specified range! (see
       more at https://kubescape.io/docs/controls/c-0050/)"
@@ -2243,9 +2253,9 @@ spec:
         !(object.metadata.labels.all(label, params.settings.recommendedLabels.all(
           labelInList, labelInList != label
         ))) &&
-        has(object.spec.jobTemplate.metadata) &&
-        has(object.spec.jobTemplate.metadata.labels) &&
-        !(object.spec.jobTemplate.metadata.labels.all(label, params.settings.recommendedLabels.all(
+        has(object.spec.jobTemplate.spec.template.metadata) &&
+        has(object.spec.jobTemplate.spec.template.metadata.labels) &&
+        !(object.spec.jobTemplate.spec.template.metadata.labels.all(label, params.settings.recommendedLabels.all(
           labelInList, labelInList != label
         )))
       )
@@ -2331,9 +2341,9 @@ spec:
         !(object.metadata.labels.all(label, params.settings.k8sRecommendedLabels.all(
           labelInList, labelInList != label
         ))) &&
-        has(object.spec.jobTemplate.metadata) &&
-        has(object.spec.jobTemplate.metadata.labels) &&
-        !(object.spec.jobTemplate.metadata.labels.all(label, params.settings.k8sRecommendedLabels.all(
+        has(object.spec.jobTemplate.spec.template.metadata) &&
+        has(object.spec.jobTemplate.spec.template.metadata.labels) &&
+        !(object.spec.jobTemplate.spec.template.metadata.labels.all(label, params.settings.k8sRecommendedLabels.all(
           labelInList, labelInList != label
         )))
       )
@@ -3494,9 +3504,11 @@ spec:
       - csistoragecapacities
   validations:
   - expression: |
-      (has(object.metadata.namespace) && object.metadata.namespace != 'default') || (has(object.metadata.namespace) && has(object.metadata.name) &&
+      (has(object.metadata.namespace) && object.metadata.namespace != 'default') || (has(object.metadata.namespace) && has(object.metadata.name) && (
 
-        object.metadata.name == 'kubernetes' && object.kind in ['Service', 'Endpoints', 'EndpointSlice'])
+        (object.metadata.name == 'kubernetes' && object.kind in ['Service', 'Endpoints', 'EndpointSlice']) ||
+        (object.metadata.name == 'default' && object.kind == 'ServiceAccount') ||
+        (object.metadata.name == 'kube-root-ca.crt' && object.kind == 'ConfigMap')))
     messageExpression: |
       object.kind + '/' + object.metadata.name + ' is in the default namespace, which has no RBAC, quota or network boundary of its own. (see more at https://kubescape.io/docs/controls/c-0212/)'
 ---
@@ -3539,13 +3551,18 @@ spec:
   - expression: |
       !(object.kind in ['RoleBinding','ClusterRoleBinding']) || !has(object.subjects) || (
 
+        has(request.userInfo.username) &&
+        request.userInfo.username == 'system:apiserver' &&
+        has(request.userInfo.groups) &&
+        'system:masters' in request.userInfo.groups &&
         has(object.metadata.labels) &&
         'kubernetes.io/bootstrapping' in object.metadata.labels &&
         object.metadata.labels['kubernetes.io/bootstrapping'] == 'rbac-defaults'
       ) || object.subjects.all(subject,
 
         (subject.kind != 'ServiceAccount' || subject.name != 'default') &&
-        (subject.kind != 'User' || !subject.name.matches('^system:serviceaccount:[^:]+:default$'))
+        (subject.kind != 'User' || !subject.name.matches('^system:serviceaccount:[^:]+:default$')) &&
+        (subject.kind != 'Group' || !subject.name.matches('^system:serviceaccounts(:[^:]+)?$'))
       )
     messageExpression: |
       object.kind + '/' + object.metadata.name + ' grants permissions to the default ServiceAccount, which every pod in the namespace gets by default. Bind a dedicated ServiceAccount instead. (see more at https://kubescape.io/docs/controls/c-0225/)'
@@ -3764,7 +3781,7 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.cpu))) && quantity(string(params.settings.cpuRequestMin)).compareTo(quantity(string(container.resources.requests.cpu))) != 1 && quantity(string(params.settings.cpuRequestMax)).compareTo(quantity(string(container.resources.requests.cpu))) != -1 ))
+      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.cpu))) && quantity(string(params.settings.cpuRequestMin)).compareTo(quantity(string(container.resources.requests.cpu))) != 1 && (!has(params.settings.cpuRequestMax) || quantity(string(params.settings.cpuRequestMax)).compareTo(quantity(string(container.resources.requests.cpu))) != -1) ))
     messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
       with cpu request not set or they are not in the specified range! (see more at
       https://kubescape.io/docs/controls/c-0268/)"
@@ -3828,7 +3845,7 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.memory))) && quantity(string(params.settings.memoryRequestMin)).compareTo(quantity(string(container.resources.requests.memory))) != 1 && quantity(string(params.settings.memoryRequestMax)).compareTo(quantity(string(container.resources.requests.memory))) != -1 ))
+      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.requests)) || !(has(container.resources.requests.memory))) && quantity(string(params.settings.memoryRequestMin)).compareTo(quantity(string(container.resources.requests.memory))) != 1 && (params.settings.memoryRequestMax == "" || quantity(string(params.settings.memoryRequestMax)).compareTo(quantity(string(container.resources.requests.memory))) != -1) ))
     messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
       with memory request not set or they are not in the specified range! (see more
       at https://kubescape.io/docs/controls/c-0269/)"
@@ -3892,7 +3909,7 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.limits)) || !(has(container.resources.limits.cpu))) && quantity(string(params.settings.cpuLimitMin)).compareTo(quantity(string(container.resources.limits.cpu))) != 1 && quantity(string(params.settings.cpuLimitMax)).compareTo(quantity(string(container.resources.limits.cpu))) != -1 ))
+      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.limits)) || !(has(container.resources.limits.cpu))) && quantity(string(params.settings.cpuLimitMin)).compareTo(quantity(string(container.resources.limits.cpu))) != 1 && (!has(params.settings.cpuLimitMax) || quantity(string(params.settings.cpuLimitMax)).compareTo(quantity(string(container.resources.limits.cpu))) != -1) ))
     messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
       with cpu limit not set or they are not in the specified range! (see more at
       https://kubescape.io/docs/controls/c-0270/)"
@@ -3956,7 +3973,7 @@ spec:
     kind: ControlConfiguration
   validations:
   - expression: |
-      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.limits)) || !(has(container.resources.limits.memory))) && quantity(string(params.settings.memoryLimitMin)).compareTo(quantity(string(container.resources.limits.memory))) != 1 && quantity(string(params.settings.memoryLimitMax)).compareTo(quantity(string(container.resources.limits.memory))) != -1 ))
+      variables.containers.all(container, (!(!(has(container.resources)) || !(has(container.resources.limits)) || !(has(container.resources.limits.memory))) && quantity(string(params.settings.memoryLimitMin)).compareTo(quantity(string(container.resources.limits.memory))) != 1 && (params.settings.memoryLimitMax == "" || quantity(string(params.settings.memoryLimitMax)).compareTo(quantity(string(container.resources.limits.memory))) != -1) ))
     messageExpression: object.kind + "/" + object.metadata.name + " contains container/s
       with memory limit not set or they are not in the specified range! (see more
       at https://kubescape.io/docs/controls/c-0271/)"
@@ -4415,6 +4432,7 @@ spec:
 
         (!has(object.spec.podTemplate) || !has(object.spec.podTemplate.spec) ||
          !has(object.spec.podTemplate.spec.automountServiceAccountToken) ||
+         object.spec.podTemplate.spec.automountServiceAccountToken == null ||
          object.spec.podTemplate.spec.automountServiceAccountToken == false) :
         (has(object.spec.podTemplate) && has(object.spec.podTemplate.spec) &&
          has(object.spec.podTemplate.spec.automountServiceAccountToken) &&
@@ -4457,12 +4475,14 @@ spec:
       has(object.spec.podTemplate) && has(object.spec.podTemplate.spec) && has(object.spec.podTemplate.spec.containers) && object.spec.podTemplate.spec.containers.all(c,
 
         has(c.resources) && has(c.resources.limits) &&
-        'cpu' in c.resources.limits && 'memory' in c.resources.limits) &&
+        'cpu' in c.resources.limits && c.resources.limits['cpu'] != null && string(c.resources.limits['cpu']) != '' &&
+        'memory' in c.resources.limits && c.resources.limits['memory'] != null && string(c.resources.limits['memory']) != '') &&
       (!has(object.spec.podTemplate.spec.initContainers) ||
 
         object.spec.podTemplate.spec.initContainers.all(c,
           has(c.resources) && has(c.resources.limits) &&
-          'cpu' in c.resources.limits && 'memory' in c.resources.limits))
+          'cpu' in c.resources.limits && c.resources.limits['cpu'] != null && string(c.resources.limits['cpu']) != '' &&
+          'memory' in c.resources.limits && c.resources.limits['memory'] != null && string(c.resources.limits['memory']) != ''))
     message: Every Agent Sandbox container and init container must set CPU and memory
       limits.
 ---
@@ -4500,6 +4520,7 @@ spec:
       - ate.dev
       apiVersions:
       - v1alpha1
+      - v1
       operations:
       - CREATE
       - UPDATE
@@ -4509,11 +4530,11 @@ spec:
   - expression: |-
       !['Sandbox', 'SandboxTemplate'].exists(k, object.kind == k) || (has(object.spec.podTemplate) && has(object.spec.podTemplate.spec) && has(object.spec.podTemplate.spec.containers) && object.spec.podTemplate.spec.containers.all(c,
 
-        c.image.matches('^.+@sha256:[a-f0-9]{64}$')) &&
+        has(c.image) && c.image.matches('^.+@sha256:[a-f0-9]{64}$')) &&
       (!has(object.spec.podTemplate.spec.initContainers) ||
 
         object.spec.podTemplate.spec.initContainers.all(c,
-          c.image.matches('^.+@sha256:[a-f0-9]{64}$'))))
+          has(c.image) && c.image.matches('^.+@sha256:[a-f0-9]{64}$'))))
     message: Every Agent Sandbox image must be pinned to an exact SHA-256 digest.
   - expression: object.kind != 'WorkerPool' || (has(object.spec.workerImage) && object.spec.workerImage.matches('^.+@sha256:[a-f0-9]{64}$'))
     message: WorkerPool workerImage must be pinned to an exact SHA-256 digest.
@@ -4552,6 +4573,7 @@ spec:
       - ate.dev
       apiVersions:
       - v1alpha1
+      - v1
       operations:
       - CREATE
       - UPDATE

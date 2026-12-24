@@ -271,6 +271,40 @@ func TestWriteMarkdown(t *testing.T) {
 		assert.Contains(t, out, "Baseline (incomplete; see decode warnings)")
 		assert.Contains(t, out, "| Unevaluated | 1 |")
 	})
+
+	t.Run("strips raw control characters from markdown cells", func(t *testing.T) {
+		unsafe := pss.NamespaceResult{
+			Namespace:             "team-a\x07",
+			TargetLevel:           pss.Restricted,
+			TotalWorkloads:        1,
+			FailingWorkloads:      1,
+			CurrentEffectiveLevel: pss.Baseline,
+			DecodeWarnings:        []string{"warn\x1b[2K\x00"},
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Deployment",
+					Name:     "api\x1b[2K\x00",
+					PassesAt: pss.Baseline,
+					Violations: []pss.Violation{
+						{
+							Check:       "RunAsNonRoot\x7f",
+							Container:   "app\x07",
+							Level:       pss.Restricted,
+							Description: "desc\x1b[31m\x00\x7f",
+						},
+					},
+				},
+			},
+		}
+		var buf bytes.Buffer
+		require.NoError(t, writeMarkdown(&buf, unsafe, false))
+		out := buf.String()
+		assert.Contains(t, out, "team-a/Deployment/api[2K")
+		assert.Contains(t, out, "| app |")
+		for _, bad := range []string{"\x00", "\x07", "\x1b", "\x7f"} {
+			assert.NotContains(t, out, bad)
+		}
+	})
 }
 
 func TestWriteGitHubActions(t *testing.T) {
@@ -303,6 +337,50 @@ func TestWriteGitHubActions(t *testing.T) {
 		require.NoError(t, writeGitHubActions(&buf, res))
 		out := buf.String()
 		assert.Contains(t, out, "::error file=manifests/deploy.yaml,line=12,col=5,title=PSS Restricted%3A Capabilities%3Acap%2Ccheck%251::team-a/Deployment/api (container app): 100%25 bad%0Aline2\n")
+	})
+
+	t.Run("strips raw control characters from properties, messages, and step summary", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		summaryPath := filepath.Join(dir, "summary.md")
+		t.Setenv(githubActionsStepSummaryEnvVar, summaryPath)
+
+		res := pss.NamespaceResult{
+			Namespace:        "team-a\x07",
+			TargetLevel:      pss.Restricted,
+			TotalWorkloads:   1,
+			FailingWorkloads: 1,
+			Results: []pss.WorkloadResult{
+				{
+					Kind:     "Deployment",
+					Name:     "api\x1b[2K\x00",
+					PassesAt: pss.Baseline,
+					Source:   &pss.Source{File: "manifests/app\x1b[2K\x00.yaml", Line: 4},
+					Violations: []pss.Violation{
+						{
+							Check:       "Capabilities\x7f",
+							Container:   "app\x07",
+							Level:       pss.Restricted,
+							Description: "msg\x00line1\nline2",
+						},
+					},
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		require.NoError(t, writeGitHubActions(&buf, res))
+		out := buf.String()
+		assert.Contains(t, out, "::error title=PSS Restricted%3A Capabilities::team-a/Deployment/api[2K (container app): msgline1%0Aline2\n")
+		assert.NotContains(t, out, "file=")
+		for _, bad := range []string{"\x00", "\x07", "\x1b", "\x7f"} {
+			assert.NotContains(t, out, bad)
+		}
+
+		summaryBytes, err := os.ReadFile(summaryPath)
+		require.NoError(t, err)
+		assert.Contains(t, string(summaryBytes), "- **Namespace:** team-a\n")
+		assert.NotContains(t, string(summaryBytes), "\x07")
 	})
 
 	t.Run("caps annotations at 10 and emits overflow and unevaluated warnings", func(t *testing.T) {
@@ -919,74 +997,86 @@ func TestPSSCodeQualityFingerprint_DistinguishesNamedVolumesWithNumericSuffix(t 
 func TestPSSCodeQualityFingerprint_CoalescesRepeatedWorkloadRecords(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	// Two Pod/app records with the same container and named port http, but
-	// different hostPorts, share one value-independent fingerprint. Their
-	// distinct details must be combined into that issue instead of aborting the
-	// report or losing an unrelated finding.
-	for _, lines := range [][2]int{{1, 9}, {0, 0}} {
-		res := fingerprintResult()
-		res.Results = []pss.WorkloadResult{
-			{
-				Kind:     "Pod",
-				Name:     "app",
-				PassesAt: pss.Privileged,
-				Source:   &pss.Source{File: "manifests/pod.yaml", Line: lines[0]},
-				Violations: []pss.Violation{{
-					Check:         "HostPorts",
-					Level:         pss.Baseline,
-					Container:     "web",
-					ContainerType: "container",
-					Subject:       "portName:http",
-					Description:   `pod "app" binds hostPort 80`,
-				}},
-			},
-			{
-				Kind:     "Pod",
-				Name:     "app",
-				PassesAt: pss.Privileged,
-				Source:   &pss.Source{File: "manifests/pod.yaml", Line: lines[1]},
-				Violations: []pss.Violation{{
-					Check:         "HostPorts",
-					Level:         pss.Baseline,
-					Container:     "web",
-					ContainerType: "container",
-					Subject:       "portName:http",
-					Description:   `pod "app" binds hostPort 443`,
-				}},
-			},
-			{
-				Kind:     "Pod",
-				Name:     "other",
-				PassesAt: pss.Privileged,
-				Source:   &pss.Source{File: "manifests/pod.yaml", Line: 17},
-				Violations: []pss.Violation{{
-					Check:         "HostPorts",
-					Level:         pss.Baseline,
-					Container:     "web",
-					ContainerType: "container",
-					Subject:       "portName:metrics",
-					Description:   `pod "other" binds hostPort 9090`,
-				}},
-			},
+	// A baseline Pod/app with named port http:80, then a second Pod/app record
+	// with the same named port and hostPort 443. The distinct detail count makes
+	// the added violation a new GitLab finding while identical copies dedupe.
+	workload := func(line int, description string) pss.WorkloadResult {
+		return pss.WorkloadResult{
+			Kind:     "Pod",
+			Name:     "app",
+			PassesAt: pss.Privileged,
+			Source:   &pss.Source{File: "manifests/pod.yaml", Line: line},
+			Violations: []pss.Violation{{
+				Check:         "HostPorts",
+				Level:         pss.Baseline,
+				Container:     "web",
+				ContainerType: "container",
+				Subject:       "portName:http",
+				Description:   description,
+			}},
 		}
+	}
+	unrelated := pss.WorkloadResult{
+		Kind:     "Pod",
+		Name:     "other",
+		PassesAt: pss.Privileged,
+		Source:   &pss.Source{File: "manifests/pod.yaml", Line: 17},
+		Violations: []pss.Violation{{
+			Check:         "HostPorts",
+			Level:         pss.Baseline,
+			Container:     "web",
+			ContainerType: "container",
+			Subject:       "portName:metrics",
+			Description:   `pod "other" binds hostPort 9090`,
+		}},
+	}
+	report := func(records ...pss.WorkloadResult) []pssCodeQualityIssue {
+		res := fingerprintResult()
+		res.Results = records
 		issues, err := buildGitLabCodeQualityIssues(res)
 		require.NoError(t, err)
-		require.Len(t, issues, 2)
-		assert.Contains(t, issues[0].Description, "hostPort 80")
-		assert.Contains(t, issues[0].Description, "hostPort 443")
-		assert.Contains(t, issues[0].Content.Body, "- pod \"app\" binds hostPort 80")
-		assert.Contains(t, issues[0].Content.Body, "- pod \"app\" binds hostPort 443")
-		assert.Contains(t, issues[1].Description, "pod \"other\" binds hostPort 9090")
-		assert.NotEqual(t, issues[0].Fingerprint, issues[1].Fingerprint)
+		return issues
+	}
 
-		// Truly identical copies collapse to a single detail.
-		res.Results[1].Violations[0].Description = `pod "app" binds hostPort 80`
-		identical, err := buildGitLabCodeQualityIssues(res)
-		require.NoError(t, err)
+	for _, lines := range [][2]int{{1, 9}, {0, 0}} {
+		baseline := report(workload(lines[0], `pod "app" binds hostPort 80`), unrelated)
+		require.Len(t, baseline, 2)
+
+		added := report(
+			workload(lines[0], `pod "app" binds hostPort 80`),
+			workload(lines[1], `pod "app" binds hostPort 443`),
+			unrelated,
+		)
+		require.Len(t, added, 2)
+		assert.Contains(t, added[0].Description, "hostPort 80")
+		assert.Contains(t, added[0].Description, "hostPort 443")
+		assert.Contains(t, added[0].Content.Body, "- pod \"app\" binds hostPort 80")
+		assert.Contains(t, added[0].Content.Body, "- pod \"app\" binds hostPort 443")
+		assert.NotEqual(t, baseline[0].Fingerprint, added[0].Fingerprint, "adding a distinct violation must produce a new GitLab fingerprint")
+		assert.Equal(t, baseline[1].Fingerprint, added[1].Fingerprint, "the unrelated finding must keep its fingerprint")
+		assert.NotEqual(t, added[0].Fingerprint, added[1].Fingerprint)
+
+		// Value changes within the two-detail group keep the new fingerprint.
+		changed := report(
+			workload(lines[0], `pod "app" binds hostPort 8080`),
+			workload(lines[1], `pod "app" binds hostPort 443`),
+			unrelated,
+		)
+		require.Len(t, changed, 2)
+		assert.Equal(t, added[0].Fingerprint, changed[0].Fingerprint)
+		assert.Contains(t, changed[0].Description, "hostPort 8080")
+		assert.Contains(t, changed[0].Description, "hostPort 443")
+
+		// Truly identical copies collapse to the baseline fingerprint.
+		identical := report(
+			workload(lines[0], `pod "app" binds hostPort 80`),
+			workload(lines[1], `pod "app" binds hostPort 80`),
+			unrelated,
+		)
 		require.Len(t, identical, 2)
 		assert.Equal(t, `PSS Restricted (HostPorts): Pod/app (container web) - pod "app" binds hostPort 80`, identical[0].Description)
 		assert.Equal(t, "**Details:** pod \"app\" binds hostPort 80", identical[0].Content.Body[strings.LastIndex(identical[0].Content.Body, "**Details:**"):])
-		assert.Equal(t, issues[0].Fingerprint, identical[0].Fingerprint)
+		assert.Equal(t, baseline[0].Fingerprint, identical[0].Fingerprint)
 	}
 }
 
@@ -1012,10 +1102,10 @@ func TestPSSCodeQualityFingerprint_AmbiguousUnnamedPorts(t *testing.T) {
 	assert.Equal(t, single, codeQualityFingerprints(t, resultFor(unnamed(8080), unnamed(0))))
 	assert.Equal(t, single, codeQualityFingerprints(t, resultFor(unnamed(80))))
 
-	// Two violating unnamed ports with the same containerPort and protocol
-	// share one value-independent fingerprint. Their distinct details are
-	// combined into that issue, and changing hostPort keeps the same fingerprint
-	// while preserving both details.
+	// Adding a second violating unnamed port with the same containerPort and
+	// protocol creates a new distinct detail, so the combined issue gets a new
+	// fingerprint (visible as an addition in GitLab) while changing hostPorts
+	// with the same number of details stays value-independent.
 	both := func(ports ...corev1.ContainerPort) []pssCodeQualityIssue {
 		issues, err := buildGitLabCodeQualityIssues(resultFor(ports...))
 		require.NoError(t, err)
@@ -1023,7 +1113,7 @@ func TestPSSCodeQualityFingerprint_AmbiguousUnnamedPorts(t *testing.T) {
 	}
 	first := both(unnamed(80), unnamed(443))
 	require.Len(t, first, 1)
-	assert.Equal(t, single[0], first[0].Fingerprint)
+	assert.NotEqual(t, single[0], first[0].Fingerprint)
 	assert.Contains(t, first[0].Description, "hostPort 80")
 	assert.Contains(t, first[0].Description, "hostPort 443")
 	assert.Contains(t, first[0].Content.Body, "- container \"web\" binds hostPort 80")
@@ -1123,21 +1213,100 @@ spec:
 	removed := hostPortIssues()
 	assert.Equal(t, httpsFingerprint, fingerprintFor(removed, "hostPort 443"))
 
-	// Distinct details sharing one fingerprint across repeated documents are
-	// combined into one issue without rotating that fingerprint.
+	// Adding a distinct violation across repeated documents produces a new
+	// fingerprint while combining both details into one issue; changing an
+	// offending value with the same detail count keeps that fingerprint.
 	writeDocs(doc("app-http", "http", 80), doc("app-http", "http", 443))
 	combined := hostPortIssues()
 	require.Len(t, combined, 1)
-	assert.Equal(t, httpFingerprint, combined[0].Fingerprint)
+	assert.NotEqual(t, httpFingerprint, combined[0].Fingerprint)
 	assert.Contains(t, combined[0].Description, "hostPort 80")
 	assert.Contains(t, combined[0].Description, "hostPort 443")
 
 	writeDocs(doc("app-http", "http", 8080), doc("app-http", "http", 443))
 	combinedChanged := hostPortIssues()
 	require.Len(t, combinedChanged, 1)
-	assert.Equal(t, httpFingerprint, combinedChanged[0].Fingerprint)
+	assert.Equal(t, combined[0].Fingerprint, combinedChanged[0].Fingerprint)
 	assert.Contains(t, combinedChanged[0].Description, "hostPort 8080")
 	assert.Contains(t, combinedChanged[0].Description, "hostPort 443")
+}
+
+func TestPSSCodeQualityFingerprint_DetectsAddedDistinctViolation(t *testing.T) {
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	require.NoError(t, os.MkdirAll("manifests", 0o755))
+	podFile := filepath.Join("manifests", "pod.yaml")
+
+	doc := func(name, portName string, hostPort int) string {
+		return fmt.Sprintf(`apiVersion: v1
+kind: Pod
+metadata:
+  name: %s
+spec:
+  containers:
+    - name: web
+      image: nginx
+      ports:
+        - name: %s
+          containerPort: 8080
+          hostPort: %d
+`, name, portName, hostPort)
+	}
+	report := func() []pssCodeQualityIssue {
+		workloads, err := pss.ParseLocalWorkloadSources([]string{podFile})
+		require.NoError(t, err)
+		res := pss.AggregateLocal("", workloads, pss.Restricted)
+		var buf bytes.Buffer
+		require.NoError(t, writeGitLabCodeQuality(&buf, res))
+		var issues []pssCodeQualityIssue
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &issues))
+		seen := make(map[string]bool, len(issues))
+		for _, issue := range issues {
+			require.False(t, seen[issue.Fingerprint], "duplicate fingerprint for %s", issue.Description)
+			seen[issue.Fingerprint] = true
+		}
+		return issues
+	}
+	appIssue := func(issues []pssCodeQualityIssue) pssCodeQualityIssue {
+		for _, issue := range issues {
+			if issue.CheckName == "pss/Restricted/HostPorts" && strings.Contains(issue.Description, "Pod/app") {
+				return issue
+			}
+		}
+		t.Fatal("no Pod/app HostPorts issue found")
+		return pssCodeQualityIssue{}
+	}
+
+	// Baseline: one Pod/app document with named port http and hostPort 80.
+	require.NoError(t, os.WriteFile(podFile, []byte(doc("app", "http", 80)), 0o600))
+	baseline := appIssue(report())
+	assert.Contains(t, baseline.Description, "hostPort 80")
+
+	// Add a second Pod/app document with the same named port and hostPort 443.
+	// GitLab compares by fingerprint alone, so the added violation must get a
+	// fingerprint that was not present in the baseline report.
+	require.NoError(t, os.WriteFile(podFile, []byte(doc("app", "http", 80)+"---\n"+doc("app", "http", 443)), 0o600))
+	added := appIssue(report())
+	assert.NotEqual(t, baseline.Fingerprint, added.Fingerprint, "the added hostPort 443 violation must be a new GitLab finding")
+	assert.Contains(t, added.Description, "hostPort 80")
+	assert.Contains(t, added.Description, "hostPort 443")
+	assert.Contains(t, added.Content.Body, "- container \"web\" binds hostPort 80")
+	assert.Contains(t, added.Content.Body, "- container \"web\" binds hostPort 443")
+
+	// Value changes across the two documents keep the added fingerprint.
+	require.NoError(t, os.WriteFile(podFile, []byte(doc("app", "http", 8080)+"---\n"+doc("app", "http", 443)), 0o600))
+	changed := appIssue(report())
+	assert.Equal(t, added.Fingerprint, changed.Fingerprint)
+	assert.Contains(t, changed.Description, "hostPort 8080")
+	assert.Contains(t, changed.Description, "hostPort 443")
+
+	// Adding an identical copy instead of a distinct violation deduplicates to
+	// the baseline fingerprint and a single detail.
+	require.NoError(t, os.WriteFile(podFile, []byte(doc("app", "http", 80)+"---\n"+doc("app", "http", 80)), 0o600))
+	identical := appIssue(report())
+	assert.Equal(t, baseline.Fingerprint, identical.Fingerprint)
+	assert.Contains(t, identical.Description, "hostPort 80")
+	assert.NotContains(t, identical.Description, "; container \"web\" binds hostPort 80")
 }
 
 func TestPSSCodeQualityFingerprint_CoalescesIdenticalManifestDocuments(t *testing.T) {

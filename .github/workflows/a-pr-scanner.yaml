@@ -30,6 +30,10 @@ on:
         description: 'Skip the build, e.g. for a PR that changes no code'
         type: boolean
         default: false
+      CHECK_WINDOWS_WORKFLOW:
+        description: 'Run Windows tests when the scanner workflow changes'
+        type: boolean
+        default: false
 jobs:
   unit-tests:
     if: ${{ github.actor != 'kubescape' && !inputs.SKIP }}
@@ -89,7 +93,7 @@ jobs:
           only-new-issues: true
 
   windows-tests:
-    if: ${{ github.actor != 'kubescape' && !inputs.SKIP }}
+    if: ${{ github.actor != 'kubescape' && (!inputs.SKIP || inputs.CHECK_WINDOWS_WORKFLOW) }}
     name: Windows core tests
     runs-on: windows-latest
     timeout-minutes: 20
@@ -112,17 +116,32 @@ jobs:
         run: go test -v -count=1 -timeout 5m ./internal/ghworkflows -run '^TestInstallScriptWindowsPathUpdate$'
         timeout-minutes: 6
 
+      - name: Test Windows installer argument validation
+        run: go test -v -count=1 -timeout 5m ./internal/ghworkflows -run '^TestInstallScriptWindowsArgumentValidation$'
+        timeout-minutes: 6
+
       - name: Test Windows core package suite
         run: go test -v -count=1 ./core/core
+
+      - name: Test Windows fleet report paths
+        run: go test -v -count=1 -timeout 4m ./cmd/scan -run '^(TestWindowsReportSpellings|TestExistingFileTarget_DotDotAfterRegularFile|TestResolvePath_Windows(RootedAndDriveRelativePaths|DifferentDriveRelativePaths|RootedSymlinkTargets)|TestFleetScan_(RejectsWindows(Rooted|DifferentDriveAndRootedSymlink)FleetReport(BeforeScanning)?|WindowsRootedFleetReportWithFailedContextWritesNothing))$'
+        timeout-minutes: 5
 
       - name: Test Windows policy getter
         run: go test -v -count=1 ./core/cautils/getter
 
-      - name: Test Windows path containment
-        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction)|IsPathContainedJunctions|ExtendedLengthPath)$'
+      - name: Test Windows MCP workspace migration
+        run: go test -v -count=1 -timeout 4m ./cmd/mcpserver -run '^(TestMCPWorkspaceStartupWarning|TestMCPWorkspaceDriveQualifiedSelection|TestMCPWorkspaceStartupLogs)$'
+        timeout-minutes: 5
 
-      - name: Test Windows Terraform module source case and config output color
-        run: go test -v -count=1 ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*)$'
+      - name: Test Windows path containment
+        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction)|IsPathContainedJunctions|IsPathContained_DriveRootedPath|ExtendedLengthPath)$'
+
+      - name: Test Windows report path separators
+        run: go test -v -count=1 ./core/pkg/resultshandling/printer/v2 -run '^(Test(SARIF|GitHubActions|GitLabSAST)Printer_RelativePathUsesForwardSlashes|Test(JSON|YAML|FinalizeResults)(Printer)?_SourceRelativePathUsesForwardSlashes|Test(JUnit|CSV)Printer_SourcePathUsesForwardSlashes|TestPrometheusPrinter_PathLabelUsesForwardSlashes|TestPrettyPrinter_ResourceTableSourceUsesForwardSlashes|TestResourceTable_KustomizeRemovedFieldByOverlayOmitsLine|TestReportRelativePath)$'
+
+      - name: Test Windows Terraform module source case, config output color, atomic output DACL, and scan input paths
+        run: go test -v -count=1 ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*|TestWriteFileAtomically_PreservesDACLOnWindows|TestScanInputResolvesWindowsRootedAndDriveRelativePaths)$'
 
       - name: Test Windows fixhandler locks
         run: go test -v -count=1 ./core/pkg/fixhandler -run '^TestWindowsLock_'
@@ -136,3 +155,7 @@ jobs:
 
       - name: Test Windows terminal color and webhook coverage
         run: go test -v -count=1 ./internal/termcolor ./cmd/webhook
+
+      - name: Test Windows language server
+        run: go test -v -count=1 -timeout 5m ./core/pkg/lsp
+        timeout-minutes: 8

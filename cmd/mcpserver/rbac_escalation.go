@@ -48,9 +48,9 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		subjectKindStr, toolErr := mcpRequiredStringArg(args, "subject_kind")
@@ -87,12 +87,12 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 			"name":         {name},
 		}
 		return ksServer.doAnalysis(ctx, "analyze_rbac_escalation_paths", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			dynClient, err := ksServer.getDynamicClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
 
-			resources, err := listRBACResources(ctx, k8sClient.DynamicClient)
+			resources, err := listRBACResources(ctx, dynClient)
 			if err != nil {
 				code := classifyScanError(err)
 				return mcpToolError(code, classifyScanErrorMessage(code, "RBAC escalation", err), nil)
@@ -100,6 +100,9 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 
 			roles, clusterRoles, roleBindings, clusterRoleBindings, serviceAccounts, decodeErrs := rbacgraph.FromResources(resources)
 			idx := rbacgraph.NewIndex(roles, clusterRoles, roleBindings, clusterRoleBindings, serviceAccounts)
+			if len(decodeErrs) > 0 {
+				idx.MarkBindingInventoryPartial()
+			}
 
 			start := rbacgraph.Subject{Kind: kind, Namespace: namespace, Name: name}
 			result := idx.AnalyzeEscalation(start)
@@ -113,6 +116,9 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 			}
 			if result.Truncated {
 				out["truncated"] = "the search hit its safety bound before confirming cluster_admin_equivalent one way or the other -- this result may be an incomplete negative, not a confirmed one"
+			}
+			if result.Undecided {
+				out["undecided"] = "cluster_admin_equivalent is false only because a binding name some step needs could not be confirmed as available -- see the unconfirmed entries in unbounded_findings; this is not a confirmed negative"
 			}
 			if len(decodeErrs) > 0 {
 				msgs := make([]string, len(decodeErrs))

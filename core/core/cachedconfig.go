@@ -17,6 +17,9 @@ func (ks *Kubescape) SetCachedConfig(setConfig *metav1.SetConfig) error {
 		return errors.New("uninitialized set parameters")
 	}
 	tenant := cautils.NewLocalConfigFromCache()
+	if err := tenant.LoadError(); err != nil {
+		return err
+	}
 
 	if setConfig.Account != "" {
 		configObj := tenant.GetConfigObj()
@@ -96,7 +99,7 @@ func (ks *Kubescape) ViewCachedConfig(viewConfig *metav1.ViewConfig) error {
 		return nil
 	}
 
-	outputFormat := viewConfig.OutputFormat
+	outputFormat := strings.ToLower(strings.TrimSpace(viewConfig.OutputFormat))
 	if outputFormat == "" {
 		outputFormat = "text"
 	}
@@ -107,12 +110,20 @@ func (ks *Kubescape) ViewCachedConfig(viewConfig *metav1.ViewConfig) error {
 	}
 
 	if viewConfig.Writer != nil {
+		// Text output with nothing set is empty, which looks like the command
+		// failed silently. JSON and YAML keep printing an empty object.
+		if outputFormat == "text" && len(strings.TrimSpace(string(formatted))) == 0 {
+			_, err = fmt.Fprintln(viewConfig.Writer, emptyCachedConfigMessage)
+			return err
+		}
 		_, err = fmt.Fprint(viewConfig.Writer, string(formatted))
 		return err
 	}
 
 	return nil
 }
+
+const emptyCachedConfigMessage = "No configuration values are set. Set one with 'kubescape config set', or pass --include-empty to list every key."
 
 func (ks *Kubescape) ValidateCachedConfig(validateConfig *metav1.ValidateConfig) error {
 	if validateConfig == nil {
@@ -152,11 +163,26 @@ func (ks *Kubescape) DeleteCachedConfig(deleteConfig *metav1.DeleteConfig) error
 	}
 
 	tenant := cautils.NewLocalConfigFromCache()
-	configObj := tenant.GetConfigObj()
-	for _, key := range deleteConfig.Keys {
+	if err := tenant.LoadError(); err != nil {
+		return err
+	}
+	return deleteCachedConfigKeys(tenant.GetConfigObj(), deleteConfig.Keys, tenant.UpdateCachedConfig)
+}
+
+func deleteCachedConfigKeys(configObj *cautils.ConfigObj, keys []string, persist func() error) error {
+	var removedAccessKey bool
+	var removedAccountID string
+	for _, key := range keys {
 		normalizedKey := getNormalizedKey(key)
 		switch normalizedKey {
 		case "accountid":
+			if configObj.AccessKey != "" {
+				// The cached access key is bound to the deleted account; keeping it
+				// would pair it with the next account ID that gets configured.
+				removedAccessKey = true
+				removedAccountID = configObj.AccountID
+				configObj.AccessKey = ""
+			}
 			configObj.AccountID = ""
 		case "clustername":
 			configObj.ClusterName = ""
@@ -172,5 +198,11 @@ func (ks *Kubescape) DeleteCachedConfig(deleteConfig *metav1.DeleteConfig) error
 		}
 	}
 
-	return tenant.UpdateCachedConfig()
+	if err := persist(); err != nil {
+		return err
+	}
+	if removedAccessKey {
+		logger.L().Warning(fmt.Sprintf("the cached access key belonged to the deleted account %q and was removed", removedAccountID))
+	}
+	return nil
 }

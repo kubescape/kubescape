@@ -37,7 +37,10 @@ type ResultsHandler struct {
 	// before anonymization mutates ScanData. HandleResults only distributes
 	// this immutable report to renderers.
 	attackScenarioReport *attackscenario.Report
+	vapPrepared          bool
+	webhookPrepared      bool
 	scanError            error
+	partial              bool
 }
 
 type attackScenarioReportReceiver interface {
@@ -86,6 +89,8 @@ func (rh *ResultsHandler) SetData(data *cautils.OPASessionObj) {
 	}
 	if rh.ScanData != data {
 		rh.attackScenarioReport = nil
+		rh.vapPrepared = false
+		rh.webhookPrepared = false
 	}
 	rh.ScanData = data
 }
@@ -98,6 +103,35 @@ func (rh *ResultsHandler) SetScanError(err error) {
 		return
 	}
 	rh.scanError = err
+}
+
+// MarkPartial records that the handler holds finalized but incomplete results.
+// HandleResults does not publish them through printers, notifications or the
+// reporter: a rendered artifact has no partial marker, so writing it would
+// present incomplete evidence as a complete scan.
+func (rh *ResultsHandler) MarkPartial(err error) {
+	if rh == nil {
+		return
+	}
+	rh.partial = true
+	if err != nil {
+		rh.scanError = errors.Join(rh.scanError, err)
+	}
+}
+
+// IsPartial reports whether the handler holds incomplete scan results.
+func (rh *ResultsHandler) IsPartial() bool {
+	return rh != nil && rh.partial
+}
+
+// GetScanError returns the error recorded by SetScanError, if any. It lets
+// outcome classification (for example ScanWithOutcome) see failures that
+// are stored on the handler instead of returned, such as image-scan errors.
+func (rh *ResultsHandler) GetScanError() error {
+	if rh == nil {
+		return nil
+	}
+	return rh.scanError
 }
 
 // GetPrinters returns all printers
@@ -333,25 +367,9 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		telemetry.RecordScan(ctx, buildScanOutcome(rh.ScanData, rh.ImageScanData, scanInfo))
 	}()
 
-	if rh.ScanData != nil && len(rh.ScanData.VAPPolicies) > 0 {
-		var summary *reportsummary.SummaryDetails
-		if rh.ScanData.Report != nil {
-			summary = &rh.ScanData.Report.SummaryDetails
-			index := vapreconcile.BuildIndex(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings)
-			vapreconcile.EnrichSummary(rh.ScanData.Report.SummaryDetails.Controls, index)
-		}
+	rh.PrepareVAPReport()
 
-		// Refine that coarse per-control Bound signal with per-resource
-		// binding-scope matching, before ApplySeverityFilters below narrows
-		// which resources/controls are considered.
-		failing := vapreconcile.CollectFailingResourcesByControlFromCatalog(summary, rh.ScanData.ResourcesResult, rh.ScanData.GetCatalog())
-		namespaceLabels := vapreconcile.CollectNamespaceLabelsFromCatalog(rh.ScanData.GetCatalog())
-		rh.ScanData.VAPCoverage = vapreconcile.BuildCoverage(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings, failing, namespaceLabels)
-	}
-
-	if rh.ScanData != nil {
-		rh.ScanData.WebhookCoverage = buildWebhookCoverage(rh.ScanData, scanInfo)
-	}
+	rh.PrepareWebhookReport(scanInfo)
 
 	// The report was evaluated from the complete scan session before any
 	// anonymizer could mutate ScanData. Every renderer receives that same
@@ -362,29 +380,27 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		return errors.Join(err, closeErr)
 	}
 
-	// Snapshot Report.SummaryDetails.Controls, every
-	// ResourcesResult[id].AssociatedControls, and the derived summary fields
-	// (compliance score, framework compliance scores, severity counters) before
-	// applying severity filters. ApplySeverityFilters mutates all of these in
-	// place; printers and submission see the recomputed set, but the caller
-	// (cmd/scan) evaluates exit thresholds and coverage counts after
-	// HandleResults returns and must see the full unfiltered report.
-	// Other consumers of rh.ScanData (httphandler /v1/results,
-	// StorePostureReportResults) also read the report after this call and
-	// must not receive an internally inconsistent PostureReport.
-	snap := snapshotReport(rh.ScanData)
-	defer restoreReport(rh.ScanData, snap)
 	if scanInfo.MinSeverity != "" || scanInfo.MaxSeverity != "" {
-		// Severity filtering is output-only (see snapshotReport/restoreReport):
-		// printers see the filtered report, but --compliance-threshold,
-		// --severity-threshold, --fail-coverage-below and --fail-on-degraded-config
-		// are evaluated after restoreReport on the full report. Warn once so a
-		// user combining e.g. --min-severity high with html+junit does not
-		// assume the filter also narrows what fails the build.
+		// Severity filters are output-only. Restore the original report for
+		// threshold checks, telemetry and storage after printing and submission.
+		snap := snapshotReport(rh.ScanData)
+		defer restoreReport(rh.ScanData, snap)
 		logger.L().Warning("Severity filtering (--min-severity/--max-severity) is output-only and does not affect exit-code thresholds")
+		ApplySeverityFilters(rh.ScanData, scanInfo.MinSeverity, scanInfo.MaxSeverity)
 	}
-	ApplySeverityFilters(rh.ScanData, scanInfo.MinSeverity, scanInfo.MaxSeverity)
 	filteredImageData := filterImageScanDataBySeverity(rh.ImageScanData, scanInfo.MinSeverity, scanInfo.MaxSeverity)
+
+	// Partial results have no agreed representation in the output formats.
+	// Publishing them through printers would write an ordinary report and
+	// scores with no completion marker, so refuse to render any artifact and
+	// return the partial error instead.
+	if rh.partial {
+		closeErr := rh.closeConfiguredPrinters()
+		if rh.scanError == nil {
+			return errors.Join(fmt.Errorf("scan results are partial; output was not written because incomplete results have no partial representation"), closeErr)
+		}
+		return errors.Join(fmt.Errorf("scan results are partial; output was not written because incomplete results have no partial representation"), rh.scanError, closeErr)
+	}
 
 	// Display scan results in the UI first to give immediate value.
 	var printErr error
@@ -413,8 +429,9 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 
 	// Deliver the same summary seen by output printers. Delivery is deliberately
 	// best-effort: a notification endpoint must never alter scan results or exit
-	// status.
-	if len(scanInfo.NotifyURLs) > 0 {
+	// status. Incomplete results are not delivered: a notification carries no
+	// partial marker, so it would read as a complete scan.
+	if len(scanInfo.NotifyURLs) > 0 && !rh.partial && rh.scanError == nil {
 		if rh.ScanData != nil && rh.ScanData.Report != nil {
 			client := notification.NewClient(notification.DefaultTimeout)
 			for _, endpoint := range scanInfo.NotifyURLs {
@@ -452,9 +469,13 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	if err := errors.Join(printErr, rh.scanError); err != nil {
 		return err
 	}
+	if rh.partial {
+		return fmt.Errorf("scan results are partial")
+	}
 
 	// We should submit only after printing results, so a user can see
-	// results at all times, even if submission fails
+	// results at all times, even if submission fails. Partial results are
+	// never submitted as a complete report.
 	if rh.ReporterObj != nil && scanInfo.Submit.GetBool() {
 		if err := rh.ReporterObj.Submit(ctx, rh.ScanData); err != nil {
 			return err
@@ -463,6 +484,12 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	}
 
 	return nil
+}
+
+// ClosePrinters closes the handler's configured output printers. Callers that
+// discard a partial handler returned on error use it to release output files.
+func (rh *ResultsHandler) ClosePrinters() error {
+	return rh.closeConfiguredPrinters()
 }
 
 func (rh *ResultsHandler) closeConfiguredPrinters() error {
@@ -484,6 +511,31 @@ func (rh *ResultsHandler) closeConfiguredPrinters() error {
 		}
 	}
 	return closeErr
+}
+
+// PrepareVAPReport reconciles collected ValidatingAdmissionPolicies and bindings
+// against the report once. Core calls it before anonymization mutates control
+// IDs, since policy controlId labels are original identifiers. HandleResults
+// reuses the prepared result instead of joining transformed control IDs.
+func (rh *ResultsHandler) PrepareVAPReport() {
+	if rh == nil || rh.ScanData == nil || len(rh.ScanData.VAPPolicies) == 0 || rh.vapPrepared {
+		return
+	}
+	rh.vapPrepared = true
+
+	var summary *reportsummary.SummaryDetails
+	if rh.ScanData.Report != nil {
+		summary = &rh.ScanData.Report.SummaryDetails
+		index := vapreconcile.BuildIndex(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings)
+		vapreconcile.EnrichSummary(summary.Controls, index)
+	}
+
+	// Refine that coarse per-control Bound signal with per-resource
+	// binding-scope matching before severity filtering narrows which
+	// resources/controls are considered.
+	failing := rh.ScanData.CollectFailingVAPResources(summary)
+	namespaceLabels := vapreconcile.CollectNamespaceLabelsFromCatalog(rh.ScanData.GetCatalog())
+	rh.ScanData.VAPCoverage = vapreconcile.BuildCoverage(rh.ScanData.VAPPolicies, rh.ScanData.VAPBindings, failing, namespaceLabels)
 }
 
 // PrepareAttackScenarioReport evaluates the Phase 4A report exactly once.
@@ -606,6 +658,7 @@ func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanI
 		prettyPrinter := printerv2.NewPrettyPrinter(scanInfo.VerboseMode, scanInfo.FormatVersion, scanInfo.PrintAttackTree, cautils.ViewTypes(scanInfo.View), scanInfo.ScanType, scanInfo.InputPatterns, clusterName, scanInfo.ShowEvidence, scanInfo.ShowSecrets)
 		prettyPrinter.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
 		prettyPrinter.SetKubeconfig(scanInfo.GetKubeconfigPath())
+		prettyPrinter.SetSeverityFilter(scanInfo.MinSeverity, scanInfo.MaxSeverity)
 		return prettyPrinter
 	}
 }

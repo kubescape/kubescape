@@ -644,7 +644,11 @@ func TestSkipNamespace(t *testing.T) {
 				includeNamespaces: tt.includeNamespaces,
 				excludeNamespaces: tt.excludeNamespaces,
 			}
-			assert.Equal(t, tt.expectedSkip, opap.skipNamespace(tt.namespace))
+			obj := map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole", "metadata": map[string]any{"name": "r"}}
+			if tt.namespace != "" {
+				obj = map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "p", "namespace": tt.namespace}}
+			}
+			assert.Equal(t, tt.expectedSkip, opap.skipObject(workloadinterface.NewWorkloadObj(obj)))
 		})
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -23,7 +24,9 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/spf13/cobra"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
 
+	"github.com/kubescape/kubescape/v4/cmd/lsp"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
@@ -400,8 +403,53 @@ func (ksServer *KubescapeMcpserver) getK8sClient() (*k8sinterface.KubernetesApi,
 		return nil, fmt.Errorf("no reachable kubernetes cluster: ensure KUBECONFIG is set or the server is running inside a cluster: %w", err)
 	}
 	setConnectedToCluster(true)
-	ksServer.k8sClient = newK8sClient()
+	client := newK8sClient()
+	if client == nil {
+		return nil, fmt.Errorf("kubernetes client initialization returned nil")
+	}
+	ksServer.k8sClient = client
 	return ksServer.k8sClient, nil
+}
+
+// getDynamicK8sClient returns the initialized Kubernetes client after ensuring
+// both the client wrapper and its DynamicClient are non-nil.
+func (ksServer *KubescapeMcpserver) getDynamicK8sClient() (*k8sinterface.KubernetesApi, error) {
+	k8sClient, err := ksServer.getK8sClient()
+	if err != nil {
+		return nil, err
+	}
+	if k8sClient.DynamicClient == nil {
+		return nil, fmt.Errorf("kubernetes dynamic client is nil")
+	}
+	return k8sClient, nil
+}
+
+// getDynamicClient returns the initialized Kubernetes dynamic client or an
+// error if cluster connectivity is unavailable or DynamicClient is nil.
+func (ksServer *KubescapeMcpserver) getDynamicClient() (dynamic.Interface, error) {
+	k8sClient, err := ksServer.getDynamicK8sClient()
+	if err != nil {
+		return nil, err
+	}
+	return k8sClient.DynamicClient, nil
+}
+
+// mcpObjectArgs validates that raw tool arguments are either omitted/nil or a
+// JSON object. A non-null value of any other JSON shape is a client error:
+// silently treating it as an empty object could discard scope filters and
+// unintentionally widen a query.
+func mcpObjectArgs(raw any) (map[string]any, *mcp.CallToolResult) {
+	if raw == nil {
+		return map[string]any{}, nil
+	}
+	args, ok := raw.(map[string]any)
+	if !ok {
+		return nil, mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil)
+	}
+	if args == nil {
+		return map[string]any{}, nil
+	}
+	return args, nil
 }
 
 // toolHandler binds a registered tool to its declared name and normalizes an
@@ -410,12 +458,9 @@ func (ksServer *KubescapeMcpserver) getK8sClient() (*k8sinterface.KubernetesApi,
 // filters and unintentionally widen a query.
 func (ksServer *KubescapeMcpserver) toolHandler(name string) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok && request.Params.Arguments != nil {
-			return mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil), nil
-		}
-		if args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 		res, err := ksServer.CallTool(ctx, name, args)
 		if err != nil {
@@ -795,7 +840,7 @@ func (ksServer *KubescapeMcpserver) ReadResource(ctx context.Context, request mc
 		// CVE details
 		var match []v1beta1.Match
 		for i := range matches {
-			if matches[i].Vulnerability.ID == cveID {
+			if matchHasVulnerabilityID(&matches[i], cveID) {
 				match = append(match, matches[i])
 			}
 		}
@@ -809,6 +854,22 @@ func (ksServer *KubescapeMcpserver) ReadResource(ctx context.Context, request mc
 		URI:  uri,
 		Text: string(responseJson),
 	}}, nil
+}
+
+// matchHasVulnerabilityID reports whether a match is the given vulnerability,
+// under its own ID or a related one, ignoring case. Grype names a package
+// matched through the GitHub advisory database by its GHSA ID and lists the
+// CVE as related.
+func matchHasVulnerabilityID(m *v1beta1.Match, id string) bool {
+	if strings.EqualFold(m.Vulnerability.ID, id) {
+		return true
+	}
+	for _, related := range m.RelatedVulnerabilities {
+		if related.ID != "" && strings.EqualFold(related.ID, id) {
+			return true
+		}
+	}
+	return false
 }
 
 func (ksServer *KubescapeMcpserver) ReadConfigurationResource(ctx context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
@@ -1096,6 +1157,9 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 		if k8sErr != nil {
 			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubernetes cluster: %v", k8sErr), nil), nil
 		}
+		if k8sClient.KubernetesClient == nil {
+			return mcpToolError(ErrCodeK8sClientError, "failed to connect to Kubernetes cluster: kubernetes client is nil", nil), nil
+		}
 		switch strings.ToLower(workloadKindStr) {
 		case "pod":
 			workloadObj, err = k8sClient.KubernetesClient.CoreV1().Pods(namespaceStr).Get(ctx, workloadNameStr, metav1.GetOptions{})
@@ -1362,10 +1426,14 @@ func registerTools(ksServer *KubescapeMcpserver) {
 	createMutatingAdmissionPolicyTools(ksServer)
 	createVulnerabilityExposureTools(ksServer)
 	createWhatToFixFirstTool(ksServer)
+	createFindWorkloadsByCVETool(ksServer)
+	createExplainWorkloadRiskTool(ksServer)
+	createFindWorkloadsByPackageTool(ksServer)
 	createServiceExposureTools(ksServer)
 	createPSSPredictorTools(ksServer)
 	createRBACEscalationTools(ksServer)
 	createDiffReportsTools(ksServer)
+	createTopVulnerabilitiesTool(ksServer)
 	createFrameworkScanningTools(ksServer)
 	createIaCScanningTools(ksServer)
 	createIaCControlScanningTool(ksServer)
@@ -1396,7 +1464,22 @@ func validateMCPOptions(transport string, port int) (string, error) {
 	}
 }
 
+// workspaceMigrationWarning describes ambiguous Windows workspace settings
+// without changing which directory is selected.
+func workspaceMigrationWarning(goos, workspace string) string {
+	isSeparator := func(b byte) bool { return b == '\\' || b == '/' }
+	if goos != "windows" || workspace == "" || !isSeparator(workspace[0]) ||
+		(len(workspace) > 1 && isSeparator(workspace[1])) {
+		return ""
+	}
+	return "Windows MCP workspace is root-relative without a drive; use a drive-qualified absolute path in --workspace or KUBESCAPE_WORKSPACE_DIR to pin the intended directory"
+}
+
 func mcpServerEntrypoint(ctx context.Context, transport string, port int, workspaceOpt ...string) error {
+	return mcpServerEntrypointForOS(ctx, logger.L(), runtime.GOOS, transport, port, workspaceOpt...)
+}
+
+func mcpServerEntrypointForOS(ctx context.Context, startupLogger helpers.ILogger, goos, transport string, port int, workspaceOpt ...string) error {
 	normTransport, err := validateMCPOptions(transport, port)
 	if err != nil {
 		return err
@@ -1411,6 +1494,9 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 		workspace = envWorkspace
 	}
 	if workspace != "" {
+		if warning := workspaceMigrationWarning(goos, workspace); warning != "" {
+			startupLogger.Warning(warning)
+		}
 		canonWorkspace, err := pathcontainment.ResolveBaseDir(workspace)
 		if err != nil {
 			return fmt.Errorf("failed to resolve workspace directory %q: %w", workspace, err)
@@ -1479,7 +1565,7 @@ func mcpServerEntrypoint(ctx context.Context, transport string, port int, worksp
 		}
 		return nil
 	case "stdio":
-		if err := server.ServeStdio(s); err != nil {
+		if err := server.NewStdioServer(s).Listen(ctx, os.Stdin, lsp.ProtocolOut()); err != nil {
 			return fmt.Errorf("server error: %w", err)
 		}
 		return nil
@@ -1691,10 +1777,11 @@ func GetMCPServerCmd() *cobra.Command {
 	var port int
 	var workspace string
 	cmd := &cobra.Command{
-		Use:   "mcpserver",
-		Short: "Start the Kubescape MCP server",
-		Long:  `Start the Kubescape MCP server`,
-		Args:  cobra.NoArgs,
+		Use:         "mcpserver",
+		Short:       "Start the Kubescape MCP server",
+		Long:        `Start the Kubescape MCP server`,
+		Annotations: map[string]string{lsp.StdoutAnnotation: "true"},
+		Args:        cobra.NoArgs,
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			norm, err := validateMCPOptions(transport, port)
 			if err != nil {
@@ -1715,6 +1802,6 @@ func GetMCPServerCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&transport, "transport", "t", "stdio", "Transport protocol to use (stdio or sse)")
 	cmd.Flags().IntVarP(&port, "port", "p", 8080, "Port to use for SSE transport")
-	cmd.Flags().StringVar(&workspace, "workspace", "", "Path to the allowed workspace root directory for local IaC scans [$KUBESCAPE_WORKSPACE_DIR]")
+	cmd.Flags().StringVar(&workspace, "workspace", "", "Path to the allowed workspace root directory for local IaC scans [$KUBESCAPE_WORKSPACE_DIR]; use a drive-qualified absolute path on Windows")
 	return cmd
 }

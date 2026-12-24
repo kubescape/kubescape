@@ -251,7 +251,18 @@ func TestTerraformDirectoryDynamicControlDependencies(t *testing.T) {
 		{"coalesce unused boolean value", `coalesce(true, can(var.enabled)) ? [1] : []`, false, true},
 		{"coalesce unused typed fallback", `coalesce(true, try(var.enabled, false)) ? [1] : []`, false, true},
 		{"coalesce unused null fallback", `coalesce(true, try(var.enabled, null)) ? [1] : []`, false, true},
-		{"coalesce unused typed null fallback", `coalesce(true, try(var.enabled, tostring(null))) ? [1] : []`, false, true},
+		// A typed null still contributes its type: without var.enabled the result is "true", a string.
+		{"coalesce typed null fallback type", `coalesce(true, try(var.enabled, tostring(null))) ? [1] : []`, true, false},
+		// The inner typed null makes the inner result a string once var.enabled is supplied, and the outer result "true".
+		{"coalesce nested skipped argument type", `coalesce(true, try(coalesce(tostring(null), var.enabled), false)) == true ? [1] : []`, true, false},
+		{"coalesce nested untyped null", `coalesce(true, try(coalesce(null, var.enabled), false)) == true ? [1] : []`, false, true},
+		// The inner coalesce unifies string and number to string, so the outer result is always "fixed".
+		{"coalesce nested fixed result", `coalesce("fixed", try(coalesce(tostring(null), var.n), "fallback")) == "fixed" ? [1] : []`, false, true},
+		// Once var.n is supplied, the inner result is a string, the outer result "1", and "1" == 1 is false.
+		{"coalesce nested typed null changes result", `coalesce(1, try(coalesce(tostring(null), var.n), 2)) == 1 ? [1] : []`, true, false},
+		{"coalesce nested empty string changes result", `coalesce(1, try(coalesce("", var.n), 2)) == 1 ? [1] : []`, true, false},
+		// The skipped string makes the result a string whether or not var.enabled is supplied.
+		{"coalesce skipped argument type", `coalesce(tostring(null), 1, try(var.enabled, null)) == "1" ? [1] : []`, false, true},
 		{"coalesce unused local boolean", `coalesce(true, local.boolean) ? [1] : []`, false, true},
 		{"coalesce unused local alias", `coalesce(true, local.alias) ? [1] : []`, false, true},
 		{"coalesce unused tuple values", `coalesce([true], [can(var.enabled)])`, false, true},
@@ -273,13 +284,14 @@ func TestTerraformDirectoryDynamicControlDependencies(t *testing.T) {
 		{"coalesce stable full argument types", `coalesce(var.numbers, ["2"], [can(var.enabled)])[0] == "1" ? [1] : []`, false, true},
 		{"coalesce repeated typed fallbacks", "coalesce(true" + strings.Repeat(", try(var.enabled, false)", 64) + ") ? [1] : []", false, true},
 		{"coalesce full argument types with boolean", `coalesce(var.numbers, ["2"], try(var.enabled, null))[0] == 1 ? [1] : []`, true, false},
-		{"coalesce nullable can branch", `coalesce(var.numbers, ["2"], (can(var.enabled) ? var.null_set : var.known_set))[0] == 1 ? [1] : []`, true, false},
+		// Both branches contribute set(number), null or not, so var.enabled cannot change the result type.
+		{"coalesce nullable can branch", `coalesce(var.numbers, ["2"], (can(var.enabled) ? var.null_set : var.known_set))[0] == 1 ? [1] : []`, false, true},
 		{"coalesce nullable condition", `coalesce(var.numbers, ["2"], (try(var.enabled, false) ? var.known_set : var.known_set))[0] == 1 ? [1] : []`, true, false},
 		{"coalesce erroring can branch", `coalesce(var.numbers, ["2"], (can(var.enabled) ? var.numbers[99] : var.known_set))[0] == 1 ? [1] : []`, true, false},
 		{"coalesce erroring Boolean conversion", `coalesce(var.numbers, ["2"], (tobool(can(var.enabled) ? "bad" : "true") ? var.known_set : var.known_set))[0] == 1 ? [1] : []`, true, false},
 		{"coalesce nullable comparison", `coalesce(var.numbers, ["2"], ((can(var.enabled) ? null : 1) > 0 ? var.known_set : var.known_set))[0] == 1 ? [1] : []`, true, false},
 		{"coalesce nullable contains collection", `coalesce(var.numbers, ["2"], (contains(can(var.enabled) ? null : [], true) ? var.known_set : var.known_set))[0] == 1 ? [1] : []`, true, false},
-		{"coalesce independent nullable predicates", `coalesce(var.numbers, ["2"], (can(var.enabled) ? var.known_set : var.null_set), (can(var.include) ? var.null_set : var.known_set))[0] == 1 ? [1] : []`, true, false},
+		{"coalesce independent nullable predicates", `coalesce(var.numbers, ["2"], (can(var.enabled) ? var.known_set : var.null_set), (can(var.include) ? var.null_set : var.known_set))[0] == 1 ? [1] : []`, false, true},
 		{"coalesce nullable shared condition", `coalesce(var.numbers, ["2"], (try(var.enabled, false) ? var.known_set : var.null_set), (try(var.enabled, false) ? var.null_set : var.known_set))[0] == 1 ? [1] : []`, true, false},
 		{"coalesce shared condition erroring arm", `coalesce(var.numbers, ["2"], (can(var.enabled) ? var.known_set : var.null_set), (can(var.enabled) ? var.null_set : var.numbers[99]))[0] == 1 ? [1] : []`, true, false},
 		{"nonempty filter missing input", `try([for item in [true] : 1 if var.include || item], [])`, true, false},
@@ -330,6 +342,7 @@ variable "include" { type = bool }
 variable "other" { type = list(bool) }
 variable "untyped" { type = any }
 variable "text" { type = string }
+variable "n" { type = number }
 variable "known" { default = 1 }
 variable "numbers" {
   type = list(number)

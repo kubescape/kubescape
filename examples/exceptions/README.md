@@ -57,7 +57,7 @@ Resources are defined using attribute-based selectors. Supported attributes:
 | `kind` | Kubernetes resource kind (e.g., `Deployment`, `Pod`) | ✅ Yes |
 | `namespace` | Kubernetes namespace | ✅ Yes |
 | `cluster` | Cluster name (usually the `current-context`) | ✅ Yes |
-| `<label-key>` | Any resource label (e.g., `app`, `environment`) | ❌ No |
+| `<label-key>` | Any resource label (e.g., `app`, `environment`). The regex applies to the value | ✅ Yes |
 
 ### Policy Attributes
 

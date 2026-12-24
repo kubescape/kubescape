@@ -64,7 +64,7 @@ func (c *TimedCache[T]) Set(value T) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	if c.ttl == 0 {
+	if c.ttl <= 0 || c.stopped.Load() != cacheStateActive {
 		return
 	}
 
@@ -78,19 +78,19 @@ func (c *TimedCache[T]) Set(value T) {
 }
 
 func (c *TimedCache[T]) Get() (T, bool) {
+	var zero T
 	if c == nil {
-		var zero T
 		return zero, false
 	}
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 
 	if c.stopped.Load() != cacheStateActive {
-		return c.value, false
+		return zero, false
 	}
 
 	if !c.isSet || time.Now().After(c.expiration) {
-		return c.value, false
+		return zero, false
 	}
 	return c.value, true
 }
@@ -130,6 +130,12 @@ func (c *TimedCache[T]) Stop() {
 	}
 	close(c.stopChan)
 	c.stopWg.Wait()
+
+	c.mutex.Lock()
+	var zero T
+	c.value = zero
+	c.isSet = false
+	c.mutex.Unlock()
 }
 
 func (c *TimedCache[T]) Invalidate() {
@@ -149,5 +155,7 @@ func (c *TimedCache[T]) invalidateLocked() {
 	if c.stopped.Load() != cacheStateActive {
 		return
 	}
+	var zero T
+	c.value = zero
 	c.isSet = false
 }

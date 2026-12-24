@@ -42,7 +42,7 @@ var gatewayGVRv1beta1 = schema.GroupVersionResource{Group: "gateway.networking.k
 func createServiceExposureTools(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool(
 		"analyze_service_exposure",
-		mcp.WithDescription("Determine whether a Service (or every Service in a namespace, if service_name is omitted) is reachable from outside the cluster, and by what mechanism: the Service itself being type LoadBalancer or NodePort, spec.externalIPs being set, a networking.k8s.io/v1 Ingress naming it as a backend, or a Gateway API HTTPRoute or GRPCRoute naming it as a backend through an attached Gateway. Existence of an exposing object is treated as intent to expose -- this does not verify an Ingress controller or Gateway implementation is actually running. Each Service's result carries an 'unclear' note when a cross-namespace HTTPRoute/GRPCRoute backendRef names it and its authorization cannot be determined (ReferenceGrant objects could not be collected); an empty paths list is then not a confirmed all-clear. Cross-namespace references are evaluated against the cluster's ReferenceGrants (requires list permission on referencegrants.gateway.networking.k8s.io): a matching grant makes the Service exposed, and without one the reference is not exposure."),
+		mcp.WithDescription("Determine whether a Service (or every Service in a namespace, if service_name is omitted) is reachable from outside the cluster, and by what mechanism: the Service itself being type LoadBalancer or NodePort, spec.externalIPs being set, a networking.k8s.io/v1 Ingress naming it as a backend, or a Gateway API HTTPRoute or GRPCRoute naming it as a backend through an attached Gateway. Existence of an exposing object is treated as intent to expose -- this does not verify an Ingress controller or Gateway implementation is actually running. Each Service's result carries an 'unclear' note when a cross-namespace HTTPRoute/GRPCRoute backendRef names it and its authorization cannot be determined (ReferenceGrant objects could not be collected), or when a route referencing it was left out because a route or listener hostname is not valid as written; the note says which, and an empty paths list is then not a confirmed all-clear. Cross-namespace references are evaluated against the cluster's ReferenceGrants (requires list permission on referencegrants.gateway.networking.k8s.io): a matching grant makes the Service exposed, and without one the reference is not exposure."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace", mcp.Required(), mcp.Description("Namespace to analyze")),
@@ -50,9 +50,9 @@ func createServiceExposureTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		namespace, toolErr := mcpRequiredStringArg(args, "namespace")
@@ -69,11 +69,10 @@ func createServiceExposureTools(ksServer *KubescapeMcpserver) {
 			"service_name": {serviceName},
 		}
 		return ksServer.doAnalysis(ctx, "analyze_service_exposure", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			dynClient, err := ksServer.getDynamicClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
-			dynClient := k8sClient.DynamicClient
 
 			serviceList, err := dynClient.Resource(serviceGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
 			if err != nil {
@@ -171,10 +170,10 @@ func createServiceExposureTools(ksServer *KubescapeMcpserver) {
 
 			findings := make(map[string]any, len(targets))
 			for _, name := range targets {
-				paths, unclear := idx.ServiceExposure(exposure.ServiceRef{Namespace: namespace, Name: name})
+				paths, why := idx.ServiceExposureWithCause(exposure.ServiceRef{Namespace: namespace, Name: name})
 				finding := map[string]any{"paths": buildExposurePathSummaries(paths)}
-				if unclear {
-					finding["unclear"] = referenceGrantUnclearNote(grantsUnavailable)
+				if why.Any() {
+					finding["unclear"] = exposureUnclearNote(why, grantsUnavailable)
 				}
 				findings[name] = finding
 			}

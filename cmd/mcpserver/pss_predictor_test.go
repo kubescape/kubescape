@@ -36,6 +36,7 @@ func newPSSPredictorTestServer(t *testing.T, objects ...runtime.Object) *Kubesca
 		jobGVR:         "JobList",
 		cronJobGVR:     "CronJobList",
 		podGVR:         "PodList",
+		namespaceGVR:   "NamespaceList",
 	}
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, objects...)
 
@@ -117,9 +118,21 @@ func TestPredictPSSCompliance_InvalidLevelReturnsError(t *testing.T) {
 	assert.Contains(t, te.Message, "invalid PSS level")
 }
 
+func newPSSNamespaceObject(name string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Namespace",
+			"metadata": map[string]any{
+				"name": name,
+			},
+		},
+	}
+}
+
 // 3. Empty namespace returns zero counts and Restricted current_effective_level
 func TestPredictPSSCompliance_EmptyNamespaceReturnsZeroCounts(t *testing.T) {
-	ksServer := newPSSPredictorTestServer(t)
+	ksServer := newPSSPredictorTestServer(t, newPSSNamespaceObject("empty-ns"))
 
 	result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
 		"namespace": "empty-ns",
@@ -127,6 +140,7 @@ func TestPredictPSSCompliance_EmptyNamespaceReturnsZeroCounts(t *testing.T) {
 	parsed := parsePSSResult(t, result)
 	assert.Equal(t, "empty-ns", parsed["namespace"])
 	assert.Equal(t, "Restricted", parsed["target_level"])
+	assert.NotContains(t, parsed, "warnings")
 
 	summary := getSummary(t, parsed)
 	assert.Equal(t, float64(0), summary["total_workloads"])
@@ -136,6 +150,85 @@ func TestPredictPSSCompliance_EmptyNamespaceReturnsZeroCounts(t *testing.T) {
 
 	fws := getFailingWorkloads(t, parsed)
 	assert.Empty(t, fws)
+}
+
+func TestPredictPSSCompliance_NonexistentNamespaceReturnsNotFound(t *testing.T) {
+	ksServer := newPSSPredictorTestServer(t)
+
+	result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+		"namespace": "does-not-exist",
+	}))
+	te := parsePSSToolError(t, result)
+	assert.Equal(t, ErrCodeResourceNotFound, te.Code)
+	assert.Contains(t, te.Message, `namespace "does-not-exist" does not exist`)
+}
+
+func TestPredictPSSCompliance_NonexistentNamespaceWithWorkloadNameReturnsNotFound(t *testing.T) {
+	ksServer := newPSSPredictorTestServer(t)
+
+	result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+		"namespace":     "does-not-exist",
+		"workload_name": "Deployment/api",
+	}))
+	te := parsePSSToolError(t, result)
+	assert.Equal(t, ErrCodeResourceNotFound, te.Code)
+	assert.Contains(t, te.Message, `namespace "does-not-exist" does not exist`)
+}
+
+func TestPredictPSSCompliance_NamespaceGetForbiddenSucceedsWithWarning(t *testing.T) {
+	ksServer := newPSSPredictorTestServer(t)
+	dyn := ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient)
+	dyn.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "", Resource: "namespaces"}, "production", errors.New("forbidden"))
+	})
+
+	result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+		"namespace": "production",
+	}))
+	parsed := parsePSSResult(t, result)
+	summary := getSummary(t, parsed)
+	assert.Equal(t, float64(0), summary["total_workloads"])
+	assert.Equal(t, "Restricted", summary["current_effective_level"])
+
+	warnings, ok := parsed["warnings"].([]any)
+	require.True(t, ok, "expected warnings slice when namespace GET is forbidden")
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0].(string), `cannot verify namespace "production"`)
+	assert.Contains(t, warnings[0].(string), "forbidden")
+}
+
+func TestPredictPSSCompliance_NamespaceGetErrorReturnsToolError(t *testing.T) {
+	ksServer := newPSSPredictorTestServer(t)
+	dyn := ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient)
+	dyn.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("connection reset by peer")
+	})
+
+	result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+		"namespace": "production",
+	}))
+	te := parsePSSToolError(t, result)
+	assert.Equal(t, ErrCodeScanFailed, te.Code)
+	assert.Contains(t, te.Message, `cannot verify namespace "production"`)
+	assert.Contains(t, te.Message, "connection reset by peer")
+}
+
+func TestPredictPSSCompliance_NonEmptyNamespaceSkipsNamespaceGet(t *testing.T) {
+	deploy := loadYAMLFixture(t, "testdata/pss/compliant-deployment.yaml")
+	ksServer := newPSSPredictorTestServer(t, deploy)
+	dyn := ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient)
+	nsChecked := false
+	dyn.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		nsChecked = true
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "", Resource: "namespaces"}, "test-pss")
+	})
+
+	result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+		"namespace": "test-pss",
+	}))
+	parsed := parsePSSResult(t, result)
+	assert.Equal(t, float64(1), getSummary(t, parsed)["total_workloads"])
+	assert.False(t, nsChecked, "namespace GET must not run when workloads are present")
 }
 
 // 4. All compliant workloads report 0 failing and Restricted current_effective_level
@@ -958,4 +1051,50 @@ func TestPredictPSSCompliance_UserNamespaceRootPodMatchesDeclaredPolicyVersion(t
 	}
 	assert.Contains(t, checks, "RunAsNonRoot")
 	assert.Contains(t, checks, "RunAsUser")
+}
+
+func TestPredictPSSCompliance_NilK8sClientOrDynamicClientReturnsError(t *testing.T) {
+	t.Run("nil DynamicClient returns K8S_CLIENT_ERROR without panic", func(t *testing.T) {
+		ksServer := newPSSPredictorTestServer(t)
+		ksServer.k8sClient = &k8sinterface.KubernetesApi{}
+
+		require.NotPanics(t, func() {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+				"namespace": "test-pss",
+			}))
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			assert.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+		})
+	})
+
+	t.Run("nil KubernetesApi returned by getK8sClient returns K8S_CLIENT_ERROR without panic", func(t *testing.T) {
+		origLoad := loadK8sConfig
+		origNew := newK8sClient
+		origConn := setConnectedToCluster
+		t.Cleanup(func() {
+			loadK8sConfig = origLoad
+			newK8sClient = origNew
+			setConnectedToCluster = origConn
+		})
+		loadK8sConfig = func() error { return nil }
+		newK8sClient = func() *k8sinterface.KubernetesApi { return nil }
+		setConnectedToCluster = func(bool) {}
+
+		ksServer := &KubescapeMcpserver{
+			s: server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		}
+		createPSSPredictorTools(ksServer)
+
+		require.NotPanics(t, func() {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "predict_pss_compliance", map[string]any{
+				"namespace": "test-pss",
+			}))
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			assert.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+		})
+	})
 }

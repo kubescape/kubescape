@@ -3,8 +3,7 @@
   <head>
     <meta charset="UTF-8">
     <title>Kubescape Scan Report</title>
-  </head>
-  <style>
+    <style>
   :root {
     --cell-padding-vertical: 0.25em;
     --cell-padding-horizontal: 0.25em;
@@ -95,12 +94,13 @@
     float: right;
   }
   </style>
+  </head>
   <body>
     <img class="logo" src="{{ .LogoDataURI }}">
     <h1>Kubescape Scan Report</h1>
     {{ if and .OPASessionObj .OPASessionObj.Report }}
     {{ with .OPASessionObj.Report.SummaryDetails }}
-    </br>
+    <br>
     <h2>Summary:</h2>
     <table>
       <thead>
@@ -118,7 +118,7 @@
         </tr>
       </tbody>
     </table>
-    </br>
+    <br>
     <h2>Details</h2>
     <table>
       <thead>
@@ -145,7 +145,7 @@
     </table>
     {{ end }}
     {{ if .CoverageData }}
-    </br>
+    <br>
     <h2>Scan Coverage</h2>
     <p><strong>Coverage Score:</strong> {{ .CoverageData.Score }}%{{ if .CoverageData.Degraded }} ⚠️ Degraded{{ end }}</p>
     <p>Evaluated {{ .CoverageData.EvaluatedControls }} of {{ .CoverageData.TotalControls }} controls</p>
@@ -170,16 +170,20 @@
     </table>
     {{ end }}
     {{ end }}
-    </br>
+    <br>
     <h2>Failed Resources:</h2>
-    </br>
+    <br>
     {{ $sortedResourceTableView := sortByNamespace .ResourceTableView }}
     {{ range $sortedResourceTableView }}
+    {{ if .Resource }}
     <h3>Name: {{ .Resource.GetName }}</h3>
       <p>ApiVersion: {{ .Resource.GetApiVersion }}</p>
       <p>Kind: {{ .Resource.GetKind }}</p>
       <p>Name: {{ .Resource.GetName }}</p>
       <p>Namespace: {{ .Resource.GetNamespace }}</p>
+    {{ else }}
+    <h3>Name: Unknown Resource</h3>
+    {{ end }}
       <table>
         <thead>
         <tr>
@@ -203,10 +207,10 @@
     {{ end }}
     {{ end }}
     {{ if .ImageScanSummary }}
-    </br>
+    <br>
     <h2>Images scanned:</h2>
     <p>{{ range .ImageScanSummary.Images }}{{ . }} {{ end }}</p>
-    </br>
+    <br>
     <h2>Vulnerabilities:</h2>
     <table class="imageTable">
       <thead>
@@ -229,7 +233,7 @@
           <td class="imageEPSSCell numericCell">{{ formatEPSS .EPSS }}</td>
           <td class="imagePackageCell">{{ .Package }}</td>
           <td class="imageVersionCell">{{ .Version }}</td>
-          <td class="imageFixedInCell">{{ range .FixVersions }} <p>{{ . }}</p> {{ end }}</td>
+          <td class="imageFixedInCell">{{ formatFixedIn . }}</td>
         </tr>
       {{ end }}
       </tbody>

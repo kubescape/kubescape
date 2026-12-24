@@ -347,3 +347,53 @@ func TestGitLabContainerScanning_NilReceiverSafety(t *testing.T) {
 		cp.PrintNextSteps()
 	})
 }
+
+func TestGitLabContainerScanningPrinter_CaseInsensitiveSeverity(t *testing.T) {
+	report := printContainerScanning(t, []cautils.ImageScanData{{
+		Image: "app:1.0",
+		Matches: match.NewMatches(
+			containerScanningMatch("CVE-2026-0001", "critical", "openssl", "a"),
+			containerScanningMatch("CVE-2026-0002", "HIGH", "curl", "a"),
+			containerScanningMatch("CVE-2026-0003", " Medium ", "zlib", "a"),
+			containerScanningMatch("CVE-2026-0004", "LOW", "busybox", "a"),
+			containerScanningMatch("CVE-2026-0005", "negligible", "musl", "a"),
+		),
+	}})
+
+	require.Len(t, report.Vulnerabilities, 5)
+	got := make(map[string]string, len(report.Vulnerabilities))
+	for _, v := range report.Vulnerabilities {
+		got[v.Identifiers[0].Value] = v.Severity
+	}
+	assert.Equal(t, "Critical", got["CVE-2026-0001"])
+	assert.Equal(t, "High", got["CVE-2026-0002"])
+	assert.Equal(t, "Medium", got["CVE-2026-0003"])
+	assert.Equal(t, "Low", got["CVE-2026-0004"])
+	assert.Equal(t, "Info", got["CVE-2026-0005"])
+}
+
+func TestGitLabContainerScanningPrinter_DuplicateMergePreservesHighestSeverityAndExploitDetails(t *testing.T) {
+	// Place the lower-severity, non-KEV record first in the same image scan (or duplicate scan entry)
+	// followed by a higher-severity, KEV+EPSS+fix duplicate of the same ID.
+	first := containerScanningMatch("CVE-2026-7777", "Low", "openssl", "a")
+	first.Vulnerability.Metadata.EPSS = []vulnerability.EPSS{{CVE: "CVE-2026-7777", EPSS: 0.1, Percentile: 0.4}}
+
+	second := containerScanningMatch("CVE-2026-7777", "Critical", "openssl", "a", "3.3.2")
+	second.Vulnerability.Metadata.KnownExploited = []vulnerability.KnownExploited{{CVE: "CVE-2026-7777"}}
+	second.Vulnerability.Metadata.EPSS = []vulnerability.EPSS{{CVE: "CVE-2026-7777", EPSS: 0.8, Percentile: 0.95}}
+
+	report := printContainerScanning(t, []cautils.ImageScanData{
+		{Image: "app:1.0", Platform: "linux/amd64", Matches: match.NewMatches(first)},
+		{Image: "app:1.0", Platform: "linux/amd64", Matches: match.NewMatches(second)},
+	})
+
+	require.Len(t, report.Vulnerabilities, 1)
+	v := report.Vulnerabilities[0]
+	assert.Equal(t, "Critical", v.Severity)
+	assert.Contains(t, v.Description, "(severity: Critical)")
+	assert.Equal(t, "Upgrade openssl to version 3.3.2.", v.Solution)
+	assert.Equal(t, map[string]gitLabDetail{
+		"kev":  {Name: "Known exploited (CISA KEV)", Type: "value", Value: true},
+		"epss": {Name: "EPSS exploit probability", Type: "text", Value: "80.0% (95th)"},
+	}, v.Details)
+}

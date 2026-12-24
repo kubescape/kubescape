@@ -60,6 +60,22 @@ kubescape mcpserver --workspace /path/to/project
 
 When workspace containment is enabled, local scanning tools (`scan_local_iac`, `scan_local_iac_controls`, and `scan_workload` with `path`) validate that all scanned files and targets remain within the workspace boundary. Any attempt to traverse out of the workspace via parent directory references (`../`) or escaping symlinks is immediately rejected with an `INVALID_ARGUMENT` error. If omitted, the server operates in unconstrained mode and logs a warning on startup.
 
+### Windows workspace paths when upgrading
+
+A workspace path that starts with a single slash or backslash and has no drive
+letter is relative to the root of the process's current drive, not its current
+directory. An older version could select a different directory for this
+spelling. The MCP server warns at startup if it sees this setting.
+
+Before upgrading, check which directory you intend to allow. Update
+`--workspace` or `KUBESCAPE_WORKSPACE_DIR` to that directory's
+drive-qualified absolute path, then restart the server. For example, in
+PowerShell:
+
+```powershell
+kubescape mcpserver --workspace 'C:\Projects\my-app'
+```
+
 To serve clients over HTTP instead, use the SSE transport. It listens on `127.0.0.1` only, on port 8080 unless `--port` says otherwise, and answers `403` to a request whose `Origin` header names another site. Clients that send no `Origin`, such as CLIs, are unaffected:
 
 ```bash
@@ -168,6 +184,7 @@ A workload's filtered report (`list_vulnerability_manifests` with `level: worklo
 | `include_details` | boolean | No | Add `description`, `cvss`, `urls`, `advisories` and `data_source` to each entry (default: `false`) |
 | `limit` | number | No | Entries per page, 1–500 (default: `100`) |
 | `offset` | number | No | Entries to skip; pass the previous `next_offset` (default: `0`) |
+| `object_version` | string | No | The `object_version` from a previous page. If the manifest changed since, for example after a rescan, the tool returns `OBJECT_CHANGED` instead of mixing versions; to restart, call again with `offset: 0` and omit `object_version`, then use the `object_version` returned by the new first page |
 
 **Example Response:**
 ```json
@@ -201,7 +218,7 @@ Successful responses include the shared [vulnerability summary](#vulnerability-s
 
 #### `list_vulnerability_matches_for_cve`
 
-Get detailed information about a specific CVE in a manifest, including affected packages and fix information.
+Get detailed information about a specific CVE in a manifest, including affected packages and fix information. Results come in pages, ordered by package (name, version, type, PURL) and then by vulnerability namespace and data source. The response includes `cve_id`, `total`, `returned`, `truncated`, `matches`, `next_offset` when more matches remain, and `object_version`.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -209,6 +226,9 @@ Get detailed information about a specific CVE in a manifest, including affected 
 | `namespace` | string | No | Namespace of the manifest (default: `"kubescape"`) |
 | `manifest_name` | string | Yes | Name of the manifest |
 | `cve_id` | string | Yes | CVE identifier (e.g., `"CVE-2023-12345"`) |
+| `limit` | number | No | Matches per page, 1–100 (default: `20`) |
+| `offset` | number | No | Matches to skip; pass the previous `next_offset` (default: `0`) |
+| `object_version` | string | No | The `object_version` from a previous page. If the manifest changed since, for example after a rescan, the tool returns `OBJECT_CHANGED` instead of mixing versions; to restart, call again with `offset: 0` and omit `object_version`, then use the `object_version` returned by the new first page |
 
 #### `analyze_vulnerability_exposure`
 
@@ -222,14 +242,23 @@ StatefulSets with at least one CVE meeting `min_severity` use the labels of live
 
 If no owned nonterminal Pods are present, analysis uses the pod template and generated identity labels. When NetworkPolicy exposure depends on Pod index generation, it reports the widest result with an uncertainty warning. Fallback external exposure keeps the union of paths with and without index generation and warns if those path sets differ. Observed Pod labels determine Service matches directly, without an index-generation warning.
 
+Results come in pages and carry `total`, `returned`, `truncated`, and `findings`; when `truncated` is `true`, `next_offset` is included for the next page. With `include_details`, each finding includes the CVE `description` when it is non-empty.
+
+Each new analysis recomputes findings from workloads, vulnerability reports, and exposure resources such as Services and NetworkPolicies. Pages do not share a snapshot. Changes between pages can cause a finding to appear twice or be skipped. Identical concurrent requests share one analysis. Because the server matches requests by `offset` as well as the other arguments, even a later page can reuse data read before a change.
+
+Check warnings on every page for incomplete reads, such as unresolved workloads or missing reports. If reads are incomplete, resolve the failures before retrying. If resources changed or reads were incomplete, wait for the resources to stabilize. At every offset you may request, wait for all matching requests that started before stabilization to finish. Then restart at `offset: 0`. Keep the resources stable and use the same filters throughout.
+
 **Parameters:**
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Restrict to one namespace (default: cluster-wide) |
 | `min_severity` | string | No | Minimum severity: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `limit` | number | No | Findings per page, 1–500 (default: `100`) |
+| `offset` | number | No | Findings to skip; pass the previous `next_offset` (default: `0`) |
+| `include_details` | boolean | No | Add the CVE `description` to each finding (default: `false`) |
 | `include_identity` | boolean | No | Add the `identity` section described below (default `false`) |
 
-When `include_identity` is omitted, `null`, or `false`, the response is exactly what it was before the option existed: `findings` and, if there are any, `warnings`. A value that is not a boolean returns an `INVALID_ARGUMENT` error.
+When `include_identity` is omitted, `null`, or `false`, no identity keys are added: the response keeps its findings, paging fields, and warnings. A value that is not a boolean returns an `INVALID_ARGUMENT` error.
 
 ##### Identity context (`include_identity: true`)
 
@@ -330,6 +359,63 @@ The assessment is made from the workload object as it is stored. For a controlle
 }
 ```
 
+#### `top_vulnerabilities`
+
+Answer "what are the worst CVEs in the cluster?" from the vulnerability reports Kubescape has already stored. The tool returns one item per CVE, across workloads it can associate with stored reports, and is read-only: it never starts a scan. `what_to_fix_first` ranks workloads; this tool ranks CVEs.
+
+If the tool cannot list `VulnerabilityManifestSummary` objects, it can still return a successful response with a `warnings` entry. Workloads with only an image report are omitted because their reports cannot be linked to them. Clients should check `warnings` on every page and surface this warning as partial coverage. `counts` and `total` describe the available matches, and `truncated` and `next_offset` paginate those matches. Even `truncated: false` can accompany partial coverage. If complete coverage is required, restore access to the summaries and rerun from `offset: 0`.
+
+Items are ordered by severity, then by how many workloads load the vulnerable package at runtime, then by how many workloads have the CVE, fixable first, and then by ID, so the order is the same on every call. A CVE that one source rates Critical and another High is Critical. The findings, and whether each package is loaded (`yes`, `no` or `unknown`), are read as `what_to_fix_first` reads them (see below). A workload that has the CVE in several packages counts once, with the most certain value among them: `yes`, then `unknown`, then `no`. An item's `loaded` is the most certain value among its workloads.
+
+Each item gives:
+- `workloads`: how many workloads have the CVE (`total`), and how many of them load it (`loaded`), may load it (`unknown`) or do not (`not_loaded`).
+- `example_workloads`: up to 3 of them, the ones that load it first.
+- `packages`: up to 3 of the packages that carry it (name, version, type and `purl`), and `packages_total`. The package object omits `purl` when unavailable. Two packages that differ only in their PURL (two Maven artifacts in different groups, say) are two packages.
+- `fixable`, and `fixed_in` with every fixed version the reports name.
+
+`counts` cover every CVE that matched, not only the items returned: by severity, by `loaded`, how many are fixable, and how many workloads have at least one of them. `loaded_only` (which keeps `unknown`), `fixable_only`, `namespace` and `min_severity` work as in `what_to_fix_first`, and are applied to findings before they are grouped, so the counts describe the filtered result. `truncated` is `true` when entries remain after the current page, and `next_offset` gives the offset of the next item. The final page has `truncated: false` and omits `next_offset`, even if `total` exceeds `limit`. When `truncated` is `true` and `namespace` is unset, `narrow_with` gives the number of CVEs per namespace when they are in more than one namespace (as in `what_to_fix_first`, it is left out when all matching findings are confined to a single namespace). An agent should narrow the question rather than read the next page; `offset` is for programs that read every item. Each call reads the reports again, so if a report changes between two calls, a CVE can be listed twice or not at all, and `total` is the count at the latest call.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | string | No | Only count workloads in this namespace (default: cluster-wide) |
+| `min_severity` | string | No | Lowest severity to consider: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `loaded_only` | boolean | No | Only count findings whose package is loaded; `unknown` is kept because it is not proof the package is unused |
+| `fixable_only` | boolean | No | Only count findings with a fixed version |
+| `limit` | number | No | CVEs to return, 1 to 100 (default 20) |
+| `offset` | number | No | CVEs to skip (default 0) |
+
+**Example response** (`{"limit": 1}` on a kind cluster, `note` left out):
+```json
+{
+  "scope": {"min_severity": "High", "namespace": "all namespaces"},
+  "counts": {"cves": 4602, "workloads": 27, "by_severity": {"Critical": 530, "High": 4072}, "by_loaded": {"unknown": 3748, "yes": 854}, "fixable": 4283},
+  "total": 4602, "returned": 1, "truncated": true, "next_offset": 1,
+  "narrow_with": {"namespace": {"bench": 4540, "default": 194, "demo": 206, "pr-explain": 198}},
+  "items": [
+    {
+      "id": "CVE-2024-24790",
+      "severity": "Critical",
+      "loaded": "yes",
+      "workloads": {"total": 12, "loaded": 12, "unknown": 0, "not_loaded": 0},
+      "example_workloads": [
+        {"namespace": "bench", "kind": "Deployment", "name": "caddy", "loaded": "yes"},
+        {"namespace": "bench", "kind": "Deployment", "name": "grafana", "loaded": "yes"},
+        {"namespace": "bench", "kind": "Deployment", "name": "mariadb", "loaded": "yes"}
+      ],
+      "packages": [
+        {"name": "stdlib", "version": "go1.16.7", "type": "go-module", "purl": "pkg:golang/stdlib@1.16.7"},
+        {"name": "stdlib", "version": "go1.18.2", "type": "go-module", "purl": "pkg:golang/stdlib@1.18.2"},
+        {"name": "stdlib", "version": "go1.19.12", "type": "go-module", "purl": "pkg:golang/stdlib@1.19.12"}
+      ],
+      "packages_total": 8,
+      "fixable": true,
+      "fixed_in": ["1.21.11", "1.22.4"]
+    }
+  ]
+}
+```
+
 #### `what_to_fix_first`
 
 Answer "what should I fix first, and why?" from the vulnerability reports Kubescape has already stored. The tool ranks workloads by their most urgent vulnerability and says, for each one, why it is ranked where it is. It is read-only and never starts a scan.
@@ -346,11 +432,11 @@ Each finding gets points for five signals, as described in the [Fix What Matters
 
 A workload's score is the score of its most urgent finding. Ties are broken by severity and then by namespace, kind and name, so the order is the same on every call. A signal that cannot be determined is `unknown`, gets middle points and carries a `reason`. It is never reported as safe. Known-exploited (KEV) and EPSS data are not stored in the cluster yet, so the response lists `exploited` under `signals_not_used`.
 
-"Loaded" pairs each workload container's filtered report with the full report of its image. A vulnerability is `yes` when the filtered report has it, `no` when only the full report has it and the filtered report was made from the container's completed runtime profile, and `unknown` otherwise: while profiling is still running, or when relevancy is turned off. The filtered report shows that with `kubescape.io/completion: complete` (the container was watched from its start) and `kubescape.io/profile-status: completed` (the status of the profile kubevuln made it from, kubescape/kubevuln#1311). The completion alone is not enough: node-agent sets it as soon as it starts watching, and kubevuln makes filtered reports while the profile is still learning (`ready`), so a report without the profile status gives `unknown`. A package is the same in both reports when its CVE, name, version, type and PURL match, so two packages that differ only in their PURL (two Maven artifacts in different groups, say) get their own findings. A vulnerability only the filtered report holds (from a scan with a newer database, say) is ranked as `yes`. If the two reports name a package with different PURLs, or one of them without a PURL, the filtered report's entry is `yes` and the full report's entry is `unknown`, because the reports may come from scans that write PURLs differently. With relevancy off, and before a container's runtime profile is ready, Kubescape stores only the image's report, which names no workload; the workload's `VulnerabilityManifestSummary` links it to that report, and its findings are `unknown`. An `unknown` finding carries `loaded_reason`, which says which of these cases applies.
+"Loaded" pairs each workload container's filtered report with the full report of its image. A vulnerability is `yes` when the filtered report has it, `no` when only the full report has it and the filtered report was made from the container's completed runtime profile, and `unknown` otherwise: when relevancy is turned off, when the container has only its image's report, or when the filtered report was written before runtime profiling completed. The filtered report shows that with `kubescape.io/completion: complete` (the container was watched from its start) and `kubescape.io/profile-status: completed` (the status of the profile kubevuln made it from, kubescape/kubevuln#1311). The completion alone is not enough: node-agent sets it as soon as it starts watching, and kubevuln makes filtered reports while the profile is still learning (`ready`), so a report without the profile status gives `unknown`. The report's own status is what counts: a filtered report written before runtime profiling completed stays `unknown` even after the live profile completes. A package is the same in both reports when its CVE, name, version, type and PURL match, so two packages that differ only in their PURL (two Maven artifacts in different groups, say) get their own findings. A vulnerability only the filtered report holds (from a scan with a newer database, say) is ranked as `yes`. If the two reports name a package with different PURLs, or one of them without a PURL, the filtered report's entry is `yes` and the full report's entry is `unknown`, because the reports may come from scans that write PURLs differently. With relevancy off, and before a container's runtime profile is ready, Kubescape stores only the image's report, which names no workload; the workload's `VulnerabilityManifestSummary` links it to that report, and its findings are `unknown`. An `unknown` finding carries `loaded_reason`, which says which of these cases applies.
 
 Three filters narrow the answer to findings the caller can act on now. `loaded_only` keeps findings whose package is loaded (`yes`) and `unknown`, and drops `no`: a running profile is not proof the package is unused. `fixable_only` keeps findings with a fixed version. `exposure` keeps only workloads whose exposure is one of the given values. Findings are filtered before ranking and workloads after, so `counts`, `total` and `top_findings` all describe the filtered result, and a workload left without findings drops out. A filter that matches nothing is an empty, successful answer. `scope` lists the filters that were used.
 
-Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked. A workload with a confirmed external path is `external` in both cases.
+Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked, or when a Gateway API route to one of them has a route or listener hostname that is not valid as written. A workload with a confirmed external path is `external` in both cases.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -364,6 +450,26 @@ Exposure is `unknown`, with a `reason`, when a source of external exposure could
 | `top_findings` | number | No | Findings to list per workload, 0 to 20 (default 3). The `findings` counts always cover every finding. |
 
 When the ranking has more workloads than `limit`, `truncated` is `true` and `narrow_with` gives the number of workloads per namespace, so a client can ask about one namespace instead of raising `limit`.
+
+**From the command line:** `kubescape prioritize` gives the same answer as this tool, as a table or as JSON, without an MCP client. It reads the same stored reports, so it needs the same access to the cluster, and it never starts a scan.
+
+```sh
+kubescape prioritize --namespace shop --min-severity Critical --loaded-only --fixable-only
+kubescape prioritize --exposure external,open --format json
+```
+
+| Flag | Tool parameter |
+|------|----------------|
+| `--namespace`, `-n` | `namespace` |
+| `--min-severity` | `min_severity` |
+| `--exposure` | `exposure` (comma-separated) |
+| `--loaded-only` | `loaded_only` |
+| `--fixable-only` | `fixable_only` |
+| `--limit` | `limit` |
+| `--top-findings` | `top_findings` |
+| `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
+
+The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Warnings go to standard error, so the table or JSON on standard output can be piped.
 
 **Example response (shortened):**
 ```json
@@ -385,6 +491,149 @@ When the ranking has more workloads than `limit`, `truncated` is `true` and `nar
     }
   ],
   "signals_not_used": [{"signal": "exploited", "reason": "..."}]
+}
+```
+
+#### `find_workloads_by_cve`
+
+Find every workload whose stored vulnerability reports contain a given CVE, and report whether the vulnerable package is loaded at runtime (`yes`, `no`, or `unknown`). It is read-only and never starts a scan.
+
+`loaded` uses the same report-pairing logic as `what_to_fix_first` (comparing each workload container's filtered relevancy report against its image's full report, and falling back to `VulnerabilityManifestSummary` links when only the image report exists). Counts (`total` workloads found, and how many are `loaded`) come first; `items` is capped at `limit` with `truncated: true` and `narrow_with` namespace counts when cluster-wide. A CVE not present in any report returns a successful response with zero counts. A finding matches by its own ID or by one of its `aliases`: for packages matched through the GitHub advisory database the report names the GHSA advisory and lists the CVE as related, so the finding shows the GHSA as `id` and the CVE in `aliases`.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `cve_id` | string | Yes | CVE identifier to search for (case-insensitive, e.g. `CVE-2023-24531`) |
+| `namespace` | string | No | Only return workloads in this namespace (default: cluster-wide) |
+| `limit` | number | No | Workloads to return, 1 to 50 (default 10) |
+
+**Example response:**
+```json
+{
+  "scope": {"cve_id": "CVE-2023-24531", "namespace": "all namespaces"},
+  "total": 1,
+  "loaded": 1,
+  "returned": 1,
+  "truncated": false,
+  "items": [
+    {
+      "workload": {"namespace": "bench", "kind": "Deployment", "name": "grafana"},
+      "loaded": "yes",
+      "findings": [
+        {
+          "id": "CVE-2023-24531",
+          "package": "stdlib",
+          "version": "go1.20.4",
+          "severity": "Critical",
+          "fixable": true,
+          "fixed_in": "1.21.0-0",
+          "loaded": "yes",
+          "container": "grafana"
+        }
+      ]
+    }
+  ]
+}
+```
+
+#### `explain_workload_risk`
+
+Answer "why is this workload ranked here, and what can I do about it?" for one workload. It ranks the workload exactly as `what_to_fix_first` does and then explains the result. To explain a rank from a filtered `what_to_fix_first` answer, pass the same `exposure`, `loaded_only` and `fixable_only` values. It is read-only, never starts a scan and never applies a suggestion.
+
+The response contains:
+- `rank`, `ranked_workloads` and `score`, the same values `what_to_fix_first` gives for the same scope.
+- `score_breakdown`: the points of the workload's most urgent finding for each signal. They add up to `score`.
+- `exposure` and `blast_radius`, each with `via`, which names the objects that decided it (for example `LoadBalancer prod/web` or `ServiceAccount prod/api`).
+- `evidence.vulnerability_reports`: the stored reports that were read. `filtered` is the per-container report of loaded packages, `image` is the full image report it was paired with, and `not_filtered` is a workload report that is not filtered. When a container has no report of its own (relevancy is off, or its runtime profile is not ready yet), its `image` report has `via`, naming the `VulnerabilityManifestSummary` that links the workload to it, and `missing: true` if that report is not stored.
+- `findings.counts` and `findings.by_loaded`, which cover every finding, and `items`, which holds one page of findings with their scores, most urgent first.
+- `hardening`: for each container profile of the workload (at most 20), the changes `get_configuration_drift` suggests (for example `readOnlyRootFilesystem: true`). While a profile is not complete, a read-only root filesystem and dropping ALL capabilities are not suggested, the capabilities suggested for dropping are those the container has not used so far, and `note` says so.
+
+A workload that has stored reports but no rank returns `rank: null` and `not_ranked_because` (for example, none of its vulnerabilities reaches `min_severity`, a filter leaves it out, it no longer exists in the cluster, or the image report its summary names is not stored). A workload that no stored report or `VulnerabilityManifestSummary` names returns a `RESOURCE_NOT_FOUND` error.
+
+Container profiles are found by the `kubescape.io/workload-kind` and `kubescape.io/workload-name` labels that node-agent sets. During a rollout, the profiles of the old and the new pod template can both be stored. A profile is used only when it was recorded for the image its container runs now: node-agent records the image in the profile's `spec.imageTag` (with its registry and tag, for example `docker.io/library/nginx:1.27` for `nginx:1.27`), and both are compared in that form. A profile of another image, or one that does not record its image, gets no suggestions, and its `note` says why; each entry names its profile and `image`. The check compares image names: a tag that is pushed again with new content is not detected. node-agent versions before kubescape/node-agent#1286 record "index.docker.io" anywhere in an image name as "docker.io", so two images can have the same recorded name; a recorded image with "docker.io" in it is compared only when it starts with `docker.io/` (Docker Hub), or when the container's image is pinned by the digest the profile was learned from (from its `spec.imageID`, or from its recorded image when it has no `imageID`). A workload with more than 20 profiles gets suggestions for the first 20, and a warning. A profile is compared with the container its `kubescape.io/workload-container-name` label names. A profile without that label is compared only when the workload has exactly one regular container. When a profile cannot be compared, its `note` says why and its `suggestions` list is empty. If the profiles cannot be read (for example, without permission to list `containerprofiles` in the workload's namespace), the workload is still ranked, and `hardening.note` says why there are no suggestions.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | string | Yes | Namespace of the workload |
+| `kind` | string | Yes | Kind of the workload, as `what_to_fix_first` names it, for example `Deployment` (case-insensitive) |
+| `name` | string | Yes | Name of the workload |
+| `min_severity` | string | No | Lowest severity to consider: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `rank_among` | string | No | `cluster` (default) ranks the workload among all workloads, as `what_to_fix_first` does with no namespace. `namespace` ranks it among the workloads of its own namespace. |
+| `exposure` | string | No | Rank only workloads with these exposure values, comma-separated: `external`, `open`, `unknown`, `isolated`, as in `what_to_fix_first` |
+| `loaded_only` | boolean | No | Count only findings whose package is loaded; `unknown` is kept, as in `what_to_fix_first` |
+| `fixable_only` | boolean | No | Count only findings with a fixed version, as in `what_to_fix_first` |
+| `limit` | number | No | Findings to return, 1 to 200 (default 20) |
+| `offset` | number | No | Findings to skip. Pass the previous response's `next_offset` to get the next page. |
+
+Every call ranks the stored reports again; nothing is kept between calls. If a report changes between two pages (a rescan, for example), a finding can appear on both pages or on neither, and `total` gives the count at the time of the latest call.
+
+**Example response** (shortened: `weights`, `note`, `signals_not_used` and `scope` are left out). The workload is exposed through a NodePort, its ServiceAccount can read Secrets in every namespace, and two Maven packages named `parser` share a CVE, but only one of them is loaded:
+```json
+{
+  "workload": {"kind": "Deployment", "name": "web", "namespace": "pr-explain"},
+  "rank": 1, "ranked_workloads": 3, "score": 130,
+  "score_breakdown": {
+    "finding": {"id": "CVE-2026-0101", "package": "libxml2", "version": "2.9.14+dfsg-1.3~deb12u1", "package_type": "deb", "purl": "pkg:deb/debian/libxml2@2.9.14%2Bdfsg-1.3~deb12u1?arch=amd64&distro=debian-12", "container": "nginx"},
+    "points": {"severity": 40, "loaded": 30, "exposure": 25, "blast_radius": 25, "fixable": 10, "total": 130}
+  },
+  "exposure": {"value": "external", "via": ["NodePort pr-explain/web"]},
+  "blast_radius": {"value": "cluster", "via": ["ServiceAccount pr-explain/web", "can get secrets in every namespace"], "reason": "holds a sensitive permission in every namespace"},
+  "findings": {"counts": {"total": 5, "critical_high": 5, "loaded": 2, "loaded_fixable": 2}, "by_loaded": {"no": 3, "yes": 2}},
+  "evidence": {"vulnerability_reports": [
+    {"namespace": "kubescape", "name": "pr-explain-deployment-web-nginx", "kind": "filtered", "container": "nginx", "completion": "complete"},
+    {"namespace": "kubescape", "name": "pr-explain-image-nginx-1.27", "kind": "image"}
+  ]},
+  "hardening": {"profiles": [
+    {"container": "nginx", "profile": "replicaset-web-pr-explain-nginx", "image": "docker.io/library/nginx:1.27", "status": "completed", "completion": "complete", "suggestions": [{"path": "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", "value": "true"}, {"path": "spec.template.spec.containers[0].securityContext.capabilities.drop", "value": "[\"ALL\"]"}]}
+  ]},
+  "total": 5, "returned": 3, "truncated": true, "next_offset": 3,
+  "items": [
+    {"id": "CVE-2026-0101", "package": "libxml2", "version": "2.9.14+dfsg-1.3~deb12u1", "package_type": "deb", "purl": "pkg:deb/debian/libxml2@2.9.14%2Bdfsg-1.3~deb12u1?arch=amd64&distro=debian-12", "severity": "Critical", "fixable": true, "fixed_in": "2.9.14+dfsg-1.3~deb12u2", "loaded": "yes", "container": "nginx", "score": 130},
+    {"id": "CVE-2026-0110", "package": "parser", "version": "1.0", "package_type": "java-archive", "purl": "pkg:maven/org.second/parser@1.0", "severity": "Critical", "fixable": true, "fixed_in": "1.1", "loaded": "yes", "container": "nginx", "score": 130},
+    {"id": "CVE-2026-0110", "package": "parser", "version": "1.0", "package_type": "java-archive", "purl": "pkg:maven/org.first/parser@1.0", "severity": "Critical", "fixable": true, "fixed_in": "1.1", "loaded": "no", "container": "nginx", "score": 100}
+  ]
+}
+```
+
+#### `find_workloads_by_package`
+
+Answer "which workloads run package X, and is it loaded?" when a new advisory lands for a widely used library, using the vulnerability reports Kubescape has already stored. The tool is read-only and never starts a scan.
+
+It returns one row per workload container, installed package and package version: a workload that runs two versions of the same package, runs it in more than one container, or runs two packages that share a source (such as `openssl` and `libssl3`) has more than one row. Each row names the installed package in `package`. `vulnerabilities` counts each vulnerability Kubescape stored for the package in that container once, whatever its severity, so the row shows how much of a fresh advisory applies. Other packages are ignored.
+
+A package also matches under a source (upstream) package name: kubevuln records the source package in `artifact.upstreams`, so `openssl` finds the `libssl3` package that Debian and Ubuntu build from it. Matches are keyed by artifact identity (installed name, package type and PURL), so a source recorded for one package does not match an unrelated package that only shares its name, while a copy of the same artifact that omits its upstream metadata still matches. The row still describes the installed package, and `version` narrows its installed version.
+
+The tool reads vulnerability reports, which list packages with a recorded vulnerability, not every installed package. A package version with no recorded vulnerability has no row, including one whose advisory is not in the scanner database yet, and an empty answer does not prove that no workload runs the package. Every response, including an empty one, carries this in its `note` and lists only what the reports contain.
+
+`loaded` collapses the loaded signal of those vulnerabilities the same way [`what_to_fix_first`](#what_to_fix_first) pairs the workload's filtered report with its image's full report: `yes` when at least one is in the filtered (relevancy) report, `no` when none is and that report was made from the container's completed runtime profile, and `unknown` when relevancy is off, the container has only its image's report through a `VulnerabilityManifestSummary`, the filtered report was written before runtime profiling completed, or the only evidence that the package may be loaded comes from a finding excluded as ambiguous (see below). A vulnerability that only the filtered report names, because that report is newer than the image's full report, counts as `yes`. A package that is loaded somewhere scores the advisory's impact far higher, so filter on it before raising the priority of a workload.
+
+A finding whose PURL has no namespace (`pkg:maven/common@1`) cannot always be tied to one package. It is left out of `vulnerabilities` only when all of these hold: the query does not match it by its own installed name or by one of its own source (upstream) names, so it reaches the row only through that shared copy; the container holds a selected package with the same name, version and ecosystem; and that copy is recorded under more than one PURL namespace (`group-a` and `group-b`, say), so the finding could belong to any of them. A namespace-less finding that the query matches by its own name or upstream is counted as usual, and its loaded state applies to the row. When a finding is excluded, the response carries a warning, and each row that may be missing it has `ambiguous_findings_excluded: true`, whatever the excluded finding's loaded state; the flag does not say the finding belongs to the row's package, only that it might. An excluded finding never makes a row `loaded: yes`: if it may be loaded and the row has no evidence of its own, the row is `unknown`, and a row with confirmed evidence of its own stays `yes`.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `package` | string | Yes | Package name to look for, case-insensitive: the installed name or a source (upstream) package name, e.g. `openssl` also matches `libssl3` on Debian/Ubuntu |
+| `version` | string | No | Only this version or versions in the same release line, e.g. `3.0` matches `3.0.7` but `3.1` does not match `3.10.2`. A prefix that ends at a separator, like `3.0.`, also matches; a Debian epoch (`1:`) and a leading `v` or `go` are ignored, so `3.0` matches `1:3.0.11` and `0.17` matches `v0.17.0` |
+| `namespace` | string | No | Only search workloads in this namespace (default: cluster-wide) |
+| `limit` | number | No | Workload rows to return, 1 to 100 (default 20) |
+
+When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives the number of rows per namespace, so a client can ask about one namespace instead of raising `limit`. `narrow_with` is absent when a namespace was given or every row is in one namespace, because then there is nothing to narrow to.
+
+**Example response (shortened):**
+```json
+{
+  "scope": {"package": "openssl", "version": "3.0", "namespace": "all namespaces"},
+  "counts": {"workloads": 2, "rows": 3, "by_loaded": {"yes": 2, "no": 1, "unknown": 0}},
+  "total": 3, "returned": 3, "truncated": false,
+  "items": [
+    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "grafana", "package": "libssl3", "version": "3.0.7", "loaded": "yes", "vulnerabilities": 4},
+    {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "sidecar", "package": "libssl3", "version": "3.0.7", "loaded": "no", "vulnerabilities": 4},
+    {"namespace": "staging", "kind": "DaemonSet", "name": "agent", "container": "agent", "package": "openssl", "version": "3.0.2", "loaded": "yes", "vulnerabilities": 2}
+  ]
+}
+```
+  ]
 }
 ```
 
@@ -1138,6 +1387,8 @@ The search has two stopping points, so the result is not always a full list:
 
 - It stops as soon as it confirms cluster-admin-equivalent power (`"cluster_admin_equivalent": true`); `reached` then lists only what was found up to that point.
 - It stops after 20,000 steps. The response then has a `truncated` field, and `"cluster_admin_equivalent": false` is not conclusive.
+
+A path can also depend on creating a binding under a specific name. If that name cannot be confirmed as available, because another step needs it or some bindings could not be read, the step is listed in `unbounded_findings` with `permissions_unconfirmed`. When cluster-admin could be reached if the name were available, the response has an `undecided` field, and `"cluster_admin_equivalent": false` is not conclusive.
 
 It also records one path to each identity it reaches: the first one it finds. Other routes to the same identity are not listed. For example, if Alice can impersonate Charlie both directly and through Bob, only one of these routes is shown, and removing it can leave the other one open.
 

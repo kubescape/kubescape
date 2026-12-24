@@ -59,6 +59,8 @@ type HarborAdaptorConfig struct {
 	// AllowInsecureHTTPCredentials allows transmitting credentials over plain HTTP.
 	// This should only be used in local test environments.
 	AllowInsecureHTTPCredentials bool
+	// HTTPClient replaces the default Harbor API client when set.
+	HTTPClient *http.Client
 }
 
 // HarborAdaptorOption configures optional settings on HarborAdaptor.
@@ -68,6 +70,13 @@ type HarborAdaptorOption func(*HarborAdaptorConfig)
 func WithHarborInsecureHTTPCredentials() HarborAdaptorOption {
 	return func(c *HarborAdaptorConfig) {
 		c.AllowInsecureHTTPCredentials = true
+	}
+}
+
+// WithHarborHTTPClient sets a custom HTTP client for Harbor API interactions.
+func WithHarborHTTPClient(client *http.Client) HarborAdaptorOption {
+	return func(c *HarborAdaptorConfig) {
+		c.HTTPClient = client
 	}
 }
 
@@ -123,9 +132,13 @@ func (a *HarborAdaptor) Login(ctx context.Context, registry string, credentials 
 
 	baseURL := fmt.Sprintf("%s://%s", scheme, cleanHost)
 
+	httpClient := a.config.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
 	wrapper := &harborAPIWrapper{
 		baseURL:         baseURL,
-		httpClient:      &http.Client{Timeout: 15 * time.Second},
+		httpClient:      httpClient,
 		maxResponseSize: maxRegistryAPIResponseBytes,
 	}
 
@@ -146,7 +159,7 @@ func (a *HarborAdaptor) Login(ctx context.Context, registry string, credentials 
 	}
 
 	a.client = wrapper
-	a.host = registry
+	a.host = baseURL
 	return nil
 }
 
@@ -224,9 +237,7 @@ func (a *HarborAdaptor) GetImagesScanStatus(ctx context.Context, imageIDs []Cont
 		}
 
 		status.IsScanAvailable, status.LastScanDate = latestSuccessfulHarborScan(artifact.ScanOverview)
-		if status.IsScanAvailable {
-			status.Status = ScanStatusScanned
-		}
+		status.Status = mapHarborScanStatus(artifact.ScanOverview)
 
 		return status, nil
 	})
@@ -254,6 +265,41 @@ func latestSuccessfulHarborScan(overviews map[string]harborScanOverview) (bool, 
 	}
 
 	return available, latest
+}
+
+// mapHarborScanStatus folds every report's job status into one ScanStatus. Any
+// success wins, then an in-progress job (it may still succeed), then a failure.
+func mapHarborScanStatus(overviews map[string]harborScanOverview) ScanStatus {
+	var scanned, queued, failed, unknown bool
+	for _, overview := range overviews {
+		// Same predicate as latestSuccessfulHarborScan, so scanned == IsScanAvailable.
+		if strings.EqualFold(overview.ScanStatus, "Success") {
+			scanned = true
+			continue
+		}
+		switch strings.ToLower(overview.ScanStatus) {
+		case "pending", "running", "scheduled":
+			queued = true
+		case "error", "stopped":
+			failed = true
+		case "": // no job recorded for this report
+		default:
+			unknown = true
+		}
+	}
+
+	switch {
+	case scanned:
+		return ScanStatusScanned
+	case queued:
+		return ScanStatusQueued
+	case failed:
+		return ScanStatusFailed
+	case unknown:
+		return ScanStatusUnknown
+	default:
+		return ""
+	}
 }
 
 // GetImagesVulnerabilities retrieves the vulnerability reports for a list of image identifiers.

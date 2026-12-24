@@ -25,6 +25,9 @@ var namespaceGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resourc
 var podGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
 
 func withLiveCNIPolicies(ctx context.Context, idx *networkpolicy.Index, client *k8sinterface.KubernetesApi, namespace string) *networkpolicy.Index {
+	if client == nil {
+		return idx.WithUnsupportedPolicies(networkpolicy.CollectUnsupportedPolicies(ctx, nil, nil, fmt.Errorf("kubernetes discovery client unavailable"), namespace))
+	}
 	var lists []*metav1.APIResourceList
 	var err error
 	if client.DiscoveryClient == nil {
@@ -67,9 +70,9 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		srcNS, toolErr := mcpRequiredStringArg(args, "source_namespace")
@@ -121,7 +124,7 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 			params.Set("protocol", string(port.Protocol))
 		}
 		return ksServer.doAnalysis(ctx, "analyze_network_reachability", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			k8sClient, err := ksServer.getDynamicK8sClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}

@@ -1106,7 +1106,28 @@ func resolveFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *
 	if location, ok := lookupDocumentLocation(opaSessionObj, locationResolver, resourceID); ok {
 		return location
 	}
+	if location, ok := lookupOriginFileLocation(opaSessionObj, locationResolver, ac, resourceID); ok {
+		return location
+	}
 	return locationresolver.Location{Line: 1, Column: 1}
+}
+
+// lookupOriginFileLocation is lookupFixLocation and then lookupDocumentLocation
+// for a resource Kustomize or Helm rendered, which has no document index: its
+// paths are resolved in the manifest file it came from, as the evidence lines
+// of the pretty printer are. A field an overlay or template composed has no
+// line there, so it falls through like any path that does not resolve.
+func lookupOriginFileLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) (locationresolver.Location, bool) {
+	locate := originFileLocator(opaSessionObj, locationResolver, resourceID)
+	if locate == nil {
+		return locationresolver.Location{}, false
+	}
+	if fixPaths := AssistedRemediationPathsToString(ac); len(fixPaths) > 0 && fixPaths[0] != "" {
+		if location, ok := locate(fixPaths[0]); ok {
+			return location, true
+		}
+	}
+	return locate("kind")
 }
 
 // lookupDocumentLocation returns the location of the kind key in the resource's own
@@ -1243,7 +1264,10 @@ func diffRegions(dmp *diffmatchpatch.DiffMatchPatch, diffs []diffmatchpatch.Diff
 		switch seg[0] {
 		case '+':
 			var err error
-			text, err = url.QueryUnescape(seg[1:])
+			// DiffToDelta turns an escaped "+" back into a literal one, which
+			// QueryUnescape would read as a space. Escape it first, as go-diff's
+			// own DiffFromDelta does.
+			text, err = url.QueryUnescape(strings.ReplaceAll(seg[1:], "+", "%2b"))
 			if err != nil {
 				logger.L().Debug("failed to unescape string", helpers.Error(err))
 				continue
@@ -1382,16 +1406,7 @@ func getDocIndex(opaSessionObj *cautils.OPASessionObj, resourceID string) (int, 
 // a role, so the subject has no manifest of its own: it is reported where the
 // binding names it.
 func rbacSubjectBinding(resource workloadinterface.IMetadata) (workloadinterface.IMetadata, int, bool) {
-	subject, ok := resource.(*objectsenvelopes.RegoResponseVectorObject)
-	if !ok {
-		return nil, 0, false
-	}
-	for i, related := range subject.GetRelatedObjects() {
-		if strings.HasSuffix(related.GetKind(), "Binding") {
-			return related, i, true
-		}
-	}
-	return nil, 0, false
+	return cautils.RBACSubjectBinding(resource)
 }
 
 // reportedSource returns the manifest a failed resource is reported in. An RBAC
@@ -1400,15 +1415,20 @@ func reportedSource(opaSessionObj *cautils.OPASessionObj, resourceID string) rep
 	if opaSessionObj == nil || opaSessionObj.ResourceSource == nil {
 		return reporthandling.Source{}
 	}
-	source := opaSessionObj.ResourceSource[resourceID]
-	if source.RelativePath != "" {
-		return source
-	}
 	resource, _ := opaSessionObj.GetResource(resourceID)
-	if binding, _, ok := rbacSubjectBinding(resource); ok {
-		return opaSessionObj.ResourceSource[binding.GetID()]
-	}
+	source, _ := cautils.ResolveResourceSource(resource, resourceID, opaSessionObj.ResourceSource)
 	return source
+}
+
+// RBACSubjectLocation is rbacSubjectPaths for other packages: for an RBAC
+// subject, the document index of its binding and the given paths rewritten to
+// point into that document, the subject's own entry first. ok is false for any
+// other resource. The language server uses it to place a subject's diagnostic.
+func RBACSubjectLocation(opaSessionObj *cautils.OPASessionObj, resourceID string, paths []string) (docIndex int, bindingPaths []string, ok bool) {
+	if opaSessionObj == nil {
+		return 0, nil, false
+	}
+	return rbacSubjectPaths(opaSessionObj, resourceID, paths)
 }
 
 // rbacSubjectPaths returns the binding's document and the subject's paths inside

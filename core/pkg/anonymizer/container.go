@@ -4,6 +4,8 @@ import (
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -40,6 +42,51 @@ func transformContainerMetadata(resource workloadinterface.IMetadata, knownRefNa
 	resource.SetObject(obj)
 
 	return nil
+}
+
+// transformResourceContainers is transformContainerMetadata for a resource of
+// the catalog, with the reference-backed env var names removeData recorded for
+// it in envVarSecretRefs. A RegoResponseVectorObject's related objects each
+// have their own entry (see cautils.RelatedObjectEnvVarSecretRefsKey), so each
+// is transformed with its own names rather than the vector's.
+func transformResourceContainers(resource workloadinterface.IMetadata, envVarSecretRefs map[string]map[string]map[string]struct{}, resourceID string, transformer Transformer) error {
+	if resource == nil || resource.GetObject() == nil {
+		return nil
+	}
+	obj := resource.GetObject()
+	if !objectsenvelopes.IsTypeRegoResponseVector(obj) {
+		return transformContainerMetadata(resource, envVarSecretRefs[resourceID], transformer)
+	}
+	if err := transformVectorContainers(obj, envVarSecretRefs, resourceID, "", transformer); err != nil {
+		return err
+	}
+	resource.SetObject(obj)
+	return nil
+}
+
+// transformVectorContainers transforms the containers of a vector at path
+// (empty for the resource itself) and of each of its related objects, each
+// with its own reference-backed env var names.
+func transformVectorContainers(vector map[string]any, envVarSecretRefs map[string]map[string]map[string]struct{}, resourceID, path string, transformer Transformer) error {
+	own := make(map[string]any, len(vector))
+	for key, value := range vector {
+		if key != objectsenvelopes.RelatedObjectsKey {
+			own[key] = value
+		}
+	}
+	if err := transformPodSpecs(own, nil, transformer); err != nil {
+		return err
+	}
+	for key, value := range own {
+		vector[key] = value
+	}
+	return cautils.ForEachRelatedObject(vector, func(relatedPath string, object map[string]any) error {
+		relatedPath = cautils.JoinRelatedObjectPath(path, relatedPath)
+		if objectsenvelopes.IsTypeRegoResponseVector(object) {
+			return transformVectorContainers(object, envVarSecretRefs, resourceID, relatedPath, transformer)
+		}
+		return transformPodSpecs(object, envVarSecretRefs[cautils.RelatedObjectEnvVarSecretRefsKey(resourceID, relatedPath)], transformer)
+	})
 }
 
 func transformTypedContainerList(containers []corev1.Container, knownRefNames map[string]map[string]struct{}, transformer Transformer) error {

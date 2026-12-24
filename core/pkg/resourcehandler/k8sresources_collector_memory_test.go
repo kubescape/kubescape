@@ -97,10 +97,7 @@ var syntheticClusters = []syntheticClusterSpec{
 
 // podTemplate is close in shape and size to a scheduled pod as the API server
 // returns it, so per-object heap cost is representative rather than a
-// name-and-namespace stub. It carries no pod-template-hash label and no owner
-// references: a pod with either is a controller's replica, which the
-// collector's parent filter drops before it ever reaches a batch, so serving
-// them would measure a cluster the scan does not retain.
+// name-and-namespace stub.
 const podTemplate = `{
   "apiVersion": "v1",
   "kind": "Pod",

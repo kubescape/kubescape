@@ -5,6 +5,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
@@ -115,8 +116,13 @@ func (s *terraformSourceNode) expression(expr hcl.Expression, ctx *hcl.EvalConte
 // terraformManifest is a Kubernetes object converted from a Terraform
 // resource block, with the source range of that block.
 type terraformManifest struct {
-	object map[string]interface{}
-	source *terraformSourceNode
+	// resource is the resource's address, such as kubernetes_manifest.web.
+	resource string
+	object   map[string]interface{}
+	// workloads are the Kubernetes objects in object, several for a List. They
+	// are set by decodeTerraformManifests.
+	workloads []workloadinterface.IMetadata
+	source    *terraformSourceNode
 	// incomplete is set when an attribute, count or for_each of the resource
 	// could not be resolved, so object is missing what Terraform would set.
 	// Such an object is not scanned: a missing field could hide a

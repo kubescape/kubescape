@@ -245,10 +245,11 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 		if err := validatePSSOutput(flags.output, args, flags.stdin); err != nil {
 			return err
 		}
-		workloads, err := parseLocalInputs(flags.stdin, args)
+		workloads, skipped, err := parseLocalInputs(flags.stdin, args)
 		if err != nil {
 			return err
 		}
+		warnSkippedPodSpecs(flags, skipped)
 		namespace := flags.namespace // may be empty for local scans
 		if namespace != "" {
 			parsedCount := len(workloads)
@@ -304,17 +305,47 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 // parseLocalInputs parses the manifests at paths, or reads them from stdin
 // when the only path is "-". Like the scan commands, "-" cannot be combined
 // with other paths.
-func parseLocalInputs(stdin io.Reader, paths []string) ([]pss.LocalWorkload, error) {
+func parseLocalInputs(stdin io.Reader, paths []string) (workloads, skipped []pss.LocalWorkload, err error) {
 	if !slices.Contains(paths, stdinPath) {
-		return pss.ParseLocalWorkloadSources(paths)
+		return pss.ParseLocalManifests(paths)
 	}
 	if len(paths) > 1 {
-		return nil, fmt.Errorf("usage: stdin input '-' cannot be combined with other input paths")
+		return nil, nil, fmt.Errorf("usage: stdin input '-' cannot be combined with other input paths")
 	}
 	if stdin == nil {
 		stdin = os.Stdin
 	}
-	return pss.ParseLocalWorkloadSourcesFromReader(stdin, "stdin")
+	return pss.ParseLocalManifestsFromReader(stdin, "stdin")
+}
+
+// warnSkippedPodSpecs names, on stderr, the objects in scope that embed a
+// PodSpec but are not evaluated. The result covers the evaluated workloads
+// only, so without this a privileged Argo Rollout goes unnoticed next to a
+// passing Deployment. Names come from the manifests, so they are quoted.
+func warnSkippedPodSpecs(flags *pssFlags, skipped []pss.LocalWorkload) {
+	stderr := flags.stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	for i := range skipped {
+		w := &skipped[i]
+		name := w.GetName()
+		if ns := w.GetNamespace(); ns != "" {
+			if flags.namespace != "" && ns != flags.namespace {
+				continue
+			}
+			name = ns + "/" + name
+		}
+		if flags.workload != "" && !workloadMatches(&w.Unstructured, flags.workload) {
+			continue
+		}
+		var location string
+		if w.Source != nil {
+			location = fmt.Sprintf(" in %q", fmt.Sprintf("%s:%d", w.Source.File, w.Source.Line))
+		}
+		fmt.Fprintf(stderr, "Warning: workload %q%s embeds a PodSpec that is not evaluated\n",
+			w.GetAPIVersion()+"/"+w.GetKind()+" "+name, location)
+	}
 }
 
 func fetchNamespaceEnforceLevels(ctx context.Context) (map[string]pss.Level, error) {

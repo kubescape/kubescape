@@ -42,8 +42,21 @@ import (
 )
 
 const (
-	copaProduct = "copa"
+	copaProduct           = "copa"
+	copaPatchTimeoutGrace = 1 * time.Second
 )
+
+// onBeforePatchScanInit is an internal test hook invoked right before patch
+// vulnerability DB initialization and scanning begin.
+var onBeforePatchScanInit func()
+
+// patchRendersVulnerabilityReport reports whether Patch re-scans the patched
+// image and renders vulnerability report printers for patchInfo.OutputMode.
+// Both upfront printer validation and the post-patch early return use this
+// helper so OCI/local export modes stay exempt from unused printer checks.
+func patchRendersVulnerabilityReport(patchInfo *ksmetav1.PatchInfo) bool {
+	return patchInfo != nil && patchInfo.OutputMode != "oci" && patchInfo.OutputMode != "local"
+}
 
 func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.ScanInfo) (bool, error) {
 	if patchInfo == nil {
@@ -51,6 +64,19 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 	}
 	if scanInfo == nil {
 		return false, errors.New("uninitialized scan parameters")
+	}
+
+	if patchRendersVulnerabilityReport(patchInfo) {
+		// Validate output printer compatibility, multi-format path collisions, and
+		// destination safety upfront before Grype DB updates, scanning, BuildKit
+		// patching/pushing, or re-scanning.
+		scanInfo.SetScanType(cautils.ScanTypeImage)
+		if err := ValidateOutputPrinters(scanInfo); err != nil {
+			return false, err
+		}
+	}
+	if onBeforePatchScanInit != nil {
+		onBeforePatchScanInit()
 	}
 
 	// ===================== Scan the image =====================
@@ -160,7 +186,7 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 	// Re-scan and vulnerability report are not applicable for these output modes.
 	// Skipping them avoids a nil-pointer panic in JSON/SARIF printers and prevents
 	// a misleading empty vulnerability report with default formatting.
-	if patchInfo.OutputMode == "oci" || patchInfo.OutputMode == "local" {
+	if !patchRendersVulnerabilityReport(patchInfo) {
 		logger.L().Warning("Re-scan not applicable for OCI/Local exports; skipping vulnerability report")
 		return false, nil
 	}
@@ -176,7 +202,6 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 
 	// ===================== Results Handling =====================
 
-	scanInfo.SetScanType(cautils.ScanTypeImage)
 	outputPrinters, err := GetOutputPrinters(scanInfo, ks.Context(), "")
 	if err != nil {
 		return false, err
@@ -274,25 +299,61 @@ func runWithCopaLoggerMuted(debug bool, fn func() error) error {
 // copaPatch is a slightly modified copy of the Patch function from the original "project-copacetic/copacetic" repo
 // https://github.com/project-copacetic/copacetic/blob/main/pkg/patch/patch.go
 func copaPatch(ctx context.Context, timeout time.Duration, buildkitAddr, image, reportFile, patchedImageName, workingFolder string, outputMode, outputPath string, bkOpts buildkit.Opts) error {
+	return runWithTimeoutGrace(ctx, timeout, copaPatchTimeoutGrace, func(timeoutCtx context.Context) error {
+		return patchWithContext(timeoutCtx, buildkitAddr, image, reportFile, patchedImageName, workingFolder, outputMode, outputPath, bkOpts)
+	})
+}
+
+// runWithTimeoutGraceWorkerDone is an internal test seam called by the wrapper goroutine after its send on ch.
+var runWithTimeoutGraceWorkerDone = func() {}
+
+func runWithTimeoutGrace(ctx context.Context, timeout, gracePeriod time.Duration, fn func(context.Context) error) error {
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	ch := make(chan error, 1)
+	workerDone := runWithTimeoutGraceWorkerDone // read before go so a late goroutine never reads the global
 	go func() {
-		ch <- patchWithContext(timeoutCtx, buildkitAddr, image, reportFile, patchedImageName, workingFolder, outputMode, outputPath, bkOpts)
+		defer workerDone() // runs after the send below completes
+		ch <- fn(timeoutCtx)
 	}()
 
 	select {
 	case err := <-ch:
+		// If the worker completed successfully, return nil even if the context
+		// reached its deadline/cancellation concurrently. If it failed after
+		// timeout/cancellation, return the wrapped context cause so callers can
+		// reliably inspect context.DeadlineExceeded / context.Canceled.
+		if err != nil && timeoutCtx.Err() != nil {
+			return formatTimeoutOrCancelError(timeout, timeoutCtx.Err())
+		}
 		return err
 	case <-timeoutCtx.Done():
-		// add a grace period for long running deferred cleanup functions to complete
-		<-time.After(1 * time.Second)
+		// Give deferred cleanup up to gracePeriod to finish, but return immediately if it completes earlier.
+		graceTimer := time.NewTimer(gracePeriod)
+		defer graceTimer.Stop()
 
-		err := fmt.Errorf("patch exceeded timeout %v", timeout)
-		log.Error(err)
-		return err
+		select {
+		case err := <-ch:
+			if err == nil {
+				return nil
+			}
+		case <-graceTimer.C:
+		}
+
+		return formatTimeoutOrCancelError(timeout, timeoutCtx.Err())
 	}
+}
+
+func formatTimeoutOrCancelError(timeout time.Duration, ctxErr error) error {
+	var err error
+	if errors.Is(ctxErr, context.Canceled) {
+		err = fmt.Errorf("patch canceled: %w", ctxErr)
+	} else {
+		err = fmt.Errorf("patch exceeded timeout %v: %w", timeout, ctxErr)
+	}
+	log.Error(err)
+	return err
 }
 
 // resolveBuildkitOpts fills Addr from the --address flag unless a caller

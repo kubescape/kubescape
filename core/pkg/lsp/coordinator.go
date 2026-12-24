@@ -72,8 +72,10 @@ type coordinator struct {
 	published      map[string]struct{}           // documents that have a non-empty list published
 	cachedFindings map[string]cachedFileFindings // latest findings by pathKey
 
-	scanOnChange       bool
-	beforeExpectedHook func() // test hook invoked before building expected targets
+	scanOnChange            bool
+	exceptionsPath          string
+	beforeExpectedHook      func() // test hook invoked before building expected targets
+	beforeWatcherAttachHook func() // test hook invoked before initial exceptions watch attaches
 
 	wg sync.WaitGroup
 }
@@ -102,9 +104,32 @@ func newCoordinator(docs *documentStore, roots []string, scan func(context.Conte
 
 // start runs the coordinator until ctx ends.
 func (c *coordinator) start(ctx context.Context) {
+	var watcherReady chan struct{}
+	if c.exceptionsPath != "" {
+		path := c.exceptionsPath
+		beforeAttach := c.beforeWatcherAttachHook
+		watcherReady = make(chan struct{})
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			watchExceptionsFileWithHooks(ctx, path, beforeAttach, func() {
+				close(watcherReady)
+			}, c.exceptionsChanged, nil)
+		}()
+	}
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
+		// Gate scans on initial exceptions-watcher attachment so an external
+		// policy write during startup cannot slip between a first scan and
+		// watcher.Add and leave stale diagnostics published indefinitely.
+		if watcherReady != nil {
+			select {
+			case <-watcherReady:
+			case <-ctx.Done():
+				return
+			}
+		}
 		c.run(ctx)
 	}()
 }
@@ -123,6 +148,30 @@ func (c *coordinator) changed(d document) {
 		return
 	}
 	c.scheduleDoc(d)
+}
+
+// exceptionsChanged schedules a workspace rescan after the configured
+// exceptions file is created, modified, or deleted so open documents reflect
+// the updated exceptions immediately.
+func (c *coordinator) exceptionsChanged() {
+	if len(c.docs.snapshot()) == 0 {
+		return
+	}
+	c.mu.Lock()
+	c.generation++
+	if c.cancelScan != nil {
+		c.cancelScan()
+		for k, target := range c.activeSaves {
+			if _, exists := c.saves[k]; !exists {
+				c.saves[k] = target
+			}
+		}
+	}
+	c.mu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
 }
 
 // diskMismatch invalidates cached findings and pending disk saves when a

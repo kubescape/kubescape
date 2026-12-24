@@ -213,6 +213,22 @@ func TestResolveResourceSource_Cluster(t *testing.T) {
 		assert.Contains(t, src.skipReason, "redact container environment variables")
 	})
 
+	t.Run("a workload whose only configuration was envFrom is skipped", func(t *testing.T) {
+		// The scan removes envFrom and, with no env on the container, nothing
+		// else shows it was there. It leaves one entry with only the
+		// placeholder prefix, so the fix is declined instead of a manifest that
+		// drops the live envFrom when applied over a client-side apply.
+		res := clusterResource("Deployment", "envfrom-only")
+		containers := res.Object.(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+		containers[0].(map[string]any)["envFrom"] = []any{
+			map[string]any{"prefix": "XXXXXX"},
+		}
+
+		src := h.resolveResourceSource(context.Background(), res)
+		assert.False(t, src.inMemory)
+		assert.Contains(t, src.skipReason, "redact container environment variables")
+	})
+
 	t.Run("a Secret is skipped", func(t *testing.T) {
 		res := &reporthandling.Resource{
 			ResourceID: "/v1/default/Secret/creds",
@@ -226,6 +242,67 @@ func TestResolveResourceSource_Cluster(t *testing.T) {
 		src := h.resolveResourceSource(context.Background(), res)
 		assert.False(t, src.inMemory)
 		assert.Contains(t, src.skipReason, "redact this resource's data")
+	})
+
+	t.Run("a workload with a redacted value outside env is skipped", func(t *testing.T) {
+		// The scan also masks secret-looking args, annotations, probe headers
+		// and URL passwords, often as part of a longer string. Observed on a
+		// kind cluster: after `fix | kubectl apply`, the real value of a
+		// Deployment's --db-password flag was replaced with XXXXXX and the
+		// app crash-looped with "login failed".
+		tests := []struct {
+			name   string
+			redact func(obj map[string]any)
+		}{
+			{
+				name: "secret flag in args",
+				redact: func(obj map[string]any) {
+					containers := obj["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					containers[0].(map[string]any)["args"] = []any{"--db-password=XXXXXX"}
+				},
+			},
+			{
+				name: "secret annotation on the pod template",
+				redact: func(obj map[string]any) {
+					template := obj["spec"].(map[string]any)["template"].(map[string]any)
+					template["metadata"] = map[string]any{
+						"annotations": map[string]any{"vault.hashicorp.com/agent-inject-secret-db": "XXXXXX"},
+					}
+				},
+			},
+			{
+				name: "password in the middle of a URL arg",
+				redact: func(obj map[string]any) {
+					containers := obj["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					containers[0].(map[string]any)["args"] = []any{"postgres://web:XXXXXX@db:5432/web"}
+				},
+			},
+			{
+				name: "secret probe header",
+				redact: func(obj map[string]any) {
+					containers := obj["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					containers[0].(map[string]any)["readinessProbe"] = map[string]any{
+						"httpGet": map[string]any{
+							"path": "/",
+							"port": int64(80),
+							"httpHeaders": []any{
+								map[string]any{"name": "Authorization", "value": "XXXXXX"},
+							},
+						},
+					}
+				},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				res := clusterResource("Deployment", "app")
+				tt.redact(res.Object.(map[string]any))
+
+				src := h.resolveResourceSource(context.Background(), res)
+				assert.False(t, src.inMemory)
+				assert.Contains(t, src.skipReason, "scanner-redacted values")
+			})
+		}
 	})
 
 	t.Run("a workload without env is still patchable", func(t *testing.T) {

@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"context"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 	"github.com/kubescape/opa-utils/exceptions"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -61,8 +63,12 @@ func (opap *OPAProcessor) dropKindFilterContext() {
 	logger.L().Debug("scan filters dropped evaluation-only resources",
 		helpers.Int("count", len(opap.KindFilterContext)))
 
+	opap.dropResourceIDs(opap.KindFilterContext)
+}
+
+func (opap *OPAProcessor) dropResourceIDs(idsToDrop map[string]struct{}) {
 	catalog := opap.GetCatalog()
-	for id := range opap.KindFilterContext {
+	for id := range idsToDrop {
 		delete(opap.ResourcesResult, id)
 		delete(opap.AllResources, id)
 		catalog.Remove(id)
@@ -71,7 +77,7 @@ func (opap *OPAProcessor) dropKindFilterContext() {
 	for gvr, ids := range opap.K8SResources {
 		kept := ids[:0]
 		for _, id := range ids {
-			if _, contextOnly := opap.KindFilterContext[id]; contextOnly {
+			if _, removed := idsToDrop[id]; removed {
 				continue
 			}
 			kept = append(kept, id)
@@ -206,6 +212,26 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 		opap.ResourcesResult[i] = t
 	}
 
+	// Compare completed verdicts, including resource-specific exceptions,
+	// before the summary and score count a child alongside its controller.
+	dropped := opap.representedControllerChildren()
+	if len(dropped) > 0 {
+		if opap.WebhookConfigurations != nil {
+			for id := range dropped {
+				if resource, ok := opap.GetResource(id); ok && resource != nil {
+					opap.WebhookDeduplicatedSubjects = append(opap.WebhookDeduplicatedSubjects, webhookcoverage.SubjectFromResource(resource))
+				}
+			}
+		}
+		for id := range dropped {
+			opap.RetainDeduplicatedVAPResource(id)
+		}
+		summarized = slices.DeleteFunc(summarized, func(result *resourcesresults.Result) bool {
+			_, removed := dropped[result.ResourceID]
+			return removed
+		})
+	}
+
 	// summarize the resources in one batch: appending them one by one recounts every resource each time
 	opap.Report.SummaryDetails.AppendResourceResults(summarized...)
 
@@ -220,6 +246,13 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	if opap.AuditExceptions {
 		opap.ExceptionAudit = buildExceptionAudit(loadedExceptions, opap.Exceptions, opap.ResourcesResult, opap.GetCatalog(), opap.AllPolicies, processor, manualControlMatches, &opap.Report.SummaryDetails)
 		opap.untagExceptionAuditSources(originalExceptions)
+	}
+
+	// Keep the evaluated results and their resource identities available until
+	// the audit has recorded each applied exception. They were already omitted
+	// from the compliance summary above.
+	if len(dropped) > 0 {
+		opap.dropResourceIDs(dropped)
 	}
 }
 
@@ -854,12 +887,25 @@ func (opap *OPAProcessor) cleanProcessedResource(resourceID string, res workload
 		opap.preserveEvidenceValues(resourceID, res)
 	}
 
-	if refsByContainer := removeData(res); len(refsByContainer) > 0 {
+	refs := map[string]map[string]map[string]struct{}{}
+	if objectsenvelopes.IsTypeRegoResponseVector(res.GetObject()) {
+		// A related object's reference-backed env var names are kept per
+		// object, so --hide can still anonymize them once removeData has
+		// cleared their references.
+		for path, refsByContainer := range removeRelatedObjectsData(res.GetObject()) {
+			refs[cautils.RelatedObjectEnvVarSecretRefsKey(resourceID, path)] = refsByContainer
+		}
+	} else if refsByContainer := removeData(res); len(refsByContainer) > 0 {
+		refs[resourceID] = refsByContainer
+	}
+	if len(refs) > 0 {
 		opap.mu.Lock()
 		if opap.EnvVarSecretRefs == nil {
 			opap.EnvVarSecretRefs = make(map[string]map[string]map[string]struct{})
 		}
-		opap.EnvVarSecretRefs[resourceID] = refsByContainer
+		for key, refsByContainer := range refs {
+			opap.EnvVarSecretRefs[key] = refsByContainer
+		}
 		opap.mu.Unlock()
 	}
 }
@@ -981,6 +1027,19 @@ func removeData(obj workloadinterface.IMetadata) map[string]map[string]struct{} 
 	}
 }
 
+// RedactForReport cleans obj in place as a scanned resource is cleaned before
+// it is written to the report: secret values and references are masked, and
+// pod containers are rewritten through their Kubernetes types, which adds
+// fields such as an empty "resources" and canonicalizes quantities. Code that
+// compares a freshly built object with a report resource must clean it the
+// same way first, or every such difference reads as a mismatch.
+func RedactForReport(obj map[string]any) {
+	if obj == nil {
+		return
+	}
+	removeData(workloadinterface.NewWorkloadObj(obj))
+}
+
 // removeRelatedObjectsData cleans the objects a RegoResponseVectorObject
 // carries under relatedObjects, such as the Service that exposes a workload or
 // the roles and bindings of an RBAC subject. They are copies made by the rule,
@@ -988,21 +1047,26 @@ func removeData(obj workloadinterface.IMetadata) map[string]map[string]struct{} 
 // vector, so each is cleaned as removeData cleans a reported object. Rules
 // attach either one object or a list of them, and a related object may itself
 // be a vector.
-func removeRelatedObjectsData(vector map[string]any) {
-	switch related := vector[objectsenvelopes.RelatedObjectsKey].(type) {
-	case map[string]any:
-		removeData(workloadinterface.NewWorkloadObj(related))
-	case []map[string]any:
-		for _, object := range related {
-			removeData(workloadinterface.NewWorkloadObj(object))
-		}
-	case []any:
-		for _, item := range related {
-			if object, ok := item.(map[string]any); ok {
-				removeData(workloadinterface.NewWorkloadObj(object))
+//
+// It returns the reference-backed env var names removeData found in each
+// related object, keyed by the object's path within the vector (see
+// cautils.ForEachRelatedObject), so that same-named containers of two related
+// objects stay apart.
+func removeRelatedObjectsData(vector map[string]any) map[string]map[string]map[string]struct{} {
+	refs := map[string]map[string]map[string]struct{}{}
+	_ = cautils.ForEachRelatedObject(vector, func(path string, object map[string]any) error {
+		if objectsenvelopes.IsTypeRegoResponseVector(object) {
+			for nested, refsByContainer := range removeRelatedObjectsData(object) {
+				refs[cautils.JoinRelatedObjectPath(path, nested)] = refsByContainer
 			}
+			return nil
 		}
-	}
+		if refsByContainer := removeData(workloadinterface.NewWorkloadObj(object)); len(refsByContainer) > 0 {
+			refs[path] = refsByContainer
+		}
+		return nil
+	})
+	return refs
 }
 
 func removeConfigMapData(workload workloadinterface.IWorkload) {
@@ -1045,6 +1109,7 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 	workload.RemoveAnnotation("kubectl.kubernetes.io/last-applied-configuration")
 	workloadinterface.RemoveFromMap(workload.GetObject(), "metadata", "managedFields")
 	workloadinterface.RemoveFromMap(workload.GetObject(), "status")
+	redactVolumes(workload)
 
 	var refsByContainer map[string]map[string]struct{}
 	addRefsByContainer := func(byContainer map[string]map[string]struct{}) {
@@ -1063,26 +1128,39 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 		}
 	}
 
+	obj, kind := workload.GetObject(), workload.GetKind()
+
 	// containers
-	if containers, err := workload.GetContainers(); err == nil && len(containers) > 0 {
+	if containers, err := podContainers[corev1.Container](obj, kind, "containers"); err == nil && len(containers) > 0 {
 		addRefsByContainer(removeContainersData(containers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "containers", containers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "containers", containers)
 	}
 
 	// init containers
-
-	if initContainers, err := workload.GetInitContainers(); err == nil && len(initContainers) > 0 {
+	if initContainers, err := podContainers[corev1.Container](obj, kind, "initContainers"); err == nil && len(initContainers) > 0 {
 		addRefsByContainer(removeContainersData(initContainers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "initContainers", initContainers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "initContainers", initContainers)
 	}
 
 	// ephemeral containers
-	if ephemeralContainers, err := workload.GetEphemeralContainers(); err == nil && len(ephemeralContainers) > 0 {
+	if ephemeralContainers, err := podContainers[corev1.EphemeralContainer](obj, kind, "ephemeralContainers"); err == nil && len(ephemeralContainers) > 0 {
 		addRefsByContainer(removeEphemeralContainersData(ephemeralContainers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "ephemeralContainers", ephemeralContainers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "ephemeralContainers", ephemeralContainers)
 	}
 
 	return refsByContainer
+}
+
+// redactEnvFrom drops the Secret and ConfigMap references of an envFrom list and
+// leaves one reference-free entry marked with the redaction placeholder, so a
+// container that had envFrom is still recognisable as redacted in the report.
+// Without it a container using only envFrom ends up with no envFrom and no env,
+// and kubescape fix cannot tell its manifest is incomplete.
+func redactEnvFrom(envFrom []corev1.EnvFromSource) []corev1.EnvFromSource {
+	if len(envFrom) == 0 {
+		return nil
+	}
+	return []corev1.EnvFromSource{{Prefix: redactedValue}}
 }
 
 // removeContainersData clears each env var's value and reference, returning, per
@@ -1091,27 +1169,7 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 func removeContainersData(containers []corev1.Container) map[string]map[string]struct{} {
 	var refsByContainer map[string]map[string]struct{}
 	for i := range containers {
-		container := &containers[i]
-		var refs map[string]struct{}
-		for j := range container.Env {
-			if container.Env[j].ValueFrom != nil {
-				if refs == nil {
-					refs = make(map[string]struct{})
-				}
-				refs[container.Env[j].Name] = struct{}{}
-			}
-			container.Env[j].Value = "XXXXXX"
-			container.Env[j].ValueFrom = nil
-		}
-		container.EnvFrom = nil
-		redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
-			container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
-		if len(refs) > 0 {
-			if refsByContainer == nil {
-				refsByContainer = make(map[string]map[string]struct{})
-			}
-			refsByContainer[container.Name] = refs
-		}
+		refsByContainer = removeContainerData(&containers[i], refsByContainer)
 	}
 	return refsByContainer
 }
@@ -1120,27 +1178,33 @@ func removeContainersData(containers []corev1.Container) map[string]map[string]s
 func removeEphemeralContainersData(containers []corev1.EphemeralContainer) map[string]map[string]struct{} {
 	var refsByContainer map[string]map[string]struct{}
 	for i := range containers {
-		container := &containers[i]
-		var refs map[string]struct{}
-		for j := range container.Env {
-			if container.Env[j].ValueFrom != nil {
-				if refs == nil {
-					refs = make(map[string]struct{})
-				}
-				refs[container.Env[j].Name] = struct{}{}
+		refsByContainer = removeContainerData((*corev1.Container)(&containers[i].EphemeralContainerCommon), refsByContainer)
+	}
+	return refsByContainer
+}
+
+// removeContainerData clears one container's data in place and adds the names of
+// its env vars that had a reference to refsByContainer, which may be nil.
+func removeContainerData(container *corev1.Container, refsByContainer map[string]map[string]struct{}) map[string]map[string]struct{} {
+	var refs map[string]struct{}
+	for j := range container.Env {
+		if container.Env[j].ValueFrom != nil {
+			if refs == nil {
+				refs = make(map[string]struct{})
 			}
-			container.Env[j].Value = "XXXXXX"
-			container.Env[j].ValueFrom = nil
+			refs[container.Env[j].Name] = struct{}{}
 		}
-		container.EnvFrom = nil
-		redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
-			container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
-		if len(refs) > 0 {
-			if refsByContainer == nil {
-				refsByContainer = make(map[string]map[string]struct{})
-			}
-			refsByContainer[container.Name] = refs
+		container.Env[j].Value = "XXXXXX"
+		container.Env[j].ValueFrom = nil
+	}
+	container.EnvFrom = redactEnvFrom(container.EnvFrom)
+	redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
+		container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
+	if len(refs) > 0 {
+		if refsByContainer == nil {
+			refsByContainer = make(map[string]map[string]struct{})
 		}
+		refsByContainer[container.Name] = refs
 	}
 	return refsByContainer
 }

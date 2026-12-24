@@ -266,14 +266,14 @@ func mdWriteFailedSection(ctx context.Context, w io.Writer, controls []reportsum
 				ew.printf("| %s | — | — |\n", mdEscapeCell(id))
 				continue
 			}
-			namespace := res.GetNamespace()
-			if namespace == "" {
-				namespace = `\<cluster-scoped\>`
+			namespace := `\<cluster-scoped\>`
+			if ns := res.GetNamespace(); ns != "" {
+				namespace = mdEscapeCell(ns)
 			}
 			ew.printf("| %s | %s | %s |\n",
 				mdEscapeCell(res.GetName()),
 				mdEscapeCell(res.GetKind()),
-				mdEscapeCell(namespace),
+				namespace,
 			)
 		}
 		ew.printf("\n")
@@ -341,6 +341,9 @@ func mdWriteImageSeveritySummary(w io.Writer, severities map[string]*imageprinte
 	totalFixable := 0
 	for _, severity := range mdImageSeverityOrder(severities) {
 		summary := severities[severity]
+		if summary == nil {
+			continue
+		}
 		totalCVEs += summary.NumberOfCVEs
 		totalFixable += summary.NumberOfFixableCVEs
 		ew.printf("| %s | %d | %d |\n", mdEscapeCell(severity), summary.NumberOfCVEs, summary.NumberOfFixableCVEs)
@@ -360,15 +363,16 @@ func mdWriteImagePackageSummary(w io.Writer, packages map[string]*imageprinter.P
 	ew.printf("| Package | Version | Score | Critical | High | Medium | Low | Unknown |\n")
 	ew.printf("|---|---|---:|---:|---:|---:|---:|---:|\n")
 	for _, pkg := range mdSortedImagePackages(packages) {
+		critical, high, medium, low, unknown := mdPackageSeverityCounts(pkg.MapSeverityToCVEsNumber)
 		ew.printf("| %s | %s | %d | %d | %d | %d | %d | %d |\n",
 			mdEscapeCell(pkg.Name),
 			mdEscapeCell(pkg.Version),
 			pkg.Score,
-			pkg.MapSeverityToCVEsNumber["Critical"],
-			pkg.MapSeverityToCVEsNumber["High"],
-			pkg.MapSeverityToCVEsNumber["Medium"],
-			pkg.MapSeverityToCVEsNumber["Low"],
-			mdUnknownSeverityCount(pkg.MapSeverityToCVEsNumber),
+			critical,
+			high,
+			medium,
+			low,
+			unknown,
 		)
 	}
 	ew.printf("\n")
@@ -402,7 +406,10 @@ func mdWriteImageVulnerabilities(w io.Writer, cves []imageprinter.CVE) error {
 
 func mdImageSeverityOrder(severities map[string]*imageprinter.SeveritySummary) []string {
 	out := make([]string, 0, len(severities))
-	for severity := range severities {
+	for severity, summary := range severities {
+		if summary == nil {
+			continue
+		}
 		out = append(out, severity)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -419,6 +426,9 @@ func mdImageSeverityOrder(severities map[string]*imageprinter.SeveritySummary) [
 func mdSortedImagePackages(packages map[string]*imageprinter.PackageScore) []*imageprinter.PackageScore {
 	out := make([]*imageprinter.PackageScore, 0, len(packages))
 	for _, pkg := range packages {
+		if pkg == nil {
+			continue
+		}
 		out = append(out, pkg)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -433,31 +443,39 @@ func mdSortedImagePackages(packages map[string]*imageprinter.PackageScore) []*im
 	return out
 }
 
-func mdUnknownSeverityCount(counts map[string]int) int {
-	known := map[string]struct{}{
-		"Critical": {},
-		"High":     {},
-		"Medium":   {},
-		"Low":      {},
-	}
-	total := 0
+func mdPackageSeverityCounts(counts map[string]int) (critical, high, medium, low, unknown int) {
 	for severity, count := range counts {
-		if _, ok := known[severity]; !ok {
-			total += count
+		switch strings.ToLower(strings.TrimSpace(severity)) {
+		case "critical":
+			critical += count
+		case "high":
+			high += count
+		case "medium":
+			medium += count
+		case "low":
+			low += count
+		default:
+			unknown += count
 		}
 	}
-	return total
+	return critical, high, medium, low, unknown
+}
+
+func mdUnknownSeverityCount(counts map[string]int) int {
+	_, _, _, _, unknown := mdPackageSeverityCounts(counts)
+	return unknown
 }
 
 func mdFixedIn(cve imageprinter.CVE) string {
-	switch cve.FixedState {
-	case string(v5.FixedState):
+	trimmed := strings.TrimSpace(cve.FixedState)
+	switch strings.ToLower(trimmed) {
+	case strings.ToLower(string(v5.FixedState)):
 		if len(cve.FixVersions) == 0 {
 			return "fixed"
 		}
 		return strings.Join(cve.FixVersions, ", ")
-	case string(v5.WontFixState):
-		return cve.FixedState
+	case strings.ToLower(string(v5.WontFixState)):
+		return trimmed
 	default:
 		return ""
 	}
@@ -494,18 +512,41 @@ func sanitizeText(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// mdEscapeCell neutralizes pipe delimiters and line breaks (\r\n, \n, \r),
-// and strips control characters (C0 except tab, and C1) so table cell contents
-// cannot break out of Markdown table rows or inject control codes (CWE-150).
+// mdCellReplacer encodes every character that can start inline Markdown or
+// HTML as a character reference, so that names from scanned files are shown
+// as text: no code span, emphasis, strikethrough, link, image, autolink or
+// HTML tag can form, and a pipe cannot end a table cell. A character
+// reference is always shown as the character it stands for, so a backslash
+// in the text cannot cancel it the way it would cancel a "\" escape. The
+// replacer makes a single pass, so the "&" it writes is not encoded again.
+var mdCellReplacer = strings.NewReplacer(
+	`\`, "&#92;",
+	"`", "&#96;",
+	"*", "&#42;",
+	"_", "&#95;",
+	"[", "&#91;",
+	"]", "&#93;",
+	"!", "&#33;",
+	"~", "&#126;",
+	"<", "&lt;",
+	">", "&gt;",
+	"&", "&amp;",
+	"|", "&#124;",
+)
+
+// mdEscapeCell neutralizes pipe delimiters, line breaks (\r\n, \n, \r) and
+// HTML, and strips control characters (C0 except tab, and C1) so table cell
+// contents cannot break out of Markdown table rows or inject control codes or
+// markup (CWE-150 / CWE-116).
 func mdEscapeCell(s string) string {
-	s = strings.ReplaceAll(s, "|", "\\|")
-	return sanitizeText(s)
+	return mdCellReplacer.Replace(sanitizeText(s))
 }
 
 // mdEscapeCodeCell neutralizes cell boundaries and replaces backticks with single quotes
 // so contents cannot break out of backtick-delimited code spans in table cells (CWE-150 / CWE-116).
+// A code span shows "<" and "&" as they are, so they are not encoded here.
 func mdEscapeCodeCell(s string) string {
-	return strings.ReplaceAll(mdEscapeCell(s), "`", "'")
+	return strings.ReplaceAll(sanitizeText(strings.ReplaceAll(s, "|", `\|`)), "`", "'")
 }
 
 func mdBlockquote(s string) string {

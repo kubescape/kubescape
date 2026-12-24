@@ -2,14 +2,18 @@ package configurationprinter
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/jedib0t/go-pretty/v6/table"
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // failedCtrl is a tiny helper that returns a ControlSummary that the rendering
@@ -57,15 +61,47 @@ func TestBucketControlsByCategory_UsesControlOwnCategory(t *testing.T) {
 	}
 }
 
-func TestBucketControlsByCategory_NilCategorySkipped(t *testing.T) {
+func TestBucketControlsByCategory_NilCategoryIsBucketedAsOther(t *testing.T) {
 	sd := reportsummary.SummaryDetails{
 		Controls: map[string]reportsummary.ControlSummary{
 			"C-1": {ControlID: "C-1", Status: apis.StatusFailed},
 		},
 	}
 	got := bucketControlsByCategory(sd.ListControls())
-	if len(got) != 0 {
-		t.Errorf("expected nil-category controls to be skipped, got %v", got)
+	if len(got) != 1 || got[otherCategoryID].CategoryName != otherCategoryName || len(got[otherCategoryID].controlSummaries) != 1 {
+		t.Errorf("expected the control to be bucketed under %q, got %v", otherCategoryName, got)
+	}
+	if got[otherCategoryID].Status != apis.StatusFailed {
+		t.Errorf("expected a failed control to fail its bucket, got %q", got[otherCategoryID].Status)
+	}
+}
+
+// A failed control without a category used to be dropped, and a path scan where
+// it was the only failure reported "All controls passed".
+func TestPrintCategoriesTables_ShowsFailedControlWithoutCategory(t *testing.T) {
+	passed := failedCtrl("C-0013", "Non-root containers", "Cat-5", "Workload", "", "")
+	passed.Status = apis.StatusPassed
+	passed.StatusCounters = reportsummary.StatusCounters{PassedResources: 1}
+	uncategorized := failedCtrl("C-0263", "Ingress uses TLS", "", "", "", "")
+	uncategorized.Category = nil
+	sd := &reportsummary.SummaryDetails{Controls: map[string]reportsummary.ControlSummary{
+		"C-0013": passed,
+		"C-0263": uncategorized,
+	}}
+
+	printers := map[string]TablePrinter{
+		"repo":     NewRepoPrinter([]string{"ingress.yaml"}),
+		"cluster":  NewClusterPrinter(),
+		"workload": NewWorkloadPrinter(),
+	}
+	for name, printer := range printers {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			printer.PrintCategoriesTables(&buf, sd, nil)
+			assert.Contains(t, buf.String(), otherCategoryName)
+			assert.Contains(t, buf.String(), "Ingress uses TLS")
+			assert.NotContains(t, buf.String(), "All controls passed")
+		})
 	}
 }
 
@@ -277,4 +313,49 @@ func TestSortControlSummaries_DeterministicTieBreaking(t *testing.T) {
 	sortControlSummaries(ctrls)
 	assert.Equal(t, "C-0010", ctrls[0].GetID())
 	assert.Equal(t, "C-0020", ctrls[1].GetID())
+}
+
+func TestCategoryRenderOrder_OtherLast(t *testing.T) {
+	categories := map[string]CategoryControls{
+		"Cat-1": {}, "Cat-2": {}, "A-custom": {}, "Z-custom": {}, otherCategoryID: {},
+	}
+	got := categoryRenderOrder([]string{"Cat-2", "Cat-1"}, categories)
+	t.Logf("category order: %v", got)
+	assert.Equal(t, []string{"Cat-2", "Cat-1", "A-custom", "Z-custom", otherCategoryID}, got)
+}
+
+func TestPrintCategoriesTables_OmitsUnsupportedCustomRuleGuidance(t *testing.T) {
+	policy := filepath.Join(t.TempDir(), "require-owner.rego")
+	require.NoError(t, os.WriteFile(policy, []byte("package armo_builtins\n\nimport rego.v1\n\ndeny contains msg if {\n not input.metadata.labels.owner\n msg := \"set an owner label\"\n}\n"), 0600))
+	framework, err := getter.LoadCustomRules(policy)
+	require.NoError(t, err)
+	require.Len(t, framework.Controls, 1)
+	ctrl := failedCtrl(framework.Controls[0].ControlID, "Require owner label", "", "", "", "")
+	ctrl.Category = nil
+	sd := &reportsummary.SummaryDetails{Controls: map[string]reportsummary.ControlSummary{ctrl.ControlID: ctrl}}
+	for _, tc := range []struct {
+		name    string
+		printer TablePrinter
+	}{
+		{"repo", NewRepoPrinter([]string{"deployment.yaml"})},
+		{"cluster", NewClusterPrinter()},
+		{"workload", NewWorkloadPrinter()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			tc.printer.PrintCategoriesTables(&out, sd, nil)
+			t.Logf("rendered:\n%s", out.String())
+			assert.Contains(t, out.String(), ctrl.Name)
+			assert.NotContains(t, out.String(), "scan control "+ctrl.ControlID)
+			assert.NotContains(t, out.String(), docsPrefix+"/"+ctrl.ControlID)
+			assert.NotContains(t, out.String(), "Rerun this scan")
+		})
+	}
+}
+
+func TestGenerateTableNextSteps_PreservesBuiltInControlGuidance(t *testing.T) {
+	ctrl := failedCtrl("C-0016", "Built-in control", "", "", "", "")
+	input := []string{"deployment.yaml"}
+	assert.Equal(t, "$ kubescape scan control C-0016 deployment.yaml -v", NewRepoPrinter(input).generateTableNextSteps(&ctrl, input))
+	assert.Equal(t, scanControlPrefix+" C-0016 -v", NewClusterPrinter().generateTableNextSteps(&ctrl))
 }

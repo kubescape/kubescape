@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +21,7 @@ const (
 	defaultDockerMaxRetries   = 3
 	defaultDockerRetryBackoff = 500 * time.Millisecond
 	dockerPageSize            = 100
+	maxDockerPaginationPages  = 1000
 )
 
 // DockerAdaptorConfig holds configuration for DockerAdaptor.
@@ -337,6 +337,7 @@ func (a *DockerAdaptor) listRepositoriesWithSession(ctx context.Context, sess do
 		return nil, errors.New("docker namespace cannot be empty")
 	}
 	var all []DockerRepository
+	seenNext := make(map[string]struct{})
 	for page := 1; ; page++ {
 		path := fmt.Sprintf("/v2/namespaces/%s/repositories?page_size=%d&page=%d",
 			url.PathEscape(namespace), dockerPageSize, page)
@@ -345,7 +346,11 @@ func (a *DockerAdaptor) listRepositoriesWithSession(ctx context.Context, sess do
 			return nil, err
 		}
 		all = append(all, resp.Results...)
-		if strings.TrimSpace(resp.Next) == "" {
+		hasNext, err := nextDockerPage(resp.Next, seenNext, page, maxDockerPaginationPages, "repository")
+		if err != nil {
+			return nil, err
+		}
+		if !hasNext {
 			break
 		}
 	}
@@ -368,6 +373,7 @@ func (a *DockerAdaptor) listTagsWithSession(ctx context.Context, sess dockerSess
 		return nil, errors.New("docker namespace and repository are required")
 	}
 	var all []DockerTag
+	seenNext := make(map[string]struct{})
 	for page := 1; ; page++ {
 		path := fmt.Sprintf("/v2/namespaces/%s/repositories/%s/tags?page_size=%d&page=%d",
 			url.PathEscape(namespace), url.PathEscape(repo), dockerPageSize, page)
@@ -376,11 +382,30 @@ func (a *DockerAdaptor) listTagsWithSession(ctx context.Context, sess dockerSess
 			return nil, err
 		}
 		all = append(all, resp.Results...)
-		if strings.TrimSpace(resp.Next) == "" {
+		hasNext, err := nextDockerPage(resp.Next, seenNext, page, maxDockerPaginationPages, "tag")
+		if err != nil {
+			return nil, err
+		}
+		if !hasNext {
 			break
 		}
 	}
 	return all, nil
+}
+
+func nextDockerPage(next string, seen map[string]struct{}, page, maxPages int, kind string) (bool, error) {
+	trimmed := strings.TrimSpace(next)
+	if trimmed == "" {
+		return false, nil
+	}
+	if _, dup := seen[trimmed]; dup {
+		return false, fmt.Errorf("docker hub %s listing repeated next page %q", kind, trimmed)
+	}
+	if page >= maxPages {
+		return false, fmt.Errorf("docker hub %s listing exceeded %d pages", kind, maxPages)
+	}
+	seen[trimmed] = struct{}{}
+	return true, nil
 }
 
 // ListImages enumerates all tagged container image references (e.g. docker.io/library/nginx:latest)
@@ -439,15 +464,15 @@ func (a *DockerAdaptor) Destroy() error {
 func (a *DockerAdaptor) getJSONWithSession(ctx context.Context, sess dockerSession, path string, out any) error {
 	reqURL := sess.apiBaseURL + path
 	var lastErr error
+	retryAfterSlept := false
 	for attempt := 0; attempt <= a.config.MaxRetries; attempt++ {
-		if attempt > 0 {
-			backoff := a.config.RetryBackoff * time.Duration(1<<(attempt-1))
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(backoff):
+		if attempt > 0 && !retryAfterSlept {
+			backoff := quayExponentialBackoff(a.config.RetryBackoff, attempt-1)
+			if err := sleepWithContext(ctx, backoff); err != nil {
+				return err
 			}
 		}
+		retryAfterSlept = false
 
 		reqCtx, cancel := context.WithTimeout(ctx, a.config.Timeout)
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, reqURL, nil)
@@ -474,18 +499,11 @@ func (a *DockerAdaptor) getJSONWithSession(ctx context.Context, sess dockerSessi
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("docker hub api %s returned status %d", path, resp.StatusCode)
 			if retryAfter := resp.Header.Get("Retry-After"); attempt < a.config.MaxRetries && retryAfter != "" {
-				var wait time.Duration
-				if secs, convErr := strconv.Atoi(retryAfter); convErr == nil && secs > 0 {
-					wait = time.Duration(secs) * time.Second
-				} else if retryAt, timeErr := http.ParseTime(retryAfter); timeErr == nil {
-					wait = time.Until(retryAt)
-				}
-				if wait > 0 {
-					select {
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-time.After(wait):
+				if wait := parseRetryAfter(retryAfter, 0); wait > 0 {
+					if err := sleepWithContext(ctx, wait); err != nil {
+						return err
 					}
+					retryAfterSlept = true
 				}
 			}
 			continue

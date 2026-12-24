@@ -13,9 +13,10 @@ import (
 )
 
 // bucketControlsByCategory groups every control by the category it carries in
-// its own metadata (sub-category preferred when present). Unlike the previous
-// hardcoded-ID approach this never silently drops controls added to the rego
-// library after the printer was last updated.
+// its own metadata (sub-category preferred when present), or under
+// otherCategoryID when it carries none, as custom rules and some released
+// controls do. Unlike the previous hardcoded-ID approach this never silently
+// drops controls added to the rego library after the printer was last updated.
 func bucketControlsByCategory(controlSummaries []reportsummary.IControlSummary) map[string]CategoryControls {
 	mapCategoriesToCtrlSummary := map[string][]reportsummary.IControlSummary{}
 	mapCategoryIDToName := make(map[string]string)
@@ -24,13 +25,12 @@ func bucketControlsByCategory(controlSummaries []reportsummary.IControlSummary) 
 		if controlSummaries[i] == nil {
 			continue
 		}
-		cat := controlSummaries[i].GetCategory()
-		if cat == nil {
-			continue
-		}
-		catID, catName := cat.ID, cat.Name
-		if cat.SubCategory != nil && cat.SubCategory.ID != "" {
-			catID, catName = cat.SubCategory.ID, cat.SubCategory.Name
+		catID, catName := otherCategoryID, otherCategoryName
+		if cat := controlSummaries[i].GetCategory(); cat != nil {
+			catID, catName = cat.ID, cat.Name
+			if cat.SubCategory != nil && cat.SubCategory.ID != "" {
+				catID, catName = cat.SubCategory.ID, cat.SubCategory.Name
+			}
 		}
 		if _, ok := mapCategoriesToCtrlSummary[catID]; !ok {
 			mapCategoryIDToName[catID] = catName
@@ -43,13 +43,15 @@ func bucketControlsByCategory(controlSummaries []reportsummary.IControlSummary) 
 }
 
 // categoryRenderOrder returns preferredOrder entries that are present in
-// categoriesToControls (in that order), then any other category IDs found in
-// categoriesToControls appended alphabetically. This guarantees no bucket is
-// silently skipped while preserving the curated ordering for known categories.
+// categoriesToControls (in that order), then unlisted categories alphabetically.
+// The uncategorized bucket is always shown last.
 func categoryRenderOrder(preferredOrder []string, categoriesToControls map[string]CategoryControls) []string {
 	out := make([]string, 0, len(categoriesToControls))
 	seen := make(map[string]bool, len(preferredOrder))
 	for _, id := range preferredOrder {
+		if id == otherCategoryID {
+			continue
+		}
 		if _, ok := categoriesToControls[id]; ok {
 			out = append(out, id)
 			seen[id] = true
@@ -57,12 +59,16 @@ func categoryRenderOrder(preferredOrder []string, categoriesToControls map[strin
 	}
 	extras := make([]string, 0)
 	for id := range categoriesToControls {
-		if !seen[id] {
+		if id != otherCategoryID && !seen[id] {
 			extras = append(extras, id)
 		}
 	}
 	sort.Strings(extras)
-	return append(out, extras...)
+	out = append(out, extras...)
+	if _, ok := categoriesToControls[otherCategoryID]; ok {
+		out = append(out, otherCategoryID)
+	}
+	return out
 }
 
 // returns map of category ID to category controls (name and controls)
@@ -139,12 +145,21 @@ func buildCategoryToControlsMap(mapCategoriesToCtrlSummary map[string][]reportsu
 	return mapCategoryToControls
 }
 
+// The custom rule loader gives user-authored rules a reserved custom- ID.
+func isCustomControlID(id string) bool {
+	return strings.HasPrefix(id, "custom-")
+}
+
 // returns doc link for control
 func getDocsForControl(controlSummary reportsummary.IControlSummary) string {
 	if controlSummary == nil || strings.TrimSpace(controlSummary.GetID()) == "" {
 		return ""
 	}
-	return fmt.Sprintf("%s/%s", docsPrefix, strings.ToLower(strings.TrimSpace(controlSummary.GetID())))
+	id := strings.TrimSpace(controlSummary.GetID())
+	if isCustomControlID(id) {
+		return ""
+	}
+	return fmt.Sprintf("%s/%s", docsPrefix, strings.ToLower(id))
 }
 
 // returns run command with verbose for control

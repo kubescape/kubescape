@@ -37,8 +37,10 @@ type advisory struct {
 	severity string
 	fixedIn  []string
 	kev      bool
-	epss     float64
+	epss     *float64 // nil means no score; a present score may be zero
 }
+
+func epssPtr(v float64) *float64 { return &v }
 
 type fakeMatcher struct {
 	advisories map[string][]advisory
@@ -60,8 +62,8 @@ func (f *fakeMatcher) MatchPackages(packages []pkg.Package, _ pkg.Context, _, _ 
 			if a.kev {
 				md.KnownExploited = []vulnerability.KnownExploited{{CVE: a.id}}
 			}
-			if a.epss > 0 {
-				md.EPSS = []vulnerability.EPSS{{CVE: a.id, EPSS: a.epss}}
+			if a.epss != nil {
+				md.EPSS = []vulnerability.EPSS{{CVE: a.id, EPSS: *a.epss}}
 			}
 			v := vulnerability.Vulnerability{
 				Reference: vulnerability.Reference{ID: a.id},
@@ -214,7 +216,7 @@ func TestBuildContainerRuntime(t *testing.T) {
 	}
 	m := &fakeMatcher{advisories: map[string][]advisory{
 		"github.com/containerd/containerd@v1.7.11": {
-			{id: "CVE-2024-40635", severity: "Medium", fixedIn: []string{"1.7.27"}, epss: 0.0004},
+			{id: "CVE-2024-40635", severity: "Medium", fixedIn: []string{"1.7.27"}, epss: epssPtr(0.0004)},
 			{id: "CVE-2024-0001", severity: "Low", kev: true},
 			{id: "CVE-2024-0002", severity: "Critical"},
 		},
@@ -383,7 +385,7 @@ func TestToVulnerabilityMergesAdvisoriesOfOneCVE(t *testing.T) {
 	m := &fakeMatcher{advisories: map[string][]advisory{
 		"github.com/containerd/containerd@v1.7.11": {
 			{id: "GHSA-aaaa", related: []string{"CVE-2024-40635"}, severity: "Medium", fixedIn: []string{"1.7.27"}},
-			{id: "CVE-2024-40635", severity: "High", fixedIn: []string{"1.6.38"}, epss: 0.01},
+			{id: "CVE-2024-40635", severity: "High", fixedIn: []string{"1.6.38"}, epss: epssPtr(0.01)},
 		},
 	}}
 

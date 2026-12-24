@@ -74,7 +74,8 @@ corrected, and a separate fixture isolates AppArmor.
   `resources-memory-requests` keeps its manifest (`deployment1.yaml`) directly in
   the case directory. The harness reads a case from `input/` or from `input.yaml`,
   so it skipped these without saying so and they never ran. They are in `input/`
-  now.
+  now, and the harness fails on a case directory it cannot read or a manifest
+  left beside `input/`, so this layout cannot come back quietly.
 - **Three multi-document manifests split.** `linux-hardening/test/passed/input`
   held `cronjob.yaml` (five CronJobs), `deployment.yaml` (four Deployments) and
   `pod.yaml` (four Pods), every document in a file sharing one name. The harness
@@ -114,6 +115,14 @@ Three cases are added rather than copied. A refresh does not remove them, becaus
   honors it and passes the Deployment, while the CEL policy requires an explicit
   `false` on the workload. It is recorded as a divergence on C-0034.
 
+Six more cases are added the same way, two each for the CPU controls C-0050, C-0268
+and C-0270: `pod-below-minimum` (a 50m request and a 400m limit) and
+`pod-above-maximum` (a 6 CPU request and an 8 CPU limit). regolibrary's CPU cases only
+use values inside the CEL bundle's old bounds (0.1 and 0.5 minimums, 5 maximum), so the
+harness could not see that the Rego default config has no bounds. They were recorded as
+gaps, as the memory controls were, until cel-admission-library v0.17 matched the Rego
+defaults. Both sides now agree on them and they stay as regression cases.
+
 ## Refreshing
 
 ```sh
@@ -128,7 +137,8 @@ find rules -name data.json -delete
 A refresh puts back whatever the edits above changed, so re-apply them; a `git diff`
 against the previous copy shows each one. For the three `workload_passed` cases that
 means moving `deployment1.yaml` into `input/` again and deleting the root-level copy
-that `cp -r` re-creates, since a manifest left beside `input/` is stale and never read.
+that `cp -r` re-creates, since a manifest left beside `input/` is stale and never read
+(the harness names it if it is left there).
 C-0057's rule is copied from `rules/rule-privileged-container` in regolibrary into
 `rules/rule-privilege-escalation` here.
 

@@ -71,20 +71,7 @@ func sameRegistryAPIOrigin(a, b *url.URL) bool {
 // parseRegistryHostAndScheme normalizes a registry host or URL into its transport
 // scheme ("https" by default, or "http") and trimmed host.
 func parseRegistryHostAndScheme(registry string) (string, string, error) {
-	trimmed := strings.TrimSpace(registry)
-	if trimmed == "" {
-		return "", "", errors.New("registry host cannot be empty")
-	}
-	lower := strings.ToLower(trimmed)
-	scheme := "https"
-	host := trimmed
-	if strings.HasPrefix(lower, "http://") {
-		scheme = "http"
-		host = trimmed[len("http://"):]
-	} else if strings.HasPrefix(lower, "https://") {
-		host = trimmed[len("https://"):]
-	}
-	host = strings.TrimRight(host, "/")
+	scheme, host := stripRegistryScheme(registry)
 	if host == "" {
 		return "", "", errors.New("registry host cannot be empty")
 	}
@@ -92,6 +79,22 @@ func parseRegistryHostAndScheme(registry string) (string, string, error) {
 		return "", "", errors.New("registry host must not contain userinfo; pass credentials in RegistryCredentials")
 	}
 	return scheme, host, nil
+}
+
+// stripRegistryScheme trims spaces, an http:// or https:// prefix (any case) and
+// trailing slashes. It keeps any path and does not validate the result.
+func stripRegistryScheme(registry string) (scheme, address string) {
+	trimmed := strings.TrimSpace(registry)
+	lower := strings.ToLower(trimmed)
+	scheme = "https"
+	address = trimmed
+	if strings.HasPrefix(lower, "http://") {
+		scheme = "http"
+		address = trimmed[len("http://"):]
+	} else if strings.HasPrefix(lower, "https://") {
+		address = trimmed[len("https://"):]
+	}
+	return scheme, strings.TrimRight(address, "/")
 }
 
 // validateRegistryLoginSecurity enforces credentials.Authority binding and refuses

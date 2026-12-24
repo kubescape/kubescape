@@ -131,8 +131,19 @@ kubescape scan image "nginx" --exceptions exceptions.json
 
 The file is a JSON array of policies. Each policy waives the listed
 vulnerability IDs, or every vulnerability of the listed severities, in the
-images its targets match. Target attributes are regular expressions, and an
-empty attribute matches anything.
+images its targets match. A CVE also waives a finding reported under an advisory
+ID, such as a GHSA. An advisory that covers several CVEs, as Oracle's ELSA and
+Amazon's ALAS advisories can, is waived only when all of its CVEs, or the
+advisory ID itself, are listed. Target attributes (`registry`, `organization`,
+`imageName`, `imageTag`) are evaluated as **unanchored Go regular expressions**
+by default, and an empty attribute matches anything.
+
+Because unanchored regexes match substrings and `.` matches any single character,
+literal-looking values like `"registry": "docker.io"` or `"imageName": "nginx"`
+will also match lookalike images such as `evil-docker.io.attacker.com/library/my-nginx-backdoor`.
+Anchor patterns with `^...$` and escape literal dots (`\.`) when you intend an
+exact match; Kubescape logs a warning at scan time for any unanchored non-empty
+target pattern.
 
 ```json
 [
@@ -142,7 +153,7 @@ empty attribute matches anything.
     "targets": [
       {
         "designatorType": "Attributes",
-        "attributes": { "registry": "docker.io", "imageName": "nginx" }
+        "attributes": { "registry": "^docker\\.io$", "imageName": "^nginx$" }
       }
     ],
     "vulnerabilities": ["CVE-2024-6119"],
@@ -229,6 +240,14 @@ kubescape scan image "nginx" --platform linux/amd64
 ```
 
 For more details on scanning images built for multiple architectures, please see the [Multi-Architecture Image Scanning guide](multi-architecture-image-scanning.md).
+
+### Local OCI Classification Budget
+
+When classifying whether an input (such as `image:<path>`) is a local OCI layout directory or tarball, Kubescape bounds total decompressed bytes (`max(4 GiB, 8 × compressed size)` by default), tar entry count (`1,000,000`), layer count (`512`), and wall-clock time (`30s`) to protect against decompression bombs. To raise or lower the decompressed byte budget for unusually large local OCI archives, set `KS_IMAGE_CLASSIFY_MAX_BYTES` to a positive integer number of bytes:
+
+```bash
+KS_IMAGE_CLASSIFY_MAX_BYTES=17179869184 kubescape scan image "image:./large-oci.tar"
+```
 
 ## Further Reading
 

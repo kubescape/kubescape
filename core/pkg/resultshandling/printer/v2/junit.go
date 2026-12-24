@@ -17,9 +17,9 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/xmlsafe"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
-	"github.com/kubescape/opa-utils/shared"
 )
 
 const (
@@ -249,7 +249,7 @@ func listTestsSuite(results *cautils.OPASessionObj) []JUnitTestSuite {
 		testSuite := JUnitTestSuite{}
 		testSuite.Timestamp = timestamp
 		testSuite.ID = i
-		testSuite.Name = xmlSanitize(f.Name)
+		testSuite.Name = xmlsafe.Sanitize(f.Name)
 		props := properties(f.GetComplianceScore())
 		props = append(props, coverageProperties(results.ScanCoverage)...)
 		testSuite.Properties = props
@@ -321,9 +321,9 @@ func appendSkippedControls(results *cautils.OPASessionObj, existingCases []JUnit
 		}
 		existingCases = append(existingCases, JUnitTestCase{
 			Classname: xmlSanitizeID(classname) + "/" + xmlSanitizeID(sc.controlID),
-			Name:      xmlSanitize(name),
+			Name:      xmlsafe.Sanitize(name),
 			SkipMessage: &JUnitSkipMessage{
-				Message: xmlSanitize(reason),
+				Message: xmlsafe.Sanitize(reason),
 			},
 			controlID: sc.controlID,
 		})
@@ -399,17 +399,17 @@ func imageTestsSuites(imageScanData []cautils.ImageScanData) *JUnitTestSuites {
 		cves := extractCVEs(imageScanData[i].Matches, image, imageScanData[i].VexStatuses)
 		suite := JUnitTestSuite{
 			ID:        i,
-			Name:      xmlSanitize(image),
+			Name:      xmlsafe.Sanitize(image),
 			Tests:     len(cves),
 			Failures:  len(cves),
 			Timestamp: timestamp,
 			TestCases: imageTestCases(cves, imageScanData[i].Platform),
 		}
 		props := []JUnitProperty{
-			{Name: "image", Value: xmlSanitize(imageScanData[i].Image)},
+			{Name: "image", Value: xmlsafe.Sanitize(imageScanData[i].Image)},
 		}
 		if imageScanData[i].Platform != "" {
-			props = append(props, JUnitProperty{Name: "platform", Value: xmlSanitize(imageScanData[i].Platform)})
+			props = append(props, JUnitProperty{Name: "platform", Value: xmlsafe.Sanitize(imageScanData[i].Platform)})
 		}
 		suite.Properties = props
 		suites = append(suites, suite)
@@ -462,17 +462,17 @@ func imageTestCases(cves []imageprinter.CVE, platform string) []JUnitTestCase {
 			contents += "\nPlatform: " + platform
 		}
 
-		name := xmlSanitize(fmt.Sprintf("%s (%s)", cve.ID, cve.Package))
+		name := xmlsafe.Sanitize(fmt.Sprintf("%s (%s)", cve.ID, cve.Package))
 		if cve.Version != "" {
 			name += " [" + xmlSanitizeID(cve.Version) + "]"
 		}
 		testCases = append(testCases, JUnitTestCase{
-			Classname: xmlSanitize(cve.Image),
+			Classname: xmlsafe.Sanitize(cve.Image),
 			Name:      name,
 			Failure: &JUnitFailure{
 				Type:     "Vulnerability",
-				Message:  xmlSanitize(fmt.Sprintf("%s severity vulnerability found in package %s", cve.Severity, cve.Package)),
-				Contents: xmlSanitize(contents),
+				Message:  xmlsafe.Sanitize(fmt.Sprintf("%s severity vulnerability found in package %s", cve.Severity, cve.Package)),
+				Contents: xmlsafe.Sanitize(contents),
 			},
 		})
 	}
@@ -501,7 +501,7 @@ func testsCases(results *cautils.OPASessionObj, controls reportsummary.IControls
 			continue
 		}
 		testCase.controlID = cID
-		testCase.Name = xmlSanitize(control.GetName())
+		testCase.Name = xmlsafe.Sanitize(control.GetName())
 		// JUnit consumers identify a test by (classname, name); several controls
 		// share a display name, so fold the unique control ID into the classname
 		// to keep findings from colliding in CI reporters.
@@ -509,7 +509,10 @@ func testsCases(results *cautils.OPASessionObj, controls reportsummary.IControls
 
 		status := control.GetStatus()
 		if status != nil && status.IsFailed() {
-			resources := map[string]any{}
+			// One entry per failed resource: distinct resources can share the
+			// same text, such as two documents of a file with the same kind,
+			// namespace and name.
+			var resources []string
 			if resList := control.ListResourcesIDs(nil); resList != nil {
 				for rId, s := range resList.All() {
 					if s != apis.StatusFailed {
@@ -523,7 +526,7 @@ func testsCases(results *cautils.OPASessionObj, controls reportsummary.IControls
 					if resource == nil {
 						logger.L().Debug("resource missing from AllResources, reporting by ID",
 							helpers.String("resourceID", rId))
-						resources[fmt.Sprintf("resourceID: %s", rId)] = nil
+						resources = append(resources, fmt.Sprintf("resourceID: %s", rId))
 						continue
 					}
 					sourcePath := ""
@@ -531,20 +534,19 @@ func testsCases(results *cautils.OPASessionObj, controls reportsummary.IControls
 						ResourceSourcePath := reportedSource(results, rId)
 						sourcePath = BestSourcePath(ResourceSourcePath)
 					}
-					resources[resourceToString(resource, sourcePath)] = nil
+					resources = append(resources, resourceToString(resource, sourcePath))
 				}
 			}
-			resourcesStr := shared.MapStringToSlice(resources)
-			sort.Strings(resourcesStr)
+			sort.Strings(resources)
 			testCaseFailure := JUnitFailure{}
 			testCaseFailure.Type = "Control"
-			testCaseFailure.Message = xmlSanitize(fmt.Sprintf("%s failed on %d resource(s)", control.GetName(), len(resourcesStr)))
-			testCaseFailure.Contents = xmlSanitize(fmt.Sprintf("Remediation: %s\nMore details: %s\n\n%s", control.GetRemediation(), cautils.GetControlLink(control.GetID()), strings.Join(resourcesStr, "\n")))
+			testCaseFailure.Message = xmlsafe.Sanitize(fmt.Sprintf("%s failed on %d resource(s)", control.GetName(), len(resources)))
+			testCaseFailure.Contents = xmlsafe.Sanitize(fmt.Sprintf("Remediation: %s\nMore details: %s\n\n%s", control.GetRemediation(), cautils.GetControlLink(control.GetID()), strings.Join(resources, "\n")))
 
 			testCase.Failure = &testCaseFailure
 		} else if status != nil && status.IsSkipped() {
 			testCase.SkipMessage = &JUnitSkipMessage{
-				Message: xmlSanitize(buildSkipMessage(status)),
+				Message: xmlsafe.Sanitize(buildSkipMessage(status)),
 			}
 		}
 		testCases = append(testCases, testCase)
@@ -574,7 +576,7 @@ func properties(complianceScore float32) []JUnitProperty {
 	return []JUnitProperty{
 		{
 			Name:  "complianceScore",
-			Value: xmlSanitize(cautils.ComplianceScoreToString(complianceScore, 2)),
+			Value: xmlsafe.Sanitize(cautils.ComplianceScoreToString(complianceScore, 2)),
 		},
 	}
 }
@@ -586,7 +588,7 @@ func coverageProperties(coverage cautils.ScanCoverage) []JUnitProperty {
 	return []JUnitProperty{
 		{
 			Name:  "coverageScore",
-			Value: xmlSanitize(cautils.ComplianceScoreToString(coverage.CoverageScore, 2)),
+			Value: xmlsafe.Sanitize(cautils.ComplianceScoreToString(coverage.CoverageScore, 2)),
 		},
 		{
 			Name:  "evaluatedControls",
@@ -603,40 +605,6 @@ func coverageProperties(coverage cautils.ScanCoverage) []JUnitProperty {
 	}
 }
 
-func isIllegalXMLChar(r rune) bool {
-	return (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xfffe || r == 0xffff
-}
-
-// xmlSanitize strips characters that are illegal in XML 1.0 documents:
-// (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xfffe || r == 0xffff.
-// XML 1.0 permits U+007F (DEL) within the [#x20-#xD7FF] range, but forbids
-// non-whitespace C0 controls (< 0x20) and noncharacters U+FFFE / U+FFFF.
-// This prevents malformed XML output that breaks downstream CI/CD parsers (CWE-150).
-func xmlSanitize(s string) string {
-	if s == "" {
-		return s
-	}
-	hasIllegal := false
-	for _, r := range s {
-		if isIllegalXMLChar(r) {
-			hasIllegal = true
-			break
-		}
-	}
-	if !hasIllegal {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if isIllegalXMLChar(r) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
 // xmlSanitizeID sanitizes an identifier (such as a control ID) while preserving
 // uniqueness: illegal XML 1.0 characters are percent-encoded rather than stripped,
 // preventing distinct custom controls from colliding in JUnit (classname, name) pairs.
@@ -646,7 +614,7 @@ func xmlSanitizeID(id string) string {
 	}
 	hasIllegal := false
 	for _, r := range id {
-		if isIllegalXMLChar(r) || r == '%' {
+		if xmlsafe.IsIllegalChar(r) || r == '%' {
 			hasIllegal = true
 			break
 		}
@@ -657,7 +625,7 @@ func xmlSanitizeID(id string) string {
 	var b strings.Builder
 	b.Grow(len(id) + 4)
 	for _, r := range id {
-		if isIllegalXMLChar(r) {
+		if xmlsafe.IsIllegalChar(r) {
 			if r <= 0xff {
 				fmt.Fprintf(&b, "%%%02X", r)
 			} else {

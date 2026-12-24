@@ -2548,3 +2548,21 @@ func TestMaskSecretUTF8(t *testing.T) {
 		})
 	}
 }
+
+func TestDetectSecretExposure_NilDynamicClientReturnsError(t *testing.T) {
+	ksServer := &KubescapeMcpserver{
+		s:         server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		k8sClient: &k8sinterface.KubernetesApi{},
+	}
+	createSecretExposureTools(ksServer)
+
+	require.NotPanics(t, func() {
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "detect_secret_exposure", map[string]any{
+			"namespace": "default",
+		}))
+		require.True(t, result.IsError)
+		var toolErr ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+		assert.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+	})
+}

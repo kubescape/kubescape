@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	gitv5 "github.com/go-git/go-git/v5"
+	giturl "github.com/kubescape/go-git-url"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
@@ -1269,8 +1270,8 @@ resource "kubernetes_pod_v1" "p" {
   }
 }
 `,
-		"yamldecode manifest": `resource "kubernetes_manifest" "m" {
-  manifest = yamldecode("{apiVersion: v1, kind: Pod, metadata: {name: decoded}}")
+		"manifest read from a file": `resource "kubernetes_manifest" "m" {
+  manifest = yamldecode(file("${path.module}/pod.yaml.tmpl"))
 }
 `,
 	} {
@@ -1673,6 +1674,12 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		}
 		return input
 	}
+	// remote is the name a cloned Azure DevOps link gets.
+	remote := func(link string) string {
+		gitURL, err := giturl.NewGitAPI("https://dev.azure.com/o/" + link)
+		require.NoError(t, err)
+		return gitRemoteName(gitURL)
+	}
 	type entry struct{ path, sourcePath, relativePath string }
 	entries := func(inputs []loadedInput) []entry {
 		var got []entry
@@ -1708,6 +1715,26 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 			want:   []entry{{"github.com/o/a/pod.yaml:0", "", "pod.yaml"}, {"github.com/o/b/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
+			name:   "one repository cloned at two tags",
+			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r?version=GTv2"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~p/r@tag~v2/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "a tag and a branch named after its full ref",
+			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r?version=GBrefs/tags/v1"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "the same tag of same-named repositories in two projects",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("b/_git/r?version=GTv1"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "tags in two projects whose name and path join alike",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GTv1"), "x/pod.yaml:0"), pods("", remote("b/_git/r?version=GTv1/x"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1/x/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
 			name:   "one cloned repository read twice",
 			inputs: []loadedInput{pods("", "github.com/o/r", "dev/pod.yaml:0"), pods("", "github.com/o/r", "prod/pod.yaml:0")},
 			want:   []entry{{"dev/pod.yaml:0", "", "dev/pod.yaml"}, {"prod/pod.yaml:0", "", "prod/pod.yaml"}},
@@ -1720,9 +1747,34 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			anchorInputs(context.Background(), tc.inputs)
+			ids := map[string]struct{}{}
+			workloads := 0
+			for _, input := range tc.inputs {
+				for _, w := range input.workloads {
+					ids[w.GetID()] = struct{}{}
+					workloads++
+				}
+			}
+			assert.Len(t, ids, workloads, "no two inputs share a resource ID")
 			assert.Equal(t, tc.want, entries(tc.inputs))
 		})
 	}
+}
+
+func TestGitRemoteNameNamesTheTag(t *testing.T) {
+	const repoURL = "https://dev.azure.com/o/p/_git/r"
+	name := func(query string) string {
+		gitURL, err := giturl.NewGitAPI(repoURL + query)
+		require.NoError(t, err)
+		return gitRemoteName(gitURL)
+	}
+
+	repo := name("")
+	assert.Equal(t, "dev.azure.com/o/r", repo)
+	assert.Equal(t, repo+"@main", name("?version=GBmain"))
+	assert.Equal(t, "dev.azure.com/o~p/r@tag~v1.0.0", name("?version=GTv1.0.0"))
+	assert.NotEqual(t, name("?version=GTv1.0.0"), name("?version=GTv1.0.1"))
+	assert.NotEqual(t, name("?version=GTv1.0.0"), name("?version=GBrefs/tags/v1.0.0"))
 }
 
 func TestGetResources_MultiInputPartialFailureRecoversValidManifests(t *testing.T) {
@@ -2239,4 +2291,68 @@ spec:
 		assert.Contains(t, session.SkippedManifests[0].Path, "rollout.yaml")
 		assert.Contains(t, session.SkippedManifests[0].Reason, "argoproj.io/v1alpha1/Rollout")
 	})
+}
+
+// The root has its symlinks resolved and the scan path does not. The directory is
+// recorded under the same root as the relative path, or kubescape diff could not
+// tell the directory apps/base/pod.yaml from the file base/pod.yaml in it.
+func TestGetResourcesFromPath_KustomizeDirectoryReachedThroughSymlink(t *testing.T) {
+	repoRoot := newRepoWithUnusableGitMetadata(t, "base/pod.yaml")
+	const overlay = "apps/base/pod.yaml"
+	overlayDir := filepath.Join(repoRoot, filepath.FromSlash(overlay))
+	require.NoError(t, os.MkdirAll(overlayDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "base", "kustomization.yaml"), []byte("resources:\n- pod.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"), []byte("resources:\n- ../../../base\n"), 0o600))
+
+	link := filepath.Join(t.TempDir(), "linked-repo")
+	if err := os.Symlink(repoRoot, link); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	sources, workloads, _, err := getResourcesFromPath(context.Background(), filepath.Join(link, filepath.FromSlash(overlay)), cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	source := sources[workloads[0].GetID()]
+	assert.Equal(t, repoRoot, source.Path)
+	assert.Equal(t, "base/pod.yaml", filepath.ToSlash(source.RelativePath))
+	assert.Equal(t, overlayDir, source.KustomizeDirectoryName)
+}
+
+// kubescape diff recognizes a resource with no known file by these fields.
+func TestGetResourcesFromPath_KustomizeResourceWithNoOriginFileReportsItsDirectory(t *testing.T) {
+	for _, directory := range []string{"overlay", "."} {
+		t.Run(directory, func(t *testing.T) {
+			root := t.TempDir()
+			overlay := filepath.Join(root, directory)
+			require.NoError(t, os.MkdirAll(overlay, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(overlay, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n"), 0o600))
+			// With replacements, Kustomize does not say which file a resource is from.
+			require.NoError(t, os.WriteFile(filepath.Join(overlay, "kustomization.yaml"), []byte(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- pod.yaml
+replacements:
+- source:
+    kind: Pod
+    fieldPath: metadata.name
+  targets:
+  - select:
+      kind: Pod
+    fieldPaths:
+    - metadata.labels.app
+    options:
+      create: true
+`), 0o600))
+
+			sources, workloads, _, err := getResourcesFromPath(context.Background(), root, cautils.HelmValueOptions{}, nil)
+
+			require.NoError(t, err)
+			require.Len(t, workloads, 1)
+			source := sources[workloads[0].GetID()]
+			assert.Equal(t, reporthandling.SourceTypeKustomizeDirectory, source.FileType)
+			assert.Equal(t, directory, source.RelativePath)
+			assert.Equal(t, source.KustomizeDirectoryName, filepath.Join(source.Path, source.RelativePath))
+		})
+	}
 }

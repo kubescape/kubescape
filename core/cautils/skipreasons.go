@@ -14,6 +14,10 @@ const (
 	// terraformUnresolvedResourcesReasonSuffix follows the number of resources
 	// left out, see terraformUnresolvedResourcesSkip.
 	terraformUnresolvedResourcesReasonSuffix = " Terraform resource(s) not scanned because they use values that can't be resolved, such as other resources, data sources or variables without a value; see scan logs for details"
+
+	// terraformInvalidResourcesReasonSuffix does the same for
+	// terraformInvalidResourcesSkip.
+	terraformInvalidResourcesReasonSuffix = " Terraform resource(s) not scanned because their manifest is not a valid Kubernetes object; see scan logs for details"
 )
 
 // IsFixedSkipReason reports whether reason is one of the loader's own fixed
@@ -28,5 +32,8 @@ func IsFixedSkipReason(reason string) bool {
 		return true
 	}
 	count, ok := strings.CutSuffix(reason, terraformUnresolvedResourcesReasonSuffix)
+	if !ok {
+		count, ok = strings.CutSuffix(reason, terraformInvalidResourcesReasonSuffix)
+	}
 	return ok && count != "" && strings.Trim(count, "0123456789") == ""
 }

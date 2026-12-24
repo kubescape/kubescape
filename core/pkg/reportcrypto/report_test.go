@@ -296,19 +296,74 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			value: "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str] " + fixture.encryptedLabel,
 		},
 		{
+			name:  "ciphertext cut off after a space",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, q83vEjRWeJCrze8B,Zm9v",
+		},
+		{
+			name:  "truncated ciphertext with a split nonce",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, q83vEj RWeJCrze8B,Zm9v",
+		},
+		{
+			name:  "truncated ciphertext with an all-letter nonce",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, qRxvEjRWeJCrzeKB, Zm9v",
+		},
+		{
+			name:  "truncated ciphertext with a random camel-shaped all-letter nonce",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, rQvtEsmWkJdnqbPa, Zm9v",
+		},
+		{
+			name:  "wrapped complete envelope with word-like nonce and body",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, abcdefghijklmnop,abcdefghijkl mnopqrstuvwxyz==]",
+		},
+		{
+			name:  "truncated ciphertext with a tab in the nonce",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, q83vEj\tRWeJCrze8B,Zm9",
+		},
+		{
+			name:  "short ciphertext with a closing bracket",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, q83vEjRWeJCrze8B,Zm9v]",
+		},
+		{
+			name:  "short ciphertext with a split nonce and closing bracket",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM, q83vEj RWeJCrze8B,Zm9v]",
+		},
+		{
+			name:  "short closed ciphertext embedded in text",
+			field: "futureEncryptedField",
+			value: "before ENC[AES256_GCM, q83vEj RWeJCrze8B,Zm9v] after",
+		},
+		{
 			name:  "damaged ciphertext",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM,bm9uY2U=,abc-def]",
 		},
 		{
-			name:  "damaged ciphertext with whitespace",
+			name:  "ciphertext with a space before the nonce",
 			field: "futureEncryptedField",
-			value: "ENC[AES256_GCM, bm9uY2U=,abc-def]",
+			value: "ENC[AES256_GCM, q83vEjRWeJCrze8B,Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZg==]",
 		},
 		{
-			name:  "damaged ciphertext with tab",
+			name:  "ciphertext with a space and no closing bracket",
 			field: "futureEncryptedField",
-			value: "ENC[AES256_GCM,\tbm9uY2U=,abc-def]",
+			value: prefix + " " + strings.TrimSuffix(strings.TrimPrefix(fixture.encryptedLabel, prefix), "]"),
+		},
+		{
+			name:  "ciphertext with a tab before the nonce",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,\tq83vEjRWeJCrze8B,Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZg==]",
+		},
+		{
+			name:  "ciphertext wrapped in short lines",
+			field: "futureEncryptedField",
+			value: "ENC[AES256_GCM,\nq83vEj\nRWeJCr\nze8B,Zm9v\nYmFyMTIz\nNDU2Nzg5\nMGFiY2Rl\nZg==]",
 		},
 		{
 			name:  "truncated ciphertext",
@@ -319,11 +374,6 @@ func TestDecryptReportRejectsLeftoverCiphertext(t *testing.T) {
 			name:  "empty ciphertext payload",
 			field: "futureEncryptedField",
 			value: "ENC[AES256_GCM,bm9uY2U=,]",
-		},
-		{
-			name:  "ciphertext with leading whitespace",
-			field: "futureEncryptedField",
-			value: "ENC[AES256_GCM, bm9uY2U=,YWJj]",
 		},
 		{
 			name:  "SOPS mixed with truncated ciphertext",
@@ -1185,6 +1235,112 @@ func TestHasReportCiphertextRecognizesEncryptedValues(t *testing.T) {
 	}
 }
 
+func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
+	const nonce, sealed = "q83vEjRWeJCrze8B", "Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZg=="
+	wrapped := func(text string, width int) string {
+		var b strings.Builder
+		for i := 0; i < len(text); i += width {
+			b.WriteString("\n" + text[i:min(i+width, len(text))])
+		}
+		return b.String()
+	}
+	tests := []struct {
+		name string
+		tail string
+	}{
+		{"space before the nonce", " " + nonce + "," + sealed + "]"},
+		{"line break before the nonce", "\r\n" + nonce + "," + sealed + "]"},
+		{"cut off before the bracket", " " + nonce + "," + sealed},
+		{"wrapped and cut off before the bracket", wrapped(nonce+","+sealed, 4)},
+		{"spaces around the comma", " " + nonce + " , " + sealed + " ]"},
+		{"cut off in the ciphertext", " " + nonce + ",Zm9v"},
+		{"cut off after a spaced comma", " " + nonce + ", Zm9v"},
+		{"cut off with spaces around the comma", " " + nonce + " , Zm9v"},
+		{"all-letter nonce with a spaced comma", " qRxvEjRWeJCrzeKB, Zm9v"},
+		{"all-letter nonce with spaces around the comma", " qRxvEjRWeJCrzeKB , Zm9v"},
+		{"random camel-shaped all-letter nonce with a spaced comma", " rQvtEsmWkJdnqbPa, Zm9v"},
+		{"space-wrapped ciphertext", " " + nonce + ",Zm9v YmFyMTIzNDU2Nzg5MGFiY2RlZg==]"},
+		{"wrapped envelope with word-like nonce and body", " abcdefghijklmnop,abcdefghijkl mnopqrstuvwxyz==]"},
+		{"spaced wrapped envelope with word-like nonce and body", " abcdefghijklmnop, abcdefghijkl mnopqrstuvwxyz==]"},
+		{"space-wrapped ciphertext with trailing text", " abcdefghijklmnop,Zm9v YmFyMTIzNDU2Nzg5MGFiY2RlZg==]" + strings.Repeat("x", 200)},
+		{"wrapped and cut off, lowercase nonce", "\nabcdefgh\nijklmnop,Zm9v"},
+		{"wrapped and cut off in the ciphertext", wrapped(nonce+",Zm9v", 4)},
+		{"indented lines and cut off in the ciphertext", "\n  " + nonce[:8] + "\n  " + nonce[8:] + ",Zm9v\n"},
+		{"quote before the nonce", `"` + nonce + "," + sealed + "]"},
+		{"wrapped at 4 characters", wrapped(nonce+","+sealed+"]", 4)},
+		{"wrapped at 15 characters", wrapped(nonce+","+sealed+"]", 15)},
+		{"wrapped at 17 characters", wrapped(nonce+","+sealed+"]", 17)},
+		{"no space, cut off in the ciphertext", nonce + ",Zm9v"},
+		{"no space, short nonce", "bm9uY2U=,abc-def]"},
+		{"no space, cut off", "bm9uY2U"},
+		{"no space, wrapped", "q83vEj\nRWeJCr,Zm9v]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.True(t, hasReportCiphertext(prefix+tt.tail))
+			assert.True(t, hasReportCiphertext("see "+prefix+" the marker, and "+prefix+tt.tail), "after a plain mention")
+		})
+	}
+}
+
+// After a space or line break, a damaged nonce or body can look like text.
+func TestHasReportCiphertextAcceptsUnrecognizableSpacedEnvelopes(t *testing.T) {
+	const nonce, sealed = "q83vEjRWeJCrze8B", "Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZg=="
+	for name, tail := range map[string]string{
+		"cut off after the comma":        " " + nonce + ",",
+		"cut off after the nonce":        " " + nonce,
+		"short nonce":                    " bm9uY2U=,abc-def]",
+		"excess padding":                 " bm9uY2U===]",
+		"nonce missing a character":      " " + nonce[1:] + "," + sealed + "]",
+		"comma missing":                  " " + nonce + sealed + "]",
+		"a character that is not base64": " " + nonce[:5] + "-" + nonce[6:] + "," + sealed + "]",
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.False(t, hasReportCiphertext(prefix+tail))
+		})
+	}
+}
+
+func TestDecryptReportPreservesPlainTextMarkerWithPunctuation(t *testing.T) {
+	fixture := newEncryptedReportFixture(t, true, true)
+	for _, text := range []string{
+		"ENC[AES256_GCM,\nplain text, more",
+		"ENC[AES256_GCM, the padding symbol is =",
+		"ENC[AES256_GCM, plain text, more]",
+		"ENC[AES256_GCM, use Kubernetes API",
+		"ENC[AES256_GCM, internationalize, localize",
+		"ENC[AES256_GCM, internationalize, localization teams publish updates",
+		"ENC[AES256_GCM, internationalize, v1beta1",
+		"ENC[AES256_GCM, getUserAccountId, value",
+		"ENC[AES256_GCM, getUserAccountID, value",
+		"ENC[AES256_GCM, getUserIdForName, value",
+		"ENC[AES256_GCM, internationalize, localizationteamspublishupdates",
+		// All-letter nonces with a word-like camelCase shape remain ambiguous.
+		"ENC[AES256_GCM, abcdefgHijklmnoP, Zm9v",
+		"ENC[AES256_GCM, Kubernetes API v10, docs",
+		"ENC[AES256_GCM, Kubernetes API v10: docs",
+		"ENC[AES256_GCM, q83vEj RWeJCrze8B, Zm9v",
+		"ENC[AES256_GCM, q83vEj RWeJCrze8,Zm9v",
+		"ENC[AES256_GCM, q83vEj RWeJCrze8B, Zm9v]",
+		"ENC[AES256_GCM, q83vEj RWeJCrze8,Zm9v]",
+		"ENC[AES256_GCM, internationalize, localize]",
+		"ENC[AES256_GCM, INTERNATIONALIZE, localize",
+		"ENC[AES256_GCM, INTERNATIONALIZE, localize]",
+		"ENC[AES256_GCM, PersistentVolume, namespaced",
+		`The prefix "ENC[AES256_GCM," means encrypted data; see https://example.com?a=b]`,
+	} {
+		t.Run(text, func(t *testing.T) {
+			report := decodeTestObject(t, fixture.data)
+			report["futureField"] = text
+
+			decrypted, err := DecryptReport(mustMarshalTestJSON(t, report), []byte(testMasterKey))
+
+			require.NoError(t, err)
+			assert.Equal(t, text, decodeTestObject(t, decrypted)["futureField"])
+		})
+	}
+}
+
 func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
 	sopsString := "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:str]"
 	sopsInt := "ENC[AES256_GCM,data:dGVzdA==,iv:dGVzdA==,tag:dGVzdA==,type:int]"
@@ -1212,6 +1368,98 @@ func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
 		{
 			name:  "marker followed by newline",
 			value: "ENC[AES256_GCM,\nplain text",
+		},
+		{
+			name:  "marker followed by text with a comma",
+			value: "ENC[AES256_GCM,\nplain text, more",
+		},
+		{
+			name:  "marker followed by a word and a comma",
+			value: "ENC[AES256_GCM, prefix, then the rest",
+		},
+		{
+			name:  "marker followed by text with brackets",
+			value: "values start with ENC[AES256_GCM, (see [docs])",
+		},
+		{
+			name:  "marker in quotes",
+			value: `the prefix "ENC[AES256_GCM,", which marks a value`,
+		},
+		{
+			name:  "marker in backticks",
+			value: "the prefix `ENC[AES256_GCM,`, which marks a value]",
+		},
+		{
+			name:  "marker followed by a path and a digest",
+			value: "ENC[AES256_GCM, /usr/local/share/kubescape, sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+		},
+		{
+			name:  "marker followed by an ellipsis",
+			value: "values look like ENC[AES256_GCM,...], see the docs",
+		},
+		{
+			name:  "marker in a JSON string",
+			value: `{"a":"ENC[AES256_GCM,","b":"x"}`,
+		},
+		{
+			name:  "marker followed by text that ends in padding",
+			value: "ENC[AES256_GCM, the padding symbol is =",
+		},
+		{
+			name:  "marker followed by text that looks like padding and a closing bracket",
+			value: "ENC[AES256_GCM, plain text, more]",
+		},
+		{
+			name:  "marker in quotes followed by a URL with a closing bracket",
+			value: `the prefix "ENC[AES256_GCM," is explained in https://example.com?a=b]`,
+		},
+		{
+			name:  "marker followed by a 16 letter word and a comma",
+			value: "ENC[AES256_GCM, responsibilities are listed below",
+		},
+		{
+			name:  "marker followed by a 16 letter word and prose after a comma",
+			value: "ENC[AES256_GCM, internationalize, localization teams publish updates",
+		},
+		{
+			name:  "marker followed by a 16 letter word and version-like prose",
+			value: "ENC[AES256_GCM, internationalize, v1beta1",
+		},
+		{
+			name:  "marker followed by an API version and kind",
+			value: "ENC[AES256_GCM, marker in apps/v1/Deployment",
+		},
+		{
+			name:  "marker followed by a field and value",
+			value: "ENC[AES256_GCM, marker readOnlyRootFilesystem=true, and more",
+		},
+		{
+			name:  "marker followed by spaces around an equals sign",
+			value: "ENC[AES256_GCM,\nmarker with replicas = 3, and more",
+		},
+		{
+			name:  "marker followed by text, a comma and a bracket pair",
+			value: "ENC[AES256_GCM,\nplain text, more [docs]",
+		},
+		{
+			name:  "marker in a list of strings",
+			value: `args ["ENC[AES256_GCM,", "x=y"]`,
+		},
+		{
+			name:  "marker followed by 16 letters and a comma",
+			value: "ENC[AES256_GCM, misconfiguration, for example",
+		},
+		{
+			name:  "marker followed by a value cut off within its nonce",
+			value: "ENC[AES256_GCM, abc",
+		},
+		{
+			name:  "marker followed by a word and text in brackets",
+			value: "ENC[AES256_GCM, see [docs], then the rest",
+		},
+		{
+			name:  "two markers in plain text",
+			value: "ENC[AES256_GCM, one, ENC[AES256_GCM, two, three",
 		},
 	}
 

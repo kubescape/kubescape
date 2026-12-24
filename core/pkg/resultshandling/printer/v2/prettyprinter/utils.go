@@ -182,7 +182,10 @@ func countKEV(cves []imageprinter.CVE) int {
 // getSortPackageScores returns a slice of package names sorted by score
 func getSortPackageScores(pkgScores map[string]*imageprinter.PackageScore) []string {
 	sortedSlice := make([]string, 0, len(pkgScores))
-	for pkgName := range pkgScores {
+	for pkgName, pkgScore := range pkgScores {
+		if pkgScore == nil {
+			continue
+		}
 		sortedSlice = append(sortedSlice, pkgName)
 	}
 
@@ -243,6 +246,9 @@ func printTopComponents(writer *os.File, summary imageprinter.ImageScanSummary) 
 
 	for i := 0; i < len(sortedPkgScores) && i < TopPackagesNumber; i++ {
 		topPkg := summary.PackageScores[sortedPkgScores[i]]
+		if topPkg == nil {
+			continue
+		}
 		output := fmt.Sprintf("%s (%s) -", topPkg.Name, topPkg.Version)
 
 		sortedCVEs := getSortedCVEsBySeverity(topPkg.MapSeverityToCVEsNumber)
@@ -267,7 +273,10 @@ func printTopComponents(writer *os.File, summary imageprinter.ImageScanSummary) 
 
 func getSortedSeverityKeys(mapSeverityTSummary map[string]*imageprinter.SeveritySummary) []string {
 	keys := make([]string, 0, len(mapSeverityTSummary))
-	for k := range mapSeverityTSummary {
+	for k, v := range mapSeverityTSummary {
+		if v == nil {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool {
@@ -315,6 +324,9 @@ func printImageScanningSummary(writer *os.File, summary imageprinter.ImageScanSu
 	}
 
 	for _, k := range keys {
+		if mapSeverityTSummary[k] == nil {
+			continue
+		}
 		cautils.StarDisplay(writer, "%d %s \n", mapSeverityTSummary[k].NumberOfCVEs, utils.GetColorForVulnerabilitySeverity(k)(k))
 	}
 

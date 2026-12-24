@@ -28,10 +28,9 @@ type exposureCorrelation struct {
 	// (Services, Ingresses, Gateway API routes) could not be read, so a
 	// workload with no path found is not known to be unexposed.
 	externalIncomplete bool
-	// externalUnclear marks workloads behind a cross-namespace Gateway API
-	// route whose ReferenceGrant could not be checked: a path may exist that
-	// is not in externalExposure.
-	externalUnclear map[vulnexposure.Workload]bool
+	// externalUnclear says, per workload, why a path may exist that is not in
+	// externalExposure.
+	externalUnclear map[vulnexposure.Workload]exposure.Uncertainty
 	// externalUnconfirmed holds, per StatefulSet with no live Pods, the
 	// paths in externalExposure that only one PodIndexLabel generation mode
 	// reaches: possible, not confirmed.
@@ -59,6 +58,9 @@ type exposureCorrelation struct {
 // with the workload's vulnerabilities. analyze_vulnerability_exposure and
 // what_to_fix_first share it, so both read exposure the same way.
 func correlateExposure(ctx context.Context, k8sClient *k8sinterface.KubernetesApi, namespace string, vulnsByWorkload map[vulnexposure.Workload][]storagev1beta1.Vulnerability, minSeverity vulnexposure.Severity) (*exposureCorrelation, *mcp.CallToolResult) {
+	if k8sClient == nil || k8sClient.DynamicClient == nil {
+		return nil, mcpToolError(ErrCodeK8sClientError, "failed to get k8s client: kubernetes dynamic client is nil", nil)
+	}
 	dynClient := k8sClient.DynamicClient
 	endpoints := make(map[vulnexposure.Workload]networkpolicy.Endpoint, len(vulnsByWorkload))
 	var unresolvedWorkloads []vulnexposure.Workload

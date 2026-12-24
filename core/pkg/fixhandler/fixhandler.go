@@ -768,15 +768,22 @@ type resourceSource struct {
 // only reads the report to decide which edits to make. The cluster path has no
 // file, so it has to decline these instead.
 //
-// Everything else removeData strips — the last-applied annotation,
-// managedFields and status — this package removes deliberately anyway, so a
-// resource that passes this check is byte-faithful in every field that matters.
+// removeData also masks secret-looking values outside env: flag values in
+// container args and commands, probe and lifecycle HTTP headers, URL
+// passwords and annotations with secret-looking keys (opaprocessor/redact.go).
+// The placeholder there is often only part of a string, as in
+// "--db-password=XXXXXX", so the last check searches every string in the
+// object for it rather than comparing whole values. Searching everything also
+// covers masking added to the scanner later.
 //
-// Known gap: a container using only envFrom is undetectable here, because
-// envFrom is deleted outright rather than replaced with a marker. Such a
-// manifest is incomplete rather than wrong, and `kubectl apply` on a resource
-// with no last-applied annotation does not delete fields the config omits, so
-// the live envFrom survives.
+// What removeData strips besides these — the last-applied annotation,
+// managedFields and status — this package removes deliberately anyway.
+//
+// envFrom is replaced with one reference-free entry carrying the placeholder
+// (opaprocessor redactEnvFrom), so a container that used only envFrom is
+// declined by the envFrom check below. Reports written by earlier versions
+// dropped envFrom without a marker and cannot be told apart from a workload
+// that never had one; rescan to get a fix for those.
 func redactedContentReason(obj map[string]any) string {
 	switch kind, _ := obj["kind"].(string); kind {
 	case "Secret", "ConfigMap":
@@ -812,7 +819,36 @@ func redactedContentReason(obj map[string]any) string {
 		}
 	}
 
+	if containsRedactedValue(obj) {
+		return "skipped: manifest contains scanner-redacted values that cannot be safely restored"
+	}
+
 	return ""
+}
+
+// containsRedactedValue recursively checks whether an object contains
+// scanner-redacted values, even when they appear inside larger strings.
+func containsRedactedValue(v any) bool {
+	switch v := v.(type) {
+	case string:
+		return strings.Contains(v, "XXXXXX")
+
+	case map[string]any:
+		for _, value := range v {
+			if containsRedactedValue(value) {
+				return true
+			}
+		}
+
+	case []any:
+		for _, item := range v {
+			if containsRedactedValue(item) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // clusterResourceLocation stands in for the file path a cluster resource does
@@ -913,6 +949,18 @@ func (h *FixHandler) resolveResourceSource(ctx context.Context, resourceObj *rep
 	}
 	if resourceObj.Source == nil || !isFixableSourceType(resourceObj.Source.FileType) {
 		src.skipReason = "skipped: source is not a YAML or JSON file"
+		return src
+	}
+	// A manifest with only metadata.generateName is scanned under an empty
+	// name. The editor verifies every fix of a file by name before writing any,
+	// so letting this one in would block the fixes of the named resources
+	// beside it. It is declined here instead, on its own, at the document it
+	// was scanned from.
+	if resourceObj.GetName() == "" {
+		if _, idx, err := h.getFilePathAndIndex(src.reportedPath); err == nil {
+			src.documentIndex = idx
+		}
+		src.skipReason = noNameSkipReason
 		return src
 	}
 
@@ -1371,6 +1419,7 @@ func (h *FixHandler) PrepareHelmSuggestions(ctx context.Context) []HelmFixSugges
 			ChartName:        resourceObj.Source.HelmChartName,
 			TemplateFile:     resourceObj.Source.HelmTemplateFile,
 			ValuesPaths:      resourceObj.Source.HelmValuesPaths,
+			ValuesScope:      helmValuesScope(resourceObj.Source.HelmPath, resourceObj.Source.RelativePath),
 			FixPaths:         fixPaths,
 			AllowedBasePath:  allowedBasePath,
 			HelmValueOptions: helmOpts,
@@ -1772,19 +1821,7 @@ func (h *FixHandler) ApplyChanges(ctx context.Context, resourcesToFix []Resource
 
 		var destOverlayDir string
 		if output != nil {
-			if destKustPath, ok := outputPaths[plan.kustFile]; ok {
-				destOverlayDir = filepath.Dir(destKustPath)
-			} else {
-				sharedRoot, sErr := h.sharedScanRoot()
-				if sErr == nil {
-					if rel, rErr := filepath.Rel(sharedRoot, dir); rErr == nil {
-						destOverlayDir = filepath.Join(output.dir, rel)
-					}
-				}
-				if destOverlayDir == "" {
-					destOverlayDir = filepath.Join(output.dir, filepath.Base(dir))
-				}
-			}
+			destOverlayDir = h.overlayDestination(output.dir, outputPaths, plan)
 		}
 
 		overlayExecutions = append(overlayExecutions, overlayExecution{
@@ -1854,6 +1891,64 @@ func (h *FixHandler) ApplyChanges(ctx context.Context, resourcesToFix []Resource
 	}
 
 	return len(updatedFiles), errors
+}
+
+// overlayDestination is the directory an overlay's files are written to under
+// outputDir: next to the overlay's own fixed copy when the kustomization file
+// is one of them, otherwise beside the overlay's path under outputDir.
+func (h *FixHandler) overlayDestination(outputDir string, outputPaths map[string]string, plan *overlayFixPlan) string {
+	if destKustPath, ok := outputPaths[plan.kustFile]; ok {
+		return filepath.Dir(destKustPath)
+	}
+	if sharedRoot, sErr := h.sharedScanRoot(); sErr == nil {
+		if rel, rErr := filepath.Rel(sharedRoot, plan.overlayDir); rErr == nil {
+			return filepath.Join(outputDir, rel)
+		}
+	}
+	return filepath.Join(outputDir, filepath.Base(plan.overlayDir))
+}
+
+// PlannedOverlayPatchFiles returns the files ApplyChanges writes for Kustomize
+// overlay fixes under --output-dir: every patch file, and the updated
+// kustomization file when it changes. It plans without writing, so a caller can
+// refuse a destination that another output of the same run already uses before
+// any file is written.
+func (h *FixHandler) PlannedOverlayPatchFiles(resourcesToFix []ResourceFixInfo) ([]string, error) {
+	if h.fixInfo == nil || h.fixInfo.OutputDir == "" {
+		return nil, nil
+	}
+	outputPaths, err := h.OutputPaths(resourcesToFix)
+	if err != nil {
+		return nil, err
+	}
+	overlayFixesByDir := make(map[string][]ResourceFixInfo)
+	for _, fix := range resourcesToFix {
+		if fix.isKustomizeOverlay {
+			overlayFixesByDir[fix.kustomizeOverlayDir] = append(overlayFixesByDir[fix.kustomizeOverlayDir], fix)
+		}
+	}
+	dirs := make([]string, 0, len(overlayFixesByDir))
+	for dir := range overlayFixesByDir {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+
+	outputDir := filepath.Clean(h.fixInfo.OutputDir)
+	planned := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		plan, err := planOverlayChanges(dir, overlayFixesByDir[dir], h.sourceRoot)
+		if err != nil {
+			return nil, fmt.Errorf("failed to plan kustomize overlay fixes in %s: %w", dir, err)
+		}
+		destOverlayDir := h.overlayDestination(outputDir, outputPaths, plan)
+		for _, patch := range plan.patches {
+			planned = append(planned, filepath.Join(destOverlayDir, "patches", patch.fileName))
+		}
+		if plan.updatedKust != plan.originalKust || len(plan.patches) > 0 {
+			planned = append(planned, filepath.Join(destOverlayDir, plan.kustFileName))
+		}
+	}
+	return planned, nil
 }
 
 func applyFileChanges(ctx context.Context, path string, fixes []ResourceFixInfo, output *outputTree, destination string, sourceRoot *os.Root) (err error) {
@@ -3038,6 +3133,11 @@ const partialReasonPrefix = "partial: "
 // noAutoFixReason is the reason of a control none of whose failed paths
 // produced an expression of its own.
 const noAutoFixReason = "no auto-fix available for this control"
+
+// noNameSkipReason is the reason of a resource that has only
+// metadata.generateName: nothing in its manifest names it, so no fix can be
+// tied to it alone.
+const noNameSkipReason = "skipped: resource has no metadata.name (only generateName), so a fix cannot be tied to it"
 
 // partlyCoveredReason is the reason of a control that is not fully covered,
 // but some of whose failed paths another control's planned edit covers: that

@@ -10,6 +10,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/mark3labs/mcp-go/mcp"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
@@ -56,9 +58,9 @@ func createPSSPredictorTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		namespace, toolErr := mcpRequiredStringArg(args, "namespace")
@@ -92,11 +94,10 @@ func createPSSPredictorTools(ksServer *KubescapeMcpserver) {
 			"workload_name": {workloadName},
 		}
 		return ksServer.doAnalysis(ctx, "predict_pss_compliance", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			dynClient, err := ksServer.getDynamicClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
-			dynClient := k8sClient.DynamicClient
 
 			listTargets := pssWorkloadTargets
 			var filterKind, filterName string
@@ -125,6 +126,17 @@ func createPSSPredictorTools(ksServer *KubescapeMcpserver) {
 				return listToolErr
 			}
 
+			var warnings []string
+			if len(workloads) == 0 && namespace != "" {
+				nsWarning, nsToolErr := verifyPSSNamespace(ctx, dynClient, namespace)
+				if nsToolErr != nil {
+					return nsToolErr
+				}
+				if nsWarning != "" {
+					warnings = append(warnings, nsWarning)
+				}
+			}
+
 			var selected []unstructured.Unstructured
 			if workloadName != "" {
 				for _, w := range workloads {
@@ -146,6 +158,9 @@ func createPSSPredictorTools(ksServer *KubescapeMcpserver) {
 
 			nsResult := pss.Aggregate(namespace, selected, targetLevel)
 			result := nsResult.ToMap()
+			if len(warnings) > 0 {
+				result["warnings"] = warnings
+			}
 
 			resBytes, err := jsonMarshal(result)
 			if err != nil {
@@ -172,6 +187,24 @@ func listPSSWorkloads(ctx context.Context, dynClient dynamic.Interface, namespac
 		return nil, mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list workloads: %v", err), nil)
 	}
 	return workloads, nil
+}
+
+func verifyPSSNamespace(ctx context.Context, dynClient dynamic.Interface, namespace string) (string, *mcp.CallToolResult) {
+	_, err := dynClient.Resource(namespaceGVR).Get(ctx, namespace, metav1.GetOptions{})
+	if err == nil {
+		return "", nil
+	}
+	if apierrors.IsNotFound(err) {
+		return "", mcpToolError(ErrCodeResourceNotFound,
+			fmt.Sprintf("namespace %q does not exist: %v", namespace, err),
+			map[string]any{"argument": "namespace", "namespace": namespace})
+	}
+	if apierrors.IsForbidden(err) {
+		return fmt.Sprintf("cannot verify namespace %q: %v", namespace, err), nil
+	}
+	return "", mcpToolError(classifyScanError(err),
+		fmt.Sprintf("cannot verify namespace %q: %v", namespace, err),
+		map[string]any{"resource_type": "Namespace", "namespace": namespace})
 }
 
 func deduplicateWorkloads(workloads []unstructured.Unstructured) []unstructured.Unstructured {

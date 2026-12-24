@@ -49,9 +49,9 @@ func createMutatingAdmissionPolicyTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		name, toolErr := mcpRequiredStringArg(args, "name")
@@ -139,7 +139,7 @@ func createMutatingAdmissionPolicyTools(ksServer *KubescapeMcpserver) {
 			"cluster_scoped": {strconv.FormatBool(effectiveClusterScoped)},
 		}
 		return ksServer.doAnalysis(ctx, "analyze_mutating_admission_policy_impact", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			k8sClient, err := ksServer.getDynamicK8sClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}

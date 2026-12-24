@@ -97,10 +97,7 @@ func TestFilterAnalysis_GroupQualifiedWorkloadFilter(t *testing.T) {
 		},
 	}
 
-	tests := []struct {
-		filter string
-		want   []string
-	}{
+	tests := []workloadFilterCase{
 		{"deployment.apps/web", []string{"apps/v1/Deployment/web"}},
 		{"deploy.apps/web", []string{"apps/v1/Deployment/web"}},
 		{"deployments.apps/web", []string{"apps/v1/Deployment/web"}},
@@ -122,6 +119,84 @@ func TestFilterAnalysis_GroupQualifiedWorkloadFilter(t *testing.T) {
 		}},
 		{"pod/web", []string{"v1/Pod/web"}},
 	}
+
+	assertWorkloadFilterCases(t, analysis, tests)
+}
+
+func TestFilterAnalysis_VersionQualifiedWorkloadFilter(t *testing.T) {
+	analysis := &webhookcoverage.Analysis{
+		SubjectsComplete: true,
+		Workloads: []webhookcoverage.WorkloadAnalysis{
+			{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "prod", Name: "web"},
+			{APIVersion: "apps/v1beta1", Kind: "Deployment", Namespace: "prod", Name: "web"},
+			{APIVersion: "apps/v1", Kind: "StatefulSet", Namespace: "prod", Name: "web"},
+			{APIVersion: "batch/v1", Kind: "Job", Namespace: "prod", Name: "web"},
+			{APIVersion: "v1", Kind: "Pod", Namespace: "prod", Name: "web"},
+			{APIVersion: "example.com/v1", Kind: "Deployment", Namespace: "prod", Name: "web"},
+			{APIVersion: "example.com/v1beta1", Kind: "Deployment", Namespace: "prod", Name: "web"},
+			{APIVersion: "v1.example.com/v2", Kind: "Widget", Namespace: "prod", Name: "web"},
+		},
+	}
+
+	tests := []workloadFilterCase{
+		// Positive version-qualified selectors (kubectl kind.version.group/name)
+		{"deployments.v1.apps/web", []string{"apps/v1/Deployment/web"}},
+		{"deployment.v1.apps/web", []string{"apps/v1/Deployment/web"}},
+		{"deploy.v1.apps/web", []string{"apps/v1/Deployment/web"}},
+		{"Deployment.V1.APPS/web", []string{"apps/v1/Deployment/web"}},
+		{" deploy.v1.apps / web ", []string{"apps/v1/Deployment/web"}},
+		{"deployments.v1beta1.apps/web", []string{"apps/v1beta1/Deployment/web"}},
+		{"sts.v1.apps/web", []string{"apps/v1/StatefulSet/web"}},
+		{"jobs.v1.batch/web", []string{"batch/v1/Job/web"}},
+		{"deployments.v1.example.com/web", []string{"example.com/v1/Deployment/web"}},
+		{"deployments.v1beta1.example.com/web", []string{"example.com/v1beta1/Deployment/web"}},
+		{"pods.v1./web", []string{"v1/Pod/web"}},
+		// Dotted API group whose first label resembles a version
+		{"widget.v1.example.com/web", []string{"v1.example.com/v2/Widget/web"}},
+		{"widget.v2.v1.example.com/web", []string{"v1.example.com/v2/Widget/web"}},
+		// Group-qualified and unqualified forms remain intact
+		{"deployment.apps/web", []string{
+			"apps/v1/Deployment/web",
+			"apps/v1beta1/Deployment/web",
+		}},
+		{"deployment.example.com/web", []string{
+			"example.com/v1/Deployment/web",
+			"example.com/v1beta1/Deployment/web",
+		}},
+		{"deployment/web", []string{
+			"apps/v1/Deployment/web",
+			"apps/v1beta1/Deployment/web",
+			"example.com/v1/Deployment/web",
+			"example.com/v1beta1/Deployment/web",
+		}},
+		// Negative cases: mismatched version, group, reversed order, or malformed selectors
+		{"deployments.v2.apps/web", nil},
+		{"deployments.v1.batch/web", nil},
+		{"deployments.v2.example.com/web", nil},
+		{"deployment.apps.v1/web", nil},
+		{"deployment.example.com.v1/web", nil},
+		{"deployment..apps/web", nil},
+		{"deployment.v1./web", nil},
+		{"pods.v2./web", nil},
+		{"pods.v1/web", nil},
+		{"pods.v1.apps/web", nil},
+		{"deployment.v1.apps./web", nil},
+		{"deployment.v1..apps/web", nil},
+		{"widget.v1.v1.example.com/web", nil},
+		{"/web", nil},
+		{".v1.apps/web", nil},
+	}
+
+	assertWorkloadFilterCases(t, analysis, tests)
+}
+
+type workloadFilterCase struct {
+	filter string
+	want   []string
+}
+
+func assertWorkloadFilterCases(t *testing.T, analysis *webhookcoverage.Analysis, tests []workloadFilterCase) {
+	t.Helper()
 
 	for _, tt := range tests {
 		t.Run(tt.filter, func(t *testing.T) {

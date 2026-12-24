@@ -1,0 +1,298 @@
+package anonymizer
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"testing"
+
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+const testMasterKey = "01234567890123456789012345678901"
+
+type noopPrivacyPrinter struct{}
+
+func (noopPrivacyPrinter) PrintNextSteps() {}
+func (noopPrivacyPrinter) ActionPrint(context.Context, *cautils.OPASessionObj, []cautils.ImageScanData) error {
+	return nil
+}
+func (noopPrivacyPrinter) SetWriter(context.Context, string) error { return nil }
+func (noopPrivacyPrinter) Score(float32)                           {}
+
+func applyPrivacyMode(t *testing.T, handler *resultshandling.ResultsHandler, encrypt bool) {
+	t.Helper()
+	if !encrypt {
+		require.NoError(t, Apply(handler))
+		return
+	}
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
+	require.NoError(t, ApplyEncrypted(handler, dek, []byte(testMasterKey)))
+}
+
+func TestSeverityFilteringAfterAnonymizationPreservesZeroScoredControls(t *testing.T) {
+	for _, encrypt := range []bool{false, true} {
+		name := "hide"
+		if encrypt {
+			name = "encrypt"
+		}
+		t.Run(name, func(t *testing.T) {
+			session, _ := customControlSession(t)
+			hundred := float32(100)
+			summary := &session.Report.SummaryDetails
+
+			custom := summary.Controls[customPolicyControlID]
+			custom.ComplianceScore = &hundred
+			summary.Controls[customPolicyControlID] = custom
+
+			high := reportsummary.ControlSummary{
+				ControlID:       "C-0016",
+				Name:            "built-in high control",
+				ScoreFactor:     7,
+				StatusInfo:      apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ComplianceScore: &hundred,
+			}
+			low := reportsummary.ControlSummary{
+				ControlID:       "C-0001",
+				Name:            "built-in low control",
+				ScoreFactor:     2,
+				StatusInfo:      apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ComplianceScore: &hundred,
+			}
+			summary.Controls[high.ControlID] = high
+			summary.Controls[low.ControlID] = low
+			summary.Frameworks[0].Controls = reportsummary.ControlSummaries{
+				customPolicyControlID: custom,
+				high.ControlID:        high,
+				low.ControlID:         low,
+			}
+			session.ZeroScoredControls = map[string]struct{}{customPolicyControlID: {}}
+
+			handler := &resultshandling.ResultsHandler{ScanData: session}
+			applyPrivacyMode(t, handler, encrypt)
+
+			require.Len(t, session.ZeroScoredControls, 1)
+			var transformedCustomID string
+			for id := range session.ZeroScoredControls {
+				transformedCustomID = id
+			}
+			assert.NotEqual(t, customPolicyControlID, transformedCustomID)
+			assert.Contains(t, session.Report.SummaryDetails.Controls, transformedCustomID)
+			assert.NotContains(t, session.Report.SummaryDetails.Controls, customPolicyControlID)
+
+			resultshandling.ApplySeverityFilters(session, "high", "")
+
+			summary = &session.Report.SummaryDetails
+			require.Len(t, summary.Controls, 2)
+			assert.Equal(t, float32(50), summary.ComplianceScore)
+			assert.Equal(t, float32(50), summary.Frameworks[0].ComplianceScore)
+		})
+	}
+}
+
+func TestAnonymizerTransformsControlIDEmbeddedInCoverageReason(t *testing.T) {
+	for _, encrypt := range []bool{false, true} {
+		name := "hide"
+		if encrypt {
+			name = "encrypt"
+		}
+		t.Run(name, func(t *testing.T) {
+			session, _ := customControlSession(t)
+			originalReason := fmt.Sprintf(
+				"whole-cluster control %s skipped by execution policy (policy: skip)",
+				customPolicyControlID,
+			)
+			session.ScanCoverage.NotEvaluatedControls[0].Reason = originalReason
+
+			handler := &resultshandling.ResultsHandler{ScanData: session}
+			applyPrivacyMode(t, handler, encrypt)
+
+			require.Len(t, session.ScanCoverage.NotEvaluatedControls, 1)
+			notEvaluated := session.ScanCoverage.NotEvaluatedControls[0]
+			assert.NotEqual(t, customPolicyControlID, notEvaluated.ControlID)
+			assert.NotContains(t, notEvaluated.Reason, customPolicyControlID)
+			assert.Contains(t, notEvaluated.Reason, "skipped by execution policy")
+			assert.Contains(t, notEvaluated.Reason, "policy: skip")
+			assert.Contains(t, notEvaluated.Reason, notEvaluated.ControlID)
+
+			serialized, err := handler.ToJson()
+			require.NoError(t, err)
+			assert.NotContains(t, string(serialized), customPolicyControlID)
+
+			if !encrypt {
+				return
+			}
+
+			decrypted, err := reportcrypto.DecryptReport(serialized, []byte(testMasterKey))
+			require.NoError(t, err)
+			var output struct {
+				ScanCoverage cautils.ScanCoverage `json:"scanCoverage"`
+			}
+			require.NoError(t, json.Unmarshal(decrypted, &output))
+			require.Len(t, output.ScanCoverage.NotEvaluatedControls, 1)
+			assert.Equal(t, originalReason, output.ScanCoverage.NotEvaluatedControls[0].Reason)
+		})
+	}
+}
+
+func TestPrivacyModesPreserveVAPEnrichment(t *testing.T) {
+	for _, encrypt := range []bool{false, true} {
+		name := "hide"
+		if encrypt {
+			name = "encrypt"
+		}
+		t.Run(name, func(t *testing.T) {
+			session, _ := customControlSession(t)
+			policy := unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "admissionregistration.k8s.io/v1",
+				"kind":       "ValidatingAdmissionPolicy",
+				"metadata": map[string]any{
+					"name":   "custom-vap-policy",
+					"labels": map[string]any{"controlId": customPolicyControlID},
+				},
+				"spec": map[string]any{"failurePolicy": "Fail"},
+			}}
+			binding := unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "admissionregistration.k8s.io/v1",
+				"kind":       "ValidatingAdmissionPolicyBinding",
+				"metadata":   map[string]any{"name": "custom-binding"},
+				"spec": map[string]any{
+					"policyName":        "custom-vap-policy",
+					"validationActions": []any{"Deny"},
+				},
+			}}
+			session.VAPPolicies = []unstructured.Unstructured{policy}
+			session.VAPBindings = []unstructured.Unstructured{binding}
+
+			handler := &resultshandling.ResultsHandler{
+				ScanData:  session,
+				UiPrinter: &noopPrivacyPrinter{},
+			}
+
+			applyPrivacyMode(t, handler, encrypt)
+
+			require.Len(t, session.Report.SummaryDetails.Controls, 1)
+			var transformedID string
+			for id := range session.Report.SummaryDetails.Controls {
+				transformedID = id
+			}
+			assert.NotEqual(t, customPolicyControlID, transformedID)
+			enforcement := session.Report.SummaryDetails.Controls[transformedID].VAPEnforcement
+			require.NotNil(t, enforcement)
+			assert.True(t, enforcement.Bound)
+			require.NotEmpty(t, enforcement.PolicyName)
+			assert.NotEqual(t, "custom-vap-policy", enforcement.PolicyName)
+			assert.Equal(t, []string{"Deny"}, enforcement.Actions)
+
+			require.NoError(t, handler.HandleResults(context.Background(), &cautils.ScanInfo{}))
+			enforcement = session.Report.SummaryDetails.Controls[transformedID].VAPEnforcement
+			require.NotNil(t, enforcement)
+			assert.True(t, enforcement.Bound)
+			require.NotEmpty(t, enforcement.PolicyName)
+			assert.NotEqual(t, "custom-vap-policy", enforcement.PolicyName)
+			assert.Equal(t, []string{"Deny"}, enforcement.Actions)
+
+			serialized, err := handler.ToJson()
+			require.NoError(t, err)
+			assert.NotContains(t, string(serialized), customPolicyControlID)
+			assert.NotContains(t, string(serialized), "custom-vap-policy")
+
+			var output map[string]any
+			require.NoError(t, json.Unmarshal(serialized, &output))
+			summaryDetails := output["summaryDetails"].(map[string]any)
+			controls := summaryDetails["controls"].(map[string]any)
+			controlOutput, ok := controls[transformedID].(map[string]any)
+			require.True(t, ok)
+			vapOutput, ok := controlOutput["vapEnforcement"].(map[string]any)
+			require.True(t, ok, "privacy report must retain vapEnforcement")
+			assert.Equal(t, true, vapOutput["bound"])
+			require.NotEmpty(t, vapOutput["policyName"])
+			assert.NotEqual(t, "custom-vap-policy", vapOutput["policyName"])
+
+			if !encrypt {
+				return
+			}
+			decrypted, err := reportcrypto.DecryptReport(serialized, []byte(testMasterKey))
+			require.NoError(t, err)
+			var restored struct {
+				SummaryDetails struct {
+					Controls map[string]map[string]any `json:"controls"`
+				} `json:"summaryDetails"`
+			}
+			require.NoError(t, json.Unmarshal(decrypted, &restored))
+			restoredControl, ok := restored.SummaryDetails.Controls[customPolicyControlID]
+			require.True(t, ok)
+			vapEnforcement, ok := restoredControl["vapEnforcement"].(map[string]any)
+			require.True(t, ok)
+			assert.Equal(t, "custom-vap-policy", vapEnforcement["policyName"])
+			assert.Equal(t, true, vapEnforcement["bound"])
+			assert.Equal(t, []any{"Deny"}, vapEnforcement["actions"])
+		})
+	}
+}
+
+func TestNumericLabelDiagnostics(t *testing.T) {
+	const diagnostic = "failed to get resource: pods, labelSelector: ready,size > 2,size<8, fieldSelector: , reason: retry > 3"
+	for _, mode := range []string{"hide", "encrypt"} {
+		t.Run(mode, func(t *testing.T) {
+			session, _ := customControlSession(t)
+			session.ScanCoverage.FailedGVRPulls = []cautils.FailedGVRPull{{Error: diagnostic}}
+			session.ScanCoverage.PartialGVRPulls = []cautils.PartialGVRPull{{Error: diagnostic}}
+			handler := &resultshandling.ResultsHandler{ScanData: session}
+			applyPrivacyMode(t, handler, mode == "encrypt")
+
+			data, err := handler.ToJson()
+			require.NoError(t, err)
+			var report struct {
+				ScanCoverage cautils.ScanCoverage `json:"scanCoverage"`
+			}
+			require.NoError(t, json.Unmarshal(data, &report))
+			coverage := report.ScanCoverage
+			require.Len(t, coverage.FailedGVRPulls, 1)
+			require.Len(t, coverage.PartialGVRPulls, 1)
+			for _, got := range []string{coverage.FailedGVRPulls[0].Error, coverage.PartialGVRPulls[0].Error} {
+				if mode == "hide" {
+					mapping := NewMapping()
+					want := "failed to get resource: pods, labelSelector: ready,size > " +
+						mapping.GetOrCreate("lbl", "2") + ",size<" + mapping.GetOrCreate("lbl", "8") +
+						", fieldSelector: , reason: retry > 3"
+					require.Equal(t, want, got)
+				} else {
+					require.Contains(t, got, "ready,size > ENC[AES256_GCM,")
+					require.Contains(t, got, ",size<ENC[AES256_GCM,")
+				}
+			}
+			if mode == "encrypt" {
+				restored, err := reportcrypto.DecryptReport(data, []byte(testMasterKey))
+				require.NoError(t, err)
+				require.NoError(t, json.Unmarshal(restored, &report))
+				require.Equal(t, diagnostic, report.ScanCoverage.FailedGVRPulls[0].Error)
+				require.Equal(t, diagnostic, report.ScanCoverage.PartialGVRPulls[0].Error)
+			}
+		})
+	}
+}
+
+// A label operand can have the same spelling as a known resource. It should
+// still use the label mapping rather than the generic identity fallback.
+func TestNumericLabelMappingPrecedence(t *testing.T) {
+	transformer := newRecordingTransformer(&recordingTransformerTestDelegate{})
+	_, err := transformer.Transform("res", "2")
+	require.NoError(t, err)
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls: []cautils.FailedGVRPull{{
+			Error: "labelSelector: size > 2, fieldSelector: , reason: retry",
+		}},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+	require.Equal(t, "labelSelector: size > masked-lbl, fieldSelector: , reason: retry",
+		coverage.FailedGVRPulls[0].Error)
+}

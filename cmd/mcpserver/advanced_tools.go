@@ -52,9 +52,9 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(scanResourceSliceTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		kind, toolErr := mcpRequiredStringArg(args, "resource_kind")
@@ -114,7 +114,7 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 				map[string]any{"kind": kind, "supported_kinds": supportedAdvancedWorkloadKinds}), nil
 		}
 
-		k8sClient, err := ksServer.getK8sClient()
+		dynClient, err := ksServer.getDynamicClient()
 		if err != nil {
 			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil), nil
 		}
@@ -123,8 +123,6 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 			Limit:    limit,
 			Continue: continueToken,
 		}
-
-		dynClient := k8sClient.DynamicClient
 		var list *unstructured.UnstructuredList
 		if namespace != "" {
 			list, err = dynClient.Resource(gvr).Namespace(namespace).List(ctx, listOpts)
@@ -206,9 +204,9 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(evaluateCelRuleTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		// Enforce raw input byte caps before trimming to prevent unbounded payloads.
@@ -274,9 +272,9 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(dryRunRemediationTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		if rawPatch, ok := args["patch_json"].(string); ok && len(rawPatch) > 1000000 {
@@ -351,12 +349,10 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 				map[string]any{"kind": kind, "supported_kinds": supportedAdvancedWorkloadKinds}), nil
 		}
 
-		k8sClient, err := ksServer.getK8sClient()
+		dynClient, err := ksServer.getDynamicClient()
 		if err != nil {
 			return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil), nil
 		}
-
-		dynClient := k8sClient.DynamicClient
 
 		var patchedObj *unstructured.Unstructured
 		patchOptions := metav1.PatchOptions{

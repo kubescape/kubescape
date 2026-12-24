@@ -145,6 +145,46 @@ spec:
 	}
 }
 
+// TestDiffRegions_InsertedTextIsExact checks that a fix region carries the
+// inserted text exactly. DiffToDelta writes an escaped "+" back as a literal
+// one, which used to be decoded as a space.
+func TestDiffRegions_InsertedTextIsExact(t *testing.T) {
+	tc := []struct {
+		name   string
+		before string
+		after  string
+	}{
+		{"plus in an image tag", "image: nginx\n", "image: nginx:1.27+build\n"},
+		{"plus in a flow sequence", "args: []\n", "args: [\"a+b\"]\n"},
+		{"plus in base64", "data: {}\n", "data: {key: dGVzdA+/dGVzdA==}\n"},
+		{"space", "x: 1\n", "x: 1 2\n"},
+		{"percent sign", "cpu: 1\n", "cpu: 1 # 50%\n"},
+		{"escaped plus written literally", "v: a\n", "v: a%2Bb\n"},
+		{"plus and non-ASCII", "name: a\n", "name: aé+ü\n"},
+	}
+
+	for _, testCase := range tc {
+		t.Run(testCase.name, func(t *testing.T) {
+			dmp := diffmatchpatch.New()
+			diffs := dmp.DiffMain(testCase.before, testCase.after, false)
+
+			var wantInserted strings.Builder
+			for _, d := range diffs {
+				if d.Type == diffmatchpatch.DiffInsert {
+					wantInserted.WriteString(d.Text)
+				}
+			}
+			var gotInserted strings.Builder
+			for _, region := range diffRegions(dmp, diffs, testCase.before) {
+				gotInserted.WriteString(region.text)
+			}
+
+			require.NotEmpty(t, wantInserted.String())
+			assert.Equal(t, wantInserted.String(), gotInserted.String())
+		})
+	}
+}
+
 // The function correctly converts a string to an integer and returns the new line and column position based on the input string and current line and column position.
 func TestCalculateMove(t *testing.T) {
 	str := "5"

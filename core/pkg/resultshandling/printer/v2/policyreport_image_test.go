@@ -276,3 +276,57 @@ func TestPolicyReportActionPrint_CombinedScanKeepsImageFindings(t *testing.T) {
 	assert.Equal(t, "CVE-2024-1000", image.Results[0].Policy)
 	assert.Equal(t, generated.Unix(), image.Results[0].Timestamp.Seconds, "image results share the posture report timestamp")
 }
+
+func TestBuildImagePolicyReports_CaseInsensitiveSeverity(t *testing.T) {
+	imageScanData := []cautils.ImageScanData{
+		{
+			Image: "nginx:1.25",
+			Matches: match.NewMatches(
+				policyReportImageMatch("CVE-2026-0001", "critical", "openssl"),
+				policyReportImageMatch("CVE-2026-0002", "HIGH", "curl"),
+				policyReportImageMatch("CVE-2026-0003", " Medium ", "zlib"),
+				policyReportImageMatch("CVE-2026-0004", "LOW", "busybox"),
+				policyReportImageMatch("CVE-2026-0005", "negligible", "musl"),
+			),
+		},
+	}
+
+	reports := buildImagePolicyReports(imageScanData, "prod-cluster", time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC))
+	require.Len(t, reports, 1)
+
+	got := make(map[string]string, len(reports[0].Results))
+	for _, r := range reports[0].Results {
+		got[r.Policy] = r.Severity
+	}
+	assert.Equal(t, "critical", got["CVE-2026-0001"])
+	assert.Equal(t, "high", got["CVE-2026-0002"])
+	assert.Equal(t, "medium", got["CVE-2026-0003"])
+	assert.Equal(t, "low", got["CVE-2026-0004"])
+	assert.Equal(t, "info", got["CVE-2026-0005"])
+}
+
+func TestBuildImagePolicyReports_CaseInsensitiveVEXStatus(t *testing.T) {
+	imageScanData := []cautils.ImageScanData{
+		{
+			Image: "nginx:1.25",
+			Matches: match.NewMatches(
+				policyReportImageMatch("CVE-2026-1001", "High", "openssl"),
+				policyReportImageMatch("CVE-2026-1002", "High", "curl"),
+				policyReportImageMatch("CVE-2026-1003", "High", "zlib"),
+			),
+			VexStatuses: map[string]cautils.VexStatus{
+				"CVE-2026-1001": {Status: "Not_Affected", Justification: "component_not_present"},
+				"CVE-2026-1002": {Status: " FIXED "},
+				"CVE-2026-1003": {Status: "affected"},
+			},
+		},
+	}
+
+	reports := buildImagePolicyReports(imageScanData, "prod-cluster", time.Date(2026, 11, 16, 9, 0, 0, 0, time.UTC))
+	require.Len(t, reports, 1)
+
+	assert.Equal(t, policyReportSummary{Fail: 1, Skip: 2}, reports[0].Summary)
+	assert.Equal(t, policyReportResultSkip, resultByPolicy(t, reports[0].Results, "CVE-2026-1001").Result)
+	assert.Equal(t, policyReportResultSkip, resultByPolicy(t, reports[0].Results, "CVE-2026-1002").Result)
+	assert.Equal(t, policyReportResultFail, resultByPolicy(t, reports[0].Results, "CVE-2026-1003").Result)
+}

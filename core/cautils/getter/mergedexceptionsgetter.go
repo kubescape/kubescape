@@ -34,13 +34,30 @@ func NewMergedExceptionsGetter(primary, secondary IExceptionsGetter) *MergedExce
 // GetExceptions loads policies and resets primary provenance before merging CRDs.
 // It preserves caller-owned policies and tolerates non-context secondary errors.
 func (g *MergedExceptionsGetter) GetExceptions(ctx context.Context, clusterName string) ([]armotypes.PostureExceptionPolicy, error) {
+	exceptions, _, err := g.getExceptions(ctx, clusterName)
+	return exceptions, err
+}
+
+// GetExceptionsWithCompleteness reports whether all configured sources were
+// read for this call. Primary-only fallback is usable for the current scan but
+// must not be cached as a successful merge. Return completeness with the data
+// so concurrent loads cannot confuse each other's cache admission decisions.
+func GetExceptionsWithCompleteness(ctx context.Context, source IExceptionsGetter, clusterName string) ([]armotypes.PostureExceptionPolicy, bool, error) {
+	if merged, ok := source.(*MergedExceptionsGetter); ok {
+		return merged.getExceptions(ctx, clusterName)
+	}
+	exceptions, err := source.GetExceptions(ctx, clusterName)
+	return exceptions, err == nil, err
+}
+
+func (g *MergedExceptionsGetter) getExceptions(ctx context.Context, clusterName string) ([]armotypes.PostureExceptionPolicy, bool, error) {
 	if g == nil || g.primary == nil {
-		return []armotypes.PostureExceptionPolicy{}, nil
+		return []armotypes.PostureExceptionPolicy{}, true, nil
 	}
 
 	exceptions, err := g.primary.GetExceptions(ctx, clusterName)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// Reloaded policies belong to the primary source, even if a saved report
@@ -55,26 +72,26 @@ func (g *MergedExceptionsGetter) GetExceptions(ctx context.Context, clusterName 
 	}
 
 	if g.secondary == nil {
-		return exceptions, nil
+		return exceptions, true, nil
 	}
 
 	crdExceptions, err := g.secondary.GetExceptions(ctx, clusterName)
 	if err != nil {
 		if isContextErr(err) {
-			return nil, err
+			return nil, false, err
 		}
 		// Secondary (CRD) failures must not break the scan, but a swallowed error hides
 		// version skew or RBAC gaps; surface it at Warning so it is observable.
 		logger.L().Ctx(ctx).Warning("failed to get CRD security exceptions; continuing with primary exceptions only",
 			helpers.Error(err))
-		return exceptions, nil
+		return exceptions, false, nil
 	}
 
 	if len(crdExceptions) == 0 {
-		return exceptions, nil
+		return exceptions, true, nil
 	}
 
-	return deduplicateExceptions(exceptions, crdExceptions), nil
+	return deduplicateExceptions(exceptions, crdExceptions), true, nil
 }
 
 // IncludesClusterExceptions reports whether a secondary source is merged into
@@ -97,7 +114,8 @@ func (g *MergedExceptionsGetter) CacheSource() string {
 }
 
 // LoadedCacheSource identifies what the primary source's last load read,
-// combined the way CacheSource combines it.
+// combined the way CacheSource combines it. It identifies the source, not
+// completeness; cache callers must also check GetExceptionsWithCompleteness.
 func (g *MergedExceptionsGetter) LoadedCacheSource() (string, bool) {
 	if g == nil {
 		return CacheSourceOf(nil), true

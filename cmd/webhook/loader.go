@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -427,31 +428,36 @@ func collectManifestFiles(inputs []string) ([]string, error) {
 	}
 
 	for _, in := range inputs {
-		cleaned := filepath.Clean(in)
-		info, err := os.Stat(cleaned)
+		info, err := os.Stat(in)
 		if err != nil {
 			return nil, fmt.Errorf("cannot access %q: %w", in, err)
 		}
 		if !info.IsDir() {
-			if isSupportedManifestExt(cleaned) {
-				if !isDuplicate(cleaned, info) {
-					files = append(files, cleaned)
+			if isSupportedManifestExt(in) {
+				resolvedIn := resolveActualPathForOS(in)
+				if !isDuplicate(resolvedIn, info) {
+					files = append(files, resolvedIn)
 				}
 			} else {
 				return nil, fmt.Errorf("unsupported file extension %q (expected .yaml, .yml, or .json)", in)
 			}
 			continue
 		}
-		walkRoot := cleaned
-		linfo, lerr := os.Lstat(cleaned)
+		walkRoot := normalizePathForOS(in)
+		lstatPath := stripTrailingSeparators(walkRoot)
+		linfo, lerr := os.Lstat(lstatPath)
 		if lerr != nil {
 			return nil, fmt.Errorf("cannot access %q: %w", in, lerr)
 		}
 		if linfo.Mode()&os.ModeSymlink != 0 {
-			resolved, err := filepath.EvalSymlinks(cleaned)
+			resolved, err := filepath.EvalSymlinks(lstatPath)
 			if err != nil {
 				return nil, fmt.Errorf("cannot resolve symlink directory %q: %w", in, err)
 			}
+			walkRoot = resolved
+		} else if resolved, err := filepath.EvalSymlinks(walkRoot); err == nil {
+			// Resolve symlinked parent + ".." segments so WalkDir does not
+			// walk a path that later helpers might clean lexically.
 			walkRoot = resolved
 		}
 		err = filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
@@ -465,8 +471,9 @@ func collectManifestFiles(inputs []string) ([]string, error) {
 				return nil
 			}
 			if isSupportedManifestExt(path) {
-				if !isDuplicate(path, nil) {
-					files = append(files, path)
+				resolvedPath := resolveActualPathForOS(path)
+				if !isDuplicate(resolvedPath, nil) {
+					files = append(files, resolvedPath)
 				}
 			}
 			return nil
@@ -479,8 +486,54 @@ func collectManifestFiles(inputs []string) ([]string, error) {
 	return files, nil
 }
 
+func stripTrailingSeparators(path string) string {
+	vol := filepath.VolumeName(path)
+	rest := strings.TrimRightFunc(path[len(vol):], isPathSeparatorRune)
+	if rest == "" && len(path) > len(vol) {
+		return path[:len(vol)+1]
+	}
+	return vol + rest
+}
+
+// normalizePathForOS aligns paths with OS kernel normalization order before
+// symlink resolution. On Windows, Win32 collapses "." and ".." lexically
+// before following reparse points; on POSIX, symlinks are resolved per
+// component before parent traversal.
+func normalizePathForOS(path string) string {
+	if goruntime.GOOS == "windows" {
+		if abs, err := filepath.Abs(path); err == nil {
+			return abs
+		}
+		return filepath.Clean(path)
+	}
+	return path
+}
+
+// resolveActualPathForOS resolves path to the filesystem target actually
+// accessed by the OS, falling back to the OS-normalized path if symlink
+// evaluation fails.
+func resolveActualPathForOS(path string) string {
+	normalized := normalizePathForOS(path)
+	if resolved, err := filepath.EvalSymlinks(normalized); err == nil {
+		return resolved
+	}
+	return normalized
+}
+
 func canonicalFileKey(path string) string {
-	cleaned := filepath.Clean(path)
+	// Normalize lexically on Windows (matching Win32 open/stat) and follow
+	// symlinks first on POSIX before calling Abs/Clean. Preserve on-disk
+	// casing so Windows case-sensitive directories keep distinct keys; on
+	// case-insensitive directories EvalSymlinks (toNorm) normalizes casing
+	// and isDuplicate falls back to os.SameFile.
+	normalized := normalizePathForOS(path)
+	if resolved, err := filepath.EvalSymlinks(normalized); err == nil {
+		if abs, err := filepath.Abs(resolved); err == nil {
+			return canonicalPath(abs)
+		}
+		return resolved
+	}
+	cleaned := filepath.Clean(normalized)
 	if abs, err := filepath.Abs(cleaned); err == nil {
 		cleaned = abs
 	}
@@ -497,7 +550,7 @@ func isSupportedManifestExt(path string) bool {
 }
 
 func readBoundedFile(path string) ([]byte, error) {
-	f, err := os.OpenFile(filepath.Clean(path), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("cannot open %q: %w", path, err)
 	}

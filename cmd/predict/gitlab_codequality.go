@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	gitLabCodeQualityEngine   = "kubescape"
+	gitLabCodeQualityEngine   = pss.GitLabReportEngine
 	gitLabCodeQualityCategory = "Security"
 	gitLabCodeQualityType     = "issue"
 )
@@ -85,13 +85,14 @@ type violationGroup struct {
 
 // buildGitLabCodeQualityIssues emits one issue per distinct fingerprint identity
 // across all workload results. The fingerprint is keyed by the source element
-// that produced the violation, so changing an offending value (for example
-// hostPort 80 -> 8080) keeps the same fingerprint while adding, removing, or
-// reordering distinct source elements is visible to GitLab. Manifest line
-// numbers are deliberately excluded so that inserting, removing, or reordering
-// documents does not rotate fingerprints. GitLab deduplicates findings by
-// fingerprint alone, so repeated identical findings are coalesced and distinct
-// details sharing one fingerprint are combined into that issue rather than
+// that produced the violation and the number of distinct details for that
+// identity. Changing an offending value (for example hostPort 80 -> 8080) keeps
+// the same fingerprint, while adding a distinct violation produces a new
+// fingerprint so GitLab reports it as a new finding. Manifest line numbers are
+// deliberately excluded so that inserting, removing, or reordering documents
+// does not rotate fingerprints. GitLab deduplicates findings by fingerprint
+// alone, so repeated identical findings are coalesced to one detail and distinct
+// details sharing one identity are combined into that issue rather than
 // aborting the report or hiding a violation.
 func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityIssue, error) {
 	targetLevel := result.TargetLevel.String()
@@ -159,12 +160,12 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 		g := groups[k]
 		issues = append(issues, pssCodeQualityIssue{
 			Type:        gitLabCodeQualityType,
-			CheckName:   fmt.Sprintf("pss/%s/%s", k.targetLevel, g.check),
+			CheckName:   fmt.Sprintf("%s%s/%s", pss.GitLabReportCheckPrefix, k.targetLevel, g.check),
 			Description: buildCodeQualityDescription(k.targetLevel, g.identity, g.check, g.container, g.details),
 			Content:     pssCodeQualityContent{Body: buildCodeQualityBody(k.targetLevel, g.identity, g.check, g.container, g.level, g.details)},
 			Categories:  []string{gitLabCodeQualityCategory},
 			Severity:    pssCodeQualitySeverity(g.level),
-			Fingerprint: pssCodeQualityFingerprint(k.targetLevel, k.check, k.identity, k.container, k.containerType, k.filePath, k.violationLevel, k.subject),
+			Fingerprint: pssCodeQualityFingerprint(k.targetLevel, k.check, k.identity, k.container, k.containerType, k.filePath, k.violationLevel, k.subject, len(g.details)),
 			EngineName:  gitLabCodeQualityEngine,
 			Location: pssCodeQualityLocation{
 				Path:  g.filePath,
@@ -256,8 +257,8 @@ func resolveRealPath(p string) string {
 	}
 }
 
-func pssCodeQualityFingerprint(targetLevel, check, identity, container, containerType, filePath, violationLevel, subject string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
-		targetLevel, check, identity, container, containerType, filePath, violationLevel, subject)))
+func pssCodeQualityFingerprint(targetLevel, check, identity, container, containerType, filePath, violationLevel, subject string, detailCount int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d",
+		targetLevel, check, identity, container, containerType, filePath, violationLevel, subject, detailCount)))
 	return hex.EncodeToString(sum[:])
 }

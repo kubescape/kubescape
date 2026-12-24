@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1300,7 +1301,7 @@ func cachedTargetRuleQueryResult(cache map[rbacgraph.Subject]targetRuleQueryResu
 			break
 		}
 		if nameRequired {
-			names, namesTruncated := jsonStringValuesLimited(rule.Rule.ResourceNames, maxRBACResourceNamesPerEvidenceItem)
+			names, namesTruncated := jsonStringValuesLimited(objectResourceNames(rule.Rule.ResourceNames), maxRBACResourceNamesPerEvidenceItem)
 			result.nameConstraints = append(result.nameConstraints, targetRuleNameConstraint{
 				resourceNames:          names,
 				resourceNamesTruncated: namesTruncated,
@@ -1346,7 +1347,7 @@ func scopedRuleAllowsQuery(scoped rbacgraph.ScopedRule, query rbacPermissionQuer
 	if baseMatch && nameMatch {
 		return true, false
 	}
-	return false, baseMatch && query.resourceName == "" && len(scoped.Rule.ResourceNames) > 0
+	return false, ruleNameLimited(baseMatch, scoped.Rule.ResourceNames, query.resourceName)
 }
 
 func escalationScopeCovers(edge rbacgraph.EscalationEdge, query rbacPermissionQuery) bool {
@@ -1505,7 +1506,7 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 			if nameRequired {
 				resourceNameRequired = true
 				if len(uncertain) < 16 {
-					names, namesTruncated := jsonStringValuesLimited(rule.Rule.ResourceNames, maxRBACResourceNamesPerEvidenceItem)
+					names, namesTruncated := jsonStringValuesLimited(objectResourceNames(rule.Rule.ResourceNames), maxRBACResourceNamesPerEvidenceItem)
 					item := map[string]any{
 						"subject": subject.String(), "primitive": string(edge.Primitive),
 						"resourceNames": names,
@@ -1632,12 +1633,12 @@ func (r *KubescapeRuntime) evaluateRBAC(args map[string]any) FactResult {
 				"subject": subject.String(), "verb": verb, "apiGroup": group, "resource": resource, "namespace": scoped.Namespace,
 			}})
 		}
-		if baseMatch && resourceName == "" && len(scoped.Rule.ResourceNames) > 0 {
+		if ruleNameLimited(baseMatch, scoped.Rule.ResourceNames, resourceName) {
 			if len(nameLimitedEvidence) >= maxRBACNameLimitedEvidence {
 				nameLimitedTruncated = true
 				continue
 			}
-			names, namesTruncated := jsonStringValuesLimited(scoped.Rule.ResourceNames, maxRBACResourceNamesPerEvidenceItem)
+			names, namesTruncated := jsonStringValuesLimited(objectResourceNames(scoped.Rule.ResourceNames), maxRBACResourceNamesPerEvidenceItem)
 			nameLimitedTruncated = nameLimitedTruncated || namesTruncated
 			nameLimitedEvidence = append(nameLimitedEvidence, map[string]any{
 				"namespace": scoped.Namespace, "resourceNames": names,
@@ -1701,23 +1702,64 @@ func resourceTarget(value any) (group, resource string, ok bool) {
 	}
 }
 
+// policyRuleAllows reports whether a rule grants verb on group/resource
+// (base) and whether its resourceNames admit the request (name), following
+// the RBAC authorizer: resourceNames is compared literally with the name in
+// the request's authorization attributes, and an empty list admits every
+// name.
+//
+// Some requests carry no name. A top-level create names no object because it
+// does not exist yet, and a deletecollection names none either; the authorizer
+// compares their empty name with resourceNames whatever name the caller
+// supplies, so only a rule listing "" grants them, and a rule restricted to
+// real names grants nothing. An unfiltered list or watch (resourceName "")
+// also carries the empty name, so a rule listing "" grants it, while a rule
+// restricted to real names still needs a name. Every other verb, and a
+// subresource create, acts on a named object: no object is named "", so a
+// listed "" admits nothing there and an unspecified resourceName matches no
+// restricted rule.
 func policyRuleAllows(verbs, groups, resources, resourceNames []string, verb, group, resource, resourceName string) (bool, bool) {
 	base := contains(verbs, verb) && contains(groups, group) && resourcePatternContains(resources, resource)
 	if !base {
 		return false, false
 	}
-	// Kubernetes authorization cannot enforce resourceNames on a top-level
-	// create request because the object name is not part of the authorization
-	// attributes. Such a rule must not prove create permission, even when a
-	// caller supplies a desired name. Subresource creates do carry a resource
-	// name and continue through the exact-match path below.
-	if (verb == "create" || verb == "deletecollection") && !strings.Contains(resource, "/") && len(resourceNames) > 0 {
-		return false, false
-	}
 	if len(resourceNames) == 0 {
 		return true, true
 	}
-	return true, resourceName != "" && containsLiteral(resourceNames, resourceName)
+	if (verb == "create" || verb == "deletecollection") && !strings.Contains(resource, "/") {
+		if containsLiteral(resourceNames, "") {
+			return true, true
+		}
+		return false, false
+	}
+	if resourceName == "" {
+		return true, (verb == "list" || verb == "watch") && containsLiteral(resourceNames, "")
+	}
+	return true, containsLiteral(resourceNames, resourceName)
+}
+
+// objectResourceNames returns the entries of a rule's resourceNames that can
+// name an existing object. Kubernetes objects always have a name, so "" never
+// identifies one: a rule whose only entry is "" restricts a named request to
+// no object at all, not to an object the caller has yet to choose.
+func objectResourceNames(resourceNames []string) []string {
+	if !slices.Contains(resourceNames, "") {
+		return resourceNames
+	}
+	names := make([]string, 0, len(resourceNames)-1)
+	for _, name := range resourceNames {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// ruleNameLimited reports whether a rule that matched the verb and resource
+// but not the request still grants the request for some object it names, so
+// the answer depends on a resource name the query left out.
+func ruleNameLimited(baseMatch bool, resourceNames []string, resourceName string) bool {
+	return baseMatch && resourceName == "" && len(objectResourceNames(resourceNames)) > 0
 }
 
 func resourcePatternContains(patterns []string, resource string) bool {

@@ -356,9 +356,9 @@ func canonicalSecretKind(kind string) (string, bool) {
 // createSecretExposureTools registers the detect_secret_exposure tool.
 func createSecretExposureTools(ksServer *KubescapeMcpserver) {
 	toolHandler := func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		namespace, toolErr := mcpRequiredStringArg(args, "namespace")
@@ -396,11 +396,11 @@ func createSecretExposureTools(ksServer *KubescapeMcpserver) {
 			"resource_name": {resourceName},
 		}
 		return ksServer.doAnalysis(ctx, "secret_exposure", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			dynClient, err := ksServer.getDynamicClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
-			res, err := executeSecretExposureScan(ctx, k8sClient.DynamicClient, namespace, filterKind, resourceName)
+			res, err := executeSecretExposureScan(ctx, dynClient, namespace, filterKind, resourceName)
 			if err != nil {
 				return mcpToolError(classifyScanError(err), err.Error(), nil)
 			}

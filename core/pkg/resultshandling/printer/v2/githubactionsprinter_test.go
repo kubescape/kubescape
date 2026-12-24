@@ -23,7 +23,7 @@ import (
 // ghSessionFixture builds a session with one failed control on a real
 // manifest, so the location resolver has a file to read. It mirrors the
 // gitlab-sast fixture.
-func ghSessionFixture(t *testing.T, controlID string, scoreFactor float32) *cautils.OPASessionObj {
+func ghSessionFixture(t testing.TB, controlID string, scoreFactor float32) *cautils.OPASessionObj {
 	t.Helper()
 	t.Setenv("GITHUB_STEP_SUMMARY", "")
 
@@ -1130,4 +1130,39 @@ func TestGitHubActions_NilReceiverSafety(t *testing.T) {
 		gp.Score(100)
 		gp.PrintNextSteps()
 	})
+}
+
+func TestGitHubActionsPrinter_BoundedSelectionKeepsEqualKeyOrder(t *testing.T) {
+	for _, n := range []int{0, 9, 10, 11} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			session := ghSessionFixture(t, "C-0001", 9)
+			const id = "apps/v1/Deployment/default/demo"
+			result := session.ResourcesResult[id]
+			control := result.AssociatedControls[0]
+			result.AssociatedControls = nil
+			for i := range n {
+				a := control
+				a.ResourceAssociatedRules = []resourcesresults.ResourceAssociatedRule{{
+					Name: "rule", Status: apis.StatusFailed,
+					Paths: []armotypes.PosturePaths{{FixPath: armotypes.FixPath{
+						Path: fmt.Sprintf("spec.field%02d", i), Value: "false",
+					}}},
+				}}
+				result.AssociatedControls = append(result.AssociatedControls, a)
+			}
+			session.ResourcesResult[id] = result
+			output := ghOutputFor(t, session)
+			emitted := min(n, 10)
+			assert.Equal(t, emitted, strings.Count(output, "::error "))
+			assert.Contains(t, output, fmt.Sprintf("%d of %d High/Critical", emitted, n))
+			assert.Contains(t, output, fmt.Sprintf("%d suppressed", n-emitted))
+			last := -1
+			for i := range emitted {
+				pos := strings.Index(output, fmt.Sprintf("spec.field%02d", i))
+				require.Greater(t, pos, last, "equal ranking keys must retain traversal order")
+				last = pos
+			}
+			assert.NotContains(t, output, "spec.field10")
+		})
+	}
 }
