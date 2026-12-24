@@ -422,7 +422,7 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
 			location := locationresolver.Location{Line: 1, Column: 1}
 			if !resource.privateCheckout {
-				resolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab SAST")
+				resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitLab SAST")
 				location = resolveFixLocation(opaSessionObj, resolver, &evidence, resource.resourceID)
 			}
 			res, _ := opaSessionObj.GetResource(resource.resourceID)

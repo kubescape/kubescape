@@ -195,7 +195,7 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 	}
 	docIndex, ok := getDocIndex(opaSessionObj, scanned.resourceID)
 	if ok {
-		resolver := caches.get(scanned.absPath).locationResolver(scanned.absPath, "evidence")
+		resolver := caches.forSource(scanned.absPath, reportedSource(opaSessionObj, scanned.resourceID)).locationResolver(scanned.absPath, "evidence")
 		if resolver == nil {
 			return nil
 		}
@@ -231,7 +231,7 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 		return nil
 	}
 
-	resolver := caches.get(scanned.absPath).locationResolver(scanned.absPath, "evidence")
+	resolver := caches.forSource(scanned.absPath, reportedSource(opaSessionObj, scanned.resourceID)).locationResolver(scanned.absPath, "evidence")
 	if resolver == nil {
 		return nil
 	}

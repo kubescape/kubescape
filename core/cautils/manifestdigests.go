@@ -4,11 +4,19 @@ import (
 	"crypto/sha256"
 	"errors"
 	"path/filepath"
+
+	"github.com/kubescape/opa-utils/reporthandling"
 )
 
 // ManifestDigests ties document indices to the plain files read by one scan.
 // Keep only a digest, never another copy of a potentially sensitive manifest.
 type ManifestDigests map[string][sha256.Size]byte
+
+// IsPlainManifestSource reports whether this resource was indexed by the
+// plain manifest loader whose scan-time bytes can be checked.
+func IsPlainManifestSource(source reporthandling.Source) bool {
+	return source.FileType == reporthandling.SourceTypeYaml || source.FileType == reporthandling.SourceTypeJson
+}
 
 func manifestKey(path string) string {
 	if abs, err := filepath.Abs(path); err == nil {

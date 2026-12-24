@@ -164,7 +164,7 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
 			line := 1
 			if !resource.privateCheckout {
-				resolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab Code Quality")
+				resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitLab Code Quality")
 				line = codeQualityLine(opaSessionObj, resolver, &evidence, resource.resourceID)
 			}
 			issues = append(issues, toCodeQualityIssue(ctl, &evidence, res, resource.resourceID, resource.relPath, line, cp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID)))

@@ -619,7 +619,7 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 				}
 				// The workflow checkout may be unrelated to the scanned clone.
 				if !resource.privateCheckout {
-					resolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitHub Actions")
+					resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitHub Actions")
 					annotation.file = resource.relPath
 					annotation.line = resolveFixLocation(opaSessionObj, resolver, &evidence, resource.resourceID).Line
 				}

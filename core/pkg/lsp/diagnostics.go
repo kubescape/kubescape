@@ -99,7 +99,11 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		return out
 	}
 
-	files := make(map[string]*manifest) // by path
+	type manifestKey struct {
+		path          string
+		checkSnapshot bool
+	}
+	files := make(map[manifestKey]*manifest)
 	for resourceID, result := range session.ResourcesResult {
 		if !cautils.ResourceStatus(&session.Report.SummaryDetails, &result).IsFailed() {
 			continue
@@ -116,10 +120,15 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 			continue
 		}
 		path := filepath.Join(root, source.RelativePath)
-		file, ok := files[path]
+		key := manifestKey{path: path, checkSnapshot: cautils.IsPlainManifestSource(source) && session.ManifestDigests.Has(path)}
+		file, ok := files[key]
 		if !ok {
-			file = loadManifest(path, session.ManifestDigests)
-			files[path] = file
+			var digests cautils.ManifestDigests
+			if key.checkSnapshot {
+				digests = session.ManifestDigests
+			}
+			file = loadManifest(path, digests)
+			files[key] = file
 		}
 		if file.err != nil {
 			out.unreliable[pathKey(path)] = struct{}{}

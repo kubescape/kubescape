@@ -788,9 +788,10 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 		return nil, false
 	}
 	location := locationresolver.Location{Line: 1, Column: 1}
+	var precise bool
 	var reviewPathLocations map[string]locationresolver.Location
 	if !resource.privateCheckout {
-		location = resolveFixLocation(opaSessionObj, locationResolver, &ac, resource.resourceID)
+		location, precise = resolveFixLocationWithPrecision(opaSessionObj, locationResolver, &ac, resource.resourceID)
 		reviewPathLocations = resolveReviewPathLocations(opaSessionObj, locationResolver, &ac, resource.resourceID)
 	}
 	rsrc, _ := opaSessionObj.GetResource(resource.resourceID)
@@ -806,11 +807,12 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 		uri = sarifFileURI(resource.relPath)
 	}
 	r := sp.createResult(ctl, resource.relPath, uri, location, &ac, resource.resourceID, rsrc, reviewPathLocations, prioritized, opaSessionObj.PreservedValuesForResource(resource.resourceID))
-	if !resource.isVirtual && opaSessionObj.ManifestDigests.Has(resource.absPath) {
+	snapshot := !resource.isVirtual && cautils.IsPlainManifestSource(reportedSource(opaSessionObj, resource.resourceID)) && opaSessionObj.ManifestDigests.Has(resource.absPath)
+	if snapshot {
 		// Preserve the existing location-based fingerprint for precise results.
 		// A fallback line is for display only. The logical key survives both.
 		r.PartialFingerprints["kubescapeLogicalFindingFingerprint"] = sarifFindingFingerprint(ctl.GetID(), resource.resourceID, resource.relPath, locationresolver.Location{}, &ac)
-		if locationResolver == nil {
+		if !precise {
 			delete(r.PartialFingerprints, "kubescapeFindingFingerprint")
 		}
 	}
@@ -824,7 +826,15 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 		kind = rsrc.GetKind()
 	}
 	if !resource.isVirtual && cache != nil {
-		collectFixes(ctx, cache, r, ac, opaSessionObj, resource.resourceID, uri, resource.absPath, kind, sp.showSecrets)
+		// An unresolved field can be added, but an unverified document index
+		// must never be used to generate edits.
+		documentResolved := precise
+		if snapshot && !documentResolved {
+			_, documentResolved = lookupDocumentLocation(opaSessionObj, locationResolver, resource.resourceID)
+		}
+		if !snapshot || documentResolved {
+			collectFixes(ctx, cache, r, ac, opaSessionObj, resource.resourceID, uri, resource.absPath, kind, sp.showSecrets)
+		}
 	}
 	return r, true
 }
@@ -975,7 +985,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 		var cache *fixReportCache
 		var locationResolver *locationresolver.PathLocationResolver
 		if !resource.isVirtual && !resource.privateCheckout {
-			cache = caches.get(resource.absPath)
+			cache = caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID))
 			locationResolver = cache.locationResolver(resource.absPath, "SARIF")
 		}
 
@@ -1113,34 +1123,30 @@ func sortedSARIFControls(controls []resourcesresults.ResourceAssociatedControl) 
 // resolveFixLocation resolves a failed control's location in the manifest, falling back to the
 // kind key of the resource's document, then to line 1. Shared by the SARIF and GitLab SAST printers
 func resolveFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) locationresolver.Location {
-	if location, ok := lookupFixLocation(opaSessionObj, locationResolver, ac, resourceID); ok {
-		return location
-	}
-	if location, ok := lookupDocumentLocation(opaSessionObj, locationResolver, resourceID); ok {
-		return location
-	}
-	if location, ok := lookupOriginFileLocation(opaSessionObj, locationResolver, ac, resourceID); ok {
-		return location
-	}
-	return locationresolver.Location{Line: 1, Column: 1}
+	location, _ := resolveFixLocationWithPrecision(opaSessionObj, locationResolver, ac, resourceID)
+	return location
 }
 
-// lookupOriginFileLocation is lookupFixLocation and then lookupDocumentLocation
-// for a resource Kustomize or Helm rendered, which has no document index: its
-// paths are resolved in the manifest file it came from, as the evidence lines
-// of the pretty printer are. A field an overlay or template composed has no
-// line there, so it falls through like any path that does not resolve.
-func lookupOriginFileLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) (locationresolver.Location, bool) {
-	locate := originFileLocator(opaSessionObj, locationResolver, resourceID)
-	if locate == nil {
-		return locationresolver.Location{}, false
+func resolveFixLocationWithPrecision(opaSessionObj *cautils.OPASessionObj, resolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) (locationresolver.Location, bool) {
+	if location, precise := lookupFixLocation(opaSessionObj, resolver, ac, resourceID); location.Line > 0 {
+		return location, precise
 	}
-	if fixPaths := AssistedRemediationPathsToString(ac); len(fixPaths) > 0 && fixPaths[0] != "" {
-		if location, ok := locate(fixPaths[0]); ok {
-			return location, true
+	if location, ok := lookupDocumentLocation(opaSessionObj, resolver, resourceID); ok {
+		return location, false
+	}
+	// Rendered resources have no document index. Match their fields to the
+	// origin file before falling back to the kind line.
+	if locate := originFileLocator(opaSessionObj, resolver, resourceID); locate != nil {
+		if paths := AssistedRemediationPathsToString(ac); len(paths) > 0 && paths[0] != "" {
+			if location, ok := locate(paths[0]); ok {
+				return location, true
+			}
+		}
+		if location, ok := locate("kind"); ok {
+			return location, false
 		}
 	}
-	return locate("kind")
+	return locationresolver.Location{Line: 1, Column: 1}, false
 }
 
 // lookupDocumentLocation returns the location of the kind key in the resource's own
@@ -1179,7 +1185,7 @@ func lookupFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *l
 				return locationresolver.Location{Line: field.Line, Column: field.Column}, true
 			}
 		}
-		return locationresolver.Location{Line: tf.Line, Column: tf.Column}, true
+		return locationresolver.Location{Line: tf.Line, Column: tf.Column}, false
 	}
 	if locationResolver == nil {
 		return locationresolver.Location{}, false
@@ -1192,8 +1198,8 @@ func lookupFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *l
 	if !ok || len(fixPaths) == 0 || fixPaths[0] == "" {
 		return locationresolver.Location{}, false
 	}
-	location, _ := locationResolver.ResolveLocation(fixPaths[0], docIndex)
-	return location, location.Line > 0
+	location, precise, _ := locationResolver.ResolveLocationWithPrecision(fixPaths[0], docIndex)
+	return location, precise
 }
 
 func addFix(result *sarif.Result, filepath string, startLine, startColumn, endLine, endColumn int, text string) {
@@ -1532,7 +1538,7 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 			if privateManifestRoot(opaSessionObj, object.GetID(), source) != "" {
 				continue
 			}
-			resolver := cache.locationResolver(filepath.Join(root, source.RelativePath), "SARIF")
+			resolver := cache.resolverFor(filepath.Join(root, source.RelativePath), "SARIF", cautils.IsPlainManifestSource(source))
 			if resolver == nil {
 				continue
 			}

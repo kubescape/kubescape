@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/sergi/go-diff/diffmatchpatch"
 )
 
@@ -44,12 +45,18 @@ type readResult struct {
 // and every pass covers the whole file, so uncached the cost grew with resources
 // times controls times file size. Report generation only reads, so a repeat
 // lookup has the same answer. One cache per report.
+type manifestResolverKey struct {
+	path          string
+	checkSnapshot bool
+}
+
 type fixReportCache struct {
-	digests   cautils.ManifestDigests
-	reads     map[string]readResult
-	resolvers map[string]*locationresolver.PathLocationResolver
-	regions   map[fixCacheKey][]fixRegion
-	prepared  map[string]*fixhandler.PreparedYAML
+	digests       cautils.ManifestDigests
+	checkSnapshot bool
+	reads         map[string]readResult
+	resolvers     map[manifestResolverKey]*locationresolver.PathLocationResolver
+	regions       map[fixCacheKey][]fixRegion
+	prepared      map[string]*fixhandler.PreparedYAML
 }
 
 // scannedResource is one failed resource paired with the manifest it came from.
@@ -84,30 +91,41 @@ func groupByManifest(resources []scannedResource) []scannedResource {
 	return ordered
 }
 
-// manifestCache hands out one cache per manifest, dropping the previous one when
-// the walk reaches the next file, so only one manifest's decoded documents are
-// held at a time. Callers must visit a manifest's resources consecutively.
+// manifestCache keeps only the current file's work. Plain and rendered resources
+// can share a path but require different snapshot checks.
 type manifestCache struct {
-	digests cautils.ManifestDigests
-	path    string
-	current *fixReportCache
+	digests         cautils.ManifestDigests
+	path            string
+	plain, rendered *fixReportCache
 }
 
-func (m *manifestCache) get(path string) *fixReportCache {
-	if m.current == nil || m.path != path {
-		m.path = path
-		m.current = newFixReportCache()
-		m.current.digests = m.digests
+func (m *manifestCache) forSource(path string, source reporthandling.Source) *fixReportCache {
+	return m.get(path, cautils.IsPlainManifestSource(source) && m.digests.Has(path))
+}
+
+func (m *manifestCache) get(path string, checkSnapshot bool) *fixReportCache {
+	if m.path != path {
+		m.path, m.plain, m.rendered = path, nil, nil
 	}
-	return m.current
+	cache := &m.rendered
+	if checkSnapshot {
+		cache = &m.plain
+	}
+	if *cache == nil {
+		*cache = newFixReportCache()
+		(*cache).digests = m.digests
+		(*cache).checkSnapshot = checkSnapshot
+	}
+	return *cache
 }
 
 func newFixReportCache() *fixReportCache {
 	return &fixReportCache{
-		reads:     make(map[string]readResult),
-		resolvers: make(map[string]*locationresolver.PathLocationResolver),
-		regions:   make(map[fixCacheKey][]fixRegion),
-		prepared:  make(map[string]*fixhandler.PreparedYAML),
+		checkSnapshot: true,
+		reads:         make(map[string]readResult),
+		resolvers:     make(map[manifestResolverKey]*locationresolver.PathLocationResolver),
+		regions:       make(map[fixCacheKey][]fixRegion),
+		prepared:      make(map[string]*fixhandler.PreparedYAML),
 	}
 }
 
@@ -118,7 +136,7 @@ func (c *fixReportCache) fileString(path string) (string, error) {
 	}
 
 	content, err := fixhandler.GetFileString(path)
-	if err == nil {
+	if err == nil && c.checkSnapshot {
 		if err = c.digests.Check(path, []byte(content)); err != nil {
 			content = ""
 		}
@@ -136,16 +154,21 @@ func (c *fixReportCache) fileString(path string) (string, error) {
 // only names the output format in the warning. A failure caches a nil resolver,
 // which resolveFixLocation already reads as "fall back to line 1".
 func (c *fixReportCache) locationResolver(path, format string) *locationresolver.PathLocationResolver {
+	return c.resolverFor(path, format, c.checkSnapshot)
+}
+
+func (c *fixReportCache) resolverFor(path, format string, checkSnapshot bool) *locationresolver.PathLocationResolver {
 	if cautils.IsTerraformFile(path) {
 		return nil
 	}
-	if resolver, ok := c.resolvers[path]; ok {
+	key := manifestResolverKey{path: path, checkSnapshot: checkSnapshot}
+	if resolver, ok := c.resolvers[key]; ok {
 		return resolver
 	}
 
 	var resolver *locationresolver.PathLocationResolver
 	data, err := locationresolver.ReadManifest(path)
-	if err == nil {
+	if err == nil && checkSnapshot {
 		err = c.digests.Check(path, data)
 	}
 	if err == nil {
@@ -155,7 +178,7 @@ func (c *fixReportCache) locationResolver(path, format string) *locationresolver
 		logger.L().Warning("failed to create location resolver, "+format+" locations will default to line 1", helpers.Error(err))
 		resolver = nil
 	}
-	c.resolvers[path] = resolver
+	c.resolvers[key] = resolver
 	return resolver
 }
 

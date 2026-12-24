@@ -3,9 +3,11 @@ package printer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -2520,4 +2522,93 @@ func BenchmarkSARIFFingerprintSort(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestSARIFSnapshotFingerprintRequiresResolvedField(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		line    int
+		precise bool
+	}{
+		{"resolved field", 13, true},
+		{"document fallback", 2, false},
+		{"ancestor fallback", 5, false},
+		{"unmatched workload", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "apps/v1/Deployment/default/demo"
+			session := gitLabSessionFixture(t, "C-0057", 8.0)
+			source := session.ResourceSource[id]
+			path := filepath.Join(source.Path, source.RelativePath)
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			switch tc.name {
+			case "document fallback":
+				entry := session.ResourcesResult[id].AssociatedControls[0].ResourceAssociatedRules[0].Paths
+				entry[0].FixPath = armotypes.FixPath{}
+			case "ancestor fallback":
+				entry := session.ResourcesResult[id].AssociatedControls[0].ResourceAssociatedRules[0].Paths
+				entry[0].FixPath = armotypes.FixPath{Path: "spec.missing.field", Value: "false"}
+			case "unmatched workload":
+				data = append([]byte("values: true\r---\rapiVersion: v1\rkind: Pod\rmetadata:\r  name: a\n---\n"), data...)
+				require.NoError(t, os.WriteFile(path, data, 0600))
+			}
+			session.ManifestDigests = cautils.ManifestDigests{path: sha256.Sum256(data)}
+
+			var output bytes.Buffer
+			require.NoError(t, NewSARIFPrinter(false).writeConfigurationSARIF(context.Background(), &output, session))
+			var report sarif.Report
+			require.NoError(t, json.Unmarshal(output.Bytes(), &report))
+			require.Len(t, report.Runs, 1)
+			require.Len(t, report.Runs[0].Results, 1)
+			result := report.Runs[0].Results[0]
+			require.Equal(t, tc.line, *result.Locations[0].PhysicalLocation.Region.StartLine)
+			assert.NotEmpty(t, result.PartialFingerprints["kubescapeLogicalFindingFingerprint"])
+			_, precise := result.PartialFingerprints["kubescapeFindingFingerprint"]
+			assert.Equal(t, tc.precise, precise)
+			if tc.name == "unmatched workload" {
+				assert.Empty(t, result.Fixes)
+			}
+		})
+	}
+}
+
+func TestSARIFSnapshotFollowsResourceProvenance(t *testing.T) {
+	const id = "apps/v1/Deployment/default/demo"
+	session := gitLabSessionFixture(t, "C-0057", 8.0)
+	plainSource := session.ResourceSource[id]
+	path := filepath.Join(plainSource.Path, plainSource.RelativePath)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	session.ManifestDigests = cautils.ManifestDigests{path: sha256.Sum256(data)}
+	require.NoError(t, os.WriteFile(path, append([]byte("# comment\n"), data...), 0600))
+
+	// The rendered object shares an origin with an independently scanned plain
+	// resource. Its field can still be located by matching the origin's value.
+	plain, ok := session.GetResource(id)
+	require.True(t, ok)
+	rendered := localworkload.NewLocalWorkload(maps.Clone(plain.GetObject()))
+	rendered.SetPath(path)
+	renderedID := "rendered/deployment"
+	session.AllResources[renderedID] = rendered
+	renderedSource := plainSource
+	renderedSource.FileType = reporthandling.SourceTypeKustomizeDirectory
+	session.ResourceSource[renderedID] = renderedSource
+	result := session.ResourcesResult[id]
+	result.AssociatedControls[0].ResourceAssociatedRules[0].Paths[0].FixPath = armotypes.FixPath{Path: "metadata.name", Value: "demo"}
+	result.ResourceID = renderedID
+	session.ResourcesResult[renderedID] = result
+
+	var output bytes.Buffer
+	require.NoError(t, NewSARIFPrinter(false).writeConfigurationSARIF(context.Background(), &output, session))
+	var report sarif.Report
+	require.NoError(t, json.Unmarshal(output.Bytes(), &report))
+	require.Len(t, report.Runs, 1)
+	require.Len(t, report.Runs[0].Results, 2)
+	lines := make(map[bool]int)
+	for _, result := range report.Runs[0].Results {
+		_, snapshot := result.PartialFingerprints["kubescapeLogicalFindingFingerprint"]
+		lines[snapshot] = *result.Locations[0].PhysicalLocation.Region.StartLine
+	}
+	assert.Equal(t, map[bool]int{true: 1, false: 4}, lines)
 }
