@@ -1523,7 +1523,7 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 			if !found {
 				continue
 			}
-			resolver := cache.locationResolver(filepath.Join(effectiveBasePath(source, basePath), source.RelativePath), "SARIF")
+			resolver := cache.locationResolver(filepath.Join(manifestRoot(opaSessionObj, object.GetID(), source, basePath), source.RelativePath), "SARIF")
 			if resolver == nil {
 				continue
 			}

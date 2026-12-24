@@ -26,3 +26,13 @@ func TestManifestSnapshotAndAcceptedInputs(t *testing.T) {
 	require.Error(t, session.Check(path, data))
 	require.Error(t, session.Check(path, []byte("later")))
 }
+
+func TestMalformedManifestDoesNotRecordDigest(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bad.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("apiVersion: [broken"), 0600))
+	digests := ManifestDigests{}
+	_, _, errs := digests.loadFiles(dir, []string{path})
+	require.NotEmpty(t, errs)
+	require.False(t, digests.Has(path))
+}
