@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -23,7 +24,7 @@ import (
 type MetricsQueryParams struct {
 	// Frameworks is a comma-separated list of frameworks to scan
 	// Example: "nsa,mitre,cis-v1.10.0"
-	// If not provided, all available frameworks will be scanned
+	// If not provided, or if one of the names is "all" (any case), all available frameworks will be scanned
 	Frameworks string `schema:"frameworks" json:"frameworks"`
 
 	// SkipPersistence is deprecated and ignored: a metrics scrape is always
@@ -173,17 +174,14 @@ func getPrometheusDefaultScanCommand(scanID, resultsFile, frameworksParam string
 	// is the default for the other REST endpoints, not for scrape output.
 	scanInfo.Format = printer.PrometheusFormat
 
-	var policyIdentifiers []cautils.PolicyIdentifier
-	// Check if specific frameworks are requested via query parameter
+	// Scan the frameworks requested via the query parameter (comma-separated
+	// list). Without any, scan all available frameworks (including CIS); the
+	// scan process sets their identifiers when ScanAll is true. As for
+	// POST /v1/scan, the "all" keyword also selects all frameworks and is not
+	// looked up as a framework name, and the other names are still scanned.
 	frameworks := splitAndTrim(frameworksParam, ",")
-	if len(frameworks) > 0 {
-		// Scan specific frameworks (comma-separated list)
-		policyIdentifiers = cautils.BuildPolicyIdentifiers(frameworks, utilsapisv1.KindFramework)
-	} else {
-		// Default: scan all available frameworks (including CIS)
-		scanInfo.ScanAll = true
-		// Framework identifiers will be set dynamically by the scan process when ScanAll is true
-	}
+	scanInfo.ScanAll = len(frameworks) == 0 || slices.ContainsFunc(frameworks, getter.IsAllFrameworks)
+	policyIdentifiers := cautils.BuildPolicyIdentifiers(slices.DeleteFunc(frameworks, getter.IsAllFrameworks), utilsapisv1.KindFramework)
 
 	return scanInfo, policyIdentifiers
 }
