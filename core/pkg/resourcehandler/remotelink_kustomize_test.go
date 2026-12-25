@@ -95,6 +95,52 @@ func TestKustomizeHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 			wantSkipCount: 1,
 			skipOnWindows: true,
 		},
+		{
+			name: "builtin HelmChartInflationGenerator template links outside the clone",
+			addFiles: func(dir string) {
+				chartDir := filepath.Join(dir, "deploy", "charts", "gen-linked")
+				writeKustomizeHelmChart(t, chartDir, "gen-linked")
+				require.NoError(t, os.Remove(filepath.Join(chartDir, "templates", "configmap.yaml")))
+				require.NoError(t, os.Symlink(outsideTemplate, filepath.Join(chartDir, "templates", "configmap.yaml")))
+				genFile := `apiVersion: builtin
+kind: HelmChartInflationGenerator
+metadata:
+  name: from-generator
+chartHome: charts
+name: gen-linked
+releaseName: from-kustomize
+`
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "deploy", "helm-gen.yaml"), []byte(genFile), 0o600))
+				kustomization := "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\ngenerators:\n  - helm-gen.yaml\n"
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "deploy", "kustomization.yaml"), []byte(kustomization), 0o600))
+			},
+			wantError:     true,
+			wantSkipCount: 1,
+			skipOnWindows: true,
+		},
+		{
+			name: "symlinked kustomization with chart template linking outside the clone",
+			addFiles: func(dir string) {
+				chartDir := filepath.Join(dir, "deploy", "charts", "sym-linked")
+				writeKustomizeHelmChart(t, chartDir, "sym-linked")
+				require.NoError(t, os.Remove(filepath.Join(chartDir, "templates", "configmap.yaml")))
+				require.NoError(t, os.Symlink(outsideTemplate, filepath.Join(chartDir, "templates", "configmap.yaml")))
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "deploy", "config"), 0o750))
+				kustomization := `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+helmGlobals:
+  chartHome: charts
+helmCharts:
+  - name: sym-linked
+    releaseName: from-kustomize
+`
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "deploy", "config", "settings.yaml"), []byte(kustomization), 0o600))
+				require.NoError(t, os.Symlink(filepath.Join("config", "settings.yaml"), filepath.Join(dir, "deploy", "kustomization.yaml")))
+			},
+			wantError:     true,
+			wantSkipCount: 1,
+			skipOnWindows: true,
+		},
 	}
 
 	for _, tt := range tests {
