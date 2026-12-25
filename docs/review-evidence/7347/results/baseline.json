@@ -1,0 +1,16 @@
+{
+  "clusterrolebinding_cluster_scope": {
+    "cluster_admin_equivalent": false,
+    "grants": [],
+    "reached": [],
+    "subject": "User alice",
+    "unbounded_findings": []
+  },
+  "mixed_rolebinding_to_clusterrole": {
+    "cluster_admin_equivalent": false,
+    "grants": [],
+    "reached": [],
+    "subject": "ServiceAccount prod/api",
+    "unbounded_findings": []
+  }
+}

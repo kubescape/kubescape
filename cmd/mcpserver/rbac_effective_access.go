@@ -47,7 +47,6 @@ func buildEffectiveAccessSummary(res rbacgraph.EffectiveAccessResult) map[string
 	perms, permsTrunc := summarizePermissionBucket(res.Permissions, &remainingPerms, sb)
 	inappPerms, inappTrunc := summarizePermissionBucket(res.InapplicablePermissions, &remainingPerms, sb)
 	unkPerms, unkTrunc := summarizePermissionBucket(res.UnknownPermissions, &remainingPerms, sb)
-	anyPermsTrunc := permsTrunc || inappTrunc || unkTrunc
 
 	evalTrunc := res.Truncation.Truncated
 	allReasons := slices.Clone(res.Truncation.Reasons)
@@ -69,9 +68,15 @@ func buildEffectiveAccessSummary(res rbacgraph.EffectiveAccessResult) map[string
 		truncObj["reasons"] = reasonStrs
 	}
 
-	grantsTruncated := len(res.Grants) > len(grants) ||
-		slices.Contains(allReasons, rbacgraph.TruncationReasonGrants) ||
-		slices.Contains(allReasons, rbacgraph.TruncationReasonSubjectsExamined)
+	collectionTruncated := slices.Contains(res.Truncation.Reasons, rbacgraph.TruncationReasonBindingsExamined) ||
+		slices.Contains(res.Truncation.Reasons, rbacgraph.TruncationReasonSubjectsExamined) ||
+		slices.Contains(res.Truncation.Reasons, rbacgraph.TruncationReasonGrants) ||
+		slices.Contains(res.Truncation.Reasons, rbacgraph.TruncationReasonContextCanceled)
+	grantsTruncated := collectionTruncated || len(res.Grants) > len(grants)
+	permissionsTruncated := collectionTruncated || permsTrunc || inappTrunc || unkTrunc ||
+		slices.Contains(res.Truncation.Reasons, rbacgraph.TruncationReasonRulesExamined) ||
+		slices.Contains(res.Truncation.Reasons, rbacgraph.TruncationReasonPermissions) ||
+		slices.Contains(res.Truncation.Reasons, rbacgraph.TruncationReasonTotalValues)
 	out := map[string]any{
 		"subject":                           res.Subject.String(),
 		"grants":                            grants,
@@ -83,7 +88,7 @@ func buildEffectiveAccessSummary(res rbacgraph.EffectiveAccessResult) map[string
 		"returned_inapplicable_permissions": len(inappPerms),
 		"unknown_permissions":               unkPerms,
 		"returned_unknown_permissions":      len(unkPerms),
-		"permissions_truncated":             anyPermsTrunc || slices.Contains(allReasons, rbacgraph.TruncationReasonPermissions),
+		"permissions_truncated":             permissionsTruncated,
 		"unresolved_count":                  res.UnresolvedCount,
 		"evaluation_truncated":              evalTrunc,
 		"output_truncated":                  sb.outputTruncated,

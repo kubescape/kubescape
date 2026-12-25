@@ -112,20 +112,39 @@ func TestAnalyzeRBACEscalationPaths_IncludesEvidenceBackedEffectiveAccess(t *tes
 	require.Equal(t, true, matched["implicit_group"])
 }
 
-func TestBuildEffectiveAccessSummary_SubjectBudgetMarksGrantsTruncated(t *testing.T) {
-	summary := buildEffectiveAccessSummary(rbacgraph.EffectiveAccessResult{
-		Truncation: rbacgraph.TruncationInfo{
-			Truncated: true,
-			Reasons:   []rbacgraph.TruncationReason{rbacgraph.TruncationReasonSubjectsExamined},
-		},
-	})
-	require.Equal(t, true, summary["evaluation_truncated"])
-	require.Equal(t, true, summary["grants_truncated"])
-	require.NotContains(t, summary, "total_grants")
-	require.Equal(t, map[string]any{
-		"truncated": true,
-		"reasons":   []string{"max_subjects_examined"},
-	}, summary["truncation"])
+func TestBuildEffectiveAccessSummary_TruncationCompleteness(t *testing.T) {
+	for _, tt := range []struct {
+		reason      rbacgraph.TruncationReason
+		grants      bool
+		permissions bool
+	}{
+		{reason: rbacgraph.TruncationReasonBindingsExamined, grants: true, permissions: true},
+		{reason: rbacgraph.TruncationReasonSubjectsExamined, grants: true, permissions: true},
+		{reason: rbacgraph.TruncationReasonGrants, grants: true, permissions: true},
+		{reason: rbacgraph.TruncationReasonContextCanceled, grants: true, permissions: true},
+		{reason: rbacgraph.TruncationReasonRulesExamined, permissions: true},
+		{reason: rbacgraph.TruncationReasonTotalValues, permissions: true},
+		{reason: rbacgraph.TruncationReasonPermissions, permissions: true},
+		{reason: rbacgraph.TruncationReasonEvidence},
+	} {
+		t.Run(string(tt.reason), func(t *testing.T) {
+			summary := buildEffectiveAccessSummary(rbacgraph.EffectiveAccessResult{
+				Truncation: rbacgraph.TruncationInfo{
+					Truncated: true,
+					Reasons:   []rbacgraph.TruncationReason{tt.reason},
+				},
+			})
+			require.Equal(t, true, summary["evaluation_truncated"])
+			require.Equal(t, tt.grants, summary["grants_truncated"])
+			require.Equal(t, tt.permissions, summary["permissions_truncated"])
+			require.NotContains(t, summary, "total_grants")
+			require.NotContains(t, summary, "total_permissions")
+			require.Equal(t, map[string]any{
+				"truncated": true,
+				"reasons":   []string{string(tt.reason)},
+			}, summary["truncation"])
+		})
+	}
 }
 
 func TestAnalyzeRBACEscalationPaths_BoundsWideRoleAndRepeatedBindings(t *testing.T) {
