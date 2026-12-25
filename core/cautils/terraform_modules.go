@@ -55,7 +55,9 @@ type terraformModuleInputs struct {
 
 // terraformModuleCall is one instance of a module block with a local source.
 type terraformModuleCall struct {
-	name   string
+	name string
+	// key is the count or for_each key of the instance, such as [0].
+	key    string
 	dir    string
 	inputs terraformModuleInputs
 	// err is set when the call's count or for_each can't be resolved, so the
@@ -158,7 +160,7 @@ func collectTerraformModuleCalls(files []*hcl.File, dir string, evalCtx *hcl.Eva
 					}
 					inputs.values[argName] = val
 				}
-				calls = append(calls, terraformModuleCall{name: name, dir: moduleDir, inputs: inputs})
+				calls = append(calls, terraformModuleCall{name: name, key: terraformInstanceKey(instanceCtx), dir: moduleDir, inputs: inputs})
 			}
 		}
 	}
@@ -544,7 +546,7 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 	}
 	l.scannedAlone[filepath.Clean(dir)] = true
 	l.addWorkloads(wls)
-	l.renderModuleCalls(td.moduleCalls, []string{filepath.Clean(dir)})
+	l.renderModuleCalls(td.moduleCalls, []string{filepath.Clean(dir)}, "")
 	return nil
 }
 
@@ -583,10 +585,22 @@ func (l *terraformModuleLoad) reportModuleOutsideInput(call terraformModuleCall)
 	l.skips = append(l.skips, SkippedManifest{Path: call.dir, Reason: terraformModuleOutsideInputReason})
 }
 
+// terraformModuleInstance names a module call in callerDir. Two folders can call
+// a module with the same name, so the one of the caller is part of it, relative
+// to the module since the scan can start anywhere.
+func terraformModuleInstance(call terraformModuleCall, callerDir string) string {
+	from, err := filepath.Rel(call.dir, callerDir)
+	if err != nil {
+		from = filepath.Base(callerDir)
+	}
+	return filepath.ToSlash(from) + ":" + call.name + call.key + "/"
+}
+
 // renderModuleCalls renders each local module call with the values it passes,
 // then the calls inside that module. stack holds the modules on the way from
-// the root, to stop a module that calls itself.
-func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, stack []string) {
+// the root, to stop a module that calls itself. caller is the instance of the
+// module with the calls, see SourceLocation.Instance.
+func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, stack []string, caller string) {
 	for _, call := range calls {
 		dir, found := terraformFoundModuleDir(call.dir, l.dirs)
 		if found {
@@ -636,6 +650,7 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		inputs := call.inputs
 		td := NewTerraformDirectory(call.dir, l.workspaceDir)
 		td.moduleInputs = &inputs
+		td.moduleInstance = caller + terraformModuleInstance(call, stack[len(stack)-1])
 		td.indexOffsets = l.indexOffsets
 		wls, errs := td.GetWorkloads(call.dir)
 		l.reportOutsideFiles(td.outsideFiles)
@@ -664,6 +679,6 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		l.done[call.dir] = true
 		maps.Copy(l.locations, td.SourceLocations())
 		l.addWorkloads(wls)
-		l.renderModuleCalls(td.moduleCalls, append(slices.Clone(stack), call.dir))
+		l.renderModuleCalls(td.moduleCalls, append(slices.Clone(stack), call.dir), td.moduleInstance)
 	}
 }

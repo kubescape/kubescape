@@ -265,6 +265,8 @@ This is expected behaviour. `continue-on-error: true` allows subsequent steps to
 
 GitHub deduplicates Code Scanning alerts by rule ID and location. If duplicates appear, check that you are not uploading results from both `push` and `pull_request` events for the same commit.
 
+Other tools can match findings by the `partialFingerprints` that Kubescape writes. For resources in Terraform files, use `kubescapeFindingFingerprint/v2`. `kubescapeFindingFingerprint` also depends on the folder that was scanned and on how many resources were read from the file before this one, so it can change for a resource that did not, for example when another call to the same module is added or can no longer be read. `/v2` has the name of the module call instead, and its `count` or `for_each` key, so it changes when one of those does. Both change when the finding moves to another line. Reports written before `/v2` was added only have the first one, so such a finding can show up as new once after an upgrade.
+
 ### Alerts show severity `none`
 
 Kubescape maps control severity to SARIF levels. If controls are reported with no severity, ensure you are running Kubescape v3 or later:

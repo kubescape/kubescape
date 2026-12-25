@@ -15,7 +15,13 @@ import (
 type SourceLocation struct {
 	Line   int
 	Column int
-	tree   *terraformSourceNode
+	// Instance tells the objects of one resource block apart: the module calls
+	// that lead to it, with their count or for_each keys, and the key of the
+	// resource itself. It does not depend on other resources or calls, nor on
+	// the folder that is scanned. It is empty for a block without instances in
+	// a root module.
+	Instance string
+	tree     *terraformSourceNode
 }
 
 // terraformSourceNode holds the resource header and the explicitly written

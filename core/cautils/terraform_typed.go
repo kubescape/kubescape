@@ -1018,6 +1018,7 @@ func extractTypedResourceManifests(body hcl.Body, evalCtx *hcl.EvalContext, refe
 		var converted []terraformManifest
 		for _, instanceCtx := range instances {
 			source := newTerraformLocation(block.DefRange())
+			source.Instance = terraformInstanceKey(instanceCtx)
 			converted = append(converted, terraformManifest{
 				resource: path,
 				object:   typedResourceManifest(&converter, block, gvk.apiVersion, gvk.kind, instanceCtx, path, source),

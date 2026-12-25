@@ -46,6 +46,11 @@ const (
 
 	toolName    = "kubescape"
 	toolInfoURI = "https://kubescape.io"
+
+	sarifFingerprintName = "kubescapeFindingFingerprint"
+	// SARIF versions the name of a fingerprint. A consumer compares the highest
+	// version that both reports have.
+	sarifFingerprintNameV2 = sarifFingerprintName + "/v2"
 )
 
 // sarifSeverityLevel is a SARIF-specific severity level for Rules and Results
@@ -152,7 +157,7 @@ func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, relPath,
 			),
 		})
 	result.WithPartialFingerPrints(map[string]interface{}{
-		"kubescapeFindingFingerprint": sarifFindingFingerprint(ctl.GetID(), resourceID, relPath, location, ac),
+		sarifFingerprintName: sarifFindingFingerprint(ctl.GetID(), resourceID, relPath, location, ac),
 	})
 
 	if prioritized != nil {
@@ -193,6 +198,68 @@ func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, relPath,
 }
 
 func sarifFindingFingerprint(controlID, resourceID, relPath string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl, logicalIDs ...map[string]string) string {
+	return newSARIFFindingIdentity(controlID, resourceID, relPath, location, ac, logicalIDs...).fingerprint()
+}
+
+// sarifTerraformFingerprints counts the findings of a run with the same identity,
+// such as those of two equal items in a List.
+type sarifTerraformFingerprints map[string]int
+
+// add returns the second version of the fingerprint of a finding on a Terraform
+// resource, and false for any other resource. The ID of a Terraform resource has
+// a hash of its number in the file, which changes when a resource is added before
+// it. This version has the instance of the resource in its place, see
+// cautils.SourceLocation.
+func (seen sarifTerraformFingerprints) add(opaSessionObj *cautils.OPASessionObj, controlID, resourceID, relPath string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl) (string, bool) {
+	stableID, ok := terraformStableID(opaSessionObj, resourceID)
+	if !ok {
+		return "", false
+	}
+	identity := newSARIFFindingIdentity(controlID, stableID, relPath, location, ac)
+	for i := range identity.Evidence {
+		related := identity.Evidence[i].RelatedResourcesIDs
+		for j, id := range related {
+			related[j], _ = terraformStableID(opaSessionObj, id)
+		}
+		identity.Evidence[i].RelatedResourcesIDs = compactSortedStrings(related)
+	}
+	sortSARIFIdentityByJSON(identity.Evidence)
+	first := identity.fingerprint()
+	identity.Occurrence = seen[first]
+	seen[first]++
+	return identity.fingerprint(), true
+}
+
+// terraformStableID returns the ID of a Terraform resource with its instance in
+// place of the hash of its number in the file. The ID of an RBAC subject is made
+// of the IDs of its binding and role. Any other ID is returned as it is, with
+// false.
+func terraformStableID(opaSessionObj *cautils.OPASessionObj, resourceID string) (string, bool) {
+	if location, ok := opaSessionObj.TerraformSourceLocations[resourceID]; ok {
+		if _, id, found := strings.Cut(resourceID, "/api="); found {
+			resourceID = id
+		}
+		return location.Instance + resourceID, true
+	}
+	resource, _ := opaSessionObj.GetResource(resourceID)
+	if _, _, ok := rbacSubjectBinding(resource); !ok {
+		return resourceID, false
+	}
+	terraform := false
+	ids := []string{strings.Join([]string{resource.GetApiVersion(), resource.GetNamespace(), resource.GetKind(), resource.GetName()}, "/")}
+	for _, object := range resource.(*objectsenvelopes.RegoResponseVectorObject).GetRelatedObjects() {
+		id, ok := terraformStableID(opaSessionObj, object.GetID())
+		terraform = terraform || ok
+		ids = append(ids, id)
+	}
+	if !terraform {
+		return resourceID, false
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, "/"), true
+}
+
+func newSARIFFindingIdentity(controlID, resourceID, relPath string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl, logicalIDs ...map[string]string) sarifFindingIdentity {
 	identity := sarifFindingIdentity{
 		ControlID:  controlID,
 		ResourceID: resourceID,
@@ -203,6 +270,10 @@ func sarifFindingFingerprint(controlID, resourceID, relPath string, location loc
 	if ac != nil {
 		identity.Evidence = sarifEvidenceIdentity(ac, logicalIDs...)
 	}
+	return identity
+}
+
+func (identity sarifFindingIdentity) fingerprint() string {
 	encoded, _ := json.Marshal(identity)
 	sum := sha256.Sum256(encoded)
 	return fmt.Sprintf("%x", sum)
@@ -215,6 +286,7 @@ type sarifFindingIdentity struct {
 	Line       int                     `json:"line"`
 	Column     int                     `json:"column"`
 	Evidence   []sarifEvidenceFragment `json:"evidence,omitempty"`
+	Occurrence int                     `json:"occurrence,omitempty"`
 }
 
 type sarifEvidenceFragment struct {
@@ -788,7 +860,7 @@ func (sp *SARIFPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.
 // configurationResult builds the SARIF result for one control on one resource,
 // including its fix regions. It reports false when the control is missing from
 // the summary, in which case there is nothing to report.
-func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *cautils.OPASessionObj, cache *fixReportCache, locationResolver *locationresolver.PathLocationResolver, resource scannedResource, ac resourcesresults.ResourceAssociatedControl, ruleIndexes map[string]int, logicalIDs map[string]string) (*sarif.Result, bool) {
+func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *cautils.OPASessionObj, cache *fixReportCache, locationResolver *locationresolver.PathLocationResolver, resource scannedResource, ac resourcesresults.ResourceAssociatedControl, ruleIndexes map[string]int, logicalIDs map[string]string, terraformFingerprints sarifTerraformFingerprints) (*sarif.Result, bool) {
 	ctl := opaSessionObj.Report.SummaryDetails.Controls.GetControl(reportsummary.EControlCriteriaID, ac.GetID())
 	if ctl == nil {
 		logger.L().Debug("control not found in summary details, skipping", helpers.String("controlID", ac.GetID()))
@@ -824,7 +896,13 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 		}
 		r.PartialFingerprints["kubescapeLogicalFindingFingerprint"] = sarifFindingFingerprint(ctl.GetID(), logicalID, resource.relPath, locationresolver.Location{}, &ac, logicalIDs)
 		if !precise {
-			delete(r.PartialFingerprints, "kubescapeFindingFingerprint")
+			delete(r.PartialFingerprints, sarifFingerprintName)
+		}
+	}
+	// The line is part of this version too, so a fallback line leaves it out.
+	if !snapshot || precise {
+		if fingerprint, ok := terraformFingerprints.add(opaSessionObj, ctl.GetID(), resource.resourceID, resource.relPath, location, &ac); ok {
+			r.PartialFingerprints[sarifFingerprintNameV2] = fingerprint
 		}
 	}
 	addRBACSubjectRelatedLocations(r, opaSessionObj, cache, &ac, resource.resourceID)
@@ -1023,6 +1101,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 	stream.raw(",\n      \"results\": [")
 	stream.encoder.SetIndent("        ", "  ")
 	firstResult := true
+	terraformFingerprints := sarifTerraformFingerprints{}
 	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range ordered {
 		if stream.err != nil {
@@ -1043,7 +1122,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 			split := splitSARIFExceptions(&opaSessionObj.Report.SummaryDetails, ac)
 
 			if cautils.ControlStatus(&opaSessionObj.Report.SummaryDetails, &ac).IsFailed() {
-				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.visible, ruleIndexes, logicalIDs)
+				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.visible, ruleIndexes, logicalIDs, terraformFingerprints)
 				if !ok {
 					continue
 				}
@@ -1056,7 +1135,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 			// The finding a disable exception removed stays in the report as a
 			// suppressed result, so the exception leaves an audit trail.
 			if split.hasSuppressed && !ac.GetStatus(nil).IsSkipped() {
-				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.suppressed, ruleIndexes, logicalIDs)
+				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.suppressed, ruleIndexes, logicalIDs, terraformFingerprints)
 				if !ok {
 					continue
 				}
