@@ -314,10 +314,11 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[string]bool) {
 	matches := make(map[string]string)
 	ambiguous := make(map[string]bool)
+	var leftIDs, rightIDs map[string]string
 	if len(base.AzureManifestIDs) > 0 && len(head.AzureManifestIDs) > 0 {
-		left, right := uniqueAzureIDs(base), uniqueAzureIDs(head)
-		for stable, b := range left {
-			if h := right[stable]; b != "" && h != "" && b != h {
+		leftIDs, rightIDs = uniqueAzureIDs(base), uniqueAzureIDs(head)
+		for stable, b := range leftIDs {
+			if h := rightIDs[stable]; b != "" && h != "" && b != h {
 				matches[b] = h
 			}
 		}
@@ -325,15 +326,8 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 	// Ref-qualified identities disambiguate concurrent refs while preserving
 	// repository-level matching when there is only one candidate on each side.
 	if len(base.AzureRefManifestIDs) > 0 && len(head.AzureRefManifestIDs) > 0 {
-		left, right := uniqueAzureIDs(base), uniqueAzureIDs(head)
 		refReport := func(report *scanReport) *scanReport {
-			ambiguous := report.AzureAmbiguousRefManifestIDs
-			if ambiguous == nil {
-				// Older filtered reports cannot distinguish duplicate refs from
-				// duplicate documents within one ref.
-				ambiguous = report.AzureAmbiguousManifestIDs
-			}
-			return &scanReport{AzureManifestIDs: report.AzureRefManifestIDs, AzureAmbiguousManifestIDs: ambiguous, Resources: report.Resources, Results: report.Results}
+			return &scanReport{AzureManifestIDs: report.AzureRefManifestIDs, AzureAmbiguousManifestIDs: refAmbiguousIDs(report), Resources: report.Resources, Results: report.Results}
 		}
 		baseRef := refReport(base)
 		headRef := refReport(head)
@@ -341,7 +335,7 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 		for ref, b := range uniqueAzureIDs(baseRef) {
 			h := headRefs[ref]
 			stable := base.AzureManifestIDs[b]
-			if b != "" && h != "" && b != h && stable != "" && stable == head.AzureManifestIDs[h] && (left[stable] == "" || left[stable] == b) && (right[stable] == "" || right[stable] == h) {
+			if b != "" && h != "" && b != h && stable != "" && stable == head.AzureManifestIDs[h] && (leftIDs[stable] == "" || leftIDs[stable] == b) && (rightIDs[stable] == "" || rightIDs[stable] == h) {
 				matches[b] = h
 			}
 		}
@@ -354,6 +348,13 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 		matchAzureAnchorChanges(base, head, matches, claimedHeads, ambiguous)
 	}
 	var baseIDs, headIDs map[string]int
+	baseRefAmbiguous, headRefAmbiguous := make(map[string]bool), make(map[string]bool)
+	for _, id := range refAmbiguousIDs(base) {
+		baseRefAmbiguous[id] = true
+	}
+	for _, id := range refAmbiguousIDs(head) {
+		headRefAmbiguous[id] = true
+	}
 	headManifestIDs := localManifestIDs(head)
 	for identity, left := range localManifestIDs(base) {
 		right := headManifestIDs[identity]
@@ -361,7 +362,10 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 			continue
 		}
 		b, h := left[0], right[0]
-		if differentAzureManifests(base, head, b, h) || ambiguous[b] || ambiguous[h] || matches[b] != "" || claimedHeads[h] {
+		stable := base.AzureManifestIDs[b]
+		baseRef, headRef := base.AzureRefManifestIDs[b], head.AzureRefManifestIDs[h]
+		concurrentRefs := stable != "" && stable == head.AzureManifestIDs[h] && baseRef != "" && headRef != "" && baseRef != headRef && (leftIDs[stable] == "" || rightIDs[stable] == "")
+		if differentAzureManifests(base, head, b, h) || ambiguous[b] || ambiguous[h] || baseRefAmbiguous[b] || headRefAmbiguous[h] || concurrentRefs || matches[b] != "" || claimedHeads[h] {
 			continue
 		}
 		if baseIDs == nil {
@@ -376,6 +380,15 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 		}
 	}
 	return matches, ambiguous
+}
+
+func refAmbiguousIDs(report *scanReport) []string {
+	if report.AzureAmbiguousRefManifestIDs != nil {
+		return report.AzureAmbiguousRefManifestIDs
+	}
+	// Older filtered reports cannot distinguish duplicate refs from duplicate
+	// documents within one ref.
+	return report.AzureAmbiguousManifestIDs
 }
 
 func differentAzureManifests(base, head *scanReport, b, h string) bool {
