@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -47,6 +48,8 @@ func TestKustomizeHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 	writeKustomizeHelmChart(t, filepath.Join(outsideChartHome, "escaped"), "escaped")
 	outsideValues := filepath.Join(outside, "outside-values.yaml")
 	require.NoError(t, os.WriteFile(outsideValues, []byte("replicaCount: 3\n"), 0o600))
+	outsideTemplate := filepath.Join(outside, "outside-template.yaml")
+	require.NoError(t, os.WriteFile(outsideTemplate, []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: leaked\n"), 0o600))
 
 	tests := []struct {
 		name          string
@@ -54,6 +57,7 @@ func TestKustomizeHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 		wantRendered  bool
 		wantError     bool
 		wantSkipCount int
+		skipOnWindows bool
 	}{
 		{
 			name: "chart in the clone",
@@ -78,6 +82,19 @@ func TestKustomizeHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 			wantError:     true,
 			wantSkipCount: 1,
 		},
+		{
+			name: "chart template links outside the clone",
+			addFiles: func(dir string) {
+				chartDir := filepath.Join(dir, "deploy", "charts", "linked")
+				writeKustomizeHelmChart(t, chartDir, "linked")
+				require.NoError(t, os.Remove(filepath.Join(chartDir, "templates", "configmap.yaml")))
+				require.NoError(t, os.Symlink(outsideTemplate, filepath.Join(chartDir, "templates", "configmap.yaml")))
+				writeKustomizeHelmRepositoryFiles(t, "charts", "linked", "")(dir)
+			},
+			wantError:     true,
+			wantSkipCount: 1,
+			skipOnWindows: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -89,6 +106,9 @@ func TestKustomizeHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 				link = "https://github.com/kubescape/kubescape/tree/main/deploy"
 			}
 			t.Run(name, func(t *testing.T) {
+				if tt.skipOnWindows && runtime.GOOS == "windows" {
+					t.Skip("creating symlinks needs extra rights on Windows")
+				}
 				serveRepository(t, tt.addFiles)
 
 				scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
