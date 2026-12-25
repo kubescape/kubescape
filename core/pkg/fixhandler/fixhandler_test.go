@@ -684,6 +684,36 @@ func TestPrepareResourcesToFix_PodSecurityLabel(t *testing.T) {
 	}
 }
 
+// Both paths name the same label, so the edit must not depend on how a rule
+// quotes its parent.
+func TestPrepareResourcesToFix_PodSecurityLabelWithAQuotedParent(t *testing.T) {
+	const (
+		content = "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: prod\n  labels:\n    pod-security.kubernetes.io/enforce: privileged\n"
+		quoted  = `metadata."labels"."pod-security.kubernetes.io/enforce"`
+		bracket = "metadata.labels[pod-security.kubernetes.io/enforce]"
+	)
+	for _, levels := range [][2]string{{"restricted", "baseline"}, {"baseline", "restricted"}} {
+		t.Run(levels[0]+" quoted", func(t *testing.T) {
+			dir := t.TempDir()
+			manifest := writeManifest(t, dir, "ns.yaml", content)
+			res := buildResource(t, dir, filepath.Base(manifest), "Namespace", "prod", 0)
+			obj := res.GetObject()
+			obj["apiVersion"] = "v1"
+			delete(obj["metadata"].(map[string]any), "namespace")
+			h := newHandlerForResources(dir, []resourcesresults.Result{{ResourceID: res.GetID(), RawResource: res, AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				failedControl("C-0", "pss", failedRuleWithFix(quoted, levels[0])),
+				failedControl("C-1", "pss", failedRuleWithFix(bracket, levels[1])),
+			}}}, nil, false)
+
+			toFix := h.PrepareResourcesToFix(context.Background())
+			require.Len(t, toFix, 1)
+			got, _, err := ApplyFixesInPlace(context.Background(), manifest, content, toFix)
+			require.NoError(t, err)
+			assert.Equal(t, strings.Replace(content, "enforce: privileged", "enforce: restricted", 1), got)
+		})
+	}
+}
+
 func TestDropWeakerPodSecurityLevels(t *testing.T) {
 	fix := func(path, value string) armotypes.FixPath { return armotypes.FixPath{Path: path, Value: value} }
 	const key = "[pod-security.kubernetes.io/enforce]"
