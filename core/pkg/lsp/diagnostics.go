@@ -20,6 +20,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
@@ -60,8 +61,14 @@ type fileFinding struct {
 	ResourceNamespace string
 	DocumentIndex     int
 	HasDocumentIndex  bool
-	FailedPaths       []string
-	FixPaths          []string
+	// FailedPaths and FixPaths are for display: an RBAC subject's paths are
+	// relative to the manifests they are in. The fix planner reads the original
+	// evidence from the report instead.
+	FailedPaths []string
+	FixPaths    []string
+	// RBACSubject is true for a subject the scan built from a binding, which has
+	// one finding per binding.
+	RBACSubject bool
 }
 
 // scanFindings is what one scan says about the files it read.
@@ -235,6 +242,7 @@ func buildFileFinding(
 		f.ResourceKind = resource.GetKind()
 		f.ResourceName = resource.GetName()
 		f.ResourceNamespace = resource.GetNamespace()
+		_, _, f.RBACSubject = cautils.RBACSubjectBinding(resource)
 	}
 	if evidence != nil {
 		f.FailedPaths = printerv2.AssistedRemediationPathsToString(evidence)
@@ -249,8 +257,44 @@ func buildFileFinding(
 				}
 			}
 		}
+		if f.RBACSubject {
+			f.FailedPaths = subjectDisplayPaths(resource, f.FailedPaths)
+			f.FixPaths = subjectDisplayPaths(resource, f.FixPaths)
+		}
 	}
 	return f
+}
+
+// subjectDisplayPaths rewrites an RBAC subject's paths, relatedObjects[i].<path>,
+// to paths that exist in a manifest. The finding is shown in the binding, so a
+// path in the binding is written as it is there and comes first. A path in
+// another object, the role, follows its kind and name, as the role can be in
+// another document or file. Any other path is kept as it is.
+func subjectDisplayPaths(subject workloadinterface.IMetadata, paths []string) []string {
+	vector, ok := subject.(*objectsenvelopes.RegoResponseVectorObject)
+	if !ok {
+		return paths
+	}
+	_, bindingIndex, ok := cautils.RBACSubjectBinding(subject)
+	if !ok {
+		return paths
+	}
+	related := vector.GetRelatedObjects()
+	var inBinding, elsewhere []string
+	for _, path := range paths {
+		inner, found := strings.CutPrefix(path, "relatedObjects[")
+		number, rest, cut := strings.Cut(inner, "].")
+		index, err := strconv.Atoi(number)
+		switch {
+		case !found || !cut || err != nil || index < 0 || index >= len(related):
+			elsewhere = append(elsewhere, path)
+		case index == bindingIndex:
+			inBinding = append(inBinding, rest)
+		default:
+			elsewhere = append(elsewhere, fmt.Sprintf("%s/%s: %s", related[index].GetKind(), related[index].GetName(), rest))
+		}
+	}
+	return append(inBinding, elsewhere...)
 }
 
 // sortFileFindings mirrors sortDiagnostics so finding metadata stays aligned
