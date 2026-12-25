@@ -8,7 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -163,6 +166,75 @@ func writeClusterFixes(dir string, rendered []fixhandler.RenderedFix, noConfirm 
 	return written, nil
 }
 
+// foreignManifests returns the files of dir that kubectl apply -f dir would
+// read and that are not among written, such as those of an earlier run.
+func foreignManifests(dir string, written []string) ([]string, error) {
+	ours := make([]os.FileInfo, 0, len(written))
+	for _, path := range written {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, err
+		}
+		ours = append(ours, info)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var foreign []string
+	for _, entry := range entries {
+		switch filepath.Ext(entry.Name()) {
+		case ".yaml", ".yml", ".json":
+		default:
+			continue
+		}
+		if entry.IsDir() {
+			continue
+		}
+		// Compared as files, not names, for case-insensitive file systems.
+		info, err := os.Stat(filepath.Join(dir, entry.Name()))
+		if err != nil || !slices.ContainsFunc(ours, func(own os.FileInfo) bool { return os.SameFile(own, info) }) {
+			foreign = append(foreign, entry.Name())
+		}
+	}
+	return foreign, nil
+}
+
+// applyCommand returns the kubectl command that applies the files or
+// directories of paths, quoted for the shells of goos. It reports false when a
+// path cannot be quoted so that kubectl surely reads that path and no other.
+func applyCommand(goos string, paths ...string) (string, bool) {
+	var b strings.Builder
+	b.WriteString("kubectl apply")
+	for _, path := range paths {
+		path = filepath.Clean(path)
+		// kubectl splits the value of -f at commas and reads '"' as CSV
+		// quoting, whatever the shell does.
+		if strings.ContainsAny(path, `,"`) || strings.ContainsFunc(path, unicode.IsControl) {
+			return "", false
+		}
+		if path == "-" {
+			path = "./-" // -f - reads standard input
+		}
+		if goos == "windows" {
+			// Only double quotes work in both cmd and PowerShell, and these
+			// keep a meaning inside them. PowerShell also ends the string at
+			// a typographic double quote.
+			if strings.ContainsAny(path, "$`%!\u201c\u201d\u201e") {
+				return "", false
+			}
+			if strings.HasSuffix(path, `\`) {
+				path += "." // in "C:\" the backslash would escape the quote
+			}
+			b.WriteString(` -f "` + path + `"`)
+			continue
+		}
+		b.WriteString(" -f '" + strings.ReplaceAll(path, "'", `'\''`) + "'")
+	}
+	return b.String(), true
+}
+
 // prepareOutputDir creates the --output-dir directory and, unless noConfirm is
 // set, refuses one that already has entries. Both users of the flag share it:
 // the manifests rendered for a cluster report and the fixed copies written for
@@ -223,8 +295,29 @@ func (ks *Kubescape) emitClusterFixes(handler *fixhandler.FixHandler, resourcesT
 		if err != nil {
 			return err
 		}
-		logger.L().Info(fmt.Sprintf("Wrote %d patched manifest(s) to %s. Review them, then apply with: kubectl apply -f %s",
-			len(written), fixInfo.OutputDir, fixInfo.OutputDir))
+		foreign, err := foreignManifests(fixInfo.OutputDir, written)
+		if err != nil {
+			return fmt.Errorf("failed to read output directory %q: %w", fixInfo.OutputDir, err)
+		}
+		if len(foreign) == 0 {
+			next := "then apply that directory with kubectl"
+			if command, ok := applyCommand(runtime.GOOS, fixInfo.OutputDir); ok {
+				next = "then apply with: " + command
+			}
+			logger.L().Info(fmt.Sprintf("Wrote %d patched manifest(s) to %s. Review them, %s",
+				len(written), fixInfo.OutputDir, next))
+		} else {
+			// Applying the directory would apply these too, and one of them
+			// can be the earlier manifest of a resource skipped this time.
+			logger.L().Warning(fmt.Sprintf("%s holds files that are not from this run, do not apply the whole directory: %s",
+				fixInfo.OutputDir, strings.Join(foreign, ", ")))
+			next := fmt.Sprintf("then apply only those with kubectl: %q", written)
+			if command, ok := applyCommand(runtime.GOOS, written...); ok {
+				next = "then apply only those with: " + command
+			}
+			logger.L().Info(fmt.Sprintf("Wrote %d patched manifest(s) to %s. Review them, %s",
+				len(written), fixInfo.OutputDir, next))
+		}
 	}
 
 	// PhasePlanned, not PhaseApplied: the manifests are proposals. Nothing has
