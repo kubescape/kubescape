@@ -12,14 +12,29 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
+// Bash joins a continued heredoc operator before tokenizing it. The shell
+// parser instead sees an input redirection with a missing filename.
+var continuedHeredoc = regexp.MustCompile(`<(?:\\\n)+<(?:-|<)?`)
+
 // mapLftpInput passes literal stdin scripts to the same redactor as lftp -c.
 // Use shell syntax for the plumbing only: never evaluate expansions or run a
 // command. If the text isn't shell syntax the normal redactor still runs.
 func mapLftpInput(script string, mask func(string) []lftpEdit) string {
-	if !strings.Contains(script, "|") && !strings.Contains(script, "<<") {
+	// A line continuation can split the two '<' characters of a heredoc.
+	// Leave operator recognition to the parser so source offsets stay intact.
+	if !strings.ContainsAny(script, "|<") {
 		return script
 	}
 	file, err := syntax.NewParser().Parse(strings.NewReader(script), "")
+	if err != nil && continuedHeredoc.MatchString(script) {
+		// Pad after the operator so the file descriptor and <<- keep their
+		// meaning and every word still indexes the original script.
+		normalized := continuedHeredoc.ReplaceAllStringFunc(script, func(op string) string {
+			joined := strings.ReplaceAll(op, "\\\n", "")
+			return joined + strings.Repeat(" ", len(op)-len(joined))
+		})
+		file, err = syntax.NewParser().Parse(strings.NewReader(normalized), "")
+	}
 	if err != nil {
 		return script
 	}
