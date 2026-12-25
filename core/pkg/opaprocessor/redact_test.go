@@ -783,6 +783,9 @@ func TestRedactShell_CurlNotTheCommand(t *testing.T) {
 		{`curl () { command curl -d "$@"; }; echo $(curl -o -ua:` + fake + ")", `curl () { command curl -d "$@"; }; echo $(curl -o -ua:XXXXXX)`},
 		{`curl () { command curl -d "$@"; }; echo ` + "`curl -o -ua:" + fake + "`", `curl () { command curl -d "$@"; }; echo ` + "`curl -o -ua:XXXXXX`"},
 		{`curl () { command curl -d "$@"; }; export -f curl; bash -c 'curl -o -ua:` + fake + "'", `curl () { command curl -d "$@"; }; export -f curl; bash -c 'curl -o -ua:XXXXXX'`},
+		// env -S runs its words as a command, so they inherit the same.
+		{`curl () { command curl -d "$@"; }; export -f curl; env -S "bash -c 'curl -o -ua:` + fake + `'"`, `curl () { command curl -d "$@"; }; export -f curl; env -S "bash -c 'curl -o -ua:XXXXXX'"`},
+		{`BASH_ENV=./lib.sh env -S "bash -c 'curl -o -ua:` + fake + `'"`, `BASH_ENV=./lib.sh env -S "bash -c 'curl -o -ua:XXXXXX'"`},
 		// Another client is named without a declaration in the script.
 		{"curl //server/share -W smbclient -E -Ubob%" + fake, "curl //server/share -W smbclient -E -Ubob%XXXXXX"},
 		{"curl -o mysql -p" + fake, "curl -o mysql -pXXXXXX"},

@@ -928,7 +928,8 @@ func envSplitUnquote(word string) string {
 // redactEnvSplitPayload redacts the words of an env -S / --split-string payload
 // using env's whitespace-only splitting rules so characters such as ';' inside
 // an escaped header value stay part of one argument and are masked completely.
-func redactEnvSplitPayload(payload string, depth int) string {
+// declared is set when a script around it may have given curl another meaning.
+func redactEnvSplitPayload(payload string, depth int, declared bool) string {
 	if !redactionWithinLimits(payload, depth) {
 		return redactedValue
 	}
@@ -937,7 +938,7 @@ func redactEnvSplitPayload(payload string, depth int) string {
 	last := 0
 	// The outer env word already named the command, so the payload starts
 	// inside env's wrapper state.
-	state := argState{activeWrapper: "env", named: true, started: true, depth: depth}
+	state := argState{activeWrapper: "env", named: true, started: true, declared: declared, depth: depth}
 	for _, span := range envSplitWords(payload) {
 		original := envSplitUnquote(payload[span[0]:span[1]])
 		raw := redactJSONSecrets(payload[span[0]:span[1]])
@@ -981,12 +982,12 @@ func redactEnvSplitPayload(payload string, depth int) string {
 // payload (either as the separate next word or attached to -S / --split-string=).
 func (s *argState) redactEnvSplitArg(word string) (string, bool) {
 	if s.envSplitNext {
-		return redactEnvSplitPayload(word, s.depth+1), true
+		return redactEnvSplitPayload(word, s.depth+1, s.declared || s.uncertain), true
 	}
 	if s.activeWrapper == "env" && !s.wrapperValue && !s.wrapperOptsEnd {
 		if attached, nextWord, ok := envSplitArg(word); ok && !nextWord {
 			prefix := word[:len(word)-len(attached)]
-			return prefix + redactEnvSplitPayload(attached, s.depth+1), true
+			return prefix + redactEnvSplitPayload(attached, s.depth+1, s.declared || s.uncertain), true
 		}
 	}
 	return "", false
@@ -1109,9 +1110,12 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	// What follows the -- of kubectl exec is a command of its own, so nothing
 	// named before it, as the container in kubectl exec -c curl, applies there.
 	// Behind a wrapper the command is not known yet, so everything still does.
+	// A git named before it stays too, so a header after -c is masked whole.
 	_, wrapped := wrapperCommands[word[strings.LastIndex(word, "/")+1:]]
 	if s.kubectl == kubectlCommand && !strings.HasPrefix(word, "-") && !wrapped && !s.uncertain && !s.declared {
+		git := s.git
 		s.newCommand()
+		s.git = git
 	} else if s.kubectl != kubectlNone {
 		s.nextKubectl(word)
 	}
