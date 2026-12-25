@@ -655,9 +655,18 @@ func TestConfigurationJSONAzureMetadataExcludesUnreportedObjects(t *testing.T) {
 	assert.JSONEq(t, `["resource-000000"]`, string(body["azureAmbiguousManifestIDs"]))
 	assert.JSONEq(t, `["resource-000000"]`, string(body["azureAmbiguousLegacyIDs"]))
 	assert.JSONEq(t, `{"resource-000000":"main"}`, string(body["azureRefManifestIDs"]))
+	assert.JSONEq(t, `[]`, string(body["azureAmbiguousRefManifestIDs"]))
 	assert.NotContains(t, output.String(), "secret-object")
 	assert.NotContains(t, output.String(), "other-secret")
 	assert.NotContains(t, output.String(), "secret-legacy")
+
+	session.AzureRefManifestIDs["secret-object"] = "main"
+	output.Reset()
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	var duplicate map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(output.Bytes(), &duplicate))
+	assert.JSONEq(t, `["resource-000000"]`, string(duplicate["azureAmbiguousRefManifestIDs"]))
+	assert.NotContains(t, output.String(), "secret-object")
 }
 
 func TestConfigurationJSONStreamingMatchesConversion(t *testing.T) {

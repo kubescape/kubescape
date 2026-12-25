@@ -326,8 +326,17 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 	// repository-level matching when there is only one candidate on each side.
 	if len(base.AzureRefManifestIDs) > 0 && len(head.AzureRefManifestIDs) > 0 {
 		left, right := uniqueAzureIDs(base), uniqueAzureIDs(head)
-		baseRef := &scanReport{AzureManifestIDs: base.AzureRefManifestIDs, Resources: base.Resources, Results: base.Results}
-		headRef := &scanReport{AzureManifestIDs: head.AzureRefManifestIDs, Resources: head.Resources, Results: head.Results}
+		refReport := func(report *scanReport) *scanReport {
+			ambiguous := report.AzureAmbiguousRefManifestIDs
+			if ambiguous == nil {
+				// Older filtered reports cannot distinguish duplicate refs from
+				// duplicate documents within one ref.
+				ambiguous = report.AzureAmbiguousManifestIDs
+			}
+			return &scanReport{AzureManifestIDs: report.AzureRefManifestIDs, AzureAmbiguousManifestIDs: ambiguous, Resources: report.Resources, Results: report.Results}
+		}
+		baseRef := refReport(base)
+		headRef := refReport(head)
 		headRefs := uniqueAzureIDs(headRef)
 		for ref, b := range uniqueAzureIDs(baseRef) {
 			h := headRefs[ref]

@@ -327,6 +327,19 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 	if len(opaSessionObj.AzureRefManifestIDs) > 0 && !opaSessionObj.SourcePathsAnonymized {
 		if ids := reportedAzureIDs(opaSessionObj, opaSessionObj.AzureRefManifestIDs); len(ids) > 0 {
 			s.field(&first, "azureRefManifestIDs", ids)
+			counts := make(map[string]int)
+			for _, ref := range opaSessionObj.AzureRefManifestIDs {
+				counts[ref]++
+			}
+			ambiguous := make([]string, 0)
+			for id, ref := range ids {
+				if counts[ref] > 1 {
+					ambiguous = append(ambiguous, id)
+				}
+			}
+			sort.Strings(ambiguous)
+			// An empty array confirms that the full ref inventory was checked.
+			s.field(&first, "azureAmbiguousRefManifestIDs", ambiguous)
 		}
 	}
 	if len(opaSessionObj.NamespaceSummaries) > 0 {
