@@ -23,10 +23,6 @@ func samePredictOutputTarget(a, b predictOutputTarget) bool {
 	return a == b
 }
 
-func samePredictOutputFileInfo(_ predictOutputTarget, _ os.FileInfo) bool {
-	return true
-}
-
 type winPredictFileIDInfo struct {
 	VolumeSerialNumber uint64
 	FileID             [16]byte

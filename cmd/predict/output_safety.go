@@ -55,8 +55,14 @@ func validatePSSOutputWithPreflight(output string, paths []string, stdin io.Read
 	if err != nil {
 		return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
 	}
-	if targetErr == nil && existed && !samePredictOutputFileInfo(target, destination) {
-		return predictOutputPreflight{}, fmt.Errorf("refusing to write output to changed path %q", output)
+	if targetErr == nil && existed {
+		postStatTarget, postStatExisted, postStatErr := capturePredictOutputTarget(effectiveOutput)
+		if postStatErr != nil {
+			return predictOutputPreflight{}, postStatErr
+		}
+		if !postStatExisted || !samePredictOutputTarget(target, postStatTarget) {
+			return predictOutputPreflight{}, fmt.Errorf("refusing to write output to changed path %q", output)
+		}
 	}
 	check := func(source string, info os.FileInfo) error {
 		if os.SameFile(destination, info) {
@@ -136,30 +142,16 @@ func verifyPredictOutputPreflight(outputFile string, preflight predictOutputPref
 	return nil
 }
 
-// statPSSOutputDestination inspects the destination that writeOutput will
-// actually open after creating missing parent directories. When output does not
-// exist yet because an intermediate component is absent and followed by "..",
-// direct os.Stat fails with ENOENT even though MkdirAll + open will resolve the
+// resolvePSSOutputPath returns the path that writeOutput will actually open
+// after creating missing parent directories. When output does not exist yet
+// because an intermediate component is absent and followed by "..", direct
+// os.Lstat fails with ENOENT even though MkdirAll + open will resolve the
 // traversal onto an existing file (such as an input manifest).
-func statPSSOutputDestination(output string) (os.FileInfo, error) {
-	_, info, err := resolvePSSOutputTarget(output)
-	return info, err
-}
-
 func resolvePSSOutputPath(output string) (string, error) {
 	if _, err := os.Lstat(output); !isNotExistError(err) {
 		return output, err
 	}
 	return resolveEffectivePSSOutputPath(output)
-}
-
-func resolvePSSOutputTarget(output string) (string, os.FileInfo, error) {
-	resolved, err := resolvePSSOutputPath(output)
-	if err != nil {
-		return "", nil, err
-	}
-	info, err := os.Stat(resolved)
-	return resolved, info, err
 }
 
 func resolveEffectivePSSOutputPath(output string) (string, error) {
