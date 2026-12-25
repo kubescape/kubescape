@@ -48,6 +48,12 @@ func transformSession(session *cautils.OPASessionObj, _ *Mapping, transformer Tr
 		return err
 	}
 
+	// Only --hide produces stable aliases across reports. Keep the raw
+	// maps out of encrypted output and never publish legacy path aliases.
+	if _, hide := transformer.(*MappingTransformer); hide && session.AzureManifestIDs != nil {
+		transaction.working.AzureManifestIDs = session.AzureManifestIDs
+		transaction.working.AzureRefManifestIDs = session.AzureRefManifestIDs
+	}
 	recordingTransformer := newRecordingTransformer(transformer)
 	if err := transformSessionInPlace(transaction.working, recordingTransformer); err != nil {
 		return err
@@ -455,6 +461,10 @@ func commitTransformedSession(session *cautils.OPASessionObj, transaction *sessi
 	session.ClearDeduplicatedVAPResources()
 	session.ResourceSource = working.ResourceSource
 	session.SourcePathsAnonymized = working.SourcePathsAnonymized
+	session.AzureManifestIDs = working.AzureManifestIDs
+	session.AzureRefManifestIDs = working.AzureRefManifestIDs
+	session.AzureManifestIDsAnonymized = working.AzureManifestIDs != nil
+	session.LegacyAzureResourceIDs = nil
 	session.PreservedEvidenceValues = working.PreservedEvidenceValues
 	session.ResourcesPrioritized = working.ResourcesPrioritized
 	session.ResourceAttackTracks = working.ResourceAttackTracks
@@ -668,6 +678,26 @@ func transformSessionInPlace(session *cautils.OPASessionObj, transformer Transfo
 		newResourceSource[newID] = source
 	}
 	session.ResourceSource = newResourceSource
+
+	// Rekey the entire inventory before the printer filters it. Unreported
+	// documents still count when deciding if a manifest identity is unique.
+	for _, ids := range []*map[string]string{&session.AzureManifestIDs, &session.AzureRefManifestIDs} {
+		if *ids == nil {
+			continue
+		}
+		hidden := make(map[string]string, len(*ids))
+		for oldID, identity := range *ids {
+			id, err := resolveMappedID(transformer, idMapping, oldID, "ref")
+			if err != nil {
+				return err
+			}
+			hidden[id], err = transformer.Transform("manifest", identity)
+			if err != nil {
+				return err
+			}
+		}
+		*ids = hidden
+	}
 
 	// Every source path is now a pseudonym, so nothing downstream can open the
 	// manifest it came from. The evidence column reads these paths to resolve a

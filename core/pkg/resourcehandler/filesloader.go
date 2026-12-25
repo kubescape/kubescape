@@ -60,6 +60,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	sessionObj.CloneIdentities = make(map[string]string)
 	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
 	sessionObj.LegacyAzureResourceIDs = nil
+	sessionObj.AzureManifestIDsAnonymized = false
 	// A non-nil empty map records that this file scan found no Azure
 	// manifests. Older reports without the field carry no such evidence.
 	sessionObj.AzureManifestIDs = make(map[string]string)
@@ -320,7 +321,7 @@ const terraformFileType = "Terraform"
 // loadedInput is one scan input's resources before they are merged with those
 // of the other inputs.
 type loadedInput struct {
-	cloneRoot string
+	cloneRoot           string
 	root                string       // local root its paths are reported against; "" when it has none
 	remote              remoteAnchor // zero for a local input
 	legacyAzureIDs      map[string]string
@@ -701,9 +702,9 @@ func logicalRemoteName(gitURL giturl.IGitAPI) string {
 }
 
 type remoteAnchor struct {
-	azure bool
+	azure             bool
 	legacy, qualified string
-	repository string
+	repository        string
 }
 
 // Escape percent so a literal escape sequence stays distinct from its decoding.

@@ -2405,6 +2405,6 @@ func TestLogicalRemoteNamePreservesExistingAnchors(t *testing.T) {
 	} {
 		gitURL, err := giturl.NewGitAPI(input)
 		require.NoError(t, err)
-		assert.Equal(t, gitRemoteName(gitURL), logicalRemoteName(gitURL), input)
+		assert.Equal(t, gitRemoteName(gitURL).legacy, logicalRemoteName(gitURL), input)
 	}
 }

@@ -303,7 +303,8 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 			}
 		}
 	}
-	if opaSessionObj.AzureManifestIDs != nil && !opaSessionObj.SourcePathsAnonymized {
+	showManifestIDs := !opaSessionObj.SourcePathsAnonymized || opaSessionObj.AzureManifestIDsAnonymized
+	if opaSessionObj.AzureManifestIDs != nil && showManifestIDs {
 		ids := opaSessionObj.AzureManifestIDs
 		if len(ids) > 0 {
 			ids = reportedAzureIDs(opaSessionObj, ids)
@@ -324,7 +325,7 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 			s.field(&first, "azureAmbiguousManifestIDs", ambiguous)
 		}
 	}
-	if len(opaSessionObj.AzureRefManifestIDs) > 0 && !opaSessionObj.SourcePathsAnonymized {
+	if len(opaSessionObj.AzureRefManifestIDs) > 0 && showManifestIDs {
 		if ids := reportedAzureIDs(opaSessionObj, opaSessionObj.AzureRefManifestIDs); len(ids) > 0 {
 			s.field(&first, "azureRefManifestIDs", ids)
 			counts := make(map[string]int)
