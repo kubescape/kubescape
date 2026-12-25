@@ -1,9 +1,11 @@
 package fixhandler
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -13,13 +15,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// useRedactor installs redact as the fix report redactor and restores the
+// previous one when the test ends.
+func useRedactor(t *testing.T, redact func(map[string]interface{})) {
+	t.Helper()
+	previous := reportRedactor
+	SetReportRedactor(redact)
+	t.Cleanup(func() { reportRedactor = previous })
+}
+
 // useScanReportRedactor installs the scan's own redaction, as core does for
 // kubescape fix, and restores the previous one when the test ends.
 func useScanReportRedactor(t *testing.T) {
 	t.Helper()
-	previous := reportRedactor
-	SetReportRedactor(opaprocessor.RedactForReport)
-	t.Cleanup(func() { reportRedactor = previous })
+	useRedactor(t, opaprocessor.RedactForReport)
 }
 
 // writeFidelityChart writes a one-template chart whose container is privileged
@@ -242,6 +251,589 @@ func TestWriteHelmValuesFile_LftpReportCompatibility(t *testing.T) {
 			content, err := os.ReadFile(out)
 			require.NoError(t, err)
 			assert.Equal(t, "securityContext:\n  privileged: false\n", string(content))
+		})
+	}
+}
+
+var (
+	pre7215CurlOutputLookalike = regexp.MustCompile(`-sEreport:[^\s"']+`)
+	pre7215CurlUserLookalike   = regexp.MustCompile(`-busername=[^\s"']+`)
+)
+
+// pre7215ReportRedactor models a Kubescape redactor from before #7215: it runs
+// the current report redactor and additionally over-masks the non-secret curl
+// lookalike arguments that #7215 stopped masking.
+//
+// In the new-report/old-fix tests below, installing this modeled redactor into
+// the current comparator exercises a fix binary that carries this comparator
+// (for example, a backport to a pre-#7215 release or a future redaction
+// relaxation); an unmodified binary built before this comparator change still
+// runs the old comparator.
+func pre7215ReportRedactor(obj map[string]interface{}) {
+	opaprocessor.RedactForReport(obj)
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return
+	}
+	var normalized map[string]interface{}
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return
+	}
+	maskLookalike := func(s string) string {
+		s = pre7215CurlOutputLookalike.ReplaceAllString(s, "-sEreport:XXXXXX")
+		s = pre7215CurlUserLookalike.ReplaceAllString(s, "-bXXXXXX")
+		return s
+	}
+	spec, _ := normalized["spec"].(map[string]interface{})
+	tmpl, _ := spec["template"].(map[string]interface{})
+	podSpec, _ := tmpl["spec"].(map[string]interface{})
+	containers, _ := podSpec["containers"].([]interface{})
+	for _, c := range containers {
+		cm, ok := c.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		for _, field := range []string{"command", "args"} {
+			items, ok := cm[field].([]interface{})
+			if !ok {
+				continue
+			}
+			for i, item := range items {
+				if s, ok := item.(string); ok {
+					items[i] = maskLookalike(s)
+				}
+			}
+		}
+	}
+	for k := range obj {
+		delete(obj, k)
+	}
+	for k, v := range normalized {
+		obj[k] = v
+	}
+}
+
+// scanReportFromChart renders the Deployment in chartDir, cleans it with redact
+// just as kubescape scan does before writing the report JSON, and returns the
+// resulting report resource.
+func scanReportFromChart(t *testing.T, chartDir string, redact func(map[string]interface{})) *reporthandling.Resource {
+	t.Helper()
+	stub := &reporthandling.Resource{
+		Object: map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   map[string]interface{}{"name": "web"},
+		},
+	}
+	s := privilegedFixSuggestion(chartDir, stub)
+	rendered, err := renderChartWithOverrides(s, nil)
+	require.NoError(t, err)
+	obj, err := findRenderedResource(rendered, s)
+	require.NoError(t, err)
+	redact(obj)
+	raw, err := json.Marshal(obj)
+	require.NoError(t, err)
+	var reported map[string]interface{}
+	require.NoError(t, json.Unmarshal(raw, &reported))
+	return &reporthandling.Resource{Object: reported}
+}
+
+// End-to-end regression for #7443: a report produced by a newer Kubescape
+// version (preserving non-secret curl arguments such as -sEreport:v2 after
+// #7215) must still pass fidelity verification when an older fix binary masks
+// those rendered values, as long as the chart inputs are unchanged.
+func TestWriteHelmValuesFile_CrossVersionRedactionUnchangedChart(t *testing.T) {
+	tests := []struct {
+		name               string
+		container          string
+		reportRedactor     func(map[string]interface{})
+		fixRedactor        func(map[string]interface{})
+		expectReportSubstr string
+	}{
+		{
+			name: "new report with modeled stricter fix accepts unchanged curl -o lookalike filename",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-o", "-sEreport:v2", "https://example.com"]
+`,
+			reportRedactor:     opaprocessor.RedactForReport,
+			fixRedactor:        pre7215ReportRedactor,
+			expectReportSubstr: `"-sEreport:v2"`,
+		},
+		{
+			name: "new report with modeled stricter fix accepts unchanged curl -u lookalike username",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-u", "-busername=team", "https://example.com"]
+`,
+			reportRedactor:     opaprocessor.RedactForReport,
+			fixRedactor:        pre7215ReportRedactor,
+			expectReportSubstr: `"-busername=team"`,
+		},
+		{
+			name: "new report with modeled stricter fix accepts shell command with both masked secret and preserved lookalike",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor:     opaprocessor.RedactForReport,
+			fixRedactor:        pre7215ReportRedactor,
+			expectReportSubstr: `"curl -u alice:XXXXXX -o -sEreport:v2 https://example.com"`,
+		},
+		{
+			name: "new report with modeled stricter fix accepts shell command with normalized Authorization header without space and preserved lookalike",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -H 'Authorization:fake' -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor:     opaprocessor.RedactForReport,
+			fixRedactor:        pre7215ReportRedactor,
+			expectReportSubstr: `"curl -H 'Authorization: XXXXXX' -o -sEreport:v2 https://example.com"`,
+		},
+		{
+			name: "new report with modeled stricter fix accepts shell command with normalized Authorization header with extra whitespace and preserved lookalike",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -H 'Authorization:  Bearer fake' -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor:     opaprocessor.RedactForReport,
+			fixRedactor:        pre7215ReportRedactor,
+			expectReportSubstr: `"curl -H 'Authorization: XXXXXX' -o -sEreport:v2 https://example.com"`,
+		},
+		{
+			name: "old report with new fix accepts unchanged curl -o lookalike filename",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-o", "-sEreport:v2", "https://example.com"]
+`,
+			reportRedactor:     pre7215ReportRedactor,
+			fixRedactor:        opaprocessor.RedactForReport,
+			expectReportSubstr: `"-sEreport:XXXXXX"`,
+		},
+		{
+			name: "old report with new fix accepts unchanged curl -u lookalike username",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-u", "-busername=team", "https://example.com"]
+`,
+			reportRedactor:     pre7215ReportRedactor,
+			fixRedactor:        opaprocessor.RedactForReport,
+			expectReportSubstr: `"-bXXXXXX"`,
+		},
+		{
+			name: "old report with new fix accepts shell command with both masked secret and old over-masked lookalike",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor:     pre7215ReportRedactor,
+			fixRedactor:        opaprocessor.RedactForReport,
+			expectReportSubstr: `"curl -u alice:XXXXXX -o -sEreport:XXXXXX https://example.com"`,
+		},
+		{
+			name: "new report with modeled stricter fix accepts quoted git config extraheader value alongside preserved lookalike",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["git -c http.extraheader='Authorization: Bearer fake' fetch && curl -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor:     opaprocessor.RedactForReport,
+			fixRedactor:        pre7215ReportRedactor,
+			expectReportSubstr: `"git -c http.extraheader=Authorization: XXXXXX fetch && curl -o -sEreport:v2 https://example.com"`,
+		},
+		{
+			name: "new report with modeled stricter fix accepts whole-quoted git config extraheader alongside preserved lookalike",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["git -c 'http.https://git.example.com/a b/.extraheader=Authorization: Bearer fake' fetch && curl -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor:     opaprocessor.RedactForReport,
+			fixRedactor:        pre7215ReportRedactor,
+			expectReportSubstr: `"git -c 'http.https://git.example.com/a b/.extraheader=Authorization: XXXXXX' fetch && curl -o -sEreport:v2 https://example.com"`,
+		},
+		{
+			name: "old report with new fix accepts compatible narrower partial redaction inside one curl -u argument",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-u", "-busername=team:fake", "https://example.com"]
+`,
+			reportRedactor:     pre7215ReportRedactor,
+			fixRedactor:        opaprocessor.RedactForReport,
+			expectReportSubstr: `"-bXXXXXX"`,
+		},
+		{
+			name: "new report with modeled stricter fix accepts compatible narrower partial redaction inside one curl -u argument",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-u", "-busername=team:fake", "https://example.com"]
+`,
+			reportRedactor:     opaprocessor.RedactForReport,
+			fixRedactor:        pre7215ReportRedactor,
+			expectReportSubstr: `"-busername=team:XXXXXX"`,
+		},
+		{
+			name: "old report with new fix accepts unchanged output filename containing literal XXXXXX",
+			container: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-o", "-sEreport:prefixXXXXXXsuffix", "https://example.com"]
+`,
+			reportRedactor:     pre7215ReportRedactor,
+			fixRedactor:        opaprocessor.RedactForReport,
+			expectReportSubstr: `"-sEreport:XXXXXX"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chartDir := writeFidelityChart(t, tt.container)
+			report := scanReportFromChart(t, chartDir, tt.reportRedactor)
+			var reportBuf bytes.Buffer
+			enc := json.NewEncoder(&reportBuf)
+			enc.SetEscapeHTML(false)
+			require.NoError(t, enc.Encode(report.Object))
+			require.Contains(t, reportBuf.String(), tt.expectReportSubstr)
+
+			useRedactor(t, tt.fixRedactor)
+			out := filepath.Join(t.TempDir(), "values.yaml")
+
+			err := WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chartDir, report)}, out, false)
+			require.NoError(t, err)
+
+			content, readErr := os.ReadFile(out)
+			require.NoError(t, readErr)
+			assert.Equal(t, "securityContext:\n  privileged: false\n", string(content))
+		})
+	}
+}
+
+// Cross-version redaction compatibility must not weaken fidelity verification:
+// a rendered-side placeholder is never an unconditional wildcard, and unmasked
+// segments of a report-side placeholder must still match the chart render.
+func TestWriteHelmValuesFile_CrossVersionRedactionRefusesChangedChart(t *testing.T) {
+	tests := []struct {
+		name           string
+		scannedChart   string
+		renderedChart  string
+		reportRedactor func(map[string]interface{})
+		fixRedactor    func(map[string]interface{})
+		expectErrPath  string
+	}{
+		{
+			name: "new report with modeled stricter fix rejects changed curl -o filename even when fix masks both to XXXXXX",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-o", "-sEreport:v2", "https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-o", "-sEreport:v3", "https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].command[2]",
+		},
+		{
+			name: "new report with modeled stricter fix rejects changed curl -u username lookalike",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-u", "-busername=team", "https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-u", "-busername=other", "https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].command[2]",
+		},
+		{
+			name: "new report with modeled stricter fix rejects changed lookalike inside shell script with real secret",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v3 https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "new report with modeled stricter fix rejects changed URL inside shell script with real secret",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v2 https://other.example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "new report with modeled stricter fix rejects extra flag inserted after masked secret in shell script",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake --insecure -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "literal XXXXXX in rendered chart without redaction does not match different report string",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-o", "-sEreport:v2", "https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-o", "-sEreport:XXXXXX", "https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    opaprocessor.RedactForReport,
+			expectErrPath:  "containers[0].command[2]",
+		},
+		{
+			name: "old report with new fix rejects changed unmasked prefix on curl -o filename",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-o", "-sEreport:v2", "https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-o", "-sEother:v2", "https://example.com"]
+`,
+			reportRedactor: pre7215ReportRedactor,
+			fixRedactor:    opaprocessor.RedactForReport,
+			expectErrPath:  "containers[0].command[2]",
+		},
+		{
+			name: "old report with new fix rejects changed URL inside shell script",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v2 https://other.example.com"]
+`,
+			reportRedactor: pre7215ReportRedactor,
+			fixRedactor:    opaprocessor.RedactForReport,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "new report with modeled stricter fix rejects changed filename beside normalized Authorization header",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -H 'Authorization:fake' -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -H 'Authorization:fake' -o -sEreport:v3 https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "new report with modeled stricter fix rejects changed URL beside normalized Authorization header",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -H 'Authorization:fake' -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -H 'Authorization:fake' -o -sEreport:v2 https://other.example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "new report with modeled stricter fix rejects changed header name beside normalized Authorization header",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -H 'Authorization:fake' -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -H 'X-Api-Key:fake' -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "same version rejects extra flag inserted beside masked credential",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake --insecure -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    opaprocessor.RedactForReport,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "old report with new fix rejects extra flag inserted beside masked credential",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u alice:fake --verbose -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor: pre7215ReportRedactor,
+			fixRedactor:    opaprocessor.RedactForReport,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "old report with new fix rejects overlapping prefix and suffix on partial placeholder",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        args: ["aXXXXXXa"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        args: ["a"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    opaprocessor.RedactForReport,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "new report with modeled stricter fix rejects changed filename beside quoted git config extraheader",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["git -c http.extraheader='Authorization: Bearer fake' fetch && curl -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["git -c http.extraheader='Authorization: Bearer fake' fetch && curl -o -sEreport:v3 https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "new report with modeled stricter fix rejects changed header name in quoted git config extraheader",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["git -c http.extraheader='Authorization: Bearer fake' fetch && curl -o -sEreport:v2 https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["git -c http.extraheader='X-Api-Key: Bearer fake' fetch && curl -o -sEreport:v2 https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].args[0]",
+		},
+		{
+			name: "new report with modeled stricter fix rejects changed username in narrower curl -u redaction",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-u", "-busername=team:fake", "https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["curl", "-u", "-busername=other:fake", "https://example.com"]
+`,
+			reportRedactor: opaprocessor.RedactForReport,
+			fixRedactor:    pre7215ReportRedactor,
+			expectErrPath:  "containers[0].command[2]",
+		},
+		{
+			name: "old report with new fix rejects extra flag inserted after narrower curl -u redaction in shell script",
+			scannedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u -busername=team:fake -o -sEreport:prefixXXXXXXsuffix https://example.com"]
+`,
+			renderedChart: `      - name: app
+        image: nginx:1.25
+        command: ["sh", "-c"]
+        args: ["curl -u -busername=team:fake --verbose -o -sEreport:prefixXXXXXXsuffix https://example.com"]
+`,
+			reportRedactor: pre7215ReportRedactor,
+			fixRedactor:    opaprocessor.RedactForReport,
+			expectErrPath:  "containers[0].args[0]",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chartDir := writeFidelityChart(t, tt.scannedChart)
+			report := scanReportFromChart(t, chartDir, tt.reportRedactor)
+
+			// Update the chart template in place to simulate changed chart inputs
+			// on the same chart directory without changing sourcePath metadata.
+			template := `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+spec:
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+` + tt.renderedChart + `        securityContext:
+          privileged: {{ .Values.securityContext.privileged }}
+`
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "web.yaml"), []byte(template), 0600))
+
+			useRedactor(t, tt.fixRedactor)
+			out := filepath.Join(t.TempDir(), "values.yaml")
+
+			err := WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chartDir, report)}, out, false)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "does not match the scan report")
+			assert.Contains(t, err.Error(), tt.expectErrPath)
+			assert.NotContains(t, err.Error(), "https://other.example.com")
+			assert.NotContains(t, err.Error(), "https://example.com")
+			_, statErr := os.Stat(out)
+			require.ErrorIs(t, statErr, os.ErrNotExist)
 		})
 	}
 }
