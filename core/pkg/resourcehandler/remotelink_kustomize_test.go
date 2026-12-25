@@ -123,13 +123,17 @@ func TestKustomizeHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 				}
 				require.NoError(t, err)
 
-				var rendered bool
+				var rendered, leaked bool
 				for _, workload := range workloads {
 					if workload.GetKind() == "ConfigMap" && workload.GetName() == "from-kustomize" {
 						rendered = true
 					}
+					if workload.GetKind() == "ConfigMap" && workload.GetName() == "leaked" {
+						leaked = true
+					}
 				}
 				assert.Equal(t, tt.wantRendered, rendered, "a Kustomize-driven Helm chart must stay inside the clone")
+				assert.False(t, leaked, "external symlinked template must not enter the workloads")
 				if tt.wantSkipCount > 0 {
 					var kustomizeSkips int
 					for _, skip := range skipped {
@@ -142,4 +146,20 @@ func TestKustomizeHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("user values file outside clone is allowed on cloned scan", func(t *testing.T) {
+		serveRepository(t, func(dir string) {
+			writeKustomizeHelmChart(t, filepath.Join(dir, "charts", "app"), "app")
+		})
+		link := "https://github.com/kubescape/kubescape"
+		scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
+		t.Cleanup(scanInfo.Cleanup)
+		require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
+
+		_, workloads, _, err := getResourcesFromPath(context.Background(), link, cautils.HelmValueOptions{
+			ValueFiles: []string{outsideValues},
+		}, nil)
+		require.NoError(t, err)
+		assert.NotEmpty(t, workloads)
+	})
 }

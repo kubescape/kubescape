@@ -823,7 +823,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	} else {
 		ownedHelmCharts = kustomizeResult.OwnedHelmChartDirectories
 	}
-	helmSourceToWorkloads, helmSourceToChart, renderedCharts, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, path, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
+	helmSourceToWorkloads, helmSourceToChart, renderedCharts, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, path, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir, filesDir)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
