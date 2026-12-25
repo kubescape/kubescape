@@ -2393,8 +2393,9 @@ func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool
 	if path == "" {
 		return false
 	}
+	path = comparableFixPath(path)
 	for _, fp := range exprs {
-		if fp.Path == path && fp.Value != "" && !strings.HasPrefix(fp.Value, UserValuePrefix) {
+		if comparableFixPath(fp.Path) == path && fp.Value != "" && !strings.HasPrefix(fp.Value, UserValuePrefix) {
 			return true
 		}
 	}
@@ -2455,7 +2456,7 @@ func mergeDropElementWrites(exprs map[string]armotypes.FixPath, profileFix FixSu
 }
 
 // podSecurityEnforcePath is the namespace label that sets the level Pod Security
-// Admission enforces, as normalizeFixPath writes it.
+// Admission enforces, as comparableFixPath writes it.
 const podSecurityEnforcePath = `metadata.labels."pod-security.kubernetes.io/enforce"`
 
 // dropWeakerPodSecurityLevels returns fixPaths with only the strictest level for
@@ -2476,8 +2477,7 @@ func dropWeakerPodSecurityLevels(fixPaths []armotypes.FixPath) []armotypes.FixPa
 }
 
 func setsPodSecurityLevel(fp armotypes.FixPath, level string) bool {
-	path, ok := normalizeFixPath(fp.Path)
-	return ok && path == podSecurityEnforcePath && fp.Value == level
+	return fp.Value == level && comparableFixPath(fp.Path) == podSecurityEnforcePath
 }
 
 // dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)

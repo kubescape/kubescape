@@ -691,6 +691,11 @@ func TestDropWeakerPodSecurityLevels(t *testing.T) {
 
 	assert.Equal(t, []armotypes.FixPath{fix(label, "restricted")},
 		dropWeakerPodSecurityLevels([]armotypes.FixPath{fix(label, "baseline"), fix(label, "restricted")}))
+	quoted := `metadata."labels"."pod-security.kubernetes.io/enforce"`
+	assert.Equal(t, []armotypes.FixPath{fix(quoted, "restricted")},
+		dropWeakerPodSecurityLevels([]armotypes.FixPath{fix(quoted, "restricted"), fix(label, "baseline")}))
+	assert.Equal(t, []armotypes.FixPath{fix(label, "restricted")},
+		dropWeakerPodSecurityLevels([]armotypes.FixPath{fix(quoted, "baseline"), fix(label, "restricted")}))
 	for _, other := range []string{annotation, podLabel} {
 		for _, levels := range [][2]string{{"baseline", "restricted"}, {"restricted", "baseline"}} {
 			fixes := []armotypes.FixPath{fix(label, levels[0]), fix(other, levels[1])}
@@ -708,6 +713,7 @@ func TestDropShadowedPlaceholders_SameKeySpelledDifferently(t *testing.T) {
 				"b": {Path: concrete, Value: "a-team"},
 				"c": {Path: "metadata.labels[teams]", Value: "YOUR_TEAMS"},
 			}
+			assert.True(t, hasConcretePlannedFix(exprs, placeholder), "%s next to %s", placeholder, concrete)
 			dropShadowedPlaceholders(exprs)
 			assert.NotContains(t, exprs, "a", "%s next to %s", placeholder, concrete)
 			assert.Len(t, exprs, 2)
