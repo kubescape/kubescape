@@ -1,0 +1,125 @@
+package resourcehandler
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/kubescape/kubescape/v4/core/cautils"
+)
+
+func writeKustomizeHelmChart(t *testing.T, directory, name string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Join(directory, "templates"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "Chart.yaml"), []byte("apiVersion: v2\nname: "+name+"\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "values.yaml"), []byte("{}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "templates", "configmap.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Release.Name }}\n"), 0o600))
+}
+
+func writeKustomizeHelmRepositoryFiles(t *testing.T, chartHome, chartName, valuesFile string) func(dir string) {
+	return func(dir string) {
+		t.Helper()
+		chart := fmt.Sprintf(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+helmGlobals:
+  chartHome: %q
+helmCharts:
+  - name: %s
+    releaseName: from-kustomize
+`, chartHome, chartName)
+		if valuesFile != "" {
+			chart += fmt.Sprintf("    valuesFile: %q\n", valuesFile)
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "deploy", "kustomization.yaml"), []byte(chart), 0o600))
+	}
+}
+
+func TestKustomizeHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
+	installFakeHelm(t)
+
+	outside := t.TempDir()
+	outsideChartHome := filepath.Join(outside, "charts")
+	writeKustomizeHelmChart(t, filepath.Join(outsideChartHome, "escaped"), "escaped")
+	outsideValues := filepath.Join(outside, "outside-values.yaml")
+	require.NoError(t, os.WriteFile(outsideValues, []byte("replicaCount: 3\n"), 0o600))
+
+	tests := []struct {
+		name          string
+		addFiles      func(dir string)
+		wantRendered  bool
+		wantError     bool
+		wantSkipCount int
+	}{
+		{
+			name: "chart in the clone",
+			addFiles: func(dir string) {
+				writeKustomizeHelmChart(t, filepath.Join(dir, "deploy", "charts", "safe"), "safe")
+				writeKustomizeHelmRepositoryFiles(t, "charts", "safe", "")(dir)
+			},
+			wantRendered: true,
+		},
+		{
+			name:          "chart outside the clone",
+			addFiles:      writeKustomizeHelmRepositoryFiles(t, outsideChartHome, "escaped", ""),
+			wantError:     true,
+			wantSkipCount: 1,
+		},
+		{
+			name: "values file outside the clone",
+			addFiles: func(dir string) {
+				writeKustomizeHelmChart(t, filepath.Join(dir, "deploy", "charts", "app"), "app")
+				writeKustomizeHelmRepositoryFiles(t, "charts", "app", outsideValues)(dir)
+			},
+			wantError:     true,
+			wantSkipCount: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		for _, direct := range []bool{false, true} {
+			name := tt.name + "/repository root"
+			link := "https://github.com/kubescape/kubescape"
+			if direct {
+				name = tt.name + "/kustomize directory"
+				link = "https://github.com/kubescape/kubescape/tree/main/deploy"
+			}
+			t.Run(name, func(t *testing.T) {
+				serveRepository(t, tt.addFiles)
+
+				scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
+				t.Cleanup(scanInfo.Cleanup)
+				require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
+
+				_, workloads, skipped, err := getResourcesFromPath(context.Background(), link, cautils.HelmValueOptions{}, nil)
+				if tt.wantError && direct {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "path escapes workspace root")
+					return
+				}
+				require.NoError(t, err)
+
+				var rendered bool
+				for _, workload := range workloads {
+					if workload.GetKind() == "ConfigMap" && workload.GetName() == "from-kustomize" {
+						rendered = true
+					}
+				}
+				assert.Equal(t, tt.wantRendered, rendered, "a Kustomize-driven Helm chart must stay inside the clone")
+				if tt.wantSkipCount > 0 {
+					var kustomizeSkips int
+					for _, skip := range skipped {
+						if skip.Reason == "Kustomize configuration references files outside workspace root; see scan logs for details" {
+							kustomizeSkips++
+						}
+					}
+					assert.Equal(t, tt.wantSkipCount, kustomizeSkips)
+				}
+			})
+		}
+	}
+}

@@ -805,7 +805,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// A broad directory input may contain Kustomize configurations below its root.
 	// Render them first so the generic Helm and plain-manifest passes can respect
 	// only the configurations whose builds actually succeeded.
-	kustomizeResult, err := cautils.LoadResourcesFromKustomizeDirectoriesFiltered(ctx, path, pathFilter, workspaceDir)
+	kustomizeResult, err := cautils.LoadResourcesFromKustomizeDirectoriesFiltered(ctx, path, pathFilter, filesDir)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
@@ -814,9 +814,9 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// Charts owned by a successful Kustomize build must not also be rendered as
 	// standalone Helm releases. Unreferenced charts remain in generic discovery.
 	var ownedHelmCharts []string
-	if workspaceDir != "" {
+	if filesDir != "" {
 		for _, d := range kustomizeResult.OwnedHelmChartDirectories {
-			if pathcontainment.IsPathContained(workspaceDir, d) {
+			if pathcontainment.IsPathContained(filesDir, d) {
 				ownedHelmCharts = append(ownedHelmCharts, d)
 			}
 		}
