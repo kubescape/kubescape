@@ -1804,13 +1804,12 @@ func redactShellStateAt(script string, state argState, depth int) string {
 	jsonKey := 0
 	// In a heredoc body a ) is text, so none is split off there.
 	bodies := heredocBodies(script)
+	redirectTarget := false
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
-			// The & of >& and the | of >| belong to a redirection, so the word
-			// after them is a file and not a command.
-			state.uncertain = last > 0 && strings.IndexByte("<>", script[last-1]) >= 0
+			redirectTarget = false
 		}
 		source := script[span[0]:span[1]]
 		// The ( and ) of a group are shell syntax, not part of the word, so
@@ -1839,10 +1838,22 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		original := shellUnquote(source)
 		raw := redactJSONSecrets(source)
 		word := shellUnquote(raw)
+		// A redirection and its target are no argument of the command, so the
+		// client tracking goes on as if they were not there. In a heredoc body
+		// they are text.
+		redirection := redirectTarget
+		redirectTarget = false
+		if !redirection && !inSpans(bodies, span[0]) {
+			if m := redirectionPattern.FindStringSubmatch(source); m != nil {
+				redirection, redirectTarget = true, m[1] == ""
+			}
+		}
 		state.groupOpeners = opens
 		redacted := raw
 		var masked string
 		switch {
+		case redirection:
+			masked = redactArgAt(word, state.depth)
 		// A value such as --abc is told from a flag with the ) after it.
 		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
@@ -1889,7 +1900,9 @@ func redactShellStateAt(script string, state argState, depth int) string {
 			}
 		}
 		jsonKey = jsonKeyState(written, jsonKey)
-		state.next(original)
+		if !redirection {
+			state.next(original)
+		}
 		b.WriteString(script[last:span[0]])
 		b.WriteString(redacted)
 		b.WriteString(closing)
@@ -1903,10 +1916,16 @@ func redactShellStateAt(script string, state argState, depth int) string {
 	return b.String()
 }
 
+// redirectionPattern matches a word that starts with a redirection, as in
+// 2>/dev/null, 2>&1 or &>log. The group is empty when the target is the next
+// word, as in > log. Heredocs, here-strings and process substitutions, as in
+// <(cmd), are not matched, as their text can hold a secret.
+var redirectionPattern = regexp.MustCompile(`^(?:[0-9]*(?:>>|>&|>\||<>|<&|>|<)|&>>?)([^<>(]|$)`)
+
 // groupEndPattern matches what may follow the last word of a group: its
-// closing ) and plain redirections, as in )>/dev/null or )2> of )2>&1. A
-// here-string is not one, as its text can be a secret.
-var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
+// closing ) and plain redirections, as in )>/dev/null or )2>&1. A here-string
+// is not one, as its text can be a secret.
+var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>&|>\||>|<&|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>[&|]?)?$`)
 
 // heredocBodies returns the byte span of each heredoc body in script. A <<
 // that is quoted, escaped, commented out, in a substitution or in ((
@@ -2168,13 +2187,18 @@ func shellCommandBoundary(gap string) bool {
 
 // shellWords splits script on unquoted separators and returns the byte span
 // of each word. Quotes, backslash escapes, and command substitutions are kept
-// inside the word.
+// inside the word, and so is the & or | of a redirection, as in 2>&1, &>log
+// and >|log, which does not end the command.
 func shellWords(script string) [][2]int {
 	var spans [][2]int
 	start := -1
 	var quote byte
+	// redirect is the unquoted < or > just before i, or 0.
+	var redirect byte
 	for i := 0; i < len(script); i++ {
 		c := script[i]
+		prev := redirect
+		redirect = 0
 		switch {
 		case quote == '\'':
 			if c == '\'' {
@@ -2183,6 +2207,7 @@ func shellWords(script string) [][2]int {
 		case isShellContinuation(script, i):
 			// A continuation alone does not start a shell word.
 			i++
+			redirect = prev
 		case c == '\\':
 			if start < 0 {
 				start = i
@@ -2199,6 +2224,14 @@ func shellWords(script string) [][2]int {
 				start = i
 			}
 			i, _ = scanSubstitution(script, i)
+		case c == '&' && prev != 0, c == '|' && prev == '>':
+			// The rest of >&, <& or >|, so the word goes on.
+		case c == '&' && i+1 < len(script) && script[i+1] == '>':
+			// &> starts a redirection, also right after a word.
+			if start >= 0 {
+				spans = append(spans, [2]int{start, i})
+			}
+			start = i
 		case strings.IndexByte(shellSeparators, c) >= 0:
 			if start >= 0 {
 				spans = append(spans, [2]int{start, i})
@@ -2208,8 +2241,11 @@ func shellWords(script string) [][2]int {
 			if start < 0 {
 				start = i
 			}
-			if c == '"' || c == '\'' {
+			switch c {
+			case '"', '\'':
 				quote = c
+			case '<', '>':
+				redirect = c
 			}
 		}
 	}
