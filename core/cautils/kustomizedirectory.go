@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	helmignore "helm.sh/helm/v3/pkg/ignore"
 	"sigs.k8s.io/kustomize/api/krusty"
@@ -284,14 +285,21 @@ func KustomizeHelmChartDirectories(ctx context.Context, path string) ([]string, 
 }
 
 // KustomizeInputOwnershipForPath returns the local source and chart inputs owned
-// by the selected Kustomize build.
-func KustomizeInputOwnershipForPath(ctx context.Context, path string) (KustomizeInputOwnership, error) {
+// by the selected Kustomize build. When workspaceOpt is provided, external files
+// and chart directories outside the workspace are recorded without opening or
+// walking them.
+func KustomizeInputOwnershipForPath(ctx context.Context, path string, workspaceOpt ...string) (KustomizeInputOwnership, error) {
+	var workspaceDir string
+	if len(workspaceOpt) > 0 {
+		workspaceDir = workspaceOpt[0]
+	}
 	kustomizationPath := selectedKustomizationFile(path)
 	if kustomizationPath == "" {
 		return KustomizeInputOwnership{}, nil
 	}
 	ownership := KustomizeInputOwnership{}
-	seenKustomizations := map[string]struct{}{}
+	seenVisits := map[[2]string]struct{}{}
+	activeKustomizations := map[string]struct{}{}
 	seenSourcePaths := map[string]struct{}{}
 	seenChartDirectories := map[string]struct{}{}
 	seenCRDDirectories := map[string]struct{}{}
@@ -299,7 +307,9 @@ func KustomizeInputOwnershipForPath(ctx context.Context, path string) (Kustomize
 	if err := collectKustomizeInputOwnership(
 		ctx,
 		kustomizationPath,
-		seenKustomizations,
+		workspaceDir,
+		seenVisits,
+		activeKustomizations,
 		seenSourcePaths,
 		seenChartDirectories,
 		seenCRDDirectories,
@@ -314,7 +324,9 @@ func KustomizeInputOwnershipForPath(ctx context.Context, path string) (Kustomize
 func collectKustomizeInputOwnership(
 	ctx context.Context,
 	kustomizationPath string,
-	seenKustomizations map[string]struct{},
+	workspaceDir string,
+	seenVisits map[[2]string]struct{},
+	activeKustomizations map[string]struct{},
 	seenSourcePaths map[string]struct{},
 	seenChartDirectories map[string]struct{},
 	seenCRDDirectories map[string]struct{},
@@ -325,19 +337,30 @@ func collectKustomizeInputOwnership(
 	if err != nil {
 		return fmt.Errorf("failed to resolve Kustomization path %q: %w", kustomizationPath, err)
 	}
-	if _, ok := seenKustomizations[absKustomizationPath]; ok {
-		return nil
-	}
-	seenKustomizations[absKustomizationPath] = struct{}{}
-	ownership.KustomizationFiles = append(ownership.KustomizationFiles, absKustomizationPath)
-	appendUniquePath(absKustomizationPath, seenSourcePaths, &ownership.SourcePaths)
-
 	// Kustomize resolves relative chart and resource paths from the lexical
 	// directory of the kustomization file, even when kustomization.yaml is a
 	// symlink to another directory.
 	loaderDir, err := filepath.Abs(filepath.Dir(kustomizationPath))
 	if err != nil {
 		loaderDir = filepath.Dir(absKustomizationPath)
+	}
+
+	if _, active := activeKustomizations[absKustomizationPath]; active {
+		return nil
+	}
+	visitKey := [2]string{absKustomizationPath, loaderDir}
+	if _, seen := seenVisits[visitKey]; seen {
+		return nil
+	}
+	seenVisits[visitKey] = struct{}{}
+	activeKustomizations[absKustomizationPath] = struct{}{}
+	defer delete(activeKustomizations, absKustomizationPath)
+
+	ownership.KustomizationFiles = append(ownership.KustomizationFiles, absKustomizationPath)
+	appendUniquePath(absKustomizationPath, seenSourcePaths, &ownership.SourcePaths)
+
+	if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, absKustomizationPath) {
+		return nil
 	}
 
 	contents, err := readKustomizationFile(absKustomizationPath)
@@ -354,6 +377,7 @@ func collectKustomizeInputOwnership(
 		collectOwnedHelmChart(
 			ctx,
 			loaderDir,
+			workspaceDir,
 			kustomization.HelmGlobals,
 			chart,
 			seenSourcePaths,
@@ -394,7 +418,9 @@ func collectKustomizeInputOwnership(
 		if err := collectKustomizeInputOwnership(
 			ctx,
 			childKustomization,
-			seenKustomizations,
+			workspaceDir,
+			seenVisits,
+			activeKustomizations,
 			seenSourcePaths,
 			seenChartDirectories,
 			seenCRDDirectories,
@@ -408,6 +434,11 @@ func collectKustomizeInputOwnership(
 	for _, genRef := range kustomization.Generators {
 		genPath, ok := localKustomizeReference(loaderDir, genRef)
 		if !ok || isDir(genPath) {
+			continue
+		}
+		// Enforce containment before opening/parsing external generator files.
+		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, genPath) {
+			appendUniquePath(normalizePath(genPath), seenSourcePaths, &ownership.SourcePaths)
 			continue
 		}
 		genContents, err := readKustomizationFile(genPath)
@@ -430,6 +461,7 @@ func collectKustomizeInputOwnership(
 				collectOwnedHelmChart(
 					ctx,
 					loaderDir,
+					workspaceDir,
 					&config.HelmGlobals,
 					config.HelmChart,
 					seenSourcePaths,
@@ -490,6 +522,7 @@ func collectKustomizeInputOwnership(
 func collectOwnedHelmChart(
 	ctx context.Context,
 	loaderDir string,
+	workspaceDir string,
 	globals *types.HelmGlobals,
 	chart types.HelmChart,
 	seenSourcePaths map[string]struct{},
@@ -502,6 +535,21 @@ func collectOwnedHelmChart(
 		return
 	}
 	directory := kustomizeChartDirectory(loaderDir, globals, chart)
+	if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, directory) {
+		normDir := normalizePath(directory)
+		if _, ok := seenChartDirectories[normDir]; !ok {
+			seenChartDirectories[normDir] = struct{}{}
+			ownership.HelmChartDirectories = append(ownership.HelmChartDirectories, normDir)
+		}
+		if chart.IncludeCRDs {
+			crdDir := normalizePath(filepath.Join(normDir, "crds"))
+			if _, ok := seenCRDDirectories[crdDir]; !ok {
+				seenCRDDirectories[crdDir] = struct{}{}
+				ownership.HelmCRDDirectories = append(ownership.HelmCRDDirectories, crdDir)
+			}
+		}
+		return
+	}
 	chartKey := normalizePath(directory)
 	chartTree, ok := chartTrees[chartKey]
 	if !ok {

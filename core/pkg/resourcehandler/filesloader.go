@@ -823,10 +823,11 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	} else {
 		ownedHelmCharts = kustomizeResult.OwnedHelmChartDirectories
 	}
-	helmSourceToWorkloads, helmSourceToChart, renderedCharts, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, path, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir, filesDir)
+	helmSourceToWorkloads, helmSourceToChart, renderedCharts, helmSkips, err := cautils.LoadResourcesFromHelmChartsFilteredWithSkips(ctx, path, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir, filesDir)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
+	allSkips = append(allSkips, helmSkips...)
 	// A rendered chart counts even when its values leave it no resources.
 	if helmRendered != nil && len(renderedCharts) > 0 {
 		*helmRendered = true

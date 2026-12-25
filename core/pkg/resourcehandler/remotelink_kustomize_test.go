@@ -181,17 +181,71 @@ helmCharts:
 				assert.Equal(t, tt.wantRendered, rendered, "a Kustomize-driven Helm chart must stay inside the clone")
 				assert.False(t, leaked, "external symlinked template must not enter the workloads")
 				if tt.wantSkipCount > 0 {
-					var kustomizeSkips int
+					var kustomizeSkips, helmSkips int
 					for _, skip := range skipped {
-						if skip.Reason == "Kustomize configuration references files outside workspace root; see scan logs for details" {
+						switch skip.Reason {
+						case "Kustomize configuration references files outside workspace root; see scan logs for details":
 							kustomizeSkips++
+						case "Helm chart references files outside workspace root; see scan logs for details":
+							helmSkips++
 						}
 					}
 					assert.Equal(t, tt.wantSkipCount, kustomizeSkips)
+					if tt.name == "chart template links outside the clone" ||
+						tt.name == "builtin HelmChartInflationGenerator template links outside the clone" ||
+						tt.name == "symlinked kustomization with chart template linking outside the clone" {
+						assert.Equal(t, 1, helmSkips, "standalone Helm fallback must also emit a structured skip for the escaping chart")
+					}
 				}
 			})
 		}
 	}
+
+	t.Run("external generator file is rejected without being read", func(t *testing.T) {
+		outsideGen := filepath.Join(outside, "secret-gen.yaml")
+		require.NoError(t, os.WriteFile(outsideGen, []byte("not-opened"), 0o000))
+		t.Cleanup(func() { _ = os.Chmod(outsideGen, 0o600) })
+
+		ws := t.TempDir()
+		deployDir := filepath.Join(ws, "deploy")
+		require.NoError(t, os.MkdirAll(deployDir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(deployDir, "kustomization.yaml"), []byte(fmt.Sprintf("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\ngenerators:\n  - %q\n", outsideGen)), 0o600))
+
+		wantOutsideGen, err := filepath.EvalSymlinks(outsideGen)
+		require.NoError(t, err)
+		ownership, err := cautils.KustomizeInputOwnershipForPath(context.Background(), deployDir, ws)
+		require.NoError(t, err)
+		assert.Contains(t, ownership.SourcePaths, wantOutsideGen)
+	})
+
+	t.Run("shared kustomization via two lexical roots collects each root chart", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("creating symlinks needs extra rights on Windows")
+		}
+		ws := t.TempDir()
+		sharedDir := filepath.Join(ws, "shared")
+		require.NoError(t, os.MkdirAll(sharedDir, 0o750))
+		sharedKust := filepath.Join(sharedDir, "base.yaml")
+		require.NoError(t, os.WriteFile(sharedKust, []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nhelmGlobals:\n  chartHome: charts\nhelmCharts:\n  - name: app\n"), 0o600))
+
+		for _, env := range []string{"dev", "prod"} {
+			envDir := filepath.Join(ws, env)
+			writeKustomizeHelmChart(t, filepath.Join(envDir, "charts", "app"), "app")
+			require.NoError(t, os.Symlink(sharedKust, filepath.Join(envDir, "kustomization.yaml")))
+		}
+		rootDir := filepath.Join(ws, "root")
+		require.NoError(t, os.MkdirAll(rootDir, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(rootDir, "kustomization.yaml"), []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - ../dev\n  - ../prod\n"), 0o600))
+
+		ownership, err := cautils.KustomizeInputOwnershipForPath(context.Background(), rootDir, ws)
+		require.NoError(t, err)
+		devChart, err := filepath.EvalSymlinks(filepath.Join(ws, "dev", "charts", "app"))
+		require.NoError(t, err)
+		prodChart, err := filepath.EvalSymlinks(filepath.Join(ws, "prod", "charts", "app"))
+		require.NoError(t, err)
+		assert.Contains(t, ownership.HelmChartDirectories, devChart)
+		assert.Contains(t, ownership.HelmChartDirectories, prodChart)
+	})
 
 	t.Run("user values file outside clone is allowed on cloned scan", func(t *testing.T) {
 		serveRepository(t, func(dir string) {
