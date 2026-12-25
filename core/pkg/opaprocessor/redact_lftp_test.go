@@ -148,3 +148,28 @@ func TestLftpStdinHeredocSource(t *testing.T) {
 		}
 	}
 }
+
+func TestLftpStdinEchoEscapes(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"echo -e '\\0165ser demo " + fake + "' | lftp", "echo -e 'XXXXXX' | lftp"},
+		{"echo -e '\\0165ser' demo " + fake + " | lftp", "echo -e '\\0165ser' demo XXXXXX | lftp"},
+		{"printf '\\165ser demo %s' " + fake + " | lftp", "printf '\\165ser demo %s' XXXXXX | lftp"},
+		{"echo -e '\\165ser demo harmless' | lftp", ""},
+		{"echo -e '\\\\0165ser demo harmless' | lftp", ""},
+		{"echo -eE '\\0165ser demo harmless' | lftp", ""},
+		{"echo -e 'ls\\c\\nuser demo harmless' '\\nuser demo harmless' | lftp", ""},
+		{"echo -e 'user demo " + fake + "\\c' ignored | lftp", "echo -e 'XXXXXX' ignored | lftp"},
+		{"echo 'user demo " + fake + "' | lf'tp'", "echo 'user demo XXXXXX' | lf'tp'"},
+		{"printf '%b' 'user demo " + fake + "' | lftp; echo done", "printf XXXXXX XXXXXX | lftp; echo done"},
+	} {
+		argv := []string{"sh", "-c", tc.in}
+		redactContainerSecrets(argv[:2], argv[2:], nil)
+		want := tc.want
+		if want == "" {
+			want = tc.in
+		}
+		if argv[2] != want {
+			t.Errorf("input %q: got %q, want %q", tc.in, argv[2], want)
+		}
+	}
+}

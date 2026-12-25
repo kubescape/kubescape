@@ -15,7 +15,7 @@ import (
 // Use shell syntax for the plumbing only: never evaluate expansions or run a
 // command. If the text isn't shell syntax the normal redactor still runs.
 func mapLftpInput(script string, mask func(string) []lftpEdit) string {
-	if !strings.Contains(script, "lftp") || !strings.Contains(script, "|") && !strings.Contains(script, "<<") {
+	if !strings.Contains(script, "|") && !strings.Contains(script, "<<") {
 		return script
 	}
 	file, err := syntax.NewParser().Parse(strings.NewReader(script), "")
@@ -260,7 +260,12 @@ func lftpPipeInput(script string, n *syntax.BinaryCmd) (*syntax.Redirect, *lftpO
 		words[i] = value
 	}
 	if producer == "printf" {
-		return nil, formatLftpInput(args, words)
+		out := formatLftpInput(args, words)
+		if out == nil {
+			// An unsupported format can still produce a login command.
+			out = &lftpOutput{opaque: args}
+		}
+		return nil, out
 	}
 	out := new(lftpOutput)
 	escapes := false
@@ -276,16 +281,61 @@ func lftpPipeInput(script string, n *syntax.BinaryCmd) (*syntax.Redirect, *lftpO
 		if i > 0 {
 			out.text.WriteByte(' ')
 		}
+		stop := false
 		if escapes {
-			value, _, err := expand.Format(nil, word, nil)
-			if err != nil {
-				return nil, nil
-			}
-			word = value
+			word, stop = decodeEchoWord(word)
 		}
 		out.write(word, args[i])
+		if stop {
+			break
+		}
 	}
 	return nil, out
+}
+
+// Bash echo -e requires a zero prefix for octal escapes. Unlike a printf
+// format, \165 stays literal, \0165 emits 'u', and \c ends the entire output.
+func decodeEchoWord(word string) (string, bool) {
+	var out strings.Builder
+	for i := 0; i < len(word); i++ {
+		if word[i] != '\\' || i+1 == len(word) {
+			out.WriteByte(word[i])
+			continue
+		}
+		i++
+		switch word[i] {
+		case 'c':
+			return out.String(), true
+		case '0':
+			var octal byte
+			for n := 0; n < 3 && i+1 < len(word) && word[i+1] >= '0' && word[i+1] <= '7'; n++ {
+				i++
+				octal = octal*8 + word[i] - '0'
+			}
+			out.WriteByte(octal)
+		case 'a', 'b', 'e', 'E', 'f', 'n', 'r', 't', 'v', '\\', 'x', 'u', 'U':
+			// These escapes have the same meaning in both builtins.
+			start := i - 1
+			var digits int
+			switch word[i] {
+			case 'x':
+				digits = 2
+			case 'u':
+				digits = 4
+			case 'U':
+				digits = 8
+			}
+			for ; digits > 0 && i+1 < len(word) && strings.IndexByte("0123456789abcdefABCDEF", word[i+1]) >= 0; digits-- {
+				i++
+			}
+			value, _, _ := expand.Format(nil, word[start:i+1], nil)
+			out.WriteString(value)
+		default:
+			out.WriteByte('\\')
+			out.WriteByte(word[i])
+		}
+	}
+	return out.String(), false
 }
 
 func literalShellWord(parts []syntax.WordPart) bool {
