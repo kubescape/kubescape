@@ -2612,3 +2612,37 @@ func TestSARIFSnapshotFollowsResourceProvenance(t *testing.T) {
 	}
 	assert.Equal(t, map[bool]int{true: 1, false: 4}, lines)
 }
+
+func TestSARIFLogicalIdentityRelatedResourcesAndRepositories(t *testing.T) {
+	makeSession := func(index int) (*cautils.OPASessionObj, string, string) {
+		session := cautils.NewOPASessionObjMock()
+		session.ResourceSource = map[string]reporthandling.Source{}
+		resources := map[string]workloadinterface.IMetadata{}
+		var ids []string
+		for _, repo := range []string{"github.com/owner/one@main", "github.com/owner/two@main"} {
+			obj := map[string]interface{}{"apiVersion": "v1", "kind": "Service", "metadata": map[string]interface{}{"name": "web", "namespace": "default"}}
+			lw := localworkload.NewLocalWorkload(obj)
+			lw.SetPath(fmt.Sprintf("%s/pod.yaml:%d", repo, index))
+			id := lw.GetID()
+			ids = append(ids, id)
+			resources[id] = lw
+			session.ResourceSource[id] = reporthandling.Source{Path: filepath.Join(t.TempDir(), repo), RelativePath: "pod.yaml", FileType: reporthandling.SourceTypeYaml}
+		}
+		session.SetCatalog(cautils.NewMapResourceCatalog(resources))
+		return session, ids[0], ids[1]
+	}
+	before, oldID, otherID := makeSession(0)
+	after, newID, _ := makeSession(1)
+	oldIDs, newIDs := sarifLogicalResourceIDs(before, ""), sarifLogicalResourceIDs(after, "")
+	require.NotEmpty(t, oldIDs[oldID])
+	require.Equal(t, oldIDs[oldID], newIDs[newID])
+	require.NotEqual(t, oldIDs[oldID], oldIDs[otherID])
+	association := func(id string) *resourcesresults.ResourceAssociatedControl {
+		return &resourcesresults.ResourceAssociatedControl{ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{Name: "exposure", Status: apis.StatusFailed, RelatedResourcesIDs: []string{id}}}}
+	}
+	first := sarifFindingFingerprint("control", "pod", "pod.yaml", locationresolver.Location{}, association(oldID), oldIDs)
+	moved := sarifFindingFingerprint("control", "pod", "pod.yaml", locationresolver.Location{}, association(newID), newIDs)
+	other := sarifFindingFingerprint("control", "pod", "pod.yaml", locationresolver.Location{}, association(otherID), oldIDs)
+	require.Equal(t, first, moved)
+	require.NotEqual(t, first, other)
+}

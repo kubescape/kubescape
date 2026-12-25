@@ -758,3 +758,41 @@ func TestCanonicalKeyFollowsSymlinks(t *testing.T) {
 	}
 	assert.Equal(t, canonicalKey(filepath.Join(target, "p.yaml")), canonicalKey(filepath.Join(link, "p.yaml")))
 }
+
+func TestCaseDistinctFindingsAreSelectedForDocument(t *testing.T) {
+	h := newHarness(t, newFakeScan(func(int, []string) (scanFindings, error) { return findingsFor(true, nil), nil }), true)
+	path := h.file("pod.yaml")
+	other := filepath.Join(h.dir, "POD.yaml")
+	require.NoError(t, os.WriteFile(other, []byte("different"), 0600))
+	first, err := os.Stat(path)
+	require.NoError(t, err)
+	second, err := os.Stat(other)
+	require.NoError(t, err)
+	if os.SameFile(first, second) {
+		t.Skip("requires a case-sensitive filesystem")
+	}
+	d, ok := h.docs.get(path)
+	require.True(t, ok)
+	f := findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("own")}, other: {diag("other")}})
+	for i := 0; i < 20; i++ {
+		h.c.apply(context.Background(), 0, f, map[string]docTarget{pathKey(path): {version: d.version, openID: d.openID}})
+		select {
+		case p := <-h.published:
+			require.Equal(t, []string{"own"}, messages(p))
+		default:
+			t.Fatal("missing diagnostics")
+		}
+	}
+}
+
+func TestSameManifestFileRecognizesHardLinks(t *testing.T) {
+	dir := t.TempDir()
+	original := filepath.Join(dir, "pod.yaml")
+	alias := filepath.Join(dir, "alias.yaml")
+	require.NoError(t, os.WriteFile(original, []byte("manifest"), 0600))
+	if err := os.Link(original, alias); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	require.NotEqual(t, canonical(original), canonical(alias))
+	require.True(t, sameManifestFile(original, alias))
+}

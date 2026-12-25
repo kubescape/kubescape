@@ -192,7 +192,7 @@ func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, relPath,
 	return result
 }
 
-func sarifFindingFingerprint(controlID, resourceID, relPath string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl) string {
+func sarifFindingFingerprint(controlID, resourceID, relPath string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl, logicalIDs ...map[string]string) string {
 	identity := sarifFindingIdentity{
 		ControlID:  controlID,
 		ResourceID: resourceID,
@@ -201,7 +201,7 @@ func sarifFindingFingerprint(controlID, resourceID, relPath string, location loc
 		Column:     location.Column,
 	}
 	if ac != nil {
-		identity.Evidence = sarifEvidenceIdentity(ac)
+		identity.Evidence = sarifEvidenceIdentity(ac, logicalIDs...)
 	}
 	encoded, _ := json.Marshal(identity)
 	sum := sha256.Sum256(encoded)
@@ -225,7 +225,7 @@ type sarifEvidenceFragment struct {
 	RelatedResourcesIDs []string `json:"relatedResourcesIDs,omitempty"`
 }
 
-func sarifEvidenceIdentity(ac *resourcesresults.ResourceAssociatedControl) []sarifEvidenceFragment {
+func sarifEvidenceIdentity(ac *resourcesresults.ResourceAssociatedControl, logicalIDs ...map[string]string) []sarifEvidenceFragment {
 	if ac == nil {
 		return nil
 	}
@@ -239,6 +239,13 @@ func sarifEvidenceIdentity(ac *resourcesresults.ResourceAssociatedControl) []sar
 		fragment := sarifEvidenceFragment{
 			RuleName:            normalizeSARIFIdentityPart(rule.Name),
 			RelatedResourcesIDs: normalizedSortedStrings(rule.RelatedResourcesIDs),
+		}
+		if len(logicalIDs) > 0 {
+			for i, id := range fragment.RelatedResourcesIDs {
+				if logical, ok := logicalIDs[0][id]; ok {
+					fragment.RelatedResourcesIDs[i] = logical
+				}
+			}
 		}
 		for _, path := range rule.Paths {
 			fragment.ReviewPaths = appendNormalizedIdentityPart(fragment.ReviewPaths, path.ReviewPath)
@@ -815,7 +822,7 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 		if id, ok := logicalIDs[resource.resourceID]; ok {
 			logicalID = id
 		}
-		r.PartialFingerprints["kubescapeLogicalFindingFingerprint"] = sarifFindingFingerprint(ctl.GetID(), logicalID, resource.relPath, locationresolver.Location{}, &ac)
+		r.PartialFingerprints["kubescapeLogicalFindingFingerprint"] = sarifFindingFingerprint(ctl.GetID(), logicalID, resource.relPath, locationresolver.Location{}, &ac, logicalIDs)
 		if !precise {
 			delete(r.PartialFingerprints, "kubescapeFindingFingerprint")
 		}
@@ -853,7 +860,7 @@ func (sp *SARIFPrinter) printConfigurationScan(ctx context.Context, opaSessionOb
 // unique within a source file. Duplicate or unnamed resources keep their indexed
 // IDs, avoiding collisions when the scan cannot distinguish them by name.
 func sarifLogicalResourceIDs(session *cautils.OPASessionObj, basePath string) map[string]string {
-	type identity struct{ file, object string }
+	type identity struct{ file, object, logicalPath string }
 	candidates := make(map[string]identity)
 	counts := make(map[identity]int)
 	for _, id := range session.GetCatalog().ListIDs() {
@@ -866,14 +873,18 @@ func sarifLogicalResourceIDs(session *cautils.OPASessionObj, basePath string) ma
 		if !cautils.IsPlainManifestSource(source) || source.RelativePath == "" {
 			continue
 		}
-		key := identity{file: filepath.Clean(filepath.Join(manifestRoot(session, id, source, basePath), source.RelativePath)), object: local.BaseObject.GetID()}
+		workloadPath := local.GetPath()
+		if i := strings.LastIndex(workloadPath, ":"); i >= 0 {
+			workloadPath = workloadPath[:i]
+		}
+		key := identity{file: filepath.Clean(filepath.Join(manifestRoot(session, id, source, basePath), source.RelativePath)), object: local.BaseObject.GetID(), logicalPath: filepath.ToSlash(workloadPath)}
 		candidates[id] = key
 		counts[key]++
 	}
 	unique := make(map[string]string)
 	for id, key := range candidates {
 		if counts[key] == 1 {
-			unique[id] = "kubernetes=" + key.object
+			unique[id] = "path=" + key.logicalPath + "/kubernetes=" + key.object
 		}
 	}
 	return unique

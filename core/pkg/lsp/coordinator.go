@@ -490,25 +490,6 @@ func sameManifestFile(a, b string) bool {
 
 // apply publishes the findings for the open documents in scope.
 func (c *coordinator) apply(ctx context.Context, generation uint64, findings scanFindings, expected map[string]docTarget) {
-	byFile := make(map[string][]protocol.Diagnostic, len(findings.byFile))
-	for path, ds := range findings.byFile {
-		byFile[canonicalKey(path)] = ds
-	}
-	richByFile := make(map[string][]fileFinding, len(findings.findings))
-	for path, fs := range findings.findings {
-		richByFile[canonicalKey(path)] = fs
-	}
-	unreliable := make(map[string]struct{}, len(findings.unreliable))
-	for path := range findings.unreliable {
-		unreliable[canonicalKey(path)] = struct{}{}
-	}
-
-	refused := make(map[string][]string, len(findings.refused))
-	for path := range findings.refused {
-		key := canonicalKey(path)
-		refused[key] = append(refused[key], path)
-	}
-	// Keep original paths for the keys that need same-file verification.
 	type diagnosticEntry struct {
 		path        string
 		diagnostics []protocol.Diagnostic
@@ -517,21 +498,24 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 		path     string
 		findings []fileFinding
 	}
-	refusedDiagnostics := make(map[string][]diagnosticEntry)
-	refusedFindings := make(map[string][]findingEntry)
-	if len(refused) > 0 {
-		for path, ds := range findings.byFile {
-			key := canonicalKey(path)
-			if _, ok := refused[key]; ok {
-				refusedDiagnostics[key] = append(refusedDiagnostics[key], diagnosticEntry{path, ds})
-			}
-		}
-		for path, fs := range findings.findings {
-			key := canonicalKey(path)
-			if _, ok := refused[key]; ok {
-				refusedFindings[key] = append(refusedFindings[key], findingEntry{path, fs})
-			}
-		}
+	byFile := make(map[string][]diagnosticEntry, len(findings.byFile))
+	for path, ds := range findings.byFile {
+		key := canonicalKey(path)
+		byFile[key] = append(byFile[key], diagnosticEntry{path, ds})
+	}
+	richByFile := make(map[string][]findingEntry, len(findings.findings))
+	for path, fs := range findings.findings {
+		key := canonicalKey(path)
+		richByFile[key] = append(richByFile[key], findingEntry{path, fs})
+	}
+	unreliable := make(map[string]struct{}, len(findings.unreliable))
+	for path := range findings.unreliable {
+		unreliable[canonicalKey(path)] = struct{}{}
+	}
+	refused := make(map[string][]string, len(findings.refused))
+	for path := range findings.refused {
+		key := canonicalKey(path)
+		refused[key] = append(refused[key], path)
 	}
 
 	c.pubMu.Lock()
@@ -563,24 +547,19 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 		if now, open := c.docs.get(d.path); !open || now.openID != exp.openID || now.version != exp.version {
 			continue
 		}
-		diagnostics := byFile[canonical]
-		richFindings := richByFile[canonical]
-		if snapshotRefused {
-			// Case-folded keys can also collide in the finding maps. Publish
-			// only entries belonging to this document when overriding a skip.
-			diagnostics = nil
-			richFindings = nil
-			for _, entry := range refusedDiagnostics[canonical] {
-				if sameManifestFile(entry.path, d.path) {
-					diagnostics = append(diagnostics, entry.diagnostics...)
-				}
-			}
-			for _, entry := range refusedFindings[canonical] {
-				if sameManifestFile(entry.path, d.path) {
-					richFindings = append(richFindings, entry.findings...)
-				}
+		var diagnostics []protocol.Diagnostic
+		var richFindings []fileFinding
+		for _, entry := range byFile[canonical] {
+			if sameManifestFile(entry.path, d.path) {
+				diagnostics = append(diagnostics, entry.diagnostics...)
 			}
 		}
+		for _, entry := range richByFile[canonical] {
+			if sameManifestFile(entry.path, d.path) {
+				richFindings = append(richFindings, entry.findings...)
+			}
+		}
+
 		_, had := c.published[pathKey(d.path)]
 		if len(diagnostics) == 0 && !had {
 			continue
