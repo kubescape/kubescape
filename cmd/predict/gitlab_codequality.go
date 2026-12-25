@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -73,27 +74,40 @@ type violationGroupKey struct {
 }
 
 type violationGroup struct {
-	identity    string
-	check       string
-	container   string
-	filePath    string
-	level       pss.Level
-	line        int
-	details     []string
-	seenDetails map[string]bool
+	identity  string
+	check     string
+	container string
+	filePath  string
+	level     pss.Level
+	// details maps each distinct violation description to its smallest
+	// manifest line; identical copies collapse to one entry.
+	details map[string]int
 }
 
-// buildGitLabCodeQualityIssues emits one issue per distinct fingerprint identity
-// across all workload results. The fingerprint is keyed by the source element
-// that produced the violation and the number of distinct details for that
-// identity. Changing an offending value (for example hostPort 80 -> 8080) keeps
-// the same fingerprint, while adding a distinct violation produces a new
-// fingerprint so GitLab reports it as a new finding. Manifest line numbers are
-// deliberately excluded so that inserting, removing, or reordering documents
-// does not rotate fingerprints. GitLab deduplicates findings by fingerprint
-// alone, so repeated identical findings are coalesced to one detail and distinct
-// details sharing one identity are combined into that issue rather than
-// aborting the report or hiding a violation.
+// buildGitLabCodeQualityIssues emits one issue per distinct violation detail
+// for each value-independent identity across all workload results.
+//
+// The value-independent identity (source element, workload, check, container,
+// file path, and violation level) produces a stable anchor fingerprint shared
+// by all details in the group. Changing a single offending value (for example
+// hostPort 80 -> 8080) keeps that anchor fingerprint, so GitLab does not treat
+// a still-open violation as resolved and reopened.
+//
+// When several distinct offending values share one ambiguous identity (for
+// example two Pod/app documents with the same named port http and hostPorts 80
+// and 443), the sorted details are assigned deterministic, value-keyed
+// fingerprints: the first (anchor) detail keeps the value-independent
+// fingerprint, and every other distinct detail gets a fingerprint derived from
+// both the identity and that detail. This preserves the anchor finding's
+// identity when a sibling is removed, while making a simultaneously removed or
+// added distinct detail visible as a resolved or new finding. The sorted order
+// is independent of document order, line numbers, and unrelated changes; a
+// size/count-based discriminator would rotate the survivor's fingerprint when
+// a sibling is removed and miss a simultaneous removal/addition.
+//
+// Manifest line numbers are deliberately excluded from fingerprints so that
+// inserting, removing, or reordering documents does not rotate surviving
+// findings; they are used only for location.lines.begin.
 func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityIssue, error) {
 	targetLevel := result.TargetLevel.String()
 	order := make([]violationGroupKey, 0)
@@ -134,44 +148,51 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 			g, ok := groups[k]
 			if !ok {
 				g = &violationGroup{
-					identity:    identity,
-					check:       v.Check,
-					container:   v.Container,
-					filePath:    filePath,
-					level:       v.Level,
-					line:        line,
-					seenDetails: make(map[string]bool),
+					identity:  identity,
+					check:     v.Check,
+					container: v.Container,
+					filePath:  filePath,
+					level:     v.Level,
+					details:   make(map[string]int),
 				}
 				groups[k] = g
 				order = append(order, k)
 			}
-			if line < g.line {
-				g.line = line
-			}
-			if !g.seenDetails[v.Description] {
-				g.seenDetails[v.Description] = true
-				g.details = append(g.details, v.Description)
+			if prev, seen := g.details[v.Description]; !seen || line < prev {
+				g.details[v.Description] = line
 			}
 		}
 	}
 
-	issues := make([]pssCodeQualityIssue, 0, len(order))
+	issues := make([]pssCodeQualityIssue, 0)
 	for _, k := range order {
 		g := groups[k]
-		issues = append(issues, pssCodeQualityIssue{
-			Type:        gitLabCodeQualityType,
-			CheckName:   fmt.Sprintf("%s%s/%s", pss.GitLabReportCheckPrefix, k.targetLevel, g.check),
-			Description: buildCodeQualityDescription(k.targetLevel, g.identity, g.check, g.container, g.details),
-			Content:     pssCodeQualityContent{Body: buildCodeQualityBody(k.targetLevel, g.identity, g.check, g.container, g.level, g.details)},
-			Categories:  []string{gitLabCodeQualityCategory},
-			Severity:    pssCodeQualitySeverity(g.level),
-			Fingerprint: pssCodeQualityFingerprint(k.targetLevel, k.check, k.identity, k.container, k.containerType, k.filePath, k.violationLevel, k.subject, len(g.details)),
-			EngineName:  gitLabCodeQualityEngine,
-			Location: pssCodeQualityLocation{
-				Path:  g.filePath,
-				Lines: pssCodeQualityLines{Begin: g.line},
-			},
-		})
+		details := make([]string, 0, len(g.details))
+		for d := range g.details {
+			details = append(details, d)
+		}
+		sort.Strings(details)
+		anchor := pssCodeQualityFingerprint(k.targetLevel, k.check, k.identity, k.container, k.containerType, k.filePath, k.violationLevel, k.subject)
+		for i, detail := range details {
+			fingerprint := anchor
+			if i > 0 {
+				fingerprint = pssCodeQualityDetailFingerprint(anchor, detail)
+			}
+			issues = append(issues, pssCodeQualityIssue{
+				Type:        gitLabCodeQualityType,
+				CheckName:   fmt.Sprintf("%s%s/%s", pss.GitLabReportCheckPrefix, k.targetLevel, g.check),
+				Description: buildCodeQualityDescription(k.targetLevel, g.identity, g.check, g.container, []string{detail}),
+				Content:     pssCodeQualityContent{Body: buildCodeQualityBody(k.targetLevel, g.identity, g.check, g.container, g.level, []string{detail})},
+				Categories:  []string{gitLabCodeQualityCategory},
+				Severity:    pssCodeQualitySeverity(g.level),
+				Fingerprint: fingerprint,
+				EngineName:  gitLabCodeQualityEngine,
+				Location: pssCodeQualityLocation{
+					Path:  g.filePath,
+					Lines: pssCodeQualityLines{Begin: g.details[detail]},
+				},
+			})
+		}
 	}
 
 	return issues, nil
@@ -257,8 +278,15 @@ func resolveRealPath(p string) string {
 	}
 }
 
-func pssCodeQualityFingerprint(targetLevel, check, identity, container, containerType, filePath, violationLevel, subject string, detailCount int) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%d",
-		targetLevel, check, identity, container, containerType, filePath, violationLevel, subject, detailCount)))
+func pssCodeQualityFingerprint(targetLevel, check, identity, container, containerType, filePath, violationLevel, subject string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+		targetLevel, check, identity, container, containerType, filePath, violationLevel, subject)))
+	return hex.EncodeToString(sum[:])
+}
+
+// pssCodeQualityDetailFingerprint distinguishes a non-anchor distinct detail
+// sharing an ambiguous identity without changing the anchor's fingerprint.
+func pssCodeQualityDetailFingerprint(anchor, detail string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("detail\x00%s\x00%s", anchor, detail)))
 	return hex.EncodeToString(sum[:])
 }
