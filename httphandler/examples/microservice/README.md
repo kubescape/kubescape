@@ -36,7 +36,14 @@ Running Kubescape as a microservice allows you to:
 
 ### 1. Deploy Kubescape Microservice
 
+The API is called with a bearer token, so the server is deployed with TLS. Create the certificate secret first. The command below makes a self-signed certificate for testing (OpenSSL 1.1.1 or newer); use one from your own CA in production.
+
 ```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout tls.key -out tls.crt \
+  -subj "/CN=kubescape" \
+  -addext "subjectAltName=DNS:kubescape,DNS:kubescape.kubescape.svc,DNS:localhost,IP:127.0.0.1"
+kubectl create namespace kubescape
+kubectl create secret tls kubescape-tls -n kubescape --cert=tls.crt --key=tls.key
 kubectl apply -f ks-deployment.yaml
 ```
 
@@ -81,14 +88,14 @@ See [API authentication](../../README.md#api-authentication) for the permission 
 ### Trigger a Scan
 
 ```bash
-curl --header "Authorization: Bearer $TOKEN" \
+curl --cacert tls.crt --header "Authorization: Bearer $TOKEN" \
   --header "Content-Type: application/json" \
   --request POST \
   --data '{
     "targetType": "framework",
     "targetNames": ["nsa", "mitre"]
   }' \
-  http://127.0.0.1:8080/v1/scan
+  https://127.0.0.1:8080/v1/scan
 ```
 
 **Response:**
@@ -103,34 +110,34 @@ curl --header "Authorization: Bearer $TOKEN" \
 ### Trigger Scan and Wait for Results
 
 ```bash
-curl --header "Authorization: Bearer $TOKEN" \
+curl --cacert tls.crt --header "Authorization: Bearer $TOKEN" \
   --header "Content-Type: application/json" \
   --request POST \
   --data '{"targetType": "framework", "targetNames": ["nsa"]}' \
-  "http://127.0.0.1:8080/v1/scan?wait=true" \
+  "https://127.0.0.1:8080/v1/scan?wait=true" \
   -o results.json
 ```
 
 ### Check Scan Status
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/status?id=scan-12345"
+curl --cacert tls.crt -H "Authorization: Bearer $TOKEN" "https://127.0.0.1:8080/v1/status?id=scan-12345"
 ```
 
 ### Get Scan Results
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=scan-12345" -o results.json
+curl --cacert tls.crt -H "Authorization: Bearer $TOKEN" "https://127.0.0.1:8080/v1/results?id=scan-12345" -o results.json
 ```
 
 ### Delete Cached Results
 
 ```bash
 # Delete specific results
-curl --request DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=scan-12345"
+curl --cacert tls.crt --request DELETE -H "Authorization: Bearer $TOKEN" "https://127.0.0.1:8080/v1/results?id=scan-12345"
 
 # Delete all cached results
-curl --request DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?all=true"
+curl --cacert tls.crt --request DELETE -H "Authorization: Bearer $TOKEN" "https://127.0.0.1:8080/v1/results?all=true"
 ```
 
 ---
@@ -180,11 +187,11 @@ Configure the microservice using environment variables in your deployment:
 ```bash
 #!/bin/bash
 # Trigger scan and wait for results ($TOKEN as above)
-RESULT=$(curl -s --header "Authorization: Bearer $TOKEN" \
+RESULT=$(curl -s --cacert tls.crt --header "Authorization: Bearer $TOKEN" \
   --header "Content-Type: application/json" \
   --request POST \
   --data '{"targetType": "framework", "targetNames": ["nsa"]}' \
-  "http://kubescape:8080/v1/scan?wait=true")
+  "https://kubescape:8080/v1/scan?wait=true")
 
 # Extract compliance score
 SCORE=$(echo $RESULT | jq '.response.summaryDetails.complianceScore')
@@ -214,6 +221,12 @@ spec:
         spec:
           serviceAccountName: kubescape-client
           volumes:
+          - name: ca # the certificate only, never the key
+            secret:
+              secretName: kubescape-tls
+              items:
+              - key: tls.crt
+                path: tls.crt
           - name: token
             projected:
               sources:
@@ -224,6 +237,9 @@ spec:
           - name: scanner
             image: curlimages/curl
             volumeMounts:
+            - name: ca
+              mountPath: /etc/kubescape-ca
+              readOnly: true
             - name: token
               mountPath: /var/run/secrets/kubescape
               readOnly: true
@@ -231,7 +247,7 @@ spec:
             - /bin/sh
             - -c
             - |
-              curl -X POST http://kubescape:8080/v1/scan \
+              curl --cacert /etc/kubescape-ca/tls.crt -X POST https://kubescape:8080/v1/scan \
                 -H "Authorization: Bearer $(cat /var/run/secrets/kubescape/token)" \
                 -H "Content-Type: application/json" \
                 -d '{"targetType": "framework", "targetNames": ["nsa", "mitre"]}'
@@ -261,14 +277,14 @@ For large clusters, use asynchronous scanning:
 
 ```bash
 # Trigger scan (returns immediately) and keep its ID
-SCAN_ID=$(curl -s -X POST http://127.0.0.1:8080/v1/scan \
+SCAN_ID=$(curl -s --cacert tls.crt -X POST https://127.0.0.1:8080/v1/scan \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"targetType": "framework", "targetNames": ["nsa"]}' | jq -r '.id')
 
 # Poll for status
 while true; do
-  STATUS=$(curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/status?id=$SCAN_ID" | jq -r '.type')
+  STATUS=$(curl -s --cacert tls.crt -H "Authorization: Bearer $TOKEN" "https://127.0.0.1:8080/v1/status?id=$SCAN_ID" | jq -r '.type')
   if [ "$STATUS" != "busy" ]; then
     break
   fi
@@ -276,7 +292,7 @@ while true; do
 done
 
 # Get results
-curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID" -o results.json
+curl --cacert tls.crt -H "Authorization: Bearer $TOKEN" "https://127.0.0.1:8080/v1/results?id=$SCAN_ID" -o results.json
 ```
 
 ### Permission Errors
