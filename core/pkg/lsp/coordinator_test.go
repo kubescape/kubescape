@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.lsp.dev/protocol"
@@ -557,6 +558,35 @@ func TestSnapshotRefusalReplacesStaleDiagnostics(t *testing.T) {
 	require.Len(t, published.Diagnostics, 2)
 	assert.Equal(t, protocol.String("location unavailable"), published.Diagnostics[0].Message)
 	assert.Equal(t, protocol.String("independently resolved"), published.Diagnostics[1].Message)
+}
+
+func TestPartialManifestRefusalReplacesStaleDiagnostics(t *testing.T) {
+	var path string
+	var partial scanFindings
+	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
+		if n == 1 {
+			return findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("stale")}}), nil
+		}
+		return partial, nil
+	})
+	h := newHarness(t, scan, true)
+	path = h.file("pod.yaml")
+	h.save(path)
+	require.Equal(t, []string{"stale"}, messages(h.nextPublish()))
+
+	data := podManifest("web", false) + "---\napiVersion: [broken\n"
+	require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+	result, err := realScanner(t).Scan(context.Background(), core.LocalInput{Paths: []string{h.dir}})
+	require.NoError(t, err)
+	partial = findingsOf(result.Session, result.Coverage)
+	require.Contains(t, partial.unreliable, pathKey(path))
+	require.Len(t, partial.byFile[path], 1)
+	require.Contains(t, messageString(partial.byFile[path][0]), "scan snapshot is unavailable")
+	h.save(path)
+	published := h.nextPublish()
+	require.Equal(t, uriFromPath(path), string(published.URI))
+	require.Len(t, published.Diagnostics, 1)
+	assert.Contains(t, messageString(published.Diagnostics[0]), "scan snapshot is unavailable")
 }
 
 func TestAnUnreadableManifestKeepsItsPreviousDiagnostics(t *testing.T) {

@@ -74,6 +74,8 @@ type scanFindings struct {
 	// unreliable holds the files whose findings could not be placed or whose
 	// manifest the scan could not load. What is known of them is kept as it is.
 	unreliable map[string]struct{}
+	// refused holds files whose scanned findings have unsafe snapshot locations.
+	refused map[string]struct{}
 	// complete is false when the scan could not evaluate everything it was asked
 	// to, so the absence of a finding proves nothing.
 	complete bool
@@ -91,6 +93,7 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		byFile:     make(map[string][]protocol.Diagnostic),
 		findings:   make(map[string][]fileFinding),
 		unreliable: make(map[string]struct{}),
+		refused:    make(map[string]struct{}),
 		complete:   !degradedBeyondSkippedManifests(coverage),
 	}
 	for _, skipped := range coverage.SkippedManifests {
@@ -105,7 +108,6 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		checkSnapshot bool
 	}
 	files := make(map[manifestKey]*manifest)
-	refused := make(map[string]struct{})
 	for resourceID, result := range session.ResourcesResult {
 		if !cautils.ResourceStatus(&session.Report.SummaryDetails, &result).IsFailed() {
 			continue
@@ -134,13 +136,13 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		}
 		if file.err != nil {
 			if errors.Is(file.err, cautils.ErrManifestChanged) {
-				if _, exists := refused[pathKey(path)]; !exists {
+				if _, exists := out.refused[pathKey(path)]; !exists {
 					out.byFile[path] = append(out.byFile[path], protocol.Diagnostic{
 						Severity: protocol.DiagnosticSeverityWarning,
 						Source:   protocol.NewOptional(diagnosticSource),
 						Message:  protocol.String("Manifest changed or its scan snapshot is unavailable; finding locations are unavailable. Scan again."),
 					})
-					refused[pathKey(path)] = struct{}{}
+					out.refused[pathKey(path)] = struct{}{}
 				}
 			} else {
 				out.unreliable[pathKey(path)] = struct{}{}

@@ -489,6 +489,11 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 		unreliable[canonicalKey(path)] = struct{}{}
 	}
 
+	refused := make(map[string]struct{}, len(findings.refused))
+	for path := range findings.refused {
+		refused[canonicalKey(path)] = struct{}{}
+	}
+
 	c.pubMu.Lock()
 	defer c.pubMu.Unlock()
 	for _, d := range c.docs.snapshot() {
@@ -497,7 +502,8 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 			continue
 		}
 		canonical := canonicalKey(d.path)
-		if _, skip := unreliable[canonical]; skip || insideAny(findings.unreliable, d.path) {
+		_, snapshotRefused := refused[canonical]
+		if _, skip := unreliable[canonical]; !snapshotRefused && (skip || insideAny(findings.unreliable, d.path)) {
 			continue
 		}
 		// Re-checked for each document, under the publishing lock: a save, or the

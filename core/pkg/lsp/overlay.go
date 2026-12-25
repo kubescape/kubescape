@@ -128,6 +128,7 @@ func scanWithDirtyOverlay(
 		byFile:      make(map[string][]protocol.Diagnostic, len(findings.byFile)),
 		findings:    make(map[string][]fileFinding, len(findings.findings)),
 		unreliable:  make(map[string]struct{}, len(findings.unreliable)),
+		refused:     make(map[string]struct{}, len(findings.refused)),
 		complete:    findings.complete,
 		reportBytes: findings.reportBytes,
 		reportErr:   findings.reportErr,
@@ -142,6 +143,9 @@ func scanWithDirtyOverlay(
 	}
 	for p := range findings.unreliable {
 		remapped.unreliable[pathKey(remapPath(p))] = struct{}{}
+	}
+	for p := range findings.refused {
+		remapped.refused[pathKey(remapPath(p))] = struct{}{}
 	}
 	if len(remapped.reportBytes) > 0 {
 		remapped.reportBytes = remapReportJSON(remapped.reportBytes, mappings)
