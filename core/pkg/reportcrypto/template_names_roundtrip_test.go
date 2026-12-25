@@ -215,3 +215,84 @@ func TestDecryptReportWithPlaintextTemplateNames(t *testing.T) {
 	}
 	assert.ElementsMatch(t, want, reportObjects(t, decrypted))
 }
+
+// Data in a custom resource can have the fields of a template without being one.
+// Its values are the user's own, so they stay as they are in every report, also
+// when one looks like the start of an encrypted value.
+func TestTemplateDataOfCustomResourceIsNotEncrypted(t *testing.T) {
+	const value = "ENC[customer-value"
+	widget := func() map[string]any {
+		return map[string]any{
+			"apiVersion": "example.com/v1",
+			"kind":       "Widget",
+			"metadata":   map[string]any{"name": "confidential-widget", "namespace": "confidential-ns"},
+			"spec": map[string]any{
+				"template": map[string]any{"metadata": map[string]any{"name": value}},
+				"config": map[string]any{
+					"template": map[string]any{"metadata": map[string]any{"name": value, "generateName": value, "namespace": value}},
+				},
+			},
+		}
+	}
+	want := widget()
+	want["sourcePath"] = "/repo/workloads.yaml:0"
+
+	t.Run("hide", func(t *testing.T) {
+		handler := templateSession([]map[string]any{widget()})
+		require.NoError(t, anonymizer.Apply(handler))
+		report, err := handler.ToJson()
+		require.NoError(t, err)
+		objects := reportObjects(t, report)
+		require.Len(t, objects, 1)
+		assert.Equal(t, want["spec"], objects[0]["spec"])
+	})
+
+	t.Run("encrypt", func(t *testing.T) {
+		handler := templateSession([]map[string]any{widget()})
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		require.NoError(t, anonymizer.ApplyEncrypted(handler, dek, []byte(exceptionTestMasterKey)))
+		encrypted, err := handler.ToJson()
+		require.NoError(t, err)
+		objects := reportObjects(t, encrypted)
+		require.Len(t, objects, 1)
+		assert.Equal(t, want["spec"], objects[0]["spec"])
+
+		// A report of an older version has the values like this too.
+		var report map[string]any
+		require.NoError(t, json.Unmarshal(encrypted, &report))
+		report["resources"].([]any)[0].(map[string]any)["object"].(map[string]any)["spec"] = widget()["spec"]
+		older, err := json.Marshal(report)
+		require.NoError(t, err)
+		decrypted, err := reportcrypto.DecryptReport(older, []byte(exceptionTestMasterKey))
+		require.NoError(t, err)
+		assert.Equal(t, []map[string]any{want}, reportObjects(t, decrypted))
+	})
+}
+
+// A damaged name in a real template is reported, not kept as if it was plaintext.
+func TestDecryptReportWithDamagedTemplateName(t *testing.T) {
+	for _, workload := range templateWorkloads() {
+		metadata := workload["metadata"].(map[string]any)
+		if metadata["name"] == "confidential-plain" || workload["kind"] != "Deployment" && workload["kind"] != "Rollout" {
+			continue
+		}
+		t.Run(workload["kind"].(string), func(t *testing.T) {
+			handler := templateSession([]map[string]any{workload})
+			dek, err := reportcrypto.GenerateDEK()
+			require.NoError(t, err)
+			require.NoError(t, anonymizer.ApplyEncrypted(handler, dek, []byte(exceptionTestMasterKey)))
+			encrypted, err := handler.ToJson()
+			require.NoError(t, err)
+			var report map[string]any
+			require.NoError(t, json.Unmarshal(encrypted, &report))
+			spec := report["resources"].([]any)[0].(map[string]any)["object"].(map[string]any)["spec"].(map[string]any)
+			metadata := spec["template"].(map[string]any)["metadata"].(map[string]any)
+			metadata["name"] = "ENC[AES256_GCM,damaged]"
+			damaged, err := json.Marshal(report)
+			require.NoError(t, err)
+			_, err = reportcrypto.DecryptReport(damaged, []byte(exceptionTestMasterKey))
+			assert.ErrorContains(t, err, "failed to decrypt template metadata")
+		})
+	}
+}

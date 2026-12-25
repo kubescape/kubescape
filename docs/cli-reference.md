@@ -1806,12 +1806,13 @@ kubescape scan /path/to/manifests \
   --output report.json
 ```
 `--hide` and `--encrypt` cover the `name`, `generateName` and `namespace` of a
-resource and of the templates in it, such as the pod template of a Deployment or
-the `jobTemplate` of a CronJob. The same name gets the same pseudonym in both
-places. Volume names, including those of a StatefulSet's `volumeClaimTemplates`,
-are kept, since the containers' `volumeMounts` refer to them. A report with
-encrypted template names can only be decrypted by a `kubescape decrypt` that
-includes this coverage.
+resource and of its pod template, such as the one of a Deployment, and of the
+`jobTemplate` of a CronJob. A custom resource is covered if its `spec.template` is
+a pod template with `containers`; a `template` anywhere else in it is kept as it
+is. The same name gets the same pseudonym in both places. Volume names, including
+those of a StatefulSet's `volumeClaimTemplates`, are kept, since the containers'
+`volumeMounts` refer to them. A report with encrypted template names can only be
+decrypted by a `kubescape decrypt` that includes this coverage.
 
 `--hide` and `--encrypt` also cover node names, hostnames and IP addresses in
 resource objects: `nodeName`, `hostname`, `subdomain`, `hostAliases` and

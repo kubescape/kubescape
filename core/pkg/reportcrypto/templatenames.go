@@ -1,9 +1,9 @@
 package reportcrypto
 
 import (
+	"strings"
+
 	"github.com/kubescape/k8s-interface/workloadinterface"
-	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
-	"github.com/kubescape/opa-utils/objectsenvelopes"
 )
 
 // The prefixes of the resource names and namespaces that RewriteTemplateNames
@@ -15,20 +15,20 @@ const (
 )
 
 // RewriteTemplateNames applies rewrite to the name, generateName and namespace in
-// the metadata of every template in a Kubernetes object, and stores what it
-// returns. A template is an object under a field named template or ending in
-// Template, at any depth:
+// the metadata of the templates of a Kubernetes object, and stores what it
+// returns. The templates are:
 //   - spec.template of a Deployment, StatefulSet, DaemonSet, ReplicaSet,
-//     ReplicationController or Job, and of custom resources such as a Rollout;
-//   - spec.jobTemplate of a CronJob and the pod template inside it;
-//   - template of a PodTemplate.
+//     ReplicationController or Job;
+//   - spec.jobTemplate of a CronJob and the pod template in it;
+//   - template of a PodTemplate;
+//   - spec.template of any other kind, such as an Argo Rollout, if it is a pod
+//     template: one whose spec has a list of containers.
 //
-// The volumeClaimTemplates of a StatefulSet, and the volumeClaimTemplate of a
-// custom resource or an ephemeral volume, are left alone: their names are
-// volume names, which the volumeMounts of the containers refer to and which stay
-// readable in every pod spec. So is the openAPIV3Schema of a
-// CustomResourceDefinition, which describes fields, and the related objects of an
-// RBAC subject, which are rewritten one by one as resources of their own.
+// A field named template anywhere else can hold any data of a custom resource. It
+// is left alone, since decryption can't tell a value of the user that starts like
+// an encrypted one from a damaged one. The volumeClaimTemplates of a StatefulSet
+// are left alone as well: their names are volume names, which the volumeMounts of
+// the containers refer to and which stay readable in every pod spec.
 //
 // Pseudonymization, encryption and decryption all go through this function, so
 // the fields they change cannot differ between them.
@@ -40,44 +40,47 @@ func RewriteTemplateNames(resource workloadinterface.IMetadata, rewrite func(pre
 	if object == nil {
 		return nil
 	}
-	if err := rewriteTemplateNodes(object, rewrite); err != nil {
-		return err
+	for _, template := range objectTemplates(object) {
+		if err := rewriteTemplateMetadata(template, rewrite); err != nil {
+			return err
+		}
 	}
 	resource.SetObject(object)
 	return nil
 }
 
-func rewriteTemplateNodes(node any, rewrite func(prefix, value string) (string, error)) error {
-	switch v := node.(type) {
-	case map[string]any:
-		for key, child := range v {
-			if key == "openAPIV3Schema" || key == objectsenvelopes.RelatedObjectsKey {
-				continue
-			}
-			if pathparse.IsTemplateKey(key) {
-				if err := rewriteTemplateMetadata(child, rewrite); err != nil {
-					return err
-				}
-			}
-			if err := rewriteTemplateNodes(child, rewrite); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for _, item := range v {
-			if err := rewriteTemplateNodes(item, rewrite); err != nil {
-				return err
-			}
+// objectTemplates returns the templates of object, see RewriteTemplateNames.
+func objectTemplates(object map[string]any) []map[string]any {
+	apiVersion, _ := object["apiVersion"].(string)
+	kind, _ := object["kind"].(string)
+	group, _, found := strings.Cut(apiVersion, "/")
+	if !found {
+		group = ""
+	}
+	spec, _ := object["spec"].(map[string]any)
+	template, _ := spec["template"].(map[string]any)
+
+	switch group + "/" + kind {
+	case "/PodTemplate":
+		template, _ = object["template"].(map[string]any)
+	case "batch/CronJob":
+		jobTemplate, _ := spec["jobTemplate"].(map[string]any)
+		jobSpec, _ := jobTemplate["spec"].(map[string]any)
+		template, _ = jobSpec["template"].(map[string]any)
+		return []map[string]any{jobTemplate, template}
+	case "apps/Deployment", "apps/StatefulSet", "apps/DaemonSet", "apps/ReplicaSet",
+		"extensions/Deployment", "extensions/DaemonSet", "extensions/ReplicaSet",
+		"/ReplicationController", "batch/Job":
+	default:
+		podSpec, _ := template["spec"].(map[string]any)
+		if _, ok := podSpec["containers"].([]any); !ok {
+			return nil
 		}
 	}
-	return nil
+	return []map[string]any{template}
 }
 
-func rewriteTemplateMetadata(raw any, rewrite func(prefix, value string) (string, error)) error {
-	template, ok := raw.(map[string]any)
-	if !ok {
-		return nil
-	}
+func rewriteTemplateMetadata(template map[string]any, rewrite func(prefix, value string) (string, error)) error {
 	metadata, ok := template["metadata"].(map[string]any)
 	if !ok {
 		return nil
