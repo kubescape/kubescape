@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -554,6 +555,17 @@ type argState struct {
 	// entrypointValue is set before the value of --entrypoint, and
 	// entrypoint when that value names a registry client.
 	entrypointValue, entrypoint bool
+	// configureSet is how much of aws configure set NAME VALUE has been read,
+	// and awsOptionValue is set when the next word is the value of an option
+	// such as --profile, which can come anywhere between those words.
+	configureSet   configureSetWord
+	awsOptionValue bool
+	// awsNoOptions is set after a -- between those words, when no later word
+	// is an option.
+	awsNoOptions bool
+	// pendingConfigureSet is set when only aws configure set asks to mask the
+	// next word, so an AWS option there is not the value.
+	pendingConfigureSet bool
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
@@ -662,6 +674,94 @@ func takesNextValue(word string) bool {
 		}
 	}
 	return false
+}
+
+// awsValueOptions are the options of the AWS CLI, and of its configure set
+// command, that take the next word as their value.
+var awsValueOptions = map[string]struct{}{
+	"--endpoint-url": {}, "--output": {}, "--query": {}, "--profile": {},
+	"--region": {}, "--color": {}, "--ca-bundle": {}, "--cli-read-timeout": {},
+	"--cli-connect-timeout": {}, "--cli-binary-format": {}, "--cli-error-format": {},
+	"--sso-session": {}, "--services": {},
+}
+
+// awsSwitches are the options of the AWS CLI that take no value.
+var awsSwitches = []string{
+	"--debug", "--no-verify-ssl", "--no-paginate", "--version", "--no-sign-request",
+	"--no-cli-pager", "--cli-auto-prompt", "--no-cli-auto-prompt", "--help",
+}
+
+type configureSetWord int
+
+const (
+	configureSetNone configureSetWord = iota
+	configureSetCommand
+	configureSetName
+	configureSetSecret
+	configureSetValue
+)
+
+// isAWSValueOption reports whether word is one of awsValueOptions or short for
+// one, as --prof is for --profile. The AWS CLI refuses a short form that could
+// be more than one option.
+func isAWSValueOption(word string) bool {
+	if len(word) < 3 {
+		return false
+	}
+	for option := range awsValueOptions {
+		if strings.HasPrefix(option, word) {
+			return true
+		}
+	}
+	return false
+}
+
+// isAWSOption reports whether word is an option of the AWS CLI, and not a value
+// that starts with '-'.
+func isAWSOption(word string) bool {
+	option, _, _ := strings.Cut(word, "=")
+	return word == "--" || isAWSValueOption(option) || len(word) > 2 && slices.ContainsFunc(awsSwitches, func(name string) bool {
+		return strings.HasPrefix(name, word)
+	})
+}
+
+// isConfigureSetValue reports whether word is the value aws configure set
+// takes for a secret, and not an option before it. The AWS CLI refuses a value
+// that looks like a long flag unless a -- comes first.
+func (s *argState) isConfigureSetValue(word string, quoted bool) bool {
+	return s.pendingConfigureSet && (s.pendingClientValue || !isAWSOption(word) && (quoted || !flagPattern.MatchString(word)))
+}
+
+// nextConfigureSet reads word as part of aws configure set NAME VALUE and
+// reports whether the next word is the value of a secret NAME, such as
+// aws_secret_access_key. aws itself may be the image's entrypoint, so it need
+// not be named.
+func (s *argState) nextConfigureSet(word string) bool {
+	switch {
+	case s.awsOptionValue:
+		s.awsOptionValue = false
+	case s.configureSet == configureSetValue:
+		s.configureSet = configureSetNone
+	case s.configureSet == configureSetSecret && word == "--":
+		// The word after -- is the value, even when it looks like an option.
+		s.configureSet = configureSetValue
+	case word == "--":
+		s.awsNoOptions = true
+	case strings.HasPrefix(word, "-") && !s.awsNoOptions:
+		s.awsOptionValue = isAWSValueOption(word)
+	case word == "configure" && s.configureSet != configureSetSecret:
+		s.configureSet, s.awsNoOptions = configureSetCommand, false
+	case word == "set" && s.configureSet == configureSetCommand:
+		s.configureSet = configureSetName
+	case s.configureSet == configureSetName && isSecretName(word):
+		s.configureSet = configureSetSecret
+		if s.awsNoOptions {
+			s.configureSet = configureSetValue
+		}
+	default:
+		s.configureSet = configureSetNone
+	}
+	return s.configureSet == configureSetValue || s.configureSet == configureSetSecret && !s.awsOptionValue
 }
 
 // Commands that run the command given after them.
@@ -804,6 +904,9 @@ func (s *argState) next(word string) {
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
 	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || clientPassword
+	configureSecret := s.nextConfigureSet(word)
+	s.pendingConfigureSet = configureSecret && !s.pendingSecret
+	s.pendingSecret = s.pendingSecret || configureSecret
 	// An lftp option group ending in c, e or u, such as -du, takes the next
 	// word as its value.
 	var lftpOpt byte
@@ -828,10 +931,11 @@ func (s *argState) next(word string) {
 			s.pendingUser = seps
 		}
 	}
-	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired
+	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired || s.configureSet == configureSetValue
 	// After --password, true or false is the password. A word starting with
 	// '-' may still be the next flag, as in --password --port 80.
-	s.pendingPassword = s.pendingSecret && isPasswordName(word)
+	// The value of aws configure set is never a switch either.
+	s.pendingPassword = s.pendingSecret && isPasswordName(word) || configureSecret
 	if userOfLftpLogin {
 		s.pendingSecret = true
 		s.pendingClientValue = true
@@ -1191,12 +1295,16 @@ func redactShellStateAt(script string, state argState, depth int) string {
 	var b strings.Builder
 	last := 0
 	jsonKey := 0
+	// redirectTarget is set when the next word is the file of a redirection.
+	redirectTarget := false
 	// In a heredoc body a ) is text, so none is split off there.
 	bodies := heredocBodies(script)
 	for _, span := range shellWords(script) {
 		// A new command in a list or pipeline runs another client.
-		if shellCommandBoundary(script[last:span[0]]) {
+		configureSet := state.configureSet != configureSetNone && !inSpans(bodies, span[0])
+		if shellCommandBoundary(script[last:span[0]]) && !(configureSet && isRedirectionAmpersand(script, last, span[0])) {
 			state.newCommand()
+			configureSet = false
 		}
 		source := script[span[0]:span[1]]
 		// The ( and ) of a group are shell syntax, not part of the word, so
@@ -1219,6 +1327,10 @@ func redactShellStateAt(script string, state argState, depth int) string {
 			last = span[1]
 			continue
 		}
+		// A redirection, as 2>/dev/null, is no argument of aws configure set.
+		redirect := redirectionPattern.FindStringSubmatch(source)
+		redirection := configureSet && (redirectTarget || redirect != nil)
+		redirectTarget = redirection && !redirectTarget && redirect[1] == ""
 		// JSON in one word, as in '{"token":"x y"}', is masked as written,
 		// before unquoting drops the quotes that mark it. The client tracking
 		// below still sees the word as written.
@@ -1229,8 +1341,13 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		redacted := raw
 		var masked string
 		switch {
+		case redirection:
+			masked = state.redactToolArg(word)
+		// Quotes don't make an AWS option a value, as in '--profile' ci.
+		case state.isConfigureSetValue(word+closing, isQuoted(raw)):
+			masked = redactedValue
 		// A value such as --abc is told from a flag with the ) after it.
-		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
+		case state.pendingSecret && !state.pendingConfigureSet && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
@@ -1269,7 +1386,9 @@ func redactShellStateAt(script string, state argState, depth int) string {
 			}
 		}
 		jsonKey = jsonKeyState(written, jsonKey)
-		state.next(original)
+		if !redirection {
+			state.next(original)
+		}
 		b.WriteString(script[last:span[0]])
 		b.WriteString(redacted)
 		b.WriteString(closing)
@@ -1281,6 +1400,18 @@ func redactShellStateAt(script string, state argState, depth int) string {
 	}
 	b.WriteString(script[last:])
 	return b.String()
+}
+
+// redirectionPattern matches a redirection and the file it names, if that is in
+// the same word. Here-documents and process substitutions are left out.
+var redirectionPattern = regexp.MustCompile(`^[0-9]*(?:>>|<>|>|<)([^<>(].*)?$`)
+
+// isRedirectionAmpersand reports whether the & between two words, which end and
+// start at the given offsets, is part of a redirection such as 2>&1 or &>file.
+func isRedirectionAmpersand(script string, end, start int) bool {
+	gap := script[end:start]
+	return gap == "&" && end > 0 && strings.IndexByte("<>", script[end-1]) >= 0 ||
+		script[start] == '>' && strings.HasSuffix(gap, "&") && strings.Count(gap, "&") == 1 && strings.Trim(gap, " \t&") == ""
 }
 
 // groupEndPattern matches what may follow the last word of a group: its
@@ -1781,7 +1912,9 @@ func redactCommandLine(parts ...[]string) {
 				continue
 			}
 			switch {
-			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg) || state.pendingPassword && isBool(arg)):
+			case state.isConfigureSetValue(arg, false):
+				argv[i] = redactedValue
+			case state.pendingSecret && !state.pendingConfigureSet && (state.pendingClientValue || isFlagValue(arg) || state.pendingPassword && isBool(arg)):
 				argv[i] = redactedValue
 			case state.pendingScript:
 				argv[i] = state.redactScriptArg(arg)
