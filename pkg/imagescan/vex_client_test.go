@@ -37,7 +37,8 @@ func TestScanVerifiedVEX(t *testing.T) {
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	creds := RegistryCredentials{Username: "alice", Password: "test-only"}
 	handler, _, _ := newBasicAuthOCIRegistryHandler(t, creds.Username, creds.Password)
-	var rejectLegacy, rejectBundles, paginated atomic.Bool
+	var rejectLegacy, rejectBundles, paginated, redirectListing atomic.Bool
+	var redirects, pageReads atomic.Int32
 	var deniedBlob atomic.Value
 	var reads atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +50,22 @@ func TestScanVerifiedVEX(t *testing.T) {
 		if (rejectLegacy.Load() && strings.HasSuffix(r.URL.Path, ".att")) ||
 			(rejectBundles.Load() && strings.Contains(r.URL.Path, "/referrers/")) {
 			http.Error(w, "attestations unavailable", http.StatusForbidden)
+			return
+		}
+		if redirectListing.Load() && strings.Contains(r.URL.Path, "/referrers/") {
+			redirects.Add(1)
+			http.Redirect(w, r, "/pages/vex", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.URL.Path == "/pages/vex" {
+			pageReads.Add(1)
+			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+			if r.URL.Query().Get("page") == "2" {
+				http.Error(w, "second page unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Link", `</pages/vex?page=2>; rel="next"`)
+			_, _ = w.Write([]byte(`{"schemaVersion":2,"manifests":[]}`))
 			return
 		}
 		if paginated.Load() && strings.Contains(r.URL.Path, "/referrers/") {
@@ -143,6 +160,15 @@ func TestScanVerifiedVEX(t *testing.T) {
 		paginated.Store(true)
 		defer paginated.Store(false)
 		require.Empty(t, scan(key))
+	})
+
+	t.Run("redirected listing with a second page invalidates the legacy status", func(t *testing.T) {
+		redirectListing.Store(true)
+		defer redirectListing.Store(false)
+		statuses := scan(key)
+		require.Positive(t, redirects.Load())
+		require.Empty(t, statuses)
+		require.Zero(t, pageReads.Load(), "reject the redirect before reading a partial index")
 	})
 
 	t.Run("bundle lookup fails with a valid legacy attestation", func(t *testing.T) {

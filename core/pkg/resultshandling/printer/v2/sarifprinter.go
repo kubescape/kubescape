@@ -589,6 +589,48 @@ func sanitizeImageScanData(scan cautils.ImageScanData) cautils.ImageScanData {
 	return scan
 }
 
+// Grype combines the vulnerability and package name into a single rule
+// ID. Both can contain hyphens, so a prefix cannot identify a finding.
+func addImageVEXStatuses(runs []*sarif.Run, matches []models.Match, statuses map[string]cautils.VexStatus) {
+	ids := make(map[string]string, len(matches))
+	for _, m := range matches {
+		id := m.Vulnerability.ID
+		rule := id + "-" + m.Artifact.Name
+		if previous, ok := ids[rule]; ok && previous != id {
+			// Different vulnerabilities sharing one rule must retain their severity.
+			ids[rule] = ""
+			continue
+		}
+		ids[rule] = id
+	}
+	suppression := func(rule string) (cautils.VexStatus, bool) {
+		id := ids[rule]
+		status := statuses[id]
+		return status, id != "" && (status.Status == "not_affected" || status.Status == "fixed")
+	}
+	for _, run := range runs {
+		for _, result := range run.Results {
+			if result == nil || result.RuleID == nil {
+				continue
+			}
+			if status, ok := suppression(*result.RuleID); ok {
+				result.WithLevel("note")
+				if result.Message.Text != nil {
+					msg := fmt.Sprintf("%s\nVEX Status: %s. Justification: %s", *result.Message.Text, status.Status, status.Justification)
+					result.Message.Text = &msg
+				}
+			}
+		}
+		if run.Tool.Driver != nil {
+			for _, rule := range run.Tool.Driver.Rules {
+				if _, ok := suppression(rule.ID); ok && rule.Properties != nil {
+					rule.Properties["security-severity"] = "0.0"
+				}
+			}
+		}
+	}
+}
+
 // buildImageScanRuns constructs SARIF runs for the provided container image scan results,
 // applying image source metadata sanitization, VEX status enrichment, Kubescape driver
 // naming, and finding fingerprints. When isCombinedScan is true, or when multiple image
@@ -627,43 +669,8 @@ func (sp *SARIFPrinter) buildImageScanRuns(scanResults []cautils.ImageScanData, 
 		}
 		addImageExploitProperties(sarifReport.Runs, model.Matches)
 
-		// Inject VEX Statuses
 		if len(scan.VexStatuses) > 0 {
-			logger.L().Info("Injecting VEX statuses into SARIF output")
-			for _, run := range sarifReport.Runs {
-				for _, result := range run.Results {
-					if result.RuleID != nil {
-						// Grype formats RuleIDs as <vuln-id>-<package-name>
-						for vulnID, status := range scan.VexStatuses {
-							if *result.RuleID == vulnID || strings.HasPrefix(*result.RuleID, vulnID+"-") {
-								if status.Status == "not_affected" || status.Status == "fixed" {
-									result.WithLevel("note")
-									if result.Message.Text != nil {
-										msg := fmt.Sprintf("%s\nVEX Status: %s. Justification: %s", *result.Message.Text, status.Status, status.Justification)
-										result.Message.Text = &msg
-									}
-								}
-								break
-							}
-						}
-					}
-				}
-
-				if run.Tool.Driver != nil {
-					for _, rule := range run.Tool.Driver.Rules {
-						for vulnID, status := range scan.VexStatuses {
-							if rule.ID == vulnID || strings.HasPrefix(rule.ID, vulnID+"-") {
-								if status.Status == "not_affected" || status.Status == "fixed" {
-									if rule.Properties != nil {
-										rule.Properties["security-severity"] = "0.0"
-									}
-								}
-								break
-							}
-						}
-					}
-				}
-			}
+			addImageVEXStatuses(sarifReport.Runs, model.Matches, scan.VexStatuses)
 		}
 
 		// Patch driver name to Kubescape and aggregate runs

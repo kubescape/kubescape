@@ -384,10 +384,10 @@ func (t *httpsOnlyAuthTransport) RoundTrip(req *http.Request) (*http.Response, e
 		base = http.DefaultTransport
 	}
 	resp, err := base.RoundTrip(req)
-	// The registry client reads only the first referrers page. A linked
-	// index cannot establish that all VEX assertions have been considered.
-	if err == nil && resp.StatusCode == http.StatusOK && len(resp.Header.Values("Link")) > 0 &&
-		strings.HasSuffix(path.Dir(req.URL.Path), "/referrers") {
+	// The registry client reads only the first referrers page. Reject
+	// redirects here too, before a new path can hide a paginated index.
+	if err == nil && strings.HasSuffix(path.Dir(req.URL.Path), "/referrers") &&
+		((resp.StatusCode >= 300 && resp.StatusCode < 400) || len(resp.Header.Values("Link")) > 0) {
 		_ = resp.Body.Close()
 		return nil, errors.New("incomplete registry referrers listing")
 	}
