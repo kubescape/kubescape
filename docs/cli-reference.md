@@ -2193,6 +2193,65 @@ An input with no value is not an error — it is why a configurable control fall
 back to the default written into its rule. A value no control reads is usually a
 setting left behind by an older controls-config file.
 
+#### Image signature verification (C-0236)
+
+C-0236 reads its signature policy from these controls-config inputs. The file is
+a JSON object mapping each input name to an array of strings:
+
+| Input | Values |
+|-------|--------|
+| `trustedCosignPublicKeys` | PEM-encoded public keys accepted for key-signed images |
+| `cosignRequireTransparencyLog` | `"true"` is the default and requires a Rekor entry. `"false"` accepts signatures without a Rekor entry, like `cosign verify --insecure-ignore-tlog`; the comparison is case-insensitive, and any other value keeps the entry required |
+| `cosignRekorURL` | Rekor instance used to look up a signature without a Rekor bundle, like `cosign verify --rekor-url`; ignored when the transparency log is not required |
+| `trustedCosignIdentities` | Keyless (Fulcio/OIDC) signers, one per entry: `<issuer-regexp><whitespace><identity-regexp>`, like `cosign verify --certificate-oidc-issuer-regexp --certificate-identity-regexp` |
+
+Only the first value of `cosignRequireTransparencyLog` and `cosignRekorURL` is
+used. Use `kubescape list controls-config` to check that the released C-0236
+rule declares the inputs it should read; this confirms the scan's rule inputs
+only when the scan uses that same released policy source (if the scan uses a
+local policy or a pinned release, inspect the policy actually used by the scan).
+
+Key-signed image with no transparency-log entry:
+
+```json
+{
+  "trustedCosignPublicKeys": ["-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"],
+  "cosignRequireTransparencyLog": ["false"]
+}
+```
+
+Key-signed image with a Rekor lookup, for example against a private Rekor
+instance. The Rekor log's public key must also be trusted; set
+`SIGSTORE_REKOR_PUBLIC_KEY` to its PEM file when it is not in the Sigstore TUF
+root:
+
+```json
+{
+  "trustedCosignPublicKeys": ["-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"],
+  "cosignRekorURL": ["https://rekor.example.com"]
+}
+```
+
+Keyless image signed by a GitHub Actions workflow. Keyless verification
+requires a loaded C-0236 rule that both declares `trustedCosignIdentities` and
+calls `cosign.verify_keyless` (`kubescape list controls-config` confirms only
+that the input is declared, not that the rule calls `cosign.verify_keyless`).
+The issuer ends at the first
+whitespace, so the identity may contain spaces. Both expressions are Go regular
+expressions and are not anchored, so anchor them with `^` and `$` to avoid
+matching a substring. An entry with a missing issuer or identity, or an invalid
+expression, is ignored. Omit `cosignRequireTransparencyLog` to require a Rekor
+entry, or set it to `"false"` for a signature signed with `--tlog-upload=false`:
+
+```json
+{
+  "trustedCosignIdentities": [
+    "^https://token\\.actions\\.githubusercontent\\.com$ ^https://github\\.com/acme/app/\\.github/workflows/release\\.ya?ml@refs/tags/v.+$"
+  ],
+  "cosignRequireTransparencyLog": ["false"]
+}
+```
+
 ### Examples
 
 ```bash
