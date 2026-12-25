@@ -67,6 +67,7 @@ func tracedImageScan(t *testing.T, ks *tracedKubescape, args ...string) (string,
 
 	traced := strings.Join(collector.SpanErrors(), "\n")
 	require.NotEmpty(t, traced, "the failure must reach the collector")
+	t.Logf("the collector received:\n%s", traced)
 	return traced, runErr
 }
 
