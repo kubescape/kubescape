@@ -253,16 +253,19 @@ func isWrappedDocumentNode(node *yqlib.CandidateNode) bool {
 	return true
 }
 
+// mappingValue returns the value of key in node. When an object repeats a key,
+// the last one counts, as it does for the scanner.
 func mappingValue(node *yqlib.CandidateNode, key string) *yqlib.CandidateNode {
 	if node == nil || node.Kind != yqlib.MappingNode {
 		return nil
 	}
+	var value *yqlib.CandidateNode
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		if node.Content[i].Value == key {
-			return node.Content[i+1]
+			value = node.Content[i+1]
 		}
 	}
-	return nil
+	return value
 }
 
 // restoreJSONNumberLiterals recovers the source text after yq's float64 decode.

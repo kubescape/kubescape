@@ -1399,6 +1399,8 @@ func TestPrepareResourcesToFix_ListWithSingleItem(t *testing.T) {
 		{"yaml plain manifest", "pod.yaml", pod + "\n", false},
 		{"json plain manifest", "pod.json", pod, false},
 		{"json named kind ending in List", "a.json", `{"apiVersion":"x.io/v1","kind":"AllowList","metadata":{"name":"api"}}`, false},
+		{"json name repeated after a null", "a.json", `{"apiVersion":"x.io/v1","kind":"AllowList","metadata":{"name":null,"name":"api"}}`, false},
+		{"json null repeated after a name", "a.json", `{"apiVersion":"x.io/v1","kind":"AllowList","metadata":{"name":"api","name":null}}`, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
