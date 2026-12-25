@@ -217,7 +217,7 @@ Without an `id`, and before any scan has run, the response is `{"id": "", "type"
 
 **Endpoint:** `DELETE /v1/results`
 
-Delete cached scan results.
+Delete cached scan results. If any removal fails, both single and bulk requests return HTTP 500. Some files may already have been removed. Correct the storage problem and retry. Before retrying `all=true`, check for newer reports that the retry would also delete.
 
 **Query Parameters:**
 
@@ -342,7 +342,7 @@ Once you have verified the report, a caller with `delete` on `scanresults` can r
 curl --fail -X DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID"
 ```
 
-This DELETE request can return HTTP 200 even if the server fails to remove the cached report, so `curl --fail` can still succeed. Check the server logs for `failed to remove result file` and the scan ID in the file path. If removal failed, correct the underlying problem and retry the DELETE request.
+If DELETE returns HTTP 500, `curl --fail` exits with an error. Check the server logs for `failed to remove result file` and the scan ID in the file path. Correct the underlying problem and retry the DELETE request with the same ID.
 
 ### Synchronous Scan
 
