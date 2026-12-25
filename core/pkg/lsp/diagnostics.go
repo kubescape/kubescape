@@ -22,6 +22,7 @@ import (
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
@@ -57,6 +58,7 @@ type fileFinding struct {
 	Remediation       string
 	DocsURL           string
 	ResourceID        string
+	localPath         string
 	ResourceKind      string
 	ResourceName      string
 	ResourceNamespace string
@@ -72,7 +74,16 @@ type fileFinding struct {
 	RBACSubject bool
 }
 
-type resourceControl struct{ resource, control string }
+type resourceControl struct{ resource, control, localPath string }
+
+// LocalWorkload.GetID hashes the path. Keep it separate so dirty overlays
+// can remap a staged Kustomize directory back to its workspace location.
+func diagnosticIdentity(resource workloadinterface.IMetadata, id string) (string, string) {
+	if local, ok := resource.(*localworkload.LocalWorkload); ok {
+		return local.BaseObject.GetID(), local.GetPath()
+	}
+	return id, ""
+}
 
 // scanFindings is what one scan says about the files it read.
 type scanFindings struct {
@@ -88,10 +99,9 @@ type scanFindings struct {
 	// complete is false when the scan could not evaluate everything it was asked
 	// to, so the absence of a finding proves nothing.
 	complete bool
-	// These controls have some unknown results. Other results are still usable.
-	missingNamespaceControls []string
-	// A control can pass for one resource while missing context for another.
-	namespacePasses map[resourceControl]bool
+	// Only a resource/control pair with an unknown verdict can retain a
+	// diagnostic from the last successful scan of this document.
+	namespaceUnknown map[resourceControl]bool
 	// reportBytes holds the serialized PostureReport for on-demand quick-fix
 	// planning without touching disk.
 	reportBytes []byte
@@ -103,12 +113,11 @@ type scanFindings struct {
 // findingsOf converts a scan's result into diagnostics by file.
 func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) scanFindings {
 	out := scanFindings{
-		byFile:                   make(map[string][]protocol.Diagnostic),
-		findings:                 make(map[string][]fileFinding),
-		unreliable:               make(map[string]struct{}),
-		complete:                 !hasGlobalCoverageGap(coverage),
-		missingNamespaceControls: coverage.MissingNamespaceControls,
-		refused:                  make(map[string]struct{}),
+		byFile:     make(map[string][]protocol.Diagnostic),
+		findings:   make(map[string][]fileFinding),
+		unreliable: make(map[string]struct{}),
+		complete:   !hasGlobalCoverageGap(coverage),
+		refused:    make(map[string]struct{}),
 	}
 	for _, skipped := range coverage.SkippedManifests {
 		out.unreliable[pathKey(skipped.Path)] = struct{}{}
@@ -118,7 +127,7 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 	}
 
 	if len(coverage.MissingNamespaceControls) > 0 {
-		out.namespacePasses = make(map[resourceControl]bool)
+		out.namespaceUnknown = make(map[resourceControl]bool)
 	}
 	type manifestKey struct {
 		path          string
@@ -126,12 +135,17 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 	}
 	files := make(map[manifestKey]*manifest)
 	for resourceID, result := range session.ResourcesResult {
-		// Passing resources produce no diagnostics, but can clear a cached one.
-		if out.namespacePasses != nil {
+		if out.namespaceUnknown != nil {
 			for i := range result.AssociatedControls {
 				ac := &result.AssociatedControls[i]
-				if slices.Contains(out.missingNamespaceControls, ac.GetID()) && cautils.ControlStatus(&session.Report.SummaryDetails, ac).IsPassed() {
-					out.namespacePasses[resourceControl{resourceID, ac.GetID()}] = true
+				if !slices.Contains(coverage.MissingNamespaceControls, ac.GetID()) {
+					continue
+				}
+				status := cautils.ControlStatus(&session.Report.SummaryDetails, ac)
+				if status.IsSkipped() && status.GetSubStatus() == apis.SubStatusUnknown {
+					resource, _ := session.GetResource(resourceID)
+					id, path := diagnosticIdentity(resource, resourceID)
+					out.namespaceUnknown[resourceControl{id, ac.GetID(), path}] = true
 				}
 			}
 		}
@@ -280,7 +294,7 @@ func buildFileFinding(
 		HasDocumentIndex: hasDoc,
 	}
 	if resource != nil {
-		f.ResourceID = resource.GetID()
+		f.ResourceID, f.localPath = diagnosticIdentity(resource, resource.GetID())
 		f.ResourceKind = resource.GetKind()
 		f.ResourceName = resource.GetName()
 		f.ResourceNamespace = resource.GetNamespace()

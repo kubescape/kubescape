@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.lsp.dev/protocol"
@@ -140,7 +141,22 @@ func scanWithDirtyOverlay(
 		rp := remapPath(p)
 		remapped.byFile[rp] = append(remapped.byFile[rp], ds...)
 	}
+	if findings.namespaceUnknown != nil {
+		remapped.namespaceUnknown = make(map[resourceControl]bool, len(findings.namespaceUnknown))
+		for key := range findings.namespaceUnknown {
+			if filepath.IsAbs(key.localPath) {
+				key.localPath = remapPath(key.localPath)
+			}
+			remapped.namespaceUnknown[key] = true
+		}
+	}
 	for p, fs := range findings.findings {
+		fs = slices.Clone(fs)
+		for i := range fs {
+			if filepath.IsAbs(fs[i].localPath) {
+				fs[i].localPath = remapPath(fs[i].localPath)
+			}
+		}
 		rp := remapPath(p)
 		remapped.findings[rp] = append(remapped.findings[rp], fs...)
 	}

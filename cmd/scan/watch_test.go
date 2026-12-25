@@ -320,7 +320,8 @@ func TestWatchReportsConfirmedFailuresBeforeFirstCompleteScan(t *testing.T) {
 	})
 
 	assert.Contains(t, out.String(), "Scan incomplete")
-	assert.Contains(t, out.String(), "1 failing control(s) on 2 resource(s)")
+	assert.Contains(t, out.String(), "Confirmed findings: 1 failing control(s) on 2 resource(s)")
+	assert.NotContains(t, out.String(), "Initial scan complete")
 	assert.NotContains(t, out.String(), "Scan complete")
 }
 

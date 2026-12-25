@@ -11,7 +11,9 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -770,7 +772,7 @@ func TestRefusedSnapshotClearsUnresolvedNamespaceDiagnostics(t *testing.T) {
 			f.byFile[path] = []protocol.Diagnostic{diag("old")}
 			f.findings[path] = []fileFinding{{ControlID: "C-1", ResourceID: "pod", Diagnostic: diag("old")}}
 		} else {
-			f.missingNamespaceControls = []string{"C-1"}
+			f.namespaceUnknown = map[resourceControl]bool{{resource: "pod", control: "C-1"}: true}
 			f.refused[canonical(path)] = struct{}{}
 			f.byFile[path] = []protocol.Diagnostic{diag("refused")}
 		}
@@ -802,6 +804,7 @@ func TestMissingNamespacePublishesConfirmedFindings(t *testing.T) {
 			add("C-1")
 			add("C-2")
 		case 2, 3:
+			f.namespaceUnknown = map[resourceControl]bool{{resource: "pod", control: "C-1"}: true}
 			add("C-3")
 		}
 		return f, nil
@@ -831,13 +834,13 @@ func TestMissingNamespaceRetainsOnlyUnresolvedResources(t *testing.T) {
 			name = "unsaved namespace"
 		}
 		t.Run(name, func(t *testing.T) {
-			// Both Deployments failed C-1. Only A can now be evaluated.
+			// A now passes, B remains unknown and C no longer matches the binding.
 			// Neither Deployment document changed when the Namespace did.
 			scan := newFakeScan(func(n int, roots []string) (scanFindings, error) {
 				if n == 1 {
 					path := filepath.Join(roots[0], "deployments.yaml")
 					f := findingsOf(nil, cautils.ScanCoverage{TotalControls: 1})
-					for _, id := range []string{"A", "B"} {
+					for _, id := range []string{"A", "B", "C"} {
 						f.byFile[path] = append(f.byFile[path], diag(id))
 						f.findings[path] = append(f.findings[path], fileFinding{ResourceID: id, ControlID: "C-1", Diagnostic: diag(id)})
 					}
@@ -859,7 +862,7 @@ func TestMissingNamespaceRetainsOnlyUnresolvedResources(t *testing.T) {
 			path := h.file("deployments.yaml")
 			ns := h.file("namespace.yaml")
 			h.save(path)
-			require.Len(t, h.nextPublish().Diagnostics, 2)
+			require.Len(t, h.nextPublish().Diagnostics, 3)
 			if dirty {
 				require.True(t, h.docs.changeWithText(ns, "kind: Namespace\nmetadata:\n  name: new\n", 2))
 			}
@@ -912,4 +915,48 @@ func TestSameManifestFileRecognizesHardLinks(t *testing.T) {
 	}
 	require.NotEqual(t, canonical(original), canonical(alias))
 	require.True(t, sameManifestFile(original, alias))
+}
+
+func TestMissingNamespaceAcrossKustomizeOverlays(t *testing.T) {
+	scan := newFakeScan(func(n int, roots []string) (scanFindings, error) {
+		root := roots[0]
+		path := filepath.Join(root, "pod.yaml")
+		pod := localworkload.NewLocalWorkload(map[string]any{
+			"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "web"},
+		})
+		pod.SetPath(root)
+		session := cautils.NewOPASessionObjMock()
+		session.SetResource(pod)
+		coverage := cautils.ScanCoverage{TotalControls: 1, MissingNamespaceControls: []string{"C-1"}}
+		if n == 1 || n == 3 {
+			f := findingsOf(session, coverage)
+			d := diag("failure")
+			f.byFile[path] = []protocol.Diagnostic{d}
+			f.findings[path] = []fileFinding{buildFileFinding(d, &reportsummary.ControlSummary{ControlID: "C-1"}, pod, nil, 0, false)}
+			return f, nil
+		}
+		status := apis.StatusSkipped
+		if n == 4 {
+			status = apis.StatusPassed
+		}
+		session.ResourcesResult[pod.GetID()] = resourcesresults.Result{
+			ResourceID: pod.GetID(),
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				{ControlID: "C-1", Status: apis.StatusInfo{InnerStatus: status}},
+			},
+		}
+		return findingsOf(session, coverage), nil
+	})
+	h := newHarness(t, scan, true)
+	h.c.scanOnChange = true
+	pod := h.file("pod.yaml")
+	ns := h.file("ns.yaml")
+	h.save(pod)
+	require.Equal(t, []string{"failure"}, messages(h.nextPublish()))
+	require.True(t, h.docs.changeWithText(ns, "kind: Namespace\nmetadata:\n  name: new\n", 2))
+	d, _ := h.docs.get(ns)
+	for _, count := range []int{1, 1, 0} {
+		h.c.changed(d)
+		assert.Len(t, h.nextPublish().Diagnostics, count)
+	}
 }

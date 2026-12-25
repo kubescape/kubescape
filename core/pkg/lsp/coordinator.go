@@ -481,18 +481,18 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 // A missing namespace leaves prior findings for that control unresolved.
 // A fresh result for the same resource and control always takes precedence.
 func (previous cachedFileFindings) unresolvedFor(target docTarget, scan scanFindings, current []fileFinding) []fileFinding {
-	if len(scan.missingNamespaceControls) == 0 || previous.target != target {
+	if len(scan.namespaceUnknown) == 0 || previous.target != target {
 		return nil
 	}
 	confirmed := make(map[resourceControl]bool, len(current))
 	for _, f := range current {
-		confirmed[resourceControl{f.ResourceID, f.ControlID}] = true
+		confirmed[resourceControl{f.ResourceID, f.ControlID, f.localPath}] = true
 	}
 	var keep []fileFinding
 	for _, list := range [][]fileFinding{previous.findings, previous.unresolved} {
 		for _, f := range list {
-			key := resourceControl{f.ResourceID, f.ControlID}
-			if slices.Contains(scan.missingNamespaceControls, f.ControlID) && !confirmed[key] && !scan.namespacePasses[key] {
+			key := resourceControl{f.ResourceID, f.ControlID, f.localPath}
+			if scan.namespaceUnknown[key] && !confirmed[key] {
 				keep = append(keep, f)
 			}
 		}
