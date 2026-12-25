@@ -781,7 +781,7 @@ func (sp *SARIFPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.
 // configurationResult builds the SARIF result for one control on one resource,
 // including its fix regions. It reports false when the control is missing from
 // the summary, in which case there is nothing to report.
-func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *cautils.OPASessionObj, cache *fixReportCache, locationResolver *locationresolver.PathLocationResolver, resource scannedResource, ac resourcesresults.ResourceAssociatedControl, ruleIndexes map[string]int) (*sarif.Result, bool) {
+func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *cautils.OPASessionObj, cache *fixReportCache, locationResolver *locationresolver.PathLocationResolver, resource scannedResource, ac resourcesresults.ResourceAssociatedControl, ruleIndexes map[string]int, logicalIDs map[string]string) (*sarif.Result, bool) {
 	ctl := opaSessionObj.Report.SummaryDetails.Controls.GetControl(reportsummary.EControlCriteriaID, ac.GetID())
 	if ctl == nil {
 		logger.L().Debug("control not found in summary details, skipping", helpers.String("controlID", ac.GetID()))
@@ -811,7 +811,11 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 	if snapshot {
 		// Preserve the existing location-based fingerprint for precise results.
 		// A fallback line is for display only. The logical key survives both.
-		r.PartialFingerprints["kubescapeLogicalFindingFingerprint"] = sarifFindingFingerprint(ctl.GetID(), resource.resourceID, resource.relPath, locationresolver.Location{}, &ac)
+		logicalID := resource.resourceID
+		if id, ok := logicalIDs[resource.resourceID]; ok {
+			logicalID = id
+		}
+		r.PartialFingerprints["kubescapeLogicalFindingFingerprint"] = sarifFindingFingerprint(ctl.GetID(), logicalID, resource.relPath, locationresolver.Location{}, &ac)
 		if !precise {
 			delete(r.PartialFingerprints, "kubescapeFindingFingerprint")
 		}
@@ -845,6 +849,36 @@ func (sp *SARIFPrinter) printConfigurationScan(ctx context.Context, opaSessionOb
 	return sp.writeConfigurationSARIF(ctx, sp.writer, opaSessionObj, additionalRuns...)
 }
 
+// sarifLogicalResourceIDs uses named Kubernetes identities only when they are
+// unique within a source file. Duplicate or unnamed resources keep their indexed
+// IDs, avoiding collisions when the scan cannot distinguish them by name.
+func sarifLogicalResourceIDs(session *cautils.OPASessionObj, basePath string) map[string]string {
+	type identity struct{ file, object string }
+	candidates := make(map[string]identity)
+	counts := make(map[identity]int)
+	for _, id := range session.GetCatalog().ListIDs() {
+		resource, _ := session.GetResource(id)
+		local, ok := resource.(*localworkload.LocalWorkload)
+		if !ok || local == nil || local.BaseObject == nil || local.GetName() == "" {
+			continue
+		}
+		source := reportedSource(session, id)
+		if !cautils.IsPlainManifestSource(source) || source.RelativePath == "" {
+			continue
+		}
+		key := identity{file: filepath.Clean(filepath.Join(manifestRoot(session, id, source, basePath), source.RelativePath)), object: local.BaseObject.GetID()}
+		candidates[id] = key
+		counts[key]++
+	}
+	unique := make(map[string]string)
+	for id, key := range candidates {
+		if counts[key] == 1 {
+			unique[id] = "kubernetes=" + key.object
+		}
+	}
+	return unique
+}
+
 // writeConfigurationSARIF writes a streaming SARIF v2.1.0 report for the given OPA session,
 // optionally appending additional runs (such as container image vulnerability runs)
 // to the top-level runs array.
@@ -861,6 +895,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 
 	run := sarif.NewRunWithInformationURI(toolName, toolInfoURI)
 	basePath := getBasePathFromMetadata(opaSessionObj)
+	logicalIDs := sarifLogicalResourceIDs(opaSessionObj, basePath)
 	failed := make([]scannedResource, 0, len(opaSessionObj.ResourcesResult))
 	for resourceID, result := range opaSessionObj.ResourcesResult {
 		if !cautils.ResourceStatus(&opaSessionObj.Report.SummaryDetails, &result).IsFailed() && !hasSARIFSuppressedFinding(&opaSessionObj.Report.SummaryDetails, result) {
@@ -997,7 +1032,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 			split := splitSARIFExceptions(&opaSessionObj.Report.SummaryDetails, ac)
 
 			if cautils.ControlStatus(&opaSessionObj.Report.SummaryDetails, &ac).IsFailed() {
-				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.visible, ruleIndexes)
+				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.visible, ruleIndexes, logicalIDs)
 				if !ok {
 					continue
 				}
@@ -1010,7 +1045,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 			// The finding a disable exception removed stays in the report as a
 			// suppressed result, so the exception leaves an audit trail.
 			if split.hasSuppressed && !ac.GetStatus(nil).IsSkipped() {
-				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.suppressed, ruleIndexes)
+				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.suppressed, ruleIndexes, logicalIDs)
 				if !ok {
 					continue
 				}

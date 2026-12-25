@@ -151,7 +151,7 @@ func scanWithDirtyOverlay(
 		remapped.unreliable[pathKey(remapPath(p))] = struct{}{}
 	}
 	for p := range findings.refused {
-		remapped.refused[pathKey(remapPath(p))] = struct{}{}
+		remapped.refused[canonical(remapPath(p))] = struct{}{}
 	}
 	if len(remapped.reportBytes) > 0 {
 		remapped.reportBytes = remapReportJSON(remapped.reportBytes, mappings)

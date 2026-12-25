@@ -103,7 +103,7 @@ func TestScanWithDirtyOverlay_StagesUnsavedFileUnderRoot(t *testing.T) {
 			return scanFindings{
 				complete:   true,
 				unreliable: map[string]struct{}{pathKey(staged): {}},
-				refused:    map[string]struct{}{pathKey(staged): {}},
+				refused:    map[string]struct{}{staged: {}},
 				byFile: map[string][]protocol.Diagnostic{
 					staged: {{Message: protocol.String("unsaved finding")}},
 				},
@@ -123,7 +123,7 @@ func TestScanWithDirtyOverlay_StagesUnsavedFileUnderRoot(t *testing.T) {
 	assert.Equal(t, unsavedText, scannedContent)
 	assert.Len(t, findings.byFile[canonical(unsavedPath)], 1)
 	assert.Contains(t, findings.unreliable, canonicalKey(unsavedPath))
-	assert.Contains(t, findings.refused, canonicalKey(unsavedPath))
+	assert.Contains(t, findings.refused, canonical(unsavedPath))
 	_, statErr := os.Stat(unsavedPath)
 	assert.True(t, os.IsNotExist(statErr), "real workspace tree must not be modified")
 }

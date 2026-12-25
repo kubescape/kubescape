@@ -589,6 +589,41 @@ func TestPartialManifestRefusalReplacesStaleDiagnostics(t *testing.T) {
 	assert.Contains(t, messageString(published.Diagnostics[0]), "scan snapshot is unavailable")
 }
 
+func TestRefusalDoesNotOverrideSkippedDifferentCaseFile(t *testing.T) {
+	scan := newFakeScan(func(int, []string) (scanFindings, error) { return findingsFor(true, nil), nil })
+	h := newHarness(t, scan, true)
+	path := h.file("pod.yaml")
+	other := filepath.Join(h.dir, "POD.yaml")
+	require.NoError(t, os.WriteFile(other, []byte("different manifest"), 0o600))
+	first, err := os.Stat(path)
+	require.NoError(t, err)
+	second, err := os.Stat(other)
+	require.NoError(t, err)
+	if os.SameFile(first, second) {
+		t.Skip("requires a case-sensitive filesystem")
+	}
+	d, ok := h.docs.get(path)
+	require.True(t, ok)
+	f := findingsFor(true, map[string][]protocol.Diagnostic{other: {diag("wrong file")}})
+	f.unreliable[pathKey(path)] = struct{}{}
+	f.refused = map[string]struct{}{other: {}}
+	h.c.apply(context.Background(), 0, f, map[string]docTarget{pathKey(path): {version: d.version, openID: d.openID}})
+	select {
+	case p := <-h.published:
+		t.Fatalf("published another file's refusal: %v", messages(p))
+	default:
+	}
+	f.refused = map[string]struct{}{path: {}}
+	f.byFile[path] = []protocol.Diagnostic{diag("own refusal")}
+	h.c.apply(context.Background(), 0, f, map[string]docTarget{pathKey(path): {version: d.version, openID: d.openID}})
+	select {
+	case p := <-h.published:
+		require.Equal(t, []string{"own refusal"}, messages(p))
+	default:
+		t.Fatal("the document's own refusal was not published")
+	}
+}
+
 func TestAnUnreadableManifestKeepsItsPreviousDiagnostics(t *testing.T) {
 	var path string
 	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {

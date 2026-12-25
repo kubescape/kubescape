@@ -64,3 +64,44 @@ func TestChangedCloneSARIF(t *testing.T) {
 	require.Equal(t, before.PartialFingerprints[logical], after.PartialFingerprints[logical])
 	require.NotContains(t, after.PartialFingerprints, precise)
 }
+
+func TestSARIFLogicalFingerprintTracksNamedWorkloadAcrossReorder(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pods.yaml")
+	bad, good := podManifest("web", false), podManifest("other", true)
+	scanFingerprints := func(data string) []string {
+		t.Helper()
+		require.NoError(t, os.WriteFile(path, []byte(data), 0600))
+		scan, err := realScanner(t).Scan(ctx, core.LocalInput{Paths: []string{dir}})
+		require.NoError(t, err)
+		output := filepath.Join(t.TempDir(), "scan.sarif")
+		p := printerv2.NewSARIFPrinter(false)
+		require.NoError(t, p.SetWriter(ctx, output))
+		require.NoError(t, p.ActionPrint(ctx, scan.Session, nil))
+		require.NoError(t, p.CloseWriter())
+		raw, err := os.ReadFile(output)
+		require.NoError(t, err)
+		var report struct {
+			Runs []struct {
+				Results []struct{ PartialFingerprints map[string]string }
+			}
+		}
+		require.NoError(t, json.Unmarshal(raw, &report))
+		require.Len(t, report.Runs, 1)
+		var keys []string
+		for _, finding := range report.Runs[0].Results {
+			key := finding.PartialFingerprints["kubescapeLogicalFindingFingerprint"]
+			require.NotEmpty(t, key)
+			keys = append(keys, key)
+		}
+		return keys
+	}
+	before := scanFingerprints(bad + "---\n" + good)
+	after := scanFingerprints(good + "---\n" + bad)
+	require.Len(t, before, 1)
+	require.Equal(t, before, after)
+	duplicates := scanFingerprints(bad + "---\n" + bad)
+	require.Len(t, duplicates, 2)
+	require.NotEqual(t, duplicates[0], duplicates[1], "duplicate identities must remain distinct")
+}

@@ -136,13 +136,13 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		}
 		if file.err != nil {
 			if errors.Is(file.err, cautils.ErrManifestChanged) {
-				if _, exists := out.refused[pathKey(path)]; !exists {
+				if _, exists := out.refused[canonical(path)]; !exists {
 					out.byFile[path] = append(out.byFile[path], protocol.Diagnostic{
 						Severity: protocol.DiagnosticSeverityWarning,
 						Source:   protocol.NewOptional(diagnosticSource),
 						Message:  protocol.String("Manifest changed or its scan snapshot is unavailable; finding locations are unavailable. Scan again."),
 					})
-					out.refused[pathKey(path)] = struct{}{}
+					out.refused[canonical(path)] = struct{}{}
 				}
 			} else {
 				out.unreliable[pathKey(path)] = struct{}{}
