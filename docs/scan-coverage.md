@@ -167,7 +167,7 @@ The specific coverage properties emitted are:
 - `totalControls`: Total number of controls in scope.
 - `degraded`: Boolean string (`true` or `false`).
 
-When a scan covers several frameworks, each `<testsuite>` reports the coverage of its own framework's controls.
+When a scan covers several frameworks, each `<testsuite>` reports the coverage of its own framework's controls. To gate on the whole scan, check `degraded` on every suite, or read the scan-wide score from the JSON or SARIF report.
 
 > [!NOTE]
 > When `totalControls` is 0 (for example, when scanning a manifest that matches no controls in scope), coverage properties are omitted entirely from `<properties>`.
@@ -309,7 +309,7 @@ This allows spreadsheet tools, BigQuery, or data pipelines to filter on `Status 
 > **CSV cannot be used to gate CI/CD pipelines on degraded scan coverage or aggregate coverage score.**
 > CSV is strictly a tabular export of individual evaluated resources and skipped control rows. It contains no top-level fields, headers, or metadata rows for `coverageScore`, `totalControls`, `evaluatedControls`, or `degraded`. If a scan suffers from degraded data collection (such as silent/partial GVR pull failures, degraded policy inputs, or unexamined manifests) that does not produce individual skipped controls, the CSV output will contain no indication of degradation.
 >
-> Automated CI/CD pipelines that require gating on scan coverage thresholds or degraded execution **must** consume machine-readable formats that carry aggregate coverage metadata: **JSON** (`scanCoverage`), **JUnit XML** (`<property name="coverageScore">` / `degraded`), or **SARIF** (`runs[].invocations[].properties`).
+> Automated CI/CD pipelines that require gating on scan coverage thresholds or degraded execution **must** consume machine-readable formats that carry aggregate coverage metadata: **JSON** (`scanCoverage`), **JUnit XML** (`<property name="coverageScore">` / `degraded`, on the suite of each framework), or **SARIF** (`runs[].invocations[].properties`).
 
 ---
 

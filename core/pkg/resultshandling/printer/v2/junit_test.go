@@ -1146,11 +1146,17 @@ func TestListTestsSuite_MultiFrameworkPassedControlsWithUnmatchedCoverageControl
 	assert.Equal(t, "Framework-A/C-0172", suiteA.TestCases[1].Classname)
 	require.NotNil(t, suiteA.TestCases[1].SkipMessage)
 	assert.Equal(t, "missing: rbac.authorization.k8s.io/clusterroles", suiteA.TestCases[1].SkipMessage.Message)
+	assert.Equal(t, map[string]string{
+		"coverageScore": "50.00", "evaluatedControls": "1", "totalControls": "2", "degraded": "true",
+	}, coverageOf(suiteA), "the suite that reports the unevaluated control must count it")
 
 	suiteB := root.Suites[1]
 	assert.Equal(t, "Framework-B", suiteB.Name)
 	assert.Equal(t, 1, suiteB.Tests)
 	assert.Equal(t, 0, suiteB.Skipped)
+	assert.Equal(t, map[string]string{
+		"coverageScore": "100.00", "evaluatedControls": "1", "totalControls": "1", "degraded": "false",
+	}, coverageOf(suiteB))
 	require.Len(t, suiteB.TestCases, 1)
 	assert.Equal(t, "Framework-B/C-0002", suiteB.TestCases[0].Classname)
 }
@@ -2154,24 +2160,24 @@ func TestJunit_NilReceiverSafety(t *testing.T) {
 	})
 }
 
+// coverageOf returns the coverage properties of a suite.
+func coverageOf(suite JUnitTestSuite) map[string]string {
+	coverage := map[string]string{}
+	for _, prop := range suite.Properties {
+		if prop.Name != "complianceScore" {
+			coverage[prop.Name] = prop.Value
+		}
+	}
+	return coverage
+}
+
 // TestListTestsSuite_CoverageIsPerFramework verifies that each framework's suite
 // carries the coverage of its own controls, not of every control in the scan.
 func TestListTestsSuite_CoverageIsPerFramework(t *testing.T) {
-	control := func(id string) reporthandling.Control {
-		return reporthandling.Control{PortalBase: armotypes.PortalBase{Name: id}, ControlID: id}
-	}
-	session := cautils.NewOPASessionObjMock()
-	session.Policies = []reporthandling.Framework{
-		{PortalBase: armotypes.PortalBase{Name: "NSA"}, Controls: []reporthandling.Control{control("C-0001"), control("C-0002"), control("C-0003")}},
-		{PortalBase: armotypes.PortalBase{Name: "MITRE"}, Controls: []reporthandling.Control{control("C-0003"), control("C-0004"), control("C-0005")}},
-	}
-	// C-0005 is out of the scan's scope, so it must not be counted.
-	session.AllPolicies = &cautils.Policies{Controls: map[string]reporthandling.Control{
-		"C-0001": control("C-0001"), "C-0002": control("C-0002"), "C-0003": control("C-0003"), "C-0004": control("C-0004"),
-	}}
 	passed := func(id string) reportsummary.ControlSummary {
 		return reportsummary.ControlSummary{ControlID: id, Name: id, Status: apis.StatusPassed}
 	}
+	session := cautils.NewOPASessionObjMock()
 	// A severity filter removed C-0002 from the summary. It was still evaluated.
 	session.Report = &reporthandlingv2.PostureReport{
 		SummaryDetails: reportsummary.SummaryDetails{
@@ -2183,25 +2189,19 @@ func TestListTestsSuite_CoverageIsPerFramework(t *testing.T) {
 	}
 	session.ScanCoverage = cautils.ScanCoverage{
 		NotEvaluatedControls: []cautils.NotEvaluatedControl{{ControlID: "C-0001", Reason: "timed out"}},
+		FrameworkControls: map[string][]string{
+			"NSA":   {"C-0001", "C-0002", "C-0003"},
+			"MITRE": {"C-0003", "C-0004"},
+		},
 	}
 	session.ScanCoverage.ComputeCoverageScore(4)
 
 	suites := listTestsSuite(session)
 	require.Len(t, suites, 2)
-
-	coverage := func(suite JUnitTestSuite) map[string]string {
-		got := map[string]string{}
-		for _, prop := range suite.Properties {
-			if prop.Name != "complianceScore" {
-				got[prop.Name] = prop.Value
-			}
-		}
-		return got
-	}
 	assert.Equal(t, map[string]string{
 		"coverageScore": "66.67", "evaluatedControls": "2", "totalControls": "3", "degraded": "true",
-	}, coverage(suites[0]))
+	}, coverageOf(suites[0]))
 	assert.Equal(t, map[string]string{
 		"coverageScore": "100.00", "evaluatedControls": "2", "totalControls": "2", "degraded": "false",
-	}, coverage(suites[1]))
+	}, coverageOf(suites[1]))
 }

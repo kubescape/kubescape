@@ -1,6 +1,7 @@
 package cautils
 
 import (
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -55,6 +56,11 @@ type ScanCoverage struct {
 	// control in the selected policy set queried, so a cluster's real coverage
 	// gap is visible even when every selected control evaluated cleanly.
 	UnexaminedKinds []UnexaminedKind `json:"unexaminedKinds,omitempty"`
+	// FrameworkControls lists the controls of each scanned framework, by
+	// framework name. It is recorded from the full summary, so a severity
+	// filter does not shorten it, and --hide and --encrypt replace its IDs
+	// together with the summary's.
+	FrameworkControls map[string][]string `json:"-"`
 }
 
 // UnexaminedKind is a listable resource kind the cluster serves that no rule
@@ -464,6 +470,16 @@ func BuildScanCoverage(infoMap map[string]apis.StatusInfo, resourceToControlsMap
 	})
 
 	return coverage
+}
+
+// FrameworkControlIDs returns the sorted control IDs of each framework, by
+// framework name.
+func FrameworkControlIDs(frameworks []reportsummary.FrameworkSummary) map[string][]string {
+	ids := make(map[string][]string, len(frameworks))
+	for i := range frameworks {
+		ids[frameworks[i].Name] = slices.Sorted(maps.Keys(frameworks[i].Controls))
+	}
+	return ids
 }
 
 // DetectVacuousFrameworks returns the names of frameworks whose controls are

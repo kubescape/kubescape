@@ -711,6 +711,17 @@ func TestBuildScanCoverage_ScopedToActiveControls(t *testing.T) {
 	})
 }
 
+func TestFrameworkControlIDs(t *testing.T) {
+	frameworks := []reportsummary.FrameworkSummary{
+		{Name: "NSA", Controls: reportsummary.ControlSummaries{"C-0003": {}, "C-0001": {}}},
+		{Name: "MITRE", Controls: reportsummary.ControlSummaries{"C-0003": {}}},
+	}
+	assert.Equal(t, map[string][]string{
+		"NSA":   {"C-0001", "C-0003"},
+		"MITRE": {"C-0003"},
+	}, FrameworkControlIDs(frameworks))
+}
+
 func TestScanCoverage_ForControls(t *testing.T) {
 	scope := func(ids ...string) map[string]struct{} {
 		set := make(map[string]struct{}, len(ids))

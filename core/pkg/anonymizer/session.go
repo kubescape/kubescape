@@ -1088,6 +1088,18 @@ func transformScanCoverageControls(coverage *cautils.ScanCoverage, controls *con
 			)
 		}
 	}
+	// The map is shared with the caller's session, so it is replaced, not edited.
+	if coverage.FrameworkControls != nil {
+		frameworkControls := make(map[string][]string, len(coverage.FrameworkControls))
+		for framework, ids := range coverage.FrameworkControls {
+			transformed, err := transformControlIDSlice(ids, controls)
+			if err != nil {
+				return err
+			}
+			frameworkControls[framework] = transformed
+		}
+		coverage.FrameworkControls = frameworkControls
+	}
 	return nil
 }
 

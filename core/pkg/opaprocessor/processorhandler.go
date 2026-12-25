@@ -316,6 +316,7 @@ func (opap *OPAProcessor) ProcessRulesListener(ctx context.Context, progressList
 	opap.markNotEvaluatedControlsSkipped()
 	opap.ScanCoverage.VacuousFrameworks = cautils.DetectVacuousFrameworks(opap.Report.SummaryDetails.Frameworks)
 	opap.ScanCoverage.UnexaminedKinds = opap.UnexaminedKinds
+	opap.ScanCoverage.FrameworkControls = cautils.FrameworkControlIDs(opap.Report.SummaryDetails.Frameworks)
 
 	scorewrapper := score.NewScoreWrapper(opap.OPASessionObj)
 	if err := scorewrapper.Calculate(score.EPostureReportV2); err != nil {
@@ -606,6 +607,7 @@ done:
 	opap.markNotEvaluatedControlsSkipped()
 	opap.ScanCoverage.VacuousFrameworks = cautils.DetectVacuousFrameworks(opap.Report.SummaryDetails.Frameworks)
 	opap.ScanCoverage.UnexaminedKinds = opap.UnexaminedKinds
+	opap.ScanCoverage.FrameworkControls = cautils.FrameworkControlIDs(opap.Report.SummaryDetails.Frameworks)
 
 	scorewrapper := score.NewScoreWrapper(opap.OPASessionObj)
 	if err := scorewrapper.Calculate(score.EPostureReportV2); err != nil {

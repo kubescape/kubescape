@@ -155,6 +155,11 @@ func TestProcessWithStreaming_EndToEndParity(t *testing.T) {
 	require.NoError(t, streaming.ProcessWithStreaming(context.Background(), batchChan, errChan, cautils.NewProgressHandler(""), expectedBatches))
 
 	assert.Equal(t, normalize(eager.ResourcesResult), normalize(streaming.ResourcesResult))
+
+	frameworkControls := cautils.FrameworkControlIDs(eager.Report.SummaryDetails.Frameworks)
+	require.NotEmpty(t, frameworkControls)
+	assert.Equal(t, frameworkControls, eager.ScanCoverage.FrameworkControls)
+	assert.Equal(t, frameworkControls, streaming.ScanCoverage.FrameworkControls)
 }
 
 // writeFixtureManifests serializes the parity harness fixture to YAML files in
