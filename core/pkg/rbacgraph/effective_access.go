@@ -148,6 +148,7 @@ type TruncationReason string
 
 const (
 	TruncationReasonBindingsExamined TruncationReason = "max_bindings_examined"
+	TruncationReasonSubjectsExamined TruncationReason = "max_subjects_examined"
 	TruncationReasonGrants           TruncationReason = "max_grants"
 	TruncationReasonRulesExamined    TruncationReason = "max_rules_examined"
 	TruncationReasonPermissions      TruncationReason = "max_permissions"
@@ -177,6 +178,7 @@ func (t *TruncationInfo) mark(reason TruncationReason) {
 // DefaultEvaluationBudget so zero-value structs cannot bypass bounds.
 type EvaluationBudget struct {
 	MaxBindingsExamined int
+	MaxSubjectsExamined int
 	MaxGrants           int
 	MaxRulesExamined    int
 	MaxPermissions      int // shared across applicable, inapplicable, and unknown buckets
@@ -190,6 +192,7 @@ type EvaluationBudget struct {
 func DefaultEvaluationBudget() EvaluationBudget {
 	return EvaluationBudget{
 		MaxBindingsExamined: 1000,
+		MaxSubjectsExamined: 10000,
 		MaxGrants:           100,
 		MaxRulesExamined:    1000,
 		MaxPermissions:      100,
@@ -203,6 +206,9 @@ func normalizeBudget(b EvaluationBudget) EvaluationBudget {
 	def := DefaultEvaluationBudget()
 	if b.MaxBindingsExamined <= 0 {
 		b.MaxBindingsExamined = def.MaxBindingsExamined
+	}
+	if b.MaxSubjectsExamined <= 0 {
+		b.MaxSubjectsExamined = def.MaxSubjectsExamined
 	}
 	if b.MaxGrants <= 0 {
 		b.MaxGrants = def.MaxGrants
@@ -505,6 +511,19 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 		return false
 	}
 
+	remainingSubjects := budget.MaxSubjectsExamined
+	matchGrantSubjects := func(subjects []rbacv1.Subject, namespace string) ([]MatchedSubject, GrantSource) {
+		// An omitted subject could change the grant source, so only report
+		// provenance after the entire binding has been checked.
+		if len(subjects) > remainingSubjects {
+			res.Truncation.mark(TruncationReasonSubjectsExamined)
+			stopTraversal = true
+			return nil, ""
+		}
+		remainingSubjects -= len(subjects)
+		return matchSubjects(subjects, namespace, subject, checkCanceled)
+	}
+
 	canonicalRulesFor := func(target RoleTarget, rules []rbacv1.PolicyRule) canonicalRole {
 		if len(rules) == 0 {
 			return canonicalRole{}
@@ -568,7 +587,10 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 			}
 			seenBindings[dedupKey] = true
 
-			matched, source := matchSubjects(crb.Subjects, "", subject)
+			matched, source := matchGrantSubjects(crb.Subjects, "")
+			if stopTraversal {
+				break
+			}
 			if len(matched) == 0 {
 				continue
 			}
@@ -621,7 +643,10 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 			}
 			seenBindings[dedupKey] = true
 
-			matched, source := matchSubjects(rb.Subjects, rb.Namespace, subject)
+			matched, source := matchGrantSubjects(rb.Subjects, rb.Namespace)
+			if stopTraversal {
+				break
+			}
 			if len(matched) == 0 {
 				continue
 			}
@@ -1080,8 +1105,9 @@ func isNamespaceObjectResource(apiGroup, resource string) bool {
 // for Namespace objects: requests such as GET /api/v1/namespaces/<ns> carry
 // authorization namespace <ns>, so a RoleBinding in <ns> can authorize
 // object-scoped verbs (get, update, patch, delete) on <ns> itself even though
-// discovery reports namespaces as cluster-scoped. Collection verbs (list,
-// watch, create, deletecollection) carry no namespace and stay cluster-only.
+// discovery reports namespaces as cluster-scoped. Kubernetes also supports a
+// legacy named watch on the Namespace itself. Collection operations remain
+// cluster-wide.
 func classifyNamespaceObjectRule(bindingScope, resource string, r rbacv1.PolicyRule, truncFields []string, fieldTotals map[string]int) []scopedRuleChunk {
 	resTrunc := filterFields(truncFields, "api_groups", "resources", "resource_names", "verbs")
 	resTotals := filterFieldTotals(fieldTotals, "api_groups", "resources", "resource_names", "verbs")
@@ -1116,7 +1142,13 @@ func classifyNamespaceObjectRule(bindingScope, resource string, r rbacv1.PolicyR
 		switch v {
 		case "get", "update", "patch", "delete":
 			objVerbs = append(objVerbs, v)
-		case "list", "watch", "create", "deletecollection":
+		case "watch":
+			if resource == "namespaces" {
+				objVerbs = append(objVerbs, v)
+			} else {
+				collVerbs = append(collVerbs, v)
+			}
+		case "list", "create", "deletecollection":
 			collVerbs = append(collVerbs, v)
 		default:
 			// Includes "*" (spans object and collection ops) and unknown verbs.
@@ -1207,11 +1239,14 @@ func bindingObjectRef(apiVersion, kind, namespace, name string) ObjectRef {
 	}
 }
 
-func matchSubjects(subjects []rbacv1.Subject, bindingNamespace string, subject Subject) ([]MatchedSubject, GrantSource) {
+func matchSubjects(subjects []rbacv1.Subject, bindingNamespace string, subject Subject, canceled func() bool) ([]MatchedSubject, GrantSource) {
 	var matched []MatchedSubject
 	var seen map[MatchedSubject]bool
 	hasDirect := false
 	for _, s := range subjects {
+		if canceled() {
+			return nil, ""
+		}
 		ok, implicitGroup, effNS := matchBindingSubject(s, bindingNamespace, subject)
 		if !ok {
 			continue
@@ -1231,7 +1266,7 @@ func matchSubjects(subjects []rbacv1.Subject, bindingNamespace string, subject S
 			continue
 		}
 		if seen == nil {
-			seen = make(map[MatchedSubject]bool, len(subjects))
+			seen = make(map[MatchedSubject]bool)
 			seen[matched[0]] = true
 		}
 		if !seen[ms] {

@@ -69,11 +69,14 @@ func buildEffectiveAccessSummary(res rbacgraph.EffectiveAccessResult) map[string
 		truncObj["reasons"] = reasonStrs
 	}
 
+	grantsTruncated := len(res.Grants) > len(grants) ||
+		slices.Contains(allReasons, rbacgraph.TruncationReasonGrants) ||
+		slices.Contains(allReasons, rbacgraph.TruncationReasonSubjectsExamined)
 	out := map[string]any{
 		"subject":                           res.Subject.String(),
 		"grants":                            grants,
 		"returned_grants":                   len(grants),
-		"grants_truncated":                  len(res.Grants) > len(grants) || slices.Contains(allReasons, rbacgraph.TruncationReasonGrants),
+		"grants_truncated":                  grantsTruncated,
 		"permissions":                       perms,
 		"returned_permissions":              len(perms),
 		"inapplicable_permissions":          inappPerms,

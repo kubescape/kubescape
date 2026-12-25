@@ -112,6 +112,22 @@ func TestAnalyzeRBACEscalationPaths_IncludesEvidenceBackedEffectiveAccess(t *tes
 	require.Equal(t, true, matched["implicit_group"])
 }
 
+func TestBuildEffectiveAccessSummary_SubjectBudgetMarksGrantsTruncated(t *testing.T) {
+	summary := buildEffectiveAccessSummary(rbacgraph.EffectiveAccessResult{
+		Truncation: rbacgraph.TruncationInfo{
+			Truncated: true,
+			Reasons:   []rbacgraph.TruncationReason{rbacgraph.TruncationReasonSubjectsExamined},
+		},
+	})
+	require.Equal(t, true, summary["evaluation_truncated"])
+	require.Equal(t, true, summary["grants_truncated"])
+	require.NotContains(t, summary, "total_grants")
+	require.Equal(t, map[string]any{
+		"truncated": true,
+		"reasons":   []string{"max_subjects_examined"},
+	}, summary["truncation"])
+}
+
 func TestAnalyzeRBACEscalationPaths_BoundsWideRoleAndRepeatedBindings(t *testing.T) {
 	names := make([]string, 10000)
 	for i := range names {

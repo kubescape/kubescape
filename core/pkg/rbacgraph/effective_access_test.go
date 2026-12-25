@@ -254,6 +254,23 @@ func TestEffectiveAccess_ApplicabilityMatrix(t *testing.T) {
 			wantScopeKind: ScopeNamespace, wantScope: "prod",
 		},
 		{
+			name:          "RoleBinding named namespace watch excludes a collection list",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"namespaces"}, []string{"watch", "list"}, []string{"prod"}))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityMixed,
+			wantApp:       []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"namespaces"}, ResourceNames: []string{"prod"}, Verbs: []string{"watch"}}},
+			wantInapp:     []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"namespaces"}, ResourceNames: []string{"prod"}, Verbs: []string{"list"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
+			name:          "RoleBinding namespace status has no named watch",
+			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"namespaces/status"}, []string{"watch"}, nil))},
+			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
+			wantGrantApp:  ApplicabilityInapplicable,
+			wantInapp:     []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"namespaces/status"}, Verbs: []string{"watch"}}},
+			wantScopeKind: ScopeNamespace, wantScope: "prod",
+		},
+		{
 			name:          "RoleBinding wildcard verb on namespaces is unknown",
 			clusterRoles:  []rbacv1.ClusterRole{clusterRole("cr", rule([]string{""}, []string{"namespaces"}, []string{"*"}, nil))},
 			roleBindings:  []rbacv1.RoleBinding{roleBinding("prod", "rb", "ClusterRole", "cr", userSubject("alice"))},
@@ -738,6 +755,50 @@ func TestEffectiveAccessWithOptions_BudgetBoundaries(t *testing.T) {
 	canceled := makeCluster(5).EffectiveAccessWithOptions(ctx, Subject{Kind: KindUser, Name: "alice"}, EffectiveAccessOptions{})
 	if !canceled.Truncation.Truncated || !slices.Contains(canceled.Truncation.Reasons, TruncationReasonContextCanceled) {
 		t.Errorf("expected context_canceled truncation, got %+v", canceled.Truncation)
+	}
+}
+
+func TestEffectiveAccess_BoundsSubjectProvenanceAcrossBindings(t *testing.T) {
+	subjects := make([]rbacv1.Subject, 5000)
+	for i := range subjects {
+		subjects[i] = userSubject("someone-else")
+	}
+	subjects[0] = userSubject("alice")
+
+	cr := clusterRole("reader", rule([]string{""}, []string{"pods"}, []string{"get"}, nil))
+	crb := clusterRoleBinding("crb", "reader", subjects...)
+	rb := roleBinding("prod", "rb", "ClusterRole", "reader", subjects...)
+	idx := NewIndex(nil, []rbacv1.ClusterRole{cr}, []rbacv1.RoleBinding{rb}, []rbacv1.ClusterRoleBinding{crb}, nil)
+	subject := Subject{Kind: KindUser, Name: "alice"}
+
+	exact := idx.EffectiveAccess(subject)
+	if len(exact.Grants) != 2 || exact.Truncation.Truncated {
+		t.Fatalf("exact limit: got %d grants and truncation %+v, want two complete grants", len(exact.Grants), exact.Truncation)
+	}
+
+	rb.Subjects = append(rb.Subjects, userSubject("another-user"))
+	idx = NewIndex(nil, []rbacv1.ClusterRole{cr}, []rbacv1.RoleBinding{rb}, []rbacv1.ClusterRoleBinding{crb}, nil)
+	limited := idx.EffectiveAccess(subject)
+	if len(limited.Grants) != 1 || limited.Grants[0].Binding.Name != "crb" {
+		t.Fatalf("over limit: got %+v, want only the complete cluster binding grant", limited.Grants)
+	}
+	if !slices.Contains(limited.Truncation.Reasons, TruncationReasonSubjectsExamined) {
+		t.Errorf("over limit: unexpected truncation %+v", limited.Truncation)
+	}
+}
+
+func TestMatchSubjects_CancellationDiscardsPartialProvenance(t *testing.T) {
+	subjects := []rbacv1.Subject{
+		groupSubject("system:authenticated"),
+		userSubject("alice"),
+	}
+	checks := 0
+	matched, source := matchSubjects(subjects, "", Subject{Kind: KindUser, Name: "alice"}, func() bool {
+		checks++
+		return checks == 2
+	})
+	if checks != 2 || len(matched) != 0 || source != "" {
+		t.Fatalf("canceled match did not discard partial provenance: checks=%d subjects=%+v source=%q", checks, matched, source)
 	}
 }
 
