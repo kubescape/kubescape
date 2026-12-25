@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,15 +14,19 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/openvex/go-vex/pkg/csaf"
 	"github.com/openvex/go-vex/pkg/vex"
 	packageurl "github.com/package-url/packageurl-go"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
+	"github.com/sigstore/cosign/v3/pkg/oci"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
+	"github.com/sigstore/cosign/v3/pkg/oci/static"
 	sigs "github.com/sigstore/cosign/v3/pkg/signature"
 	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/verify"
 )
 
 // VexClient fetches verified VEX documents for a resolved registry image.
@@ -78,28 +83,25 @@ func (c *cosignVexClient) GetVexStatuses(ctx context.Context, imageRef string) (
 		TrustedMaterial: &root.BaseTrustedMaterial{},
 		NewBundleFormat: true,
 	}
-	atts, _, bundleErr := cosign.VerifyImageAttestations(ctx, ref, &check)
-	if err := ctx.Err(); err != nil {
+	hash, err := v1.NewHash(ref.Identifier())
+	if err != nil {
 		return nil, err
 	}
-	// Older cosign versions store DSSE envelopes under the digest's .att tag.
+	atts, err := verifiedVEXBundles(ctx, ref, hash, opts, &check)
+	if err != nil {
+		return nil, fmt.Errorf("looking up VEX bundles: %w", err)
+	}
 	check.NewBundleFormat = false
 	check.TrustedMaterial = nil
-	legacy, _, legacyErr := cosign.VerifyImageAttestations(ctx, ref, &check)
+	legacy, err := verifiedLegacyVEX(ctx, ref, hash, &check)
+	if err != nil {
+		return nil, fmt.Errorf("looking up legacy VEX attestations: %w", err)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	// An absent format or a set with no matching signatures contributes no
-	// trusted statements. A failed registry read can hide a conflicting one.
-	var noMatch *cosign.ErrNoMatchingAttestations
-	if bundleErr != nil && !errors.As(bundleErr, &noMatch) {
-		return nil, fmt.Errorf("looking up VEX bundles: %w", bundleErr)
-	}
-	if legacyErr != nil && !errors.As(legacyErr, &noMatch) {
-		return nil, fmt.Errorf("looking up legacy VEX attestations: %w", legacyErr)
-	}
 	if len(atts)+len(legacy) == 0 {
-		return nil, fmt.Errorf("no verified image attestations: %w", errors.Join(bundleErr, legacyErr))
+		return nil, errors.New("no verified image attestations")
 	}
 	statuses := make(map[string]cautils.VexStatus)
 	for _, att := range append(atts, legacy...) {
@@ -112,6 +114,93 @@ func (c *cosignVexClient) GetVexStatuses(ctx context.Context, imageRef string) (
 		}
 	}
 	return statuses, nil
+}
+
+// Cosign's aggregate verification tolerates unreadable entries. VEX needs
+// every candidate to be readable before it can rule out conflicting claims.
+// Keep retrieval errors distinct from signatures that do not match our key.
+func verifiedVEXBundles(ctx context.Context, ref name.Digest, hash v1.Hash, opts []remote.Option, check *cosign.CheckOpts) ([]oci.Signature, error) {
+	index, err := ociremote.Referrers(ref, "", check.RegistryClientOpts...)
+	if err != nil {
+		return nil, err
+	}
+	digest, err := hex.DecodeString(hash.Hex)
+	if err != nil {
+		return nil, err
+	}
+	policy := verify.WithArtifactDigest(hash.Algorithm, digest)
+	var verified []oci.Signature
+	for _, desc := range index.Manifests {
+		target := ref.Context().Digest(desc.Digest.String())
+		const bundleType = "application/vnd.dev.sigstore.bundle"
+		if !strings.HasPrefix(desc.ArtifactType, bundleType) {
+			// Some registries supply the config media type or omit the
+			// artifact type. Check the layers before ignoring a referrer.
+			raw, err := remote.Get(target, opts...)
+			if err != nil {
+				return nil, err
+			}
+			var manifest v1.Manifest
+			if err := json.Unmarshal(raw.Manifest, &manifest); err != nil {
+				return nil, err
+			}
+			if !slices.ContainsFunc(manifest.Layers, func(layer v1.Descriptor) bool {
+				return strings.HasPrefix(string(layer.MediaType), bundleType)
+			}) {
+				continue
+			}
+		}
+		bundle, err := ociremote.Bundle(target, check.RegistryClientOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("reading bundle %s: %w", desc.Digest, err)
+		}
+		if bundle.GetDsseEnvelope() == nil {
+			continue
+		}
+		if _, err := cosign.VerifyNewBundle(ctx, check, policy, bundle); err != nil {
+			continue
+		}
+		payload, err := json.Marshal(bundle.GetDsseEnvelope())
+		if err != nil {
+			return nil, err
+		}
+		att, err := static.NewAttestation(payload)
+		if err != nil {
+			return nil, err
+		}
+		if err := check.ClaimVerifier(att, hash, check.Annotations); err == nil {
+			verified = append(verified, att)
+		}
+	}
+	return verified, nil
+}
+
+// Signatures returns an empty set for an absent .att tag. Copy each layer
+// before verification so a failed download cannot look like an untrusted key.
+func verifiedLegacyVEX(ctx context.Context, ref name.Digest, hash v1.Hash, check *cosign.CheckOpts) ([]oci.Signature, error) {
+	tag, err := ociremote.AttestationTag(ref, check.RegistryClientOpts...)
+	if err != nil {
+		return nil, err
+	}
+	signatures, err := ociremote.Signatures(tag, check.RegistryClientOpts...)
+	if err != nil {
+		return nil, err
+	}
+	layers, err := signatures.Get()
+	if err != nil {
+		return nil, err
+	}
+	var verified []oci.Signature
+	for i, layer := range layers {
+		att, err := static.Copy(layer)
+		if err != nil {
+			return nil, fmt.Errorf("reading layer %d: %w", i, err)
+		}
+		if _, err := cosign.VerifyBlobAttestation(ctx, att, hash, check); err == nil {
+			verified = append(verified, att)
+		}
+	}
+	return verified, nil
 }
 
 // readVEX only handles DSSE envelopes already verified by cosign.
@@ -203,8 +292,13 @@ func addVEXStatus(statuses map[string]cautils.VexStatus, id string, status vex.S
 		return errors.New("missing VEX vulnerability ID")
 	}
 	// Registry order is not a reliable indication of which assertion is newer.
-	if prev, ok := statuses[id]; ok && prev.Status != string(status) {
-		return fmt.Errorf("conflicting VEX statuses for %s", id)
+	if prev, ok := statuses[id]; ok {
+		if prev.Status != string(status) {
+			return fmt.Errorf("conflicting VEX statuses for %s", id)
+		}
+		if justification == "" {
+			return nil
+		}
 	}
 	statuses[id] = cautils.VexStatus{Status: string(status), Justification: justification}
 	return nil

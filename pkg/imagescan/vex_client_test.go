@@ -18,6 +18,8 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	v1mutate "github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/openvex/go-vex/pkg/vex"
@@ -34,7 +36,14 @@ func TestScanVerifiedVEX(t *testing.T) {
 	creds := RegistryCredentials{Username: "alice", Password: "test-only"}
 	handler, _, _ := newBasicAuthOCIRegistryHandler(t, creds.Username, creds.Password)
 	var rejectLegacy, rejectBundles atomic.Bool
+	var deniedBlob atomic.Value
+	var reads atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if path, _ := deniedBlob.Load().(string); path != "" && strings.HasSuffix(r.URL.Path, path) {
+			reads.Add(1)
+			http.Error(w, "unreadable layer", http.StatusForbidden)
+			return
+		}
 		if (rejectLegacy.Load() && strings.HasSuffix(r.URL.Path, ".att")) ||
 			(rejectBundles.Load() && strings.Contains(r.URL.Path, "/referrers/")) {
 			http.Error(w, "attestations unavailable", http.StatusForbidden)
@@ -62,7 +71,7 @@ func TestScanVerifiedVEX(t *testing.T) {
 	require.NoError(t, err)
 	key := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 
-	publish := func(subject string, sk *ecdsa.PrivateKey, bundle bool) {
+	publish := func(subject string, sk *ecdsa.PrivateKey, bundle bool) string {
 		t.Helper()
 		stmt := []byte(fmt.Sprintf(`{
         "_type":"https://in-toto.io/Statement/v1",
@@ -83,13 +92,14 @@ func TestScanVerifiedVEX(t *testing.T) {
 			raw := []byte(fmt.Sprintf(`{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json",
                 "verificationMaterial":{"publicKey":{"hint":""}},"dsseEnvelope":%s}`, envelope))
 			require.NoError(t, ociremote.WriteAttestationNewBundleFormat(tag.Context().Digest(digest.String()), raw, vex.TypeURI, ociremote.WithRemoteOptions(opts...)))
-			return
+			return fmt.Sprintf("/blobs/sha256:%x", sha256.Sum256(raw))
 		}
 		att, err := static.NewAttestation(envelope)
 		require.NoError(t, err)
 		si, err := mutate.AttachAttestationToImage(signed.Image(img), att)
 		require.NoError(t, err)
 		require.NoError(t, ociremote.WriteAttestations(tag.Context(), si, ociremote.WithRemoteOptions(opts...)))
+		return fmt.Sprintf("/blobs/sha256:%x", sha256.Sum256(envelope))
 	}
 	scan := func(key string) map[string]cautils.VexStatus {
 		t.Helper()
@@ -115,7 +125,7 @@ func TestScanVerifiedVEX(t *testing.T) {
 	publish(strings.Repeat("a", 64), signer, false)
 	checkRejected()
 	require.Empty(t, scan(key)) // Verification failure preserves the scan.
-	publish(digest.Hex, signer, false)
+	legacyBlob := publish(digest.Hex, signer, false)
 	got, err := client.GetVexStatuses(context.Background(), ref)
 	require.NoError(t, err)
 	want := map[string]cautils.VexStatus{"CVE-2026-0001": {Status: "not_affected", Justification: "component_not_present"}}
@@ -129,9 +139,27 @@ func TestScanVerifiedVEX(t *testing.T) {
 		require.Empty(t, got)
 	})
 
+	// An unrelated referrer is not a failed bundle lookup.
+	unrelated := v1mutate.Subject(img, v1.Descriptor{Digest: digest}).(v1.Image)
+	require.NoError(t, remote.Write(tag.Context().Tag("unrelated"), unrelated, opts...))
+	got, err = client.GetVexStatuses(t.Context(), ref)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	bundleBlob := publish(digest.Hex, signer, true)
+	for format, blob := range map[string]string{"bundle": bundleBlob, "legacy": legacyBlob} {
+		t.Run("unreadable "+format+" layer", func(t *testing.T) {
+			reads.Store(0)
+			deniedBlob.Store(blob)
+			defer deniedBlob.Store("")
+			got, err := client.GetVexStatuses(t.Context(), ref)
+			require.Positive(t, reads.Load())
+			require.Error(t, err)
+			require.Empty(t, got)
+		})
+	}
 	// Replace the valid legacy attestation so only the bundle can pass.
 	publish(strings.Repeat("a", 64), signer, false)
-	publish(digest.Hex, signer, true)
 	require.Equal(t, want, scan(key))
 	require.Empty(t, scan(""))
 	t.Run("legacy lookup fails with a valid bundle", func(t *testing.T) {
@@ -198,10 +226,11 @@ func TestVEXConflictCoverage(t *testing.T) {
 	})
 	t.Run("CSAF relationship and group flag", func(t *testing.T) {
 		doc := fmt.Sprintf(`{"document":{"category":"csaf_vex"},"product_tree":{
+			"full_product_names":[{"product_id":"also-app","product_identification_helper":{"purl":"pkg:oci/app@%[1]s"}}],
 			"relationships":[{"full_product_name":{"product_id":"app","product_identification_helper":{
-				"purl":"pkg:oci/app@%s","sbom_urls":["https://example.com/sbom"]}}}],
+				"purl":"pkg:oci/app@%[1]s","sbom_urls":["https://example.com/sbom"]}}}],
 			"product_groups":[{"group_id":"group","product_ids":["app","other"]}]},
-			"vulnerabilities":[{"cve":"CVE-1","product_status":{"known_not_affected":["app"]},
+			"vulnerabilities":[{"cve":"CVE-1","product_status":{"known_not_affected":["app","also-app"]},
 				"flags":[{"label":"unrelated","group_ids":["elsewhere"]},{"label":"component_not_present","group_ids":["group"]}]}]}`, digest)
 		got := map[string]cautils.VexStatus{}
 		require.NoError(t, readCSAF([]byte(doc), ref, got))
