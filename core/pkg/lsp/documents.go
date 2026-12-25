@@ -123,6 +123,17 @@ func (s *documentStore) savedWithDiskCheck(path, diskText string, diskOK bool) (
 	return d, true, true
 }
 
+func (s *documentStore) markDirty(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.docs[pathKey(path)]
+	if !ok {
+		return
+	}
+	d.dirty = true
+	s.docs[pathKey(path)] = d
+}
+
 func (s *documentStore) setExceptionsEncoding(path string, enc exceptionsEncoding, utf8BOM bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

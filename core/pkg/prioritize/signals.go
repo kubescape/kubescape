@@ -2,8 +2,11 @@ package prioritize
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/attackpath"
 	"github.com/kubescape/kubescape/v4/core/pkg/exposure"
@@ -147,13 +150,8 @@ func sensitiveRules(rules []rbacgraph.ScopedRule) (clusterWide, namespaced []str
 			if r.Namespace != "" && clusterScoped[s.resource] {
 				continue
 			}
-			if len(r.Rule.ResourceNames) > 0 && s.resource != "secrets" {
-				// A grant limited to named objects (e.g. one Deployment) is
-				// narrower than this signal means; named Secrets still count.
-				continue
-			}
 			for _, v := range s.verbs {
-				if !matches(r.Rule.Verbs, v) {
+				if !matches(r.Rule.Verbs, v) || !namesGrantSignal(r.Rule.ResourceNames, s.resource, v) {
 					continue
 				}
 				where := "in every namespace"
@@ -177,6 +175,42 @@ func sensitiveRules(rules []rbacgraph.ScopedRule) (clusterWide, namespaced []str
 	sort.Strings(clusterWide)
 	sort.Strings(namespaced)
 	return clusterWide, namespaced
+}
+
+// namesGrantSignal reports whether a rule's resourceNames still let it grant
+// verb on resource in the sense this signal counts. An empty list restricts
+// nothing. Otherwise the RBAC authorizer compares the list literally with the
+// request's name:
+//   - a top-level create, and an unfiltered list or watch, carry the empty
+//     name, so a rule listing "" grants them on every object, as if it had
+//     no restriction;
+//   - every other request names an object, and no object is named "", so a
+//     listed "" grants nothing there.
+//
+// A grant limited to real names (e.g. one Deployment) is narrower than this
+// signal means, so it does not count, except for Secrets: reading one named
+// Secret, directly or by a list filtered to its name, still counts, but only
+// for a name a Secret can have (a DNS subdomain, as the API server requires).
+// "*" is not a wildcard in resourceNames, and "*", "a/b" or "Upper" name no
+// Secret that can exist, so they grant nothing.
+func namesGrantSignal(names []string, resource, verb string) bool {
+	if len(names) == 0 {
+		return true
+	}
+	unnamed := (verb == "create" && !strings.Contains(resource, "/")) || verb == "list" || verb == "watch"
+	if unnamed && slices.Contains(names, "") {
+		return true
+	}
+	if resource != "secrets" {
+		return false
+	}
+	return slices.ContainsFunc(names, isSecretName)
+}
+
+// isSecretName reports whether a Secret can have this name. The API server
+// validates Secret names as DNS subdomains, so "", "*" and "a/b" all fail.
+func isSecretName(name string) bool {
+	return len(validation.IsDNS1123Subdomain(name)) == 0
 }
 
 func matches(values []string, want string) bool {

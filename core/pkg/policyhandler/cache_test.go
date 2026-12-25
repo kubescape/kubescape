@@ -182,3 +182,66 @@ func TestTimedCacheInvalidateReleasesPayload(t *testing.T) {
 		t.Fatal("expected invalidation to clear the payload and permit a subsequent cache hit")
 	}
 }
+
+func TestTimedCacheStopReleasesPayloadAndBlocksSubsequentSet(t *testing.T) {
+	cache := NewTimedCache[*int](time.Hour)
+	first, second := 1, 2
+	cache.Set(&first)
+	cache.Stop()
+
+	cache.mutex.RLock()
+	retainedAfterStop := cache.value != nil || cache.isSet
+	cache.mutex.RUnlock()
+	if retainedAfterStop {
+		t.Fatal("expected Stop() to clear the cached payload reference")
+	}
+
+	cache.Set(&second)
+	cache.mutex.RLock()
+	retainedAfterSet := cache.value != nil || cache.isSet
+	cache.mutex.RUnlock()
+	if retainedAfterSet {
+		t.Fatal("expected Set() after Stop() not to store or retain a payload")
+	}
+
+	val, ok := cache.Get()
+	if ok || val != nil {
+		t.Fatalf("expected Get() after Stop() to return zero value and false, got %v, %v", val, ok)
+	}
+}
+
+func TestTimedCacheGetReturnsZeroValueWhenExpiredOrNegativeTTL(t *testing.T) {
+	t.Run("expired entry returns zero value before background tick", func(t *testing.T) {
+		cache := NewTimedCache[*int](time.Hour)
+		t.Cleanup(cache.Stop)
+		v := 42
+		cache.Set(&v)
+
+		cache.mutex.Lock()
+		cache.expiration = time.Now().Add(-time.Second)
+		cache.mutex.Unlock()
+
+		got, ok := cache.Get()
+		if ok || got != nil {
+			t.Fatalf("expected expired Get() to return (nil, false), got (%v, %v)", got, ok)
+		}
+	})
+
+	t.Run("negative TTL does not store or return payload", func(t *testing.T) {
+		cache := NewTimedCache[*int](-time.Second)
+		t.Cleanup(cache.Stop)
+		v := 99
+		cache.Set(&v)
+
+		cache.mutex.RLock()
+		stored := cache.value != nil || cache.isSet
+		cache.mutex.RUnlock()
+		if stored {
+			t.Fatal("expected negative TTL cache not to store payload")
+		}
+		got, ok := cache.Get()
+		if ok || got != nil {
+			t.Fatalf("expected negative TTL Get() to return (nil, false), got (%v, %v)", got, ok)
+		}
+	})
+}

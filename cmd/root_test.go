@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -109,6 +110,30 @@ func TestRootCmd_PersistentPreRunE_LoggerError(t *testing.T) {
 	err := cmd.Execute()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "supported levels")
+}
+
+// TestPrioritizeInitializationErrorDoesNotPrintUsage verifies that an error
+// from the root command's setup, which runs before the command does, is not
+// followed by the prioritize usage text.
+func TestPrioritizeInitializationErrorDoesNotPrintUsage(t *testing.T) {
+	prevLoggerVal := rootInfo.Logger
+	prevLoggerName := rootInfo.LoggerName
+	t.Cleanup(func() {
+		rootInfo.Logger = prevLoggerVal
+		rootInfo.LoggerName = prevLoggerName
+	})
+
+	cmd := NewDefaultKubescapeCommand(context.Background(), "", "", "")
+	// SilenceUsage and SilenceErrors are left as the command sets them.
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"prioritize", "--logger", "invalid-level"})
+
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "supported levels")
+	assert.NotContains(t, out.String(), "Usage:")
 }
 
 // TestRootCmd_PersistentPreRunE_DiscoveryServerError verifies that PersistentPreRunE returns an error when an invalid server discovery URL is provided.

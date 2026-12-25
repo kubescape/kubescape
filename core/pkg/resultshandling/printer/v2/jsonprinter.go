@@ -278,6 +278,7 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 			resource := reporthandling.NewResourceIMetadata(obj)
 			source := reportedSource(opaSessionObj, result.ResourceID)
 			if _, ok := opaSessionObj.ResourceSource[result.ResourceID]; ok || source.RelativePath != "" {
+				source = reportSource(source)
 				resource.SetSource(&source)
 			}
 			s.separator(&firstResource)

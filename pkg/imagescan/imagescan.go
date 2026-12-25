@@ -1770,7 +1770,29 @@ func (c *ctxDistributionClient) Latest() (*distribution.LatestDocument, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("unable to download listing: unexpected HTTP status %d", resp.StatusCode)
 	}
-	return distribution.NewLatestFromReader(resp.Body)
+	const maxLatestListingBytes = 4 << 20 // 4 MiB
+	return distribution.NewLatestFromReader(&maxBytesReader{r: resp.Body, limit: maxLatestListingBytes})
+}
+
+type maxBytesReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func (m *maxBytesReader) Read(p []byte) (int, error) {
+	if m.read >= m.limit {
+		return 0, fmt.Errorf("response exceeds maximum allowed size of %d bytes", m.limit)
+	}
+	if int64(len(p)) > m.limit-m.read {
+		p = p[:m.limit-m.read+1]
+	}
+	n, err := m.r.Read(p)
+	m.read += int64(n)
+	if m.read > m.limit {
+		return 0, fmt.Errorf("response exceeds maximum allowed size of %d bytes", m.limit)
+	}
+	return n, err
 }
 
 func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*distribution.Archive, error) {

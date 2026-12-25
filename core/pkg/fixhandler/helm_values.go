@@ -2,9 +2,9 @@ package fixhandler
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -12,10 +12,12 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"text/template/parse"
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"gopkg.in/yaml.v3"
 
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -440,7 +442,6 @@ var (
 	templateValuesRefPattern    = regexp.MustCompile(`\.Values\.([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)`)
 	templateValuesMention       = regexp.MustCompile(`\.Values\b`)
 	templateIncludePattern      = regexp.MustCompile(`\b(?:include|template)\s+"([^"]+)"`)
-	templateDefinePattern       = regexp.MustCompile(`(?s)\{\{-?\s*define\s+"([^"]+)"\s*-?\}\}(.*?)\{\{-?\s*end\s*-?\}\}`)
 	templateCallPattern         = regexp.MustCompile(`\b(include|template|tpl)\b`)
 	templateIndexValuesPattern  = regexp.MustCompile(`index\s+\.Values(?:\s+"[^"]+")+`)
 	templateQuotedSegment       = regexp.MustCompile(`"([^"]+)"`)
@@ -464,93 +465,57 @@ type templateCheckState struct {
 	capabilities []string
 }
 
-// chartTemplateHelpers parses named template definitions from every template
-// file in the chart and in its unpacked dependency charts under charts/.
-// Helm shares named templates between a chart and all of its dependencies, so
-// a dependency's template can include its own helpers and the parent's. When
-// several files define the same name, the definition kept is the one Helm's
-// engine keeps: it parses templates from the deepest path to the shallowest
-// and, at equal depth, in reverse lexical order, and a later definition
-// replaces an earlier one. So the file with the fewest path separators wins,
-// and among those the lexically smallest path.
-func chartTemplateHelpers(chartPath string) map[string]string {
-	helpers := make(map[string]string)
-	root, err := os.OpenRoot(chartPath)
+// chartTemplateHelpers returns the body of every named template that a render
+// of the chart with values can include. Helm shares named templates between a
+// chart and all of its dependencies, so they are read from the same resolved
+// chart the renderer uses: a dependency that values disable defines nothing.
+// When several files define the same name, the one Helm's engine keeps is
+// returned: it parses templates from the deepest path to the shallowest and,
+// at equal depth, in reverse lexical order, and a later definition replaces an
+// earlier one unless it is empty.
+func chartTemplateHelpers(chartPath string, values map[string]any) (map[string]string, error) {
+	chart, err := cautils.NewHelmChart(chartPath)
 	if err != nil {
-		return helpers
+		return nil, err
 	}
-	defer root.Close()
-	definedIn := make(map[string]string)
-	_ = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
+	templates, err := chart.ParsedTemplates(values)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(templates))
+	for p := range templates {
+		paths = append(paths, p)
+	}
+	sort.Slice(paths, func(i, j int) bool {
+		di, dj := strings.Count(paths[i], "/"), strings.Count(paths[j], "/")
+		if di != dj {
+			return di > dj
 		}
-		inTemplates := isChartTemplatePath(path)
-		if d.IsDir() {
-			if path != "." && !inTemplates && !isChartsTreeDir(path) {
-				return fs.SkipDir
-			}
-			return nil
+		return paths[i] > paths[j]
+	})
+
+	helpers := make(map[string]string)
+	for _, p := range paths {
+		// Parse the file as the engine does, so a body ends at the end of its
+		// define and not at the end of an if inside it. The functions a
+		// template calls are not needed to find its definitions.
+		tree := parse.New(p)
+		tree.Mode = parse.SkipFuncCheck
+		defined := make(map[string]*parse.Tree)
+		if _, err := tree.Parse(templates[p], "", "", defined); err != nil {
+			return nil, fmt.Errorf("failed to parse Helm template %q: %w", p, err)
 		}
-		if !inTemplates {
-			return nil
-		}
-		raw, readErr := readRegularFileFromRoot(root, path, filepath.Join(chartPath, path))
-		if readErr != nil {
-			return nil
-		}
-		for _, match := range templateDefinePattern.FindAllStringSubmatch(string(raw), -1) {
-			name := match[1]
-			if prev, exists := definedIn[name]; exists && !helmDefinitionWins(path, prev) {
+		for name, definition := range defined {
+			if name == p {
 				continue
 			}
-			helpers[name], definedIn[name] = match[2], path
-		}
-		return nil
-	})
-	return helpers
-}
-
-// helmDefinitionWins reports whether a definition in template file a replaces
-// one in file b under Helm's parse order (see chartTemplateHelpers). Within
-// one file the first definition is kept, as before.
-func helmDefinitionWins(a, b string) bool {
-	if a == b {
-		return false
-	}
-	da, db := strings.Count(a, "/"), strings.Count(b, "/")
-	if da != db {
-		return da < db
-	}
-	return a < b
-}
-
-// isChartTemplatePath reports whether a slash-separated path inside a chart
-// lies in the templates/ directory of the chart or of one of its unpacked
-// dependencies (charts/<name>/templates, charts/<name>/charts/<name>/...).
-func isChartTemplatePath(path string) bool {
-	parts := strings.Split(path, "/")
-	for i := 0; i < len(parts); i += 2 {
-		if parts[i] == "templates" {
-			return true
-		}
-		if parts[i] != "charts" || i+1 >= len(parts) {
-			return false
+			if _, exists := helpers[name]; exists && parse.IsEmptyTree(definition.Root) {
+				continue
+			}
+			helpers[name] = definition.Root.String()
 		}
 	}
-	return false
-}
-
-// isChartsTreeDir reports whether a directory inside a chart is on the way to
-// a dependency's templates/: charts, charts/<name>, charts/<name>/charts, ...
-func isChartsTreeDir(path string) bool {
-	parts := strings.Split(path, "/")
-	for i, part := range parts {
-		if i%2 == 0 && part != "charts" {
-			return false
-		}
-	}
-	return true
+	return helpers, nil
 }
 
 func (st *templateCheckState) scanTemplate(label, raw string) {
@@ -597,7 +562,7 @@ func (st *templateCheckState) scanTemplate(label, raw string) {
 				st.capabilities = append(st.capabilities, strings.TrimSpace(action))
 				continue
 			}
-			if !st.helperValuesEstablished(body) {
+			if !st.helperValuesEstablished(body, map[string]bool{inc[1]: true}) {
 				st.indirect = append(st.indirect, strings.TrimSpace(action))
 			}
 		}
@@ -654,8 +619,10 @@ func (st *templateCheckState) valuesPathsInAction(action string) (paths []string
 
 // helperValuesEstablished reports whether every .Values read in a helper body
 // is a concrete path that the fix options or override establish, and whether
-// the body can be inspected completely.
-func (st *templateCheckState) helperValuesEstablished(body string) bool {
+// the body can be inspected completely. checked names the helpers already
+// inspected or being inspected: a helper may include itself under a condition,
+// and its reads are checked once, by the call that entered it first.
+func (st *templateCheckState) helperValuesEstablished(body string, checked map[string]bool) bool {
 	if templateCallPattern.MatchString(body) && !templateIncludePattern.MatchString(body) {
 		return false
 	}
@@ -676,8 +643,12 @@ func (st *templateCheckState) helperValuesEstablished(body string) bool {
 			}
 		}
 		for _, inc := range templateIncludePattern.FindAllStringSubmatch(action, -1) {
+			if checked[inc[1]] {
+				continue
+			}
+			checked[inc[1]] = true
 			helperBody, ok := st.helpers[inc[1]]
-			if !ok || !st.helperValuesEstablished(helperBody) {
+			if !ok || !st.helperValuesEstablished(helperBody, checked) {
 				return false
 			}
 		}
@@ -697,10 +668,15 @@ func verifyTemplateInputsEstablished(s HelmFixSuggestion, overridden map[string]
 	if s.TemplateFile == "" || s.ChartPath == "" {
 		return nil
 	}
+	root, err := os.OpenRoot(s.ChartPath)
+	if err != nil {
+		return fmt.Errorf("failed to open Helm chart %q to establish the scan-time inputs: %w", s.ChartPath, err)
+	}
+	defer root.Close()
 	// Name the template as it sits in the chart, so a dependency's template
 	// is not mistaken for a parent template with the same file name.
 	label := path.Join(s.ValuesScope, s.TemplateFile)
-	raw, err := os.ReadFile(suggestionTemplatePath(s))
+	raw, err := readRegularFileFromRoot(root, filepath.FromSlash(label), suggestionTemplatePath(s))
 	if err != nil {
 		return fmt.Errorf("failed to read Helm template %q to establish the scan-time inputs: %w", label, err)
 	}
@@ -708,11 +684,15 @@ func verifyTemplateInputsEstablished(s HelmFixSuggestion, overridden map[string]
 	if err != nil {
 		return fmt.Errorf("failed to read the Helm options supplied to fix: %w", err)
 	}
+	helpers, err := chartTemplateHelpers(s.ChartPath, supplied)
+	if err != nil {
+		return fmt.Errorf("failed to read the helpers of Helm chart %q to establish the scan-time inputs: %w", s.ChartPath, err)
+	}
 	st := &templateCheckState{
 		suggestion: s,
 		supplied:   supplied,
 		overridden: overridden,
-		helpers:    chartTemplateHelpers(s.ChartPath),
+		helpers:    helpers,
 		visited:    make(map[string]bool),
 		seenPaths:  make(map[string]bool),
 	}
@@ -783,10 +763,53 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 	if !ok {
 		return fmt.Errorf("scan report resource is not an object; cannot verify the chart render matches the scan")
 	}
+	obj, err = asReportedResource(obj)
+	if err != nil {
+		return err
+	}
 	if err := compareReportResource(reportObj, obj, "resource"); err != nil {
 		return fmt.Errorf("the chart rendered with the Helm options supplied to fix does not match the scan report (%w); pass the scan's Helm values flags (--values, --set, --set-string, --set-file, --release-name, --release-namespace) so the override is verified against the same render", err)
 	}
 	return nil
+}
+
+// reportRedactor cleans an object in place as the scan cleaned each resource
+// before writing it to the report. It lives in opaprocessor, which cannot be
+// imported here without a cycle, so the scan side installs it with
+// SetReportRedactor.
+var reportRedactor func(map[string]interface{})
+
+// SetReportRedactor installs the function the scan uses to clean a resource
+// before reporting it (opaprocessor.RedactForReport). verifyHelmRenderFidelity
+// applies it to the chart render, so the render is compared with the report as
+// the scan wrote it. Without it the raw render is compared.
+func SetReportRedactor(redact func(map[string]interface{})) {
+	reportRedactor = redact
+}
+
+// asReportedResource returns the rendered object as the scan would have
+// written it to the report. The scan cleans every resource before reporting it:
+// it rewrites pod containers through their Kubernetes types, so a container
+// without resources gains "resources": {}, a CPU limit of 0.5 becomes "500m",
+// an env var read from a Secret becomes a masked value and several envFrom
+// entries become one masked entry. The raw render has none of these, so
+// comparing it as it is reports a mismatch for nearly every chart. The object
+// is then put through JSON, as the report was, so both sides hold the same Go
+// types.
+func asReportedResource(obj map[string]interface{}) (map[string]interface{}, error) {
+	if reportRedactor == nil {
+		return obj, nil
+	}
+	reportRedactor(obj)
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
+	}
+	var reported map[string]interface{}
+	if err := json.Unmarshal(raw, &reported); err != nil {
+		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
+	}
+	return reported, nil
 }
 
 // compareReportResource checks that every value the report recorded appears
@@ -853,6 +876,11 @@ func compareReportResource(reportVal, renderedVal interface{}, path string) erro
 	}
 }
 
+// errAmbiguousRenderedResource is returned by findRenderedResource when more
+// than one rendered resource has the suggestion's identity, for example two
+// resources with generateName and no name in the same namespace.
+var errAmbiguousRenderedResource = errors.New("ambiguous match")
+
 // findRenderedResource locates the rendered resource a suggestion describes by
 // group, version, kind, name and namespace.
 func findRenderedResource(sourceToWorkloads map[string][]workloadinterface.IMetadata, s HelmFixSuggestion) (map[string]interface{}, error) {
@@ -888,7 +916,7 @@ func findRenderedResource(sourceToWorkloads map[string][]workloadinterface.IMeta
 		return nil, fmt.Errorf("resource %s/%s %s/%s not found in rendered chart", targetGroup, targetVersion, targetKind, targetName)
 	}
 	if len(matches) > 1 {
-		return nil, fmt.Errorf("ambiguous match: found %d resources matching %s/%s %s/%s in rendered chart", len(matches), targetGroup, targetVersion, targetKind, targetName)
+		return nil, fmt.Errorf("%w: found %d resources matching %s/%s %s/%s in rendered chart", errAmbiguousRenderedResource, len(matches), targetGroup, targetVersion, targetKind, targetName)
 	}
 	return matches[0], nil
 }
@@ -991,6 +1019,50 @@ type pendingHelmValue struct {
 	valuesPath string
 }
 
+// warnUnverifiedHelmValues names every correlated key that is not in the file,
+// and every key that is in it for another resource but could not be checked on
+// this one. The file and the exit code do not show either.
+func warnUnverifiedHelmValues(correlated []pendingHelmValue, ambiguous map[*reporthandling.Resource]error, verified map[string]string, path string) {
+	warned := make(map[string]bool)
+	for _, p := range correlated {
+		_, written := verified[p.valuesPath]
+		err := ambiguous[p.suggestion.Resource]
+		name := helmSuggestionResourceName(p.suggestion)
+		var msg string
+		switch {
+		case written && err == nil:
+			continue
+		case written:
+			msg = fmt.Sprintf(".Values.%s is in %q for another resource, but was not checked on %s: %v", p.valuesPath, path, name, err)
+		case err != nil:
+			msg = fmt.Sprintf("leaving .Values.%s of %s out of %q: %v", p.valuesPath, name, path, err)
+		default:
+			msg = fmt.Sprintf("leaving .Values.%s of %s out of %q: the chart did not render the expected fix with it", p.valuesPath, name, path)
+		}
+		if !warned[msg] {
+			warned[msg] = true
+			logger.L().Warning(msg)
+		}
+	}
+}
+
+// verifyPendingTemplates checks each template that rendered a pending
+// suggestion once (see verifyTemplateInputsEstablished).
+func verifyPendingTemplates(pending []pendingHelmValue, overridden map[string]bool) error {
+	checked := make(map[string]bool)
+	for _, p := range pending {
+		key := suggestionTemplatePath(p.suggestion)
+		if checked[key] {
+			continue
+		}
+		if err := verifyTemplateInputsEstablished(p.suggestion, overridden); err != nil {
+			return err
+		}
+		checked[key] = true
+	}
+	return nil
+}
+
 // WriteHelmValuesFile writes the correlated .Values edits from every Helm
 // suggestion into path as one YAML snippet, so a user who opted in with
 // --output-helm-values gets a file to review instead of copying the printed
@@ -1003,7 +1075,10 @@ type pendingHelmValue struct {
 // and its dependencies share one file: it is passed to the parent release,
 // which hands each dependency the values under its key. A conflict inside one
 // suggestion or between suggestions refuses the whole file rather than picking
-// a winner silently. An existing destination is replaced only when overwrite
+// a winner silently. A resource that matches more than one rendered resource
+// (two with generateName and no name, for example) is left out with a warning,
+// and the file is refused only when no other resource is left. An existing
+// destination is replaced only when overwrite
 // (--no-confirm) is set.
 func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite bool) error {
 	if strings.TrimSpace(path) == "" {
@@ -1048,18 +1123,43 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 	}
 
 	// Establish that the options supplied to fix reproduce the scan's render
-	// before verifying any override against it.
+	// before verifying any override against it. A resource that matches more
+	// than one rendered resource cannot be verified, so its keys are left out
+	// and the other resources are still checked and written.
 	checkedFidelity := make(map[*reporthandling.Resource]bool)
+	ambiguous := make(map[*reporthandling.Resource]error)
 	for _, p := range pending {
-		if p.suggestion.Resource != nil && checkedFidelity[p.suggestion.Resource] {
+		if p.suggestion.Resource != nil && (checkedFidelity[p.suggestion.Resource] || ambiguous[p.suggestion.Resource] != nil) {
 			continue
 		}
 		if err := verifyHelmRenderFidelity(p.suggestion); err != nil {
-			return err
+			if p.suggestion.Resource == nil || !errors.Is(err, errAmbiguousRenderedResource) {
+				return err
+			}
+			ambiguous[p.suggestion.Resource] = err
+			continue
 		}
 		if p.suggestion.Resource != nil {
 			checkedFidelity[p.suggestion.Resource] = true
 		}
+	}
+	correlated := pending
+	if len(ambiguous) > 0 {
+		kept := pending[:0:0]
+		var firstErr error
+		for _, p := range pending {
+			if err := ambiguous[p.suggestion.Resource]; err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			kept = append(kept, p)
+		}
+		if len(kept) == 0 {
+			return fmt.Errorf("no correlated Helm values to write to %q: %w", path, firstErr)
+		}
+		pending = kept
 	}
 
 	// Refuse when a template branch reads values not set by the override or
@@ -1069,16 +1169,8 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 	for _, p := range pending {
 		overridden[p.valuesPath] = true
 	}
-	checkedTemplate := make(map[string]bool)
-	for _, p := range pending {
-		key := suggestionTemplatePath(p.suggestion)
-		if checkedTemplate[key] {
-			continue
-		}
-		if err := verifyTemplateInputsEstablished(p.suggestion, overridden); err != nil {
-			return err
-		}
-		checkedTemplate[key] = true
+	if err := verifyPendingTemplates(pending, overridden); err != nil {
+		return err
 	}
 
 	// Re-render each key alone with the Helm options plus the override, and
@@ -1130,6 +1222,23 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 	if len(verified) == 0 {
 		return fmt.Errorf("no correlated Helm values to write to %q: the keys did not verify together, so nothing was written", path)
 	}
+
+	// A key that was dropped is not in the file, so it no longer establishes
+	// the branches that read it. Check the templates of the remaining keys
+	// again, against those keys only.
+	if len(verified) < len(overridden) {
+		retained := pending[:0:0]
+		final := make(map[string]bool, len(verified))
+		for _, p := range pending {
+			if _, ok := verified[p.valuesPath]; ok {
+				retained = append(retained, p)
+				final[p.valuesPath] = true
+			}
+		}
+		if err := verifyPendingTemplates(retained, final); err != nil {
+			return err
+		}
+	}
 	byPath = verified
 
 	// Deterministic order: sorting by values path keeps the file stable
@@ -1177,7 +1286,28 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 	if err := writeFileReplacing(path, content+"\n"); err != nil {
 		return fmt.Errorf("failed to write Helm values file %q: %w", path, err)
 	}
+	warnUnverifiedHelmValues(correlated, ambiguous, verified, path)
 	return nil
+}
+
+// helmSuggestionResourceName names a suggestion's resource as Kind/name, or
+// Kind with generateName prefix when it has no name, and adds its namespace.
+func helmSuggestionResourceName(s HelmFixSuggestion) string {
+	if s.Resource == nil {
+		return s.TemplateFile
+	}
+	name := s.Resource.GetKind() + "/" + s.Resource.GetName()
+	if s.Resource.GetName() == "" {
+		if metadata, ok := s.Resource.GetObject()["metadata"].(map[string]interface{}); ok {
+			if generateName, ok := metadata["generateName"].(string); ok && generateName != "" {
+				name = fmt.Sprintf("%s with generateName %q", s.Resource.GetKind(), generateName)
+			}
+		}
+	}
+	if ns := s.Resource.GetNamespace(); ns != "" {
+		name += " in namespace " + ns
+	}
+	return name
 }
 
 // writeFileReplacing writes data to path by writing a sibling temporary file

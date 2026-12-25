@@ -316,47 +316,115 @@ func TestWriteHelmValuesFile_RefusesAScopeOutsideTheChartsTree(t *testing.T) {
 	}
 }
 
-func TestChartTemplateHelpers_IncludesDependencyHelpers(t *testing.T) {
+// workerWithHelperBranch is a chart whose worker template branches on the
+// helper called name, which files must define.
+func workerWithHelperBranch(t *testing.T, name string, files map[string]string) HelmFixSuggestion {
+	t.Helper()
 	chart := t.TempDir()
 	writeChartFiles(t, chart, map[string]string{
-		"templates/_helpers.tpl":                          `{{- define "shop.name" -}}shop{{- end -}}`,
-		"charts/worker/templates/_helpers.tpl":            `{{- define "worker.name" -}}worker{{- end -}}`,
-		"charts/worker/charts/cache/templates/_cache.tpl": `{{- define "cache.name" -}}cache{{- end -}}`,
-		"charts/worker/templates/sub/_more.tpl":           `{{- define "worker.more" -}}more{{- end -}}`,
+		"Chart.yaml":                          parentChartYAML,
+		"values.yaml":                         "worker:\n  securityContext:\n    privileged: true\n",
+		"charts/worker/Chart.yaml":            workerChartYAML,
+		"charts/worker/values.yaml":           "securityContext:\n  privileged: false\n",
+		"charts/worker/templates/worker.yaml": privilegedDeployment("worker", "{{- if include \""+name+"\" . }}\n      hostPID: true\n{{- end }}\n"),
 	})
-	helpers := chartTemplateHelpers(chart)
-	assert.Equal(t, "shop", helpers["shop.name"])
-	assert.Equal(t, "worker", helpers["worker.name"])
-	assert.Equal(t, "cache", helpers["cache.name"])
-	assert.Equal(t, "more", helpers["worker.more"])
+	writeChartFiles(t, chart, files)
+	return privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
 }
 
-// Helm parses templates from the deepest path to the shallowest, and at equal
-// depth in reverse lexical order; a later definition replaces an earlier one.
-func TestChartTemplateHelpers_KeepsTheDefinitionHelmKeeps(t *testing.T) {
-	chart := t.TempDir()
-	writeChartFiles(t, chart, map[string]string{
-		"templates/_helpers.tpl":               `{{- define "common.labels" -}}parent{{- end -}}{{- define "common.tie" -}}parent-b{{- end -}}`,
-		"templates/_a.tpl":                     `{{- define "common.tie" -}}parent-a{{- end -}}`,
-		"templates/sub/_deeper.tpl":            `{{- define "common.labels" -}}parent-deeper{{- end -}}`,
-		"charts/worker/templates/_helpers.tpl": `{{- define "common.labels" -}}worker{{- end -}}{{- define "dep.tie" -}}worker{{- end -}}`,
-		"charts/api/templates/_helpers.tpl":    `{{- define "dep.tie" -}}api{{- end -}}`,
-	})
-	helpers := chartTemplateHelpers(chart)
-	assert.Equal(t, "parent", helpers["common.labels"], "the shallowest file wins")
-	assert.Equal(t, "parent-a", helpers["common.tie"], "at equal depth the lexically smallest path wins")
-	assert.Equal(t, "api", helpers["dep.tie"], "the same rule applies between dependencies")
+func requireRefused(t *testing.T, suggestions []HelmFixSuggestion, want string) {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	require.ErrorContains(t, WriteHelmValuesFile(suggestions, out, false), want)
+	_, statErr := os.Stat(out)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
 }
 
-func TestChartTemplateHelpers_OnlyReadsTemplateDirectories(t *testing.T) {
-	chart := t.TempDir()
-	writeChartFiles(t, chart, map[string]string{
-		"files/_x.tpl":                    `{{- define "x" -}}files{{- end -}}`,
-		"ci/_x.tpl":                       `{{- define "ci" -}}ci{{- end -}}`,
-		"charts/worker/files/_y.tpl":      `{{- define "y" -}}files{{- end -}}`,
-		"charts/worker/templates/_ok.tpl": `{{- define "ok" -}}ok{{- end -}}`,
-		"charts/worker/charts/_stray.tpl": `{{- define "stray" -}}stray{{- end -}}`,
-		"charts/_stray.tpl":               `{{- define "stray2" -}}stray{{- end -}}`,
+// Helm removes a disabled dependency before it renders, so the helper the
+// worker runs is its own, whatever the disabled api chart defines.
+func TestWriteHelmValuesFile_IgnoresHelpersOfADisabledDependency(t *testing.T) {
+	const (
+		chartYAML = "apiVersion: v2\nname: shop\nversion: 0.1.0\ndependencies:\n  - name: api\n    version: 0.1.0\n    condition: api.enabled\n  - name: worker\n    version: 0.1.0\n"
+		constant  = `{{- define "shared.flag" -}}{{- end -}}`
+		branching = `{{- define "shared.flag" -}}{{- if .Values.debug -}}true{{- end -}}{{- end -}}`
+	)
+	files := func(api, worker string) map[string]string {
+		return map[string]string{
+			"Chart.yaml":                          chartYAML,
+			"values.yaml":                         "api:\n  enabled: false\nworker:\n  securityContext:\n    privileged: true\n",
+			"charts/api/Chart.yaml":               "apiVersion: v2\nname: api\nversion: 0.1.0\n",
+			"charts/api/templates/_shared.tpl":    api,
+			"charts/worker/templates/_shared.tpl": worker,
+		}
+	}
+	t.Run("the enabled helper branches", func(t *testing.T) {
+		requireRefused(t, []HelmFixSuggestion{workerWithHelperBranch(t, "shared.flag", files(constant, branching))}, "indirect lookup or helper call")
 	})
-	assert.Equal(t, map[string]string{"ok": "ok"}, chartTemplateHelpers(chart))
+	t.Run("only the disabled helper branches", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "values.yaml")
+		require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{workerWithHelperBranch(t, "shared.flag", files(branching, constant))}, out, false))
+	})
+}
+
+// A helper body goes on after an if inside it ends.
+func TestWriteHelmValuesFile_InspectsAHelperPastANestedEnd(t *testing.T) {
+	worker := workerWithHelperBranch(t, "worker.hostPID", map[string]string{
+		"charts/worker/templates/_helpers.tpl": `{{- define "worker.hostPID" -}}{{- if .Values.enabled }}true{{- end }}{{- if .Values.debug }}true{{- end }}{{- end -}}`,
+	})
+	worker.HelmValueOptions.Values = []string{"worker.enabled=false"}
+	requireRefused(t, []HelmFixSuggestion{worker}, "indirect lookup or helper call")
+
+	worker.HelmValueOptions.Values = []string{"worker.enabled=false", "worker.debug=false"}
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker}, filepath.Join(t.TempDir(), "values.yaml"), false))
+}
+
+// A helper may include itself, or another that includes it, under a condition
+// that ends the recursion.
+func TestWriteHelmValuesFile_RecursiveHelper(t *testing.T) {
+	for name, helper := range map[string]string{
+		"itself":      `{{- define "worker.h" -}}{{- if .Values.debug }}{{ include "worker.h" . }}{{- end }}{{- end -}}`,
+		"another one": `{{- define "worker.h" -}}{{ include "worker.g" . }}{{- end -}}{{- define "worker.g" -}}{{- if .Values.debug }}{{ include "worker.h" . }}{{- end }}{{- end -}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			worker := workerWithHelperBranch(t, "worker.h", map[string]string{"charts/worker/templates/_helpers.tpl": helper})
+			requireRefused(t, []HelmFixSuggestion{worker}, "indirect lookup or helper call")
+
+			worker.HelmValueOptions.Values = []string{"worker.debug=false"}
+			require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker}, filepath.Join(t.TempDir(), "values.yaml"), false))
+		})
+	}
+}
+
+// The worker's key fixes nothing, so it is dropped, and the file does not set
+// the value the parent template branches on.
+func TestWriteHelmValuesFile_RefusesABranchOnADroppedKey(t *testing.T) {
+	chart := umbrellaChart(t)
+	writeChartFiles(t, chart, map[string]string{
+		"templates/web.yaml": privilegedDeployment("web", "{{- if .Values.worker.securityContext.privileged }}\n      hostPID: true\n{{- end }}\n"),
+		"charts/worker/templates/worker.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx
+          securityContext:
+            privileged: true
+`,
+	})
+	web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+	requireRefused(t, []HelmFixSuggestion{web, worker}, ".Values.worker.securityContext.privileged")
+
+	// The option states the scan's value, so the branch is established.
+	web.HelmValueOptions.Values = []string{"worker.securityContext.privileged=true"}
+	worker.HelmValueOptions = web.HelmValueOptions
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{web, worker}, out, false))
+	assert.Equal(t, map[string]interface{}{
+		"securityContext": map[string]interface{}{"privileged": false},
+	}, readValuesFile(t, out))
 }

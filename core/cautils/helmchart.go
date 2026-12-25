@@ -15,12 +15,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/helmprovenance"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"gopkg.in/yaml.v3"
 	helmchart "helm.sh/helm/v3/pkg/chart"
@@ -231,6 +231,49 @@ func (hc *HelmChart) GetDefaultValues() map[string]any {
 	return hc.chart.Values
 }
 
+// resolveDependencies returns the chart as Helm renders it with values. Like
+// helm template, it resolves the dependencies against the values before
+// rendering: drop subcharts that a condition or tag disables, render each
+// alias as its own subchart reading the values under its alias, and apply
+// import-values. Helm does this by editing the chart, so edit a copy:
+// ownsUnpackedDependency and Provenance need hc.chart to keep matching
+// the charts/ tree on disk.
+func (hc *HelmChart) resolveDependencies(values map[string]any) (*helmchart.Chart, error) {
+	chart := copyChartTree(hc.chart)
+	if err := helmchartutil.ProcessDependenciesWithMerge(chart, values); err != nil {
+		return nil, err
+	}
+	return chart, nil
+}
+
+// ParsedTemplates returns the source of every template Helm parses when it
+// renders the chart with values, keyed by its engine path
+// ("<chart>/charts/<dependency>/templates/x.yaml"). Templates of a dependency
+// that the values disable are left out, and so are those of a library chart
+// that are not partials.
+func (hc *HelmChart) ParsedTemplates(values map[string]any) (map[string]string, error) {
+	chart, err := hc.resolveDependencies(values)
+	if err != nil {
+		return nil, err
+	}
+	templates := make(map[string]string)
+	collectParsedTemplates(chart, templates)
+	return templates, nil
+}
+
+func collectParsedTemplates(chart *helmchart.Chart, out map[string]string) {
+	library := chart.Metadata != nil && strings.EqualFold(chart.Metadata.Type, "library")
+	for _, template := range chart.Templates {
+		if template == nil || library && !strings.HasPrefix(posixpath.Base(template.Name), "_") {
+			continue
+		}
+		out[posixpath.Join(chart.ChartFullPath(), template.Name)] = string(template.Data)
+	}
+	for _, dependency := range chart.Dependencies() {
+		collectParsedTemplates(dependency, out)
+	}
+}
+
 // Provenance returns per-template Helm provenance keyed by the same absolute
 // source path that GetWorkloads* uses for workloads, so callers can join the
 // two maps directly. Keys for templates that produced no workloads (e.g.
@@ -291,14 +334,8 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 	if !releaseOpts.IsInstall && !releaseOpts.IsUpgrade {
 		releaseOpts.IsInstall = true
 	}
-	// Like helm template, resolve the dependencies against the values before
-	// rendering: drop subcharts that a condition or tag disables, render each
-	// alias as its own subchart reading the values under its alias, and apply
-	// import-values. Helm does this by editing the chart, so edit a copy:
-	// ownsUnpackedDependency and Provenance need hc.chart to keep matching
-	// the charts/ tree on disk.
-	chart := copyChartTree(hc.chart)
-	if err := helmchartutil.ProcessDependenciesWithMerge(chart, values); err != nil {
+	chart, err := hc.resolveDependencies(values)
+	if err != nil {
 		return nil, []error{err}
 	}
 	vals, err := helmchartutil.ToRenderValues(chart, values, releaseOpts, caps)
@@ -549,46 +586,6 @@ var (
 	ErrHelmTemplateTooLarge = errors.New("helm template file exceeds maximum size limit")
 )
 
-// openHelmTemplateFile opens path for reading and rejects anything but a regular file.
-// A pre-open stat check prevents opening device nodes (e.g. tape or character devices).
-// O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
-// validation ensures a path swapped after stat cannot slip past.
-func openHelmTemplateFile(path string) (*os.File, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, os.ErrNotExist
-	}
-	cleaned := filepath.Clean(path)
-	statInfo, err := os.Stat(cleaned)
-	if err != nil {
-		return nil, err
-	}
-	if statInfo.IsDir() {
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrHelmTemplateNotRegular)
-	}
-	if !statInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %q", ErrHelmTemplateNotRegular, path)
-	}
-
-	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, err
-	}
-	if info.IsDir() {
-		file.Close()
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrHelmTemplateNotRegular)
-	}
-	if !info.Mode().IsRegular() {
-		file.Close()
-		return nil, fmt.Errorf("%w: %q", ErrHelmTemplateNotRegular, path)
-	}
-	return file, nil
-}
-
 type countingReader struct {
 	r io.Reader
 	n int64
@@ -642,22 +639,7 @@ func (b *boundedArchiveStreamReader) Read(p []byte) (int, error) {
 }
 
 func openBoundedHelmFile(path string) (*os.File, int64, error) {
-	file, err := openHelmTemplateFile(path)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	limit := getMaxFileSize()
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, 0, err
-	}
-	if info.Size() > limit {
-		file.Close()
-		return nil, 0, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrHelmTemplateTooLarge, path, limit)
-	}
-	return file, limit, nil
+	return filesizelimit.OpenBoundedFile(path, ErrHelmTemplateNotRegular, ErrHelmTemplateTooLarge)
 }
 
 func validateHelmRegularFile(path string) error {
@@ -672,20 +654,7 @@ func validateHelmRegularFile(path string) error {
 // getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
 // DefaultMaxFileSize) so that reading remains bounded.
 func readHelmTemplateFile(path string) ([]byte, error) {
-	file, limit, err := openBoundedHelmFile(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrHelmTemplateTooLarge, path, limit)
-	}
-	return data, nil
+	return filesizelimit.ReadBoundedFile(path, ErrHelmTemplateNotRegular, ErrHelmTemplateTooLarge)
 }
 
 var helmDrivePathPattern = regexp.MustCompile(`^[a-zA-Z]:/`)

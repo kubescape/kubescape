@@ -355,6 +355,54 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 		{"redis-cli -a " + fake + " ping", "redis-cli -a XXXXXX ping"},
 		{"curl -u admin:" + fake + " http://x", "curl -u admin:XXXXXX http://x"},
 		{"curl --user=admin:" + fake + " http://x", "curl --user=admin:XXXXXX http://x"},
+		{"curl -H'Authorization: Bearer " + fake + "' http://x", "curl -HAuthorization: XXXXXX http://x"},
+		{"curl -sH'Authorization: Bearer " + fake + "' http://x", "curl -sHAuthorization: XXXXXX http://x"},
+		{"curl -H'Cookie: a=" + fake + "' http://x", "curl -HCookie: XXXXXX http://x"},
+		{"curl -x admin:" + fake + "@host:8080 http://x", "curl -x admin:XXXXXX@host:8080 http://x"},
+		{"curl -xadmin:" + fake + "@host:8080 http://x", "curl -xadmin:XXXXXX@host:8080 http://x"},
+		{"curl -sx admin:" + fake + "@host:8080 http://x", "curl -sx admin:XXXXXX@host:8080 http://x"},
+		{"curl --proxy admin:" + fake + "@host:8080 http://x", "curl --proxy admin:XXXXXX@host:8080 http://x"},
+		{"curl --proxy=admin:" + fake + "@host:8080 http://x", "curl --proxy=admin:XXXXXX@host:8080 http://x"},
+		{"curl --preproxy admin:" + fake + "@host:8080 http://x", "curl --preproxy admin:XXXXXX@host:8080 http://x"},
+		{"curl --proxy1.0 admin:" + fake + "@host:8080 http://x", "curl --proxy1.0 admin:XXXXXX@host:8080 http://x"},
+		{"curl --socks4 admin:" + fake + "@host:8080 http://x", "curl --socks4 admin:XXXXXX@host:8080 http://x"},
+		{"curl --socks4a admin:" + fake + "@host:8080 http://x", "curl --socks4a admin:XXXXXX@host:8080 http://x"},
+		{"curl --socks5 admin:" + fake + "@host:8080 http://x", "curl --socks5 admin:XXXXXX@host:8080 http://x"},
+		{"curl --socks5-hostname admin:" + fake + "@host:8080 http://x", "curl --socks5-hostname admin:XXXXXX@host:8080 http://x"},
+		{"curl -x admin:p@" + fake + "@host http://x", "curl -x admin:XXXXXX@host http://x"},
+		{"curl -x admin@host:8080 http://x", "curl -x admin@host:8080 http://x"},
+		{"curl -x host:8080 http://x", "curl -x host:8080 http://x"},
+		{"curl -sH 'Accept: text/plain' http://x", "curl -sH 'Accept: text/plain' http://x"},
+		{"curl -H'Accept: text/plain' http://x", "curl -H'Accept: text/plain' http://x"},
+		{"kubectl exec -c curl pod -- mysql -x -p" + fake, "kubectl exec -c curl pod -- mysql -x -pXXXXXX"},
+		{"curl -su admin:" + fake + " http://x", "curl -su admin:XXXXXX http://x"},
+		{"curl -sSu admin:" + fake + " http://x", "curl -sSu admin:XXXXXX http://x"},
+		{"curl -fsSLu admin:" + fake + " http://x", "curl -fsSLu admin:XXXXXX http://x"},
+		{"curl -ku admin:" + fake + " http://x", "curl -ku admin:XXXXXX http://x"},
+		{"curl -suadmin:" + fake + " http://x", "curl -suadmin:XXXXXX http://x"},
+		{"curl -U admin:" + fake + " http://x", "curl -U admin:XXXXXX http://x"},
+		{"curl -sU admin:" + fake + " http://x", "curl -sU admin:XXXXXX http://x"},
+		{"curl -Uadmin:" + fake + " http://x", "curl -Uadmin:XXXXXX http://x"},
+		{"curl --proxy-user admin:" + fake + " http://x", "curl --proxy-user admin:XXXXXX http://x"},
+		{"curl --proxy-user=admin:" + fake + " http://x", "curl --proxy-user=admin:XXXXXX http://x"},
+		{"curl -E cert.pem:" + fake + " http://x", "curl -E cert.pem:XXXXXX http://x"},
+		{"curl -sE cert.pem:" + fake + " http://x", "curl -sE cert.pem:XXXXXX http://x"},
+		{"curl -Ecert.pem:" + fake + " http://x", "curl -Ecert.pem:XXXXXX http://x"},
+		{"curl -sEcert.pem:" + fake + " http://x", "curl -sEcert.pem:XXXXXX http://x"},
+		{"curl --cert cert.pem:" + fake + " http://x", "curl --cert cert.pem:XXXXXX http://x"},
+		{"curl --cert=cert.pem:" + fake + " http://x", "curl --cert=cert.pem:XXXXXX http://x"},
+		{"curl --proxy-cert cert.pem:" + fake + " http://x", "curl --proxy-cert cert.pem:XXXXXX http://x"},
+		{"curl -sb session=" + fake + " http://x", "curl -sb XXXXXX http://x"},
+		{"curl -sbsession=" + fake + " http://x", "curl -sbXXXXXX http://x"},
+		{"curl -bsession=" + fake + " http://x", "curl -bXXXXXX http://x"},
+		{"curl -kfsb session=" + fake + " http://x", "curl -kfsb XXXXXX http://x"},
+		{"curl -so out.txt http://x", "curl -so out.txt http://x"},
+		{"curl -sb cookies.txt http://x", "curl -sb cookies.txt http://x"},
+		{"curl -sE cert.pem http://x", "curl -sE cert.pem http://x"},
+		{"curl -oUreport:v2 http://x", "curl -oUreport:v2 http://x"},
+		{"curl -s -X POST http://x", "curl -s -X POST http://x"},
+		{"rsync -sU a:b host", "rsync -sU a:b host"},
+		{"curl -su -alice:" + fake + " http://x", "curl -su -alice:XXXXXX http://x"},
 		{"--pass=" + fake, "--pass=XXXXXX"},
 		{"--pwd=" + fake, "--pwd=XXXXXX"},
 		{"--passphrase=" + fake, "--passphrase=XXXXXX"},
@@ -520,6 +568,9 @@ func TestRedactArg_ClientEdgeCases(t *testing.T) {
 		{"sudo -u curl app -u 'run --password " + fake + "'", "sudo -u curl app -u 'run --password XXXXXX'"},
 		{"curl -u 'run --password " + fake + ":x' http://x", "curl -u 'run --password XXXXXX:XXXXXX' http://x"},
 		{"mysql -u root curl -p" + fake, "mysql -u root curl -pXXXXXX"},
+		{"kubectl exec -c curl pod -- mysql -NsE -p" + fake, "kubectl exec -c curl pod -- mysql -NsE -pXXXXXX"},
+		{"kubectl exec -c curl pod -- mysql -E -p" + fake, "kubectl exec -c curl pod -- mysql -E -pXXXXXX"},
+		{"kubectl exec -c curl pod -- mysql -U -p" + fake, "kubectl exec -c curl pod -- mysql -U -pXXXXXX"},
 		{"sudo -u curl app -u --password=" + fake, "sudo -u curl app -u --password=XXXXXX"},
 		{"sudo -u curl app -upstream-password=" + fake, "sudo -u curl app -upstream-password=XXXXXX"},
 		{"curl -u foo=bar:" + fake + " http://x", "curl -u foo=bar:XXXXXX http://x"},
@@ -575,6 +626,7 @@ func TestRedactCommandLine_ClientEdgeCases(t *testing.T) {
 		{[]string{"mysql", "-pdb-pass", "app"}, []string{"mysql", "-pXXXXXX", "app"}},
 		{[]string{"sudo", "mysql", "-pdb-pass", "app"}, []string{"sudo", "mysql", "-pXXXXXX", "app"}},
 		{[]string{"curl", "-u", "-alice:" + fake, "http://x"}, []string{"curl", "-u", "-alice:XXXXXX", "http://x"}},
+		{[]string{"curl", "-u", "-bob:" + fake + "https://u:pw@host"}, []string{"curl", "-u", "-bob:XXXXXX"}},
 		{[]string{"redis-cli", "-a", "-" + fake, "ping"}, []string{"redis-cli", "-a", "XXXXXX", "ping"}},
 		{[]string{"sudo", "-u", "mysql", "curl", "-u", "admin:" + fake, "http://x"}, []string{"sudo", "-u", "mysql", "curl", "-u", "admin:XXXXXX", "http://x"}},
 		{[]string{"sudo", "-u", "curl", "mysql", "-p" + fake, "app"}, []string{"sudo", "-u", "curl", "mysql", "-pXXXXXX", "app"}},
@@ -789,6 +841,118 @@ func TestRedactCommandLine_NestedScriptSubstitutionsBoundedWork(t *testing.T) {
 	})
 }
 
+func TestRedactionLimitsFailClosed(t *testing.T) {
+	wrap := func(inner string, depth int) string {
+		s := inner
+		for range depth {
+			s = "echo -c $(" + s + ")"
+		}
+		return s
+	}
+
+	t.Run("deeply nested script is masked", func(t *testing.T) {
+		script := wrap("app --password $(printf "+fake+")", maxRedactionDepth+20)
+		argv := []string{"sh", "-c", script}
+		start := time.Now()
+		redactCommandLine(argv)
+		elapsed := time.Since(start)
+		assert.Equal(t, redactedValue, argv[2])
+		assert.NotContains(t, argv[2], fake)
+		assert.Less(t, elapsed, 2*time.Second)
+
+		assert.Equal(t, redactedValue, redactArg(script))
+		assert.Equal(t, redactedValue, redactArg(wrap("echo ok", maxRedactionDepth+20)))
+	})
+
+	t.Run("oversized argument is masked", func(t *testing.T) {
+		huge := "app --password " + fake + " " + strings.Repeat("x", maxRedactionInputBytes)
+		assert.Equal(t, redactedValue, redactArg(huge))
+
+		argv := []string{"sh", "-c", huge}
+		redactCommandLine(argv)
+		assert.Equal(t, []string{"sh", "-c", redactedValue}, argv)
+	})
+
+	t.Run("command line total size is bounded", func(t *testing.T) {
+		argv := make([]string, 0, 6)
+		for i := 0; i < 5; i++ {
+			argv = append(argv, strings.Repeat("a", 60<<10))
+		}
+		argv = append(argv, "app --password "+fake)
+		redactCommandLine(argv)
+		for i := 4; i < len(argv); i++ {
+			assert.Equal(t, redactedValue, argv[i])
+		}
+		assert.NotContains(t, strings.Join(argv, " "), fake)
+	})
+
+	t.Run("too many substitutions are masked", func(t *testing.T) {
+		many := strings.Repeat("$(echo ok) ", maxRedactionSubstitutions+1)
+		start := time.Now()
+		got := redactArg(many)
+		elapsed := time.Since(start)
+		assert.Equal(t, redactedValue, got)
+		assert.Less(t, elapsed, 2*time.Second)
+	})
+
+	t.Run("substitutions after a quoted apostrophe in backticks are counted", func(t *testing.T) {
+		many := "`echo \"don't\"` " + strings.Repeat("$(echo ok) ", maxRedactionSubstitutions+1)
+		assert.Equal(t, redactedValue, redactArg(many))
+	})
+
+	t.Run("quoted substitution literal inside backticks is not over-masked", func(t *testing.T) {
+		seq := strings.Repeat("`echo '$(foo'` ", maxRedactionDepth+10)
+		assert.Equal(t, seq, redactArg(seq))
+	})
+
+	t.Run("double-quoted substitutions inside backticks are counted", func(t *testing.T) {
+		accepted := strings.TrimSpace(strings.Repeat("`echo \"don't $(echo ok)\"` ", maxRedactionSubstitutions/2))
+		assert.Equal(t, accepted, redactArg(accepted))
+
+		overLimit := strings.TrimSpace(strings.Repeat("`echo \"don't $(echo ok)\"` ", maxRedactionSubstitutions/2+1))
+		assert.Equal(t, redactedValue, redactArg(overLimit))
+	})
+
+	t.Run("cross-frame backtick closures are masked", func(t *testing.T) {
+		prefix := "`$( '`" + strings.Repeat("$(", maxRedactionDepth+1) + "echo ok" + strings.Repeat(")", maxRedactionDepth+1)
+		for _, tail := range []string{"[REDACTED]=SECRET", " [REDACTED]=SECRET"} {
+			assert.Equal(t, redactedValue, redactArg(prefix+tail))
+		}
+	})
+
+	t.Run("ordinary nested substitutions inside backticks are preserved", func(t *testing.T) {
+		script := "`echo $(echo $(echo ok))`"
+		assert.Equal(t, script, redactArg(script))
+
+		escaped := "`echo $(printf '%s' '\\`')`"
+		assert.Equal(t, escaped, redactArg(escaped))
+	})
+
+	t.Run("long assignment chain is bounded", func(t *testing.T) {
+		chain := strings.Repeat("a=", 16000) + "password=" + fake
+		start := time.Now()
+		got := redactArg(chain)
+		elapsed := time.Since(start)
+		assert.Equal(t, strings.Repeat("a=", maxRedactionDepth+1)+redactedValue, got)
+		assert.NotContains(t, got, fake)
+		assert.Less(t, elapsed, 2*time.Second)
+	})
+
+	t.Run("oversized secret flag keeps next value masked", func(t *testing.T) {
+		oversized := "--token" + strings.Repeat("x", maxRedactionInputBytes)
+		argv := []string{"app", oversized, fake}
+		redactCommandLine(argv)
+		assert.Equal(t, redactedValue, argv[1])
+		assert.Equal(t, redactedValue, argv[2])
+
+		command := []string{"app", oversized}
+		args := []string{fake}
+		redactCommandLine(command, args)
+		assert.Equal(t, redactedValue, command[1])
+		assert.Equal(t, redactedValue, args[0])
+	})
+}
+
 func TestIsSecretName_AnnotationNames(t *testing.T) {
 	for _, name := range []string{"db-pass", "pwd", "auth", "connection-string", "passphrase"} {
 		assert.True(t, isSecretName(name), name)
@@ -929,6 +1093,42 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 	assert.Equal(t, []string{"XXXXXX", "-Q", "SELECT 1"}, args)
 }
 
+func TestRedactArg_ShellGroupEnd(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{`(docker login -p "$(printf "(")")`, `(docker login -p XXXXXX)`},
+		{"(docker login -p " + fake + ")>/dev/null", "(docker login -p XXXXXX)>/dev/null"},
+		{"(docker login -p " + fake + ")2>&1", "(docker login -p XXXXXX)2>&1"},
+		{"(docker login -p " + fake + ")<<<x", "(docker login -p XXXXXX"},
+		{"(docker login -p )", "(docker login -p )"},
+		{"(docker login -p ) && echo ok", "(docker login -p ) && echo ok"},
+		{"(\\\n(docker login -p " + fake + "))", "(\\\n(docker login -p XXXXXX))"},
+		{"('('docker login -p 8080:80)", "('('docker login -p 8080:80)"},
+		{"(tool --password --" + fake + ")", "(tool --password XXXXXX)"},
+		{"(docker login -p) ; echo ok", "(docker login -p) ; echo ok"},
+		// In a heredoc body a ) is text, so it stays part of the password.
+		{"(cat <<EOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF\n--password XXXXXX\nEOF\n)"},
+		{"(cat <<-EOF\n--password )" + fake + "\nEOF\n)", "(cat <<-EOF\n--password XXXXXX\nEOF\n)"},
+		{"(docker login -p " + fake + "); cat <<EOF\nx\nEOF", "(docker login -p XXXXXX); cat <<EOF\nx\nEOF"},
+		// Only a real heredoc keeps the ) on a word, and only in its body.
+		{"echo '<<'; (docker login -p " + fake + ")", "echo '<<'; (docker login -p XXXXXX)"},
+		{"echo \"<<EOF\"; (docker login -p " + fake + ")", "echo \"<<EOF\"; (docker login -p XXXXXX)"},
+		{"echo \\<<EOF; (docker login -p " + fake + ")", "echo \\<<EOF; (docker login -p XXXXXX)"},
+		{"# <<EOF\n(docker login -p " + fake + ")", "# <<EOF\n(docker login -p XXXXXX)"},
+		{"cat <<< EOF; (docker login -p " + fake + ")", "cat <<< EOF; (docker login -p XXXXXX)"},
+		{"((x = 1<<2)); (docker login -p " + fake + ")", "((x = 1<<2)); (docker login -p XXXXXX)"},
+		{"for ((i=0; i<1<<2; i++)); do :; done\n(docker login -p " + fake + ")", "for ((i=0; i<1<<2; i++)); do :; done\n(docker login -p XXXXXX)"},
+		{"cat <<EOF\nx\nEOF\n(docker login -p " + fake + ")", "cat <<EOF\nx\nEOF\n(docker login -p XXXXXX)"},
+		{"cat <<'A' <<-B\n)\nA\n\t)\n\tB\n(docker login -p " + fake + ")", "cat <<'A' <<-B\n)\nA\n\t)\n\tB\n(docker login -p XXXXXX)"},
+		// A quoted ( after a path is part of the name, so this is not docker.
+		{"(./'('docker login -p 8080:80)", "(./'('docker login -p 8080:80)"},
+		{"(/usr/bin/docker login -p " + fake + ")", "(/usr/bin/docker login -p XXXXXX)"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
 func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 	for _, tc := range []struct{ in, want []string }{
 		{
@@ -997,6 +1197,78 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 			[]string{"podman", "--max-workers", "4", "login", "-u", "ci", "-p" + fake, "quay.io"},
 			[]string{"podman", "--max-workers", "4", "login", "-u", "ci", "-pXXXXXX", "quay.io"},
 		},
+		// A client named right after a ( group opener still logs in, and the
+		// ) that closes the group stays.
+		{
+			[]string{"sh", "-c", "(docker login -p " + fake + " r)"},
+			[]string{"sh", "-c", "(docker login -p XXXXXX r)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login -u ci -p " + fake + ")"},
+			[]string{"sh", "-c", "(docker login -u ci -p XXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "true && (sudo docker login -p " + fake + " r) && echo done"},
+			[]string{"sh", "-c", "true && (sudo docker login -p XXXXXX r) && echo done"},
+		},
+		{
+			[]string{"sh", "-c", "(true && docker login -p " + fake + ")"},
+			[]string{"sh", "-c", "(true && docker login -p XXXXXX)"},
+		},
+		// The ) stays for every way the password is written.
+		{
+			[]string{"sh", "-c", `(docker login -p "` + fake + `")`},
+			[]string{"sh", "-c", "(docker login -p XXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login -p" + fake + ")"},
+			[]string{"sh", "-c", "(docker login -pXXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login --password=" + fake + ")"},
+			[]string{"sh", "-c", "(docker login --password=XXXXXX)"},
+		},
+		// A quoted ) does not close the group.
+		{
+			[]string{"sh", "-c", "(echo ')'; docker login -p " + fake + ")"},
+			[]string{"sh", "-c", "(echo ')'; docker login -p XXXXXX)"},
+		},
+		// sshpass is named right after a group opener too.
+		{
+			[]string{"sh", "-c", "(sshpass -p " + fake + " ssh host)"},
+			[]string{"sh", "-c", "(sshpass -p XXXXXX ssh host)"},
+		},
+		{
+			[]string{"sh", "-c", "(sshpass -p" + fake + " ssh host)"},
+			[]string{"sh", "-c", "(sshpass -pXXXXXX ssh host)"},
+		},
+		// A quoted ( is text, so it names no client.
+		{
+			[]string{"sh", "-c", `echo "(docker" login -p 8080:80`},
+			[]string{"sh", "-c", `echo "(docker" login -p 8080:80`},
+		},
+		{
+			[]string{"sh", "-c", `echo '(docker' login -p 8080:80`},
+			[]string{"sh", "-c", `echo '(docker' login -p 8080:80`},
+		},
+		{
+			[]string{"sh", "-c", `echo \(docker login -p 8080:80`},
+			[]string{"sh", "-c", `echo \(docker login -p 8080:80`},
+		},
+		// A literal (sshpass reads no sshpass options, so curl -u stays masked.
+		{
+			[]string{"curl", "(sshpass", "-P", "-u", "user:" + fake},
+			[]string{"curl", "(sshpass", "-P", "-u", "user:XXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "curl '(sshpass' -P -u user:" + fake},
+			[]string{"sh", "-c", "curl '(sshpass' -P -u user:XXXXXX"},
+		},
+		// Text that is not a group is left as written.
+		{
+			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},
+			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},
+		},
 		// A registry client run inside a container still logs in.
 		{
 			[]string{"docker", "run", "alpine", "docker", "login", "-u", "ci", "-p", fake, "r.example.com"},
@@ -1035,6 +1307,97 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 		{
 			[]string{"docker", "--debug", "run", "-it", "--rm", "alpine", "login", "-p", "8080:80"},
 			[]string{"docker", "--debug", "run", "-it", "--rm", "alpine", "login", "-p", "8080:80"},
+		},
+		// The value of a run option can be named docker or login: it is not a
+		// registry client, so the port stays, and a real nested login is masked.
+		{
+			[]string{"docker", "run", "-e", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "-e", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+		},
+		{
+			[]string{"sh", "-c", "docker run -e docker -e login -p 8080:80 nginx"},
+			[]string{"sh", "-c", "docker run -e docker -e login -p 8080:80 nginx"},
+		},
+		{
+			[]string{"podman", "run", "--env", "docker", "-p", "8080:80", "nginx"},
+			[]string{"podman", "run", "--env", "docker", "-p", "8080:80", "nginx"},
+		},
+		{
+			[]string{"docker", "run", "-e", "A=1", "alpine", "docker", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "-e", "A=1", "alpine", "docker", "login", "-p", "XXXXXX", "registry"},
+		},
+		// A run option can end a group of short options.
+		{
+			[]string{"docker", "run", "-ite", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "-ite", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+		},
+		// A registry client chosen as the entrypoint still logs in.
+		{
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"sh", "-c", "docker run --rm --entrypoint docker docker:cli login -p " + fake + " registry"},
+			[]string{"sh", "-c", "docker run --rm --entrypoint docker docker:cli login -p XXXXXX registry"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint=/usr/bin/docker", "docker:cli", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "--entrypoint=/usr/bin/docker", "docker:cli", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "run", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "run", "-p", "8080:80", "nginx"},
+		},
+		// A registry client chosen as the entrypoint still logs in.
+		{
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"sh", "-c", "docker run --rm --entrypoint docker docker:cli login -p " + fake + " registry"},
+			[]string{"sh", "-c", "docker run --rm --entrypoint docker docker:cli login -p XXXXXX registry"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint=/usr/bin/docker", "docker:cli", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "--entrypoint=/usr/bin/docker", "docker:cli", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint=docker", "docker:cli", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "--entrypoint=docker", "docker:cli", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "run", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "--entrypoint", "docker", "docker:cli", "run", "-p", "8080:80", "nginx"},
+		},
+		// Attached and unknown option values do not hide a nested login.
+		{
+			[]string{"docker", "run", "--entrypoint=xargs", "-i=false", "alpine", "-p", "docker", "login", "-p", fake},
+			[]string{"docker", "run", "--entrypoint=xargs", "-i=false", "alpine", "-p", "docker", "login", "-p", "XXXXXX"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint=xargs", "-v/tmp:/c", "alpine", "-p", "docker", "login", "-p", fake},
+			[]string{"docker", "run", "--entrypoint=xargs", "-v/tmp:/c", "alpine", "-p", "docker", "login", "-p", "XXXXXX"},
+		},
+		{
+			[]string{"docker", "run", "alpine", "echo", "run", "-p", "docker", "login", "-p", fake},
+			[]string{"docker", "run", "alpine", "echo", "run", "-p", "docker", "login", "-p", "XXXXXX"},
+		},
+		{
+			[]string{"docker", "run", "--log-driver", "json-file", "-e", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+			[]string{"docker", "run", "--log-driver", "json-file", "-e", "docker", "-e", "login", "-p", "8080:80", "nginx"},
+		},
+		// Words after the image are not run options.
+		{
+			[]string{"docker", "run", "alpine", "xargs", "-p", "docker", "login", "-p", fake, "registry"},
+			[]string{"docker", "run", "alpine", "xargs", "-p", "docker", "login", "-p", "XXXXXX", "registry"},
+		},
+		{
+			[]string{"sh", "-c", "docker run --rm alpine xargs -p docker login -p " + fake + " registry"},
+			[]string{"sh", "-c", "docker run --rm alpine xargs -p docker login -p XXXXXX registry"},
+		},
+		{
+			[]string{"sudo", "-u", "root", "docker", "login", "-p", fake, "registry"},
+			[]string{"sudo", "-u", "root", "docker", "login", "-p", "XXXXXX", "registry"},
 		},
 		{
 			[]string{"sh", "-c", "docker login -u ci -p " + fake + " r.example.com && docker run -p 8080:80 nginx"},
@@ -1358,4 +1721,34 @@ func TestRedactCommandLine_CurlCookie(t *testing.T) {
 	redactCommandLine(command, args)
 	assert.Equal(t, []string{"curl", "-b"}, command)
 	assert.Equal(t, []string{"XXXXXX", "https://x"}, args)
+}
+
+func TestRedactArg_EntrypointWithOtherRunValues(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"docker run --entrypoint docker -e podman docker:cli login -p " + fake + " r.example.com", "docker run --entrypoint docker -e podman docker:cli login -p XXXXXX r.example.com"},
+		{"docker run --entrypoint=docker -e podman docker:cli login -p " + fake + " r.example.com", "docker run --entrypoint=docker -e podman docker:cli login -p XXXXXX r.example.com"},
+		{"docker run --entrypoint=docker -e login -p 8080:80 docker:cli version", "docker run --entrypoint=docker -e login -p 8080:80 docker:cli version"},
+		{"docker run --entrypoint=xargs -i=false alpine -p docker login -p " + fake, "docker run --entrypoint=xargs -i=false alpine -p docker login -p XXXXXX"},
+		{"docker run --entrypoint=xargs -v/tmp:/c alpine -p docker login -p " + fake, "docker run --entrypoint=xargs -v/tmp:/c alpine -p docker login -p XXXXXX"},
+		{"docker run alpine xargs -p docker login -p " + fake, "docker run alpine xargs -p docker login -p XXXXXX"},
+		{"docker run alpine echo run -p docker login -p " + fake, "docker run alpine echo run -p docker login -p XXXXXX"},
+		{"docker run --log-driver json-file -e docker -e login -p 8080:80 nginx", "docker run --log-driver json-file -e docker -e login -p 8080:80 nginx"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestRedactArg_AttachedValueBeforeLogin(t *testing.T) {
+	// The rest of -cstage is the value of -c, so login is not a run value.
+	for _, client := range []string{"xargs -p docker", "--entrypoint=docker docker:cli"} {
+		in := "docker run alpine " + client + " -cstage login -p " + fake + " registry"
+		want := "docker run alpine " + client + " -cstage login -p XXXXXX registry"
+		assert.Equal(t, want, redactArg(in))
+
+		argv := strings.Fields(in)
+		redactCommandLine(argv)
+		assert.Equal(t, strings.Fields(want), argv)
+	}
 }

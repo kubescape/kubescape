@@ -2111,11 +2111,16 @@ func TestQuayExponentialBackoff(t *testing.T) {
 }
 
 func TestQuayAdaptor_TimeoutWithCustomHTTPClient(t *testing.T) {
+	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-release:
+		case <-time.After(300 * time.Millisecond):
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
+	defer close(release)
 
 	// Custom client with Timeout == 0
 	customClient := &http.Client{}

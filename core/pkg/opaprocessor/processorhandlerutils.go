@@ -1027,6 +1027,19 @@ func removeData(obj workloadinterface.IMetadata) map[string]map[string]struct{} 
 	}
 }
 
+// RedactForReport cleans obj in place as a scanned resource is cleaned before
+// it is written to the report: secret values and references are masked, and
+// pod containers are rewritten through their Kubernetes types, which adds
+// fields such as an empty "resources" and canonicalizes quantities. Code that
+// compares a freshly built object with a report resource must clean it the
+// same way first, or every such difference reads as a mismatch.
+func RedactForReport(obj map[string]any) {
+	if obj == nil {
+		return
+	}
+	removeData(workloadinterface.NewWorkloadObj(obj))
+}
+
 // removeRelatedObjectsData cleans the objects a RegoResponseVectorObject
 // carries under relatedObjects, such as the Service that exposes a workload or
 // the roles and bindings of an RBAC subject. They are copies made by the rule,
@@ -1156,27 +1169,7 @@ func redactEnvFrom(envFrom []corev1.EnvFromSource) []corev1.EnvFromSource {
 func removeContainersData(containers []corev1.Container) map[string]map[string]struct{} {
 	var refsByContainer map[string]map[string]struct{}
 	for i := range containers {
-		container := &containers[i]
-		var refs map[string]struct{}
-		for j := range container.Env {
-			if container.Env[j].ValueFrom != nil {
-				if refs == nil {
-					refs = make(map[string]struct{})
-				}
-				refs[container.Env[j].Name] = struct{}{}
-			}
-			container.Env[j].Value = "XXXXXX"
-			container.Env[j].ValueFrom = nil
-		}
-		container.EnvFrom = redactEnvFrom(container.EnvFrom)
-		redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
-			container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
-		if len(refs) > 0 {
-			if refsByContainer == nil {
-				refsByContainer = make(map[string]map[string]struct{})
-			}
-			refsByContainer[container.Name] = refs
-		}
+		refsByContainer = removeContainerData(&containers[i], refsByContainer)
 	}
 	return refsByContainer
 }
@@ -1185,27 +1178,33 @@ func removeContainersData(containers []corev1.Container) map[string]map[string]s
 func removeEphemeralContainersData(containers []corev1.EphemeralContainer) map[string]map[string]struct{} {
 	var refsByContainer map[string]map[string]struct{}
 	for i := range containers {
-		container := &containers[i]
-		var refs map[string]struct{}
-		for j := range container.Env {
-			if container.Env[j].ValueFrom != nil {
-				if refs == nil {
-					refs = make(map[string]struct{})
-				}
-				refs[container.Env[j].Name] = struct{}{}
+		refsByContainer = removeContainerData((*corev1.Container)(&containers[i].EphemeralContainerCommon), refsByContainer)
+	}
+	return refsByContainer
+}
+
+// removeContainerData clears one container's data in place and adds the names of
+// its env vars that had a reference to refsByContainer, which may be nil.
+func removeContainerData(container *corev1.Container, refsByContainer map[string]map[string]struct{}) map[string]map[string]struct{} {
+	var refs map[string]struct{}
+	for j := range container.Env {
+		if container.Env[j].ValueFrom != nil {
+			if refs == nil {
+				refs = make(map[string]struct{})
 			}
-			container.Env[j].Value = "XXXXXX"
-			container.Env[j].ValueFrom = nil
+			refs[container.Env[j].Name] = struct{}{}
 		}
-		container.EnvFrom = redactEnvFrom(container.EnvFrom)
-		redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
-			container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
-		if len(refs) > 0 {
-			if refsByContainer == nil {
-				refsByContainer = make(map[string]map[string]struct{})
-			}
-			refsByContainer[container.Name] = refs
+		container.Env[j].Value = "XXXXXX"
+		container.Env[j].ValueFrom = nil
+	}
+	container.EnvFrom = redactEnvFrom(container.EnvFrom)
+	redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
+		container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
+	if len(refs) > 0 {
+		if refsByContainer == nil {
+			refsByContainer = make(map[string]map[string]struct{})
 		}
+		refsByContainer[container.Name] = refs
 	}
 	return refsByContainer
 }

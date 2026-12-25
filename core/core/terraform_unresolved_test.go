@@ -150,7 +150,7 @@ deny contains msg if {
 
 // Same setup as TestScanContext_TerraformResourceWithUnresolvedValueIsSkippedAlone,
 // but the resources that can't be resolved are kubernetes_manifest blocks: one
-// takes its namespace from another resource, one uses yamldecode.
+// takes its namespace from another resource, one reads its manifest from a file.
 func TestScanContext_KubernetesManifestWithUnresolvedValueIsReported(t *testing.T) {
 	dir := t.TempDir()
 	writeFile := func(name, contents string) string {
@@ -188,20 +188,7 @@ resource "kubernetes_manifest" "web" {
 }
 
 resource "kubernetes_manifest" "decoded" {
-  manifest = yamldecode(<<-YAML
-    apiVersion: v1
-    kind: Pod
-    metadata:
-      name: decoded
-      namespace: default
-    spec:
-      containers:
-      - name: c
-        image: nginx:1.27
-        securityContext:
-          privileged: true
-    YAML
-  )
+  manifest = yamldecode(file("${path.module}/pod.yaml.tmpl"))
 }
 `)
 

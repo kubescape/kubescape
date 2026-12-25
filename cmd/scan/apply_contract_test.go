@@ -336,6 +336,18 @@ func TestContractDoesNotMaskInvalidExplicitCLIGates(t *testing.T) {
 			wantErr: shared.ErrUnknownSeverity,
 		},
 		{
+			name:    "empty severity",
+			failure: "severityAtLeast: high",
+			flags:   []string{"--severity-threshold", ""},
+			wantErr: shared.ErrUnknownSeverity,
+		},
+		{
+			name:    "whitespace severity",
+			failure: "severityAtLeast: high",
+			flags:   []string{"--severity-threshold", "   "},
+			wantErr: shared.ErrUnknownSeverity,
+		},
+		{
 			name:    "invalid compliance threshold",
 			failure: "complianceBelow: 80",
 			flags:   []string{"--compliance-threshold", "-1"},

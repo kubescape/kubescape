@@ -1193,41 +1193,26 @@ func resolveMappedID(transformer Transformer, idMapping map[string]string, origi
 	return mappedID, nil
 }
 
-// transformResourceLabels applies the supplied Transformer to labels
-// explicitly configured for copying into reports while preserving the
-// existing label selection behavior.
+// transformResourceLabels applies the supplied Transformer to the values of
+// the labels explicitly configured for copying into reports, wherever the
+// resource object repeats them (see reportcrypto.RewriteLabelValues): in
+// metadata, pod templates and label selectors. Other labels are left alone.
+// Each value gets the same transformation everywhere, so under --hide a
+// selector still matches the pod template it selects.
 func transformResourceLabels(resource workloadinterface.IMetadata, labelsToCopy []string, transformer Transformer) error {
-
-	bw, ok := resource.(workloadinterface.IWorkload)
-	if !ok {
-		return nil
-	}
-
-	labels := bw.GetLabels()
-	if len(labels) == 0 {
-		return nil
-	}
-
+	// A set, so that a key given twice is still transformed once: values are
+	// changed in place, and a second pass would hide a pseudonym again or
+	// encrypt the ciphertext.
+	copied := make(map[string]struct{}, len(labelsToCopy))
 	for _, key := range labelsToCopy {
-		if val, exists := labels[key]; exists && val != "" {
-
-			transformedValue, err := transformValue(
-				transformer,
-				"lbl",
-				val,
-			)
-			if err != nil {
-				return err
-			}
-
-			bw.SetLabel(
-				key,
-				transformedValue,
-			)
-		}
+		copied[key] = struct{}{}
 	}
-
-	return nil
+	return reportcrypto.RewriteLabelValues(resource, func(key, value string) (string, error) {
+		if _, ok := copied[key]; !ok {
+			return value, nil
+		}
+		return transformValue(transformer, "lbl", value)
+	})
 }
 
 // transformResourceAnnotations applies the supplied Transformer to
@@ -1520,6 +1505,10 @@ func transformResourceMetadata(
 		resource.SetName(name)
 	}
 
+	if err := transformGenerateName(resource, transformer); err != nil {
+		return err
+	}
+
 	if rawNamespace := resource.GetNamespace(); rawNamespace != "" {
 		trimmedNamespace := strings.TrimSpace(rawNamespace)
 		if trimmedNamespace == "" {
@@ -1534,6 +1523,28 @@ func transformResourceMetadata(
 		}
 	}
 
+	return nil
+}
+
+// transformGenerateName transforms metadata.generateName with the prefix
+// metadata.name uses, since a resource without a name is named by it. A
+// resource without a generateName is left as it is.
+func transformGenerateName(resource workloadinterface.IMetadata, transformer Transformer) error {
+	obj := resource.GetObject()
+	metadata, ok := obj["metadata"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	generateName, ok := metadata["generateName"].(string)
+	if !ok || generateName == "" {
+		return nil
+	}
+	transformed, err := transformValue(transformer, "res", generateName)
+	if err != nil {
+		return err
+	}
+	metadata["generateName"] = transformed
+	resource.SetObject(obj)
 	return nil
 }
 
