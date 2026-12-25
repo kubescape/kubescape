@@ -167,7 +167,7 @@ The specific coverage properties emitted are:
 - `totalControls`: Total number of controls in scope.
 - `degraded`: Boolean string (`true` or `false`).
 
-When a scan covers several frameworks, each `<testsuite>` reports the coverage of its own framework's controls. To gate on the whole scan, check `degraded` on every suite, or read the scan-wide score from the JSON or SARIF report.
+When a scan covers several frameworks, each `<testsuite>` reports the coverage of its own framework's controls, and no suite carries the scan-wide score. To gate on the whole scan, check `degraded` on every suite, or read the scan-wide score from the JSON or SARIF report.
 
 > [!NOTE]
 > When `totalControls` is 0 (for example, when scanning a manifest that matches no controls in scope), coverage properties are omitted entirely from `<properties>`.

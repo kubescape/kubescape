@@ -245,6 +245,14 @@ func listTestsSuite(results *cautils.OPASessionObj) []JUnitTestSuite {
 		return testSuites
 	}
 
+	// The scan lists the controls of each framework in the same order. Unlike the
+	// policies, which are searched by name, this tells apart two frameworks with
+	// the same name, and still matches the summary after --hide or --encrypt.
+	var frameworkControls [][]string
+	if n := len(results.Report.SummaryDetails.Frameworks); n > 1 && len(results.ScanCoverage.FrameworkControls) == n {
+		frameworkControls = results.ScanCoverage.FrameworkControls
+	}
+
 	assigned := make(map[string]struct{})
 	for i, f := range results.Report.SummaryDetails.Frameworks {
 		testSuite := JUnitTestSuite{}
@@ -254,6 +262,9 @@ func listTestsSuite(results *cautils.OPASessionObj) []JUnitTestSuite {
 		testSuite.Properties = properties(f.GetComplianceScore())
 		cases := testsCases(results, f.GetControls(), f.GetName())
 		testSuite.TestCases = appendSkippedControls(results, cases, skippedControls, f.GetName(), func(controlID string) bool {
+			if frameworkControls != nil {
+				return slices.Contains(frameworkControls[i], controlID)
+			}
 			return frameworkContainsControl(results, f.GetName(), controlID)
 		})
 		for _, tc := range testSuite.TestCases {
@@ -286,11 +297,7 @@ func listTestsSuite(results *cautils.OPASessionObj) []JUnitTestSuite {
 	}
 
 	// Coverage comes last, so that it includes the controls assigned above.
-	for i := range testSuites {
-		coverage := results.ScanCoverage
-		if len(testSuites) > 1 && coverage.TotalControls > 0 {
-			coverage = coverage.ForControls(suiteControlIDs(results, &testSuites[i], results.Report.SummaryDetails.Frameworks[i].Name))
-		}
+	for i, coverage := range suiteCoverages(results.ScanCoverage, testSuites, frameworkControls) {
 		testSuites[i].Properties = append(testSuites[i].Properties, coverageProperties(coverage)...)
 	}
 
@@ -376,15 +383,12 @@ func updateSuiteCounts(suite *JUnitTestSuite) {
 	suite.Skipped = skipped
 }
 
-// frameworkContainsControl checks if a framework includes the given control ID.
+// frameworkContainsControl checks if a framework policy includes the given control ID.
 func frameworkContainsControl(results *cautils.OPASessionObj, fwName, controlID string) bool {
 	if results == nil {
 		return false
 	}
 	if results.Report != nil && len(results.Report.SummaryDetails.Frameworks) == 1 {
-		return true
-	}
-	if slices.Contains(results.ScanCoverage.FrameworkControls[fwName], controlID) {
 		return true
 	}
 	for _, p := range results.Policies {
@@ -399,19 +403,28 @@ func frameworkContainsControl(results *cautils.OPASessionObj, fwName, controlID 
 	return false
 }
 
-// suiteControlIDs returns the IDs of the controls a framework's suite accounts
-// for: the ones it reports, and the ones a severity filter removed from it.
-func suiteControlIDs(results *cautils.OPASessionObj, suite *JUnitTestSuite, framework string) map[string]struct{} {
-	ids := make(map[string]struct{}, len(suite.TestCases))
-	for _, tc := range suite.TestCases {
-		if id := getControlIDFromCase(tc); id != "" {
-			ids[id] = struct{}{}
+// suiteCoverages returns the coverage of each suite. With several frameworks,
+// that is the coverage of the controls the suite reports, and of the ones a
+// severity filter removed from it.
+func suiteCoverages(scan cautils.ScanCoverage, suites []JUnitTestSuite, frameworkControls [][]string) []cautils.ScanCoverage {
+	if len(suites) < 2 || scan.TotalControls == 0 {
+		return slices.Repeat([]cautils.ScanCoverage{scan}, len(suites))
+	}
+	controls := make([]map[string]struct{}, len(suites))
+	for i := range suites {
+		controls[i] = make(map[string]struct{}, len(suites[i].TestCases))
+		for _, tc := range suites[i].TestCases {
+			if id := getControlIDFromCase(tc); id != "" {
+				controls[i][id] = struct{}{}
+			}
+		}
+		if frameworkControls != nil {
+			for _, id := range frameworkControls[i] {
+				controls[i][id] = struct{}{}
+			}
 		}
 	}
-	for _, id := range results.ScanCoverage.FrameworkControls[framework] {
-		ids[id] = struct{}{}
-	}
-	return ids
+	return scan.SplitByControls(controls)
 }
 
 // imageTestsSuites builds a JUnitTestSuites document for an image scan, one testsuite

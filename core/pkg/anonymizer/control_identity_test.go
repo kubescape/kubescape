@@ -150,7 +150,7 @@ func customControlSession(t *testing.T) (*cautils.OPASessionObj, string) {
 				ControlID:   customPolicyControlID,
 				MissingGVRs: []string{"apps/v1/deployments"},
 			}},
-			FrameworkControls: map[string][]string{customPolicyFrameworkName: {customPolicyControlID}},
+			FrameworkControls: [][]string{{customPolicyControlID}},
 		},
 	}
 	session.SetCatalog(cautils.NewMapResourceCatalog(map[string]workloadinterface.IMetadata{oldID: resource}))
@@ -262,7 +262,7 @@ func assertCustomControlTransformed(t *testing.T, session *cautils.OPASessionObj
 	assert.NotEqual(t, "C-0017", session.ScanCoverage.FailedGVRPulls[0].Controls[1])
 	require.Len(t, session.ScanCoverage.NotEvaluatedControls, 1)
 	assert.Equal(t, transformedID, session.ScanCoverage.NotEvaluatedControls[0].ControlID)
-	assert.Equal(t, map[string][]string{customPolicyFrameworkName: {transformedID}}, session.ScanCoverage.FrameworkControls)
+	assert.Equal(t, [][]string{{transformedID}}, session.ScanCoverage.FrameworkControls)
 
 	return transformedID, summary.Name
 }

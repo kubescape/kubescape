@@ -54,6 +54,7 @@ func TestJUnitPrinter_ProtectedScanCoverageIsPerFramework(t *testing.T) {
 			handler := &resultshandling.ResultsHandler{ScanData: twoFrameworkSession()}
 			tt.protect(t, handler)
 			resultshandling.ApplySeverityFilters(handler.ScanData, "high", "")
+			require.Len(t, handler.ScanData.Report.SummaryDetails.Frameworks[1].Controls, 1, "the filter must remove C-0004")
 
 			suites := printJUnit(t, handler.ScanData).Suites
 			require.Len(t, suites, 2)
