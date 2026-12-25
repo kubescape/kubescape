@@ -9,7 +9,7 @@ All scanning runs locally against your workspace files (or unsaved editor buffer
 ## Features
 
 - **Inline diagnostics**: Failed Kubescape controls appear directly on the offending YAML lines with severity mapped from Kubescape control scores (Critical/High → Error, Medium → Warning, Low → Info).
-- **Hover documentation**: Hovering over a finding displays a Markdown card with the control ID and documentation link, severity, workload, failed/fix paths, and remediation guidance.
+- **Hover documentation**: Hovering over a finding displays a Markdown card with the control ID and documentation link, severity, workload, failed/fix paths, and remediation guidance. For an RBAC subject, the paths are relative to its binding, and paths in the role start with the role's kind and name (for example `ClusterRole/admin: rules[0].verbs[0]`).
 - **Quick Fixes & Fix All**: Supports `quickfix` (and `quickfix.kubescape`) for individual controls as well as `source.fixAll` (and `source.fixAll.kubescape`) to apply all auto-fixable remediations in memory without silently mutating files on disk.
 - **Scoped Security Exceptions (`--exceptions`)**: Loads a standard Kubescape `PostureExceptionPolicy` JSON file (staying in sync with `kubescape scan --exceptions`), automatically rescans open manifests when the file changes on disk, and offers a per-workload **`Kubescape: Exclude <controlID> for <Kind>/<name>`** quick fix that creates or appends a scoped exception entry via standard LSP `WorkspaceEdit`.
 - **Live scanning while typing (`--scan-on-change`)**: Stages unsaved edits into a temporary overlay and scans on a debounce timer without writing to your workspace.
@@ -40,6 +40,24 @@ kubescape lsp --help
 | `--exceptions <path>` | *(none)* | Path to a Kubescape exceptions JSON file. Loads exceptions during scans, rescans automatically when the file changes, and enables per-workload `Kubescape: Exclude ...` quick-fix code actions targeting that file. If the file does not exist yet, scans still run with no local exceptions until the first exception is created. |
 
 > **Protocol note:** Standard output (`stdout`) carries only LSP JSON-RPC frames. All Kubescape logs are redirected to standard error (`stderr`).
+
+### Excluding an RBAC subject
+
+For a finding on an RBAC subject (a `ServiceAccount`, `User` or `Group` named in a binding), the quick fix ends with `in every binding`. The exception selects the control and the subject, so it hides that control's findings for the subject in all of its bindings, including ones added later.
+
+### When the Exclude quick fix is offered
+
+Whether the `Kubescape: Exclude ...` quick fix is offered depends on the exceptions file and on what the editor supports:
+
+| Exceptions file | Offered when the editor supports |
+|---|---|
+| Open in the editor, saved or not, even if it isn't on disk | `workspace.workspaceEdit.documentChanges`. The edit carries the open document's version, so the editor rejects it if the document has changed since. |
+| Not open and not on disk | `workspace.workspaceEdit.documentChanges`, and `create` in `workspace.workspaceEdit.resourceOperations`. The edit creates the file with `CreateFile`, which fails rather than overwrite a file that was created in the meantime. The entry is then inserted without a version check, so a change made to the new file between those two steps isn't detected. |
+| Not open but on disk | Not offered. Open the exceptions file in the editor, then ask for quick fixes again. |
+
+When the editor also supports `textDocument.codeAction.dataSupport` and resolving the `edit` property (`textDocument.codeAction.resolveSupport`), the edit that creates a missing file is computed through `codeAction/resolve` when you pick the action.
+
+The quick fix is also withheld when the exceptions file can't be read, when the new entry would make the file larger than 32 MiB, and, if the file isn't open, when its path is a dangling symlink.
 
 ---
 

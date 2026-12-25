@@ -1,6 +1,7 @@
 package jsonstream
 
 import (
+	"io"
 	"strings"
 	"testing"
 
@@ -107,6 +108,22 @@ func TestObjectsCountsColumnsInCharacters(t *testing.T) {
 	require.Equal(t, [][2]int{{1, 2}, {2, 1}}, positionsOf(objects))
 }
 
+func TestObjectsTracksAdjacentObjectsAcrossDecoderReads(t *testing.T) {
+	// The first object spans multiple decoder buffers. The next object
+	// starts on the same line, after multibyte characters and a literal brace.
+	first := `{"message":"` + strings.Repeat("é", 4096) + `}{🙂"}`
+	second := `{"kind":"Pod"}`
+	input := first + second + "\r\n  {}"
+
+	objects, err := Objects([]byte(input))
+	require.NoError(t, err)
+	require.Equal(t, []Object{
+		{Data: []byte(first), Line: 1, Column: 1},
+		{Data: []byte(second), Line: 1, Column: len([]rune(first)) + 1},
+		{Data: []byte("{}"), Line: 2, Column: 3},
+	}, objects)
+}
+
 func TestObjectsLetsYAMLReadOneObjectThenOtherText(t *testing.T) {
 	// Only once more than one object has been read is the input taken to be a
 	// JSON stream; before that, text after an object means YAML.
@@ -124,6 +141,21 @@ func TestObjectsFailsOnTextAfterTheStream(t *testing.T) {
 	require.ErrorContains(t, err, "after object 2")
 	require.ErrorContains(t, err, "not a JSON object")
 	require.Len(t, objects, 2)
+}
+
+func TestObjectsReturnsCompleteObjectsBeforeTruncatedJSON(t *testing.T) {
+	input := []byte(`{"a":1}
+{"b":2}
+{"c":3}
+{"d":`)
+	objects, err := Objects(input)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.ErrorContains(t, err, "after object 3")
+	require.Equal(t, []Object{
+		{Data: []byte(`{"a":1}`), Line: 1, Column: 1},
+		{Data: []byte(`{"b":2}`), Line: 2, Column: 1},
+		{Data: []byte(`{"c":3}`), Line: 3, Column: 1},
+	}, objects)
 }
 
 func positionsOf(objects []Object) [][2]int {

@@ -478,13 +478,13 @@ func TestGroupByManifest_VisitsEachManifestConsecutively(t *testing.T) {
 func TestManifestCache_HoldsOneManifestAtATime(t *testing.T) {
 	var caches manifestCache
 
-	first := caches.get("/repo/a.yaml")
-	assert.Same(t, first, caches.get("/repo/a.yaml"), "the same manifest reuses its cache")
+	first := caches.get("/repo/a.yaml", true)
+	assert.Same(t, first, caches.get("/repo/a.yaml", true), "the same manifest reuses its cache")
 
-	second := caches.get("/repo/b.yaml")
+	second := caches.get("/repo/b.yaml", true)
 	assert.NotSame(t, first, second, "a new manifest starts a fresh cache")
 
-	assert.NotSame(t, second, caches.get("/repo/a.yaml"), "returning to a manifest does not resurrect its cache")
+	assert.NotSame(t, second, caches.get("/repo/a.yaml", true), "returning to a manifest does not resurrect its cache")
 }
 
 // The printers read a resource's line with the index the scanner gives it, which

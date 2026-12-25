@@ -57,6 +57,18 @@ type FixInfo struct {
 	//   helm install my-release ./chart --post-renderer <PostRendererDir>/renderer.sh
 	//
 	PostRendererDir string
+	// HelmValuesFile, when set, writes the proposed values.yaml edits for
+	// Helm-rendered resources into this file instead of only printing them.
+	// Only correlated fixes are written: a fix path that could not be
+	// correlated with a .Values key is printed, never guessed into the file.
+	// The file can be partial on success: a correlated value that could not be
+	// verified against the rendered chart is reported as a warning.
+	// Opt-in and off by default, so plain `kubescape fix` keeps its
+	// print-only behaviour for Helm sources.
+	//
+	//   kubescape fix output.json --output-helm-values ./proposed-values.yaml
+	//
+	HelmValuesFile string
 	// HelmValueOptions carries user-supplied Helm value overrides and release identity
 	// used to reproduce scan-time chart renders during fix generation.
 	HelmValueOptions cautils.HelmValueOptions
@@ -73,6 +85,24 @@ type FixInfo struct {
 	ControlsConfig string
 	// Writer is the destination writer for stdout-directed output (such as cluster fixes); defaults to os.Stdout when nil.
 	Writer io.Writer
+}
+
+// ValidateHelmValuesFile refuses empty or blank file paths when
+// HelmValuesFile is set, and refuses combining it with DryRun: a dry run
+// writes nothing, so the flag would silently do less than it says. It is
+// checked by the command and again by Kubescape.Fix, so a caller of the
+// core API is held to the same rules. It is nil when HelmValuesFile is empty.
+func (f *FixInfo) ValidateHelmValuesFile() error {
+	if f.HelmValuesFile == "" {
+		return nil
+	}
+	if strings.TrimSpace(f.HelmValuesFile) == "" {
+		return errors.New("--output-helm-values needs a file path")
+	}
+	if f.DryRun {
+		return errors.New("--output-helm-values cannot be combined with --dry-run: a dry run writes no files, so the proposed values would never be written")
+	}
+	return nil
 }
 
 // ValidateOutputPatch refuses the combinations in which OutputPatch would do

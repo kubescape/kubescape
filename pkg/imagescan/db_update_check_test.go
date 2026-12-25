@@ -3,6 +3,7 @@ package imagescan
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -295,19 +296,75 @@ func TestNewVulnerabilityDBWithContext_ConnectionClosedInsideHeadersIsReported(t
 }
 
 func TestNewVulnerabilityDBWithContext_EmptyChecksumFileDoesNotShowItsURL(t *testing.T) {
-	_, description := cachedVulnerabilityDB(t)
-	description.Built.Time = description.Built.Add(time.Hour)
-	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/latest.json" {
-			latest := distribution.LatestDocument{Archive: distribution.Archive{Description: description, Path: "db.tar.zst"}}
-			assert.NoError(t, json.NewEncoder(w).Encode(latest))
-			return
-		}
-		// An empty body has no checksum in it.
-	}))
-	defer mirror.Close()
-	host := strings.TrimPrefix(mirror.URL, "http://")
-	sums := "http://user-token:pass-token@" + host + "/sums?key=query-token"
+	for name, suffix := range map[string]string{
+		"plain query":                  "/sums?key=query-token",
+		"encoded space in query":       "/sums?key=prefix%20query-token",
+		"plus space in query":          "/sums?key=prefix+query-token",
+		"encoded colon space in query": "/sums?key=prefix%3A%20middle%20query-token",
+		"encoded space in path":        "/sum%20file?key=query-token",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, description := cachedVulnerabilityDB(t)
+			description.Built.Time = description.Built.Add(time.Hour)
+			mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/latest.json" {
+					latest := distribution.LatestDocument{Archive: distribution.Archive{Description: description, Path: "db.tar.zst"}}
+					assert.NoError(t, json.NewEncoder(w).Encode(latest))
+					return
+				}
+				// An empty body has no checksum in it.
+			}))
+			defer mirror.Close()
+			host := strings.TrimPrefix(mirror.URL, "http://")
+			sums := "http://user-token:pass-token@" + host + suffix
 
-	assertFailureHidesTokens(t, "http://"+host+"/latest.json?checksum=file:"+sums+"&x=.json", "no checksum found")
+			assertFailureHidesTokens(t, "http://"+host+"/latest.json?checksum=file:"+sums+"&x=.json", "no checksum found")
+		})
+	}
+}
+
+func TestRedactDBError_URLWithSpaces(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "checksum file with space",
+			in:   "no checksum found in: http://host/sums?key=prefix query-token",
+			want: "no checksum found in: <url>",
+		},
+		{
+			name: "checksum file with colon and space",
+			in:   "no checksum found in: http://host/sums?key=prefix: query-token",
+			want: "no checksum found in: <url>",
+		},
+		{
+			name: "invalid source string with space",
+			in:   "invalid source string: http://host/sums?key=prefix query-token",
+			want: "invalid source string: <url>",
+		},
+		{
+			name: "quoted URL with space keeps reason",
+			in:   "error downloading 'http://host/sums?key=prefix query-token': 403 Forbidden",
+			want: "error downloading '<url>': 403 Forbidden",
+		},
+		{
+			name: "unquoted URL with space keeps trailing reason",
+			in:   "downloading http://host/db?key=prefix query-token: permission denied",
+			want: "downloading <url>: permission denied",
+		},
+		{
+			name: "error without URL is unchanged",
+			in:   "plain error without url",
+			want: "plain error without url",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := redactDBError(errors.New(tt.in))
+			require.EqualError(t, err, tt.want)
+			assert.NotContains(t, err.Error(), "-token")
+		})
+	}
 }

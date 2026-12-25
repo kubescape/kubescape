@@ -33,7 +33,9 @@ func removeContainersData(containers []corev1.Container) {
 			container.Env[j].Value = "XXXXXX"
 			container.Env[j].ValueFrom = nil
 		}
-		container.EnvFrom = nil
+		if len(container.EnvFrom) > 0 {
+			container.EnvFrom = []corev1.EnvFromSource{{Prefix: "XXXXXX"}}
+		}
 	}
 }
 
@@ -890,7 +892,7 @@ func TestReview4034HelmOverlayPreservesEnvironment(t *testing.T) {
 
 		// Run the actual scanner container-redaction function (processorhandlerutils.go:826)
 		removeContainersData(containers)
-		require.Nil(t, containers[0].EnvFrom, "actual scanner redactor must have cleared EnvFrom")
+		require.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, containers[0].EnvFrom, "scanner redactor must leave only the placeholder")
 		require.Empty(t, containers[0].Env, "Env must remain empty")
 
 		// Marshal containers via JSON round-trip to simulate report serialization
@@ -1720,7 +1722,7 @@ spec:
 		},
 	}
 	removeContainersData(containers)
-	require.Nil(t, containers[0].EnvFrom, "scanner must have cleared envFrom")
+	require.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, containers[0].EnvFrom, "scanner redactor must leave only the placeholder")
 	require.Empty(t, containers[0].Env, "env must remain empty")
 
 	b, err := json.Marshal(map[string]interface{}{
@@ -2192,7 +2194,7 @@ spec:
 	// Save an unredacted base copy for later preservation verification
 	unredactedBase := deepCopyMap(renderedObj)
 
-	// 3. Redact using the actual scanner removeContainersData (clears envFrom without leaving placeholder)
+	// 3. Redact using the actual scanner removeContainersData (replaces envFrom with a placeholder entry)
 	containers := getContainersFromObj(renderedObj)
 	require.NotEmpty(t, containers)
 	var coreContainers []corev1.Container
@@ -2200,7 +2202,7 @@ spec:
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(containerBytes, &coreContainers))
 	removeContainersData(coreContainers)
-	require.Nil(t, coreContainers[0].EnvFrom, "scanner redactor must have cleared envFrom")
+	require.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, coreContainers[0].EnvFrom, "scanner redactor must leave only the placeholder")
 
 	// 4. JSON serialization roundtrip to simulate scan report persistence
 	redactedContainerBytes, err := json.Marshal(coreContainers)
@@ -2430,7 +2432,7 @@ spec:
 	// Save an unredacted base copy for later provenance verification
 	unredactedObj := deepCopyMap(renderedObj)
 
-	// 3. Redact using the actual scanner removeContainersData (clears envFrom without leaving placeholder)
+	// 3. Redact using the actual scanner removeContainersData (replaces envFrom with a placeholder entry)
 	renderedContainers := getContainersFromObj(renderedObj)
 	require.Len(t, renderedContainers, 1)
 	coreContainers := []corev1.Container{
@@ -2446,7 +2448,7 @@ spec:
 		},
 	}
 	removeContainersData(coreContainers)
-	require.Nil(t, coreContainers[0].EnvFrom, "actual scanner redactor must have cleared envFrom")
+	require.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, coreContainers[0].EnvFrom, "scanner redactor must leave only the placeholder")
 	require.Empty(t, coreContainers[0].Env, "env must remain empty")
 
 	bContainers, err := json.Marshal(coreContainers)
@@ -2504,7 +2506,7 @@ spec:
 		}
 	}
 	require.NotNil(t, candidateObj)
-	assert.False(t, hasRedactedEnvironment(scannedObj, candidateObj), "hasRedactedEnvironment is false when both lack envFrom")
+	assert.True(t, hasRedactedEnvironment(scannedObj, candidateObj), "the scan's envFrom marker shows envFrom was redacted even though the render has none")
 	assert.NoError(t, verifyScannedFieldsMatch(scannedObj, candidateObj, ""), "comparison is nil because surviving fields match")
 	resolved, reason := resolveBaseObject(suggs[0], nil)
 	assert.Nil(t, resolved, "resolveBaseObject must decline ambiguous values-driven template")
@@ -6310,4 +6312,48 @@ spec:
 		assert.Contains(t, scopes, crdScopeKey{Group: "example.com", Kind: "SmallThing"})
 		assert.NotContains(t, scopes, crdScopeKey{Group: "example.com", Kind: "HugeThing"})
 	})
+}
+
+// A scanned container whose envFrom was replaced by the redaction marker must
+// still match a verified unredacted base that has the real envFrom, and must
+// not let an unverified chart render stand in for it.
+func TestEnvFromRedactionMarkerWithVerifiedBase(t *testing.T) {
+	newDeployment := func(envFrom []interface{}) map[string]interface{} {
+		container := map[string]interface{}{"name": "app", "image": "example:v1"}
+		if envFrom != nil {
+			container["envFrom"] = envFrom
+		}
+		return map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   map[string]interface{}{"name": "prod-app"},
+			"spec": map[string]interface{}{
+				"template": map[string]interface{}{
+					"spec": map[string]interface{}{"containers": []interface{}{container}},
+				},
+			},
+		}
+	}
+	scanned := newDeployment([]interface{}{map[string]interface{}{"prefix": "XXXXXX"}})
+	real := newDeployment([]interface{}{
+		map[string]interface{}{"configMapRef": map[string]interface{}{"name": "prod-config"}},
+		map[string]interface{}{"secretRef": map[string]interface{}{"name": "prod-secret"}},
+	})
+
+	assert.True(t, hasRedactedEnvironment(scanned, real), "the marker is redaction evidence")
+	assert.True(t, hasRedactedEnvironment(scanned, newDeployment(nil)), "the marker is redaction evidence when the render has no envFrom")
+	assert.NoError(t, verifyScannedFieldsMatch(scanned, real, ""), "the marker is not compared with the real envFrom")
+	assert.NoError(t, verifyScannedFieldsMatch(scanned, newDeployment(nil), ""), "the marker is not compared with a missing envFrom")
+
+	otherEntry := newDeployment([]interface{}{map[string]interface{}{"prefix": "APP_"}})
+	assert.Error(t, verifyScannedFieldsMatch(otherEntry, real, ""), "a real envFrom entry is still compared")
+
+	res := &reporthandling.Resource{Object: scanned}
+	resolved, reason := resolveBaseObject(HelmFixSuggestion{Resource: res, UnredactedBase: real}, nil)
+	assert.NotNil(t, resolved, reason, "a verified unredacted base is accepted")
+	assert.Empty(t, reason)
+
+	resolved, reason = resolveBaseObject(HelmFixSuggestion{Resource: res}, nil)
+	assert.Nil(t, resolved, "an unverified render is not accepted")
+	assert.Contains(t, reason, "unproven report fidelity")
 }

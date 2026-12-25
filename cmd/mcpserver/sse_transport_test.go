@@ -135,3 +135,51 @@ func TestSSETransportRejectsCrossOriginToolCalls(t *testing.T) {
 	assert.Eventually(t, func() bool { return calls.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
 		"a client that sends no Origin must still be able to call tools")
 }
+
+func TestRejectCrossOriginRequests_HeaderVariants(t *testing.T) {
+	tests := []struct {
+		name       string
+		origins    []string
+		wantStatus int
+		wantNext   bool
+	}{
+		{
+			name:       "multiple Origin headers with non-loopback second value",
+			origins:    []string{"http://localhost:3000", "https://evil.example"},
+			wantStatus: http.StatusForbidden,
+			wantNext:   false,
+		},
+		{
+			name:       "empty Origin header slice",
+			origins:    []string{},
+			wantStatus: http.StatusForbidden,
+			wantNext:   false,
+		},
+		{
+			name:       "multiple loopback Origin headers",
+			origins:    []string{"http://localhost:3000", "http://127.0.0.1:8080"},
+			wantStatus: http.StatusOK,
+			wantNext:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			handler := rejectCrossOriginRequests(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				called = true
+				w.WriteHeader(http.StatusOK)
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/sse", nil)
+			req.Header["Origin"] = tt.origins
+			rec := httptest.NewRecorder()
+
+			require.NotPanics(t, func() {
+				handler.ServeHTTP(rec, req)
+			})
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.Equal(t, tt.wantNext, called)
+		})
+	}
+}

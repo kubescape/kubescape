@@ -147,6 +147,9 @@ func (b *builder) initEngines() {
 			b.inp.RoleBindings, b.inp.ClusterRoleBindings,
 			b.inp.ServiceAccounts,
 		)
+		if !b.inp.BindingInventoryComplete {
+			b.rbacIdx.MarkBindingInventoryPartial()
+		}
 	}
 }
 
@@ -175,8 +178,8 @@ func (b *builder) addExposureLayer(internet Node) {
 		}
 		done[ref] = true
 
-		paths, unclear := expIdx.ServiceExposure(ref)
-		if len(paths) == 0 && !unclear {
+		paths, why := expIdx.ServiceExposureWithCause(ref)
+		if len(paths) == 0 && !why.Any() {
 			continue // not externally exposed
 		}
 		svcNode := Node{
@@ -186,7 +189,7 @@ func (b *builder) addExposureLayer(internet Node) {
 			Name:      sb.ServiceName,
 		}
 		b.g.addNode(svcNode)
-		ingressLike, otherExposure := b.addExposureEdges(internet.ID, svcNode.ID, paths, unclear)
+		ingressLike, otherExposure := b.addExposureEdges(internet.ID, svcNode.ID, paths, why)
 		b.addBackendEdges(sb, services[ref], svcNode.ID, ingressLike, otherExposure)
 	}
 }
@@ -194,11 +197,11 @@ func (b *builder) addExposureLayer(internet Node) {
 // addExposureEdges adds the Internet -> Service edges. Exposure through an
 // Ingress or Gateway route is a certain edge. LoadBalancer, NodePort and
 // externalIPs exposure is uncertain in v1 (proposal §3.5), and so is an
-// exposure the engine reported as unclear: the unclear flag adds its own
-// uncertain edge and does not demote the paths the engine did confirm.
+// exposure the engine reported as unclear: each cause adds its own uncertain
+// edge and does not demote the paths the engine did confirm.
 // It reports whether an ingress-like path exists and whether any other
 // (direct or undetermined) exposure exists.
-func (b *builder) addExposureEdges(from, to NodeID, paths []exposurepkg.ExposurePath, unclear bool) (ingressLike, otherExposure bool) {
+func (b *builder) addExposureEdges(from, to NodeID, paths []exposurepkg.ExposurePath, why exposurepkg.Uncertainty) (ingressLike, otherExposure bool) {
 	paths = slices.Clone(paths)
 	slices.SortFunc(paths, func(a, c exposurepkg.ExposurePath) int {
 		if r := cmp.Compare(a.Kind, c.Kind); r != 0 {
@@ -228,12 +231,24 @@ func (b *builder) addExposureEdges(from, to NodeID, paths []exposurepkg.Exposure
 			})
 		}
 	}
-	if unclear {
+	undetermined := func(cause string) {
+		b.g.addEdge(Edge{From: from, To: to, Kind: EdgeExposes, Certain: false, Evidence: "exposure undetermined: " + cause})
+	}
+	if why.Unavailable {
 		otherExposure = true
-		b.g.addEdge(Edge{
-			From: from, To: to, Kind: EdgeExposes, Certain: false,
-			Evidence: "exposure undetermined: cross-namespace route reference without ReferenceGrant data",
-		})
+		undetermined("exposure index unavailable")
+	}
+	if why.ReferenceGrant {
+		otherExposure = true
+		undetermined("cross-namespace route reference without ReferenceGrant data")
+	}
+	if why.Hostname {
+		// Whatever the hostname becomes, the route goes through a Gateway
+		// controller, so beside an Ingress or route path it is not one more
+		// direct source and a denied hop stays denied. Otherwise the hop is
+		// kept, so the denial is not read as an all-clear.
+		otherExposure = otherExposure || !ingressLike
+		undetermined("Gateway route or listener hostname is not valid as written")
 	}
 	return ingressLike, otherExposure
 }
@@ -293,7 +308,7 @@ func (b *builder) addBackendEdges(sb ServiceBackend, svc *corev1.Service, svcID 
 //     targets nor which controller serves it.
 func (b *builder) networkHop(svc *corev1.Service, ref WorkloadRef, ingressLike bool) (hopVerdict, string) {
 	if !ingressLike {
-		return hopUnknown, "external source (LoadBalancer/NodePort/ExternalIP) is not modelled by NetworkPolicy matching"
+		return hopUnknown, "exposure source (LoadBalancer, NodePort, ExternalIP or an unsettled route) is not modelled by NetworkPolicy matching"
 	}
 	if b.npIdx == nil {
 		return hopUnknown, "NetworkPolicy evaluation unavailable"
@@ -588,6 +603,11 @@ func (b *builder) addEscalationEdge(sa, clusterAdmin Node) {
 		b.g.addEdge(Edge{
 			From: sa.ID, To: clusterAdmin.ID, Kind: EdgeEscalates, Certain: false,
 			Evidence: "RBAC escalation search truncated; cluster-admin not ruled out",
+		})
+	case res.Undecided:
+		b.g.addEdge(Edge{
+			From: sa.ID, To: clusterAdmin.ID, Kind: EdgeEscalates, Certain: false,
+			Evidence: "RBAC escalation needs a binding name that could not be confirmed as available; cluster-admin not ruled out",
 		})
 	}
 }

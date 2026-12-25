@@ -322,3 +322,30 @@ func TestHTTPPost_BoundsErrorResponseDrain(t *testing.T) {
 		})
 	}
 }
+
+func TestKSCloudAPIConnector_NilGuards(t *testing.T) {
+	t.Run("GetKSCloudAPIConnector handles nil KsCloudOptions", func(t *testing.T) {
+		globalMx.Lock()
+		defer globalMx.Unlock()
+
+		globalKSCloudAPIConnectorMutex.Lock()
+		prev := globalKSCloudAPIConnector
+		globalKSCloudAPIConnector = &v1.KSCloudAPI{}
+		globalKSCloudAPIConnectorMutex.Unlock()
+		t.Cleanup(func() {
+			globalKSCloudAPIConnectorMutex.Lock()
+			globalKSCloudAPIConnector = prev
+			globalKSCloudAPIConnectorMutex.Unlock()
+		})
+
+		got := GetKSCloudAPIConnector()
+		require.NotNil(t, got)
+		assert.Nil(t, got.KsCloudOptions)
+	})
+
+	t.Run("HTTPPost handles nil client", func(t *testing.T) {
+		_, _, err := HTTPPost(nil, "https://example.com/api", []byte("{}"), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "client is nil")
+	})
+}

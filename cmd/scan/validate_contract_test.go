@@ -99,18 +99,157 @@ func TestValidateContractCommandWritesOutputFile(t *testing.T) {
 
 	temporaryDirectory := t.TempDir()
 	contractPath := filepath.Join(temporaryDirectory, "kubescape.yaml")
-	outputPath := filepath.Join(temporaryDirectory, "selected.json")
 	require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
 
-	cmd := GetScanCommand(core.NewKubescape(context.Background()))
-	cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", outputPath})
-	require.NoError(t, cmd.Execute())
+	checkOutput := func(t *testing.T, argument, destination string) {
+		t.Helper()
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", argument})
+		require.NoError(t, cmd.Execute())
 
-	contents, err := os.ReadFile(outputPath)
-	require.NoError(t, err)
-	var selected contractv1alpha1.SelectedContract
-	require.NoError(t, json.Unmarshal(contents, &selected))
-	assert.Equal(t, "developer", selected.ContractName)
+		contents, err := os.ReadFile(destination)
+		require.NoError(t, err)
+		var selected contractv1alpha1.SelectedContract
+		require.NoError(t, json.Unmarshal(contents, &selected))
+		assert.Equal(t, "developer", selected.ContractName)
+	}
+
+	t.Run("absolute", func(t *testing.T) {
+		outputPath := filepath.Join(temporaryDirectory, "selected.json")
+		checkOutput(t, outputPath, outputPath)
+	})
+
+	t.Run("Windows drive-letter paths", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			t.Skip("requires Windows path semantics")
+		}
+		volume := filepath.VolumeName(temporaryDirectory)
+		if len(volume) != 2 || volume[1] != ':' {
+			t.Skipf("requires a temporary directory on a drive with a letter, got %q", temporaryDirectory)
+		}
+		t.Chdir(temporaryDirectory)
+		t.Run("current-drive-rooted", func(t *testing.T) {
+			outputPath := filepath.Join(temporaryDirectory, "rooted.json")
+			checkOutput(t, outputPath[len(volume):], outputPath)
+		})
+		t.Run("drive-relative", func(t *testing.T) {
+			checkOutput(t, volume+"relative.json", filepath.Join(temporaryDirectory, "relative.json"))
+		})
+	})
+}
+
+func TestValidateContractCommandRejectsEmptyOrWhitespaceOutput(t *testing.T) {
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	for _, tc := range []struct {
+		name   string
+		flag   string
+		output string
+	}{
+		{name: "empty long flag", flag: "--output", output: ""},
+		{name: "empty short flag", flag: "-o", output: ""},
+		{name: "spaces only", flag: "--output", output: "   "},
+		{name: "tab only", flag: "--output", output: "\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			t.Chdir(workspace)
+			contractPath := filepath.Join(workspace, "kubescape.yaml")
+			require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+			stdout := &bytes.Buffer{}
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SetOut(stdout)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", contractPath, tc.flag, tc.output})
+			require.ErrorContains(t, cmd.Execute(), "output file path cannot be empty")
+			assert.NotContains(t, stdout.String(), "is valid")
+
+			if tc.output != "" {
+				_, err := os.Stat(filepath.Join(workspace, tc.output))
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+		})
+	}
+}
+
+func TestValidateContractCommandPreservesLiteralPaddedOutputPath(t *testing.T) {
+	originalBuildNumber := versioncheck.BuildNumber
+	versioncheck.BuildNumber = "v4.1.0"
+	t.Cleanup(func() { versioncheck.BuildNumber = originalBuildNumber })
+
+	testCases := []struct {
+		name       string
+		paddedName string
+	}{
+		{name: "leading space", paddedName: " selected.json"},
+	}
+	if runtime.GOOS != "windows" {
+		testCases = append(testCases,
+			struct {
+				name       string
+				paddedName string
+			}{name: "trailing space", paddedName: "selected.json "},
+			struct {
+				name       string
+				paddedName string
+			}{name: "leading and trailing spaces", paddedName: "  selected.json  "},
+		)
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			t.Chdir(workspace)
+			contractPath := filepath.Join(workspace, "kubescape.yaml")
+			require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+			siblingPath := filepath.Join(workspace, "selected.json")
+			sentinel := []byte("existing unpadded sibling\n")
+			require.NoError(t, os.WriteFile(siblingPath, sentinel, 0o600))
+
+			cmd := GetScanCommand(core.NewKubescape(context.Background()))
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", tc.paddedName})
+			require.NoError(t, cmd.Execute())
+
+			gotSibling, err := os.ReadFile(siblingPath)
+			require.NoError(t, err)
+			assert.Equal(t, sentinel, gotSibling, "unpadded sibling must remain unchanged")
+
+			gotPadded, err := os.ReadFile(filepath.Join(workspace, tc.paddedName))
+			require.NoError(t, err)
+			var selected contractv1alpha1.SelectedContract
+			require.NoError(t, json.Unmarshal(gotPadded, &selected))
+			assert.Equal(t, "developer", selected.ContractName)
+		})
+	}
+
+	t.Run("leading space before dev null path does not discard output", func(t *testing.T) {
+		workspace := t.TempDir()
+		t.Chdir(workspace)
+		contractPath := filepath.Join(workspace, "kubescape.yaml")
+		require.NoError(t, os.WriteFile(contractPath, []byte(commandContract), 0o600))
+
+		paddedNull := " " + os.DevNull
+		if runtime.GOOS == "windows" {
+			paddedNull = " nul"
+		}
+		cmd := GetScanCommand(core.NewKubescape(context.Background()))
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{"validate-contract", contractPath, "--format", "json", "--output", paddedNull})
+		require.NoError(t, cmd.Execute())
+
+		got, err := os.ReadFile(filepath.Join(workspace, paddedNull))
+		require.NoError(t, err)
+		var selected contractv1alpha1.SelectedContract
+		require.NoError(t, json.Unmarshal(got, &selected))
+		assert.Equal(t, "developer", selected.ContractName)
+	})
 }
 
 func TestValidateContractCommandRejectsOutputOverwritingInput(t *testing.T) {

@@ -29,8 +29,23 @@ kubescape scan [target] [flags]
 ### Target Types
 
 - No target: Scans the current cluster
-- Path: Scans local YAML files, Helm charts, or Kustomize directories
-- URL: Scans a Git repository
+- Path: Scans local YAML files, Helm charts, Kustomize directories, or Terraform modules
+- URL: Scans a Git repository or a folder or file in it
+
+#### Terraform file scope
+
+A local `.tf` path and a Git link to that file both select its enclosing
+Terraform module. Kubescape renders the other `.tf` files in the same directory
+and follows local module calls within the scan scope. For example, if
+`deploy/main.tf` calls `./web`, scanning `deploy/main.tf` can report resources
+from both `deploy/pods.tf` and `deploy/web/main.tf`. An uncalled module in
+`deploy/other/` is left out. Scanning the directory `deploy/` instead discovers
+Terraform modules recursively, including `other/`.
+
+When comparing scans, keep the same target and check the source of each
+reported resource (`resources[].source.relativePath` in JSON v2) and any
+skipped modules. Switching from a directory to a file can remove a workload
+from the report while its finding remains unresolved.
 
 ### Flags
 
@@ -59,7 +74,7 @@ kubescape scan [target] [flags]
 | `--fail-on-degraded-config` | Fail the scan (exit code `1`) if control configurations or exceptions could not be loaded from their configured source and bundled defaults were used instead | `false` |
 | `--scan-contract <path>` | Path to an explicit repository scan contract. Posture scans only: `scan image` rejects it | - |
 | `--contract <name>` | Named contract to select from the `--scan-contract` file. Requires `--scan-contract` | `spec.defaultContract` |
-| `--contract-allow <sections>` | Comma-separated list of contract sections allowed to take effect: policy, scope, evaluation, failure, output | All |
+| `--contract-allow <sections>` | Comma-separated list of contract sections allowed to take effect: policy, scope, evaluation, failure, output. Requires `--scan-contract`; `scan image` rejects it | All |
 | `-f, --format <format>` | Output format: `pretty-printer`, `json`, `junit`, `prometheus`, `pdf`, `html`, `sarif`, `gitlab-sast`, `gitlab-codequality`, `gitlab-container-scanning`, `github-actions`, `yaml`, `csv`, `markdown`, `policyreport`, `exceptions`, `cyclonedx-json`, `spdx-json` — see [generating an exceptions baseline](#generating-an-exceptions-baseline) and [generating an SBOM](#generating-an-sbom). `github-actions` emits failed High/Critical controls as `::error` workflow commands for inline PR annotations; local file scans and `scan image` only, capped at GitHub's 10-annotations-per-step limit. `gitlab-codequality` writes a GitLab Code Quality report for merge request widgets; local file scans only | `pretty-printer` |
 | `--hide` | Replace sensitive report metadata with deterministic pseudonyms. Ignored when `--encrypt` is also specified. | `false` |
 | `--host-scan` | Enable host data collection from cluster nodes for certain controls. When not set, Kubescape auto-detects node-agent CRDs and uses a CRD-based host sensor if available. Use `--host-scan=false` to disable host data collection. See the [Kubescape operator](https://github.com/kubescape/helm-charts/tree/main/charts/kubescape-operator) for a managed alternative. | auto-detect |
@@ -77,7 +92,7 @@ kubescape scan [target] [flags]
 | `--kube-contexts <ctx,...>` | Scan each of these kube contexts in one run, one after another, writing one report per context named after `--output`. Requires `--output`. See [scanning a fleet of clusters](fleet-scanning.md). | - |
 | `--parallel <n>` | With `--kube-contexts`, how many contexts to scan at once. Above 1, each context is scanned in its own Kubescape process. See [scanning a fleet of clusters](fleet-scanning.md). | `1` |
 | `--max-parallel-pulls <n>` | Maximum number of parallel resource pulls from the Kubernetes API server | `8` (or `KUBESCAPE_MAX_PARALLEL_PULLS`) |
-| `--git-clone-depth <n>` | Clone depth for remote Git repository scans. Use `0` for full commit history or `1` for a shallow tip-only clone | `0` |
+| `--git-clone-depth <n>` | Clone depth for remote Git repository scans. Use `0` for full commit history or `1` for a shallow tip-only clone. A Git URL pinned to a commit SHA always uses a full clone, even when a positive depth is requested | `0` |
 | `--fleet-report <path>` | With `--kube-contexts`, also write one combined JSON report across every context. Not supported with `--hide` or `--encrypt`. | - |
 | `--reference-cluster <ctx>` | With `--fleet-report`, the context the other clusters are compared against. Must be one of `--kube-contexts`. | - |
 | `--retries <n>` | With `--kube-contexts`, how many more times to try a cluster whose API server never answered, waiting 2s, then 4s, doubling up to 30s. `0` disables retries. | `2` |
@@ -120,14 +135,13 @@ kubescape scan [target] [flags]
 | `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
 | `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. In every view, `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it. The view can also change the frameworks a scan runs, and so its results: `security` scans files with `workloadscan` and `allcontrols`, and the other views with `allcontrols`, `nsa` and `mitre` | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
-| `--watch` | Scan the given local files or directories, then scan again whenever they change, saying which findings are new, resolved or unchanged, until the command is interrupted. Local manifests only: not for a cluster, an image scan, a remote repository or standard input. The command refuses flags a watch cannot honour: `--format`, `--output`, `--notify`, `--submit`, `--baseline` and the other `--baseline-*` flags, `--scan-images`, `--dry-run`, `--encrypt`, `--kube-context`, `--kube-contexts`, `--fleet-config`, `--fleet-report`, `--omit-raw-resources`, the `--min-severity`/`--max-severity` pair, `--severity-threshold`, `--compliance-threshold`, `--fail-coverage-below`, `--fail-on-degraded-config`, and any `--view` other than the default `security` | `false` |
+| `--watch` | Scan the given local files or directories, then scan again whenever they change, saying which findings are new, resolved or unchanged, until the command is interrupted — see [watch mode](#watch-mode). Local manifests only: not for a cluster, an image scan, a remote repository or standard input. The command refuses flags a watch cannot honour: `--format`, `--output`, `--notify`, `--submit`, `--baseline` and the other `--baseline-*` flags, `--scan-images`, `--dry-run`, `--encrypt`, `--kube-context`, `--kube-contexts`, `--fleet-config`, `--fleet-report`, `--omit-raw-resources`, the `--min-severity`/`--max-severity` pair, `--severity-threshold`, `--compliance-threshold`, `--fail-coverage-below`, `--fail-on-degraded-config`, and any `--view` other than the default `security` | `false` |
 | `--scan-timeout <duration>` | Maximum duration of the scan, e.g. `5m`. When the timeout is reached the scan exits with a non-zero code. `0` means no timeout | `0` |
 | `--control-timeout <duration>` | Maximum duration for evaluating a single control, e.g. `30s`. Controls that exceed it are marked as not evaluated and the scan continues. Must be lower than `--scan-timeout` when both are set. `0` means no timeout | `0` |
 | `--incremental` | Cache each resource's verdict, keyed by a hash of its spec and metadata plus the controls-config version, and skip re-evaluating unchanged resources on the next scan. Scan output is unaffected. The cache is invalidated when the controls-config version changes; clear it with `kubescape config delete cache` | `false` |
 | `--enable-streaming` | Process cluster resources in batches instead of loading them all at once, to reduce memory use on large clusters | `false` (on automatically above 2,500 resources) |
 | `--whole-cluster-policy <policy>` | How to run the whole-cluster controls (C-0261, C-0266, C-0267, C-0272): `projected` (incremental projection of matching resources), `fallback` (materialize the full cluster in memory), `skip` (skip them, for minimum memory) or `verify` (debug check that `projected` and `fallback` agree; a mismatch fails the scan). Without the flag, `KUBESCAPE_WHOLE_CLUSTER_POLICY` applies if it is set, and otherwise `KUBESCAPE_WHOLE_CLUSTER_PARITY_CHECK=true` selects `verify` | `projected` |
 | `--enable-rego-prints` | Send Rego `print` output to the logs; use with `-l debug` | `false` |
-| `--watch` | Scan local files or directories, then scan them again whenever they change, and print which findings are new, resolved or unchanged, until interrupted — see [watch mode](#watch-mode) | `false` |
 
 Helm charts are rendered as a new installation (`.Release.IsInstall` is `true`,
 `.Release.IsUpgrade` is `false`, and `.Release.Revision` is `1`), matching
@@ -487,6 +501,13 @@ kubescape policy test ./myrules --run '^no-privileged-containers/flagged$'
 kubescape policy test ./myrules --run '/flagged$' --update
 ```
 
+Symlinked rule and case directories are followed. If a selected case's
+`expected.json` resolves to the same file as another discovered case, for
+example through a symlinked case directory, a symlinked or dangling
+`expected.json` target, or a hard link, `--update` refuses to write it because
+two logical cases cannot share one baseline. A filtered update is not blocked by
+an unrelated unselected case whose baseline cannot be resolved.
+
 `--junit-report <file>` also writes the results to `<file>` as a JUnit XML
 report, which CI systems such as GitLab, Jenkins and Azure Pipelines can display
 as test results. Each rule that has test cases is a test suite and each of its
@@ -659,6 +680,16 @@ CRD remains effective for resources outside the primary match. For example, a
 core-only primary with `AlertOnly` keeps a core Pod finding failed while an
 unscoped CRD with `Disable` can still suppress findings in named API groups.
 
+### Label selectors in SecurityExceptions
+
+`spec.match.objectSelector`, and `spec.match.namespaceSelector` in a
+`ClusterSecurityException`, are Kubernetes label selectors: they accept
+`matchLabels` and `matchExpressions` and nothing else. An exception whose
+selector carries any other key, such as a misspelled `matchLabel`, is skipped
+with a warning that names the key. It is not applied with the selector treated
+as empty, because an empty selector selects every namespace or every workload
+in scope.
+
 ### Exception Audit
 
 Use `--audit-exceptions` with `--format json` or `--format yaml` to include an `exceptionAudit` object in scan output. The audit contains:
@@ -666,10 +697,26 @@ Use `--audit-exceptions` with `--format json` or `--format yaml` to include an `
 | Field | Description |
 |-------|-------------|
 | `summary` | Counts for total, active, expired, matched, unused, and invalid-control exceptions |
-| `items` | One entry per loaded exception, including name, status, match count, control IDs, invalid controls, and matched resources when present |
+| `items` | One entry per loaded exception, including name, status, match count, control IDs, unmatched control selectors (`invalidControls`), and matched resources when present |
 | `generated` | Indicates that the audit was requested and generated |
 
 Item `status` values are `matched`, `unused`, `expired`, and `invalid-control`.
+
+`invalidControls` is **relative to this scan**, not a full-catalog validation:
+it lists the exception's control selectors that matched no selected control ID.
+It cannot distinguish an unknown ID from a valid control that the scan did not
+select. This also applies to custom controls and offline scans. Do not use this
+field alone to decide whether to remove an exception from a shared file.
+
+For example, if this scan selects only `C-0016`:
+
+| Exception selects | Finding matched? | `status` | `invalidControls` |
+|---|---|---|---|
+| `C-0016` and `C-0018` | Yes, for `C-0016` | `matched` | `["C-0018"]` |
+| `C-0018` only | No | `invalid-control` | `["C-0018"]` |
+
+Expired exceptions retain `expired` status. If there are no selected controls
+to compare against, the audit does not populate `invalidControls`.
 
 ### Examples
 
@@ -770,6 +817,9 @@ Without such a contract, the default `kubescape scan [path]` uses
 a pipeline on the compliance score, use one of the forms above.
 `--severity-threshold` and `--fail-coverage-below` apply in every view.
 
+For CI pipelines scanning Terraform inputs, see
+[migrating CI pipelines for partial Terraform scans](scan-coverage.md#migrating-ci-pipelines-for-partial-terraform-scans).
+
 For a contract-driven policy scan the threshold is the stricter of the
 contract's `failure.complianceBelow` and an explicit `--compliance-threshold`.
 Selecting `--view security` explicitly keeps the security view's exemption; the
@@ -865,6 +915,12 @@ nested beneath it:
 | `opa testing` / `OPAProcessor.Process` | Control evaluation |
 | `prioritization` | Attack-path prioritization |
 | `reporting` | Printing results and submission |
+
+A failed command records its error on the root span. The `reporting` span has it
+too if it comes from handling the results, which an exceeded severity threshold
+does not. When `scan image --registry` can't list a registry, or not completely,
+the spans say so without the owner and package names. The error on the command
+line still names them.
 
 **Metrics.** Recorded once per scan, alongside the existing `--format prometheus`
 output:
@@ -1038,6 +1094,7 @@ kubescape scan image --registry <provider> (--org <organization> | --user <user>
 | `--registry <provider>` | Container registry provider to enumerate images from: `ghcr`, `quay` or `harbor` (Harbor also needs `--registry-url`). The enumerated images are added to the image arguments, and duplicates are scanned once, so `nginx:1.27 --registry ghcr --org acme` scans both |
 | `--org <organization>` | Organization, namespace or Harbor project to enumerate when `--registry` is set. Exactly one of `--org` or `--user` is required |
 | `--user <user>` | User account to enumerate when `--registry` is set (GHCR only). Cannot be combined with `--org` and is rejected by `--registry quay` and `--registry harbor` |
+| `--list-only` | Discover registry images without vulnerability scanning. Supports default text output and JSON. Requires `--registry` |
 | `--package-filter <pattern>` | Glob pattern for package or repository names. Requires `--registry` |
 | `--tag-filter <pattern>` | Glob pattern for image tags. Requires `--registry` |
 
@@ -1046,6 +1103,20 @@ kubescape scan image --registry <provider> (--org <organization> | --user <user>
 Use `--registry` with `--org` or `--user` to enumerate tagged images from a registry. GHCR supports organizations and user accounts; Quay supports organizations or namespaces; Harbor supports projects (with `--registry-url`).
 
 Use `--package-filter` to restrict package or repository names and `--tag-filter` to restrict image tags. Both filters are optional and can be used independently or together.
+
+### Discover registry images without scanning
+
+Use `--list-only` to enumerate tagged images without vulnerability scanning or loading the vulnerability database.
+
+    kubescape scan image --registry ghcr --org acme --list-only
+    kubescape scan image --registry ghcr --org acme --list-only --format json
+    kubescape scan image --registry quay --org acme --list-only --tag-filter "v2.*"
+
+The output contains sorted and unique image references. JSON output is an array of strings. Existing registry authentication and filters remain supported.
+
+Empty results and enumeration failures return an error without producing a partial list. Positional images, scan-specific options and --output are not supported in discovery-only mode.
+
+Harbor results preserve the registry source selector for subsequent scanning.
 
 ```bash
 # Scan matching GHCR packages and release tags
@@ -1167,6 +1238,77 @@ resource's fix path does not map reliably back to a template line. Resources
 from any other source are listed as unfixed with the reason. To generate machine-applicable
 Kustomize JSON 6902 patches for Helm-rendered resources, use `--output-kustomize`.
 
+### Helm values export
+
+`--output-helm-values <file>` writes the suggested `values.yaml` edits for a Helm chart
+to a file. Each value is checked by rendering the chart with it, and only the
+values that give the expected fix are written.
+
+The file can be partial even when the command succeeds. The command fails only when
+there is nothing to write or the file would be wrong. When it leaves a value out, it
+logs a warning that names the value and the resource:
+
+- `leaving .Values.<key> of <resource> out of "<file>"`: the fix is not in the file.
+  Either the rendered chart did not contain the expected fix, or the resource
+  matched more than one rendered resource, such as two Jobs that have only a
+  `generateName`.
+- `.Values.<key> is in "<file>" for another resource, but was not checked on <resource>`:
+  the value is in the file, but its effect on this resource is unknown.
+
+Fixes that don't match any `.Values` key are not in the file and have no warning.
+They are only in the printed suggestions. In a pipeline, don't rely on the exit code
+or the file alone. Read the warnings and verify the proposed values before deployment.
+
+Keep the chart version, dependencies and values from the original scan. Pass the
+values files in deployment order, with the proposed file last if that is how you
+will deploy it. Later files override earlier ones. Repeat any `--set`, `--set-string`
+and `--set-file` overrides too. They take precedence over files, so update or remove
+any conflicting override in both the verification and the deployment.
+
+Pass the original release name and namespace to both `fix` and the chart scan.
+This example verifies a suggested values change for control `C-0016`.
+
+```bash
+kubescape fix output.json --release-name my-release --release-namespace production \
+  --values base.yaml --values prod.yaml --output-helm-values proposed-values.yaml
+kubescape scan control C-0016 ./my-chart --release-name my-release --release-namespace production \
+  --values base.yaml --values prod.yaml --values proposed-values.yaml --view control --verbose
+```
+
+If an affected template branches on `.Capabilities`, `fix` cannot verify the
+scan-time capabilities and refuses to write the values file. In that case,
+review the printed suggestions and prepare `proposed-values.yaml` manually.
+
+A chart scan renders a new install. For an upgrade or a chart that depends on
+cluster capabilities, render with the deployment inputs before scanning. This
+example simulates an upgrade.
+
+```bash
+helm template my-release ./my-chart --namespace production --is-upgrade \
+  --kube-version 1.32.0 --api-versions monitoring.coreos.com/v1 \
+  --values base.yaml --values prod.yaml --values proposed-values.yaml > rendered.yaml
+kubescape scan control C-0016 rendered.yaml --view control --verbose
+```
+
+Use your target cluster's Kubernetes version and available APIs. `--is-upgrade`
+sets `.Release.IsUpgrade` but does not reproduce the actual `.Release.Revision`.
+If the chart relies on that revision, live lookups, or other deployment steps
+that local rendering cannot reproduce, scan the final manifests generated by
+your deployment workflow with the proposed values.
+
+In either case, repeat the original controls or frameworks, policy version,
+control configuration and exceptions (for example, `--use-from`, `--controls-config`
+and `--exceptions`). Check that the original control ran on each affected
+workload. A missing workload or skipped control can hide a finding.
+
+The verbose view lists a workload under **Passed** even when a `disable`
+exception suppresses the finding. To verify the fix, repeat the same scan with
+`--format json --output verification.json`. Find the workload by `resourceID` in
+`results[]` and the original `controlID` in its `controls[]`. If the control's
+`status` contains `"subStatus": "w/exceptions"`, the pass does not prove the
+finding was fixed. Check the affected field in the rendered manifest or rescan
+without the matching exception.
+
 ### Helm-rendered resources and Kustomize overlays
 
 When Helm charts cannot be modified in place (for example, third-party charts or GitOps pipelines),
@@ -1268,13 +1410,13 @@ a config omits, so the live `envFrom` survives.
 | `--no-confirm` | Apply without confirmation | `false` |
 | `-i`, `--interactive` | Show each resource's changes and ask before fixing it, instead of one prompt for the whole run. Only manifest files fixed in place are asked about: with `--dry-run`, `--no-confirm`, `--output-dir`, `--output-patch` or a cluster scan, the changes are shown without asking | `false` |
 | `--skip-user-values` | Skip changes requiring user values | `true` |
-| `--base-path` | Restrict fixes to this directory: the report's own recorded scan location must resolve inside it | - |
 | `--output-dir` | Write the fixes into this directory instead of their default destination. Manifest files: fixed copies that mirror the scanned tree, originals untouched. Cluster scans: one patched manifest per resource. A non-empty directory is refused unless `--no-confirm` is passed | *(fix in place / print to stdout)* |
 | `--output-patch` | Write the fixes for manifest files to this file as one unified diff instead of changing the manifests. Apply it from the scanned directory with `git apply` or `patch -p1`. The manifests are never modified, and an existing file is replaced only with `--no-confirm`. Not for cluster scans; cannot be combined with `--output-dir`, `--dry-run` or `--verify` | - |
 | `--verify` | After the fixes are applied in place, rescan the scanned directories and report, for each fixed control, whether the finding is `resolved`, `still failing` or `unverified`. Exits with an error unless every fix is resolved. Cannot be combined with `--dry-run`, `--output-dir` or `--output-patch`; not for cluster scans | `false` |
 | `--controls-config` | With `--verify`, the controls-config file the rescan uses instead of the one the report records. `--verify` refuses to run, before anything is changed or written, if the file it would use cannot be read or holds no control inputs. Only applies to `--verify` | - |
+| `--output-helm-values` | Write the suggested `values.yaml` edits for Helm-rendered resources into this file. The file can be partial even when the command succeeds, so check the warnings (see [Helm values export](#helm-values-export)). An existing file is replaced only with `--no-confirm`. Cannot be combined with `--dry-run` | - |
 | `--output-kustomize` | Write a `kustomization.yaml` and JSON 6902 patch files for Helm-rendered resources into this directory. A non-empty directory is refused unless `--no-confirm` is passed | - |
-| `--output-post-renderer <dir>` | Write an executable Helm `--post-renderer` script into this directory. Requires `--output-kustomize` to also be set. Apply with: `helm install <release> <chart> --post-renderer <dir>/renderer.sh` | - |
+| `--output-post-renderer <dir>` | Write an executable Helm `--post-renderer` script into this directory. Requires `--output-kustomize` to also be set. `renderer.sh` is written only when Kustomize patches are emitted: if both fixable resources and Helm suggestions are empty, the command logs `No issues to fix.` and returns without writing the script (with `--output-helm-values` also set, it instead fails with `no correlated Helm values to write to "<path>": the report holds no fixes to export`); if Kustomize patch emission is attempted but no patches are emitted (for example, every resource is declined or skipped), it skips the script with a warning. With `--dry-run`, patch emission is bypassed; declining the Kustomize overwrite prompt logs cancellation instead. Neither case produces the post-renderer warning. Apply with: `helm install <release> <chart> --post-renderer <dir>/renderer.sh` | - |
 | `-f`, `--values` | Specify Helm values in a YAML file (can specify multiple) | - |
 | `--set` | Set Helm values on the command line (e.g. `key1=val1,key2=val2`) | - |
 | `--set-string` | Set Helm STRING values on the command line | - |
@@ -1727,6 +1869,18 @@ pseudonym as the `metadata.name` of its Node. Under `--hide` an address or range
 becomes a text pseudonym such as `ip-<hash>`, which is not a valid IP address or
 CIDR, and `--encrypt` cannot keep the format either.
 
+With `--labels-to-copy`, `--hide` and `--encrypt` also cover the values of the
+copied labels wherever built-in kinds repeat them in resource objects:
+`metadata.labels` and pod template labels, `matchLabels` and the `In`/`NotIn`
+values of `matchExpressions` in any label selector (workload selectors, pod
+affinity, topology spread constraints, NetworkPolicy selectors), `nodeSelector`,
+StorageClass `allowedTopologies`, and the selector of a ReplicationController or
+a Service. Under `--hide` every copy of a value gets the same pseudonym, so
+selectors still match what they select. Label maps that only custom resources
+define, such as Istio `subsets[].labels`, and selectors written as strings are
+not covered. A report encrypted this way can only be decrypted by a
+`kubescape decrypt` that includes this coverage.
+
 > `--hide` replaces sensitive values with deterministic pseudonyms derived from an
 > unsalted hash of the original value. Values drawn from a small or guessable set —
 > such as common namespace names — can be recovered by hashing candidate values and
@@ -1837,12 +1991,31 @@ copies in results, and recoverable resource ID references. If ciphertext or an
 irreversible legacy resource ID remains, decryption fails instead of returning
 a partially restored report.
 
-Text that only mentions the `ENC[AES256_GCM,` marker is kept as it is. If what
-follows the marker looks like a damaged encrypted value, decryption fails. A
-value cut off after a space and a few characters cannot be told apart from a
-word, so it is kept as text. This is for fields the command does not restore. In
-a field it does restore, such as an error or reason in `scanCoverage`, text with
-the marker can still make decryption fail.
+Text that mentions the `ENC[AES256_GCM,` marker is kept as it is when a space,
+a line break or a quotation mark follows the marker, because `kubescape scan
+--encrypt` never writes one there. Decryption still fails if the text starts
+with a recognizable nonce, comma, and encrypted body, even if the value has
+line breaks or spaces around the comma or is missing its closing bracket. It
+also fails for a value that was cut off early, including when the short body
+ends with a closing bracket. With spaces next to the comma, an intact nonce
+must contain a digit, `+` or `/` or use the mixed casing of random base64;
+this preserves prose containing a long word before a comma without accepting a
+truncated ciphertext whose nonce happens to contain only letters. A nonce split by spaces or tabs
+can also match when it still has 16 base64 characters and the comma directly
+joins it to a short base64 body. Spaces between words after the comma are not
+removed, so prose such as `internationalize, localization teams publish
+updates` stays text, while ciphertext wrapped at spaces is still detected from
+its random-looking nonce. Without a complete authentication tag, plaintext
+with the same shape can be rejected and more heavily damaged values can be kept
+as text. A complete wrapped envelope ending in a closing bracket is always
+rejected, even when its nonce and body look like words after whitespace
+normalization. In particular, an all-letter nonce in a single case, or a
+camelCase-shaped nonce with up to four lower-to-upper case changes, can still
+read as a word when the value is truncated or unclosed. Ciphertext directly
+after the marker still fails decryption.
+These rules apply to fields the command does not restore. In a field it does
+restore, such as an error or reason in `scanCoverage`, text with the marker can
+still make decryption fail.
 
 Only fields encrypted by `kubescape scan --encrypt` are restored.
 Metadata pseudonymized with `--hide` cannot be recovered by `kubescape decrypt`.
@@ -1876,6 +2049,95 @@ kubescape decrypt encrypted-report.json > decrypted-report.json
 > `kubescape decrypt` restores report fields encrypted by
 > `kubescape scan --encrypt`. It does not reverse
 > deterministic pseudonymization produced by `--hide`.
+
+---
+## kubescape attest
+
+Sign a scan report and write a verifiable attestation next to it.
+
+### Synopsis
+
+```bash
+kubescape attest <report.json> --key <private-key.pem> [--out <path>] [--cluster <name>] [--policy-version <release>]
+```
+
+### Description
+
+Signs an existing Kubescape posture or vulnerability report and writes an
+in-toto statement in a DSSE envelope. The default output is the report path
+with `.att.json` added, so `report.json` gets `report.json.att.json`. The report
+file itself is not changed.
+
+The statement records the report digest, the report kind, and the Kubescape
+version that produced the attestation. `--cluster` and `--policy-version`
+record what the report describes. Signing keys are Ed25519, ECDSA (P-256,
+P-384, P-521) or RSA private keys in PEM form. The signature covers both the
+statement and the payload type, so neither can be swapped without detection.
+
+Reports that are neither a posture report nor a vulnerability report are
+rejected: signing a file that carries no scan result proves nothing.
+
+### Flags
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--key` | Path to a PEM private key (Ed25519, ECDSA or RSA) | - |
+| `-o, --out` | Write the attestation here instead of `<report>.att.json` | - |
+| `--cluster` | Cluster name the report describes | - |
+| `--policy-version` | Policy release the report was evaluated against | - |
+| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `-h, --help` | Help for attest | - |
+
+### Examples
+
+```bash
+# Write report.json.att.json
+kubescape attest report.json --key signing-key.pem
+
+# Record the cluster and policy release, and keep the attestation elsewhere
+kubescape attest report.json --key signing-key.pem \
+  --cluster prod --policy-version v2.0.301 --out evidence/report.att.json
+```
+
+---
+## kubescape verify
+
+Verify a report against its signed attestation.
+
+### Synopsis
+
+```bash
+kubescape verify <report.json> --key <public-key.pem> [--attestation <path>]
+```
+
+### Description
+
+Checks the DSSE signature of an attestation with the given public key, then
+compares the report digest in the statement with the file on disk. The command
+exits non-zero when the attestation was not signed by that key, when the
+payload is not a Kubescape posture statement, or when the report changed after
+it was signed. Public keys may be PKIX or PKCS#1 PEM, or a certificate.
+
+The default attestation path is `<report>.att.json`.
+
+### Flags
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--key` | Path to a PEM public key or certificate | - |
+| `--attestation` | Path to the attestation | `<report>.att.json` |
+| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `-h, --help` | Help for verify | - |
+
+### Examples
+
+```bash
+# Verify the sidecar that attest wrote
+kubescape verify report.json --key signing-key.pub
+
+# Verify a report with an attestation stored elsewhere
+kubescape verify report.json --attestation evidence/report.att.json --key signing-key.pub
+```
 
 ---
 ## kubescape list
@@ -1936,6 +2198,65 @@ Each row pairs a configuration key with the controls that read it:
 An input with no value is not an error — it is why a configurable control falls
 back to the default written into its rule. A value no control reads is usually a
 setting left behind by an older controls-config file.
+
+#### Image signature verification (C-0236)
+
+C-0236 reads its signature policy from these controls-config inputs. The file is
+a JSON object mapping each input name to an array of strings:
+
+| Input | Values |
+|-------|--------|
+| `trustedCosignPublicKeys` | PEM-encoded public keys accepted for key-signed images |
+| `cosignRequireTransparencyLog` | `"true"` is the default and requires a Rekor entry. `"false"` accepts signatures without a Rekor entry, like `cosign verify --insecure-ignore-tlog`; the comparison is case-insensitive, and any other value keeps the entry required |
+| `cosignRekorURL` | Rekor instance used to look up a signature without a Rekor bundle, like `cosign verify --rekor-url`; ignored when the transparency log is not required |
+| `trustedCosignIdentities` | Keyless (Fulcio/OIDC) signers, one per entry: `<issuer-regexp><whitespace><identity-regexp>`, like `cosign verify --certificate-oidc-issuer-regexp --certificate-identity-regexp` |
+
+Only the first value of `cosignRequireTransparencyLog` and `cosignRekorURL` is
+used. Use `kubescape list controls-config` to check that the released C-0236
+rule declares the inputs it should read; this confirms the scan's rule inputs
+only when the scan uses that same released policy source (if the scan uses a
+local policy or a pinned release, inspect the policy actually used by the scan).
+
+Key-signed image with no transparency-log entry:
+
+```json
+{
+  "trustedCosignPublicKeys": ["-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"],
+  "cosignRequireTransparencyLog": ["false"]
+}
+```
+
+Key-signed image with a Rekor lookup, for example against a private Rekor
+instance. The Rekor log's public key must also be trusted; set
+`SIGSTORE_REKOR_PUBLIC_KEY` to its PEM file when it is not in the Sigstore TUF
+root:
+
+```json
+{
+  "trustedCosignPublicKeys": ["-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----\n"],
+  "cosignRekorURL": ["https://rekor.example.com"]
+}
+```
+
+Keyless image signed by a GitHub Actions workflow. Keyless verification
+requires a loaded C-0236 rule that both declares `trustedCosignIdentities` and
+calls `cosign.verify_keyless` (`kubescape list controls-config` confirms only
+that the input is declared, not that the rule calls `cosign.verify_keyless`).
+The issuer ends at the first
+whitespace, so the identity may contain spaces. Both expressions are Go regular
+expressions and are not anchored, so anchor them with `^` and `$` to avoid
+matching a substring. An entry with a missing issuer or identity, or an invalid
+expression, is ignored. Omit `cosignRequireTransparencyLog` to require a Rekor
+entry, or set it to `"false"` for a signature signed with `--tlog-upload=false`:
+
+```json
+{
+  "trustedCosignIdentities": [
+    "^https://token\\.actions\\.githubusercontent\\.com$ ^https://github\\.com/acme/app/\\.github/workflows/release\\.ya?ml@refs/tags/v.+$"
+  ],
+  "cosignRequireTransparencyLog": ["false"]
+}
+```
 
 ### Examples
 
@@ -2239,7 +2560,8 @@ kubescape vap create-policy-binding [flags]
 | Flag | Description | Required |
 |------|-------------|----------|
 | `-n, --name <name>` | Binding name | Yes |
-| `-p, --policy <id>` | Policy/control ID | Yes |
+| `-c, --control <id>` | Kubescape control ID, e.g. `C-0057`; binds that control's policy by its name in the library embedded in kubescape, which `vap deploy-library` installs by default. After `deploy-library --from-release`, check that the installed policy has the same name | One of `--control` or `--policy` |
+| `-p, --policy <name>` | Exact name of an installed ValidatingAdmissionPolicy, e.g. `kubescape-c-0057-privileged-container-denied`. Not a control ID: a binding to a name no policy has enforces nothing | One of `--control` or `--policy` |
 | `--namespace <ns>` | Namespace selector (repeatable) | No |
 | `--resource-rule <group/version/resource>` | Restrict the binding to a group/version/resource the policy already matches, e.g. `apps/v1/deployments` or `/v1/pods` (repeatable). Omit to bind everything the policy matches | No |
 | `--label <k=v>` | Label selector (repeatable) | No |
@@ -2255,7 +2577,7 @@ kubescape vap deploy-library | kubectl apply -f -
 # Create binding
 kubescape vap create-policy-binding \
   --name deny-privileged \
-  --policy c-0057 \
+  --control C-0057 \
   --namespace production \
   --action Deny | kubectl apply -f -
 ```
@@ -2520,15 +2842,12 @@ kubescape completion fish > ~/.config/fish/completions/kubescape.fish
 
 ## Environment Variables
 
-Kubescape respects the following environment variables:
+Kubescape respects the following environment variables (the HTTP server reads [more of its own](../httphandler/README.md#environment-variables)):
 
 | Variable | Description |
 |----------|-------------|
-| `KS_ACCOUNT` | Default account ID |
+| `KS_ACCOUNT_ID` | Default account ID |
 | `KS_CACHE_DIR` | Cache directory path |
-| `KS_EXCLUDE_NAMESPACES` | Default namespaces to exclude |
-| `KS_INCLUDE_NAMESPACES` | Default namespaces to include |
-| `KS_FORMAT` | Default output format |
 | `KS_LOGGER` | Log level |
 | `KS_LOGGER_NAME` | Logger name |
 | `KS_SKIP_UPDATE_CHECK` | Set to `true` to skip the version check that `scan` and `version` send to `version-check.ks-services.co` (see [Actors and actions](architecture.md#actors-and-actions) for what it sends). `update` checks regardless, since checking for a release is what it is for. `KUBESCAPE_SKIP_UPDATE_CHECK` is the deprecated name |

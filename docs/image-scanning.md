@@ -131,7 +131,10 @@ kubescape scan image "nginx" --exceptions exceptions.json
 
 The file is a JSON array of policies. Each policy waives the listed
 vulnerability IDs, or every vulnerability of the listed severities, in the
-images its targets match. Target attributes (`registry`, `organization`,
+images its targets match. A CVE also waives a finding reported under an advisory
+ID, such as a GHSA. An advisory that covers several CVEs, as Oracle's ELSA and
+Amazon's ALAS advisories can, is waived only when all of its CVEs, or the
+advisory ID itself, are listed. Target attributes (`registry`, `organization`,
 `imageName`, `imageTag`) are evaluated as **unanchored Go regular expressions**
 by default, and an empty attribute matches anything.
 
@@ -237,6 +240,14 @@ kubescape scan image "nginx" --platform linux/amd64
 ```
 
 For more details on scanning images built for multiple architectures, please see the [Multi-Architecture Image Scanning guide](multi-architecture-image-scanning.md).
+
+### Local OCI Classification Budget
+
+When classifying whether an input (such as `image:<path>`) is a local OCI layout directory or tarball, Kubescape bounds total decompressed bytes (`max(4 GiB, 8 × compressed size)` by default), tar entry count (`1,000,000`), layer count (`512`), and wall-clock time (`30s`) to protect against decompression bombs. To raise or lower the decompressed byte budget for unusually large local OCI archives, set `KS_IMAGE_CLASSIFY_MAX_BYTES` to a positive integer number of bytes:
+
+```bash
+KS_IMAGE_CLASSIFY_MAX_BYTES=17179869184 kubescape scan image "image:./large-oci.tar"
+```
 
 ## Further Reading
 

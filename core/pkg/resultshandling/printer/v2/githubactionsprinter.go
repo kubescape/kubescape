@@ -11,6 +11,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
@@ -471,6 +472,40 @@ type ghAnnotation struct {
 	message string
 }
 
+// annotationResourceName names a resource in an annotation message as
+// apiVersion/kind/namespace/name, leaving out an empty namespace. The scan's
+// resource ID is not used: for a file it starts with a hash of the workload's
+// path ("path=2282957127/api=/v1/dev/Pod/tool"). A resource with generateName
+// and no name gives its generateName, and an RBAC subject the binding that
+// names it. The ID is used only when the resource itself is not known.
+func annotationResourceName(resource workloadinterface.IMetadata, resourceID string) string {
+	if resource == nil {
+		return resourceID
+	}
+	name := joinNonEmpty(resource.GetApiVersion(), resource.GetKind(), resource.GetNamespace(), resource.GetName())
+	if resource.GetName() == "" {
+		if metadata, ok := resource.GetObject()["metadata"].(map[string]interface{}); ok {
+			if generateName, ok := metadata["generateName"].(string); ok && generateName != "" {
+				name += fmt.Sprintf(" (generateName %s)", generateName)
+			}
+		}
+	}
+	if binding, _, ok := rbacSubjectBinding(resource); ok {
+		name += " bound by " + joinNonEmpty(binding.GetKind(), binding.GetNamespace(), binding.GetName())
+	}
+	return name
+}
+
+func joinNonEmpty(parts ...string) string {
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, "/")
+}
+
 // collectAnnotations resolves every failed High/Critical control on every
 // failed resource into one annotation candidate, following the same
 // file-location rules as the GitLab SAST printer: findings without a
@@ -502,9 +537,10 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
 		})
 	}
 
@@ -526,9 +562,8 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 		render                func() ghAnnotation
 	}
 	shortlist := make([]candidate, 0, githubActionsMaxAnnotations)
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
-		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitHub Actions")
 
 		for _, toPin := range opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls {
 			ac := toPin
@@ -570,20 +605,25 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 				// the location and the message must come from the same evidence, or the
 				// annotation could point at a field that an exception removed from the message
 				evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
-				location := resolveFixLocation(opaSessionObj, locationResolver, &evidence, resource.resourceID)
+				res, _ := opaSessionObj.GetResource(resource.resourceID)
 				msg := fmt.Sprintf("%s severity finding on %s. Remediation: %s",
-					apis.ControlSeverityToString(ctl.GetScoreFactor()), resource.resourceID, cautils.GetControlLink(ctl.GetID()))
-				if res, ok := opaSessionObj.GetResource(resource.resourceID); ok && res != nil {
+					apis.ControlSeverityToString(ctl.GetScoreFactor()), annotationResourceName(res, resource.resourceID), cautils.GetControlLink(ctl.GetID()))
+				if res != nil {
 					if paths := AssistedRemediationPathsWithCurrentValuesFiltered(&evidence, res, false); len(paths) > 0 {
 						msg += "\nFailed paths:\n" + strings.Join(paths, "\n")
 					}
 				}
-				return ghAnnotation{
-					file:    resource.relPath,
-					line:    location.Line,
+				annotation := ghAnnotation{
 					title:   fmt.Sprintf("%s %s", ctl.GetID(), ctl.GetName()),
 					message: msg,
 				}
+				// The workflow checkout may be unrelated to the scanned clone.
+				if !resource.privateCheckout {
+					resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitHub Actions")
+					annotation.file = resource.relPath
+					annotation.line = resolveFixLocation(opaSessionObj, resolver, &evidence, resource.resourceID).Line
+				}
+				return annotation
 			}}
 		}
 	}

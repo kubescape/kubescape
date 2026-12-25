@@ -161,6 +161,30 @@ definitions:
           type: string
       type: object
     description: The status of a scan. Same fields as a Scan Response, plus the outcome of a scan that is no longer busy.
+  ErrorResponse:
+    description: An error response with a string message
+    properties:
+      id:
+        description: ID of the scan (empty when the request fails before scan execution)
+        example: ""
+        type: string
+        x-go-name: ID
+      response:
+        description: Error message describing the failure
+        example: metrics scan already in progress
+        type: string
+        x-go-name: Response
+      type:
+        description: Type of this response
+        enum:
+        - error
+        example: error
+        type: string
+        x-go-name: Type
+    required:
+    - response
+    - type
+    type: object
   Response:
     description: A Scan Response object
     properties:
@@ -237,10 +261,51 @@ paths:
       description: Enables support for Prometheus metrics, runs a scan and returns
         its result in Prometheus metrics format.
       operationId: getMetrics
+      parameters:
+      - description: Comma-separated list of frameworks to scan (e.g. "nsa,mitre,cis-v1.10.0").
+          If omitted, all available frameworks are scanned.
+        in: query
+        name: frameworks
+        type: string
+        x-go-name: Frameworks
+      - default: true
+        description: Deprecated compatibility parameter; metrics scrapes are always
+          read-only.
+        in: query
+        name: skipPersistence
+        type: boolean
+        x-go-name: SkipPersistence
+      produces:
+      - text/plain; version=0.0.4; charset=utf-8
+      - application/json
       security: []
       responses:
         "200":
           $ref: '#/responses/enableMetricsResponse'
+        "400":
+          description: Malformed query parameters
+          schema:
+            $ref: '#/definitions/ErrorResponse'
+        "429":
+          description: A metrics scan is already in progress
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: integer
+          schema:
+            $ref: '#/definitions/ErrorResponse'
+        "500":
+          description: Metrics scan failed or returned an invalid result
+          schema:
+            $ref: '#/definitions/ErrorResponse'
+        "503":
+          description: The server is shutting down
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: integer
+          schema:
+            $ref: '#/definitions/ErrorResponse'
       summary: Returns current scan metrics in Prometheus format
       tags:
       - metrics
@@ -275,6 +340,10 @@ paths:
           $ref: '#/responses/scanResponse'
         "400":
           $ref: '#/responses/scanResponseBadRequest'
+        "500":
+          description: Failed to delete one or more scan results
+          schema:
+            $ref: '#/definitions/ErrorResponse'
       summary: Deletes results of a scan
       tags:
       - scanning

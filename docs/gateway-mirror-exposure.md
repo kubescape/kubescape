@@ -53,6 +53,11 @@ Each cross-namespace reference ends in one of three states:
 | Unauthorized | Grants were collected and none matches (including a successful, empty list) | No exposure path, not `unclear` |
 | Undetermined | Grants could not be collected | No path, reported as `unclear` |
 
+A route can also leave a Service `unclear` for a second reason: its own
+hostname, or its listener's, is not valid as written (for example an unrendered
+`app.${DOMAIN}`), so no listener accepts it yet. The `unclear` note, the
+workload warning and the attack-path evidence say which of the two it was.
+
 Grants count as collected only when the list succeeded and every grant was
 decoded. An API that is not served, a failed list (for example RBAC denial or
 connectivity), or a grant that cannot be read all leave authorization

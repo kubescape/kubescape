@@ -715,3 +715,151 @@ func TestSplitAndTrim(t *testing.T) {
 		})
 	}
 }
+
+func TestMetrics_ContentTypeAndErrorResponses(t *testing.T) {
+	t.Run("200 OK sets Prometheus text Content-Type", func(t *testing.T) {
+		withTempOutputDirs(t)
+
+		defer func(o scanner) { scanImpl = o }(scanImpl)
+		scanImpl = func(_ context.Context, scanInfo *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+			resolved, _ := printer.ResolveOutputFile(printer.PrometheusFormat, scanInfo.Output, "")
+			if err := os.WriteFile(resolved, []byte("# HELP kubescape_score score\nkubescape_score 100\n"), 0o600); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+
+		h := NewHTTPHandler(false)
+		t.Cleanup(func() {
+			require.NoError(t, h.Shutdown(context.Background(), time.Second))
+		})
+
+		rq := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
+		w := httptest.NewRecorder()
+		h.Metrics(w, rq)
+
+		resp := w.Result()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "text/plain; version=0.0.4; charset=utf-8", resp.Header.Get("Content-Type"))
+		assert.Contains(t, w.Body.String(), "kubescape_score 100")
+	})
+
+	t.Run("500 scan error sets JSON Content-Type", func(t *testing.T) {
+		withTempOutputDirs(t)
+
+		defer func(o scanner) { scanImpl = o }(scanImpl)
+		scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+			return nil, fmt.Errorf("scan boom")
+		}
+
+		h := NewHTTPHandler(false)
+		t.Cleanup(func() {
+			require.NoError(t, h.Shutdown(context.Background(), time.Second))
+		})
+
+		rq := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
+		w := httptest.NewRecorder()
+		h.Metrics(w, rq)
+
+		resp := w.Result()
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	})
+
+	t.Run("500 missing metrics file sets JSON Content-Type", func(t *testing.T) {
+		withTempOutputDirs(t)
+
+		defer func(o scanner) { scanImpl = o }(scanImpl)
+		scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+			return &reporthandlingv2.PostureReport{}, nil
+		}
+
+		h := NewHTTPHandler(false)
+		t.Cleanup(func() {
+			require.NoError(t, h.Shutdown(context.Background(), time.Second))
+		})
+
+		rq := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
+		w := httptest.NewRecorder()
+		h.Metrics(w, rq)
+
+		resp := w.Result()
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	})
+}
+
+// TestMetrics_RejectedRequestsReturnJSON checks the errors written before a
+// metrics scan is admitted, which do not go through writeMetricsJSONError.
+func TestMetrics_RejectedRequestsReturnJSON(t *testing.T) {
+	tests := []struct {
+		name           string
+		target         string
+		prepare        func(h *HTTPHandler)
+		wantStatus     int
+		wantRetryAfter string
+		wantMessage    string
+	}{
+		{
+			name:        "malformed query",
+			target:      "/v1/metrics?unknown=1",
+			prepare:     func(*HTTPHandler) {},
+			wantStatus:  http.StatusBadRequest,
+			wantMessage: "failed to parse query params",
+		},
+		{
+			name:           "metrics scan in flight",
+			target:         "/v1/metrics",
+			prepare:        func(h *HTTPHandler) { h.metricsScanSlot <- struct{}{} },
+			wantStatus:     http.StatusTooManyRequests,
+			wantRetryAfter: "1",
+			wantMessage:    errMetricsScanInFlight.Error(),
+		},
+		{
+			name:           "shutting down",
+			target:         "/v1/metrics",
+			prepare:        func(h *HTTPHandler) { h.BeginShutdown() },
+			wantStatus:     http.StatusServiceUnavailable,
+			wantRetryAfter: "1",
+			wantMessage:    errShuttingDown.Error(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewHTTPHandler(false)
+			t.Cleanup(func() { assert.NoError(t, h.Shutdown(context.Background(), time.Second)) })
+			tt.prepare(h)
+			w := httptest.NewRecorder()
+
+			h.Metrics(w, httptest.NewRequest(http.MethodGet, tt.target, nil))
+
+			// Result holds the headers as sent, without any set after WriteHeader.
+			resp := w.Result()
+			assert.Equal(t, tt.wantStatus, resp.StatusCode)
+			assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+			assert.Equal(t, tt.wantRetryAfter, resp.Header.Get("Retry-After"))
+			response := decodeScanResponse(t, w)
+			assert.Equal(t, utilsapisv1.ErrorScanResponseType, response.Type)
+			assert.Contains(t, fmt.Sprint(response.Response), tt.wantMessage)
+		})
+	}
+}
+
+// Metrics does not set a JSON Content-Type up front like the other handlers,
+// so its panic response relies on recover to set it.
+func TestMetrics_PanicReturnsJSON(t *testing.T) {
+	h := &HTTPHandler{
+		// A nil state entry map makes admission panic.
+		state:              &serverState{},
+		metricsRequestChan: make(chan *scanRequestParams, 1),
+		metricsScanSlot:    make(chan struct{}, 1),
+	}
+	w := httptest.NewRecorder()
+
+	h.Metrics(w, httptest.NewRequest(http.MethodGet, "/v1/metrics", nil))
+
+	resp := w.Result()
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, decodeScanResponse(t, w).Type)
+}

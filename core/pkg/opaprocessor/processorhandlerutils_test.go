@@ -278,7 +278,7 @@ func TestCleanProcessedResource_ShowSecrets(t *testing.T) {
 		require.Len(t, containers, 1)
 		require.Len(t, containers[0].Env, 1)
 		assert.Equal(t, "XXXXXX", containers[0].Env[0].Value)
-		assert.Nil(t, containers[0].EnvFrom)
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, containers[0].EnvFrom)
 		assert.Equal(t, []string{"--api-key=XXXXXX"}, containers[0].Args)
 
 		assert.Equal(t, "runtime-value", session.PreservedValuesForResource(resID)["spec.containers[0].env[0].value"])
@@ -654,7 +654,7 @@ func TestRemoveContainersData_ClearsEnvFrom(t *testing.T) {
 	removeContainersData(containers)
 
 	for _, c := range containers {
-		assert.Nil(t, c.EnvFrom, "EnvFrom must be cleared to prevent secret name leakage")
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, c.EnvFrom, "EnvFrom must keep only a placeholder, no Secret or ConfigMap name")
 	}
 }
 
@@ -681,7 +681,7 @@ func TestRemoveEphemeralContainersData_ClearsEnvFrom(t *testing.T) {
 	removeEphemeralContainersData(containers)
 
 	for _, c := range containers {
-		assert.Nil(t, c.EnvFrom, "EnvFrom must be cleared to prevent secret name leakage")
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, c.EnvFrom, "EnvFrom must keep only a placeholder, no Secret or ConfigMap name")
 	}
 }
 
@@ -2233,4 +2233,172 @@ func TestControlHasMatcherEvidence(t *testing.T) {
 		},
 	}
 	assert.False(t, controlHasMatcherEvidence(controlMixedRules), "control where any rule lacks matchers fails matcher evidence")
+}
+
+func TestRemoveContainersData_NoEnvFromStaysEmpty(t *testing.T) {
+	containers := []corev1.Container{{Name: "app"}}
+	removeContainersData(containers)
+	assert.Nil(t, containers[0].EnvFrom, "a container without envFrom must not gain a placeholder")
+}
+
+// TestContainerRedactionSharedByRegularAndEphemeralContainers exercises every
+// field removeContainerData redacts through both wrappers. They used to have a
+// copy each, and a missing redaction had to be added to both (see #2132).
+func TestContainerRedactionSharedByRegularAndEphemeralContainers(t *testing.T) {
+	execProbe := func(command ...string) *corev1.Probe {
+		return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+			Exec: &corev1.ExecAction{Command: command},
+		}}
+	}
+	httpProbe := func() *corev1.Probe {
+		return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+			HTTPGet: &corev1.HTTPGetAction{HTTPHeaders: []corev1.HTTPHeader{
+				{Name: "Authorization", Value: "Bearer " + fake},
+				{Name: "Accept", Value: "application/json"},
+			}},
+		}}
+	}
+	fixture := func() corev1.Container {
+		return corev1.Container{
+			Name: "app",
+			Env: []corev1.EnvVar{
+				{Name: "LITERAL", Value: "visible"},
+				{Name: "SECRET_KEY", ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "creds"},
+						Key:                  "password",
+					},
+				}},
+				{Name: "CONFIG_KEY", ValueFrom: &corev1.EnvVarSource{
+					ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "cfg"},
+						Key:                  "token",
+					},
+				}},
+			},
+			EnvFrom: []corev1.EnvFromSource{{
+				SecretRef: &corev1.SecretEnvSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "creds"},
+				},
+			}},
+			Command: []string{"server", "--password=" + fake},
+			Args:    []string{"--db-password=" + fake, "--anonymous-auth=false"},
+			Lifecycle: &corev1.Lifecycle{
+				PostStart: &corev1.LifecycleHandler{
+					Exec: &corev1.ExecAction{Command: []string{"sh", "-c", "export API_TOKEN=" + fake + " && ./run"}},
+				},
+				PreStop: &corev1.LifecycleHandler{
+					HTTPGet: &corev1.HTTPGetAction{HTTPHeaders: []corev1.HTTPHeader{
+						{Name: "Authorization", Value: "Bearer " + fake},
+						{Name: "Accept", Value: "application/json"},
+					}},
+				},
+			},
+			LivenessProbe:  httpProbe(),
+			ReadinessProbe: execProbe("curl", "--token", fake),
+			StartupProbe:   execProbe("server", "--password="+fake),
+		}
+	}
+	checkRedacted := func(t *testing.T, name string, env []corev1.EnvVar, envFrom []corev1.EnvFromSource, command, args []string, lifecycle *corev1.Lifecycle, liveness, readiness, startup *corev1.Probe) {
+		t.Helper()
+		assert.Equal(t, "app", name)
+		assert.Equal(t, []corev1.EnvVar{
+			{Name: "LITERAL", Value: "XXXXXX"},
+			{Name: "SECRET_KEY", Value: "XXXXXX"},
+			{Name: "CONFIG_KEY", Value: "XXXXXX"},
+		}, env)
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, envFrom)
+		assert.Equal(t, []string{"server", "--password=XXXXXX"}, command)
+		assert.Equal(t, []string{"--db-password=XXXXXX", "--anonymous-auth=false"}, args)
+
+		require.NotNil(t, lifecycle)
+		require.NotNil(t, lifecycle.PostStart)
+		require.NotNil(t, lifecycle.PostStart.Exec)
+		assert.Equal(t, []string{"sh", "-c", "export API_TOKEN=XXXXXX && ./run"}, lifecycle.PostStart.Exec.Command)
+		require.NotNil(t, lifecycle.PreStop)
+		require.NotNil(t, lifecycle.PreStop.HTTPGet)
+		assert.Equal(t, []corev1.HTTPHeader{
+			{Name: "Authorization", Value: "XXXXXX"},
+			{Name: "Accept", Value: "application/json"},
+		}, lifecycle.PreStop.HTTPGet.HTTPHeaders)
+
+		require.NotNil(t, liveness)
+		require.NotNil(t, liveness.HTTPGet)
+		assert.Equal(t, []corev1.HTTPHeader{
+			{Name: "Authorization", Value: "XXXXXX"},
+			{Name: "Accept", Value: "application/json"},
+		}, liveness.HTTPGet.HTTPHeaders)
+		require.NotNil(t, readiness)
+		require.NotNil(t, readiness.Exec)
+		assert.Equal(t, []string{"curl", "--token", "XXXXXX"}, readiness.Exec.Command)
+		require.NotNil(t, startup)
+		require.NotNil(t, startup.Exec)
+		assert.Equal(t, []string{"server", "--password=XXXXXX"}, startup.Exec.Command)
+	}
+	wantRefs := map[string]map[string]struct{}{
+		"app": {"SECRET_KEY": {}, "CONFIG_KEY": {}},
+	}
+
+	t.Run("containers", func(t *testing.T) {
+		containers := []corev1.Container{fixture()}
+		refs := removeContainersData(containers)
+		c := containers[0]
+		checkRedacted(t, c.Name, c.Env, c.EnvFrom, c.Command, c.Args, c.Lifecycle, c.LivenessProbe, c.ReadinessProbe, c.StartupProbe)
+		assert.Equal(t, wantRefs, refs)
+	})
+	t.Run("ephemeral containers", func(t *testing.T) {
+		base := fixture()
+		containers := []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name:           base.Name,
+				Env:            base.Env,
+				EnvFrom:        base.EnvFrom,
+				Command:        base.Command,
+				Args:           base.Args,
+				Lifecycle:      base.Lifecycle,
+				LivenessProbe:  base.LivenessProbe,
+				ReadinessProbe: base.ReadinessProbe,
+				StartupProbe:   base.StartupProbe,
+			},
+		}}
+		refs := removeEphemeralContainersData(containers)
+		c := containers[0]
+		checkRedacted(t, c.Name, c.Env, c.EnvFrom, c.Command, c.Args, c.Lifecycle, c.LivenessProbe, c.ReadinessProbe, c.StartupProbe)
+		assert.Equal(t, wantRefs, refs)
+	})
+}
+
+func TestContainerRedactionRetainsReferencesPerContainer(t *testing.T) {
+	app := corev1.Container{Name: "app", Env: []corev1.EnvVar{
+		{Name: "DB_PASSWORD", ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{Key: "password"},
+		}},
+	}}
+	worker := corev1.Container{Name: "worker", Env: []corev1.EnvVar{
+		{Name: "QUEUE_NAME", ValueFrom: &corev1.EnvVarSource{
+			ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "queue"},
+		}},
+	}}
+	wantRefs := map[string]map[string]struct{}{
+		"app":    {"DB_PASSWORD": {}},
+		"worker": {"QUEUE_NAME": {}},
+	}
+	wantApp := []corev1.EnvVar{{Name: "DB_PASSWORD", Value: "XXXXXX"}}
+	wantWorker := []corev1.EnvVar{{Name: "QUEUE_NAME", Value: "XXXXXX"}}
+
+	t.Run("containers", func(t *testing.T) {
+		containers := []corev1.Container{*app.DeepCopy(), *worker.DeepCopy()}
+		assert.Equal(t, wantRefs, removeContainersData(containers))
+		assert.Equal(t, wantApp, containers[0].Env)
+		assert.Equal(t, wantWorker, containers[1].Env)
+	})
+	t.Run("ephemeral containers", func(t *testing.T) {
+		containers := []corev1.EphemeralContainer{
+			{EphemeralContainerCommon: corev1.EphemeralContainerCommon(*app.DeepCopy())},
+			{EphemeralContainerCommon: corev1.EphemeralContainerCommon(*worker.DeepCopy())},
+		}
+		assert.Equal(t, wantRefs, removeEphemeralContainersData(containers))
+		assert.Equal(t, wantApp, containers[0].Env)
+		assert.Equal(t, wantWorker, containers[1].Env)
+	})
 }

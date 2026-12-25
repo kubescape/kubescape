@@ -284,9 +284,18 @@ func (t TableObject) GetHeader() core.Row {
 	)
 }
 
+func resolveSeverityColor(getTextColor getTextColorFunc, severity string) *props.Color {
+	if getTextColor != nil {
+		if color := getTextColor(severity); color != nil {
+			return color
+		}
+	}
+	return &props.BlackColor
+}
+
 func (t TableObject) GetContent(i int) core.Row {
 	r := row.New(3).Add(
-		text.NewCol(1, t.severity, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6, Color: t.getTextColor(t.severity)}),
+		text.NewCol(1, t.severity, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6, Color: resolveSeverityColor(t.getTextColor, t.severity)}),
 		text.NewCol(1, t.ref, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6, Color: &props.Color{}}),
 		text.NewCol(6, t.name, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6}),
 		text.NewCol(1, t.counterFailed, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6}),
@@ -346,7 +355,7 @@ func (t ImageTableObject) GetHeader() core.Row {
 
 func (t ImageTableObject) GetContent(i int) core.Row {
 	r := row.New(3).Add(
-		text.NewCol(1, t.severity, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6, Color: t.getTextColor(t.severity)}),
+		text.NewCol(1, t.severity, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6, Color: resolveSeverityColor(t.getTextColor, t.severity)}),
 		text.NewCol(2, t.cveID, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6, Color: &props.Color{}}),
 		text.NewCol(1, t.kev, props.Text{Style: fontstyle.Bold, Family: fontfamily.Courier, Size: 6}),
 		text.NewCol(1, t.epss, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6}),
@@ -398,10 +407,7 @@ func (s SkippedControlTableObject) GetHeader() core.Row {
 }
 
 func (s SkippedControlTableObject) GetContent(i int) core.Row {
-	severityColor := &props.BlackColor
-	if s.getTextColor != nil {
-		severityColor = s.getTextColor(s.severity)
-	}
+	severityColor := resolveSeverityColor(s.getTextColor, s.severity)
 	r := row.New().Add(
 		text.NewCol(1, s.severity, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6, Color: severityColor}),
 		text.NewCol(2, s.ref, props.Text{Style: fontstyle.Normal, Family: fontfamily.Courier, Size: 6, Color: &props.Color{}}),

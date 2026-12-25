@@ -122,7 +122,7 @@ func TestCoverageIntersectsPolicyAndBindingWithinEachPair(t *testing.T) {
 		makeVAPBScoped("b-binding", "b", nil, matchLabels("stage", "prod")),
 	}
 	resources := map[string][]ResourceInfo{"C-0001": {{
-		ResourceID: "pod", Namespace: "prod", Labels: map[string]string{"app": "web", "stage": "prod"},
+		ResourceID: "pod", APIVersion: "v1", Kind: "Pod", Namespace: "prod", Labels: map[string]string{"app": "web", "stage": "prod"},
 	}}}
 	result := BuildCoverage(policies, bindings, resources, nil)["C-0001"]
 	require.False(t, result.FullyCovered())
@@ -139,8 +139,8 @@ func TestCoverageCanBePartialBecauseOfPolicyScope(t *testing.T) {
 	policy := policyWithSelectors("policy", nil, matchLabels("tier", "critical"))
 	binding := makeVAPB("binding", "policy", []string{"Deny"})
 	resources := map[string][]ResourceInfo{"C-0001": {
-		{ResourceID: "critical", Namespace: "prod", Labels: map[string]string{"tier": "critical"}},
-		{ResourceID: "internal", Namespace: "prod", Labels: map[string]string{"tier": "internal"}},
+		{ResourceID: "critical", APIVersion: "v1", Kind: "Pod", Namespace: "prod", Labels: map[string]string{"tier": "critical"}},
+		{ResourceID: "internal", APIVersion: "v1", Kind: "Pod", Namespace: "prod", Labels: map[string]string{"tier": "internal"}},
 	}}
 	result := BuildCoverage([]unstructured.Unstructured{policy}, []unstructured.Unstructured{binding}, resources, nil)["C-0001"]
 	require.True(t, result.Bound)
@@ -167,7 +167,7 @@ func TestCoverageMalformedPolicyDoesNotHideAnotherMatchingPolicy(t *testing.T) {
 		makeVAPB("a-binding", "a", []string{"Deny"}),
 		makeVAPB("b-binding", "b", []string{"Deny"}),
 	}
-	resources := map[string][]ResourceInfo{"C-0001": {{ResourceID: "critical", Labels: map[string]string{"tier": "critical"}}}}
+	resources := map[string][]ResourceInfo{"C-0001": {{ResourceID: "critical", APIVersion: "v1", Kind: "Pod", Labels: map[string]string{"tier": "critical"}}}}
 	result := BuildCoverage([]unstructured.Unstructured{invalid, valid}, bindings, resources, nil)["C-0001"]
 	require.True(t, result.FullyCovered(), "one invalid policy must not blind the other complete policy/binding pairs")
 	require.Empty(t, result.Resources[0].Reason)

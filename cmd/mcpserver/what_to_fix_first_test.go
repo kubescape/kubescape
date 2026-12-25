@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net/http"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
+	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
 	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	storagefake "github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -545,4 +547,178 @@ func TestWhatToFixFirst_NilDynamicClientReturnsError(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
 		require.Equal(t, ErrCodeK8sClientError, toolErr.Code)
 	})
+}
+
+func fullImageIndexFixture(shared bool) []storagev1.VulnerabilityManifest {
+	const workloads, matches = 32, 128
+	full := []storagev1.Match{mavenMatch("org.full")}
+	for i := 1; i < matches; i++ {
+		// Distinct package identities exercise reuse of the full package index.
+		full = append(full, wtffMatch(fmt.Sprintf("CVE-%d", i), "Critical", fmt.Sprintf("fixture-package-%d", i), ""))
+	}
+	items := []storagev1.VulnerabilityManifest{*imageReport("image-0", full...)}
+	for i := range workloads {
+		image := "image-0"
+		if !shared && i > 0 {
+			image = fmt.Sprintf("image-%d", i)
+			items = append(items, *imageReport(image, full...))
+		}
+		items = append(items, *workloadReport("prod", fmt.Sprintf("app-%d", i), image, true, "complete", mavenMatch("org.filtered")))
+	}
+	return items
+}
+
+func TestFindingsReuseFullImageIndex(t *testing.T) {
+	shared, distinct := fullImageIndexFixture(true), fullImageIndexFixture(false)
+	findings, notes := findingsFromManifests(shared, nil, "prod", vulnexposure.SeverityHigh)
+	want, wantNotes := findingsFromManifests(distinct, nil, "prod", vulnexposure.SeverityHigh)
+	require.Equal(t, want, findings)
+	require.Equal(t, wantNotes, notes)
+	require.Len(t, findings, 32)
+	for _, workloadFindings := range findings {
+		require.Len(t, workloadFindings, 129)
+		require.Equal(t, prioritize.LoadedUnknown, workloadFindings[0].Loaded)
+		require.Equal(t, loadedReasonPURL, workloadFindings[0].LoadedReason)
+		require.Equal(t, prioritize.LoadedYes, workloadFindings[128].Loaded)
+	}
+	allocs := func(items []storagev1.VulnerabilityManifest) float64 {
+		return testing.AllocsPerRun(5, func() {
+			findingsFromManifests(items, nil, "prod", vulnexposure.SeverityHigh)
+		})
+	}
+	sharedAllocs, distinctAllocs := allocs(shared), allocs(distinct)
+	t.Logf("workloads=32, full matches=128, shared allocs=%.0f, distinct allocs=%.0f, findings per workload=129", sharedAllocs, distinctAllocs)
+	require.Less(t, sharedAllocs, distinctAllocs*0.75)
+}
+
+func TestFindingsFullImageIndexConstructionAndClassification(t *testing.T) {
+	first, second, unmatched := mavenMatch("org.first"), mavenMatch("org.second"), mavenMatch("org.unmatched")
+	unique := wtffMatch("CVE-unique", "Critical", "openssl", "")
+	learning := workloadReport("prod", "learning", "shared", true, "complete", second)
+	learning.Annotations[manifestProfileStatusAnnot] = "ready"
+	shared := []storagev1.VulnerabilityManifest{
+		*imageReport("shared", first, second, unique),
+		*workloadReport("prod", "completed", "shared", true, "complete", first),
+		*learning,
+		*workloadReport("prod", "mismatch", "shared", true, "complete", unmatched),
+	}
+
+	type classification struct {
+		loaded prioritize.Loaded
+		reason string
+	}
+	yes := classification{loaded: prioritize.LoadedYes}
+	no := classification{loaded: prioritize.LoadedNo}
+	profiling := classification{prioritize.LoadedUnknown, loadedReasonProfiling}
+	purl := classification{prioritize.LoadedUnknown, loadedReasonPURL}
+	want := map[string]map[string]classification{
+		"completed": {first.Artifact.PURL: yes, second.Artifact.PURL: no, unique.Vulnerability.ID: no},
+		"learning":  {first.Artifact.PURL: profiling, second.Artifact.PURL: yes, unique.Vulnerability.ID: profiling},
+		"mismatch":  {first.Artifact.PURL: purl, second.Artifact.PURL: purl, unique.Vulnerability.ID: no, unmatched.Artifact.PURL: yes},
+	}
+	check := func(items []storagev1.VulnerabilityManifest) (map[string]map[string]classification, map[string]int) {
+		builds := make(map[string]int)
+		findings, notes := findingsWithFullReportIndexer(items, nil, "prod", vulnexposure.SeverityHigh, func(report *storagev1.VulnerabilityManifest) fullReportIndex {
+			builds[report.Name]++
+			return indexFullReport(report)
+		})
+		require.Empty(t, notes)
+		got := make(map[string]map[string]classification, len(findings))
+		for workload, values := range findings {
+			got[workload.Name] = make(map[string]classification, len(values))
+			for _, f := range values {
+				key := f.PURL
+				if key == "" {
+					key = f.ID
+				}
+				require.NotContains(t, got[workload.Name], key)
+				got[workload.Name][key] = classification{f.Loaded, f.LoadedReason}
+			}
+		}
+		return got, builds
+	}
+
+	got, builds := check(shared)
+	require.Equal(t, want, got)
+	require.Equal(t, map[string]int{"image-shared": 1}, builds)
+	for _, name := range []string{"completed", "learning", "mismatch"} {
+		t.Logf("%s loaded classifications and reasons: %v", name, got[name])
+	}
+
+	_, distinctBuilds := check(fullImageIndexFixture(false))
+	require.Len(t, distinctBuilds, 32)
+	for i := range 32 {
+		require.Equal(t, 1, distinctBuilds[fmt.Sprintf("image-image-%d", i)])
+	}
+
+	again, freshBuilds := check(shared)
+	require.Equal(t, want, again)
+	require.Equal(t, builds, freshBuilds)
+	t.Logf("shared builds=%d, distinct reports built once=%d, fresh shared builds=%d", builds["image-shared"], len(distinctBuilds), freshBuilds["image-shared"])
+}
+
+func BenchmarkFindingsSharedFullImage(b *testing.B) {
+	items := fullImageIndexFixture(true)
+	b.ReportAllocs()
+	for b.Loop() {
+		findingsFromManifests(items, nil, "prod", vulnexposure.SeverityHigh)
+	}
+}
+
+func TestWhatToFixFirstLoadedAcrossReportVersions(t *testing.T) {
+	for _, tc := range []struct{ name, scanner, db, absent string }{
+		{"aligned", "v1", "db1", "no"},
+		{"scanner changed", "v2", "db1", "unknown"},
+		{"database changed", "v1", "db2", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			known := wtffMatch("CVE-known", "High", "example-package", "")
+			known.Artifact.PURL = "pkg:deb/example-package"
+			added := known
+			added.Vulnerability.ID = "CVE-added"
+			unrelated := wtffMatch("CVE-unrelated", "High", "other-package", "")
+			full := imageReport("sha-web", known, added, unrelated)
+			filtered := workloadReport("prod", "web", "sha-web", true, "complete", known)
+			filtered.Spec.Metadata.Tool.Version, filtered.Spec.Metadata.Tool.DatabaseVersion = "v1", "db1"
+			full.Spec.Metadata.Tool.Version, full.Spec.Metadata.Tool.DatabaseVersion = tc.scanner, tc.db
+			out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered, full},
+				[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{"top_findings": 5})
+			require.Len(t, out.Items, 1)
+			got := map[string]string{}
+			for _, f := range out.Items[0].TopFindings {
+				got[f.ID] = f.Loaded
+			}
+			t.Logf("loaded: known=%s added=%s unrelated=%s", got["CVE-known"], got["CVE-added"], got["CVE-unrelated"])
+			require.Equal(t, map[string]string{"CVE-known": "yes", "CVE-added": "yes", "CVE-unrelated": tc.absent}, got)
+		})
+	}
+}
+
+func TestWhatToFixFirstLoadedWithoutPURLPreservesOnlyDirectEvidence(t *testing.T) {
+	for _, overlap := range []bool{true, false} {
+		t.Run(fmt.Sprintf("filtered_finding_in_full=%t", overlap), func(t *testing.T) {
+			known := mavenMatch("")
+			other := known
+			other.Vulnerability.ID = "CVE-other-parser"
+			matches := []storagev1.Match{other}
+			if overlap {
+				matches = append(matches, known)
+			}
+			full := imageReport("sha-web", matches...)
+			filtered := workloadReport("prod", "web", "sha-web", true, "complete", known)
+			out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{filtered, full},
+				[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{"top_findings": 5})
+			require.Len(t, out.Items, 1)
+			got, reasons := map[string]string{}, map[string]string{}
+			for _, f := range out.Items[0].TopFindings {
+				got[f.ID] = f.Loaded
+				reasons[f.ID] = f.LoadedReason
+			}
+			t.Logf("loaded: filtered=%s full_only=%s total=%d loaded_count=%d", got[known.Vulnerability.ID], got[other.Vulnerability.ID], out.Items[0].Findings.Total, out.Items[0].Findings.Loaded)
+			require.Equal(t, map[string]string{known.Vulnerability.ID: "yes", other.Vulnerability.ID: "unknown"}, got)
+			require.Equal(t, map[string]string{known.Vulnerability.ID: "", other.Vulnerability.ID: loadedReasonPURL}, reasons)
+			require.Equal(t, 2, out.Items[0].Findings.Total)
+			require.Equal(t, 1, out.Items[0].Findings.Loaded)
+		})
+	}
 }

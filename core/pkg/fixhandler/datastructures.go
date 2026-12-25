@@ -87,6 +87,12 @@ type HelmFixSuggestion struct {
 	TemplateFile string              // chart-relative, e.g. "templates/deployment.yaml"
 	ValuesPaths  []string            // candidate dotted .Values.* keys referenced by the template; may be empty
 	FixPaths     []armotypes.FixPath // rule-suggested rendered-YAML edits, for the user to translate into values.yaml
+	// ValuesScope is the chart-relative scope a correlated values key belongs
+	// to: "" for the chart named by ChartPath, or a dependency path such as
+	// "charts/worker" when the template came from a subchart of it. A values
+	// file is written per scope; merging scopes into one root snippet would
+	// write dependency-local keys where the parent release never reads them.
+	ValuesScope string
 
 	// FidelityProvenance establishes that Resource.Object is a complete, unredacted
 	// representation (e.g. from an unredacted rendered source).

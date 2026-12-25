@@ -34,6 +34,10 @@ const (
 	resourceManagementCategoryID = "Cat-7"
 	storageCategoryID            = "Cat-8"
 	nodeEscapeCategoryID         = "Cat-9"
+
+	// controls that carry no category, rendered after all the others
+	otherCategoryID   = "Other"
+	otherCategoryName = "Other"
 )
 
 var clusterCategoriesDisplayOrder = []string{

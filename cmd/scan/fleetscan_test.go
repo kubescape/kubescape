@@ -1113,6 +1113,69 @@ func TestFleetScan_RejectsFleetReportCollidingWithPerContextReportBeforeScanning
 	assert.Empty(t, ks.callsOutputs, "a collision is a configuration error and must be reported before any cluster is touched")
 }
 
+// TestValidateFleetReportPath_RejectsCollisionDifferingOnlyInCase covers the
+// spellings the per-context collision check already folds: on Windows and
+// macOS they name the per-context report itself.
+func TestValidateFleetReportPath_RejectsCollisionDifferingOnlyInCase(t *testing.T) {
+	paths, err := perContextOutputPaths("out/caf\u00e9.json", []string{"prod", "staging"}, nil, false)
+	require.NoError(t, err)
+
+	for _, fleetReport := range []string{
+		"out/CAF\u00c9.prod.json",
+		"out/caf\u00e9.PROD.json",
+		"out/caf\u00e9.prod.JSON",
+		"out/cafe\u0301.prod.json", // decomposed é
+	} {
+		t.Run(fleetReport, func(t *testing.T) {
+			err := validateFleetReportPath(fleetReport, paths, nil, false)
+			require.ErrorContains(t, err, `per-context report for "prod"`)
+		})
+	}
+	assert.NoError(t, validateFleetReportPath("out/CAF\u00c9.fleet.json", paths, nil, false))
+}
+
+// TestFleetScan_RejectsFleetReportDifferingInCaseBeforeScanning is the case
+// spelling of TestFleetScan_RejectsFleetReportCollidingWithPerContextReportBeforeScanning:
+// the collision must be reported before any cluster is scanned, not found by
+// file identity once every context has been scanned.
+func TestFleetScan_RejectsFleetReportDifferingInCaseBeforeScanning(t *testing.T) {
+	t.Chdir(t.TempDir())
+	ks := &fleetFileWritingKubescape{}
+	scanInfo := cautils.ScanInfo{
+		KubeContexts: []string{"prod", "dev"},
+		Output:       "report.json",
+		FleetReport:  "REPORT.prod.json",
+		ScanType:     cautils.ScanTypeCluster,
+	}
+
+	err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
+
+	require.ErrorContains(t, err, "resolves to the per-context report")
+	assert.Empty(t, ks.callsOutputs, "a collision is a configuration error and must be reported before any cluster is touched")
+}
+
+// TestFleetScan_FleetReportDifferingInCaseWithFailedContextWritesNothing is the
+// case spelling of TestFleetScan_DanglingSymlinkWithFailedContextWritesNothingAtPerContextPath:
+// prod writes no report, so on Windows and macOS the fleet JSON would be left at
+// prod's report path, looking like prod's report.
+func TestFleetScan_FleetReportDifferingInCaseWithFailedContextWritesNothing(t *testing.T) {
+	t.Chdir(t.TempDir())
+	ks := &fleetOutcomeKubescape{outcomes: map[string]func() (*resultshandling.ResultsHandler, error){
+		"prod": func() (*resultshandling.ResultsHandler, error) { return nil, errors.New("no route to host") },
+	}}
+	scanInfo := cautils.ScanInfo{
+		KubeContexts: []string{"prod"},
+		Output:       "report.json",
+		FleetReport:  "REPORT.prod.json",
+		ScanType:     cautils.ScanTypeCluster,
+	}
+
+	err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
+
+	require.ErrorContains(t, err, "resolves to the per-context report")
+	assert.NoFileExists(t, "REPORT.prod.json", "fleet JSON must not be written at the per-context path")
+}
+
 // fleetFileWritingKubescape writes a per-context report file the way a realDir
 // printer would, so tests can check what happens once those files exist.
 type fleetFileWritingKubescape struct {

@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/go-logger/zaplogger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/cmd/attest"
 	"github.com/kubescape/kubescape/v4/cmd/completion"
 	"github.com/kubescape/kubescape/v4/cmd/config"
 	"github.com/kubescape/kubescape/v4/cmd/decrypt"
@@ -24,6 +25,7 @@ import (
 	"github.com/kubescape/kubescape/v4/cmd/policy"
 	"github.com/kubescape/kubescape/v4/cmd/predict"
 	"github.com/kubescape/kubescape/v4/cmd/prerequisites"
+	"github.com/kubescape/kubescape/v4/cmd/prioritize"
 	"github.com/kubescape/kubescape/v4/cmd/scan"
 	"github.com/kubescape/kubescape/v4/cmd/update"
 	"github.com/kubescape/kubescape/v4/cmd/vap"
@@ -74,6 +76,15 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			// First: a command that speaks a protocol on standard output must not
 			// have anything else written there, and the logger is made below.
+			// Registry discovery writes only image references to stdout.
+			// Scope initialization diagnostics to stderr and restore stdout on return.
+			if cmd.Name() == "image" && cmd.Parent() != nil && cmd.Parent().Name() == "scan" {
+				if listOnly, err := cmd.Flags().GetBool("list-only"); err == nil && listOnly {
+					originalStdout := os.Stdout
+					defer func() { os.Stdout = originalStdout }()
+					os.Stdout = os.Stderr
+				}
+			}
 			lsp.ClaimStdout(cmd)
 			k8sinterface.SetClusterContextName(rootInfo.KubeContext)
 			initLogger()
@@ -162,6 +173,8 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 	// Supported commands
 	rootCmd.AddCommand(scan.GetScanCommand(ks))
 	rootCmd.AddCommand(decrypt.GetDecryptCommand())
+	rootCmd.AddCommand(attest.GetAttestCommand(ksVersion))
+	rootCmd.AddCommand(attest.GetVerifyCommand())
 	rootCmd.AddCommand(download.GetDownloadCmd(ks))
 	rootCmd.AddCommand(list.GetListCmd(ks))
 	rootCmd.AddCommand(completion.GetCompletionCmd())
@@ -176,6 +189,7 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 	rootCmd.AddCommand(operator.GetOperatorCmd(ks))
 	rootCmd.AddCommand(prerequisites.GetPreReqCmd(ks))
 	rootCmd.AddCommand(mcpserver.GetMCPServerCmd())
+	rootCmd.AddCommand(prioritize.GetPrioritizeCmd())
 	rootCmd.AddCommand(lsp.GetLSPCmd(ks))
 	rootCmd.AddCommand(predict.GetPredictCmd())
 	rootCmd.AddCommand(webhook.GetWebhookCmd())

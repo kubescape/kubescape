@@ -2336,7 +2336,7 @@ func TestCollectAndProcessResourcesWithStreaming_InitializesProviderScope(t *tes
 		ContextName: "arn:aws:eks:us-east-1:123456789012:cluster/production",
 	}
 
-	err := collectAndProcessResourcesWithStreaming(context.Background(), mockHandler, sessionObj, &cautils.ScanInfo{}, "cluster", "", "", false, time.Second, 3000)
+	_, err := collectAndProcessResourcesWithStreaming(context.Background(), mockHandler, sessionObj, &cautils.ScanInfo{}, "cluster", "", "", false, time.Second, 3000)
 
 	require.NoError(t, err)
 	assert.Same(t, apiServerInfo, sessionObj.Report.ClusterAPIServerInfo)
@@ -2350,6 +2350,33 @@ func TestCollectAndProcessResourcesWithStreaming_InitializesProviderScope(t *tes
 		"provider-scoped frameworks must not be filtered from streaming scans")
 }
 
+func TestCollectAndProcessResourcesWithStreaming_RequestedControlsScope(t *testing.T) {
+	eksControl := reporthandling.Control{ControlID: "C-0225", ScanningScope: &reporthandling.ScanningScope{Matches: []reporthandling.ScanningScopeType{reporthandling.ScopeCloudEKS}}}
+	run := func(controls ...reporthandling.Control) (*streamingCancelMock, error) {
+		mockHandler := &streamingCancelMock{}
+		sessionObj := cautils.NewOPASessionObjMock()
+		sessionObj.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{}
+		sessionObj.Policies = []reporthandling.Framework{{Controls: controls}}
+		_, err := collectAndProcessResourcesWithStreaming(context.Background(), mockHandler, sessionObj, &cautils.ScanInfo{}, "cluster", "", "", false, time.Second, 10)
+		return mockHandler, err
+	}
+
+	mockHandler, err := run(eksControl)
+	require.ErrorContains(t, err, "none of the requested controls apply")
+	require.ErrorContains(t, err, "C-0225 (EKS)")
+	assert.Nil(t, mockHandler.passedCtx, "streaming must not start when no requested control applies")
+
+	mockHandler, err = run(eksControl, reporthandling.Control{ControlID: "C-0016"})
+	require.NoError(t, err)
+	assert.NotNil(t, mockHandler.passedCtx, "streaming must start when one requested control applies")
+
+	manualControl := eksControl
+	manualControl.Attributes = map[string]any{reporthandling.ActionRequiredAttribute: string(apis.SubStatusManualReview)}
+	mockHandler, err = run(manualControl)
+	require.NoError(t, err)
+	assert.NotNil(t, mockHandler.passedCtx, "streaming must start for a manual review control, which is reported in every scope")
+}
+
 func TestCollectAndProcessResourcesWithStreaming_CancelsProducerContext(t *testing.T) {
 	mockHandler := &streamingCancelMock{}
 	sessionObj := cautils.NewOPASessionObjMock()
@@ -2357,7 +2384,7 @@ func TestCollectAndProcessResourcesWithStreaming_CancelsProducerContext(t *testi
 
 	parentCtx := context.Background()
 
-	_ = collectAndProcessResourcesWithStreaming(parentCtx, mockHandler, sessionObj, scanInfo, "cluster", "", "", false, time.Second, 10)
+	_, _ = collectAndProcessResourcesWithStreaming(parentCtx, mockHandler, sessionObj, scanInfo, "cluster", "", "", false, time.Second, 10)
 
 	require.NotNil(t, mockHandler.passedCtx)
 	assert.NoError(t, parentCtx.Err(), "parent context must remain uncanceled")

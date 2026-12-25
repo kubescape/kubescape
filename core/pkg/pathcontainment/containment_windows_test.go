@@ -450,3 +450,34 @@ func TestResolveContainedPathLongPathJunction(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join(chart, "values.yaml"), got)
 }
+
+func TestIsPathContained_DriveRootedPath(t *testing.T) {
+	root := t.TempDir()
+	vol := filepath.VolumeName(root)
+	require.NotEmpty(t, vol)
+
+	base := filepath.Join(root, "base")
+	sub := filepath.Join(base, "sub")
+	outsideDir := filepath.Join(root, "outside")
+	require.NoError(t, os.MkdirAll(sub, 0o755))
+	require.NoError(t, os.MkdirAll(outsideDir, 0o755))
+
+	insideFile := filepath.Join(base, "inside.txt")
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	require.NoError(t, os.WriteFile(insideFile, []byte("inside"), 0o644))
+	require.NoError(t, os.WriteFile(outsideFile, []byte("outside"), 0o644))
+
+	driveRootedInside := insideFile[len(vol):]
+	driveRootedOutside := outsideFile[len(vol):]
+
+	// Create a decoy file at sub + driveRootedOutside so that resolving a
+	// drive-rooted path relative to cwd would falsely match inside base.
+	decoy := filepath.Join(sub, driveRootedOutside)
+	require.NoError(t, os.MkdirAll(filepath.Dir(decoy), 0o755))
+	require.NoError(t, os.WriteFile(decoy, []byte("decoy"), 0o644))
+
+	t.Chdir(sub)
+
+	assert.True(t, IsPathContained(base, driveRootedInside))
+	assert.False(t, IsPathContained(base, driveRootedOutside))
+}

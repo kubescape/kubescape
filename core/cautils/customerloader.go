@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/google/uuid"
@@ -75,6 +76,21 @@ type ConfigObj struct {
 	CloudAPIURL         string `json:"cloudAPIURL,omitempty"`
 	AccessKey           string `json:"accessKey,omitempty"`
 	ExplicitClusterName bool   `json:"-"`
+
+	// savedClusterName is the explicitly configured name that overrideClusterName
+	// replaced for the current run. It is what gets written back to the file.
+	savedClusterName string
+}
+
+// overrideClusterName sets the cluster name for the current run only. A name
+// loaded from the configuration file is kept aside, so that saving the
+// configuration later does not replace it with the name of this run.
+func (co *ConfigObj) overrideClusterName(name string) {
+	if co.ExplicitClusterName {
+		co.savedClusterName = co.ClusterName
+		co.ExplicitClusterName = false
+	}
+	co.ClusterName = name
 }
 
 // Config - convert ConfigObj to config file
@@ -139,6 +155,25 @@ var _ ITenantConfig = &LocalConfig{}
 
 type LocalConfig struct {
 	configObj *ConfigObj
+	// loadErr is why the saved config file could not be read, if it exists but was not loaded.
+	loadErr error
+}
+
+// ErrCachedConfigUnreadable is returned when the saved config file exists but cannot be read or parsed.
+var ErrCachedConfigUnreadable = errors.New("saved configuration file cannot be read")
+
+// LoadError reports why the saved config file was not loaded. It is nil when the file loaded or does not exist.
+// Writing the config back after such a failure would replace the file's unread contents, such as the account ID
+// and access key, so callers that persist changes should check it first.
+func (lc *LocalConfig) LoadError() error {
+	if lc == nil || lc.loadErr == nil {
+		return nil
+	}
+	return unreadableConfigError(lc.loadErr)
+}
+
+func unreadableConfigError(loadErr error) error {
+	return fmt.Errorf("%w: %s: %w; fix or remove the file (kubescape config delete removes it) and try again", ErrCachedConfigUnreadable, ConfigFileFullPath(), loadErr)
 }
 
 // NewLocalConfigFromCache loads only the saved local configuration.
@@ -146,12 +181,30 @@ func NewLocalConfigFromCache() *LocalConfig {
 	lc := &LocalConfig{
 		configObj: &ConfigObj{},
 	}
-	if existsConfigFile() {
-		if err := loadConfigFromFile(lc.configObj); err != nil {
-			logger.L().Debug("failed to load cached config file", helpers.Error(err))
-		}
+	if err := loadCachedConfigFile(lc.configObj); err != nil {
+		lc.loadErr = err
+		logger.L().Warning("failed to load cached config file, its saved settings are ignored", helpers.String("path", ConfigFileFullPath()), helpers.Error(err))
 	}
 	return lc
+}
+
+// loadCachedConfigFile loads the saved config file into configObj. A missing
+// file, or a path that is not a regular file, is not an error. Any other
+// failure is returned, including a failure to even look the file up (for
+// example a cache directory the user cannot search): treating that as "no file"
+// would let a later write replace a config that is really there.
+func loadCachedConfigFile(configObj *ConfigObj) error {
+	info, err := os.Stat(ConfigFileFullPath())
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() || !info.Mode().IsRegular() {
+		return nil
+	}
+	return loadConfigFromFile(configObj)
 }
 
 func NewLocalConfig(accountID, accessKey, clusterName, customClusterName string) *LocalConfig {
@@ -160,15 +213,16 @@ func NewLocalConfig(accountID, accessKey, clusterName, customClusterName string)
 	if err := loadUrlsFromFile(lc.configObj); err != nil {
 		logger.L().Debug("failed to load urls from config file", helpers.Error(err))
 	}
+	applyDiscoveredCloudURLs(lc.configObj)
 
 	updateCredentials(lc.configObj, accountID, accessKey)
 	updateCloudURLs(lc.configObj)
 
 	// If a custom cluster name is provided then set that name, else use the cluster's original name
 	if customClusterName != "" {
-		lc.configObj.ClusterName = AdoptClusterName(customClusterName)
+		lc.configObj.overrideClusterName(AdoptClusterName(customClusterName))
 	} else if clusterName != "" {
-		lc.configObj.ClusterName = AdoptClusterName(clusterName) // override config clusterName
+		lc.configObj.overrideClusterName(AdoptClusterName(clusterName)) // override config clusterName
 	}
 
 	return lc
@@ -212,9 +266,13 @@ func (lc *LocalConfig) GetAccessKey() string {
 }
 
 func (lc *LocalConfig) GenerateAccountID() (string, error) {
+	previousID := lc.configObj.AccountID
 	lc.configObj.AccountID = uuid.NewString()
-	err := lc.UpdateCachedConfig()
-	return lc.configObj.AccountID, err
+	if err := lc.UpdateCachedConfig(); err != nil {
+		lc.configObj.AccountID = previousID
+		return "", err
+	}
+	return lc.configObj.AccountID, nil
 }
 
 func (lc *LocalConfig) DeleteCredentials() error {
@@ -226,6 +284,9 @@ func (lc *LocalConfig) DeleteCredentials() error {
 func (lc *LocalConfig) UpdateCachedConfig() error {
 	if lc == nil || lc.configObj == nil {
 		return errors.New("uninitialized local config")
+	}
+	if err := lc.LoadError(); err != nil {
+		return err
 	}
 	logger.L().Debug("updating cached config", helpers.Interface("configObj", lc.configObj))
 	return updateConfigFile(lc.configObj)
@@ -258,6 +319,8 @@ type ClusterConfig struct {
 	k8s                *k8sinterface.KubernetesApi
 	configObj          *ConfigObj
 	configMapNamespace string
+	// loadErr is why the saved config file could not be read, if it exists but was not loaded.
+	loadErr error
 }
 
 func NewClusterConfig(ctx context.Context, k8s *k8sinterface.KubernetesApi, accountID, accessKey, clusterName, customClusterName string) *ClusterConfig {
@@ -268,15 +331,15 @@ func NewClusterConfig(ctx context.Context, k8s *k8sinterface.KubernetesApi, acco
 	}
 
 	// first, load from file
-	if existsConfigFile() { // get from file
-		if err := loadConfigFromFile(c.configObj); err != nil {
-			logger.L().Debug("failed to load cached config file", helpers.Error(err))
-		}
+	if err := loadCachedConfigFile(c.configObj); err != nil {
+		c.loadErr = err
+		logger.L().Warning("failed to load cached config file, its saved settings are ignored", helpers.String("path", ConfigFileFullPath()), helpers.Error(err))
 	}
 
 	if err := loadUrlsFromFile(c.configObj); err != nil {
 		logger.L().Debug("failed to load urls from config file", helpers.Error(err))
 	}
+	applyDiscoveredCloudURLs(c.configObj)
 
 	// second, load urls from config map
 	if err := c.updateConfigEmptyFieldsFromKubescapeConfigMap(ctx); err != nil {
@@ -295,15 +358,15 @@ func NewClusterConfig(ctx context.Context, k8s *k8sinterface.KubernetesApi, acco
 
 	// If a custom cluster name is provided then set that name, else use the cluster's original name
 	if customClusterName != "" {
-		c.configObj.ClusterName = AdoptClusterName(customClusterName)
+		c.configObj.overrideClusterName(AdoptClusterName(customClusterName))
 	} else if clusterName != "" {
-		c.configObj.ClusterName = AdoptClusterName(clusterName) // override config clusterName
+		c.configObj.overrideClusterName(AdoptClusterName(clusterName)) // override config clusterName
 	}
 
 	if c.configObj.ClusterName == "" {
 		c.configObj.ClusterName = AdoptClusterName(k8sinterface.GetContextName())
 	} else { // override the cluster name if it has unwanted characters
-		c.configObj.ClusterName = AdoptClusterName(c.configObj.ClusterName)
+		c.configObj.overrideClusterName(AdoptClusterName(c.configObj.ClusterName))
 	}
 	initializeCloudAPI(c)
 	return c
@@ -349,6 +412,9 @@ func (c *ClusterConfig) GetAccessKey() string {
 func (c *ClusterConfig) UpdateCachedConfig() error {
 	if c == nil || c.configObj == nil {
 		return errors.New("uninitialized cluster config")
+	}
+	if c.loadErr != nil {
+		return unreadableConfigError(c.loadErr)
 	}
 	logger.L().Debug("updating cached config", helpers.Interface("configObj", c.configObj))
 	return updateConfigFile(c.configObj)
@@ -452,14 +518,15 @@ var configMarshal = func(v any) ([]byte, error) {
 	return json.MarshalIndent(v, "", "  ") //nolint:gosec,nolintlint // G117: AccessKey is intentionally persisted to the local config file
 }
 
-// marshalConfigObj serializes co for persistence, stripping ClusterName from a
-// snapshot unless it was explicitly configured, because auto-derived runtime
-// cluster contexts must not be saved to the configuration file. Serializing the
+// marshalConfigObj serializes co for persistence. Unless ClusterName was
+// explicitly configured, the snapshot gets the name that was saved before this
+// run overrode it, or none, because auto-derived runtime cluster contexts must
+// not be saved to the configuration file. Serializing the
 // snapshot keeps the shared runtime config unchanged for concurrent readers.
 func marshalConfigObj(co *ConfigObj) ([]byte, error) {
 	snapshot := *co
 	if !snapshot.ExplicitClusterName {
-		snapshot.ClusterName = ""
+		snapshot.ClusterName = snapshot.savedClusterName
 	}
 	return configMarshal(&snapshot)
 }
@@ -522,9 +589,13 @@ func updateConfigFile(configObj *ConfigObj) error {
 }
 
 func (c *ClusterConfig) GenerateAccountID() (string, error) {
+	previousID := c.configObj.AccountID
 	c.configObj.AccountID = uuid.NewString()
-	err := c.UpdateCachedConfig()
-	return c.configObj.AccountID, err
+	if err := c.UpdateCachedConfig(); err != nil {
+		c.configObj.AccountID = previousID
+		return "", err
+	}
+	return c.configObj.AccountID, nil
 }
 
 func (c *ClusterConfig) DeleteCredentials() error {
@@ -627,6 +698,34 @@ func SetServicesConfigPath(path string) func() {
 	servicesConfigPath = path
 	return func() {
 		servicesConfigPath = original
+	}
+}
+
+var (
+	discoveredURLsMu sync.RWMutex
+	discoveredURLs   CloudURLs
+)
+
+// SetDiscoveredCloudURLs remembers the URLs a --server service discovery
+// returned, for this process only. Normally discovery saves them to the cached
+// config, which is what later loads read. When the cached config cannot be
+// written (it is unreadable and is kept as it is), this keeps the selected
+// backend in effect instead of letting the cluster ConfigMap fill the gap.
+// Empty values leave the corresponding URL alone.
+func SetDiscoveredCloudURLs(apiURL, reportURL string) {
+	discoveredURLsMu.Lock()
+	defer discoveredURLsMu.Unlock()
+	discoveredURLs = CloudURLs{CloudAPIURL: apiURL, CloudReportURL: reportURL}
+}
+
+func applyDiscoveredCloudURLs(obj *ConfigObj) {
+	discoveredURLsMu.RLock()
+	defer discoveredURLsMu.RUnlock()
+	if discoveredURLs.CloudAPIURL != "" {
+		obj.CloudAPIURL = discoveredURLs.CloudAPIURL
+	}
+	if discoveredURLs.CloudReportURL != "" {
+		obj.CloudReportURL = discoveredURLs.CloudReportURL
 	}
 }
 

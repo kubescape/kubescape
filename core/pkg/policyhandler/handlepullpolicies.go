@@ -344,12 +344,12 @@ func (policyHandler *PolicyHandler) getExceptions(ctx context.Context, scanInfo 
 		return cloneExceptions(cachedExceptions.exceptions), nil
 	}
 
-	exceptions, err := getters.ExceptionsGetter.GetExceptions(ctx, policyHandler.clusterName)
+	exceptions, complete, err := getter.GetExceptionsWithCompleteness(ctx, getters.ExceptionsGetter, policyHandler.clusterName)
 	if err == nil {
 		runnerInput, _ := cautils.RecordScanContractRunnerInput(scanInfo, "exceptions", getters.ExceptionsGetter)
 		// Key the entry by what the load read, not by the source as it was
 		// before the load: a file can change in between.
-		if cache.enabled() {
+		if complete && cache.enabled() {
 			if source, ok := getter.LoadedCacheSourceOf(getters.ExceptionsGetter); ok {
 				cache.Set(cachedExceptionsEntry{exceptions: cloneExceptions(exceptions), runnerInput: runnerInput, source: source})
 			}

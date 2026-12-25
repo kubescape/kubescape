@@ -30,11 +30,29 @@ type Index struct {
 	// binding for every role and every reachable identity.
 	roleBindingsByRole        map[RoleTarget][]*rbacv1.RoleBinding
 	clusterRoleBindingsByRole map[string][]*rbacv1.ClusterRoleBinding
+	// The names already taken by a binding, keyed by roleKey (with no namespace
+	// for a ClusterRoleBinding). Unlike the lists above these hold every
+	// collected binding, whatever its roleRef and with or without subjects.
+	roleBindingNames        map[string]struct{}
+	clusterRoleBindingNames map[string]struct{}
 	// serviceAccountsByNS lists every ServiceAccount name collected per
 	// namespace, needed to enumerate targets for assign-serviceaccount and
 	// mint-serviceaccount-token edges when the granting rule has no
 	// resourceNames restriction.
 	serviceAccountsByNS map[string][]string
+	// bindingsPartial is set when the bindings may be incomplete, so that a
+	// binding name cannot be assumed free. See MarkBindingInventoryPartial.
+	bindingsPartial bool
+}
+
+// MarkBindingInventoryPartial records that the RoleBindings and
+// ClusterRoleBindings given to NewIndex may be missing some, for instance
+// because objects were skipped. A new binding that is only possible under a
+// name the subject may create, with apply, is then reported as unconfirmed,
+// since a skipped binding may already use that name. Plain creates and edits of
+// collected bindings are unaffected. Call it before running any analysis.
+func (idx *Index) MarkBindingInventoryPartial() {
+	idx.bindingsPartial = true
 }
 
 // BindingSubjectEntryCountBounded returns the aggregate number of subject
@@ -79,6 +97,8 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 		clusterRoleBindingsBySubject: make(map[Subject][]*rbacv1.ClusterRoleBinding),
 		clusterRoles:                 make(map[string]*rbacv1.ClusterRole, len(clusterRoles)),
 		serviceAccountsByNS:          make(map[string][]string),
+		roleBindingNames:             make(map[string]struct{}, len(roleBindings)),
+		clusterRoleBindingNames:      make(map[string]struct{}, len(clusterRoleBindings)),
 	}
 	namespaces := make(map[string]struct{})
 	for i := range roles {
@@ -99,6 +119,7 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	}
 	for i := range roleBindings {
 		binding := &roleBindings[i]
+		idx.roleBindingNames[roleKey(binding.Namespace, binding.Name)] = struct{}{}
 		if binding.Namespace != "" {
 			namespaces[binding.Namespace] = struct{}{}
 		}
@@ -122,6 +143,7 @@ func NewIndex(roles []rbacv1.Role, clusterRoles []rbacv1.ClusterRole, roleBindin
 	}
 	for i := range clusterRoleBindings {
 		binding := &clusterRoleBindings[i]
+		idx.clusterRoleBindingNames[roleKey("", binding.Name)] = struct{}{}
 		if binding.RoleRef.Kind == "ClusterRole" {
 			idx.clusterRoleBindingsByRole[binding.RoleRef.Name] = append(idx.clusterRoleBindingsByRole[binding.RoleRef.Name], binding)
 		}

@@ -708,6 +708,83 @@ func TestCollectImageScanTargetsOffersEveryPullSecretCredential(t *testing.T) {
 	}
 }
 
+func deploymentPullingImage(serviceAccount, image string, pullSecrets ...string) workloadinterface.IMetadata {
+	pod := podPullingImage("app", "default", image, pullSecrets...).GetObject()
+	spec := pod["spec"].(map[string]interface{})
+	if serviceAccount != "" {
+		spec["serviceAccountName"] = serviceAccount
+	}
+	return workloadinterface.NewWorkloadObj(map[string]interface{}{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   pod["metadata"],
+		"spec":       map[string]interface{}{"template": map[string]interface{}{"spec": spec}},
+	})
+}
+
+func cronJobPullingImage(serviceAccount, image string) workloadinterface.IMetadata {
+	deployment := deploymentPullingImage(serviceAccount, image).GetObject()
+	return workloadinterface.NewWorkloadObj(map[string]interface{}{
+		"apiVersion": "batch/v1",
+		"kind":       "CronJob",
+		"metadata":   deployment["metadata"],
+		"spec":       map[string]interface{}{"jobTemplate": map[string]interface{}{"spec": deployment["spec"]}},
+	})
+}
+
+// A Deployment's pod template does not show the pull secrets that the
+// ServiceAccount admission plugin copies to its pods.
+func TestCollectImageScanTargetsUsesServiceAccountPullSecrets(t *testing.T) {
+	serviceAccount := func(name, namespace, pullSecret string) *corev1.ServiceAccount {
+		return &corev1.ServiceAccount{
+			ObjectMeta:       metav1.ObjectMeta{Name: name, Namespace: namespace},
+			ImagePullSecrets: []corev1.LocalObjectReference{{Name: pullSecret}},
+		}
+	}
+	objects := []runtime.Object{
+		serviceAccount("default", "default", "default-pull"),
+		serviceAccount("builder", "default", "builder-pull"),
+		serviceAccount("missing", "other", "default-pull"),
+		dockerConfigSecret(t, "default-pull", registryAuth{"registry.example.com", "default-user"}),
+		dockerConfigSecret(t, "builder-pull", registryAuth{"registry.example.com", "builder-user"}),
+		dockerConfigSecret(t, "own-pull", registryAuth{"registry.example.com", "own-user"}),
+	}
+
+	tests := []struct {
+		name      string
+		workload  workloadinterface.IMetadata
+		wantUsers []string
+	}{
+		{name: "named service account", workload: deploymentPullingImage("builder", pullSecretTestImage), wantUsers: []string{"builder-user"}},
+		{name: "default service account", workload: deploymentPullingImage("", pullSecretTestImage), wantUsers: []string{"default-user"}},
+		{name: "the workload's own pull secrets win", workload: deploymentPullingImage("builder", pullSecretTestImage, "own-pull"), wantUsers: []string{"own-user"}},
+		{name: "a pod already has them from admission", workload: podPullingImage("app", "default", pullSecretTestImage), wantUsers: []string{}},
+		{name: "service account of a CronJob", workload: cronJobPullingImage("builder", pullSecretTestImage), wantUsers: []string{"builder-user"}},
+		{name: "service account that is not in the namespace", workload: deploymentPullingImage("missing", pullSecretTestImage), wantUsers: []string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(objects...)}
+			credentials := collectPullSecretCredentials(t, k8sAPI, tt.workload)
+			assert.Equal(t, tt.wantUsers, registryUsers(credentials[pullSecretTestImage]))
+		})
+	}
+}
+
+func TestServiceAccountIsReadOncePerScan(t *testing.T) {
+	client := fake.NewClientset(&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "builder", Namespace: "default"}})
+	for _, name := range []string{"builder", "missing"} {
+		client.ClearActions()
+		cache := newPullSecretCache(&k8sinterface.KubernetesApi{KubernetesClient: client})
+		workload := workloadinterface.NewWorkloadObj(deploymentPullingImage(name, pullSecretTestImage).GetObject())
+
+		for range 3 {
+			assert.Empty(t, resolveRegistryCredentials(context.Background(), cache, workload, pullSecretTestImage))
+		}
+		assert.Len(t, client.Actions(), 1, name)
+	}
+}
+
 // Workloads are visited in map order, so credentials for an image shared by
 // several workloads must be ordered after all of them have been collected.
 func TestCollectImageScanTargetsOrdersCredentialsAcrossWorkloads(t *testing.T) {
@@ -966,6 +1043,53 @@ func TestImageScanTriesEveryPullSecretCredential(t *testing.T) {
 	}
 }
 
+// Before service accounts were read, such an image got the CLI credential. It must
+// still be tried when the registry refuses the one of the service account.
+func TestImageScanTriesCLICredentialsAfterServiceAccount(t *testing.T) {
+	builder := deploymentPullingImage("builder", pullSecretTestImage)
+	tests := []struct {
+		name         string
+		workload     workloadinterface.IMetadata
+		cliAuthority string
+		registryUser string
+		wantAttempts []string
+		wantErr      bool
+	}{
+		{name: "service account refused", workload: builder, cliAuthority: "registry.example.com", registryUser: "cli-user", wantAttempts: []string{"builder-user", "cli-user"}},
+		{name: "service account refused, CLI without a registry", workload: builder, registryUser: "cli-user", wantAttempts: []string{"builder-user", "cli-user"}},
+		{name: "service account accepted", workload: builder, cliAuthority: "registry.example.com", registryUser: "builder-user", wantAttempts: []string{"builder-user"}},
+		{name: "CLI credentials of another registry are not sent", workload: builder, cliAuthority: "other.example.com", registryUser: "cli-user", wantAttempts: []string{"builder-user", ""}, wantErr: true},
+		{name: "keychain after a refused service account", workload: builder, cliAuthority: "other.example.com", registryUser: "", wantAttempts: []string{"builder-user", ""}},
+		{name: "the workload's own pull secret still wins", workload: deploymentPullingImage("builder", pullSecretTestImage, "own-pull"), cliAuthority: "registry.example.com", registryUser: "cli-user", wantAttempts: []string{"own-user"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+				&corev1.ServiceAccount{
+					ObjectMeta:       metav1.ObjectMeta{Name: "builder", Namespace: "default"},
+					ImagePullSecrets: []corev1.LocalObjectReference{{Name: "builder-pull"}},
+				},
+				dockerConfigSecret(t, "builder-pull", registryAuth{"registry.example.com", "builder-user"}),
+				dockerConfigSecret(t, "own-pull", registryAuth{"registry.example.com", "own-user"}),
+			)}
+			scanData := cautils.NewOPASessionObjMock()
+			scanData.AllResources[tt.workload.GetID()] = tt.workload
+			targets, credentials, containerErrors := collectImageScanTargets(
+				cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "")
+			require.Empty(t, containerErrors)
+			cliCreds := imagescan.RegistryCredentials{Authority: tt.cliAuthority, Username: "cli-user", Password: containerTypesPlaceholderPassword}
+			jobs := buildWorkloadImageScanJobs(targets, credentials, cliCreds, nil)
+			require.Len(t, jobs, 1)
+
+			svc := &acceptingImageScanService{username: tt.registryUser}
+			_, err := scanWithRegistryMapping(context.Background(), svc, jobs[0].Image, jobs[0].RegistryCredentials, nil, nil, nil, "")
+
+			assert.Equal(t, tt.wantErr, err != nil)
+			assert.Equal(t, tt.wantAttempts, svc.attempts)
+		})
+	}
+}
+
 func TestCollectImageScanTargetsWithMappingResolvesMappedPullSecrets(t *testing.T) {
 	const (
 		origImage   = "internal.registry.svc:5000/team-a/app:1.0"
@@ -1122,4 +1246,81 @@ type mappingRecordingImageScanService struct {
 
 func (s *mappingRecordingImageScanService) Scan(ctx context.Context, image string, credentials imagescan.RegistryCredentials, _, _ []string) (*cautils.ImageScanData, error) {
 	return s.scanFn(ctx, image, credentials)
+}
+
+func TestCredentialsMatchRegistry_CaseAndSchemeNormalization(t *testing.T) {
+	const (
+		origHost   = "internal.registry.svc:5000"
+		mirrorHost = "mirror.example.com"
+		origImage  = origHost + "/team/app:v1"
+	)
+
+	t.Run("matches mixed-case and https-prefixed non-Docker-Hub authorities", func(t *testing.T) {
+		for _, authority := range []string{
+			"Mirror.Example.Com",
+			"MIRROR.EXAMPLE.COM",
+			"https://Mirror.Example.Com",
+			"HTTPS://mirror.example.com",
+			"https://Mirror.Example.Com/",
+			"https://mirror.example.com/v2/",
+			"mirror.example.com/v1/",
+		} {
+			creds := imagescan.RegistryCredentials{
+				Authority: authority,
+				Username:  "mirror-user",
+				Password:  containerTypesPlaceholderPassword,
+			}
+			assert.True(t, credentialsMatchRegistry(creds, mirrorHost), "authority=%q must match %q", authority, mirrorHost)
+
+			selected := credentialsForImage(mirrorHost+"/team/app:v1", []imagescan.RegistryCredentials{creds})
+			assert.Equal(t, []imagescan.RegistryCredentials{creds}, selected, "credentialsForImage must keep authority=%q", authority)
+		}
+	})
+
+	t.Run("retains mixed-case CLI authority credentials alongside original pull secret", func(t *testing.T) {
+		mapping := map[string]string{origHost: mirrorHost}
+		origCred := imagescan.RegistryCredentials{
+			Authority: origHost,
+			Username:  "orig-user",
+			Password:  containerTypesPlaceholderPassword,
+		}
+		cliMirrorMixed := imagescan.RegistryCredentials{
+			Authority: "Mirror.Example.Com",
+			Username:  "cli-mirror-user",
+			Password:  containerTypesPlaceholderPassword,
+		}
+
+		assert.True(t, shouldAppendDefaultCreds([]imagescan.RegistryCredentials{origCred}, cliMirrorMixed, origImage, mapping))
+	})
+
+	t.Run("matches https-prefixed and /v1/ Docker Hub authority aliases without matching unsafe or sub-path values", func(t *testing.T) {
+		for _, authority := range []string{
+			"https://INDEX.DOCKER.IO",
+			"https://index.docker.io/v1/",
+			"https://index.docker.io/v1",
+			"index.docker.io/v1/",
+			"https://registry-1.docker.io/",
+		} {
+			assert.True(t, credentialsMatchRegistry(imagescan.RegistryCredentials{
+				Authority: authority,
+				Username:  "hub-user",
+				Password:  containerTypesPlaceholderPassword,
+			}, "docker.io"), "authority=%q must match docker.io", authority)
+		}
+		for _, rejected := range []string{
+			"http://mirror.example.com",
+			"https://",
+			"https:///",
+			"https:///v1/",
+			"/",
+			"/v1/",
+			"https://mirror.example.com/team/v1",
+		} {
+			assert.False(t, credentialsMatchRegistry(imagescan.RegistryCredentials{
+				Authority: rejected,
+				Username:  "mirror-user",
+				Password:  containerTypesPlaceholderPassword,
+			}, mirrorHost), "authority=%q must not match %q", rejected, mirrorHost)
+		}
+	})
 }

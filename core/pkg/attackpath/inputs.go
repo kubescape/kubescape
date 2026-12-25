@@ -83,6 +83,13 @@ type Inputs struct {
 	RoleBindings        []rbacv1.RoleBinding
 	ClusterRoleBindings []rbacv1.ClusterRoleBinding
 	ServiceAccounts     []corev1.ServiceAccount
+	// BindingInventoryComplete says that RoleBindings and ClusterRoleBindings
+	// hold every binding in the cluster. CollectInputs leaves it false, because
+	// a resource map cannot show that an object is missing from it; a caller
+	// that listed both kinds itself sets it. Until then, an escalation that
+	// needs an unused binding name is uncertain: a binding that was not
+	// collected may already have that name.
+	BindingInventoryComplete bool
 
 	// Aggregated decode errors and ambiguity diagnostics, attributed by engine.
 	Warnings []string

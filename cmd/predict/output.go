@@ -323,6 +323,7 @@ func writeTable(w io.Writer, result pss.NamespaceResult, verbose bool) error {
 
 // escapeMarkdownCell escapes characters that could break Markdown table cells or inject HTML.
 func escapeMarkdownCell(s string) string {
+	s = printer.StripWorkflowControls(s)
 	r := strings.NewReplacer(
 		`\`, `\\`,
 		`|`, `\|`,
@@ -911,7 +912,7 @@ func resultScope(result pss.NamespaceResult) string {
 	case result.AllNamespaces:
 		return "(all namespaces)"
 	case result.Namespace != "":
-		return result.Namespace
+		return printer.StripWorkflowControls(result.Namespace)
 	default:
 		return "(local files)"
 	}

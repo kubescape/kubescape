@@ -619,6 +619,7 @@ func DecryptResourceSource(
 // Current coverage:
 //
 //   - Name
+//   - GenerateName
 //   - Namespace
 func DecryptResourceMetadata(
 	resource workloadinterface.IMetadata,
@@ -643,6 +644,22 @@ func DecryptResourceMetadata(
 		}
 
 		resource.SetName(name)
+	}
+
+	if obj := resource.GetObject(); obj != nil {
+		if metadata, ok := obj["metadata"].(map[string]any); ok {
+			if generateName, ok := metadata["generateName"].(string); ok && generateName != "" {
+				generateName, err = decryptIfEncrypted(generateName, dek)
+				if err != nil {
+					return fmt.Errorf(
+						"failed to decrypt resource generateName: %w",
+						err,
+					)
+				}
+				metadata["generateName"] = generateName
+				resource.SetObject(obj)
+			}
+		}
 	}
 
 	if namespace := resource.GetNamespace(); namespace != "" {
@@ -749,50 +766,20 @@ func decryptIfEncrypted(value string, dek *ReportKey) (string, error) {
 	return dek.DecryptString(trimmed)
 }
 
-// DecryptResourceLabels restores encrypted resource label values.
+// DecryptResourceLabels restores encrypted label values wherever
+// RewriteLabelValues finds them: in metadata, pod templates and label
+// selectors.
 //
 // Every label value is passed through decryptIfEncrypted, which leaves
 // plaintext values unchanged while restoring encrypted values.
 func DecryptResourceLabels(resource workloadinterface.IMetadata, dek *ReportKey) error {
-
-	if resource == nil {
-		return nil
-	}
-
-	bw, ok := resource.(workloadinterface.IWorkload)
-	if !ok {
-		return nil
-	}
-
-	labels := bw.GetLabels()
-	if len(labels) == 0 {
-		return nil
-	}
-
-	for key, value := range labels {
-		if value == "" {
-			continue
-		}
-
-		decryptedValue, err := decryptIfEncrypted(
-			value,
-			dek,
-		)
+	return RewriteLabelValues(resource, func(key, value string) (string, error) {
+		decryptedValue, err := decryptIfEncrypted(value, dek)
 		if err != nil {
-			return fmt.Errorf(
-				"failed to decrypt label %q: %w",
-				key,
-				err,
-			)
+			return "", fmt.Errorf("failed to decrypt label %q: %w", key, err)
 		}
-
-		bw.SetLabel(
-			key,
-			decryptedValue,
-		)
-	}
-
-	return nil
+		return decryptedValue, nil
+	})
 }
 
 // DecryptResourceAnnotations restores encrypted annotation values

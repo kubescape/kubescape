@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/exposure"
@@ -55,8 +56,23 @@ func collectReferenceGrants(ctx context.Context, dynClient dynamic.Interface) (o
 	return opt, ""
 }
 
+
 // referenceGrantUnclearNote explains an unclear result. unavailable is the
 // collectReferenceGrants reason; it is non-empty whenever unclear is possible.
 func referenceGrantUnclearNote(unavailable string) string {
 	return "a cross-namespace Gateway API HTTPRoute/GRPCRoute/TCPRoute/UDPRoute backendRef (or request mirror) references this Service, and whether a ReferenceGrant authorizes it is unknown: " + unavailable + ". An empty paths here is not a confirmed all-clear"
+
+// exposureUnclearNote explains an unclear result. grantsUnavailable is the
+// collectReferenceGrants reason; it is non-empty whenever why.ReferenceGrant is
+// possible.
+func exposureUnclearNote(why exposure.Uncertainty, grantsUnavailable string) string {
+	var causes []string
+	if why.ReferenceGrant {
+		causes = append(causes, "a cross-namespace Gateway API HTTPRoute/GRPCRoute backendRef (or request mirror) references this Service, and whether a ReferenceGrant authorizes it is unknown: "+grantsUnavailable)
+	}
+	if why.Hostname {
+		causes = append(causes, "a Gateway API HTTPRoute/GRPCRoute references this Service, but its hostname or its listener's is not valid as written (for example an unrendered placeholder), so it may expose the Service once filled in")
+	}
+	return strings.Join(causes, ". Also, ") + ". An empty paths here is not a confirmed all-clear"
+
 }

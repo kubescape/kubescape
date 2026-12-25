@@ -52,9 +52,21 @@ func newSSETransport(s *server.MCPServer, addr string) *sseTransport {
 // what keeps web pages out. MCP clients that are not browsers (desktop apps,
 // CLIs) send no Origin and are not affected, and browser-based tools served
 // from localhost, such as the MCP Inspector, keep working.
+func hasOnlyLoopbackOrigins(origins []string) bool {
+	if len(origins) == 0 {
+		return false
+	}
+	for _, origin := range origins {
+		if !isLoopbackOrigin(origin) {
+			return false
+		}
+	}
+	return true
+}
+
 func rejectCrossOriginRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if origin, sent := r.Header["Origin"]; sent && !isLoopbackOrigin(origin[0]) {
+		if origins, sent := r.Header["Origin"]; sent && !hasOnlyLoopbackOrigins(origins) {
 			http.Error(w, "Forbidden: cross-origin requests are not allowed", http.StatusForbidden)
 			return
 		}

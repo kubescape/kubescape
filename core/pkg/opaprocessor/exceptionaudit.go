@@ -175,15 +175,19 @@ func buildExceptionAudit(
 		if _, ok := active[key]; ok {
 			audit.Summary.Active++
 		}
+		// A match outranks invalid controls: InvalidControls is checked only
+		// against the controls of this scan, so it also lists real controls that
+		// this scan did not select, and the exception was applied either way.
+		// The IDs stay listed in InvalidControls.
 		if item.Expired {
 			item.Status = exceptionAuditStatusExpired
 			audit.Summary.Expired++
-		} else if len(item.InvalidControls) > 0 {
-			item.Status = exceptionAuditStatusInvalidControl
-			audit.Summary.InvalidControl++
 		} else if item.MatchCount > 0 {
 			item.Status = exceptionAuditStatusMatched
 			audit.Summary.Matched++
+		} else if len(item.InvalidControls) > 0 {
+			item.Status = exceptionAuditStatusInvalidControl
+			audit.Summary.InvalidControl++
 		} else {
 			item.Status = exceptionAuditStatusUnused
 			audit.Summary.Unused++

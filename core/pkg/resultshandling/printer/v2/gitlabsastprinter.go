@@ -250,16 +250,16 @@ func (gp *GitLabSASTPrinter) printImageScan(imageScanData []cautils.ImageScanDat
 // isn't in that list — passed through unmapped, one Negligible CVE invalidates the entire
 // report (#2782 review).
 func mapGitLabSeverity(severity string) string {
-	switch severity {
-	case apis.SeverityCriticalString:
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case strings.ToLower(apis.SeverityCriticalString):
 		return "Critical"
-	case apis.SeverityHighString:
+	case strings.ToLower(apis.SeverityHighString):
 		return "High"
-	case apis.SeverityMediumString:
+	case strings.ToLower(apis.SeverityMediumString):
 		return "Medium"
-	case apis.SeverityLowString:
+	case strings.ToLower(apis.SeverityLowString):
 		return "Low"
-	case apis.SeverityNegligibleString:
+	case strings.ToLower(apis.SeverityNegligibleString):
 		return "Info"
 	default:
 		return "Unknown"
@@ -269,8 +269,9 @@ func mapGitLabSeverity(severity string) string {
 // toGitLabImageVulnerability maps a CVE found in an image to a GitLab Dependency Scanning vulnerability
 func toGitLabImageVulnerability(image, platform string, cve imageprinter.CVE) gitLabVulnerability {
 	message := fmt.Sprintf("%s in %s %s", cve.ID, cve.Package, cve.Version)
+	severity := mapGitLabSeverity(cve.Severity)
 
-	description := fmt.Sprintf("Package %s version %s is affected by %s (severity: %s).", cve.Package, cve.Version, cve.ID, cve.Severity)
+	description := fmt.Sprintf("Package %s version %s is affected by %s (severity: %s).", cve.Package, cve.Version, cve.ID, severity)
 	if platform != "" {
 		description += fmt.Sprintf(" Scanned platform: %s.", platform)
 	}
@@ -286,7 +287,7 @@ func toGitLabImageVulnerability(image, platform string, cve imageprinter.CVE) gi
 		Name:        message,
 		Message:     message,
 		Description: description,
-		Severity:    mapGitLabSeverity(cve.Severity),
+		Severity:    severity,
 		Scanner:     gitLabScannerRef{ID: gitLabScannerID, Name: gitLabScannerName},
 		Location: gitLabLocation{
 			File: image,
@@ -394,15 +395,15 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
 		})
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
-		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab SAST")
 
 		for _, toPin := range opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls {
 			ac := toPin
@@ -419,7 +420,11 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 			// resolve the location from the same evidence the report shows, so it never
 			// points at a field that an exception removed from the description
 			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
-			location := resolveFixLocation(opaSessionObj, locationResolver, &evidence, resource.resourceID)
+			location := locationresolver.Location{Line: 1, Column: 1}
+			if !resource.privateCheckout {
+				resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitLab SAST")
+				location = resolveFixLocation(opaSessionObj, resolver, &evidence, resource.resourceID)
+			}
 			res, _ := opaSessionObj.GetResource(resource.resourceID)
 			report.Vulnerabilities = append(report.Vulnerabilities, toGitLabVulnerability(ctl, &evidence, res, resource.resourceID, resource.relPath, location, gp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID)))
 		}

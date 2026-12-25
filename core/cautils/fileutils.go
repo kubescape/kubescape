@@ -1402,6 +1402,12 @@ func LoadResourcesFromFiles(ctx context.Context, input, rootPath string, rendere
 // files whose symlink targets resolve outside the workspace are skipped while preserving
 // processing for contained files.
 func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
+	return ManifestDigests(nil).LoadResourcesFromFilesFiltered(ctx, input, rootPath, renderedCharts, filter, workspaceOpt...)
+}
+
+// LoadResourcesFromFilesFiltered records the bytes used to assign workload indices
+// as digests before releasing the file mappings.
+func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
 	// Kustomize renders these manifests. Walk the directory to report discovery errors.
 	if isKustomizeDirectory(input) {
 		files, errs := listFiles(input, filter)
@@ -1479,7 +1485,7 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 		files = manifestFiles
 	}
 
-	workloads, loadSkips, loadErrs := loadFiles(rootPath, files)
+	workloads, loadSkips, loadErrs := digests.loadFiles(rootPath, files)
 	skips = append(skips, loadSkips...)
 	if len(loadErrs) > 0 {
 		loadErr := fmt.Errorf("%w from %q: %w", ErrManifestsNotLoaded, input, errors.Join(loadErrs...))
@@ -1498,11 +1504,15 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 }
 
 func loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, []error) {
+	return ManifestDigests(nil).loadFiles(rootPath, filePaths)
+}
+
+func (digests ManifestDigests) loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, []error) {
 	workloads := make(map[string][]workloadinterface.IMetadata, 0)
 	errs := []error{}
 	skips := []SkippedManifest{}
 	for i := range filePaths {
-		f, mapped, err := loadFile(filePaths[i])
+		f, mapped, err := loadManifestFile(filePaths[i], digests != nil)
 		if err != nil {
 			// Oversized files are recorded as skipped manifests rather than aborting the
 			// entire scan - a single attacker-supplied huge file in a repo must not
@@ -1523,7 +1533,13 @@ func loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterf
 			continue // empty file
 		}
 
-		w, e := ReadFile(f, getFileFormat(filePaths[i]))
+		path := filePaths[i]
+		relPath, relErr := RelativeToRoot(rootPath, path)
+		if relErr != nil {
+			relPath = path
+		}
+
+		w, e := ReadFile(f, getFileFormat(path))
 		if mapped {
 			m := mmap.MMap(f)
 			if errUnmap := m.Unmap(); errUnmap != nil {
@@ -1536,18 +1552,24 @@ func loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterf
 			skips = append(skips, SkippedManifest{Path: filePaths[i], Reason: "parse error: " + e.Error()})
 		}
 		if len(w) != 0 {
-			path := filePaths[i]
+			if digests != nil {
+				// Match the path reconstructed from the report source, including
+				// when the repository root was reached through a symlink.
+				sourcePath := filepath.Join(rootPath, relPath)
+				if e != nil {
+					digests.markUnreliable(sourcePath)
+				} else {
+					digests.record(sourcePath, f)
+				}
+			}
+
 			if _, ok := workloads[path]; !ok {
 				workloads[path] = []workloadinterface.IMetadata{}
 			}
 			wSlice := workloads[path]
 			for j := range w {
 				lw := localworkload.NewLocalWorkload(w[j].GetObject())
-				if relPath, err := RelativeToRoot(rootPath, path); err == nil {
-					lw.SetPath(fmt.Sprintf("%s:%d", relPath, j))
-				} else {
-					lw.SetPath(fmt.Sprintf("%s:%d", path, j))
-				}
+				lw.SetPath(fmt.Sprintf("%s:%d", relPath, j))
 				wSlice = append(wSlice, lw)
 			}
 			workloads[path] = wSlice
@@ -1593,6 +1615,12 @@ func getMaxFileSize() int64 {
 // loadFile returns the contents of filePath. mapped reports whether data is a
 // memory mapping, which the caller must release with mmap.MMap(data).Unmap().
 func loadFile(filePath string) (data []byte, mapped bool, err error) {
+	return loadManifestFile(filePath, false)
+}
+
+// A shared mapping may change between hashing and parsing. For a scan that
+// records digests, read one bounded, private snapshot for both operations.
+func loadManifestFile(filePath string, snapshot bool) (data []byte, mapped bool, err error) {
 	cleaned := filepath.Clean(filePath)
 	// O_NONBLOCK so opening a FIFO does not wait for a writer to appear; it
 	// has no effect on reading a regular file, and Windows ignores it.
@@ -1625,7 +1653,7 @@ func loadFile(filePath string) (data []byte, mapped bool, err error) {
 	// known size is read rather than mapped, through a LimitReader at limit+1
 	// that still detects an oversized file; getMaxFileSize never returns
 	// math.MaxInt64.
-	if fi.Size() == 0 {
+	if snapshot || fi.Size() == 0 {
 		data, err = io.ReadAll(io.LimitReader(f, limit+1))
 		if err != nil {
 			return nil, false, err
@@ -1743,10 +1771,7 @@ func listFilesOrDirectories(pattern string, kind globPathKind, filter *PathFilte
 	var paths []string
 	errs := []error{}
 
-	if !filepath.IsAbs(pattern) {
-		o, _ := os.Getwd()
-		pattern = filepath.Join(o, pattern)
-	}
+	pattern = getAbsPath(pattern)
 
 	if kind != globDirectories && isFile(pattern) {
 		if !filter.Excluded(pattern, false) {
@@ -1788,23 +1813,40 @@ func hasGlobMeta(path string) bool {
 	return strings.ContainsAny(path, magicChars)
 }
 
+// WorkloadDocument is where a workload read from a file is: the position of
+// its document, and in a List or a YAML list the path of its item. It is the
+// type locationresolver.WorkloadDocument names, which this package can't
+// import, and is described there.
+type WorkloadDocument = struct {
+	Document int
+	Items    []int
+}
+
 // WorkloadDocuments maps the workloads read from a YAML file, by the index the
 // loader gives them ("<path>:<n>"), to the documents they come from, numbered
 // as gopkg.in/yaml.v3 decodes the file. The two differ once a document yields
 // no workload, such as an empty or comment-only one or one that isn't a
 // Kubernetes object, or yields several, as a List or a YAML list does. A
-// workload that came out of either maps to -1: it has no document of its own.
-func WorkloadDocuments(data []byte) ([]int, error) {
-	var documents []int
+// workload that came out of either also gets the path of its item there. If
+// the items can't be matched up with the workloads, the workloads of that
+// document map to document -1: they have no location.
+func WorkloadDocuments(data []byte) ([]WorkloadDocument, error) {
+	var documents []WorkloadDocument
 	add := func(i int, doc []byte) {
 		// The loader keeps the workloads of a document that also reports an
 		// error, so they are counted here too.
 		workloads, _ := readYamlFile(doc)
-		document := i
+		var items [][]int
 		if len(workloads) > 0 && isListEnvelope(doc) {
-			document = -1
+			if items = listItemPaths(doc); len(items) != len(workloads) {
+				i, items = -1, nil
+			}
 		}
-		for range workloads {
+		for k := range workloads {
+			document := WorkloadDocument{Document: i}
+			if items != nil {
+				document.Items = items[k]
+			}
 			documents = append(documents, document)
 		}
 	}
@@ -1837,6 +1879,83 @@ func WorkloadDocuments(data []byte) ([]int, error) {
 		return nil, fmt.Errorf("the loader reads %d workloads from the file and its documents hold %d", len(loaded), len(documents))
 	}
 	return documents, nil
+}
+
+// listItemPaths returns the path of each item of a document that is a List or
+// a YAML list, in the order readYamlFile reads their workloads, as
+// WorkloadDocument.Items describes it.
+func listItemPaths(doc []byte) [][]int {
+	var t any
+	if err := unmarshalWholeDocument(doc, &t); err != nil && t == nil {
+		return nil
+	}
+	j, err := convertYamlToJson(t)
+	if err != nil {
+		return nil
+	}
+	// objectPaths returns the item paths of the workloads that
+	// manifestObjectToWorkloads reads from obj, in its order, or false if
+	// they can't all be told apart. A List it rejects yields no workload and
+	// so no path.
+	var objectPaths func(obj map[string]any, path []int) ([][]int, bool)
+	objectPaths = func(obj map[string]any, path []int) ([][]int, bool) {
+		workloads, err := manifestObjectToWorkloads(obj)
+		if err != nil || len(workloads) == 0 {
+			return nil, true
+		}
+		kind, isList, _ := listEnvelopeKind(obj)
+		if !isList {
+			return [][]int{path}, len(workloads) == 1
+		}
+		items, err := listEnvelopeItems(obj, kind)
+		if err != nil {
+			return nil, false
+		}
+		var paths [][]int
+		for k, item := range items {
+			itemPaths, ok := objectPaths(item, append(slices.Clone(path), k))
+			if !ok {
+				return nil, false
+			}
+			paths = append(paths, itemPaths...)
+		}
+		return paths, len(paths) == len(workloads)
+	}
+	// The objects readYamlFile reads of a sequence are the ones
+	// sequenceObjects returns.
+	var sequencePaths func(items []any, path []int) ([][]int, bool)
+	sequencePaths = func(items []any, path []int) ([][]int, bool) {
+		var paths [][]int
+		for k, item := range items {
+			var itemPaths [][]int
+			ok := true
+			switch v := item.(type) {
+			case map[string]any:
+				if _, hasAPIVersion := v["apiVersion"]; hasAPIVersion {
+					itemPaths, ok = objectPaths(v, append(slices.Clone(path), k))
+				}
+			case []any:
+				itemPaths, ok = sequencePaths(v, append(slices.Clone(path), k))
+			}
+			if !ok {
+				return nil, false
+			}
+			paths = append(paths, itemPaths...)
+		}
+		return paths, true
+	}
+	var paths [][]int
+	ok := false
+	switch v := j.(type) {
+	case map[string]any:
+		paths, ok = objectPaths(v, nil)
+	case []any:
+		paths, ok = sequencePaths(v, nil)
+	}
+	if !ok {
+		return nil
+	}
+	return paths
 }
 
 func readYamlFile(yamlFile []byte) (yamlObjs []workloadinterface.IMetadata, err error) {
@@ -2255,6 +2374,7 @@ func manifestObjectToWorkloads(obj map[string]any) ([]workloadinterface.IMetadat
 	}
 
 	trimManifestNamespace(obj)
+	setGeneratedManifestName(obj)
 	if o := objectsenvelopes.NewObject(obj); !isNilEnvelope(o) {
 		return []workloadinterface.IMetadata{o}, nil
 	}
@@ -2278,6 +2398,20 @@ func trimManifestNamespace(obj map[string]any) {
 	metadata, _ := obj["metadata"].(map[string]any)
 	if ns, ok := metadata["namespace"].(string); ok {
 		metadata["namespace"] = strings.TrimSpace(ns)
+	}
+}
+
+// setGeneratedManifestName gives an object that only has metadata.generateName an
+// empty metadata.name. The API server fills the name in on creation, so rules
+// expect one and most put it in their alert message. Rego drops a finding whose
+// message reads an undefined field, and the control would then pass.
+func setGeneratedManifestName(obj map[string]any) {
+	metadata, _ := obj["metadata"].(map[string]any)
+	if generateName, _ := metadata["generateName"].(string); generateName == "" {
+		return
+	}
+	if _, ok := metadata["name"]; !ok {
+		metadata["name"] = ""
 	}
 }
 
@@ -2333,6 +2467,29 @@ func manifestHasIdentity(obj map[string]any) bool {
 }
 
 func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterface.IMetadata, error) {
+	items, err := listEnvelopeItems(obj, listKind)
+	if err != nil {
+		return nil, err
+	}
+
+	workloads := make([]workloadinterface.IMetadata, 0, len(items))
+	for i, item := range items {
+		normalized, normalizeErr := manifestObjectToWorkloads(item)
+		if normalizeErr != nil {
+			return nil, fmt.Errorf("%s.items[%d]: %w", listKind, i, normalizeErr)
+		}
+		if len(normalized) == 0 {
+			return nil, fmt.Errorf("%s.items[%d] is not a Kubernetes object", listKind, i)
+		}
+		workloads = append(workloads, normalized...)
+	}
+
+	return workloads, nil
+}
+
+// listEnvelopeItems decodes the items of a List or typed list, in order, with
+// the kind and apiVersion a typed list's items inherit filled in.
+func listEnvelopeItems(obj map[string]any, listKind string) ([]map[string]any, error) {
 	if _, ok := obj["items"].([]any); !ok {
 		return nil, fmt.Errorf("%s.items must be an array", listKind)
 	}
@@ -2351,19 +2508,11 @@ func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterfac
 	}
 	restoreTypedListItemTypeMeta(list, listKind)
 
-	workloads := make([]workloadinterface.IMetadata, 0, len(list.Items))
+	items := make([]map[string]any, len(list.Items))
 	for i := range list.Items {
-		normalized, normalizeErr := manifestObjectToWorkloads(list.Items[i].Object)
-		if normalizeErr != nil {
-			return nil, fmt.Errorf("%s.items[%d]: %w", listKind, i, normalizeErr)
-		}
-		if len(normalized) == 0 {
-			return nil, fmt.Errorf("%s.items[%d] is not a Kubernetes object", listKind, i)
-		}
-		workloads = append(workloads, normalized...)
+		items[i] = list.Items[i].Object
 	}
-
-	return workloads, nil
+	return items, nil
 }
 
 // restoreTypedListItemTypeMeta fills each missing field independently. The
@@ -2796,10 +2945,14 @@ func getFileFormat(filePath string) FileFormat {
 	}
 }
 
-// logTerraformUnresolvedResources warns that the resources of the Terraform
-// configuration in dir that use values the scan can't resolve were left out,
-// naming them and the reasons.
-func logTerraformUnresolvedResources(ctx context.Context, dir string, resources []string, errs []error) {
-	logger.L().Ctx(ctx).Warning("Scanning Terraform configuration without the resources that use values that can't be resolved",
-		helpers.String("path", dir), helpers.String("resources", strings.Join(resources, ", ")), helpers.Error(errors.Join(errs...)))
+// logTerraformResourcesLeftOut warns that resources of the Terraform
+// configuration in dir were left out, naming them and the reasons. module is
+// the name of the module call that rendered dir, empty for a root module.
+func logTerraformResourcesLeftOut(ctx context.Context, message, dir, module string, resources []string, errs []error) {
+	details := []helpers.IDetails{helpers.String("path", dir)}
+	if module != "" {
+		details = append(details, helpers.String("module", module))
+	}
+	details = append(details, helpers.String("resources", strings.Join(resources, ", ")), helpers.Error(errors.Join(errs...)))
+	logger.L().Ctx(ctx).Warning(message, details...)
 }

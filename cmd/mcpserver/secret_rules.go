@@ -181,7 +181,7 @@ var (
 	githubTokenRegex    = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{22,})\b`)
 	slackTokenRegex     = regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z]{10,}-[0-9A-Za-z]+\b`)
 	jwtTokenRegex       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9._-]{10,}\.[A-Za-z0-9._-]+\b`)
-	uriCredentialsRegex = regexp.MustCompile(`\b[a-zA-Z][a-zA-Z0-9+.-]*://((?:\{\{[^{}]*\}\}|[^:\s@/?#])+):((?:\{\{[^{}]*\}\}|[^\s/?#])+)@[^/?#,;|\s"'` + "`" + `]+`)
+	uriCredentialsRegex = regexp.MustCompile(`\b[a-zA-Z][a-zA-Z0-9+.-]*://((?:\{\{[^{}]*\}\}|[^:\s@/?#])*):((?:\{\{[^{}]*\}\}|[^\s/?#])+)@[^/?#,;|\s"'` + "`" + `]+`)
 
 	// Standard expanded rulesets aligned with Gitleaks
 	openaiKeyRegex = regexp.MustCompile(`\b(?:sk-[a-zA-Z0-9]{32,}|sk-(?:proj|admin|svcacct)-[a-zA-Z0-9_\-]{20,})(?:[^0-9a-zA-Z_\-]|\z)`)
@@ -296,7 +296,7 @@ var defaultSecretRuleDefinitions = []SecretRule{
 	{
 		ID:          "URI_CREDENTIALS",
 		Description: "Connection URI with embedded credentials detected in configuration data",
-		Pattern:     `\b[a-zA-Z][a-zA-Z0-9+.-]*://((?:\{\{[^{}]*\}\}|[^:\s@/?#])+):((?:\{\{[^{}]*\}\}|[^\s/?#])+)@[^/?#,;|\s"'` + "`" + `]+`,
+		Pattern:     `\b[a-zA-Z][a-zA-Z0-9+.-]*://((?:\{\{[^{}]*\}\}|[^:\s@/?#])*):((?:\{\{[^{}]*\}\}|[^\s/?#])+)@[^/?#,;|\s"'` + "`" + `]+`,
 		Regex:       uriCredentialsRegex,
 		Severity:    "High",
 		Keywords:    []string{"://"},

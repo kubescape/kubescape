@@ -190,5 +190,90 @@ func newRegisteredStorageToolTestServer(objects ...runtime.Object) *KubescapeMcp
 	}
 	createVulnerabilityToolsAndResources(ksServer)
 	createConfigurationsToolsAndResources(ksServer)
+	createVulnerabilityExposureTools(ksServer)
+	createWhatToFixFirstTool(ksServer)
 	return ksServer
+}
+
+func TestExposureToolsRejectMalformedArguments(t *testing.T) {
+	tools := []string{
+		"what_to_fix_first",
+		"analyze_vulnerability_exposure",
+	}
+	malformed := []struct {
+		name      string
+		arguments any
+	}{
+		{name: "string", arguments: "namespace=default"},
+		{name: "array", arguments: []any{"default"}},
+		{name: "number", arguments: float64(42)},
+		{name: "boolean", arguments: true},
+	}
+	ksServer := newRegisteredStorageToolTestServer()
+
+	for _, tool := range tools {
+		t.Run(tool, func(t *testing.T) {
+			for _, tt := range malformed {
+				t.Run(tt.name, func(t *testing.T) {
+					result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, tool, tt.arguments))
+					assert.True(t, result.IsError)
+					var toolErr ToolError
+					require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+					assert.Equal(t, ErrCodeInvalidArgument, toolErr.Code)
+					assert.Equal(t, "arguments must be a JSON object", toolErr.Message)
+				})
+			}
+		})
+	}
+}
+
+func TestDirectHandlerToolsRejectMalformedArguments(t *testing.T) {
+	tools := []string{
+		"scan_resource_slice",
+		"evaluate_cel_rule",
+		"dry_run_remediation",
+		"diff_reports",
+		"find_workloads_by_cve",
+		"find_workloads_by_package",
+		"analyze_mutating_admission_policy_impact",
+		"analyze_network_reachability",
+		"predict_pss_compliance",
+		"analyze_rbac_escalation_paths",
+		"detect_secret_exposure",
+		"analyze_secret_exposure",
+		"analyze_service_exposure",
+	}
+	malformed := []struct {
+		name      string
+		arguments any
+	}{
+		{name: "string", arguments: "namespace=default"},
+		{name: "array", arguments: []any{"default"}},
+		{name: "number", arguments: float64(42)},
+		{name: "boolean", arguments: true},
+	}
+	ksServer := &KubescapeMcpserver{
+		s: server.NewMCPServer(
+			"kubescape-test",
+			"test",
+			server.WithToolCapabilities(false),
+			server.WithRecovery(),
+		),
+	}
+	registerTools(ksServer)
+
+	for _, tool := range tools {
+		t.Run(tool, func(t *testing.T) {
+			for _, tt := range malformed {
+				t.Run(tt.name, func(t *testing.T) {
+					result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, tool, tt.arguments))
+					assert.True(t, result.IsError)
+					var toolErr ToolError
+					require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+					assert.Equal(t, ErrCodeInvalidArgument, toolErr.Code)
+					assert.Equal(t, "arguments must be a JSON object", toolErr.Message)
+				})
+			}
+		})
+	}
 }
