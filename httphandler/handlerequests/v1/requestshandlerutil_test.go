@@ -323,7 +323,8 @@ func TestReadResultsFile_OversizedRejected(t *testing.T) {
 	require.NoError(t, os.WriteFile(targetFile, bytes.Repeat([]byte("x"), 2048), 0600))
 
 	_, err := readResultsFile(validUUID)
-	assert.ErrorContains(t, err, "file 123e4567-e89b-12d3-a456-426614174000 not found")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errResultFileTooLarge)
 }
 
 func TestReadResultsFile_OversizedFailedArtifactPreservesPrecedence(t *testing.T) {
