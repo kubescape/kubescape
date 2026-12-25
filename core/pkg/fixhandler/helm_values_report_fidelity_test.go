@@ -220,6 +220,8 @@ func TestWriteHelmValuesFile_ComparesTheTextAroundAMask(t *testing.T) {
 	}{
 		{"old report, same script", "etcdctl --user root:" + secret + " --endpoints=http://old get /", "etcdctl --user root:" + secret + " --endpoints=http://old get /", false},
 		{"old report, another endpoint", "etcdctl --user root:" + secret + " --endpoints=http://old get /", "etcdctl --user root:" + secret + " --endpoints=http://new get /", true},
+		{"old report, added option", "etcdctl --user root:" + secret + " get /", "etcdctl --user root:" + secret + " --prefix get /", true},
+		{"new report, added option", "etcdctl --user root:XXXXXX get /", "etcdctl --user root:" + secret + " --prefix get /", true},
 		{"new report, same script", "etcdctl --user root:XXXXXX --endpoints=http://old get /", "etcdctl --user root:" + secret + " --endpoints=http://old get /", false},
 		{"new report, another endpoint", "etcdctl --user root:XXXXXX --endpoints=http://old get /", "etcdctl --user root:" + secret + " --endpoints=http://new get /", true},
 		{"report masks more than today", "mytool XXXXXX --endpoints=http://old", "mytool " + secret + " --endpoints=http://new", true},
@@ -255,7 +257,10 @@ func TestMatchesMasked(t *testing.T) {
 	}{
 		{"get /", "get /", true},
 		{"get /", "get /a", false},
-		{"root:XXXXXX get", "root:a b get", true},
+		{"root:XXXXXX get", "root:a get", true},
+		{"root:XXXXXX get", "root:a --prefix get", false},
+		{"root:XXXXXX get", "root:XXXXXX --prefix get", false},
+		{"root:XXXXXX get", "root:a;b get", false},
 		{"root:XXXXXX get", "root:XXXXXX get", true},
 		{"root:XXXXXX get", "root:a put", false},
 		{"root:XXXXXX get", "user:a get", false},

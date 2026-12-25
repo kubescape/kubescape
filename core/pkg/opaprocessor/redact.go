@@ -562,12 +562,12 @@ type argState struct {
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
-	// runOptions is set between docker run or create and the image. valueUserFlags are
-	// those of the clients named by an option value there, as in --name
-	// etcdctl. They wait for the image, since a -u or --user before it is
-	// the run's own.
-	runOptions     bool
-	valueUserFlags []userPasswordFlags
+	// runOptions is set between docker run or create and the image.
+	// valueClients are the clients named by an option value there, as in
+	// --name etcdctl. They wait for the image, since a -u or --user before it
+	// is the run's own.
+	runOptions   bool
+	valueClients []string
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
@@ -756,11 +756,11 @@ func (s *argState) next(word string) {
 		optionValue := registryValue || runValue
 		if s.runOptions && !optionValue && !strings.HasPrefix(word, "-") {
 			// This word is the image.
-			for _, client := range s.valueUserFlags {
-				s.addUserFlags(client)
+			for _, client := range s.valueClients {
+				s.addUserClient(client)
 			}
-			s.runOptions, s.valueUserFlags = false, nil
-		} else if (name == "run" || name == "create") && s.registry && !s.registryOther && !s.entrypoint && !optionValue {
+			s.runOptions, s.valueClients = false, nil
+		} else if (name == "run" || name == "create") && s.registry && !s.registryOther && !optionValue {
 			s.runOptions = true
 		}
 		switch name {
@@ -778,10 +778,10 @@ func (s *argState) next(word string) {
 		default:
 			s.curl = s.curl || name == "curl"
 			s.lftp = s.lftp || name == "lftp"
-			if client, ok := userPasswordClients[name]; ok && s.runOptions && optionValue {
-				s.valueUserFlags = append(s.valueUserFlags, client)
+			if _, ok := userPasswordClients[name]; ok && s.runOptions && optionValue {
+				s.valueClients = append(s.valueClients, name)
 			} else if ok {
-				s.addUserFlags(client)
+				s.addUserClient(name)
 			}
 			if pf, ok := clientPasswordFlags[name]; ok {
 				if s.passwordFlags == nil {
@@ -826,10 +826,10 @@ func (s *argState) next(word string) {
 	// --entrypoint=docker is an assignment, so it is read apart from names.
 	if value, ok := strings.CutPrefix(word, "--entrypoint="); ok && s.registry {
 		name := value[strings.LastIndex(value, "/")+1:]
-		if client, ok := userPasswordClients[name]; ok && s.runOptions {
-			s.valueUserFlags = append(s.valueUserFlags, client)
+		if _, ok := userPasswordClients[name]; ok && s.runOptions {
+			s.valueClients = append(s.valueClients, name)
 		} else if ok {
-			s.addUserFlags(client)
+			s.addUserClient(name)
 		}
 		if _, client := registryClients[name]; client {
 			s.registryOther, s.valueClient, s.entrypoint = false, true, true
@@ -945,6 +945,13 @@ func lftpCommand(name string) (command string, ok bool) {
 		return name, false
 	}
 	return command, true
+}
+
+// addUserClient reads the options of the named client from here on.
+func (s *argState) addUserClient(name string) {
+	s.curl = s.curl || name == "curl"
+	s.lftp = s.lftp || name == "lftp"
+	s.addUserFlags(userPasswordClients[name])
 }
 
 // addUserFlags records the user flags of a client named in the command.
