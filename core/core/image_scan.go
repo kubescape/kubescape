@@ -2891,7 +2891,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	riskGates := imagescan.RiskGates{FailOnKEV: scanInfo.FailOnKEV, EPSSThreshold: scanInfo.EPSSThreshold}
 	riskErr := imagescan.CheckRiskGates(riskGates, resultsHandler.ImageScanData, scanInfo.OnlyFixable)
 
-	published, publishErr := publishImageScanResults(ctx, resultsHandler, scanInfo, scanErr, imgScanInfo.IncompleteListing)
+	published, publishErr := publishImageScanResultsWithError(ctx, resultsHandler, scanInfo, scanErr, imgScanInfo.IncompleteListing)
 	if !published {
 		return false, errors.Join(scanErr, publishErr)
 	}
@@ -2920,7 +2920,15 @@ func recordIncompleteImageScan(ctx context.Context, scanInfo *cautils.ScanInfo) 
 // A report and a notification carry no marker for images that were never
 // listed, so with incompleteListing the findings are shown on the terminal
 // only and nothing is compared against a baseline.
-func publishImageScanResults(ctx context.Context, resultsHandler *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, scanErr error, incompleteListing error) (published bool, err error) {
+func publishImageScanResults(ctx context.Context, resultsHandler *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, allImagesScanned bool, incompleteListing error) (published bool, err error) {
+	var scanErr error
+	if !allImagesScanned {
+		scanErr = errors.New("one or more images failed to scan")
+	}
+	return publishImageScanResultsWithError(ctx, resultsHandler, scanInfo, scanErr, incompleteListing)
+}
+
+func publishImageScanResultsWithError(ctx context.Context, resultsHandler *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, scanErr error, incompleteListing error) (published bool, err error) {
 	allImagesScanned := scanErr == nil
 	if incompleteListing != nil {
 		// A report asked to be discarded stays discarded, not moved to the terminal.
