@@ -3,7 +3,6 @@ package policytest
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -481,12 +480,13 @@ func (fakeSymlinkInfo) ModTime() time.Time { return time.Time{} }
 func (fakeSymlinkInfo) IsDir() bool        { return false }
 func (fakeSymlinkInfo) Sys() any           { return nil }
 
-func TestResolvePath_WindowsRootedAndDriveRelativeSymlinks(t *testing.T) {
+func TestResolvePath_WindowsRootedSymlink(t *testing.T) {
 	if runtime.GOOS != "windows" {
-		t.Skip("rooted and drive-relative symlink targets are Windows-specific")
+		t.Skip("rooted symlink targets are Windows-specific")
 	}
 
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	vol := filepath.VolumeName(root)
 	require.NotEmpty(t, vol)
 
@@ -499,21 +499,16 @@ func TestResolvePath_WindowsRootedAndDriveRelativeSymlinks(t *testing.T) {
 
 	origLstat := lstatPath
 	origReadlink := readlinkPath
-	origDriveWorkingDir := driveWorkingDir
 	t.Cleanup(func() {
 		lstatPath = origLstat
 		readlinkPath = origReadlink
-		driveWorkingDir = origDriveWorkingDir
 	})
 
-	driveRoot := filepath.Join(root, "rule-b", "test")
 	rootWithoutVol := ruleBCase[len(vol):]
 
 	cases := []struct {
-		name      string
-		target    string
-		driveErr  error
-		wantErrIs error
+		name   string
+		target string
 	}{
 		{
 			name:   "rooted backslash target",
@@ -522,16 +517,6 @@ func TestResolvePath_WindowsRootedAndDriveRelativeSymlinks(t *testing.T) {
 		{
 			name:   "rooted slash target",
 			target: filepath.ToSlash(rootWithoutVol) + "/" + expectedFileName,
-		},
-		{
-			name:   "drive-relative target",
-			target: vol + `flagged\` + expectedFileName,
-		},
-		{
-			name:      "drive-relative lookup error",
-			target:    vol + `flagged\` + expectedFileName,
-			driveErr:  errors.New("drive cwd failed"),
-			wantErrIs: errors.New("drive cwd failed"),
 		},
 	}
 
@@ -549,20 +534,8 @@ func TestResolvePath_WindowsRootedAndDriveRelativeSymlinks(t *testing.T) {
 				}
 				return origReadlink(path)
 			}
-			driveWorkingDir = func(volume string) (string, error) {
-				assert.True(t, strings.EqualFold(vol, volume), "expected volume %q, got %q", vol, volume)
-				if tc.driveErr != nil {
-					return "", tc.driveErr
-				}
-				return driveRoot, nil
-			}
 
 			got, err := resolvePath(linkPath)
-			if tc.wantErrIs != nil {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tc.wantErrIs.Error())
-				return
-			}
 			require.NoError(t, err)
 			assert.Equal(t, want, got)
 		})
@@ -574,7 +547,8 @@ func TestCheckUpdateDestinationsRejectsRootedWindowsSymlink(t *testing.T) {
 		t.Skip("rooted symlink targets are Windows-specific")
 	}
 
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	vol := filepath.VolumeName(root)
 	require.NotEmpty(t, vol)
 
@@ -608,13 +582,13 @@ func TestCheckUpdateDestinationsRejectsRootedWindowsSymlink(t *testing.T) {
 		{Name: "rule-a", Cases: []Case{{Name: "alias", Dir: ruleACase}}},
 		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: ruleBCase}}},
 	}
-	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/alias$"))
-
-	updateErr := CheckUpdateDestinations(allRules, selected)
-	require.Error(t, updateErr)
-	assert.Contains(t, updateErr.Error(), "rule-a/alias")
-	assert.Contains(t, updateErr.Error(), "rule-b/flagged")
-	assert.Contains(t, updateErr.Error(), filepath.Join(ruleBCase, expectedFileName))
+	for _, sel := range []string{"^rule-a/alias$", "^rule-b/flagged$"} {
+		updateErr := CheckUpdateDestinations(allRules, FilterCases(allRules, regexp.MustCompile(sel)))
+		require.Error(t, updateErr, sel)
+		assert.Contains(t, updateErr.Error(), "rule-a/alias")
+		assert.Contains(t, updateErr.Error(), "rule-b/flagged")
+		assert.Contains(t, updateErr.Error(), filepath.Join(ruleBCase, expectedFileName))
+	}
 }
 
 func TestCheckUpdateDestinations_RealWindowsSymlinkTargets(t *testing.T) {
@@ -680,7 +654,7 @@ func TestCheckUpdateDestinations_RealWindowsSymlinkTargets(t *testing.T) {
 		}
 	})
 
-	t.Run("drive-relative target raw readlink behavior", func(t *testing.T) {
+	t.Run("drive-relative creation materializes as absolute link", func(t *testing.T) {
 		ruleBTestDir := filepath.Dir(ruleBCase)
 		t.Chdir(ruleBTestDir)
 
@@ -693,6 +667,7 @@ func TestCheckUpdateDestinations_RealWindowsSymlinkTargets(t *testing.T) {
 		rawTarget, err := os.Readlink(link)
 		require.NoError(t, err)
 		t.Logf("cwd=%q created=%q readlink=%q isAbs=%v", ruleBTestDir, target, rawTarget, filepath.IsAbs(rawTarget))
+		assert.True(t, filepath.IsAbs(rawTarget), "Windows CreateSymbolicLink materializes drive-relative targets as absolute links")
 
 		allRules := []RuleUnderTest{
 			{Name: "rule-a", Cases: []Case{{Name: "alias", Dir: ruleACase}}},

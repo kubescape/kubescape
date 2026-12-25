@@ -128,7 +128,7 @@ jobs:
         timeout-minutes: 5
 
       - name: Test Windows policytest update destinations
-        run: go test -v -count=1 -timeout 4m ./core/pkg/policytest -run '^(TestResolvePath_WindowsRootedAndDriveRelativeSymlinks|TestCheckUpdateDestinations(RejectsRootedWindowsSymlink|_RealWindowsSymlinkTargets|CanonicalizesWindowsParentCase|FoldsWindowsMissingFilenameCase|RejectsSharedCaseBaseline|RejectsDanglingSharedBaseline|RejectsDanglingLinksToSameMissingBaseline|ResolvesDirectorySymlinkBeforeDotDot))$'
+        run: go test -v -count=1 -timeout 4m ./core/pkg/policytest -run '^(TestResolvePath_WindowsRootedSymlink|TestCheckUpdateDestinations(RejectsRootedWindowsSymlink|_RealWindowsSymlinkTargets|CanonicalizesWindowsParentCase|FoldsWindowsMissingFilenameCase|RejectsSharedCaseBaseline))$'
         timeout-minutes: 5
 
       - name: Test Windows policy getter

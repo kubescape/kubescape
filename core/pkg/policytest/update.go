@@ -116,11 +116,8 @@ func expectedDestination(c Case) (string, error) {
 }
 
 var (
-	lstatPath       = os.Lstat
-	readlinkPath    = os.Readlink
-	driveWorkingDir = func(volume string) (string, error) {
-		return filepath.Abs(volume + ".")
-	}
+	lstatPath    = os.Lstat
+	readlinkPath = os.Readlink
 )
 
 // resolvePath walks path components in filesystem order so symlinks in
@@ -178,17 +175,6 @@ func resolvePath(path string) (string, error) {
 			// root of the link's own volume rather than its parent directory.
 			resolved = rootForVolume(filepath.VolumeName(candidate))
 			pending = append(splitPathComponents(target), pending...)
-		case runtime.GOOS == "windows" && targetVol != "":
-			// On Windows, a drive-relative target (C:dir\file) anchors at that
-			// drive's current working directory rather than the link's parent.
-			driveCwd, err := driveWorkingDir(targetVol)
-			if err != nil {
-				return "", err
-			}
-			cwdVol := filepath.VolumeName(driveCwd)
-			resolved = rootForVolume(cwdVol)
-			components := append(splitPathComponents(driveCwd[len(cwdVol):]), splitPathComponents(target[len(targetVol):])...)
-			pending = append(components, pending...)
 		default:
 			pending = append(splitPathComponents(target), pending...)
 		}
