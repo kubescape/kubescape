@@ -347,7 +347,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	ctx, span := otel.Tracer(telemetry.TracerName).Start(ctx, "reporting")
 	defer func() {
 		if err != nil {
-			span.RecordError(err)
+			span.RecordError(telemetry.TraceError(err))
 		}
 		span.End()
 	}()
