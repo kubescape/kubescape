@@ -1643,9 +1643,6 @@ func buildDBHTTPClientWithPEM(caCertPath string, pemBytes []byte, timeout time.D
 // symlinked parent components (e.g. link/../ca.pem) resolve via the kernel,
 // while still enforcing regular-file checks, O_NONBLOCK, and GetMaxFileSize.
 func readBoundedCACert(caCertPath string) ([]byte, error) {
-	if strings.TrimSpace(caCertPath) == "" {
-		return nil, os.ErrNotExist
-	}
 	info, err := os.Stat(caCertPath)
 	if err != nil {
 		return nil, err
@@ -1916,16 +1913,29 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 	return tempDir, nil
 }
 
+// NewVulnerabilityDB loads the Grype vulnerability DB, after updating it when
+// update is set.
 func NewVulnerabilityDB(distCfg distribution.Config, installCfg installation.Config, update bool) (vulnerability.Provider, *vulnerability.ProviderStatus, error) {
+	if !update {
+		// Grype reads the custom CA bundle even when it does not update.
+		return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, false)
+	}
 	return grype.LoadVulnerabilityDB(distCfg, installCfg, update)
 }
 
 // NewVulnerabilityDBWithContext loads the Grype vulnerability DB while binding
-// listing and archive fetches to ctx so stalled mirrors abort promptly.
+// listing and archive fetches to ctx so stalled mirrors abort promptly. Without
+// update it only reads the local database: distCfg is not used, so a custom CA
+// bundle that can't be read does not prevent offline use.
 func NewVulnerabilityDBWithContext(ctx context.Context, distCfg distribution.Config, installCfg installation.Config, update bool) (vulnerability.Provider, *vulnerability.ProviderStatus, error) {
-	client, err := newCtxDistributionClient(ctx, distCfg)
-	if err != nil {
-		return nil, nil, fmt.Errorf("unable to create distribution client: %w", err)
+	// The curator only uses its client to update or import a database.
+	var client distribution.Client
+	if update {
+		var err error
+		client, err = newCtxDistributionClient(ctx, distCfg)
+		if err != nil {
+			return nil, nil, fmt.Errorf("unable to create distribution client: %w", err)
+		}
 	}
 	c, err := installation.NewCurator(installCfg, client)
 	if err != nil {

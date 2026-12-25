@@ -50,6 +50,16 @@ func TestBuildDBHTTPClient_PreservesKernelSymlinkDotDotResolution(t *testing.T) 
 	require.NotNil(t, client)
 }
 
+// Only spaces is a valid file name on Unix.
+func TestBuildDBHTTPClient_AcceptsCACertNamedWithOnlySpaces(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("  ", generateSelfSignedTestCertPEM(t), 0o600))
+
+	client, err := buildDBHTTPClient("  ", 0)
+	require.NoError(t, err)
+	require.NotNil(t, client)
+}
+
 func generateSelfSignedTestCertPEM(t *testing.T) []byte {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
