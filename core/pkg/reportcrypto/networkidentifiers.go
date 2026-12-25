@@ -76,6 +76,8 @@ func RewriteNetworkIdentifiers(resource workloadinterface.IMetadata, rewrite Ide
 		return rewriteIngressNetwork(spec, rewrite)
 	case "NetworkPolicy":
 		return rewriteNetworkPolicyNetwork(spec, rewrite)
+	case "PersistentVolume":
+		return rewriteVolumeHosts(spec, rewrite)
 	}
 	return nil
 }
@@ -120,6 +122,18 @@ func rewritePodSpecFields(spec map[string]any, rewrite IdentifierFunc) error {
 			return err
 		}
 	}
+	for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		if err := forEachObject(spec[field], func(container map[string]any) error {
+			return rewriteHandlerHosts(container, rewrite)
+		}); err != nil {
+			return err
+		}
+	}
+	if err := forEachObject(spec["volumes"], func(volume map[string]any) error {
+		return rewriteVolumeHosts(volume, rewrite)
+	}); err != nil {
+		return err
+	}
 	if err := forEachObject(spec["hostAliases"], func(alias map[string]any) error {
 		if err := rewriteString(alias, "ip", addressPrefix, rewrite); err != nil {
 			return err
@@ -136,6 +150,60 @@ func rewritePodSpecFields(spec map[string]any, rewrite IdentifierFunc) error {
 		return err
 	}
 	return rewriteStrings(dns, "searches", hostnamePrefix, rewrite)
+}
+
+// rewriteHandlerHosts rewrites the hosts a container's probes and lifecycle
+// hooks connect to.
+func rewriteHandlerHosts(container map[string]any, rewrite IdentifierFunc) error {
+	lifecycle, _ := container["lifecycle"].(map[string]any)
+	for _, handler := range []any{
+		container["livenessProbe"], container["readinessProbe"], container["startupProbe"],
+		lifecycle["postStart"], lifecycle["preStop"],
+	} {
+		actions, _ := handler.(map[string]any)
+		for _, name := range []string{"httpGet", "tcpSocket"} {
+			action, _ := actions[name].(map[string]any)
+			if err := rewriteHost(action, "host", rewrite); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// rewriteVolumeHosts rewrites the servers of the NFS and iSCSI sources of a pod
+// volume or a PersistentVolume.
+func rewriteVolumeHosts(volume map[string]any, rewrite IdentifierFunc) error {
+	nfs, _ := volume["nfs"].(map[string]any)
+	if err := rewriteHost(nfs, "server", rewrite); err != nil {
+		return err
+	}
+	iscsi, _ := volume["iscsi"].(map[string]any)
+	if err := rewriteHost(iscsi, "targetPortal", rewrite); err != nil {
+		return err
+	}
+	portals, _ := iscsi["portals"].([]any)
+	for i := range portals {
+		portal := map[string]any{"portal": portals[i]}
+		if err := rewriteHost(portal, "portal", rewrite); err != nil {
+			return err
+		}
+		portals[i] = portal["portal"]
+	}
+	return nil
+}
+
+// rewriteHost rewrites a field that holds a hostname or an address, with or
+// without a port.
+func rewriteHost(obj map[string]any, field string, rewrite IdentifierFunc) error {
+	value, _ := obj[field].(string)
+	prefix := hostnamePrefix
+	if _, err := netip.ParseAddr(value); err == nil {
+		prefix = addressPrefix
+	} else if _, err := netip.ParseAddrPort(value); err == nil {
+		prefix = addressPrefix
+	}
+	return rewriteString(obj, field, prefix, rewrite)
 }
 
 func rewriteServiceNetwork(spec map[string]any, rewrite IdentifierFunc) error {
