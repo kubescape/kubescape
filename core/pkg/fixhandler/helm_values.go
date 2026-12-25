@@ -699,6 +699,12 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 	if err != nil {
 		return err
 	}
+	// An older kubescape may have left a secret in the report that is masked
+	// today. Clean the report too, so it still matches and no error prints it.
+	reportObj, err = asReportedResource(deepCopyMap(reportObj))
+	if err != nil {
+		return err
+	}
 	if err := compareReportResource(reportObj, obj, "resource"); err != nil {
 		return fmt.Errorf("the chart rendered with the Helm options supplied to fix does not match the scan report (%w); pass the scan's Helm values flags (--values, --set, --set-string, --set-file, --release-name, --release-namespace) so the override is verified against the same render", err)
 	}
@@ -747,7 +753,8 @@ func asReportedResource(obj map[string]interface{}) (map[string]interface{}, err
 // compareReportResource checks that every value the report recorded appears
 // with the same value in the rendered object. The report is redacted (container
 // env values, annotations, command secrets are masked with XXXXXX or dropped),
-// so masked strings match anything and keys absent from the report are ignored.
+// so each mask matches anything, the text around it is still compared, and keys
+// absent from the report are ignored.
 func compareReportResource(reportVal, renderedVal interface{}, path string) error {
 	switch rv := reportVal.(type) {
 	case map[string]interface{}:
@@ -782,14 +789,18 @@ func compareReportResource(reportVal, renderedVal interface{}, path string) erro
 		}
 		return nil
 	case string:
-		if strings.Contains(rv, "XXXXXX") {
+		if rv == redactedMask {
 			return nil
 		}
-		if renderedStr, ok := renderedVal.(string); ok && renderedStr == rv {
+		if renderedStr, ok := renderedVal.(string); ok && matchesMasked(rv, renderedStr) {
 			return nil
 		}
 		if renderedValuesEqual(reportVal, renderedVal) {
 			return nil
+		}
+		// One side may show what the other masks, so print neither.
+		if strings.Contains(rv, redactedMask) || strings.Contains(fmt.Sprint(renderedVal), redactedMask) {
+			return fmt.Errorf("%s: report and rendered chart differ outside the masked values", path)
 		}
 		return fmt.Errorf("%s: report has %v, rendered chart has %v", path, reportVal, renderedVal)
 	case nil:
@@ -806,6 +817,21 @@ func compareReportResource(reportVal, renderedVal interface{}, path string) erro
 		}
 		return fmt.Errorf("%s: report has %v, rendered chart has %v", path, reportVal, renderedVal)
 	}
+}
+
+// redactedMask replaces a secret in the report.
+const redactedMask = "XXXXXX"
+
+// matchesMasked reports whether rendered is reported with each mask standing
+// for one value. A value holds no space or shell operator, so a mask never
+// covers an argument or a command that was added next to it.
+func matchesMasked(reported, rendered string) bool {
+	if !strings.Contains(reported, redactedMask) {
+		return reported == rendered
+	}
+	pattern := strings.ReplaceAll(regexp.QuoteMeta(reported), redactedMask, `[^\s;&|<>()]*`)
+	matched, err := regexp.MatchString(`^`+pattern+`$`, rendered)
+	return err == nil && matched
 }
 
 // errAmbiguousRenderedResource is returned by findRenderedResource when more

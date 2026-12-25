@@ -181,7 +181,99 @@ func TestWriteHelmValuesFile_StillRefusesAReportFromAnotherRender(t *testing.T) 
 	}
 }
 
-// The cleaning is applied to a copy of the render, never to the report.
+// A report from an older kubescape can hold a password that is masked today. It
+// still matches its chart, and an error never prints the password.
+func TestWriteHelmValuesFile_ReportWithASecretMaskedSince(t *testing.T) {
+	const secret = "fake"
+	for _, tt := range []struct {
+		name, image string
+		wantErr     bool
+	}{
+		{"same chart", "nginx:1.25", false},
+		{"another chart", "nginx:1.24", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			useScanReportRedactor(t)
+			command := `["etcdctl", "--user", "root:` + secret + `", "get", "/"]`
+			chartDir := writeFidelityChart(t, "      - name: app\n        image: nginx:1.25\n        command: "+command+"\n")
+			resource := reportResource(t, `[{"name": "app", "image": "`+tt.image+`", "command": `+command+`, "resources": {}, "securityContext": {"privileged": true}}]`)
+			out := filepath.Join(t.TempDir(), "values.yaml")
+
+			err := WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chartDir, resource)}, out, false)
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "does not match the scan report")
+			assert.NotContains(t, err.Error(), secret)
+		})
+	}
+}
+
+// Only the masked password is skipped in the comparison: the rest of a script
+// must still match the chart.
+func TestWriteHelmValuesFile_ComparesTheTextAroundAMask(t *testing.T) {
+	const secret = "fake"
+	for _, tt := range []struct {
+		name, reported, rendered string
+		wantErr                  bool
+	}{
+		{"old report, same script", "etcdctl --user root:" + secret + " --endpoints=http://old get /", "etcdctl --user root:" + secret + " --endpoints=http://old get /", false},
+		{"old report, another endpoint", "etcdctl --user root:" + secret + " --endpoints=http://old get /", "etcdctl --user root:" + secret + " --endpoints=http://new get /", true},
+		{"old report, added option", "etcdctl --user root:" + secret + " get /", "etcdctl --user root:" + secret + " --prefix get /", true},
+		{"new report, added option", "etcdctl --user root:XXXXXX get /", "etcdctl --user root:" + secret + " --prefix get /", true},
+		{"new report, same script", "etcdctl --user root:XXXXXX --endpoints=http://old get /", "etcdctl --user root:" + secret + " --endpoints=http://old get /", false},
+		{"new report, another endpoint", "etcdctl --user root:XXXXXX --endpoints=http://old get /", "etcdctl --user root:" + secret + " --endpoints=http://new get /", true},
+		{"report masks more than today", "mytool XXXXXX --endpoints=http://old", "mytool " + secret + " --endpoints=http://new", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			useScanReportRedactor(t)
+			chartDir := writeFidelityChart(t, "      - name: app\n        image: nginx:1.25\n        command: [\"sh\", \"-c\", \""+tt.rendered+"\"]\n")
+			resource := reportResource(t, `[{"name": "app", "image": "nginx:1.25", "command": ["sh", "-c", "`+tt.reported+`"], "resources": {}, "securityContext": {"privileged": true}}]`)
+
+			err := WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chartDir, resource)}, filepath.Join(t.TempDir(), "values.yaml"), false)
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, "does not match the scan report")
+			assert.NotContains(t, err.Error(), secret)
+		})
+	}
+}
+
+func TestCompareReportResource_MaskedMismatchPrintsNoValue(t *testing.T) {
+	for _, values := range [][2]string{{"a:fake", "a:XXXXXX"}, {"XXXXXX a", "fake b"}} {
+		err := compareReportResource(values[0], values[1], "resource.args[0]")
+		require.ErrorContains(t, err, "resource.args[0]")
+		assert.NotContains(t, err.Error(), "fake")
+	}
+}
+
+func TestMatchesMasked(t *testing.T) {
+	for _, tt := range []struct {
+		reported, rendered string
+		want               bool
+	}{
+		{"get /", "get /", true},
+		{"get /", "get /a", false},
+		{"root:XXXXXX get", "root:a get", true},
+		{"root:XXXXXX get", "root:a --prefix get", false},
+		{"root:XXXXXX get", "root:XXXXXX --prefix get", false},
+		{"root:XXXXXX get", "root:a;b get", false},
+		{"root:XXXXXX get", "root:XXXXXX get", true},
+		{"root:XXXXXX get", "root:a put", false},
+		{"root:XXXXXX get", "user:a get", false},
+		{"-p XXXXXX -u XXXXXX", "-p a -u b", true},
+		{"-p XXXXXX -u XXXXXX", "-p a -x b", false},
+		{"aXXXXXXa", "a", false},
+	} {
+		assert.Equal(t, tt.want, matchesMasked(tt.reported, tt.rendered), "%s / %s", tt.reported, tt.rendered)
+	}
+}
+
+// The cleaning is applied to a copy of the render and of the report, never to
+// the report itself.
 func TestAsReportedResourceLeavesTheReportUntouched(t *testing.T) {
 	useScanReportRedactor(t)
 	resource := reportResource(t, `[{"name": "app", "image": "nginx:1.25", "env": [{"name": "MODE", "value": "XXXXXX"}], "resources": {}}]`)
