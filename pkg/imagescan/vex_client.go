@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/anchore/grype/grype/match"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -287,6 +288,44 @@ func matchesVEXImage(id string, ref name.Digest) bool {
 	return err == nil && (p.Type == packageurl.TypeOCI || p.Type == packageurl.TypeDocker) && p.Version == ref.DigestStr() && p.Subpath == ""
 }
 
+// Different report formats use the match ID or the metadata ID. Reject
+// contradictory assertions linked by Grype before either can hide a finding.
+// Related CVEs in a multi-CVE advisory are not aliases of each other.
+func checkVEXMatches(matches match.Matches, statuses map[string]cautils.VexStatus) error {
+	if len(statuses) < 2 {
+		return nil
+	}
+	var conflict error
+	for m := range matches.Enumerate() {
+		if conflict != nil {
+			continue // drain the channel so Grype's producer can exit
+		}
+		v := m.Vulnerability
+		id := v.ID
+		primary, ok := statuses[id]
+		if v.Metadata != nil {
+			other, found := statuses[v.Metadata.ID]
+			if ok && found && primary.Status != other.Status {
+				conflict = fmt.Errorf("conflicting VEX statuses for %s and %s", id, v.Metadata.ID)
+				continue
+			}
+			if !ok {
+				id, primary, ok = v.Metadata.ID, other, found
+			}
+		}
+		if !ok {
+			continue
+		}
+		for _, ref := range v.RelatedVulnerabilities {
+			if other, ok := statuses[ref.ID]; ok && other.Status != primary.Status {
+				conflict = fmt.Errorf("conflicting VEX statuses for %s and %s", id, ref.ID)
+				break
+			}
+		}
+	}
+	return conflict
+}
+
 func addVEXStatus(statuses map[string]cautils.VexStatus, id string, status vex.Status, justification string) error {
 	if strings.TrimSpace(id) == "" {
 		return errors.New("missing VEX vulnerability ID")
@@ -296,7 +335,7 @@ func addVEXStatus(statuses map[string]cautils.VexStatus, id string, status vex.S
 		if prev.Status != string(status) {
 			return fmt.Errorf("conflicting VEX statuses for %s", id)
 		}
-		if justification == "" {
+		if prev.Justification != "" || justification == "" {
 			return nil
 		}
 	}

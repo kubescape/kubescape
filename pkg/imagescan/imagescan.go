@@ -17,6 +17,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -382,7 +383,15 @@ func (t *httpsOnlyAuthTransport) RoundTrip(req *http.Request) (*http.Response, e
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	return base.RoundTrip(req)
+	resp, err := base.RoundTrip(req)
+	// The registry client reads only the first referrers page. A linked
+	// index cannot establish that all VEX assertions have been considered.
+	if err == nil && resp.StatusCode == http.StatusOK && len(resp.Header.Values("Link")) > 0 &&
+		strings.HasSuffix(path.Dir(req.URL.Path), "/referrers") {
+		_ = resp.Body.Close()
+		return nil, errors.New("incomplete registry referrers listing")
+	}
+	return resp, err
 }
 
 func rejectPlainHTTPCredentials(req *http.Request) error {
@@ -1432,6 +1441,9 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 	var vexStatuses map[string]cautils.VexStatus
 	if target.digest != "" {
 		vexStatuses, err = newVexClient(target.opts).GetVexStatuses(ctx, target.digest)
+		if err == nil {
+			err = checkVEXMatches(filteredMatches, vexStatuses)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

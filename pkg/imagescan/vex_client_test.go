@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/anchore/grype/grype/match"
+	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -35,7 +37,7 @@ func TestScanVerifiedVEX(t *testing.T) {
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	creds := RegistryCredentials{Username: "alice", Password: "test-only"}
 	handler, _, _ := newBasicAuthOCIRegistryHandler(t, creds.Username, creds.Password)
-	var rejectLegacy, rejectBundles atomic.Bool
+	var rejectLegacy, rejectBundles, paginated atomic.Bool
 	var deniedBlob atomic.Value
 	var reads atomic.Int32
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -47,6 +49,12 @@ func TestScanVerifiedVEX(t *testing.T) {
 		if (rejectLegacy.Load() && strings.HasSuffix(r.URL.Path, ".att")) ||
 			(rejectBundles.Load() && strings.Contains(r.URL.Path, "/referrers/")) {
 			http.Error(w, "attestations unavailable", http.StatusForbidden)
+			return
+		}
+		if paginated.Load() && strings.Contains(r.URL.Path, "/referrers/") {
+			w.Header().Set("Link", "<"+r.URL.Path+"?last=page1>; rel=\"next\"")
+			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+			_, _ = w.Write([]byte(`{"schemaVersion":2,"manifests":[]}`))
 			return
 		}
 		handler.ServeHTTP(w, r)
@@ -131,6 +139,12 @@ func TestScanVerifiedVEX(t *testing.T) {
 	want := map[string]cautils.VexStatus{"CVE-2026-0001": {Status: "not_affected", Justification: "component_not_present"}}
 	require.Equal(t, want, got)
 
+	t.Run("partial referrers invalidate a valid legacy result", func(t *testing.T) {
+		paginated.Store(true)
+		defer paginated.Store(false)
+		require.Empty(t, scan(key))
+	})
+
 	t.Run("bundle lookup fails with a valid legacy attestation", func(t *testing.T) {
 		rejectBundles.Store(true)
 		defer rejectBundles.Store(false)
@@ -211,6 +225,27 @@ func TestVEXConflictCoverage(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("b", 64)
 	ref, err := name.NewDigest("example.com/team/app@" + digest)
 	require.NoError(t, err)
+	t.Run("keep the first nonempty justification", func(t *testing.T) {
+		statuses := map[string]cautils.VexStatus{}
+		for _, reason := range []string{"", "component_not_present", "vulnerable_code_not_present"} {
+			require.NoError(t, addVEXStatus(statuses, "CVE-1", vex.StatusNotAffected, reason))
+		}
+		require.Equal(t, "component_not_present", statuses["CVE-1"].Justification)
+	})
+	t.Run("Grype links separately reported IDs", func(t *testing.T) {
+		statuses := map[string]cautils.VexStatus{
+			"GHSA-1": {Status: "not_affected"},
+			"CVE-1":  {Status: "affected"},
+		}
+		related := testIgnoreMatch("GHSA-1", "CVE-1")
+		require.ErrorContains(t, checkVEXMatches(match.NewMatches(related), statuses), "conflicting")
+		metadata := testIgnoreMatch("GHSA-1")
+		metadata.Vulnerability.Metadata = &vulnerability.Metadata{ID: "CVE-1"}
+		require.ErrorContains(t, checkVEXMatches(match.NewMatches(metadata), statuses), "conflicting")
+		require.NoError(t, checkVEXMatches(match.NewMatches(testIgnoreMatch("GHSA-1", "CVE-2")), statuses))
+		statuses["CVE-1"] = statuses["GHSA-1"]
+		require.NoError(t, checkVEXMatches(match.NewMatches(related), statuses))
+	})
 	t.Run("OpenVEX alias", func(t *testing.T) {
 		doc := fmt.Sprintf(`{"@context":"https://openvex.dev/ns","statements":[
 			{"vulnerability":{"name":"CVE-1"},"products":[{"@id":%[1]q}],"status":"fixed"},
