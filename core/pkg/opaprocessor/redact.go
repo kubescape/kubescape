@@ -525,6 +525,29 @@ type argState struct {
 	// pendingProxy is set when the next word is the value of a curl proxy
 	// flag.
 	pendingProxy bool
+	// curlFirst is set when curl is the command itself, not a word that only
+	// names it, so its flags are read as curl reads them.
+	curlFirst bool
+	// uncertain is set once a word of the command may stand for other words, as
+	// $OPTS or {x,-d} do, or belongs to a redirection. declared is set once the
+	// script may have declared a function or an alias, which can give curl
+	// another meaning, also in code it evaluates or sources and in the scripts
+	// inside it. otherClient is set once the command names a client besides curl.
+	// After any of them curl's flags are not told apart, which masks more.
+	uncertain, declared, otherClient bool
+	// evaluates is set when the command starts with a word such as ! or then,
+	// so a later expansion can be the command that is run.
+	evaluates bool
+	// atFlag is set when the next word can be a flag of curl: it is not the
+	// value of the flag before it.
+	atFlag bool
+	// pendingFile is set when the next word names the file curl writes its
+	// output to, and pendingCurlUser when it is curl's user.
+	pendingFile, pendingCurlUser bool
+	// kubectl is how much of kubectl exec POD -- has been read, and
+	// kubectlValue is set when the next word is the value of an option there.
+	kubectl      kubectlStage
+	kubectlValue bool
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
@@ -905,7 +928,8 @@ func envSplitUnquote(word string) string {
 // redactEnvSplitPayload redacts the words of an env -S / --split-string payload
 // using env's whitespace-only splitting rules so characters such as ';' inside
 // an escaped header value stay part of one argument and are masked completely.
-func redactEnvSplitPayload(payload string, depth int) string {
+// declared is set when a script around it may have given curl another meaning.
+func redactEnvSplitPayload(payload string, depth int, declared bool) string {
 	if !redactionWithinLimits(payload, depth) {
 		return redactedValue
 	}
@@ -914,7 +938,7 @@ func redactEnvSplitPayload(payload string, depth int) string {
 	last := 0
 	// The outer env word already named the command, so the payload starts
 	// inside env's wrapper state.
-	state := argState{activeWrapper: "env", named: true, started: true, depth: depth}
+	state := argState{activeWrapper: "env", named: true, started: true, declared: declared, depth: depth}
 	for _, span := range envSplitWords(payload) {
 		original := envSplitUnquote(payload[span[0]:span[1]])
 		raw := redactJSONSecrets(payload[span[0]:span[1]])
@@ -958,12 +982,12 @@ func redactEnvSplitPayload(payload string, depth int) string {
 // payload (either as the separate next word or attached to -S / --split-string=).
 func (s *argState) redactEnvSplitArg(word string) (string, bool) {
 	if s.envSplitNext {
-		return redactEnvSplitPayload(word, s.depth+1), true
+		return redactEnvSplitPayload(word, s.depth+1, s.declared || s.uncertain), true
 	}
 	if s.activeWrapper == "env" && !s.wrapperValue && !s.wrapperOptsEnd {
 		if attached, nextWord, ok := envSplitArg(word); ok && !nextWord {
 			prefix := word[:len(word)-len(attached)]
-			return prefix + redactEnvSplitPayload(attached, s.depth+1), true
+			return prefix + redactEnvSplitPayload(attached, s.depth+1, s.declared || s.uncertain), true
 		}
 	}
 	return "", false
@@ -1081,6 +1105,20 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		}
 	}
 
+	s.uncertain = s.uncertain || strings.ContainsAny(word, "$`(){}<>*?[")
+	s.declared = s.declared || s.mayDeclare(word)
+	// What follows the -- of kubectl exec is a command of its own, so nothing
+	// named before it, as the container in kubectl exec -c curl, applies there.
+	// Behind a wrapper the command is not known yet, so everything still does.
+	// A git named before it stays too, so a header after -c is masked whole.
+	_, wrapped := wrapperCommands[word[strings.LastIndex(word, "/")+1:]]
+	if s.kubectl == kubectlCommand && !strings.HasPrefix(word, "-") && !wrapped && !s.uncertain && !s.declared {
+		git := s.git
+		s.newCommand()
+		s.git = git
+	} else if s.kubectl != kubectlNone {
+		s.nextKubectl(word)
+	}
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
 	s.afterWrapper = false
@@ -1106,6 +1144,8 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	}
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
+	fileName := s.pendingFile
+	atFlag := s.atFlag
 	if !assignment && !s.sshpassValue {
 		// A command that opens a group, as (docker login ...), is still named.
 		// The openers go first, so a quoted ( after a path stays in the name.
@@ -1133,6 +1173,11 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 			s.lftpUser = lftpCommandName
 		default:
 			s.curl = s.curl || name == "curl"
+			first := !s.started || afterWrapper
+			s.curlFirst = s.curlFirst || name == "curl" && first
+			if name == "kubectl" && first {
+				s.kubectl = kubectlSubcommand
+			}
 			s.lftp = s.lftp || name == "lftp"
 			if client, ok := userPasswordClients[name]; ok {
 				s.addUserFlags(client)
@@ -1151,6 +1196,7 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
 			}
 		}
+		s.otherClient = s.otherClient || isOtherClient(name)
 		// Another run option value, as in -e podman, does not replace a
 		// client chosen as the entrypoint.
 		otherValue := runValue && s.entrypoint && !entrypointValue
@@ -1247,6 +1293,161 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
 		s.pendingUser = ""
 	}
+	// A file name is not read as flags, as -sEreport:v2 in curl -o
+	// -sEreport:v2, so it gives the next word no meaning either.
+	if fileName {
+		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
+		s.pendingUser = ""
+	}
+	// When another client is named too, as in curl -h mysql -E -pSECRET with
+	// curl a function that runs mysql, that client's password still counts.
+	curlOnly := s.curlFirst && !s.uncertain && !s.declared && !s.otherClient
+	s.pendingFile = curlOnly && atFlag && isCurlFileFlag(word)
+	s.pendingCurlUser = curlOnly && atFlag && s.pendingUser != ""
+	// Only a word that is no flag, a group of flags without a value or an
+	// output file name is surely not followed by its own value.
+	s.atFlag = fileName || !strings.HasPrefix(word, "-") || isCurlFlagGroup(word)
+}
+
+// declaringCommands can change what a later curl runs, themselves or through
+// the code they load. That includes the bash options naming a startup file.
+var declaringCommands = map[string]struct{}{
+	"function": {}, "alias": {}, "eval": {}, "source": {}, ".": {},
+	"trap": {}, "enable": {}, "hash": {}, "--rcfile": {}, "--init-file": {},
+}
+
+// commandPrefixes are the shell words that can have a command after them.
+var commandPrefixes = map[string]struct{}{
+	"if": {}, "then": {}, "elif": {}, "else": {}, "while": {}, "until": {},
+	"do": {}, "case": {}, "time": {}, "command": {}, "builtin": {},
+}
+
+// plainCommandPattern matches the first word of a command that is surely its
+// name, or the [ of a test.
+var plainCommandPattern = regexp.MustCompile(`^(?:[A-Za-z0-9_./-]+|\[\[?)$`)
+
+// mayDeclare reports whether word can declare a function or an alias in the
+// script, so that curl may not be curl after it.
+func (s *argState) mayDeclare(word string) bool {
+	if !s.started && !isAssignment(word) {
+		_, prefix := commandPrefixes[word]
+		s.evaluates = prefix || !plainCommandPattern.MatchString(word)
+	}
+	// The file name in curl -o source is no command.
+	if s.pendingFile || s.pendingCurlUser {
+		return false
+	}
+	// The command can follow the ( of a group or the ) of a case pattern.
+	name := word[strings.LastIndexAny(word, "()")+1:]
+	name, _, _ = strings.Cut(name, "=")
+	if _, ok := declaringCommands[name]; ok {
+		return true
+	}
+	// Bash and sh read these files before the script.
+	if isAssignment(word) && (name == "BASH_ENV" || name == "ENV") {
+		return true
+	}
+	// A command such as $INIT can be a declaring one too.
+	if s.evaluates && strings.ContainsAny(word, "$`") {
+		return true
+	}
+	return s.started && strings.Contains(word, "(") || strings.Contains(strings.TrimLeft(word, "("), "(")
+}
+
+// isOtherClient reports whether name is a command besides curl whose passwords
+// or scripts are masked by its own flags.
+func isOtherClient(name string) bool {
+	if name == "git" || name == "sshpass" {
+		return true
+	}
+	_, user := userPasswordClients[name]
+	_, password := clientPasswordFlags[name]
+	_, attached := attachedPasswordTools[name]
+	_, registry := registryClients[name]
+	return user && name != "curl" || password || attached || registry
+}
+
+// kubectlStage is the part of kubectl exec POD -- COMMAND that comes next.
+type kubectlStage int
+
+const (
+	// kubectlNone means the command is not kubectl exec, or that its words
+	// don't show for sure where the command run in the container starts.
+	kubectlNone kubectlStage = iota
+	kubectlSubcommand
+	kubectlPod
+	kubectlSeparator
+	kubectlCommand
+)
+
+// kubectlValueOptions are options of kubectl exec that take the next word as
+// their value, and kubectlFlags are those that take none.
+var (
+	kubectlValueOptions = map[string]struct{}{
+		"-n": {}, "--namespace": {}, "-c": {}, "--container": {},
+		"--context": {}, "--cluster": {}, "--user": {}, "--kubeconfig": {},
+		"-s": {}, "--server": {}, "--token": {}, "--as": {}, "--as-group": {},
+		"--request-timeout": {}, "--pod-running-timeout": {},
+	}
+	kubectlFlags = map[string]struct{}{
+		"-i": {}, "-t": {}, "-it": {}, "-ti": {}, "--stdin": {}, "--tty": {},
+		"-q": {}, "--quiet": {},
+	}
+)
+
+// nextKubectl reads word as the next one of kubectl exec POD --. Any word that
+// does not fit, such as an option it does not know, ends the reading, and then
+// every client named in the command still counts.
+func (s *argState) nextKubectl(word string) {
+	if s.kubectlValue {
+		s.kubectlValue = false
+		return
+	}
+	if s.kubectl != kubectlCommand && strings.HasPrefix(word, "-") && word != "--" {
+		name, _, attached := strings.Cut(word, "=")
+		_, takesValue := kubectlValueOptions[name]
+		if _, flag := kubectlFlags[name]; !flag && !takesValue {
+			s.kubectl = kubectlNone
+			return
+		}
+		s.kubectlValue = takesValue && !attached
+		return
+	}
+	switch {
+	case s.kubectl == kubectlSubcommand && word == "exec":
+		s.kubectl = kubectlPod
+	case s.kubectl == kubectlPod && word != "--":
+		s.kubectl = kubectlSeparator
+	case s.kubectl == kubectlSeparator && word == "--":
+		s.kubectl = kubectlCommand
+	default:
+		s.kubectl = kubectlNone
+	}
+}
+
+// curlLongFlags are common long options of curl that take no value.
+var curlLongFlags = map[string]struct{}{
+	"--compressed": {}, "--create-dirs": {}, "--fail": {},
+	"--fail-with-body": {}, "--globoff": {}, "--head": {}, "--http1.1": {},
+	"--http2": {}, "--include": {}, "--insecure": {}, "--location": {},
+	"--no-progress-meter": {}, "--progress-bar": {}, "--remote-time": {},
+	"--show-error": {}, "--silent": {}, "--verbose": {},
+}
+
+// isCurlFlagGroup reports whether word is a curl option that takes no value,
+// such as --silent, or a group of short ones, such as -s or -sSL.
+func isCurlFlagGroup(word string) bool {
+	if _, ok := curlLongFlags[word]; ok {
+		return true
+	}
+	return len(word) > 1 && word[0] == '-' && strings.Trim(word[1:], curlFlags) == ""
+}
+
+// isCurlFileFlag reports whether the word after word is the name of the file
+// that curl writes its output to, as after -o, -so or --output.
+func isCurlFileFlag(word string) bool {
+	option, attached, ok := curlOption(word)
+	return word == "--output" || ok && attached == "" && option == 'o'
 }
 
 // curlProxyFlags are the long options of curl that name a proxy as
@@ -1353,7 +1554,7 @@ func groupedOption(word, flags, options string) (option byte, attached string, o
 // its end has no value, so it must not mask the first word of the next one.
 // The next command of an lftp script is still an lftp command.
 func (s *argState) newCommand() {
-	*s = argState{lftpScript: s.lftpScript, groupDepth: s.groupDepth, depth: s.depth}
+	*s = argState{lftpScript: s.lftpScript, groupDepth: s.groupDepth, declared: s.declared, depth: s.depth}
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
@@ -1395,7 +1596,8 @@ func (s *argState) redactScriptArg(word string) string {
 			return redactShellAt(name, s.depth+1) + "=" + redactWordAt(value, s.depth+1)
 		}
 	}
-	return redactShellAt(word, s.depth+1)
+	// A child shell can inherit the functions of the script around it.
+	return redactShellStateAt(word, argState{declared: s.declared || s.uncertain}, s.depth+1)
 }
 
 // redactToolArg masks the password and cookie flags of a few common clients,
@@ -1521,7 +1723,9 @@ func (s *argState) redactUserValue(value string) string {
 	if !redactionWithinLimits(value, s.depth) {
 		return redactedValue
 	}
-	if strings.HasPrefix(value, "-") {
+	// curl's user is the user even if it looks like another flag, as in
+	// curl -u -busername=team.
+	if strings.HasPrefix(value, "-") && !s.pendingCurlUser {
 		if masked, ok := s.redactClientFlag(value); ok {
 			value = masked
 		}
@@ -1583,8 +1787,10 @@ func isAssignment(arg string) bool {
 // redactShell masks secrets in a shell script, word by word, so that quoted
 // values with spaces or escaped quotes are masked whole. The script passed to
 // a -c flag, as in sh -c 'TOKEN=x && ./run', is redacted as a script itself.
+//
+// A script inside another, as in $(...), runs with what the outer one declared.
 func redactShellAt(script string, depth int) string {
-	return redactShellStateAt(script, argState{depth: depth}, depth)
+	return redactShellStateAt(script, argState{declared: depth > 0}, depth)
 }
 
 func redactShellStateAt(script string, state argState, depth int) string {
@@ -1602,6 +1808,9 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
+			// The & of >& and the | of >| belong to a redirection, so the word
+			// after them is a file and not a command.
+			state.uncertain = last > 0 && strings.IndexByte("<>", script[last-1]) >= 0
 		}
 		source := script[span[0]:span[1]]
 		// The ( and ) of a group are shell syntax, not part of the word, so
@@ -1637,6 +1846,8 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		// A value such as --abc is told from a flag with the ) after it.
 		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
+		case state.pendingFile:
+			masked = redactArgAt(word, state.depth)
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
 		case state.pendingUser != "":
@@ -2192,6 +2403,8 @@ func redactCommandLine(parts ...[]string) {
 			switch {
 			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg) || state.pendingPassword && isBool(arg)):
 				argv[i] = redactedValue
+			case state.pendingFile:
+				argv[i] = redactArgAt(arg, state.depth)
 			case state.pendingScript:
 				argv[i] = state.redactScriptArg(arg)
 			case state.pendingUser != "":
