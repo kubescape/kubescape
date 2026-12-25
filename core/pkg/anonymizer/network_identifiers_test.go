@@ -14,6 +14,16 @@ import (
 // Every value containing "corp" or starting with "10." identifies the
 // environment and must not survive anonymization.
 var networkIdentifierObjects = map[string]string{
+	"handlers and volumes": `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{
+		"initContainers":[{"name":"i","livenessProbe":{"tcpSocket":{"host":"10.4.0.1","port":80}}}],
+		"containers":[{"name":"c","livenessProbe":{"httpGet":{"host":"live.corp","port":80}},
+			"readinessProbe":{"tcpSocket":{"host":"ready.corp","port":80}},
+			"startupProbe":{"httpGet":{"host":"start.corp","port":80}},
+			"lifecycle":{"postStart":{"httpGet":{"host":"post.corp","port":80}},"preStop":{"tcpSocket":{"host":"pre.corp","port":80}}}}],
+		"volumes":[{"name":"n","nfs":{"server":"nfs.corp","path":"/e"}},
+			{"name":"s","iscsi":{"targetPortal":"10.4.0.2:3260","portals":["portal.corp:3260"]}}]}}`,
+	"persistentvolume": `{"apiVersion":"v1","kind":"PersistentVolume","metadata":{"name":"pv"},"spec":{
+		"nfs":{"server":"pvnfs.corp","path":"/e"},"iscsi":{"targetPortal":"pvportal.corp"}}}`,
 	"pod": `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","namespace":"n"},"spec":{
 		"nodeName":"worker.corp","hostname":"db.corp","subdomain":"sub.corp",
 		"hostAliases":[{"ip":"10.0.0.1","hostnames":["alias.corp","localhost"]}],
