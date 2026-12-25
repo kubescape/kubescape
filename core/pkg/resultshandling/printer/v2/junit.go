@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -244,17 +245,26 @@ func listTestsSuite(results *cautils.OPASessionObj) []JUnitTestSuite {
 		return testSuites
 	}
 
+	// The scan lists the controls of each framework in the same order. Unlike the
+	// policies, which are searched by name, this tells apart two frameworks with
+	// the same name, and still matches the summary after --hide or --encrypt.
+	var frameworkControls [][]string
+	if n := len(results.Report.SummaryDetails.Frameworks); n > 1 && len(results.ScanCoverage.FrameworkControls) == n {
+		frameworkControls = results.ScanCoverage.FrameworkControls
+	}
+
 	assigned := make(map[string]struct{})
 	for i, f := range results.Report.SummaryDetails.Frameworks {
 		testSuite := JUnitTestSuite{}
 		testSuite.Timestamp = timestamp
 		testSuite.ID = i
 		testSuite.Name = xmlsafe.Sanitize(f.Name)
-		props := properties(f.GetComplianceScore())
-		props = append(props, coverageProperties(results.ScanCoverage)...)
-		testSuite.Properties = props
+		testSuite.Properties = properties(f.GetComplianceScore())
 		cases := testsCases(results, f.GetControls(), f.GetName())
 		testSuite.TestCases = appendSkippedControls(results, cases, skippedControls, f.GetName(), func(controlID string) bool {
+			if frameworkControls != nil {
+				return slices.Contains(frameworkControls[i], controlID)
+			}
 			return frameworkContainsControl(results, f.GetName(), controlID)
 		})
 		for _, tc := range testSuite.TestCases {
@@ -284,6 +294,11 @@ func listTestsSuite(results *cautils.OPASessionObj) []JUnitTestSuite {
 			testSuites[0].TestCases = appendSkippedControls(results, testSuites[0].TestCases, unassigned, fallbackFrameworkName, nil)
 			updateSuiteCounts(&testSuites[0])
 		}
+	}
+
+	// Coverage comes last, so that it includes the controls assigned above.
+	for i, coverage := range suiteCoverages(results.ScanCoverage, testSuites, frameworkControls) {
+		testSuites[i].Properties = append(testSuites[i].Properties, coverageProperties(coverage)...)
 	}
 
 	return testSuites
@@ -386,6 +401,30 @@ func frameworkContainsControl(results *cautils.OPASessionObj, fwName, controlID 
 		}
 	}
 	return false
+}
+
+// suiteCoverages returns the coverage of each suite. With several frameworks,
+// that is the coverage of the controls the suite reports, and of the ones a
+// severity filter removed from it.
+func suiteCoverages(scan cautils.ScanCoverage, suites []JUnitTestSuite, frameworkControls [][]string) []cautils.ScanCoverage {
+	if len(suites) < 2 || scan.TotalControls == 0 {
+		return slices.Repeat([]cautils.ScanCoverage{scan}, len(suites))
+	}
+	controls := make([]map[string]struct{}, len(suites))
+	for i := range suites {
+		controls[i] = make(map[string]struct{}, len(suites[i].TestCases))
+		for _, tc := range suites[i].TestCases {
+			if id := getControlIDFromCase(tc); id != "" {
+				controls[i][id] = struct{}{}
+			}
+		}
+		if frameworkControls != nil {
+			for _, id := range frameworkControls[i] {
+				controls[i][id] = struct{}{}
+			}
+		}
+	}
+	return scan.SplitByControls(controls)
 }
 
 // imageTestsSuites builds a JUnitTestSuites document for an image scan, one testsuite

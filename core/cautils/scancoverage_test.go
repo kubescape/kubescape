@@ -710,3 +710,90 @@ func TestBuildScanCoverage_ScopedToActiveControls(t *testing.T) {
 		assert.False(t, coverage.Degraded)
 	})
 }
+
+func TestFrameworkControlIDs(t *testing.T) {
+	frameworks := []reportsummary.FrameworkSummary{
+		{Name: "NSA", Controls: reportsummary.ControlSummaries{"C-0003": {}, "C-0001": {}}},
+		{Name: "custom-rules", Controls: reportsummary.ControlSummaries{"C-0003": {}}},
+		{Name: "custom-rules", Controls: reportsummary.ControlSummaries{"rule": {}}},
+	}
+	assert.Equal(t, [][]string{{"C-0001", "C-0003"}, {"C-0003"}, {"rule"}}, FrameworkControlIDs(frameworks))
+}
+
+func TestScanCoverage_SplitByControls(t *testing.T) {
+	scope := func(ids ...string) map[string]struct{} {
+		set := make(map[string]struct{}, len(ids))
+		for _, id := range ids {
+			set[id] = struct{}{}
+		}
+		return set
+	}
+	// C-0001 only reads clusterroles, which could not be listed. C-0002 reads
+	// them too, but was still evaluated through pods.
+	coverage := BuildScanCoverage(
+		map[string]apis.StatusInfo{
+			"rbac.authorization.k8s.io/v1/clusterroles": {InnerStatus: apis.StatusSkipped, InnerInfo: "forbidden"},
+		},
+		map[string][]string{
+			"rbac.authorization.k8s.io/v1/clusterroles": {"C-0001", "C-0002"},
+			"/v1/pods": {"C-0002", "C-0003", "C-0004"},
+		},
+		nil, nil, nil, nil)
+	coverage.ComputeCoverageScore(4)
+	require.Equal(t, 3, coverage.EvaluatedControls)
+	require.Equal(t, 1, coverage.SilentFailedGVRCount)
+
+	t.Run("each set only counts the gaps that concern it", func(t *testing.T) {
+		parts := coverage.SplitByControls([]map[string]struct{}{
+			scope("C-0001", "C-0003"), scope("C-0002", "C-0003"), scope("C-0003", "C-0004"),
+		})
+		require.Len(t, parts, 3)
+
+		unevaluated := parts[0]
+		assert.Equal(t, 2, unevaluated.TotalControls)
+		assert.Equal(t, 1, unevaluated.EvaluatedControls)
+		assert.Zero(t, unevaluated.SilentFailedGVRCount, "the unevaluated control already accounts for the failed pull")
+		assert.Equal(t, float32(50), unevaluated.CoverageScore)
+		assert.True(t, unevaluated.Degraded)
+
+		silent := parts[1]
+		assert.Equal(t, 2, silent.EvaluatedControls)
+		assert.Equal(t, 1, silent.SilentFailedGVRCount)
+		assert.Equal(t, float32(97), silent.CoverageScore)
+		assert.True(t, silent.Degraded)
+
+		complete := parts[2]
+		assert.Equal(t, 2, complete.TotalControls)
+		assert.Equal(t, 2, complete.EvaluatedControls)
+		assert.Equal(t, float32(100), complete.CoverageScore)
+		assert.False(t, complete.Degraded)
+		assert.Empty(t, complete.NotEvaluatedControls)
+		assert.Empty(t, complete.FailedGVRPulls)
+	})
+
+	t.Run("a set of every control has the scan's own coverage", func(t *testing.T) {
+		all := scope("C-0001", "C-0002", "C-0003", "C-0004")
+		assert.Equal(t, []ScanCoverage{coverage}, coverage.SplitByControls([]map[string]struct{}{all}))
+	})
+
+	t.Run("a failed pull that concerns no set counts in every set", func(t *testing.T) {
+		outside := coverage
+		outside.NotEvaluatedControls = nil
+		outside.FailedGVRPulls = []FailedGVRPull{{GVR: "/v1/secrets", Controls: []string{"C-0005"}}}
+		for _, part := range outside.SplitByControls([]map[string]struct{}{scope("C-0001"), scope("C-0003")}) {
+			assert.Equal(t, outside.FailedGVRPulls, part.FailedGVRPulls)
+			assert.Equal(t, 1, part.EvaluatedControls)
+			assert.Equal(t, float32(97), part.CoverageScore)
+			assert.True(t, part.Degraded)
+		}
+	})
+
+	t.Run("scan-wide gaps count in every set", func(t *testing.T) {
+		withSkip := coverage
+		withSkip.SkippedManifests = []SkippedManifest{{Path: "bad.yaml"}}
+		parts := withSkip.SplitByControls([]map[string]struct{}{scope("C-0001", "C-0003"), scope("C-0003", "C-0004")})
+		assert.Equal(t, float32(45), parts[0].CoverageScore)
+		assert.Equal(t, float32(95), parts[1].CoverageScore)
+		assert.True(t, parts[1].Degraded)
+	})
+}

@@ -1,6 +1,7 @@
 package cautils
 
 import (
+	"maps"
 	"slices"
 	"sort"
 	"strings"
@@ -55,6 +56,11 @@ type ScanCoverage struct {
 	// control in the selected policy set queried, so a cluster's real coverage
 	// gap is visible even when every selected control evaluated cleanly.
 	UnexaminedKinds []UnexaminedKind `json:"unexaminedKinds,omitempty"`
+	// FrameworkControls lists the controls of each scanned framework, in the
+	// order of the summary's frameworks. It is recorded from the full summary,
+	// so a severity filter does not shorten it, and --hide and --encrypt
+	// replace its IDs together with the summary's.
+	FrameworkControls [][]string `json:"-"`
 }
 
 // UnexaminedKind is a listable resource kind the cluster serves that no rule
@@ -115,6 +121,61 @@ func (c *ScanCoverage) ComputeCoverageScore(totalControls int) {
 	c.CoverageScore = score
 	c.Degraded = totalControls == 0 || len(c.FailedGVRPulls) > 0 || len(c.PartialGVRPulls) > 0 ||
 		len(c.PolicyDegradations) > 0 || len(c.NotEvaluatedControls) > 0 || len(c.SkippedManifests) > 0
+}
+
+// SplitByControls returns the coverage of each of the given sets of controls,
+// such as the controls of each framework in the scan. An unevaluated control or
+// a failed GVR pull only counts in the sets it concerns. Partial pulls, policy
+// degradations, skipped manifests, and failed pulls that concern none of the
+// sets count in every set, because they affect the scan as a whole.
+func (c ScanCoverage) SplitByControls(sets []map[string]struct{}) []ScanCoverage {
+	parts := make([]ScanCoverage, len(sets))
+	notEvaluated := make(map[string]struct{}, len(c.NotEvaluatedControls))
+	for _, ne := range c.NotEvaluatedControls {
+		notEvaluated[ne.ControlID] = struct{}{}
+		for i, set := range sets {
+			if _, ok := set[ne.ControlID]; ok {
+				parts[i].NotEvaluatedControls = append(parts[i].NotEvaluatedControls, ne)
+			}
+		}
+	}
+
+	// Same rule as BuildScanCoverage: the failure is silent when a control that
+	// reads the GVR was still evaluated.
+	addPull := func(part *ScanCoverage, pull FailedGVRPull, controlIDs []string) {
+		part.FailedGVRPulls = append(part.FailedGVRPulls, pull)
+		if slices.ContainsFunc(controlIDs, func(id string) bool { _, ok := notEvaluated[id]; return !ok }) {
+			part.SilentFailedGVRCount++
+		}
+	}
+	for _, pull := range c.FailedGVRPulls {
+		concernsASet := false
+		for i, set := range sets {
+			var controlIDs []string
+			for _, id := range pull.Controls {
+				if _, ok := set[id]; ok {
+					controlIDs = append(controlIDs, id)
+				}
+			}
+			if len(controlIDs) > 0 {
+				concernsASet = true
+				addPull(&parts[i], pull, controlIDs)
+			}
+		}
+		if !concernsASet {
+			for i := range parts {
+				addPull(&parts[i], pull, pull.Controls)
+			}
+		}
+	}
+
+	for i, set := range sets {
+		parts[i].PartialGVRPulls = c.PartialGVRPulls
+		parts[i].PolicyDegradations = c.PolicyDegradations
+		parts[i].SkippedManifests = c.SkippedManifests
+		parts[i].ComputeCoverageScore(len(set))
+	}
+	return parts
 }
 
 // PolicyDegradation records a policy input that could not be loaded from its
@@ -419,6 +480,15 @@ func BuildScanCoverage(infoMap map[string]apis.StatusInfo, resourceToControlsMap
 	})
 
 	return coverage
+}
+
+// FrameworkControlIDs returns the sorted control IDs of each framework.
+func FrameworkControlIDs(frameworks []reportsummary.FrameworkSummary) [][]string {
+	ids := make([][]string, len(frameworks))
+	for i := range frameworks {
+		ids[i] = slices.Sorted(maps.Keys(frameworks[i].Controls))
+	}
+	return ids
 }
 
 // DetectVacuousFrameworks returns the names of frameworks whose controls are

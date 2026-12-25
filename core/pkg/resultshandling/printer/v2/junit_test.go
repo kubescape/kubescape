@@ -1146,11 +1146,17 @@ func TestListTestsSuite_MultiFrameworkPassedControlsWithUnmatchedCoverageControl
 	assert.Equal(t, "Framework-A/C-0172", suiteA.TestCases[1].Classname)
 	require.NotNil(t, suiteA.TestCases[1].SkipMessage)
 	assert.Equal(t, "missing: rbac.authorization.k8s.io/clusterroles", suiteA.TestCases[1].SkipMessage.Message)
+	assert.Equal(t, map[string]string{
+		"coverageScore": "50.00", "evaluatedControls": "1", "totalControls": "2", "degraded": "true",
+	}, coverageOf(suiteA), "the suite that reports the unevaluated control must count it")
 
 	suiteB := root.Suites[1]
 	assert.Equal(t, "Framework-B", suiteB.Name)
 	assert.Equal(t, 1, suiteB.Tests)
 	assert.Equal(t, 0, suiteB.Skipped)
+	assert.Equal(t, map[string]string{
+		"coverageScore": "100.00", "evaluatedControls": "1", "totalControls": "1", "degraded": "false",
+	}, coverageOf(suiteB))
 	require.Len(t, suiteB.TestCases, 1)
 	assert.Equal(t, "Framework-B/C-0002", suiteB.TestCases[0].Classname)
 }
@@ -2152,4 +2158,117 @@ func TestJunit_NilReceiverSafety(t *testing.T) {
 		jp.Score(100)
 		jp.PrintNextSteps()
 	})
+}
+
+// coverageOf returns the coverage properties of a suite.
+func coverageOf(suite JUnitTestSuite) map[string]string {
+	coverage := map[string]string{}
+	for _, prop := range suite.Properties {
+		if prop.Name != "complianceScore" {
+			coverage[prop.Name] = prop.Value
+		}
+	}
+	return coverage
+}
+
+// TestListTestsSuite_CoverageIsPerFramework verifies that each framework's suite
+// carries the coverage of its own controls, not of every control in the scan.
+func TestListTestsSuite_CoverageIsPerFramework(t *testing.T) {
+	passed := func(ids ...string) reportsummary.ControlSummaries {
+		controls := reportsummary.ControlSummaries{}
+		for _, id := range ids {
+			controls[id] = reportsummary.ControlSummary{ControlID: id, Name: id, Status: apis.StatusPassed}
+		}
+		return controls
+	}
+	policy := func(name string, ids ...string) reporthandling.Framework {
+		framework := reporthandling.Framework{}
+		framework.Name = name
+		for _, id := range ids {
+			framework.Controls = append(framework.Controls, reporthandling.Control{ControlID: id})
+		}
+		return framework
+	}
+	failedPull := cautils.BuildScanCoverage(
+		map[string]apis.StatusInfo{"/v1/secrets": {InnerStatus: apis.StatusSkipped, InnerInfo: "forbidden"}},
+		map[string][]string{"/v1/secrets": {"C-0005"}, "/v1/pods": {"C-0001", "C-0004", "C-0005"}},
+		nil, nil, nil, nil)
+
+	tests := []struct {
+		name       string
+		policies   []reporthandling.Framework
+		frameworks []reportsummary.FrameworkSummary
+		controls   [][]string
+		coverage   cautils.ScanCoverage
+		total      int
+		want       []map[string]string
+	}{
+		{
+			// A severity filter removed C-0002, which was still evaluated.
+			name:     "shared control and severity filter",
+			policies: []reporthandling.Framework{policy("NSA", "C-0001", "C-0002", "C-0003"), policy("MITRE", "C-0003", "C-0004")},
+			frameworks: []reportsummary.FrameworkSummary{
+				{Name: "NSA", Controls: passed("C-0001", "C-0003")},
+				{Name: "MITRE", Controls: passed("C-0003", "C-0004")},
+			},
+			controls: [][]string{{"C-0001", "C-0002", "C-0003"}, {"C-0003", "C-0004"}},
+			coverage: cautils.ScanCoverage{NotEvaluatedControls: []cautils.NotEvaluatedControl{{ControlID: "C-0001", Reason: "timed out"}}},
+			total:    4,
+			want: []map[string]string{
+				{"coverageScore": "66.67", "evaluatedControls": "2", "totalControls": "3", "degraded": "true"},
+				{"coverageScore": "100.00", "evaluatedControls": "2", "totalControls": "2", "degraded": "false"},
+			},
+		},
+		{
+			// --custom-rules adds a framework that a local one can share its name
+			// with. The filter removed C-0002, which was not evaluated.
+			name:     "two frameworks with the same name",
+			policies: []reporthandling.Framework{policy("custom-rules", "C-0001", "C-0002"), policy("custom-rules", "rule")},
+			frameworks: []reportsummary.FrameworkSummary{
+				{Name: "custom-rules", Controls: passed("C-0001")},
+				{Name: "custom-rules", Controls: passed("rule")},
+			},
+			controls: [][]string{{"C-0001", "C-0002"}, {"rule"}},
+			coverage: cautils.ScanCoverage{NotEvaluatedControls: []cautils.NotEvaluatedControl{{ControlID: "C-0002", Reason: "timed out"}}},
+			total:    3,
+			want: []map[string]string{
+				{"coverageScore": "50.00", "evaluatedControls": "1", "totalControls": "2", "degraded": "true"},
+				{"coverageScore": "100.00", "evaluatedControls": "1", "totalControls": "1", "degraded": "false"},
+			},
+		},
+		{
+			// "scan framework all" also scans controls that no framework contains.
+			// C-0005 is one, and its failed pull still degrades the scan.
+			name:     "failed pull outside every framework",
+			policies: []reporthandling.Framework{policy("NSA", "C-0001"), policy("MITRE", "C-0004"), policy("", "C-0005")},
+			frameworks: []reportsummary.FrameworkSummary{
+				{Name: "NSA", Controls: passed("C-0001")},
+				{Name: "MITRE", Controls: passed("C-0004")},
+			},
+			controls: [][]string{{"C-0001"}, {"C-0004"}},
+			coverage: failedPull,
+			total:    3,
+			want: []map[string]string{
+				{"coverageScore": "97.00", "evaluatedControls": "1", "totalControls": "1", "degraded": "true"},
+				{"coverageScore": "97.00", "evaluatedControls": "1", "totalControls": "1", "degraded": "true"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			session := cautils.NewOPASessionObjMock()
+			session.Policies = tt.policies
+			session.Report = &reporthandlingv2.PostureReport{SummaryDetails: reportsummary.SummaryDetails{Frameworks: tt.frameworks}}
+			session.ScanCoverage = tt.coverage
+			session.ScanCoverage.FrameworkControls = tt.controls
+			session.ScanCoverage.ComputeCoverageScore(tt.total)
+			require.True(t, session.ScanCoverage.Degraded)
+
+			suites := listTestsSuite(session)
+			require.Len(t, suites, len(tt.want))
+			for i, want := range tt.want {
+				assert.Equal(t, want, coverageOf(suites[i]), "suite %d", i)
+			}
+		})
+	}
 }
