@@ -640,7 +640,11 @@ func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanI
 	case printer.GitLabCodeQualityFormat:
 		return printerv2.NewGitLabCodeQualityPrinter(scanInfo.ShowSecrets)
 	case printer.GitLabContainerScanningFormat:
-		return printerv2.NewGitLabContainerScanningPrinter()
+		gp := printerv2.NewGitLabContainerScanningPrinter()
+		if scanInfo != nil {
+			gp.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
+		}
+		return gp
 	case printer.GitHubActionsFormat:
 		return printerv2.NewGitHubActionsPrinter()
 	case printer.CycloneDXFormat:
