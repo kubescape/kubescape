@@ -112,13 +112,19 @@ func scanWithDirtyOverlay(
 	remapPath := func(p string) string {
 		cp := canonical(p)
 		for _, m := range mappings {
-			if cp == m.staged {
-				return m.real
-			}
-			prefix := m.staged + string(filepath.Separator)
-			if strings.HasPrefix(cp, prefix) {
-				rel := strings.TrimPrefix(cp, prefix)
-				return filepath.Join(m.real, rel)
+			// Compare each ancestor as a path key, but retain the original
+			// components for the returned path. Case folding may change byte
+			// lengths, so a normalized prefix is not a safe slice offset.
+			for current, rel := cp, ""; ; {
+				if pathKey(current) == pathKey(m.staged) {
+					return filepath.Join(m.real, rel)
+				}
+				parent := filepath.Dir(current)
+				if parent == current {
+					break
+				}
+				rel = filepath.Join(filepath.Base(current), rel)
+				current = parent
 			}
 		}
 		return p
@@ -128,6 +134,7 @@ func scanWithDirtyOverlay(
 		byFile:      make(map[string][]protocol.Diagnostic, len(findings.byFile)),
 		findings:    make(map[string][]fileFinding, len(findings.findings)),
 		unreliable:  make(map[string]struct{}, len(findings.unreliable)),
+		refused:     make(map[string]struct{}, len(findings.refused)),
 		complete:    findings.complete,
 		reportBytes: findings.reportBytes,
 		reportErr:   findings.reportErr,
@@ -142,6 +149,9 @@ func scanWithDirtyOverlay(
 	}
 	for p := range findings.unreliable {
 		remapped.unreliable[pathKey(remapPath(p))] = struct{}{}
+	}
+	for p := range findings.refused {
+		remapped.refused[canonical(remapPath(p))] = struct{}{}
 	}
 	if len(remapped.reportBytes) > 0 {
 		remapped.reportBytes = remapReportJSON(remapped.reportBytes, mappings)

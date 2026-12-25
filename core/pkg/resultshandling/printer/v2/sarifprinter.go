@@ -192,7 +192,7 @@ func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, relPath,
 	return result
 }
 
-func sarifFindingFingerprint(controlID, resourceID, relPath string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl) string {
+func sarifFindingFingerprint(controlID, resourceID, relPath string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl, logicalIDs ...map[string]string) string {
 	identity := sarifFindingIdentity{
 		ControlID:  controlID,
 		ResourceID: resourceID,
@@ -201,7 +201,7 @@ func sarifFindingFingerprint(controlID, resourceID, relPath string, location loc
 		Column:     location.Column,
 	}
 	if ac != nil {
-		identity.Evidence = sarifEvidenceIdentity(ac)
+		identity.Evidence = sarifEvidenceIdentity(ac, logicalIDs...)
 	}
 	encoded, _ := json.Marshal(identity)
 	sum := sha256.Sum256(encoded)
@@ -225,7 +225,7 @@ type sarifEvidenceFragment struct {
 	RelatedResourcesIDs []string `json:"relatedResourcesIDs,omitempty"`
 }
 
-func sarifEvidenceIdentity(ac *resourcesresults.ResourceAssociatedControl) []sarifEvidenceFragment {
+func sarifEvidenceIdentity(ac *resourcesresults.ResourceAssociatedControl, logicalIDs ...map[string]string) []sarifEvidenceFragment {
 	if ac == nil {
 		return nil
 	}
@@ -239,6 +239,13 @@ func sarifEvidenceIdentity(ac *resourcesresults.ResourceAssociatedControl) []sar
 		fragment := sarifEvidenceFragment{
 			RuleName:            normalizeSARIFIdentityPart(rule.Name),
 			RelatedResourcesIDs: normalizedSortedStrings(rule.RelatedResourcesIDs),
+		}
+		if len(logicalIDs) > 0 {
+			for i, id := range fragment.RelatedResourcesIDs {
+				if logical, ok := logicalIDs[0][id]; ok {
+					fragment.RelatedResourcesIDs[i] = logical
+				}
+			}
 		}
 		for _, path := range rule.Paths {
 			fragment.ReviewPaths = appendNormalizedIdentityPart(fragment.ReviewPaths, path.ReviewPath)
@@ -781,14 +788,19 @@ func (sp *SARIFPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.
 // configurationResult builds the SARIF result for one control on one resource,
 // including its fix regions. It reports false when the control is missing from
 // the summary, in which case there is nothing to report.
-func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *cautils.OPASessionObj, cache *fixReportCache, locationResolver *locationresolver.PathLocationResolver, resource scannedResource, ac resourcesresults.ResourceAssociatedControl, ruleIndexes map[string]int) (*sarif.Result, bool) {
+func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *cautils.OPASessionObj, cache *fixReportCache, locationResolver *locationresolver.PathLocationResolver, resource scannedResource, ac resourcesresults.ResourceAssociatedControl, ruleIndexes map[string]int, logicalIDs map[string]string) (*sarif.Result, bool) {
 	ctl := opaSessionObj.Report.SummaryDetails.Controls.GetControl(reportsummary.EControlCriteriaID, ac.GetID())
 	if ctl == nil {
 		logger.L().Debug("control not found in summary details, skipping", helpers.String("controlID", ac.GetID()))
 		return nil, false
 	}
-	location := resolveFixLocation(opaSessionObj, locationResolver, &ac, resource.resourceID)
-	reviewPathLocations := resolveReviewPathLocations(opaSessionObj, locationResolver, &ac, resource.resourceID)
+	location := locationresolver.Location{Line: 1, Column: 1}
+	var precise bool
+	var reviewPathLocations map[string]locationresolver.Location
+	if !resource.privateCheckout {
+		location, precise = resolveFixLocationWithPrecision(opaSessionObj, locationResolver, &ac, resource.resourceID)
+		reviewPathLocations = resolveReviewPathLocations(opaSessionObj, locationResolver, &ac, resource.resourceID)
+	}
 	rsrc, _ := opaSessionObj.GetResource(resource.resourceID)
 	var prioritized *prioritization.PrioritizedResource
 	if opaSessionObj.ResourcesPrioritized != nil {
@@ -802,6 +814,19 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 		uri = sarifFileURI(resource.relPath)
 	}
 	r := sp.createResult(ctl, resource.relPath, uri, location, &ac, resource.resourceID, rsrc, reviewPathLocations, prioritized, opaSessionObj.PreservedValuesForResource(resource.resourceID))
+	snapshot := !resource.isVirtual && cautils.IsPlainManifestSource(reportedSource(opaSessionObj, resource.resourceID)) && opaSessionObj.ManifestDigests.Has(resource.absPath)
+	if snapshot {
+		// Preserve the existing location-based fingerprint for precise results.
+		// A fallback line is for display only. The logical key survives both.
+		logicalID := resource.resourceID
+		if id, ok := logicalIDs[resource.resourceID]; ok {
+			logicalID = id
+		}
+		r.PartialFingerprints["kubescapeLogicalFindingFingerprint"] = sarifFindingFingerprint(ctl.GetID(), logicalID, resource.relPath, locationresolver.Location{}, &ac, logicalIDs)
+		if !precise {
+			delete(r.PartialFingerprints, "kubescapeFindingFingerprint")
+		}
+	}
 	addRBACSubjectRelatedLocations(r, opaSessionObj, cache, &ac, resource.resourceID)
 	r.WithRuleIndex(ruleIndexes[ctl.GetID()])
 	// kind stays "" when rsrc is nil (the resource lookup missed) --
@@ -812,7 +837,15 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 		kind = rsrc.GetKind()
 	}
 	if !resource.isVirtual && cache != nil {
-		collectFixes(ctx, cache, r, ac, opaSessionObj, resource.resourceID, uri, resource.absPath, kind, sp.showSecrets)
+		// An unresolved field can be added, but an unverified document index
+		// must never be used to generate edits.
+		documentResolved := precise
+		if snapshot && !documentResolved {
+			_, documentResolved = lookupDocumentLocation(opaSessionObj, locationResolver, resource.resourceID)
+		}
+		if !snapshot || documentResolved {
+			collectFixes(ctx, cache, r, ac, opaSessionObj, resource.resourceID, uri, resource.absPath, kind, sp.showSecrets)
+		}
 	}
 	return r, true
 }
@@ -821,6 +854,40 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 // writer, appending any additional image vulnerability runs.
 func (sp *SARIFPrinter) printConfigurationScan(ctx context.Context, opaSessionObj *cautils.OPASessionObj, additionalRuns ...*sarif.Run) error {
 	return sp.writeConfigurationSARIF(ctx, sp.writer, opaSessionObj, additionalRuns...)
+}
+
+// sarifLogicalResourceIDs uses named Kubernetes identities only when they are
+// unique within a source file. Duplicate or unnamed resources keep their indexed
+// IDs, avoiding collisions when the scan cannot distinguish them by name.
+func sarifLogicalResourceIDs(session *cautils.OPASessionObj, basePath string) map[string]string {
+	type identity struct{ file, object, logicalPath string }
+	candidates := make(map[string]identity)
+	counts := make(map[identity]int)
+	for _, id := range session.GetCatalog().ListIDs() {
+		resource, _ := session.GetResource(id)
+		local, ok := resource.(*localworkload.LocalWorkload)
+		if !ok || local == nil || local.BaseObject == nil || local.GetName() == "" {
+			continue
+		}
+		source := reportedSource(session, id)
+		if !cautils.IsPlainManifestSource(source) || source.RelativePath == "" {
+			continue
+		}
+		workloadPath := local.GetPath()
+		if i := strings.LastIndex(workloadPath, ":"); i >= 0 {
+			workloadPath = workloadPath[:i]
+		}
+		key := identity{file: filepath.Clean(filepath.Join(manifestRoot(session, id, source, basePath), source.RelativePath)), object: local.BaseObject.GetID(), logicalPath: filepath.ToSlash(workloadPath)}
+		candidates[id] = key
+		counts[key]++
+	}
+	unique := make(map[string]string)
+	for id, key := range candidates {
+		if counts[key] == 1 {
+			unique[id] = "path=" + key.logicalPath + "/kubernetes=" + key.object
+		}
+	}
+	return unique
 }
 
 // writeConfigurationSARIF writes a streaming SARIF v2.1.0 report for the given OPA session,
@@ -839,6 +906,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 
 	run := sarif.NewRunWithInformationURI(toolName, toolInfoURI)
 	basePath := getBasePathFromMetadata(opaSessionObj)
+	logicalIDs := sarifLogicalResourceIDs(opaSessionObj, basePath)
 	failed := make([]scannedResource, 0, len(opaSessionObj.ResourcesResult))
 	for resourceID, result := range opaSessionObj.ResourcesResult {
 		if !cautils.ResourceStatus(&opaSessionObj.Report.SummaryDetails, &result).IsFailed() && !hasSARIFSuppressedFinding(&opaSessionObj.Report.SummaryDetails, result) {
@@ -888,10 +956,11 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
-			isVirtual:  isVirtual,
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
+			isVirtual:       isVirtual,
 		})
 	}
 
@@ -954,15 +1023,15 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 	stream.raw(",\n      \"results\": [")
 	stream.encoder.SetIndent("        ", "  ")
 	firstResult := true
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range ordered {
 		if stream.err != nil {
 			return fmt.Errorf("failed to write SARIF report: %w", stream.err)
 		}
 		var cache *fixReportCache
 		var locationResolver *locationresolver.PathLocationResolver
-		if !resource.isVirtual {
-			cache = caches.get(resource.absPath)
+		if !resource.isVirtual && !resource.privateCheckout {
+			cache = caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID))
 			locationResolver = cache.locationResolver(resource.absPath, "SARIF")
 		}
 
@@ -974,7 +1043,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 			split := splitSARIFExceptions(&opaSessionObj.Report.SummaryDetails, ac)
 
 			if cautils.ControlStatus(&opaSessionObj.Report.SummaryDetails, &ac).IsFailed() {
-				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.visible, ruleIndexes)
+				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.visible, ruleIndexes, logicalIDs)
 				if !ok {
 					continue
 				}
@@ -987,7 +1056,7 @@ func (sp *SARIFPrinter) writeConfigurationSARIF(ctx context.Context, w io.Writer
 			// The finding a disable exception removed stays in the report as a
 			// suppressed result, so the exception leaves an audit trail.
 			if split.hasSuppressed && !ac.GetStatus(nil).IsSkipped() {
-				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.suppressed, ruleIndexes)
+				r, ok := sp.configurationResult(ctx, opaSessionObj, cache, locationResolver, resource, split.suppressed, ruleIndexes, logicalIDs)
 				if !ok {
 					continue
 				}
@@ -1100,34 +1169,30 @@ func sortedSARIFControls(controls []resourcesresults.ResourceAssociatedControl) 
 // resolveFixLocation resolves a failed control's location in the manifest, falling back to the
 // kind key of the resource's document, then to line 1. Shared by the SARIF and GitLab SAST printers
 func resolveFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) locationresolver.Location {
-	if location, ok := lookupFixLocation(opaSessionObj, locationResolver, ac, resourceID); ok {
-		return location
-	}
-	if location, ok := lookupDocumentLocation(opaSessionObj, locationResolver, resourceID); ok {
-		return location
-	}
-	if location, ok := lookupOriginFileLocation(opaSessionObj, locationResolver, ac, resourceID); ok {
-		return location
-	}
-	return locationresolver.Location{Line: 1, Column: 1}
+	location, _ := resolveFixLocationWithPrecision(opaSessionObj, locationResolver, ac, resourceID)
+	return location
 }
 
-// lookupOriginFileLocation is lookupFixLocation and then lookupDocumentLocation
-// for a resource Kustomize or Helm rendered, which has no document index: its
-// paths are resolved in the manifest file it came from, as the evidence lines
-// of the pretty printer are. A field an overlay or template composed has no
-// line there, so it falls through like any path that does not resolve.
-func lookupOriginFileLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) (locationresolver.Location, bool) {
-	locate := originFileLocator(opaSessionObj, locationResolver, resourceID)
-	if locate == nil {
-		return locationresolver.Location{}, false
+func resolveFixLocationWithPrecision(opaSessionObj *cautils.OPASessionObj, resolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) (locationresolver.Location, bool) {
+	if location, precise := lookupFixLocation(opaSessionObj, resolver, ac, resourceID); location.Line > 0 {
+		return location, precise
 	}
-	if fixPaths := AssistedRemediationPathsToString(ac); len(fixPaths) > 0 && fixPaths[0] != "" {
-		if location, ok := locate(fixPaths[0]); ok {
-			return location, true
+	if location, ok := lookupDocumentLocation(opaSessionObj, resolver, resourceID); ok {
+		return location, false
+	}
+	// Rendered resources have no document index. Match their fields to the
+	// origin file before falling back to the kind line.
+	if locate := originFileLocator(opaSessionObj, resolver, resourceID); locate != nil {
+		if paths := AssistedRemediationPathsToString(ac); len(paths) > 0 && paths[0] != "" {
+			if location, ok := locate(paths[0]); ok {
+				return location, true
+			}
+		}
+		if location, ok := locate("kind"); ok {
+			return location, false
 		}
 	}
-	return locate("kind")
+	return locationresolver.Location{Line: 1, Column: 1}, false
 }
 
 // lookupDocumentLocation returns the location of the kind key in the resource's own
@@ -1166,7 +1231,7 @@ func lookupFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *l
 				return locationresolver.Location{Line: field.Line, Column: field.Column}, true
 			}
 		}
-		return locationresolver.Location{Line: tf.Line, Column: tf.Column}, true
+		return locationresolver.Location{Line: tf.Line, Column: tf.Column}, false
 	}
 	if locationResolver == nil {
 		return locationresolver.Location{}, false
@@ -1179,8 +1244,8 @@ func lookupFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *l
 	if !ok || len(fixPaths) == 0 || fixPaths[0] == "" {
 		return locationresolver.Location{}, false
 	}
-	location, _ := locationResolver.ResolveLocation(fixPaths[0], docIndex)
-	return location, location.Line > 0
+	location, precise, _ := locationResolver.ResolveLocationWithPrecision(fixPaths[0], docIndex)
+	return location, precise
 }
 
 func addFix(result *sarif.Result, filepath string, startLine, startColumn, endLine, endColumn int, text string) {
@@ -1515,7 +1580,11 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 			if !found {
 				continue
 			}
-			resolver := cache.locationResolver(filepath.Join(effectiveBasePath(source, basePath), source.RelativePath), "SARIF")
+			root := manifestRoot(opaSessionObj, object.GetID(), source, basePath)
+			if privateManifestRoot(opaSessionObj, object.GetID(), source) != "" {
+				continue
+			}
+			resolver := cache.resolverFor(filepath.Join(root, source.RelativePath), "SARIF", cautils.IsPlainManifestSource(source))
 			if resolver == nil {
 				continue
 			}
@@ -1558,6 +1627,28 @@ func getBasePathFromMetadata(opaSessionObj *cautils.OPASessionObj) string {
 	default:
 		return ""
 	}
+}
+
+// manifestRoot resolves private checkout paths only for disk reads. Reported
+// sources and artifact URIs must never contain a temporary checkout path.
+func manifestRoot(session *cautils.OPASessionObj, id string, source reporthandling.Source, base string) string {
+	if root := privateManifestRoot(session, id, source); root != "" {
+		return root
+	}
+	return effectiveBasePath(source, base)
+}
+
+func privateManifestRoot(session *cautils.OPASessionObj, id string, source reporthandling.Source) string {
+	if source.Path == "" && !session.SourcePathsAnonymized && len(session.CloneRoots) != 0 {
+		if session.ResourceSource[id].RelativePath == "" {
+			resource, _ := session.GetResource(id)
+			if binding, _, ok := cautils.RBACSubjectBinding(resource); ok {
+				id = binding.GetID()
+			}
+		}
+		return session.CloneRoots[id]
+	}
+	return ""
 }
 
 // effectiveBasePath returns the root a resource's RelativePath resolves against. The

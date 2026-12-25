@@ -220,3 +220,32 @@ func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 		})
 	}
 }
+
+func TestCloneManifestRootStaysPrivate(t *testing.T) {
+	serveRepository(t)
+	const link = "https://github.com/kubescape/kubescape/tree/main/deploy"
+	ctx := context.Background()
+	info := &cautils.ScanInfo{InputPatterns: []string{link}}
+	t.Cleanup(info.Cleanup)
+	require.NoError(t, info.MaterializeRemoteInputs(ctx))
+	framework := *mockFramework("test-framework", []reporthandling.Control{
+		mockControl("test-control", []reporthandling.PolicyRule{
+			mockRule("test-rule", []reporthandling.RuleMatchObjects{{
+				APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"},
+			}}, ""),
+		}),
+	})
+	session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{framework}, nil, info, nil)
+	_, _, _, _, err := NewFileResourceHandler().GetResources(ctx, session, info)
+	require.NoError(t, err)
+	require.Len(t, session.CloneRoots, 1)
+	for id, root := range session.CloneRoots {
+		source := session.ResourceSource[id]
+		assert.Empty(t, source.Path)
+		assert.Equal(t, "deploy/pod.yaml", filepath.ToSlash(source.RelativePath))
+		assert.Equal(t, cautils.GetClonedPath(link), root)
+		path := filepath.Join(root, source.RelativePath)
+		assert.NoError(t, session.ManifestDigests.Check(path, []byte(singlePodManifest)))
+		assert.Error(t, session.ManifestDigests.Check(path, []byte("changed")))
+	}
+}

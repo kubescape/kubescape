@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.lsp.dev/protocol"
@@ -540,6 +541,89 @@ func TestAnIncompleteScanChangesNothing(t *testing.T) {
 	assert.Empty(t, h.barrier())
 }
 
+func TestSnapshotRefusalReplacesStaleDiagnostics(t *testing.T) {
+	var path string
+	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
+		if n == 1 {
+			return findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("stale")}}), nil
+		}
+		return findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("location unavailable"), diag("independently resolved")}}), nil
+	})
+	h := newHarness(t, scan, true)
+	path = h.file("pod.yaml")
+	h.save(path)
+	h.nextPublish()
+	h.save(path)
+	published := h.nextPublish()
+	require.Len(t, published.Diagnostics, 2)
+	assert.Equal(t, protocol.String("location unavailable"), published.Diagnostics[0].Message)
+	assert.Equal(t, protocol.String("independently resolved"), published.Diagnostics[1].Message)
+}
+
+func TestPartialManifestRefusalReplacesStaleDiagnostics(t *testing.T) {
+	var path string
+	var partial scanFindings
+	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
+		if n == 1 {
+			return findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("stale")}}), nil
+		}
+		return partial, nil
+	})
+	h := newHarness(t, scan, true)
+	path = h.file("pod.yaml")
+	h.save(path)
+	require.Equal(t, []string{"stale"}, messages(h.nextPublish()))
+
+	data := podManifest("web", false) + "---\napiVersion: [broken\n"
+	require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+	result, err := realScanner(t).Scan(context.Background(), core.LocalInput{Paths: []string{h.dir}})
+	require.NoError(t, err)
+	partial = findingsOf(result.Session, result.Coverage)
+	require.Contains(t, partial.unreliable, pathKey(path))
+	require.Len(t, partial.byFile[path], 1)
+	require.Contains(t, messageString(partial.byFile[path][0]), "scan snapshot is unavailable")
+	h.save(path)
+	published := h.nextPublish()
+	require.Equal(t, uriFromPath(path), string(published.URI))
+	require.Len(t, published.Diagnostics, 1)
+	assert.Contains(t, messageString(published.Diagnostics[0]), "scan snapshot is unavailable")
+}
+
+func TestRefusalDoesNotOverrideSkippedDifferentCaseFile(t *testing.T) {
+	scan := newFakeScan(func(int, []string) (scanFindings, error) { return findingsFor(true, nil), nil })
+	h := newHarness(t, scan, true)
+	path := h.file("pod.yaml")
+	other := filepath.Join(h.dir, "POD.yaml")
+	require.NoError(t, os.WriteFile(other, []byte("different manifest"), 0o600))
+	first, err := os.Stat(path)
+	require.NoError(t, err)
+	second, err := os.Stat(other)
+	require.NoError(t, err)
+	if os.SameFile(first, second) {
+		t.Skip("requires a case-sensitive filesystem")
+	}
+	d, ok := h.docs.get(path)
+	require.True(t, ok)
+	f := findingsFor(true, map[string][]protocol.Diagnostic{other: {diag("wrong file")}})
+	f.unreliable[pathKey(path)] = struct{}{}
+	f.refused = map[string]struct{}{other: {}}
+	h.c.apply(context.Background(), 0, f, map[string]docTarget{pathKey(path): {version: d.version, openID: d.openID}})
+	select {
+	case p := <-h.published:
+		t.Fatalf("published another file's refusal: %v", messages(p))
+	default:
+	}
+	f.refused = map[string]struct{}{path: {}}
+	f.byFile[path] = []protocol.Diagnostic{diag("own refusal")}
+	h.c.apply(context.Background(), 0, f, map[string]docTarget{pathKey(path): {version: d.version, openID: d.openID}})
+	select {
+	case p := <-h.published:
+		require.Equal(t, []string{"own refusal"}, messages(p))
+	default:
+		t.Fatal("the document's own refusal was not published")
+	}
+}
+
 func TestAnUnreadableManifestKeepsItsPreviousDiagnostics(t *testing.T) {
 	var path string
 	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
@@ -673,4 +757,42 @@ func TestCanonicalKeyFollowsSymlinks(t *testing.T) {
 		t.Skip("symlinks are not available:", err)
 	}
 	assert.Equal(t, canonicalKey(filepath.Join(target, "p.yaml")), canonicalKey(filepath.Join(link, "p.yaml")))
+}
+
+func TestCaseDistinctFindingsAreSelectedForDocument(t *testing.T) {
+	h := newHarness(t, newFakeScan(func(int, []string) (scanFindings, error) { return findingsFor(true, nil), nil }), true)
+	path := h.file("pod.yaml")
+	other := filepath.Join(h.dir, "POD.yaml")
+	require.NoError(t, os.WriteFile(other, []byte("different"), 0600))
+	first, err := os.Stat(path)
+	require.NoError(t, err)
+	second, err := os.Stat(other)
+	require.NoError(t, err)
+	if os.SameFile(first, second) {
+		t.Skip("requires a case-sensitive filesystem")
+	}
+	d, ok := h.docs.get(path)
+	require.True(t, ok)
+	f := findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("own")}, other: {diag("other")}})
+	for i := 0; i < 20; i++ {
+		h.c.apply(context.Background(), 0, f, map[string]docTarget{pathKey(path): {version: d.version, openID: d.openID}})
+		select {
+		case p := <-h.published:
+			require.Equal(t, []string{"own"}, messages(p))
+		default:
+			t.Fatal("missing diagnostics")
+		}
+	}
+}
+
+func TestSameManifestFileRecognizesHardLinks(t *testing.T) {
+	dir := t.TempDir()
+	original := filepath.Join(dir, "pod.yaml")
+	alias := filepath.Join(dir, "alias.yaml")
+	require.NoError(t, os.WriteFile(original, []byte("manifest"), 0600))
+	if err := os.Link(original, alias); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	require.NotEqual(t, canonical(original), canonical(alias))
+	require.True(t, sameManifestFile(original, alias))
 }
