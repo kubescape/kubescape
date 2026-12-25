@@ -548,6 +548,31 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 	})
 }
 
+// A second correlation key must leave the original partial fingerprint
+// readable by consumers comparing with an older report. Pin the emitted
+// value as well as the distinctions it currently makes.
+func TestSARIFLegacyFingerprintCompatibility(t *testing.T) {
+	const first = "spec.template.spec.containers[0].securityContext.privileged"
+	const second = "spec.template.spec.containers[1].securityContext.privileged"
+	control := &reportsummary.ControlSummary{ControlID: "C-0057"}
+	sp := NewSARIFPrinter(false)
+	fingerprint := func(line, column int, reviewPath string) string {
+		t.Helper()
+		ac := fingerprintControlWithRules(fingerprintRule("rule-a", "", reviewPath))
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml",
+			locationresolver.Location{Line: line, Column: column}, &ac,
+			"apps/v1/Deployment/default/demo", nil, nil, nil)
+		return fingerprintOf(t, result)
+	}
+
+	// Captured from the location-sensitive writer before adding any new key.
+	original := fingerprint(12, 9, first)
+	require.Equal(t, "50b24f302fea8766a5a57fdb06960b3a33c04495447e6137be232a9d51186b7a", original)
+	assert.NotEqual(t, original, fingerprint(13, 9, first), "line shift")
+	assert.NotEqual(t, original, fingerprint(12, 12, first), "more precise column")
+	assert.NotEqual(t, original, fingerprint(12, 9, second), "different container at the same primary location")
+}
+
 func TestSARIFFindingFingerprintStableAcrossEvidenceOrdering(t *testing.T) {
 	left := fingerprintControlWithRules(
 		fingerprintRule("rule-b", "spec.template.spec.containers[1].image", "spec.template.spec.containers[1].securityContext.privileged"),
