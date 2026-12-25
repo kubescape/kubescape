@@ -241,10 +241,11 @@ func resolveComponentsPreservingSymlinks(canonicalBase, target string, walk *lin
 		resolvedDriveWd, resolveErr := resolveExistingPath(driveWd, walk)
 		if resolveErr == nil {
 			cur = resolvedDriveWd
-		} else if errors.Is(resolveErr, fs.ErrNotExist) || os.IsNotExist(resolveErr) {
-			// Preserve the drive root when the drive does not exist so filepath.Rel
-			// returns ErrPathEscapesWorkspace instead of a stat error.
-			cur = driveWd
+		} else if (errors.Is(resolveErr, fs.ErrNotExist) || os.IsNotExist(resolveErr)) &&
+			!strings.EqualFold(filepath.VolumeName(driveWd), filepath.VolumeName(canonicalBase)) {
+			// Reject a nonexistent foreign drive before walking parent segments
+			// such as Z:..\secret.txt, which would otherwise fail with a stat error.
+			return "", fmt.Errorf("path %q escapes workspace root %q: %w", target, canonicalBase, ErrPathEscapesWorkspace)
 		} else {
 			return "", resolveErr
 		}

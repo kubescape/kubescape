@@ -561,11 +561,15 @@ func TestResolveContainedPath_DriveRootedAndDriveRelative(t *testing.T) {
 	t.Run("drive-relative path on nonexistent drive", func(t *testing.T) {
 		t.Chdir(sub)
 
-		target := otherDrive + "secret.txt"
-		assert.False(t, IsPathContained(base, target))
+		for _, target := range []string{
+			otherDrive + "secret.txt",
+			otherDrive + filepath.Join("..", "secret.txt"),
+		} {
+			assert.False(t, IsPathContained(base, target))
 
-		_, err := ResolveContainedPath(base, target)
-		assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
+			_, err := ResolveContainedPath(base, target)
+			assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
+		}
 	})
 }
 
