@@ -211,6 +211,7 @@ func TestWriteHelmValuesFile_OldReportWithAnAWSSecret(t *testing.T) {
 	}{
 		{"same script", "aws configure set aws_secret_access_key " + secret + " && aws s3 ls", "aws configure set aws_secret_access_key " + secret + " && aws s3 ls", false},
 		{"another command", "aws configure set aws_secret_access_key " + secret + " && aws s3 ls", "aws configure set aws_secret_access_key " + secret + " && aws s3 rm", true},
+		{"added option", "aws configure set aws_secret_access_key " + secret + " && aws s3 ls", "aws configure set aws_secret_access_key " + secret + " --profile ci && aws s3 ls", true},
 		{"report masks more than today", "mytool XXXXXX --region a", "mytool " + secret + " --region b", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

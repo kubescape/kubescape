@@ -1430,6 +1430,17 @@ func TestRedactArg_AWSConfigureSet(t *testing.T) {
 		// After -- the value can look like an option.
 		{"aws configure set aws_secret_access_key -- --" + fake + " --profile ci", "aws configure set aws_secret_access_key -- XXXXXX --profile ci"},
 		{"aws configure set aws_secret_access_key --profile ci -- --profile", "aws configure set aws_secret_access_key --profile ci -- XXXXXX"},
+		{"aws configure set -- aws_secret_access_key --" + fake, "aws configure set -- aws_secret_access_key XXXXXX"},
+		{"aws configure set -- aws_secret_access_key --profile", "aws configure set -- aws_secret_access_key XXXXXX"},
+		// Quoted options of the CLI are kept too.
+		{"aws configure set aws_secret_access_key '--no-verify-ssl' --no-pag " + fake, "aws configure set aws_secret_access_key '--no-verify-ssl' --no-pag XXXXXX"},
+		// A redirection is not the value.
+		{"aws configure set aws_secret_access_key 2>/dev/null " + fake, "aws configure set aws_secret_access_key 2>/dev/null XXXXXX"},
+		{"aws configure set 2> /dev/null aws_secret_access_key >>log " + fake + " <in", "aws configure set 2> /dev/null aws_secret_access_key >>log XXXXXX <in"},
+		{"aws configure set aws_secret_access_key >/dev/null 2>&1 " + fake + "; ./run now", "aws configure set aws_secret_access_key >/dev/null 2>&1 XXXXXX; ./run now"},
+		{"aws configure set aws_secret_access_key &>/dev/null " + fake, "aws configure set aws_secret_access_key &>/dev/null XXXXXX"},
+		{"aws configure set aws_secret_access_key '2>/dev/null'", "aws configure set aws_secret_access_key XXXXXX"},
+		{"aws configure set aws_secret_access_key & ./run now", "aws configure set aws_secret_access_key & ./run now"},
 		// The value can read true or false.
 		{"aws configure set aws_session_token true", "aws configure set aws_session_token XXXXXX"},
 		{"aws configure set aws_session_token --debug 'false' --profile ci", "aws configure set aws_session_token --debug XXXXXX --profile ci"},
@@ -1459,6 +1470,14 @@ func TestRedactArg_AWSConfigureSet(t *testing.T) {
 		redactCommandLine(argv)
 		assert.Equal(t, []string{"aws", "configure", "set", "aws_session_token", "XXXXXX"}, argv)
 	}
+
+	argv = []string{"configure", "set", "--", "aws_session_token", "--" + fake}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"configure", "set", "--", "aws_session_token", "XXXXXX"}, argv)
+
+	argv = []string{"configure", "set", "aws_session_token", "--password=" + fake, fake}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"configure", "set", "aws_session_token", "--password=XXXXXX", "XXXXXX"}, argv)
 
 	argv = []string{"configure", "set", "--prof", "ci", "aws_session_token", "--", "--" + fake}
 	redactCommandLine(argv)

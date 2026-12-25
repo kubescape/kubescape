@@ -823,20 +823,15 @@ func compareReportResource(reportVal, renderedVal interface{}, path string) erro
 const redactedMask = "XXXXXX"
 
 // matchesMasked reports whether rendered is reported with each mask standing
-// for any text.
+// for one value. A value holds no space or shell operator, so a mask never
+// covers an argument or a command that was added next to it.
 func matchesMasked(reported, rendered string) bool {
-	parts := strings.Split(reported, redactedMask)
-	last := len(parts) - 1
-	rest, ok := strings.CutPrefix(rendered, parts[0])
-	if last == 0 || !ok {
-		return ok && rest == ""
+	if !strings.Contains(reported, redactedMask) {
+		return reported == rendered
 	}
-	for _, part := range parts[1:last] {
-		if _, rest, ok = strings.Cut(rest, part); !ok {
-			return false
-		}
-	}
-	return strings.HasSuffix(rest, parts[last])
+	pattern := strings.ReplaceAll(regexp.QuoteMeta(reported), redactedMask, `[^\s;&|<>()]*`)
+	matched, err := regexp.MatchString(`^`+pattern+`$`, rendered)
+	return err == nil && matched
 }
 
 // errAmbiguousRenderedResource is returned by findRenderedResource when more
