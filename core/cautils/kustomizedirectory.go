@@ -289,6 +289,15 @@ func KustomizeHelmChartDirectories(ctx context.Context, path string) ([]string, 
 // and chart directories outside the workspace are recorded without opening or
 // walking them.
 func KustomizeInputOwnershipForPath(ctx context.Context, path string, workspaceOpt ...string) (KustomizeInputOwnership, error) {
+	return kustomizeInputOwnershipForPathWithReader(ctx, path, readKustomizationFile, workspaceOpt...)
+}
+
+func kustomizeInputOwnershipForPathWithReader(
+	ctx context.Context,
+	path string,
+	readFile func(string) ([]byte, error),
+	workspaceOpt ...string,
+) (KustomizeInputOwnership, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
@@ -308,6 +317,7 @@ func KustomizeInputOwnershipForPath(ctx context.Context, path string, workspaceO
 		ctx,
 		kustomizationPath,
 		workspaceDir,
+		readFile,
 		seenVisits,
 		activeKustomizations,
 		seenSourcePaths,
@@ -325,6 +335,7 @@ func collectKustomizeInputOwnership(
 	ctx context.Context,
 	kustomizationPath string,
 	workspaceDir string,
+	readFile func(string) ([]byte, error),
 	seenVisits map[[2]string]struct{},
 	activeKustomizations map[string]struct{},
 	seenSourcePaths map[string]struct{},
@@ -363,7 +374,7 @@ func collectKustomizeInputOwnership(
 		return nil
 	}
 
-	contents, err := readKustomizationFile(absKustomizationPath)
+	contents, err := readFile(absKustomizationPath)
 	if err != nil {
 		return fmt.Errorf("failed to read Kustomization %q: %w", absKustomizationPath, err)
 	}
@@ -419,6 +430,7 @@ func collectKustomizeInputOwnership(
 			ctx,
 			childKustomization,
 			workspaceDir,
+			readFile,
 			seenVisits,
 			activeKustomizations,
 			seenSourcePaths,
@@ -433,15 +445,38 @@ func collectKustomizeInputOwnership(
 
 	for _, genRef := range kustomization.Generators {
 		genPath, ok := localKustomizeReference(loaderDir, genRef)
-		if !ok || isDir(genPath) {
+		if !ok {
 			continue
 		}
-		// Enforce containment before opening/parsing external generator files.
+		// Enforce containment before opening/walking external generator files or directories.
 		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, genPath) {
 			appendUniquePath(normalizePath(genPath), seenSourcePaths, &ownership.SourcePaths)
 			continue
 		}
-		genContents, err := readKustomizationFile(genPath)
+		if isDir(genPath) {
+			childKustomization := selectedKustomizationFile(genPath)
+			if childKustomization == "" {
+				appendUniquePath(normalizePath(genPath), seenSourcePaths, &ownership.SourcePaths)
+				continue
+			}
+			if err := collectKustomizeInputOwnership(
+				ctx,
+				childKustomization,
+				workspaceDir,
+				readFile,
+				seenVisits,
+				activeKustomizations,
+				seenSourcePaths,
+				seenChartDirectories,
+				seenCRDDirectories,
+				chartTrees,
+				ownership,
+			); err != nil {
+				return err
+			}
+			continue
+		}
+		genContents, err := readFile(genPath)
 		if err != nil {
 			continue
 		}
@@ -535,6 +570,19 @@ func collectOwnedHelmChart(
 		return
 	}
 	directory := kustomizeChartDirectory(loaderDir, globals, chart)
+	valuesFiles := append([]string{}, chart.AdditionalValuesFiles...)
+	if chart.ValuesFile != "" {
+		valuesFiles = append(valuesFiles, chart.ValuesFile)
+	} else {
+		valuesFiles = append(valuesFiles, filepath.Join(directory, "values.yaml"))
+	}
+	for _, valuesFile := range valuesFiles {
+		candidate, ok := localKustomizeReference(loaderDir, valuesFile)
+		if !ok {
+			continue
+		}
+		appendUniquePath(normalizePath(candidate), seenSourcePaths, &ownership.SourcePaths)
+	}
 	if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, directory) {
 		normDir := normalizePath(directory)
 		if _, ok := seenChartDirectories[normDir]; !ok {
@@ -571,20 +619,6 @@ func collectOwnedHelmChart(
 		}
 		seenCRDDirectories[crdDirectory] = struct{}{}
 		ownership.HelmCRDDirectories = append(ownership.HelmCRDDirectories, crdDirectory)
-	}
-
-	valuesFiles := append([]string{}, chart.AdditionalValuesFiles...)
-	if chart.ValuesFile != "" {
-		valuesFiles = append(valuesFiles, chart.ValuesFile)
-	} else {
-		valuesFiles = append(valuesFiles, filepath.Join(directory, "values.yaml"))
-	}
-	for _, valuesFile := range valuesFiles {
-		candidate, ok := localKustomizeReference(loaderDir, valuesFile)
-		if !ok {
-			continue
-		}
-		appendUniquePath(normalizePath(candidate), seenSourcePaths, &ownership.SourcePaths)
 	}
 }
 

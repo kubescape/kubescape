@@ -968,3 +968,73 @@ spec:
 		require.Len(t, workloads[dir], 1)
 	})
 }
+
+func TestKustomizeInputOwnership_ContainmentBeforeReadAndMissingChartValues(t *testing.T) {
+	t.Run("external generator file receives no read attempt", func(t *testing.T) {
+		outside := t.TempDir()
+		outsideGen := filepath.Join(outside, "secret-gen.yaml")
+		require.NoError(t, os.WriteFile(outsideGen, []byte("secret"), 0o600))
+
+		ws := t.TempDir()
+		deployDir := filepath.Join(ws, "deploy")
+		require.NoError(t, os.MkdirAll(deployDir, 0o750))
+		writeManifestFixture(t, deployDir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\ngenerators:\n  - "+outsideGen+"\n")
+
+		var readPaths []string
+		ownership, err := kustomizeInputOwnershipForPathWithReader(context.Background(), deployDir, func(p string) ([]byte, error) {
+			readPaths = append(readPaths, p)
+			return readKustomizationFile(p)
+		}, ws)
+		require.NoError(t, err)
+		wantOutsideGen, err := filepath.EvalSymlinks(outsideGen)
+		require.NoError(t, err)
+		assert.Contains(t, ownership.SourcePaths, wantOutsideGen)
+		for _, rp := range readPaths {
+			assert.NotEqual(t, wantOutsideGen, normalizePath(rp), "external generator file must not be opened or read")
+		}
+	})
+
+	t.Run("directory generators enforce containment and follow in-workspace sub-kustomizations", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		writeManifestFixture(t, outsideDir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n")
+
+		ws := t.TempDir()
+		deployDir := filepath.Join(ws, "deploy")
+		inGenDir := filepath.Join(deployDir, "gen")
+		require.NoError(t, os.MkdirAll(filepath.Join(inGenDir, "charts", "sub"), 0o750))
+		writeManifestFixture(t, inGenDir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nhelmCharts:\n  - name: sub\n")
+		writeManifestFixture(t, deployDir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\ngenerators:\n  - gen\n  - "+outsideDir+"\n")
+
+		var readPaths []string
+		ownership, err := kustomizeInputOwnershipForPathWithReader(context.Background(), deployDir, func(p string) ([]byte, error) {
+			readPaths = append(readPaths, normalizePath(p))
+			return readKustomizationFile(p)
+		}, ws)
+		require.NoError(t, err)
+
+		wantSubChart, err := filepath.EvalSymlinks(filepath.Join(inGenDir, "charts", "sub"))
+		require.NoError(t, err)
+		wantOutsideDir, err := filepath.EvalSymlinks(outsideDir)
+		require.NoError(t, err)
+		assert.Contains(t, ownership.HelmChartDirectories, wantSubChart)
+		assert.Contains(t, ownership.SourcePaths, wantOutsideDir)
+		assert.NotContains(t, readPaths, filepath.Join(wantOutsideDir, "kustomization.yaml"))
+	})
+
+	t.Run("missing chart directory still collects external valuesFile", func(t *testing.T) {
+		outside := t.TempDir()
+		outsideValues := filepath.Join(outside, "values.yaml")
+		require.NoError(t, os.WriteFile(outsideValues, []byte("a: 1\n"), 0o600))
+
+		ws := t.TempDir()
+		deployDir := filepath.Join(ws, "deploy")
+		require.NoError(t, os.MkdirAll(deployDir, 0o750))
+		writeManifestFixture(t, deployDir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nhelmCharts:\n  - name: missing-chart\n    valuesFile: "+outsideValues+"\n")
+
+		ownership, err := KustomizeInputOwnershipForPath(context.Background(), deployDir, ws)
+		require.NoError(t, err)
+		wantOutsideValues, err := filepath.EvalSymlinks(outsideValues)
+		require.NoError(t, err)
+		assert.Contains(t, ownership.SourcePaths, wantOutsideValues)
+	})
+}
