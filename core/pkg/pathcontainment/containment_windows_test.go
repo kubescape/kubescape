@@ -481,3 +481,115 @@ func TestIsPathContained_DriveRootedPath(t *testing.T) {
 	assert.True(t, IsPathContained(base, driveRootedInside))
 	assert.False(t, IsPathContained(base, driveRootedOutside))
 }
+
+func missingDrive(t *testing.T) string {
+	t.Helper()
+	for r := 'Z'; r >= 'D'; r-- {
+		drive := string(r) + `:`
+		if _, err := os.Stat(drive + `\`); os.IsNotExist(err) {
+			return drive
+		}
+	}
+	t.Skip("no unused Windows drive letter available")
+	return ""
+}
+
+func TestResolveContainedPath_DriveRootedAndDriveRelative(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	vol := filepath.VolumeName(root)
+	require.NotEmpty(t, vol)
+
+	base := filepath.Join(root, "base")
+	sub := filepath.Join(base, "sub")
+	outsideDir := filepath.Join(root, "outside")
+	require.NoError(t, os.MkdirAll(sub, 0o755))
+	require.NoError(t, os.MkdirAll(outsideDir, 0o755))
+
+	insideFile := filepath.Join(base, "inside.txt")
+	inSubFile := filepath.Join(sub, "in-sub.txt")
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	require.NoError(t, os.WriteFile(insideFile, []byte("inside"), 0o644))
+	require.NoError(t, os.WriteFile(inSubFile, []byte("in-sub"), 0o644))
+	require.NoError(t, os.WriteFile(outsideFile, []byte("outside"), 0o644))
+
+	driveRootedInside := insideFile[len(vol):]
+	driveRootedOutside := outsideFile[len(vol):]
+	otherDrive := missingDrive(t)
+
+	// Place a decoy under base so resolving a drive-rooted path relative to
+	// base would falsely succeed instead of resolving from the drive root.
+	decoy := filepath.Join(base, driveRootedOutside)
+	require.NoError(t, os.MkdirAll(filepath.Dir(decoy), 0o755))
+	require.NoError(t, os.WriteFile(decoy, []byte("decoy"), 0o644))
+
+	t.Run("drive-rooted paths", func(t *testing.T) {
+		t.Chdir(sub)
+
+		got, err := ResolveContainedPath(base, driveRootedInside)
+		require.NoError(t, err)
+		assert.Equal(t, insideFile, got)
+
+		_, err = ResolveContainedPath(base, driveRootedOutside)
+		assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
+
+		_, err = ResolveContainedPath(base, filepath.ToSlash(driveRootedOutside))
+		assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
+	})
+
+	t.Run("drive-relative path inside base", func(t *testing.T) {
+		t.Chdir(sub)
+
+		target := vol + "in-sub.txt"
+		assert.True(t, IsPathContained(base, target))
+
+		got, err := ResolveContainedPath(base, target)
+		require.NoError(t, err)
+		assert.Equal(t, inSubFile, got)
+	})
+
+	t.Run("drive-relative path outside base", func(t *testing.T) {
+		t.Chdir(outsideDir)
+
+		target := vol + "secret.txt"
+		assert.False(t, IsPathContained(base, target))
+
+		_, err := ResolveContainedPath(base, target)
+		assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
+	})
+
+	t.Run("drive-relative path on nonexistent drive", func(t *testing.T) {
+		t.Chdir(sub)
+
+		target := otherDrive + "secret.txt"
+		assert.False(t, IsPathContained(base, target))
+
+		_, err := ResolveContainedPath(base, target)
+		assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
+	})
+}
+
+func TestResolveBaseDir_DriveRelative(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	vol := filepath.VolumeName(root)
+	require.NotEmpty(t, vol)
+
+	base := filepath.Join(root, "base")
+	sub := filepath.Join(base, "sub")
+	require.NoError(t, os.MkdirAll(sub, 0o755))
+
+	t.Chdir(base)
+
+	got, err := ResolveBaseDir(vol + "sub")
+	require.NoError(t, err)
+	assert.Equal(t, sub, got)
+}
+
+func TestLinkTargetPath_DriveRelative(t *testing.T) {
+	link := `C:\workspace\link`
+	assert.Equal(t, `C:target`, linkTargetPath(link, `C:target`))
+	assert.Equal(t, `D:sub\file.yaml`, linkTargetPath(link, `D:sub\file.yaml`))
+	assert.Equal(t, `C:\other\dir`, linkTargetPath(link, `\other\dir`))
+	assert.Equal(t, `C:\workspace\rel`, linkTargetPath(link, `rel`))
+}
