@@ -335,6 +335,50 @@ Kubescape provides the following guarantees across all scanning modes and output
 
 ---
 
+## Migrating CI pipelines for partial Terraform scans
+
+Since the change in #7300, Terraform resources whose manifests are
+not valid Kubernetes objects can be skipped while valid sibling
+resources continue to be scanned.
+
+CI pipelines that previously relied on these resource-loading errors
+to fail a build should explicitly configure a coverage threshold:
+
+    kubescape scan ./terraform --fail-coverage-below 100 --format json --output results.json
+
+The coverage gate is disabled by default (`0`). A threshold of `100`
+fails the scan when the computed coverage score is below 100%.
+
+Each recorded skipped-manifest entry reduces the coverage score by
+five percentage points. Multiple skipped resources within a module
+call may be grouped into one entry. Separate module calls can produce
+separate entries, even when they skip the same resource.
+
+Assuming full control evaluation and no other coverage penalties:
+
+| Skipped-manifest entries | Coverage score |
+|---|---:|
+| 0 | 100% |
+| 1 | 95% |
+| 2 | 90% |
+
+Coverage is an aggregate measure of scan completeness, not the
+percentage of Terraform resources successfully scanned. A lower
+threshold may therefore allow scans with skipped resources.
+
+This migration applies to both Terraform file and directory scans.
+The coverage gate evaluates recorded coverage limitations; it does
+not guarantee that every Terraform resource was discovered or
+successfully rendered.
+
+Inspect the skipped-manifest entries in the scan coverage report
+for diagnostic reasons. The coverage gate complements, rather than
+replaces, compliance and severity thresholds.
+
+See [score thresholds](cli-reference.md#score-thresholds) for
+additional CI failure conditions.
+
+
 ## Troubleshooting Incomplete Scans
 
 If your scan coverage is degraded or controls are skipped:
