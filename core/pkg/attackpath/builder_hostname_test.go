@@ -78,6 +78,7 @@ func TestBuildGraph_ExposureEvidenceNamesTheCause(t *testing.T) {
 
 			g, _ := fxBuild(items, BuildOptions{})
 			got := exposeEvidence(g)
+			t.Logf("exposure evidence: %s", got)
 			if !strings.Contains(got, tt.want) || strings.Contains(got, tt.not) {
 				t.Errorf("exposure evidence = %q, want it to contain %q and not %q", got, tt.want, tt.not)
 			}
