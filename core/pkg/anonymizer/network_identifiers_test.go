@@ -2,6 +2,7 @@ package anonymizer
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -191,5 +192,43 @@ func TestNodeNamedLikeAnExemptValueIsStillRewritten(t *testing.T) {
 		require.NoError(t, reportcrypto.DecryptNetworkIdentifiers(pod, key))
 
 		assert.JSONEq(t, raw, encodeNetworkObject(t, pod.GetObject()))
+	})
+}
+
+// A reference to another object must not keep the name that object's own
+// metadata.name hides, and must still match it.
+func TestNameReferencesMatchTheReferencedPseudonym(t *testing.T) {
+	const raw = `{"apiVersion":"networking.k8s.io/v1","kind":"Ingress","metadata":{"name":"i",
+		"ownerReferences":[{"apiVersion":"v1","kind":"Service","name":"billing","uid":"u"}]},"spec":{
+		"defaultBackend":{"service":{"name":"billing","port":{"number":80}}},
+		"rules":[{"http":{"paths":[{"backend":{"service":{"name":"billing","port":{"number":80}}}}]}}],
+		"tls":[{"secretName":"billing"}]}}`
+
+	t.Run("hide", func(t *testing.T) {
+		transformer := NewMappingTransformer()
+		target := workloadinterface.NewWorkloadObj(decodeNetworkObject(t,
+			`{"apiVersion":"v1","kind":"Service","metadata":{"name":"billing"}}`))
+		require.NoError(t, transformResourceMetadata(target, transformer))
+		ingress := workloadinterface.NewWorkloadObj(decodeNetworkObject(t, raw))
+
+		require.NoError(t, reportcrypto.RewriteNetworkIdentifiers(ingress, transformer.Transform))
+
+		got := encodeNetworkObject(t, ingress.GetObject())
+		assert.NotContains(t, got, "billing")
+		assert.Equal(t, 4, strings.Count(got, `"`+target.GetName()+`"`))
+	})
+
+	t.Run("encrypt and decrypt", func(t *testing.T) {
+		dek, err := reportcrypto.GenerateDEK()
+		require.NoError(t, err)
+		key, err := reportcrypto.NewReportKey(dek)
+		require.NoError(t, err)
+		ingress := workloadinterface.NewWorkloadObj(decodeNetworkObject(t, raw))
+
+		require.NoError(t, reportcrypto.RewriteNetworkIdentifiers(ingress, NewEncryptionTransformer(key).Transform))
+		assert.NotContains(t, encodeNetworkObject(t, ingress.GetObject()), "billing")
+		require.NoError(t, reportcrypto.DecryptNetworkIdentifiers(ingress, key))
+
+		assert.JSONEq(t, raw, encodeNetworkObject(t, ingress.GetObject()))
 	})
 }

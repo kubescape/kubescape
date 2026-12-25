@@ -40,7 +40,8 @@ func isNonIdentifying(value string) bool {
 
 // RewriteNetworkIdentifiers applies rewrite to the node names, hostnames and
 // addresses written in a Kubernetes object: those of any pod spec it carries,
-// and those of a Service, Ingress or NetworkPolicy.
+// and those of a Service, Ingress or NetworkPolicy. It also rewrites the names
+// an ownerReference or an Ingress uses to point at another object.
 //
 // The related objects of a Rego response vector are left to the caller's related
 // object traversal, so that each is rewritten exactly once.
@@ -60,6 +61,12 @@ func RewriteNetworkIdentifiers(resource workloadinterface.IMetadata, rewrite Ide
 	}
 
 	if err := rewritePodSpecNetwork(obj, rewrite); err != nil {
+		return err
+	}
+	metadata, _ := obj["metadata"].(map[string]any)
+	if err := forEachObject(metadata["ownerReferences"], func(owner map[string]any) error {
+		return rewriteName(owner, "name", rewrite)
+	}); err != nil {
 		return err
 	}
 
@@ -153,14 +160,47 @@ func rewriteServiceNetwork(spec map[string]any, rewrite IdentifierFunc) error {
 }
 
 func rewriteIngressNetwork(spec map[string]any, rewrite IdentifierFunc) error {
+	if err := rewriteBackendName(spec["defaultBackend"], rewrite); err != nil {
+		return err
+	}
 	if err := forEachObject(spec["rules"], func(rule map[string]any) error {
+		http, _ := rule["http"].(map[string]any)
+		if err := forEachObject(http["paths"], func(path map[string]any) error {
+			return rewriteBackendName(path["backend"], rewrite)
+		}); err != nil {
+			return err
+		}
 		return rewriteString(rule, "host", hostnamePrefix, rewrite)
 	}); err != nil {
 		return err
 	}
 	return forEachObject(spec["tls"], func(tls map[string]any) error {
+		if err := rewriteName(tls, "secretName", rewrite); err != nil {
+			return err
+		}
 		return rewriteStrings(tls, "hosts", hostnamePrefix, rewrite)
 	})
+}
+
+func rewriteBackendName(backend any, rewrite IdentifierFunc) error {
+	object, _ := backend.(map[string]any)
+	service, _ := object["service"].(map[string]any)
+	return rewriteName(service, "name", rewrite)
+}
+
+// rewriteName rewrites the name of another object with the pseudonym its own
+// metadata.name gets. No name is exempt, or the two would no longer match.
+func rewriteName(obj map[string]any, field string, rewrite IdentifierFunc) error {
+	name, ok := obj[field].(string)
+	if !ok || name == "" {
+		return nil
+	}
+	rewritten, err := rewrite(nodeNamePrefix, name)
+	if err != nil {
+		return fmt.Errorf("failed to rewrite %s: %w", field, err)
+	}
+	obj[field] = rewritten
+	return nil
 }
 
 func rewriteNetworkPolicyNetwork(spec map[string]any, rewrite IdentifierFunc) error {

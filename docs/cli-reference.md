@@ -1810,7 +1810,9 @@ resource objects: `nodeName`, `hostname`, `subdomain`, `hostAliases` and
 `dnsConfig` in pod specs, Service addresses and `externalName`, Ingress hosts,
 and NetworkPolicy `ipBlock` ranges. Values that name no particular machine, such
 as `0.0.0.0/0`, `127.0.0.1` and `None`, are kept. A pod's `nodeName` gets the same
-pseudonym as the `metadata.name` of its Node. Under `--hide` an address or range
+pseudonym as the `metadata.name` of its Node. Names that point at another object,
+in `metadata.ownerReferences`, Ingress backend Services and Ingress TLS
+`secretName`, get the same pseudonym as that object's `metadata.name`. Under `--hide` an address or range
 becomes a text pseudonym such as `ip-<hash>`, which is not a valid IP address or
 CIDR, and `--encrypt` cannot keep the format either.
 
