@@ -5,6 +5,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"mvdan.cc/sh/v3/expand"
@@ -260,6 +261,12 @@ func lftpPipeInput(script string, n *syntax.BinaryCmd) (*syntax.Redirect, *lftpO
 		words[i] = value
 	}
 	if producer == "printf" {
+		if words[0] == "--" {
+			words, args = words[1:], args[1:]
+			if len(words) == 0 {
+				return nil, nil
+			}
+		}
 		out := formatLftpInput(args, words)
 		if out == nil {
 			// An unsupported format can still produce a login command.
@@ -283,7 +290,7 @@ func lftpPipeInput(script string, n *syntax.BinaryCmd) (*syntax.Redirect, *lftpO
 		}
 		stop := false
 		if escapes {
-			word, stop = decodeEchoWord(word)
+			word, stop = decodeLftpEscapes(word, true)
 		}
 		out.write(word, args[i])
 		if stop {
@@ -293,9 +300,9 @@ func lftpPipeInput(script string, n *syntax.BinaryCmd) (*syntax.Redirect, *lftpO
 	return nil, out
 }
 
-// Bash echo -e requires a zero prefix for octal escapes. Unlike a printf
-// format, \165 stays literal, \0165 emits 'u', and \c ends the entire output.
-func decodeEchoWord(word string) (string, bool) {
+// decodeLftpEscapes distinguishes printf format escapes from echo -e.
+// Only echo requires a zero prefix for octal and stops at \c.
+func decodeLftpEscapes(word string, echo bool) (string, bool) {
 	var out strings.Builder
 	for i := 0; i < len(word); i++ {
 		if word[i] != '\\' || i+1 == len(word) {
@@ -303,21 +310,25 @@ func decodeEchoWord(word string) (string, bool) {
 			continue
 		}
 		i++
-		switch word[i] {
-		case 'c':
+		escape := word[i]
+		switch {
+		case echo && escape == 'c':
 			return out.String(), true
-		case '0':
+		case escape == '0' || !echo && escape >= '1' && escape <= '7':
+			// printf counts the first digit. Both builtins emit the low byte.
+			if !echo {
+				i--
+			}
 			var octal byte
 			for n := 0; n < 3 && i+1 < len(word) && word[i+1] >= '0' && word[i+1] <= '7'; n++ {
 				i++
 				octal = octal*8 + word[i] - '0'
 			}
 			out.WriteByte(octal)
-		case 'a', 'b', 'e', 'E', 'f', 'n', 'r', 't', 'v', '\\', 'x', 'u', 'U':
-			// These escapes have the same meaning in both builtins.
+		case !echo || strings.IndexByte("abeEfnrtv\\xuU", escape) >= 0:
 			start := i - 1
 			var digits int
-			switch word[i] {
+			switch escape {
 			case 'x':
 				digits = 2
 			case 'u':
@@ -353,8 +364,37 @@ func literalShellWord(parts []syntax.WordPart) bool {
 	return true
 }
 
-// Support literal format bytes, %%, and %s without interpreting shell
-// expansions or shell-dependent format directives.
+// Limit numeric arguments to ordinary shell integers. ParseInt with base 0
+// alone would also accept Go-only syntax such as underscores and 0o prefixes.
+var lftpInteger = regexp.MustCompile("^[+-]?(0[xX][[:xdigit:]]+|[0-9]+)$")
+
+func formatLftpInteger(verb byte, arg string) (string, bool) {
+	if !lftpInteger.MatchString(arg) {
+		return "", false
+	}
+	if verb == 'd' || verb == 'i' {
+		n, err := strconv.ParseInt(arg, 0, 64)
+		return strconv.FormatInt(n, 10), err == nil
+	}
+	n, err := strconv.ParseUint(strings.TrimPrefix(arg, "+"), 0, 64)
+	if err != nil {
+		return "", false
+	}
+	switch verb {
+	case 'u':
+		return strconv.FormatUint(n, 10), true
+	case 'o':
+		return strconv.FormatUint(n, 8), true
+	case 'x':
+		return strconv.FormatUint(n, 16), true
+	case 'X':
+		return strings.ToUpper(strconv.FormatUint(n, 16)), true
+	}
+	return "", false
+}
+
+// Support literal format bytes, %%, %s and plain integer conversions.
+// Leave widths, precision and shell-dependent directives to the opaque fallback.
 func formatLftpInput(args []*syntax.Word, words []string) *lftpOutput {
 	out := new(lftpOutput)
 	format := words[0]
@@ -373,10 +413,7 @@ func formatLftpInput(args []*syntax.Word, words []string) *lftpOutput {
 				split = len(format)
 			}
 			if split > 0 {
-				value, _, err := expand.Format(nil, format[:split], nil)
-				if err != nil {
-					return nil
-				}
+				value, _ := decodeLftpEscapes(format[:split], false)
 				out.write(value, args[0])
 			}
 			format = format[split:]
@@ -394,6 +431,18 @@ func formatLftpInput(args []*syntax.Word, words []string) *lftpOutput {
 					out.write(words[idx], args[idx])
 					idx++
 				}
+			case 'd', 'i', 'u', 'o', 'x', 'X':
+				if idx == len(args) {
+					// printf supplies zero for missing numeric arguments.
+					out.write("0", args[0])
+					break
+				}
+				value, ok := formatLftpInteger(format[1], words[idx])
+				if !ok {
+					return nil
+				}
+				out.write(value, args[idx])
+				idx++
 			default:
 				return nil
 			}

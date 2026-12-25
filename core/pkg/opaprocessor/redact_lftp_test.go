@@ -77,6 +77,8 @@ func TestLftpStdinLiteralContext(t *testing.T) {
 	for _, tc := range []struct{ source, emitted, want string }{
 		{"echo 'ls' 'dir' | lftp", "ls dir", "echo 'ls' 'seen' | lftp"},
 		{"printf '%s %s %s\\n' ls dir quit | lftp", "ls dir quit\n", "printf '%s %s %s\\n' ls seen quit | lftp"},
+		{"printf -- '%d %i %u %o %x %X %% %s\\n' -2 012 +3 8 0xB 15 dir | lftp", "-2 10 3 10 b F % dir\n", "printf -- '%d %i %u %o %x %X %% %s\\n' -2 012 +3 8 0xB 15 seen | lftp"},
+		{"printf '%s %d' dir | lftp", "dir 0", "printf '%s %d' seen | lftp"},
 		{"echo -e 'ls\\ndir' | lftp", "ls\ndir", "echo -e 'XXXXXX' | lftp"},
 	} {
 		got := mapLftpInput(tc.source, func(input string) []lftpEdit {
@@ -161,6 +163,33 @@ func TestLftpStdinEchoEscapes(t *testing.T) {
 		{"echo -e 'user demo " + fake + "\\c' ignored | lftp", "echo -e 'XXXXXX' ignored | lftp"},
 		{"echo 'user demo " + fake + "' | lf'tp'", "echo 'user demo XXXXXX' | lf'tp'"},
 		{"printf '%b' 'user demo " + fake + "' | lftp; echo done", "printf XXXXXX XXXXXX | lftp; echo done"},
+	} {
+		argv := []string{"sh", "-c", tc.in}
+		redactContainerSecrets(argv[:2], argv[2:], nil)
+		want := tc.want
+		if want == "" {
+			want = tc.in
+		}
+		if argv[2] != want {
+			t.Errorf("input %q: got %q, want %q", tc.in, argv[2], want)
+		}
+	}
+}
+
+func TestLftpStdinPrintf(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"printf -- 'user demo %s\\n' " + fake + " | lftp", "printf -- 'user demo %s\\n' XXXXXX | lftp"},
+		{"printf -- | lftp", ""},
+		{"printf -- '' | lftp", ""},
+		{"printf '\\565ser demo %s\\n' " + fake + " | lftp", "printf '\\565ser demo %s\\n' XXXXXX | lftp"},
+		{"printf '\\\\565ser demo %s\\n' harmless | lftp", ""},
+		{"printf 'ls %d\\n' 1 | lftp; echo done", ""},
+		{"printf -- 'ls %d\\nuser demo %s\\n' 1 " + fake + " | lftp; echo done", "printf -- 'ls %d\\nuser demo %s\\n' 1 XXXXXX | lftp; echo done"},
+		{"printf 'user demo %d\\n' 012 34 | lftp", "printf 'user demo %d\\n' XXXXXX XXXXXX | lftp"},
+		{"printf -- 'ls %d\\n' invalid | lftp; echo done", "printf -- XXXXXX XXXXXX | lftp; echo done"},
+		{"printf 'ls %d' 0o12 | lftp", "printf XXXXXX XXXXXX | lftp"},
+		{"printf 'ls %u' 18446744073709551616 | lftp", "printf XXXXXX XXXXXX | lftp"},
+		{"printf -- '%b' 'user demo " + fake + "' | lftp", "printf -- XXXXXX XXXXXX | lftp"},
 	} {
 		argv := []string{"sh", "-c", tc.in}
 		redactContainerSecrets(argv[:2], argv[2:], nil)
