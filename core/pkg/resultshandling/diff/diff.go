@@ -322,8 +322,8 @@ func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[strin
 			}
 		}
 	}
-	// Ref-qualified identities disambiguate concurrent refs only when the
-	// repository-level identity has multiple candidates on both sides.
+	// Ref-qualified identities disambiguate concurrent refs while preserving
+	// repository-level matching when there is only one candidate on each side.
 	if len(base.AzureRefManifestIDs) > 0 && len(head.AzureRefManifestIDs) > 0 {
 		left, right := uniqueAzureIDs(base), uniqueAzureIDs(head)
 		baseRef := &scanReport{AzureManifestIDs: base.AzureRefManifestIDs, Resources: base.Resources, Results: base.Results}
@@ -397,7 +397,15 @@ func azureSourceChanges(base, head *scanReport) map[string]bool {
 // by their index-independent ID. Leave them to exact and legacy ID matching.
 func uniqueAzureIDs(report *scanReport) map[string]string {
 	byManifest := make(map[string]string)
-	for id, count := range manifestIDsWithEvidence(report) {
+	counts := manifestIDsWithEvidence(report)
+	// Identities without findings still establish that a repository identity
+	// is shared by multiple scanned resources (for example, two refs).
+	for id := range report.AzureManifestIDs {
+		if counts[id] == 0 {
+			counts[id] = 1
+		}
+	}
+	for id, count := range counts {
 		stable := report.AzureManifestIDs[id]
 		if stable == "" {
 			continue
@@ -408,6 +416,11 @@ func uniqueAzureIDs(report *scanReport) map[string]string {
 			byManifest[stable] = id
 		}
 	}
+	for _, id := range report.AzureAmbiguousManifestIDs {
+		if stable := report.AzureManifestIDs[id]; stable != "" {
+			byManifest[stable] = ""
+		}
+	}
 	return byManifest
 }
 
@@ -415,7 +428,11 @@ func uniqueAzureIDs(report *scanReport) map[string]string {
 // and workload names alone do not distinguish a split from unrelated changes.
 func matchAzureAnchorChanges(base, head *scanReport, matches map[string]string, claimedHeads, ambiguous map[string]bool) {
 	baseIDs, headIDs := manifestIDsWithEvidence(base), manifestIDsWithEvidence(head)
-	add := func(previous, current map[string]int, aliases map[string]string, reverse bool) {
+	add := func(previous, current map[string]int, aliases map[string]string, duplicated []string, reverse bool) {
+		duplicates := make(map[string]bool, len(duplicated))
+		for _, id := range duplicated {
+			duplicates[id] = true
+		}
 		groups := make(map[string][]string)
 		for id, legacy := range aliases {
 			// A duplicate stable identity can still have a unique legacy ID
@@ -432,7 +449,7 @@ func matchAzureAnchorChanges(base, head *scanReport, matches map[string]string, 
 			}
 		}
 		for legacy, qualified := range groups {
-			if len(qualified) == 1 {
+			if len(qualified) == 1 && !duplicates[qualified[0]] {
 				if reverse {
 					matches[qualified[0]] = legacy
 					claimedHeads[legacy] = true
@@ -448,8 +465,8 @@ func matchAzureAnchorChanges(base, head *scanReport, matches map[string]string, 
 			}
 		}
 	}
-	add(baseIDs, headIDs, head.LegacyAzureResourceIDs, false)
-	add(headIDs, baseIDs, base.LegacyAzureResourceIDs, true)
+	add(baseIDs, headIDs, head.LegacyAzureResourceIDs, head.AzureAmbiguousLegacyIDs, false)
+	add(headIDs, baseIDs, base.LegacyAzureResourceIDs, base.AzureAmbiguousLegacyIDs, true)
 }
 
 func manifestIDsWithEvidence(report *scanReport) map[string]int {

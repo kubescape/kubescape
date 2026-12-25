@@ -115,14 +115,16 @@ func containsCiphertext(data []byte) bool {
 // identity, severity, scope, and evaluation completeness. Unknown fields from
 // newer Kubescape versions remain forward compatible.
 type scanReport struct {
-	AzureRefManifestIDs    map[string]string `json:"azureRefManifestIDs,omitempty"`
-	AzureManifestIDs       map[string]string `json:"azureManifestIDs,omitempty"`
-	LegacyAzureResourceIDs map[string]string `json:"legacyAzureResourceIDs,omitempty"`
-	Resources              []resourceEntry   `json:"resources,omitempty"`
-	Results                []resultEntry     `json:"results"`
-	SummaryDetails         summaryDetails    `json:"summaryDetails"`
-	Metadata               reportMetadata    `json:"metadata,omitempty"`
-	ScanCoverage           scanCoverage      `json:"scanCoverage,omitempty"`
+	AzureAmbiguousManifestIDs []string          `json:"azureAmbiguousManifestIDs,omitempty"`
+	AzureAmbiguousLegacyIDs   []string          `json:"azureAmbiguousLegacyIDs,omitempty"`
+	AzureRefManifestIDs       map[string]string `json:"azureRefManifestIDs,omitempty"`
+	AzureManifestIDs          map[string]string `json:"azureManifestIDs,omitempty"`
+	LegacyAzureResourceIDs    map[string]string `json:"legacyAzureResourceIDs,omitempty"`
+	Resources                 []resourceEntry   `json:"resources,omitempty"`
+	Results                   []resultEntry     `json:"results"`
+	SummaryDetails            summaryDetails    `json:"summaryDetails"`
+	Metadata                  reportMetadata    `json:"metadata,omitempty"`
+	ScanCoverage              scanCoverage      `json:"scanCoverage,omitempty"`
 }
 
 type resourceEntry struct {
@@ -470,6 +472,16 @@ func parseReport(data []byte) (*scanReport, error) {
 	if ids, ok := topLevel["azureManifestIDs"]; ok {
 		if err := json.Unmarshal(ids, &report.AzureManifestIDs); err != nil {
 			return nil, fmt.Errorf("invalid azureManifestIDs: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureAmbiguousManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureAmbiguousManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureAmbiguousManifestIDs: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureAmbiguousLegacyIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureAmbiguousLegacyIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureAmbiguousLegacyIDs: %w", err)
 		}
 	}
 	if aliasesJSON, ok := topLevel["legacyAzureResourceIDs"]; ok {

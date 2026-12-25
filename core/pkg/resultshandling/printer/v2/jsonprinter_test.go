@@ -641,6 +641,25 @@ func TestConfigurationJSONAzureAliasesWithResultsOnly(t *testing.T) {
 	assert.JSONEq(t, "{}", string(body["azureManifestIDs"]))
 }
 
+func TestConfigurationJSONAzureMetadataExcludesUnreportedObjects(t *testing.T) {
+	session := configurationOutputFixture(t, 1)
+	session.OmitRawResources = true
+	session.AzureManifestIDs = map[string]string{"resource-000000": "shared", "secret-object": "shared", "other-secret": "other"}
+	session.AzureRefManifestIDs = map[string]string{"resource-000000": "main", "secret-object": "release"}
+	session.LegacyAzureResourceIDs = map[string]string{"resource-000000": "legacy", "secret-object": "legacy", "other-secret": "secret-legacy"}
+	var output bytes.Buffer
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	var body map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(output.Bytes(), &body))
+	assert.JSONEq(t, `{"resource-000000":"shared"}`, string(body["azureManifestIDs"]))
+	assert.JSONEq(t, `["resource-000000"]`, string(body["azureAmbiguousManifestIDs"]))
+	assert.JSONEq(t, `["resource-000000"]`, string(body["azureAmbiguousLegacyIDs"]))
+	assert.JSONEq(t, `{"resource-000000":"main"}`, string(body["azureRefManifestIDs"]))
+	assert.NotContains(t, output.String(), "secret-object")
+	assert.NotContains(t, output.String(), "other-secret")
+	assert.NotContains(t, output.String(), "secret-legacy")
+}
+
 func TestConfigurationJSONStreamingMatchesConversion(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

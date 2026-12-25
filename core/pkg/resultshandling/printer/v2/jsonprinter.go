@@ -68,6 +68,31 @@ func reportAzureIDs(session *cautils.OPASessionObj, ids map[string]string) map[s
 	return aliases
 }
 
+// Only expose identities of resources present in results or their evidence.
+func reportedAzureIDs(session *cautils.OPASessionObj, ids map[string]string) map[string]string {
+	all := reportAzureIDs(session, ids)
+	selected := make(map[string]string)
+	include := func(id string) {
+		if value, ok := all[id]; ok {
+			selected[id] = value
+		}
+	}
+	for id, result := range session.ResourcesResult {
+		include(id)
+		for _, control := range result.AssociatedControls {
+			for _, rule := range control.ResourceAssociatedRules {
+				for _, id := range rule.RelatedResourcesIDs {
+					include(id)
+				}
+				for _, path := range rule.Paths {
+					include(path.ResourceID)
+				}
+			}
+		}
+	}
+	return selected
+}
+
 func NewJsonPrinter() *JsonPrinter {
 	return &JsonPrinter{}
 }
@@ -260,17 +285,49 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 		s.field(&first, "exceptionAudit", opaSessionObj.ExceptionAudit)
 	}
 	if len(opaSessionObj.LegacyAzureResourceIDs) != 0 && !opaSessionObj.SourcePathsAnonymized {
-		s.field(&first, "legacyAzureResourceIDs", reportAzureIDs(opaSessionObj, opaSessionObj.LegacyAzureResourceIDs))
+		if ids := reportedAzureIDs(opaSessionObj, opaSessionObj.LegacyAzureResourceIDs); len(ids) > 0 {
+			s.field(&first, "legacyAzureResourceIDs", ids)
+			counts := make(map[string]int)
+			for _, legacy := range opaSessionObj.LegacyAzureResourceIDs {
+				counts[legacy]++
+			}
+			var ambiguous []string
+			for id, legacy := range ids {
+				if counts[legacy] > 1 {
+					ambiguous = append(ambiguous, id)
+				}
+			}
+			if len(ambiguous) > 0 {
+				sort.Strings(ambiguous)
+				s.field(&first, "azureAmbiguousLegacyIDs", ambiguous)
+			}
+		}
 	}
 	if opaSessionObj.AzureManifestIDs != nil && !opaSessionObj.SourcePathsAnonymized {
 		ids := opaSessionObj.AzureManifestIDs
 		if len(ids) > 0 {
-			ids = reportAzureIDs(opaSessionObj, ids)
+			ids = reportedAzureIDs(opaSessionObj, ids)
 		}
 		s.field(&first, "azureManifestIDs", ids)
+		counts := make(map[string]int)
+		for _, stable := range opaSessionObj.AzureManifestIDs {
+			counts[stable]++
+		}
+		var ambiguous []string
+		for id, stable := range ids {
+			if counts[stable] > 1 {
+				ambiguous = append(ambiguous, id)
+			}
+		}
+		if len(ambiguous) > 0 {
+			sort.Strings(ambiguous)
+			s.field(&first, "azureAmbiguousManifestIDs", ambiguous)
+		}
 	}
 	if len(opaSessionObj.AzureRefManifestIDs) > 0 && !opaSessionObj.SourcePathsAnonymized {
-		s.field(&first, "azureRefManifestIDs", reportAzureIDs(opaSessionObj, opaSessionObj.AzureRefManifestIDs))
+		if ids := reportedAzureIDs(opaSessionObj, opaSessionObj.AzureRefManifestIDs); len(ids) > 0 {
+			s.field(&first, "azureRefManifestIDs", ids)
+		}
 	}
 	if len(opaSessionObj.NamespaceSummaries) > 0 {
 		s.field(&first, "namespaceSummaries", opaSessionObj.NamespaceSummaries)
