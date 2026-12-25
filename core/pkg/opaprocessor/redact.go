@@ -1693,9 +1693,9 @@ func redactShellStateAt(script string, state argState, depth int) string {
 }
 
 // groupEndPattern matches what may follow the last word of a group: its
-// closing ) and plain redirections, as in )>/dev/null or )2> of )2>&1. A
+// closing ) and plain redirections, as in )>/dev/null or )2>&1. A
 // here-string is not one, as its text can be a secret.
-var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
+var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:&>>|&>|>>|>|<)(?:&[A-Za-z0-9_-]+|[A-Za-z0-9_./-]+))*(?:[0-9]*>)?$`)
 
 // heredocBodies returns the byte span of each heredoc body in script. A <<
 // that is quoted, escaped, commented out, in a substitution or in ((
@@ -1947,12 +1947,24 @@ func shellCommandBoundary(gap string) bool {
 			i++
 			continue
 		}
+		if gap[i] == '&' && isRedirectAmpersand(gap, i) {
+			continue
+		}
 		switch gap[i] {
 		case ';', '&', '|', '\n':
 			return true
 		}
 	}
 	return false
+}
+
+// isRedirectAmpersand reports whether the '&' at i in s is part of a
+// redirection (&>, 2>&1, >&2) instead of a command separator.
+func isRedirectAmpersand(s string, i int) bool {
+	if i+1 < len(s) && s[i+1] == '>' {
+		return true
+	}
+	return i > 0 && s[i-1] == '>'
 }
 
 // shellWords splits script on unquoted separators and returns the byte span
@@ -1989,7 +2001,11 @@ func shellWords(script string) [][2]int {
 			}
 			i, _ = scanSubstitution(script, i)
 		case strings.IndexByte(shellSeparators, c) >= 0:
-			if start >= 0 {
+			if c == '&' && isRedirectAmpersand(script, i) {
+				if start < 0 {
+					start = i
+				}
+			} else if start >= 0 {
 				spans = append(spans, [2]int{start, i})
 				start = -1
 			}
