@@ -952,7 +952,7 @@ func TestVerifyTemplateInputsEstablished_RejectsTraversalAndSymlink(t *testing.T
 		err := verifyTemplateInputsEstablished(HelmFixSuggestion{
 			ChartPath:    chartDir,
 			TemplateFile: "../outside.yaml",
-		}, map[string]bool{})
+		}, nil)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "secretFlag")
 	})
@@ -961,7 +961,7 @@ func TestVerifyTemplateInputsEstablished_RejectsTraversalAndSymlink(t *testing.T
 		err := verifyTemplateInputsEstablished(HelmFixSuggestion{
 			ChartPath:    chartDir,
 			TemplateFile: "templates/escape.yaml",
-		}, map[string]bool{})
+		}, nil)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "secretFlag")
 	})

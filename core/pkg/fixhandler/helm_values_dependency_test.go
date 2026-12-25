@@ -3,6 +3,7 @@ package fixhandler
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -427,4 +428,43 @@ spec:
 	assert.Equal(t, map[string]interface{}{
 		"securityContext": map[string]interface{}{"privileged": false},
 	}, readValuesFile(t, out))
+}
+
+// Helm copies the parent's globals over the dependency's, so only the parent's
+// key says what the worker read during the scan.
+func TestWriteHelmValuesFile_DependencyGlobalIsSetByTheParent(t *testing.T) {
+	chart := umbrellaChart(t)
+	writeChartFiles(t, chart, map[string]string{
+		"values.yaml": "global:\n  useA: true\nsecurityContext:\n  privileged: false\nworker:\n  securityContext:\n    privileged: true\n",
+		"charts/worker/templates/worker.yaml": strings.Replace(privilegedDeployment("worker", ""), "{{ .Values.securityContext.privileged }}",
+			"{{ if or .Values.securityContext.privileged .Values.global.useA }}{{ .Values.securityContext.privileged }}{{ else }}true{{ end }}", 1),
+	})
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+
+	worker.HelmValueOptions.Values = []string{"worker.global.useA=true"}
+	requireRefused(t, []HelmFixSuggestion{worker}, ".Values.global.useA")
+
+	worker.HelmValueOptions.Values = []string{"global.useA=true"}
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker}, filepath.Join(t.TempDir(), "values.yaml"), false))
+}
+
+// The override disables api, whose constant helper wins until then, and the
+// worker's helper of the same name takes its place.
+func TestWriteHelmValuesFile_InspectsTheHelperTheOverrideSelects(t *testing.T) {
+	chart := t.TempDir()
+	writeChartFiles(t, chart, map[string]string{
+		"Chart.yaml":  "apiVersion: v2\nname: shop\nversion: 0.1.0\ndependencies:\n  - name: api\n    version: 0.1.0\n    condition: securityContext.privileged\n  - name: worker\n    version: 0.1.0\n",
+		"values.yaml": "securityContext:\n  privileged: true\n",
+		"templates/web.yaml": strings.Replace(privilegedDeployment("web", ""), "{{ .Values.securityContext.privileged }}",
+			`{{ if include "shared.flag" . }}{{ .Values.securityContext.privileged }}{{ else }}true{{ end }}`, 1),
+		"charts/api/Chart.yaml":               "apiVersion: v2\nname: api\nversion: 0.1.0\n",
+		"charts/api/templates/_shared.tpl":    `{{- define "shared.flag" -}}true{{- end -}}`,
+		"charts/worker/Chart.yaml":            workerChartYAML,
+		"charts/worker/templates/_shared.tpl": `{{- define "shared.flag" -}}{{- if not .Values.debug -}}true{{- end -}}{{- end -}}`,
+	})
+	web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
+	requireRefused(t, []HelmFixSuggestion{web}, "indirect lookup or helper call")
+
+	web.HelmValueOptions.Values = []string{"debug=false"}
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{web}, filepath.Join(t.TempDir(), "values.yaml"), false))
 }
