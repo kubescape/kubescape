@@ -72,6 +72,8 @@ type fileFinding struct {
 	RBACSubject bool
 }
 
+type resourceControl struct{ resource, control string }
+
 // scanFindings is what one scan says about the files it read.
 type scanFindings struct {
 	// byFile holds the diagnostics of each file with findings, by path.
@@ -88,6 +90,8 @@ type scanFindings struct {
 	complete bool
 	// These controls have some unknown results. Other results are still usable.
 	missingNamespaceControls []string
+	// A control can pass for one resource while missing context for another.
+	namespacePasses map[resourceControl]bool
 	// reportBytes holds the serialized PostureReport for on-demand quick-fix
 	// planning without touching disk.
 	reportBytes []byte
@@ -113,12 +117,24 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		return out
 	}
 
+	if len(coverage.MissingNamespaceControls) > 0 {
+		out.namespacePasses = make(map[resourceControl]bool)
+	}
 	type manifestKey struct {
 		path          string
 		checkSnapshot bool
 	}
 	files := make(map[manifestKey]*manifest)
 	for resourceID, result := range session.ResourcesResult {
+		// Passing resources produce no diagnostics, but can clear a cached one.
+		if out.namespacePasses != nil {
+			for i := range result.AssociatedControls {
+				ac := &result.AssociatedControls[i]
+				if slices.Contains(out.missingNamespaceControls, ac.GetID()) && cautils.ControlStatus(&session.Report.SummaryDetails, ac).IsPassed() {
+					out.namespacePasses[resourceControl{resourceID, ac.GetID()}] = true
+				}
+			}
+		}
 		if !cautils.ResourceStatus(&session.Report.SummaryDetails, &result).IsFailed() {
 			continue
 		}

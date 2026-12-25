@@ -11,6 +11,8 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.lsp.dev/protocol"
@@ -760,6 +762,28 @@ func TestCanonicalKeyFollowsSymlinks(t *testing.T) {
 	assert.Equal(t, canonicalKey(filepath.Join(target, "p.yaml")), canonicalKey(filepath.Join(link, "p.yaml")))
 }
 
+func TestRefusedSnapshotClearsUnresolvedNamespaceDiagnostics(t *testing.T) {
+	var path string
+	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
+		f := findingsOf(nil, cautils.ScanCoverage{TotalControls: 1})
+		if n == 1 {
+			f.byFile[path] = []protocol.Diagnostic{diag("old")}
+			f.findings[path] = []fileFinding{{ControlID: "C-1", ResourceID: "pod", Diagnostic: diag("old")}}
+		} else {
+			f.missingNamespaceControls = []string{"C-1"}
+			f.refused[canonical(path)] = struct{}{}
+			f.byFile[path] = []protocol.Diagnostic{diag("refused")}
+		}
+		return f, nil
+	})
+	h := newHarness(t, scan, true)
+	path = h.file("pod.yaml")
+	h.save(path)
+	require.Equal(t, []string{"old"}, messages(h.nextPublish()))
+	h.save(path)
+	require.Equal(t, []string{"refused"}, messages(h.nextPublish()))
+}
+
 func TestMissingNamespacePublishesConfirmedFindings(t *testing.T) {
 	var path string
 	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
@@ -798,6 +822,58 @@ func TestMissingNamespacePublishesConfirmedFindings(t *testing.T) {
 	}
 	h.save(path)
 	assert.Empty(t, h.nextPublish().Diagnostics)
+}
+
+func TestMissingNamespaceRetainsOnlyUnresolvedResources(t *testing.T) {
+	for _, dirty := range []bool{false, true} {
+		name := "saved namespace"
+		if dirty {
+			name = "unsaved namespace"
+		}
+		t.Run(name, func(t *testing.T) {
+			// Both Deployments failed C-1. Only A can now be evaluated.
+			// Neither Deployment document changed when the Namespace did.
+			scan := newFakeScan(func(n int, roots []string) (scanFindings, error) {
+				if n == 1 {
+					path := filepath.Join(roots[0], "deployments.yaml")
+					f := findingsOf(nil, cautils.ScanCoverage{TotalControls: 1})
+					for _, id := range []string{"A", "B"} {
+						f.byFile[path] = append(f.byFile[path], diag(id))
+						f.findings[path] = append(f.findings[path], fileFinding{ResourceID: id, ControlID: "C-1", Diagnostic: diag(id)})
+					}
+					return f, nil
+				}
+				session := cautils.NewOPASessionObjMock()
+				for id, status := range map[string]apis.ScanningStatus{"A": apis.StatusPassed, "B": apis.StatusSkipped} {
+					session.ResourcesResult[id] = resourcesresults.Result{
+						ResourceID: id,
+						AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+							{ControlID: "C-1", Status: apis.StatusInfo{InnerStatus: status}},
+						},
+					}
+				}
+				return findingsOf(session, cautils.ScanCoverage{TotalControls: 1, MissingNamespaceControls: []string{"C-1"}}), nil
+			})
+			h := newHarness(t, scan, true)
+			h.c.scanOnChange = true
+			path := h.file("deployments.yaml")
+			ns := h.file("namespace.yaml")
+			h.save(path)
+			require.Len(t, h.nextPublish().Diagnostics, 2)
+			if dirty {
+				require.True(t, h.docs.changeWithText(ns, "kind: Namespace\nmetadata:\n  name: new\n", 2))
+			}
+			for range 2 {
+				if dirty {
+					d, _ := h.docs.get(ns)
+					h.c.changed(d)
+				} else {
+					h.save(ns)
+				}
+				assert.Equal(t, []protocol.Diagnostic{diag("B")}, h.nextPublish().Diagnostics)
+			}
+		})
+	}
 }
 
 func TestCaseDistinctFindingsAreSelectedForDocument(t *testing.T) {

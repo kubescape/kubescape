@@ -480,19 +480,19 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 
 // A missing namespace leaves prior findings for that control unresolved.
 // A fresh result for the same resource and control always takes precedence.
-func (previous cachedFileFindings) unresolvedFor(target docTarget, missing []string, current []fileFinding) []fileFinding {
-	if len(missing) == 0 || previous.target != target {
+func (previous cachedFileFindings) unresolvedFor(target docTarget, scan scanFindings, current []fileFinding) []fileFinding {
+	if len(scan.missingNamespaceControls) == 0 || previous.target != target {
 		return nil
 	}
-	type key struct{ resource, control string }
-	confirmed := make(map[key]bool, len(current))
+	confirmed := make(map[resourceControl]bool, len(current))
 	for _, f := range current {
-		confirmed[key{f.ResourceID, f.ControlID}] = true
+		confirmed[resourceControl{f.ResourceID, f.ControlID}] = true
 	}
 	var keep []fileFinding
 	for _, list := range [][]fileFinding{previous.findings, previous.unresolved} {
 		for _, f := range list {
-			if slices.Contains(missing, f.ControlID) && !confirmed[key{f.ResourceID, f.ControlID}] {
+			key := resourceControl{f.ResourceID, f.ControlID}
+			if slices.Contains(scan.missingNamespaceControls, f.ControlID) && !confirmed[key] && !scan.namespacePasses[key] {
 				keep = append(keep, f)
 			}
 		}
@@ -589,7 +589,7 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 		// A refused snapshot invalidates the old locations, even if a
 		// control also lacks namespace context.
 		if !snapshotRefused {
-			unresolved = c.cachedFindings[pathKey(d.path)].unresolvedFor(exp, findings.missingNamespaceControls, richFindings)
+			unresolved = c.cachedFindings[pathKey(d.path)].unresolvedFor(exp, findings, richFindings)
 		}
 		if len(unresolved) > 0 {
 			for _, f := range unresolved {

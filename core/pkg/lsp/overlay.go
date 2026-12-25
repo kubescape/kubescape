@@ -130,15 +130,12 @@ func scanWithDirtyOverlay(
 		return p
 	}
 
-	remapped := scanFindings{
-		byFile:      make(map[string][]protocol.Diagnostic, len(findings.byFile)),
-		findings:    make(map[string][]fileFinding, len(findings.findings)),
-		unreliable:  make(map[string]struct{}, len(findings.unreliable)),
-		refused:     make(map[string]struct{}, len(findings.refused)),
-		complete:    findings.complete,
-		reportBytes: findings.reportBytes,
-		reportErr:   findings.reportErr,
-	}
+	// Only file paths change. Keep all scan-wide and resource-level metadata.
+	remapped := findings
+	remapped.byFile = make(map[string][]protocol.Diagnostic, len(findings.byFile))
+	remapped.findings = make(map[string][]fileFinding, len(findings.findings))
+	remapped.unreliable = make(map[string]struct{}, len(findings.unreliable))
+	remapped.refused = make(map[string]struct{}, len(findings.refused))
 	for p, ds := range findings.byFile {
 		rp := remapPath(p)
 		remapped.byFile[rp] = append(remapped.byFile[rp], ds...)
