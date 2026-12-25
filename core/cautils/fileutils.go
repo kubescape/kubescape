@@ -544,30 +544,38 @@ func resolveOnDisk(path string) (string, error) {
 	return onDisk, nil
 }
 
+// leadsOutOfAny reports whether path leads out of one of roots.
+//
+// Where path leads is what resolveOnDisk returns for it: the file its links
+// lead to or, when they lead to no file, the last place on disk on the way to
+// where that file would be. Path leads out when that place is outside a root,
+// so a file outside the roots changes nothing by being there or not. Links
+// that never end lead nowhere and nothing is read through them: they are no
+// escape.
+func leadsOutOfAny(roots []string, path string) bool {
+	if isPathContainedInAll(roots, path) {
+		return false
+	}
+	onDisk, err := resolveOnDisk(path)
+	if err != nil {
+		return !errors.Is(err, syscall.ELOOP)
+	}
+	return !isPathContainedInAll(roots, onDisk)
+}
+
 // helmChartFileEscapes reports whether dir has a Chart.yaml that leads out of
 // one of roots. Such a file must not be read, so it is not known whether dir
-// is a chart: it is taken for one that cannot be rendered.
-//
-// One rule decides it. Where the Chart.yaml leads is what resolveOnDisk
-// returns for it: the file its links lead to or, when they lead to no file,
-// the last place on disk on the way to where that file would be. The
-// Chart.yaml leads out when that place is outside a root, so a file outside
-// the roots changes nothing by being there or not. Links that never end lead
-// nowhere and nothing is read through them: they are no escape, and the
-// Chart.yaml fails to be inspected as it does without roots.
+// is a chart: it is taken for one that cannot be rendered. A Chart.yaml whose
+// links never end fails to be inspected as it does without roots.
 func helmChartFileEscapes(roots []string, dir string) bool {
 	if len(roots) == 0 {
 		return false
 	}
 	chartFile := filepath.Join(dir, "Chart.yaml")
-	if _, err := os.Lstat(chartFile); err != nil || isPathContainedInAll(roots, chartFile) {
+	if _, err := os.Lstat(chartFile); err != nil {
 		return false
 	}
-	onDisk, err := resolveOnDisk(chartFile)
-	if err != nil {
-		return !errors.Is(err, syscall.ELOOP)
-	}
-	return !isPathContainedInAll(roots, onDisk)
+	return leadsOutOfAny(roots, chartFile)
 }
 
 // logHelmKubeVersion says which Kubernetes version chart is rendered for when --kube-version is
@@ -1026,6 +1034,8 @@ func LoadResourcesFromKustomizeDirectories(ctx context.Context, basePath string)
 
 // walkTreeContained recursively traverses rootDir, following symlinked directories that remain
 // within workspaceDir and checking every regular file and symlink target against workspaceDir.
+// A symlink that leads to no file, and would not lead out, is passed over: nothing can be read
+// through it, and whether it matters is for the renderer to say, which may ignore it.
 // It tracks resolved directories to prevent infinite loops from symlink cycles.
 func walkTreeContained(workspaceDir, rootDir, entityName, input string) error {
 	visitedDirs := make(map[string]bool)
@@ -1048,13 +1058,16 @@ func walkTreeContained(workspaceDir, rootDir, entityName, input string) error {
 
 		for _, entry := range entries {
 			entryPath := filepath.Join(currentDir, entry.Name())
-			if !pathcontainment.IsPathContained(workspaceDir, entryPath) {
+			if leadsOutOfAny([]string{workspaceDir}, entryPath) {
 				return fmt.Errorf("%w: %s %q references file %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, entityName, input, entryPath)
 			}
 
 			isDir := entry.IsDir()
 			if entry.Type()&os.ModeSymlink != 0 {
 				fi, err := os.Stat(entryPath)
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+					continue
+				}
 				if err != nil {
 					return fmt.Errorf("%w: %s %q has unresolvable symlink %q: %v", pathcontainment.ErrPathEscapesWorkspace, entityName, input, entryPath, err)
 				}
@@ -1557,16 +1570,6 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 // LoadResourcesFromFilesFiltered records the bytes used to assign workload indices
 // as digests before releasing the file mappings.
 func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
-	return digests.LoadResourcesFromFilesInClone(ctx, input, rootPath, "", renderedCharts, filter, workspaceOpt...)
-}
-
-// LoadResourcesFromFilesInClone behaves like LoadResourcesFromFilesFiltered for
-// the files of a repository cloned to cloneDir. A template of a chart that was
-// not rendered is no manifest, and the Chart.yaml that makes a directory a
-// chart is held to the clone as well as to the workspace, as
-// LoadResourcesFromHelmChartsInClone holds it. With an empty cloneDir it is
-// LoadResourcesFromFilesFiltered.
-func (digests ManifestDigests) LoadResourcesFromFilesInClone(ctx context.Context, input, rootPath, cloneDir string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
 	// Kustomize renders these manifests. Walk the directory to report discovery errors.
 	if isKustomizeDirectory(input) {
 		files, errs := listFiles(input, filter)
@@ -1634,10 +1637,8 @@ func (digests ManifestDigests) LoadResourcesFromFilesInClone(ctx context.Context
 	// as excludeHelmTemplateFiles does. A template named as the input is still scanned.
 	if !isFile(input) {
 		var chartRoots []string
-		for _, root := range []string{workspaceDir, cloneDir} {
-			if root != "" && !slices.Contains(chartRoots, root) {
-				chartRoots = append(chartRoots, root)
-			}
+		if workspaceDir != "" {
+			chartRoots = []string{workspaceDir}
 		}
 		isUnrendered := func(path string) bool { return isUnrenderedHelmTemplate(path, chartRoots...) }
 		manifestFiles := files[:0]

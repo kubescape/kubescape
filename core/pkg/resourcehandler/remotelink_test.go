@@ -204,17 +204,28 @@ func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 		require.NoError(t, os.Symlink("../../../outside.tf", filepath.Join(dir, "deploy", "module", "outside.tf")))
 	})
 
-	for _, link := range []string{
-		"https://github.com/kubescape/kubescape/tree/main/deploy",
-		"https://github.com/kubescape/kubescape",
+	const (
+		folder = "https://github.com/kubescape/kubescape/tree/main/deploy"
+		root   = "https://github.com/kubescape/kubescape"
+	)
+	for _, tt := range []struct {
+		name, link string
+		workspace  []string
+	}{
+		{name: "folder", link: folder},
+		{name: "root", link: root},
+		// The workspace holds the clone and the files next to it.
+		{name: "folder in a workspace", link: folder, workspace: []string{outside}},
+		{name: "root in a workspace", link: root, workspace: []string{outside}},
 	} {
-		t.Run(link, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
+			link := tt.link
 			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
 			t.Cleanup(scanInfo.Cleanup)
 			require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
 			require.FileExists(t, filepath.Join(cautils.GetClonedPath(link), "deploy", "outside.yaml"), "the symlink must lead to the file")
 
-			sources, workloads, skipped, err := getResourcesFromPath(context.Background(), link, cautils.HelmValueOptions{}, nil)
+			sources, workloads, skipped, err := getResourcesFromPath(context.Background(), link, cautils.HelmValueOptions{}, nil, tt.workspace...)
 			require.NoError(t, err)
 			names := map[string]bool{}
 			for _, workload := range workloads {

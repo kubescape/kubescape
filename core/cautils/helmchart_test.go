@@ -726,6 +726,45 @@ func TestLoadResourcesFromHelmChartsInClone(t *testing.T) {
 		assert.Empty(t, rendered)
 	})
 
+	t.Run("link to no file", func(t *testing.T) {
+		// Nothing can be read through it. Out of the clone, it still rejects
+		// the chart. In the clone, it is left to Helm, which does not look
+		// into a directory the .helmignore names and fails on other links.
+		for name, tt := range map[string]struct {
+			target  string
+			ignored bool
+			wantErr error
+		}{
+			"inside ignored":       {target: filepath.Join("..", "missing.txt"), ignored: true},
+			"inside below a file":  {target: filepath.Join("..", "Chart.yaml", "missing.txt"), ignored: true},
+			"itself ignored":       {target: "alias", ignored: true},
+			"inside not ignored":   {target: filepath.Join("..", "missing.txt"), wantErr: ErrHelmLoadFailed},
+			"in the workspace":     {target: filepath.Join(workspace, "missing.txt"), ignored: true, wantErr: pathcontainment.ErrPathEscapesWorkspace},
+			"out of the workspace": {target: filepath.Join(filepath.Dir(workspace), "missing.txt"), ignored: true, wantErr: pathcontainment.ErrPathEscapesWorkspace},
+		} {
+			chartDir := newChart(t, filepath.Join("broken", strings.ReplaceAll(name, " ", "-")))
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: broken\nversion: 0.1.0\n"), 0o600))
+			require.NoError(t, os.Mkdir(filepath.Join(chartDir, "fixtures"), 0o750))
+			if tt.ignored {
+				require.NoError(t, os.WriteFile(filepath.Join(chartDir, ".helmignore"), []byte("fixtures/\n"), 0o600))
+			}
+			if err := os.Symlink(tt.target, filepath.Join(chartDir, "fixtures", "alias")); err != nil {
+				t.Skipf("skipping symlink test: %v", err)
+			}
+			valOpts := HelmValueOptions{ValueFiles: []string{insideValues}}
+			for _, workspaceOpt := range [][]string{nil, {workspace}} {
+				workloads, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil, workspaceOpt...)
+				if tt.wantErr != nil {
+					assert.ErrorIs(t, err, tt.wantErr, "%s, workspace %v", name, workspaceOpt)
+					continue
+				}
+				if assert.NoError(t, err, "%s, workspace %v", name, workspaceOpt) {
+					assert.Equal(t, "inside", configMapName(t, workloads), name)
+				}
+			}
+		}
+	})
+
 	t.Run("packaged dependency is rendered", func(t *testing.T) {
 		chartDir := newChart(t, "parent")
 		require.NoError(t, os.Mkdir(filepath.Join(chartDir, "charts"), 0o750))

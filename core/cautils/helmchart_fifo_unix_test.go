@@ -172,7 +172,12 @@ func TestLoadResources_FIFOChartFileOutsideRootsIsNotOpened(t *testing.T) {
 					done <- fmt.Errorf("chart in a broader scan: rendered %v, error %v", rendered, err)
 					return
 				}
-				workloads, skips, err := ManifestDigests(nil).LoadResourcesFromFilesInClone(context.TODO(), scanDir, scanDir, tt.cloneDir, nil, nil, tt.workspace...)
+				// The files of a clone are loaded with the clone as their workspace.
+				filesDir := workspace
+				if tt.cloneDir != "" {
+					filesDir = tt.cloneDir
+				}
+				workloads, skips, err := LoadResourcesFromFilesFiltered(context.TODO(), scanDir, scanDir, nil, nil, filesDir)
 				if err != nil || len(workloads) != 0 || len(skips) != 1 || skips[0].Path != template || skips[0].Reason != unrenderedHelmTemplateReason {
 					done <- fmt.Errorf("template of the chart: workloads %v, skips %v, error %v", workloads, skips, err)
 					return

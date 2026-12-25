@@ -797,9 +797,11 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	}
 
 	// The files of a cloned repository are untrusted. A manifest or Terraform
-	// file that is a symlink out of the clone is skipped.
+	// file that is a symlink out of the clone is skipped, also when it leads
+	// to a file in the workspace. A clone that is not in the workspace is held
+	// to the workspace, which leaves out all its files.
 	filesDir := workspaceDir
-	if filesDir == "" {
+	if clonedRepo != "" && (workspaceDir == "" || pathcontainment.IsPathContained(workspaceDir, clonedRepo)) {
 		filesDir = clonedRepo
 	}
 
@@ -854,7 +856,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// generic Helm renderer left them alone. CRDs are filtered separately according
 	// to includeCRDs, so an omitted CRD remains available to the raw-file pass.
 	coveredChartDirectories := append(append([]string{}, renderedCharts...), ownedHelmCharts...)
-	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesInClone(ctx, path, repoRoot, clonedRepo, coveredChartDirectories, pathFilter, filesDir)
+	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
 	allSkips = append(allSkips, fileSkips...)
 	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
