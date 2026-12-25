@@ -2363,7 +2363,7 @@ func TestRedact_KeytoolReferenceOptions(t *testing.T) {
 					wantQuoted[i] = w
 				}
 			}
-			assert.Equal(t, strings.Join(wantQuoted, " "), redactShell(strings.Join(quoted, " ")))
+			assert.Equal(t, strings.Join(wantQuoted, " "), redactShellAt(strings.Join(quoted, " "), 0))
 			argv := slices.Clone(tc.in)
 			redactCommandLine(argv)
 			assert.Equal(t, want, argv)
