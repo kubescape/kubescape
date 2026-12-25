@@ -1309,6 +1309,119 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 		assert.Empty(t, reports[1].Vulnerabilities)
 	})
 
+	t.Run("metadata error preserves later scan evidence and reports incomplete findings", func(t *testing.T) {
+		var cursors []string
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
+			if query == gitLabActiveVulnerabilityQuery {
+				return []byte(activeEmpty), nil
+			}
+			require.Equal(t, gitLabFallbackVulnerabilityQuery, query)
+			after, _ := variables["after"].(string)
+			cursors = append(cursors, after)
+			switch after {
+			case "":
+				return []byte(`{
+					"errors":[{"message":"title unavailable","path":["project","vulnerabilities","nodes",0,"title"]}],
+					"data":{"project":{"vulnerabilities":{
+						"pageInfo":{"hasNextPage":true,"endCursor":"page-2"},
+						"nodes":[{"id":"vuln-1","state":"RESOLVED","title":null,"location":{"image":"registry.gitlab.com/example/app:v1"}}]
+					}}}
+				}`), nil
+			case "page-2":
+				return []byte(`{"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":false},
+					"nodes":[{"id":"vuln-2","state":"DISMISSED","location":{"image":"registry.gitlab.com/example/app:v2"}}]
+				}}}}`), nil
+			default:
+				return nil, fmt.Errorf("unexpected cursor %q", after)
+			}
+		}}
+
+		reports, err := adaptor.GetImagesVulnerabilities(t.Context(), images)
+		require.ErrorContains(t, err, "title unavailable")
+		assert.Equal(t, []string{"", "page-2"}, cursors)
+		require.Len(t, reports, 2)
+		for _, report := range reports {
+			assert.Equal(t, ScanStatusScanned, report.Status, report.ImageID.Tag)
+			assert.Empty(t, report.Vulnerabilities)
+		}
+	})
+
+	t.Run("repeated IDs recover missing images and titles before stopping pagination", func(t *testing.T) {
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
+			if query == gitLabActiveVulnerabilityQuery {
+				return []byte(activeEmpty), nil
+			}
+			after, _ := variables["after"].(string)
+			switch after {
+			case "":
+				return []byte(`{
+					"errors":[{"message":"title unavailable","path":["project","vulnerabilities","nodes",1,"title"]}],
+					"data":{"project":{"vulnerabilities":{
+						"pageInfo":{"hasNextPage":true,"endCursor":"page-2"},
+						"nodes":[
+							{"id":"vuln-1","state":"RESOLVED","location":null},
+							{"id":"vuln-2","state":"DETECTED","title":null,"location":{"image":"registry.gitlab.com/example/app:v3"}}
+						]
+					}}}
+				}`), nil
+			case "page-2":
+				return []byte(`{"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":true,"endCursor":"page-3"},
+					"nodes":[
+						{"id":"vuln-1","state":"RESOLVED","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","severity":"HIGH","location":{"image":"registry.gitlab.com/example/app:v2"}}
+					]
+				}}}}`), nil
+			default:
+				t.Errorf("unexpected cursor %q", after)
+				return []byte(fallbackEmpty), nil
+			}
+		}}
+
+		// The second ID has a different image on each page. Only the later
+		// image has a finding, but both images have evidence of a scan.
+		allImages := append(images, ContainerImageIdentifier{Repository: "example/app", Tag: "v3"})
+		reports, err := adaptor.GetImagesVulnerabilities(t.Context(), allImages)
+		require.ErrorContains(t, err, "title unavailable")
+		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
+		require.Len(t, reports, 3)
+		assert.Equal(t, ScanStatusScanned, reports[0].Status)
+		assert.Empty(t, reports[0].Vulnerabilities)
+		assert.Equal(t, ScanStatusScanned, reports[1].Status)
+		require.Len(t, reports[1].Vulnerabilities, 1)
+		assert.Equal(t, "TEST-2", reports[1].Vulnerabilities[0].ID)
+		assert.Equal(t, ScanStatusScanned, reports[2].Status)
+		assert.Empty(t, reports[2].Vulnerabilities)
+	})
+
+	t.Run("a pageInfo error stops the fallback even alongside a metadata error", func(t *testing.T) {
+		adaptor := NewGitlabAdaptor()
+		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
+			if query == gitLabActiveVulnerabilityQuery {
+				return []byte(activeEmpty), nil
+			}
+			require.NotContains(t, variables, "after")
+			return []byte(`{
+				"errors":[
+					{"message":"description unavailable","path":["project","vulnerabilities","nodes",0,"description"]},
+					{"message":"bad cursor","path":["project","vulnerabilities","pageInfo","endCursor"]}
+				],
+				"data":{"project":{"vulnerabilities":{
+					"pageInfo":{"hasNextPage":true,"endCursor":"unsafe"},
+					"nodes":[{"id":"vuln-1","state":"RESOLVED","location":{"image":"registry.gitlab.com/example/app:v1"}}]
+				}}}
+			}`), nil
+		}}
+
+		reports, err := adaptor.GetImagesVulnerabilities(t.Context(), images[:1])
+		require.ErrorContains(t, err, "description unavailable")
+		require.Len(t, reports, 1)
+		assert.Equal(t, ScanStatusScanned, reports[0].Status)
+	})
+
 	t.Run("partial union response keeps evidence and signals error", func(t *testing.T) {
 		var calls []string
 		adaptor := NewGitlabAdaptor()
@@ -1374,7 +1487,8 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 					"pageInfo":{"hasNextPage":true,"endCursor":"page-3"},
 					"nodes":[
 						{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}},
-						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}}
+						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v2"}}
 					]
 				}}}}`), nil
 			default:
@@ -1382,18 +1496,21 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 			}
 		}}
 
-		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images)
 		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
 		require.ErrorContains(t, err, "unstable")
 		assert.Equal(t, []string{"active", "fallback:", "fallback:page-2"}, calls)
-		require.Len(t, reports, 1)
+		require.Len(t, reports, 2)
+		assert.Equal(t, ScanStatusScanned, reports[1].Status)
+		require.Len(t, reports[1].Vulnerabilities, 1)
+		assert.Equal(t, "TEST-1", reports[1].Vulnerabilities[0].ID)
 		assert.Equal(t, ScanStatusScanned, reports[0].Status)
 		require.Len(t, reports[0].Vulnerabilities, 2)
 		assert.Equal(t, "TEST-1", reports[0].Vulnerabilities[0].ID)
 		assert.Equal(t, "TEST-2", reports[0].Vulnerabilities[1].ID)
 	})
 
-	t.Run("duplicate vulnerability id across active pages signals unstable result", func(t *testing.T) {
+	t.Run("duplicate active IDs retain one titled finding per matching image", func(t *testing.T) {
 		var calls []string
 		adaptor := NewGitlabAdaptor()
 		adaptor.client = &scriptedGitLabLookup{lookup: func(query string, variables map[string]interface{}) ([]byte, error) {
@@ -1406,14 +1523,20 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 			case "":
 				return []byte(`{"data":{"project":{"vulnerabilities":{
 					"pageInfo":{"hasNextPage":true,"endCursor":"page-2"},
-					"nodes":[{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}}]
+					"nodes":[
+						{"id":"vuln-1","title":"  ","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-2","title":null,"location":{"image":"registry.gitlab.com/example/app:v2"}},
+						{"id":"vuln-3","title":"TEST-3","location":{"image":"registry.gitlab.com/example/app:v2"}}
+					]
 				}}}}`), nil
 			case "page-2":
 				return []byte(`{"data":{"project":{"vulnerabilities":{
 					"pageInfo":{"hasNextPage":true,"endCursor":"page-3"},
 					"nodes":[
 						{"id":"vuln-1","state":"DETECTED","title":"TEST-1","location":{"image":"registry.gitlab.com/example/app:v1"}},
-						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}}
+						{"id":"vuln-2","state":"DETECTED","title":"TEST-2","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-3","title":"TEST-3","location":{"image":"registry.gitlab.com/example/app:v1"}},
+						{"id":"vuln-3","title":"TEST-3","location":{"image":"example/app:v2"}}
 					]
 				}}}}`), nil
 			default:
@@ -1421,13 +1544,17 @@ func TestGitlabAdaptor_GetImagesVulnerabilities_UnionFallbackConsistency(t *test
 			}
 		}}
 
-		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images[:1])
+		reports, err := adaptor.GetImagesVulnerabilities(context.Background(), images)
 		require.ErrorContains(t, err, `duplicate vulnerability id "vuln-1"`)
 		assert.Equal(t, []string{"active:", "active:page-2"}, calls)
-		require.Len(t, reports, 1)
-		require.Len(t, reports[0].Vulnerabilities, 2)
+		require.Len(t, reports, 2)
+		assert.Equal(t, ScanStatusScanned, reports[1].Status)
+		require.Len(t, reports[1].Vulnerabilities, 1)
+		assert.Equal(t, "TEST-3", reports[1].Vulnerabilities[0].ID)
+		require.Len(t, reports[0].Vulnerabilities, 3)
 		assert.Equal(t, "TEST-1", reports[0].Vulnerabilities[0].ID)
 		assert.Equal(t, "TEST-2", reports[0].Vulnerabilities[1].ID)
+		assert.Equal(t, "TEST-3", reports[0].Vulnerabilities[2].ID)
 	})
 
 	t.Run("duplicate vulnerability id on partial error page keeps unique findings", func(t *testing.T) {
