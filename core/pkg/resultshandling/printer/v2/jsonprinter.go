@@ -77,8 +77,8 @@ func reportedAzureIDs(session *cautils.OPASessionObj, ids map[string]string) map
 			selected[id] = value
 		}
 	}
-	for id, result := range session.ResourcesResult {
-		include(id)
+	for _, result := range session.ResourcesResult {
+		include(result.ResourceID)
 		for _, control := range result.AssociatedControls {
 			for _, rule := range control.ResourceAssociatedRules {
 				for _, id := range rule.RelatedResourcesIDs {
