@@ -503,6 +503,148 @@ func TestRedactArg_InlineJSON(t *testing.T) {
 	}
 }
 
+func TestRedactArg_URLParameters(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"jdbc:mysql://db:3306/app?user=app&password=" + fake, "jdbc:mysql://db:3306/app?user=app&password=XXXXXX"},
+		{"jdbc:postgresql://db/app?password=" + fake + "&sslmode=require", "jdbc:postgresql://db/app?password=XXXXXX&sslmode=require"},
+		{"jdbc:sqlserver://db:1433;databaseName=app;user=sa;password=" + fake, "jdbc:sqlserver://db:1433;databaseName=app;user=sa;password=XXXXXX"},
+		// SQL Server JDBC values in braces may hold ; and use }} for a }.
+		{"jdbc:sqlserver://db;password={alpha;bravo}", "jdbc:sqlserver://db;password=XXXXXX"},
+		{"jdbc:sqlserver://db;password={alpha;bravo};user=sa", "jdbc:sqlserver://db;password=XXXXXX;user=sa"},
+		{"jdbc:sqlserver://db;password={al}}pha;bravo}}};user=sa", "jdbc:sqlserver://db;password=XXXXXX;user=sa"},
+		{"jdbc:sqlserver://db;password={alpha;bravo", "jdbc:sqlserver://db;password=XXXXXX"},
+		{"jdbc:sqlserver://db;applicationName={my;app};user=sa", "jdbc:sqlserver://db;applicationName={my;app};user=sa"},
+		// Parameter names with brackets are checked too.
+		{"https://x/?token[]=" + fake + "&a=1", "https://x/?token[]=XXXXXX&a=1"},
+		{"https://x/?auth[password]=" + fake, "https://x/?auth[password]=XXXXXX"},
+		{"--jdbc-url=jdbc:mysql://db/app?password=" + fake, "--jdbc-url=jdbc:mysql://db/app?password=XXXXXX"},
+		{"https://api.example.com/v1/x?access_token=" + fake + "#top", "https://api.example.com/v1/x?access_token=XXXXXX#top"},
+		{"https://api.example.com/v1/x?api_key=" + fake, "https://api.example.com/v1/x?api_key=XXXXXX"},
+		{"mongodb://db/app?authSource=admin&tlsCertificateKeyFilePassword=" + fake, "mongodb://db/app?authSource=admin&tlsCertificateKeyFilePassword=XXXXXX"},
+		{"sh -c 'curl \"https://x/hook?token=" + fake + "\" && echo ok'", "sh -c 'curl \"https://x/hook?token=XXXXXX\" && echo ok'"},
+		// Parameters that are not secrets, or name a file, stay as they are.
+		{"postgres://db/app?sslmode=require&connect_timeout=10", "postgres://db/app?sslmode=require&connect_timeout=10"},
+		{"https://x/?token_file=/var/run/token&use_token=true", "https://x/?token_file=/var/run/token&use_token=true"},
+		// A password-named value is masked even when it reads true or false.
+		{"https://x/?password=true", "https://x/?password=XXXXXX"},
+		// A percent-encoded name is checked as the server decodes it.
+		{"https://x/?%74oken=" + fake, "https://x/?%74oken=XXXXXX"},
+		{"https://x/?access%5Ftoken=" + fake + "&a=1", "https://x/?access%5Ftoken=XXXXXX&a=1"},
+		// Braces are only special in SQL Server JDBC URLs; elsewhere & still
+		// ends a value, so the token after a { is masked on its own.
+		{"https://x/?filter={&token=" + fake, "https://x/?filter={&token=XXXXXX"},
+		{"https://x/?filter={a;b}&token=" + fake, "https://x/?filter={a;b}&token=XXXXXX"},
+		{"jdbc:mysql://db/app?q={&password=" + fake, "jdbc:mysql://db/app?q={&password=XXXXXX"},
+		{"--url=JDBC:SQLSERVER://db;Password={alpha;bravo};user=sa", "--url=JDBC:SQLSERVER://db;Password=XXXXXX;user=sa"},
+		// A braced SQL Server value may hold a newline as well as ;.
+		{"jdbc:sqlserver://db;password={alpha;\nbravo};user=sa", "jdbc:sqlserver://db;password=XXXXXX;user=sa"},
+		{"jdbc:sqlserver://db\n;password={alpha;\nbravo}", "jdbc:sqlserver://db\n;password=XXXXXX"},
+		// Only the URL's own scheme selects the SQL Server rules, not
+		// jdbc:sqlserver: text in the query of another URL.
+		{"https://x/?token=" + fake + "&driver=jdbc:sqlserver://db", "https://x/?token=XXXXXX&driver=jdbc:sqlserver://db"},
+		{"https://x/?driver=jdbc:sqlserver://db;password={alpha;bravo}&a=1", "https://x/?driver=jdbc:sqlserver://db;password=XXXXXX&a=1"},
+		{"jdbc:sqlserver://db;applicationName={a;password=" + fake, "jdbc:sqlserver://db;applicationName={a;password=XXXXXX"},
+		// A substitution in a secret value is masked with it.
+		{"https://x/?token=$(" + fake + ")", "https://x/?token=XXXXXX"},
+		{"https://x/?token=`" + fake + "`&a=1", "https://x/?token=XXXXXX&a=1"},
+		{"https://x/?token=$(printf a)" + fake, "https://x/?token=XXXXXX"},
+		{"https://x/?token=" + fake + "$(printf a)" + fake + "&a=1", "https://x/?token=XXXXXX&a=1"},
+		{"https://x/?a=$(b&token=" + fake, "https://x/?a=$(b&token=XXXXXX"},
+		// A name is read whole, with any / or ? in it.
+		{"https://x/?token/foo=" + fake + "&sslmode=require", "https://x/?token/foo=XXXXXX&sslmode=require"},
+		{"https://x/?token?a=" + fake, "https://x/?token?a=XXXXXX"},
+		{"https://x/a;v=1?token=" + fake, "https://x/a;v=1?token=XXXXXX"},
+		// A kept value may be a URL itself, and a fragment holds parameters.
+		{"https://x/?next=https://y/?token=" + fake, "https://x/?next=https://y/?token=XXXXXX"},
+		{"https://x/#access_token=" + fake + "&a=1", "https://x/#access_token=XXXXXX&a=1"},
+		// In JSON a value ends with its string.
+		{`{"url":"https://x/?token=fake","label":"ok"}`, `{"url":"https://x/?token=XXXXXX","label":"ok"}`},
+		{`{"url": "https://x/?a=1&token=fake", "label": "all ok"}`, `{"url": "https://x/?a=1&token=XXXXXX", "label": "all ok"}`},
+		{`{"url":"https://x/?a=1\u0026token=fa\"ke","n":[1,"ok"]}`, `{"url":"https://x/?a=1&token=XXXXXX","n":[1,"ok"]}`},
+		{`["https://x/?token=fake","ok"]`, `["https://x/?token=XXXXXX","ok"]`},
+		{`--data={"url":"https://x/?token=fake","label":"ok"}`, `--data={"url":"https://x/?token=XXXXXX","label":"ok"}`},
+		{"https://x/?driver=jdbc:sqlserver://db;password={a&token=" + fake, "https://x/?driver=jdbc:sqlserver://db;password=XXXXXX&token=XXXXXX"},
+		{"https://x/?password=", "https://x/?password="},
+		// Outside a URL, a ?key=value is left to the other rules.
+		{"echo a?password=b", "echo a?password=b"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+func TestRedactCommandLine_URLParameters(t *testing.T) {
+	tests := []struct {
+		name     string
+		in, want []string
+	}{
+		{"datasource flag",
+			[]string{"java", "-jar", "app.jar", "--spring.datasource.url", "jdbc:mysql://db/app?user=u&password=" + fake},
+			[]string{"java", "-jar", "app.jar", "--spring.datasource.url", "jdbc:mysql://db/app?user=u&password=XXXXXX"}},
+		// In a script, a value ends at a shell operator, so the command after
+		// it is still seen and its own credential masked.
+		{"pipeline after the URL",
+			[]string{"sh", "-c", "curl https://x/?token=" + fake + "|mysql -p" + fake},
+			[]string{"sh", "-c", "curl https://x/?token=XXXXXX|mysql -pXXXXXX"}},
+		{"list after the URL",
+			[]string{"sh", "-c", "curl https://x/?token=" + fake + ";mysql -p" + fake},
+			[]string{"sh", "-c", "curl https://x/?token=XXXXXX;mysql -pXXXXXX"}},
+		{"quoted URL in a pipeline",
+			[]string{"sh", "-c", "curl 'https://x/?a=1&token=" + fake + "' | mysql -p" + fake},
+			[]string{"sh", "-c", "curl 'https://x/?a=1&token=XXXXXX' | mysql -pXXXXXX"}},
+		// In argv, quotes are part of the value, not shell quoting.
+		{"literal apostrophe in the value",
+			[]string{"curl", "https://x/?token=" + fake + "'def"},
+			[]string{"curl", "https://x/?token=XXXXXX"}},
+		{"value wrapped in literal apostrophes",
+			[]string{"curl", "https://x/?token='" + fake + "'"},
+			[]string{"curl", "https://x/?token=XXXXXX"}},
+		// The URL pass keeps the closing delimiter of a substitution.
+		{"URL inside a command substitution",
+			[]string{"sh", "-c", "echo $(curl https://x/?token=" + fake + ")"},
+			[]string{"sh", "-c", "echo $(curl https://x/?token=XXXXXX)"}},
+		{"URL inside a backtick substitution",
+			[]string{"sh", "-c", "echo `curl https://x/?token=" + fake + "`"},
+			[]string{"sh", "-c", "echo `curl https://x/?token=XXXXXX`"}},
+		{"substitutions in SQL Server values",
+			[]string{"sh", "-c", `java "jdbc:sqlserver://db;password={$(printf fake)};applicationName=$(printf app)"`},
+			[]string{"sh", "-c", `java "jdbc:sqlserver://db;password=XXXXXX;applicationName=$(printf app)"`}},
+		{"substitution in a secret value",
+			[]string{"sh", "-c", `curl "https://x/?token=$(printf a)fake&b=$(printf b)" | mysql -pfake`},
+			[]string{"sh", "-c", `curl "https://x/?token=XXXXXX&b=$(printf b)" | mysql -pXXXXXX`}},
+		{"literal substitution syntax in argv",
+			[]string{"curl", "https://x/?token=$(fake)"},
+			[]string{"curl", "https://x/?token=XXXXXX"}},
+		{"JSON in argv",
+			[]string{"curl", "-d", `{"url":"https://x/?token=fake","label":"ok"}`, "http://h"},
+			[]string{"curl", "-d", `{"url":"https://x/?token=XXXXXX","label":"ok"}`, "http://h"}},
+		{"quoted JSON in a script",
+			[]string{"sh", "-c", `curl -d '{"url":"https://x/?a=1&token=fake","label":"all ok"}' http://h`},
+			[]string{"sh", "-c", `curl -d '{"url":"https://x/?a=1&token=XXXXXX","label":"all ok"}' http://h`}},
+		{"JSON in a heredoc",
+			[]string{"sh", "-c", "cat <<EOF\n{\"url\":\"https://x/?token=fake\",\"label\":\"ok\"}\nEOF"},
+			[]string{"sh", "-c", "cat <<EOF\n{\"url\":\"https://x/?token=XXXXXX\",\"label\":\"ok\"}\nEOF"}},
+		{"substitution as a URL value",
+			[]string{"sh", "-c", "curl \"https://x/?a=$(cat /a)&password=" + fake + "\""},
+			[]string{"sh", "-c", "curl \"https://x/?a=$(cat /a)&password=XXXXXX\""}},
+		{"command substitution next to a URL",
+			[]string{"sh", "-c", "curl https://x/?token=" + fake + " $(mysql -p" + fake + ")"},
+			[]string{"sh", "-c", "curl https://x/?token=XXXXXX $(mysql -pXXXXXX)"}},
+		{"literal quote after another parameter",
+			[]string{"curl", "https://x/?a=1&token=" + fake + "\"x"},
+			[]string{"curl", "https://x/?a=1&token=XXXXXX"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+}
+
 func TestRedactCommandLine_CommonCredentialForms(t *testing.T) {
 	mysql := []string{"mysql", "-uroot", "-p" + fake, "app"}
 	redis := []string{"/usr/local/bin/redis-cli", "-a", fake, "ping"}
