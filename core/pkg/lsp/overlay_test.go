@@ -84,8 +84,9 @@ func TestScanOnChange_DirtyOverlayScansUnsavedEditsWithoutTouchingDisk(t *testin
 }
 
 func TestScanWithDirtyOverlay_StagesUnsavedFileUnderRoot(t *testing.T) {
-	root := t.TempDir()
-	unsavedPath := filepath.Join(root, "nested", "new-pod.yaml")
+	root := filepath.Join(t.TempDir(), "MixedCaseRoot")
+	require.NoError(t, os.Mkdir(root, 0o700))
+	unsavedPath := filepath.Join(root, "Nested", "New-Pod.yaml")
 	unsavedText := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: unsaved\n"
 
 	var scannedContent string
@@ -93,7 +94,7 @@ func TestScanWithDirtyOverlay_StagesUnsavedFileUnderRoot(t *testing.T) {
 		context.Background(),
 		func(_ context.Context, paths []string) (scanFindings, error) {
 			require.Len(t, paths, 1)
-			staged := filepath.Join(paths[0], "nested", "new-pod.yaml")
+			staged := filepath.Join(paths[0], "Nested", "New-Pod.yaml")
 			data, readErr := os.ReadFile(staged)
 			if readErr != nil {
 				return scanFindings{}, readErr
@@ -121,8 +122,8 @@ func TestScanWithDirtyOverlay_StagesUnsavedFileUnderRoot(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, unsavedText, scannedContent)
 	assert.Len(t, findings.byFile[canonical(unsavedPath)], 1)
-	assert.Contains(t, findings.unreliable, pathKey(unsavedPath))
-	assert.Contains(t, findings.refused, pathKey(unsavedPath))
+	assert.Contains(t, findings.unreliable, canonicalKey(unsavedPath))
+	assert.Contains(t, findings.refused, canonicalKey(unsavedPath))
 	_, statErr := os.Stat(unsavedPath)
 	assert.True(t, os.IsNotExist(statErr), "real workspace tree must not be modified")
 }

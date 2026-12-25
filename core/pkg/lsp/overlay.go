@@ -112,13 +112,19 @@ func scanWithDirtyOverlay(
 	remapPath := func(p string) string {
 		cp := canonical(p)
 		for _, m := range mappings {
-			if cp == m.staged {
-				return m.real
-			}
-			prefix := m.staged + string(filepath.Separator)
-			if strings.HasPrefix(cp, prefix) {
-				rel := strings.TrimPrefix(cp, prefix)
-				return filepath.Join(m.real, rel)
+			// Compare each ancestor as a path key, but retain the original
+			// components for the returned path. Case folding may change byte
+			// lengths, so a normalized prefix is not a safe slice offset.
+			for current, rel := cp, ""; ; {
+				if pathKey(current) == pathKey(m.staged) {
+					return filepath.Join(m.real, rel)
+				}
+				parent := filepath.Dir(current)
+				if parent == current {
+					break
+				}
+				rel = filepath.Join(filepath.Base(current), rel)
+				current = parent
 			}
 		}
 		return p
