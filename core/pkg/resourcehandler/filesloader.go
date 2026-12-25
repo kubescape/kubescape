@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -50,23 +51,26 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 
 	// load resources from all input paths
 	mappedResources := map[string][]workloadinterface.IMetadata{}
+	sessionObj.CloneRoots = make(map[string]string)
+	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
 	var inputs []loadedInput
 	var inputErrors []error
 	helmRendered := false
 	for path := range scanInfo.InputPatterns {
 		var input loadedInput
+		digests := make(cautils.ManifestDigests)
 		var skipped []cautils.SkippedManifest
 		var ignoreFile string
 		var inputRenderedHelm bool
-		var err error
 
 		cloneDepth := scanInfo.EffectiveGitCloneDepth()
 		helmValueOpts := helmValueOptionsFromScanInfo(scanInfo)
-		if scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
+		err := cautils.CheckInputURL(scanInfo.InputPatterns[path])
+		if err == nil && scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
 			// A chart-and-file input names one workload, leaving nothing to narrow.
 			input.sources, input.workloads, err = getWorkloadFromHelmChart(ctx, scanInfo.InputPatterns[path], scanInfo.ChartPath, scanInfo.FilePath, helmValueOpts, cloneDepth, scanInfo.WorkspaceDir)
 			inputRenderedHelm = err == nil
-		} else {
+		} else if err == nil {
 			pathFilter, filterErr := pathFilterFromScanInfo(ctx, scanInfo.InputPatterns[path], scanInfo)
 			if filterErr != nil {
 				err = filterErr
@@ -79,7 +83,8 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			} else {
 				input.terraformLocations = map[string]cautils.SourceLocation{}
-				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, scanInfo.WorkspaceDir)
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, digests, scanInfo.WorkspaceDir)
+				input.cloneRoot = cautils.GetClonedPath(scanInfo.InputPatterns[path], cloneDepth)
 				input.remote = remoteName(scanInfo.InputPatterns[path], cloneDepth)
 			}
 		}
@@ -91,15 +96,16 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		}
 		if err != nil {
 			if len(scanInfo.InputPatterns) > 1 {
+				name := cautils.DisplayInput(scanInfo.InputPatterns[path])
 				logger.L().Ctx(ctx).Warning("failed to load input path, skipping",
-					helpers.String("path", scanInfo.InputPatterns[path]),
+					helpers.String("path", name),
 					helpers.Error(err))
 				sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.SkippedManifest{
-					Path:       scanInfo.InputPatterns[path],
+					Path:       name,
 					Reason:     fmt.Sprintf("failed to load input: %v", err),
 					IgnoreFile: ignoreFile,
 				})
-				inputErrors = append(inputErrors, fmt.Errorf("input %q: %w", scanInfo.InputPatterns[path], err))
+				inputErrors = append(inputErrors, fmt.Errorf("input %q: %w", name, err))
 				continue
 			}
 			return nil, allResources, nil, nil, err
@@ -107,6 +113,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		if len(input.workloads) == 0 {
 			continue
 		}
+		sessionObj.ManifestDigests.Merge(digests)
 		inputs = append(inputs, input)
 	}
 
@@ -117,6 +124,14 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	anchorInputs(ctx, inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
+		// Anchor first so two checkouts containing the same path stay distinct.
+		if input.cloneRoot != "" {
+			for id, source := range input.sources {
+				if isPlainManifest(source) {
+					sessionObj.CloneRoots[id] = input.cloneRoot
+				}
+			}
+		}
 		if len(input.terraformLocations) > 0 {
 			if sessionObj.TerraformSourceLocations == nil {
 				sessionObj.TerraformSourceLocations = map[string]cautils.SourceLocation{}
@@ -276,6 +291,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 // loadedInput is one scan input's resources before they are merged with those
 // of the other inputs.
 type loadedInput struct {
+	cloneRoot string
 	root      string // local root its paths are reported against; "" when it has none
 	remote    string // stable name of a cloned remote repository; "" for a local input
 	sources   map[string]reporthandling.Source
@@ -364,7 +380,7 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 }
 
 // remoteName names a cloned remote repository by host, owner, repository and
-// branch. It returns "" for a local input.
+// branch or tag. It returns "" for a local input.
 func remoteName(input string, depthOpt ...int) string {
 	if cautils.GetClonedPath(input, depthOpt...) == "" {
 		return ""
@@ -373,11 +389,30 @@ func remoteName(input string, depthOpt ...int) string {
 	if err != nil {
 		return ""
 	}
-	name := path.Join(gitURL.GetHostName(), gitURL.GetOwnerName(), gitURL.GetRepoName())
+	return gitRemoteName(gitURL)
+}
+
+// gitRemoteName names the repository and the branch or tag that gitURL
+// selects. Inputs with different names keep different resource IDs, so a tag
+// must not get the name of another tag or of a branch:
+//   - No ref name holds a "~", so "@tag~v1" is never a branch, not even one
+//     named refs/tags/v1.
+//   - Azure DevOps repository names are unique within a project only, so the
+//     project is part of the name.
+//
+// Names without a tag leave the project out, which keeps their IDs the same
+// from one release to the next.
+func gitRemoteName(gitURL giturl.IGitAPI) string {
+	owner, ref := gitURL.GetOwnerName(), ""
 	if branch := gitURL.GetBranchName(); branch != "" {
-		name += "@" + branch
+		ref = "@" + branch
+	} else if tag := cautils.GitURLTag(gitURL); tag != "" {
+		ref = "@tag~" + tag
+		if inProject, ok := gitURL.(interface{ GetProjectName() string }); ok {
+			owner += "~" + inProject.GetProjectName()
+		}
 	}
-	return name
+	return path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName()) + ref
 }
 
 // isPlainManifest reports whether source is a YAML or JSON file read as is,
@@ -730,7 +765,7 @@ func excludeFilesUnderDirectories(sourceToWorkloads map[string][]workloadinterfa
 // source file it came from. When workspace containment is configured via workspaceOpt,
 // external references and symlinks outside the workspace are contained or skipped.
 func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, workspaceOpt ...string) (map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
-	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, nil, workspaceOpt...)
+	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, nil, nil, workspaceOpt...)
 	return workloadIDToSource, workloads, skips, err
 }
 
@@ -740,7 +775,7 @@ func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautil
 // is not nil, it is filled with the Terraform resource block of each resource
 // converted from a .tf file, by resource ID. When helmRendered is not nil, it
 // is set to true if a Helm chart was rendered.
-func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
+func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
@@ -752,8 +787,20 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 
 	clonedRepo := cautils.GetClonedPath(path, cloneDepth)
 	if clonedRepo != "" {
-		// if the repo was cloned, add the workload path to the cloned repo
-		path = clonedRepo
+		// A cloned repository is read at the folder or file its URL names,
+		// such as .../tree/main/deploy, and at its root when the URL names none.
+		clonedInput, err := cautils.ClonedInputPath(path, cloneDepth)
+		if err != nil {
+			return "", nil, nil, nil, err
+		}
+		path = clonedInput
+	}
+
+	// The files of a cloned repository are untrusted. A manifest or Terraform
+	// file that is a symlink out of the clone is skipped.
+	filesDir := workspaceDir
+	if filesDir == "" {
+		filesDir = clonedRepo
 	}
 
 	// Get repo root. A glob input is not a path on disk: anchor it at the
@@ -804,9 +851,9 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// generic Helm renderer left them alone. CRDs are filtered separately according
 	// to includeCRDs, so an omitted CRD remains available to the raw-file pass.
 	coveredChartDirectories := append(append([]string{}, renderedCharts...), ownedHelmCharts...)
-	sourceToWorkloads, fileSkips, filesErr := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, workspaceDir)
+	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
 	allSkips = append(allSkips, fileSkips...)
-	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, workspaceDir)...)
+	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
 	if filesErr != nil && !errors.Is(filesErr, cautils.ErrNoManifestFiles) {
 		if !errors.Is(filesErr, cautils.ErrManifestsNotLoaded) {
@@ -821,8 +868,15 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 			}
 		}
 	}
-	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, workspaceDir)
-	allSkips = append(allSkips, terraformSkips...)
+	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, filesDir)
+	// Both loaders report a file that leads out of the workspace root. The other
+	// Terraform entries are all kept, also when two calls to a module leave out
+	// the same: each of them lowers the coverage score.
+	allSkips = append(allSkips, slices.DeleteFunc(terraformSkips, func(skip cautils.SkippedManifest) bool {
+		return slices.ContainsFunc(allSkips, func(other cautils.SkippedManifest) bool {
+			return other.Path == skip.Path && other.Reason == skip.Reason
+		})
+	})...)
 	if err != nil {
 		return "", nil, nil, allSkips, err
 	}
@@ -884,6 +938,11 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		// reliably remove the corresponding raw input. Exclude only paths covered by
 		// successful builds; broken nested configurations retain their raw fallback.
 		if kustomizeResult.OwnsPlainFile(source) {
+			rel, err := cautils.RelativeToRoot(repoRoot, source)
+			if err != nil {
+				rel = source
+			}
+			digests.Forget(filepath.Join(repoRoot, rel))
 			continue
 		}
 		workloads = append(workloads, ws...)

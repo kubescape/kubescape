@@ -510,12 +510,14 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 	return nil, fmt.Errorf("file %s not found", cleanID)
 }
 
-func removeResultDirs() {
+func removeResultDirs() error {
 	// Keep the exceptions staging directory: it holds the files of requests
 	// that are parsed but not yet admitted, which removeAllIfIdle cannot see.
+	var removalErr error
 	entries, err := os.ReadDir(OutputDir)
 	if err != nil && !os.IsNotExist(err) {
 		logger.L().Error("failed to read output directory", helpers.String("path", OutputDir), helpers.Error(err))
+		removalErr = errors.Join(removalErr, err)
 	}
 	for _, entry := range entries {
 		if entry.Name() == exceptionsStagingDirName {
@@ -524,12 +526,22 @@ func removeResultDirs() {
 		path := filepath.Join(OutputDir, entry.Name())
 		if err := os.RemoveAll(path); err != nil {
 			logger.L().Error("failed to remove result file", helpers.String("path", path), helpers.Error(err))
+			removalErr = errors.Join(removalErr, err)
 		}
 	}
 	if err := os.RemoveAll(FailedOutputDir); err != nil {
 		logger.L().Error("failed to remove failed output directory", helpers.String("path", FailedOutputDir), helpers.Error(err))
+		removalErr = errors.Join(removalErr, err)
 	}
+	return removalErr
 }
+
+// removeResultsFileFn and removeResultDirsFn are package-level hooks so tests
+// can deterministically simulate storage failures and concurrent cleanup races.
+var (
+	removeResultsFileFn = removeResultsFile
+	removeResultDirsFn  = removeResultDirs
+)
 
 func removeResultsFile(fileID string) error {
 	parsedUUID, err := uuid.Parse(fileID)
@@ -863,7 +875,8 @@ func validateCallbackURL(rawURL string) (*url.URL, error) {
 		return nil, fmt.Errorf("callback URL must contain a host")
 	}
 	if _, err := callbackAllowlist(); err != nil {
-		return nil, err
+		logger.L().Error("invalid callback allowlist", helpers.Error(err))
+		return nil, fmt.Errorf("scan completion callbacks are unavailable: %s is not configured correctly", callbackAllowlistEnv)
 	}
 	return u, nil
 }
@@ -1048,7 +1061,7 @@ func callbackAllowlist() ([]*net.IPNet, error) {
 		return nil, nil
 	}
 	var nets []*net.IPNet
-	for _, entry := range strings.Split(raw, ",") {
+	for i, entry := range strings.Split(raw, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
@@ -1062,7 +1075,9 @@ func callbackAllowlist() ([]*net.IPNet, error) {
 		}
 		_, n, err := net.ParseCIDR(entry)
 		if err != nil {
-			return nil, fmt.Errorf("invalid %s entry %q: %w", callbackAllowlistEnv, entry, err)
+			// ParseCIDR includes the input in its error. Logs can be exported over
+			// plain HTTP, so identify the field by its one-based position instead.
+			return nil, fmt.Errorf("invalid %s entry %d: expected an IP address or CIDR", callbackAllowlistEnv, i+1)
 		}
 		nets = append(nets, n)
 	}

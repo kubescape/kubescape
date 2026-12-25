@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -167,6 +168,38 @@ func TestCallbackAllowlist_EmptyAndCommaOnlyFailClosed(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), callbackAllowlistEnv)
 	})
+}
+
+func TestScan_MalformedCallbackAllowlistEntryIsNotReturned(t *testing.T) {
+	const entry = "billing.internal.example"
+	t.Setenv(callbackAllowlistEnv, "203.0.113.0/24,"+entry)
+	req := httptest.NewRequest(http.MethodPost, "/v1/scan?callback=http://203.0.113.7/hook", strings.NewReader("{}"))
+	rec := httptest.NewRecorder()
+
+	(&HTTPHandler{maxRequestBodyBytes: 1024}).Scan(rec, req)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), callbackAllowlistEnv)
+	assert.NotContains(t, rec.Body.String(), entry)
+	assert.NotContains(t, rec.Body.String(), "entry 2")
+}
+
+func TestCallbackAllowlist_DiagnosticIdentifiesPositionWithoutValue(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix, entry string
+		position            int
+	}{
+		{"invalid IP", "203.0.113.0/24,", "billing.internal.example", 2},
+		{"invalid prefix length", "203.0.113.7, ,", "192.0.2.5/99", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(callbackAllowlistEnv, tc.prefix+tc.entry)
+			_, err := callbackAllowlist()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), fmt.Sprintf("%s entry %d", callbackAllowlistEnv, tc.position))
+			assert.NotContains(t, err.Error(), tc.entry)
+		})
+	}
 }
 
 func TestValidateCallbackURL_Rejections(t *testing.T) {

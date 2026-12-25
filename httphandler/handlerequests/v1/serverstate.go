@@ -13,6 +13,7 @@ var (
 	// errMetricsScanInFlight rejects a scrape while another metrics scan holds
 	// the single metrics admission slot.
 	errMetricsScanInFlight = errors.New("a metrics scan is already running; retry the request later")
+	errDeleteAllBusy       = errors.New("cannot delete all results while a scan is in progress")
 )
 
 type scanEntry struct {
@@ -54,7 +55,10 @@ type serverState struct {
 	// outcomes holds the outcome of the most recent finished scans, oldest
 	// first in outcomeOrder.
 	// Keep failed cancellation cleanups independent of bounded status history.
-	blockedResults map[string]struct{}
+	// Each entry carries a monotonic generation so lock-free retries only
+	// retire the suppression they observed.
+	blockedResults map[string]uint64
+	blockedSeq     uint64
 	outcomes       map[string]scanOutcome
 	outcomeOrder   []string
 	mtx            sync.RWMutex
@@ -159,9 +163,10 @@ func (s *serverState) finish(id, outcome, errMsg string, removeResults func() er
 	}
 	if outcome == scanOutcomeCancelled && removeResults != nil && removeResults() != nil {
 		if s.blockedResults == nil {
-			s.blockedResults = make(map[string]struct{})
+			s.blockedResults = make(map[string]uint64)
 		}
-		s.blockedResults[id] = struct{}{}
+		s.blockedSeq++
+		s.blockedResults[id] = s.blockedSeq
 	}
 	recorded := scanOutcome{outcome: outcome, err: errMsg}
 	if !metricsScan {
@@ -192,6 +197,62 @@ func (s *serverState) blocksResults(id string) bool {
 	defer s.mtx.RUnlock()
 	_, blocked := s.blockedResults[id]
 	return blocked
+}
+
+// cleanupBlockedResult reports whether id is suppressed because cancellation
+// cleanup previously failed. When suppressed and removeResults is non-nil, it
+// retries cleanup without holding s.mtx so stalled filesystem I/O cannot block
+// unrelated scans, and retires the suppression entry only after removeResults
+// returns nil (and only if the same suppression generation is still active).
+// Keeping id in blockedResults until removal completes guarantees concurrent
+// GetResults calls cannot observe an unblocked state while a surviving
+// cancelled artifact is still on disk. Even when the retry succeeds and
+// retires the entry, it returns true so the current request still suppresses
+// the cancelled scan without exposing it.
+func (s *serverState) cleanupBlockedResult(id string, removeResults func() error) bool {
+	s.mtx.RLock()
+	gen, blocked := s.blockedResults[id]
+	s.mtx.RUnlock()
+	if !blocked {
+		return false
+	}
+
+	if removeResults != nil && removeResults() == nil {
+		s.mtx.Lock()
+		if cur, stillBlocked := s.blockedResults[id]; stillBlocked && cur == gen {
+			if _, busy := s.statusID[id]; !busy {
+				delete(s.blockedResults, id)
+			}
+		}
+		s.mtx.Unlock()
+	}
+	return true
+}
+
+// clearBlockedResult runs removeResults for id without holding s.mtx and, when
+// removal succeeds, retires any suppression entry observed before removal.
+// Leaving id in blockedResults until removeResults returns nil guarantees
+// concurrent GetResults callers cannot observe an unblocked entry before all
+// artifacts are removed while avoiding blocking unrelated scans on disk I/O.
+func (s *serverState) clearBlockedResult(id string, removeResults func() error) error {
+	s.mtx.RLock()
+	gen, blocked := s.blockedResults[id]
+	s.mtx.RUnlock()
+
+	var err error
+	if removeResults != nil {
+		err = removeResults()
+	}
+	if blocked && err == nil {
+		s.mtx.Lock()
+		if cur, stillBlocked := s.blockedResults[id]; stillBlocked && cur == gen {
+			if _, busy := s.statusID[id]; !busy {
+				delete(s.blockedResults, id)
+			}
+		}
+		s.mtx.Unlock()
+	}
+	return err
 }
 
 // outcome returns the recorded outcome of a finished scan.
@@ -257,13 +318,18 @@ func (s *serverState) len() int {
 	return l
 }
 
-func (s *serverState) removeAllIfIdle(removeFn func()) error {
+func (s *serverState) removeAllIfIdle(removeFn func() error) error {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	if len(s.statusID) > 0 {
-		return fmt.Errorf("cannot delete all results while a scan is in progress")
+		return errDeleteAllBusy
 	}
-	removeFn()
+	if removeFn != nil {
+		if err := removeFn(); err != nil {
+			return err
+		}
+		clear(s.blockedResults)
+	}
 	return nil
 }
 

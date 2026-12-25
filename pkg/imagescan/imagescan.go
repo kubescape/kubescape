@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/adrg/xdg"
@@ -64,6 +65,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/wagoodman/go-progress"
 )
 
@@ -128,6 +130,10 @@ type RegistryCredentials struct {
 	Username  string
 	Password  string
 	Token     string
+
+	// FromServiceAccount marks a pull secret that the workload does not name
+	// itself. Such a credential does not replace the ones the user passed.
+	FromServiceAccount bool
 }
 
 func (c RegistryCredentials) hasAuthenticator() bool {
@@ -1571,15 +1577,25 @@ type ctxDistributionClient struct {
 }
 
 func newCtxDistributionClient(ctx context.Context, cfg distribution.Config) (distribution.Client, error) {
-	inner, err := distribution.NewClient(cfg)
+	var caPEM []byte
+	if cfg.CACert != "" {
+		var err error
+		caPEM, err = readBoundedCACert(cfg.CACert)
+		if err != nil {
+			return nil, fmt.Errorf("unable to configure root CAs for curator: %w", err)
+		}
+	}
+	innerCfg := cfg
+	innerCfg.CACert = ""
+	inner, err := distribution.NewClient(innerCfg)
 	if err != nil {
 		return nil, err
 	}
-	latestClient, err := buildDBHTTPClient(cfg.CACert, cfg.CheckTimeout)
+	latestClient, err := buildDBHTTPClientWithPEM(cfg.CACert, caPEM, cfg.CheckTimeout)
 	if err != nil {
 		return nil, err
 	}
-	dbClient, err := buildDBHTTPClient(cfg.CACert, cfg.UpdateTimeout)
+	dbClient, err := buildDBHTTPClientWithPEM(cfg.CACert, caPEM, cfg.UpdateTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -1596,13 +1612,21 @@ func newCtxDistributionClient(ctx context.Context, cfg distribution.Config) (dis
 }
 
 func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	var caPEM []byte
 	if caCertPath != "" {
-		rootCAs := x509.NewCertPool()
-		pemBytes, err := os.ReadFile(caCertPath)
+		var err error
+		caPEM, err = readBoundedCACert(caCertPath)
 		if err != nil {
 			return nil, fmt.Errorf("unable to configure root CAs for curator: %w", err)
 		}
+	}
+	return buildDBHTTPClientWithPEM(caCertPath, caPEM, timeout)
+}
+
+func buildDBHTTPClientWithPEM(caCertPath string, pemBytes []byte, timeout time.Duration) (*http.Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if caCertPath != "" {
+		rootCAs := x509.NewCertPool()
 		rootCAs.AppendCertsFromPEM(pemBytes)
 		transport.TLSClientConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -1613,6 +1637,47 @@ func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, 
 		Timeout:   timeout,
 		Transport: redirectCheckTransport{transport},
 	}, nil
+}
+
+// readBoundedCACert reads a custom CA bundle without lexical path cleaning so
+// symlinked parent components (e.g. link/../ca.pem) resolve via the kernel,
+// while still enforcing regular-file checks, O_NONBLOCK, and GetMaxFileSize.
+func readBoundedCACert(caCertPath string) ([]byte, error) {
+	if strings.TrimSpace(caCertPath) == "" {
+		return nil, os.ErrNotExist
+	}
+	info, err := os.Stat(caCertPath)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("CA certificate path is not a regular file: %s", caCertPath)
+	}
+	file, err := os.OpenFile(caCertPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	info, err = file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("CA certificate path is not a regular file: %s", caCertPath)
+	}
+	limit := filesizelimit.GetMaxFileSize()
+	if info.Size() > limit {
+		return nil, fmt.Errorf("CA certificate file exceeds maximum allowed size (%d bytes): %s", limit, caCertPath)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("CA certificate file exceeds maximum allowed size (%d bytes): %s", limit, caCertPath)
+	}
+	return data, nil
 }
 
 // redirectCheckTransport rejects a redirect whose Location is not a valid URL,
@@ -1770,7 +1835,29 @@ func (c *ctxDistributionClient) Latest() (*distribution.LatestDocument, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("unable to download listing: unexpected HTTP status %d", resp.StatusCode)
 	}
-	return distribution.NewLatestFromReader(resp.Body)
+	const maxLatestListingBytes = 4 << 20 // 4 MiB
+	return distribution.NewLatestFromReader(&maxBytesReader{r: resp.Body, limit: maxLatestListingBytes})
+}
+
+type maxBytesReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func (m *maxBytesReader) Read(p []byte) (int, error) {
+	if m.read >= m.limit {
+		return 0, fmt.Errorf("response exceeds maximum allowed size of %d bytes", m.limit)
+	}
+	if int64(len(p)) > m.limit-m.read {
+		p = p[:m.limit-m.read+1]
+	}
+	n, err := m.r.Read(p)
+	m.read += int64(n)
+	if m.read > m.limit {
+		return 0, fmt.Errorf("response exceeds maximum allowed size of %d bytes", m.limit)
+	}
+	return n, err
 }
 
 func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*distribution.Archive, error) {

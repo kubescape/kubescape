@@ -1,0 +1,21 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: csr-reader
+rules:
+- apiGroups: ["certificates.k8s.io"]
+  resources: ["certificatesigningrequests"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: csr-reader-crb
+subjects:
+- kind: ServiceAccount
+  name: csr-approver-sa
+  namespace: ci
+roleRef:
+  kind: ClusterRole
+  name: csr-reader
+  apiGroup: rbac.authorization.k8s.io

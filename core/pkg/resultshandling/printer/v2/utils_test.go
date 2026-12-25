@@ -780,7 +780,7 @@ func TestSetPkgNameToScoreMap(t *testing.T) {
 				tt.originalMap = make(map[string]*imageprinter.PackageScore)
 			}
 
-			setPkgNameToScoreMap(tt.matches, tt.originalMap)
+			setPkgNameToScoreMap(extractCVEs(tt.matches, "", nil), tt.originalMap)
 			if len(tt.originalMap) == 0 {
 				assert.Equal(t, tt.want, tt.originalMap)
 				return
@@ -846,7 +846,7 @@ func TestSetPkgNameToScoreMap_NoCollisionWithoutSeparator(t *testing.T) {
 	}...)
 
 	pkgScores := make(map[string]*imageprinter.PackageScore)
-	setPkgNameToScoreMap(matches, pkgScores)
+	setPkgNameToScoreMap(extractCVEs(matches, "", nil), pkgScores)
 
 	require.Len(t, pkgScores, 2, "both packages must have their own entry, not collide into one")
 
@@ -893,7 +893,7 @@ func TestSetPkgNameToScoreMap_NoCollisionWithAtInNameOrVersion(t *testing.T) {
 	}...)
 
 	pkgScores := make(map[string]*imageprinter.PackageScore)
-	setPkgNameToScoreMap(matches, pkgScores)
+	setPkgNameToScoreMap(extractCVEs(matches, "", nil), pkgScores)
 
 	require.Len(t, pkgScores, 2, "both packages must have their own entry, not collide into one")
 
@@ -1511,7 +1511,8 @@ func TestFinalizeResults_SortsAssociatedControlsByControlID(t *testing.T) {
 
 	// Insert controls in deliberately shuffled order, mirroring whatever order
 	// concurrent evaluation workers happened to complete in.
-	for _, controlID := range []string{"C-0009", "C-0001", "C-0005", "C-0012", "C-0002"} {
+	inputOrder := []string{"C-0009", "C-0001", "C-0005", "C-0012", "C-0002"}
+	for _, controlID := range inputOrder {
 		result.AssociatedControls = append(result.AssociatedControls,
 			resourcesresults.ResourceAssociatedControl{ControlID: controlID})
 	}
@@ -1528,6 +1529,9 @@ func TestFinalizeResults_SortsAssociatedControlsByControlID(t *testing.T) {
 			got = append(got, control.ControlID)
 		}
 		require.Equalf(t, want, got, "associated controls iteration %d", i)
+		for j, control := range session.ResourcesResult[resource.GetID()].AssociatedControls {
+			require.Equal(t, inputOrder[j], control.ControlID, "session order changed during report finalization")
+		}
 	}
 }
 
@@ -1877,7 +1881,7 @@ func TestSetPkgNameToScoreMap_CanonicalizesSeverityKeys(t *testing.T) {
 	)
 
 	pkgScores := map[string]*imageprinter.PackageScore{}
-	setPkgNameToScoreMap(matches, pkgScores)
+	setPkgNameToScoreMap(extractCVEs(matches, "", nil), pkgScores)
 
 	got := pkgScores["openssl@3.0.0"]
 	require.NotNil(t, got)

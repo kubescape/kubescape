@@ -347,7 +347,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	ctx, span := otel.Tracer(telemetry.TracerName).Start(ctx, "reporting")
 	defer func() {
 		if err != nil {
-			span.RecordError(err)
+			span.RecordError(telemetry.TraceError(err))
 		}
 		span.End()
 	}()
@@ -380,28 +380,14 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		return errors.Join(err, closeErr)
 	}
 
-	// Snapshot Report.SummaryDetails.Controls, every
-	// ResourcesResult[id].AssociatedControls, and the derived summary fields
-	// (compliance score, framework compliance scores, severity counters) before
-	// applying severity filters. ApplySeverityFilters mutates all of these in
-	// place; printers and submission see the recomputed set, but the caller
-	// (cmd/scan) evaluates exit thresholds and coverage counts after
-	// HandleResults returns and must see the full unfiltered report.
-	// Other consumers of rh.ScanData (httphandler /v1/results,
-	// StorePostureReportResults) also read the report after this call and
-	// must not receive an internally inconsistent PostureReport.
-	snap := snapshotReport(rh.ScanData)
-	defer restoreReport(rh.ScanData, snap)
 	if scanInfo.MinSeverity != "" || scanInfo.MaxSeverity != "" {
-		// Severity filtering is output-only (see snapshotReport/restoreReport):
-		// printers see the filtered report, but --compliance-threshold,
-		// --severity-threshold, --fail-coverage-below and --fail-on-degraded-config
-		// are evaluated after restoreReport on the full report. Warn once so a
-		// user combining e.g. --min-severity high with html+junit does not
-		// assume the filter also narrows what fails the build.
+		// Severity filters are output-only. Restore the original report for
+		// threshold checks, telemetry and storage after printing and submission.
+		snap := snapshotReport(rh.ScanData)
+		defer restoreReport(rh.ScanData, snap)
 		logger.L().Warning("Severity filtering (--min-severity/--max-severity) is output-only and does not affect exit-code thresholds")
+		ApplySeverityFilters(rh.ScanData, scanInfo.MinSeverity, scanInfo.MaxSeverity)
 	}
-	ApplySeverityFilters(rh.ScanData, scanInfo.MinSeverity, scanInfo.MaxSeverity)
 	filteredImageData := filterImageScanDataBySeverity(rh.ImageScanData, scanInfo.MinSeverity, scanInfo.MaxSeverity)
 
 	// Partial results have no agreed representation in the output formats.
@@ -654,7 +640,11 @@ func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanI
 	case printer.GitLabCodeQualityFormat:
 		return printerv2.NewGitLabCodeQualityPrinter(scanInfo.ShowSecrets)
 	case printer.GitLabContainerScanningFormat:
-		return printerv2.NewGitLabContainerScanningPrinter()
+		gp := printerv2.NewGitLabContainerScanningPrinter()
+		if scanInfo != nil {
+			gp.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
+		}
+		return gp
 	case printer.GitHubActionsFormat:
 		return printerv2.NewGitHubActionsPrinter()
 	case printer.CycloneDXFormat:
@@ -672,6 +662,7 @@ func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanI
 		prettyPrinter := printerv2.NewPrettyPrinter(scanInfo.VerboseMode, scanInfo.FormatVersion, scanInfo.PrintAttackTree, cautils.ViewTypes(scanInfo.View), scanInfo.ScanType, scanInfo.InputPatterns, clusterName, scanInfo.ShowEvidence, scanInfo.ShowSecrets)
 		prettyPrinter.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
 		prettyPrinter.SetKubeconfig(scanInfo.GetKubeconfigPath())
+		prettyPrinter.SetSeverityFilter(scanInfo.MinSeverity, scanInfo.MaxSeverity)
 		return prettyPrinter
 	}
 }

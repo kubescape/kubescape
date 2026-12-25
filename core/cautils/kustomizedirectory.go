@@ -5,18 +5,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	helmignore "helm.sh/helm/v3/pkg/ignore"
 	"sigs.k8s.io/kustomize/api/krusty"
@@ -156,63 +155,8 @@ func validateScannedHelmGeneratorSecurity(globals types.HelmGlobals, chart types
 	return nil
 }
 
-// openKustomizationFile opens path for reading and rejects anything but a regular file.
-// A pre-open stat check prevents opening device nodes (e.g. tape or character devices).
-// O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
-// validation ensures a path swapped after stat cannot slip past.
-func openKustomizationFile(path string) (*os.File, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, os.ErrNotExist
-	}
-	cleaned := filepath.Clean(path)
-	statInfo, err := os.Stat(cleaned)
-	if err != nil {
-		return nil, err
-	}
-	if statInfo.IsDir() {
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrKustomizationFileNotRegular)
-	}
-	if !statInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %q", ErrKustomizationFileNotRegular, path)
-	}
-
-	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, err
-	}
-	if info.IsDir() {
-		file.Close()
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrKustomizationFileNotRegular)
-	}
-	if !info.Mode().IsRegular() {
-		file.Close()
-		return nil, fmt.Errorf("%w: %q", ErrKustomizationFileNotRegular, path)
-	}
-	return file, nil
-}
-
-func openBoundedKustomizationFile(path string) (*os.File, int64, error) {
-	file, err := openKustomizationFile(path)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	limit := getMaxFileSize()
-	info, err := file.Stat()
-	if err == nil && info.Size() > limit {
-		file.Close()
-		return nil, 0, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrKustomizationFileTooLarge, path, limit)
-	}
-	return file, limit, nil
-}
-
 func validateKustomizationFile(path string) error {
-	file, _, err := openBoundedKustomizationFile(path)
+	file, _, err := filesizelimit.OpenBoundedFile(path, ErrKustomizationFileNotRegular, ErrKustomizationFileTooLarge)
 	if err != nil {
 		return err
 	}
@@ -223,20 +167,7 @@ func validateKustomizationFile(path string) error {
 // getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
 // DefaultMaxFileSize) so that reading remains bounded.
 func readKustomizationFile(path string) ([]byte, error) {
-	file, limit, err := openBoundedKustomizationFile(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrKustomizationFileTooLarge, path, limit)
-	}
-	return data, nil
+	return filesizelimit.ReadBoundedFile(path, ErrKustomizationFileNotRegular, ErrKustomizationFileTooLarge)
 }
 
 type KustomizeDirectory struct {

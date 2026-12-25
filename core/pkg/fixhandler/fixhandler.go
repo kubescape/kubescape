@@ -37,6 +37,7 @@ import (
 	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/mattn/go-isatty"
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
+	"golang.org/x/mod/semver"
 	"gopkg.in/yaml.v3"
 )
 
@@ -752,6 +753,43 @@ type resourceSource struct {
 	skipReason string
 }
 
+// lastUnmarkedEnvFromVersion is the last release whose scan removed envFrom
+// from a cluster workload without leaving a placeholder.
+const lastUnmarkedEnvFromVersion = "v4.0.23"
+
+const envFromUnknown = "skipped: this report may have dropped envFrom without a marker; rescan with a Kubescape release newer than " + lastUnmarkedEnvFromVersion
+
+// envFromMayBeMissing reports whether a container of obj could have had an
+// envFrom that the report does not show. A report that names no release newer
+// than lastUnmarkedEnvFromVersion, or no release at all, cannot prove otherwise.
+func envFromMayBeMissing(obj map[string]any, version string) bool {
+	if semver.IsValid(version) && semver.Compare(version, lastUnmarkedEnvFromVersion) > 0 {
+		return false
+	}
+	workload := podWorkload(obj)
+	if workload == nil {
+		return false
+	}
+	// envFrom is only ever set on a container, so a resource without one, such
+	// as a Role, has nothing to lose.
+	containers, _ := workload.GetContainers()
+	initContainers, _ := workload.GetInitContainers()
+	ephemeral, _ := workload.GetEphemeralContainers()
+	return len(containers)+len(initContainers)+len(ephemeral) > 0
+}
+
+// podWorkload wraps obj so its containers can be read. A PodTemplate keeps its
+// pod spec at template.spec, where workloadinterface does not look, so it is
+// returned as the Pod it describes.
+func podWorkload(obj map[string]any) *workloadinterface.Workload {
+	if kind, _ := obj["kind"].(string); kind == "PodTemplate" {
+		if spec, ok := workloadinterface.InspectMap(obj, "template", "spec"); ok {
+			obj = map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": obj["metadata"], "spec": spec}
+		}
+	}
+	return workloadinterface.NewWorkloadObj(obj)
+}
+
 // redactedContentReason reports why a resource's recorded copy is not a
 // faithful one, or "" when it is.
 //
@@ -783,14 +821,14 @@ type resourceSource struct {
 // (opaprocessor redactEnvFrom), so a container that used only envFrom is
 // declined by the envFrom check below. Reports written by earlier versions
 // dropped envFrom without a marker and cannot be told apart from a workload
-// that never had one; rescan to get a fix for those.
+// that never had one; envFromMayBeMissing declines those.
 func redactedContentReason(obj map[string]any) string {
 	switch kind, _ := obj["kind"].(string); kind {
 	case "Secret", "ConfigMap":
 		return "skipped: scan reports redact this resource's data, so a rendered manifest would not be faithful"
 	}
 
-	workload := workloadinterface.NewWorkloadObj(obj)
+	workload := podWorkload(obj)
 	if workload == nil {
 		return ""
 	}
@@ -922,6 +960,10 @@ func (h *FixHandler) resolveClusterResourceSource(resourceObj *reporthandling.Re
 		src.skipReason = reason
 		return src
 	}
+	if envFromMayBeMissing(obj, h.RecordedKubescapeVersion()) {
+		src.skipReason = envFromUnknown
+		return src
+	}
 
 	// documentIndex stays 0: a rendered resource is always a single document,
 	// which is what the select(di==0) in the fix expressions addresses.
@@ -949,6 +991,18 @@ func (h *FixHandler) resolveResourceSource(ctx context.Context, resourceObj *rep
 	}
 	if resourceObj.Source == nil || !isFixableSourceType(resourceObj.Source.FileType) {
 		src.skipReason = "skipped: source is not a YAML or JSON file"
+		return src
+	}
+	// A manifest with only metadata.generateName is scanned under an empty
+	// name. The editor verifies every fix of a file by name before writing any,
+	// so letting this one in would block the fixes of the named resources
+	// beside it. It is declined here instead, on its own, at the document it
+	// was scanned from.
+	if resourceObj.GetName() == "" {
+		if _, idx, err := h.getFilePathAndIndex(src.reportedPath); err == nil {
+			src.documentIndex = idx
+		}
+		src.skipReason = noNameSkipReason
 		return src
 	}
 
@@ -3121,6 +3175,11 @@ const partialReasonPrefix = "partial: "
 // noAutoFixReason is the reason of a control none of whose failed paths
 // produced an expression of its own.
 const noAutoFixReason = "no auto-fix available for this control"
+
+// noNameSkipReason is the reason of a resource that has only
+// metadata.generateName: nothing in its manifest names it, so no fix can be
+// tied to it alone.
+const noNameSkipReason = "skipped: resource has no metadata.name (only generateName), so a fix cannot be tied to it"
 
 // partlyCoveredReason is the reason of a control that is not fully covered,
 // but some of whose failed paths another control's planned edit covers: that

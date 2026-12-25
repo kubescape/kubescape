@@ -6,12 +6,14 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/attestation"
 	"github.com/spf13/cobra"
@@ -237,4 +239,54 @@ func TestVerifyRejectsOversizedAttestation(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "attestation")
 	assert.Contains(t, err.Error(), "above the 100 byte limit")
+}
+
+func TestAttestCapturedReports(t *testing.T) {
+	for _, tc := range []struct {
+		file string
+		kind string
+	}{
+		{"posture-v1.json", "posture"},
+		{"posture-v2.json", "posture"},
+		{"empty-image.json", "vulnerability"},
+		{"multi-image.json", "vulnerability"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			dir := t.TempDir()
+			privPath, pubPath := writeKeyPair(t, dir)
+			source, err := os.ReadFile(filepath.Join("testdata", "reports", tc.file))
+			require.NoError(t, err)
+			reportPath := writeReport(t, dir, string(source))
+			out, err := runCommand(t, GetAttestCommand(""), reportPath, "--key", privPath)
+			require.NoError(t, err)
+			require.Contains(t, out, "Wrote attestation")
+			out, err = runCommand(t, GetVerifyCommand(), reportPath, "--key", pubPath)
+			require.NoError(t, err)
+			require.Contains(t, out, "kind "+tc.kind)
+			t.Logf("%s verified as %s", tc.file, tc.kind)
+		})
+	}
+}
+
+// Windows PowerShell writes "kubescape scan --format json > report.json" as
+// UTF-16 with a byte order mark. attest signs that file as written, and verify
+// checks the same bytes.
+func TestAttestThenVerifyAReportSavedAsUTF16(t *testing.T) {
+	dir := t.TempDir()
+	privPath, pubPath := writeKeyPair(t, dir)
+	units := utf16.Encode([]rune("\ufeff" + signedReport))
+	report := make([]byte, 2*len(units))
+	for i, u := range units {
+		binary.LittleEndian.PutUint16(report[2*i:], u)
+	}
+	reportPath := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(reportPath, report, 0o600))
+
+	out, err := runCommand(t, GetAttestCommand(""), reportPath, "--key", privPath)
+	require.NoError(t, err)
+	assert.Contains(t, out, "Wrote attestation")
+
+	out, err = runCommand(t, GetVerifyCommand(), reportPath, "--key", pubPath)
+	require.NoError(t, err)
+	assert.Contains(t, out, "kind posture")
 }

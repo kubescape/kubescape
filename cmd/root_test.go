@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	sdClientV2 "github.com/kubescape/backend/pkg/servicediscovery/v2"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/go-logger/iconlogger"
 	"github.com/kubescape/go-logger/zaplogger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -109,6 +111,30 @@ func TestRootCmd_PersistentPreRunE_LoggerError(t *testing.T) {
 	err := cmd.Execute()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "supported levels")
+}
+
+// TestPrioritizeInitializationErrorDoesNotPrintUsage verifies that an error
+// from the root command's setup, which runs before the command does, is not
+// followed by the prioritize usage text.
+func TestPrioritizeInitializationErrorDoesNotPrintUsage(t *testing.T) {
+	prevLoggerVal := rootInfo.Logger
+	prevLoggerName := rootInfo.LoggerName
+	t.Cleanup(func() {
+		rootInfo.Logger = prevLoggerVal
+		rootInfo.LoggerName = prevLoggerName
+	})
+
+	cmd := NewDefaultKubescapeCommand(context.Background(), "", "", "")
+	// SilenceUsage and SilenceErrors are left as the command sets them.
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"prioritize", "--logger", "invalid-level"})
+
+	err := cmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "supported levels")
+	assert.NotContains(t, out.String(), "Usage:")
 }
 
 // TestRootCmd_PersistentPreRunE_DiscoveryServerError verifies that PersistentPreRunE returns an error when an invalid server discovery URL is provided.
@@ -349,4 +375,69 @@ func TestRootCmd_ServerDiscoveryDoesNotOverwriteAnUnreadableConfig(t *testing.T)
 			assert.Equal(t, unreadable, string(got), "the file must be left as it was")
 		})
 	}
+}
+
+func TestServiceDiscoveryWarnsWhenSettingsCannotBeSaved(t *testing.T) {
+	cautils.SetDiscoveredCloudURLs("", "")
+	t.Setenv("KS_CLOUD_API_URL", "")
+	t.Setenv("KS_CLOUD_REPORT_URL", "")
+	const (
+		apiURL    = "https://api.discovered.example.com"
+		reportURL = "https://report.discovered.example.com"
+		malformed = "not JSON"
+	)
+	services := sdClientV2.NewServiceDiscoveryServerV2(sdClientV2.ServicesV2{
+		ApiServerUrl:         apiURL,
+		EventReceiverHttpUrl: reportURL,
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != sdClientV2.ServiceDiscoveryPathV2 {
+			http.NotFound(w, r)
+			return
+		}
+		servicediscovery.WriteServiceDiscoveryResponse(w, services)
+	}))
+	defer server.Close()
+
+	oldRoot, oldStore, oldConnector := rootInfo, getter.DefaultLocalStore, getter.GetKSCloudAPIConnector()
+	oldLoggerName := logger.L().LoggerName()
+	oldLoggerLevel := logger.L().GetLevel()
+	oldLoggerWriter := logger.L().GetWriter()
+	logger.InitLogger(iconlogger.LoggerName)
+	t.Cleanup(func() {
+		logger.InitLogger(oldLoggerName)
+		logger.L().SetWriter(oldLoggerWriter)
+		_ = logger.L().SetLevel(oldLoggerLevel)
+	})
+	loggerInstance := logger.L()
+	oldWriter, oldLevel := loggerInstance.GetWriter(), loggerInstance.GetLevel()
+	t.Cleanup(func() {
+		rootInfo, getter.DefaultLocalStore = oldRoot, oldStore
+		getter.SetKSCloudAPIConnector(oldConnector)
+		cautils.SetDiscoveredCloudURLs("", "")
+		loggerInstance.SetWriter(oldWriter)
+		_ = loggerInstance.SetLevel(oldLevel)
+	})
+	rootInfo.DiscoveryServerURL = server.URL
+	getter.DefaultLocalStore = t.TempDir()
+	path := filepath.Join(getter.DefaultLocalStore, "config.json")
+	require.NoError(t, os.WriteFile(path, []byte(malformed), 0o600))
+	output, err := os.CreateTemp(t.TempDir(), "discovery-log-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = output.Close() })
+	loggerInstance.SetWriter(output)
+	require.NoError(t, loggerInstance.SetLevel(helpers.ErrorLevel.String()))
+
+	require.NoError(t, initEnvironment(context.Background()))
+	saved, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, malformed, string(saved))
+	tenant := cautils.NewLocalConfig("", "", "", "")
+	require.Equal(t, apiURL, tenant.GetCloudAPIURL())
+	require.Equal(t, reportURL, tenant.GetCloudReportURL())
+	settingsLog, err := os.ReadFile(output.Name())
+	require.NoError(t, err)
+	require.Contains(t, string(settingsLog), "backend settings apply to this run only")
+	require.Contains(t, string(settingsLog), "Pass --server again on later runs")
+	require.Contains(t, string(settingsLog), "failed to update cached config")
 }
