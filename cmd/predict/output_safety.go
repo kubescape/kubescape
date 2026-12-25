@@ -12,8 +12,6 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 )
 
-var beforePreflightAliasStat func(string)
-
 type predictOutputPreflight struct {
 	hasSnapshot bool
 	existed     bool
@@ -42,30 +40,29 @@ func validatePSSOutputWithPreflight(output string, paths []string, stdin io.Read
 	if !existed && targetErr == nil {
 		return predictOutputPreflight{hasSnapshot: true, existed: false}, nil
 	}
-	if beforePreflightAliasStat != nil {
-		beforePreflightAliasStat(effectiveOutput)
-	}
-	destination, err := os.Stat(effectiveOutput)
-	if isNotExistError(err) {
-		if targetErr != nil {
+	var fallbackDest os.FileInfo
+	if targetErr != nil {
+		dest, statErr := os.Stat(effectiveOutput)
+		if isNotExistError(statErr) {
 			return predictOutputPreflight{}, targetErr
 		}
-		return predictOutputPreflight{}, fmt.Errorf("refusing to write output to changed path %q", output)
-	}
-	if err != nil {
-		return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
-	}
-	if targetErr == nil && existed {
-		postStatTarget, postStatExisted, postStatErr := capturePredictOutputTarget(effectiveOutput)
-		if postStatErr != nil {
-			return predictOutputPreflight{}, postStatErr
+		if statErr != nil {
+			return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS output %q: %w", output, statErr)
 		}
-		if !postStatExisted || !samePredictOutputTarget(target, postStatTarget) {
-			return predictOutputPreflight{}, fmt.Errorf("refusing to write output to changed path %q", output)
-		}
+		fallbackDest = dest
 	}
-	check := func(source string, info os.FileInfo) error {
-		if os.SameFile(destination, info) {
+	check := func(source string, info os.FileInfo, file *os.File, inputPath string) error {
+		if targetErr == nil && existed {
+			same, err := samePredictOutputInput(target, info, file, inputPath)
+			if err != nil {
+				return fmt.Errorf("cannot inspect PSS input %q: %w", source, err)
+			}
+			if same {
+				return fmt.Errorf("PSS output %q would overwrite input manifest %q; choose a different output file", output, source)
+			}
+			return nil
+		}
+		if fallbackDest != nil && os.SameFile(fallbackDest, info) {
 			return fmt.Errorf("PSS output %q would overwrite input manifest %q; choose a different output file", output, source)
 		}
 		return nil
@@ -81,7 +78,7 @@ func validatePSSOutputWithPreflight(output string, paths []string, stdin io.Read
 				if err != nil {
 					return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS stdin: %w", err)
 				}
-				if err := check("stdin", info); err != nil {
+				if err := check("stdin", info, file, ""); err != nil {
 					return predictOutputPreflight{}, err
 				}
 			}
@@ -92,7 +89,7 @@ func validatePSSOutputWithPreflight(output string, paths []string, stdin io.Read
 			return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS input %q: %w", path, err)
 		}
 		if !info.IsDir() {
-			if err := check(path, info); err != nil {
+			if err := check(path, info, nil, path); err != nil {
 				return predictOutputPreflight{}, err
 			}
 			continue
@@ -115,7 +112,7 @@ func validatePSSOutputWithPreflight(output string, paths []string, stdin io.Read
 			if err != nil {
 				return predictOutputPreflight{}, fmt.Errorf("cannot inspect PSS input %q: %w", source, err)
 			}
-			if err := check(source, info); err != nil && !pss.IsJSONReportFile(source) {
+			if err := check(source, info, nil, source); err != nil && !pss.IsJSONReportFile(source) {
 				return predictOutputPreflight{}, err
 			}
 		}
