@@ -2160,8 +2160,10 @@ a JSON object mapping each input name to an array of strings:
 | `trustedCosignIdentities` | Keyless (Fulcio/OIDC) signers, one per entry: `<issuer-regexp><whitespace><identity-regexp>`, like `cosign verify --certificate-oidc-issuer-regexp --certificate-identity-regexp` |
 
 Only the first value of `cosignRequireTransparencyLog` and `cosignRekorURL` is
-used. Use `kubescape list controls-config` to check that the loaded C-0236 rule
-declares the inputs it should read.
+used. Use `kubescape list controls-config` to check that the released C-0236
+rule declares the inputs it should read; this confirms the scan's rule inputs
+only when the scan uses that same released policy source (if the scan uses a
+local policy or a pinned release, inspect the policy actually used by the scan).
 
 Key-signed image with no transparency-log entry:
 
@@ -2184,7 +2186,11 @@ root:
 }
 ```
 
-Keyless image signed by a GitHub Actions workflow. The issuer ends at the first
+Keyless image signed by a GitHub Actions workflow. Keyless verification
+requires a loaded C-0236 rule that both declares `trustedCosignIdentities` and
+calls `cosign.verify_keyless` (`kubescape list controls-config` confirms only
+that the input is declared, not that the rule calls `cosign.verify_keyless`).
+The issuer ends at the first
 whitespace, so the identity may contain spaces. Both expressions are Go regular
 expressions and are not anchored, so anchor them with `^` and `$` to avoid
 matching a substring. An entry with a missing issuer or identity, or an invalid
