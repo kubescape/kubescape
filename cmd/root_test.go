@@ -353,6 +353,7 @@ func TestRootCmd_ServerDiscoveryDoesNotOverwriteAnUnreadableConfig(t *testing.T)
 }
 
 func TestServiceDiscoveryWarnsWhenSettingsCannotBeSaved(t *testing.T) {
+	cautils.SetDiscoveredCloudURLs("", "")
 	t.Setenv("KS_CLOUD_API_URL", "")
 	t.Setenv("KS_CLOUD_REPORT_URL", "")
 	const (
