@@ -563,7 +563,7 @@ func (l *PathLocationResolver) resolveIn(path string, root *yqlib.CandidateNode)
 	// return root itself, and the root's line would read as a finding on the
 	// whole object, so leave it unresolved, as the walk up below does.
 	if len(segments) == 0 {
-		return Location{}, nil
+		return Location{}, false, nil
 	}
 	if boundary := aliasBoundary(root, segments); boundary != nil {
 		return Location{Line: boundary.Line, Column: boundary.Column}, false, nil

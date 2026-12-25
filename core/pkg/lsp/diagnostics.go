@@ -3,6 +3,7 @@ package lsp
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -104,6 +105,7 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		checkSnapshot bool
 	}
 	files := make(map[manifestKey]*manifest)
+	refused := make(map[string]struct{})
 	for resourceID, result := range session.ResourcesResult {
 		if !cautils.ResourceStatus(&session.Report.SummaryDetails, &result).IsFailed() {
 			continue
@@ -131,7 +133,18 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 			files[key] = file
 		}
 		if file.err != nil {
-			out.unreliable[pathKey(path)] = struct{}{}
+			if errors.Is(file.err, cautils.ErrManifestChanged) {
+				if _, exists := refused[pathKey(path)]; !exists {
+					out.byFile[path] = append(out.byFile[path], protocol.Diagnostic{
+						Severity: protocol.DiagnosticSeverityWarning,
+						Source:   protocol.NewOptional(diagnosticSource),
+						Message:  protocol.String("Manifest changed or its scan snapshot is unavailable; finding locations are unavailable. Scan again."),
+					})
+					refused[pathKey(path)] = struct{}{}
+				}
+			} else {
+				out.unreliable[pathKey(path)] = struct{}{}
+			}
 			continue
 		}
 		docIndex, hasDoc := documentIndex(resource)

@@ -540,6 +540,25 @@ func TestAnIncompleteScanChangesNothing(t *testing.T) {
 	assert.Empty(t, h.barrier())
 }
 
+func TestSnapshotRefusalReplacesStaleDiagnostics(t *testing.T) {
+	var path string
+	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
+		if n == 1 {
+			return findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("stale")}}), nil
+		}
+		return findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("location unavailable"), diag("independently resolved")}}), nil
+	})
+	h := newHarness(t, scan, true)
+	path = h.file("pod.yaml")
+	h.save(path)
+	h.nextPublish()
+	h.save(path)
+	published := h.nextPublish()
+	require.Len(t, published.Diagnostics, 2)
+	assert.Equal(t, protocol.String("location unavailable"), published.Diagnostics[0].Message)
+	assert.Equal(t, protocol.String("independently resolved"), published.Diagnostics[1].Message)
+}
+
 func TestAnUnreadableManifestKeepsItsPreviousDiagnostics(t *testing.T) {
 	var path string
 	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {

@@ -620,18 +620,24 @@ func TestChangedManifestLocations(t *testing.T) {
 				}
 				require.NoError(t, json.Unmarshal(raw, &issues))
 				require.Len(t, issues, 1)
+				t.Logf("GitLab Code Quality report: %s", raw)
 				return issues[0].Location.Lines.Begin
 			}
 			before := findingsOf(result.Session, result.Coverage)
 			require.Len(t, before.byFile[path], 1)
 			require.Positive(t, before.byFile[path][0].Range.Start.Line)
-			require.Greater(t, reportLine(), 1)
+			initialLine := reportLine()
+			t.Logf("GitLab Code Quality report before edit: begin=%d", initialLine)
+			require.Greater(t, initialLine, 1)
 
 			write(good, bad)
 			after := findingsOf(result.Session, result.Coverage)
-			assert.Len(t, after.byFile[path], 0, "do not publish a diagnostic on the other Pod")
-			assert.Contains(t, after.unreliable, pathKey(path))
-			assert.Equal(t, 1, reportLine(), "use the report's file-level fallback")
+			changedLine := reportLine()
+			t.Logf("GitLab Code Quality report after reorder: begin=%d", changedLine)
+			require.Len(t, after.byFile[path], 1)
+			assert.Equal(t, protocol.String("Manifest changed or its scan snapshot is unavailable; finding locations are unavailable. Scan again."), after.byFile[path][0].Message)
+			assert.NotContains(t, after.unreliable, pathKey(path))
+			assert.Equal(t, 1, changedLine, "use the report's file-level fallback")
 		})
 	}
 }

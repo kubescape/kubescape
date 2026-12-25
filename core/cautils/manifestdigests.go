@@ -61,11 +61,13 @@ func (m ManifestDigests) Has(path string) bool {
 	return ok
 }
 
+var ErrManifestChanged = errors.New("manifest changed since scan")
+
 // Check rejects stale source locations. Rendered resources and older sessions
 // without scan-time digests retain their existing location handling.
 func (m ManifestDigests) Check(path string, data []byte) error {
 	if want, ok := m[manifestKey(path)]; ok && sha256.Sum256(data) != want {
-		return errors.New("manifest changed since scan")
+		return ErrManifestChanged
 	}
 	return nil
 }

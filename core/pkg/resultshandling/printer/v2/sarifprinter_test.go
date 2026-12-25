@@ -2551,7 +2551,7 @@ func TestSARIFSnapshotFingerprintRequiresResolvedField(t *testing.T) {
 				entry[0].FixPath = armotypes.FixPath{Path: "spec.missing.field", Value: "false"}
 			case "unmatched workload":
 				data = append([]byte("values: true\r---\rapiVersion: v1\rkind: Pod\rmetadata:\r  name: a\n---\n"), data...)
-				require.NoError(t, os.WriteFile(path, data, 0600))
+				require.NoError(t, os.WriteFile(path, data, 0600)) // #nosec G703 -- path comes from the temporary test fixture.
 			}
 			session.ManifestDigests = cautils.ManifestDigests{path: sha256.Sum256(data)}
 
@@ -2581,7 +2581,7 @@ func TestSARIFSnapshotFollowsResourceProvenance(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	session.ManifestDigests = cautils.ManifestDigests{path: sha256.Sum256(data)}
-	require.NoError(t, os.WriteFile(path, append([]byte("# comment\n"), data...), 0600))
+	require.NoError(t, os.WriteFile(path, append([]byte("# comment\n"), data...), 0600)) // #nosec G703 -- path comes from the temporary test fixture.
 
 	// The rendered object shares an origin with an independently scanned plain
 	// resource. Its field can still be located by matching the origin's value.
