@@ -280,8 +280,10 @@ The selected platform is shown next to the image in scan summaries. See [multi-a
 The vulnerability database is updated automatically. To force an update:
 
 ```bash
-# Clear the cache
-rm -rf ~/.kubescape/grype-db
+# Clear the cache (Linux)
+rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/grypedb"
+# macOS: rm -rf ~/Library/Caches/grypedb
+# Windows (PowerShell): Remove-Item -Recurse -Force "$env:LOCALAPPDATA\cache\grypedb"
 
 # Run a new scan
 kubescape scan image nginx:latest
