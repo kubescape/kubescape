@@ -385,12 +385,19 @@ func ruleKey(r rbacgraph.ScopedRule) string {
 // ones. A repeat keeps the highest severity any copy reports, by
 // vulnexposure.ParseSeverity's ordering, and is fixable if any copy is, so the
 // result does not depend on the order the copies arrived in. An unrecognized or
-// empty severity never replaces a recognized one. The input is not modified,
-// and the findings the tool reports elsewhere keep each source's own severity.
+// empty severity never replaces a recognized one. Findings with no ID cannot be
+// matched to another copy, so each one stands alone (as in
+// collectVulnerabilities): merging them would let one finding's fix mask
+// another's missing fix. The input is not modified, and the findings the tool
+// reports elsewhere keep each source's own severity.
 func mergeVulnerabilities(in []VulnerabilityRef) []VulnerabilityRef {
 	byID := map[string]int{}
 	out := make([]VulnerabilityRef, 0, len(in))
 	for _, v := range in {
+		if v.ID == "" {
+			out = append(out, v)
+			continue
+		}
 		i, ok := byID[v.ID]
 		if !ok {
 			byID[v.ID] = len(out)
