@@ -1310,11 +1310,11 @@ spec:
 	}
 	byPort := func(issues []pssCodeQualityIssue, want string) pssCodeQualityIssue {
 		for _, issue := range issues {
-			if strings.Contains(issue.Description, want) {
+			if strings.HasSuffix(issue.Description, want) {
 				return issue
 			}
 		}
-		t.Fatalf("no Pod/app HostPorts issue containing %q", want)
+		t.Fatalf("no Pod/app HostPorts issue ending with %q", want)
 		return pssCodeQualityIssue{}
 	}
 	writeDocs := func(docs ...string) {
