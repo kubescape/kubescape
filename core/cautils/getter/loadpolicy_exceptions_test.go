@@ -17,9 +17,17 @@ func TestGetExceptionsDropsAccidentalMatchAll(t *testing.T) {
 		{"name": "policies-misspelled", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}], "posturePolicy": [{"controlID": "C-0057"}]},
 		{"name": "resources-misspelled", "resource": [], "posturePolicies": [{"controlID": "C-0057"}]},
 		{"name": "control-id-misspelled", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}], "posturePolicies": [{"controlIDs": "C-0057"}]},
+		{},
+		{"name": "nothing-limits-it", "objectSelector": {}},
+		{"name": "selector-misspelled", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}], "posturePolicies": [{"controlID": "C-0057"}], "objectSeletor": {"matchLabels": {"a": "b"}}},
+		{"name": "match-labels-misspelled", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}], "posturePolicies": [{"controlID": "C-0057"}], "objectSelector": {"matchLabel": {"a": "b"}}},
+		{"name": "expiry-misspelled", "expiryDate": "2000-01-01T00:00:00Z", "posturePolicies": [{"controlID": "C-0057"}]},
+		{"name": "action-misspelled", "action": ["alertOnly"], "posturePolicies": [{"controlID": "C-0057"}]},
+		{"name": "extra-key", "note": "x", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}], "posturePolicies": [{"controlID": "C-0057"}]},
+		{"name": "selector-only", "objectSelector": {"matchLabels": {"a": "b"}}},
+		{"name": "with-reason", "reason": "accepted", "policyType": "postureExceptionPolicy", "actions": ["alertOnly"], "posturePolicies": [{"controlID": "C-0057"}]},
 		{"name": "resources-only", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}]},
-		{"name": "policies-only", "posturePolicies": [{"controlID": "C-0057"}]},
-		{"name": "extra-key", "note": "x", "resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod"}}], "posturePolicies": [{"controlID": "C-0057"}]}
+		{"name": "policies-only", "posturePolicies": [{"controlID": "C-0057"}]}
 	]`), 0o600))
 
 	exceptions, err := NewLoadPolicy([]string{path}).GetExceptions(context.Background(), "")
@@ -29,5 +37,5 @@ func TestGetExceptionsDropsAccidentalMatchAll(t *testing.T) {
 	for _, exception := range exceptions {
 		names = append(names, exception.Name)
 	}
-	assert.Equal(t, []string{"resources-only", "policies-only", "extra-key"}, names)
+	assert.Equal(t, []string{"selector-only", "with-reason", "resources-only", "policies-only"}, names)
 }

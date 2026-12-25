@@ -457,29 +457,33 @@ func (lp *LoadPolicy) GetExceptions(_ context.Context, _ /* clusterName */ strin
 		return nil, err
 	}
 
-	exception := make([]armotypes.PostureExceptionPolicy, 0, 300)
-	if err = unmarshalPolicy(buf, &exception); err != nil {
-		return exception, err
+	exception, err := ParseExceptions(buf)
+	if err != nil {
+		return nil, err
 	}
 	lp.recordConsumedFile(filePath, buf)
 
-	return dropMatchAllExceptions(buf, exception)
+	return exception, nil
 }
 
-// dropMatchAllExceptions leaves out, with a warning, the entries that match
-// everything by mistake: an exception with no "resources" covers every resource
-// and one with no "posturePolicies" covers every control, so a misspelled key
-// would otherwise hide findings.
-func dropMatchAllExceptions(buf []byte, exceptions []armotypes.PostureExceptionPolicy) ([]armotypes.PostureExceptionPolicy, error) {
+// ParseExceptions decodes an exceptions file and leaves out, with a warning,
+// the entries that would apply more widely than written. A misspelled key is
+// otherwise ignored, and an exception missing "resources", "posturePolicies" or
+// a constraint covers everything on that side.
+func ParseExceptions(buf []byte) ([]armotypes.PostureExceptionPolicy, error) {
 	var entries []stdjson.RawMessage
 	if err := unmarshalPolicy(buf, &entries); err != nil {
 		return nil, err
 	}
 
-	kept := exceptions[:0]
-	for i, exception := range exceptions {
-		if err := checkExceptionFields(entries[i], exception); err != nil {
-			logger.L().Warning("ignoring exception that would apply too widely",
+	kept := make([]armotypes.PostureExceptionPolicy, 0, len(entries))
+	for i, entry := range entries {
+		var exception armotypes.PostureExceptionPolicy
+		if err := json.Unmarshal(entry, &exception); err != nil {
+			return nil, err
+		}
+		if err := checkException(entry); err != nil {
+			logger.L().Warning("ignoring invalid exception",
 				helpers.Int("index", i), helpers.String("name", exception.Name), helpers.Error(err))
 			continue
 		}
@@ -488,28 +492,19 @@ func dropMatchAllExceptions(buf []byte, exceptions []armotypes.PostureExceptionP
 	return kept, nil
 }
 
-// checkExceptionFields rejects unknown fields where they widen an exception: a
-// posture policy with a misspelled key matches every control, and so does a
-// misspelled list name.
-func checkExceptionFields(entry []byte, exception armotypes.PostureExceptionPolicy) error {
-	strict := func(data []byte, into any) error {
-		decoder := stdjson.NewDecoder(bytes.NewReader(data))
-		decoder.DisallowUnknownFields()
-		return decoder.Decode(into)
-	}
-	if len(exception.Resources) == 0 || len(exception.PosturePolicies) == 0 {
-		return strict(entry, &armotypes.PostureExceptionPolicy{})
-	}
-	var nested struct {
-		PosturePolicies []stdjson.RawMessage `json:"posturePolicies"`
-	}
-	if err := stdjson.Unmarshal(entry, &nested); err != nil {
+// checkException rejects an entry with an unknown field at any depth, or with
+// nothing that limits what it applies to.
+func checkException(entry []byte) error {
+	var exception armotypes.PostureExceptionPolicy
+	decoder := stdjson.NewDecoder(bytes.NewReader(entry))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&exception); err != nil {
 		return err
 	}
-	for _, posturePolicy := range nested.PosturePolicies {
-		if err := strict(posturePolicy, &armotypes.PosturePolicy{}); err != nil {
-			return err
-		}
+	selector := exception.ObjectSelector
+	if len(exception.Resources) == 0 && len(exception.PosturePolicies) == 0 &&
+		(selector == nil || len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0) {
+		return errors.New("no resources, posturePolicies or objectSelector")
 	}
 	return nil
 }

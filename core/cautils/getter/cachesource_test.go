@@ -120,7 +120,7 @@ func TestLoadedCacheSourceOf(t *testing.T) {
 		require.NoError(t, os.WriteFile(other, []byte(content), 0o600))
 		return CacheSourceOf(NewLoadPolicy([]string{other}))
 	}
-	const contentA, contentB = `[{"name":"a"}]`, `[{"name":"b"}]`
+	const contentA, contentB = `[{"name":"a","posturePolicies":[{"controlID":"C-0001"}]}]`, `[{"name":"b","posturePolicies":[{"controlID":"C-0001"}]}]`
 
 	t.Run("nothing loaded yet", func(t *testing.T) {
 		write(contentA)
