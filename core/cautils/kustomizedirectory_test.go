@@ -190,16 +190,13 @@ func TestKustomizeInputOwnership_BoundsSymlinkAliasExpansion(t *testing.T) {
 		levels[i] = filepath.Join(ws, fmt.Sprintf("level-%02d", i))
 		require.NoError(t, os.MkdirAll(levels[i], 0o750))
 	}
-	for i := 0; i < depth; i++ {
-		if i == depth-1 {
-			writeManifestFixture(t, levels[i], "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n")
-			continue
-		}
+	for i := 0; i < depth-1; i++ {
 		for _, alias := range []string{"alias-a", "alias-b"} {
 			require.NoError(t, os.Symlink(levels[i+1], filepath.Join(levels[i], alias)))
 		}
 		writeManifestFixture(t, levels[i], "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - alias-a\n  - alias-b\n")
 	}
+	writeManifestFixture(t, levels[depth-1], "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n")
 
 	_, err := KustomizeInputOwnershipForPath(context.Background(), levels[0], ws)
 	require.ErrorIs(t, err, ErrKustomizeInputOwnershipLimit)

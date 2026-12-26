@@ -49,7 +49,7 @@ var (
 	ErrKustomizeRemoteHelmRepo = errors.New("kustomization uses a remote Helm chart repository, which a scan does not fetch unless remote resources are enabled")
 	// ErrKustomizeInputOwnershipLimit is returned when the ownership traversal
 	// reaches its visit budget, such as for a symlink alias expansion cycle.
-	ErrKustomizeInputOwnershipLimit = errors.New("Kustomize input ownership traversal exceeded its visit limit")
+	ErrKustomizeInputOwnershipLimit = errors.New("kustomize input ownership traversal exceeded its visit limit")
 )
 
 // maxKustomizeInputOwnershipVisits bounds ownership traversal. A Kustomization
