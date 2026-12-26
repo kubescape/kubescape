@@ -810,7 +810,7 @@ func TestMdUnknownSeverityCount(t *testing.T) {
 		"Unknown":    4,
 	})
 
-	assert.Equal(t, 7, got)
+	assert.Equal(t, 4, got)
 }
 
 func TestMdFixedIn(t *testing.T) {
@@ -1405,7 +1405,7 @@ func TestMarkdownPrinter_CaseInsensitiveFixedStateAndPackageSeverity(t *testing.
 
 	var buf strings.Builder
 	require.NoError(t, mdWriteImagePackageSummary(&buf, packages))
-	assert.Contains(t, buf.String(), "| curl | 8.0.0 | 10 | 2 | 1 | 3 | 4 | 3 |")
+	assert.Contains(t, buf.String(), "| curl | 8.0.0 | 10 | 2 | 1 | 3 | 4 | 1 | 2 |")
 
 	imageScanData := []cautils.ImageScanData{
 		{
@@ -1422,7 +1422,7 @@ func TestMarkdownPrinter_CaseInsensitiveFixedStateAndPackageSeverity(t *testing.
 
 	report := mdRunImageActionPrint(t, imageScanData)
 	t.Logf("generated markdown report:\n%s", report)
-	assert.Contains(t, report, "| curl | 8.0.0 | 14 | 1 | 1 | 1 | 1 | 1 |")
+	assert.Contains(t, report, "| curl | 8.0.0 | 14 | 1 | 1 | 1 | 1 | 0 | 1 |")
 	assert.Contains(t, report, "| critical | CVE-2026-0001 |  | N/A | curl | 8.0.0 | 8.0.1 | `registry.example.com/app:v1` |")
 	assert.Contains(t, report, "| high | CVE-2026-0002 |  | N/A | curl | 8.0.0 | Wont-Fix | `registry.example.com/app:v1` |")
 	assert.Contains(t, report, "| MEDIUM | CVE-2026-0003 |  | N/A | curl | 8.0.0 | 8.0.2 | `registry.example.com/app:v1` |")
@@ -1493,4 +1493,23 @@ func TestMarkdownPrinter_ActionPrint_ImageScanEncodesHTMLOutsideCodeSpans(t *tes
 	assert.Contains(t, out, "| &lt;b&gt;pkg&lt;/b&gt; | 1&amp;2 |")
 	assert.Contains(t, out, "| High | CVE-2026-HTML |  | N/A | &lt;b&gt;pkg&lt;/b&gt; | 1&amp;2 | &lt;3 | `registry.example.com/app<x>:v1` |")
 	assert.NotContains(t, out, "<b>")
+}
+
+// TestMarkdownPrinter_ActionPrint_ImageScanNegligiblePackageCount verifies that
+// a negligible finding is not shown as one of unknown severity, and that the
+// package table agrees with the severity summary above it.
+func TestMarkdownPrinter_ActionPrint_ImageScanNegligiblePackageCount(t *testing.T) {
+	out := mdRunImageActionPrint(t, []cautils.ImageScanData{{
+		Image: "registry.example.com/app:v1",
+		Matches: match.NewMatches(
+			mdImageMatch("CVE-2026-0001", "Negligible", "tar", "1.35", vulnerability.FixStateNotFixed),
+			mdImageMatch("CVE-2026-0002", "Negligible", "tar", "1.35", vulnerability.FixStateNotFixed),
+			mdImageMatch("CVE-2026-0003", "Unknown", "tar", "1.35", vulnerability.FixStateNotFixed),
+		),
+	}})
+
+	assert.Contains(t, out, "| Negligible | 2 | 0 |")
+	assert.Contains(t, out, "| Unknown | 1 | 0 |")
+	assert.Contains(t, out, "| Package | Version | Score | Critical | High | Medium | Low | Negligible | Unknown |")
+	assert.Regexp(t, `\| tar \| 1\.35 \| \d+ \| 0 \| 0 \| 0 \| 0 \| 2 \| 1 \|`, out)
 }
