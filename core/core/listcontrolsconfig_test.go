@@ -281,7 +281,10 @@ func TestControlsConfigEntriesShowsTheInputsAScanUses(t *testing.T) {
 					ControlsInputsGetter: getter.NewLoadPolicy([]string{path}),
 				})
 			require.NoError(t, err)
-			for name, values := range session.RegoInputData.PostureControlInputs {
+			scanned := session.RegoInputData.PostureControlInputs
+			require.NotEmpty(t, scanned)
+			assert.ElementsMatch(t, tt.want, scanned[key])
+			for name, values := range scanned {
 				assert.ElementsMatch(t, values, listed[name], "list and scan differ on %s", name)
 			}
 		})
