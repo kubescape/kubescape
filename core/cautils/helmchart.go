@@ -231,6 +231,60 @@ func (hc *HelmChart) GetDefaultValues() map[string]any {
 	return hc.chart.Values
 }
 
+// resolveDependencies returns the chart as Helm renders it with values. Like
+// helm template, it resolves the dependencies against the values before
+// rendering: drop subcharts that a condition or tag disables, render each
+// alias as its own subchart reading the values under its alias, and apply
+// import-values. Helm does this by editing the chart, so edit a copy:
+// ownsUnpackedDependency and Provenance need hc.chart to keep matching
+// the charts/ tree on disk.
+func (hc *HelmChart) resolveDependencies(values map[string]any) (*helmchart.Chart, error) {
+	chart := copyChartTree(hc.chart)
+	if err := helmchartutil.ProcessDependenciesWithMerge(chart, values); err != nil {
+		return nil, err
+	}
+	return chart, nil
+}
+
+// EffectiveValues returns the values Helm renders the chart with: values merged
+// over the chart's defaults, with the parent's globals copied into each
+// dependency.
+func (hc *HelmChart) EffectiveValues(values map[string]any) (map[string]any, error) {
+	chart, err := hc.resolveDependencies(values)
+	if err != nil {
+		return nil, err
+	}
+	return helmchartutil.CoalesceValues(chart, values)
+}
+
+// ParsedTemplates returns the source of every template Helm parses when it
+// renders the chart with values, keyed by its engine path
+// ("<chart>/charts/<dependency>/templates/x.yaml"). Templates of a dependency
+// that the values disable are left out, and so are those of a library chart
+// that are not partials.
+func (hc *HelmChart) ParsedTemplates(values map[string]any) (map[string]string, error) {
+	chart, err := hc.resolveDependencies(values)
+	if err != nil {
+		return nil, err
+	}
+	templates := make(map[string]string)
+	collectParsedTemplates(chart, templates)
+	return templates, nil
+}
+
+func collectParsedTemplates(chart *helmchart.Chart, out map[string]string) {
+	library := chart.Metadata != nil && strings.EqualFold(chart.Metadata.Type, "library")
+	for _, template := range chart.Templates {
+		if template == nil || library && !strings.HasPrefix(posixpath.Base(template.Name), "_") {
+			continue
+		}
+		out[posixpath.Join(chart.ChartFullPath(), template.Name)] = string(template.Data)
+	}
+	for _, dependency := range chart.Dependencies() {
+		collectParsedTemplates(dependency, out)
+	}
+}
+
 // Provenance returns per-template Helm provenance keyed by the same absolute
 // source path that GetWorkloads* uses for workloads, so callers can join the
 // two maps directly. Keys for templates that produced no workloads (e.g.
@@ -291,14 +345,8 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 	if !releaseOpts.IsInstall && !releaseOpts.IsUpgrade {
 		releaseOpts.IsInstall = true
 	}
-	// Like helm template, resolve the dependencies against the values before
-	// rendering: drop subcharts that a condition or tag disables, render each
-	// alias as its own subchart reading the values under its alias, and apply
-	// import-values. Helm does this by editing the chart, so edit a copy:
-	// ownsUnpackedDependency and Provenance need hc.chart to keep matching
-	// the charts/ tree on disk.
-	chart := copyChartTree(hc.chart)
-	if err := helmchartutil.ProcessDependenciesWithMerge(chart, values); err != nil {
+	chart, err := hc.resolveDependencies(values)
+	if err != nil {
 		return nil, []error{err}
 	}
 	vals, err := helmchartutil.ToRenderValues(chart, values, releaseOpts, caps)

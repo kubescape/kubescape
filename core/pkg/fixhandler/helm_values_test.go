@@ -251,30 +251,6 @@ func TestWriteHelmValuesFile_ConflictingValuesRefused(t *testing.T) {
 	require.ErrorIs(t, statErr, os.ErrNotExist)
 }
 
-func TestWriteHelmValuesFile_RefusesMixedChartScopes(t *testing.T) {
-	dir := t.TempDir()
-	helmChart := "testchart"
-	root := HelmFixSuggestion{
-		ChartName:   helmChart,
-		ValuesScope: "",
-		FixPaths:    []armotypes.FixPath{{Path: "spec.template.spec.containers[0].securityContext.runAsNonRoot", Value: "true"}},
-		ValuesPaths: []string{".Values.securityContext.runAsNonRoot"},
-	}
-	dep := HelmFixSuggestion{
-		ChartName:   helmChart,
-		ValuesScope: "charts/worker",
-		FixPaths:    []armotypes.FixPath{{Path: "spec.template.spec.containers[0].securityContext.runAsNonRoot", Value: "true"}},
-		ValuesPaths: []string{".Values.securityContext.runAsNonRoot"},
-	}
-	out := filepath.Join(dir, "values.yaml")
-	err := WriteHelmValuesFile([]HelmFixSuggestion{root, dep}, out, false)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "more than one chart scope")
-	if _, statErr := os.Stat(out); !os.IsNotExist(statErr) {
-		t.Fatalf("mixed-scope export must not write a file, stat err = %v", statErr)
-	}
-}
-
 func TestWriteHelmValuesFile_SameScopeDeduplicates(t *testing.T) {
 	chartDir, resource := writeHelmValuesTestChart(t)
 	s := HelmFixSuggestion{
@@ -976,7 +952,7 @@ func TestVerifyTemplateInputsEstablished_RejectsTraversalAndSymlink(t *testing.T
 		err := verifyTemplateInputsEstablished(HelmFixSuggestion{
 			ChartPath:    chartDir,
 			TemplateFile: "../outside.yaml",
-		}, map[string]bool{})
+		}, nil)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "secretFlag")
 	})
@@ -985,7 +961,7 @@ func TestVerifyTemplateInputsEstablished_RejectsTraversalAndSymlink(t *testing.T
 		err := verifyTemplateInputsEstablished(HelmFixSuggestion{
 			ChartPath:    chartDir,
 			TemplateFile: "templates/escape.yaml",
-		}, map[string]bool{})
+		}, nil)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "secretFlag")
 	})
