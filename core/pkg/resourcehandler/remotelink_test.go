@@ -398,7 +398,7 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 				require.NoError(t, err)
 				reasons[filepath.ToSlash(file)] = skip.Reason
 			}
-			require.Len(t, reasons, 9)
+			require.Len(t, reasons, 17)
 			assert.Contains(t, reasons["charts/template/templates/outside.yaml"], "escapes")
 			for _, file := range []string{
 				"charts/files/templates/configmap.yaml", "charts/ignore/templates/hidden.yaml", "charts/ignore/templates/shown.yaml",
@@ -406,6 +406,12 @@ func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 				"charts/danglingabove/templates/pod.yaml", "charts/danglingabovemissing/templates/pod.yaml",
 			} {
 				assert.Contains(t, reasons[file], "its chart was not rendered", file)
+			}
+			for _, chart := range []string{
+				"charts/template", "charts/files", "charts/ignore", "charts/chartfile",
+				"charts/notchartfile", "charts/dangling", "charts/danglingabove", "charts/danglingabovemissing",
+			} {
+				assert.Contains(t, reasons[chart], "Helm chart references files outside workspace root", chart)
 			}
 		})
 	}

@@ -179,6 +179,64 @@ helmCharts:
 	}
 }
 
+func TestKustomizeInputOwnership_BoundsSymlinkAliasExpansion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra rights on Windows")
+	}
+	ws := t.TempDir()
+	const depth = 11
+	levels := make([]string, depth)
+	for i := range levels {
+		levels[i] = filepath.Join(ws, fmt.Sprintf("level-%02d", i))
+		require.NoError(t, os.MkdirAll(levels[i], 0o750))
+	}
+	for i := 0; i < depth; i++ {
+		if i == depth-1 {
+			writeManifestFixture(t, levels[i], "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n")
+			continue
+		}
+		for _, alias := range []string{"alias-a", "alias-b"} {
+			require.NoError(t, os.Symlink(levels[i+1], filepath.Join(levels[i], alias)))
+		}
+		writeManifestFixture(t, levels[i], "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - alias-a\n  - alias-b\n")
+	}
+
+	_, err := KustomizeInputOwnershipForPath(context.Background(), levels[0], ws)
+	require.ErrorIs(t, err, ErrKustomizeInputOwnershipLimit)
+}
+
+func TestKustomizeInputOwnership_OwnsOnlyLoadedHelmDependencies(t *testing.T) {
+	ws := t.TempDir()
+	deployDir := filepath.Join(ws, "deploy")
+	appDir := filepath.Join(deployDir, "charts", "app")
+	dependencyDir := filepath.Join(appDir, "charts", "dependency")
+	independentDir := filepath.Join(appDir, "examples", "independent")
+	for _, chart := range []struct {
+		dir  string
+		name string
+	}{{appDir, "app"}, {dependencyDir, "dependency"}, {independentDir, "independent"}} {
+		require.NoError(t, os.MkdirAll(filepath.Join(chart.dir, "templates"), 0o750))
+		writeManifestFixture(t, chart.dir, "Chart.yaml", "apiVersion: v2\nname: "+chart.name+"\nversion: 0.1.0\n")
+		writeManifestFixture(t, chart.dir, "values.yaml", "{}\n")
+		writeManifestFixture(t, chart.dir, filepath.Join("templates", "configmap.yaml"), "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: "+chart.name+"\n")
+	}
+	writeManifestFixture(t, deployDir, "kustomization.yaml", `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+helmGlobals:
+  chartHome: charts
+helmCharts:
+  - name: app
+    releaseName: app
+`)
+
+	ownership, err := KustomizeInputOwnershipForPath(context.Background(), deployDir, ws)
+	require.NoError(t, err)
+	assert.Contains(t, ownership.HelmChartDirectories, normalizePath(appDir))
+	assert.Contains(t, ownership.HelmChartDirectories, normalizePath(dependencyDir))
+	assert.NotContains(t, ownership.HelmChartDirectories, normalizePath(independentDir),
+		"an independent chart nested outside app/charts is not rendered by the Kustomize build")
+}
+
 func TestAppendOwnedHelmChartTree_PreservesPartialDiscovery(t *testing.T) {
 	root := resolvedTempDir(t)
 	nested := filepath.Join(root, "charts", "dependency")

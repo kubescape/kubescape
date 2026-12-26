@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -66,6 +67,50 @@ func TestKustomizeInputOwnershipForPath_FIFOWithoutWriterDoesNotBlock(t *testing
 		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("KustomizeInputOwnershipForPath blocked on a FIFO with no writer")
+	}
+}
+
+func TestKustomizeInputOwnership_ExternalChartMetadataDoesNotBlock(t *testing.T) {
+	outside := t.TempDir()
+	fifo := filepath.Join(outside, "Chart.yaml")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	t.Cleanup(func() {
+		if f, err := os.OpenFile(fifo, os.O_RDWR|syscall.O_NONBLOCK, 0); err == nil {
+			_ = f.Close()
+		}
+	})
+
+	ws := t.TempDir()
+	deployDir := filepath.Join(ws, "deploy")
+	chartDir := filepath.Join(deployDir, "charts", "app")
+	require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o750))
+	require.NoError(t, os.Symlink(fifo, filepath.Join(chartDir, "Chart.yaml")))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "values.yaml"), []byte("{}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "configmap.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(deployDir, "kustomization.yaml"), []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nhelmGlobals:\n  chartHome: charts\nhelmCharts:\n  - name: app\n"), 0o600))
+
+	done := make(chan error, 1)
+	go func() {
+		ownership, err := KustomizeInputOwnershipForPath(context.Background(), deployDir, ws)
+		if err == nil {
+			wantChart, evalErr := filepath.EvalSymlinks(chartDir)
+			if evalErr != nil {
+				done <- evalErr
+				return
+			}
+			if !slices.Contains(ownership.HelmChartDirectories, wantChart) && !slices.Contains(ownership.HelmChartDirectories, normalizePath(chartDir)) {
+				done <- fmt.Errorf("chart directory not recorded as owned: %v", ownership.HelmChartDirectories)
+				return
+			}
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("KustomizeInputOwnershipForPath opened an external Chart.yaml")
 	}
 }
 

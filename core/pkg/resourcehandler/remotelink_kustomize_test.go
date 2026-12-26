@@ -40,6 +40,37 @@ helmCharts:
 	}
 }
 
+func TestGetResourcesFromPath_RendersIndependentChartNestedBelowOwnedKustomizeChart(t *testing.T) {
+	installFakeHelm(t)
+
+	repoRoot := t.TempDir()
+	deployDir := filepath.Join(repoRoot, "deploy")
+	appDir := filepath.Join(deployDir, "charts", "app")
+	writeKustomizeHelmChart(t, appDir, "app")
+	independentDir := filepath.Join(appDir, "examples", "independent")
+	require.NoError(t, os.MkdirAll(filepath.Join(independentDir, "templates"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(independentDir, "Chart.yaml"), []byte("apiVersion: v2\nname: independent\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(independentDir, "values.yaml"), []byte("{}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(independentDir, "templates", "configmap.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: independent-chart\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(deployDir, "kustomization.yaml"), []byte(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+helmGlobals:
+  chartHome: charts
+helmCharts:
+  - name: app
+    releaseName: from-kustomize
+`), 0o600))
+
+	_, workloads, _, err := getResourcesFromPath(context.Background(), repoRoot, cautils.HelmValueOptions{}, nil)
+	require.NoError(t, err)
+	names := map[string]bool{}
+	for _, workload := range workloads {
+		names[workload.GetName()] = true
+	}
+	assert.True(t, names["from-kustomize"], "the Kustomize-owned parent chart is rendered")
+	assert.True(t, names["independent-chart"], "an independent nested chart must still be rendered standalone")
+}
+
 func TestKustomizeHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
 	installFakeHelm(t)
 
