@@ -1722,6 +1722,13 @@ func TestRedactArg_ShellRedirections(t *testing.T) {
 		{"bash -c 2>&1 'mysql -p" + fake + "'", "bash -c 2>&1 'mysql -pXXXXXX'"},
 		{"mysql > $(mysql -p" + fake + ")", "mysql > $(mysql -pXXXXXX)"},
 		{"tool >; mysql -p" + fake, "tool >; mysql -pXXXXXX"},
+		// A redirection attached to a word is not part of it.
+		{"curl -u>&2 me:" + fake, "curl -u>&2 me:XXXXXX"},
+		{"curl -u >&2 me:" + fake, "curl -u >&2 me:XXXXXX"},
+		{"curl -u>log me:" + fake, "curl -u>log me:XXXXXX"},
+		{"curl -u >log me:" + fake, "curl -u >log me:XXXXXX"},
+		{"curl -u> log me:" + fake, "curl -u> log me:XXXXXX"},
+		{"mysql>log -p" + fake, "mysql>log -pXXXXXX"},
 		// Text in a heredoc body and a here-string is not a redirection.
 		{"cat <<EOF\n--password >" + fake + "\nEOF", "cat <<EOF\n--password XXXXXX\nEOF"},
 		{"tool --password <<<" + fake, "tool --password XXXXXX"},
