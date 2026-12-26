@@ -1,7 +1,12 @@
 package cautils
 
 import (
+	"crypto/md5"  // #nosec G501 -- Terraform's md5 function, not used for security
+	"crypto/sha1" // #nosec G505 -- Terraform's sha1 function, not used for security
+	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"os"
@@ -27,12 +32,19 @@ import (
 
 // unboundedTerraformFunctions are the functions available to Terraform expressions
 // before size limits are applied; see terraformFunctions.
+//
+// sensitive is left out on purpose: the evaluator does not keep track of which
+// values are sensitive, so one in a field that reports don't mask, such as an
+// annotation, would be written to them in plain text. A resource that uses it
+// is reported as skipped.
 var unboundedTerraformFunctions = map[string]function.Function{
 	"abs":             stdlib.AbsoluteFunc,
 	"alltrue":         allTrueFunc,
 	"anytrue":         anyTrueFunc,
 	"base64decode":    base64DecodeFunc,
 	"base64encode":    base64EncodeFunc,
+	"base64sha256":    stringHashFunc(sha256.New, base64.StdEncoding.EncodeToString),
+	"base64sha512":    stringHashFunc(sha512.New, base64.StdEncoding.EncodeToString),
 	"can":             tryfunc.CanFunc,
 	"ceil":            stdlib.CeilFunc,
 	"chomp":           stdlib.ChompFunc,
@@ -62,7 +74,9 @@ var unboundedTerraformFunctions = map[string]function.Function{
 	"lower":           stdlib.LowerFunc,
 	"max":             stdlib.MaxFunc,
 	"merge":           stdlib.MergeFunc,
+	"md5":             stringHashFunc(md5.New, hex.EncodeToString),
 	"min":             stdlib.MinFunc,
+	"nonsensitive":    nonsensitiveFunc,
 	"one":             oneFunc,
 	"parseint":        stdlib.ParseIntFunc,
 	"pow":             stdlib.PowFunc,
@@ -74,6 +88,9 @@ var unboundedTerraformFunctions = map[string]function.Function{
 	"setintersection": stdlib.SetIntersectionFunc,
 	"setsubtract":     stdlib.SetSubtractFunc,
 	"setunion":        stdlib.SetUnionFunc,
+	"sha1":            stringHashFunc(sha1.New, hex.EncodeToString),
+	"sha256":          stringHashFunc(sha256.New, hex.EncodeToString),
+	"sha512":          stringHashFunc(sha512.New, hex.EncodeToString),
 	"signum":          stdlib.SignumFunc,
 	"slice":           stdlib.SliceFunc,
 	"sort":            stdlib.SortFunc,
