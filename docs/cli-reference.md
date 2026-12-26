@@ -872,8 +872,13 @@ Earlier single-repository keys omitted the repository and ref. Consumers
 that store these keys should refresh their baseline once for those scans.
 For multi-repository scans, refresh keys for Azure DevOps default and
 branch URLs and explicit commit URLs. These now include the Azure project
-or the requested commit SHA. The location-based
-`kubescapeFindingFingerprint` is unchanged.
+or the requested commit SHA.
+
+The location-based `kubescapeFindingFingerprint` still requires an exact
+field location. If Git expanded a short Windows path or resolved a symlink
+in the checkout path, older reports could include a location key for a
+file-level fallback. Those findings now carry only the logical key. Use
+that key for correlation and refresh the baseline for affected checkouts.
 
 SARIF can only distinguish findings that reach the report. If two inputs
 produce the same catalog ID (for example, the same manifest in two Azure

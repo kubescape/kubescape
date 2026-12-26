@@ -388,15 +388,16 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 // logicalRemoteName keeps the catalog's existing anchor format except where
 // it omits the project or the requested commit. Keep catalog IDs unchanged.
 func logicalRemoteName(gitURL giturl.IGitAPI) string {
-	if cautils.GitURLTag(gitURL) != "" {
+	sha := cautils.GitURLCommit(gitURL)
+	if sha == "" && (gitURL.GetProvider() != "azure" || cautils.GitURLTag(gitURL) != "") {
 		return gitRemoteName(gitURL)
 	}
 	owner := gitURL.GetOwnerName()
-	if project, ok := gitURL.(interface{ GetProjectName() string }); ok {
+	if project, ok := gitURL.(interface{ GetProjectName() string }); ok && gitURL.GetProvider() == "azure" {
 		owner = path.Join(owner, project.GetProjectName(), "_git")
 	}
 	name := path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName())
-	if sha := cautils.GitURLCommit(gitURL); sha != "" {
+	if sha != "" {
 		return name + "@commit~" + strings.ToLower(sha)
 	}
 	if branch := gitURL.GetBranchName(); branch != "" {
