@@ -162,7 +162,7 @@ kubescape predict pss ./manifests/ -f sarif -o pss.sarif
 ```
 
 > [!NOTE]
-> Every SARIF result has a logical workload location (`<namespace>/<kind>/<name>/<container>`). A workload read from a manifest file also has a physical location: the file's path and the line on which the workload's YAML document or JSON object starts. A workload inside a `List` points at the `List`. Code Scanning resolves paths against the repository root, so a file inside a git worktree is given relative to the worktree's root, from whichever directory the command runs. A file outside any worktree is given relative to the working directory when it is under it, and as a `file://` URI otherwise. Workloads read from a live cluster or from stdin have no file to point at, so their results carry only the logical location, and GitHub Code Scanning rejects results without a physical location.
+> Every SARIF result has a logical workload location (`<namespace>/<kind>/<name>/<container>`). A workload read from a manifest file also has a physical location: the file's path and the line on which the workload's YAML document or JSON object starts. A workload inside a `List` points at its own item, or at the `List` when the item cannot be located on its own, such as an item that is a YAML alias. Code Scanning resolves paths against the repository root, so a file inside a git worktree is given relative to the worktree's root, from whichever directory the command runs. A file outside any worktree is given relative to the working directory when it is under it, and as a `file://` URI otherwise. Workloads read from a live cluster or from stdin have no file to point at, so their results carry only the logical location, and GitHub Code Scanning rejects results without a physical location.
 
 #### CI/CD Test Results (JUnit)
 ```bash
@@ -175,7 +175,7 @@ kubescape predict pss ./manifests/ -f github-actions
 ```
 
 > [!NOTE]
-> GitHub shows an annotation inline on a file only when the annotation has a file location. A workload read from a local manifest file gets one: the file's path and the line and column where the workload's YAML document or JSON object starts. A workload inside a `List` points at the `List`. The path is relative to the root of the git worktree holding the file. A file outside any worktree is given relative to the working directory when it is under it, and as an absolute path otherwise. A path with a control character other than a tab or a line break gets no location. Workloads read from a live cluster or from stdin have no file, so their annotations carry no location and are listed only with the workflow run, not on a file.
+> GitHub shows an annotation inline on a file only when the annotation has a file location. A workload read from a local manifest file gets one: the file's path and the line and column where the workload's YAML document or JSON object starts. A workload inside a `List` points at its own item, or at the `List` when the item cannot be located on its own, such as an item that is a YAML alias. The path is relative to the root of the git worktree holding the file. A file outside any worktree is given relative to the working directory when it is under it, and as an absolute path otherwise. A path with a control character other than a tab or a line break gets no location. Workloads read from a live cluster or from stdin have no file, so their annotations carry no location and are listed only with the workflow run, not on a file.
 
 #### GitLab Code Quality
 ```bash
