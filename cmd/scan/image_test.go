@@ -700,6 +700,16 @@ func TestGetImageCmd_RunE_RejectsPostureFlags(t *testing.T) {
 			wantErr:  "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
 		},
 		{
+			name:     "submit with keep-local reports image-specific submit error",
+			scanInfo: cautils.ScanInfo{Submit: cautils.NewBoolPtr(&trueVal), Local: true},
+			wantErr:  "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
+		},
+		{
+			name:     "submit with omit-raw-resources reports image-specific submit error",
+			scanInfo: cautils.ScanInfo{Submit: cautils.NewBoolPtr(&trueVal), OmitRawResources: true},
+			wantErr:  "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
+		},
+		{
 			name:     "use-from is rejected",
 			scanInfo: cautils.ScanInfo{UseFrom: []string{"framework.json"}},
 			wantErr:  "--use-from is not supported for image scans: an image scan evaluates vulnerabilities, not posture policies",
@@ -965,6 +975,16 @@ func TestGetScanCommand_RejectsPostureFlagsOnImageScan(t *testing.T) {
 		{
 			name:    "submit flag",
 			args:    []string{"image", "--submit", "nginx:1.27"},
+			wantErr: "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
+		},
+		{
+			name:    "submit with keep-local flag",
+			args:    []string{"image", "--submit", "--keep-local", "nginx:1.27"},
+			wantErr: "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
+		},
+		{
+			name:    "submit with omit-raw-resources flag",
+			args:    []string{"image", "--submit", "--omit-raw-resources", "nginx:1.27"},
 			wantErr: "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
 		},
 		{
