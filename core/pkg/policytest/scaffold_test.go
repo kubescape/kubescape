@@ -63,6 +63,116 @@ func TestScaffold_WritesRuleDirectory(t *testing.T) {
 	assert.Contains(t, rule.Rule.Rule, "package armo_builtins")
 }
 
+func TestScaffold_CanceledContextDoesNotCreateRule(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "canceled-rule")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	written, err := Scaffold(ctx, dir, ScaffoldOptions{})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, written)
+	_, err = os.Stat(dir)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+type cancelAfterChecks struct {
+	context.Context
+	remaining int
+}
+
+func (c *cancelAfterChecks) Err() error {
+	c.remaining--
+	if c.remaining <= 0 {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestScaffold_CancellationAfterFirstWriteIsRecoverable(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "interrupted-rule")
+	ctx := &cancelAfterChecks{Context: context.Background(), remaining: 3}
+
+	written, err := Scaffold(ctx, dir, ScaffoldOptions{})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, written)
+	require.NoError(t, filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		require.NoError(t, err)
+		assert.True(t, entry.IsDir(), "interrupted initialization left %s", path)
+		return nil
+	}))
+
+	_, err = Scaffold(context.Background(), dir, ScaffoldOptions{})
+	require.NoError(t, err, "a normal retry should not require --force")
+}
+
+func TestScaffold_CanceledForceRestoresExistingFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "existing-rule")
+	files, err := Scaffold(context.Background(), dir, ScaffoldOptions{})
+	require.NoError(t, err)
+	originals := make(map[string][]byte, len(files))
+	for _, path := range files {
+		originals[path], err = os.ReadFile(path)
+		require.NoError(t, err)
+	}
+
+	ctx := &cancelAfterChecks{Context: context.Background(), remaining: 3}
+	written, err := Scaffold(ctx, dir, ScaffoldOptions{Force: true, Kind: "Pod"})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, written)
+	for path, original := range originals {
+		current, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, original, current, "cancellation changed %s", path)
+	}
+}
+
+func TestScaffold_ForceRejectsSymlinkedFile(t *testing.T) {
+	for _, dangling := range []bool{false, true} {
+		name := "existing target"
+		if dangling {
+			name = "dangling target"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "symlinked-rule")
+			path := filepath.Join(dir, "test", flaggedCaseName, "input", "resource.yaml")
+			target := filepath.Join(t.TempDir(), "target.yaml")
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+			if !dangling {
+				require.NoError(t, os.WriteFile(target, []byte("original\n"), 0o600))
+			}
+			if err := os.Symlink(target, path); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+
+			_, err := Scaffold(context.Background(), dir, ScaffoldOptions{Force: true})
+			require.ErrorContains(t, err, "not a regular file")
+			linkTarget, err := os.Readlink(path)
+			require.NoError(t, err)
+			assert.Equal(t, target, linkTarget)
+			if dangling {
+				assert.NoFileExists(t, target)
+			} else {
+				content, err := os.ReadFile(target)
+				require.NoError(t, err)
+				assert.Equal(t, "original\n", string(content))
+			}
+		})
+	}
+}
+
+func TestScaffold_ForceRejectsOversizedBackup(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "oversized-rule")
+	path := filepath.Join(dir, "test", flaggedCaseName, "input", "resource.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	require.NoError(t, file.Truncate(32<<20+1))
+	require.NoError(t, file.Close())
+
+	_, err = Scaffold(context.Background(), dir, ScaffoldOptions{Force: true})
+	require.ErrorIs(t, err, ruledir.ErrFileTooLarge)
+}
+
 func TestScaffold_EverySupportedKindProducesPassingCases(t *testing.T) {
 	for _, kind := range SupportedKinds() {
 		t.Run(kind, func(t *testing.T) {
