@@ -44,6 +44,7 @@ type diffCodeQualityLines struct {
 // requires location.path to reference a repository file.
 func PrintGitLabCodeQuality(w io.Writer, cs *ChangeSet, threshold string) error {
 	findings := Regressions(cs, threshold).all()
+	lines := newHeadLines(cs)
 	issues := make([]diffCodeQualityIssue, 0, len(findings))
 	for _, f := range findings {
 		c := f.Change
@@ -64,7 +65,7 @@ func PrintGitLabCodeQuality(w io.Writer, cs *ChangeSet, threshold string) error 
 			EngineName:  diffCodeQualityEngine,
 			Location: diffCodeQualityLocation{
 				Path:  repoPath,
-				Lines: diffCodeQualityLines{Begin: 1},
+				Lines: diffCodeQualityLines{Begin: lines.lineOrFirst(c)},
 			},
 		})
 	}
