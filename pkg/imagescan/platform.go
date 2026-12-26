@@ -13,6 +13,10 @@ import (
 // information.
 type ScanOptions struct {
 	Platform string
+	// OnMatchesReady, when non-nil, is called after vulnerability matching
+	// completes and before optional VEX enrichment runs. Callers holding
+	// shared scan capacity can release it before waiting on registry lookups.
+	OnMatchesReady func()
 }
 
 // NormalizePlatform validates an OCI platform and returns the canonical

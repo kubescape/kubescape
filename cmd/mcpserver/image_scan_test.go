@@ -1077,3 +1077,66 @@ func TestImageScanStore_FailedJobRefreshesTTLOnCompletion(t *testing.T) {
 		assert.True(t, toolErr.IsError)
 	})
 }
+
+type vexBlockingImageScanner struct {
+	matchesReady chan string
+	releaseVEX   chan struct{}
+}
+
+func (s *vexBlockingImageScanner) ScanWithOptions(ctx context.Context, userInput string, _ imagescan.RegistryCredentials, _, _ []string, options imagescan.ScanOptions) (*cautils.ImageScanData, error) {
+	if options.OnMatchesReady != nil {
+		options.OnMatchesReady()
+	}
+	if userInput != "fast:v1" {
+		s.matchesReady <- userInput
+		select {
+		case <-s.releaseVEX:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &cautils.ImageScanData{Image: userInput}, nil
+}
+
+func (s *vexBlockingImageScanner) VulnDBStatus() *vulnerability.ProviderStatus {
+	return nil
+}
+
+func TestRunImageScan_ReleasesScanSlotBeforeVEXEnrichment(t *testing.T) {
+	scanner := &vexBlockingImageScanner{
+		matchesReady: make(chan string, 2),
+		releaseVEX:   make(chan struct{}),
+	}
+	ks := &KubescapeMcpserver{imageScanSvc: scanner}
+
+	// Fill both shared scan slots with scans that complete matching and then
+	// block in optional VEX enrichment.
+	doneSlow := make(chan error, 2)
+	for _, img := range []string{"slow-1:v1", "slow-2:v1"} {
+		go func(imageRef string) {
+			_, err := ks.runImageScan(context.Background(), scanImageArgs{image: imageRef})
+			doneSlow <- err
+		}(img)
+	}
+	for range 2 {
+		select {
+		case <-scanner.matchesReady:
+		case <-time.After(2 * time.Second):
+			t.Fatal("slow scans did not reach post-match VEX enrichment")
+		}
+	}
+
+	// A third concurrent scan must acquire a scan slot immediately instead of
+	// blocking behind the two in-flight VEX lookups.
+	fastCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, err := ks.runImageScan(fastCtx, scanImageArgs{image: "fast:v1"})
+	require.NoError(t, err, "VEX enrichment must not hold shared scan semaphore slots")
+	require.NotNil(t, resp)
+	assert.Equal(t, "fast:v1", resp.Image)
+
+	close(scanner.releaseVEX)
+	for range 2 {
+		require.NoError(t, <-doneSlow)
+	}
+}
