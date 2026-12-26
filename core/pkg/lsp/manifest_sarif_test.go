@@ -21,6 +21,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type sarifFinding struct {
+	PartialFingerprints map[string]string
+	Locations           []struct {
+		PhysicalLocation struct{ Region struct{ StartLine int } }
+	}
+}
+
 func TestChangedCloneSARIF(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -39,13 +46,7 @@ func TestChangedCloneSARIF(t *testing.T) {
 	}
 	t.Chdir(t.TempDir())
 	require.NoError(t, os.WriteFile("pod.yaml", []byte("\n\n"+pod), 0600))
-	type finding struct {
-		PartialFingerprints map[string]string
-		Locations           []struct {
-			PhysicalLocation struct{ Region struct{ StartLine int } }
-		}
-	}
-	read := func() finding {
+	read := func() sarifFinding {
 		t.Helper()
 		output := filepath.Join(t.TempDir(), "scan.sarif")
 		p := printerv2.NewSARIFPrinter(false)
@@ -54,7 +55,9 @@ func TestChangedCloneSARIF(t *testing.T) {
 		require.NoError(t, p.CloseWriter())
 		raw, err := os.ReadFile(output)
 		require.NoError(t, err)
-		var report struct{ Runs []struct{ Results []finding } }
+		var report struct {
+			Runs []struct{ Results []sarifFinding }
+		}
 		require.NoError(t, json.Unmarshal(raw, &report))
 		require.Len(t, report.Runs, 1)
 		require.Len(t, report.Runs[0].Results, 1)
@@ -91,7 +94,7 @@ func TestSARIFLogicalFingerprintTracksNamedWorkloadAcrossReorder(t *testing.T) {
 	require.NotEqual(t, duplicates[0], duplicates[1], "duplicate identities must remain distinct")
 }
 
-func scanLogicalFingerprints(t *testing.T, paths ...string) []string {
+func scanSARIFResults(t *testing.T, paths ...string) []sarifFinding {
 	t.Helper()
 	ctx := t.Context()
 	scan, err := realScanner(t).Scan(ctx, core.LocalInput{Paths: paths})
@@ -111,13 +114,18 @@ func scanLogicalFingerprints(t *testing.T, paths ...string) []string {
 	require.NoError(t, err)
 	var report struct {
 		Runs []struct {
-			Results []struct{ PartialFingerprints map[string]string }
+			Results []sarifFinding
 		}
 	}
 	require.NoError(t, json.Unmarshal(raw, &report))
 	require.Len(t, report.Runs, 1)
+	return report.Runs[0].Results
+}
+
+func scanLogicalFingerprints(t *testing.T, paths ...string) []string {
+	t.Helper()
 	var keys []string
-	for _, finding := range report.Runs[0].Results {
+	for _, finding := range scanSARIFResults(t, paths...) {
 		key := finding.PartialFingerprints["kubescapeLogicalFindingFingerprint"]
 		require.NotEmpty(t, key)
 		keys = append(keys, key)
@@ -161,6 +169,33 @@ func serveSARIFRepositories(t *testing.T) (string, string) {
 	t.Setenv("GITHUB_TOKEN", "test-token")
 	t.Setenv("AZURE_TOKEN", "test-token")
 	return hash.String(), tip.String()
+}
+
+func TestSARIFAliasedGitCheckout(t *testing.T) {
+	serveSARIFRepositories(t)
+	dir := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Skipf("cannot symlink temp directory: %v", err)
+	}
+
+	// Git resolves the symlink, while the clone cache keeps the original path.
+	scan := func(tmp string) string {
+		t.Helper()
+		t.Setenv("TMPDIR", tmp)
+		t.Setenv("TMP", tmp)
+		t.Setenv("TEMP", tmp)
+		results := scanSARIFResults(t, githubOne+"/tree/main")
+		require.Len(t, results, 1)
+		result := results[0]
+		require.NotEmpty(t, result.Locations)
+		require.Equal(t, 1, result.Locations[0].PhysicalLocation.Region.StartLine)
+		require.NotContains(t, result.PartialFingerprints, "kubescapeFindingFingerprint")
+		key := result.PartialFingerprints["kubescapeLogicalFindingFingerprint"]
+		require.NotEmpty(t, key)
+		return key
+	}
+	require.Equal(t, scan(dir), scan(alias))
 }
 
 func TestSARIFLogicalFingerprintAcrossRepositoryScans(t *testing.T) {
