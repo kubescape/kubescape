@@ -11,8 +11,7 @@ import (
 )
 
 // bomFixes are the fixes a JSON manifest saved with a UTF-8 byte order mark
-// gets: one sets a value, which is edited in place, and one adds a field, which
-// re-encodes the document.
+// gets: one sets a value and one adds a field.
 var bomFixes = map[string]string{
 	"a fix that sets a value": `select(di==0) | .spec.containers[0].image |= "nginx:1.25"`,
 	"a fix that adds a field": `select(di==0) | .spec.automountServiceAccountToken |= false`,
