@@ -30,6 +30,9 @@ const (
 // Options controls the comparison without changing report parsing.
 type Options struct {
 	Granularity Granularity
+	// MaxReportSize bounds how many bytes of each report are read.
+	// Zero uses MaxReportSize (64 MiB); negative values are rejected.
+	MaxReportSize int64
 }
 
 // ControlChange represents one comparable failure unit. The first six fields
@@ -77,15 +80,19 @@ func ComputeWithOptions(basePath, headPath string, options Options) (*ChangeSet,
 	if err != nil {
 		return nil, err
 	}
+	limit, err := resolveMaxReportSize(options.MaxReportSize)
+	if err != nil {
+		return nil, err
+	}
 
-	base, err := loadReport(basePath)
+	base, err := loadReportWithLimit(basePath, limit)
 	if err != nil {
 		if errors.Is(err, ErrEncryptedReport) {
 			return nil, err
 		}
 		return nil, fmt.Errorf("loading base report: %w", err)
 	}
-	head, err := loadReport(headPath)
+	head, err := loadReportWithLimit(headPath, limit)
 	if err != nil {
 		if errors.Is(err, ErrEncryptedReport) {
 			return nil, err
@@ -105,9 +112,13 @@ func ComputeFromJSON(baseJSON, headJSON []byte, options Options) (*ChangeSet, er
 	if err != nil {
 		return nil, err
 	}
+	limit, err := resolveMaxReportSize(options.MaxReportSize)
+	if err != nil {
+		return nil, err
+	}
 	for name, data := range map[string][]byte{"base": baseJSON, "head": headJSON} {
-		if len(data) > maxReportSize {
-			return nil, fmt.Errorf("%s report: %w: exceeds the %d byte limit", name, errReportTooLarge, int64(maxReportSize))
+		if int64(len(data)) > limit {
+			return nil, fmt.Errorf("%s report: %w: exceeds the %d byte limit", name, errReportTooLarge, limit)
 		}
 	}
 
@@ -146,7 +157,11 @@ func ValidateGranularity(value string) error {
 // the MCP diff tool, ...) share this one dispatch instead of reimplementing
 // it.
 func CompareReports(basePath, headPath string, options Options) (ReportKind, *ChangeSet, *VulnerabilityChangeSet, error) {
-	baseKind, headKind := ReportKindOf(basePath), ReportKindOf(headPath)
+	limit, err := resolveMaxReportSize(options.MaxReportSize)
+	if err != nil {
+		return UnreadableReport, nil, nil, err
+	}
+	baseKind, headKind := ReportKindOfWithLimit(basePath, limit), ReportKindOfWithLimit(headPath, limit)
 	if baseKind != UnreadableReport && headKind != UnreadableReport && baseKind != headKind {
 		return UnreadableReport, nil, nil, ErrMixedReportKinds
 	}
@@ -155,7 +170,7 @@ func CompareReports(basePath, headPath string, options Options) (ReportKind, *Ch
 		if err := validateVulnerabilityGranularity(options.Granularity); err != nil {
 			return VulnerabilityReport, nil, nil, err
 		}
-		cs, err := ComputeVulnerabilities(basePath, headPath)
+		cs, err := computeVulnerabilitiesWithLimit(basePath, headPath, limit)
 		if err != nil {
 			return VulnerabilityReport, nil, nil, err
 		}
@@ -174,7 +189,11 @@ func CompareReports(basePath, headPath string, options Options) (ReportKind, *Ch
 // comparison consumes the exact bytes that were safely opened, without
 // resolving and reopening their paths.
 func CompareReportsFromJSON(baseJSON, headJSON []byte, options Options) (ReportKind, *ChangeSet, *VulnerabilityChangeSet, error) {
-	baseKind, headKind := ReportKindOfJSON(baseJSON), ReportKindOfJSON(headJSON)
+	limit, err := resolveMaxReportSize(options.MaxReportSize)
+	if err != nil {
+		return UnreadableReport, nil, nil, err
+	}
+	baseKind, headKind := reportKindOfJSONWithLimit(baseJSON, limit), reportKindOfJSONWithLimit(headJSON, limit)
 	if baseKind != UnreadableReport && headKind != UnreadableReport && baseKind != headKind {
 		return UnreadableReport, nil, nil, ErrMixedReportKinds
 	}
@@ -183,7 +202,7 @@ func CompareReportsFromJSON(baseJSON, headJSON []byte, options Options) (ReportK
 		if err := validateVulnerabilityGranularity(options.Granularity); err != nil {
 			return VulnerabilityReport, nil, nil, err
 		}
-		cs, err := ComputeVulnerabilitiesFromJSON(baseJSON, headJSON)
+		cs, err := computeVulnerabilitiesFromJSONWithLimit(baseJSON, headJSON, limit)
 		if err != nil {
 			return VulnerabilityReport, nil, nil, err
 		}

@@ -35,6 +35,13 @@ func EnforceBaseline(ctx context.Context, results *resultshandling.ResultsHandle
 	if results == nil || results.GetData() == nil {
 		return 0, fmt.Errorf("baseline comparison requires scan results")
 	}
+	if scanInfo.BaselineMaxReportSize < 0 {
+		return 0, fmt.Errorf("invalid --baseline-max-report-size %d: must be a positive number of bytes", scanInfo.BaselineMaxReportSize)
+	}
+	limit := scanInfo.BaselineMaxReportSize
+	if limit == 0 {
+		limit = diff.MaxReportSize
+	}
 
 	headFile, cleanup, err := writeBaselineHeadReport(ctx, results)
 	if err != nil {
@@ -42,8 +49,21 @@ func EnforceBaseline(ctx context.Context, results *resultshandling.ResultsHandle
 	}
 	defer cleanup()
 
-	cs, err := diff.ComputeWithOptions(scanInfo.Baseline, headFile, diff.Options{Granularity: granularity})
+	if info, statErr := os.Stat(headFile); statErr == nil && info.Size() > limit {
+		if results.GetData().OmitRawResources || scanInfo.OmitRawResources {
+			return 0, fmt.Errorf("comparing against baseline %q: generated scan report (%d bytes) exceeds the %d byte baseline report limit: %w; raise --baseline-max-report-size to compare larger reports", scanInfo.Baseline, info.Size(), limit, diff.ErrReportTooLarge)
+		}
+		return 0, fmt.Errorf("comparing against baseline %q: generated scan report (%d bytes) exceeds the %d byte baseline report limit: %w; raise --baseline-max-report-size to compare larger reports or omit raw resources with --omit-raw-resources", scanInfo.Baseline, info.Size(), limit, diff.ErrReportTooLarge)
+	}
+
+	cs, err := diff.ComputeWithOptions(scanInfo.Baseline, headFile, diff.Options{
+		Granularity:   granularity,
+		MaxReportSize: limit,
+	})
 	if err != nil {
+		if errors.Is(err, diff.ErrReportTooLarge) {
+			return 0, fmt.Errorf("comparing against baseline %q: %w; raise --baseline-max-report-size to compare larger reports", scanInfo.Baseline, err)
+		}
 		return 0, fmt.Errorf("comparing against baseline %q: %w", scanInfo.Baseline, err)
 	}
 
@@ -68,8 +88,11 @@ func enforceImageBaseline(results *resultshandling.ResultsHandler, scanInfo *cau
 		return fmt.Errorf("preparing image scan results for baseline comparison: %w", err)
 	}
 
-	cs, err := diff.ComputeVulnerabilitiesAgainstJSON(scanInfo.Baseline, head.Bytes())
+	cs, err := diff.ComputeVulnerabilitiesAgainstJSONWithLimit(scanInfo.Baseline, head.Bytes(), scanInfo.BaselineMaxReportSize)
 	if err != nil {
+		if errors.Is(err, diff.ErrReportTooLarge) {
+			return fmt.Errorf("comparing against baseline %q: %w; raise --baseline-max-report-size to compare larger reports", scanInfo.Baseline, err)
+		}
 		return fmt.Errorf("comparing against baseline %q: %w", scanInfo.Baseline, err)
 	}
 

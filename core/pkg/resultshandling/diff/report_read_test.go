@@ -132,3 +132,75 @@ func TestCompareReportsVulnerabilityWithUnreadableFile(t *testing.T) {
 		assert.Contains(t, err.Error(), "loading base report")
 	})
 }
+
+// resultsOnlyMetadataReport writes a valid posture report without raw
+// resources whose extra metadata pushes the file size to at least targetSize
+// bytes, modeling a report pushed across the 64 MiB boundary by identity or
+// inventory metadata even when --omit-raw-resources is enabled.
+func resultsOnlyMetadataReport(t *testing.T, controlStatus string, targetSize int) string {
+	t.Helper()
+	prefix := `{"results":[{"resourceID":"path=1/api=/v1/default/Pod/web","controls":[{"controlID":"C-0057","name":"Privileged container","status":{"status":"` + controlStatus + `"},"rules":[{"name":"privileged-container","status":"` + controlStatus + `"}]}]}],"summaryDetails":{"controls":{"C-0057":{"scoreFactor":7,"severity":"High"}}},"metadata":{"extraInventory":"`
+	suffix := `"}}`
+	padLen := targetSize - len(prefix) - len(suffix)
+	if padLen < 0 {
+		padLen = 0
+	}
+	content := make([]byte, 0, len(prefix)+padLen+len(suffix))
+	content = append(content, prefix...)
+	content = append(content, bytes.Repeat([]byte("x"), padLen)...)
+	content = append(content, suffix...)
+	path := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(path, content, 0o600))
+	return path
+}
+
+func TestMaxReportSizeOption(t *testing.T) {
+	underLimit := resultsOnlyMetadataReport(t, "passed", MaxReportSize-1024)
+	overLimit := resultsOnlyMetadataReport(t, "failed", MaxReportSize+1024)
+
+	t.Run("default 64 MiB limit accepts report just below and rejects report just above", func(t *testing.T) {
+		cs, err := ComputeWithOptions(underLimit, underLimit, Options{})
+		require.NoError(t, err)
+		assert.Empty(t, cs.New)
+
+		_, err = ComputeWithOptions(underLimit, overLimit, Options{})
+		require.ErrorIs(t, err, ErrReportTooLarge)
+		assert.Contains(t, err.Error(), "loading head report")
+
+		_, _, _, err = CompareReports(underLimit, overLimit, Options{})
+		require.ErrorIs(t, err, ErrReportTooLarge)
+	})
+
+	t.Run("raised bounded limit compares reports above 64 MiB and still enforces new ceiling", func(t *testing.T) {
+		raised := int64(MaxReportSize + 4096)
+		kind, cs, _, err := CompareReports(underLimit, overLimit, Options{MaxReportSize: raised})
+		require.NoError(t, err)
+		assert.Equal(t, PostureReport, kind)
+		require.Len(t, cs.New, 1)
+		assert.Equal(t, "C-0057", cs.New[0].ControlID)
+
+		// Raising the limit keeps reads bounded: a report above the raised limit still fails.
+		aboveRaised := resultsOnlyMetadataReport(t, "failed", int(raised)+1)
+		_, _, _, err = CompareReports(underLimit, aboveRaised, Options{MaxReportSize: raised})
+		require.ErrorIs(t, err, ErrReportTooLarge)
+	})
+
+	t.Run("in-memory ComputeFromJSON and ReportKindOfWithLimit honor MaxReportSize", func(t *testing.T) {
+		small := []byte(minimalPostureReport)
+		_, err := ComputeFromJSON(small, small, Options{MaxReportSize: int64(len(small) - 1)})
+		require.ErrorIs(t, err, ErrReportTooLarge)
+
+		cs, err := ComputeFromJSON(small, small, Options{MaxReportSize: int64(len(small))})
+		require.NoError(t, err)
+		assert.Empty(t, cs.New)
+
+		assert.Equal(t, UnreadableReport, ReportKindOfWithLimit(overLimit, MaxReportSize))
+		assert.Equal(t, PostureReport, ReportKindOfWithLimit(overLimit, int64(MaxReportSize+4096)))
+	})
+
+	t.Run("negative MaxReportSize is rejected", func(t *testing.T) {
+		_, err := ComputeWithOptions(underLimit, underLimit, Options{MaxReportSize: -1})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "must be a positive number of bytes")
+	})
+}

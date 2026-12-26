@@ -483,6 +483,7 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.BaselineFailOnNew, "baseline-fail-on-new", false, "With --baseline, exit with code 1 when new failures are found versus the baseline.")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.BaselineSeverityThreshold, "baseline-severity-threshold", "", "With --baseline, only count new failures at or above this severity when using --baseline-fail-on-new.")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.BaselineGranularity, "baseline-granularity", "evidence", "With --baseline, comparison unit: evidence or control.")
+	scanCmd.PersistentFlags().Int64Var(&scanInfo.BaselineMaxReportSize, "baseline-max-report-size", resultsdiff.MaxReportSize, "With --baseline, maximum size in bytes to read for the baseline and generated scan reports.")
 
 	scanCmd.Flags().StringVar(&scanInfo.FilePath, "file-path", "", "Path to the YAML file.")
 	scanCmd.Flags().BoolVar(&watchMode, "watch", false, "Scan the given files or directories, then scan again whenever they change, and say which findings are new, resolved or unchanged, until interrupted. Local manifests only: not for a cluster, an image scan or a remote repository, and not with --format, --output, --baseline or the threshold flags")
@@ -742,7 +743,14 @@ func validateBaselineInputs(cmd *cobra.Command, scanInfo *cautils.ScanInfo) erro
 		if (scanInfo.BaselineGranularity != "" && scanInfo.BaselineGranularity != "evidence") || commandFlagChanged(cmd, "baseline-granularity") {
 			return fmt.Errorf("--baseline-granularity requires --baseline")
 		}
+		if (scanInfo.BaselineMaxReportSize != 0 && scanInfo.BaselineMaxReportSize != resultsdiff.MaxReportSize) || commandFlagChanged(cmd, "baseline-max-report-size") {
+			return fmt.Errorf("--baseline-max-report-size requires --baseline")
+		}
 		return nil
+	}
+
+	if (commandFlagChanged(cmd, "baseline-max-report-size") && scanInfo.BaselineMaxReportSize <= 0) || scanInfo.BaselineMaxReportSize < 0 {
+		return fmt.Errorf("invalid --baseline-max-report-size %d: must be a positive number of bytes", scanInfo.BaselineMaxReportSize)
 	}
 
 	// Each encrypted scan uses its own data key, so no finding in the new report
