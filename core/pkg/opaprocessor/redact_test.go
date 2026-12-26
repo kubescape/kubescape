@@ -1696,6 +1696,68 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 	}
 }
 
+func TestRedactArg_ShellRedirections(t *testing.T) {
+	const fake = "fake-pass"
+	for _, tc := range []struct{ in, want string }{
+		// The & or | of a redirection does not end the command.
+		{"curl -s https://x >/dev/null 2>&1 -u me:" + fake, "curl -s https://x >/dev/null 2>&1 -u me:XXXXXX"},
+		{"curl -s https://x &>/dev/null -u me:" + fake, "curl -s https://x &>/dev/null -u me:XXXXXX"},
+		{"curl -s https://x &>>log -u me:" + fake, "curl -s https://x &>>log -u me:XXXXXX"},
+		{"curl -s https://x >& log -u me:" + fake, "curl -s https://x >& log -u me:XXXXXX"},
+		{"curl -s https://x >| log -u me:" + fake, "curl -s https://x >| log -u me:XXXXXX"},
+		{"mysql 2>&1 -p" + fake + " app", "mysql 2>&1 -pXXXXXX app"},
+		{"mysql 0<&3 -p" + fake + " app", "mysql 0<&3 -pXXXXXX app"},
+		{"mysql 2>&- -p" + fake + " app", "mysql 2>&- -pXXXXXX app"},
+		{"mysql 2>\\\n&1 -p" + fake + " app", "mysql 2>\\\n&1 -pXXXXXX app"},
+		{"redis-cli 2>&1 -a " + fake + " ping", "redis-cli 2>&1 -a XXXXXX ping"},
+		{"sshpass 2>&1 -p " + fake + " ssh host", "sshpass 2>&1 -p XXXXXX ssh host"},
+		{"2>&1 mysql -p" + fake + " app", "2>&1 mysql -pXXXXXX app"},
+		// A redirection and its target are not arguments of the command.
+		{"sshpass 2>/dev/null -p " + fake + " ssh host", "sshpass 2>/dev/null -p XXXXXX ssh host"},
+		{"sshpass > log -p " + fake + " ssh host", "sshpass > log -p XXXXXX ssh host"},
+		{"docker 2>&1 login -p " + fake + " reg", "docker 2>&1 login -p XXXXXX reg"},
+		{"redis-cli -a 2>&1 " + fake + " ping", "redis-cli -a 2>&1 XXXXXX ping"},
+		{"redis-cli -a > log " + fake + " ping", "redis-cli -a > log XXXXXX ping"},
+		{"curl -u 2>/dev/null me:" + fake + " https://x", "curl -u 2>/dev/null me:XXXXXX https://x"},
+		{"bash -c 2>&1 'mysql -p" + fake + "'", "bash -c 2>&1 'mysql -pXXXXXX'"},
+		{"mysql > $(mysql -p" + fake + ")", "mysql > $(mysql -pXXXXXX)"},
+		{"tool >; mysql -p" + fake, "tool >; mysql -pXXXXXX"},
+		// A redirection attached to a word is not part of it.
+		{"curl -u>&2 me:" + fake, "curl -u>&2 me:XXXXXX"},
+		{"curl -u >&2 me:" + fake, "curl -u >&2 me:XXXXXX"},
+		{"curl -u>log me:" + fake, "curl -u>log me:XXXXXX"},
+		{"curl -u >log me:" + fake, "curl -u >log me:XXXXXX"},
+		{"curl -u> log me:" + fake, "curl -u> log me:XXXXXX"},
+		{"mysql>log -p" + fake, "mysql>log -pXXXXXX"},
+		// Text in a heredoc body and a here-string is not a redirection.
+		{"cat <<EOF\n--password >" + fake + "\nEOF", "cat <<EOF\n--password XXXXXX\nEOF"},
+		{"tool --password <<<" + fake, "tool --password XXXXXX"},
+		{"curl -u me:" + fake + "&>log", "curl -u me:XXXXXX&>log"},
+		{"(docker login -p " + fake + ")>&2", "(docker login -p XXXXXX)>&2"},
+		{"(docker login -p " + fake + ")&>log", "(docker login -p XXXXXX)&>log"},
+		{"(docker login -p " + fake + ")>| log", "(docker login -p XXXXXX)>| log"},
+		{"(docker login -p " + fake + ")>log 2>&1", "(docker login -p XXXXXX)>log 2>&1"},
+		// A real separator still does, so mkdir -p and ssh -p keep their value.
+		{"mysql 2>&1 & mkdir -pv /data", "mysql 2>&1 & mkdir -pv /data"},
+		{"mysql 2>&1 && mkdir -pv /data", "mysql 2>&1 && mkdir -pv /data"},
+		{"mysql 2>&1&&mkdir -pv /data", "mysql 2>&1&&mkdir -pv /data"},
+		{"mysql 2>&1 | ssh -p2222 host", "mysql 2>&1 | ssh -p2222 host"},
+		{"mysql 2>&1|ssh -p2222 host", "mysql 2>&1|ssh -p2222 host"},
+		{"mysql |& ssh -p2222 host", "mysql |& ssh -p2222 host"},
+		{"mysql 2>&1; ssh -p2222 host", "mysql 2>&1; ssh -p2222 host"},
+		// A quoted or escaped > is text, so the & after it is a separator.
+		{"mysql '>'& ssh -p2222 host", "mysql '>'& ssh -p2222 host"},
+		{"mysql \\>& ssh -p2222 host", "mysql \\>& ssh -p2222 host"},
+		{"echo x\\>&sshpass -p " + fake + " ssh host", "echo x\\>&sshpass -p XXXXXX ssh host"},
+		// A redirection attached to a password is masked with it, as in -pX>log.
+		{"mysql -p" + fake + ">&2", "mysql -pXXXXXX"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
 func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 	for _, tc := range []struct{ in, want []string }{
 		{
