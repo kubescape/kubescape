@@ -248,11 +248,8 @@ func controlFromRuleDir(rule ruledir.Rule) (reporthandling.Control, error) {
 	}
 
 	regoPath := filepath.Join(rule.Dir, ruledir.RegoFileName)
-	// The evaluator runs both spellings as Rego; CEL rules have no package.
-	if policy.RuleLanguage == reporthandling.RegoLanguage || policy.RuleLanguage == reporthandling.RegoLanguage2 {
-		if err := requireCustomRulePackage(policy.Rule); err != nil {
-			return reporthandling.Control{}, fmt.Errorf("custom rule %q: %w", regoPath, err)
-		}
+	if err := ValidateCustomRulePackage(policy); err != nil {
+		return reporthandling.Control{}, fmt.Errorf("custom rule %q: %w", regoPath, err)
 	}
 	baseScore, err := baseScoreFromRego(policy.Rule)
 	if err != nil {
@@ -444,6 +441,19 @@ func customFramework(controls []reporthandling.Control) *reporthandling.Framewor
 		TypeTags:    []string{"custom"},
 		Controls:    controls,
 	}
+}
+
+// ValidateCustomRulePackage rejects a Rego PolicyRule that declares a package
+// other than armo_builtins. Both Rego language spellings ("Rego" and "rego", as
+// well as an omitted language which defaults to Rego) are checked; non-Rego
+// rules such as CEL are ignored.
+func ValidateCustomRulePackage(policy reporthandling.PolicyRule) error {
+	if policy.RuleLanguage != "" &&
+		policy.RuleLanguage != reporthandling.RegoLanguage &&
+		policy.RuleLanguage != reporthandling.RegoLanguage2 {
+		return nil
+	}
+	return requireCustomRulePackage(policy.Rule)
 }
 
 // requireCustomRulePackage rejects a Rego rule that declares a package other

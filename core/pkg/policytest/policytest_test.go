@@ -381,3 +381,156 @@ func TestDiscover_MissingRuleMetadataReturnsError(t *testing.T) {
 	assert.Contains(t, err.Error(), "meta-only")
 	assert.Contains(t, err.Error(), "raw.rego")
 }
+
+func TestDiscoverAndEvaluate_RegoPackageValidation(t *testing.T) {
+	const (
+		podInput = `apiVersion: v1
+kind: Pod
+metadata:
+  name: demo
+spec:
+  containers:
+    - name: app
+      image: nginx:latest
+`
+		celPolicy = `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: require-app-label
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "has(object.metadata.labels) && 'app' in object.metadata.labels"
+      message: "pod must carry an app label"
+`
+		denyBody = `deny[{"alertMessage": msg}] { msg := "finding" }`
+	)
+
+	writeRegoRule := func(t *testing.T, parent, name, metadata, regoSource string) string {
+		t.Helper()
+		dir := filepath.Join(parent, name)
+		caseDir := filepath.Join(dir, "test", "empty-expected")
+		require.NoError(t, os.MkdirAll(filepath.Join(caseDir, "input"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ruledir.MetadataFileName), []byte(metadata), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ruledir.RegoFileName), []byte(regoSource), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(caseDir, "input", "pod.yaml"), []byte(podInput), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(caseDir, "expected.json"), []byte("[]\n"), 0o600))
+		return dir
+	}
+
+	for _, tc := range []struct {
+		name     string
+		metadata string
+	}{
+		{
+			name:     "Rego language",
+			metadata: `{"name":"wrong-pkg-upper","ruleLanguage":"Rego","match":[{"apiGroups":[""],"apiVersions":["v1"],"resources":["pods"]}]}`,
+		},
+		{
+			name:     "rego language",
+			metadata: `{"name":"wrong-pkg-lower","ruleLanguage":"rego","match":[{"apiGroups":[""],"apiVersions":["v1"],"resources":["pods"]}]}`,
+		},
+		{
+			name:     "omitted language defaults to Rego",
+			metadata: `{"name":"wrong-pkg-default","match":[{"apiGroups":[""],"apiVersions":["v1"],"resources":["pods"]}]}`,
+		},
+	} {
+		t.Run("rejects non-armo_builtins package with "+tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			ruleDir := writeRegoRule(t, root, "wrong-pkg", tc.metadata, "package mycompany.rules\n\n"+denyBody+"\n")
+
+			_, err := DiscoverPath(ruleDir)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `package "mycompany.rules" is never evaluated`)
+			assert.Contains(t, err.Error(), "package armo_builtins")
+
+			_, err = Discover(root)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `package "mycompany.rules" is never evaluated`)
+		})
+	}
+
+	for _, lang := range []string{"Rego", "rego"} {
+		t.Run("accepts armo_builtins package with "+lang+" language", func(t *testing.T) {
+			root := t.TempDir()
+			meta := `{"name":"valid-pkg","ruleLanguage":"` + lang + `","match":[{"apiGroups":[""],"apiVersions":["v1"],"resources":["pods"]}]}`
+			ruleDir := writeRegoRule(t, root, "valid-pkg", meta, "package armo_builtins\n\n"+denyBody+"\n")
+
+			rules, err := DiscoverPath(ruleDir)
+			require.NoError(t, err)
+			require.Len(t, rules, 1)
+
+			responses, err := EvaluateCase(context.Background(), rules[0], rules[0].Cases[0])
+			require.NoError(t, err)
+			require.Len(t, responses, 1)
+			assert.Equal(t, "finding", responses[0].AlertMessage)
+		})
+	}
+
+	t.Run("EvaluateCase rejects non-armo_builtins rule constructed directly", func(t *testing.T) {
+		caseDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(caseDir, "input"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(caseDir, "input", "pod.yaml"), []byte(podInput), 0o600))
+
+		rule := RuleUnderTest{
+			Name: "direct-wrong-pkg",
+			Rule: reporthandling.PolicyRule{
+				RuleLanguage: reporthandling.RegoLanguage2,
+				Rule:         "package other\n\n" + denyBody + "\n",
+			},
+			Cases: []Case{{Name: "c1", Dir: caseDir}},
+		}
+
+		_, err := EvaluateCase(context.Background(), rule, rule.Cases[0])
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `package "other" is never evaluated`)
+	})
+
+	t.Run("CEL policy.yaml rule directory is accepted and evaluated", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "require-app-label")
+		caseDir := filepath.Join(dir, "test", "missing-label")
+		require.NoError(t, os.MkdirAll(filepath.Join(caseDir, "input"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ruledir.CELPolicyFileName), []byte(celPolicy), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(caseDir, "input", "pod.yaml"), []byte(podInput), 0o600))
+
+		rules, err := DiscoverPath(dir)
+		require.NoError(t, err)
+		require.Len(t, rules, 1)
+		assert.Equal(t, reporthandling.CELLanguage, rules[0].Rule.RuleLanguage)
+
+		responses, err := EvaluateCase(context.Background(), rules[0], rules[0].Cases[0])
+		require.NoError(t, err)
+		require.Len(t, responses, 1)
+		assert.Contains(t, responses[0].AlertMessage, "pod must carry an app label")
+	})
+
+	t.Run("rule directory declaring ruleLanguage CEL is not checked for a Rego package", func(t *testing.T) {
+		root := t.TempDir()
+		meta := `{"name":"cel-metadata","ruleLanguage":"CEL","match":[{"apiGroups":[""],"apiVersions":["v1"],"resources":["pods"]}]}`
+		ruleDir := writeRegoRule(t, root, "cel-metadata", meta, "package other\n\n"+denyBody+"\n")
+
+		rules, err := DiscoverPath(ruleDir)
+		require.NoError(t, err)
+		require.Len(t, rules, 1)
+	})
+
+	t.Run("unparseable Rego rule is left to the evaluator", func(t *testing.T) {
+		root := t.TempDir()
+		meta := `{"name":"broken-rego","ruleLanguage":"Rego","match":[{"apiGroups":[""],"apiVersions":["v1"],"resources":["pods"]}]}`
+		ruleDir := writeRegoRule(t, root, "broken-rego", meta, "package other\n\ndeny[ {\n")
+
+		rules, err := DiscoverPath(ruleDir)
+		require.NoError(t, err)
+		require.Len(t, rules, 1)
+
+		_, err = EvaluateCase(context.Background(), rules[0], rules[0].Cases[0])
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "is never evaluated")
+	})
+}
