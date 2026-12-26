@@ -1,6 +1,7 @@
 package opaprocessor
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2318,4 +2319,66 @@ func TestRedactArg_AttachedValueBeforeLogin(t *testing.T) {
 		redactCommandLine(argv)
 		assert.Equal(t, strings.Fields(want), argv)
 	}
+}
+
+func TestRedact_KeytoolReferenceOptions(t *testing.T) {
+	sub := `$(TOKEN=` + fake + `;get)`
+	tests := []struct {
+		in, want []string
+	}{
+		// Plain variable and file names are kept, later secrets are masked.
+		{[]string{"keytool", "-storepass:env", "STOREPASS", "-keypass:file", "/k"}, nil},
+		{[]string{"jarsigner", "-keypass:file", "token=store", "TOKEN=" + fake}, []string{"jarsigner", "-keypass:file", "token=store", "TOKEN=XXXXXX"}},
+		// Anything else is the password.
+		{[]string{"keytool", "-keypass:file", sub}, []string{"keytool", "-keypass:file", "XXXXXX"}},
+		{[]string{"keytool", "-storepass:env", sub}, []string{"keytool", "-storepass:env", "XXXXXX"}},
+		{[]string{"keytool", "-storepass:env", fake + "!"}, []string{"keytool", "-storepass:env", "XXXXXX"}},
+		// Only keytool options, and not after --.
+		{[]string{"app", "-x:file", "TOKEN=" + fake}, []string{"app", "-x:file", "TOKEN=XXXXXX"}},
+		{[]string{"keytool", "--", "-keypass:file", "TOKEN=" + fake}, []string{"keytool", "--", "-keypass:file", "XXXXXX"}},
+		// keytool counts only when it is the command being run.
+		{[]string{"app", "--", "keytool", "-keypass:file", "TOKEN=" + fake}, []string{"app", "--", "keytool", "-keypass:file", "XXXXXX"}},
+		{[]string{"app", "keytool", "-keypass:file", "TOKEN=" + fake}, []string{"app", "keytool", "-keypass:file", "XXXXXX"}},
+		{[]string{"echo", "keytool", "-storepass:file", "pass" + "word=" + fake}, []string{"echo", "keytool", "-storepass:file", "XXXXXX"}},
+		{[]string{"sudo", "/usr/bin/keytool", "-keypass:file", "token=store"}, nil},
+		// A masked word is not an option.
+		{[]string{"redis-cli", "-a", "-keypass:file", "TOKEN=" + fake}, []string{"redis-cli", "-a", "XXXXXX", "XXXXXX"}},
+		// Other :env flags stay readable but their value is masked.
+		{[]string{"app", "--pass" + "word:env", "APP_PW"}, []string{"app", "--pass" + "word:env", "XXXXXX"}},
+	}
+	for _, tc := range tests {
+		want := tc.want
+		if want == nil {
+			want = tc.in
+		}
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			quoted := make([]string, len(tc.in))
+			for i, w := range tc.in {
+				quoted[i] = "'" + w + "'"
+			}
+			wantQuoted := make([]string, len(want))
+			for i, w := range want {
+				wantQuoted[i] = "'" + w + "'"
+				if w == "XXXXXX" {
+					wantQuoted[i] = w
+				}
+			}
+			assert.Equal(t, strings.Join(wantQuoted, " "), redactShellAt(strings.Join(quoted, " "), 0))
+			argv := slices.Clone(tc.in)
+			redactCommandLine(argv)
+			assert.Equal(t, want, argv)
+		})
+	}
+}
+
+func TestRedactCommandLine_KeytoolNeedsACommand(t *testing.T) {
+	// With no command, the image's entrypoint runs the args.
+	var command []string
+	args := []string{"keytool", "-keypass:file", "TOKEN=" + fake}
+	redactCommandLine(command, args)
+	assert.Equal(t, []string{"keytool", "-keypass:file", "XXXXXX"}, args)
+
+	command, args = []string{"keytool"}, []string{"-keypass:file", "token=store"}
+	redactCommandLine(command, args)
+	assert.Equal(t, []string{"-keypass:file", "token=store"}, args)
 }
