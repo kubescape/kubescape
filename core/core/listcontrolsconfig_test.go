@@ -188,6 +188,9 @@ func (s *stubPolicyGetter) GetFramework(string) (*reporthandling.Framework, erro
 	return &s.frameworks[0], s.err
 }
 
+// ShouldPersistPolicyArtifacts keeps the fixture out of the policy cache.
+func (s *stubPolicyGetter) ShouldPersistPolicyArtifacts() bool { return false }
+
 func TestControlsConfigEntriesJoinsBothLookups(t *testing.T) {
 	config := &stubConfigGetter{values: map[string][]string{"insecureCapabilities": {"SETUID"}}}
 	policies := &stubPolicyGetter{frameworks: frameworkWithControls(
