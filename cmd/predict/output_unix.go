@@ -12,6 +12,20 @@ type predictOutputTarget struct {
 	info os.FileInfo
 }
 
+func samePredictOutputTarget(a, b predictOutputTarget) bool {
+	if a.info == nil || b.info == nil {
+		return false
+	}
+	return os.SameFile(a.info, b.info) &&
+		a.info.Mode() == b.info.Mode() &&
+		a.info.Size() == b.info.Size() &&
+		a.info.ModTime().Equal(b.info.ModTime())
+}
+
+func samePredictOutputInput(target predictOutputTarget, info os.FileInfo, _ *os.File, _ string) (bool, error) {
+	return target.info != nil && info != nil && os.SameFile(target.info, info), nil
+}
+
 func capturePredictOutputTarget(path string) (predictOutputTarget, bool, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -37,7 +51,7 @@ func verifyOpenedPredictOutputTarget(f *os.File, path string, expected predictOu
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("refusing to write output to non-regular file %q", path)
 	}
-	if expected.info != nil && !os.SameFile(expected.info, info) {
+	if expected.info != nil && !samePredictOutputTarget(expected, predictOutputTarget{info: info}) {
 		return fmt.Errorf("refusing to write output to changed path %q", path)
 	}
 	return nil

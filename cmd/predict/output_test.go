@@ -1269,4 +1269,117 @@ func TestWriteOutput_NestedDirectoryAndPermissions(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "sentinel content", string(sentinelContent))
 	})
+
+	t.Run("preserves existing report when formatting fails", func(t *testing.T) {
+		baseDir := t.TempDir()
+		existingReport := filepath.Join(baseDir, "report.json")
+		require.NoError(t, os.WriteFile(existingReport, []byte(`{"preserved":true}`), 0o600))
+
+		err := writeOutput(res, "unknown-format", existingReport, false)
+		require.Error(t, err)
+
+		data, readErr := os.ReadFile(existingReport)
+		require.NoError(t, readErr)
+		assert.Equal(t, `{"preserved":true}`, string(data))
+	})
+
+	t.Run("rejects destination replaced between preflight and publication", func(t *testing.T) {
+		baseDir := t.TempDir()
+		reportPath := filepath.Join(baseDir, "report.json")
+		manifestPath := filepath.Join(baseDir, "pod.yaml")
+		require.NoError(t, writeOutput(res, "json", reportPath, false))
+		require.NoError(t, os.WriteFile(manifestPath, []byte("apiVersion: v1\nkind: Pod\n"), 0o600))
+
+		preflight, err := validatePSSOutputWithPreflight(reportPath, []string{baseDir}, nil)
+		require.NoError(t, err)
+
+		// Replace reportPath with a new file before publication.
+		require.NoError(t, os.Remove(reportPath))
+		require.NoError(t, os.WriteFile(reportPath, []byte("replaced-manifest"), 0o600))
+
+		err = writeOutputWithPreflight(res, "json", reportPath, preflight, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "changed path")
+
+		data, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "replaced-manifest", string(data))
+	})
+
+	t.Run("rejects destination replaced right before opening existing handle", func(t *testing.T) {
+		baseDir := t.TempDir()
+		reportPath := filepath.Join(baseDir, "report.json")
+		require.NoError(t, writeOutput(res, "json", reportPath, false))
+
+		origHook := beforeExistingPredictOutputOpen
+		t.Cleanup(func() { beforeExistingPredictOutputOpen = origHook })
+		beforeExistingPredictOutputOpen = func(path string) {
+			_ = os.Remove(path)
+			_ = os.WriteFile(path, []byte("concurrent-replacement"), 0o600)
+		}
+
+		err := writeOutput(res, "json", reportPath, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "changed path")
+
+		data, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "concurrent-replacement", string(data))
+	})
+
+	t.Run("preserves existing report when staged write or close fails", func(t *testing.T) {
+		baseDir := t.TempDir()
+		reportPath := filepath.Join(baseDir, "report.json")
+		require.NoError(t, os.WriteFile(reportPath, []byte(`{"preserved":"complete"}`), 0o600))
+
+		origWrite := writeAndClosePredictTempFile
+		t.Cleanup(func() { writeAndClosePredictTempFile = origWrite })
+		writeAndClosePredictTempFile = func(f *os.File, _ []byte) error {
+			_ = f.Close()
+			return os.ErrInvalid
+		}
+
+		err := writeOutput(res, "json", reportPath, false)
+		require.Error(t, err)
+
+		data, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, `{"preserved":"complete"}`, string(data))
+	})
+
+	t.Run("rejects destination replaced after directory preflight check", func(t *testing.T) {
+		baseDir := t.TempDir()
+		reportPath := filepath.Join(baseDir, "report.json")
+		require.NoError(t, writeOutput(res, "json", reportPath, false))
+
+		preflight, err := validatePSSOutputWithPreflight(reportPath, []string{baseDir}, nil)
+		require.NoError(t, err)
+
+		require.NoError(t, os.Remove(reportPath))
+		require.NoError(t, os.WriteFile(reportPath, []byte("apiVersion: v1\nkind: Pod\n"), 0o600))
+
+		err = writeOutputWithPreflight(res, "json", reportPath, preflight, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "changed path")
+
+		data, readErr := os.ReadFile(reportPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "apiVersion: v1\nkind: Pod\n", string(data))
+	})
+
+	t.Run("rejects destination replaced after preflight capture even if restored before publish", func(t *testing.T) {
+		baseDir := t.TempDir()
+		reportPath := filepath.Join(baseDir, "report.json")
+		require.NoError(t, writeOutput(res, "json", reportPath, false))
+
+		preflight, err := validatePSSOutputWithPreflight(reportPath, []string{baseDir}, nil)
+		require.NoError(t, err)
+
+		require.NoError(t, os.Remove(reportPath))
+		require.NoError(t, os.WriteFile(reportPath, []byte("apiVersion: v1\nkind: Pod\n"), 0o600))
+
+		err = writeOutputWithPreflight(res, "json", reportPath, preflight, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "changed path")
+	})
 }
