@@ -1,0 +1,54 @@
+package mcpserver
+
+import (
+	"encoding/json"
+	"os"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+func TestReviewEffectiveAccessCapture(t *testing.T) {
+	capture := func(subject map[string]any, objects ...runtime.Object) json.RawMessage {
+		t.Helper()
+		server := newRBACEscalationTestServer(t, objects...)
+		result := registeredToolResult(t, dispatchRegisteredTool(t, server, "analyze_rbac_escalation_paths", subject))
+		require.False(t, result.IsError)
+		response := json.RawMessage(toolResultText(t, result))
+		require.True(t, json.Valid(response))
+		return response
+	}
+
+	mixed := unstructuredClusterRole("mixed",
+		unstructuredPolicyRule([]string{"apps"}, []string{"deployments"}, []string{"get"}, nil),
+		unstructuredPolicyRule([]string{""}, []string{"nodes"}, []string{"get"}, nil),
+		map[string]any{"verbs": []any{"get"}, "nonResourceURLs": []any{"/metrics"}},
+		unstructuredPolicyRule([]string{"example.com"}, []string{"widgets"}, []string{"get"}, nil),
+	)
+	mixedBinding := unstructuredRoleBinding("prod", "mixed", "mixed", "api")
+	mixedBinding.Object["roleRef"].(map[string]any)["kind"] = "ClusterRole"
+
+	cluster := unstructuredClusterRole("cluster-reader",
+		unstructuredPolicyRule([]string{""}, []string{"nodes"}, []string{"get"}, nil),
+		map[string]any{"verbs": []any{"get"}, "nonResourceURLs": []any{"/healthz"}},
+	)
+	clusterBinding := unstructuredClusterRoleBinding("cluster-reader", "cluster-reader", "", "")
+	clusterBinding.Object["subjects"] = []any{
+		map[string]any{"kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "alice"},
+	}
+
+	responses := map[string]json.RawMessage{
+		"mixed_rolebinding_to_clusterrole": capture(
+			map[string]any{"subject_kind": "ServiceAccount", "namespace": "prod", "name": "api"},
+			unstructuredServiceAccount("prod", "api"), mixed, mixedBinding,
+		),
+		"clusterrolebinding_cluster_scope": capture(
+			map[string]any{"subject_kind": "User", "name": "alice"},
+			cluster, clusterBinding,
+		),
+	}
+	output, err := json.MarshalIndent(responses, "", "  ")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(os.Getenv("KUBESCAPE_REVIEW_OUTPUT"), append(output, '\n'), 0o600))
+}
