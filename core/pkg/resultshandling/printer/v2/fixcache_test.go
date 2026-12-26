@@ -193,13 +193,14 @@ func TestFixReportCache_FixRegionsCachesUnappliableExpression(t *testing.T) {
 	assert.Len(t, cache.regions, 1, "an expression that cannot be applied is diagnosed once, not once per control")
 }
 
-func TestAddFixRegions_DeduplicatesIdenticalRegions(t *testing.T) {
+func TestAddFixRegions_DeduplicatesIdenticalEdits(t *testing.T) {
 	result := sarif.NewRuleResult("rule")
 	region := fixRegion{startLine: 3, startColumn: 1, endLine: 3, endColumn: 8, text: "false"}
 
-	addFixRegions(result, "deploy.yaml", []fixRegion{region, region})
+	addFixRegions(result, "deploy.yaml", []fixRegion{region})
+	addFixRegions(result, "deploy.yaml", []fixRegion{region})
 
-	assert.Len(t, result.Fixes, 1, "the same region reported twice is one fix")
+	assert.Len(t, result.Fixes, 1, "the same edit reported twice is one fix")
 }
 
 // TestPrintConfigurationScan_MultiDocumentFixesPerDocument covers the report the

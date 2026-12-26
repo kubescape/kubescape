@@ -1255,36 +1255,6 @@ func lookupFixLocation(opaSessionObj *cautils.OPASessionObj, locationResolver *l
 	return location, precise
 }
 
-func addFix(result *sarif.Result, filepath string, startLine, startColumn, endLine, endColumn int, text string) {
-	// Create a new replacement with the specified start and end lines and columns, and the inserted text.
-	replacement := sarif.NewReplacement(
-		sarif.NewRegion().
-			WithStartLine(startLine).
-			WithStartColumn(startColumn).
-			WithEndLine(endLine).
-			WithEndColumn(endColumn),
-	).WithInsertedContent(sarif.NewArtifactContent().WithText(text))
-
-	// Create a new artifact change with the specified file path and replacement.
-	artifactChange := sarif.NewArtifactChange(
-		sarif.NewSimpleArtifactLocation(filepath),
-	).WithReplacement(replacement)
-
-	// check if the fix is already added. The incoming change is hashed once, not
-	// per comparison: the hash marshals and SHA-256s the same value every time.
-	changeHash := hashArtifactChange(artifactChange)
-	for _, fix := range result.Fixes {
-		for _, ac := range fix.ArtifactChanges {
-			if hashArtifactChange(ac) == changeHash {
-				return
-			}
-		}
-	}
-
-	// Add the artifact change to the result's fixes.
-	result.AddFix(sarif.NewFix().WithArtifactChanges([]*sarif.ArtifactChange{artifactChange}))
-}
-
 func calculateMove(str string, file []string, endColumn int, endLine int) (int, int, bool) {
 	num, err := strconv.Atoi(str)
 	if err != nil {
@@ -1373,12 +1343,36 @@ func diffRegions(dmp *diffmatchpatch.DiffMatchPatch, diffs []diffmatchpatch.Diff
 	return regions
 }
 
-// addFixRegions attaches regions to a result in delta-walk order, so the
-// duplicate check in addFix sees them as it did when the walk added them itself.
+// addFixRegions attaches the regions of one edit to a result as one fix. A
+// viewer applies a fix as a whole and each fix by itself, so regions that only
+// make sense together, such as the two that turn "privileged" into "baseline",
+// have to be replacements of the same fix.
 func addFixRegions(result *sarif.Result, filepath string, regions []fixRegion) {
-	for _, region := range regions {
-		addFix(result, filepath, region.startLine, region.startColumn, region.endLine, region.endColumn, region.text)
+	if len(regions) == 0 {
+		return
 	}
+	artifactChange := sarif.NewArtifactChange(sarif.NewSimpleArtifactLocation(filepath))
+	for _, region := range regions {
+		artifactChange.WithReplacement(sarif.NewReplacement(
+			sarif.NewRegion().
+				WithStartLine(region.startLine).
+				WithStartColumn(region.startColumn).
+				WithEndLine(region.endLine).
+				WithEndColumn(region.endColumn),
+		).WithInsertedContent(sarif.NewArtifactContent().WithText(region.text)))
+	}
+
+	// check if the fix is already added. The incoming change is hashed once, not
+	// per comparison: the hash marshals and SHA-256s the same value every time.
+	changeHash := hashArtifactChange(artifactChange)
+	for _, fix := range result.Fixes {
+		for _, ac := range fix.ArtifactChanges {
+			if hashArtifactChange(ac) == changeHash {
+				return
+			}
+		}
+	}
+	result.AddFix(sarif.NewFix().WithArtifactChanges([]*sarif.ArtifactChange{artifactChange}))
 }
 
 // closesFixRegion reports whether the segment at index ends the replacement region:
