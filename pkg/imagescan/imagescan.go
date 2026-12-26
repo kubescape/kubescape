@@ -1968,28 +1968,19 @@ func NewVulnerabilityDB(distCfg distribution.Config, installCfg installation.Con
 		return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, false)
 	}
 	if distCfg.CACert != "" {
-		// Grype reads the bundle without a limit and blocks on a FIFO, so it
-		// only gets a copy of what was checked.
+		// Grype reads the bundle without a limit and blocks on a FIFO.
 		caPEM, err := readBoundedCACert(distCfg.CACert)
 		if err != nil {
 			return nil, nil, fmt.Errorf("unable to create distribution client: unable to configure root CAs for curator: %w", err)
 		}
-		// Grype opens the copy by name. Whoever can replace it in the database
-		// directory can replace the database too, which is not true for the
-		// temporary directory.
-		caCert, err := writeCACertCopy(filepath.Clean(installCfg.DBRootDir), caPEM)
-		if err != nil {
-			// The update has to write to the same directory, so this is a failed
-			// update, and the cache can still be used.
-			err = fmt.Errorf("unable to copy CA certificate file: %w", err)
-			if distCfg.RequireUpdateCheck {
-				return nil, nil, fmt.Errorf("unable to update db: %w", err)
-			}
-			logger.L().Warning("error updating vulnerability db", helpers.Error(err))
-			return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, false)
+		// Give Grype a copy, so it reads what was checked. Grype opens it by name,
+		// and whoever can replace it in the database directory can replace the
+		// database too. That directory can be read-only when there is nothing to
+		// download, and then Grype reads the bundle that was just checked.
+		if caCert, err := writeCACertCopy(filepath.Clean(installCfg.DBRootDir), caPEM); err == nil {
+			defer func() { _ = os.Remove(caCert) }()
+			distCfg.CACert = caCert
 		}
-		defer func() { _ = os.Remove(caCert) }()
-		distCfg.CACert = caCert
 	}
 	return grype.LoadVulnerabilityDB(distCfg, installCfg, update)
 }

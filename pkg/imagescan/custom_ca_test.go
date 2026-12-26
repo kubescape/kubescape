@@ -188,6 +188,10 @@ func TestLoadVulnerabilityDB_CustomCAWithoutTemporaryDirectoryUsesTheCache(t *te
 			require.NoError(t, err)
 			require.NoError(t, provider.Close())
 			assert.NoError(t, status.Error)
+
+			distCfg.RequireUpdateCheck = true
+			_, _, err = load(distCfg, installCfg, true)
+			require.ErrorContains(t, err, "unable to update db", "the update must have been tried")
 		})
 	}
 }
