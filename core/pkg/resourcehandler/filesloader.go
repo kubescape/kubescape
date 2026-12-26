@@ -988,7 +988,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// A broad directory input may contain Kustomize configurations below its root.
 	// Render them first so the generic Helm and plain-manifest passes can respect
 	// only the configurations whose builds actually succeeded.
-	kustomizeResult, err := cautils.LoadResourcesFromKustomizeDirectoriesFiltered(ctx, path, pathFilter, workspaceDir)
+	kustomizeResult, err := cautils.LoadResourcesFromKustomizeDirectoriesFiltered(ctx, path, pathFilter, filesDir)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
@@ -997,9 +997,9 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// Charts owned by a successful Kustomize build must not also be rendered as
 	// standalone Helm releases. Unreferenced charts remain in generic discovery.
 	var ownedHelmCharts []string
-	if workspaceDir != "" {
+	if filesDir != "" {
 		for _, d := range kustomizeResult.OwnedHelmChartDirectories {
-			if pathcontainment.IsPathContained(workspaceDir, d) {
+			if pathcontainment.IsPathContained(filesDir, d) {
 				ownedHelmCharts = append(ownedHelmCharts, d)
 			}
 		}
@@ -1009,10 +1009,11 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// A chart of a cloned repository must stay in the clone, like its other
 	// files. The values files are the user's, so the clone is not passed as
 	// the workspace, which would hold them to it too.
-	helmSourceToWorkloads, helmSourceToChart, renderedCharts, err := cautils.LoadResourcesFromHelmChartsInClone(ctx, path, clonedRepo, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
+	helmSourceToWorkloads, helmSourceToChart, renderedCharts, helmSkips, err := cautils.LoadResourcesFromHelmChartsInCloneWithSkips(ctx, path, clonedRepo, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
+	allSkips = append(allSkips, helmSkips...)
 	// A rendered chart counts even when its values leave it no resources.
 	if helmRendered != nil && len(renderedCharts) > 0 {
 		*helmRendered = true
