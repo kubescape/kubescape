@@ -324,6 +324,23 @@ func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName
 	return false
 }
 
+// patchesAfterSelf returns the entries that follow the registered remediation
+// patch under patches, or nothing when it is not registered yet. Registering
+// it again moves it behind these entries, so the indexes it already holds are
+// only still valid if none of them changes the containers.
+func patchesAfterSelf(meta kustomizationMeta, selfPatchName string) kustomizationMeta {
+	for i, raw := range meta.Patches {
+		p, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if pPath, _ := p["path"].(string); pPath != "" && isSamePatchPath(pPath, path.Join("patches", selfPatchName)) {
+			return kustomizationMeta{Patches: meta.Patches[i+1:]}
+		}
+	}
+	return kustomizationMeta{}
+}
+
 func hasSubsequentJson6902ContainerPatches(meta kustomizationMeta, targetKind, targetName, overlayDir string, sourceRoot *os.Root) bool {
 	for _, raw := range meta.PatchesJson6902 {
 		p, ok := raw.(map[string]interface{})
@@ -353,6 +370,11 @@ func hasSubsequentJson6902ContainerPatches(meta kustomizationMeta, targetKind, t
 // patched state cannot be safely established from origin alone, and the layout is rejected.
 // If the container was injected by a subsequent overlay transformation (e.g. patchesJson6902),
 // the index is mapped back to the origin container position.
+//
+// Without an origin object, which is the usual case because a directory scan reports the
+// overlay directory as the source, the rendered index is used as it is. The remediation is
+// registered as the last entry under patches, so it already sees the result of the overlay's
+// own patches. Only a container patch that runs after it can make that index wrong.
 func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp armotypes.FixPath, meta kustomizationMeta, selfPatchName, overlayDir string, sourceRoot *os.Root) (armotypes.FixPath, error) {
 	parts, err := parseYAMLPath(fp.Path)
 	if err != nil || len(parts) < 2 {
@@ -417,9 +439,9 @@ func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp arm
 						targetName, _ = metaMap["name"].(string)
 					}
 				}
-				if hasPrecedingContainerPatches(meta, targetKind, targetName, selfPatchName, overlayDir, sourceRoot) ||
+				if hasPrecedingContainerPatches(patchesAfterSelf(meta, selfPatchName), targetKind, targetName, selfPatchName, overlayDir, sourceRoot) ||
 					hasSubsequentJson6902ContainerPatches(meta, targetKind, targetName, overlayDir, sourceRoot) {
-					return fp, fmt.Errorf("unsupported: cannot resolve container index for container %q in %s/%s: origin manifest is unreadable and overlay modifies containers", cName, targetKind, targetName)
+					return fp, fmt.Errorf("unsupported: cannot resolve container index for container %q in %s/%s: origin manifest is unreadable and the overlay modifies containers after the remediation", cName, targetKind, targetName)
 				}
 			}
 			break
@@ -465,7 +487,12 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		return compareFixPaths(exprKeys[i], exprKeys[j])
 	})
 
+	// The patch is registered under the identity the resource has when patches
+	// run, which differs from the rendered one if the overlay renames it.
 	selfPatchName := overlayPatchFileName(fix.Resource)
+	if target, err := resolveTargetIdentity(overlayDir, meta, fix, sourceRoot); err == nil {
+		selfPatchName = overlayPatchFileName(fix.Resource, target)
+	}
 
 	var concreteFixPaths []armotypes.FixPath
 	for _, key := range exprKeys {
