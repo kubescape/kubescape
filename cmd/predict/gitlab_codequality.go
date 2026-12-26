@@ -62,6 +62,10 @@ func encodeGitLabCodeQualityIssues(w io.Writer, issues []pssCodeQualityIssue) er
 }
 
 func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityIssue, error) {
+	return buildGitLabCodeQualityIssuesWithGetwd(result, os.Getwd)
+}
+
+func buildGitLabCodeQualityIssuesWithGetwd(result pss.NamespaceResult, getwd func() (string, error)) ([]pssCodeQualityIssue, error) {
 	issues := make([]pssCodeQualityIssue, 0)
 	targetLevel := result.TargetLevel.String()
 	var reportRoot string
@@ -72,9 +76,9 @@ func buildGitLabCodeQualityIssues(result pss.NamespaceResult) ([]pssCodeQualityI
 			return nil, fmt.Errorf("gitlab-codequality format requires local manifest files inside a repository: %s has no source file (stdin and cluster scans are not supported)", identity)
 		}
 		if reportRoot == "" {
-			reportRoot = gitLabReportRoot(r.Source.File)
+			reportRoot = gitLabReportRootWithGetwd(r.Source.File, getwd)
 		}
-		abs := resolveRealPath(r.Source.File)
+		abs := resolveRealPathWithGetwd(r.Source.File, getwd)
 		rel, err := filepath.Rel(reportRoot, abs)
 		if err != nil || rel == "" || rel == "." || filepath.IsAbs(rel) || !filepath.IsLocal(rel) {
 			return nil, fmt.Errorf("gitlab-codequality format requires repository-relative file paths under a single root (%s): %q resolves outside the repository or working directory", reportRoot, r.Source.File)
@@ -139,18 +143,30 @@ func pssCodeQualitySeverity(level pss.Level) string {
 }
 
 func gitLabReportRoot(firstSourceFile string) string {
-	wd, err := os.Getwd()
-	if err == nil {
-		wd = resolveRealPath(wd)
+	return gitLabReportRootWithGetwd(firstSourceFile, os.Getwd)
+}
+
+func gitLabReportRootWithGetwd(firstSourceFile string, getwd func() (string, error)) string {
+	var wd string
+	if resolvedWD, err := getwd(); err == nil {
+		wd = resolveRealPath(resolvedWD)
 		if root, err := cautils.GetGitRootDir(wd); err == nil {
 			return resolveRealPath(root)
 		}
 	}
-	abs := resolveRealPath(firstSourceFile)
-	if root, err := cautils.GetGitRootDir(filepath.Dir(abs)); err == nil {
-		return resolveRealPath(root)
+	abs := resolveRealPathWithGetwd(firstSourceFile, getwd)
+	if filepath.IsAbs(abs) {
+		if root, err := cautils.GetGitRootDir(filepath.Dir(abs)); err == nil {
+			return resolveRealPath(root)
+		}
 	}
-	return wd
+	if wd != "" {
+		return wd
+	}
+	if !filepath.IsAbs(abs) {
+		return "."
+	}
+	return filepath.Dir(abs)
 }
 
 func resolveRealPath(p string) string {
@@ -177,6 +193,16 @@ func resolveRealPath(p string) string {
 		}
 		cur = parent
 	}
+}
+
+func resolveRealPathWithGetwd(p string, getwd func() (string, error)) string {
+	cleaned := filepath.Clean(p)
+	if !filepath.IsAbs(cleaned) {
+		if _, err := getwd(); err != nil {
+			return cleaned
+		}
+	}
+	return resolveRealPath(cleaned)
 }
 
 func pssCodeQualityFingerprint(targetLevel, check, identity, container, filePath, description string) string {
