@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -222,4 +223,18 @@ func TestGetFrameworkCmd_AllKeywordIgnoresCase(t *testing.T) {
 			assert.Equal(t, getter.NativeFrameworks, identifiers)
 		})
 	}
+}
+
+func TestGetFrameworkCmd_AllKeywordKeepsOtherNames(t *testing.T) {
+	ks := &frameworkSelectionKubescape{}
+	cmd := getFrameworkCmd(ks, &cautils.ScanInfo{})
+
+	err := cmd.RunE(cmd, []string{"all,NSA,bogus"})
+
+	require.ErrorIs(t, err, errFrameworkSelectionCaptured)
+	identifiers := make([]string, 0, len(ks.policies))
+	for _, policy := range ks.policies {
+		identifiers = append(identifiers, policy.Identifier)
+	}
+	assert.Equal(t, append(slices.Clone(getter.NativeFrameworks), "bogus"), identifiers)
 }
