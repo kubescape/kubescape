@@ -924,7 +924,9 @@ func TestMissingNamespaceAcrossKustomizeOverlays(t *testing.T) {
 		pod := localworkload.NewLocalWorkload(map[string]any{
 			"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "web"},
 		})
-		pod.SetPath(root)
+		// Keep a noncanonical spelling on every OS. On Windows the
+		// runner's temporary directory can also use an 8.3 alias.
+		pod.SetPath(root + string(filepath.Separator) + ".")
 		session := cautils.NewOPASessionObjMock()
 		session.SetResource(pod)
 		coverage := cautils.ScanCoverage{TotalControls: 1, MissingNamespaceControls: []string{"C-1"}}

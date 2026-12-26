@@ -80,7 +80,13 @@ type resourceControl struct{ resource, control, localPath string }
 // can remap a staged Kustomize directory back to its workspace location.
 func diagnosticIdentity(resource workloadinterface.IMetadata, id string) (string, string) {
 	if local, ok := resource.(*localworkload.LocalWorkload); ok {
-		return local.BaseObject.GetID(), local.GetPath()
+		path := local.GetPath()
+		// Overlays map staged directories to canonical workspace paths.
+		// Use the same spelling on disk, including Windows short names.
+		if filepath.IsAbs(path) {
+			path = canonical(path)
+		}
+		return local.BaseObject.GetID(), path
 	}
 	return id, ""
 }
