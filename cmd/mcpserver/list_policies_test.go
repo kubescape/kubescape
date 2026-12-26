@@ -798,10 +798,11 @@ func (noExceptionsGetter) GetExceptions(context.Context, string) ([]armotypes.Po
 }
 
 // TestListControlsConfig_ShowsTheInputsAScanUses reads the same ControlInput
-// resource through the tool and through the policy loading of a scan. A scan
-// treats a resource without any input as unavailable and evaluates the controls
-// with the bundled defaults, so the tool has to list those instead of unset
-// inputs. An input the resource sets, also to nothing, is listed as it is.
+// resource through the tool and through the policy loading of a scan that is
+// given this resource as its source. Such a scan treats a resource without any
+// input as unavailable and evaluates the controls with the bundled defaults, so
+// the tool has to list those instead of unset inputs. An input the resource
+// sets, also to nothing, is listed as it is.
 func TestListControlsConfig_ShowsTheInputsAScanUses(t *testing.T) {
 	origLoadK8sConfig := loadK8sConfig
 	origSetConnectedToCluster := setConnectedToCluster
@@ -901,8 +902,10 @@ func TestListControlsConfig_ShowsTheInputsAScanUses(t *testing.T) {
 
 			inputs, err := getter.NewCRDControlInputsWithClient(dyn)
 			require.NoError(t, err)
-			handler, release := policyhandler.NewPolicyHandlerWithRelease("")
-			defer release()
+			// A handler of its own: the shared one keeps the inputs of an earlier
+			// subtest when POLICIES_CACHE_TTL is set.
+			handler := policyhandler.NewRequestScopedPolicyHandler("")
+			defer handler.Close()
 			session, err := handler.CollectPolicies(context.Background(),
 				[]cautils.PolicyIdentifier{{Identifier: "test", Kind: "Framework"}},
 				&cautils.ScanInfo{},
