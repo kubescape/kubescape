@@ -398,8 +398,9 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 // the later input silently replaced the other.
 //
 // A resource whose ID an earlier input uses for something else gets the next
-// free number. One that an earlier input has from the same block and with the
-// same values gets the ID it has there, so it is still reported once.
+// free number. One that an earlier input has from the same block, with the same
+// values on the same lines, gets the ID it has there, so it is still reported
+// once.
 func separateTerraformRenders(inputs []loadedInput) {
 	if len(inputs) < 2 {
 		return
@@ -503,13 +504,14 @@ func (r *terraformRender) setPath(path string) {
 	}
 }
 
-// digest returns the digest of the file, the position of the block and the
-// objects without the path that their ID is derived from. Two blocks of a file
-// can render the same object, and each of them has to be reported.
+// digest returns the digest of the file, the positions of the block and its
+// fields, and the objects without the path that their ID is derived from. Two
+// blocks of a file can render the same object, and so can one block that writes
+// a field on another line when its keys are computed. Each has to be reported.
 func (r *terraformRender) digest(location cautils.SourceLocation) ([sha256.Size]byte, error) {
 	// JSON sorts the keys of maps. It would also replace the bytes of a file
 	// name that are not UTF-8, so the name is quoted.
-	content := []any{strconv.Quote(r.file), location.Line, location.Column}
+	content := []any{strconv.Quote(r.file), location.Positions()}
 	for _, lw := range r.workloads {
 		object := maps.Clone(lw.GetObject())
 		delete(object, localworkload.PathKey)

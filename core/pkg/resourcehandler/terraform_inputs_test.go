@@ -24,8 +24,8 @@ type renderedPod struct {
 	line  int // of the block that it is reported at
 }
 
-// scanTerraformPods returns the Pods by ID that are loaded from the inputs in dir.
-func scanTerraformPods(t *testing.T, dir string, inputs ...string) map[string]renderedPod {
+// loadTerraformPods loads the Pods from the inputs in dir.
+func loadTerraformPods(t *testing.T, dir string, inputs ...string) *cautils.OPASessionObj {
 	t.Helper()
 	patterns := make([]string, len(inputs))
 	for i, input := range inputs {
@@ -42,6 +42,15 @@ func scanTerraformPods(t *testing.T, dir string, inputs ...string) map[string]re
 	session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, scanInfo, nil)
 	_, resources, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
 	require.NoError(t, err)
+	session.AllResources = resources
+	return session
+}
+
+// scanTerraformPods returns the Pods by ID that are loaded from the inputs in dir.
+func scanTerraformPods(t *testing.T, dir string, inputs ...string) map[string]renderedPod {
+	t.Helper()
+	session := loadTerraformPods(t, dir, inputs...)
+	resources := session.AllResources
 
 	pods := map[string]renderedPod{}
 	for id, resource := range resources {
@@ -197,6 +206,90 @@ resource "kubernetes_manifest" "green" {
 			assert.ElementsMatch(t, tt.want, slices.Collect(maps.Values(pods)))
 			assert.Equal(t, pods, scanTerraformPods(t, dir, tt.inputs...), "the IDs must not change from one scan to the next")
 		})
+	}
+}
+
+// One block can write the same object on different lines, when its keys are
+// computed or its nested blocks are dynamic. The report has to name each line.
+func TestGetResources_TerraformEqualObjectsFromOtherLines(t *testing.T) {
+	const extra = `
+variable "extra" { default = 0 }
+
+resource "kubernetes_config_map" "extra" {
+  count = var.extra
+  metadata { name = "extra" }
+}
+`
+	const keys = extra + `
+variable "first" { default = "hostNetwork" }
+variable "second" { default = "hostPID" }
+
+resource "kubernetes_manifest" "web" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "Pod"
+    metadata   = { name = "web" }
+    spec = {
+      (var.first)  = true
+      (var.second) = true
+      containers   = [{ name = "c", image = "web" }]
+    }
+  }
+}
+`
+	const blocks = extra + `
+variable "first" { default = ["web"] }
+variable "second" { default = [] }
+
+resource "kubernetes_pod" "web" {
+  metadata { name = "web" }
+  spec {
+    container {
+      name  = "proxy"
+      image = "proxy"
+    }
+    dynamic "container" {
+      for_each = var.first
+      content {
+        name  = "c"
+        image = container.value
+      }
+    }
+    dynamic "container" {
+      for_each = var.second
+      content {
+        name  = "c"
+        image = container.value
+      }
+    }
+  }
+}
+`
+	for _, tt := range []struct {
+		name, module, call, field string
+		lines                     []int
+	}{
+		{name: "keys", module: keys, call: "first = \"hostPID\"\n second = \"hostNetwork\"", field: "spec.hostPID", lines: []int{18, 19}},
+		{name: "dynamic blocks", module: blocks, call: "first = []\n second = [\"web\"]", field: "spec.containers[1].image", lines: []int{23, 30}},
+	} {
+		for _, shift := range []string{"", "\n extra = 1"} {
+			dir := t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(dir, "web"), 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "main.tf"), []byte("module \"web\" {\n source = \"./web\"\n "+tt.call+shift+"\n}\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "web", "main.tf"), []byte(tt.module), 0o600))
+			for _, inputs := range [][]string{{"web", "."}, {".", "web"}, {".", "web", "main.tf", "web/main.tf"}} {
+				t.Run(tt.name+shift+" "+strings.Join(inputs, ","), func(t *testing.T) {
+					session := loadTerraformPods(t, dir, inputs...)
+					var lines []int
+					for id := range session.AllResources {
+						location, ok := session.TerraformSourceLocations[id].Field(tt.field)
+						require.True(t, ok)
+						lines = append(lines, location.Line)
+					}
+					assert.ElementsMatch(t, tt.lines, lines)
+				})
+			}
+		}
 	}
 }
 
