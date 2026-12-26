@@ -73,6 +73,11 @@ func loadRule(dir string) (RuleUnderTest, bool, error) {
 		return RuleUnderTest{}, false, fmt.Errorf("rule %q: %w", dir, err)
 	}
 	rule := regoRule.Rule
+	if ok {
+		if err := getter.ValidateCustomRulePackage(rule); err != nil {
+			return RuleUnderTest{}, false, fmt.Errorf("rule %q: %w", filepath.Join(dir, ruledir.RegoFileName), err)
+		}
+	}
 	if !ok {
 		policyPath := filepath.Join(dir, ruledir.CELPolicyFileName)
 		info, err := os.Stat(policyPath)
