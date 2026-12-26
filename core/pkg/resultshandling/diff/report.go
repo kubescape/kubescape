@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -324,15 +325,29 @@ type notEvaluatedControl struct {
 	Reason    string `json:"reason,omitempty"`
 }
 
-// MaxReportSize bounds how many bytes of a report are read.
+// MaxReportSize is the default bound on how many bytes of a report are read.
 const MaxReportSize = 64 << 20 // 64 MiB
 
 const maxReportSize = MaxReportSize
 
+// ErrReportTooLarge is returned when a report exceeds the configured bounded
+// size limit.
+var ErrReportTooLarge = errors.New("report is too large")
+
 var (
 	errReportNotRegular = errors.New("report is not a regular file")
-	errReportTooLarge   = errors.New("report is too large")
+	errReportTooLarge   = ErrReportTooLarge
 )
+
+func resolveMaxReportSize(limit int64) (int64, error) {
+	if limit < 0 {
+		return 0, fmt.Errorf("invalid max report size %d: must be a positive number of bytes", limit)
+	}
+	if limit == 0 {
+		return MaxReportSize, nil
+	}
+	return limit, nil
+}
 
 // openReport opens path for reading and rejects anything but a regular file.
 // O_NONBLOCK keeps opening a FIFO from waiting for a writer, and the check is
@@ -355,26 +370,44 @@ func openReport(path string) (*os.File, error) {
 }
 
 // readReport returns the contents of the report at path, reading at most
-// maxReportSize bytes so a file that grows while it is read stays bounded.
+// MaxReportSize bytes so a file that grows while it is read stays bounded.
 func readReport(path string) ([]byte, error) {
+	return readReportWithLimit(path, MaxReportSize)
+}
+
+// readReportWithLimit returns the contents of the report at path, reading at
+// most limit bytes so a file that grows while it is read stays bounded.
+func readReportWithLimit(path string, limit int64) ([]byte, error) {
+	resolved, err := resolveMaxReportSize(limit)
+	if err != nil {
+		return nil, err
+	}
 	file, err := openReport(path)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
 
-	data, err := io.ReadAll(io.LimitReader(file, maxReportSize+1))
+	readLimit := resolved
+	if readLimit < math.MaxInt64 {
+		readLimit++
+	}
+	data, err := io.ReadAll(io.LimitReader(file, readLimit))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxReportSize {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", errReportTooLarge, path, int64(maxReportSize))
+	if int64(len(data)) > resolved {
+		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", errReportTooLarge, path, resolved)
 	}
 	return data, nil
 }
 
 func loadReport(path string) (*scanReport, error) {
-	data, err := readReport(path)
+	return loadReportWithLimit(path, MaxReportSize)
+}
+
+func loadReportWithLimit(path string, limit int64) (*scanReport, error) {
+	data, err := readReportWithLimit(path, limit)
 	if err != nil {
 		return nil, err
 	}

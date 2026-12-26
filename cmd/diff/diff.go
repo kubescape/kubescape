@@ -104,6 +104,9 @@ Image scan reports ("scan image --format json") are compared by vulnerability in
 			if err := resultsdiff.ValidateGranularity(diffInfo.Granularity); err != nil {
 				return err
 			}
+			if (cmd.Flags().Changed("max-report-size") && diffInfo.MaxReportSize <= 0) || diffInfo.MaxReportSize < 0 {
+				return fmt.Errorf("invalid --max-report-size %d: must be a positive number of bytes", diffInfo.MaxReportSize)
+			}
 
 			if cmd.Flags().Changed("output") {
 				trimmedOutput := strings.TrimSpace(diffInfo.Output)
@@ -124,7 +127,7 @@ Image scan reports ("scan image --format json") are compared by vulnerability in
 
 			if diffInfo.FailOnNew && newFailures > 0 {
 				findings := "new or incomparable failure(s)"
-				if isVulnerabilityDiff(diffInfo.BaseFile, diffInfo.HeadFile) {
+				if isVulnerabilityDiff(diffInfo.BaseFile, diffInfo.HeadFile, diffInfo.MaxReportSize) {
 					findings = "new vulnerability(ies)"
 				}
 				return fmt.Errorf("found %d %s at or above severity threshold %q",
@@ -140,6 +143,7 @@ Image scan reports ("scan image --format json") are compared by vulnerability in
 	diffCmd.Flags().StringVarP(&diffInfo.Format, "format", "f", "pretty-printer", fmt.Sprintf(`Output format: "%s"`, strings.Join(diffFormats(), `", "`)))
 	diffCmd.Flags().StringVarP(&diffInfo.Output, "output", "o", "", "Output file; defaults to stdout")
 	diffCmd.Flags().StringVar(&diffInfo.Granularity, "granularity", string(resultsdiff.GranularityEvidence), `Comparison unit for posture reports: "evidence" or "control"`)
+	diffCmd.Flags().Int64Var(&diffInfo.MaxReportSize, "max-report-size", resultsdiff.MaxReportSize, "Maximum size in bytes to read for each input report")
 
 	registerDiffFlagCompletions(diffCmd)
 
@@ -163,9 +167,9 @@ func registerDiffFlagCompletions(cmd *cobra.Command) {
 	}
 }
 
-func isVulnerabilityDiff(base, head string) bool {
-	return resultsdiff.ReportKindOf(base) == resultsdiff.VulnerabilityReport ||
-		resultsdiff.ReportKindOf(head) == resultsdiff.VulnerabilityReport
+func isVulnerabilityDiff(base, head string, maxReportSize int64) bool {
+	return resultsdiff.ReportKindOfWithLimit(base, maxReportSize) == resultsdiff.VulnerabilityReport ||
+		resultsdiff.ReportKindOfWithLimit(head, maxReportSize) == resultsdiff.VulnerabilityReport
 }
 
 func severityLabel(s string) string {

@@ -32,9 +32,13 @@ func (ks *Kubescape) Diff(diffInfo *metav1.DiffInfo) (newFailures int, err error
 	}
 
 	kind, cs, vulnerabilityChangeSet, err := diff.CompareReports(diffInfo.BaseFile, diffInfo.HeadFile, diff.Options{
-		Granularity: diff.Granularity(diffInfo.Granularity),
+		Granularity:   diff.Granularity(diffInfo.Granularity),
+		MaxReportSize: diffInfo.MaxReportSize,
 	})
 	if err != nil {
+		if errors.Is(err, diff.ErrReportTooLarge) {
+			return 0, fmt.Errorf("%w; raise --max-report-size to compare larger reports or omit raw resources with --omit-raw-resources", err)
+		}
 		return 0, err
 	}
 	if kind == diff.VulnerabilityReport {

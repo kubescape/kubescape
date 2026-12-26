@@ -12,6 +12,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/core"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/mocks"
+	resultsdiff "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -653,4 +654,60 @@ func TestGetDiffCmd_FlagCompletions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetDiffCmd_MaxReportSize(t *testing.T) {
+	t.Run("defaults to diff.MaxReportSize and forwards explicit positive value", func(t *testing.T) {
+		stub := &stubKubescape{}
+		cmd := GetDiffCmd(stub)
+		cmd.SetArgs([]string{"base.json", "head.json"})
+		require.NoError(t, cmd.Execute())
+		require.NotNil(t, stub.received)
+		assert.Equal(t, int64(resultsdiff.MaxReportSize), stub.received.MaxReportSize)
+
+		stub = &stubKubescape{}
+		cmd = GetDiffCmd(stub)
+		cmd.SetArgs([]string{"base.json", "head.json", "--max-report-size", "134217728"})
+		require.NoError(t, cmd.Execute())
+		require.NotNil(t, stub.received)
+		assert.Equal(t, int64(134217728), stub.received.MaxReportSize)
+	})
+
+	t.Run("rejects zero and negative max-report-size", func(t *testing.T) {
+		for _, val := range []string{"0", "-1"} {
+			stub := &stubKubescape{}
+			cmd := GetDiffCmd(stub)
+			cmd.SetArgs([]string{"base.json", "head.json", "--max-report-size", val})
+			err := cmd.Execute()
+			require.ErrorContains(t, err, "invalid --max-report-size")
+			assert.Nil(t, stub.received)
+		}
+	})
+
+	t.Run("end-to-end diff enforces bounded limit and succeeds when raised", func(t *testing.T) {
+		dir := t.TempDir()
+		reportJSON := []byte(`{"results":[],"summaryDetails":{"controls":{}}}`)
+		base := filepath.Join(dir, "base.json")
+		head := filepath.Join(dir, "head.json")
+		require.NoError(t, os.WriteFile(base, reportJSON, 0o600))
+		require.NoError(t, os.WriteFile(head, reportJSON, 0o600))
+
+		ks := core.NewKubescape(context.Background())
+
+		cmd := GetDiffCmd(ks)
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{base, head, "--max-report-size", "10"})
+		err := cmd.Execute()
+		require.ErrorIs(t, err, resultsdiff.ErrReportTooLarge)
+		assert.Contains(t, err.Error(), "--max-report-size")
+
+		var out bytes.Buffer
+		cmd = GetDiffCmd(ks)
+		cmd.SetOut(&out)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs([]string{base, head, "--format", "json", "--max-report-size", "1024"})
+		require.NoError(t, cmd.Execute())
+		assert.Contains(t, out.String(), `"new":`)
+	})
 }

@@ -585,6 +585,7 @@ func TestGetScanCommand_BaselineFlagValidation(t *testing.T) {
 			"--baseline-fail-on-new",
 			"--baseline-severity-threshold=HIGH",
 			"--baseline-granularity=CONTROL",
+			"--baseline-max-report-size=134217728",
 		})
 
 		err := cmd.Execute()
@@ -595,6 +596,7 @@ func TestGetScanCommand_BaselineFlagValidation(t *testing.T) {
 		assert.True(t, ks.lastScanInfo.BaselineFailOnNew)
 		assert.Equal(t, "high", ks.lastScanInfo.BaselineSeverityThreshold)
 		assert.Equal(t, "control", ks.lastScanInfo.BaselineGranularity)
+		assert.Equal(t, int64(134217728), ks.lastScanInfo.BaselineMaxReportSize)
 	})
 
 	t.Run("defaults baseline granularity to evidence", func(t *testing.T) {
@@ -635,6 +637,21 @@ func TestGetScanCommand_BaselineFlagValidation(t *testing.T) {
 				name:      "scan control rejects baseline with encrypt",
 				args:      []string{"control", "C-0057", "--baseline=base.json", "--encrypt"},
 				wantError: "--baseline is not supported with --encrypt",
+			},
+			{
+				name:      "scan framework rejects baseline-max-report-size without baseline",
+				args:      []string{"framework", "nsa", "--baseline-max-report-size=134217728"},
+				wantError: "--baseline-max-report-size requires --baseline",
+			},
+			{
+				name:      "scan control rejects zero baseline-max-report-size",
+				args:      []string{"control", "C-0057", "--baseline=base.json", "--baseline-max-report-size=0"},
+				wantError: "invalid --baseline-max-report-size 0: must be a positive number of bytes",
+			},
+			{
+				name:      "scan control rejects negative baseline-max-report-size",
+				args:      []string{"control", "C-0057", "--baseline=base.json", "--baseline-max-report-size=-5"},
+				wantError: "invalid --baseline-max-report-size -5: must be a positive number of bytes",
 			},
 		}
 
