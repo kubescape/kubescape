@@ -1843,8 +1843,18 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		return redactedValue
 	}
 	state.depth = depth
+	if !state.lftpScript {
+		script = mapLftpInput(script, func(input string) []lftpEdit {
+			return lftpScriptEdits(input, depth)
+		})
+	}
 	script = redactURLPasswords(script)
-	var b strings.Builder
+	return applyLftpEdits(script, redactShellWords(script, state))
+}
+
+// redactShellWords records changes against the original token positions.
+func redactShellWords(script string, state argState) []lftpEdit {
+	var edits []lftpEdit
 	last := 0
 	jsonKey := 0
 	// In a heredoc body a ) is text, so none is split off there.
@@ -1873,8 +1883,6 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		if source == "" {
 			state.newCommand()
 			jsonKey = jsonKeyState(closing, jsonKey)
-			b.WriteString(script[last:span[0]])
-			b.WriteString(closing)
 			last = span[1]
 			continue
 		}
@@ -1942,17 +1950,17 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		if masked != word {
 			state.pendingRef = ""
 		}
-		b.WriteString(script[last:span[0]])
-		b.WriteString(redacted)
-		b.WriteString(closing)
+		// Leave the group terminator and any redirection outside the edit.
+		if source != redacted {
+			edits = append(edits, lftpEdit{span[0], span[1] - len(closing), redacted})
+		}
 		last = span[1]
 		// The group's command has ended, so nothing is pending after it.
 		if closing != "" {
 			state.newCommand()
 		}
 	}
-	b.WriteString(script[last:])
-	return b.String()
+	return edits
 }
 
 // groupEndPattern matches what may follow the last word of a group: its
