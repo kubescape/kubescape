@@ -47,7 +47,7 @@ func renderOverlay(t *testing.T, overlayDir string) map[string]interface{} {
 	m, err := krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(filesys.MakeFsOnDisk(), overlayDir)
 	require.NoError(t, err)
 	for _, res := range m.Resources() {
-		if !strings.HasSuffix(res.GetName(), "my-app") {
+		if name := res.GetName(); !strings.HasSuffix(name, "my-app") && name != "renamed" {
 			continue
 		}
 		out, err := res.AsYAML()
@@ -501,6 +501,56 @@ securityContext:
 	requireRefused(t, overlayDir, func() (int, []error) { return fixAppContainer(t, root, overlayDir) })
 }
 
+// A patch may rename a resource, and later selectors can still use the old name.
+func TestApplyKustomizeOverlay_LaterChangeOfRenamedResourceIsRefused(t *testing.T) {
+	rename := `patches:
+  - target:
+      kind: Deployment
+      name: my-app
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: renamed
+    options:
+      allowNameChange: true
+`
+	t.Run("container patch", func(t *testing.T) {
+		root, overlayDir := writeOverlay(t, rename+"patchesJson6902:\n  - target:\n      version: v1\n      kind: Deployment\n      name: my-app\n"+insertSidecarFirst, nil)
+		rendered := renderOverlay(t, overlayDir)
+		require.Equal(t, "renamed", rendered["metadata"].(map[string]interface{})["name"])
+		require.Len(t, overlayContainersByName(t, rendered), 2)
+		requireRefused(t, overlayDir, func() (int, []error) { return fixAppContainer(t, root, overlayDir) })
+	})
+
+	t.Run("replacement", func(t *testing.T) {
+		root, overlayDir := writeOverlay(t, "  - source.yaml\n"+rename+`replacements:
+  - source:
+      kind: ConfigMap
+      name: source
+      fieldPath: securityContext
+    targets:
+      - select:
+          kind: Deployment
+          name: my-app
+        fieldPaths:
+          - spec.template.spec.containers.0.securityContext
+        options:
+          create: true
+`, map[string]string{"source.yaml": `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: source
+  annotations:
+    config.kubernetes.io/local-config: "true"
+securityContext:
+  runAsUser: 1000
+`})
+		app := overlayContainersByName(t, renderOverlay(t, overlayDir))["app"]
+		require.Equal(t, map[string]interface{}{"runAsUser": 1000}, app["securityContext"])
+		requireRefused(t, overlayDir, func() (int, []error) { return fixAppContainer(t, root, overlayDir) })
+	})
+}
+
 // Kustomize has no size limit, so it still applies a patch file that is too
 // large for Kubescape.
 func TestApplyKustomizeOverlay_LaterPatchOverSizeLimitIsRefused(t *testing.T) {
@@ -580,6 +630,7 @@ func TestReplacementOverwrites_DefaultFieldPath(t *testing.T) {
 		map[string]interface{}{"select": map[string]interface{}{"kind": "Deployment"}},
 	}}}
 	assert.True(t, replacementOverwrites(replacements, "Deployment", "my-app", "metadata.name"))
+	assert.True(t, replacementOverwrites(replacements, "Deployment", "my-app", "metadata"))
 	assert.False(t, replacementOverwrites(replacements, "Deployment", "my-app", "metadata.labels.app"))
 }
 

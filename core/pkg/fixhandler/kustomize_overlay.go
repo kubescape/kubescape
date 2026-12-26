@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -460,15 +461,12 @@ func replacementOverwrites(replacements []interface{}, targetKind, targetName, f
 }
 
 // fieldPathCovers reports whether a replacement field path is the path in
-// fixParts or a parent of it. A list element counts as covered however the
-// field path selects it, because a selector such as [name=app] cannot be
-// compared with an index.
+// fixParts, a parent of it or a field inside it. A list element counts as
+// covered however the field path selects it, because a selector such as
+// [name=app] cannot be compared with an index.
 func fieldPathCovers(fieldPath string, fixParts []yamlPathPart) bool {
 	parts := utils.SmarterPathSplitter(fieldPath, ".")
-	if len(parts) > len(fixParts) {
-		return false
-	}
-	for i, part := range parts {
+	for i, part := range parts[:min(len(parts), len(fixParts))] {
 		if !fixParts[i].sequence && part != "*" && part != fixParts[i].key {
 			return false
 		}
@@ -476,9 +474,24 @@ func fieldPathCovers(fieldPath string, fixParts []yamlPathPart) bool {
 	return true
 }
 
+// selectableName returns the name to compare target selectors with. A patch
+// that may rename resources makes the original name, which Kustomize can still
+// select, unknown. The name is then empty, and that matches every selector.
+func selectableName(meta kustomizationMeta, name string) string {
+	for _, raw := range append(slices.Clone(meta.Patches), meta.PatchesJson6902...) {
+		p, _ := raw.(map[string]interface{})
+		options, _ := p["options"].(map[string]interface{})
+		if allowed, _ := options["allowNameChange"].(bool); allowed {
+			return ""
+		}
+	}
+	return name
+}
+
 // containersChangeAfterRemediation reports whether a patch changes the
 // containers of the target after the remediation patch has run.
 func containersChangeAfterRemediation(meta kustomizationMeta, targetKind, targetName, selfPatchName, overlayDir string, sourceRoot *os.Root) bool {
+	targetName = selectableName(meta, targetName)
 	return hasPrecedingContainerPatches(patchesAfterSelf(meta, selfPatchName), targetKind, targetName, selfPatchName, overlayDir, sourceRoot) ||
 		hasSubsequentJson6902ContainerPatches(meta, targetKind, targetName, overlayDir, sourceRoot)
 }
@@ -625,7 +638,7 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		}
 		expanded := expandWildcardFixPaths(workingObj, fp)
 		for _, efp := range expanded {
-			if replacementOverwrites(replacements, fix.Resource.GetKind(), fix.Resource.GetName(), efp.Path) {
+			if replacementOverwrites(replacements, fix.Resource.GetKind(), selectableName(meta, fix.Resource.GetName()), efp.Path) {
 				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: a replacement overwrites it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 			}
 			remapped, err := remapContainerFixPath(workingObj, originObj, efp, meta, selfPatchName, overlayDir, sourceRoot)
