@@ -75,7 +75,8 @@ func newClusterHandler(results []resourcesresults.Result, resources []reporthand
 		reportObj: &reporthandlingv2.PostureReport{
 			Metadata: reporthandlingv2.Metadata{
 				ScanMetadata: reporthandlingv2.ScanMetadata{
-					ScanningTarget: reporthandlingv2.Cluster,
+					ScanningTarget:   reporthandlingv2.Cluster,
+					KubescapeVersion: "v4.0.24",
 				},
 				// Required, not decoration: Cluster is the zero enum value, so
 				// the context is what distinguishes a real cluster scan from a
@@ -483,4 +484,58 @@ func TestPrepareResourcesToFix_FileScanUnchanged(t *testing.T) {
 	require.Len(t, toFix, 1)
 	assert.False(t, toFix[0].inMemory)
 	assert.Equal(t, manifest, toFix[0].FilePath, "the resolved manifest path must be unchanged")
+}
+
+func TestResolveClusterResourceSource_LegacyEnvFromReport(t *testing.T) {
+	// An envFrom-only workload as an old scan recorded it: no envFrom, no marker.
+	for _, version := range []string{"", "unknown", "v4.0.9", "v4.0.23"} {
+		t.Run(version, func(t *testing.T) {
+			handler := newClusterHandler(nil, nil)
+			handler.reportObj.Metadata.ScanMetadata.KubescapeVersion = version
+
+			src := handler.resolveClusterResourceSource(clusterResource("Deployment", "envfrom-only"))
+
+			assert.False(t, src.inMemory)
+			assert.Equal(t, envFromUnknown, src.skipReason)
+		})
+	}
+}
+
+func TestResolveClusterResourceSource_MarkedReport(t *testing.T) {
+	for _, version := range []string{"v4.0.24", "v4.0.24-rc.1", "v4.1.0"} {
+		t.Run(version, func(t *testing.T) {
+			handler := newClusterHandler(nil, nil)
+			handler.reportObj.Metadata.ScanMetadata.KubescapeVersion = version
+
+			src := handler.resolveClusterResourceSource(clusterResource("Deployment", "app"))
+
+			assert.True(t, src.inMemory, src.skipReason)
+		})
+	}
+}
+
+func TestEnvFromMayBeMissing_NoContainers(t *testing.T) {
+	assert.False(t, envFromMayBeMissing(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "Role",
+		"metadata":   map[string]any{"name": "r"},
+	}, ""))
+}
+
+// A PodTemplate keeps its containers at template.spec, not spec.template.spec.
+func TestPodTemplateContainersAreRead(t *testing.T) {
+	template := func(container map[string]any) map[string]any {
+		return map[string]any{
+			"apiVersion": "v1",
+			"kind":       "PodTemplate",
+			"metadata":   map[string]any{"name": "t", "namespace": "default"},
+			"template":   map[string]any{"spec": map[string]any{"containers": []any{container}}},
+		}
+	}
+
+	assert.True(t, envFromMayBeMissing(template(map[string]any{"name": "c"}), "v4.0.23"))
+	assert.NotEmpty(t, redactedContentReason(template(map[string]any{
+		"name": "c",
+		"env":  []any{map[string]any{"name": "A", "value": "b"}},
+	})))
 }

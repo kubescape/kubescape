@@ -131,6 +131,9 @@ type OPASessionObj struct {
 	ControllerCandidates map[string]string                  `json:"-"`
 	ResourcesResult      map[string]resourcesresults.Result // resources scan results, map[<resource ID>]<resource result>
 	ResourceSource       map[string]reporthandling.Source   // resources sources, map[<resource ID>]<resource result>
+	CloneRoots           map[string]string                  `json:"-"` // private checkout roots by final resource ID
+	CloneIdentities      map[string]string                  `json:"-"` // stable logical repository and ref by private checkout root
+	ManifestDigests      ManifestDigests                    `json:"-"`
 	// TerraformSourceLocations maps each resource ID to its Terraform block
 	// and the source positions of fields written in that file. It is
 	// per scan, so scans in one process don't share or overwrite locations.

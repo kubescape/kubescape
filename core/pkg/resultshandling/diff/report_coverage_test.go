@@ -104,6 +104,12 @@ func TestCoverageGapAffects(t *testing.T) {
 			want:      false,
 		},
 		{
+			name:      "missing namespace only affects the named control",
+			coverage:  scanCoverage{Degraded: true, MissingNamespaceControls: []string{"C-0012"}},
+			controlID: "C-0001",
+			want:      false,
+		},
+		{
 			name:      "bare degraded flag without specific records affects any control",
 			coverage:  scanCoverage{Degraded: true},
 			controlID: "C-0001",

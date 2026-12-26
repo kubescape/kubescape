@@ -162,7 +162,7 @@ definitions:
       type: object
     description: The status of a scan. Same fields as a Scan Response, plus the outcome of a scan that is no longer busy.
   ErrorResponse:
-    description: An error response returned by /v1/metrics
+    description: An error response with a string message
     properties:
       id:
         description: ID of the scan (empty when the request fails before scan execution)
@@ -263,7 +263,8 @@ paths:
       operationId: getMetrics
       parameters:
       - description: Comma-separated list of frameworks to scan (e.g. "nsa,mitre,cis-v1.10.0").
-          If omitted, all available frameworks are scanned.
+          If omitted, or if one of the names is "all" (any case), all available frameworks are scanned.
+          The other names are still looked up, so an unknown name fails the scrape even when "all" is present.
         in: query
         name: frameworks
         type: string
@@ -340,6 +341,10 @@ paths:
           $ref: '#/responses/scanResponse'
         "400":
           $ref: '#/responses/scanResponseBadRequest'
+        "500":
+          description: Failed to delete one or more scan results
+          schema:
+            $ref: '#/definitions/ErrorResponse'
       summary: Deletes results of a scan
       tags:
       - scanning

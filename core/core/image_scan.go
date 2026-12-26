@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -2381,7 +2382,8 @@ func credentialsMatchRegistry(creds imagescan.RegistryCredentials, host string) 
 
 // credentialsForImage returns the deduplicated subset of credsList that applies
 // to image's registry host, ordered with host-scoped entries before wildcard
-// (empty-authority) entries, or a single empty anonymous credential if none match.
+// (empty-authority) entries. An empty credential, which leaves the login to the
+// keychain, comes last if none match or all of them are from a service account.
 func credentialsForImage(image string, credsList []imagescan.RegistryCredentials) []imagescan.RegistryCredentials {
 	return credentialsForImageWithCtx(context.Background(), image, credsList)
 }
@@ -2396,20 +2398,24 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 	}
 
 	var specific, wildcard []imagescan.RegistryCredentials
+	explicit := false
 	seen := make(map[imagescan.RegistryCredentials]struct{}, len(credsList))
 	for _, creds := range credsList {
 		trimmed := creds.Trimmed()
 		if trimmed == (imagescan.RegistryCredentials{}) {
 			continue
 		}
+		if !credentialsMatchRegistry(trimmed, host) {
+			continue
+		}
+		// Before the duplicates are dropped: a login that is also passed explicitly
+		// is explicit, even when the copy of the service account comes first.
+		explicit = explicit || !creds.FromServiceAccount
 		if trimmed.Authority == "" {
 			if _, dup := seen[trimmed]; !dup {
 				seen[trimmed] = struct{}{}
 				wildcard = append(wildcard, creds)
 			}
-			continue
-		}
-		if !credentialsMatchRegistry(trimmed, host) {
 			continue
 		}
 		if _, dup := seen[trimmed]; !dup {
@@ -2421,8 +2427,10 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 	matched := make([]imagescan.RegistryCredentials, 0, len(specific)+len(wildcard))
 	matched = append(matched, specific...)
 	matched = append(matched, wildcard...)
-	if len(matched) == 0 {
-		return []imagescan.RegistryCredentials{{}}
+	// The keychain is only used without explicit credentials. Those of a service
+	// account must not keep it from being tried, as nobody chose them for the scan.
+	if !explicit {
+		matched = append(matched, imagescan.RegistryCredentials{})
 	}
 	return matched
 }
@@ -2444,7 +2452,7 @@ func scanWithRegistryMapping(
 	}
 
 	origCreds := credentialsForImageWithCtx(ctx, img, credsList)
-	var lastErr error
+	var lastErr, platformErr error
 	var scanData *cautils.ImageScanData
 
 	for _, creds := range origCreds {
@@ -2460,6 +2468,15 @@ func scanWithRegistryMapping(
 		if lastErr == nil {
 			return scanData, nil
 		}
+		// A cancelled scan must not look like an unavailable platform.
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// The registry let this credential read the image, so the failure of a later
+		// one must not hide that the platform is not available.
+		if platformErr == nil && isUnavailablePlatformError(lastErr) {
+			platformErr = lastErr
+		}
 
 		if len(registryMapping) > 0 && isResolutionError(lastErr) {
 			logger.L().Warning(fmt.Sprintf("Failed to scan image %s: %s. Trying registry mapping...", img, lastErr))
@@ -2469,12 +2486,17 @@ func scanWithRegistryMapping(
 				return nil, fmt.Errorf("scan failed for %s (%w) and failed to construct mapped image: %w", img, lastErr, mapErr)
 			}
 			if matched {
+				// Only logged: in the returned error, in any form, it would turn a failed
+				// mirror pull into a skipped platform. Nobody has read the mirror yet.
+				if platformErr != nil {
+					logger.L().Warning(fmt.Sprintf("An earlier credential could read image %s: %s", img, platformErr))
+				}
 				return scanMappedImage(ctx, svc, img, mappedImage, lastErr, credsList, vulnExceptions, sevExceptions, platform)
 			}
 		}
 	}
 
-	return nil, lastErr
+	return nil, cmp.Or(platformErr, lastErr)
 }
 
 func scanMappedImage(
@@ -2500,6 +2522,10 @@ func scanMappedImage(
 		scanData, fallbackErr := scanImageForPlatform(ctx, svc, mappedImage, creds, vulnExceptions, sevExceptions, platform)
 		if fallbackErr == nil {
 			return scanData, nil
+		}
+		// The mismatch of an earlier attempt must not hide the cancellation.
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		fallbackErrs = append(fallbackErrs, fallbackErr)
 	}

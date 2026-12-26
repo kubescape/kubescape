@@ -687,59 +687,8 @@ func directBindingSubjectKeys(subject Subject) []Subject {
 // Kubernetes' pkg/registry/rbac/validation.
 func bindingNamesSubject(subjects []rbacv1.Subject, bindingNamespace string, subject Subject) bool {
 	for _, s := range subjects {
-		switch subject.Kind {
-		case KindServiceAccount:
-			if s.Kind == "ServiceAccount" && s.Name == subject.Name {
-				saNamespace := s.Namespace
-				if saNamespace == "" {
-					saNamespace = bindingNamespace
-				}
-				if saNamespace != "" && saNamespace == subject.Namespace {
-					return true
-				}
-			}
-			// A ServiceAccount authenticates as the user
-			// system:serviceaccount:<namespace>:<name>, and the authorizer
-			// compares a User subject with the authenticated username, so a
-			// User subject carrying that name is this ServiceAccount.
-			if s.Kind == "User" && serviceaccount.MatchesUsername(subject.Namespace, subject.Name, s.Name) {
-				return true
-			}
-			if s.Kind == "Group" && (s.Name == "system:serviceaccounts" ||
-				s.Name == "system:serviceaccounts:"+subject.Namespace ||
-				s.Name == "system:authenticated") {
-				return true
-			}
-		case KindUser:
-			if s.Kind == "User" && s.Name == subject.Name {
-				return true
-			}
-			// The same rule read the other way: a ServiceAccount subject
-			// applies to whoever carries that ServiceAccount's username, so it
-			// applies to a User asked about under it. Only the username is
-			// shared. The ServiceAccount groups are assigned by the
-			// authenticator and are not implied by the name, so the Group
-			// subjects that the ServiceAccount case above honors do not apply
-			// to a User.
-			if s.Kind == "ServiceAccount" {
-				saNamespace := s.Namespace
-				if saNamespace == "" {
-					saNamespace = bindingNamespace
-				}
-				if saNamespace != "" && serviceaccount.MatchesUsername(saNamespace, s.Name, subject.Name) {
-					return true
-				}
-			}
-			// Username-only impersonation of system:anonymous receives the
-			// unauthenticated group instead of the authenticated group.
-			if s.Kind == "Group" && ((subject.Name == user.Anonymous && s.Name == user.AllUnauthenticated) ||
-				(subject.Name != user.Anonymous && s.Name == user.AllAuthenticated)) {
-				return true
-			}
-		case KindGroup:
-			if s.Kind == "Group" && s.Name == subject.Name {
-				return true
-			}
+		if matched, _, _ := matchBindingSubject(s, bindingNamespace, subject); matched {
+			return true
 		}
 	}
 	return false

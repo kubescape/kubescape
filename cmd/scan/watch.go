@@ -532,7 +532,7 @@ func (s *watchSession) report(scan *watchScan, observation *watch.Observation) {
 		if observation.Initial {
 			fmt.Fprintf(s.out, "Initial scan complete: %d failing control(s) on %d resource(s). Later scans are compared with it.\n", scan.FailedControls, scan.FailedResources)
 		} else {
-			fmt.Fprintf(s.out, "Scan complete: %d failing control(s) on %d resource(s). There is no baseline yet to compare with.\n", scan.FailedControls, scan.FailedResources)
+			fmt.Fprintf(s.out, "Confirmed findings: %d failing control(s) on %d resource(s). There is no baseline yet to compare with.\n", scan.FailedControls, scan.FailedResources)
 		}
 		return
 	}
