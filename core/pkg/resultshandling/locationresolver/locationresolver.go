@@ -357,7 +357,10 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 	if l.unmatched != nil {
 		return Location{}, false, l.unmatched
 	}
-	if nodeIndex >= 0 && nodeIndex < len(l.workloadDocuments) {
+	if len(l.workloadDocuments) > 0 {
+		if nodeIndex < 0 || nodeIndex >= len(l.workloadDocuments) {
+			return Location{}, false, fmt.Errorf("workload index [%d] out of range [%d]", nodeIndex, len(l.workloadDocuments))
+		}
 		workload := l.workloadDocuments[nodeIndex]
 		if workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
 			return Location{}, false, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
