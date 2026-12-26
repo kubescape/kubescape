@@ -58,6 +58,10 @@ type ChangeSet struct {
 	Unchanged    []ControlChange `json:"unchanged"`
 	Incomparable []ControlChange `json:"incomparable,omitempty"`
 	Warnings     []string        `json:"warnings,omitempty"`
+
+	// headSources is where the head report's resources were read from, by
+	// resource ID, for the CI formats to find the line of a finding.
+	headSources map[string]*resourceSourceInfo
 }
 
 type key struct {
@@ -389,6 +393,7 @@ func localManifestIdentity(resource resourceEntry) (string, bool) {
 }
 
 func populateSourcePaths(cs *ChangeSet, base, head *scanReport) {
+	cs.headSources = headManifestSources(head)
 	basePaths := buildSourcePathMap(base)
 	headPaths := buildSourcePathMap(head)
 	if len(basePaths) == 0 && len(headPaths) == 0 {
