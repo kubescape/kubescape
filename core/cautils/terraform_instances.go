@@ -123,6 +123,19 @@ func checkTerraformInstanceCount(n int64, sourceSize int, path string) error {
 	return nil
 }
 
+// terraformInstanceKey returns the key of the instance that ctx evaluates, as
+// Terraform writes it in an address, such as [0] or ["blue"]. It is empty for a
+// block without count or for_each.
+func terraformInstanceKey(ctx *hcl.EvalContext) string {
+	if count, ok := ctx.Variables["count"]; ok {
+		return "[" + count.GetAttr("index").AsBigFloat().String() + "]"
+	}
+	if each, ok := ctx.Variables["each"]; ok {
+		return fmt.Sprintf("[%q]", each.GetAttr("key").AsString())
+	}
+	return ""
+}
+
 func terraformInstanceContext(evalCtx *hcl.EvalContext, name string, attributes map[string]cty.Value) *hcl.EvalContext {
 	child := evalCtx.NewChild()
 	child.Variables = map[string]cty.Value{name: cty.ObjectVal(attributes)}

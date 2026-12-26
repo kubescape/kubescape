@@ -70,6 +70,9 @@ type TerraformDirectory struct {
 	// directory. They take the place of its tfvars files, which Terraform
 	// reads for the root module only.
 	moduleInputs *terraformModuleInputs
+	// moduleInstance names the module call that renders this directory, see
+	// SourceLocation.Instance. It is empty for a root module.
+	moduleInstance string
 	// moduleCalls are the module blocks with a local source found by the
 	// last GetWorkloads call.
 	moduleCalls []terraformModuleCall
@@ -189,6 +192,7 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 			workloadPath := terraformWorkloadPath(src, offset+j)
 			// List items share the enclosing manifest's workload path.
 			location := manifest.source.SourceLocation
+			location.Instance = td.moduleInstance + location.Instance
 			if _, list, _ := listEnvelopeKind(manifest.object); !list {
 				location.tree = manifest.source
 			}
@@ -370,6 +374,7 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 				continue
 			}
 			source := newTerraformLocation(block.DefRange)
+			source.Instance = terraformInstanceKey(instanceCtx)
 			source.expression(attr.Expr, instanceCtx)
 			converted = append(converted, terraformManifest{resource: path, object: m, source: source})
 		}
