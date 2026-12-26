@@ -17,6 +17,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
@@ -2353,6 +2354,86 @@ replacements:
 			assert.Equal(t, reporthandling.SourceTypeKustomizeDirectory, source.FileType)
 			assert.Equal(t, directory, source.RelativePath)
 			assert.Equal(t, source.KustomizeDirectoryName, filepath.Join(source.Path, source.RelativePath))
+		})
+	}
+}
+
+// A manifest is skipped when the selected controls read workloads but don't know its
+// kind. A workload that the controls simply don't read is out of their scope: counting it
+// would lower the coverage of a control that was evaluated in full.
+func TestGetResources_SkipsOnlyWorkloadsOfUnknownKinds(t *testing.T) {
+	ctx := context.Background()
+	const rbac = "rbac.authorization.k8s.io"
+	template := "spec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx:1.27\n"
+	workload := func(apiVersion, kind, name string) string {
+		return "apiVersion: " + apiVersion + "\nkind: " + kind + "\nmetadata:\n  name: " + name + "\n  namespace: default\n" + template
+	}
+	manifests := map[string]string{
+		"web.yaml": workload("apps/v1", "Deployment", "web"),
+		"api.yaml": workload("apps/v1", "Deployment", "api"),
+		"db.yaml":  workload("apps/v1", "StatefulSet", "db"),
+		"rc.yaml":  workload("v1", "ReplicationController", "rc"),
+		"template.yaml": "apiVersion: v1\nkind: PodTemplate\nmetadata:\n  name: template\n  namespace: default\n" +
+			"template:\n  spec:\n    containers:\n      - name: app\n        image: nginx:1.27\n",
+		"rollout.yaml": workload("argoproj.io/v1alpha1", "Rollout", "canary"),
+		"clone.yaml":   workload("apps.kruise.io/v1alpha1", "CloneSet", "clone"),
+		"old.yaml":     workload("apps/v1beta1", "Deployment", "old"),
+		"report.yaml": "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: report\n  namespace: default\nspec:\n  jobTemplate:\n" +
+			"    spec:\n      template:\n        spec:\n          containers:\n            - name: app\n              image: nginx:1.27\n",
+		"binding.yaml": "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: readers\nroleRef:\n" +
+			"  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: view\n",
+	}
+	reads := func(group, version string, resources ...string) reporthandling.Framework {
+		return *mockFramework("framework", []reporthandling.Control{mockControl("control", []reporthandling.PolicyRule{
+			mockRule("rule", []reporthandling.RuleMatchObjects{{APIGroups: []string{group}, APIVersions: []string{version}, Resources: resources}}, ""),
+		})})
+	}
+
+	for _, tc := range []struct {
+		name      string
+		framework reporthandling.Framework
+		files     []string
+		target    *objectsenvelopes.ScanObject
+		skipped   []string
+	}{
+		{"an RBAC control and Deployments", reads(rbac, "v1", "ClusterRoleBinding"), []string{"binding.yaml", "web.yaml", "api.yaml"}, nil, nil},
+		{"an RBAC control and a Rollout", reads(rbac, "v1", "ClusterRoleBinding"), []string{"binding.yaml", "rollout.yaml"}, nil, nil},
+		{"a control for every RBAC kind and a Rollout", reads(rbac, "v1", "*"), []string{"binding.yaml", "rollout.yaml"}, nil, nil},
+		{"an RBAC control and a selected Deployment", reads(rbac, "v1", "ClusterRoleBinding"), []string{"web.yaml"}, scanObject("apps/v1", "Deployment", "default", "web"), nil},
+		{"a control for Pods and a Rollout", reads("", "v1", "Pod"), []string{"rollout.yaml"}, nil, nil},
+		{"a control for Deployments and other built-in workloads", reads("apps", "v1", "Deployment"), []string{"web.yaml", "db.yaml", "report.yaml"}, nil, nil},
+		{"a control for every kind", reads("*", "*", "*"), []string{"web.yaml", "rc.yaml", "rollout.yaml"}, nil, nil},
+		{"a control for Deployments and a Rollout", reads("apps", "v1", "Deployment"), []string{"web.yaml", "rollout.yaml"}, nil, []string{"rollout.yaml"}},
+		{"a control for Deployments and only a Rollout", reads("apps", "v1", "deployments"), []string{"rollout.yaml"}, nil, []string{"rollout.yaml"}},
+		{"a control for every apps kind and a Rollout", reads("apps", "v1", "*"), []string{"web.yaml", "rollout.yaml"}, nil, []string{"rollout.yaml"}},
+		{"a control for Deployments and one with a removed API version", reads("apps", "v1", "Deployment"), []string{"web.yaml", "old.yaml"}, nil, []string{"old.yaml"}},
+		{"a control for CronJobs and a ReplicationController", reads("batch", "v1", "CronJob"), []string{"rc.yaml"}, nil, []string{"rc.yaml"}},
+		{"a control for ReplicationControllers and a Rollout", reads("", "v1", "ReplicationController"), []string{"rc.yaml", "rollout.yaml"}, nil, []string{"rollout.yaml"}},
+		{"a control for ReplicationControllers and a selected Rollout", reads("core", "v1", "ReplicationController"), []string{"rollout.yaml"}, scanObject("argoproj.io/v1alpha1", "Rollout", "default", "canary"), []string{"rollout.yaml"}},
+		{"a control for PodTemplates and a Rollout", reads("", "v1", "PodTemplate"), []string{"template.yaml", "rollout.yaml"}, nil, []string{"rollout.yaml"}},
+		{"a control for Rollouts and a CloneSet", reads("argoproj.io", "v1alpha1", "Rollout"), []string{"rollout.yaml", "clone.yaml"}, nil, []string{"clone.yaml"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, file := range tc.files {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(manifests[file]), 0o600))
+			}
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{dir}, ScanObject: tc.target}
+			session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{tc.framework}, nil, scanInfo, nil)
+
+			_, _, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+			require.NoError(t, err)
+
+			var skipped []string
+			for _, manifest := range session.SkippedManifests {
+				skipped = append(skipped, manifest.Path)
+			}
+			assert.Equal(t, tc.skipped, skipped)
+
+			coverage := cautils.ScanCoverage{SkippedManifests: session.SkippedManifests}
+			coverage.ComputeCoverageScore(1)
+			assert.Equal(t, float32(100-5*len(tc.skipped)), coverage.CoverageScore)
+			assert.Equal(t, len(tc.skipped) > 0, coverage.Degraded)
 		})
 	}
 }
