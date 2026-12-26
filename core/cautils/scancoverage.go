@@ -31,11 +31,16 @@ type ScanCoverage struct {
 	// PartialGVRPulls: the scan succeeded against incomplete input and the
 	// CI gate must be able to fail on it.
 	SkippedManifests []SkippedManifest `json:"skippedManifests,omitempty"`
+	// MissingNamespaceControls identifies controls with applicable CEL
+	// validations that could not run because Namespace data was unavailable.
+	// Their known verdicts stay in the report, but they do not count as fully
+	// evaluated for the coverage gate.
+	MissingNamespaceControls []string `json:"missingNamespaceControls,omitempty"`
 	// CoverageScore is an aggregate 0-100 measure of how complete the scan was:
 	// the ratio of evaluated controls, discounted for partial resource pulls,
 	// degraded policy inputs, and skipped manifests. It is computed once by ComputeCoverageScore.
 	CoverageScore float32 `json:"coverageScore"`
-	// EvaluatedControls is the number of controls that were actually evaluated.
+	// EvaluatedControls is the number of controls that were fully evaluated.
 	EvaluatedControls int `json:"evaluatedControls"`
 	// TotalControls is the number of controls in scope for the scan.
 	TotalControls int `json:"totalControls"`
@@ -87,6 +92,16 @@ const (
 func (c *ScanCoverage) ComputeCoverageScore(totalControls int) {
 	c.TotalControls = totalControls
 	c.EvaluatedControls = totalControls - len(c.NotEvaluatedControls)
+	if len(c.MissingNamespaceControls) > 0 {
+		notComplete := make(map[string]struct{}, len(c.NotEvaluatedControls)+len(c.MissingNamespaceControls))
+		for _, control := range c.NotEvaluatedControls {
+			notComplete[control.ControlID] = struct{}{}
+		}
+		for _, controlID := range c.MissingNamespaceControls {
+			notComplete[controlID] = struct{}{}
+		}
+		c.EvaluatedControls = totalControls - len(notComplete)
+	}
 	if c.EvaluatedControls < 0 {
 		c.EvaluatedControls = 0
 	}
@@ -114,7 +129,7 @@ func (c *ScanCoverage) ComputeCoverageScore(totalControls int) {
 
 	c.CoverageScore = score
 	c.Degraded = totalControls == 0 || len(c.FailedGVRPulls) > 0 || len(c.PartialGVRPulls) > 0 ||
-		len(c.PolicyDegradations) > 0 || len(c.NotEvaluatedControls) > 0 || len(c.SkippedManifests) > 0
+		len(c.PolicyDegradations) > 0 || len(c.NotEvaluatedControls) > 0 || len(c.SkippedManifests) > 0 || len(c.MissingNamespaceControls) > 0
 }
 
 // PolicyDegradation records a policy input that could not be loaded from its

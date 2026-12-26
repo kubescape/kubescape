@@ -22,6 +22,7 @@ import (
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
@@ -57,6 +58,7 @@ type fileFinding struct {
 	Remediation       string
 	DocsURL           string
 	ResourceID        string
+	localPath         string
 	ResourceKind      string
 	ResourceName      string
 	ResourceNamespace string
@@ -70,6 +72,23 @@ type fileFinding struct {
 	// RBACSubject is true for a subject the scan built from a binding, which has
 	// one finding per binding.
 	RBACSubject bool
+}
+
+type resourceControl struct{ resource, control, localPath string }
+
+// LocalWorkload.GetID hashes the path. Keep it separate so dirty overlays
+// can remap a staged Kustomize directory back to its workspace location.
+func diagnosticIdentity(resource workloadinterface.IMetadata, id string) (string, string) {
+	if local, ok := resource.(*localworkload.LocalWorkload); ok {
+		path := local.GetPath()
+		// Overlays map staged directories to canonical workspace paths.
+		// Use the same spelling on disk, including Windows short names.
+		if filepath.IsAbs(path) {
+			path = canonical(path)
+		}
+		return local.BaseObject.GetID(), path
+	}
+	return id, ""
 }
 
 // scanFindings is what one scan says about the files it read.
@@ -86,6 +105,9 @@ type scanFindings struct {
 	// complete is false when the scan could not evaluate everything it was asked
 	// to, so the absence of a finding proves nothing.
 	complete bool
+	// Only a resource/control pair with an unknown verdict can retain a
+	// diagnostic from the last successful scan of this document.
+	namespaceUnknown map[resourceControl]bool
 	// reportBytes holds the serialized PostureReport for on-demand quick-fix
 	// planning without touching disk.
 	reportBytes []byte
@@ -100,8 +122,8 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		byFile:     make(map[string][]protocol.Diagnostic),
 		findings:   make(map[string][]fileFinding),
 		unreliable: make(map[string]struct{}),
+		complete:   !hasGlobalCoverageGap(coverage),
 		refused:    make(map[string]struct{}),
-		complete:   !degradedBeyondSkippedManifests(coverage),
 	}
 	for _, skipped := range coverage.SkippedManifests {
 		out.unreliable[pathKey(skipped.Path)] = struct{}{}
@@ -110,12 +132,29 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		return out
 	}
 
+	if len(coverage.MissingNamespaceControls) > 0 {
+		out.namespaceUnknown = make(map[resourceControl]bool)
+	}
 	type manifestKey struct {
 		path          string
 		checkSnapshot bool
 	}
 	files := make(map[manifestKey]*manifest)
 	for resourceID, result := range session.ResourcesResult {
+		if out.namespaceUnknown != nil {
+			for i := range result.AssociatedControls {
+				ac := &result.AssociatedControls[i]
+				if !slices.Contains(coverage.MissingNamespaceControls, ac.GetID()) {
+					continue
+				}
+				status := cautils.ControlStatus(&session.Report.SummaryDetails, ac)
+				if status.IsSkipped() && status.GetSubStatus() == apis.SubStatusUnknown {
+					resource, _ := session.GetResource(resourceID)
+					id, path := diagnosticIdentity(resource, resourceID)
+					out.namespaceUnknown[resourceControl{id, ac.GetID(), path}] = true
+				}
+			}
+		}
 		if !cautils.ResourceStatus(&session.Report.SummaryDetails, &result).IsFailed() {
 			continue
 		}
@@ -195,11 +234,10 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 	return out
 }
 
-// degradedBeyondSkippedManifests is coverage.Degraded without the manifests the
-// scan skipped. Each of those is unreliable on its own, and what is known of it
-// is kept, so one file that doesn't parse leaves the rest of the scan complete
-// rather than holding back the diagnostics of every other file.
-func degradedBeyondSkippedManifests(coverage cautils.ScanCoverage) bool {
+// Skipped files and controls with unknown namespaces are handled individually
+// when publishing. Other gaps still make the entire scan unreliable.
+func hasGlobalCoverageGap(coverage cautils.ScanCoverage) bool {
+	coverage.MissingNamespaceControls = nil
 	coverage.SkippedManifests = nil
 	coverage.ComputeCoverageScore(coverage.TotalControls)
 	return coverage.Degraded
@@ -262,7 +300,7 @@ func buildFileFinding(
 		HasDocumentIndex: hasDoc,
 	}
 	if resource != nil {
-		f.ResourceID = resource.GetID()
+		f.ResourceID, f.localPath = diagnosticIdentity(resource, resource.GetID())
 		f.ResourceKind = resource.GetKind()
 		f.ResourceName = resource.GetName()
 		f.ResourceNamespace = resource.GetNamespace()
