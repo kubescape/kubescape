@@ -644,6 +644,12 @@ func TestCallbackAllowlist_IPv4MappedIPv6(t *testing.T) {
 				denied:    []string{"::1", "::169.254.169.254", "203.0.114.7"},
 			},
 			{
+				// The lowest accepted prefix is 0.0.0.0/0: every IPv4 address, but no IPv6 one.
+				allowlist: "::ffff:203.0.113.0/96",
+				allowed:   []string{"203.0.113.7", "::ffff:203.0.113.7", "198.51.100.1", "::ffff:198.51.100.1"},
+				denied:    []string{"::1", "::169.254.169.254", "2001:db8::1"},
+			},
+			{
 				allowlist: "::ffff:203.0.113.7/128",
 				allowed:   []string{"203.0.113.7", "::ffff:203.0.113.7"},
 				denied:    []string{"::1", "203.0.113.8"},
@@ -675,7 +681,7 @@ func TestCallbackAllowlist_IPv4MappedIPv6(t *testing.T) {
 	})
 
 	t.Run("IPv4-mapped IPv6 CIDR with prefix < 96 fails closed instead of widening to ::/prefix", func(t *testing.T) {
-		for _, bad := range []string{"::ffff:203.0.113.7/32", "::ffff:203.0.113.0/24"} {
+		for _, bad := range []string{"::ffff:203.0.113.7/32", "::ffff:203.0.113.0/24", "::ffff:203.0.113.0/95"} {
 			t.Run(bad, func(t *testing.T) {
 				t.Setenv(callbackAllowlistEnv, bad)
 				_, err := callbackAllowlist()
