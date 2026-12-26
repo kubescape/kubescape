@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"unicode/utf16"
@@ -569,7 +570,7 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 				// one can be found; otherwise at the List.
 				var listText *recordText
 				if src != nil {
-					listText = parseRecordText(doc, raw, offset, verbatim)
+					listText = parseRecordText(doc, start, raw, offset, verbatim)
 				}
 				var listNode *yaml.Node
 				if listText != nil {
@@ -582,9 +583,7 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 				for _, m := range members {
 					itemSrc := src
 					if m.node != nil {
-						if itemOffset, ok := listText.offsetOf(m.node); ok {
-							itemLocation := start
-							itemLocation.advance(doc[:itemOffset])
+						if itemLocation, ok := listText.locationOf(m.node); ok {
 							itemSrc = &itemLocation
 						}
 					}
@@ -615,19 +614,34 @@ func recordOffset(doc, raw []byte, searchFrom int) (offset, next int, verbatim b
 // recordText is the text of one record of a document, parsed into YAML nodes
 // so that the objects inside it can be located.
 type recordText struct {
-	// text is the record's text, and start its offset in the document.
+	// doc is the document, which starts at docStart in the file.
+	doc      []byte
+	docStart Source
+	// text is the record's text, and start its offset in doc.
 	text  []byte
 	start int
 	// root is the record's top-level node.
 	root *yaml.Node
+
+	// lineStarts[i] is the offset in text of the parser's line i+1, and
+	// newlines the offset in doc of each "\n". Both are built on first use,
+	// so that locating every item of a List reads the text once.
+	lineStarts []int
+	newlines   []int
+	// last is the most recently located node's line, column and offset in
+	// text, and lastSource its location in the file, from which the next node
+	// on the same line is found.
+	lastLine, lastColumn, lastOffset int
+	lastSource                       Source
 }
 
-// parseRecordText parses the text of a record found at offset in doc. A
-// record found verbatim is a JSON value, which is also YAML, and is parsed on
-// its own; any other record is the whole YAML document. It returns nil when
-// the text does not parse, and the record's objects are then not located.
-func parseRecordText(doc, raw []byte, offset int, verbatim bool) *recordText {
-	r := &recordText{text: doc}
+// parseRecordText parses the text of a record found at offset in doc, a
+// document starting at docStart in the file. A record found verbatim is a JSON value,
+// which is also YAML, and is parsed on its own; any other record is the whole
+// YAML document. It returns nil when the text does not parse, and the
+// record's objects are then not located.
+func parseRecordText(doc []byte, docStart Source, raw []byte, offset int, verbatim bool) *recordText {
+	r := &recordText{doc: doc, docStart: docStart, text: doc}
 	if verbatim {
 		r.text, r.start = doc[offset:offset+len(raw)], offset
 	}
@@ -642,38 +656,70 @@ func parseRecordText(doc, raw []byte, offset int, verbatim bool) *recordText {
 	return r
 }
 
-// offsetOf returns the offset in the document of node, which is in r.root,
-// and whether it was found. The parser counts lines and columns from 1, and
-// columns in characters, so they are converted to a byte offset, from which
-// Source.advance gives the line and columns the rest of the document uses.
+// locationOf returns the location in the file of node, which is in r.root, and
+// whether node was found. The parser counts lines and columns from 1, and
+// columns in characters, so they are converted to a byte offset first.
 //
 // The parser ends a line at every YAML line break (see lineBreakLen), also
 // one inside a quoted string, and not only at "\n". Counting only "\n" here
 // would put an object that follows such a break on a later line, which can
 // be another object's.
-func (r *recordText) offsetOf(node *yaml.Node) (int, bool) {
-	text := r.text
-	offset := 0
-	for line := 1; line < node.Line; {
-		if offset >= len(text) {
-			return 0, false
+func (r *recordText) locationOf(node *yaml.Node) (location Source, ok bool) {
+	if r.lineStarts == nil {
+		r.lineStarts = []int{0}
+		for i := 0; i < len(r.text); {
+			if n := lineBreakLen(r.text[i:]); n > 0 {
+				i += n
+				r.lineStarts = append(r.lineStarts, i)
+			} else {
+				i++
+			}
 		}
-		if n := lineBreakLen(text[offset:]); n > 0 {
-			offset += n
-			line++
-			continue
+		for i, b := range r.doc {
+			if b == '\n' {
+				r.newlines = append(r.newlines, i)
+			}
 		}
-		_, size := utf8.DecodeRune(text[offset:])
+	}
+	if node.Line < 1 || node.Line > len(r.lineStarts) || node.Column < 1 {
+		return Source{}, false
+	}
+
+	// Walk to the node's column from the start of its line, or from the
+	// last node located, when that is earlier on the same line, as the
+	// items of a List on one line are.
+	at, offset := 1, r.lineStarts[node.Line-1]
+	if r.lastLine == node.Line && r.lastColumn <= node.Column {
+		at, offset = r.lastColumn, r.lastOffset
+	}
+	for ; at < node.Column; at++ {
+		if offset >= len(r.text) || lineBreakLen(r.text[offset:]) > 0 {
+			return Source{}, false
+		}
+		_, size := utf8.DecodeRune(r.text[offset:])
 		offset += size
 	}
-	for column := 1; column < node.Column; column++ {
-		if offset >= len(text) || lineBreakLen(text[offset:]) > 0 {
-			return 0, false
-		}
-		_, size := utf8.DecodeRune(text[offset:])
-		offset += size
+
+	// The rest of the document counts lines by "\n" only, so the node's line
+	// in the file is found from the newlines before its offset in doc.
+	// Source.advance then counts its columns from the start of that line, or
+	// from the last node located, when that is earlier on the same line.
+	docOffset := r.start + offset
+	before := sort.SearchInts(r.newlines, docOffset)
+	from := 0
+	if before > 0 {
+		from = r.newlines[before-1] + 1
 	}
-	return r.start + offset, true
+	location = r.docStart
+	location.Line += before
+	if last := r.start + r.lastOffset; r.lastLine > 0 && from <= last && last <= docOffset {
+		location, from = r.lastSource, last
+	}
+	location.advance(r.doc[from:docOffset])
+
+	r.lastLine, r.lastColumn, r.lastOffset = node.Line, node.Column, offset
+	r.lastSource = location
+	return location, true
 }
 
 // lineBreakLen returns the length of the line break text starts with, or 0.
@@ -695,10 +741,10 @@ func lineBreakLen(text []byte) int {
 
 // listItemNodes returns the node of each item of a List whose mapping node is
 // list, when the nodes are certain to be those items: the List writes
-// "items" once, as a sequence of count objects that are not aliases. An
-// alias's position is that of the anchored object, which is another item or
-// not an item at all. Otherwise it returns nil, or a nil entry for an item
-// that cannot be located.
+// "items" once, as a sequence of count objects that are not aliases, and has
+// no alias key or "<<" merge key. An alias's position is that of the anchored
+// object, which is another item or not an item at all. Otherwise it returns
+// nil, or a nil entry for an item that cannot be located.
 func listItemNodes(list *yaml.Node, count int) []*yaml.Node {
 	if list == nil || list.Kind != yaml.MappingNode {
 		return nil
@@ -706,6 +752,12 @@ func listItemNodes(list *yaml.Node, count int) []*yaml.Node {
 	var items *yaml.Node
 	for i := 0; i+1 < len(list.Content); i += 2 {
 		key := list.Content[i]
+		if key.Kind == yaml.AliasNode || (key.Kind == yaml.ScalarNode && key.Value == "<<") {
+			// An alias key can stand for "items", and a merge key can bring
+			// in items of its own. Either can replace the written items in
+			// the decoded List, so no item node is certain.
+			return nil
+		}
 		if key.Kind != yaml.ScalarNode || key.Value != "items" {
 			continue
 		}

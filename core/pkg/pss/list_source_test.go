@@ -3,6 +3,7 @@ package pss
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -244,6 +245,82 @@ func TestParseLocalWorkloadSources_ListItemsThatCannotBeLocated(t *testing.T) {
 	}
 }
 
+// TestParseLocalWorkloadSources_ListWithAnAliasOrMergeKey checks a List whose
+// mapping has an alias key or a "<<" merge key. Either can stand for "items",
+// and the decoder may keep their items in place of the written ones, so no
+// item node is certain: every item keeps the List's position, also in a
+// nested List and a typed list.
+func TestParseLocalWorkloadSources_ListWithAnAliasOrMergeKey(t *testing.T) {
+	pod := func(name string) string {
+		return "{apiVersion: v1, kind: Pod, metadata: {name: " + name + "}, spec: {containers: [{name: c, image: nginx}]}}"
+	}
+	for _, tc := range []struct {
+		name    string
+		file    string
+		content string
+		want    []listSource
+	}{
+		{
+			name: "an alias key that resolves to items, after items",
+			file: "alias-key.yaml",
+			content: "apiVersion: v1\nkind: List\nitems: [" + pod("p1") + ", " + pod("p2") + "]\n" +
+				"note: &k items\n*k : [" + pod("q1") + ", " + pod("q2") + "]\n",
+			want: []listSource{{"q1", 1, 1}, {"q2", 1, 1}},
+		},
+		{
+			name: "items, then a merge key with its own items",
+			file: "merge-after.yaml",
+			content: "apiVersion: v1\nkind: List\nbase: &base\n  items: [" + pod("merged") + "]\n" +
+				"items: [" + pod("explicit") + "]\n<<: *base\n",
+			want: []listSource{{"merged", 1, 1}},
+		},
+		{
+			name: "a merge key before items",
+			file: "merge-before.yaml",
+			content: "apiVersion: v1\nkind: List\nbase: &base\n  items: [" + pod("merged") + "]\n" +
+				"<<: *base\nitems: [" + pod("explicit") + "]\n",
+			want: []listSource{{"explicit", 1, 1}},
+		},
+		{
+			name:    "a merge key that does not hold items",
+			file:    "merge-other.yaml",
+			content: "base: &base {apiVersion: v1}\nkind: List\n<<: *base\nitems:\n" + listItem("b"),
+			want:    []listSource{{"b", 1, 1}},
+		},
+		{
+			// The nested List's items are located at the nested List, the
+			// outer item, as for any nested item that cannot be located.
+			name: "a nested List with a merge key",
+			file: "nested.yaml",
+			content: "apiVersion: v1\nkind: List\nitems:\n" + listItem("a") +
+				"- apiVersion: v1\n  kind: List\n  base: &base\n    items: [" + pod("merged") + "]\n" +
+				"  items: [" + pod("explicit") + "]\n  <<: *base\n",
+			want: []listSource{{"a", 4, 3}, {"merged", 12, 3}},
+		},
+		{
+			name: "a typed PodList with an alias key",
+			file: "podlist.yaml",
+			content: "apiVersion: v1\nkind: PodList\nitems: [" + pod("p1") + "]\n" +
+				"note: &k items\n*k : [" + pod("q1") + "]\n",
+			want: []listSource{{"q1", 1, 1}},
+		},
+		{
+			// Aliases and merge keys inside an item don't change which node
+			// the item is.
+			name: "aliases and merge keys inside items",
+			file: "inside.yaml",
+			content: "apiVersion: v1\nkind: List\nitems:\n" +
+				"- apiVersion: v1\n  kind: Pod\n  metadata: {name: a, labels: &labels {app: web}}\n  spec: &spec {containers: [{name: c, image: nginx}]}\n" +
+				"- <<: {apiVersion: v1, kind: Pod}\n  metadata: {name: b, labels: *labels}\n  spec: *spec\n",
+			want: []listSource{{"a", 4, 3}, {"b", 8, 3}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertListSources(t, tc.file, tc.content, tc.want)
+		})
+	}
+}
+
 // TestParseLocalWorkloadSourcesFromReader_ListHasNoSource checks that a List
 // read from stdin still gives its items no Source.
 func TestParseLocalWorkloadSourcesFromReader_ListHasNoSource(t *testing.T) {
@@ -312,6 +389,25 @@ func TestParseLocalWorkloadSources_ListItemsAfterOtherLineBreaks(t *testing.T) {
 		b := strings.Index(content, "apiVersion: v1\r  kind: Pod\r  metadata: {name: b}")
 		assertListSources(t, "cr.yaml", content, []listSource{{"a", 1, a + 1}, {"b", 1, b + 1}})
 	})
+	t.Run("several items on each line, after line separators and multibyte characters, with CRLF", func(t *testing.T) {
+		// Items on one line are found from the item before them on it.
+		first := "  " + annotated("a", "café\u2028☕") + ", " + annotated("b", "") + ","
+		second := "  " + annotated("c", "ü") + ", " + annotated("d", "")
+		content := `{"apiVersion":"v1","kind":"List","items":[` + "\r\n" + first + "\r\n" + second + "\r\n]}\r\n"
+		assertListSources(t, "lines.json", content, []listSource{
+			{"a", 2, 3}, {"b", 2, strings.Index(first, annotated("b", "")) + 1},
+			{"c", 3, 3}, {"d", 3, strings.Index(second, annotated("d", "")) + 1},
+		})
+	})
+	t.Run("a nested List on one line whose item falls back to it", func(t *testing.T) {
+		// The aliased item is located at the nested List, which is earlier
+		// on the line than the item located before it.
+		line := "items: [{apiVersion: v1, kind: List, items: [&p {apiVersion: v1, kind: Pod, metadata: {name: b}}, *p]}]\n"
+		content := "apiVersion: v1\nkind: List\n" + line
+		assertListSources(t, "nested-flow.yaml", content, []listSource{
+			{"b", 3, strings.Index(line, "&p") + 1}, {"b", 3, strings.Index(line, "{apiVersion: v1, kind: List") + 1},
+		})
+	})
 	t.Run("multibyte characters before an item on its line", func(t *testing.T) {
 		// Columns count bytes, as for every other position.
 		line := "items: [{apiVersion: v1, kind: Pod, metadata: {name: b, annotations: {a: \"café☕\"}}}, {apiVersion: v1, kind: Pod, metadata: {name: c}}]\n"
@@ -359,5 +455,39 @@ func TestParseLocalWorkloadSources_RejectedListStillFails(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.err)
 		})
+	}
+}
+
+// BenchmarkParseLocalWorkloadSources_List measures locating the items of a
+// List of n Pods, in block YAML and in JSON on one line.
+func BenchmarkParseLocalWorkloadSources_List(b *testing.B) {
+	for _, n := range []int{1000, 5000} {
+		var yamlList, jsonList strings.Builder
+		yamlList.WriteString("apiVersion: v1\nkind: List\nitems:\n")
+		jsonList.WriteString(`{"apiVersion":"v1","kind":"List","items":[`)
+		for i := range n {
+			name := "pod-" + strconv.Itoa(i)
+			yamlList.WriteString(listItem(name))
+			if i > 0 {
+				jsonList.WriteString(",")
+			}
+			jsonList.WriteString(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"` + name + `"},"spec":{"containers":[{"name":"app","image":"nginx"}]}}`)
+		}
+		jsonList.WriteString("]}")
+		for _, input := range []struct{ file, content string }{
+			{"list.yaml", yamlList.String()},
+			{"list.json", jsonList.String()},
+		} {
+			path := filepath.Join(b.TempDir(), input.file)
+			require.NoError(b, os.WriteFile(path, []byte(input.content), 0600))
+			b.Run(input.file+"/"+strconv.Itoa(n), func(b *testing.B) {
+				for b.Loop() {
+					workloads, err := ParseLocalWorkloadSources([]string{path})
+					if err != nil || len(workloads) != n {
+						b.Fatalf("got %d workloads, err %v", len(workloads), err)
+					}
+				}
+			})
+		}
 	}
 }
