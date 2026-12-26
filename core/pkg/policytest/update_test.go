@@ -3,11 +3,14 @@ package policytest
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
@@ -466,4 +469,215 @@ func TestUpdateRule_IsNoOpForInTreeRules(t *testing.T) {
 			assert.False(t, result.Changed, "%s/%s: committed fixture must not be rewritten", result.RuleName, result.CaseName)
 		}
 	}
+}
+
+type fakeSymlinkInfo struct{}
+
+func (fakeSymlinkInfo) Name() string       { return expectedFileName }
+func (fakeSymlinkInfo) Size() int64        { return 0 }
+func (fakeSymlinkInfo) Mode() fs.FileMode  { return fs.ModeSymlink }
+func (fakeSymlinkInfo) ModTime() time.Time { return time.Time{} }
+func (fakeSymlinkInfo) IsDir() bool        { return false }
+func (fakeSymlinkInfo) Sys() any           { return nil }
+
+func TestResolvePath_WindowsRootedSymlink(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("rooted symlink targets are Windows-specific")
+	}
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	vol := filepath.VolumeName(root)
+	require.NotEmpty(t, vol)
+
+	ruleACase := filepath.Join(root, "rule-a", "test", "alias")
+	ruleBCase := filepath.Join(root, "rule-b", "test", "flagged")
+	require.NoError(t, os.MkdirAll(ruleACase, 0o750))
+	require.NoError(t, os.MkdirAll(ruleBCase, 0o750))
+	linkPath := filepath.Join(ruleACase, expectedFileName)
+	want := filepath.Join(ruleBCase, expectedFileName)
+
+	origLstat := lstatPath
+	origReadlink := readlinkPath
+	t.Cleanup(func() {
+		lstatPath = origLstat
+		readlinkPath = origReadlink
+	})
+
+	rootWithoutVol := ruleBCase[len(vol):]
+
+	cases := []struct {
+		name   string
+		target string
+	}{
+		{
+			name:   "rooted backslash target",
+			target: rootWithoutVol + `\` + expectedFileName,
+		},
+		{
+			name:   "rooted slash target",
+			target: filepath.ToSlash(rootWithoutVol) + "/" + expectedFileName,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lstatPath = func(path string) (os.FileInfo, error) {
+				if strings.EqualFold(path, linkPath) {
+					return fakeSymlinkInfo{}, nil
+				}
+				return origLstat(path)
+			}
+			readlinkPath = func(path string) (string, error) {
+				if strings.EqualFold(path, linkPath) {
+					return tc.target, nil
+				}
+				return origReadlink(path)
+			}
+
+			got, err := resolvePath(linkPath)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
+func TestCheckUpdateDestinationsRejectsRootedWindowsSymlink(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("rooted symlink targets are Windows-specific")
+	}
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	vol := filepath.VolumeName(root)
+	require.NotEmpty(t, vol)
+
+	ruleACase := filepath.Join(root, "rule-a", "test", "alias")
+	ruleBCase := filepath.Join(root, "rule-b", "test", "flagged")
+	require.NoError(t, os.MkdirAll(ruleACase, 0o750))
+	require.NoError(t, os.MkdirAll(ruleBCase, 0o750))
+	linkPath := filepath.Join(ruleACase, expectedFileName)
+	target := ruleBCase[len(vol):] + `\` + expectedFileName
+
+	origLstat := lstatPath
+	origReadlink := readlinkPath
+	t.Cleanup(func() {
+		lstatPath = origLstat
+		readlinkPath = origReadlink
+	})
+	lstatPath = func(path string) (os.FileInfo, error) {
+		if strings.EqualFold(path, linkPath) {
+			return fakeSymlinkInfo{}, nil
+		}
+		return origLstat(path)
+	}
+	readlinkPath = func(path string) (string, error) {
+		if strings.EqualFold(path, linkPath) {
+			return target, nil
+		}
+		return origReadlink(path)
+	}
+
+	allRules := []RuleUnderTest{
+		{Name: "rule-a", Cases: []Case{{Name: "alias", Dir: ruleACase}}},
+		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: ruleBCase}}},
+	}
+	for _, sel := range []string{"^rule-a/alias$", "^rule-b/flagged$"} {
+		updateErr := CheckUpdateDestinations(allRules, FilterCases(allRules, regexp.MustCompile(sel)))
+		require.Error(t, updateErr, sel)
+		assert.Contains(t, updateErr.Error(), "rule-a/alias")
+		assert.Contains(t, updateErr.Error(), "rule-b/flagged")
+		assert.Contains(t, updateErr.Error(), filepath.Join(ruleBCase, expectedFileName))
+	}
+}
+
+func TestCheckUpdateDestinations_RealWindowsSymlinkTargets(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("rooted and drive-relative symlink targets are Windows-specific")
+	}
+
+	root := t.TempDir()
+	vol := filepath.VolumeName(root)
+	if len(vol) != 2 || vol[1] != ':' {
+		t.Skip("test requires a drive-letter volume")
+	}
+
+	ruleBCase := filepath.Join(root, "rule-b", "test", "flagged")
+	ruleBExpected := filepath.Join(ruleBCase, expectedFileName)
+	require.NoError(t, os.MkdirAll(ruleBCase, 0o750))
+	require.NoError(t, os.WriteFile(ruleBExpected, []byte("[]\n"), 0o600))
+	tail := strings.TrimPrefix(ruleBExpected, vol)
+
+	t.Run("rooted backslash target", func(t *testing.T) {
+		ruleACase := filepath.Join(root, "rule-a-backslash", "test", "alias")
+		require.NoError(t, os.MkdirAll(ruleACase, 0o750))
+		link := filepath.Join(ruleACase, expectedFileName)
+		target := `\` + strings.TrimPrefix(tail, `\`)
+		symlinkOrSkip(t, target, link)
+
+		rawTarget, err := os.Readlink(link)
+		require.NoError(t, err)
+		t.Logf("created=%q readlink=%q", target, rawTarget)
+
+		allRules := []RuleUnderTest{
+			{Name: "rule-a", Cases: []Case{{Name: "alias", Dir: ruleACase}}},
+			{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: ruleBCase}}},
+		}
+		for _, sel := range []string{"^rule-a/alias$", "^rule-b/flagged$"} {
+			err := CheckUpdateDestinations(allRules, FilterCases(allRules, regexp.MustCompile(sel)))
+			require.Error(t, err, sel)
+			assert.Contains(t, err.Error(), "rule-a/alias")
+			assert.Contains(t, err.Error(), "rule-b/flagged")
+		}
+	})
+
+	t.Run("rooted slash target", func(t *testing.T) {
+		ruleACase := filepath.Join(root, "rule-a-slash", "test", "alias")
+		require.NoError(t, os.MkdirAll(ruleACase, 0o750))
+		link := filepath.Join(ruleACase, expectedFileName)
+		target := "/" + strings.TrimPrefix(filepath.ToSlash(tail), "/")
+		symlinkOrSkip(t, target, link)
+
+		rawTarget, err := os.Readlink(link)
+		require.NoError(t, err)
+		t.Logf("created=%q readlink=%q", target, rawTarget)
+
+		allRules := []RuleUnderTest{
+			{Name: "rule-a", Cases: []Case{{Name: "alias", Dir: ruleACase}}},
+			{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: ruleBCase}}},
+		}
+		for _, sel := range []string{"^rule-a/alias$", "^rule-b/flagged$"} {
+			err := CheckUpdateDestinations(allRules, FilterCases(allRules, regexp.MustCompile(sel)))
+			require.Error(t, err, sel)
+			assert.Contains(t, err.Error(), "rule-a/alias")
+			assert.Contains(t, err.Error(), "rule-b/flagged")
+		}
+	})
+
+	t.Run("drive-relative creation materializes as absolute link", func(t *testing.T) {
+		ruleBTestDir := filepath.Dir(ruleBCase)
+		t.Chdir(ruleBTestDir)
+
+		ruleACase := filepath.Join(root, "rule-a-drive", "test", "alias")
+		require.NoError(t, os.MkdirAll(ruleACase, 0o750))
+		link := filepath.Join(ruleACase, expectedFileName)
+		target := vol + `flagged\` + expectedFileName
+		symlinkOrSkip(t, target, link)
+
+		rawTarget, err := os.Readlink(link)
+		require.NoError(t, err)
+		t.Logf("cwd=%q created=%q readlink=%q isAbs=%v", ruleBTestDir, target, rawTarget, filepath.IsAbs(rawTarget))
+		assert.True(t, filepath.IsAbs(rawTarget), "Windows CreateSymbolicLink materializes drive-relative targets as absolute links")
+
+		allRules := []RuleUnderTest{
+			{Name: "rule-a", Cases: []Case{{Name: "alias", Dir: ruleACase}}},
+			{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: ruleBCase}}},
+		}
+		for _, sel := range []string{"^rule-a/alias$", "^rule-b/flagged$"} {
+			err := CheckUpdateDestinations(allRules, FilterCases(allRules, regexp.MustCompile(sel)))
+			require.Error(t, err, sel)
+			assert.Contains(t, err.Error(), "rule-a/alias")
+			assert.Contains(t, err.Error(), "rule-b/flagged")
+		}
+	})
 }

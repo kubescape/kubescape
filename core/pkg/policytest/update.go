@@ -115,6 +115,11 @@ func expectedDestination(c Case) (string, error) {
 	return resolved, nil
 }
 
+var (
+	lstatPath    = os.Lstat
+	readlinkPath = os.Readlink
+)
+
 // resolvePath walks path components in filesystem order so symlinks in
 // directories are followed before a later ".." is applied. Only a missing
 // final component is kept so destinations of dangling links can be compared.
@@ -136,7 +141,7 @@ func resolvePath(path string) (string, error) {
 		}
 
 		candidate := filepath.Join(resolved, component)
-		info, err := os.Lstat(candidate)
+		info, err := lstatPath(candidate)
 		if err != nil {
 			if !os.IsNotExist(err) || len(pending) > 0 {
 				return "", err
@@ -156,17 +161,23 @@ func resolvePath(path string) (string, error) {
 		if symlinks > 255 {
 			return "", fmt.Errorf("too many levels of symbolic links")
 		}
-		target, err := os.Readlink(candidate)
+		target, err := readlinkPath(candidate)
 		if err != nil {
 			return "", err
 		}
-		if filepath.IsAbs(target) {
-			volume = filepath.VolumeName(target)
-			resolved = rootForVolume(volume)
-			pending = append(splitPathComponents(target[len(volume):]), pending...)
-			continue
+		targetVol := filepath.VolumeName(target)
+		switch {
+		case filepath.IsAbs(target):
+			resolved = rootForVolume(targetVol)
+			pending = append(splitPathComponents(target[len(targetVol):]), pending...)
+		case runtime.GOOS == "windows" && targetVol == "" && target != "" && os.IsPathSeparator(target[0]):
+			// On Windows, a rooted symlink target (\dir\file) anchors at the
+			// root of the link's own volume rather than its parent directory.
+			resolved = rootForVolume(filepath.VolumeName(candidate))
+			pending = append(splitPathComponents(target), pending...)
+		default:
+			pending = append(splitPathComponents(target), pending...)
 		}
-		pending = append(splitPathComponents(target), pending...)
 	}
 	parent, err := filepath.EvalSymlinks(filepath.Dir(resolved))
 	if err != nil {
