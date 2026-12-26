@@ -695,11 +695,11 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 	if !ok {
 		return fmt.Errorf("scan report resource is not an object; cannot verify the chart render matches the scan")
 	}
-	obj, err = asReportedResource(obj)
+	cleaned, err := asReportedResource(obj)
 	if err != nil {
 		return err
 	}
-	if err := compareReportResource(reportObj, obj, "resource"); err != nil {
+	if err := compareReportResource(reportObj, cleaned, obj, "resource"); err != nil {
 		return fmt.Errorf("the chart rendered with the Helm options supplied to fix does not match the scan report (%w); pass the scan's Helm values flags (--values, --set, --set-string, --set-file, --release-name, --release-namespace) so the override is verified against the same render", err)
 	}
 	return nil
@@ -732,6 +732,8 @@ func asReportedResource(obj map[string]interface{}) (map[string]interface{}, err
 	if reportRedactor == nil {
 		return obj, nil
 	}
+	// Keep the original render for exact comparisons with older reports.
+	obj = deepCopyMap(obj)
 	reportRedactor(obj)
 	raw, err := json.Marshal(obj)
 	if err != nil {
@@ -744,17 +746,17 @@ func asReportedResource(obj map[string]interface{}) (map[string]interface{}, err
 	return reported, nil
 }
 
-// compareReportResource checks that every value the report recorded appears
-// with the same value in the rendered object. The report is redacted (container
-// env values, annotations, command secrets are masked with XXXXXX or dropped),
-// so masked strings match anything and keys absent from the report are ignored.
-func compareReportResource(reportVal, renderedVal interface{}, path string) error {
+// compareReportResource checks the fields recorded by the scan. A fully
+// masked value is unknown. For partially masked commands the surrounding
+// text must still match. Never include either side's values in errors.
+func compareReportResource(reportVal, renderedVal, rawVal interface{}, path string) error {
 	switch rv := reportVal.(type) {
 	case map[string]interface{}:
 		renderedMap, ok := renderedVal.(map[string]interface{})
 		if !ok {
 			return fmt.Errorf("%s: report has an object, rendered value is %T", path, renderedVal)
 		}
+		rawMap, _ := rawVal.(map[string]interface{})
 		keys := make([]string, 0, len(rv))
 		for k := range rv {
 			keys = append(keys, k)
@@ -765,7 +767,7 @@ func compareReportResource(reportVal, renderedVal interface{}, path string) erro
 			if !exists {
 				return fmt.Errorf("%s.%s: present in report, missing from rendered chart", path, k)
 			}
-			if err := compareReportResource(rv[k], renderedChild, path+"."+k); err != nil {
+			if err := compareReportResource(rv[k], renderedChild, rawMap[k], path+"."+k); err != nil {
 				return err
 			}
 		}
@@ -775,23 +777,26 @@ func compareReportResource(reportVal, renderedVal interface{}, path string) erro
 		if !ok || len(renderedSlice) != len(rv) {
 			return fmt.Errorf("%s: list length differs between report and rendered chart", path)
 		}
+		rawSlice, _ := rawVal.([]interface{})
 		for i := range rv {
-			if err := compareReportResource(rv[i], renderedSlice[i], fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			var rawChild interface{}
+			if i < len(rawSlice) {
+				rawChild = rawSlice[i]
+			}
+			if err := compareReportResource(rv[i], renderedSlice[i], rawChild, fmt.Sprintf("%s[%d]", path, i)); err != nil {
 				return err
 			}
 		}
 		return nil
 	case string:
-		if strings.Contains(rv, "XXXXXX") {
+		if rv == "XXXXXX" || renderedValuesEqual(rv, renderedVal) {
 			return nil
 		}
-		if renderedStr, ok := renderedVal.(string); ok && renderedStr == rv {
+		// An older scanner may have recorded a string that is now masked.
+		// Accept it only if it exactly matches the original chart string.
+		if masked, ok := renderedVal.(string); ok && strings.Contains(masked, "XXXXXX") && rawVal == rv {
 			return nil
 		}
-		if renderedValuesEqual(reportVal, renderedVal) {
-			return nil
-		}
-		return fmt.Errorf("%s: report has %v, rendered chart has %v", path, reportVal, renderedVal)
 	case nil:
 		if renderedVal == nil {
 			return nil
@@ -799,13 +804,12 @@ func compareReportResource(reportVal, renderedVal interface{}, path string) erro
 		if renderedMap, ok := renderedVal.(map[string]interface{}); ok && len(renderedMap) == 0 {
 			return nil
 		}
-		return fmt.Errorf("%s: report has null, rendered chart has %v", path, renderedVal)
 	default:
 		if renderedValuesEqual(reportVal, renderedVal) {
 			return nil
 		}
-		return fmt.Errorf("%s: report has %v, rendered chart has %v", path, reportVal, renderedVal)
 	}
+	return fmt.Errorf("%s: value differs between report and rendered chart", path)
 }
 
 // errAmbiguousRenderedResource is returned by findRenderedResource when more
@@ -814,7 +818,7 @@ func compareReportResource(reportVal, renderedVal interface{}, path string) erro
 var errAmbiguousRenderedResource = errors.New("ambiguous match")
 
 // findRenderedResource locates the rendered resource a suggestion describes by
-// group, version, kind, name and namespace.
+// group, version, kind, name and namespace. Treat the returned object as read-only.
 func findRenderedResource(sourceToWorkloads map[string][]workloadinterface.IMetadata, s HelmFixSuggestion) (map[string]interface{}, error) {
 	if s.Resource == nil {
 		return nil, errors.New("suggestion has no resource to verify against")
@@ -841,7 +845,7 @@ func findRenderedResource(sourceToWorkloads map[string][]workloadinterface.IMeta
 			if !namespaceMatch {
 				continue
 			}
-			matches = append(matches, deepCopyMap(w.GetObject()))
+			matches = append(matches, w.GetObject())
 		}
 	}
 	if len(matches) == 0 {
