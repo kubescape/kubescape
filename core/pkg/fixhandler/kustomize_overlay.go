@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"gopkg.in/yaml.v3"
+	"sigs.k8s.io/kustomize/kyaml/utils"
 )
 
 // kustomizationCandidates lists the standard filenames Kustomize looks for.
@@ -208,22 +210,37 @@ func stringContainsContainerMod(s string) bool {
 	return strings.Contains(lower, "container")
 }
 
+// patchTargetsResource reports whether a selector can match the resource. An
+// empty kind or name is unknown and matches every selector.
 func patchTargetsResource(targetMap map[string]interface{}, kind, name string) bool {
 	if targetMap == nil {
 		return false
 	}
 	tKind, _ := targetMap["kind"].(string)
 	tName, _ := targetMap["name"].(string)
-	if tKind != "" && !strings.EqualFold(tKind, kind) {
+	if tKind != "" && kind != "" && !strings.EqualFold(tKind, kind) && !selectorPatternMatches("^(?:"+tKind+")$", kind) {
 		return false
 	}
 	if tName != "" {
 		if tName == name || strings.Contains(name, tName) || strings.Contains(tName, name) {
 			return true
 		}
-		return false
+		// Kustomize anchors the pattern, but matches it against the name before
+		// namePrefix and nameSuffix. Here the name can be the rendered one, so
+		// the pattern may match any part of it. Anchors inside the pattern cannot
+		// be dropped the same way, so a pattern that can hold one (^, $, \A, \b)
+		// counts as a match.
+		pattern := strings.TrimSuffix(strings.TrimPrefix(tName, "^"), "$")
+		return strings.ContainsAny(pattern, `^$\`) || selectorPatternMatches(pattern, name)
 	}
 	return true
+}
+
+// selectorPatternMatches reports whether pattern matches s. A pattern that
+// does not compile counts as a match, so that it is never taken for harmless.
+func selectorPatternMatches(pattern, s string) bool {
+	re, err := regexp.Compile(pattern)
+	return err != nil || re.MatchString(s)
 }
 
 func stringContainsResourceAndContainers(content, targetKind, targetName string) bool {
@@ -246,32 +263,45 @@ func readPatchContent(pPath string, overlayDir string, sourceRoot *os.Root) stri
 	if pPath == "" {
 		return ""
 	}
+	content, err := readOverlayFile(pPath, overlayDir, sourceRoot)
+	if err != nil {
+		return ""
+	}
+	return string(content)
+}
+
+func readOverlayFile(pPath string, overlayDir string, sourceRoot *os.Root) ([]byte, error) {
 	cleanPath := filepath.Clean(filepath.FromSlash(pPath))
 	if overlayDir != "" && !filepath.IsAbs(cleanPath) {
 		cleanPath = filepath.Join(overlayDir, cleanPath)
 	}
 	if sourceRoot != nil {
-		if rel, err := pathRelativeToRoot(sourceRoot, cleanPath); err == nil {
-			if content, err := readBoundedManifestFromRoot(sourceRoot, rel); err == nil {
-				return string(content)
-			}
+		rel, err := pathRelativeToRoot(sourceRoot, cleanPath)
+		if err != nil {
+			return nil, err
 		}
-		return ""
+		return readBoundedManifestFromRoot(sourceRoot, rel)
 	}
-	if dirRoot, err := os.OpenRoot(filepath.Dir(cleanPath)); err == nil {
-		defer dirRoot.Close()
-		if content, err := readBoundedManifestFromRoot(dirRoot, filepath.Base(cleanPath)); err == nil {
-			return string(content)
-		}
+	dirRoot, err := os.OpenRoot(filepath.Dir(cleanPath))
+	if err != nil {
+		return nil, err
 	}
-	return ""
+	defer dirRoot.Close()
+	return readBoundedManifestFromRoot(dirRoot, filepath.Base(cleanPath))
+}
+
+// patchFileChangesContainers reports whether a patch file changes containers.
+// A file that cannot be read counts as one that does.
+func patchFileChangesContainers(pPath string, overlayDir string, sourceRoot *os.Root) bool {
+	content, err := readOverlayFile(pPath, overlayDir, sourceRoot)
+	return err != nil || stringContainsContainerMod(string(content))
 }
 
 func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName, selfPatchName, overlayDir string, sourceRoot *os.Root) bool {
 	for _, raw := range meta.Patches {
 		switch p := raw.(type) {
 		case string:
-			if selfPatchName != "" && (p == selfPatchName || filepath.Base(p) == selfPatchName) {
+			if isRemediationPatch(p, selfPatchName) {
 				continue
 			}
 			content := readPatchContent(p, overlayDir, sourceRoot)
@@ -280,7 +310,7 @@ func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName
 			}
 		case map[string]interface{}:
 			pPath, _ := p["path"].(string)
-			if selfPatchName != "" && (pPath == selfPatchName || filepath.Base(pPath) == selfPatchName) {
+			if isRemediationPatch(pPath, selfPatchName) {
 				continue
 			}
 			target, _ := p["target"].(map[string]interface{})
@@ -294,8 +324,7 @@ func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName
 				}
 			}
 			if pPath != "" {
-				content := readPatchContent(pPath, overlayDir, sourceRoot)
-				if stringContainsContainerMod(content) {
+				if patchFileChangesContainers(pPath, overlayDir, sourceRoot) {
 					return true
 				}
 			}
@@ -305,11 +334,18 @@ func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName
 	for _, raw := range meta.PatchesStrategicMerge {
 		switch p := raw.(type) {
 		case string:
-			if selfPatchName != "" && (p == selfPatchName || filepath.Base(p) == selfPatchName) {
+			if isRemediationPatch(p, selfPatchName) {
 				continue
 			}
-			content := readPatchContent(p, overlayDir, sourceRoot)
-			if stringContainsResourceAndContainers(content, targetKind, targetName) {
+			content, err := readOverlayFile(p, overlayDir, sourceRoot)
+			if err != nil {
+				// The entry can also be the patch itself instead of a file name.
+				if !strings.Contains(p, "\n") {
+					return true
+				}
+				content = []byte(p)
+			}
+			if stringContainsResourceAndContainers(string(content), targetKind, targetName) {
 				return true
 			}
 		case map[string]interface{}:
@@ -322,6 +358,23 @@ func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName
 	}
 
 	return false
+}
+
+// patchesAfterSelf returns the entries that follow the registered remediation
+// patch under patches, or nothing when it is not registered yet. Registering
+// it again moves it behind these entries, so the indexes it already holds are
+// only still valid if none of them changes the containers.
+func patchesAfterSelf(meta kustomizationMeta, selfPatchName string) kustomizationMeta {
+	for i, raw := range meta.Patches {
+		p, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if pPath, _ := p["path"].(string); isRemediationPatch(pPath, selfPatchName) {
+			return kustomizationMeta{Patches: meta.Patches[i+1:]}
+		}
+	}
+	return kustomizationMeta{}
 }
 
 func hasSubsequentJson6902ContainerPatches(meta kustomizationMeta, targetKind, targetName, overlayDir string, sourceRoot *os.Root) bool {
@@ -338,13 +391,176 @@ func hasSubsequentJson6902ContainerPatches(meta kustomizationMeta, targetKind, t
 			return true
 		}
 		if pPath, ok := p["path"].(string); ok && pPath != "" {
-			content := readPatchContent(pPath, overlayDir, sourceRoot)
-			if stringContainsContainerMod(content) {
+			if patchFileChangesContainers(pPath, overlayDir, sourceRoot) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// loadReplacements returns the replacements of the overlay, including those in
+// files. It fails if a file cannot be inspected.
+func loadReplacements(meta kustomizationMeta, overlayDir string, sourceRoot *os.Root) ([]interface{}, error) {
+	var replacements []interface{}
+	for _, raw := range meta.Replacements {
+		r, ok := raw.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		rPath, _ := r["path"].(string)
+		if rPath == "" {
+			replacements = append(replacements, r)
+			continue
+		}
+		data, err := readOverlayFile(rPath, overlayDir, sourceRoot)
+		if err != nil {
+			return nil, fmt.Errorf("unsupported: cannot read replacement %s: %w", rPath, err)
+		}
+		var content interface{}
+		if err := yaml.Unmarshal(data, &content); err != nil {
+			return nil, fmt.Errorf("unsupported: cannot parse replacement %s: %w", rPath, err)
+		}
+		// A replacement file holds one replacement or a list of them.
+		switch content := content.(type) {
+		case []interface{}:
+			replacements = append(replacements, content...)
+		case map[string]interface{}:
+			replacements = append(replacements, content)
+		}
+	}
+	return replacements, nil
+}
+
+// replacementOverwrites reports whether a replacement writes the field at
+// fixPath or an object around it. Replacements run after patches, so such a
+// fix would be lost, or select another container if a container list is set.
+func replacementOverwrites(replacements []interface{}, targetKind, targetName, fixPath string) bool {
+	fixParts, err := parseYAMLPath(fixPath)
+	if err != nil {
+		return false
+	}
+	for _, raw := range replacements {
+		r, _ := raw.(map[string]interface{})
+		targets, _ := r["targets"].([]interface{})
+		for _, rawTarget := range targets {
+			target, _ := rawTarget.(map[string]interface{})
+			if sel, ok := target["select"].(map[string]interface{}); ok && !patchTargetsResource(sel, targetKind, targetName) {
+				continue
+			}
+			fieldPaths, _ := target["fieldPaths"].([]interface{})
+			if len(fieldPaths) == 0 {
+				fieldPaths = []interface{}{"metadata.name"} // the default of Kustomize
+			}
+			for _, rawPath := range fieldPaths {
+				if fieldPath, ok := rawPath.(string); ok && fieldPathCovers(fieldPath, fixParts) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// fieldPathCovers reports whether a replacement field path is the path in
+// fixParts, a parent of it or a field inside it. A list element counts as
+// covered however the field path selects it, because a selector such as
+// [name=app] cannot be compared with an index.
+func fieldPathCovers(fieldPath string, fixParts []yamlPathPart) bool {
+	parts := utils.SmarterPathSplitter(fieldPath, ".")
+	for i, part := range parts[:min(len(parts), len(fixParts))] {
+		if !fixParts[i].sequence && part != "*" && part != fixParts[i].key {
+			return false
+		}
+	}
+	return true
+}
+
+// selectableKind returns the kind to compare replacement selectors with. After
+// a patch that changes the kind, replacements can still select the old one. The
+// kind is then empty, and that matches every selector. Patches do not need
+// this, because their targets only match the new kind.
+func selectableKind(meta kustomizationMeta, kind, overlayDir string, sourceRoot *os.Root) string {
+	for _, raw := range meta.Patches {
+		p, _ := raw.(map[string]interface{})
+		options, _ := p["options"].(map[string]interface{})
+		if allowed, _ := options["allowKindChange"].(bool); allowed || jsonPatchCanSet(p, "/kind", kind, overlayDir, sourceRoot) {
+			return ""
+		}
+	}
+	return kind
+}
+
+// selectableName returns the name to compare target selectors with. A patch
+// that may rename resources makes the original name, which Kustomize can still
+// select, unknown. The name is then empty, and that matches every selector.
+func selectableName(meta kustomizationMeta, kind, name, overlayDir string, sourceRoot *os.Root) string {
+	kind = selectableKind(meta, kind, overlayDir, sourceRoot)
+	for _, raw := range append(slices.Clone(meta.Patches), meta.PatchesJson6902...) {
+		p, _ := raw.(map[string]interface{})
+		options, _ := p["options"].(map[string]interface{})
+		if allowed, _ := options["allowNameChange"].(bool); allowed || jsonPatchCanRename(p, kind, name, overlayDir, sourceRoot) {
+			return ""
+		}
+	}
+	return name
+}
+
+// jsonPatchCanRename reports whether a patch entry is a JSON 6902 patch that
+// can have given a resource of this kind its name.
+func jsonPatchCanRename(entry map[string]interface{}, kind, name, overlayDir string, sourceRoot *os.Root) bool {
+	target, ok := entry["target"].(map[string]interface{})
+	return (!ok || patchTargetsResource(target, kind, "")) && jsonPatchCanSet(entry, "/metadata/name", name, overlayDir, sourceRoot)
+}
+
+// jsonPatchCanSet reports whether a patch entry is a JSON 6902 patch that can
+// have set the field at pointer to value, or to a part of it, because Kustomize
+// may add a prefix and a suffix later. Kustomize applies such a change without
+// any option, but reverts it for a strategic merge patch. A patch that cannot
+// be read counts as one that sets the field.
+func jsonPatchCanSet(entry map[string]interface{}, pointer, value, overlayDir string, sourceRoot *os.Root) bool {
+	if entry == nil {
+		return false
+	}
+	content, _ := entry["patch"].(string)
+	if content == "" {
+		patchPath, _ := entry["path"].(string)
+		data, err := readOverlayFile(patchPath, overlayDir, sourceRoot)
+		if err != nil {
+			return true
+		}
+		content = string(data)
+	}
+	var ops []struct {
+		Op    string      `yaml:"op"`
+		Path  string      `yaml:"path"`
+		Value interface{} `yaml:"value"`
+	}
+	if err := yaml.Unmarshal([]byte(content), &ops); err != nil {
+		var strategicMerge map[string]interface{}
+		return yaml.Unmarshal([]byte(content), &strategicMerge) != nil
+	}
+	for _, op := range ops {
+		switch {
+		case op.Op == "test" || op.Op == "remove":
+		case op.Path == pointer:
+			// The value of a move or copy is not in the patch.
+			if set, ok := op.Value.(string); !ok || strings.Contains(value, set) {
+				return true
+			}
+		case strings.HasPrefix(pointer, op.Path+"/"):
+			return true
+		}
+	}
+	return false
+}
+
+// containersChangeAfterRemediation reports whether a patch changes the
+// containers of the target after the remediation patch has run.
+func containersChangeAfterRemediation(meta kustomizationMeta, targetKind, targetName, selfPatchName, overlayDir string, sourceRoot *os.Root) bool {
+	targetName = selectableName(meta, targetKind, targetName, overlayDir, sourceRoot)
+	return hasPrecedingContainerPatches(patchesAfterSelf(meta, selfPatchName), targetKind, targetName, selfPatchName, overlayDir, sourceRoot) ||
+		hasSubsequentJson6902ContainerPatches(meta, targetKind, targetName, overlayDir, sourceRoot)
 }
 
 // remapContainerFixPath resolves the container index in fp against the origin object state
@@ -353,6 +569,11 @@ func hasSubsequentJson6902ContainerPatches(meta kustomizationMeta, targetKind, t
 // patched state cannot be safely established from origin alone, and the layout is rejected.
 // If the container was injected by a subsequent overlay transformation (e.g. patchesJson6902),
 // the index is mapped back to the origin container position.
+//
+// Without an origin object, which is the usual case because a directory scan reports the
+// overlay directory as the source, the rendered index is used as it is. The remediation is
+// registered as the last entry under patches, so it already sees the result of the overlay's
+// own patches. Only a container change that runs after it can make that index wrong.
 func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp armotypes.FixPath, meta kustomizationMeta, selfPatchName, overlayDir string, sourceRoot *os.Root) (armotypes.FixPath, error) {
 	parts, err := parseYAMLPath(fp.Path)
 	if err != nil || len(parts) < 2 {
@@ -417,9 +638,8 @@ func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp arm
 						targetName, _ = metaMap["name"].(string)
 					}
 				}
-				if hasPrecedingContainerPatches(meta, targetKind, targetName, selfPatchName, overlayDir, sourceRoot) ||
-					hasSubsequentJson6902ContainerPatches(meta, targetKind, targetName, overlayDir, sourceRoot) {
-					return fp, fmt.Errorf("unsupported: cannot resolve container index for container %q in %s/%s: origin manifest is unreadable and overlay modifies containers", cName, targetKind, targetName)
+				if containersChangeAfterRemediation(meta, targetKind, targetName, selfPatchName, overlayDir, sourceRoot) {
+					return fp, fmt.Errorf("unsupported: cannot resolve container index for container %q in %s/%s: origin manifest is unreadable and the overlay modifies containers after the remediation", cName, targetKind, targetName)
 				}
 			}
 			break
@@ -465,7 +685,19 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		return compareFixPaths(exprKeys[i], exprKeys[j])
 	})
 
+	// The patch is registered under the identity the resource has when patches
+	// run, which differs from the rendered one if the overlay renames it.
 	selfPatchName := overlayPatchFileName(fix.Resource)
+	if target, err := resolveTargetIdentity(overlayDir, meta, fix, sourceRoot); err == nil {
+		selfPatchName = overlayPatchFileName(fix.Resource, target)
+	}
+
+	replacements, err := loadReplacements(meta, overlayDir, sourceRoot)
+	if err != nil {
+		return nil, err
+	}
+	selectKind := selectableKind(meta, fix.Resource.GetKind(), overlayDir, sourceRoot)
+	selectName := selectableName(meta, fix.Resource.GetKind(), fix.Resource.GetName(), overlayDir, sourceRoot)
 
 	var concreteFixPaths []armotypes.FixPath
 	for _, key := range exprKeys {
@@ -475,6 +707,9 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		}
 		expanded := expandWildcardFixPaths(workingObj, fp)
 		for _, efp := range expanded {
+			if replacementOverwrites(replacements, selectKind, selectName, efp.Path) {
+				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: a replacement overwrites it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
+			}
 			remapped, err := remapContainerFixPath(workingObj, originObj, efp, meta, selfPatchName, overlayDir, sourceRoot)
 			if err != nil {
 				return nil, err
@@ -497,6 +732,15 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		ops = append(ops, patchOps...)
 	}
 	return ops, nil
+}
+
+func holdsContainerOps(ops []kustomizePatchOp) bool {
+	for _, op := range ops {
+		if stringContainsContainerMod(op.Path) {
+			return true
+		}
+	}
+	return false
 }
 
 // mergePatchOps combines existing JSON 6902 patch operations with new operations.
@@ -573,6 +817,12 @@ func findMergeKeyPatches(doc *yaml.Node) *yaml.Node {
 		}
 	}
 	return nil
+}
+
+// isRemediationPatch reports whether p is the path the remediation is
+// registered under. A file with the same name in another directory is not.
+func isRemediationPatch(p, selfPatchName string) bool {
+	return p != "" && selfPatchName != "" && isSamePatchPath(p, path.Join("patches", selfPatchName))
 }
 
 func isSamePatchPath(p1, p2 string) bool {
@@ -837,6 +1087,7 @@ type kustomizationMeta struct {
 	Patches               []interface{} `yaml:"patches"`
 	PatchesStrategicMerge []interface{} `yaml:"patchesStrategicMerge"`
 	PatchesJson6902       []interface{} `yaml:"patchesJson6902"`
+	Replacements          []interface{} `yaml:"replacements"`
 }
 
 // tryResolveOriginObject attempts to find and decode the origin resource object on disk
@@ -951,6 +1202,21 @@ func resolveTargetIdentity(overlayDir string, kustMeta kustomizationMeta, fix Re
 	renderedNamespace := fix.Resource.GetNamespace()
 	group, version := parseGroupVersion(fix.Resource.GetApiVersion())
 
+	// patchesJson6902 run after patches, so a kind or name set there does not
+	// exist yet when the remediation selects the resource.
+	var sourceRoot *os.Root
+	if len(sourceRoots) > 0 {
+		sourceRoot = sourceRoots[0]
+	}
+	renamedLater := false
+	for _, raw := range kustMeta.PatchesJson6902 {
+		p, _ := raw.(map[string]interface{})
+		if jsonPatchCanSet(p, "/kind", renderedKind, overlayDir, sourceRoot) {
+			return kustomizeTarget{}, fmt.Errorf("unsupported: cannot resolve resource identity at Kustomize patches stage: patchesJson6902 may change the kind of %s/%s after the remediation", renderedKind, renderedName)
+		}
+		renamedLater = renamedLater || jsonPatchCanRename(p, renderedKind, renderedName, overlayDir, sourceRoot)
+	}
+
 	// 1. Try to resolve from origin manifest on disk if available
 	if name, ns, ok := tryResolveOriginManifest(fix, kustMeta, sourceRoots...); ok {
 		return kustomizeTarget{
@@ -960,6 +1226,10 @@ func resolveTargetIdentity(overlayDir string, kustMeta kustomizationMeta, fix Re
 			Name:      name,
 			Namespace: ns,
 		}, nil
+	}
+
+	if renamedLater {
+		return kustomizeTarget{}, fmt.Errorf("unsupported: cannot resolve resource identity at Kustomize patches stage: patchesJson6902 may rename %s/%s after the remediation", renderedKind, renderedName)
 	}
 
 	// 2. Resolve by stripping overlay transformations
@@ -1175,6 +1445,13 @@ func planOverlayChanges(overlayDir string, fixes []ResourceFixInfo, sourceRoots 
 					return nil, fmt.Errorf("failed to parse existing patch %s in %s: %w", relPatchPath, plan.overlayDir, err)
 				}
 			}
+		}
+
+		// Registering the patch again moves it to the end of patches. Container
+		// operations it already holds must not move behind a container patch.
+		if holdsContainerOps(existingOps) &&
+			hasPrecedingContainerPatches(patchesAfterSelf(kustMeta, patchFileName), fix.Resource.GetKind(), selectableName(kustMeta, fix.Resource.GetKind(), fix.Resource.GetName(), plan.overlayDir, callerRoot), patchFileName, plan.overlayDir, callerRoot) {
+			return nil, fmt.Errorf("unsupported: cannot update patch %s for %s/%s: the overlay modifies containers after the remediation", patchFileName, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
 
 		mergedOps := mergePatchOps(existingOps, ops)
