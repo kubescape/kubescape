@@ -1247,8 +1247,9 @@ kubescape fix <report-file> [flags]
 YAML and JSON manifests are both fixed in place, in the format they were written
 in. Only the changed lines are rewritten, so a YAML file keeps its comments and
 layout and a JSON file keeps its layout; a field a fix adds is written in the
-file's own syntax. A JSON file the in-place edit can't handle, such as one that
-uses the `\/` escape, is re-encoded at the indentation it already used.
+file's own syntax. A JSON manifest that the editor cannot edit in place, such
+as one containing `\/`, is re-encoded instead, at the indentation it already
+used, so the formatting of lines no fix touches can change.
 
 A manifest that wraps several resources in one document, `kind: List` being the
 usual case, is left alone in either format: the fix paths would resolve against
@@ -1627,7 +1628,9 @@ written, since a patch that left a file out would read as complete.
 
 - A change inside a line replaces the whole line in the patch.
 - Manifests are edited in place, so comments, key order and the formatting of
-  the lines that are not fixed are kept, in YAML and JSON alike.
+  the lines that are not fixed are kept, in YAML and JSON alike. A JSON manifest
+  that the editor cannot edit in place, such as one containing `\/`, is
+  re-encoded instead, so its formatting can change throughout the patch.
 - It is for manifest files. A cluster scan has no manifests to patch; use
   `--output-dir` to write one patched manifest per resource.
 - It cannot be combined with `--output-dir`, which also leaves the manifests
