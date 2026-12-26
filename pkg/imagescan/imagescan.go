@@ -1608,6 +1608,10 @@ type ctxDistributionClient struct {
 }
 
 func newCtxDistributionClient(ctx context.Context, cfg distribution.Config) (distribution.Client, error) {
+	// A mirror can send a complete JSON value and never finish the response.
+	if cfg.CheckTimeout <= 0 {
+		cfg.CheckTimeout = distribution.DefaultConfig().CheckTimeout
+	}
 	var caPEM []byte
 	if cfg.CACert != "" {
 		var err error
@@ -1866,29 +1870,23 @@ func (c *ctxDistributionClient) Latest() (*distribution.LatestDocument, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("unable to download listing: unexpected HTTP status %d", resp.StatusCode)
 	}
+
+	// Grype decodes only the first JSON value. Count its read-ahead and any
+	// remaining bytes together, allowing one extra byte to distinguish an
+	// exact fit from an oversized listing without buffering the whole body.
 	const maxLatestListingBytes = 4 << 20 // 4 MiB
-	return distribution.NewLatestFromReader(&maxBytesReader{r: resp.Body, limit: maxLatestListingBytes})
-}
-
-type maxBytesReader struct {
-	r     io.Reader
-	limit int64
-	read  int64
-}
-
-func (m *maxBytesReader) Read(p []byte) (int, error) {
-	if m.read >= m.limit {
-		return 0, fmt.Errorf("response exceeds maximum allowed size of %d bytes", m.limit)
+	body := &io.LimitedReader{R: resp.Body, N: maxLatestListingBytes + 1}
+	doc, err := distribution.NewLatestFromReader(body)
+	if err == nil {
+		_, err = io.Copy(io.Discard, body)
 	}
-	if int64(len(p)) > m.limit-m.read {
-		p = p[:m.limit-m.read+1]
+	if body.N == 0 {
+		return nil, fmt.Errorf("response exceeds maximum allowed size of %d bytes", maxLatestListingBytes)
 	}
-	n, err := m.r.Read(p)
-	m.read += int64(n)
-	if m.read > m.limit {
-		return 0, fmt.Errorf("response exceeds maximum allowed size of %d bytes", m.limit)
+	if err != nil {
+		return nil, err
 	}
-	return n, err
+	return doc, nil
 }
 
 func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*distribution.Archive, error) {
