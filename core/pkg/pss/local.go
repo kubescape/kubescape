@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -18,6 +19,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sjson "k8s.io/apimachinery/pkg/util/json"
+
+	"gopkg.in/yaml.v3"
 )
 
 // supportedKinds maps each Kubernetes resource kind whose PodSpec can be
@@ -135,7 +138,8 @@ type Source struct {
 
 	// Line and Column are 1-based and point at the start of the YAML
 	// document or JSON value holding the workload. A workload taken from a
-	// List is located at the List.
+	// List is located at its item, or at the List when the item cannot be
+	// told apart from another object (see listItemNodes).
 	Line   int
 	Column int
 }
@@ -444,9 +448,11 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 				continue
 			}
 			var src *Source
+			// verbatim is whether raw was found as written in doc, at offset.
+			var offset int
+			var verbatim bool
 			if file != "" {
-				var offset int
-				offset, searchFrom = recordOffset(doc, raw, searchFrom)
+				offset, searchFrom, verbatim = recordOffset(doc, raw, searchFrom)
 				src = &Source{File: file}
 				src.Line, src.Column = position(doc, docLine, offset)
 			}
@@ -471,12 +477,29 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 			}
 
 			if listKind, isList := listEnvelopeKind(u.Object); isList {
-				workloads, err := expandListEnvelope(&u, listKind)
+				// Each item is located at its own node in the record, where
+				// one can be found; otherwise at the List.
+				var listText *recordText
+				if src != nil {
+					listText = parseRecordText(doc, raw, offset, verbatim)
+				}
+				var listNode *yaml.Node
+				if listText != nil {
+					listNode = listText.root
+				}
+				members, err := expandListEnvelope(&u, listKind, listNode)
 				if err != nil {
 					return nil, fmt.Errorf("document %d record %d in %s: %w", docIndex, recordIndex, source, err)
 				}
-				for _, w := range workloads {
-					results = append(results, LocalWorkload{Unstructured: w, Source: src})
+				for _, m := range members {
+					itemSrc := src
+					if m.node != nil {
+						if itemOffset, ok := listText.offsetOf(m.node); ok {
+							itemSrc = &Source{File: file}
+							itemSrc.Line, itemSrc.Column = position(doc, docLine, itemOffset)
+						}
+					}
+					results = append(results, LocalWorkload{Unstructured: m.object, Source: itemSrc})
 				}
 			} else if isSupportedWorkload(&u) || embedsPodSpec(&u) {
 				results = append(results, LocalWorkload{Unstructured: u, Source: src})
@@ -488,16 +511,131 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 }
 
 // recordOffset returns the offset in doc of a record the decoder returned as
-// raw, and the offset to search for the next record from. A JSON record is
-// decoded verbatim, so it is found where it starts. A YAML document is
-// converted to JSON first and decodes to a single record, which is placed at
-// the document's first line of content.
-func recordOffset(doc, raw []byte, searchFrom int) (offset, next int) {
+// raw, the offset to search for the next record from, and whether raw was
+// found as written. A JSON record is decoded verbatim, so it is found where
+// it starts. A YAML document is converted to JSON first and decodes to a
+// single record, which is placed at the document's first line of content.
+func recordOffset(doc, raw []byte, searchFrom int) (offset, next int, verbatim bool) {
 	if i := bytes.Index(doc[searchFrom:], raw); i >= 0 {
 		offset = searchFrom + i
-		return offset, offset + len(raw)
+		return offset, offset + len(raw), true
 	}
-	return contentOffset(doc), searchFrom
+	return contentOffset(doc), searchFrom, false
+}
+
+// recordText is the text of one record of a document, parsed into YAML nodes
+// so that the objects inside it can be located.
+type recordText struct {
+	// text is the record's text, and start its offset in the document.
+	text  []byte
+	start int
+	// root is the record's top-level node.
+	root *yaml.Node
+}
+
+// parseRecordText parses the text of a record found at offset in doc. A
+// record found verbatim is a JSON value, which is also YAML, and is parsed on
+// its own; any other record is the whole YAML document. It returns nil when
+// the text does not parse, and the record's objects are then not located.
+func parseRecordText(doc, raw []byte, offset int, verbatim bool) *recordText {
+	r := &recordText{text: doc}
+	if verbatim {
+		r.text, r.start = doc[offset:offset+len(raw)], offset
+	}
+	var root yaml.Node
+	if err := yaml.Unmarshal(r.text, &root); err != nil {
+		return nil
+	}
+	if root.Kind != yaml.DocumentNode || len(root.Content) != 1 {
+		return nil
+	}
+	r.root = root.Content[0]
+	return r
+}
+
+// offsetOf returns the offset in the document of node, which is in r.root,
+// and whether it was found. The parser counts lines and columns from 1, and
+// columns in characters, so they are converted to a byte offset, from which
+// position gives the line and column the rest of the document uses.
+//
+// The parser ends a line at every YAML line break (see lineBreakLen), also
+// one inside a quoted string, and not only at "\n". Counting only "\n" here
+// would put an object that follows such a break on a later line, which can
+// be another object's.
+func (r *recordText) offsetOf(node *yaml.Node) (int, bool) {
+	text := r.text
+	offset := 0
+	for line := 1; line < node.Line; {
+		if offset >= len(text) {
+			return 0, false
+		}
+		if n := lineBreakLen(text[offset:]); n > 0 {
+			offset += n
+			line++
+			continue
+		}
+		_, size := utf8.DecodeRune(text[offset:])
+		offset += size
+	}
+	for column := 1; column < node.Column; column++ {
+		if offset >= len(text) || lineBreakLen(text[offset:]) > 0 {
+			return 0, false
+		}
+		_, size := utf8.DecodeRune(text[offset:])
+		offset += size
+	}
+	return r.start + offset, true
+}
+
+// lineBreakLen returns the length of the line break text starts with, or 0.
+// These are the breaks the YAML parser counts lines by: CR LF, CR, LF, NEL,
+// and the Unicode line and paragraph separators.
+func lineBreakLen(text []byte) int {
+	switch {
+	case bytes.HasPrefix(text, []byte("\r\n")):
+		return 2
+	case len(text) > 0 && (text[0] == '\r' || text[0] == '\n'):
+		return 1
+	case bytes.HasPrefix(text, []byte("\u0085")):
+		return 2
+	case bytes.HasPrefix(text, []byte("\u2028")), bytes.HasPrefix(text, []byte("\u2029")):
+		return 3
+	}
+	return 0
+}
+
+// listItemNodes returns the node of each item of a List whose mapping node is
+// list, when the nodes are certain to be those items: the List writes
+// "items" once, as a sequence of count objects that are not aliases. An
+// alias's position is that of the anchored object, which is another item or
+// not an item at all. Otherwise it returns nil, or a nil entry for an item
+// that cannot be located.
+func listItemNodes(list *yaml.Node, count int) []*yaml.Node {
+	if list == nil || list.Kind != yaml.MappingNode {
+		return nil
+	}
+	var items *yaml.Node
+	for i := 0; i+1 < len(list.Content); i += 2 {
+		key := list.Content[i]
+		if key.Kind != yaml.ScalarNode || key.Value != "items" {
+			continue
+		}
+		if items != nil {
+			// Which of two "items" the decoder kept is not known here.
+			return nil
+		}
+		items = list.Content[i+1]
+	}
+	if items == nil || items.Kind != yaml.SequenceNode || len(items.Content) != count {
+		return nil
+	}
+	nodes := make([]*yaml.Node, count)
+	for i, item := range items.Content {
+		if item.Kind == yaml.MappingNode {
+			nodes[i] = item
+		}
+	}
+	return nodes
 }
 
 // contentOffset returns the offset of the first character of doc that is not
@@ -597,9 +735,17 @@ func restoreTypedListItemTypeMeta(list *unstructured.UnstructuredList, listKind 
 	}
 }
 
+// listMember is an object taken from a List, and its node in the List's
+// YAML nodes, or nil when it was not located.
+type listMember struct {
+	object unstructured.Unstructured
+	node   *yaml.Node
+}
+
 // expandListEnvelope unpacks a Kubernetes List or typed-list envelope (e.g. PodList),
 // restoring item type metadata if omitted, and recursively unwrapping any nested lists.
-func expandListEnvelope(u *unstructured.Unstructured, listKind string) ([]unstructured.Unstructured, error) {
+// node is the List's mapping node, or nil when the List is not to be located.
+func expandListEnvelope(u *unstructured.Unstructured, listKind string, node *yaml.Node) ([]listMember, error) {
 	itemsRaw, ok := u.Object["items"]
 	if !ok || itemsRaw == nil {
 		return nil, fmt.Errorf("%s.items must be an array", listKind)
@@ -633,20 +779,37 @@ func expandListEnvelope(u *unstructured.Unstructured, listKind string) ([]unstru
 
 	restoreTypedListItemTypeMeta(ulist, listKind)
 
-	var results []unstructured.Unstructured
+	// ToList keeps every item, in order, so item i is the i-th entry of items.
+	itemNodes := listItemNodes(node, len(items))
+	if len(ulist.Items) != len(items) {
+		itemNodes = nil
+	}
+
+	var results []listMember
 	for i := range ulist.Items {
 		item := ulist.Items[i]
 		if item.Object == nil {
 			return nil, fmt.Errorf("%s.items[%d] is not a Kubernetes object", listKind, i)
 		}
+		var itemNode *yaml.Node
+		if itemNodes != nil {
+			itemNode = itemNodes[i]
+		}
 		if nestedKind, isList := listEnvelopeKind(item.Object); isList {
-			nestedWorkloads, err := expandListEnvelope(&item, nestedKind)
+			nestedMembers, err := expandListEnvelope(&item, nestedKind, itemNode)
 			if err != nil {
 				return nil, fmt.Errorf("%s.items[%d]: %w", listKind, i, err)
 			}
-			results = append(results, nestedWorkloads...)
+			// An item of a nested List that was not located is located at
+			// the nested List, as near as is known.
+			for j := range nestedMembers {
+				if nestedMembers[j].node == nil {
+					nestedMembers[j].node = itemNode
+				}
+			}
+			results = append(results, nestedMembers...)
 		} else if isSupportedWorkload(&item) || embedsPodSpec(&item) {
-			results = append(results, item)
+			results = append(results, listMember{object: item, node: itemNode})
 		}
 	}
 	return results, nil
