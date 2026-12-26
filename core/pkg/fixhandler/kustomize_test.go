@@ -242,6 +242,60 @@ func TestEmitKustomizePatch_CombinesMultipleSuggestionsForSameResource(t *testin
 	assert.Contains(t, patchStr, "/spec/template/spec/containers/0/securityContext/privileged")
 }
 
+func TestEmitKustomizePatch_KeepsStrictestPodSecurityLevel(t *testing.T) {
+	const (
+		path   = "metadata.labels[pod-security.kubernetes.io/enforce]"
+		quoted = `metadata."labels"."pod-security.kubernetes.io/enforce"`
+	)
+	for name, fixPaths := range map[string][]armotypes.FixPath{
+		"same spelling":     {{Path: path, Value: "restricted"}, {Path: path, Value: "baseline"}},
+		"restricted quoted": {{Path: quoted, Value: "restricted"}, {Path: path, Value: "baseline"}},
+		"baseline quoted":   {{Path: path, Value: "restricted"}, {Path: quoted, Value: "baseline"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			res := makeResource("Namespace", "prod")
+			res.GetObject()["apiVersion"] = "v1"
+			_, err := EmitKustomizePatch([]HelmFixSuggestion{{
+				Resource:           res,
+				ChartName:          "my-chart",
+				FidelityProvenance: true,
+				FixPaths:           fixPaths,
+			}}, dir)
+			require.NoError(t, err)
+
+			files, err := filepath.Glob(filepath.Join(dir, "*Namespace*.yaml"))
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			patch, err := os.ReadFile(files[0])
+			require.NoError(t, err)
+			assert.Contains(t, string(patch), "restricted")
+			assert.NotContains(t, string(patch), "baseline")
+		})
+	}
+}
+
+// Only a Namespace's label sets a Pod Security level. On another kind the fixes
+// apply in order, as they do for any label.
+func TestEmitKustomizePatch_PodSecurityLabelOfAnotherKind(t *testing.T) {
+	const quoted = `metadata."labels"."pod-security.kubernetes.io/enforce"`
+	dir := t.TempDir()
+	_, err := EmitKustomizePatch([]HelmFixSuggestion{{
+		Resource:           makeResource("Deployment", "my-app"),
+		ChartName:          "my-chart",
+		FidelityProvenance: true,
+		FixPaths:           []armotypes.FixPath{{Path: quoted, Value: "restricted"}, {Path: quoted, Value: "baseline"}},
+	}}, dir)
+	require.NoError(t, err)
+
+	files, err := filepath.Glob(filepath.Join(dir, "*Deployment*.yaml"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	patch, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+	assert.Contains(t, string(patch), "value: baseline")
+}
+
 // TestEmitKustomizePatch_EmptyValueIsAssignment verifies that an empty Value
 // produces an explicit empty string assignment with op: "add".
 func TestEmitKustomizePatch_EmptyValueIsAssignment(t *testing.T) {

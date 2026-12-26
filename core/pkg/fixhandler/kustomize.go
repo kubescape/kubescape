@@ -2138,7 +2138,7 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 
 		// Expand any wildcard paths into concrete indices
 		var concreteFixPaths []armotypes.FixPath
-		for _, fp := range rg.fixPaths {
+		for _, fp := range dropWeakerPodSecurityLevels(rg.resource.GetKind(), rg.fixPaths) {
 			if fp.Path == "" {
 				continue
 			}
