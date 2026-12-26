@@ -87,7 +87,7 @@ func FromUnstructuredGatewayAPI(resources map[string]workloadinterface.IMetadata
 			continue
 		}
 		switch resource.GetKind() {
-		case "HTTPRoute", "GRPCRoute":
+		case "HTTPRoute", "GRPCRoute", "TCPRoute", "UDPRoute":
 			r, err := decodeGatewayRoute(resource.GetKind(), resource.GetObject())
 			if err != nil {
 				errs = append(errs, fmt.Errorf("resource %s: %w", resource.GetID(), err))
@@ -235,18 +235,18 @@ func decode(obj map[string]any, out any) error {
 }
 
 // gatewayAPIWireShape mirrors just the fields this package reads from a
-// Gateway API route (HTTPRoute, GRPCRoute) or Gateway's spec, in their
+// Gateway API route (HTTPRoute, GRPCRoute, TCPRoute, UDPRoute) or Gateway's spec, in their
 // real Gateway API JSON shape (camelCase, pointer-optional fields),
 // separate from this package's own internal gatewayRoute/gateway types so
 // a JSON round-trip can populate it directly without custom unmarshaling.
-// The route spec fields are identical between HTTPRoute and GRPCRoute.
+// The modeled route kinds share parentRefs and backendRefs; HTTP-specific filters are only interpreted for HTTPRoute.
 type gatewayAPIWireShape struct {
 	Metadata struct {
 		Namespace string `json:"namespace"`
 		Name      string `json:"name"`
 	} `json:"metadata"`
 	Spec struct {
-		// Route fields (HTTPRoute and GRPCRoute share this shape).
+		// ParentRefs and backendRefs are shared by the modeled route kinds.
 		ParentRefs []struct {
 			Group       *string `json:"group,omitempty"`
 			Kind        *string `json:"kind,omitempty"`
@@ -287,8 +287,8 @@ type gatewayAPIWireShape struct {
 // blob into that type rather than duplicating its field shape here too.
 type unstructuredRawJSON map[string]any
 
-// decodeGatewayRoute decodes an HTTPRoute or GRPCRoute. The spec fields
-// this package reads are identical between the two kinds, so only the
+// decodeGatewayRoute decodes a Gateway API route. The spec fields
+// the common fields this package reads are shared; only the
 // kind attribution differs.
 func decodeGatewayRoute(kind string, obj map[string]any) (gatewayRoute, error) {
 	var wire gatewayAPIWireShape

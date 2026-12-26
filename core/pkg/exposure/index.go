@@ -259,10 +259,18 @@ func routeBackendService(route *gatewayRoute, backend backendRef) ServiceRef {
 // back to ExposureHTTPRoute, keeping the conservative-report-a-path
 // posture of the rest of the package.
 func routeExposureKind(routeKind string) ExposureKind {
-	if routeKind == "GRPCRoute" {
+	switch routeKind {
+	case "HTTPRoute":
+		return ExposureHTTPRoute
+	case "GRPCRoute":
 		return ExposureGRPCRoute
+	case "TCPRoute":
+		return ExposureTCPRoute
+	case "UDPRoute":
+		return ExposureUDPRoute
+	default:
+		return ExposureHTTPRoute
 	}
-	return ExposureHTTPRoute
 }
 
 // ingressPathsFor returns one ExposurePath per Ingress rule (or the
@@ -320,7 +328,7 @@ func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, sv
 			if parentState == referenceDenied {
 				continue
 			}
-			portState := gatewayBackendPortMatchState(backend, svc)
+			portState := gatewayBackendPortMatchState(backend, svc, route.Kind)
 			if portState == backendPortDenied {
 				continue
 			}
@@ -446,8 +454,16 @@ func (idx *Index) attachedRouteHostnames(route *gatewayRoute) (hosts []string, r
 		}
 		gw, ok := idx.gateways[ServiceRef{Namespace: ns, Name: ref.Name}]
 		if !ok {
+
+			if route.Kind == "TCPRoute" || route.Kind == "UDPRoute" {
+				add([]string{""})
+			} else {
+				add(listenerRouteHostnames("", route.Hostnames))
+			}
+
 			rejected = rejected || hasInvalidHostname("", route.Hostnames)
 			add(listenerRouteHostnames("", route.Hostnames))
+
 			continue
 		}
 		for _, l := range gw.Listeners {
@@ -462,8 +478,16 @@ func (idx *Index) attachedRouteHostnames(route *gatewayRoute) (hosts []string, r
 			}
 			admits, determinable := idx.gatewayAdmitsRouteNamespace(l, route.Namespace, gw.Namespace)
 			if admits || !determinable {
+
+				if route.Kind == "TCPRoute" || route.Kind == "UDPRoute" {
+					add([]string{""})
+				} else {
+					add(listenerRouteHostnames(l.Hostname, route.Hostnames))
+				}
+
 				rejected = rejected || hasInvalidHostname(l.Hostname, route.Hostnames)
 				add(listenerRouteHostnames(l.Hostname, route.Hostnames))
+
 			}
 		}
 	}
@@ -515,7 +539,11 @@ func (idx *Index) confirmedRouteHostnames(route *gatewayRoute) []string {
 			}
 			admits, determinable := idx.gatewayAdmitsRouteNamespace(listener, route.Namespace, gw.Namespace)
 			if admits && determinable {
-				add(listenerRouteHostnames(listener.Hostname, route.Hostnames))
+				if route.Kind == "TCPRoute" || route.Kind == "UDPRoute" {
+					add([]string{""})
+				} else {
+					add(listenerRouteHostnames(listener.Hostname, route.Hostnames))
+				}
 			}
 		}
 	}
@@ -526,19 +554,26 @@ func (idx *Index) confirmedRouteHostnames(route *gatewayRoute) []string {
 // Unlike namespace admission, these checks never depend on uncollected labels.
 // An omitted kinds list adds no restriction beyond protocol compatibility.
 func (idx *Index) listenerAdmitsRouteKind(l listener, routeKind string) bool {
-	// allowedRoutes.kinds cannot make an HTTP-family route compatible with
-	// a transport listener. TLS passthrough requires TLSRoute, not HTTPRoute.
-	// Missing/custom protocols remain conservative for incomplete inventory
-	// and implementation-specific protocols this static model cannot resolve.
-	if routeKind == "HTTPRoute" || routeKind == "GRPCRoute" {
+	switch routeKind {
+	case "HTTPRoute", "GRPCRoute":
 		switch l.Protocol {
 		case "TCP", "UDP", "TLS":
 			return false
 		}
+	case "TCPRoute":
+		if l.Protocol != "TCP" {
+			return false
+		}
+	case "UDPRoute":
+		if l.Protocol != "UDP" {
+			return false
+		}
 	}
+
 	if l.AllowedRoutes == nil {
 		return true
 	}
+
 	return l.AllowedRoutes.admitsRouteKind(routeKind)
 }
 
@@ -551,16 +586,22 @@ func (idx *Index) listenerConfirmsRouteKind(l listener, routeKind string) bool {
 }
 
 func listenerProtocolCompatibility(protocol, routeKind string) (compatible, known bool) {
-	if routeKind != "HTTPRoute" && routeKind != "GRPCRoute" {
-		return false, true
-	}
-	switch protocol {
-	case "HTTP", "HTTPS":
-		return true, true
-	case "TCP", "UDP", "TLS":
-		return false, true
+	switch routeKind {
+	case "HTTPRoute", "GRPCRoute":
+		switch protocol {
+		case "HTTP", "HTTPS":
+			return true, true
+		case "TCP", "UDP", "TLS":
+			return false, true
+		default:
+			return true, false
+		}
+	case "TCPRoute":
+		return protocol == "TCP", true
+	case "UDPRoute":
+		return protocol == "UDP", true
 	default:
-		return true, false
+		return false, true
 	}
 }
 
