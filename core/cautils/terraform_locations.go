@@ -59,6 +59,28 @@ func (loc SourceLocation) Field(path string) (SourceLocation, bool) {
 	return s.SourceLocation, true
 }
 
+// Positions returns the position of the block and of every field written in it,
+// as a value for json.Marshal. Locations with the same positions resolve every
+// rule path to the same place.
+func (loc SourceLocation) Positions() any {
+	return []any{loc.Line, loc.Column, loc.tree.positions()}
+}
+
+func (s *terraformSourceNode) positions() any {
+	if s == nil {
+		return nil
+	}
+	fields := make(map[string]any, len(s.fields))
+	for key, field := range s.fields {
+		fields[key] = field.positions()
+	}
+	items := make([]any, len(s.items))
+	for i, item := range s.items {
+		items[i] = item.positions()
+	}
+	return []any{s.Line, s.Column, fields, items}
+}
+
 func (s *terraformSourceNode) field(key string, r hcl.Range) *terraformSourceNode {
 	if s == nil {
 		return nil
