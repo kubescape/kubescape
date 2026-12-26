@@ -409,7 +409,7 @@ func IsEnvVarNamePath(path string) bool {
 
 // HasObjectMetaIdentifiers reports whether val is a JSON-encoded object or array
 // containing Kubernetes ObjectMeta identifier fields (such as metadata.name,
-// namespace, labels, or annotations).
+// generateName, namespace, labels, or annotations).
 func HasObjectMetaIdentifiers(val string) bool {
 	trimmed := strings.TrimSpace(val)
 	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
@@ -427,7 +427,7 @@ func containsObjectMetaIdentifiers(v any) bool {
 	case map[string]any:
 		if meta, ok := val["metadata"]; ok {
 			if metaMap, isMap := meta.(map[string]any); isMap {
-				for _, idKey := range []string{"name", "namespace", "labels", "annotations"} {
+				for _, idKey := range []string{"name", "namespace", "labels", "annotations", "generateName"} {
 					if _, has := metaMap[idKey]; has {
 						return true
 					}
@@ -435,7 +435,7 @@ func containsObjectMetaIdentifiers(v any) bool {
 			}
 		}
 		hasIdentifier := false
-		for _, idKey := range []string{"name", "namespace", "labels", "annotations"} {
+		for _, idKey := range []string{"name", "namespace", "labels", "annotations", "generateName"} {
 			if _, has := val[idKey]; has {
 				hasIdentifier = true
 				break

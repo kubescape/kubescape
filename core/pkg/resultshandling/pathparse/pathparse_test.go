@@ -560,6 +560,21 @@ func TestHasObjectMetaIdentifiers(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "spec.jobTemplate with metadata.generateName only",
+			val:  `{"metadata":{"generateName":"billing-cron-"},"spec":{"template":{"spec":{"containers":[{"name":"job"}]}}}}`,
+			want: true,
+		},
+		{
+			name: "direct metadata object with generateName and creationTimestamp",
+			val:  `{"generateName":"billing-cron-","creationTimestamp":null}`,
+			want: true,
+		},
+		{
+			name: "plain json payload with generateName without metadata wrapper or ObjectMeta siblings",
+			val:  `{"generateName":"billing-cron-","mode":"batch"}`,
+			want: false,
+		},
+		{
 			name: "json config data without metadata",
 			val:  `{"host":"localhost","port":5432,"db":"mydb"}`,
 			want: false,
