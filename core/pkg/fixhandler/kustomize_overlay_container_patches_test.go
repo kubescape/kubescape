@@ -110,6 +110,11 @@ func fixAppContainer(t *testing.T, root, overlayDir string) (int, []error) {
 
 func fixOverlayPath(t *testing.T, root, overlayDir, path string) (int, []error) {
 	t.Helper()
+	return fixOverlayPathFrom(t, root, overlayDir, "overlays/prod", path)
+}
+
+func fixOverlayPathFrom(t *testing.T, root, overlayDir, relativePath, path string) (int, []error) {
+	t.Helper()
 	rendered := renderOverlay(t, overlayDir)
 	handler := &FixHandler{localBasePath: root, reportObj: &reporthandlingv2.PostureReport{}}
 	return handler.ApplyChanges(context.Background(), []ResourceFixInfo{{
@@ -119,7 +124,7 @@ func fixOverlayPath(t *testing.T, root, overlayDir, path string) (int, []error) 
 				FileType:               reporthandling.SourceTypeKustomizeDirectory,
 				KustomizeDirectoryName: overlayDir,
 				Path:                   root,
-				RelativePath:           "overlays/prod",
+				RelativePath:           relativePath,
 			},
 		},
 		isKustomizeOverlay:  true,
@@ -278,7 +283,7 @@ func requireRefused(t *testing.T, overlayDir string, fix func() (int, []error)) 
 
 	_, errs := fix()
 	require.Len(t, errs, 1)
-	assert.ErrorContains(t, errs[0], "modifies containers after the remediation")
+	assert.ErrorContains(t, errs[0], "after the remediation")
 
 	after, err := os.ReadFile(kustPath)
 	require.NoError(t, err)
@@ -328,9 +333,9 @@ func TestApplyKustomizeOverlay_LaterPatchSelectsByPattern(t *testing.T) {
 	})
 }
 
-// replacements run after patches. One that sets the container list, or an
-// object around it, can put the rendered containers in another order.
-func TestApplyKustomizeOverlay_ReplacementOfContainersIsRefused(t *testing.T) {
+// replacements run after patches. One that writes the fixed field, or an object
+// around it, removes the fix again or puts the containers in another order.
+func TestApplyKustomizeOverlay_ReplacementOverFixIsRefused(t *testing.T) {
 	source := `apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -338,6 +343,8 @@ metadata:
   annotations:
     config.kubernetes.io/local-config: "true"
 image: nginx:1.29
+securityContext:
+  runAsUser: 1000
 podSpec:
   containers:
     - name: sidecar
@@ -369,6 +376,9 @@ targets:
 		{name: "container list", from: "podSpec.containers", to: "spec.template.spec.containers", refused: true},
 		{name: "pod spec", from: "podSpec", to: "spec.template.spec", refused: true},
 		{name: "one container", from: "podSpec.containers.1", to: "spec.template.spec.containers.[name=app]", refused: true},
+		{name: "security context", from: "securityContext", to: "spec.template.spec.containers.[name=app].securityContext", refused: true},
+		{name: "security context by index", from: "securityContext", to: "spec.template.spec.containers.0.securityContext", refused: true},
+		{name: "user in the security context", from: "securityContext.runAsUser", to: "spec.template.spec.containers.[name=app].securityContext.runAsUser"},
 		{name: "image of a container", from: "image", to: "spec.template.spec.containers.[name=app].image"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -384,7 +394,6 @@ targets:
 			_, errs := fix()
 			require.Empty(t, errs)
 			app := overlayContainersByName(t, renderOverlay(t, overlayDir))["app"]
-			assert.Equal(t, "nginx:1.29", app["image"])
 			assert.Equal(t, true, app["securityContext"].(map[string]interface{})["readOnlyRootFilesystem"])
 		})
 	}
@@ -405,6 +414,38 @@ targets:
 		})
 		_, errs := fixAppContainer(t, root, overlayDir)
 		require.Empty(t, errs)
+	})
+
+	t.Run("readable origin", func(t *testing.T) {
+		root, overlayDir := writeOverlay(t, "  - source.yaml\nreplacements:\n  - path: replacement.yaml\n", map[string]string{
+			"source.yaml":      source,
+			"replacement.yaml": replacement("securityContext", "spec.template.spec.containers.[name=app].securityContext"),
+		})
+		requireRefused(t, overlayDir, func() (int, []error) {
+			return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+		})
+	})
+
+	t.Run("field outside the containers", func(t *testing.T) {
+		root, overlayDir := writeOverlay(t, "  - source.yaml\nreplacements:\n  - path: replacement.yaml\n", map[string]string{
+			"source.yaml":      source,
+			"replacement.yaml": replacement("securityContext", "spec.template.spec.securityContext") + "    options:\n      create: true\n",
+		})
+		requireRefused(t, overlayDir, func() (int, []error) {
+			return fixOverlayPath(t, root, overlayDir, "spec.template.spec.securityContext.runAsNonRoot")
+		})
+		_, errs := fixAppContainer(t, root, overlayDir)
+		require.Empty(t, errs)
+	})
+
+	t.Run("deeper than the fixed field", func(t *testing.T) {
+		root, overlayDir := writeOverlay(t, "  - source.yaml\nreplacements:\n  - path: replacement.yaml\n", map[string]string{
+			"source.yaml":      source,
+			"replacement.yaml": replacement("image", "spec.template.spec.containers.[name=app].image"),
+		})
+		_, errs := fixOverlayPath(t, root, overlayDir, "spec.template.spec.automountServiceAccountToken")
+		require.Empty(t, errs)
+		assert.Equal(t, "nginx:1.29", overlayContainersByName(t, renderOverlay(t, overlayDir))["app"]["image"])
 	})
 
 	t.Run("inline replacement", func(t *testing.T) {
@@ -457,4 +498,23 @@ func TestApplyKustomizeOverlay_RetainedPodFixCanMove(t *testing.T) {
 
 func TestPatchTargetsResource_InvalidPatternCounts(t *testing.T) {
 	assert.True(t, patchTargetsResource(map[string]interface{}{"kind": "Deployment", "name": "my-(app"}, "Deployment", "my-app"))
+}
+
+// A replacement that cannot be inspected must not count as absent. Kustomize
+// has no size limit for the file, so it can read one that Kubescape cannot.
+func TestLoadReplacements_UnreadableFile(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "empty.yaml"), nil, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "invalid.yaml"), []byte("a: [b"), 0600))
+	load := func(file string) ([]interface{}, error) {
+		return loadReplacements(kustomizationMeta{Replacements: []interface{}{map[string]interface{}{"path": file}}}, dir, nil)
+	}
+
+	for _, file := range []string{"missing.yaml", "invalid.yaml"} {
+		_, err := load(file)
+		assert.ErrorContains(t, err, file)
+	}
+	replacements, err := load("empty.yaml")
+	require.NoError(t, err)
+	assert.Empty(t, replacements)
 }

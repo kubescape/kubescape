@@ -257,25 +257,31 @@ func readPatchContent(pPath string, overlayDir string, sourceRoot *os.Root) stri
 	if pPath == "" {
 		return ""
 	}
+	content, err := readOverlayFile(pPath, overlayDir, sourceRoot)
+	if err != nil {
+		return ""
+	}
+	return string(content)
+}
+
+func readOverlayFile(pPath string, overlayDir string, sourceRoot *os.Root) ([]byte, error) {
 	cleanPath := filepath.Clean(filepath.FromSlash(pPath))
 	if overlayDir != "" && !filepath.IsAbs(cleanPath) {
 		cleanPath = filepath.Join(overlayDir, cleanPath)
 	}
 	if sourceRoot != nil {
-		if rel, err := pathRelativeToRoot(sourceRoot, cleanPath); err == nil {
-			if content, err := readBoundedManifestFromRoot(sourceRoot, rel); err == nil {
-				return string(content)
-			}
+		rel, err := pathRelativeToRoot(sourceRoot, cleanPath)
+		if err != nil {
+			return nil, err
 		}
-		return ""
+		return readBoundedManifestFromRoot(sourceRoot, rel)
 	}
-	if dirRoot, err := os.OpenRoot(filepath.Dir(cleanPath)); err == nil {
-		defer dirRoot.Close()
-		if content, err := readBoundedManifestFromRoot(dirRoot, filepath.Base(cleanPath)); err == nil {
-			return string(content)
-		}
+	dirRoot, err := os.OpenRoot(filepath.Dir(cleanPath))
+	if err != nil {
+		return nil, err
 	}
-	return ""
+	defer dirRoot.Close()
+	return readBoundedManifestFromRoot(dirRoot, filepath.Base(cleanPath))
 }
 
 func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName, selfPatchName, overlayDir string, sourceRoot *os.Root) bool {
@@ -375,10 +381,9 @@ func hasSubsequentJson6902ContainerPatches(meta kustomizationMeta, targetKind, t
 	return false
 }
 
-// hasContainerReplacements reports whether a replacement sets the containers of
-// the target, a whole container, or an object around them. A replacement of a
-// field inside a container keeps the container layout and is not reported.
-func hasContainerReplacements(meta kustomizationMeta, targetKind, targetName, overlayDir string, sourceRoot *os.Root) bool {
+// loadReplacements returns the replacements of the overlay, including those in
+// files. It fails if a file cannot be inspected.
+func loadReplacements(meta kustomizationMeta, overlayDir string, sourceRoot *os.Root) ([]interface{}, error) {
 	var replacements []interface{}
 	for _, raw := range meta.Replacements {
 		r, ok := raw.(map[string]interface{})
@@ -390,18 +395,33 @@ func hasContainerReplacements(meta kustomizationMeta, targetKind, targetName, ov
 			replacements = append(replacements, r)
 			continue
 		}
-		// A replacement file holds one replacement or a list of them.
-		var content interface{}
-		if err := yaml.Unmarshal([]byte(readPatchContent(rPath, overlayDir, sourceRoot)), &content); err != nil {
-			continue
+		data, err := readOverlayFile(rPath, overlayDir, sourceRoot)
+		if err != nil {
+			return nil, fmt.Errorf("unsupported: cannot read replacement %s: %w", rPath, err)
 		}
-		if list, ok := content.([]interface{}); ok {
-			replacements = append(replacements, list...)
-		} else {
+		var content interface{}
+		if err := yaml.Unmarshal(data, &content); err != nil {
+			return nil, fmt.Errorf("unsupported: cannot parse replacement %s: %w", rPath, err)
+		}
+		// A replacement file holds one replacement or a list of them.
+		switch content := content.(type) {
+		case []interface{}:
+			replacements = append(replacements, content...)
+		case map[string]interface{}:
 			replacements = append(replacements, content)
 		}
 	}
+	return replacements, nil
+}
 
+// replacementOverwrites reports whether a replacement writes the field at
+// fixPath or an object around it. Replacements run after patches, so such a
+// fix would be lost, or select another container if a container list is set.
+func replacementOverwrites(replacements []interface{}, targetKind, targetName, fixPath string) bool {
+	fixParts, err := parseYAMLPath(fixPath)
+	if err != nil {
+		return false
+	}
 	for _, raw := range replacements {
 		r, _ := raw.(map[string]interface{})
 		targets, _ := r["targets"].([]interface{})
@@ -412,7 +432,7 @@ func hasContainerReplacements(meta kustomizationMeta, targetKind, targetName, ov
 			}
 			fieldPaths, _ := target["fieldPaths"].([]interface{})
 			for _, rawPath := range fieldPaths {
-				if fieldPath, ok := rawPath.(string); ok && fieldPathSetsContainers(fieldPath) {
+				if fieldPath, ok := rawPath.(string); ok && fieldPathCovers(fieldPath, fixParts) {
 					return true
 				}
 			}
@@ -421,28 +441,28 @@ func hasContainerReplacements(meta kustomizationMeta, targetKind, targetName, ov
 	return false
 }
 
-// fieldPathSetsContainers reports whether a replacement field path ends at a
-// container, at a container list, or at an object that contains one.
-func fieldPathSetsContainers(fieldPath string) bool {
+// fieldPathCovers reports whether a replacement field path is the path in
+// fixParts or a parent of it. A list element counts as covered however the
+// field path selects it, because a selector such as [name=app] cannot be
+// compared with an index.
+func fieldPathCovers(fieldPath string, fixParts []yamlPathPart) bool {
 	parts := utils.SmarterPathSplitter(fieldPath, ".")
+	if len(parts) > len(fixParts) {
+		return false
+	}
 	for i, part := range parts {
-		switch part {
-		case "spec", "template", "jobTemplate":
-		case "containers", "initContainers", "ephemeralContainers":
-			return len(parts) <= i+2
-		default:
+		if !fixParts[i].sequence && part != "*" && part != fixParts[i].key {
 			return false
 		}
 	}
 	return true
 }
 
-// containersChangeAfterRemediation reports whether the overlay changes the
+// containersChangeAfterRemediation reports whether a patch changes the
 // containers of the target after the remediation patch has run.
 func containersChangeAfterRemediation(meta kustomizationMeta, targetKind, targetName, selfPatchName, overlayDir string, sourceRoot *os.Root) bool {
 	return hasPrecedingContainerPatches(patchesAfterSelf(meta, selfPatchName), targetKind, targetName, selfPatchName, overlayDir, sourceRoot) ||
-		hasSubsequentJson6902ContainerPatches(meta, targetKind, targetName, overlayDir, sourceRoot) ||
-		hasContainerReplacements(meta, targetKind, targetName, overlayDir, sourceRoot)
+		hasSubsequentJson6902ContainerPatches(meta, targetKind, targetName, overlayDir, sourceRoot)
 }
 
 // remapContainerFixPath resolves the container index in fp against the origin object state
@@ -574,6 +594,11 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		selfPatchName = overlayPatchFileName(fix.Resource, target)
 	}
 
+	replacements, err := loadReplacements(meta, overlayDir, sourceRoot)
+	if err != nil {
+		return nil, err
+	}
+
 	var concreteFixPaths []armotypes.FixPath
 	for _, key := range exprKeys {
 		fp := fix.YamlExpressions[key]
@@ -582,6 +607,9 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		}
 		expanded := expandWildcardFixPaths(workingObj, fp)
 		for _, efp := range expanded {
+			if replacementOverwrites(replacements, fix.Resource.GetKind(), fix.Resource.GetName(), efp.Path) {
+				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: a replacement overwrites it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
+			}
 			remapped, err := remapContainerFixPath(workingObj, originObj, efp, meta, selfPatchName, overlayDir, sourceRoot)
 			if err != nil {
 				return nil, err
