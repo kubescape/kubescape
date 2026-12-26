@@ -505,9 +505,12 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 			}
 			return json.RawMessage(f), nil
 		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 	}
 
-	return nil, fmt.Errorf("file %s not found", cleanID)
+	return nil, fmt.Errorf("file %s not found: %w", cleanID, os.ErrNotExist)
 }
 
 func removeResultDirs() error {

@@ -63,7 +63,7 @@ func TestReadResultsFile_RejectsFIFOWithoutHanging(t *testing.T) {
 	select {
 	case err := <-done:
 		assert.Error(t, err)
-		assert.ErrorContains(t, err, "file 123e4567-e89b-12d3-a456-426614174000 not found")
+		assert.ErrorContains(t, err, "is not a regular file")
 	case <-time.After(2 * time.Second):
 		t.Fatal("readResultsFile hung on FIFO in OutputDir without a writer")
 	}

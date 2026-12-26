@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -480,4 +481,32 @@ func TestResults_DeleteEmptyID_OfflineRejected(t *testing.T) {
 			"(callers detect the rejection via error type)",
 			resp.Type, utilsapisv1.ErrorScanResponseType)
 	}
+}
+
+func TestResults_GetOversizedReturns500(t *testing.T) {
+	const oversizedUUID = "33333333-4444-5555-6666-777777777777"
+	const missingUUID = "44444444-5555-6666-7777-888888888888"
+	out := withTempOutputDirs(t)
+
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", "1024")
+	require.NoError(t, os.WriteFile(filepath.Join(out, oversizedUUID+".json"), bytes.Repeat([]byte("x"), 2048), 0o600))
+
+	h := newResultsHandler(false)
+
+	// Oversized result file in OutputDir must surface 500 Internal Server Error, not 204 No Content.
+	rq := httptest.NewRequest(http.MethodGet, "/v1/results?id="+oversizedUUID, nil)
+	w := httptest.NewRecorder()
+	h.GetResults(w, rq)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	resp := decodeResultsResponse(t, w)
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
+	assert.Contains(t, resp.Response, errResultFileTooLarge.Error())
+
+	// Genuinely missing result file must still return 204 No Content.
+	rqMissing := httptest.NewRequest(http.MethodGet, "/v1/results?id="+missingUUID, nil)
+	wMissing := httptest.NewRecorder()
+	h.GetResults(wMissing, rqMissing)
+
+	assert.Equal(t, http.StatusNoContent, wMissing.Code)
 }
