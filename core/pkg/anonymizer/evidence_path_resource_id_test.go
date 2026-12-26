@@ -1,6 +1,9 @@
 package anonymizer
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -10,6 +13,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
+	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
@@ -275,6 +279,161 @@ func TestAnonymizationPreservesEvidenceValuesWithTransformedIdentifiers(t *testi
 			assert.Equal(t, "env-payload-val", preserved["spec.containers[0].env[0].value"])
 			// JSON-valued environment variables must remain preserved
 			assert.Equal(t, `{"namespace":"production","setting":"val123"}`, preserved["spec.containers[0].env[1].value"])
+		})
+	}
+}
+
+// TestAnonymizationProtectsGenerateNameInAncestorPreservedEvidence verifies
+// that object-valued preserved evidence for ancestor paths (such as
+// spec.jobTemplate reported via ReviewPath or DeletePath) whose metadata holds
+// only generateName is dropped under both --hide and --encrypt, that nested
+// spec.jobTemplate.metadata.generateName on the CronJob itself is transformed
+// even when the root metadata has no generateName, and that rendered
+// --show-evidence --show-secrets output resolves to that anonymized CronJob
+// rather than "<unresolved>" or exposing the original generateName prefix.
+func TestAnonymizationProtectsGenerateNameInAncestorPreservedEvidence(t *testing.T) {
+	dek := make([]byte, 32)
+	for i := range dek {
+		dek[i] = byte(i + 1)
+	}
+	masterKey := []byte("01234567890123456789012345678901")
+
+	const (
+		rawGeneratePrefix = "secret-payroll-job-"
+		jobTemplateJSON   = `{"metadata":{"generateName":"secret-payroll-job-"},"spec":{"template":{"spec":{"containers":[{"name":"runner","image":"alpine:3.20"}]}}}}`
+		payloadJSON       = `{"metadata":{"generateName":"payload-only-value"}}`
+	)
+
+	for _, tc := range []struct {
+		name  string
+		apply func(*resultshandling.ResultsHandler) error
+	}{
+		{"hide (Apply)", Apply},
+		{"encrypt (ApplyEncrypted)", func(h *resultshandling.ResultsHandler) error {
+			return ApplyEncrypted(h, dek, masterKey)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cronJob := workloadinterface.NewWorkloadObj(map[string]any{
+				"apiVersion": "batch/v1",
+				"kind":       "CronJob",
+				"metadata":   map[string]any{"name": "payroll-cron", "namespace": "default"},
+				"spec": map[string]any{
+					"schedule": "0 * * * *",
+					"jobTemplate": map[string]any{
+						"metadata": map[string]any{"generateName": rawGeneratePrefix},
+						"spec": map[string]any{
+							"template": map[string]any{
+								"spec": map[string]any{
+									"containers": []any{
+										map[string]any{"name": "runner", "image": "alpine:3.20"},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+			cronID := cronJob.GetID()
+			const controlID = "C-CUSTOM-GENNAME"
+			ctrlSummary := reportsummary.ControlSummary{
+				ControlID:   controlID,
+				Name:        "Ancestor JobTemplate Rule",
+				StatusInfo:  apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ScoreFactor: 5,
+			}
+			ctrlSummary.Append(&apis.StatusInfo{InnerStatus: apis.StatusFailed}, cronID)
+
+			session := &cautils.OPASessionObj{
+				ShowSecrets:  true,
+				AllResources: map[string]workloadinterface.IMetadata{cronID: cronJob},
+				ResourcesResult: map[string]resourcesresults.Result{
+					cronID: {
+						ResourceID: cronID,
+						AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+							ControlID: controlID,
+							Name:      "Ancestor JobTemplate Rule",
+							Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+							ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+								Name:   "ancestor-jobtemplate-rule",
+								Status: apis.StatusFailed,
+								Paths: []armotypes.PosturePaths{
+									{ReviewPath: "spec.jobTemplate"},
+									{DeletePath: "spec.jobTemplate"},
+								},
+							}},
+						}},
+					},
+				},
+				PreservedEvidenceValues: map[string]map[string]string{
+					cronID: {
+						"spec.jobTemplate":                jobTemplateJSON,
+						"data.config":                     payloadJSON,
+						"spec.containers[0].env[0].value": payloadJSON,
+					},
+				},
+				ResourceSource: map[string]reporthandling.Source{},
+				Metadata:       &reporthandlingv2.Metadata{},
+				Report: &reporthandlingv2.PostureReport{
+					SummaryDetails: reportsummary.SummaryDetails{
+						Controls: map[string]reportsummary.ControlSummary{
+							controlID: ctrlSummary,
+						},
+					},
+				},
+			}
+			session.SetCatalog(cautils.NewMapResourceCatalog(session.AllResources))
+
+			require.NoError(t, tc.apply(&resultshandling.ResultsHandler{ScanData: session}))
+
+			var newCronID string
+			for id := range session.ResourcesResult {
+				newCronID = id
+			}
+			require.NotEmpty(t, newCronID)
+			preserved := session.PreservedEvidenceValues[newCronID]
+			require.NotNil(t, preserved)
+
+			assert.NotContains(t, preserved, "spec.jobTemplate",
+				"ancestor evidence containing metadata.generateName must not remain plaintext under %s", tc.name)
+			assert.Equal(t, payloadJSON, preserved["data.config"],
+				"payload path exclusion for data.* must be retained")
+			assert.Equal(t, payloadJSON, preserved["spec.containers[0].env[0].value"],
+				"payload path exclusion for env[*].value must be retained")
+
+			transformedCron := session.AllResources[newCronID]
+			require.NotNil(t, transformedCron)
+			specMap, _ := transformedCron.GetObject()["spec"].(map[string]any)
+			jobTmplMap, _ := specMap["jobTemplate"].(map[string]any)
+			jobMetaMap, _ := jobTmplMap["metadata"].(map[string]any)
+			transformedGenName, _ := jobMetaMap["generateName"].(string)
+			require.NotEmpty(t, transformedGenName)
+			assert.NotContains(t, transformedGenName, "secret-payroll-job",
+				"nested spec.jobTemplate.metadata.generateName must be anonymized under %s", tc.name)
+
+			// Exercise the full --show-evidence --show-secrets rendering fallback to
+			// verify the ancestor resolves to the anonymized CronJob rather than
+			// "<unresolved>" and never leaks the original generateName in "(current: ...)".
+			for _, view := range []cautils.ViewTypes{cautils.ResourceViewType, cautils.ControlViewType} {
+				outPath := filepath.Join(t.TempDir(), "evidence-"+string(view)+".txt")
+				pp := printerv2.NewPrettyPrinter(true, "v2", false, view, cautils.ScanTypeRepo, nil, "", true, true)
+				pp.SetAnonymized(true)
+				require.NoError(t, pp.SetWriter(context.Background(), outPath))
+				require.NoError(t, pp.ActionPrint(context.Background(), session, nil))
+				require.NoError(t, pp.CloseWriter())
+
+				renderedBytes, err := os.ReadFile(outPath)
+				require.NoError(t, err)
+				rendered := string(renderedBytes)
+				assert.NotContains(t, rendered, rawGeneratePrefix,
+					"rendered --show-secrets output (%s) must not expose original spec.jobTemplate generateName", view)
+				assert.NotContains(t, rendered, "payroll-cron",
+					"rendered --show-secrets output (%s) must not expose original CronJob name", view)
+				assert.NotContains(t, rendered, "<unresolved>",
+					"rendered --show-secrets output (%s) must resolve spec.jobTemplate from the anonymized CronJob", view)
+				assert.Contains(t, rendered, transformedGenName,
+					"rendered --show-secrets output (%s) should reflect the anonymized generateName", view)
+			}
 		})
 	}
 }

@@ -190,6 +190,7 @@ type OPASessionObj struct {
 	AuditExceptions          bool                               // include exception usage audit in supported outputs
 	HonorInlineExceptions    bool                               // honor kubescape.io/skip-* annotations as inline exception policies
 	ShowSecrets              bool                               // preserve secret values for evidence display (--show-secrets)
+	Anonymize                bool                               `json:"-"` // --hide or --encrypt active; drop identifier-bearing ancestor objects from PreservedEvidenceValues
 	PreservedEvidenceValues  map[string]map[string]string       // per-resource path -> unredacted value captured before scrubbing when ShowSecrets is enabled
 	OmitRawResources         bool                               // omit raw resources from output
 	SourcePathsAnonymized    bool                               // ResourceSource paths are pseudonyms (--hide/--encrypt), so no manifest can be opened from them
@@ -275,6 +276,7 @@ func NewOPASessionObj(ctx context.Context, frameworks []reporthandling.Framework
 		Metadata:              scanInfoToScanMetadata(ctx, scanInfo, policyIdentifiers),
 		OmitRawResources:      scanInfo.OmitRawResources,
 		ShowSecrets:           scanInfo.ShowSecrets,
+		Anonymize:             scanInfo.Hide || scanInfo.EncryptionEnabled,
 		AuditExceptions:       scanInfo.AuditExceptions,
 		HonorInlineExceptions: scanInfo.HonorInlineExceptions.GetBool(),
 		TriggeredByCLI:        scanInfo.TriggeredByCLI,

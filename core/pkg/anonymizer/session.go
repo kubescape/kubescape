@@ -1561,26 +1561,13 @@ func transformResourceMetadata(
 	return nil
 }
 
-// transformGenerateName transforms metadata.generateName with the prefix
-// metadata.name uses, since a resource without a name is named by it. A
-// resource without a generateName is left as it is.
+// transformGenerateName transforms root and nested Kubernetes template
+// metadata.generateName fields with the prefix metadata.name uses, since a
+// resource or workload template without a name is named by it.
 func transformGenerateName(resource workloadinterface.IMetadata, transformer Transformer) error {
-	obj := resource.GetObject()
-	metadata, ok := obj["metadata"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	generateName, ok := metadata["generateName"].(string)
-	if !ok || generateName == "" {
-		return nil
-	}
-	transformed, err := transformValue(transformer, "res", generateName)
-	if err != nil {
-		return err
-	}
-	metadata["generateName"] = transformed
-	resource.SetObject(obj)
-	return nil
+	return reportcrypto.RewriteGenerateNames(resource, func(generateName string) (string, error) {
+		return transformValue(transformer, "res", generateName)
+	})
 }
 
 // transformRegoRelatedObjects traverses the relatedObjects of a RegoResponseVectorObject

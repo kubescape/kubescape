@@ -76,3 +76,54 @@ func TestEncryptedReportRoundTripRestoresGenerateName(t *testing.T) {
 	}
 	assert.ElementsMatch(t, jobs, restored)
 }
+
+func TestEncryptedReportRoundTripRestoresNestedTemplateGenerateName(t *testing.T) {
+	cronJob := localworkload.NewLocalWorkload(map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "CronJob",
+		"sourcePath": "/repo/cronjob.yaml:0",
+		"metadata":   map[string]any{"name": "nightly-payroll", "namespace": "dev"},
+		"spec": map[string]any{
+			"schedule": "0 0 * * *",
+			"jobTemplate": map[string]any{
+				"metadata": map[string]any{"generateName": "confidential-job-"},
+				"spec": map[string]any{
+					"template": map[string]any{
+						"metadata": map[string]any{"generateName": "confidential-pod-"},
+					},
+				},
+			},
+		},
+	})
+	id := cronJob.GetID()
+	catalog := map[string]workloadinterface.IMetadata{id: cronJob}
+	results := map[string]resourcesresults.Result{
+		id: {
+			ResourceID: id,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+				ControlID: "C-0057",
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			}},
+		},
+	}
+	session := &cautils.OPASessionObj{
+		ResourcesResult: results,
+		Metadata:        &reporthandlingv2.Metadata{},
+		Report:          &reporthandlingv2.PostureReport{},
+	}
+	session.SetCatalog(cautils.NewMapResourceCatalog(catalog))
+	handler := &resultshandling.ResultsHandler{ScanData: session}
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
+	require.NoError(t, anonymizer.ApplyEncrypted(handler, dek, []byte(exceptionTestMasterKey)))
+
+	encryptedJSON, err := handler.ToJson()
+	require.NoError(t, err)
+	assert.NotContains(t, string(encryptedJSON), "confidential-job-")
+	assert.NotContains(t, string(encryptedJSON), "confidential-pod-")
+
+	decryptedJSON, err := reportcrypto.DecryptReport(encryptedJSON, []byte(exceptionTestMasterKey))
+	require.NoError(t, err)
+	assert.Contains(t, string(decryptedJSON), `"confidential-job-"`)
+	assert.Contains(t, string(decryptedJSON), `"confidential-pod-"`)
+}

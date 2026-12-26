@@ -429,6 +429,47 @@ func TestCleanProcessedResource_ShowSecrets(t *testing.T) {
 
 		assert.Nil(t, session.PreservedValuesForResource(resID))
 	})
+
+	t.Run("ancestor paths with ObjectMeta identifiers are preserved when anonymization is disabled and skipped when enabled", func(t *testing.T) {
+		//nolint:gosec // G101: test fixture for secret preservation verification
+		cronJobRaw := `{"apiVersion":"batch/v1","kind":"CronJob","metadata":{"name":"payroll-cron","namespace":"default"},"spec":{"schedule":"0 * * * *","jobTemplate":{"metadata":{"generateName":"secret-payroll-job-"},"spec":{"template":{"metadata":{"name":"tmpl","namespace":"default","labels":{"app":"payroll"},"annotations":{"team":"fin"}},"spec":{"containers":[{"name":"runner","image":"alpine:3.20","env":[{"name":"PAYROLL_TOKEN","value":"super-secret-token"}]}]}}}}}}`
+
+		for _, anonymize := range []bool{false, true} {
+			obj, err := workloadinterface.NewWorkload([]byte(cronJobRaw))
+			require.NoError(t, err)
+			resID := obj.GetID()
+
+			session := &cautils.OPASessionObj{
+				ShowSecrets:  true,
+				Anonymize:    anonymize,
+				AllResources: map[string]workloadinterface.IMetadata{resID: obj},
+				ResourcesResult: map[string]resourcesresults.Result{
+					resID: newResultWithPaths(resID, []string{
+						"spec.jobTemplate",
+						"spec.jobTemplate.spec.template",
+					}, nil),
+				},
+			}
+			opap := NewOPAProcessor(session, nil, "test", "", "", false, nil)
+			opap.cleanProcessedResource(resID, obj)
+
+			// Underlying CronJob container env must still be scrubbed by removeData.
+			containers, err := workloadinterface.NewWorkloadObj(obj.GetObject()).GetContainers()
+			require.NoError(t, err)
+			require.Len(t, containers, 1)
+			require.Len(t, containers[0].Env, 1)
+			assert.Equal(t, "XXXXXX", containers[0].Env[0].Value)
+
+			preserved := session.PreservedValuesForResource(resID)
+			if !anonymize {
+				require.NotNil(t, preserved, "ancestor evidence must be preserved when --show-secrets runs without --hide/--encrypt")
+				assert.Contains(t, preserved["spec.jobTemplate"], "super-secret-token")
+				assert.Contains(t, preserved["spec.jobTemplate.spec.template"], "super-secret-token")
+			} else {
+				assert.Nil(t, preserved, "ancestor evidence carrying ObjectMeta identifiers must be excluded when anonymization is active")
+			}
+		}
+	})
 }
 
 // TestRemoveData_ReturnsReferenceBackedEnvVarNamesOnly guards the contract

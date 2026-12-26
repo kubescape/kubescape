@@ -1102,7 +1102,7 @@ func (opap *OPAProcessor) preserveEvidenceValues(resourceID string, res workload
 	var captured map[string]string
 	for _, p := range paths {
 		if val, isStructured, found := pathparse.ExtractRawValueResolved(obj, p); found {
-			if isStructured && !pathparse.IsPayloadPath(p) && pathparse.HasObjectMetaIdentifiers(val) {
+			if opap.OPASessionObj.Anonymize && isStructured && !pathparse.IsPayloadPath(p) && pathparse.HasObjectMetaIdentifiers(val) {
 				continue
 			}
 			if captured == nil {

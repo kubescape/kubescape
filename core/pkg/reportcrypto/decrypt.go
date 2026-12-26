@@ -646,20 +646,14 @@ func DecryptResourceMetadata(
 		resource.SetName(name)
 	}
 
-	if obj := resource.GetObject(); obj != nil {
-		if metadata, ok := obj["metadata"].(map[string]any); ok {
-			if generateName, ok := metadata["generateName"].(string); ok && generateName != "" {
-				generateName, err = decryptIfEncrypted(generateName, dek)
-				if err != nil {
-					return fmt.Errorf(
-						"failed to decrypt resource generateName: %w",
-						err,
-					)
-				}
-				metadata["generateName"] = generateName
-				resource.SetObject(obj)
-			}
+	if err := RewriteGenerateNames(resource, func(generateName string) (string, error) {
+		decrypted, decErr := decryptIfEncrypted(generateName, dek)
+		if decErr != nil {
+			return "", fmt.Errorf("failed to decrypt resource generateName: %w", decErr)
 		}
+		return decrypted, nil
+	}); err != nil {
+		return err
 	}
 
 	if namespace := resource.GetNamespace(); namespace != "" {
