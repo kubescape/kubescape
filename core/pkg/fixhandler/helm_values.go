@@ -747,13 +747,22 @@ func verifyTemplateInputsEstablished(s HelmFixSuggestion, overridden map[string]
 	}
 	applyOverrides(proposed, "", overridden)
 	for _, values := range []map[string]any{supplied, proposed} {
-		helpers, err := chartTemplateHelpers(s.ChartPath, values)
-		if err != nil {
-			return fmt.Errorf("failed to read the helpers of Helm chart %q to establish the scan-time inputs: %w", s.ChartPath, err)
-		}
 		chart, err := cautils.NewHelmChart(s.ChartPath)
 		if err != nil {
 			return err
+		}
+		// The proposed keys can disable the dependency that owns the template.
+		// It then renders nothing, and the render checks drop its keys.
+		active, err := rendersTemplate(chart, label, values)
+		if err != nil {
+			return err
+		}
+		if !active {
+			continue
+		}
+		helpers, err := chartTemplateHelpers(s.ChartPath, values)
+		if err != nil {
+			return fmt.Errorf("failed to read the helpers of Helm chart %q to establish the scan-time inputs: %w", s.ChartPath, err)
 		}
 		effective, err := chart.EffectiveValues(values)
 		if err != nil {
@@ -773,6 +782,21 @@ func verifyTemplateInputsEstablished(s HelmFixSuggestion, overridden map[string]
 		}
 	}
 	return nil
+}
+
+// rendersTemplate reports whether Helm renders the template at label, a path
+// inside the chart, when it renders the chart with values.
+func rendersTemplate(chart *cautils.HelmChart, label string, values map[string]any) (bool, error) {
+	templates, err := chart.ParsedTemplates(values)
+	if err != nil {
+		return false, err
+	}
+	for enginePath := range templates {
+		if _, inChart, _ := strings.Cut(enginePath, "/"); inChart == label {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // check checks one template (see verifyTemplateInputsEstablished).

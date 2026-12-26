@@ -526,3 +526,22 @@ func TestWriteHelmValuesFile_RefusesValuesFromStdin(t *testing.T) {
 	web.HelmValueOptions.ValueFiles, web.HelmValueOptions.FileValues = nil, []string{"a=x.txt,debug=-"}
 	requireRefused(t, []HelmFixSuggestion{web}, "standard input")
 }
+
+// The worker's own key disables the worker, so it is dropped. That must not
+// keep the parent's key out of the file.
+func TestWriteHelmValuesFile_KeyThatDisablesItsDependency(t *testing.T) {
+	chart := umbrellaChart(t)
+	writeChartFiles(t, chart, map[string]string{
+		"Chart.yaml":                          "apiVersion: v2\nname: shop\nversion: 0.1.0\ndependencies:\n  - name: worker\n    version: 0.1.0\n    condition: worker.securityContext.privileged\n",
+		"charts/worker/templates/worker.yaml": privilegedDeployment("worker", "{{- if .Values.global.useA }}\n      hostPID: true\n{{- end }}\n"),
+	})
+	web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+	web.HelmValueOptions.Values = []string{"global.useA=true"}
+	worker.HelmValueOptions = web.HelmValueOptions
+	out := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{web, worker}, out, false))
+	assert.Equal(t, map[string]interface{}{
+		"securityContext": map[string]interface{}{"privileged": false},
+	}, readValuesFile(t, out))
+}
