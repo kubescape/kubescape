@@ -30,6 +30,92 @@ func unrenderedHostRoute() *unstructured.Unstructured {
 	}}
 }
 
+// mirrorFromOtherNamespaceRoute is in the Service's own namespace and mirrors
+// to it, but forwards to a backend in another one. Only that backend needs a
+// ReferenceGrant.
+func mirrorFromOtherNamespaceRoute() *unstructured.Unstructured {
+	route := unrenderedHostRoute()
+	route.Object["spec"].(map[string]any)["rules"] = []any{map[string]any{"backendRefs": []any{map[string]any{
+		"name": "primary", "namespace": "backend",
+		"filters": []any{map[string]any{
+			"type":          "RequestMirror",
+			"requestMirror": map[string]any{"backendRef": map[string]any{"name": "web-svc"}},
+		}},
+	}}}}
+	return route
+}
+
+// The three tools must point at the backend that needs the grant, not at the
+// mirror target they report on.
+func TestExposureToolsNameTheMirroringBackend(t *testing.T) {
+	objects := func() []runtime.Object {
+		return []runtime.Object{
+			unstructuredDeployment("prod", "web", map[string]any{"app": "web"}),
+			unstructuredServiceWithSelector("prod", "web-svc", "ClusterIP", map[string]any{"app": "web"}),
+			mirrorFromOtherNamespaceRoute(),
+		}
+	}
+	forbidGrants := func(d *dynamicfake.FakeDynamicClient) {
+		d.PrependReactor("list", "referencegrants", forbidden(referenceGrantGVR))
+	}
+	assertNamesBackend := func(t *testing.T, text string) {
+		t.Helper()
+		t.Log(text)
+		assert.Contains(t, text, "from a backend in another namespace")
+		assert.Contains(t, text, "to use that backend")
+		assert.NotContains(t, text, "cross-namespace Gateway API")
+		assert.NotContains(t, text, "route in another namespace")
+	}
+
+	t.Run("analyze_service_exposure", func(t *testing.T) {
+		ksServer := newServiceExposureTestServer(t, objects()...)
+		forbidGrants(ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient))
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_service_exposure", map[string]any{
+			"namespace": "prod", "service_name": "web-svc",
+		}))
+		require.False(t, result.IsError)
+		var parsed struct {
+			Services map[string]struct {
+				Unclear string `json:"unclear"`
+			} `json:"services"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &parsed))
+		note := parsed.Services["web-svc"].Unclear
+		assertNamesBackend(t, note)
+		assert.Contains(t, note, "the mirror to this Service needs no grant of its own")
+		assert.Contains(t, note, "hostname")
+	})
+
+	t.Run("analyze_vulnerability_exposure", func(t *testing.T) {
+		manifest := vulnerabilityManifest("prod", "web-manifest", grantWlid, criticalMatch("CVE-2024-1"))
+		ksServer := newVulnExposureTestServer(t, objects(), manifest)
+		forbidGrants(ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient))
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_vulnerability_exposure", map[string]any{}))
+		require.False(t, result.IsError)
+		var parsed struct {
+			Warnings []string `json:"warnings"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &parsed))
+		var grantWarnings []string
+		for _, w := range parsed.Warnings {
+			if strings.Contains(w, "workload prod/") && strings.Contains(w, "ReferenceGrant") {
+				grantWarnings = append(grantWarnings, w)
+			}
+		}
+		require.Len(t, grantWarnings, 1, "%v", parsed.Warnings)
+		assertNamesBackend(t, grantWarnings[0])
+	})
+
+	t.Run("what_to_fix_first", func(t *testing.T) {
+		report := workloadReport("prod", "web", "sha-web", false, "", wtffMatch("CVE-1", "Critical", "openssl", ""))
+		out := callWhatToFixFirst(t, []*storagev1.VulnerabilityManifest{report}, objects(), map[string]any{}, forbidGrants)
+		require.Len(t, out.Items, 1)
+		require.Equal(t, "unknown", out.Items[0].Exposure.Value)
+		assertNamesBackend(t, out.Items[0].Exposure.Reason)
+		assert.Contains(t, out.Items[0].Exposure.Reason, "hostname")
+	})
+}
+
 func assertNamesHostname(t *testing.T, text string) {
 	t.Helper()
 	assert.Contains(t, text, "hostname")
