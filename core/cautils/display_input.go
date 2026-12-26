@@ -2,6 +2,7 @@ package cautils
 
 import (
 	"net/url"
+	"slices"
 	"strings"
 
 	giturl "github.com/kubescape/go-git-url"
@@ -15,8 +16,8 @@ const hiddenInput = "xxxxx"
 // (GitHub adds ?token= to the raw links of private repositories). Neither is
 // used for the clone, so both are left out. Of the query, only the parameters
 // that select what is scanned are kept. Where the end of the user info is not
-// clear, "xxxxx@" takes the place of everything that may belong to it. Paths are
-// returned unchanged.
+// clear, "xxxxx@" takes the place of everything that may belong to it, or "xxxxx"
+// of the whole address. Paths are returned unchanged.
 func DisplayInput(input string) string {
 	scheme := helmURLSchemePrefixPattern.FindString(input)
 	if scheme == "" || isWindowsDriveScheme(strings.TrimSuffix(scheme, "://")) {
@@ -31,13 +32,12 @@ func DisplayInput(input string) string {
 			return scheme + cutQuery(rest)
 		}
 		// What is left out may also be a host and a path. An '@' after a '?' or
-		// '#' can be in the value of a parameter too: what follows is only
-		// printed if it is a repository.
-		before, after := rest[:at], cutQuery(rest[at+1:])
-		if strings.ContainsAny(before, "?#") && !isRepositoryURL(scheme+after) {
+		// '#' can be in the value of a parameter too, and what follows a part of
+		// that value, even if it looks like a repository.
+		if strings.ContainsAny(rest[:at], "?#") {
 			return scheme + hiddenInput
 		}
-		return scheme + hiddenInput + "@" + after
+		return scheme + hiddenInput + "@" + cutQuery(rest[at+1:])
 	}
 
 	if u.User != nil && strings.EqualFold(u.Scheme, "ssh") {
@@ -89,7 +89,7 @@ func mayEndUserinfo(rest string, u *url.URL) bool {
 		// A folder can start with an '@', such as @scope. With user info before
 		// the host, that host may be the one of an email address, and the path a
 		// part of the password.
-		isFolder := rest[i-1] == '/' && u.User == nil && !strings.ContainsAny(rest[:i], "?#")
+		isFolder := rest[i-1] == '/' && u.User == nil && isInRepository(rest[:i])
 		if hasPort {
 			// The port may be the start of a password.
 			if !isFolder || strings.Contains(host, ".") {
@@ -104,6 +104,19 @@ func mayEndUserinfo(rest string, u *url.URL) bool {
 		}
 	}
 	return false
+}
+
+// isInRepository reports whether a URL without its scheme goes on after the name
+// of the repository, to a branch or tag. The names before that, of a user, group
+// or repository, can't start with an '@'.
+func isInRepository(rest string) bool {
+	if strings.ContainsAny(rest, "?#") {
+		return false
+	}
+	names := strings.Split(rest, "/")
+	return len(names) > 3 && slices.ContainsFunc(names[3:], func(name string) bool {
+		return name == "tree" || name == "blob" || name == "raw"
+	})
 }
 
 // cutQuery returns the part of a URL before its query and fragment. A '&'

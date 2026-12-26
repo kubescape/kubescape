@@ -44,6 +44,12 @@ func TestMaterializeRemoteInputsErrorHasNoCredentials(t *testing.T) {
 		"https://dummyuser:dummypassword@github.com/kubescape/repo/tree/main?token=dummytoken": `"https://github.com/kubescape/repo/tree/main"`,
 		"https://gitlab-ci-token:12/dummypassword@github.com/kubescape/repo":                   `"https://xxxxx@github.com/kubescape/repo"`,
 		"https://dummy@gitlab.com/dummy/@github.com/a/b":                                       `"https://xxxxx@github.com/a/b"`,
+		// The start of the password is read as a port.
+		"https://gitlab.user:12/dummy/@gitlab/a/b":     `"https://xxxxx@gitlab/a/b"`,
+		"https://git.user:12/dummy1/dummy2@gitlab/a/b": `"https://xxxxx@gitlab/a/b"`,
+		// The parameter can be in the password.
+		"https://gitlab.user:12/dummy1/dummy2?dummy3@github.com/dummy4/b": `"https://xxxxx"`,
+		"https://gitlab.user:12/dummy1/dummy2#dummy3@github.com/dummy4/b": `"https://xxxxx"`,
 		// The password is read as the owner, the repository and the branch.
 		"https://dummy@github.com/dummy1/dummy2@github.com/a/b":             `"https://xxxxx@github.com/a/b"`,
 		"https://dummy@github.com/dummy1/dummy2/dummy3@github.com/a/c":      `"https://xxxxx@github.com/a/c"`,
@@ -177,9 +183,11 @@ func TestCheckInputURL(t *testing.T) {
 // The first input names what was scanned in the report, also when it can't be
 // loaded and the report is about another input.
 func TestContextMetadataHasNoCredentials(t *testing.T) {
-	for _, input := range []string{
-		"https://dummyuser:dummypassword@example.com/a/b?token=dummytoken",
-		"HTTPS://dummyuser:12/dummy@example.com/a/b",
+	for input, basePath := range map[string]string{
+		"https://dummyuser:dummypassword@example.com/a/b?token=dummytoken": "example.com",
+		"HTTPS://dummyuser:12/dummy@example.com/a/b":                       "example.com",
+		"https://example.com/a/b?token=dummy1@github.com/dummy2/dummy3":    "xxxxx",
+		"https://example.com/a/b#token=dummy1@github.com/dummy2/dummy3":    "xxxxx",
 	} {
 		for _, inRepository := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s in a repository: %t", DisplayInput(input), inRepository), func(t *testing.T) {
@@ -201,7 +209,7 @@ func TestContextMetadataHasNoCredentials(t *testing.T) {
 				assert.NotContains(t, string(report), "dummy")
 				if !inRepository {
 					require.NotNil(t, metadata.DirectoryContextMetadata)
-					assert.Contains(t, metadata.DirectoryContextMetadata.BasePath, "example.com")
+					assert.Contains(t, metadata.DirectoryContextMetadata.BasePath, basePath)
 				}
 			})
 		}
