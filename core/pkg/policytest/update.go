@@ -100,15 +100,7 @@ func WriteExpected(c Case, responses []reporthandling.RuleResponse) (bool, error
 // symlinks. If expected.json does not exist yet, resolving its directory is
 // enough to compare destinations.
 func expectedDestination(c Case) (string, error) {
-	path, err := filepath.Abs(filepath.Join(c.Dir, expectedFileName))
-	if err != nil {
-		return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
-	}
-	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if err != nil {
-		return "", fmt.Errorf("resolve case directory: %w", err)
-	}
-	resolved, err := resolvePath(filepath.Join(dir, expectedFileName))
+	resolved, err := resolvePath(filepath.Join(c.Dir, expectedFileName))
 	if err != nil {
 		return "", fmt.Errorf("resolve %s: %w", expectedFileName, err)
 	}
@@ -116,7 +108,8 @@ func expectedDestination(c Case) (string, error) {
 }
 
 // resolvePath walks path components in filesystem order so symlinks in
-// directories are followed before a later ".." is applied. Only a missing
+// directories are followed before a later ".." is applied. Windows is the
+// exception for the target of a relative symlink, see below. Only a missing
 // final component is kept so destinations of dangling links can be compared.
 func resolvePath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
@@ -159,6 +152,11 @@ func resolvePath(path string) (string, error) {
 		target, err := os.Readlink(candidate)
 		if err != nil {
 			return "", err
+		}
+		if runtime.GOOS == "windows" && target != "" && !os.IsPathSeparator(target[0]) && filepath.VolumeName(target) == "" {
+			// Windows applies ".." in a relative target to the text of the path,
+			// before it follows any other link in it.
+			target = filepath.Join(resolved, target)
 		}
 		if filepath.IsAbs(target) {
 			volume = filepath.VolumeName(target)

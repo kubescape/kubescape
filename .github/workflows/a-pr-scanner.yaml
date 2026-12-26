@@ -130,6 +130,10 @@ jobs:
         run: go test -v -count=1 -timeout 4m ./cmd/scan -run '^(TestWindowsReportSpellings|TestExistingFileTarget_DotDotAfterRegularFile|TestResolvePath_Windows(RootedAndDriveRelativePaths|DifferentDriveRelativePaths|RootedSymlinkTargets)|TestFleetScan_(RejectsWindows(Rooted|DifferentDriveAndRootedSymlink)FleetReport(BeforeScanning)?|WindowsRootedFleetReportWithFailedContextWritesNothing))$'
         timeout-minutes: 5
 
+      - name: Test Windows policy test update
+        run: go test -v -count=1 -timeout 4m ./core/pkg/policytest
+        timeout-minutes: 5
+
       - name: Test Windows policy getter
         run: go test -v -count=1 ./core/cautils/getter
 
