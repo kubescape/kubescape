@@ -434,6 +434,7 @@ func TestCoverageCmd_GateFailsWithoutWebhooks(t *testing.T) {
 
 		var exitErr *shared.ExitError
 		require.ErrorAs(t, cmd.Execute(), &exitErr)
+		assert.NotZero(t, exitErr.Code, gate)
 		assert.ErrorContains(t, exitErr, "no webhook configurations")
 	}
 }
