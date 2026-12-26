@@ -870,8 +870,15 @@ Duplicate or unnamed workloads still depend on the document index.
 
 Earlier single-repository keys omitted the repository and ref. Consumers
 that store these keys should refresh their baseline once for those scans.
-Existing multi-repository keys and the location-based
-`kubescapeFindingFingerprint` are unchanged.
+For multi-repository scans, refresh keys for Azure DevOps default and
+branch URLs and explicit commit URLs. These now include the Azure project
+or the requested commit SHA. The location-based
+`kubescapeFindingFingerprint` is unchanged.
+
+SARIF can only distinguish findings that reach the report. If two inputs
+produce the same catalog ID (for example, the same manifest in two Azure
+projects with matching repository and branch names), scan them separately
+to retain both findings.
 
 ### PolicyReport namespaces
 

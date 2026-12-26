@@ -875,12 +875,13 @@ func sarifLogicalResourceIDs(session *cautils.OPASessionObj, basePath string) ma
 			continue
 		}
 		workloadPath := local.GetPath()
-		if session.UnanchoredRemote != "" && session.CloneRoots[id] != "" {
-			// Match the path anchorInputs assigns in a multi-root scan.
-			workloadPath = filepath.Join(session.UnanchoredRemote, workloadPath)
-		}
 		if i := strings.LastIndex(workloadPath, ":"); i >= 0 {
 			workloadPath = workloadPath[:i]
+		}
+		// RelativePath is checkout-relative even when the catalog has added
+		// a prefix to the workload path to separate multiple inputs.
+		if remote := session.CloneIdentities[session.CloneRoots[id]]; remote != "" {
+			workloadPath = filepath.Join(remote, source.RelativePath)
 		}
 		key := identity{
 			file:        filepath.Join(manifestRoot(session, id, source, basePath), source.RelativePath),
@@ -897,11 +898,16 @@ func sarifLogicalResourceIDs(session *cautils.OPASessionObj, basePath string) ma
 	for id, key := range candidates {
 		if key.object != "" && counts[key] == 1 {
 			ids[id] = "path=" + key.logicalPath + "/kubernetes=" + key.object
-		} else if session.UnanchoredRemote != "" && session.CloneRoots[id] != "" {
+		} else if session.CloneIdentities[session.CloneRoots[id]] != "" {
 			// Reproduce the indexed ID without changing the scanned workload.
 			resource, _ := session.GetResource(id)
 			indexed := localworkload.NewLocalWorkload(maps.Clone(resource.GetObject()))
-			indexed.SetPath(filepath.Join(session.UnanchoredRemote, indexed.GetPath()))
+			indexedPath := filepath.FromSlash(key.logicalPath)
+			original := indexed.GetPath()
+			if i := strings.LastIndex(original, ":"); i >= 0 {
+				indexedPath += original[i:]
+			}
+			indexed.SetPath(indexedPath)
 			ids[id] = indexed.GetID()
 		}
 	}

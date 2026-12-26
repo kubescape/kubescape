@@ -2650,12 +2650,12 @@ func TestSARIFLogicalIdentityRelatedResourcesAndRepositories(t *testing.T) {
 func TestSARIFLogicalIdentityPreservesIndexedCloneIDs(t *testing.T) {
 	const remote = "github.com/owner/one@main"
 	session := cautils.NewOPASessionObjMock()
-	session.UnanchoredRemote = remote
+	root := t.TempDir()
+	session.CloneIdentities = map[string]string{root: remote}
 	session.CloneRoots = map[string]string{}
 	session.ResourceSource = map[string]reporthandling.Source{}
 	resources := map[string]workloadinterface.IMetadata{}
 	want := map[string]string{}
-	root := t.TempDir()
 	for i, name := range []string{"web", "web", ""} {
 		obj := map[string]interface{}{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]interface{}{"name": name}}
 		lw := localworkload.NewLocalWorkload(obj)

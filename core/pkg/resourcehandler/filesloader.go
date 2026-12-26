@@ -52,6 +52,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	// load resources from all input paths
 	mappedResources := map[string][]workloadinterface.IMetadata{}
 	sessionObj.CloneRoots = make(map[string]string)
+	sessionObj.CloneIdentities = make(map[string]string)
 	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
 	var inputs []loadedInput
 	var inputErrors []error
@@ -85,7 +86,12 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				input.terraformLocations = map[string]cautils.SourceLocation{}
 				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, digests, scanInfo.WorkspaceDir)
 				input.cloneRoot = cautils.GetClonedPath(scanInfo.InputPatterns[path], cloneDepth)
-				input.remote = remoteName(scanInfo.InputPatterns[path], cloneDepth)
+				if input.cloneRoot != "" {
+					if gitURL, parseErr := giturl.NewGitAPI(scanInfo.InputPatterns[path]); parseErr == nil {
+						input.remote = gitRemoteName(gitURL)
+						sessionObj.CloneIdentities[input.cloneRoot] = logicalRemoteName(gitURL)
+					}
+				}
 			}
 		}
 		sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, skipped...)
@@ -121,7 +127,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		return nil, allResources, nil, nil, errors.Join(inputErrors...)
 	}
 
-	sessionObj.UnanchoredRemote = anchorInputs(ctx, inputs)
+	anchorInputs(ctx, inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
 		// Anchor first so two checkouts containing the same path stay distinct.
@@ -313,23 +319,20 @@ type loadedInput struct {
 // parent directory, or of both inside one git repository, already produces. A
 // cloned remote repository is checked out in a random temporary directory, so
 // it is named by its repository instead, which stays the same from run to run.
-// A single root keeps its existing IDs. Return its remote name so reporters
-// can qualify paths independently of how many roots the scan included.
+// A scan with a single root, local or remote, is left unchanged.
 //
 // Local roots that share no directory, such as two Windows volumes, are left as
 // they are, and resources with the same relative path and identity can still
 // merge.
-func anchorInputs(ctx context.Context, inputs []loadedInput) string {
-	var remote string
+func anchorInputs(ctx context.Context, inputs []loadedInput) {
 	anchors := make(map[[2]string]struct{}, len(inputs))
 	for _, input := range inputs {
 		if input.root != "" || input.remote != "" {
 			anchors[[2]string{input.root, input.remote}] = struct{}{}
-			remote = input.remote
 		}
 	}
 	if len(anchors) < 2 {
-		return remote
+		return
 	}
 
 	shared := sharedRoot(ctx, inputs)
@@ -354,7 +357,6 @@ func anchorInputs(ctx context.Context, inputs []loadedInput) string {
 			})
 		}
 	}
-	return ""
 }
 
 // rekeyPlainManifests records the plain manifests of input below prefix, which
@@ -383,17 +385,24 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 	input.sources = rebased
 }
 
-// remoteName names a cloned remote repository by host, owner, repository and
-// branch or tag. It returns "" for a local input.
-func remoteName(input string, depthOpt ...int) string {
-	if cautils.GetClonedPath(input, depthOpt...) == "" {
-		return ""
+// logicalRemoteName keeps the catalog's existing anchor format except where
+// it omits the project or the requested commit. Keep catalog IDs unchanged.
+func logicalRemoteName(gitURL giturl.IGitAPI) string {
+	if cautils.GitURLTag(gitURL) != "" {
+		return gitRemoteName(gitURL)
 	}
-	gitURL, err := giturl.NewGitAPI(input)
-	if err != nil {
-		return ""
+	owner := gitURL.GetOwnerName()
+	if project, ok := gitURL.(interface{ GetProjectName() string }); ok {
+		owner = path.Join(owner, project.GetProjectName(), "_git")
 	}
-	return gitRemoteName(gitURL)
+	name := path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName())
+	if sha := cautils.GitURLCommit(gitURL); sha != "" {
+		return name + "@commit~" + strings.ToLower(sha)
+	}
+	if branch := gitURL.GetBranchName(); branch != "" {
+		return name + "@" + branch
+	}
+	return name
 }
 
 // gitRemoteName names the repository and the branch or tag that gitURL
