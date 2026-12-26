@@ -1953,7 +1953,7 @@ func (h *FixHandler) overlayDestination(outputDir string, outputPaths map[string
 	if destKustPath, ok := outputPaths[plan.kustFile]; ok {
 		return filepath.Dir(destKustPath)
 	}
-	if sharedRoot, sErr := h.sharedScanRoot(); sErr == nil {
+	if sharedRoot, sErr := h.sharedScanRoot(); sErr == nil && sharedRoot != "" && isLexicallyWithin(sharedRoot, plan.overlayDir) {
 		if rel, rErr := filepath.Rel(sharedRoot, plan.overlayDir); rErr == nil {
 			return filepath.Join(outputDir, rel)
 		}
