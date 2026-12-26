@@ -1712,22 +1712,20 @@ func readBoundedCACert(caCertPath string) ([]byte, error) {
 	return data, nil
 }
 
-// copyBoundedCACert writes what readBoundedCACert returns to a temporary file
-// that only the current user can read, and returns its path. The caller has to
-// remove it.
-func copyBoundedCACert(caCertPath string) (string, error) {
-	caPEM, err := readBoundedCACert(caCertPath)
-	if err != nil {
+// writeCACertCopy writes caPEM to a new file in dir and returns its path. The
+// caller has to remove it.
+func writeCACertCopy(dir string, caPEM []byte) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	file, err := os.CreateTemp("", "kubescape-db-ca-*.pem")
+	file, err := os.CreateTemp(dir, "kubescape-db-ca-*.pem")
 	if err != nil {
-		return "", fmt.Errorf("unable to copy CA certificate file: %w", err)
+		return "", err
 	}
 	_, err = file.Write(caPEM)
 	if err = errors.Join(err, file.Close()); err != nil {
 		_ = os.Remove(file.Name())
-		return "", fmt.Errorf("unable to copy CA certificate file: %w", err)
+		return "", err
 	}
 	return file.Name(), nil
 }
@@ -1972,9 +1970,23 @@ func NewVulnerabilityDB(distCfg distribution.Config, installCfg installation.Con
 	if distCfg.CACert != "" {
 		// Grype reads the bundle without a limit and blocks on a FIFO, so it
 		// only gets a copy of what was checked.
-		caCert, err := copyBoundedCACert(distCfg.CACert)
+		caPEM, err := readBoundedCACert(distCfg.CACert)
 		if err != nil {
 			return nil, nil, fmt.Errorf("unable to create distribution client: unable to configure root CAs for curator: %w", err)
+		}
+		// Grype opens the copy by name. Whoever can replace it in the database
+		// directory can replace the database too, which is not true for the
+		// temporary directory.
+		caCert, err := writeCACertCopy(filepath.Clean(installCfg.DBRootDir), caPEM)
+		if err != nil {
+			// The update has to write to the same directory, so this is a failed
+			// update, and the cache can still be used.
+			err = fmt.Errorf("unable to copy CA certificate file: %w", err)
+			if distCfg.RequireUpdateCheck {
+				return nil, nil, fmt.Errorf("unable to update db: %w", err)
+			}
+			logger.L().Warning("error updating vulnerability db", helpers.Error(err))
+			return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, false)
 		}
 		defer func() { _ = os.Remove(caCert) }()
 		distCfg.CACert = caCert

@@ -53,6 +53,29 @@ func TestNewVulnerabilityDB_UpdateRejectsFIFOCustomCA(t *testing.T) {
 	}
 }
 
+func TestNewVulnerabilityDB_CustomCAWithReadOnlyDatabaseDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
+	distCfg := unavailableTLSMirror(t)
+	installCfg, _ := cachedVulnerabilityDB(t)
+	require.NoError(t, os.Chmod(installCfg.DBRootDir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(installCfg.DBRootDir, 0o700) })
+
+	t.Run("uses the cache", func(t *testing.T) {
+		provider, status, err := NewVulnerabilityDB(distCfg, installCfg, true)
+		require.NoError(t, err)
+		require.NoError(t, provider.Close())
+		assert.NoError(t, status.Error)
+	})
+	t.Run("fails when the update check is required", func(t *testing.T) {
+		distCfg := distCfg
+		distCfg.RequireUpdateCheck = true
+		_, _, err := NewVulnerabilityDB(distCfg, installCfg, true)
+		require.ErrorContains(t, err, "unable to update db")
+	})
+}
+
 func TestBuildDBHTTPClient_PreservesKernelSymlinkDotDotResolution(t *testing.T) {
 	base := t.TempDir()
 	mountedChild := filepath.Join(base, "mounted", "child")

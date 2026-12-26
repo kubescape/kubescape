@@ -124,28 +124,83 @@ func TestLoadVulnerabilityDB_CustomCAIsUsedForListingAndArchive(t *testing.T) {
 			caCert := filepath.Join(t.TempDir(), "ca.pem")
 			require.NoError(t, os.WriteFile(caCert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: mirror.Certificate().Raw}), 0o600))
 			distCfg := distribution.Config{LatestURL: mirror.URL + "/latest.json", RequireUpdateCheck: true}
-			tempDir := t.TempDir()
-			for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
-				t.Setenv(name, tempDir)
-			}
+			installCfg := installation.Config{DBRootDir: t.TempDir()}
 
 			_, _, err := load(distCfg, installation.Config{DBRootDir: t.TempDir()}, true)
 			require.ErrorContains(t, err, "certificate", "the mirror must not be trusted without the custom CA")
 			require.Zero(t, listings.Load())
 
 			distCfg.CACert = caCert
-			provider, status, err := load(distCfg, installation.Config{DBRootDir: t.TempDir()}, true)
+			provider, status, err := load(distCfg, installCfg, true)
 
 			require.NoError(t, err)
 			require.NoError(t, provider.Close())
 			assert.NoError(t, status.Error)
 			assert.EqualValues(t, 1, listings.Load())
 			assert.EqualValues(t, 1, archives.Load())
-			copies, err := filepath.Glob(filepath.Join(tempDir, "kubescape-db-ca-*"))
+			copies, err := filepath.Glob(filepath.Join(installCfg.DBRootDir, "kubescape-db-ca-*"))
 			require.NoError(t, err)
 			assert.Empty(t, copies, "the copy of the CA must be removed")
 		})
 	}
+}
+
+// Grype opens the copy by name, so it must be where only someone who can replace
+// the database can replace it.
+func TestNewVulnerabilityDB_CustomCACopyIsInTheDatabaseDirectory(t *testing.T) {
+	installCfg, _ := cachedVulnerabilityDB(t)
+	pattern := filepath.Join(installCfg.DBRootDir, "kubescape-db-ca-*")
+	var copied atomic.Bool
+	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		found, err := filepath.Glob(pattern)
+		assert.NoError(t, err)
+		copied.Store(len(found) == 1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer mirror.Close()
+	caCert := filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(caCert, nil, 0o600))
+
+	provider, _, err := NewVulnerabilityDB(distribution.Config{LatestURL: mirror.URL + "/latest.json", CACert: caCert}, installCfg, true)
+
+	require.NoError(t, err)
+	require.NoError(t, provider.Close())
+	assert.True(t, copied.Load(), "the copy must be in the database directory during the update")
+	left, err := filepath.Glob(pattern)
+	require.NoError(t, err)
+	assert.Empty(t, left)
+}
+
+// The listing needs the temporary directory, so the update fails without one,
+// but a failed update must not stop the use of the cache.
+func TestLoadVulnerabilityDB_CustomCAWithoutTemporaryDirectoryUsesTheCache(t *testing.T) {
+	for loaderName, load := range vulnerabilityDBLoaders {
+		t.Run(loaderName, func(t *testing.T) {
+			distCfg := unavailableTLSMirror(t)
+			installCfg, _ := cachedVulnerabilityDB(t)
+			missing := filepath.Join(t.TempDir(), "missing")
+			for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+				t.Setenv(name, missing)
+			}
+
+			provider, status, err := load(distCfg, installCfg, true)
+
+			require.NoError(t, err)
+			require.NoError(t, provider.Close())
+			assert.NoError(t, status.Error)
+		})
+	}
+}
+
+// unavailableTLSMirror configures a mirror that is trusted through a custom CA
+// but only answers with an error.
+func unavailableTLSMirror(t *testing.T) distribution.Config {
+	t.Helper()
+	mirror := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	t.Cleanup(mirror.Close)
+	caCert := filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(caCert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: mirror.Certificate().Raw}), 0o600))
+	return distribution.Config{LatestURL: mirror.URL + "/latest.json", CACert: caCert}
 }
 
 // vulnerabilityDBArchive packs the database of cfg the way a mirror serves it.
