@@ -204,6 +204,11 @@ func runCoverage(ctx context.Context, flags *coverageFlags, args []string) error
 		}
 	}
 
+	// A gate with no webhook to check against must not pass: nothing was verified.
+	if (flags.failOnNotMatched || flags.failOnIndeterminate) && len(scoped.Workloads) > 0 && len(scoped.Webhooks) == 0 {
+		return &shared.ExitError{Code: 1, Err: errors.New("webhook coverage check failed: no webhook configurations to check against")}
+	}
+
 	_, notMatched, indeterminate := countVerdicts(scoped)
 	if flags.failOnNotMatched && notMatched > 0 {
 		return &shared.ExitError{Code: 1, Err: fmt.Errorf("webhook coverage check failed: %d not_matched result(s)", notMatched)}

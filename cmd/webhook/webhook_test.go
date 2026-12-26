@@ -421,3 +421,20 @@ func TestCoverageCmd_OutputStdinIdentityCheckOnlyWhenReadingStdin(t *testing.T) 
 		assert.Equal(t, sampleWorkloads, string(preserved))
 	})
 }
+
+func TestCoverageCmd_GateFailsWithoutWebhooks(t *testing.T) {
+	notAWebhook := filepath.Join(t.TempDir(), "cm.yaml")
+	require.NoError(t, os.WriteFile(notAWebhook, []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: c\n"), 0o600))
+
+	for _, gate := range []string{"--fail-on-not-matched", "--fail-on-indeterminate"} {
+		cmd := GetWebhookCmd()
+		cmd.SetIn(strings.NewReader("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: d\n"))
+		cmd.SetOut(&bytes.Buffer{})
+		cmd.SetArgs([]string{"coverage", "-", "--webhooks", notAWebhook, gate})
+
+		var exitErr *shared.ExitError
+		require.ErrorAs(t, cmd.Execute(), &exitErr)
+		assert.NotZero(t, exitErr.Code, gate)
+		assert.ErrorContains(t, exitErr, "no webhook configurations")
+	}
+}
