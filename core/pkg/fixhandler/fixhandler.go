@@ -1223,7 +1223,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 		}
 
 		dropShadowedPlaceholders(rfi.YamlExpressions)
-		planned := dropWeakerPodSecurityLevels(slices.Collect(maps.Values(rfi.YamlExpressions)))
+		planned := dropWeakerPodSecurityLevels(resourceObj.GetKind(), slices.Collect(maps.Values(rfi.YamlExpressions)))
 		maps.DeleteFunc(rfi.YamlExpressions, func(_ string, fp armotypes.FixPath) bool { return !slices.Contains(planned, fp) })
 
 		// Reconcile tentative-unfixed entries against the final set of planned
@@ -2462,9 +2462,10 @@ const podSecurityEnforcePath = `metadata.labels."pod-security.kubernetes.io/enfo
 // dropWeakerPodSecurityLevels returns fixPaths with only the strictest level for
 // a namespace's Pod Security label. Some controls ask for "baseline" and others
 // for "restricted" on the same label. The restricted level includes every check
-// of the baseline one, so it passes both, while baseline fails the others.
-func dropWeakerPodSecurityLevels(fixPaths []armotypes.FixPath) []armotypes.FixPath {
-	if !slices.ContainsFunc(fixPaths, func(fp armotypes.FixPath) bool { return setsPodSecurityLevel(fp, "restricted") }) {
+// of the baseline one, so it passes both, while baseline fails the others. On
+// any other kind the label is an ordinary one, and its fixes are kept.
+func dropWeakerPodSecurityLevels(kind string, fixPaths []armotypes.FixPath) []armotypes.FixPath {
+	if kind != "Namespace" || !slices.ContainsFunc(fixPaths, func(fp armotypes.FixPath) bool { return setsPodSecurityLevel(fp, "restricted") }) {
 		return fixPaths
 	}
 	kept := make([]armotypes.FixPath, 0, len(fixPaths))

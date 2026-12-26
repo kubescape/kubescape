@@ -714,22 +714,50 @@ func TestPrepareResourcesToFix_PodSecurityLabelWithAQuotedParent(t *testing.T) {
 	}
 }
 
+// The label sets a Pod Security level on a Namespace only. On another kind both
+// writes stay planned, as for any label.
+func TestPrepareResourcesToFix_PodSecurityLabelOfAnotherKind(t *testing.T) {
+	const quoted = `metadata."labels"."pod-security.kubernetes.io/enforce"`
+	for kind, want := range map[string][]string{"Pod": {"baseline", "restricted"}, "Namespace": {"restricted"}} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			manifest := writeManifest(t, dir, "res.yaml", "apiVersion: v1\nkind: "+kind+"\nmetadata:\n  name: prod\n")
+			res := buildResource(t, dir, filepath.Base(manifest), kind, "prod", 0)
+			obj := res.GetObject()
+			obj["apiVersion"] = "v1"
+			delete(obj["metadata"].(map[string]any), "namespace")
+			h := newHandlerForResources(dir, []resourcesresults.Result{{ResourceID: res.GetID(), RawResource: res, AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				failedControl("C-0", "pss", failedRuleWithFix(quoted, "restricted")),
+				failedControl("C-1", "pss", failedRuleWithFix(quoted, "baseline")),
+			}}}, nil, false)
+
+			toFix := h.PrepareResourcesToFix(context.Background())
+			require.Len(t, toFix, 1)
+			var planned []string
+			for _, fp := range toFix[0].YamlExpressions {
+				planned = append(planned, fp.Value)
+			}
+			assert.ElementsMatch(t, want, planned)
+		})
+	}
+}
+
 func TestDropWeakerPodSecurityLevels(t *testing.T) {
 	fix := func(path, value string) armotypes.FixPath { return armotypes.FixPath{Path: path, Value: value} }
 	const key = "[pod-security.kubernetes.io/enforce]"
 	label, annotation, podLabel := "metadata.labels"+key, "metadata.annotations"+key, "spec.template.metadata.labels"+key
 
 	assert.Equal(t, []armotypes.FixPath{fix(label, "restricted")},
-		dropWeakerPodSecurityLevels([]armotypes.FixPath{fix(label, "baseline"), fix(label, "restricted")}))
+		dropWeakerPodSecurityLevels("Namespace", []armotypes.FixPath{fix(label, "baseline"), fix(label, "restricted")}))
 	quoted := `metadata."labels"."pod-security.kubernetes.io/enforce"`
 	assert.Equal(t, []armotypes.FixPath{fix(quoted, "restricted")},
-		dropWeakerPodSecurityLevels([]armotypes.FixPath{fix(quoted, "restricted"), fix(label, "baseline")}))
+		dropWeakerPodSecurityLevels("Namespace", []armotypes.FixPath{fix(quoted, "restricted"), fix(label, "baseline")}))
 	assert.Equal(t, []armotypes.FixPath{fix(label, "restricted")},
-		dropWeakerPodSecurityLevels([]armotypes.FixPath{fix(quoted, "baseline"), fix(label, "restricted")}))
+		dropWeakerPodSecurityLevels("Namespace", []armotypes.FixPath{fix(quoted, "baseline"), fix(label, "restricted")}))
 	for _, other := range []string{annotation, podLabel} {
 		for _, levels := range [][2]string{{"baseline", "restricted"}, {"restricted", "baseline"}} {
 			fixes := []armotypes.FixPath{fix(label, levels[0]), fix(other, levels[1])}
-			assert.Equal(t, fixes, dropWeakerPodSecurityLevels(fixes), "only the namespace label sets the level")
+			assert.Equal(t, fixes, dropWeakerPodSecurityLevels("Namespace", fixes), "only the namespace label sets the level")
 		}
 	}
 }
