@@ -2,8 +2,10 @@ package fixhandler
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -317,6 +319,8 @@ func TestApplyKustomizeOverlay_LaterPatchSelectsByPattern(t *testing.T) {
 		{name: "anchored name pattern", kind: "Deployment", target: "^my-[a-z]+$"},
 		{name: "kind pattern", kind: "Deploy.*|StatefulSet", target: "my-app"},
 		{name: "renamed resource", fields: "namePrefix: prod-\n", kind: "Deployment", target: "^my-.*$"},
+		{name: "renamed resource and inner anchors", fields: "namePrefix: prod-\n", kind: "Deployment", target: "(^my-app$)"},
+		{name: "renamed resource and text anchors", fields: "namePrefix: prod-\n", kind: "Deployment", target: `\Amy-app\z`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			root, overlayDir := writeOverlay(t, tt.fields+"patchesJson6902:\n  - target:\n      version: v1\n      kind: "+tt.kind+
@@ -467,6 +471,58 @@ replacements:
 
 // A fix for another field also registers the remediation again, together with
 // the container operations it already holds.
+func TestApplyKustomizeOverlay_ReplacementOnRenamedResourceIsRefused(t *testing.T) {
+	root, overlayDir := writeOverlay(t, `  - source.yaml
+namePrefix: prod-
+replacements:
+  - source:
+      kind: ConfigMap
+      name: source
+      fieldPath: securityContext
+    targets:
+      - select:
+          kind: Deployment
+          name: (^my-app$)
+        fieldPaths:
+          - spec.template.spec.containers.0.securityContext
+        options:
+          create: true
+`, map[string]string{"source.yaml": `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: source
+  annotations:
+    config.kubernetes.io/local-config: "true"
+securityContext:
+  runAsUser: 1000
+`})
+	app := overlayContainersByName(t, renderOverlay(t, overlayDir))["app"]
+	require.Equal(t, map[string]interface{}{"runAsUser": 1000}, app["securityContext"], "the replacement selects the original name")
+	requireRefused(t, overlayDir, func() (int, []error) { return fixAppContainer(t, root, overlayDir) })
+}
+
+// Kustomize has no size limit, so it still applies a patch file that is too
+// large for Kubescape.
+func TestApplyKustomizeOverlay_LaterPatchOverSizeLimitIsRefused(t *testing.T) {
+	const limit = 4096
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", strconv.Itoa(limit))
+	insert := `- op: add
+  path: /spec/template/spec/containers/0
+  value:
+    name: sidecar
+    image: busybox
+`
+	root, overlayDir := writeOverlay(t, `patchesJson6902:
+  - path: sidecar.yaml
+    target:
+      version: v1
+      kind: Deployment
+      name: my-app
+`, map[string]string{"sidecar.yaml": insert + strings.Repeat("# padding\n", limit/10)})
+	require.Len(t, overlayContainersByName(t, renderOverlay(t, overlayDir)), 2)
+	requireRefused(t, overlayDir, func() (int, []error) { return fixAppContainer(t, root, overlayDir) })
+}
+
 func TestApplyKustomizeOverlay_RetainedContainerFixIsNotMoved(t *testing.T) {
 	root, overlayDir := writeOverlay(t, "", nil)
 	_, errs := fixAppContainer(t, root, overlayDir)
@@ -494,6 +550,37 @@ func TestApplyKustomizeOverlay_RetainedPodFixCanMove(t *testing.T) {
 	_, errs = fixOverlayPath(t, root, overlayDir, "spec.template.spec.automountServiceAccountToken")
 	require.Empty(t, errs)
 	assert.Len(t, overlayContainersByName(t, renderOverlay(t, overlayDir)), 2)
+}
+
+// Kubescape has a size limit for manifests that Kustomize does not have.
+func TestLaterPatchFile_UnreadableCounts(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "labels.yaml"), []byte("- op: add\n  path: /metadata/labels/a\n  value: b\n"), 0600))
+	for file, want := range map[string]bool{"missing.yaml": true, "labels.yaml": false} {
+		entry := []interface{}{map[string]interface{}{"path": file, "target": map[string]interface{}{"kind": "Deployment"}}}
+		assert.Equal(t, want, hasPrecedingContainerPatches(kustomizationMeta{Patches: entry}, "Deployment", "my-app", "", dir, nil), file)
+		assert.Equal(t, want, hasSubsequentJson6902ContainerPatches(kustomizationMeta{PatchesJson6902: entry}, "Deployment", "my-app", dir, nil), file)
+	}
+}
+
+func TestPrecedingPatchFile_StrategicMerge(t *testing.T) {
+	inline := "kind: Deployment\nmetadata:\n  name: %s\nspec:\n  template:\n    spec:\n      containers: []\n"
+	for entry, want := range map[string]bool{
+		"missing.yaml":                true,
+		fmt.Sprintf(inline, "my-app"): true,
+		fmt.Sprintf(inline, "other"):  false,
+	} {
+		meta := kustomizationMeta{PatchesStrategicMerge: []interface{}{entry}}
+		assert.Equal(t, want, hasPrecedingContainerPatches(meta, "Deployment", "my-app", "", t.TempDir(), nil), entry)
+	}
+}
+
+func TestReplacementOverwrites_DefaultFieldPath(t *testing.T) {
+	replacements := []interface{}{map[string]interface{}{"targets": []interface{}{
+		map[string]interface{}{"select": map[string]interface{}{"kind": "Deployment"}},
+	}}}
+	assert.True(t, replacementOverwrites(replacements, "Deployment", "my-app", "metadata.name"))
+	assert.False(t, replacementOverwrites(replacements, "Deployment", "my-app", "metadata.labels.app"))
 }
 
 func TestPatchTargetsResource_InvalidPatternCounts(t *testing.T) {

@@ -224,8 +224,11 @@ func patchTargetsResource(targetMap map[string]interface{}, kind, name string) b
 		}
 		// Kustomize anchors the pattern, but matches it against the name before
 		// namePrefix and nameSuffix. Here the name can be the rendered one, so
-		// the pattern may match any part of it.
-		return selectorPatternMatches(strings.TrimSuffix(strings.TrimPrefix(tName, "^"), "$"), name)
+		// the pattern may match any part of it. Anchors inside the pattern cannot
+		// be dropped the same way, so a pattern that can hold one (^, $, \A, \b)
+		// counts as a match.
+		pattern := strings.TrimSuffix(strings.TrimPrefix(tName, "^"), "$")
+		return strings.ContainsAny(pattern, `^$\`) || selectorPatternMatches(pattern, name)
 	}
 	return true
 }
@@ -284,6 +287,13 @@ func readOverlayFile(pPath string, overlayDir string, sourceRoot *os.Root) ([]by
 	return readBoundedManifestFromRoot(dirRoot, filepath.Base(cleanPath))
 }
 
+// patchFileChangesContainers reports whether a patch file changes containers.
+// A file that cannot be read counts as one that does.
+func patchFileChangesContainers(pPath string, overlayDir string, sourceRoot *os.Root) bool {
+	content, err := readOverlayFile(pPath, overlayDir, sourceRoot)
+	return err != nil || stringContainsContainerMod(string(content))
+}
+
 func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName, selfPatchName, overlayDir string, sourceRoot *os.Root) bool {
 	for _, raw := range meta.Patches {
 		switch p := raw.(type) {
@@ -311,8 +321,7 @@ func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName
 				}
 			}
 			if pPath != "" {
-				content := readPatchContent(pPath, overlayDir, sourceRoot)
-				if stringContainsContainerMod(content) {
+				if patchFileChangesContainers(pPath, overlayDir, sourceRoot) {
 					return true
 				}
 			}
@@ -325,8 +334,15 @@ func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName
 			if selfPatchName != "" && (p == selfPatchName || filepath.Base(p) == selfPatchName) {
 				continue
 			}
-			content := readPatchContent(p, overlayDir, sourceRoot)
-			if stringContainsResourceAndContainers(content, targetKind, targetName) {
+			content, err := readOverlayFile(p, overlayDir, sourceRoot)
+			if err != nil {
+				// The entry can also be the patch itself instead of a file name.
+				if !strings.Contains(p, "\n") {
+					return true
+				}
+				content = []byte(p)
+			}
+			if stringContainsResourceAndContainers(string(content), targetKind, targetName) {
 				return true
 			}
 		case map[string]interface{}:
@@ -372,8 +388,7 @@ func hasSubsequentJson6902ContainerPatches(meta kustomizationMeta, targetKind, t
 			return true
 		}
 		if pPath, ok := p["path"].(string); ok && pPath != "" {
-			content := readPatchContent(pPath, overlayDir, sourceRoot)
-			if stringContainsContainerMod(content) {
+			if patchFileChangesContainers(pPath, overlayDir, sourceRoot) {
 				return true
 			}
 		}
@@ -431,6 +446,9 @@ func replacementOverwrites(replacements []interface{}, targetKind, targetName, f
 				continue
 			}
 			fieldPaths, _ := target["fieldPaths"].([]interface{})
+			if len(fieldPaths) == 0 {
+				fieldPaths = []interface{}{"metadata.name"} // the default of Kustomize
+			}
 			for _, rawPath := range fieldPaths {
 				if fieldPath, ok := rawPath.(string); ok && fieldPathCovers(fieldPath, fixParts) {
 					return true
