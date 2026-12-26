@@ -230,7 +230,7 @@ func TestApplyKustomizeOverlay_LaterContainerPatchIsRefused(t *testing.T) {
 
 	_, errs := fixAppContainer(t, root, overlayDir)
 	require.Len(t, errs, 1)
-	assert.ErrorContains(t, errs[0], "origin manifest is unreadable")
+	assert.ErrorContains(t, errs[0], "after the remediation")
 
 	after, err := os.ReadFile(filepath.Join(overlayDir, "kustomization.yaml"))
 	require.NoError(t, err)
@@ -796,4 +796,138 @@ func TestLoadReplacements_UnreadableFile(t *testing.T) {
 	replacements, err := load("empty.yaml")
 	require.NoError(t, err)
 	assert.Empty(t, replacements)
+}
+
+// A scan of a Git repository can report the manifest a resource comes from. It
+// does not have the containers that the overlay's own patches add.
+func TestApplyKustomizeOverlay_KnownOriginWithoutThePatchedContainers(t *testing.T) {
+	for _, tt := range []struct{ name, patch, containersKey, container, path string }{
+		{
+			name:          "a patch adds an init container",
+			patch:         "    patch: |-\n      - op: add\n        path: /spec/template/spec/initContainers\n        value:\n          - name: init-auth\n            image: busybox\n",
+			containersKey: "initContainers",
+			container:     "init-auth",
+			path:          "spec.template.spec.initContainers[0].securityContext.readOnlyRootFilesystem",
+		},
+		{
+			name:          "a patch inserts a sidecar before the app",
+			patch:         insertSidecarFirst,
+			containersKey: "containers",
+			container:     "app",
+			path:          "spec.template.spec.containers[1].securityContext.readOnlyRootFilesystem",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, overlayDir := writeOverlay(t, "patches:\n  - target:\n      kind: Deployment\n      name: my-app\n"+tt.patch, nil)
+			for run := 1; run <= 2; run++ {
+				_, errs := fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", tt.path)
+				require.Empty(t, errs, "run %d", run)
+			}
+			for _, raw := range findContainersInObject(renderOverlay(t, overlayDir), tt.containersKey) {
+				c := raw.(map[string]interface{})
+				sc, _ := c["securityContext"].(map[string]interface{})
+				assert.Equal(t, c["name"] == tt.container, sc["readOnlyRootFilesystem"] == true, "container %s", c["name"])
+			}
+		})
+	}
+}
+
+// The app has the same index in the origin manifest and in the rendered
+// resource, but another one when the remediation runs.
+func TestApplyKustomizeOverlay_KnownOriginWithTemporaryContainerIsRefused(t *testing.T) {
+	root, overlayDir := writeOverlay(t, "patches:\n  - target:\n      kind: Deployment\n      name: my-app\n"+insertSidecarFirst+`patchesJson6902:
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: my-app
+    patch: |-
+      - op: remove
+        path: /spec/template/spec/containers/0
+`, nil)
+	requireRefused(t, overlayDir, func() (int, []error) {
+		return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+	})
+}
+
+const hardenApp = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-app
+spec:
+  template:
+    spec:
+      securityContext:
+        fsGroup: 2000
+      containers:
+        - name: app
+          securityContext:
+            capabilities:
+              drop: [ALL]
+`
+
+// writeHardenedOverlay writes a base without any security context, and
+// harden.yaml next to both kustomization files.
+func writeHardenedOverlay(t *testing.T, baseFields, overlayFields string) (root, overlayDir string) {
+	t.Helper()
+	root, overlayDir = writeOverlay(t, overlayFields, map[string]string{"harden.yaml": hardenApp})
+	for name, content := range map[string]string{
+		"deployment.yaml":    strings.Replace(overlayContainersBase, "          securityContext:\n            runAsUser: 1000\n", "", 1),
+		"harden.yaml":        hardenApp,
+		"kustomization.yaml": "resources:\n  - deployment.yaml\n" + baseFields,
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, "base", name), []byte(content), 0600))
+	}
+	return root, overlayDir
+}
+
+// A patch sets a security context that the origin manifest does not have. The
+// fix has to add its field to it and not replace it.
+func TestApplyKustomizeOverlay_KnownOriginKeepsPatchedSecurityContext(t *testing.T) {
+	for _, tt := range []struct{ name, baseFields, overlayFields string }{
+		{name: "patch in the base", baseFields: "patches:\n  - path: harden.yaml\n"},
+		{name: "patch in the overlay", overlayFields: "patches:\n  - path: harden.yaml\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, overlayDir := writeHardenedOverlay(t, tt.baseFields, tt.overlayFields)
+			for _, path := range []string{"spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", "spec.template.spec.securityContext.runAsNonRoot"} {
+				_, errs := fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", path)
+				require.Empty(t, errs, path)
+			}
+
+			rendered := renderOverlay(t, overlayDir)
+			assert.Equal(t, map[string]interface{}{
+				"capabilities":           map[string]interface{}{"drop": []interface{}{"ALL"}},
+				"readOnlyRootFilesystem": true,
+			}, overlayContainersByName(t, rendered)["app"]["securityContext"])
+			podSpec := rendered["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})
+			assert.Equal(t, map[string]interface{}{"fsGroup": 2000, "runAsNonRoot": true}, podSpec["securityContext"])
+		})
+	}
+}
+
+// With a later patch on the same resource, the rendered object does not show
+// if the security context is there when the remediation runs.
+func TestApplyKustomizeOverlay_KnownOriginWithLaterPatchKeepsSecurityContext(t *testing.T) {
+	for _, later := range []string{
+		"patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/replicas, value: 3}\n",
+		"transformers:\n  - |-\n    apiVersion: builtin\n    kind: PatchJson6902Transformer\n    metadata: {name: replicas}\n    target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    jsonOp: '[{\"op\": \"add\", \"path\": \"/spec/replicas\", \"value\": 3}]'\n",
+	} {
+		root, overlayDir := writeHardenedOverlay(t, "patches:\n  - path: harden.yaml\n", later)
+		requireRefused(t, overlayDir, func() (int, []error) {
+			return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+		})
+	}
+}
+
+// The same for a patch that was added behind the remediation of an earlier fix.
+func TestApplyKustomizeOverlay_KnownOriginWithPatchBehindRemediationKeepsSecurityContext(t *testing.T) {
+	root, overlayDir := writeHardenedOverlay(t, "patches:\n  - path: harden.yaml\n", "")
+	_, errs := fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", "spec.template.spec.securityContext.runAsNonRoot")
+	require.Empty(t, errs)
+	appendPatch(t, overlayDir, "  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/replicas, value: 3}\n")
+
+	requireRefused(t, overlayDir, func() (int, []error) {
+		return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+	})
 }

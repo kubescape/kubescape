@@ -566,17 +566,68 @@ func containersChangeAfterRemediation(meta kustomizationMeta, targetKind, target
 		hasSubsequentJson6902ContainerPatches(meta, targetKind, targetName, overlayDir, sourceRoot)
 }
 
-// remapContainerFixPath resolves the container index in fp against the origin object state
-// (as it exists when Kustomize patches run) rather than the rendered object state.
-// If preceding patches modify containers before the remediation point, the intermediate
-// patched state cannot be safely established from origin alone, and the layout is rejected.
-// If the container was injected by a subsequent overlay transformation (e.g. patchesJson6902),
-// the index is mapped back to the origin container position.
+// changesAfterRemediation reports whether anything in the overlay can change the resource
+// after the remediation, which is the last entry under patches. Transformers count, because
+// their configuration can hold any change.
+func changesAfterRemediation(meta kustomizationMeta, targetKind, targetName, selfPatchName string) bool {
+	if len(meta.Transformers) > 0 {
+		return true
+	}
+	for _, raw := range append(slices.Clone(patchesAfterSelf(meta, selfPatchName).Patches), meta.PatchesJson6902...) {
+		p, _ := raw.(map[string]interface{})
+		target, _ := p["target"].(map[string]interface{})
+		if target == nil || patchTargetsResource(target, targetKind, targetName) {
+			return true
+		}
+	}
+	return false
+}
+
+// createsRenderedParent reports whether a fix would create a parent field that the origin
+// manifest does not have but the rendered resource does. An add operation for it would
+// replace everything the field already holds.
+func createsRenderedParent(renderedObj, originObj map[string]interface{}, renderedPath, originPath string) bool {
+	renderedParts, err := parseYAMLPath(renderedPath)
+	if err != nil {
+		return false
+	}
+	originParts, err := parseYAMLPath(originPath)
+	if err != nil {
+		return false
+	}
+	var rendered, origin interface{} = renderedObj, originObj
+	for i := 0; i < len(renderedParts)-1 && i < len(originParts)-1; i++ {
+		rendered, origin = childAt(rendered, renderedParts[i]), childAt(origin, originParts[i])
+		if origin == nil {
+			return rendered != nil
+		}
+	}
+	return false
+}
+
+func childAt(parent interface{}, part yamlPathPart) interface{} {
+	switch v := parent.(type) {
+	case map[string]interface{}:
+		if !part.sequence {
+			return v[part.key]
+		}
+	case []interface{}:
+		if part.sequence && part.index >= 0 && part.index < len(v) {
+			return v[part.index]
+		}
+	}
+	return nil
+}
+
+// remapContainerFixPath checks that the container index in fp, which is the one of the
+// rendered object, is also right when the remediation runs.
 //
-// Without an origin object, which is the usual case because a directory scan reports the
-// overlay directory as the source, the rendered index is used as it is. The remediation is
-// registered as the last entry under patches, so it already sees the result of the overlay's
-// own patches. Only a container change that runs after it can make that index wrong.
+// The remediation is registered as the last entry under patches, so it sees the result of
+// the overlay's own patches. Without an origin object, the rendered index is used as it is.
+// Only a container change that runs after the remediation can make it wrong.
+//
+// With an origin object, its containers are the ones the remediation sees. An index
+// that was shifted by a later change (e.g. patchesJson6902) is mapped back to them.
 func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp armotypes.FixPath, meta kustomizationMeta, selfPatchName, overlayDir string, sourceRoot *os.Root) (armotypes.FixPath, error) {
 	parts, err := parseYAMLPath(fp.Path)
 	if err != nil || len(parts) < 2 {
@@ -600,6 +651,15 @@ func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp arm
 				return fp, nil
 			}
 
+			targetKind := ""
+			targetName := ""
+			if renderedObj != nil {
+				targetKind, _ = renderedObj["kind"].(string)
+				if metaMap, ok := renderedObj["metadata"].(map[string]interface{}); ok {
+					targetName, _ = metaMap["name"].(string)
+				}
+			}
+
 			if originObj != nil {
 				originContainers := findContainersInObject(originObj, pKey.key)
 				originIdx := -1
@@ -615,17 +675,6 @@ func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp arm
 					return fp, fmt.Errorf("unsupported: cannot resolve container index for container %q at Kustomize patches stage: container not present in origin manifest", cName)
 				}
 				if originIdx != pSeq.index {
-					targetKind := ""
-					targetName := ""
-					if renderedObj != nil {
-						targetKind, _ = renderedObj["kind"].(string)
-						if metaMap, ok := renderedObj["metadata"].(map[string]interface{}); ok {
-							targetName, _ = metaMap["name"].(string)
-						}
-					}
-					if hasPrecedingContainerPatches(meta, targetKind, targetName, selfPatchName, overlayDir, sourceRoot) {
-						return fp, fmt.Errorf("unsupported: cannot resolve container index for container %q in %s/%s: preceding patches modify resource container layout before remediation", cName, targetKind, targetName)
-					}
 					if !hasSubsequentJson6902ContainerPatches(meta, targetKind, targetName, overlayDir, sourceRoot) {
 						return fp, fmt.Errorf("unsupported: cannot resolve container index for container %q in %s/%s: container index shifted by unknown transformation", cName, targetKind, targetName)
 					}
@@ -633,16 +682,8 @@ func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp arm
 					fp.Path = formatYAMLPath(parts)
 				}
 			} else {
-				targetKind := ""
-				targetName := ""
-				if renderedObj != nil {
-					targetKind, _ = renderedObj["kind"].(string)
-					if metaMap, ok := renderedObj["metadata"].(map[string]interface{}); ok {
-						targetName, _ = metaMap["name"].(string)
-					}
-				}
 				if containersChangeAfterRemediation(meta, targetKind, targetName, selfPatchName, overlayDir, sourceRoot) {
-					return fp, fmt.Errorf("unsupported: cannot resolve container index for container %q in %s/%s: origin manifest is unreadable and the overlay modifies containers after the remediation", cName, targetKind, targetName)
+					return fp, fmt.Errorf("unsupported: cannot resolve container index for container %q in %s/%s: the origin manifest does not show it and the overlay modifies containers after the remediation", cName, targetKind, targetName)
 				}
 			}
 			break
@@ -674,12 +715,6 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 
 	workingObj := deepCopyMap(fix.Resource.GetObject())
 
-	originObj, _ := tryResolveOriginObject(fix, meta, sourceRoot)
-	targetExecutionObj := workingObj
-	if originObj != nil {
-		targetExecutionObj = deepCopyMap(originObj)
-	}
-
 	exprKeys := make([]string, 0, len(fix.YamlExpressions))
 	for k := range fix.YamlExpressions {
 		exprKeys = append(exprKeys, k)
@@ -693,6 +728,23 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 	selfPatchName := overlayPatchFileName(fix.Resource)
 	if target, err := resolveTargetIdentity(overlayDir, meta, fix, sourceRoot); err == nil {
 		selfPatchName = overlayPatchFileName(fix.Resource, target)
+	}
+
+	selectKind := selectableKind(meta, fix.Resource.GetKind(), overlayDir, sourceRoot)
+	selectName := selectableName(meta, fix.Resource.GetKind(), fix.Resource.GetName(), overlayDir, sourceRoot)
+
+	// The remediation runs after the base and the overlay's own patches, so it
+	// sees the rendered resource unless something changes the resource later. The
+	// origin manifest shows none of those patches.
+	originObj, _ := tryResolveOriginObject(fix, meta, sourceRoot)
+	if originObj != nil &&
+		(!changesAfterRemediation(meta, selectKind, selectName, selfPatchName) ||
+			hasPrecedingContainerPatches(meta, selectKind, selectName, selfPatchName, overlayDir, sourceRoot)) {
+		originObj = nil
+	}
+	targetExecutionObj := workingObj
+	if originObj != nil {
+		targetExecutionObj = deepCopyMap(originObj)
 	}
 
 	replacements, err := loadReplacements(meta, overlayDir, sourceRoot)
@@ -730,6 +782,9 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		remapped, err := remapContainerFixPath(workingObj, originObj, efp, meta, selfPatchName, overlayDir, sourceRoot)
 		if err != nil {
 			return nil, err
+		}
+		if originObj != nil && createsRenderedParent(workingObj, originObj, efp.Path, remapped.Path) {
+			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the origin manifest does not have the parent field, and the overlay modifies the resource after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
 		concreteFixPaths = append(concreteFixPaths, remapped)
 	}
@@ -1104,6 +1159,7 @@ type kustomizationMeta struct {
 	PatchesStrategicMerge []interface{} `yaml:"patchesStrategicMerge"`
 	PatchesJson6902       []interface{} `yaml:"patchesJson6902"`
 	Replacements          []interface{} `yaml:"replacements"`
+	Transformers          []interface{} `yaml:"transformers"`
 }
 
 // tryResolveOriginObject attempts to find and decode the origin resource object on disk
