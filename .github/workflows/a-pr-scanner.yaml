@@ -138,7 +138,7 @@ jobs:
         timeout-minutes: 5
 
       - name: Test Windows path containment
-        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction)|IsPathContainedJunctions|IsPathContained_DriveRootedPath|ExtendedLengthPath)$'
+        run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction|_DriveRootedAndDriveRelative)|ResolveBaseDir_DriveRelative|LinkTargetPath_DriveRelative|IsPathContainedJunctions|IsPathContained_DriveRootedPath|ExtendedLengthPath)$'
 
       - name: Test Windows report path separators
         run: go test -v -count=1 ./core/pkg/resultshandling/printer/v2 -run '^(Test(SARIF|GitHubActions|GitLabSAST)Printer_RelativePathUsesForwardSlashes|Test(JSON|YAML|FinalizeResults)(Printer)?_SourceRelativePathUsesForwardSlashes|Test(JUnit|CSV)Printer_SourcePathUsesForwardSlashes|TestPrometheusPrinter_PathLabelUsesForwardSlashes|TestPrettyPrinter_ResourceTableSourceUsesForwardSlashes|TestResourceTable_KustomizeRemovedFieldByOverlayOmitsLine|TestReportRelativePath)$'
