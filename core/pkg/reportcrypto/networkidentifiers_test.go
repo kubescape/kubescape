@@ -485,3 +485,19 @@ func TestDecryptNetworkIdentifiers(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to rewrite clusterIP")
 	})
 }
+
+func TestRewriteHost_LocalEndpointsAreKept(t *testing.T) {
+	tagRewrite := func(prefix, value string) (string, error) {
+		return prefix + ":" + value, nil
+	}
+
+	for _, endpoint := range []string{"127.0.0.1:3260", "[::1]:3260", "localhost:3260"} {
+		obj := map[string]any{"targetPortal": endpoint}
+		require.NoError(t, rewriteHost(obj, "targetPortal", tagRewrite))
+		assert.Equal(t, endpoint, obj["targetPortal"])
+	}
+
+	obj := map[string]any{"targetPortal": "10.0.0.5:3260"}
+	require.NoError(t, rewriteHost(obj, "targetPortal", tagRewrite))
+	assert.Equal(t, addressPrefix+":10.0.0.5:3260", obj["targetPortal"])
+}

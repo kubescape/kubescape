@@ -2,6 +2,7 @@ package reportcrypto
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -197,6 +198,10 @@ func rewriteVolumeHosts(volume map[string]any, rewrite IdentifierFunc) error {
 // without a port.
 func rewriteHost(obj map[string]any, field string, rewrite IdentifierFunc) error {
 	value, _ := obj[field].(string)
+	// An endpoint such as 127.0.0.1:3260 names no machine either.
+	if host, _, err := net.SplitHostPort(value); err == nil && isNonIdentifying(host) {
+		return nil
+	}
 	prefix := hostnamePrefix
 	if _, err := netip.ParseAddr(value); err == nil {
 		prefix = addressPrefix
