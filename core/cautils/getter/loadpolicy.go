@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -456,13 +457,56 @@ func (lp *LoadPolicy) GetExceptions(_ context.Context, _ /* clusterName */ strin
 		return nil, err
 	}
 
-	exception := make([]armotypes.PostureExceptionPolicy, 0, 300)
-	err = unmarshalPolicy(buf, &exception)
-	if err == nil {
-		lp.recordConsumedFile(filePath, buf)
+	exception, err := ParseExceptions(buf)
+	if err != nil {
+		return nil, err
+	}
+	lp.recordConsumedFile(filePath, buf)
+
+	return exception, nil
+}
+
+// ParseExceptions decodes an exceptions file and leaves out, with a warning,
+// the entries that would apply more widely than written. A misspelled key is
+// otherwise ignored, and an exception missing "resources", "posturePolicies" or
+// a constraint covers everything on that side.
+func ParseExceptions(buf []byte) ([]armotypes.PostureExceptionPolicy, error) {
+	var entries []stdjson.RawMessage
+	if err := unmarshalPolicy(buf, &entries); err != nil {
+		return nil, err
 	}
 
-	return exception, err
+	kept := make([]armotypes.PostureExceptionPolicy, 0, len(entries))
+	for i, entry := range entries {
+		var exception armotypes.PostureExceptionPolicy
+		if err := json.Unmarshal(entry, &exception); err != nil {
+			return nil, err
+		}
+		if err := checkException(entry); err != nil {
+			logger.L().Warning("ignoring invalid exception",
+				helpers.Int("index", i), helpers.String("name", exception.Name), helpers.Error(err))
+			continue
+		}
+		kept = append(kept, exception)
+	}
+	return kept, nil
+}
+
+// checkException rejects an entry with an unknown field at any depth, or with
+// nothing that limits what it applies to.
+func checkException(entry []byte) error {
+	var exception armotypes.PostureExceptionPolicy
+	decoder := stdjson.NewDecoder(bytes.NewReader(entry))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&exception); err != nil {
+		return err
+	}
+	selector := exception.ObjectSelector
+	if len(exception.Resources) == 0 && len(exception.PosturePolicies) == 0 &&
+		(selector == nil || len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0) {
+		return errors.New("no resources, posturePolicies or objectSelector")
+	}
+	return nil
 }
 
 // GetControlsInputs retrieves the map of control configs.

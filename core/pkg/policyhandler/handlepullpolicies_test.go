@@ -628,7 +628,7 @@ func TestPolicyCacheKeysBySource(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 		return path
 	}
-	exceptionsFile := writeFile("exceptions.json", `[{"name":"from-file"}]`)
+	exceptionsFile := writeFile("exceptions.json", `[{"name":"from-file","posturePolicies":[{"controlID":"C-0001"}]}]`)
 	inputsFile := writeFile("controls-inputs.json", `{"from-file":["value"]}`)
 	missing := filepath.Join(dir, "missing.json")
 
@@ -702,9 +702,9 @@ func TestPolicyCacheKeysBySource(t *testing.T) {
 	t.Run("same contents at different paths", func(t *testing.T) {
 		handler := NewRequestScopedPolicyHandler("test-cluster")
 		defer handler.Close()
-		first := getter.NewLoadPolicy([]string{writeFile("body-1.json", `[{"name":"same-body"}]`)})
-		second := getter.NewLoadPolicy([]string{writeFile("body-2.json", `[{"name":"same-body"}]`)})
-		different := getter.NewLoadPolicy([]string{writeFile("body-3.json", `[{"name":"other-body"}]`)})
+		first := getter.NewLoadPolicy([]string{writeFile("body-1.json", `[{"name":"same-body","posturePolicies":[{"controlID":"C-0001"}]}]`)})
+		second := getter.NewLoadPolicy([]string{writeFile("body-2.json", `[{"name":"same-body","posturePolicies":[{"controlID":"C-0001"}]}]`)})
+		different := getter.NewLoadPolicy([]string{writeFile("body-3.json", `[{"name":"other-body","posturePolicies":[{"controlID":"C-0001"}]}]`)})
 
 		_, err := handler.getExceptions(context.Background(), nil, &cautils.Getters{ExceptionsGetter: first})
 		require.NoError(t, err)
@@ -743,8 +743,8 @@ func TestPolicyCacheKeysBySource(t *testing.T) {
 	t.Run("file changed between hashing and loading", func(t *testing.T) {
 		handler := NewRequestScopedPolicyHandler("test-cluster")
 		defer handler.Close()
-		path := writeFile("flipping.json", `[{"name":"a"}]`)
-		other := writeFile("other.json", `[{"name":"other"}]`)
+		path := writeFile("flipping.json", `[{"name":"a","posturePolicies":[{"controlID":"C-0001"}]}]`)
+		other := writeFile("other.json", `[{"name":"other","posturePolicies":[{"controlID":"C-0001"}]}]`)
 		getExceptions := func(g getter.IExceptionsGetter) []armotypes.PostureExceptionPolicy {
 			exceptions, err := handler.getExceptions(context.Background(), nil, &cautils.Getters{ExceptionsGetter: g})
 			require.NoError(t, err)
@@ -755,12 +755,12 @@ func TestPolicyCacheKeysBySource(t *testing.T) {
 		// An entry for another file makes the next scan hash its own file (A).
 		getExceptions(getter.NewLoadPolicy([]string{other}))
 		// The file then holds B while it is loaded, and A again afterwards.
-		flipping := &rewritingLoadPolicy{LoadPolicy: getter.NewLoadPolicy([]string{path}), path: path, during: `[{"name":"b"}]`, after: `[{"name":"a"}]`}
+		flipping := &rewritingLoadPolicy{LoadPolicy: getter.NewLoadPolicy([]string{path}), path: path, during: `[{"name":"b","posturePolicies":[{"controlID":"C-0001"}]}]`, after: `[{"name":"a","posturePolicies":[{"controlID":"C-0001"}]}]`}
 		assert.Equal(t, "b", getExceptions(flipping)[0].Name)
 
 		// B was cached as B: a scan of B is served from the cache, and a scan
 		// of A is not served B.
-		withB := getter.NewLoadPolicy([]string{writeFile("holds-b.json", `[{"name":"b"}]`)})
+		withB := getter.NewLoadPolicy([]string{writeFile("holds-b.json", `[{"name":"b","posturePolicies":[{"controlID":"C-0001"}]}]`)})
 		assert.Equal(t, "b", getExceptions(withB)[0].Name)
 		_, _, read := withB.ConsumedFileDigest()
 		assert.False(t, read, "a scan of B should be served what was cached for B")
@@ -892,8 +892,8 @@ func TestPolicyCacheProvenanceNamesTheCurrentFile(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 		return path
 	}
-	exceptionsA := write("exceptions-a.json", `[{"name":"shared"}]`)
-	exceptionsB := write("exceptions-b.json", `[{"name":"shared"}]`)
+	exceptionsA := write("exceptions-a.json", `[{"name":"shared","posturePolicies":[{"controlID":"C-0001"}]}]`)
+	exceptionsB := write("exceptions-b.json", `[{"name":"shared","posturePolicies":[{"controlID":"C-0001"}]}]`)
 	inputsA := write("controls-inputs-a.json", `{"k":["shared"]}`)
 	inputsB := write("controls-inputs-b.json", `{"k":["shared"]}`)
 	newScanInfo := func() *cautils.ScanInfo {

@@ -582,7 +582,10 @@ func prepareExceptionsDocument(origText string, encoding exceptionsEncoding, has
 			if err != nil {
 				return nil, err
 			}
-			doc.policies = parsed
+			// Coverage counts only what a scan would apply.
+			if doc.policies, err = getter.ParseExceptions([]byte(trimmed)); err != nil {
+				return nil, fmt.Errorf("decode exception policies: %w", err)
+			}
 			doc.usedNames = make(map[string]struct{}, len(parsed))
 			for _, p := range parsed {
 				if p.Name != "" {
