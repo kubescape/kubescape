@@ -278,3 +278,73 @@ func TestAnonymizationPreservesEvidenceValuesWithTransformedIdentifiers(t *testi
 		})
 	}
 }
+
+// TestAnonymizationProtectsGenerateNameInAncestorPreservedEvidence verifies
+// that object-valued preserved evidence for ancestor paths (such as
+// spec.jobTemplate reported via ReviewPath or DeletePath) whose metadata holds
+// only generateName is dropped under both --hide and --encrypt, while payload
+// paths (such as ConfigMap/Secret data and container env values) remain intact.
+func TestAnonymizationProtectsGenerateNameInAncestorPreservedEvidence(t *testing.T) {
+	dek := make([]byte, 32)
+	for i := range dek {
+		dek[i] = byte(i + 1)
+	}
+	masterKey := []byte("01234567890123456789012345678901")
+
+	const (
+		jobTemplateJSON = `{"metadata":{"generateName":"secret-payroll-job-"},"spec":{"template":{"spec":{"containers":[{"name":"runner","image":"alpine:3.20"}]}}}}`
+		payloadJSON     = `{"metadata":{"generateName":"payload-only-value"}}`
+	)
+
+	for _, tc := range []struct {
+		name  string
+		apply func(*resultshandling.ResultsHandler) error
+	}{
+		{"hide (Apply)", Apply},
+		{"encrypt (ApplyEncrypted)", func(h *resultshandling.ResultsHandler) error {
+			return ApplyEncrypted(h, dek, masterKey)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session, podID, _ := evidencePathSession(t)
+			session.ShowSecrets = true
+			// Attach both ReviewPath and DeletePath pointing at spec.jobTemplate.
+			res := session.ResourcesResult[podID]
+			res.AssociatedControls = append(res.AssociatedControls, resourcesresults.ResourceAssociatedControl{
+				ControlID: "C-CUSTOM-GENNAME",
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+					Name: "ancestor-jobtemplate-rule",
+					Paths: []armotypes.PosturePaths{
+						{ReviewPath: "spec.jobTemplate"},
+						{DeletePath: "spec.jobTemplate"},
+					},
+				}},
+			})
+			session.ResourcesResult[podID] = res
+			session.PreservedEvidenceValues = map[string]map[string]string{
+				podID: {
+					"spec.jobTemplate":                jobTemplateJSON,
+					"data.config":                     payloadJSON,
+					"spec.containers[0].env[0].value": payloadJSON,
+				},
+			}
+
+			require.NoError(t, tc.apply(&resultshandling.ResultsHandler{ScanData: session}))
+
+			var newPodID string
+			for id := range session.ResourcesResult {
+				newPodID = id
+			}
+			require.NotEmpty(t, newPodID)
+			preserved := session.PreservedEvidenceValues[newPodID]
+			require.NotNil(t, preserved)
+
+			assert.NotContains(t, preserved, "spec.jobTemplate",
+				"ancestor evidence containing metadata.generateName must not remain plaintext under %s", tc.name)
+			assert.Equal(t, payloadJSON, preserved["data.config"],
+				"payload path exclusion for data.* must be retained")
+			assert.Equal(t, payloadJSON, preserved["spec.containers[0].env[0].value"],
+				"payload path exclusion for env[*].value must be retained")
+		})
+	}
+}
