@@ -173,6 +173,20 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	scanCtx, cancel := context.WithTimeout(ctx, scanInfo.ScanTimeout)
 	defer cancel()
 
+	// As in the CLI, only a scan of the live cluster reads the ControlInput
+	// resource. A resource that cannot be read does not stop the scan.
+	if client != nil && req.customGetters == nil {
+		inputs, err := clusterControlInputs(scanCtx, client.DynamicClient)
+		switch {
+		case scanCtx.Err() != nil:
+			return nil, nil, fmt.Errorf("failed to read the control inputs for the %s scan: %w", req.label, scanCtx.Err())
+		case err != nil:
+			logger.L().Ctx(ctx).Warning("failed to read the ControlInput resource, using the control inputs of the policy source", helpers.Error(err))
+		case inputs != nil:
+			getters.ControlsInputsGetter = inputs
+		}
+	}
+
 	policyHandler := policyhandler.NewRequestScopedPolicyHandler("")
 	defer policyHandler.Close()
 	scanData, err := policyHandler.CollectPolicies(scanCtx, req.policyIdentifiers, scanInfo, &getters)

@@ -17,6 +17,7 @@ import (
 	"github.com/maruel/natural"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/client-go/dynamic"
 )
 
 const (
@@ -58,8 +59,37 @@ func (ksServer *KubescapeMcpserver) ListFrameworks(ctx context.Context, search s
 	return json.Marshal(sorted)
 }
 
+// controlInputs serves control inputs that have already been read.
+type controlInputs map[string][]string
+
+func (c controlInputs) GetControlsInputs(context.Context, string) (map[string][]string, error) {
+	return c, nil
+}
+
+// clusterControlInputs reads the control inputs from the ControlInput resource
+// of the cluster. It returns nil when there is no such resource; the inputs
+// then come from the policy source.
+//
+// Listing the inputs and scanning the live cluster both use it, so that they
+// read the same source.
+func clusterControlInputs(ctx context.Context, dynClient dynamic.Interface) (controlInputs, error) {
+	if dynClient == nil {
+		return nil, nil
+	}
+	resource, err := getter.NewCRDControlInputsWithClient(dynClient)
+	if err != nil {
+		return nil, err
+	}
+	inputs, err := resource.GetControlsInputs(ctx, "")
+	if isMissingCRDErr(err) {
+		return nil, nil
+	}
+	return inputs, err
+}
+
 // ListControlsConfig lists configurable control parameters, their resolved
-// values, descriptions, and the security controls that consume them.
+// values, descriptions, and the security controls that consume them. The values
+// come from the source that scans of the live cluster use.
 // A source that sets no input at all is listed with the bundled defaults,
 // because a scan that reads this source falls back to them.
 // Optional controlID filters to entries affecting a specific control;
@@ -72,17 +102,9 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 
 	var values map[string][]string
 	if dynClient, err := ksServer.getDynamicClient(); err == nil {
-		crdInputs, err := getter.NewCRDControlInputsWithClient(dynClient)
+		values, err = clusterControlInputs(ctx, dynClient)
 		if err != nil {
 			return nil, err
-		}
-		crdValues, err := crdInputs.GetControlsInputs(ctx, "")
-		if err != nil {
-			if !isMissingCRDErr(err) {
-				return nil, err
-			}
-		} else {
-			values = crdValues
 		}
 	}
 	if values == nil {
