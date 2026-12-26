@@ -713,7 +713,8 @@ func isContainerEnvValue(segments []pathSegment) bool {
 // path string so the output is never degraded or a security risk.
 func enrichedPathsForField(control *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, getPath func(armotypes.PosturePaths) string) []string {
 	var paths []string
-	obj := normalizeForPathExtraction(resource.GetObject())
+	var obj map[string]any
+	var normalized bool
 	kind := resource.GetKind()
 	for j := range control.ResourceAssociatedRules {
 		for k := range control.ResourceAssociatedRules[j].Paths {
@@ -722,6 +723,10 @@ func enrichedPathsForField(control *resourcesresults.ResourceAssociatedControl, 
 				continue
 			}
 			if !isSensitivePath(kind, p) {
+				if !normalized {
+					obj = normalizeForPathExtraction(resource.GetObject())
+					normalized = true
+				}
 				if val, ok := extractValue(kind, obj, p); ok {
 					paths = append(paths, p+" (current: "+val+")")
 					continue
@@ -905,13 +910,18 @@ func reviewPathsForEvidence(control *resourcesresults.ResourceAssociatedControl,
 
 func enrichedPathsForFieldWithShowSecrets(control *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, getPath func(armotypes.PosturePaths) string, showSecrets bool, preserved map[string]string) []string {
 	var paths []string
-	obj := normalizeForPathExtraction(resource.GetObject())
+	var obj map[string]any
+	var normalized bool
 	kind := resource.GetKind()
 	for j := range control.ResourceAssociatedRules {
 		for k := range control.ResourceAssociatedRules[j].Paths {
 			p := getPath(control.ResourceAssociatedRules[j].Paths[k])
 			if p == "" {
 				continue
+			}
+			if !normalized {
+				obj = normalizeForPathExtraction(resource.GetObject())
+				normalized = true
 			}
 			paths = append(paths, p+currentValueSuffix(kind, obj, p, showSecrets, preserved))
 		}

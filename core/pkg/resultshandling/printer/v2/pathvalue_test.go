@@ -895,3 +895,121 @@ func TestFailedPathValuesRedactsSensitiveDescendants(t *testing.T) {
 		assert.Equal(t, `{"automountServiceAccountToken":true,"hostPID":true}`, got[0].Value)
 	})
 }
+
+func TestAssistedRemediationPathsWithCurrentValuesFiltered_LazyNormalization(t *testing.T) {
+	t.Run("skips normalization when there are no ReviewPaths", func(t *testing.T) {
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0041",
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name: "test-rule",
+				Paths: []armotypes.PosturePaths{
+					{
+						FixPath:    armotypes.FixPath{Path: "spec.template.spec.hostNetwork", Value: "false"},
+						DeletePath: "spec.template.spec.hostPID",
+					},
+				},
+			}},
+		}
+
+		for _, showSecrets := range []bool{false, true} {
+			counted := &countingWorkload{IMetadata: deleteValuesDeployment()}
+			got := AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, counted, showSecrets)
+			assert.Equal(t, 0, counted.getObjectCalls, "showSecrets=%v", showSecrets)
+			assert.Equal(t, []string{
+				"spec.template.spec.hostNetwork=false",
+				"spec.template.spec.hostPID",
+			}, got)
+		}
+	})
+
+	t.Run("normalizes once across multiple ReviewPaths", func(t *testing.T) {
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0041",
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name: "test-rule",
+				Paths: []armotypes.PosturePaths{
+					{ReviewPath: "spec.template.spec.hostNetwork"},
+					{ReviewPath: "spec.template.spec.containers[0].image"},
+					{ReviewPath: "spec.template.spec.nonExistent"},
+				},
+			}},
+		}
+
+		counted := &countingWorkload{IMetadata: deleteValuesDeployment()}
+		got := AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, counted, false)
+		assert.Equal(t, 1, counted.getObjectCalls)
+		assert.Equal(t, []string{
+			"spec.template.spec.hostNetwork (current: true)",
+			"spec.template.spec.containers[0].image (current: nginx:1)",
+			"spec.template.spec.nonExistent",
+		}, got)
+	})
+
+	t.Run("preserves showSecrets and preserved values", func(t *testing.T) {
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0012",
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name: "test-rule",
+				Paths: []armotypes.PosturePaths{
+					{ReviewPath: "spec.template.spec.hostNetwork"},
+					{ReviewPath: "spec.template.spec.containers[0].env[0].value"},
+				},
+			}},
+		}
+		preserved := map[string]string{
+			"spec.template.spec.containers[0].env[0].value": "secret-val",
+		}
+
+		counted := &countingWorkload{IMetadata: deleteValuesDeployment()}
+		got := AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, counted, true, preserved)
+		assert.Equal(t, 1, counted.getObjectCalls)
+		assert.Equal(t, []string{
+			"spec.template.spec.hostNetwork (current: true)",
+			"spec.template.spec.containers[0].env[0].value (current: secret-val)",
+		}, got)
+	})
+
+	t.Run("enrichedPathsForField skips normalization when there are no non-sensitive ReviewPaths", func(t *testing.T) {
+		ctrlNoReview := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0041",
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:  "test-rule",
+				Paths: []armotypes.PosturePaths{{DeletePath: "spec.template.spec.hostPID"}},
+			}},
+		}
+		counted := &countingWorkload{IMetadata: deleteValuesDeployment()}
+		assert.Nil(t, reviewPathsWithCurrentValues(ctrlNoReview, counted))
+		assert.Equal(t, 0, counted.getObjectCalls)
+
+		ctrlSensitive := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0012",
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:  "test-rule",
+				Paths: []armotypes.PosturePaths{{ReviewPath: "spec.template.spec.containers[0].env[0].value"}},
+			}},
+		}
+		countedSensitive := &countingWorkload{IMetadata: deleteValuesDeployment()}
+		assert.Equal(t, []string{"spec.template.spec.containers[0].env[0].value"}, reviewPathsWithCurrentValues(ctrlSensitive, countedSensitive))
+		assert.Equal(t, 0, countedSensitive.getObjectCalls)
+	})
+}
+
+func BenchmarkAssistedRemediationPathsFiltered_NoReviewPaths(b *testing.B) {
+	resource := deleteValuesDeployment()
+	ctrl := &resourcesresults.ResourceAssociatedControl{
+		ControlID: "C-0041",
+		ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+			Name: "test-rule",
+			Paths: []armotypes.PosturePaths{
+				{
+					FixPath:    armotypes.FixPath{Path: "spec.template.spec.hostNetwork", Value: "false"},
+					DeletePath: "spec.template.spec.hostPID",
+				},
+			},
+		}},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, resource, false)
+	}
+}
