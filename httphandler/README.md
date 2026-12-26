@@ -518,6 +518,8 @@ Expose Kubescape metrics for Prometheus scraping.
 
 `GET /v1/metrics` stays unauthenticated and runs one scan at a time: a scrape that arrives while another metrics scan is running receives `429 Too Many Requests` with `Retry-After: 1`. A scrape caught by a server shutdown receives `503 Service Unavailable` with the same header. Metrics scans are admitted through their own one-slot lane and never occupy the `POST /v1/scan` queue (`KS_SCAN_QUEUE_CAPACITY`), so scrapes cannot cause `429` for authorized scans. Scans from both lanes still run one at a time.
 
+When passing the `frameworks` query parameter (for example `/v1/metrics?frameworks=nsa,mitre`), `all` (in any case) is reserved as the scan-all keyword—matching the CLI and `POST /v1/scan`—and cannot select a literal custom framework named `all`. If a deployment previously relied on a cached custom framework file named `all.json`, rename the framework and its cached file (for example `custom-all.json` with `"name": "custom-all"`) and scrape `/v1/metrics?frameworks=custom-all` instead.
+
 📖 **[Prometheus Integration Guide →](examples/prometheus/README.md)**
 
 ---

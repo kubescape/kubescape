@@ -926,13 +926,24 @@ func TestCachedFrameworksPaths(t *testing.T) {
 
 	workloadscan, err := getter.PolicyCachePath("workloadscan")
 	require.NoError(t, err)
+	customAll, err := getter.PolicyCachePath("custom-all")
+	require.NoError(t, err)
+	allCachePath, err := getter.PolicyCachePath("all")
+	require.NoError(t, err)
+
+	// Scan-all requests (such as GET /v1/metrics?frameworks=all) pass no
+	// literal "all" policy identifier, so cache fallback evaluates only the
+	// native frameworks rather than an implicit all.json file.
+	assert.NotContains(t, cachedFrameworksPaths(nil), allCachePath)
+
 	got := cachedFrameworksPaths([]cautils.PolicyIdentifier{
 		{Identifier: "workloadscan", Kind: apisv1.KindFramework},
+		{Identifier: "custom-all", Kind: apisv1.KindFramework},
 		{Identifier: "NSA", Kind: apisv1.KindFramework}, // native, already listed
 		{Identifier: "C-0001", Kind: apisv1.KindControl},
 		{Identifier: "../x", Kind: apisv1.KindFramework}, // not a valid cache name
 	})
-	assert.Equal(t, append(native, workloadscan), got)
+	assert.Equal(t, append(native, workloadscan, customAll), got)
 }
 
 // getDownloadReleasedPolicy should always have a non-nil result
