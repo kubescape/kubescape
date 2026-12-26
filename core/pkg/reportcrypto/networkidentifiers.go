@@ -160,8 +160,11 @@ func rewriteServiceNetwork(spec map[string]any, rewrite IdentifierFunc) error {
 }
 
 func rewriteIngressNetwork(spec map[string]any, rewrite IdentifierFunc) error {
-	if err := rewriteBackendName(spec["defaultBackend"], rewrite); err != nil {
-		return err
+	// spec.backend is the v1beta1 name of spec.defaultBackend.
+	for _, field := range []string{"defaultBackend", "backend"} {
+		if err := rewriteBackendName(spec[field], rewrite); err != nil {
+			return err
+		}
 	}
 	if err := forEachObject(spec["rules"], func(rule map[string]any) error {
 		http, _ := rule["http"].(map[string]any)
@@ -184,6 +187,9 @@ func rewriteIngressNetwork(spec map[string]any, rewrite IdentifierFunc) error {
 
 func rewriteBackendName(backend any, rewrite IdentifierFunc) error {
 	object, _ := backend.(map[string]any)
+	if err := rewriteName(object, "serviceName", rewrite); err != nil {
+		return err
+	}
 	service, _ := object["service"].(map[string]any)
 	return rewriteName(service, "name", rewrite)
 }

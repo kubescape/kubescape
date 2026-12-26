@@ -485,3 +485,25 @@ func TestDecryptNetworkIdentifiers(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to rewrite clusterIP")
 	})
 }
+
+func TestRewriteNetworkIdentifiers_LegacyIngressBackends(t *testing.T) {
+	tagRewrite := func(prefix, value string) (string, error) {
+		return prefix + ":" + value, nil
+	}
+
+	defaultBackend := map[string]any{"serviceName": "fallback"}
+	backend := map[string]any{"serviceName": "billing"}
+	ing := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "networking.k8s.io/v1beta1",
+		"kind":       "Ingress",
+		"spec": map[string]any{
+			"backend": defaultBackend,
+			"rules":   []any{map[string]any{"http": map[string]any{"paths": []any{map[string]any{"backend": backend}}}}},
+		},
+	})
+
+	require.NoError(t, RewriteNetworkIdentifiers(ing, tagRewrite))
+
+	assert.Equal(t, nodeNamePrefix+":fallback", defaultBackend["serviceName"])
+	assert.Equal(t, nodeNamePrefix+":billing", backend["serviceName"])
+}
