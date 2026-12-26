@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -292,11 +293,15 @@ func TestExpectedDestinationIsTheFileThatIsWritten(t *testing.T) {
 	for _, tt := range []struct {
 		name, link, target string
 		absolute           bool
+		withoutVolume      bool
 	}{
 		{name: "relative file link", link: filepath.Join("case", expectedFileName), target: up + jumpUp + expectedFileName},
 		{name: "relative file link to a subdirectory", link: filepath.Join("case", expectedFileName), target: up + jumpUp + "data" + string(filepath.Separator) + expectedFileName},
 		{name: "absolute file link", link: filepath.Join("case", expectedFileName), target: jumpUp + expectedFileName, absolute: true},
 		{name: "relative directory link", link: "linked", target: jumpUp + "data"},
+		{name: "file link without a volume", link: filepath.Join("case", expectedFileName), target: "data" + string(filepath.Separator) + expectedFileName, absolute: true, withoutVolume: true},
+		{name: "file link without a volume, through a link", link: filepath.Join("case", expectedFileName), target: jumpUp + expectedFileName, absolute: true, withoutVolume: true},
+		{name: "directory link without a volume", link: "linked", target: "data", absolute: true, withoutVolume: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -307,6 +312,10 @@ func TestExpectedDestinationIsTheFileThatIsWritten(t *testing.T) {
 			target := tt.target
 			if tt.absolute {
 				target = root + string(filepath.Separator) + target
+			}
+			if tt.withoutVolume {
+				// On Windows this is a path like \dir\file, on the drive of the link.
+				target = strings.TrimPrefix(target, filepath.VolumeName(target))
 			}
 			symlinkOrSkip(t, target, filepath.Join(root, tt.link))
 			c := Case{Name: "case", Dir: filepath.Join(root, tt.link)}

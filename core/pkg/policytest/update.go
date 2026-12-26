@@ -153,10 +153,15 @@ func resolvePath(path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if runtime.GOOS == "windows" && target != "" && !os.IsPathSeparator(target[0]) && filepath.VolumeName(target) == "" {
-			// Windows applies ".." in a relative target to the text of the path,
-			// before it follows any other link in it.
-			target = filepath.Join(resolved, target)
+		if runtime.GOOS == "windows" && target != "" && filepath.VolumeName(target) == "" {
+			// Windows applies ".." in a target without a volume to the text of the
+			// path, before it follows any other link in it.
+			if os.IsPathSeparator(target[0]) {
+				// The target starts at the root of the volume the link is on.
+				target = filepath.Clean(filepath.VolumeName(resolved) + target)
+			} else {
+				target = filepath.Join(resolved, target)
+			}
 		}
 		if filepath.IsAbs(target) {
 			volume = filepath.VolumeName(target)
