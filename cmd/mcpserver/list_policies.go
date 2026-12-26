@@ -60,6 +60,8 @@ func (ksServer *KubescapeMcpserver) ListFrameworks(ctx context.Context, search s
 
 // ListControlsConfig lists configurable control parameters, their resolved
 // values, descriptions, and the security controls that consume them.
+// A source that sets no input at all is listed with the bundled defaults,
+// because a scan that reads this source falls back to them.
 // Optional controlID filters to entries affecting a specific control;
 // optional search filters across name, title, description, or control IDs.
 func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, search, controlID string) ([]byte, error) {
@@ -92,8 +94,15 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 			values = v
 		}
 	}
-	if values == nil {
-		values = make(map[string][]string)
+	if len(values) == 0 {
+		// A scan that reads this source treats it as unavailable when it has no
+		// input at all, and evaluates the controls with the bundled defaults (see
+		// PolicyHandler.getControlInputs), so those are the values to list.
+		defaults, err := getter.DefaultControlInputs()
+		if err != nil {
+			return nil, fmt.Errorf("failed to load bundled default control inputs: %w", err)
+		}
+		values = defaults
 	}
 
 	frameworks, err := pg.GetFrameworks()

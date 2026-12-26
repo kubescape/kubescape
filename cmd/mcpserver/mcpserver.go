@@ -1719,7 +1719,7 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 	)
 	listControlsConfigTool := mcp.NewTool(
 		"list_controls_config",
-		mcp.WithDescription("List configurable control parameters, their resolved values, descriptions, and the security controls that consume them. Pass control_id to inspect parameters affecting a specific control, or search to filter by keyword."),
+		mcp.WithDescription("List configurable control parameters, their resolved values, descriptions, and the security controls that consume them. When the configuration source sets no input at all, the bundled defaults are listed, because a scan that reads this source falls back to them. Pass control_id to inspect parameters affecting a specific control, or search to filter by keyword."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("control_id",
