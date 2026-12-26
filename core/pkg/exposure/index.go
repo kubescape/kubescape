@@ -119,6 +119,11 @@ type Uncertainty struct {
 	// ReferenceGrant: a cross-namespace route backendRef names the Service and
 	// the grants that would decide it were not collected.
 	ReferenceGrant bool
+	// MirrorBackendGrant: a route mirrors requests to the Service from a
+	// backend in another namespace, and the grants that would decide whether
+	// the route may use that backend were not collected. The mirror
+	// reference itself is in the route's namespace and needs no grant.
+	MirrorBackendGrant bool
 	// Hostname: a route referencing the Service was left out because its own
 	// hostname, or its listener's, is not valid as written.
 	Hostname bool
@@ -130,9 +135,10 @@ func (u Uncertainty) Any() bool { return u != Uncertainty{} }
 // Merge adds the causes of other to u.
 func (u Uncertainty) Merge(other Uncertainty) Uncertainty {
 	return Uncertainty{
-		Unavailable:    u.Unavailable || other.Unavailable,
-		ReferenceGrant: u.ReferenceGrant || other.ReferenceGrant,
-		Hostname:       u.Hostname || other.Hostname,
+		Unavailable:        u.Unavailable || other.Unavailable,
+		ReferenceGrant:     u.ReferenceGrant || other.ReferenceGrant,
+		MirrorBackendGrant: u.MirrorBackendGrant || other.MirrorBackendGrant,
+		Hostname:           u.Hostname || other.Hostname,
 	}
 }
 
@@ -192,7 +198,8 @@ func (idx *Index) ServiceExposureWithCause(ref ServiceRef) (paths []ExposurePath
 			// app.${DOMAIN}, can still expose the Service once it is filled in.
 			if rejected {
 				why.Hostname = true
-				why.ReferenceGrant = why.ReferenceGrant || !confirmedReference && (!possibleReference || unresolvedParent)
+				why.ReferenceGrant = why.ReferenceGrant || !confirmedReference && !possibleReference
+				why.MirrorBackendGrant = why.MirrorBackendGrant || !confirmedReference && unresolvedParent
 			}
 			continue
 		}

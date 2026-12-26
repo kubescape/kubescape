@@ -295,6 +295,39 @@ func TestResolveLocationOfAWorkloadAfterADocumentWithout(t *testing.T) {
 	}
 }
 
+func TestResolveLocationWorkloadIndexBounds(t *testing.T) {
+	const mixed = "replicaCount: 1\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: a\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: b\n"
+	const extraDocument = "---\nmetadata:\n  name: values\n"
+
+	for _, tt := range []struct {
+		name    string
+		content string
+		index   int
+		wantErr string
+	}{
+		{"at workload count", mixed, 2, "workload index [2] out of range [2]"},
+		{"above workload count", mixed + extraDocument, 3, "workload index [3] out of range [2]"},
+		{"negative", mixed, -1, "workload index [-1] out of range [2]"},
+		{"very large", mixed, 1 << 30, "workload index [1073741824] out of range [2]"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			location, precise, err := newWorkloadResolverFor(t, tt.content).ResolveLocationWithPrecision("metadata.name", tt.index)
+			assert.EqualError(t, err, tt.wantErr)
+			assert.Zero(t, location)
+			assert.False(t, precise)
+		})
+	}
+
+	resolver := newWorkloadResolverFor(t, mixed)
+	first, err := resolver.ResolveLocation("metadata.name", 0)
+	require.NoError(t, err)
+	assert.Equal(t, 6, first.Line)
+
+	last, err := resolver.ResolveLocation("metadata.name", 1)
+	require.NoError(t, err)
+	assert.Equal(t, 11, last.Line)
+}
+
 // A file without workloads is still indexed by document, and a workload inside
 // a List has no document of its own to point into.
 func TestResolveLocationWithoutWorkloadsAndInAList(t *testing.T) {
@@ -344,9 +377,10 @@ func TestResolveLocationInAList(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			location, err := newWorkloadResolverFor(t, tt.content).ResolveLocation("spec.containers[0].securityContext.privileged", tt.workload)
+			location, precise, err := newWorkloadResolverFor(t, tt.content).ResolveLocationWithPrecision("spec.containers[0].securityContext.privileged", tt.workload)
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantLine, location.Line)
+			assert.True(t, precise)
 		})
 	}
 }

@@ -1,6 +1,7 @@
 package fixhandler
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
 	"math"
@@ -191,7 +192,16 @@ func isYAMLBoolean(s string) bool {
 	}
 }
 
+var encodedYAMLString = regexp.MustCompile(`^\("([A-Za-z0-9+/]*={0,2})" \| @base64d\)$`)
+
 func parseYAMLLiteral(s string) (*yaml.Node, error) {
+	if match := encodedYAMLString.FindStringSubmatch(s); match != nil {
+		value, err := base64.StdEncoding.DecodeString(match[1])
+		if err != nil {
+			return nil, fmt.Errorf("invalid encoded string literal: %w", err)
+		}
+		return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: string(value)}, nil
+	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		parts, err := splitYAMLPipeline(s)
 		if err != nil || len(parts) != 1 {

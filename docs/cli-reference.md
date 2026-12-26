@@ -55,7 +55,7 @@ from the report while its finding remains unresolved.
 | `--access-key <key>` | Kubescape SaaS access key | from cache |
 | `--cluster-name <name>` | Custom name for the cluster in reports. Not the same as `--kube-context` | - |
 | `--compliance-threshold <float>` | Fail if compliance score is below threshold. Applies to `scan framework`, `scan control`, `--view resource\|control`, and scans whose `--scan-contract` selects a policy — see [score thresholds](#score-thresholds). | `0` |
-| `--controls-config <path>` | Path to controls configuration file | - |
+| `--controls-config <path>` | Path to a local controls configuration file. Replaces the otherwise selected control input source instead of merging with it — see [control configuration](#control-configuration) | - |
 | `--controls-version <tag>` | Pin the [regolibrary](https://github.com/kubescape/regolibrary/releases) release tag used to download controls. Has no effect when `--account` is set, because the cloud backend is used instead | latest release |
 | `--custom-rules <path>` | Path to user-authored custom rules — see [custom rules](#custom-rules) | - |
 | `--include-controls <ids>` | Scan only these control IDs (comma-separated, case-insensitive); all other controls are skipped. A control's CIS section number is accepted where the control carries one | - |
@@ -125,10 +125,10 @@ from the report while its finding remains unresolved.
 | `--skip-db-update` | Do not update the vulnerability database before scanning images; uses the locally cached database. Fails if the local database is missing or unusable (run once without this flag to download it). | `false` |
 | `--max-db-age <duration>` | Maximum age of the vulnerability database before it is considered stale, e.g. `120h` or `168h`. Always warns; fails only with `--fail-on-stale-db`. `0` selects the default. An explicitly passed value, even `0`, wins over `KS_MAX_DB_AGE` | `120h` |
 | `--fail-on-stale-db` | Fail image scans when the vulnerability database is older than `--max-db-age` instead of only warning. When the database is updated, failing requires network access for the update check. An explicitly passed value, even `false`, wins over `KS_FAIL_ON_STALE_DB` | `false` |
-| `--submit` | Submit results to Kubescape SaaS | `false` |
+| `--submit` | Submit results to Kubescape SaaS. Posture scans only: `scan image` rejects it | `false` |
 | `--use-artifacts-from <path>` | Load artifacts from local directory (offline mode). The scan fails if the directory has no usable framework and `--use-from` does not name one. | - |
-| `--use-from <path>` | Load specific policy from path | - |
-| `--use-default` | Load the local policy object from the default path instead of downloading the latest | `false` |
+| `--use-from <path>` | Load specific policy from path. Posture scans only: `scan image` rejects it | - |
+| `--use-default` | Load the local policy object from the default path instead of downloading the latest. Posture scans only: `scan image` rejects it | `false` |
 | `--values <path>` | Helm values file or URL to use when scanning a chart. Repeat, or separate with commas, for more than one | - |
 | `-v, --verbose` | Display all resources, not just failed ones | `false` |
 | `-E, --show-evidence` | Show evidence paths with current field values for each failed control (`pretty-printer` only) | `false` |
@@ -847,7 +847,11 @@ Its control is reported as not evaluated, with the error as the reason, and
 the coverage score drops. To fail the run whenever any control could not be
 evaluated, pass `--fail-coverage-below 100`: the report is still written. This
 is stricter than failing on rule errors alone, since every penalty above and
-every timed-out control also take the score below 100.
+every timed-out control also take the score below 100. An applicable CEL
+validation that cannot run without Namespace data also keeps that control
+from counting as fully evaluated. Independent findings are still reported,
+and the JSON report lists the affected IDs in
+`scanCoverage.missingNamespaceControls`.
 
 ### Scan coverage reporting across output formats
 
@@ -859,6 +863,31 @@ Scan coverage gaps (skipped or unevaluated controls, missing GVR permissions, pa
 - **GitHub Actions (`--format github-actions`):** Emits workflow warnings for degraded scan coverage and annotates skipped controls with their failure or skip reasons.
 - **PDF (`--format pdf`):** Displays scan coverage metrics alongside the resource summary and appends a `Skipped controls` section detailing severity, control reference, control name, and skip reasons (omitted on 100% clean scans).
 - **CSV (`--format csv`):** Emits unevaluated and skipped controls as rows with status `skipped`, populating remediation with the diagnostic reason. With `--scan-images` and `--output`, image vulnerabilities go to a `<name>-vulnerabilities.csv` file next to the report.
+
+### SARIF finding identity
+
+For plain YAML and JSON manifests scanned from Git URLs,
+`kubescapeLogicalFindingFingerprint` includes the repository and ref even
+when scanned alone. Adding a second repository keeps the same key for an
+unchanged finding. A unique named workload can move within its file.
+Duplicate or unnamed workloads still depend on the document index.
+
+Earlier single-repository keys omitted the repository and ref. Consumers
+that store these keys should refresh their baseline once for those scans.
+For multi-repository scans, refresh keys for Azure DevOps default and
+branch URLs and explicit commit URLs. These now include the Azure project
+or the requested commit SHA.
+
+The location-based `kubescapeFindingFingerprint` still requires an exact
+field location. If Git expanded a short Windows path or resolved a symlink
+in the checkout path, older reports could include a location key for a
+file-level fallback. Those findings now carry only the logical key. Use
+that key for correlation and refresh the baseline for affected checkouts.
+
+SARIF can only distinguish findings that reach the report. If two inputs
+produce the same catalog ID (for example, the same manifest in two Azure
+projects with matching repository and branch names), scan them separately
+to retain both findings.
 
 ### PolicyReport namespaces
 
@@ -2199,10 +2228,44 @@ An input with no value is not an error — it is why a configurable control fall
 back to the default written into its rule. A value no control reads is usually a
 setting left behind by an older controls-config file.
 
+#### Control input source precedence
+
+When `--controls-config` is supplied, Kubescape reads control inputs
+from that local file instead of merging them with another source.
+
+Without an explicit file, air-gapped mode uses the local control
+inputs artifact. Otherwise, a configured account selects the Kubescape
+Cloud backend; eligible cluster scans try the in-cluster ControlInput
+CRD before falling back to the released configuration, with cache
+fallback where supported.
+
+Inputs omitted from the selected local file are not inherited from
+another source. Controls may therefore fall back to their rule defaults.
+
+A source without any input, such as a file that contains only `{}`, counts as
+unavailable. The scan then uses the defaults bundled with Kubescape and records
+the degradation, and `list controls-config` warns and shows those defaults.
+
+To preserve existing settings:
+
+1. Start with a copy of the complete input map from the source your
+   scan currently uses, or edit a copy of your existing local file.
+2. Add or update only the required input keys, retaining all unrelated
+   keys and their values. The file must remain a JSON object mapping
+   input names to arrays of strings.
+3. Inspect the selected values before scanning:
+
+   ```bash
+   kubescape list controls-config --controls-config ./controls-inputs.json --format json
+   ```
+
+The list command displays input metadata and values for inspection;
+its JSON output is not itself a controls configuration file.
+
 #### Image signature verification (C-0236)
 
 C-0236 reads its signature policy from these controls-config inputs. The file is
-a JSON object mapping each input name to an array of strings:
+a JSON object mapping each input name to an array of strings. The examples below show only C-0236 settings; merge the relevant keys into your existing input map manually to preserve other configured inputs:
 
 | Input | Values |
 |-------|--------|

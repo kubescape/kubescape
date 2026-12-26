@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -596,6 +597,48 @@ func sanitizeImageScanData(scan cautils.ImageScanData) cautils.ImageScanData {
 	return scan
 }
 
+// Grype combines the vulnerability and package name into a single rule
+// ID. Both can contain hyphens, so a prefix cannot identify a finding.
+func addImageVEXStatuses(runs []*sarif.Run, matches []models.Match, statuses map[string]cautils.VexStatus) {
+	ids := make(map[string]string, len(matches))
+	for _, m := range matches {
+		id := m.Vulnerability.ID
+		rule := id + "-" + m.Artifact.Name
+		if previous, ok := ids[rule]; ok && previous != id {
+			// Different vulnerabilities sharing one rule must retain their severity.
+			ids[rule] = ""
+			continue
+		}
+		ids[rule] = id
+	}
+	suppression := func(rule string) (cautils.VexStatus, bool) {
+		id := ids[rule]
+		status := statuses[id]
+		return status, id != "" && (status.Status == "not_affected" || status.Status == "fixed")
+	}
+	for _, run := range runs {
+		for _, result := range run.Results {
+			if result == nil || result.RuleID == nil {
+				continue
+			}
+			if status, ok := suppression(*result.RuleID); ok {
+				result.WithLevel("note")
+				if result.Message.Text != nil {
+					msg := fmt.Sprintf("%s\nVEX Status: %s. Justification: %s", *result.Message.Text, status.Status, status.Justification)
+					result.Message.Text = &msg
+				}
+			}
+		}
+		if run.Tool.Driver != nil {
+			for _, rule := range run.Tool.Driver.Rules {
+				if _, ok := suppression(rule.ID); ok && rule.Properties != nil {
+					rule.Properties["security-severity"] = "0.0"
+				}
+			}
+		}
+	}
+}
+
 // buildImageScanRuns constructs SARIF runs for the provided container image scan results,
 // applying image source metadata sanitization, VEX status enrichment, Kubescape driver
 // naming, and finding fingerprints. When isCombinedScan is true, or when multiple image
@@ -634,43 +677,8 @@ func (sp *SARIFPrinter) buildImageScanRuns(scanResults []cautils.ImageScanData, 
 		}
 		addImageExploitProperties(sarifReport.Runs, model.Matches)
 
-		// Inject VEX Statuses
 		if len(scan.VexStatuses) > 0 {
-			logger.L().Info("Injecting VEX statuses into SARIF output")
-			for _, run := range sarifReport.Runs {
-				for _, result := range run.Results {
-					if result.RuleID != nil {
-						// Grype formats RuleIDs as <vuln-id>-<package-name>
-						for vulnID, status := range scan.VexStatuses {
-							if *result.RuleID == vulnID || strings.HasPrefix(*result.RuleID, vulnID+"-") {
-								if status.Status == "not_affected" || status.Status == "fixed" {
-									result.WithLevel("note")
-									if result.Message.Text != nil {
-										msg := fmt.Sprintf("%s\nVEX Status: %s. Justification: %s", *result.Message.Text, status.Status, status.Justification)
-										result.Message.Text = &msg
-									}
-								}
-								break
-							}
-						}
-					}
-				}
-
-				if run.Tool.Driver != nil {
-					for _, rule := range run.Tool.Driver.Rules {
-						for vulnID, status := range scan.VexStatuses {
-							if rule.ID == vulnID || strings.HasPrefix(rule.ID, vulnID+"-") {
-								if status.Status == "not_affected" || status.Status == "fixed" {
-									if rule.Properties != nil {
-										rule.Properties["security-severity"] = "0.0"
-									}
-								}
-								break
-							}
-						}
-					}
-				}
-			}
+			addImageVEXStatuses(sarifReport.Runs, model.Matches, scan.VexStatuses)
 		}
 
 		// Patch driver name to Kubescape and aggregate runs
@@ -866,7 +874,7 @@ func sarifLogicalResourceIDs(session *cautils.OPASessionObj, basePath string) ma
 	for _, id := range session.GetCatalog().ListIDs() {
 		resource, _ := session.GetResource(id)
 		local, ok := resource.(*localworkload.LocalWorkload)
-		if !ok || local == nil || local.BaseObject == nil || local.GetName() == "" {
+		if !ok || local == nil || local.BaseObject == nil {
 			continue
 		}
 		source := reportedSource(session, id)
@@ -877,17 +885,40 @@ func sarifLogicalResourceIDs(session *cautils.OPASessionObj, basePath string) ma
 		if i := strings.LastIndex(workloadPath, ":"); i >= 0 {
 			workloadPath = workloadPath[:i]
 		}
-		key := identity{file: filepath.Clean(filepath.Join(manifestRoot(session, id, source, basePath), source.RelativePath)), object: local.BaseObject.GetID(), logicalPath: filepath.ToSlash(workloadPath)}
+		// RelativePath is checkout-relative even when the catalog has added
+		// a prefix to the workload path to separate multiple inputs.
+		if remote := session.CloneIdentities[session.CloneRoots[id]]; remote != "" {
+			workloadPath = filepath.Join(remote, source.RelativePath)
+		}
+		key := identity{
+			file:        filepath.Join(manifestRoot(session, id, source, basePath), source.RelativePath),
+			object:      local.BaseObject.GetID(),
+			logicalPath: filepath.ToSlash(workloadPath),
+		}
+		if local.GetName() == "" {
+			key.object = ""
+		}
 		candidates[id] = key
 		counts[key]++
 	}
-	unique := make(map[string]string)
+	ids := make(map[string]string)
 	for id, key := range candidates {
-		if counts[key] == 1 {
-			unique[id] = "path=" + key.logicalPath + "/kubernetes=" + key.object
+		if key.object != "" && counts[key] == 1 {
+			ids[id] = "path=" + key.logicalPath + "/kubernetes=" + key.object
+		} else if session.CloneIdentities[session.CloneRoots[id]] != "" {
+			// Reproduce the indexed ID without changing the scanned workload.
+			resource, _ := session.GetResource(id)
+			indexed := localworkload.NewLocalWorkload(maps.Clone(resource.GetObject()))
+			indexedPath := filepath.FromSlash(key.logicalPath)
+			original := indexed.GetPath()
+			if i := strings.LastIndex(original, ":"); i >= 0 {
+				indexedPath += original[i:]
+			}
+			indexed.SetPath(indexedPath)
+			ids[id] = indexed.GetID()
 		}
 	}
-	return unique
+	return ids
 }
 
 // writeConfigurationSARIF writes a streaming SARIF v2.1.0 report for the given OPA session,

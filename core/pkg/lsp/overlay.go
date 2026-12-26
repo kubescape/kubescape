@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.lsp.dev/protocol"
@@ -130,20 +131,32 @@ func scanWithDirtyOverlay(
 		return p
 	}
 
-	remapped := scanFindings{
-		byFile:      make(map[string][]protocol.Diagnostic, len(findings.byFile)),
-		findings:    make(map[string][]fileFinding, len(findings.findings)),
-		unreliable:  make(map[string]struct{}, len(findings.unreliable)),
-		refused:     make(map[string]struct{}, len(findings.refused)),
-		complete:    findings.complete,
-		reportBytes: findings.reportBytes,
-		reportErr:   findings.reportErr,
-	}
+	// Only file paths change. Keep all scan-wide and resource-level metadata.
+	remapped := findings
+	remapped.byFile = make(map[string][]protocol.Diagnostic, len(findings.byFile))
+	remapped.findings = make(map[string][]fileFinding, len(findings.findings))
+	remapped.unreliable = make(map[string]struct{}, len(findings.unreliable))
+	remapped.refused = make(map[string]struct{}, len(findings.refused))
 	for p, ds := range findings.byFile {
 		rp := remapPath(p)
 		remapped.byFile[rp] = append(remapped.byFile[rp], ds...)
 	}
+	if findings.namespaceUnknown != nil {
+		remapped.namespaceUnknown = make(map[resourceControl]bool, len(findings.namespaceUnknown))
+		for key := range findings.namespaceUnknown {
+			if filepath.IsAbs(key.localPath) {
+				key.localPath = remapPath(key.localPath)
+			}
+			remapped.namespaceUnknown[key] = true
+		}
+	}
 	for p, fs := range findings.findings {
+		fs = slices.Clone(fs)
+		for i := range fs {
+			if filepath.IsAbs(fs[i].localPath) {
+				fs[i].localPath = remapPath(fs[i].localPath)
+			}
+		}
 		rp := remapPath(p)
 		remapped.findings[rp] = append(remapped.findings[rp], fs...)
 	}

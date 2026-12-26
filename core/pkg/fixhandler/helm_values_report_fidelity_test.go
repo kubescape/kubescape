@@ -200,3 +200,48 @@ func TestAsReportedResourceLeavesTheReportUntouched(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, string(before), string(after))
 }
+
+// Older scanners wrote the literal lftp input. The same chart must still
+// export, but masking a password must not hide changes to the rest of a script.
+func TestWriteHelmValuesFile_LftpReportCompatibility(t *testing.T) {
+	useScanReportRedactor(t)
+	for _, tt := range []struct {
+		name     string
+		password string
+		changed  bool
+	}{
+		{"older report", "fake", false},
+		{"current report", "XXXXXX", false},
+		{"older report with changed command", "fake", true},
+		{"current report with changed command", "XXXXXX", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resource := reportResource(t, `[{"name":"app","image":"nginx","command":["sh","-c"],"args":["echo 'user demo `+tt.password+`' | lftp; echo original"],"resources":{},"securityContext":{"privileged":true}}]`)
+			before := deepCopyMap(resource.Object.(map[string]interface{}))
+			suffix := "original"
+			if tt.changed {
+				suffix = "changed"
+			}
+			chartDir := writeFidelityChart(t, `      - name: app
+        image: nginx
+        command: ["sh", "-c"]
+        args: ["echo 'user demo fake' | lftp; echo `+suffix+`"]
+`)
+			out := filepath.Join(t.TempDir(), "values.yaml")
+			err := WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chartDir, resource)}, out, false)
+			assert.Equal(t, before, resource.Object)
+			if tt.changed {
+				require.ErrorContains(t, err, "containers[0].args[0]")
+				assert.NotContains(t, err.Error(), "fake")
+				assert.NotContains(t, err.Error(), "original")
+				assert.NotContains(t, err.Error(), "changed")
+				assert.NoFileExists(t, out)
+				return
+			}
+			require.NoError(t, err)
+			content, err := os.ReadFile(out)
+			require.NoError(t, err)
+			assert.Equal(t, "securityContext:\n  privileged: false\n", string(content))
+		})
+	}
+}

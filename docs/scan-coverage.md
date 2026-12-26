@@ -36,7 +36,7 @@ In real-world environments, not all controls can always be evaluated. For exampl
 - A control may be irrelevant to the scanned workload type or deployment model.
 - An execution policy may explicitly configure specific controls to be skipped.
 
-**Scan coverage** quantifies how completely the requested controls were evaluated, surfaces the exact reasons for any unevaluated or skipped controls, and indicates whether scan findings represent a complete assessment.
+**Scan coverage** quantifies how completely the requested controls were evaluated, surfaces the exact reasons for any unevaluated or skipped controls, and accounts for recorded coverage gaps. Even a 100% coverage score does not guarantee that every input was discovered or successfully rendered. For example, unsupported typed Kubernetes Terraform resources can be omitted without a recorded skipped-manifest entry or coverage penalty. See [How Coverage is Calculated](#how-coverage-is-calculated).
 
 ---
 

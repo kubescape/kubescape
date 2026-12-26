@@ -274,6 +274,37 @@ func TestDirectHandlerToolsRejectMalformedArguments(t *testing.T) {
 					assert.Equal(t, "arguments must be a JSON object", toolErr.Message)
 				})
 			}
+			for _, tc := range []struct {
+				name    string
+				message mcp.JSONRPCMessage
+			}{
+				{"null", dispatchRegisteredTool(t, ksServer, tool, nil)},
+				{"omitted", dispatchRegisteredToolWithoutArguments(t, ksServer, tool)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					result := registeredToolResult(t, tc.message)
+					assert.True(t, result.IsError)
+					var toolErr ToolError
+					require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+					assert.Equal(t, ErrCodeInvalidArgument, toolErr.Code)
+					assert.Contains(t, toolErr.Message, "argument is required")
+					assert.NotEqual(t, "arguments must be a JSON object", toolErr.Message)
+				})
+			}
 		})
 	}
+}
+
+func dispatchRegisteredToolWithoutArguments(t *testing.T, ksServer *KubescapeMcpserver, tool string) mcp.JSONRPCMessage {
+	t.Helper()
+	message, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": tool,
+		},
+	})
+	require.NoError(t, err)
+	return ksServer.s.HandleMessage(context.Background(), message)
 }
