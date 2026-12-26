@@ -468,3 +468,61 @@ func TestWriteHelmValuesFile_InspectsTheHelperTheOverrideSelects(t *testing.T) {
 	web.HelmValueOptions.Values = []string{"debug=false"}
 	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{web}, filepath.Join(t.TempDir(), "values.yaml"), false))
 }
+
+// Passed a dependency's context, a helper reads the dependency's values, so
+// the parent's key of the same name establishes nothing.
+func TestWriteHelmValuesFile_RefusesABranchOnASubchartContext(t *testing.T) {
+	for name, extra := range map[string]string{
+		"helper": "{{- if include \"worker.hostPID\" .Subcharts.worker }}\n      hostPID: true\n{{- end }}\n",
+		"value":  "{{- if .Subcharts.worker.Values.debug }}\n      hostPID: true\n{{- end }}\n",
+		"dict":   "{{- if include \"worker.hostPID\" (dict \"Values\" .Values.worker) }}\n      hostPID: true\n{{- end }}\n",
+		"with":   "{{- with .Subcharts.worker }}{{- if include \"worker.hostPID\" . }}\n      hostPID: true\n{{- end }}{{- end }}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			chart := umbrellaChart(t)
+			writeChartFiles(t, chart, map[string]string{
+				"templates/web.yaml":                 privilegedDeployment("web", extra),
+				"charts/worker/templates/_debug.tpl": `{{- define "worker.hostPID" -}}{{- if .Values.debug }}true{{- end }}{{- end -}}`,
+			})
+			web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
+			web.HelmValueOptions.Values = []string{"debug=false", "worker.other=true"}
+			requireRefused(t, []HelmFixSuggestion{web}, "indirect lookup or helper call")
+		})
+	}
+}
+
+// Helm keeps a dependency's global that is a map when the parent's is not one.
+func TestWriteHelmValuesFile_DependencyGlobalOfAnotherType(t *testing.T) {
+	chart := umbrellaChart(t)
+	writeChartFiles(t, chart, map[string]string{
+		"values.yaml": "securityContext:\n  privileged: false\nworker:\n  securityContext:\n    privileged: true\n  global:\n    useA: {}\n",
+		"charts/worker/templates/worker.yaml": strings.Replace(privilegedDeployment("worker", ""), "{{ .Values.securityContext.privileged }}",
+			"{{ if or .Values.securityContext.privileged (not .Values.global.useA) }}{{ .Values.securityContext.privileged }}{{ else }}true{{ end }}", 1),
+	})
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+	worker.HelmValueOptions.Values = []string{"global.useA=false"}
+	requireRefused(t, []HelmFixSuggestion{worker}, ".Values.global.useA")
+}
+
+// The override disables the worker, and the parent renders a workload with the
+// same name and an unprivileged container in its place.
+func TestWriteHelmValuesFile_IgnoresAReplacementFromAnotherTemplate(t *testing.T) {
+	chart := t.TempDir()
+	writeChartFiles(t, chart, map[string]string{
+		"Chart.yaml":                          "apiVersion: v2\nname: shop\nversion: 0.1.0\ndependencies:\n  - name: worker\n    version: 0.1.0\n    condition: worker.securityContext.privileged\n",
+		"values.yaml":                         "worker:\n  securityContext:\n    privileged: true\n",
+		"templates/fallback.yaml":             "{{- if not .Values.worker.securityContext.privileged }}\n" + strings.Replace(privilegedDeployment("worker", ""), "{{ .Values.securityContext.privileged }}", "false", 1) + "{{- end }}\n",
+		"charts/worker/Chart.yaml":            workerChartYAML,
+		"charts/worker/templates/worker.yaml": privilegedDeployment("worker", ""),
+	})
+	requireRefused(t, []HelmFixSuggestion{privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")}, "no correlated Helm values to write")
+}
+
+// The chart is rendered several times, and stdin can be read only once.
+func TestWriteHelmValuesFile_RefusesValuesFromStdin(t *testing.T) {
+	web := privilegedSuggestion(umbrellaChart(t), "", "templates/web.yaml", "web")
+	web.HelmValueOptions.ValueFiles = []string{"-"}
+	requireRefused(t, []HelmFixSuggestion{web}, "standard input")
+	web.HelmValueOptions.ValueFiles, web.HelmValueOptions.FileValues = nil, []string{"a=x.txt,debug=-"}
+	requireRefused(t, []HelmFixSuggestion{web}, "standard input")
+}

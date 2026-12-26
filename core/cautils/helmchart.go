@@ -246,6 +246,17 @@ func (hc *HelmChart) resolveDependencies(values map[string]any) (*helmchart.Char
 	return chart, nil
 }
 
+// EffectiveValues returns the values Helm renders the chart with: values merged
+// over the chart's defaults, with the parent's globals copied into each
+// dependency.
+func (hc *HelmChart) EffectiveValues(values map[string]any) (map[string]any, error) {
+	chart, err := hc.resolveDependencies(values)
+	if err != nil {
+		return nil, err
+	}
+	return helmchartutil.CoalesceValues(chart, values)
+}
+
 // ParsedTemplates returns the source of every template Helm parses when it
 // renders the chart with values, keyed by its engine path
 // ("<chart>/charts/<dependency>/templates/x.yaml"). Templates of a dependency

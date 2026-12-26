@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"text/template/parse"
@@ -317,10 +318,14 @@ func scopeValuesPath(scope, valuesPath string) string {
 // globals over those of each dependency, so a global is decided by the parent's
 // key: one set under the dependency can be shadowed by it.
 func readValuesPath(scope, valuesPath string) string {
-	if valuesPath == "global" || strings.HasPrefix(valuesPath, "global.") {
+	if isGlobalValuesPath(valuesPath) {
 		return valuesPath
 	}
 	return scopeValuesPath(scope, valuesPath)
+}
+
+func isGlobalValuesPath(valuesPath string) bool {
+	return valuesPath == "global" || strings.HasPrefix(valuesPath, "global.")
 }
 
 // validValuesScope reports whether scope is "" (the chart root) or a
@@ -425,6 +430,13 @@ func renderChartWithOverrides(s HelmFixSuggestion, overrides map[string]string) 
 // checkFixPathOnRendered checks that the rendered suggestion resource has the
 // expected value at the correlated fix path.
 func checkFixPathOnRendered(s HelmFixSuggestion, rendered map[string][]workloadinterface.IMetadata, c CorrelatedValueFix) error {
+	// Look only at what the suggestion's own template rendered. An override can
+	// disable it and enable another one that renders a resource with the same
+	// name, which the key does not fix.
+	if s.TemplateFile != "" {
+		source := suggestionTemplatePath(s)
+		rendered = map[string][]workloadinterface.IMetadata{source: rendered[source]}
+	}
 	obj, err := findRenderedResource(rendered, s)
 	if err != nil {
 		return err
@@ -463,6 +475,7 @@ var (
 	templateQuotedSegment       = regexp.MustCompile(`"([^"]+)"`)
 	templateVariablePattern     = regexp.MustCompile(`\$[A-Za-z_][A-Za-z0-9_]*`)
 	templateCapabilitiesPattern = regexp.MustCompile(`\.Capabilities\b`)
+	templateContextPattern      = regexp.MustCompile(`\bSubcharts\b|"Values"`)
 )
 
 // templateCheckState collects the inputs referenced by a template and the
@@ -473,6 +486,7 @@ type templateCheckState struct {
 	supplied     map[string]any
 	overridden   map[string]string
 	helpers      map[string]string
+	effective    map[string]any
 	visited      map[string]bool
 	seenPaths    map[string]bool
 	unresolved   []string
@@ -534,14 +548,32 @@ func chartTemplateHelpers(chartPath string, values map[string]any) (map[string]s
 	return helpers, nil
 }
 
-// established reports whether the override or the fix options set path.
+// established reports whether the override or the fix options set path, the key
+// that decides what the template reads (see readValuesPath).
 func (st *templateCheckState) established(path string) bool {
-	_, overridden := st.overridden[path]
-	return overridden || suppliedValuesHasPath(st.supplied, path)
+	if _, overridden := st.overridden[path]; !overridden && !suppliedValuesHasPath(st.supplied, path) {
+		return false
+	}
+	// Helm does not copy a global over a dependency's own when only one of the
+	// two is a map, so the parent's key then decides nothing.
+	if scope := st.suggestion.ValuesScope; scope != "" && isGlobalValuesPath(path) {
+		parent, _ := valuesAt(st.effective, path)
+		read, ok := valuesAt(st.effective, scopeValuesPath(scope, path))
+		_, parentIsMap := parent.(map[string]any)
+		_, readIsMap := read.(map[string]any)
+		return ok && parentIsMap == readIsMap
+	}
+	return true
 }
 
 func (st *templateCheckState) scanTemplate(label, raw string) {
 	for _, action := range templateActionPattern.FindAllString(raw, -1) {
+		// .Subcharts.<name> is the context of a dependency, and a dict with a
+		// "Values" key is a context of its own. A .Values read through one, or
+		// in a helper it is passed to, does not read this chart's values.
+		if templateContextPattern.MatchString(action) {
+			st.indirect = append(st.indirect, strings.TrimSpace(action))
+		}
 		// Follow every include/template call so a conditional inside a helper
 		// is checked with the same scan options.
 		includeMatches := templateIncludePattern.FindAllStringSubmatch(action, -1)
@@ -719,24 +751,32 @@ func verifyTemplateInputsEstablished(s HelmFixSuggestion, overridden map[string]
 		if err != nil {
 			return fmt.Errorf("failed to read the helpers of Helm chart %q to establish the scan-time inputs: %w", s.ChartPath, err)
 		}
-		if err := checkTemplateInputs(s, label, string(raw), supplied, overridden, helpers); err != nil {
+		chart, err := cautils.NewHelmChart(s.ChartPath)
+		if err != nil {
+			return err
+		}
+		effective, err := chart.EffectiveValues(values)
+		if err != nil {
+			return fmt.Errorf("failed to merge the values of Helm chart %q to establish the scan-time inputs: %w", s.ChartPath, err)
+		}
+		st := &templateCheckState{
+			suggestion: s,
+			supplied:   supplied,
+			overridden: overridden,
+			helpers:    helpers,
+			effective:  effective,
+			visited:    make(map[string]bool),
+			seenPaths:  make(map[string]bool),
+		}
+		if err := st.check(label, string(raw)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// checkTemplateInputs checks one template with the given helpers (see
-// verifyTemplateInputsEstablished).
-func checkTemplateInputs(s HelmFixSuggestion, label, raw string, supplied map[string]any, overridden, helpers map[string]string) error {
-	st := &templateCheckState{
-		suggestion: s,
-		supplied:   supplied,
-		overridden: overridden,
-		helpers:    helpers,
-		visited:    make(map[string]bool),
-		seenPaths:  make(map[string]bool),
-	}
+// check checks one template (see verifyTemplateInputsEstablished).
+func (st *templateCheckState) check(label, raw string) error {
 	st.scanTemplate(label, raw)
 	if len(st.missing) > 0 {
 		sort.Strings(st.missing)
@@ -758,18 +798,23 @@ func checkTemplateInputs(s HelmFixSuggestion, label, raw string, supplied map[st
 }
 
 func suppliedValuesHasPath(values map[string]any, path string) bool {
+	_, ok := valuesAt(values, path)
+	return ok
+}
+
+func valuesAt(values map[string]any, path string) (any, bool) {
 	var current any = values
 	for _, part := range strings.Split(path, ".") {
 		m, ok := current.(map[string]any)
 		if !ok {
-			return false
+			return nil, false
 		}
 		current, ok = m[part]
 		if !ok {
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return current, true
 }
 
 // verifyCorrelatedValue re-renders the chart with the scan's Helm options plus
@@ -1087,6 +1132,13 @@ func warnUnverifiedHelmValues(correlated []pendingHelmValue, ambiguous map[*repo
 	}
 }
 
+var setFileStdinPattern = regexp.MustCompile(`=\s*-\s*(,|$)`)
+
+func readsStdin(o cautils.HelmValueOptions) bool {
+	return slices.ContainsFunc(o.ValueFiles, func(f string) bool { return strings.TrimSpace(f) == "-" }) ||
+		slices.ContainsFunc(o.FileValues, setFileStdinPattern.MatchString)
+}
+
 // verifyPendingTemplates checks each template that rendered a pending
 // suggestion once (see verifyTemplateInputsEstablished).
 func verifyPendingTemplates(pending []pendingHelmValue, overridden map[string]string) error {
@@ -1134,6 +1186,11 @@ func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite
 	for _, s := range suggestions {
 		if !validValuesScope(s.ValuesScope) {
 			return fmt.Errorf("the scan report places a Helm template in dependency scope %q, which is not a charts/<name> path: refusing to write %q", s.ValuesScope, path)
+		}
+		// The chart is rendered several times to verify the keys, and stdin can
+		// be read only once: later renders would silently miss its values.
+		if readsStdin(s.HelmValueOptions) {
+			return fmt.Errorf("cannot verify Helm values read from standard input (--values - or --set-file key=-): refusing to write %q; save them to a file and pass its path", path)
 		}
 		if s.ChartPath == "" {
 			continue
