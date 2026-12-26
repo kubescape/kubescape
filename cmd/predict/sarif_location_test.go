@@ -169,7 +169,8 @@ func TestRunPSSOutputColumnUnits(t *testing.T) {
 	}{
 		{"ASCII JSON stream", "abc", pod, 92, 92},
 		{"Unicode JSON stream", "é中😀", pod, 93, 98},
-		{"Unicode before an inline List", "é中😀", list, 93, 98},
+		// The Pod is located at its own item, 42 characters into the List.
+		{"Unicode before an inline List", "é中😀", list, 135, 140},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
