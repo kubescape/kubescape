@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -780,6 +781,9 @@ func TestReview4034LiteralResourceNames(t *testing.T) {
 // TestReview4034ExistingOutputPermissions verifies that regenerating output into a directory
 // and files with pre-existing open permissions restricts both directory and files to 0700/0600.
 func TestReview4034ExistingOutputPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no 0700/0600 permission bits to assert")
+	}
 	parentDir := t.TempDir()
 	outDir := filepath.Join(parentDir, "existing-kust")
 
@@ -1610,7 +1614,7 @@ func TestReview4034ContainedChartExternalValues(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: symlinkchart\nversion: 0.1.0\n"), 0600))
 
 	// values.yaml inside chart is a symlink pointing outside allowedBase
-	require.NoError(t, os.Symlink(externalValuesFile, filepath.Join(chartDir, "values.yaml")))
+	symlinkOrSkip(t, externalValuesFile, filepath.Join(chartDir, "values.yaml"))
 
 	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "secret.yaml"), []byte(`apiVersion: v1
 kind: Secret
@@ -1845,7 +1849,7 @@ func TestReview4034DirectorySymlinkDescendantContainment(t *testing.T) {
 	sharedDir := filepath.Join(allowedBase, "shared")
 	require.NoError(t, os.MkdirAll(sharedDir, 0700))
 	// Nested symlink inside shared pointing outside allowedBase
-	require.NoError(t, os.Symlink(outsideFile, filepath.Join(sharedDir, "sentinel")))
+	symlinkOrSkip(t, outsideFile, filepath.Join(sharedDir, "sentinel"))
 
 	// Chart inside allowedBase
 	chartDir := filepath.Join(allowedBase, "chart")
@@ -1854,7 +1858,7 @@ func TestReview4034DirectorySymlinkDescendantContainment(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "values.yaml"), []byte("dummy: val\n"), 0600))
 
 	// Directory symlink: chart/files -> allowed/shared
-	require.NoError(t, os.Symlink(sharedDir, filepath.Join(chartDir, "files")))
+	symlinkOrSkip(t, sharedDir, filepath.Join(chartDir, "files"))
 
 	// Template reading files/sentinel via Helm's .Files.Get
 	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "secret.yaml"), []byte(`apiVersion: v1
@@ -1896,7 +1900,7 @@ stringData:
 
 	// Also verify symlinked chart root (chart root is itself a symlink)
 	chartLink := filepath.Join(allowedBase, "chart-symlink")
-	require.NoError(t, os.Symlink(chartDir, chartLink))
+	symlinkOrSkip(t, chartDir, chartLink)
 	suggLink := sugg
 	suggLink.ChartPath = chartLink
 	outDir2 := t.TempDir()
@@ -3605,7 +3609,7 @@ func TestReview4034_RootContainmentBlocksSymlinkEscape(t *testing.T) {
 
 	// Create symlink base.yaml inside outDir pointing outside to target.txt
 	linkPath := filepath.Join(outDir, "base.yaml")
-	require.NoError(t, os.Symlink(outsideFile, linkPath))
+	symlinkOrSkip(t, outsideFile, linkPath)
 
 	deploy := makeResource("Deployment", "my-app")
 	suggestions := []HelmFixSuggestion{
@@ -4905,7 +4909,7 @@ func TestReview_PreservesEscapingSymlinkOnPublicationFailure(t *testing.T) {
 
 	// Create symlink base.yaml inside outDir pointing outside to external-target.txt
 	linkPath := filepath.Join(outDir, "base.yaml")
-	require.NoError(t, os.Symlink(outsideFile, linkPath))
+	symlinkOrSkip(t, outsideFile, linkPath)
 
 	svc := makeResource("Service", "web-svc")
 	svc.GetObject()["spec"] = map[string]interface{}{"type": "ClusterIP"}
@@ -5481,6 +5485,9 @@ spec:
 // TestFollowup_HeldRootRenameResilience verifies that restoreBackups operates strictly
 // through the open file descriptor in *os.Root even if the directory path is moved on disk.
 func TestFollowup_HeldRootRenameResilience(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot rename a directory while a root handle is open on it")
+	}
 	parent := t.TempDir()
 	origDir := filepath.Join(parent, "orig")
 	require.NoError(t, os.Mkdir(origDir, 0700))

@@ -320,7 +320,7 @@ func TestWriteHelmValuesFile_ReplacesSymlinkInsteadOfFollowingIt(t *testing.T) {
 	target := filepath.Join(dir, "target.yaml")
 	require.NoError(t, os.WriteFile(target, []byte("original: true\n"), 0600))
 	link := filepath.Join(dir, "values.yaml")
-	require.NoError(t, os.Symlink(target, link))
+	symlinkOrSkip(t, target, link)
 	chartDir, resource := writeHelmValuesTestChart(t)
 
 	s := HelmFixSuggestion{

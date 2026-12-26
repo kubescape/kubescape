@@ -1990,7 +1990,8 @@ func HasEmittableKustomizePatches(suggestions []HelmFixSuggestion, sharedCache .
 // It returns an error for every entry it does not restore, including entries skipped
 // because root already has that name. The caller keeps backupRelDir when the error is non-nil.
 func restoreBackups(root *os.Root, backupRelDir string) error {
-	entries, err := fs.ReadDir(root.FS(), backupRelDir)
+	// fs.FS paths use forward slashes whatever the OS; a backslash path is invalid on Windows.
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(backupRelDir))
 	if err != nil {
 		return err
 	}
