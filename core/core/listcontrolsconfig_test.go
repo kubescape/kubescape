@@ -239,15 +239,15 @@ func TestControlsConfigEntriesShowsTheInputsAScanUses(t *testing.T) {
 	require.NotEmpty(t, defaults[key])
 
 	tests := []struct {
-		name string
-		file string
-		want []string
+		name    string
+		file    string
+		scanned map[string][]string
 	}{
-		{name: "empty map", file: `{}`, want: defaults[key]},
-		{name: "null", file: `null`, want: defaults[key]},
-		{name: "the input is set", file: `{"insecureCapabilities":["SETUID"]}`, want: []string{"SETUID"}},
-		{name: "the input is set to nothing", file: `{"insecureCapabilities":[]}`, want: []string{}},
-		{name: "only another input is set", file: `{"cpu_limit_max":["2"]}`, want: []string{}},
+		{name: "empty map", file: `{}`, scanned: defaults},
+		{name: "null", file: `null`, scanned: defaults},
+		{name: "the input is set", file: `{"insecureCapabilities":["SETUID"]}`, scanned: map[string][]string{key: {"SETUID"}}},
+		{name: "the input is set to nothing", file: `{"insecureCapabilities":[]}`, scanned: map[string][]string{key: {}}},
+		{name: "only another input is set", file: `{"cpu_limit_max":["2"]}`, scanned: map[string][]string{"cpu_limit_max": {"2"}}},
 	}
 
 	for _, tt := range tests {
@@ -268,7 +268,8 @@ func TestControlsConfigEntriesShowsTheInputsAScanUses(t *testing.T) {
 			for _, entry := range entries {
 				listed[entry.Name] = entry.Values
 			}
-			assert.Equal(t, tt.want, listed[key])
+			// Declared by the control, so listed even when the source does not set it.
+			assert.Contains(t, listed, key)
 
 			handler, release := policyhandler.NewPolicyHandlerWithRelease("")
 			defer release()
@@ -281,11 +282,12 @@ func TestControlsConfigEntriesShowsTheInputsAScanUses(t *testing.T) {
 					ControlsInputsGetter: getter.NewLoadPolicy([]string{path}),
 				})
 			require.NoError(t, err)
-			scanned := session.RegoInputData.PostureControlInputs
-			require.NotEmpty(t, scanned)
-			assert.ElementsMatch(t, tt.want, scanned[key])
-			for name, values := range scanned {
-				assert.ElementsMatch(t, values, listed[name], "list and scan differ on %s", name)
+			require.Equal(t, tt.scanned, session.RegoInputData.PostureControlInputs)
+			for name, values := range listed {
+				assert.ElementsMatch(t, tt.scanned[name], values, "list and scan differ on %s", name)
+			}
+			for name := range tt.scanned {
+				assert.Contains(t, listed, name)
 			}
 		})
 	}
