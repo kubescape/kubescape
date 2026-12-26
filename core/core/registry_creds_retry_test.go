@@ -51,10 +51,21 @@ func (s refusingImageScanService) ScanWithOptions(ctx context.Context, image str
 	return s.Scan(ctx, image, credentials, vulnExceptions, sevExceptions)
 }
 
-// The image has no manifest for the platform. That a later credential is refused
-// must not turn the skipped platform into a failed scan.
+const (
+	pullSecretTestDigest         = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	pullSecretTestImmutableImage = "registry.example.com/team-a/app@" + pullSecretTestDigest
+	pullSecretTestTaggedDigest   = "registry.example.com/team-a/app:1.0@" + pullSecretTestDigest
+)
+
+// Retaining a platform mismatch across later failed credential attempts is safe
+// only when the image reference is pinned to an immutable digest; for a mutable
+// tag, a later failure must be returned rather than masked by stale platform
+// evidence.
 func TestImageScanKeepsPlatformMismatchAcrossCredentials(t *testing.T) {
-	const mirrorImage = "mirror.example.com/team-a/app:1.0"
+	const (
+		mirrorImage          = "mirror.example.com/team-a/app:1.0"
+		mirrorImmutableImage = "mirror.example.com/team-a/app@" + pullSecretTestDigest
+	)
 	mismatch := &stereoscopeimage.ErrPlatformMismatch{ExpectedPlatform: "linux/arm64", Err: errors.New("mismatch")}
 	refused := errors.New("UNAUTHORIZED: authentication required")
 	creds := []imagescan.RegistryCredentials{{Authority: "registry.example.com", Username: "builder-user", Password: containerTypesPlaceholderPassword, FromServiceAccount: true}}
@@ -62,23 +73,112 @@ func TestImageScanKeepsPlatformMismatchAcrossCredentials(t *testing.T) {
 
 	tests := []struct {
 		name            string
+		image           string
+		creds           []imagescan.RegistryCredentials
 		svc             refusingImageScanService
 		mapping         map[string]string
 		wantErr         bool
 		wantUnavailable bool
 	}{
-		{name: "keychain refused", svc: refusingImageScanService{pullSecretTestImage + " builder-user": mismatch, pullSecretTestImage + " ": refused}, wantErr: true, wantUnavailable: true},
-		{name: "keychain accepted", svc: refusingImageScanService{pullSecretTestImage + " builder-user": mismatch}},
-		{name: "no mismatch", svc: refusingImageScanService{pullSecretTestImage + " builder-user": refused, pullSecretTestImage + " ": refused}, wantErr: true},
-		{name: "registry not reachable afterwards, mirror refused", mapping: mapping, svc: refusingImageScanService{
-			pullSecretTestImage + " builder-user": mismatch,
-			pullSecretTestImage + " ":             &net.DNSError{Err: "no such host", Name: "registry.example.com", IsNotFound: true},
-			mirrorImage + " ":                     refused,
-		}, wantErr: true},
+		{
+			name:            "immutable digest: keychain refused keeps mismatch",
+			image:           pullSecretTestImmutableImage,
+			svc:             refusingImageScanService{pullSecretTestImmutableImage + " builder-user": mismatch, pullSecretTestImmutableImage + " ": refused},
+			wantErr:         true,
+			wantUnavailable: true,
+		},
+		{
+			name:            "tag plus immutable digest: keychain refused keeps mismatch",
+			image:           pullSecretTestTaggedDigest,
+			svc:             refusingImageScanService{pullSecretTestTaggedDigest + " builder-user": mismatch, pullSecretTestTaggedDigest + " ": refused},
+			wantErr:         true,
+			wantUnavailable: true,
+		},
+		{
+			name:  "immutable digest: keychain accepted",
+			image: pullSecretTestImmutableImage,
+			svc:   refusingImageScanService{pullSecretTestImmutableImage + " builder-user": mismatch},
+		},
+		{
+			name:    "immutable digest: no mismatch",
+			image:   pullSecretTestImmutableImage,
+			svc:     refusingImageScanService{pullSecretTestImmutableImage + " builder-user": refused, pullSecretTestImmutableImage + " ": refused},
+			wantErr: true,
+		},
+		{
+			name:    "immutable digest: registry not reachable afterwards, mirror refused",
+			image:   pullSecretTestImmutableImage,
+			mapping: mapping,
+			svc: refusingImageScanService{
+				pullSecretTestImmutableImage + " builder-user": mismatch,
+				pullSecretTestImmutableImage + " ":             &net.DNSError{Err: "no such host", Name: "registry.example.com", IsNotFound: true},
+				mirrorImmutableImage + " ":                     refused,
+			},
+			wantErr: true,
+		},
+		{
+			name:            "mutable tag: keychain refused does not retain stale mismatch",
+			image:           pullSecretTestImage,
+			svc:             refusingImageScanService{pullSecretTestImage + " builder-user": mismatch, pullSecretTestImage + " ": refused},
+			wantErr:         true,
+			wantUnavailable: false,
+		},
+		{
+			name:            "mutable tag: all credentials see mismatch",
+			image:           pullSecretTestImage,
+			svc:             refusingImageScanService{pullSecretTestImage + " builder-user": mismatch, pullSecretTestImage + " ": mismatch},
+			wantErr:         true,
+			wantUnavailable: true,
+		},
+		{
+			name:  "mutable tag: keychain accepted",
+			image: pullSecretTestImage,
+			svc:   refusingImageScanService{pullSecretTestImage + " builder-user": mismatch},
+		},
+		{
+			name:    "mutable tag: registry not reachable afterwards, mirror refused",
+			image:   pullSecretTestImage,
+			mapping: mapping,
+			svc: refusingImageScanService{
+				pullSecretTestImage + " builder-user": mismatch,
+				pullSecretTestImage + " ":             &net.DNSError{Err: "no such host", Name: "registry.example.com", IsNotFound: true},
+				mirrorImage + " ":                     refused,
+			},
+			wantErr: true,
+		},
+		{
+			name:            "registry selector with immutable digest: keychain refused keeps mismatch",
+			image:           "registry:" + pullSecretTestImmutableImage,
+			svc:             refusingImageScanService{"registry:" + pullSecretTestImmutableImage + " builder-user": mismatch, "registry:" + pullSecretTestImmutableImage + " ": refused},
+			wantErr:         true,
+			wantUnavailable: true,
+		},
+		{
+			name:            "implicit latest tag: keychain refused does not retain stale mismatch",
+			image:           "registry.example.com/team-a/app",
+			svc:             refusingImageScanService{"registry.example.com/team-a/app builder-user": mismatch, "registry.example.com/team-a/app ": refused},
+			wantErr:         true,
+			wantUnavailable: false,
+		},
+		{
+			name:  "malformed digest: later credential refused does not retain stale mismatch",
+			image: "registry.example.com/team-a/app@sha256:short",
+			creds: []imagescan.RegistryCredentials{
+				{Authority: "registry.example.com", Username: "builder-user", Password: containerTypesPlaceholderPassword, FromServiceAccount: true},
+				{Authority: "registry.example.com", Username: "second-user", Password: containerTypesPlaceholderPassword, FromServiceAccount: true},
+			},
+			svc:             refusingImageScanService{"registry.example.com/team-a/app@sha256:short builder-user": mismatch, "registry.example.com/team-a/app@sha256:short second-user": refused},
+			wantErr:         true,
+			wantUnavailable: false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := scanWithRegistryMapping(context.Background(), tt.svc, pullSecretTestImage, creds, tt.mapping, nil, nil, "")
+			testCreds := creds
+			if tt.creds != nil {
+				testCreds = tt.creds
+			}
+			_, err := scanWithRegistryMapping(context.Background(), tt.svc, tt.image, testCreds, tt.mapping, nil, nil, "")
 
 			assert.Equal(t, tt.wantErr, err != nil)
 			assert.Equal(t, tt.wantUnavailable, isUnavailablePlatformError(err))
@@ -144,28 +244,33 @@ func TestImageScanOrchestratorReportsFailedMirrorAfterPlatformMismatch(t *testin
 
 	tests := []struct {
 		name      string
+		image     string
+		mirrorImg string
 		original  error
 		mirror    error
 		noMapping bool
 		wantSkip  bool
 		wantData  bool
 	}{
-		{name: "mirror refused", original: typedMismatch, mirror: refused},
-		{name: "mirror refused, mismatch without a type", original: textMismatch, mirror: refused},
-		{name: "mirror not reachable", original: typedMismatch, mirror: unreachable("mirror.example.com")},
-		{name: "mirror lacks the platform", original: typedMismatch, mirror: typedMismatch, wantSkip: true},
-		{name: "mirror has the platform", original: typedMismatch, wantData: true},
-		{name: "no mirror", original: typedMismatch, noMapping: true, wantSkip: true},
+		{name: "mirror refused", image: pullSecretTestImage, mirrorImg: mirrorImage, original: typedMismatch, mirror: refused},
+		{name: "mirror refused, mismatch without a type", image: pullSecretTestImage, mirrorImg: mirrorImage, original: textMismatch, mirror: refused},
+		{name: "mirror not reachable", image: pullSecretTestImage, mirrorImg: mirrorImage, original: typedMismatch, mirror: unreachable("mirror.example.com")},
+		{name: "mirror lacks the platform", image: pullSecretTestImage, mirrorImg: mirrorImage, original: typedMismatch, mirror: typedMismatch, wantSkip: true},
+		{name: "mirror has the platform", image: pullSecretTestImage, mirrorImg: mirrorImage, original: typedMismatch, wantData: true},
+		{name: "no mirror, immutable digest keeps skip", image: pullSecretTestImmutableImage, original: typedMismatch, noMapping: true, wantSkip: true},
+		{name: "no mirror, mutable tag reports later failure", image: pullSecretTestImage, original: typedMismatch, noMapping: true, wantSkip: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := refusingImageScanService{
-				pullSecretTestImage + " builder-user": tt.original,
-				pullSecretTestImage + " ":             unreachable("registry.example.com"),
-				mirrorImage + " ":                     tt.mirror,
+				tt.image + " builder-user": tt.original,
+				tt.image + " ":             unreachable("registry.example.com"),
+			}
+			if tt.mirrorImg != "" {
+				svc[tt.mirrorImg+" "] = tt.mirror
 			}
 			job := ImageScanJob{
-				Image: pullSecretTestImage, Platform: "linux/arm64", SkipUnavailablePlatform: true,
+				Image: tt.image, Platform: "linux/arm64", SkipUnavailablePlatform: true,
 				RegistryCredentials: []imagescan.RegistryCredentials{{Authority: "registry.example.com", Username: "builder-user", Password: containerTypesPlaceholderPassword, FromServiceAccount: true}},
 			}
 			if !tt.noMapping {
@@ -181,6 +286,114 @@ func TestImageScanOrchestratorReportsFailedMirrorAfterPlatformMismatch(t *testin
 			assert.Equal(t, tt.wantData, results[0].ScanData != nil, "scanned")
 			assert.Equal(t, wantError, results[0].Error != nil, "failed")
 			assert.Equal(t, wantError, orchestrator.GetErrorAggregator().HasErrors(), "reported")
+		})
+	}
+}
+
+type tagChangingImageScanService struct {
+	attempts int
+	onSecond func(image string, creds imagescan.RegistryCredentials) (*cautils.ImageScanData, error)
+}
+
+func (s *tagChangingImageScanService) Scan(_ context.Context, image string, creds imagescan.RegistryCredentials, _, _ []string) (*cautils.ImageScanData, error) {
+	s.attempts++
+	if s.attempts == 1 {
+		// First attempt resolves the tag to manifest v1, which lacks the inferred platform.
+		return nil, &stereoscopeimage.ErrPlatformMismatch{ExpectedPlatform: "linux/arm64", Err: errors.New("manifest v1 only has linux/amd64")}
+	}
+	// Between attempts, the mutable tag moved to manifest v2.
+	return s.onSecond(image, creds)
+}
+
+func (s *tagChangingImageScanService) ScanWithOptions(ctx context.Context, image string, creds imagescan.RegistryCredentials, vulnExceptions, sevExceptions []string, _ imagescan.ScanOptions) (*cautils.ImageScanData, error) {
+	return s.Scan(ctx, image, creds, vulnExceptions, sevExceptions)
+}
+
+// When a mutable tag changes between credential retries so the first manifest
+// lacked the inferred platform and the updated manifest fails to pull, the
+// orchestrator must report the scan error rather than skipping the job based on
+// stale platform evidence from the old manifest.
+func TestImageScanOrchestratorMutableTagChangeBetweenRetries(t *testing.T) {
+	pullErr := errors.New("500 internal server error pulling updated manifest v2")
+	authErr := errors.New("UNAUTHORIZED: authentication required for updated manifest v2")
+	mismatchV2 := &stereoscopeimage.ErrPlatformMismatch{ExpectedPlatform: "linux/arm64", Err: errors.New("manifest v2 also lacks linux/arm64")}
+
+	tests := []struct {
+		name     string
+		image    string
+		onSecond func(string, imagescan.RegistryCredentials) (*cautils.ImageScanData, error)
+		wantSkip bool
+		wantData bool
+		wantErr  error
+	}{
+		{
+			name:  "mutable tag changes and updated manifest fails to pull",
+			image: pullSecretTestImage,
+			onSecond: func(string, imagescan.RegistryCredentials) (*cautils.ImageScanData, error) {
+				return nil, pullErr
+			},
+			wantErr: pullErr,
+		},
+		{
+			name:  "mutable tag changes and later credential is unauthorized",
+			image: pullSecretTestImage,
+			onSecond: func(string, imagescan.RegistryCredentials) (*cautils.ImageScanData, error) {
+				return nil, authErr
+			},
+			wantErr: authErr,
+		},
+		{
+			name:  "mutable tag changes to manifest with inferred platform and succeeds",
+			image: pullSecretTestImage,
+			onSecond: func(image string, _ imagescan.RegistryCredentials) (*cautils.ImageScanData, error) {
+				return &cautils.ImageScanData{Image: image}, nil
+			},
+			wantData: true,
+		},
+		{
+			name:  "mutable tag changes to manifest that also lacks platform",
+			image: pullSecretTestImage,
+			onSecond: func(string, imagescan.RegistryCredentials) (*cautils.ImageScanData, error) {
+				return nil, mismatchV2
+			},
+			wantSkip: true,
+		},
+		{
+			name:  "immutable digest retains platform mismatch across later auth failure",
+			image: pullSecretTestImmutableImage,
+			onSecond: func(string, imagescan.RegistryCredentials) (*cautils.ImageScanData, error) {
+				return nil, authErr
+			},
+			wantSkip: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &tagChangingImageScanService{onSecond: tt.onSecond}
+			job := ImageScanJob{
+				Image:                   tt.image,
+				Platform:                "linux/arm64",
+				SkipUnavailablePlatform: true,
+				RegistryCredentials: []imagescan.RegistryCredentials{
+					{Authority: "registry.example.com", Username: "builder-user", Password: containerTypesPlaceholderPassword, FromServiceAccount: true},
+				},
+			}
+			orchestrator := NewImageScanOrchestrator(svc, 1)
+
+			results := orchestrator.ScanImages(context.Background(), []ImageScanJob{job})
+
+			require.Len(t, results, 1)
+			assert.Equal(t, 2, svc.attempts, "both service-account and keychain attempts should run")
+			assert.Equal(t, tt.wantSkip, results[0].SkipReason != nil, "skipped")
+			assert.Equal(t, tt.wantData, results[0].ScanData != nil, "scanned")
+			if tt.wantErr != nil {
+				require.ErrorIs(t, results[0].Error, tt.wantErr)
+				assert.True(t, orchestrator.GetErrorAggregator().HasErrors())
+			} else {
+				assert.NoError(t, results[0].Error)
+				assert.False(t, orchestrator.GetErrorAggregator().HasErrors())
+			}
 		})
 	}
 }
