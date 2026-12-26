@@ -265,14 +265,22 @@ func routeExposureKind(routeKind string) ExposureKind {
 	return ExposureHTTPRoute
 }
 
-// ingressPathsFor returns one ExposurePath per Ingress rule (or the
-// defaultBackend) whose backend names serviceName.
+// ingressPathsFor returns one ExposurePath per host of ing that routes to svc,
+// in rule order. An empty host is a rule without one, or the defaultBackend.
+// Several paths or rules sending the same host to svc are one exposure path:
+// ExposurePath carries no URL path, so they would be exact copies of it.
 func ingressPathsFor(ing *networkingv1.Ingress, svc *corev1.Service) []ExposurePath {
 	var paths []ExposurePath
 	source := fmt.Sprintf("%s/%s", ing.Namespace, ing.Name)
+	add := func(host string) {
+		path := ExposurePath{Kind: ExposureIngress, Source: source, Host: host}
+		if !slices.Contains(paths, path) {
+			paths = append(paths, path)
+		}
+	}
 
 	if backendNamesService(ing.Spec.DefaultBackend, svc) {
-		paths = append(paths, ExposurePath{Kind: ExposureIngress, Source: source})
+		add("")
 	}
 
 	for _, rule := range ing.Spec.Rules {
@@ -281,7 +289,7 @@ func ingressPathsFor(ing *networkingv1.Ingress, svc *corev1.Service) []ExposureP
 		}
 		for _, path := range rule.HTTP.Paths {
 			if backendNamesService(&path.Backend, svc) {
-				paths = append(paths, ExposurePath{Kind: ExposureIngress, Source: source, Host: rule.Host})
+				add(rule.Host)
 			}
 		}
 	}
