@@ -23,7 +23,9 @@ import (
 
 var isTerminal = isatty.IsTerminal
 
-func initLogger() {
+// resolveLoggerName settles which logger to make: the one asked for, otherwise
+// one that fits a terminal or a pipe on standard output.
+func resolveLoggerName() {
 	if rootInfo.LoggerName == "" {
 		if l := strings.TrimSpace(os.Getenv("KS_LOGGER_NAME")); l != "" {
 			rootInfo.LoggerName = l
@@ -35,7 +37,10 @@ func initLogger() {
 			}
 		}
 	}
+}
 
+func initLogger() {
+	resolveLoggerName()
 	logger.InitLogger(rootInfo.LoggerName)
 	initControllerRuntimeLogger()
 }
