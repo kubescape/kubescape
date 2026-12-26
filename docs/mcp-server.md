@@ -891,6 +891,8 @@ List the security controls with their IDs, names and the frameworks they belong 
 
 List configurable control parameters, their resolved values (from cluster CRDs or policy defaults), descriptions, and the security controls that consume them. Useful for discovering which settings govern a failed control (e.g. `C-0016`) or inspecting active configuration values.
 
+The values are the ones a scan uses. A source that sets no input at all, for example a `ControlInput` resource with empty `spec.controls`, is listed with the bundled defaults, because a scan falls back to them. An input the source sets is listed as it is, also when it is set to an empty list.
+
 **Parameters:**
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
