@@ -6357,3 +6357,52 @@ func TestEnvFromRedactionMarkerWithVerifiedBase(t *testing.T) {
 	assert.Nil(t, resolved, "an unverified render is not accepted")
 	assert.Contains(t, reason, "unproven report fidelity")
 }
+
+func TestChartCacheKey(t *testing.T) {
+	type options = cautils.HelmValueOptions
+	tests := []struct {
+		name          string
+		first, second options
+		equal         bool
+	}{
+		{"identical configurations",
+			options{ValueFiles: []string{"base.yaml", "override.yaml"}, ReleaseName: "demo"},
+			options{ValueFiles: []string{"base.yaml", "override.yaml"}, ReleaseName: "demo"}, true},
+		{"nil and empty slices", options{},
+			options{ValueFiles: []string{}, Values: []string{}, StringValues: []string{}, FileValues: []string{}, APIVersions: []string{}}, true},
+		{"value file boundaries", options{ValueFiles: []string{"a.yaml,b.yaml"}},
+			options{ValueFiles: []string{"a.yaml", "b.yaml"}}, false},
+		{"value file order", options{ValueFiles: []string{"a.yaml", "b.yaml"}},
+			options{ValueFiles: []string{"b.yaml", "a.yaml"}}, false},
+		{"set order", options{Values: []string{"color=red", "color=blue"}},
+			options{Values: []string{"color=blue", "color=red"}}, false},
+		{"set option boundaries", options{Values: []string{"items={a", "b}"}},
+			options{Values: []string{"items={a,b}"}}, false},
+		{"set string boundaries", options{StringValues: []string{"items={a", "b}"}},
+			options{StringValues: []string{"items={a,b}"}}, false},
+		{"set file boundaries", options{FileValues: []string{"data=a,b=c"}},
+			options{FileValues: []string{"data=a", "b=c"}}, false},
+		{"option types", options{Values: []string{"color=blue"}},
+			options{StringValues: []string{"color=blue"}}, false},
+		{"empty entry", options{}, options{ValueFiles: []string{""}}, false},
+		{"release name", options{ReleaseName: "demo"}, options{ReleaseName: "other"}, false},
+		{"release namespace", options{ReleaseNamespace: "test"}, options{ReleaseNamespace: "other"}, false},
+		{"Kubernetes version", options{KubeVersion: "1.30"}, options{KubeVersion: "1.31"}, false},
+		{"API versions", options{APIVersions: []string{"example.test/v1"}}, options{APIVersions: []string{"example.test/v2"}}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first := chartCacheKey("charts/demo", tt.first)
+			second := chartCacheKey("charts/demo", tt.second)
+			assert.Equal(t, tt.equal, first == second, "key equality")
+		})
+	}
+
+	t.Run("chart path", func(t *testing.T) {
+		assert.NotEqual(t, chartCacheKey("charts/demo", options{}), chartCacheKey("charts/other", options{}))
+	})
+	t.Run("field boundaries", func(t *testing.T) {
+		assert.NotEqual(t, chartCacheKey("charts/demo|a.yaml", options{}),
+			chartCacheKey("charts/demo", options{ValueFiles: []string{"a.yaml|"}}))
+	})
+}
