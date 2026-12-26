@@ -102,7 +102,8 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			} else {
 				input.terraformLocations = map[string]cautils.SourceLocation{}
-				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInputWithChartAccounting(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, &inputStandaloneCharts, &inputKustomizeOwnedCharts, digests, scanInfo.WorkspaceDir)
+				input.helmChartIDs = map[string]string{}
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInputWithChartAccountingAndHelmIDs(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, input.helmChartIDs, &inputRenderedHelm, &inputStandaloneCharts, &inputKustomizeOwnedCharts, digests, scanInfo.WorkspaceDir)
 				input.cloneRoot = cautils.GetClonedPath(scanInfo.InputPatterns[path], cloneDepth)
 				if input.cloneRoot != "" {
 					if gitURL, parseErr := giturl.NewGitAPI(scanInfo.InputPatterns[path]); parseErr == nil {
@@ -149,6 +150,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 
 	anchorInputs(ctx, inputs)
 	separateTerraformRenders(inputs)
+	separateHelmRenders(inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
 		// Anchor first so two checkouts containing the same path stay distinct.
@@ -342,6 +344,9 @@ type loadedInput struct {
 	// terraformLocations is the Terraform resource block of each resource
 	// converted from a .tf file, by resource ID.
 	terraformLocations map[string]cautils.SourceLocation
+	// helmChartIDs records a per-chart identifier for each Helm workload before
+	// remote chart paths are collapsed to the repository URL.
+	helmChartIDs map[string]string
 }
 
 // anchorInputs keeps the resources of a scan with several roots apart.
@@ -697,6 +702,174 @@ func splitTerraformWorkloadPath(workloadPath string) (string, int, bool) {
 	}
 	number, err := strconv.Atoi(workloadPath[colon+1:])
 	return workloadPath[:colon], number, err == nil
+}
+
+// separateHelmRenders keeps the resources apart that several inputs render
+// from the same Helm template file under different charts (for example when a
+// scan names both a parent chart and its subchart, "shop shop/charts/web").
+//
+// Each Helm resource's ID is derived from its LocalWorkload path
+// ("<templatePath>:<docIndex>" or "<templatePath>"). Unlike Terraform
+// resources, the trailing ":<docIndex>" is the YAML document position inside
+// the rendered template, which SARIF location resolution and fix helpers parse
+// from the last colon. Disambiguating colliding renders therefore prefixes the
+// chart path before the template path while keeping the trailing ":<docIndex>"
+// intact. Identical renders from the same chart still share one ID and are
+// reported once.
+func separateHelmRenders(inputs []loadedInput) {
+	if len(inputs) < 2 {
+		return
+	}
+	taken := map[string]bool{}
+	earlierPaths := map[[sha256.Size]byte][]string{}
+	for i := range inputs {
+		input := &inputs[i]
+		reused := map[[sha256.Size]byte]int{}
+		newPaths := map[[sha256.Size]byte][]string{}
+		sources := map[string]reporthandling.Source{}
+		chartIDs := map[string]string{}
+		renders := helmRenders(input)
+		for _, render := range renders {
+			source := input.sources[render.id]
+			chartID := helmChartIdentity(input, render.id, source)
+			digest, err := render.digest(chartID, source)
+			if err != nil {
+				continue
+			}
+			if n := reused[digest]; n < len(earlierPaths[digest]) {
+				render.setPath(earlierPaths[digest][n])
+				reused[digest]++
+			} else {
+				lw := render.workloads[0]
+				if taken[lw.GetID()] {
+					qualifier := chartID
+					candidate := fmt.Sprintf("%s#%s%s", qualifier, render.basePath, render.suffix)
+					lw.SetPath(candidate)
+					for n := 2; taken[lw.GetID()]; n++ {
+						candidate = fmt.Sprintf("%s#%d#%s%s", qualifier, n, render.basePath, render.suffix)
+						lw.SetPath(candidate)
+					}
+					render.setPath(lw.GetPath())
+				}
+				newPaths[digest] = append(newPaths[digest], lw.GetPath())
+			}
+			id := render.workloads[0].GetID()
+			taken[id] = true
+			sources[id] = source
+			if rawChartID, ok := input.helmChartIDs[render.id]; ok {
+				chartIDs[id] = rawChartID
+			}
+		}
+		for _, render := range renders {
+			delete(input.sources, render.id)
+			delete(input.helmChartIDs, render.id)
+		}
+		maps.Copy(input.sources, sources)
+		if input.helmChartIDs != nil {
+			maps.Copy(input.helmChartIDs, chartIDs)
+		}
+		for digest, paths := range newPaths {
+			earlierPaths[digest] = append(earlierPaths[digest], paths...)
+		}
+	}
+}
+
+func helmChartIdentity(input *loadedInput, id string, source reporthandling.Source) string {
+	chartID := ""
+	if input != nil {
+		chartID = input.helmChartIDs[id]
+	}
+	if chartID == "" {
+		chartID = source.HelmPath
+	}
+	if chartID == "" {
+		chartID = source.HelmChartName
+	}
+	if input != nil && input.remote.qualified != "" && chartID != "" {
+		return input.remote.qualified + ":" + chartID
+	}
+	return chartID
+}
+
+type helmRender struct {
+	id        string
+	basePath  string
+	suffix    string // ":<docIndex>" when present, or ""
+	workloads []*localworkload.LocalWorkload
+}
+
+func helmRenders(input *loadedInput) []*helmRender {
+	var renders []*helmRender
+	byID := map[string]*helmRender{}
+	for _, w := range input.workloads {
+		lw, ok := w.(*localworkload.LocalWorkload)
+		if !ok {
+			continue
+		}
+		id := lw.GetID()
+		if input.sources[id].FileType != reporthandling.SourceTypeHelmChart {
+			continue
+		}
+		if byID[id] == nil {
+			basePath, suffix := splitHelmWorkloadPath(lw.GetPath())
+			byID[id] = &helmRender{id: id, basePath: basePath, suffix: suffix}
+			renders = append(renders, byID[id])
+		}
+		byID[id].workloads = append(byID[id].workloads, lw)
+	}
+	return renders
+}
+
+func (r *helmRender) setPath(workloadPath string) {
+	for _, lw := range r.workloads {
+		lw.SetPath(workloadPath)
+	}
+}
+
+func (r *helmRender) digest(chartID string, source reporthandling.Source) ([sha256.Size]byte, error) {
+	if chartID == "" {
+		chartID = source.HelmPath
+	}
+	if chartID == "" {
+		chartID = source.HelmChartName
+	}
+	objects := make([]string, 0, len(r.workloads))
+	for _, lw := range r.workloads {
+		object := maps.Clone(lw.GetObject())
+		delete(object, localworkload.PathKey)
+		raw, err := json.Marshal(object)
+		if err != nil {
+			return [sha256.Size]byte{}, err
+		}
+		objects = append(objects, string(raw))
+	}
+	slices.Sort(objects)
+	content := []any{
+		strconv.Quote(chartID),
+		strconv.Quote(source.RelativePath),
+		strconv.Quote(r.basePath),
+		r.suffix,
+		objects,
+	}
+	encoded, err := json.Marshal(content)
+	return sha256.Sum256(encoded), err
+}
+
+// splitHelmWorkloadPath splits a Helm LocalWorkload path ("<template>:<docIndex>"
+// or "<template>") into its path prefix and optional ":<docIndex>" suffix,
+// ignoring a Windows drive-letter colon.
+func splitHelmWorkloadPath(workloadPath string) (basePath, suffix string) {
+	volume := filepath.VolumeName(workloadPath)
+	rest := workloadPath[len(volume):]
+	colon := strings.LastIndex(rest, ":")
+	if colon < 0 {
+		return workloadPath, ""
+	}
+	if idx, err := strconv.Atoi(rest[colon+1:]); err != nil || idx < 0 {
+		return workloadPath, ""
+	}
+	splitAt := len(volume) + colon
+	return workloadPath[:splitAt], workloadPath[splitAt:]
 }
 
 // logicalRemoteName keeps the catalog's existing anchor format except where
@@ -1156,6 +1329,10 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 // kustomizeOwnedCharts are not nil, they record the chart directories rendered
 // by standalone Helm vs. owned by Kustomize.
 func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, standaloneCharts, kustomizeOwnedCharts *[]string, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
+	return getResourcesFromInputWithChartAccountingAndHelmIDs(ctx, path, helmValueOpts, pathFilter, cloneDepth, terraformLocations, nil, helmRendered, standaloneCharts, kustomizeOwnedCharts, digests, workspaceOpt...)
+}
+
+func getResourcesFromInputWithChartAccountingAndHelmIDs(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmChartIDs map[string]string, helmRendered *bool, standaloneCharts, kustomizeOwnedCharts *[]string, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
@@ -1414,9 +1591,15 @@ func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, 
 	for source, ws := range helmSourceToWorkloads {
 		workloads = append(workloads, ws...)
 		helmChart := helmSourceToChart[source]
+		chartIdentity := helmChart.Path
 
 		chartRoot := repoRoot
 		if helmRemotePath != "" {
+			if relChart, relErr := cautils.RelativeToRoot(clonedRepo, helmChart.Path); relErr == nil && relChart != "" && relChart != "." {
+				chartIdentity = strings.TrimRight(helmRemotePath, "/") + "/" + filepath.ToSlash(relChart)
+			} else {
+				chartIdentity = helmRemotePath
+			}
 			helmChart.Path = helmRemotePath
 			chartRoot = ""
 			source = strings.TrimPrefix(source, fmt.Sprintf("%s/", clonedRepo))
@@ -1425,7 +1608,11 @@ func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, 
 		workloadSource := getWorkloadSourceHelmChart(chartRoot, source, gitRepo, helmChart)
 
 		for i := range ws {
-			workloadIDToSource[ws[i].GetID()] = workloadSource
+			id := ws[i].GetID()
+			workloadIDToSource[id] = workloadSource
+			if helmChartIDs != nil {
+				helmChartIDs[id] = chartIdentity
+			}
 		}
 	}
 
