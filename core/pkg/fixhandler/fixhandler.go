@@ -2,6 +2,7 @@ package fixhandler
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2792,7 +2793,13 @@ func FixPathToValidYamlExpression(fixPath, value string, documentIndexInYaml int
 	// as a literal sequence. Anything that is not a sequence of plain scalars
 	// is quoted like any other string value.
 	if isStringValue && !safeSequenceValue.MatchString(value) {
-		value = `"` + strings.ReplaceAll(value, `"`, `\"`) + `"`
+		// An odd run of trailing backslashes escapes the closing quote.
+		// Use a literal decode expression understood by both fix editors.
+		if (len(value)-len(strings.TrimRight(value, `\`)))%2 != 0 {
+			value = fmt.Sprintf(`("%s" | @base64d)`, base64.StdEncoding.EncodeToString([]byte(value)))
+		} else {
+			value = `"` + strings.ReplaceAll(value, `"`, `\"`) + `"`
+		}
 	}
 
 	// select document index and add a dot for the root node

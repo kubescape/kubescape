@@ -75,6 +75,19 @@ func TestYAMLTreeEditor_ScalarTypesAndTokens(t *testing.T) {
 	}
 }
 
+func TestYAMLTreeEditor_TrailingBackslash(t *testing.T) {
+	for _, value := range []string{`C:\new\`, `C:\new\\`, `C:\new\\\`, `say "hi" | pipe\`} {
+		t.Run(value, func(t *testing.T) {
+			expression := FixPathToValidYamlExpression("target", value, 0) + " | .enabled = true"
+			got, err := ApplyFixToContent(context.Background(), "target: old\nenabled: false\n", expression)
+			require.NoError(t, err)
+			var decoded map[string]any
+			require.NoError(t, yaml.Unmarshal([]byte(got), &decoded))
+			require.Equal(t, map[string]any{"target": value, "enabled": true}, decoded)
+		})
+	}
+}
+
 func TestYAMLTreeEditor_CollectionsAndPaths(t *testing.T) {
 	tests := []struct{ name, input, expression, want string }{
 		{"nested insertion", "spec:\n  containers:\n  - name: app\n", `select(di==0).spec.containers[0].securityContext.capabilities.drop |= ["ALL"]`, "spec:\n  containers:\n  - name: app\n    securityContext:\n      capabilities:\n        drop:\n          - ALL\n"},
