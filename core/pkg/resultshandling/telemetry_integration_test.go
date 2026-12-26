@@ -2,6 +2,7 @@ package resultshandling
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/anchore/grype/grype/vulnerability"
@@ -119,6 +120,67 @@ func TestHandleResultsRedactsImagesForHiddenScans(t *testing.T) {
 	}))
 	assert.Equal(t, int64(2), collector.SumPoints("kubescape_scan_image_vulnerabilities_total", map[string]string{
 		"kubescape.severity": "critical",
+	}))
+}
+
+// TestHandleResultsExportsIncompleteImageScanCoverage verifies that partial
+// image scans still export per-image counts while signaling incompleteness to
+// metrics consumers.
+func TestHandleResultsExportsIncompleteImageScanCoverage(t *testing.T) {
+	collector, endpoint := startOTLPCollector(t)
+
+	cfg, err := telemetry.ResolveConfig(endpoint, "v3.1.0")
+	require.NoError(t, err)
+
+	shutdown, err := telemetry.Setup(context.Background(), cfg)
+	require.NoError(t, err)
+
+	handler := handlerWithImageFindings(t)
+	handler.MarkPartial(errors.New("image registry unreachable"))
+	err = handler.HandleResults(context.Background(), &cautils.ScanInfo{ScanType: cautils.ScanTypeImage})
+	require.Error(t, err)
+	require.NoError(t, shutdown(context.Background()))
+
+	assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_incomplete_total", map[string]string{
+		"kubescape.scan.target": "image",
+	}))
+	assert.Equal(t, int64(2), collector.SumPoints("kubescape_scan_image_vulnerabilities_total", map[string]string{
+		"kubescape.image":           "nginx:1.25",
+		"kubescape.severity":        "critical",
+		"kubescape.scan.incomplete": "true",
+	}))
+}
+
+func TestHandleResultsMarkIncompletePreservesOutputAndSingleCounts(t *testing.T) {
+	collector, endpoint := startOTLPCollector(t)
+
+	cfg, err := telemetry.ResolveConfig(endpoint, "v3.1.0")
+	require.NoError(t, err)
+
+	shutdown, err := telemetry.Setup(context.Background(), cfg)
+	require.NoError(t, err)
+
+	ctx := telemetry.WithScanCompleteness(context.Background())
+	handler := handlerWithImageFindings(t)
+	handler.MarkIncomplete(errors.New("sibling image failed"))
+	err = handler.HandleResults(ctx, &cautils.ScanInfo{ScanType: cautils.ScanTypeImage})
+	require.ErrorContains(t, err, "sibling image failed")
+	assert.True(t, telemetry.ScanIncomplete(ctx))
+
+	telemetry.RecordScan(ctx, telemetry.ScanOutcome{
+		Target:     string(cautils.ScanTypeImage),
+		Duration:   1500000000,
+		Incomplete: telemetry.ScanIncomplete(ctx),
+	})
+	require.NoError(t, shutdown(context.Background()))
+
+	assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_incomplete_total", map[string]string{
+		"kubescape.scan.target": "image",
+	}))
+	assert.Equal(t, int64(2), collector.SumPoints("kubescape_scan_image_vulnerabilities_total", map[string]string{
+		"kubescape.image":           "nginx:1.25",
+		"kubescape.severity":        "critical",
+		"kubescape.scan.incomplete": "true",
 	}))
 }
 

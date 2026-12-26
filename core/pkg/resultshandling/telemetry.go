@@ -14,9 +14,10 @@ import (
 // buildScanOutcome reduces a finished scan to the measurements the OTLP
 // exporter records. It reads the report after severity filters have been
 // applied, so exported counts match what the user was shown.
-func buildScanOutcome(scanData *cautils.OPASessionObj, imageScanData []cautils.ImageScanData, scanInfo *cautils.ScanInfo) telemetry.ScanOutcome {
+func buildScanOutcome(scanData *cautils.OPASessionObj, imageScanData []cautils.ImageScanData, scanInfo *cautils.ScanInfo, incomplete bool) telemetry.ScanOutcome {
 	outcome := telemetry.ScanOutcome{
-		Images: buildImageOutcomes(imageScanData, redactsIdentifiers(scanInfo)),
+		Images:     buildImageOutcomes(imageScanData, redactsIdentifiers(scanInfo)),
+		Incomplete: incomplete,
 	}
 	if scanInfo != nil {
 		outcome.Target = string(scanInfo.ScanType)

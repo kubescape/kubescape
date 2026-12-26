@@ -20,6 +20,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/meta"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	resultsdiff "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
+	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 	"github.com/spf13/cobra"
 )
@@ -290,6 +291,12 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 					err = &registryListingError{err: err}
 					var incomplete *imagescan.GHCRIncompleteListingError
 					if !errors.As(err, &incomplete) {
+						if telemetry.Active() {
+							telemetry.RecordScan(ctx, telemetry.ScanOutcome{
+								Target:     string(cautils.ScanTypeImage),
+								Incomplete: true,
+							})
+						}
 						return err
 					}
 					listingErr = err
@@ -297,6 +304,12 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 				}
 				images = mergeEnumeratedImages(images, enumerated)
 				if len(images) == 0 && listingErr != nil {
+					if telemetry.Active() {
+						telemetry.RecordScan(ctx, telemetry.ScanOutcome{
+							Target:     string(cautils.ScanTypeImage),
+							Incomplete: true,
+						})
+					}
 					return listingErr
 				}
 			}
