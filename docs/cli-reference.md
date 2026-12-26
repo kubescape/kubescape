@@ -55,7 +55,7 @@ from the report while its finding remains unresolved.
 | `--access-key <key>` | Kubescape SaaS access key | from cache |
 | `--cluster-name <name>` | Custom name for the cluster in reports. Not the same as `--kube-context` | - |
 | `--compliance-threshold <float>` | Fail if compliance score is below threshold. Applies to `scan framework`, `scan control`, `--view resource\|control`, and scans whose `--scan-contract` selects a policy — see [score thresholds](#score-thresholds). | `0` |
-| `--controls-config <path>` | Path to controls configuration file | - |
+| `--controls-config <path>` | Path to a local controls configuration file. Replaces the otherwise selected control input source instead of merging with it — see [control configuration](#control-configuration) | - |
 | `--controls-version <tag>` | Pin the [regolibrary](https://github.com/kubescape/regolibrary/releases) release tag used to download controls. Has no effect when `--account` is set, because the cloud backend is used instead | latest release |
 | `--custom-rules <path>` | Path to user-authored custom rules — see [custom rules](#custom-rules) | - |
 | `--include-controls <ids>` | Scan only these control IDs (comma-separated, case-insensitive); all other controls are skipped. A control's CIS section number is accepted where the control carries one | - |
@@ -2203,10 +2203,40 @@ An input with no value is not an error — it is why a configurable control fall
 back to the default written into its rule. A value no control reads is usually a
 setting left behind by an older controls-config file.
 
+#### Control input source precedence
+
+When `--controls-config` is supplied, Kubescape reads control inputs
+from that local file instead of merging them with another source.
+
+Without an explicit file, air-gapped mode uses the local control
+inputs artifact. Otherwise, a configured account selects the Kubescape
+Cloud backend; eligible cluster scans try the in-cluster ControlInput
+CRD before falling back to the released configuration, with cache
+fallback where supported.
+
+Inputs omitted from the selected local file are not inherited from
+another source. Controls may therefore fall back to their rule defaults.
+
+To preserve existing settings:
+
+1. Start with a copy of the complete input map from the source your
+   scan currently uses, or edit a copy of your existing local file.
+2. Add or update only the required input keys, retaining all unrelated
+   keys and their values. The file must remain a JSON object mapping
+   input names to arrays of strings.
+3. Inspect the selected values before scanning:
+
+   ```bash
+   kubescape list controls-config --controls-config ./controls-inputs.json --format json
+   ```
+
+The list command displays input metadata and values for inspection;
+its JSON output is not itself a controls configuration file.
+
 #### Image signature verification (C-0236)
 
 C-0236 reads its signature policy from these controls-config inputs. The file is
-a JSON object mapping each input name to an array of strings:
+a JSON object mapping each input name to an array of strings. The examples below show only C-0236 settings; merge the relevant keys into your existing input map manually to preserve other configured inputs:
 
 | Input | Values |
 |-------|--------|
