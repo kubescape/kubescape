@@ -467,7 +467,8 @@ variable "privileged" {}
 	}, resources)
 }
 
-// Hash functions and sensitive don't hide that their argument has no value.
+// Hash functions don't hide that their argument has no value, and a value that
+// is marked with sensitive is not known to the evaluator at all.
 func TestLoadResourcesFromTerraform_HashOfUnresolvedValueIsReported(t *testing.T) {
 	dir := resolvedTempDir(t)
 	writeTerraformFiles(t, dir, map[string]string{"main.tf": `
@@ -492,7 +493,7 @@ resource "kubernetes_pod_v1" "hash" {
 resource "kubernetes_pod_v1" "sensitive" {
   metadata {
     name        = "sensitive"
-    annotations = { config = sensitive(var.config) }
+    annotations = { config = sensitive("config") }
   }
 }
 
@@ -500,7 +501,7 @@ resource "kubernetes_manifest" "fallback" {
   manifest = {
     apiVersion = "v1"
     kind       = "Pod"
-    metadata   = { name = "fallback", annotations = { config = try(sensitive(var.config), "none") } }
+    metadata   = { name = "fallback", annotations = { config = try(sha256(var.config), "none") } }
   }
 }
 `})

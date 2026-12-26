@@ -88,8 +88,8 @@ func TestBoundedTerraformFunctions_AllowOrdinaryCalls(t *testing.T) {
 		{"base64sha256", []cty.Value{cty.StringVal("hello world")}, cty.StringVal("uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=")},
 		{"base64sha512", []cty.Value{cty.StringVal("hello world")}, cty.StringVal("MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw==")},
 		{"sha256", []cty.Value{cty.NumberIntVal(42)}, cty.StringVal("73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049")},
-		{"sensitive", []cty.Value{cty.TupleVal([]cty.Value{cty.StringVal("a"), cty.True})}, cty.TupleVal([]cty.Value{cty.StringVal("a"), cty.True})},
-		{"sensitive", []cty.Value{cty.NullVal(cty.String)}, cty.NullVal(cty.String)},
+		{"nonsensitive", []cty.Value{cty.TupleVal([]cty.Value{cty.StringVal("a"), cty.True})}, cty.TupleVal([]cty.Value{cty.StringVal("a"), cty.True})},
+		{"nonsensitive", []cty.Value{cty.NullVal(cty.String)}, cty.NullVal(cty.String)},
 		{"nonsensitive", []cty.Value{cty.NumberIntVal(42)}, cty.NumberIntVal(42)},
 	}
 	for _, tt := range tests {

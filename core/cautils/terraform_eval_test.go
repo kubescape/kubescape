@@ -912,9 +912,8 @@ resource "kubernetes_config_map_v1" "config" {
 }
 
 // A checksum of the configuration in the Pod template restarts the Pods when
-// the configuration changes, and sensitive keeps a value out of Terraform's
-// output. Neither may keep the workload out of the scan.
-func TestGetWorkloads_HashAndSensitiveFunctions(t *testing.T) {
+// the configuration changes. It may not keep the workload out of the scan.
+func TestGetWorkloads_HashFunctions(t *testing.T) {
 	dir := t.TempDir()
 	writeTerraformFiles(t, dir, map[string]string{
 		"main.tf": `
@@ -942,7 +941,7 @@ resource "kubernetes_deployment_v1" "web" {
           image = "nginx"
           env {
             name  = "TOKEN"
-            value = sensitive(var.token)
+            value = var.token
           }
           security_context {
             privileged = true

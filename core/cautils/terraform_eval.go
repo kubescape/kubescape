@@ -32,6 +32,11 @@ import (
 
 // unboundedTerraformFunctions are the functions available to Terraform expressions
 // before size limits are applied; see terraformFunctions.
+//
+// sensitive is left out on purpose: the evaluator does not keep track of which
+// values are sensitive, so one in a field that reports don't mask, such as an
+// annotation, would be written to them in plain text. A resource that uses it
+// is reported as skipped.
 var unboundedTerraformFunctions = map[string]function.Function{
 	"abs":             stdlib.AbsoluteFunc,
 	"alltrue":         allTrueFunc,
@@ -71,7 +76,7 @@ var unboundedTerraformFunctions = map[string]function.Function{
 	"merge":           stdlib.MergeFunc,
 	"md5":             stringHashFunc(md5.New, hex.EncodeToString),
 	"min":             stdlib.MinFunc,
-	"nonsensitive":    unchangedFunc,
+	"nonsensitive":    nonsensitiveFunc,
 	"one":             oneFunc,
 	"parseint":        stdlib.ParseIntFunc,
 	"pow":             stdlib.PowFunc,
@@ -80,7 +85,6 @@ var unboundedTerraformFunctions = map[string]function.Function{
 	"regexall":        stdlib.RegexAllFunc,
 	"replace":         replaceFunc,
 	"reverse":         stdlib.ReverseListFunc,
-	"sensitive":       unchangedFunc,
 	"setintersection": stdlib.SetIntersectionFunc,
 	"setsubtract":     stdlib.SetSubtractFunc,
 	"setunion":        stdlib.SetUnionFunc,

@@ -195,9 +195,9 @@ func stringHashFunc(newHash func() hash.Hash, encode func([]byte) string) functi
 	})
 }
 
-// unchangedFunc implements sensitive and nonsensitive. They only control
-// whether Terraform shows a value in its output, not the value it deploys.
-var unchangedFunc = function.New(&function.Spec{
+// nonsensitiveFunc returns its argument. In Terraform it declares that a value
+// may be shown.
+var nonsensitiveFunc = function.New(&function.Spec{
 	Params: []function.Parameter{{
 		Name:             "value",
 		Type:             cty.DynamicPseudoType,
