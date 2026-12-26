@@ -414,7 +414,9 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 		}
 	}
 	if err := visitArtifactFiles(ctx, scanInfo.UseArtifactsFrom, func(path string, data []byte) {
-		if isFrameworkFile(data, false) {
+		// Scans also cache controls in this directory. Only a framework has a
+		// controls field, so a framework scan asks for one.
+		if isFrameworkFile(data, scanInfo.FrameworkScan) {
 			scanInfo.UseFrom = append(scanInfo.UseFrom, path)
 		}
 	}); err != nil {
@@ -480,8 +482,8 @@ func visitArtifactFiles(ctx context.Context, dir string, visit func(path string,
 }
 
 // isFrameworkFile accepts byte order marks, as the local policy loader does.
-// Inventory requires a controls field so named non-policy JSON is skipped.
-// Scans retain their existing name-based recognition.
+// Inventory and framework scans require a controls field, so controls and named
+// non-policy JSON are skipped. Other scans accept any JSON file with a name.
 func isFrameworkFile(data []byte, requireControlsField bool) bool {
 	text, err := textencoding.DecodeBOM(data)
 	if err != nil {
