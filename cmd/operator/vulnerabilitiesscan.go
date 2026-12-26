@@ -2,6 +2,8 @@ package operator
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -34,6 +36,9 @@ func getOperatorScanVulnerabilitiesCmd(ks meta.IKubescape, operatorInfo *cautils
 			return cobra.NoArgs(cmd, args)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := validateVulnerabilitiesScanNamespaceFlags(cmd, vulnerabilitiesScanInfo); err != nil {
+				return err
+			}
 			vulnerabilitiesScanInfo.ClusterName = k8sinterface.GetContextName()
 			operatorAdapter, err := newOperatorAdapter(vulnerabilitiesScanInfo, operatorInfo.Namespace, cmd.Context())
 			if err != nil {
@@ -53,4 +58,13 @@ func getOperatorScanVulnerabilitiesCmd(ks meta.IKubescape, operatorInfo *cautils
 	configCmd.PersistentFlags().StringSliceVar(&vulnerabilitiesScanInfo.IncludeNamespaces, "include-namespaces", nil, "scan specific namespaces. e.g: --include-namespaces ns-a,ns-b")
 
 	return configCmd
+}
+
+// validateVulnerabilitiesScanNamespaceFlags rejects empty, whitespace-only, or
+// comma-only --include-namespaces values before contacting the cluster or operator.
+func validateVulnerabilitiesScanNamespaceFlags(cmd *cobra.Command, scanInfo *cautils.VulnerabilitiesScanInfo) error {
+	if cmd != nil && cmd.Flags().Changed("include-namespaces") && !slices.ContainsFunc(scanInfo.IncludeNamespaces, func(ns string) bool { return strings.TrimSpace(ns) != "" }) {
+		return fmt.Errorf("--include-namespaces value %q contains no valid namespace names", strings.Join(scanInfo.IncludeNamespaces, ","))
+	}
+	return scanInfo.ValidatePayload(nil)
 }
