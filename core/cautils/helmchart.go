@@ -365,6 +365,12 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 				helpers.String("file", absPath), helpers.Error(staticErr))
 		}
 
+		// The YAML decoder does not split at "---apiVersion: v1". On the first line
+		// it reads a key, and the manifest is dropped without an error.
+		if static && joinedHelmSeparator.MatchString(renderedYaml) {
+			static = false
+		}
+
 		var wls []workloadinterface.IMetadata
 		// indexable[n] marks workload n of wls as safe to carry a ":<index>"
 		// suffix. The suffix has two consumers that number documents
@@ -455,6 +461,10 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 
 // helmDocumentSeparator matches a separator line with content after the marker.
 var helmDocumentSeparator = regexp.MustCompile(`(?m)^---[ \t]*(\S)`)
+
+// joinedHelmSeparator matches a separator that only Helm recognizes: no white
+// space after the marker. "--- # comment" is valid YAML and does not match.
+var joinedHelmSeparator = regexp.MustCompile(`(?m)^---\S`)
 
 // separateHelmDocuments moves content that follows a "---" marker to its own
 // line. Helm splits a rendered template at every line that starts with "---",
