@@ -61,7 +61,6 @@ func Test_collectDiffs(t *testing.T) {
 		Name        string
 		fileString  string
 		fixedString string
-		fixesNum    int
 		region      [][4]int
 		text        []string
 	}{
@@ -96,7 +95,6 @@ spec:
         drop: [NET_RAW, SYS_ADM]
       runAsRoot: false
       allowPrivilegeEscalation: false`,
-			3,
 			[][4]int{
 				{12, 23, 12, 23},
 				{13, 18, 13, 19},
@@ -118,33 +116,59 @@ spec:
 			run := sarif.NewRunWithInformationURI(toolName, toolInfoURI)
 			result := run.CreateResultForRule("0")
 			collectDiffs(dmp, diffs, result, "", testCase.fileString)
-			if len(result.Fixes) != testCase.fixesNum {
-				t.Errorf("wrong number of fixes, got %d, want %d", len(result.Fixes), testCase.fixesNum)
-			}
-			for index, fix := range result.Fixes {
-				if len(fix.ArtifactChanges) != 1 {
-					t.Errorf("wrong number of artifactChanges in fix %d, got %d, want %d", index, len(fix.ArtifactChanges), 1)
-				}
-				replacements := fix.ArtifactChanges[0].Replacements
-				if len(replacements) != 1 {
-					t.Errorf("wrong number of replacements in fix %d, got %d, want %d", index, len(replacements), 1)
-				}
-				startLine := *replacements[0].DeletedRegion.StartLine
-				startColumn := *replacements[0].DeletedRegion.StartColumn
-				endLine := *replacements[0].DeletedRegion.EndLine
-				endColumn := *replacements[0].DeletedRegion.EndColumn
-				location := testCase.region[index]
-				if location[0] != startLine || location[1] != startColumn || location[2] != endLine || location[3] != endColumn {
-					t.Errorf("wrong deleted region in fix %d, got (%d, %d, %d, %d), want (%d, %d, %d, %d)",
-						index, startLine, startColumn, endLine, endColumn, location[0], location[1], location[2], location[3])
-				}
-				if testCase.text[index] != *replacements[0].InsertedContent.Text {
-					t.Errorf("wrong inserted text in fix %d, got (%s), want (%s)",
-						index, *replacements[0].InsertedContent.Text, testCase.text[index])
-				}
+			// one edit is one fix, however many regions it touches
+			require.Len(t, result.Fixes, 1)
+			require.Len(t, result.Fixes[0].ArtifactChanges, 1)
+			replacements := result.Fixes[0].ArtifactChanges[0].Replacements
+			require.Len(t, replacements, len(testCase.region))
+			for index, replacement := range replacements {
+				region := replacement.DeletedRegion
+				assert.Equal(t, testCase.region[index], [4]int{*region.StartLine, *region.StartColumn, *region.EndLine, *region.EndColumn})
+				assert.Equal(t, testCase.text[index], *replacement.InsertedContent.Text)
 			}
 		})
 	}
+}
+
+// Every fix has to give the fixed manifest when it is the only one applied.
+func TestCollectDiffs_FixAppliesByItself(t *testing.T) {
+	tests := []struct{ name, before, after string }{
+		{"value sharing letters with the old one", "strategy:\n  type: Recreate\n", "strategy:\n  type: RollingUpdate\n"},
+		{"pod security level", "enforce: privileged\n", "enforce: baseline\n"},
+		{"null replaced by a mapping", "resources: null\nname: a\n", "resources: {limits: {cpu: 100m}}\nname: a\n"},
+		{"edits on several lines", "a: true\nb: é\nc: true\n", "a: false\nb: é\nc: false\nd: 1\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dmp := diffmatchpatch.New()
+			result := sarif.NewRuleResult("0")
+			collectDiffs(dmp, dmp.DiffMain(tt.before, tt.after, false), result, "a.yaml", tt.before)
+
+			require.NotEmpty(t, result.Fixes)
+			for _, fix := range result.Fixes {
+				require.Len(t, fix.ArtifactChanges, 1)
+				assert.Equal(t, tt.after, applyReplacements(tt.before, fix.ArtifactChanges[0].Replacements))
+			}
+		})
+	}
+}
+
+// applyReplacements applies replacements given in document order, from the last
+// to the first so that the earlier regions keep their positions.
+func applyReplacements(content string, replacements []*sarif.Replacement) string {
+	offset := func(line, column int) int {
+		at := 0
+		for ; line > 1; line-- {
+			at += strings.IndexByte(content[at:], '\n') + 1
+		}
+		return at + len(string([]rune(content[at:])[:column-1]))
+	}
+	for _, r := range slices.Backward(replacements) {
+		region := r.DeletedRegion
+		start, end := offset(*region.StartLine, *region.StartColumn), offset(*region.EndLine, *region.EndColumn)
+		content = content[:start] + *r.InsertedContent.Text + content[end:]
+	}
+	return content
 }
 
 // TestDiffRegions_InsertedTextIsExact checks that a fix region carries the
@@ -377,7 +401,7 @@ func TestClosesFixRegion(t *testing.T) {
 }
 
 // Adds a new fix to the result with the given filepath, start and end positions, and text.
-func TestAddFix_AddsNewFixToResult(t *testing.T) {
+func TestAddFixRegions_AddsNewFixToResult(t *testing.T) {
 	result := sarif.Result{}
 	filepath := "example/file.txt"
 	startLine := 1
@@ -386,7 +410,7 @@ func TestAddFix_AddsNewFixToResult(t *testing.T) {
 	endColumn := 5
 	text := "example text"
 
-	addFix(&result, filepath, startLine, startColumn, endLine, endColumn, text)
+	addFixRegions(&result, filepath, []fixRegion{{startLine, startColumn, endLine, endColumn, text}})
 
 	expectedFix := sarif.NewFix().WithArtifactChanges([]*sarif.ArtifactChange{
 		sarif.NewArtifactChange(
