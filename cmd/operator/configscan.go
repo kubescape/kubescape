@@ -61,22 +61,34 @@ func getOperatorScanConfigCmd(ks meta.IKubescape, operatorInfo *cautils.Operator
 	return configCmd
 }
 
+type namespaceFlagCheck struct {
+	flagName string
+	flag     string
+	values   []string
+}
+
+// validateChangedNamespaceFlags rejects explicitly passed namespace filter flags that
+// contain no non-empty namespace names.
+func validateChangedNamespaceFlags(cmd *cobra.Command, checks ...namespaceFlagCheck) error {
+	if cmd == nil {
+		return nil
+	}
+	for _, check := range checks {
+		if cmd.Flags().Changed(check.flagName) && !slices.ContainsFunc(check.values, func(ns string) bool { return strings.TrimSpace(ns) != "" }) {
+			return fmt.Errorf("%s value %q contains no valid namespace names", check.flag, strings.Join(check.values, ","))
+		}
+	}
+	return nil
+}
+
 // validateConfigScanNamespaceFlags rejects mutually exclusive or empty/whitespace-only
 // namespace filter flags before contacting the cluster or operator.
 func validateConfigScanNamespaceFlags(cmd *cobra.Command, configScanInfo *cautils.ConfigScanInfo) error {
-	if cmd != nil {
-		for _, check := range []struct {
-			flagName string
-			flag     string
-			values   []string
-		}{
-			{"include-namespaces", "--include-namespaces", configScanInfo.IncludedNamespaces},
-			{"exclude-namespaces", "--exclude-namespaces", configScanInfo.ExcludedNamespaces},
-		} {
-			if cmd.Flags().Changed(check.flagName) && !slices.ContainsFunc(check.values, func(ns string) bool { return strings.TrimSpace(ns) != "" }) {
-				return fmt.Errorf("%s value %q contains no valid namespace names", check.flag, strings.Join(check.values, ","))
-			}
-		}
+	if err := validateChangedNamespaceFlags(cmd,
+		namespaceFlagCheck{"include-namespaces", "--include-namespaces", configScanInfo.IncludedNamespaces},
+		namespaceFlagCheck{"exclude-namespaces", "--exclude-namespaces", configScanInfo.ExcludedNamespaces},
+	); err != nil {
+		return err
 	}
 	return configScanInfo.ValidatePayload(nil)
 }

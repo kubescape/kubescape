@@ -203,3 +203,51 @@ func TestOperatorScanVulnerabilitiesCmd_RejectsUnexpectedArgs(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `unknown command "unexpected-arg" for "scan vulnerabilities"`)
 }
+
+// TestOperatorScanVulnerabilitiesCmd_NamespaceValidation verifies that empty/whitespace-only
+// namespace flags fail validation before newOperatorAdapter is called.
+func TestOperatorScanVulnerabilitiesCmd_NamespaceValidation(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		errContains string
+	}{
+		{
+			name:        "whitespace-only include-namespaces",
+			args:        []string{"vulnerabilities", "--include-namespaces", " "},
+			errContains: "--include-namespaces",
+		},
+		{
+			name:        "empty include-namespaces",
+			args:        []string{"vulnerabilities", "--include-namespaces", ""},
+			errContains: "--include-namespaces",
+		},
+		{
+			name:        "comma-only include-namespaces",
+			args:        []string{"vulnerabilities", "--include-namespaces", " , "},
+			errContains: "--include-namespaces",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adapterCalled := false
+			prevAdapter := newOperatorAdapter
+			newOperatorAdapter = func(_ cautils.OperatorScanInfo, _ string, _ ...context.Context) (*core.OperatorAdapter, error) {
+				adapterCalled = true
+				return nil, errors.New("should not be called")
+			}
+			t.Cleanup(func() { newOperatorAdapter = prevAdapter })
+
+			cmd := getOperatorScanCmd(&mocks.MockIKubescape{}, &cautils.OperatorInfo{})
+			cmd.SetArgs(tt.args)
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errContains)
+			assert.False(t, adapterCalled, "newOperatorAdapter must not be called when namespace validation fails")
+		})
+	}
+}
