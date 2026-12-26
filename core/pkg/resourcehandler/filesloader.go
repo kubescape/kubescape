@@ -121,7 +121,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		return nil, allResources, nil, nil, errors.Join(inputErrors...)
 	}
 
-	anchorInputs(ctx, inputs)
+	sessionObj.UnanchoredRemote = anchorInputs(ctx, inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
 		// Anchor first so two checkouts containing the same path stay distinct.
@@ -313,20 +313,23 @@ type loadedInput struct {
 // parent directory, or of both inside one git repository, already produces. A
 // cloned remote repository is checked out in a random temporary directory, so
 // it is named by its repository instead, which stays the same from run to run.
-// A scan with a single root, local or remote, is left unchanged.
+// A single root keeps its existing IDs. Return its remote name so reporters
+// can qualify paths independently of how many roots the scan included.
 //
 // Local roots that share no directory, such as two Windows volumes, are left as
 // they are, and resources with the same relative path and identity can still
 // merge.
-func anchorInputs(ctx context.Context, inputs []loadedInput) {
+func anchorInputs(ctx context.Context, inputs []loadedInput) string {
+	var remote string
 	anchors := make(map[[2]string]struct{}, len(inputs))
 	for _, input := range inputs {
 		if input.root != "" || input.remote != "" {
 			anchors[[2]string{input.root, input.remote}] = struct{}{}
+			remote = input.remote
 		}
 	}
 	if len(anchors) < 2 {
-		return
+		return remote
 	}
 
 	shared := sharedRoot(ctx, inputs)
@@ -351,6 +354,7 @@ func anchorInputs(ctx context.Context, inputs []loadedInput) {
 			})
 		}
 	}
+	return ""
 }
 
 // rekeyPlainManifests records the plain manifests of input below prefix, which
