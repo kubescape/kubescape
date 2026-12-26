@@ -159,13 +159,26 @@ func (c RegistryCredentials) Trimmed() RegistryCredentials {
 	}
 }
 
+// redactDBURLForLogging redacts credentials and strips query strings from a DB URL for safe logging.
+func redactDBURLForLogging(rawURL string) string {
+	safe := RedactDBURLCredentials(rawURL)
+	if u, err := url.Parse(safe); err == nil {
+		u.RawQuery = ""
+		u.ForceQuery = false
+		return u.String()
+	}
+	return strings.SplitN(safe, "?", 2)[0]
+}
+
 // NewDefaultDBConfig builds the Grype distribution/installation configs.
 // failOnStale opts into the strict freshness gate: when an update will be
 // attempted (shouldUpdate), grype's RequireUpdateCheck is enabled so a failed
 // update check surfaces as a load error instead of silently serving the stale
 // cache. A successful check that finds nothing newer still proceeds, leaving
 // the warn-only path for genuinely stale upstream data.
-func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (distribution.Config, installation.Config, bool, error) {
+// Plain http URLs are rejected unless allowInsecureDBURL is true (and http URLs
+// containing credentials are always rejected).
+func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool, allowInsecureDBURL bool) (distribution.Config, installation.Config, bool, error) {
 	dir := filepath.Join(xdg.CacheHome, defaultDBDirName)
 	finalURL := defaultGrypeListingURL
 
@@ -173,7 +186,8 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 
 	if cleanedGrypeURL != "" {
 		safeURL := RedactDBURLCredentials(cleanedGrypeURL)
-		logger.L().Info("Using custom Grype database URL", helpers.String("url", safeURL))
+		logSafeURL := redactDBURLForLogging(cleanedGrypeURL)
+		logger.L().Info("Using custom Grype database URL", helpers.String("url", logSafeURL))
 
 		if u, err := url.Parse(cleanedGrypeURL); err == nil && hasHiddenDBURLUserinfo(cleanedGrypeURL, u) {
 			// The database would be fetched from the wrong host, with the
@@ -190,15 +204,31 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL: missing host")
 		}
 
-		if parsed.Scheme != "https" && parsed.Scheme != "http" {
+		scheme := strings.ToLower(parsed.Scheme)
+		if scheme != "https" && scheme != "http" {
 			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid scheme: %s", parsed.Scheme)
 		}
 
-		if strings.EqualFold(parsed.Scheme, "http") && parsed.User != nil {
+		if parsed.Fragment != "" || strings.Contains(cleanedGrypeURL, "#") {
+			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: URL fragments are not allowed", safeURL)
+		}
+
+		if scheme == "http" && parsed.User != nil {
 			return distribution.Config{}, installation.Config{}, false, errors.New("refusing to send Grype database URL credentials over plain http; use https instead")
 		}
 
-		finalURL = cleanedGrypeURL
+		if scheme == "http" {
+			if !allowInsecureDBURL {
+				return distribution.Config{}, installation.Config{}, false, fmt.Errorf("refusing plain http Grype database URL %q without --allow-insecure-db-url (or KS_ALLOW_INSECURE_DB_URL=true for MCP); use https instead", logSafeURL)
+			}
+			logger.L().Warning("Using insecure plain HTTP Grype database URL; database integrity is not protected by TLS", helpers.String("url", logSafeURL))
+		}
+
+		if len(cleanedGrypeURL) >= len(parsed.Scheme) && strings.EqualFold(cleanedGrypeURL[:len(parsed.Scheme)], scheme) {
+			finalURL = scheme + cleanedGrypeURL[len(parsed.Scheme):]
+		} else {
+			finalURL = cleanedGrypeURL
+		}
 	}
 
 	shouldUpdate := !skipDBUpdate
