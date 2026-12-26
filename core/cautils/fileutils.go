@@ -151,8 +151,9 @@ func LoadResourcesFromHelmChartsInClone(ctx context.Context, basePath, cloneDir 
 
 // ProtectHelmPathSeparators escapes backslashes in the value portions of Helm key=value expressions
 // (and within brace lists {path1,path2}) that do not precede Helm syntax delimiters
-// (',', '{', '}', '[', ']', '=', '.') so that native Windows path separators (e.g. C:\dir\file.txt)
+// (',', '{', '}', '[', ']', '=') so that native Windows path separators (e.g. C:\dir\file.txt)
 // are preserved across strvals decoding rather than being consumed as escape prefixes.
+// A '.' is not a delimiter in a value, so the separator in ..\dir or dir\.hidden is preserved too.
 // Backslashes in keys (such as `my\ key` or `my\,key`) are preserved verbatim according to Helm key syntax.
 func ProtectHelmPathSeparators(s string) string {
 	var sb strings.Builder
@@ -215,7 +216,7 @@ func ProtectHelmPathSeparators(s string) string {
 			if i+1 < n {
 				next := runes[i+1]
 				switch next {
-				case ',', '{', '}', '[', ']', '=', '.':
+				case ',', '{', '}', '[', ']', '=':
 					sb.WriteRune(r)
 					sb.WriteRune(next)
 					i++
