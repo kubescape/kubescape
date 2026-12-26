@@ -17,7 +17,6 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -403,15 +402,7 @@ func (t *httpsOnlyAuthTransport) RoundTrip(req *http.Request) (*http.Response, e
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	resp, err := base.RoundTrip(req)
-	// The registry client reads only the first referrers page. Reject
-	// redirects here too, before a new path can hide a paginated index.
-	if err == nil && strings.HasSuffix(path.Dir(req.URL.Path), "/referrers") &&
-		((resp.StatusCode >= 300 && resp.StatusCode < 400) || len(resp.Header.Values("Link")) > 0) {
-		_ = resp.Body.Close()
-		return nil, errors.New("incomplete registry referrers listing")
-	}
-	return resp, err
+	return base.RoundTrip(req)
 }
 
 func rejectPlainHTTPCredentials(req *http.Request) error {
@@ -905,14 +896,14 @@ func applyRegistryTLSConfig(base *http.Transport, tlsCfg *tls.Config) {
 	}
 }
 
-func prepareGuardedRemoteClient(ctx context.Context, ref name.Reference, creds RegistryCredentials, keychain authn.Keychain, fetchPlatform *image.Platform) (*image.RegistryOptions, []remote.Option, error) {
+func prepareGuardedRemoteClient(ctx context.Context, ref name.Reference, creds RegistryCredentials, keychain authn.Keychain, fetchPlatform *image.Platform) (*image.RegistryOptions, []remote.Option, http.RoundTripper, error) {
 	regOpts := getRegistryOptions(creds, keychain)
 	if providerRegistryOptionsHook != nil {
 		providerRegistryOptionsHook(regOpts)
 	}
 	tlsCfg, err := regOpts.TLSConfig(ref.Context().RegistryStr())
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to configure TLS transport: %w", err)
+		return nil, nil, nil, fmt.Errorf("unable to configure TLS transport: %w", err)
 	}
 	baseTransport := registryBaseTransport()
 	applyRegistryTLSConfig(baseTransport, tlsCfg)
@@ -936,7 +927,7 @@ func prepareGuardedRemoteClient(ctx context.Context, ref name.Reference, creds R
 	} else {
 		remoteOpts = append(remoteOpts, remote.WithAuthFromKeychain(authn.DefaultKeychain))
 	}
-	return regOpts, remoteOpts, nil
+	return regOpts, remoteOpts, guardedTransport, nil
 }
 
 func packagesFromSyftSBOM(srcDesc source.Description, s *sbom.SBOM) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
@@ -961,8 +952,9 @@ func packagesFromSyftSBOM(srcDesc source.Description, s *sbom.SBOM) ([]pkg.Packa
 // registryScan records the exact platform manifest and authenticated transport
 // used for this scan. Local sources never populate it.
 type registryScan struct {
-	digest string
-	opts   []remote.Option
+	digest    string
+	opts      []remote.Option
+	transport http.RoundTripper
 }
 
 var hostArch = func() string {
@@ -998,7 +990,7 @@ func (target *registryScan) provideRegistryImageWithGuard(ctx context.Context, u
 		}
 	}
 
-	regOpts, remoteOpts, err := prepareGuardedRemoteClient(ctx, ref, creds, keychain, indexSelectPlatform)
+	regOpts, remoteOpts, guardedTransport, err := prepareGuardedRemoteClient(ctx, ref, creds, keychain, indexSelectPlatform)
 	if err != nil {
 		return nil, pkg.Context{}, nil, err
 	}
@@ -1096,6 +1088,7 @@ func (target *registryScan) provideRegistryImageWithGuard(ctx context.Context, u
 	if digest, digestErr := v1Img.Digest(); digestErr == nil {
 		target.digest = ref.Context().Digest(digest.String()).String()
 		target.opts = remoteOpts
+		target.transport = guardedTransport
 	}
 	return packagesFromSyftSBOM(src.Describe(), s)
 }
@@ -1528,19 +1521,36 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 		return nil, err
 	}
 
+	if options.OnMatchesReady != nil {
+		options.OnMatchesReady()
+	}
+
 	var vexStatuses map[string]cautils.VexStatus
 	if target.digest != "" {
-		vexStatuses, err = newVexClient(target.opts).GetVexStatuses(ctx, target.digest)
-		if err == nil {
-			err = checkVEXMatches(filteredMatches, vexStatuses)
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, ctx.Err()
 		}
-		if err != nil {
-			if ctx.Err() != nil {
+		vexCtx, vexCancel, ok := vexEnrichmentContext(ctx, defaultVEXLookupTimeout, options.VEXDeadline)
+		if !ok {
+			if errors.Is(ctx.Err(), context.Canceled) {
 				return nil, ctx.Err()
 			}
-			// An optional attestation failure must never hide scan results.
-			vexStatuses = nil
-			logger.L().Warning("Failed to fetch VEX statuses", helpers.Error(err))
+			logger.L().Warning("Skipping VEX lookup because caller deadline expired after vulnerability matching", helpers.Error(ctx.Err()))
+		} else {
+			defer vexCancel()
+			vexStatuses, err = newVexClientWithTransport(target.opts, target.transport).GetVexStatuses(vexCtx, target.digest)
+			if err == nil {
+				err = checkVEXMatches(filteredMatches, vexStatuses)
+			}
+			if err != nil {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return nil, ctx.Err()
+				}
+				// An optional attestation failure or deadline expiration must
+				// never discard already-computed vulnerability findings.
+				vexStatuses = nil
+				logger.L().Warning("Failed to fetch VEX statuses", helpers.Error(err))
+			}
 		}
 	}
 

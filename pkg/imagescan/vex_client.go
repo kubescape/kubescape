@@ -8,15 +8,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anchore/grype/grype/match"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/openvex/go-vex/pkg/csaf"
 	"github.com/openvex/go-vex/pkg/vex"
@@ -30,6 +35,12 @@ import (
 	"github.com/sigstore/sigstore-go/pkg/verify"
 )
 
+const (
+	defaultVEXLookupTimeout = 30 * time.Second
+	vexDeadlineHeadroom     = 2 * time.Second
+	minVEXDeadlineHeadroom  = 50 * time.Millisecond
+)
+
 // VexClient fetches verified VEX documents for a resolved registry image.
 type VexClient interface {
 	GetVexStatuses(ctx context.Context, imageRef string) (map[string]cautils.VexStatus, error)
@@ -38,6 +49,7 @@ type VexClient interface {
 type cosignVexClient struct {
 	publicKey string
 	opts      []remote.Option
+	transport http.RoundTripper
 }
 
 // NewVexClient uses an explicitly trusted PEM public key. Without one, scans
@@ -47,7 +59,161 @@ func NewVexClient() VexClient {
 }
 
 func newVexClient(opts []remote.Option) VexClient {
-	return &cosignVexClient{publicKey: strings.TrimSpace(os.Getenv("KUBESCAPE_VEX_PUBLIC_KEY")), opts: opts}
+	return newVexClientWithTransport(opts, nil)
+}
+
+func newVexClientWithTransport(opts []remote.Option, transport http.RoundTripper) VexClient {
+	return &cosignVexClient{
+		publicKey: strings.TrimSpace(os.Getenv("KUBESCAPE_VEX_PUBLIC_KEY")),
+		opts:      opts,
+		transport: transport,
+	}
+}
+
+// vexEnrichmentContext bounds optional VEX enrichment to maxTimeout while
+// leaving headroom before parent's deadline (or outerDeadline, whichever is
+// earlier) so already-computed vulnerability findings can be returned before
+// the caller times out.
+func vexEnrichmentContext(parent context.Context, maxTimeout time.Duration, outerDeadline time.Time) (context.Context, context.CancelFunc, bool) {
+	if parent.Err() != nil {
+		return nil, func() {}, false
+	}
+	timeout := maxTimeout
+	deadline, hasDeadline := parent.Deadline()
+	if !outerDeadline.IsZero() && (!hasDeadline || outerDeadline.Before(deadline)) {
+		deadline = outerDeadline
+		hasDeadline = true
+	}
+	if hasDeadline {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, func() {}, false
+		}
+		headroom := min(vexDeadlineHeadroom, max(minVEXDeadlineHeadroom, remaining/10))
+		budget := remaining - headroom
+		if budget <= 0 {
+			return nil, func() {}, false
+		}
+		if budget < timeout {
+			timeout = budget
+		}
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	return ctx, cancel, true
+}
+
+// referrersCompletenessTransport scopes OCI referrers completeness enforcement
+// to VEX discovery. It follows allowed HTTP redirects while tracking the
+// redirected URL chain and fails closed if any referrers response (initial,
+// intermediate, or final) advertises pagination via a Link header or attempts
+// an HTTPS-to-HTTP scheme downgrade.
+type referrersCompletenessTransport struct {
+	base    http.RoundTripper
+	mu      sync.Mutex
+	tracked map[string]struct{}
+}
+
+func newReferrersCompletenessTransport(base http.RoundTripper) *referrersCompletenessTransport {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &referrersCompletenessTransport{
+		base:    base,
+		tracked: make(map[string]struct{}),
+	}
+}
+
+func isReferrersRequestPath(p string) bool {
+	return strings.HasSuffix(path.Dir(p), "/referrers")
+}
+
+func normalizeReferrersTrackURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.Fragment == "" && u.RawFragment == "" {
+		return u.String()
+	}
+	clone := *u
+	clone.Fragment = ""
+	clone.RawFragment = ""
+	return clone.String()
+}
+
+func (t *referrersCompletenessTransport) isTracked(rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.tracked[rawURL]
+	return ok
+}
+
+func (t *referrersCompletenessTransport) track(rawURL string) {
+	if rawURL == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tracked[rawURL] = struct{}{}
+}
+
+func (t *referrersCompletenessTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var normalizedURL string
+	if req != nil && req.URL != nil {
+		normalizedURL = normalizeReferrersTrackURL(req.URL)
+	}
+	isTrackedRedirect := t.isTracked(normalizedURL)
+	isReferrers := req != nil && req.URL != nil && (isReferrersRequestPath(req.URL.Path) || isTrackedRedirect)
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || !isReferrers {
+		return resp, err
+	}
+
+	if len(resp.Header.Values("Link")) > 0 {
+		_ = resp.Body.Close()
+		return nil, errors.New("incomplete registry referrers listing")
+	}
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		loc := strings.TrimSpace(resp.Header.Get("Location"))
+		if loc != "" {
+			nextURL, parseErr := req.URL.Parse(loc)
+			if parseErr != nil {
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("invalid registry referrers redirect location")
+			}
+			if !strings.EqualFold(nextURL.Scheme, "https") && !strings.EqualFold(nextURL.Scheme, "http") {
+				_ = resp.Body.Close()
+				return nil, fmt.Errorf("unsupported registry referrers redirect scheme %q", nextURL.Scheme)
+			}
+			if strings.EqualFold(req.URL.Scheme, "https") && !strings.EqualFold(nextURL.Scheme, "https") {
+				_ = resp.Body.Close()
+				return nil, errors.New("refusing insecure redirect for registry referrers listing")
+			}
+			t.track(normalizeReferrersTrackURL(nextURL))
+		}
+	}
+
+	// The pinned registry client treats 400/404/406 and non-index 200 responses
+	// as "Referrers API unsupported" and falls back to the sha256-<digest> tag,
+	// returning an empty index when that tag is absent. After a redirect, that
+	// fallback would hide unread bundle attestations.
+	if isTrackedRedirect {
+		switch resp.StatusCode {
+		case http.StatusOK:
+			if resp.Header.Get("Content-Type") == string(types.OCIImageIndex) {
+				break
+			}
+			fallthrough
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusNotAcceptable:
+			_ = resp.Body.Close()
+			return nil, errors.New("redirected registry referrers response is not an OCI index")
+		}
+	}
+
+	return resp, nil
 }
 
 func (c *cosignVexClient) GetVexStatuses(ctx context.Context, imageRef string) (map[string]cautils.VexStatus, error) {
@@ -65,11 +231,12 @@ func (c *cosignVexClient) GetVexStatuses(ctx context.Context, imageRef string) (
 	if err != nil {
 		return nil, fmt.Errorf("loading VEX public key: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, defaultVEXLookupTimeout)
 	defer cancel()
 	opts := c.opts
+	transport := c.transport
 	if len(opts) == 0 {
-		_, opts, err = prepareGuardedRemoteClient(ctx, ref, RegistryCredentials{}, nil, nil)
+		_, opts, transport, err = prepareGuardedRemoteClient(ctx, ref, RegistryCredentials{}, nil, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -88,7 +255,7 @@ func (c *cosignVexClient) GetVexStatuses(ctx context.Context, imageRef string) (
 	if err != nil {
 		return nil, err
 	}
-	atts, err := verifiedVEXBundles(ctx, ref, hash, opts, &check)
+	atts, err := verifiedVEXBundles(ctx, ref, hash, opts, transport, &check)
 	if err != nil {
 		return nil, fmt.Errorf("looking up VEX bundles: %w", err)
 	}
@@ -120,8 +287,13 @@ func (c *cosignVexClient) GetVexStatuses(ctx context.Context, imageRef string) (
 // Cosign's aggregate verification tolerates unreadable entries. VEX needs
 // every candidate to be readable before it can rule out conflicting claims.
 // Keep retrieval errors distinct from signatures that do not match our key.
-func verifiedVEXBundles(ctx context.Context, ref name.Digest, hash v1.Hash, opts []remote.Option, check *cosign.CheckOpts) ([]oci.Signature, error) {
-	index, err := ociremote.Referrers(ref, "", check.RegistryClientOpts...)
+func verifiedVEXBundles(ctx context.Context, ref name.Digest, hash v1.Hash, opts []remote.Option, transport http.RoundTripper, check *cosign.CheckOpts) ([]oci.Signature, error) {
+	referrersClientOpts := check.RegistryClientOpts
+	if transport != nil {
+		referrersOpts := append(slices.Clip(opts), remote.WithTransport(newReferrersCompletenessTransport(transport)))
+		referrersClientOpts = []ociremote.Option{ociremote.WithRemoteOptions(referrersOpts...)}
+	}
+	index, err := ociremote.Referrers(ref, "", referrersClientOpts...)
 	if err != nil {
 		return nil, err
 	}

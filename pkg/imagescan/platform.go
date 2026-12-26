@@ -3,6 +3,7 @@ package imagescan
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/anchore/stereoscope/pkg/image"
 )
@@ -16,6 +17,14 @@ import (
 type ScanOptions struct {
 	Platform        string
 	LiteralImageRef bool
+	// OnMatchesReady, when non-nil, is called after vulnerability matching
+	// completes and before optional VEX enrichment runs. Callers holding
+	// shared scan capacity can release it before waiting on registry lookups.
+	OnMatchesReady func()
+	// VEXDeadline, when non-zero, bounds optional VEX enrichment to the
+	// caller's outer wait window without cutting off vulnerability matching on
+	// shared executions.
+	VEXDeadline time.Time
 }
 
 // NormalizePlatform validates an OCI platform and returns the canonical

@@ -567,7 +567,12 @@ func (ksServer *KubescapeMcpserver) callScanImage(ctx context.Context, arguments
 		err  error
 	}
 	outcomeCh := make(chan scanOutcome, 1)
-	waitCtx, waitCancel := context.WithTimeout(ksServer.work.context(), defaultImageScanTimeout)
+	scanTimeout := ksServer.imageScanTimeout
+	if scanTimeout <= 0 {
+		scanTimeout = defaultImageScanTimeout
+	}
+	waitCtx, waitCancel := context.WithTimeout(ksServer.work.context(), scanTimeout)
+	waitDeadline, _ := waitCtx.Deadline()
 	ksServer.work.beginShared()
 	go func() {
 		defer ksServer.work.end()
@@ -576,7 +581,7 @@ func (ksServer *KubescapeMcpserver) callScanImage(ctx context.Context, arguments
 		// Not doScanChan: runImageScan takes the scan slot itself, once the
 		// image scanner is ready.
 		v, scanErr := ksServer.doSharedChan(waitCtx, key, false, func(sharedCtx context.Context) (interface{}, error) {
-			return ksServer.runImageScan(sharedCtx, parsed)
+			return ksServer.runImageScanWithDeadline(sharedCtx, parsed, waitDeadline)
 		})
 		var fullResp *imageScanResponse
 		if scanErr == nil {
@@ -894,6 +899,23 @@ func initRemoteImageScannerWithDBDir(ctx context.Context, dbRootDir string) (ima
 // first initialization can wait on a slow vulnerability database mirror, and
 // scans that do not need the database must not queue behind it.
 func (ksServer *KubescapeMcpserver) runImageScan(ctx context.Context, args scanImageArgs) (*imageScanResponse, error) {
+	deadline, _ := ctx.Deadline()
+	return ksServer.runImageScanWithDeadline(ctx, args, deadline)
+}
+
+func (ksServer *KubescapeMcpserver) runImageScanWithDeadline(ctx context.Context, args scanImageArgs, outerDeadline time.Time) (*imageScanResponse, error) {
+	if outerDeadline.IsZero() {
+		if d, ok := ctx.Deadline(); ok {
+			outerDeadline = d
+		} else {
+			scanTimeout := ksServer.imageScanTimeout
+			if scanTimeout <= 0 {
+				scanTimeout = defaultImageScanTimeout
+			}
+			outerDeadline = time.Now().Add(scanTimeout)
+		}
+	}
+
 	scanner, err := ksServer.getImageScanner(ctx)
 	if err != nil {
 		return nil, err
@@ -903,11 +925,21 @@ func (ksServer *KubescapeMcpserver) runImageScan(ctx context.Context, args scanI
 	if err := sem.Acquire(ctx, 1); err != nil {
 		return nil, err
 	}
-	defer sem.Release(1)
+	var releaseOnce sync.Once
+	releaseSlot := func() {
+		releaseOnce.Do(func() { sem.Release(1) })
+	}
+	defer releaseSlot()
 
+	// Keep ctx deadline-free on shared executions so late joiners do not lose
+	// an in-progress vulnerability scan when the first waiter's timer expires,
+	// while aligning optional VEX enrichment to outerDeadline so completed
+	// findings return within the caller's wait window.
 	creds := resolveEnvRegistryCredentials()
 	data, err := scanner.ScanWithOptions(ctx, args.image, creds, nil, nil, imagescan.ScanOptions{
-		Platform: args.platform,
+		Platform:       args.platform,
+		OnMatchesReady: releaseSlot,
+		VEXDeadline:    outerDeadline,
 	})
 	if err != nil {
 		return nil, err
