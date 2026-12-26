@@ -951,6 +951,25 @@ to the collector in the clear.
 
 ---
 
+## kubescape scan validate-contract
+
+Validate a repository scan contract file and select one of its contracts, without running a scan.
+
+```bash
+kubescape scan validate-contract <file> [flags]
+```
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--contract <name>` | Named contract to validate | `spec.defaultContract` |
+| `-f, --format <format>` | Output format: `text`, `json` or `sarif` | `text` |
+
+```bash
+kubescape scan validate-contract kubescape.yaml --contract ci --format json
+```
+
+---
+
 ## kubescape scan framework
 
 Scan against a specific security framework.
@@ -2545,6 +2564,20 @@ kubescape vap deploy-library | kubectl apply -f -
 | `--from-release <tag>` | Download the library from this [cel-admission-library](https://github.com/kubescape/cel-admission-library/releases) release tag, e.g. `v0.11`, instead of using the copy embedded in the binary | embedded copy |
 | `--timeout <duration>` | HTTP request timeout per download, used only with `--from-release`. `0` disables the timeout | `30s` |
 
+#### generate-policy
+
+Print the `ValidatingAdmissionPolicy` manifest for one control, or one named policy, from the embedded CEL library. Nothing is applied to a cluster.
+
+| Flag | Description |
+|------|-------------|
+| `-c, --control <id>` | Control ID, e.g. `C-0057`. Give either this or `--policy` |
+| `-p, --policy <name>` | Name of the policy |
+| `-o, --output <file>` | Write to a file instead of stdout |
+
+```bash
+kubescape vap generate-policy --control C-0057
+```
+
 #### create-policy-binding
 
 Create a ValidatingAdmissionPolicyBinding. The same validation is available to
@@ -2580,6 +2613,31 @@ kubescape vap create-policy-binding \
   --control C-0057 \
   --namespace production \
   --action Deny | kubectl apply -f -
+```
+
+---
+
+## kubescape prioritize
+
+Rank the workloads of the cluster by their most urgent vulnerability, using the vulnerability reports Kubescape has already stored. It is read-only and never starts a scan. It gives the same answer as the `what_to_fix_first` tool of the [MCP server](mcp-server.md).
+
+```bash
+kubescape prioritize [flags]
+```
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `-n, --namespace <ns>` | Only rank workloads in this namespace | whole cluster |
+| `--min-severity <level>` | Lowest vulnerability severity to consider: `Critical`, `High`, `Medium`, `Low`, `Negligible` | `High` |
+| `--exposure <values>` | Only rank workloads with these exposure values: `external`, `open`, `unknown`, `isolated` (comma-separated) | - |
+| `--loaded-only` | Only count findings whose package is loaded at runtime (a package whose state is unknown is kept) | `false` |
+| `--fixable-only` | Only count findings with a fixed version | `false` |
+| `--limit <n>` | How many workloads to show, 1 to 50 | `10` |
+| `--top-findings <n>` | How many findings to list per workload, 0 to 20 | `3` |
+| `-f, --format <format>` | Output format: `table` or `json` | `table` |
+
+```bash
+kubescape prioritize --namespace shop --min-severity Critical
 ```
 
 ---
