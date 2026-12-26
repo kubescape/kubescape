@@ -31,12 +31,34 @@ func TestBuildGraph_ExposureEvidenceNamesTheCause(t *testing.T) {
 		},
 	})
 
+	mirrorRoute := resource(map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+		"metadata": map[string]any{"name": "mirror-route", "namespace": "shop"},
+		"spec": map[string]any{
+			"parentRefs": []any{map[string]any{"name": "gw"}},
+			"hostnames":  []any{"app.${CLUSTER_DOMAIN}"},
+			"rules": []any{map[string]any{"backendRefs": []any{map[string]any{
+				"name": "primary", "namespace": "backend", "port": int64(80),
+				"filters": []any{map[string]any{
+					"type":          "RequestMirror",
+					"requestMirror": map[string]any{"backendRef": map[string]any{"name": "web", "port": int64(80)}},
+				}},
+			}}}},
+		},
+	})
+
 	for _, tt := range []struct {
 		name  string
 		route workloadinterface.IMetadata
 		want  string
 		not   string
 	}{
+		{
+			name:  "request mirror on a backend in another namespace",
+			route: mirrorRoute,
+			want:  "request mirror on a cross-namespace backend without ReferenceGrant data",
+			not:   "cross-namespace route reference",
+		},
 		{
 			name:  "rejected hostname",
 			route: fxHTTPRoute("shop", "web-route", "gw", "app.${CLUSTER_DOMAIN}", "web", 80),
@@ -56,8 +78,16 @@ func TestBuildGraph_ExposureEvidenceNamesTheCause(t *testing.T) {
 
 			g, _ := fxBuild(items, BuildOptions{})
 			got := exposeEvidence(g)
+			t.Logf("exposure evidence: %s", got)
 			if !strings.Contains(got, tt.want) || strings.Contains(got, tt.not) {
 				t.Errorf("exposure evidence = %q, want it to contain %q and not %q", got, tt.want, tt.not)
+			}
+			for _, edges := range g.Edges {
+				for _, e := range edges {
+					if e.Kind == EdgeExposes && strings.Contains(e.Evidence, tt.want) && e.Certain {
+						t.Errorf("edge %q must not be certain", e.Evidence)
+					}
+				}
 			}
 		})
 	}
