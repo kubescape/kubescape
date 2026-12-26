@@ -651,14 +651,18 @@ func isEnvFromRedactionMarker(v interface{}) bool {
 // is visibly declined with an explanatory reason.
 // chartCacheKey builds an unambiguous cache key encoding the chart path and all Helm value options.
 func chartCacheKey(chartPath string, opts cautils.HelmValueOptions) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s",
+	// %q quotes each string and each slice element. It preserves boundaries and
+	// order, and formats both nil and empty slices as [].
+	return fmt.Sprintf("%q|%q|%q|%q|%q|%q|%q|%q|%q",
 		chartPath,
-		strings.Join(opts.ValueFiles, ","),
-		strings.Join(opts.Values, ","),
-		strings.Join(opts.StringValues, ","),
-		strings.Join(opts.FileValues, ","),
+		opts.ValueFiles,
+		opts.Values,
+		opts.StringValues,
+		opts.FileValues,
 		opts.ReleaseName,
 		opts.ReleaseNamespace,
+		opts.KubeVersion,
+		opts.APIVersions,
 	)
 }
 
