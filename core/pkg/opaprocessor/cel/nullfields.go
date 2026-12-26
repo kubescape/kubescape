@@ -5,9 +5,11 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utiljson "k8s.io/apimachinery/pkg/util/json"
@@ -35,12 +37,15 @@ import (
 // as written as well, and so is the value of a type that decodes its own JSON
 // (Quantity, IntOrString, Time) unless it is null.
 //
-// The input is never mutated. An object with no nulls is returned as is, and
-// only the maps and lists on the way to a null are copied.
+// A quantity written as a plain number (`cpu: 1`, `cpu: 0.5`, `memory:
+// 536870912`) is valid input, and the apiserver hands a policy its canonical
+// string ("1", "500m", "536870912") because a Quantity serializes that way. Left
+// as a number it reaches CEL as an int or a double, and quantity() has no
+// overload for it. Quantities already written as strings are left as written.
+//
+// The input is never mutated. An object with nothing to change is returned as
+// is, and only the maps and lists on the way to a change are copied.
 func normalizeNullFields(obj map[string]any) map[string]any {
-	if !containsNull(obj) {
-		return obj
-	}
 	t, ok := builtinType(obj)
 	if !ok {
 		return obj
@@ -55,6 +60,9 @@ func normalizeNullFields(obj map[string]any) map[string]any {
 func normalizeNulls(v any, t reflect.Type) (any, bool) {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()
+	}
+	if t == quantityType {
+		return numericQuantityToString(v)
 	}
 	if decodesItsOwnJSON(t) {
 		return v, false
@@ -193,27 +201,84 @@ func cloneOnce(out, m map[string]any) map[string]any {
 	return out
 }
 
-func containsNull(v any) bool {
-	switch x := v.(type) {
-	case nil:
-		return true
-	case map[string]any:
-		for _, val := range x {
-			if containsNull(val) {
-				return true
-			}
-		}
-	case []any:
-		for _, val := range x {
-			if containsNull(val) {
-				return true
-			}
-		}
+var jsonUnmarshaler = reflect.TypeFor[json.Unmarshaler]()
+
+var quantityType = reflect.TypeFor[resource.Quantity]()
+
+// A number that is not plausibly a quantity is left as written, so quantity()
+// reports an error instead of the scanner spending time on it:
+// resource.ParseQuantity takes minutes on "1e-1000000000" and wraps the
+// exponent of "1e99999999999" around to a different value.
+const (
+	maxQuantityLiteralLength = 64
+	maxQuantityExponent      = 100
+)
+
+// numericQuantityToString turns a quantity written as a number into the string
+// the apiserver serializes it to. Any other value, including a string, is
+// returned unchanged.
+//
+// Quantity renders a value beyond its largest suffix (1e21 written out in
+// digits) without the exponent, as "1". The apiserver hands a policy that
+// string, but it is a different and much smaller value, so when the canonical
+// form does not parse back to the same quantity the literal is kept: it parses
+// to the right value in quantity().
+func numericQuantityToString(v any) (any, bool) {
+	var text string
+	switch n := v.(type) {
+	case json.Number:
+		text = n.String()
+	case int, int8, int16, int32, int64:
+		text = strconv.FormatInt(reflect.ValueOf(n).Int(), 10)
+	case uint, uint8, uint16, uint32, uint64:
+		text = strconv.FormatUint(reflect.ValueOf(n).Uint(), 10)
+	case float32:
+		text = floatQuantityLiteral(float64(n), 32)
+	case float64:
+		text = floatQuantityLiteral(n, 64)
+	default:
+		return v, false
 	}
-	return false
+	if !plausibleQuantityLiteral(text) {
+		return v, false
+	}
+	q, err := resource.ParseQuantity(text)
+	if err != nil {
+		return v, false
+	}
+	canonical := q.String()
+	if back, err := resource.ParseQuantity(canonical); err != nil || back.Cmp(q) != 0 {
+		return text, true
+	}
+	return canonical, true
 }
 
-var jsonUnmarshaler = reflect.TypeFor[json.Unmarshaler]()
+// floatQuantityLiteral writes f the way its JSON form would be read: in plain
+// digits, or with an exponent when the digits would exceed the length limit, as
+// json.Number("1e-63") does. That keeps the verdict the same whichever numeric
+// type the manifest was decoded into.
+func floatQuantityLiteral(f float64, bitSize int) string {
+	text := strconv.FormatFloat(f, 'f', -1, bitSize)
+	if len(text) > maxQuantityLiteralLength {
+		return strconv.FormatFloat(f, 'e', -1, bitSize)
+	}
+	return text
+}
+
+// plausibleQuantityLiteral reports whether text is short and its exponent
+// small enough to hand to resource.ParseQuantity.
+func plausibleQuantityLiteral(text string) bool {
+	if len(text) > maxQuantityLiteralLength {
+		return false
+	}
+	if i := strings.IndexAny(text, "eE"); i >= 0 {
+		exponent, err := strconv.Atoi(strings.TrimPrefix(text[i+1:], "+"))
+		if err != nil || exponent > maxQuantityExponent || exponent < -maxQuantityExponent {
+			return false
+		}
+	}
+	return true
+}
 
 // decodesItsOwnJSON reports whether t has its own UnmarshalJSON. Its non-null
 // values are left as written, since only the type knows what it accepts.
