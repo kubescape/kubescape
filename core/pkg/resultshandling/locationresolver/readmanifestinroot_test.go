@@ -40,8 +40,8 @@ func TestReadManifestInRootKeepsTheChecksOfReadManifest(t *testing.T) {
 // read. A link that stays in the root is.
 func TestReadManifestInRootReadsNothingOutOfTheRoot(t *testing.T) {
 	dir := t.TempDir()
-	root, outside := filepath.Join(dir, "repo"), filepath.Join(dir, "outside")
-	for _, folder := range []string{root, outside} {
+	root, outside, sibling := filepath.Join(dir, "repo"), filepath.Join(dir, "outside"), filepath.Join(dir, "repo-other")
+	for _, folder := range []string{root, outside, sibling} {
 		require.NoError(t, os.Mkdir(folder, 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(folder, "app.yaml"), []byte(manifestInRoot), 0o600))
 	}
@@ -57,22 +57,54 @@ func TestReadManifestInRootReadsNothingOutOfTheRoot(t *testing.T) {
 		"outdir":   filepath.Join("..", "outside"),
 		"in.yaml":  "app.yaml",
 		"indir":    ".",
+		// An absolute link that stays in the root, written with the root's
+		// path, which t.TempDir reaches through a link on macOS.
+		"absin.yaml": filepath.Join(root, "app.yaml"),
+		"absindir":   root,
+		// A folder whose name starts with the root's is not in it.
+		"sibling.yaml":    filepath.Join(sibling, "app.yaml"),
+		"relsibling.yaml": filepath.Join("..", "repo-other", "app.yaml"),
 	}
 	for name, target := range links {
 		if err := os.Symlink(target, filepath.Join(root, name)); err != nil {
 			t.Skipf("symbolic links are not available: %v", err)
 		}
 	}
-	for _, name := range []string{"out.yaml", "abs.yaml", filepath.Join("outdir", "app.yaml")} {
+	for _, name := range []string{"out.yaml", "abs.yaml", filepath.Join("outdir", "app.yaml"), "sibling.yaml", "relsibling.yaml"} {
 		_, err := ReadManifestInRoot(root, name)
 		assert.Error(t, err, name)
 		// ReadManifest, for its callers, still follows the link.
 		_, err = ReadManifest(filepath.Join(root, name))
 		assert.NoError(t, err, name)
 	}
-	for _, name := range []string{"in.yaml", filepath.Join("indir", "app.yaml")} {
+	for _, name := range []string{"in.yaml", filepath.Join("indir", "app.yaml"), "absin.yaml", filepath.Join("absindir", "app.yaml")} {
 		data, err := ReadManifestInRoot(root, name)
 		require.NoError(t, err, name)
 		assert.Equal(t, manifestInRoot, string(data), name)
 	}
+}
+
+// A root reached through a link is the folder the link points to: absolute
+// links in it, written with either path of the root, stay in it.
+func TestReadManifestInRootThroughALinkedRoot(t *testing.T) {
+	dir := t.TempDir()
+	physical, root := filepath.Join(dir, "repo"), filepath.Join(dir, "link")
+	require.NoError(t, os.MkdirAll(filepath.Join(physical, "real"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(physical, "real", "app.yaml"), []byte(manifestInRoot), 0o600))
+	if err := os.Symlink(physical, root); err != nil {
+		t.Skipf("symbolic links are not available: %v", err)
+	}
+	require.NoError(t, os.Symlink(filepath.Join(root, "real", "app.yaml"), filepath.Join(physical, "lexical.yaml")))
+	require.NoError(t, os.Symlink(filepath.Join(physical, "real"), filepath.Join(physical, "k8s")))
+
+	for _, name := range []string{filepath.Join("real", "app.yaml"), "lexical.yaml", filepath.Join("k8s", "app.yaml")} {
+		data, err := ReadManifestInRoot(root, name)
+		require.NoError(t, err, name)
+		assert.Equal(t, manifestInRoot, string(data), name)
+	}
+	// The link's own folder is not in the root.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "app.yaml"), []byte(manifestInRoot), 0o600))
+	require.NoError(t, os.Symlink(filepath.Join(dir, "app.yaml"), filepath.Join(physical, "up.yaml")))
+	_, err := ReadManifestInRoot(root, "up.yaml")
+	assert.Error(t, err)
 }

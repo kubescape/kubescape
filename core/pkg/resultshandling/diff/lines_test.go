@@ -409,12 +409,53 @@ func TestHeadLinesFollowNoLinkOutOfTheScanRoot(t *testing.T) {
 			source: "k8s/app.yaml",
 			want:   inEveryFormat(23),
 		},
+		{
+			name: "a manifest linked in the root by an absolute link",
+			link: func(root, outside string) error {
+				return os.Symlink(filepath.Join(root, "real", "app.yaml"), filepath.Join(root, "app.yaml"))
+			},
+			source: "app.yaml",
+			want:   inEveryFormat(23),
+		},
+		{
+			name: "a folder linked in the root by an absolute link",
+			link: func(root, outside string) error {
+				return os.Symlink(filepath.Join(root, "real"), filepath.Join(root, "k8s"))
+			},
+			source: "k8s/app.yaml",
+			want:   inEveryFormat(23),
+		},
+		{
+			name: "a manifest linked out of the root by an absolute link",
+			link: func(root, outside string) error {
+				return os.Symlink(filepath.Join(outside, "app.yaml"), filepath.Join(root, "app.yaml"))
+			},
+			source: "app.yaml",
+			want:   inEveryFormat(1),
+		},
+		{
+			// repo-other starts with the root's name, but is not in it.
+			name: "a manifest linked to a folder named like the root",
+			link: func(root, outside string) error {
+				return os.Symlink(filepath.Join(root+"-other", "app.yaml"), filepath.Join(root, "app.yaml"))
+			},
+			source: "app.yaml",
+			want:   inEveryFormat(1),
+		},
+		{
+			name: "a manifest linked to a folder named like the root by a relative link",
+			link: func(root, outside string) error {
+				return os.Symlink(filepath.Join("..", "repo-other", "app.yaml"), filepath.Join(root, "app.yaml"))
+			},
+			source: "app.yaml",
+			want:   inEveryFormat(1),
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			root, outside := filepath.Join(dir, "repo"), filepath.Join(dir, "outside")
-			for _, folder := range []string{outside, filepath.Join(root, "real")} {
+			for _, folder := range []string{outside, filepath.Join(root, "real"), root + "-other"} {
 				require.NoError(t, os.MkdirAll(folder, 0o700))
 				require.NoError(t, os.WriteFile(filepath.Join(folder, "app.yaml"), []byte(twoPods), 0o600))
 			}
@@ -423,6 +464,49 @@ func TestHeadLinesFollowNoLinkOutOfTheScanRoot(t *testing.T) {
 			}
 			lines, _ := repoLineDiff(t, root, tt.source, "YAML", headResource{workloadID("b", tt.source, 1), []evidencePath{deletePath(privilegedPath)}})
 			assert.Equal(t, tt.want, lines)
+		})
+	}
+}
+
+// A scan root reached through a link, as /tmp is on macOS, is the folder the
+// link points to: a manifest in it, and an absolute link in it written with
+// either path of the root, have their line.
+func TestHeadLinesInAScanRootReachedThroughALink(t *testing.T) {
+	tests := []struct {
+		name   string
+		link   func(root, physical string) error
+		source string
+	}{
+		{name: "a manifest", source: "real/app.yaml"},
+		{
+			name: "an absolute link through the root's link",
+			link: func(root, physical string) error {
+				return os.Symlink(filepath.Join(root, "real", "app.yaml"), filepath.Join(physical, "app.yaml"))
+			},
+			source: "app.yaml",
+		},
+		{
+			name: "an absolute link to the root's folder",
+			link: func(root, physical string) error {
+				return os.Symlink(filepath.Join(physical, "real"), filepath.Join(physical, "k8s"))
+			},
+			source: "k8s/app.yaml",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			physical, root := filepath.Join(dir, "repo"), filepath.Join(dir, "link")
+			require.NoError(t, os.MkdirAll(filepath.Join(physical, "real"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(physical, "real", "app.yaml"), []byte(twoPods), 0o600))
+			if err := os.Symlink(physical, root); err != nil {
+				t.Skipf("symbolic links are not available: %v", err)
+			}
+			if tt.link != nil {
+				require.NoError(t, tt.link(root, physical))
+			}
+			lines, _ := repoLineDiff(t, root, tt.source, "YAML", headResource{workloadID("b", tt.source, 1), []evidencePath{deletePath(privilegedPath)}})
+			assert.Equal(t, inEveryFormat(23), lines)
 		})
 	}
 }

@@ -180,18 +180,35 @@ func ReadManifest(yamlPath string) ([]byte, error) {
 
 // ReadManifestInRoot is ReadManifest for name, a path relative to root, that
 // can't leave root: it fails if name, or a symbolic link on its way, leads
-// out of root. Links that stay in root are followed. The data is read from
-// the file it opened, which a later change to the path can't swap.
+// out of root. Links that stay in root are followed, absolute ones too. The
+// data is read from the file it opened, which a later change to the path
+// can't swap.
 func ReadManifestInRoot(root, name string) ([]byte, error) {
-	dir, err := os.OpenRoot(root)
+	// os.Root refuses every absolute link, even one into root, so the links
+	// are resolved first, and the file is opened by its name in root's real
+	// folder. That open is still made in root: a link swapped in after this
+	// check can't lead out of it.
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, err
+	}
+	display := filepath.Join(root, name)
+	target, err := filepath.EvalSymlinks(display)
+	if err != nil {
+		return nil, err
+	}
+	inRoot, err := filepath.Rel(realRoot, target)
+	if err != nil || !filepath.IsLocal(inRoot) {
+		return nil, fmt.Errorf("%q leads out of %q", display, root)
+	}
+	dir, err := os.OpenRoot(realRoot)
 	if err != nil {
 		return nil, err
 	}
 	defer dir.Close()
-	display := filepath.Join(root, name)
 	file, err := openRegularManifest(display,
-		func() (os.FileInfo, error) { return dir.Stat(name) },
-		func() (*os.File, error) { return dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0) })
+		func() (os.FileInfo, error) { return dir.Stat(inRoot) },
+		func() (*os.File, error) { return dir.OpenFile(inRoot, os.O_RDONLY|syscall.O_NONBLOCK, 0) })
 	if err != nil {
 		return nil, err
 	}
