@@ -3,7 +3,9 @@ package core
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -291,5 +293,58 @@ func TestWriteClusterFixes_CannotEscapeOutputDir(t *testing.T) {
 	assert.NoFileExists(t, outside, "a report-supplied name must not write outside the output directory")
 	for _, path := range written {
 		assert.Equal(t, filepath.Clean(dir), filepath.Dir(path))
+	}
+}
+
+// The expected commands are written out, so a change of the quoting shows here.
+func TestApplyCommand(t *testing.T) {
+	tests := []struct {
+		name, goos string
+		paths      []string
+		want       string // empty when no command can be shown
+	}{
+		{"plain", "linux", []string{"fixes/a.yaml"}, `kubectl apply -f 'fixes/a.yaml'`},
+		{"several files", "linux", []string{"fixes/a.yaml", "fixes/b.yaml"}, `kubectl apply -f 'fixes/a.yaml' -f 'fixes/b.yaml'`},
+		{"space", "linux", []string{"my fixes/a.yaml"}, `kubectl apply -f 'my fixes/a.yaml'`},
+		{"directory named tilde", "linux", []string{"./~/a.yaml"}, `kubectl apply -f '~/a.yaml'`},
+		{"substitution", "linux", []string{"$(id)`id`$HOME/a.yaml"}, "kubectl apply -f '$(id)`id`$HOME/a.yaml'"},
+		{"separators and globs", "linux", []string{"a;b&c|d*?[e]/a.yaml"}, `kubectl apply -f 'a;b&c|d*?[e]/a.yaml'`},
+		{"single quote", "linux", []string{"it's/a.yaml"}, `kubectl apply -f 'it'\''s/a.yaml'`},
+		{"directory named dash", "linux", []string{"-"}, `kubectl apply -f './-'`},
+		{"comma", "linux", []string{"a,b/a.yaml"}, ""},
+		{"double quote", "linux", []string{`a"b/a.yaml`}, ""},
+		{"newline", "linux", []string{"a\nb/a.yaml"}, ""},
+		{"one bad path", "linux", []string{"fixes/a.yaml", "a,b/a.yaml"}, ""},
+		{"windows space", "windows", []string{"my fixes"}, `kubectl apply -f "my fixes"`},
+		{"windows single quote", "windows", []string{"it's"}, `kubectl apply -f "it's"`},
+		{"windows separators", "windows", []string{"a;b&c"}, `kubectl apply -f "a;b&c"`},
+		{"windows tilde", "windows", []string{"~"}, `kubectl apply -f "~"`},
+		{"windows drive root", "windows", []string{`C:\`}, `kubectl apply -f "C:\."`},
+		{"windows PowerShell variable", "windows", []string{"$HOME"}, ""},
+		{"windows cmd variable", "windows", []string{"%TEMP%"}, ""},
+		{"windows backtick", "windows", []string{"a`b"}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := applyCommand(tt.goos, tt.paths...)
+			assert.Equal(t, tt.want != "", ok)
+			assert.Equal(t, filepath.ToSlash(tt.want), filepath.ToSlash(got))
+		})
+	}
+}
+
+// A real shell must hand kubectl the path that was written.
+func TestApplyCommandInAShell(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell")
+	}
+	for _, path := range []string{"~/a.yaml", "my fixes/a.yaml", "$HOME/`id`/$(id)/a.yaml", "it's;a&b|c*/a.yaml", `back\slash/a.yaml`} {
+		command, ok := applyCommand(runtime.GOOS, path)
+		require.True(t, ok)
+		sh := exec.Command("sh")
+		sh.Stdin = strings.NewReader(`kubectl() { printf '%s\n' "$@"; }; ` + command)
+		out, err := sh.Output()
+		require.NoError(t, err)
+		assert.Equal(t, "apply\n-f\n"+path+"\n", string(out))
 	}
 }

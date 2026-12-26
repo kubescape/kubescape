@@ -2367,3 +2367,38 @@ func TestContainerRedactionSharedByRegularAndEphemeralContainers(t *testing.T) {
 		assert.Equal(t, wantRefs, refs)
 	})
 }
+
+func TestContainerRedactionRetainsReferencesPerContainer(t *testing.T) {
+	app := corev1.Container{Name: "app", Env: []corev1.EnvVar{
+		{Name: "DB_PASSWORD", ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{Key: "password"},
+		}},
+	}}
+	worker := corev1.Container{Name: "worker", Env: []corev1.EnvVar{
+		{Name: "QUEUE_NAME", ValueFrom: &corev1.EnvVarSource{
+			ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "queue"},
+		}},
+	}}
+	wantRefs := map[string]map[string]struct{}{
+		"app":    {"DB_PASSWORD": {}},
+		"worker": {"QUEUE_NAME": {}},
+	}
+	wantApp := []corev1.EnvVar{{Name: "DB_PASSWORD", Value: "XXXXXX"}}
+	wantWorker := []corev1.EnvVar{{Name: "QUEUE_NAME", Value: "XXXXXX"}}
+
+	t.Run("containers", func(t *testing.T) {
+		containers := []corev1.Container{*app.DeepCopy(), *worker.DeepCopy()}
+		assert.Equal(t, wantRefs, removeContainersData(containers))
+		assert.Equal(t, wantApp, containers[0].Env)
+		assert.Equal(t, wantWorker, containers[1].Env)
+	})
+	t.Run("ephemeral containers", func(t *testing.T) {
+		containers := []corev1.EphemeralContainer{
+			{EphemeralContainerCommon: corev1.EphemeralContainerCommon(*app.DeepCopy())},
+			{EphemeralContainerCommon: corev1.EphemeralContainerCommon(*worker.DeepCopy())},
+		}
+		assert.Equal(t, wantRefs, removeEphemeralContainersData(containers))
+		assert.Equal(t, wantApp, containers[0].Env)
+		assert.Equal(t, wantWorker, containers[1].Env)
+	})
+}

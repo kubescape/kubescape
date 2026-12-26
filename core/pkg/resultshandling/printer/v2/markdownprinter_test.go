@@ -1034,7 +1034,7 @@ func TestMdEscapeCell_NeutralizesLineBreaks(t *testing.T) {
 		{
 			name:  "neutralizes combination of pipes and newlines with surrounding whitespace",
 			input: "  prefix|middle\r\n## Heading\n[link](https://evil.com)  ",
-			want:  "prefix&#124;middle ## Heading &#91;link&#93;(https://evil.com)",
+			want:  "prefix&#124;middle ## Heading &#91;link&#93;(https&#58;//evil.com)",
 		},
 	}
 
@@ -1077,7 +1077,7 @@ func TestMarkdownPrinter_ActionPrint_NeutralizesNewlinesInTableCells(t *testing.
 
 	// Verify that table cells do not break out into newlines
 	assert.NotContains(t, out, "\n## Injected Heading\n", "newline injection must not produce a freestanding heading")
-	assert.Contains(t, out, "nginx  ## Injected Heading &#91;Malicious&#93;(https://example.com)", "newlines within resource name must be collapsed into spaces")
+	assert.Contains(t, out, "nginx  ## Injected Heading &#91;Malicious&#93;(https&#58;//example.com)", "newlines within resource name must be collapsed into spaces")
 	assert.Contains(t, out, "Deployment &#124; evil &#124; evil &#124;", "pipe characters and newlines within kind must be safely escaped")
 	assert.Contains(t, out, "default injected-ns", "CRLF in namespace must be collapsed into space")
 }

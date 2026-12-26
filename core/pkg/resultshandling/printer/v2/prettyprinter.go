@@ -528,7 +528,7 @@ func isPrintSeparatorType(scanType cautils.ScanTypes) bool {
 // failures caused controls to be skipped or partial data was collected.
 // Nothing is printed on a clean scan.
 func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
-	if len(coverage.FailedGVRPulls) == 0 && len(coverage.NotEvaluatedControls) == 0 && len(coverage.PartialGVRPulls) == 0 && len(coverage.PolicyDegradations) == 0 && len(coverage.VacuousFrameworks) == 0 && len(coverage.SkippedManifests) == 0 {
+	if len(coverage.FailedGVRPulls) == 0 && len(coverage.NotEvaluatedControls) == 0 && len(coverage.PartialGVRPulls) == 0 && len(coverage.PolicyDegradations) == 0 && len(coverage.VacuousFrameworks) == 0 && len(coverage.SkippedManifests) == 0 && len(coverage.MissingNamespaceControls) == 0 {
 		return
 	}
 
@@ -553,6 +553,13 @@ func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
 			} else {
 				fmt.Fprintf(pp.writer, "  • %s (missing: %s)\n", c.ControlID, strings.Join(c.MissingGVRs, ", "))
 			}
+		}
+	}
+
+	if len(coverage.MissingNamespaceControls) > 0 {
+		fmt.Fprintf(pp.writer, "\nThe following controls could not fully evaluate CEL validations because Namespace data was missing:\n")
+		for _, id := range coverage.MissingNamespaceControls {
+			fmt.Fprintf(pp.writer, "  • %s\n", id)
 		}
 	}
 

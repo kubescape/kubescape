@@ -12,11 +12,16 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
 	"github.com/kubescape/opa-utils/reporthandling"
+	"github.com/open-policy-agent/opa/v1/ast"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/yaml"
 )
 
 const customControlPrefix = "custom-"
+
+// customRulePackage is the only package the evaluator reads results from, so a
+// custom Rego rule has to declare it.
+const customRulePackage = "armo_builtins"
 
 // A control's base score is what every severity consumer reads: the report's
 // severity column, --min-severity/--max-severity and the --severity-threshold
@@ -242,9 +247,16 @@ func controlFromRuleDir(rule ruledir.Rule) (reporthandling.Control, error) {
 		policy.RuleLanguage = reporthandling.RegoLanguage
 	}
 
+	regoPath := filepath.Join(rule.Dir, ruledir.RegoFileName)
+	// The evaluator runs both spellings as Rego; CEL rules have no package.
+	if policy.RuleLanguage == reporthandling.RegoLanguage || policy.RuleLanguage == reporthandling.RegoLanguage2 {
+		if err := requireCustomRulePackage(policy.Rule); err != nil {
+			return reporthandling.Control{}, fmt.Errorf("custom rule %q: %w", regoPath, err)
+		}
+	}
 	baseScore, err := baseScoreFromRego(policy.Rule)
 	if err != nil {
-		return reporthandling.Control{}, fmt.Errorf("custom rule %q: %w", filepath.Join(rule.Dir, ruledir.RegoFileName), err)
+		return reporthandling.Control{}, fmt.Errorf("custom rule %q: %w", regoPath, err)
 	}
 
 	return reporthandling.Control{
@@ -263,6 +275,10 @@ func controlFromRegoFile(file string) (reporthandling.Control, error) {
 	raw, err := ruledir.ReadFile(file)
 	if err != nil {
 		return reporthandling.Control{}, fmt.Errorf("read custom rule %q: %w", file, err)
+	}
+
+	if err := requireCustomRulePackage(string(raw)); err != nil {
+		return reporthandling.Control{}, fmt.Errorf("custom rule %q: %w", file, err)
 	}
 
 	baseScore, err := baseScoreFromRego(string(raw))
@@ -428,4 +444,23 @@ func customFramework(controls []reporthandling.Control) *reporthandling.Framewor
 		TypeTags:    []string{"custom"},
 		Controls:    controls,
 	}
+}
+
+// requireCustomRulePackage rejects a Rego rule that declares a package other
+// than armo_builtins. The evaluator queries data.armo_builtins and nothing
+// else, so a rule in any other package compiles and runs, but its deny results
+// are never read and every resource is reported as passed. A rule that does not
+// parse is left for the evaluator to report.
+func requireCustomRulePackage(source string) error {
+	for _, version := range []ast.RegoVersion{ast.RegoV1, ast.RegoV0} {
+		module, err := ast.ParseModuleWithOpts("", source, ast.ParserOptions{RegoVersion: version})
+		if err != nil {
+			continue
+		}
+		if got := strings.TrimPrefix(module.Package.Path.String(), "data."); got != customRulePackage {
+			return fmt.Errorf("package %q is never evaluated, so the rule would pass every resource; declare \"package %s\"", got, customRulePackage)
+		}
+		return nil
+	}
+	return nil
 }

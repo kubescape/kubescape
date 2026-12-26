@@ -153,8 +153,7 @@ func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform
 	// out but the transformation needs.
 	working.SkippedManifests = slices.Clone(session.SkippedManifests)
 
-	// ScanCoverage is a value; only its skipped manifests are transformed, so
-	// a copy with its own slice is enough to keep the caller untouched.
+	// Keep transformed coverage slices separate from the caller's report.
 	working.ScanCoverage = session.ScanCoverage
 	working.ScanCoverage.FailedGVRPulls = slices.Clone(session.ScanCoverage.FailedGVRPulls)
 	for i := range working.ScanCoverage.FailedGVRPulls {
@@ -162,6 +161,7 @@ func cloneSessionForTransform(session *cautils.OPASessionObj) (*sessionTransform
 	}
 	working.ScanCoverage.PartialGVRPulls = slices.Clone(session.ScanCoverage.PartialGVRPulls)
 	working.ScanCoverage.NotEvaluatedControls = slices.Clone(session.ScanCoverage.NotEvaluatedControls)
+	working.ScanCoverage.MissingNamespaceControls = slices.Clone(session.ScanCoverage.MissingNamespaceControls)
 	working.ScanCoverage.PolicyDegradations = slices.Clone(session.ScanCoverage.PolicyDegradations)
 	working.ScanCoverage.SkippedManifests = slices.Clone(session.ScanCoverage.SkippedManifests)
 
@@ -1073,6 +1073,11 @@ func transformScanCoverageControls(coverage *cautils.ScanCoverage, controls *con
 		}
 		coverage.FailedGVRPulls[i].Controls = transformed
 	}
+	ids, err := transformControlIDSlice(coverage.MissingNamespaceControls, controls)
+	if err != nil {
+		return err
+	}
+	coverage.MissingNamespaceControls = ids
 	for i := range coverage.NotEvaluatedControls {
 		originalControlID := coverage.NotEvaluatedControls[i].ControlID
 		transformedControlID, err := controls.controlID(originalControlID)

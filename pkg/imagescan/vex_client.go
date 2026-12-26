@@ -1,31 +1,435 @@
 package imagescan
 
 import (
+	"cmp"
 	"context"
+	"crypto"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+	"time"
 
+	"github.com/anchore/grype/grype/match"
+	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/openvex/go-vex/pkg/csaf"
 	"github.com/openvex/go-vex/pkg/vex"
+	packageurl "github.com/package-url/packageurl-go"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
+	"github.com/sigstore/cosign/v3/pkg/oci"
+	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
+	"github.com/sigstore/cosign/v3/pkg/oci/static"
+	sigs "github.com/sigstore/cosign/v3/pkg/signature"
+	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/verify"
 )
 
-// VexClient interface for fetching VEX documents.
+// VexClient fetches verified VEX documents for a resolved registry image.
 type VexClient interface {
 	GetVexStatuses(ctx context.Context, imageRef string) (map[string]cautils.VexStatus, error)
 }
 
-type cosignVexClient struct{}
+type cosignVexClient struct {
+	publicKey string
+	opts      []remote.Option
+}
 
-// NewVexClient creates a new VexClient.
+// NewVexClient uses an explicitly trusted PEM public key. Without one, scans
+// must not let registry publishers suppress findings or perform extra lookups.
 func NewVexClient() VexClient {
-	return &cosignVexClient{}
+	return newVexClient(nil)
+}
+
+func newVexClient(opts []remote.Option) VexClient {
+	return &cosignVexClient{publicKey: strings.TrimSpace(os.Getenv("KUBESCAPE_VEX_PUBLIC_KEY")), opts: opts}
 }
 
 func (c *cosignVexClient) GetVexStatuses(ctx context.Context, imageRef string) (map[string]cautils.VexStatus, error) {
-	// In a real implementation, this would use cosign.VerifyImageAttestations
-	// to fetch the attestation payload, and then parse it using vex.Parse().
-	// For now, we return an empty map to satisfy the interface.
-	_ = cosign.CheckOpts{}
-	_ = vex.VEX{}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if c.publicKey == "" {
+		return nil, nil
+	}
+	ref, err := name.NewDigest(imageRef)
+	if err != nil {
+		return nil, fmt.Errorf("VEX requires an image digest: %w", err)
+	}
+	key, err := sigs.LoadPublicKeyRaw([]byte(c.publicKey), crypto.SHA256)
+	if err != nil {
+		return nil, fmt.Errorf("loading VEX public key: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	opts := c.opts
+	if len(opts) == 0 {
+		_, opts, err = prepareGuardedRemoteClient(ctx, ref, RegistryCredentials{}, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	opts = append(slices.Clip(opts), remote.WithContext(ctx))
+	check := cosign.CheckOpts{
+		RegistryClientOpts: []ociremote.Option{ociremote.WithRemoteOptions(opts...)},
+		SigVerifier:        key,
+		ClaimVerifier:      cosign.IntotoSubjectClaimVerifier,
+		// Trust is pinned to the supplied key, including for offline signers.
+		IgnoreTlog:      true,
+		TrustedMaterial: &root.BaseTrustedMaterial{},
+		NewBundleFormat: true,
+	}
+	hash, err := v1.NewHash(ref.Identifier())
+	if err != nil {
+		return nil, err
+	}
+	atts, err := verifiedVEXBundles(ctx, ref, hash, opts, &check)
+	if err != nil {
+		return nil, fmt.Errorf("looking up VEX bundles: %w", err)
+	}
+	check.NewBundleFormat = false
+	check.TrustedMaterial = nil
+	legacy, err := verifiedLegacyVEX(ctx, ref, hash, &check)
+	if err != nil {
+		return nil, fmt.Errorf("looking up legacy VEX attestations: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(atts)+len(legacy) == 0 {
+		return nil, errors.New("no verified image attestations")
+	}
+	statuses := make(map[string]cautils.VexStatus)
+	for _, att := range append(atts, legacy...) {
+		raw, err := att.Payload()
+		if err != nil {
+			return nil, err
+		}
+		if err := readVEX(raw, ref, statuses); err != nil {
+			return nil, fmt.Errorf("reading verified VEX: %w", err)
+		}
+	}
+	return statuses, nil
+}
 
-	return make(map[string]cautils.VexStatus), nil
+// Cosign's aggregate verification tolerates unreadable entries. VEX needs
+// every candidate to be readable before it can rule out conflicting claims.
+// Keep retrieval errors distinct from signatures that do not match our key.
+func verifiedVEXBundles(ctx context.Context, ref name.Digest, hash v1.Hash, opts []remote.Option, check *cosign.CheckOpts) ([]oci.Signature, error) {
+	index, err := ociremote.Referrers(ref, "", check.RegistryClientOpts...)
+	if err != nil {
+		return nil, err
+	}
+	digest, err := hex.DecodeString(hash.Hex)
+	if err != nil {
+		return nil, err
+	}
+	policy := verify.WithArtifactDigest(hash.Algorithm, digest)
+	var verified []oci.Signature
+	for _, desc := range index.Manifests {
+		target := ref.Context().Digest(desc.Digest.String())
+		const bundleType = "application/vnd.dev.sigstore.bundle"
+		if !strings.HasPrefix(desc.ArtifactType, bundleType) {
+			// Some registries supply the config media type or omit the
+			// artifact type. Check the layers before ignoring a referrer.
+			raw, err := remote.Get(target, opts...)
+			if err != nil {
+				return nil, err
+			}
+			var manifest v1.Manifest
+			if err := json.Unmarshal(raw.Manifest, &manifest); err != nil {
+				return nil, err
+			}
+			if !slices.ContainsFunc(manifest.Layers, func(layer v1.Descriptor) bool {
+				return strings.HasPrefix(string(layer.MediaType), bundleType)
+			}) {
+				continue
+			}
+		}
+		bundle, err := ociremote.Bundle(target, check.RegistryClientOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("reading bundle %s: %w", desc.Digest, err)
+		}
+		if bundle.GetDsseEnvelope() == nil {
+			continue
+		}
+		if _, err := cosign.VerifyNewBundle(ctx, check, policy, bundle); err != nil {
+			continue
+		}
+		payload, err := json.Marshal(bundle.GetDsseEnvelope())
+		if err != nil {
+			return nil, err
+		}
+		att, err := static.NewAttestation(payload)
+		if err != nil {
+			return nil, err
+		}
+		if err := check.ClaimVerifier(att, hash, check.Annotations); err == nil {
+			verified = append(verified, att)
+		}
+	}
+	return verified, nil
+}
+
+// Signatures returns an empty set for an absent .att tag. Copy each layer
+// before verification so a failed download cannot look like an untrusted key.
+func verifiedLegacyVEX(ctx context.Context, ref name.Digest, hash v1.Hash, check *cosign.CheckOpts) ([]oci.Signature, error) {
+	tag, err := ociremote.AttestationTag(ref, check.RegistryClientOpts...)
+	if err != nil {
+		return nil, err
+	}
+	signatures, err := ociremote.Signatures(tag, check.RegistryClientOpts...)
+	if err != nil {
+		return nil, err
+	}
+	layers, err := signatures.Get()
+	if err != nil {
+		return nil, err
+	}
+	var verified []oci.Signature
+	for i, layer := range layers {
+		att, err := static.Copy(layer)
+		if err != nil {
+			return nil, fmt.Errorf("reading layer %d: %w", i, err)
+		}
+		if _, err := cosign.VerifyBlobAttestation(ctx, att, hash, check); err == nil {
+			verified = append(verified, att)
+		}
+	}
+	return verified, nil
+}
+
+// readVEX only handles DSSE envelopes already verified by cosign.
+func readVEX(raw []byte, ref name.Digest, statuses map[string]cautils.VexStatus) error {
+	var envelope struct {
+		Payload []byte `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return err
+	}
+	var statement struct {
+		PredicateType string          `json:"predicateType"`
+		Predicate     json.RawMessage `json:"predicate"`
+	}
+	if err := json.Unmarshal(envelope.Payload, &statement); err != nil {
+		return err
+	}
+	switch statement.PredicateType {
+	case vex.TypeURI:
+		return readOpenVEX(statement.Predicate, ref, statuses)
+	case "https://docs.oasis-open.org/csaf/csaf/v2.0", "https://docs.oasis-open.org/csaf/csaf/v2.0/csaf.json":
+		return readCSAF(statement.Predicate, ref, statuses)
+	}
+	return nil
+}
+
+func readOpenVEX(raw []byte, ref name.Digest, statuses map[string]cautils.VexStatus) error {
+	doc, err := vex.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if (doc.Context != vex.TypeURI && !strings.HasPrefix(doc.Context, vex.TypeURI+"/")) || len(doc.Statements) == 0 {
+		return errors.New("invalid OpenVEX document")
+	}
+	for _, s := range doc.Statements {
+		if err := s.Validate(); err != nil {
+			return err
+		}
+		id := cmp.Or(string(s.Vulnerability.Name), s.Vulnerability.ID)
+		if id == "" || len(s.Products) == 0 {
+			return errors.New("missing OpenVEX vulnerability or product")
+		}
+		for _, p := range s.Products {
+			if !matchesOpenVEXProduct(p, ref) {
+				continue
+			}
+			justification := cmp.Or(string(s.Justification), s.ImpactStatement)
+			if err := addVEXStatus(statuses, id, s.Status, justification); err != nil {
+				return err
+			}
+			if other := s.Vulnerability.ID; other != "" && other != id {
+				if err := addVEXStatus(statuses, other, s.Status, justification); err != nil {
+					return err
+				}
+			}
+			for _, alias := range s.Vulnerability.Aliases {
+				if err := addVEXStatus(statuses, string(alias), s.Status, justification); err != nil {
+					return err
+				}
+			}
+			break
+		}
+	}
+	return nil
+}
+
+func matchesOpenVEXProduct(p vex.Product, ref name.Digest) bool {
+	// The report is image-wide. A component-only assertion must not
+	// suppress another vulnerable occurrence in the image.
+	if len(p.Subcomponents) != 0 {
+		return false
+	}
+	if hash := p.Hashes[vex.SHA256]; hash != "" {
+		return "sha256:"+string(hash) == ref.DigestStr()
+	}
+	return matchesVEXImage(p.ID, ref) || matchesVEXImage(p.Identifiers[vex.PURL], ref)
+}
+
+func matchesVEXImage(id string, ref name.Digest) bool {
+	if id == ref.String() || id == ref.DigestStr() {
+		return true
+	}
+	p, err := packageurl.FromString(id)
+	return err == nil && (p.Type == packageurl.TypeOCI || p.Type == packageurl.TypeDocker) && p.Version == ref.DigestStr() && p.Subpath == ""
+}
+
+// Different report formats use the match ID or the metadata ID. Reject
+// contradictory assertions linked by Grype before either can hide a finding.
+// Related CVEs in a multi-CVE advisory are not aliases of each other.
+func checkVEXMatches(matches match.Matches, statuses map[string]cautils.VexStatus) error {
+	if len(statuses) < 2 {
+		return nil
+	}
+	var conflict error
+	for m := range matches.Enumerate() {
+		if conflict != nil {
+			continue // drain the channel so Grype's producer can exit
+		}
+		v := m.Vulnerability
+		id := v.ID
+		primary, ok := statuses[id]
+		if v.Metadata != nil {
+			other, found := statuses[v.Metadata.ID]
+			if ok && found && primary.Status != other.Status {
+				conflict = fmt.Errorf("conflicting VEX statuses for %s and %s", id, v.Metadata.ID)
+				continue
+			}
+			if !ok {
+				id, primary, ok = v.Metadata.ID, other, found
+			}
+		}
+		if !ok {
+			continue
+		}
+		for _, ref := range v.RelatedVulnerabilities {
+			if other, ok := statuses[ref.ID]; ok && other.Status != primary.Status {
+				conflict = fmt.Errorf("conflicting VEX statuses for %s and %s", id, ref.ID)
+				break
+			}
+		}
+	}
+	return conflict
+}
+
+func addVEXStatus(statuses map[string]cautils.VexStatus, id string, status vex.Status, justification string) error {
+	if strings.TrimSpace(id) == "" {
+		return errors.New("missing VEX vulnerability ID")
+	}
+	// Registry order is not a reliable indication of which assertion is newer.
+	if prev, ok := statuses[id]; ok {
+		if prev.Status != string(status) {
+			return fmt.Errorf("conflicting VEX statuses for %s", id)
+		}
+		if prev.Justification != "" || justification == "" {
+			return nil
+		}
+	}
+	statuses[id] = cautils.VexStatus{Status: string(status), Justification: justification}
+	return nil
+}
+
+// Decode only the identification fields used for image matching. The CSAF
+// helper also allows array values such as sbom_urls alongside the PURL.
+type csafProduct struct {
+	ID     string `json:"product_id"`
+	Helper struct {
+		PURL string `json:"purl"`
+	} `json:"product_identification_helper"`
+}
+
+type csafBranch struct {
+	Product  csafProduct  `json:"product"`
+	Branches []csafBranch `json:"branches"`
+}
+
+func readCSAF(raw []byte, ref name.Digest, statuses map[string]cautils.VexStatus) error {
+	var doc struct {
+		Document struct {
+			Category string `json:"category"`
+		} `json:"document"`
+		Products struct {
+			Branches      []csafBranch  `json:"branches"`
+			Names         []csafProduct `json:"full_product_names"`
+			Relationships []struct {
+				Product csafProduct `json:"full_product_name"`
+			} `json:"relationships"`
+			Groups []struct {
+				ID       string   `json:"group_id"`
+				Products []string `json:"product_ids"`
+			} `json:"product_groups"`
+		} `json:"product_tree"`
+		Vulnerabilities []csaf.Vulnerability `json:"vulnerabilities"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	if doc.Document.Category != "csaf_vex" || len(doc.Vulnerabilities) == 0 {
+		return errors.New("invalid CSAF VEX document")
+	}
+	branches := doc.Products.Branches
+	for len(branches) > 0 {
+		b := branches[0]
+		branches = append(branches[1:], b.Branches...)
+		doc.Products.Names = append(doc.Products.Names, b.Product)
+	}
+	for _, rel := range doc.Products.Relationships {
+		doc.Products.Names = append(doc.Products.Names, rel.Product)
+	}
+	groups := make(map[string][]string)
+	for _, group := range doc.Products.Groups {
+		groups[group.ID] = group.Products
+	}
+	products := map[string]bool{}
+	for _, p := range doc.Products.Names {
+		if p.ID != "" && (matchesVEXImage(p.ID, ref) || matchesVEXImage(p.Helper.PURL, ref)) {
+			products[p.ID] = true
+		}
+	}
+	for _, v := range doc.Vulnerabilities {
+		for status, ids := range v.ProductStatus {
+			mapped := vex.StatusFromCSAF(status)
+			switch status {
+			case "first_affected", "last_affected":
+				mapped = vex.StatusAffected
+			case "first_fixed":
+				mapped = vex.StatusFixed
+			}
+			for _, id := range ids {
+				if !products[id] {
+					continue
+				}
+				if !mapped.Valid() {
+					return fmt.Errorf("unsupported CSAF product status %q for %s", status, v.CVE)
+				}
+				var justification string
+				for _, flag := range v.Flags {
+					if slices.Contains(flag.ProductIDs, id) || slices.ContainsFunc(flag.GroupIDs, func(group string) bool {
+						return slices.Contains(groups[group], id)
+					}) {
+						justification = flag.Label
+						break
+					}
+				}
+				if err := addVEXStatus(statuses, v.CVE, mapped, justification); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

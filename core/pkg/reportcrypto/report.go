@@ -931,6 +931,9 @@ func (d *reportDecryptor) decryptScanCoverage() error {
 			return err
 		}
 	}
+	if err := d.decryptStringSliceField(coverage, "missingNamespaceControls", "scanCoverage.missingNamespaceControls", decryptIfEncrypted); err != nil {
+		return err
+	}
 	if err := d.decryptCoverageControls(coverage); err != nil {
 		return err
 	}

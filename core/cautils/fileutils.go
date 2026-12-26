@@ -126,7 +126,7 @@ func LoadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 }
 
 // LoadResourcesFromHelmChartsExcludingDirectories behaves like LoadResourcesFromHelmCharts,
-// but leaves charts at or below excludedChartDirectories to another renderer that owns them.
+// but leaves the chart directories in excludedChartDirectories to another renderer that owns them.
 // The caller is responsible for including those directories in its plain-file exclusions once
 // that renderer succeeds.
 func LoadResourcesFromHelmChartsExcludingDirectories(ctx context.Context, basePath string, valueOpts HelmValueOptions, excludedChartDirectories []string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
@@ -140,14 +140,30 @@ const helmOutsideWorkspaceReason = "Helm chart references files outside workspac
 // workspaceOpt[0] constrains user values files and chart paths, while an optional workspaceOpt[1]
 // overrides the chart-tree boundary (e.g. a cloned repository root) without restricting user values files.
 func LoadResourcesFromHelmChartsFiltered(ctx context.Context, basePath string, valueOpts HelmValueOptions, excludedChartDirectories []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
-	workloads, charts, rendered, _, err := loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, filter, workspaceOpt...)
+	workloads, charts, rendered, _, err := loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, filter, "", workspaceOpt...)
 	return workloads, charts, rendered, err
 }
 
 // LoadResourcesFromHelmChartsFilteredWithSkips behaves like LoadResourcesFromHelmChartsFiltered
 // and also returns structured skip records for charts rejected by workspace containment.
 func LoadResourcesFromHelmChartsFilteredWithSkips(ctx context.Context, basePath string, valueOpts HelmValueOptions, excludedChartDirectories []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, []SkippedManifest, error) {
-	return loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, filter, workspaceOpt...)
+	return loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, filter, "", workspaceOpt...)
+}
+
+// LoadResourcesFromHelmChartsInClone behaves like LoadResourcesFromHelmChartsFiltered
+// for the charts of a repository cloned to cloneDir. A chart of the repository is
+// untrusted, so its directory and everything it links to must also stay in the clone.
+// The values files are the user's and are held to the workspace only: they are not
+// in the clone. With an empty cloneDir it is LoadResourcesFromHelmChartsFiltered.
+func LoadResourcesFromHelmChartsInClone(ctx context.Context, basePath, cloneDir string, valueOpts HelmValueOptions, excludedChartDirectories []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
+	workloads, charts, rendered, _, err := loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, filter, cloneDir, workspaceOpt...)
+	return workloads, charts, rendered, err
+}
+
+// LoadResourcesFromHelmChartsInCloneWithSkips behaves like LoadResourcesFromHelmChartsInClone
+// and also returns structured skip records for charts rejected by workshop containment.
+func LoadResourcesFromHelmChartsInCloneWithSkips(ctx context.Context, basePath, cloneDir string, valueOpts HelmValueOptions, excludedChartDirectories []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, []SkippedManifest, error) {
+	return loadResourcesFromHelmCharts(ctx, basePath, valueOpts, excludedChartDirectories, filter, cloneDir, workspaceOpt...)
 }
 
 // ProtectHelmPathSeparators escapes backslashes in the value portions of Helm key=value expressions
@@ -272,14 +288,18 @@ func ParseHelmFileValuePaths(fv string, fn func(filePath string) error) error {
 	return nil
 }
 
-func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts HelmValueOptions, excludedChartDirectories []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, []SkippedManifest, error) {
+func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts HelmValueOptions, excludedChartDirectories []string, filter *PathFilter, cloneDir string, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, []SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
 	}
-	chartWorkspaceDir := workspaceDir
-	if len(workspaceOpt) > 1 && workspaceOpt[1] != "" {
-		chartWorkspaceDir = workspaceOpt[1]
+	// chartRoots are the directories a chart and what it links to must stay
+	// in: the workspace, and the clone of the repository the chart is from.
+	var chartRoots []string
+	for _, root := range []string{workspaceDir, cloneDir} {
+		if root != "" {
+			chartRoots = append(chartRoots, root)
+		}
 	}
 
 	if workspaceDir != "" {
@@ -301,19 +321,27 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		}
 	}
 
-	helmDirectories, discoveryErrs := listHelmChartDirs(basePath, filter)
+	helmDirectories, discoveryErrs := listHelmChartDirs(basePath, filter, chartRoots...)
 	for _, err := range discoveryErrs {
 		logger.L().Ctx(ctx).Warning("Skipping path while discovering Helm charts", helpers.Error(err))
 	}
-	explicitHelmInput, _ := IsHelmDirectory(basePath)
-	if chartWorkspaceDir != "" && explicitHelmInput && !pathcontainment.IsPathContained(chartWorkspaceDir, basePath) {
+	// A Chart.yaml that leads out of chartRoots is not read: the chart is
+	// rejected below, like any other file of it that does.
+	explicitHelmInput := helmChartFileEscapes(chartRoots, basePath)
+	if !explicitHelmInput {
+		explicitHelmInput, _ = IsHelmDirectory(basePath)
+	}
+	if explicitHelmInput && !isPathContainedInAll(chartRoots, basePath) {
 		return nil, nil, nil, nil, fmt.Errorf("%w: Helm chart directory %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, basePath)
 	}
 	if len(excludedChartDirectories) > 0 {
-		excludedDirectories := newDirSet(normalizePaths(excludedChartDirectories))
+		excludedDirectories := make(map[string]struct{}, len(excludedChartDirectories))
+		for _, directory := range normalizePaths(excludedChartDirectories) {
+			excludedDirectories[directory] = struct{}{}
+		}
 		remaining := make([]string, 0, len(helmDirectories))
 		for _, directory := range helmDirectories {
-			if !excludedDirectories.contains(normalizePath(directory)) {
+			if _, excluded := excludedDirectories[normalizePath(directory)]; !excluded {
 				remaining = append(remaining, directory)
 			}
 		}
@@ -321,13 +349,13 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 	}
 
 	var skips []SkippedManifest
-	if chartWorkspaceDir != "" {
+	if len(chartRoots) > 0 {
 		containedDirs := make([]string, 0, len(helmDirectories))
 		for _, directory := range helmDirectories {
-			if pathcontainment.IsPathContained(chartWorkspaceDir, directory) {
+			if isPathContainedInAll(chartRoots, directory) {
 				containedDirs = append(containedDirs, directory)
 			} else {
-				logger.L().Ctx(ctx).Warning("Skipping Helm chart directory outside workspace root", helpers.String("path", directory), helpers.String("workspace", chartWorkspaceDir))
+				logger.L().Ctx(ctx).Warning("Skipping Helm chart directory outside workspace root", helpers.String("path", directory), helpers.String("workspace", strings.Join(chartRoots, ", ")))
 				skips = append(skips, SkippedManifest{Path: directory, Reason: helmOutsideWorkspaceReason})
 			}
 		}
@@ -384,15 +412,19 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 			continue
 		}
 
-		if chartWorkspaceDir != "" {
-			if err := walkTreeContained(chartWorkspaceDir, helmDir, "Helm chart", helmDir); err != nil {
-				if isExplicitChart {
-					return nil, nil, nil, nil, err
-				}
-				logger.L().Ctx(ctx).Warning("Skipping Helm chart with references outside workspace root", helpers.String("path", helmDir), helpers.String("workspace", chartWorkspaceDir), helpers.Error(err))
-				skips = append(skips, SkippedManifest{Path: helmDir, Reason: helmOutsideWorkspaceReason})
-				continue
+		var escapeErr error
+		for _, root := range chartRoots {
+			if escapeErr = walkTreeContained(root, helmDir, "Helm chart", helmDir); escapeErr != nil {
+				break
 			}
+		}
+		if escapeErr != nil {
+			if isExplicitChart {
+				return nil, nil, nil, nil, escapeErr
+			}
+			logger.L().Ctx(ctx).Warning("Skipping Helm chart with references outside workspace root", helpers.String("path", helmDir), helpers.String("workspace", strings.Join(chartRoots, ", ")), helpers.Error(escapeErr))
+			skips = append(skips, SkippedManifest{Path: helmDir, Reason: helmOutsideWorkspaceReason})
+			continue
 		}
 
 		chart, err := NewHelmChart(helmDir)
@@ -430,7 +462,7 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		chartName := chart.GetName()
 		prov := chart.Provenance()
 		for k, v := range wls {
-			if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, k) {
+			if !isHelmSourceContainedInAll(chartRoots, k) {
 				continue
 			}
 			sourceToWorkloads[k] = v
@@ -442,6 +474,131 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		}
 	}
 	return sourceToWorkloads, sourceToChart, renderedCharts, skips, nil
+}
+
+// isPathContainedInAll reports whether target resolves to a path inside each
+// of roots. It is true when there are no roots.
+func isPathContainedInAll(roots []string, target string) bool {
+	for _, root := range roots {
+		if !pathcontainment.IsPathContained(root, target) {
+			return false
+		}
+	}
+	return true
+}
+
+// isHelmSourceContainedInAll is isPathContainedInAll for a path that need not
+// be on disk, such as the source path of a rendered template: Helm reads the
+// templates of a packaged dependency (charts/dep-1.0.0.tgz) from the archive
+// and names them <chart>/charts/dep/templates/... For such a path, the part
+// of it that is on disk must resolve to a path inside each of roots.
+func isHelmSourceContainedInAll(roots []string, source string) bool {
+	if isPathContainedInAll(roots, source) {
+		return true
+	}
+	onDisk, err := resolveOnDisk(source)
+	return err == nil && isPathContainedInAll(roots, onDisk)
+}
+
+// maxPathLinks bounds the links followed to resolve one path, as
+// filepath.EvalSymlinks and pathcontainment do.
+const maxPathLinks = 255
+
+// resolveOnDisk follows path the way the file system does, every link before
+// the ".." after it, and returns the last place on disk it reaches. That is
+// the file or directory path leads to or, when path names something that is
+// not there, the last one on the way to it. A name below a file is not there
+// either. Links that never end are syscall.ELOOP. Nothing is opened.
+//
+// pathcontainment resolves the same way, but stops with an error at a link
+// to a missing file and at a name below a file.
+func resolveOnDisk(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		// Not filepath.Join, which removes ".." before the links are followed.
+		path = wd + string(filepath.Separator) + path
+	}
+	split := func(p string) []string {
+		return strings.FieldsFunc(p, func(r rune) bool { return r == '/' || r == filepath.Separator })
+	}
+	volume := filepath.VolumeName(path)
+	onDisk := volume + string(filepath.Separator)
+	names := split(path[len(volume):])
+	missing := 0 // names walked below onDisk that are not on disk
+	for links := 0; len(names) > 0; {
+		name := names[0]
+		names = names[1:]
+		switch {
+		case name == ".":
+		case name == ".." && missing > 0:
+			missing--
+		case name == "..":
+			onDisk = filepath.Dir(onDisk)
+		case missing > 0:
+			missing++
+		default:
+			next := filepath.Join(onDisk, name)
+			if target, err := os.Readlink(next); err == nil {
+				if links++; links > maxPathLinks {
+					return "", &os.PathError{Op: "readlink", Path: path, Err: syscall.ELOOP}
+				}
+				if target != "" && (filepath.IsAbs(target) || os.IsPathSeparator(target[0])) {
+					// Absolute, or rooted on the volume of the link (\dir on Windows).
+					if targetVolume := filepath.VolumeName(target); targetVolume != "" {
+						onDisk, target = targetVolume, target[len(targetVolume):]
+					}
+					onDisk = filepath.VolumeName(onDisk) + string(filepath.Separator)
+				}
+				names = append(split(target), names...)
+				continue
+			}
+			if _, err := os.Lstat(next); err == nil {
+				onDisk = next
+			} else if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				missing++
+			} else {
+				return "", err
+			}
+		}
+	}
+	return onDisk, nil
+}
+
+// leadsOutOfAny reports whether path leads out of one of roots.
+//
+// Where path leads is what resolveOnDisk returns for it: the file its links
+// lead to or, when they lead to no file, the last place on disk on the way to
+// where that file would be. Path leads out when that place is outside a root,
+// so a file outside the roots changes nothing by being there or not. Links
+// that never end lead nowhere and nothing is read through them: they are no
+// escape.
+func leadsOutOfAny(roots []string, path string) bool {
+	if isPathContainedInAll(roots, path) {
+		return false
+	}
+	onDisk, err := resolveOnDisk(path)
+	if err != nil {
+		return !errors.Is(err, syscall.ELOOP)
+	}
+	return !isPathContainedInAll(roots, onDisk)
+}
+
+// helmChartFileEscapes reports whether dir has a Chart.yaml that leads out of
+// one of roots. Such a file must not be read, so it is not known whether dir
+// is a chart: it is taken for one that cannot be rendered. A Chart.yaml whose
+// links never end fails to be inspected as it does without roots.
+func helmChartFileEscapes(roots []string, dir string) bool {
+	if len(roots) == 0 {
+		return false
+	}
+	chartFile := filepath.Join(dir, "Chart.yaml")
+	if _, err := os.Lstat(chartFile); err != nil {
+		return false
+	}
+	return leadsOutOfAny(roots, chartFile)
 }
 
 // logHelmKubeVersion says which Kubernetes version chart is rendered for when --kube-version is
@@ -488,10 +645,16 @@ func pathDepth(path string) int {
 
 // listHelmChartDirs scans a given path (recursively) and returns the directories holding a helm chart.
 // Subcharts are picked up by the same walk, since each carries its own Chart.yaml.
-func listHelmChartDirs(basePath string, filter *PathFilter) ([]string, []error) {
+// A directory whose Chart.yaml leads out of chartRoots is listed with its
+// Chart.yaml unread, for the caller to reject.
+func listHelmChartDirs(basePath string, filter *PathFilter, chartRoots ...string) ([]string, []error) {
 	directories, errs := listDirs(basePath, filter)
 	helmDirectories := make([]string, 0)
 	for _, dir := range directories {
+		if helmChartFileEscapes(chartRoots, dir) {
+			helmDirectories = append(helmDirectories, dir)
+			continue
+		}
 		chartFile := filepath.Join(dir, "Chart.yaml")
 		if _, err := os.Stat(chartFile); errors.Is(err, os.ErrNotExist) {
 			continue
@@ -867,6 +1030,14 @@ type KustomizeRenderResult struct {
 	// a broad scan, so they count against scan coverage instead of only
 	// showing up in the log. Their files stay in the plain-manifest fallback.
 	Skipped []SkippedManifest
+	// renderedContexts records each rendered Kustomization file with its
+	// lexical loader directory, so a refusal is cleared only when the same
+	// loader context was actually rendered.
+	renderedContexts []kustomizationContext
+}
+
+func (result KustomizeRenderResult) renderedContext(context kustomizationContext) bool {
+	return slices.Contains(result.renderedContexts, context)
 }
 
 // OwnsPlainFile reports whether a successfully rendered Kustomize input already
@@ -894,6 +1065,8 @@ func LoadResourcesFromKustomizeDirectories(ctx context.Context, basePath string)
 
 // walkTreeContained recursively traverses rootDir, following symlinked directories that remain
 // within workspaceDir and checking every regular file and symlink target against workspaceDir.
+// A symlink that leads to no file, and would not lead out, is passed over: nothing can be read
+// through it, and whether it matters is for the renderer to say, which may ignore it.
 // It tracks resolved directories to prevent infinite loops from symlink cycles.
 func walkTreeContained(workspaceDir, rootDir, entityName, input string) error {
 	visitedDirs := make(map[string]bool)
@@ -916,13 +1089,16 @@ func walkTreeContained(workspaceDir, rootDir, entityName, input string) error {
 
 		for _, entry := range entries {
 			entryPath := filepath.Join(currentDir, entry.Name())
-			if !pathcontainment.IsPathContained(workspaceDir, entryPath) {
+			if leadsOutOfAny([]string{workspaceDir}, entryPath) {
 				return fmt.Errorf("%w: %s %q references file %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, entityName, input, entryPath)
 			}
 
 			isDir := entry.IsDir()
 			if entry.Type()&os.ModeSymlink != 0 {
 				fi, err := os.Stat(entryPath)
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+					continue
+				}
 				if err != nil {
 					return fmt.Errorf("%w: %s %q has unresolvable symlink %q: %v", pathcontainment.ErrPathEscapesWorkspace, entityName, input, entryPath, err)
 				}
@@ -990,8 +1166,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 
 	result := KustomizeRenderResult{SourceToWorkloads: map[string][]workloadinterface.IMetadata{}, OriginFiles: map[string]string{}}
 	seenOwnedSourcePaths := map[string]struct{}{}
-	seenRenderedKustomizations := map[string]struct{}{}
-	var renderedKustomizations []string
+	seenRenderedContexts := map[kustomizationContext]struct{}{}
 	seenOwnedCharts := map[string]struct{}{}
 	seenOwnedCRDs := map[string]struct{}{}
 	for _, input := range kustomizeInputs {
@@ -1118,7 +1293,13 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 		maps.Copy(result.SourceToWorkloads, workloads)
 		maps.Copy(result.OriginFiles, originFiles)
 		appendUniquePaths(&result.OwnedSourcePaths, seenOwnedSourcePaths, ownership.SourcePaths...)
-		appendUniquePaths(&renderedKustomizations, seenRenderedKustomizations, ownership.KustomizationFiles...)
+		for _, context := range ownership.renderedContexts {
+			if _, seen := seenRenderedContexts[context]; seen {
+				continue
+			}
+			seenRenderedContexts[context] = struct{}{}
+			result.renderedContexts = append(result.renderedContexts, context)
+		}
 		appendUniquePaths(&result.OwnedHelmChartDirectories, seenOwnedCharts, ownership.HelmChartDirectories...)
 		appendUniquePaths(&result.OwnedHelmCRDDirectories, seenOwnedCRDs, ownership.HelmCRDDirectories...)
 	}
@@ -1131,10 +1312,13 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 	// overlay's base. Only report the ones no successful build covers. A build
 	// covers a configuration only when it renders it: one that merely reads the
 	// file as generator data does not.
-	renderedSet := newDirSet(pathAliasesForPaths(renderedKustomizations))
 	result.Skipped = slices.DeleteFunc(result.Skipped, func(skip SkippedManifest) bool {
 		kustomization := selectedKustomizationFile(skip.Path)
-		return kustomization != "" && renderedSet.containsAnyAlias(kustomization)
+		if kustomization == "" {
+			return false
+		}
+		context, err := kustomizationContextFor(kustomization)
+		return err == nil && result.renderedContext(kustomizationContext{canonical: context.canonical, loaderDir: context.loaderDir})
 	})
 
 	return result, nil
@@ -1419,6 +1603,12 @@ func LoadResourcesFromFiles(ctx context.Context, input, rootPath string, rendere
 // files whose symlink targets resolve outside the workspace are skipped while preserving
 // processing for contained files.
 func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
+	return ManifestDigests(nil).LoadResourcesFromFilesFiltered(ctx, input, rootPath, renderedCharts, filter, workspaceOpt...)
+}
+
+// LoadResourcesFromFilesFiltered records the bytes used to assign workload indices
+// as digests before releasing the file mappings.
+func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
 	// Kustomize renders these manifests. Walk the directory to report discovery errors.
 	if isKustomizeDirectory(input) {
 		files, errs := listFiles(input, filter)
@@ -1485,9 +1675,14 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 	// would report it without its values or chart context. Symlink targets are checked too,
 	// as excludeHelmTemplateFiles does. A template named as the input is still scanned.
 	if !isFile(input) {
+		var chartRoots []string
+		if workspaceDir != "" {
+			chartRoots = []string{workspaceDir}
+		}
+		isUnrendered := func(path string) bool { return isUnrenderedHelmTemplate(path, chartRoots...) }
 		manifestFiles := files[:0]
 		for _, f := range files {
-			if slices.ContainsFunc(pathAliases(f), isUnrenderedHelmTemplate) {
+			if slices.ContainsFunc(pathAliases(f), isUnrendered) {
 				skips = append(skips, SkippedManifest{Path: f, Reason: unrenderedHelmTemplateReason})
 				continue
 			}
@@ -1496,7 +1691,7 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 		files = manifestFiles
 	}
 
-	workloads, loadSkips, loadErrs := loadFiles(rootPath, files)
+	workloads, loadSkips, loadErrs := digests.loadFiles(rootPath, files)
 	skips = append(skips, loadSkips...)
 	if len(loadErrs) > 0 {
 		loadErr := fmt.Errorf("%w from %q: %w", ErrManifestsNotLoaded, input, errors.Join(loadErrs...))
@@ -1515,11 +1710,15 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 }
 
 func loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, []error) {
+	return ManifestDigests(nil).loadFiles(rootPath, filePaths)
+}
+
+func (digests ManifestDigests) loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, []error) {
 	workloads := make(map[string][]workloadinterface.IMetadata, 0)
 	errs := []error{}
 	skips := []SkippedManifest{}
 	for i := range filePaths {
-		f, mapped, err := loadFile(filePaths[i])
+		f, mapped, err := loadManifestFile(filePaths[i], digests != nil)
 		if err != nil {
 			// Oversized files are recorded as skipped manifests rather than aborting the
 			// entire scan - a single attacker-supplied huge file in a repo must not
@@ -1540,7 +1739,13 @@ func loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterf
 			continue // empty file
 		}
 
-		w, e := ReadFile(f, getFileFormat(filePaths[i]))
+		path := filePaths[i]
+		relPath, relErr := RelativeToRoot(rootPath, path)
+		if relErr != nil {
+			relPath = path
+		}
+
+		w, e := ReadFile(f, getFileFormat(path))
 		if mapped {
 			m := mmap.MMap(f)
 			if errUnmap := m.Unmap(); errUnmap != nil {
@@ -1553,18 +1758,24 @@ func loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterf
 			skips = append(skips, SkippedManifest{Path: filePaths[i], Reason: "parse error: " + e.Error()})
 		}
 		if len(w) != 0 {
-			path := filePaths[i]
+			if digests != nil {
+				// Match the path reconstructed from the report source, including
+				// when the repository root was reached through a symlink.
+				sourcePath := filepath.Join(rootPath, relPath)
+				if e != nil {
+					digests.markUnreliable(sourcePath)
+				} else {
+					digests.record(sourcePath, f)
+				}
+			}
+
 			if _, ok := workloads[path]; !ok {
 				workloads[path] = []workloadinterface.IMetadata{}
 			}
 			wSlice := workloads[path]
 			for j := range w {
 				lw := localworkload.NewLocalWorkload(w[j].GetObject())
-				if relPath, err := RelativeToRoot(rootPath, path); err == nil {
-					lw.SetPath(fmt.Sprintf("%s:%d", relPath, j))
-				} else {
-					lw.SetPath(fmt.Sprintf("%s:%d", path, j))
-				}
+				lw.SetPath(fmt.Sprintf("%s:%d", relPath, j))
 				wSlice = append(wSlice, lw)
 			}
 			workloads[path] = wSlice
@@ -1575,15 +1786,24 @@ func loadFiles(rootPath string, filePaths []string) (map[string][]workloadinterf
 
 // isUnrenderedHelmTemplate reports whether path lives below the templates/
 // directory of a Helm chart, detected with the same chart-directory check
-// chart discovery uses.
-func isUnrenderedHelmTemplate(path string) bool {
+// chart discovery uses. Like it, a Chart.yaml that leads out of chartRoots is
+// not read, and its directory is taken for a chart. A directory that is not in
+// chartRoots is not in the scan, and no chart: the search ends there.
+func isUnrenderedHelmTemplate(path string, chartRoots ...string) bool {
 	if !strings.Contains(filepath.ToSlash(path), "/templates/") {
 		return false
 	}
 	dir := filepath.Dir(path)
 	for {
 		if filepath.Base(dir) == "templates" {
-			if isChart, err := IsHelmDirectory(filepath.Dir(dir)); err == nil && isChart {
+			chartDir := filepath.Dir(dir)
+			if !isPathContainedInAll(chartRoots, chartDir) {
+				return false
+			}
+			if helmChartFileEscapes(chartRoots, chartDir) {
+				return true
+			}
+			if isChart, err := IsHelmDirectory(chartDir); err == nil && isChart {
 				return true
 			}
 		}
@@ -1610,6 +1830,12 @@ func getMaxFileSize() int64 {
 // loadFile returns the contents of filePath. mapped reports whether data is a
 // memory mapping, which the caller must release with mmap.MMap(data).Unmap().
 func loadFile(filePath string) (data []byte, mapped bool, err error) {
+	return loadManifestFile(filePath, false)
+}
+
+// A shared mapping may change between hashing and parsing. For a scan that
+// records digests, read one bounded, private snapshot for both operations.
+func loadManifestFile(filePath string, snapshot bool) (data []byte, mapped bool, err error) {
 	cleaned := filepath.Clean(filePath)
 	// O_NONBLOCK so opening a FIFO does not wait for a writer to appear; it
 	// has no effect on reading a regular file, and Windows ignores it.
@@ -1642,7 +1868,7 @@ func loadFile(filePath string) (data []byte, mapped bool, err error) {
 	// known size is read rather than mapped, through a LimitReader at limit+1
 	// that still detects an oversized file; getMaxFileSize never returns
 	// math.MaxInt64.
-	if fi.Size() == 0 {
+	if snapshot || fi.Size() == 0 {
 		data, err = io.ReadAll(io.LimitReader(f, limit+1))
 		if err != nil {
 			return nil, false, err
