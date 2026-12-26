@@ -10,8 +10,10 @@ import (
 	"encoding/pem"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -32,6 +34,81 @@ func TestNewCtxDistributionClient_RejectsFIFOCACert(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, client)
 	assert.Contains(t, err.Error(), "CA certificate path is not a regular file")
+}
+
+// Opening a FIFO that nobody writes to blocks, so the load must not try it.
+func TestNewVulnerabilityDB_UpdateRejectsFIFOCustomCA(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "ca.fifo")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	installCfg, _ := cachedVulnerabilityDB(t)
+	loaded := make(chan error, 1)
+	go func() {
+		_, _, err := NewVulnerabilityDB(distribution.Config{LatestURL: "http://127.0.0.1:9/latest.json", CACert: fifo}, installCfg, true)
+		loaded <- err
+	}()
+
+	select {
+	case err := <-loaded:
+		require.ErrorContains(t, err, "CA certificate path is not a regular file")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the load blocked on a FIFO")
+	}
+}
+
+func TestNewVulnerabilityDB_CustomCAWithReadOnlyDatabaseDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
+	distCfg := unavailableTLSMirror(t)
+	installCfg, _ := cachedVulnerabilityDB(t)
+	require.NoError(t, os.Chmod(installCfg.DBRootDir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(installCfg.DBRootDir, 0o700) })
+
+	t.Run("uses the cache", func(t *testing.T) {
+		provider, status, err := NewVulnerabilityDB(distCfg, installCfg, true)
+		require.NoError(t, err)
+		require.NoError(t, provider.Close())
+		assert.NoError(t, status.Error)
+	})
+	t.Run("fails when the update check is required", func(t *testing.T) {
+		distCfg := distCfg
+		distCfg.RequireUpdateCheck = true
+		_, _, err := NewVulnerabilityDB(distCfg, installCfg, true)
+		require.ErrorContains(t, err, "unable to update db")
+	})
+}
+
+// Only a download writes to the database directory, so a check that finds nothing
+// newer has to work when it is read-only.
+func TestNewVulnerabilityDB_CustomCAWithReadOnlyDatabaseDirectoryChecksForAnUpdate(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
+	for name, required := range map[string]bool{"optional": false, "required": true} {
+		t.Run(name, func(t *testing.T) {
+			installCfg, description := cachedVulnerabilityDB(t)
+			latest := distribution.LatestDocument{Archive: distribution.Archive{Description: description, Path: "db.tar.gz", Checksum: "sha256:0"}}
+			var checked atomic.Bool
+			mirror := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				checked.Store(true)
+				assert.NoError(t, latest.Write(w))
+			}))
+			defer mirror.Close()
+			caCert := filepath.Join(t.TempDir(), "ca.pem")
+			require.NoError(t, os.WriteFile(caCert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: mirror.Certificate().Raw}), 0o600))
+			for _, dir := range []string{installCfg.DBDirectoryPath(), installCfg.DBRootDir} {
+				require.NoError(t, os.Chmod(dir, 0o500))
+				t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			}
+
+			provider, status, err := NewVulnerabilityDB(distribution.Config{LatestURL: mirror.URL + "/latest.json", CACert: caCert, RequireUpdateCheck: required}, installCfg, true)
+
+			require.NoError(t, err)
+			require.NoError(t, provider.Close())
+			assert.NoError(t, status.Error)
+			assert.True(t, checked.Load(), "the mirror must be asked for an update")
+		})
+	}
 }
 
 func TestBuildDBHTTPClient_PreservesKernelSymlinkDotDotResolution(t *testing.T) {

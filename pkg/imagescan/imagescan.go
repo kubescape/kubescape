@@ -1712,6 +1712,24 @@ func readBoundedCACert(caCertPath string) ([]byte, error) {
 	return data, nil
 }
 
+// writeCACertCopy writes caPEM to a new file in dir and returns its path. The
+// caller has to remove it.
+func writeCACertCopy(dir string, caPEM []byte) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	file, err := os.CreateTemp(dir, "kubescape-db-ca-*.pem")
+	if err != nil {
+		return "", err
+	}
+	_, err = file.Write(caPEM)
+	if err = errors.Join(err, file.Close()); err != nil {
+		_ = os.Remove(file.Name())
+		return "", err
+	}
+	return file.Name(), nil
+}
+
 // redirectCheckTransport rejects a redirect whose Location is not a valid URL,
 // and a response that is not valid HTTP. They would be rejected without it too,
 // but with the whole Location or response line in the text of the error, and
@@ -1948,6 +1966,21 @@ func NewVulnerabilityDB(distCfg distribution.Config, installCfg installation.Con
 	if !update {
 		// Grype reads the custom CA bundle even when it does not update.
 		return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, false)
+	}
+	if distCfg.CACert != "" {
+		// Grype reads the bundle without a limit and blocks on a FIFO.
+		caPEM, err := readBoundedCACert(distCfg.CACert)
+		if err != nil {
+			return nil, nil, fmt.Errorf("unable to create distribution client: unable to configure root CAs for curator: %w", err)
+		}
+		// Give Grype a copy, so it reads what was checked. Grype opens it by name,
+		// and whoever can replace it in the database directory can replace the
+		// database too. That directory can be read-only when there is nothing to
+		// download, and then Grype reads the bundle that was just checked.
+		if caCert, err := writeCACertCopy(filepath.Clean(installCfg.DBRootDir), caPEM); err == nil {
+			defer func() { _ = os.Remove(caCert) }()
+			distCfg.CACert = caCert
+		}
 	}
 	return grype.LoadVulnerabilityDB(distCfg, installCfg, update)
 }
