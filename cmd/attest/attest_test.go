@@ -241,6 +241,30 @@ func TestVerifyRejectsOversizedAttestation(t *testing.T) {
 	assert.Contains(t, err.Error(), "above the 100 byte limit")
 }
 
+func TestAttestAndVerifyRejectOversizedKey(t *testing.T) {
+	dir := t.TempDir()
+	privPath, _ := writeKeyPair(t, dir)
+	reportPath := writeReport(t, dir, signedReport)
+
+	_, err := runCommand(t, GetAttestCommand(""), reportPath, "--key", privPath)
+	require.NoError(t, err)
+
+	oversizedKeyPath := filepath.Join(dir, "oversized.pem")
+	require.NoError(t, os.WriteFile(oversizedKeyPath, make([]byte, defaultMaxKeySize+1), 0o600))
+
+	_, err = runCommand(t, GetAttestCommand(""), reportPath, "--key", oversizedKeyPath)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "above the")
+
+	_, err = runCommand(t, GetVerifyCommand(), reportPath, "--key", oversizedKeyPath)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "above the")
+
+	_, err = runCommand(t, GetAttestCommand(""), reportPath, "--key", dir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is a directory")
+}
+
 func TestAttestCapturedReports(t *testing.T) {
 	for _, tc := range []struct {
 		file string
