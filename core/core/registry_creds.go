@@ -316,11 +316,15 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 		if auth.Auth != "" {
 			// auth is base64 encoded username:password. Like the kubelet, let
 			// it override the username and password fields, even if they are set.
+			// Unlike the kubelet, ignore it when either half is empty, so it
+			// does not replace working explicit credentials with unusable ones.
 			decoded, err := base64.StdEncoding.DecodeString(auth.Auth)
 			username, password, found := strings.Cut(string(decoded), ":")
 			if err == nil && found {
-				creds.Username = username
-				creds.Password = password
+				if username != "" && password != "" {
+					creds.Username = username
+					creds.Password = password
+				}
 			} else if auth.Username == "" && auth.Password == "" {
 				// auth is sometimes used as a token. Only fall back to that
 				// when the entry has no explicit username or password.
