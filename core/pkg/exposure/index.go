@@ -193,11 +193,13 @@ func (idx *Index) ServiceExposureWithCause(ref ServiceRef) (paths []ExposurePath
 			continue
 		}
 		hosts, rejected := idx.attachedRouteHostnames(route)
+		if rejected {
+			why.Hostname = true
+		}
 		if len(hosts) == 0 {
 			// A hostname that is not valid yet, such as an unrendered
 			// app.${DOMAIN}, can still expose the Service once it is filled in.
 			if rejected {
-				why.Hostname = true
 				why.ReferenceGrant = why.ReferenceGrant || !confirmedReference && !possibleReference
 				why.MirrorBackendGrant = why.MirrorBackendGrant || !confirmedReference && unresolvedParent
 			}
