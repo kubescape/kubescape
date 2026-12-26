@@ -331,7 +331,7 @@ const (
 // ClassifyMetadataPath inspects path's parsed segments and classifies whether it
 // targets a Kubernetes ObjectMeta identifier (name, namespace, labels, annotations)
 // or the metadata parent object itself. It restricts classification to actual
-// metadata locations (resource root or workload pod template), avoiding false
+// metadata locations (resource root, pod template or job template), avoiding false
 // matches on ConfigMap or Secret data keys such as data["metadata"].
 func ClassifyMetadataPath(path string) PathKind {
 	segments, err := ParsePath(path)
@@ -345,8 +345,8 @@ func ClassifyMetadataPath(path string) PathKind {
 	for i, seg := range segments {
 		if seg.Key == "metadata" {
 			// A metadata segment is only an ObjectMeta if at the resource root
-			// (metadata...) or under a pod template (...template.metadata...).
-			if i != 0 && segments[i-1].Key != "template" {
+			// (metadata...) or under a pod or job template (...template.metadata...).
+			if i != 0 && segments[i-1].Key != "template" && segments[i-1].Key != "jobTemplate" {
 				continue
 			}
 			if i == len(segments)-1 {
