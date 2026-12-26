@@ -36,7 +36,7 @@ type componentVulnSources struct {
 // builder reports Kubernetes components as gaps.
 func loadComponentVulnSources(ctx context.Context, scanInfo *cautils.ScanInfo) (componentVulnSources, error) {
 	failOnStale, maxDBAge := imagescan.ResolveDBAgeGate(scanInfo.FailOnStaleDB, scanInfo.FailOnStaleDBSet, scanInfo.MaxDBAge, scanInfo.MaxDBAgeSet)
-	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, scanInfo.SkipDBUpdate, failOnStale)
+	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, scanInfo.SkipDBUpdate, failOnStale, scanInfo.AllowInsecureDBURL)
 	if err != nil {
 		return componentVulnSources{}, fmt.Errorf("invalid Grype database URL %q: %w", imagescan.RedactDBURLCredentials(scanInfo.ListingURL), err)
 	}

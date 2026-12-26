@@ -873,12 +873,18 @@ func initRemoteImageScanner(ctx context.Context) (imageScanner, error) {
 	return initRemoteImageScannerWithDBDir(ctx, "")
 }
 
-func initRemoteImageScannerWithDBDir(ctx context.Context, dbRootDir string) (imageScanner, error) {
+func resolveMCPGrypeDBConfig() (string, bool) {
 	listingURL := strings.TrimSpace(os.Getenv("KS_GRYPE_LISTING_URL"))
 	if listingURL == "" {
 		listingURL = strings.TrimSpace(os.Getenv("GRYPE_DB_LISTING_URL"))
 	}
-	distCfg, installCfg, _, err := imagescan.NewDefaultDBConfig(listingURL, false, false)
+	allowInsecureDBURL := strings.EqualFold(strings.TrimSpace(os.Getenv("KS_ALLOW_INSECURE_DB_URL")), "true")
+	return listingURL, allowInsecureDBURL
+}
+
+func initRemoteImageScannerWithDBDir(ctx context.Context, dbRootDir string) (imageScanner, error) {
+	listingURL, allowInsecureDBURL := resolveMCPGrypeDBConfig()
+	distCfg, installCfg, _, err := imagescan.NewDefaultDBConfig(listingURL, false, false, allowInsecureDBURL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid vulnerability database configuration: %w", err)
 	}

@@ -402,7 +402,7 @@ func TestNewScanServiceWithMatchersIntegration(t *testing.T) {
 		t.Skip("skipping integration test; set KUBESCAPE_INTEGRATION_TESTS=1 to run")
 	}
 	// Test the actual NewScanServiceWithMatchers function
-	distCfg, installCfg, _, _ := NewDefaultDBConfig("", false, false)
+	distCfg, installCfg, _, _ := NewDefaultDBConfig("", false, false, false)
 
 	// Test with default matchers enabled
 	svcWithDefault, err := NewScanServiceWithMatchers(distCfg, installCfg, true)
@@ -773,9 +773,9 @@ func TestNewDefaultDBConfig(t *testing.T) {
 			wantUpdate:   false,
 		},
 		{
-			name:       "custom http URL overrides default",
-			grypeURL:   "http://example.com/custom-db/listing.json",
-			wantURL:    "http://example.com/custom-db/listing.json",
+			name:       "custom https URL overrides default",
+			grypeURL:   "https://example.com/custom-db/listing.json",
+			wantURL:    "https://example.com/custom-db/listing.json",
 			wantDir:    filepath.Join(xdg.CacheHome, defaultDBDirName),
 			wantUpdate: true,
 		},
@@ -793,7 +793,7 @@ func TestNewDefaultDBConfig(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			distCfg, installCfg, shouldUpdate, err := NewDefaultDBConfig(tt.grypeURL, tt.skipDBUpdate, tt.failOnStale)
+			distCfg, installCfg, shouldUpdate, err := NewDefaultDBConfig(tt.grypeURL, tt.skipDBUpdate, tt.failOnStale, false)
 			if tt.wantErr != "" {
 				require.Error(t, err)
 				assert.EqualError(t, err, tt.wantErr)
@@ -855,7 +855,7 @@ func TestNewDefaultDBConfig_SanitizationHarden(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			distCfg, _, _, err := NewDefaultDBConfig(tt.inputURL, false, false)
+			distCfg, _, _, err := NewDefaultDBConfig(tt.inputURL, false, false, false)
 
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("NewDefaultDBConfig() error = %v, wantErr %v", err, tt.wantErr)
@@ -957,7 +957,7 @@ func TestNewScanServiceIntegration(t *testing.T) {
 	if testing.Short() || os.Getenv("KUBESCAPE_INTEGRATION_TESTS") != "1" {
 		t.Skip("skipping integration test; set KUBESCAPE_INTEGRATION_TESTS=1 to run")
 	}
-	distCfg, installCfg, _, _ := NewDefaultDBConfig("", false, false)
+	distCfg, installCfg, _, _ := NewDefaultDBConfig("", false, false, false)
 
 	svc, err := NewScanService(distCfg, installCfg)
 	require.NoError(t, err)
@@ -1117,7 +1117,7 @@ func TestPatchBoundaryStaysWarnOnly(t *testing.T) {
 	assert.False(t, fail)
 	assert.Equal(t, 72*time.Hour, maxDBAge)
 
-	distCfg, _, shouldUpdate, err := NewDefaultDBConfig("", false, fail)
+	distCfg, _, shouldUpdate, err := NewDefaultDBConfig("", false, fail, false)
 	require.NoError(t, err)
 	assert.True(t, shouldUpdate)
 	assert.False(t, distCfg.RequireUpdateCheck)
@@ -1315,7 +1315,7 @@ func TestNewDefaultDBConfig_UserinfoEndedByRawSeparator(t *testing.T) {
 			assert.Equal(t, strings.SplitN(raw, "//", 2)[0]+"//mirror.example.com/listing.json", RedactDBURLCredentials(raw))
 
 			readLogs := captureImagescanLogs(t)
-			_, _, _, err := NewDefaultDBConfig(raw, true, false)
+			_, _, _, err := NewDefaultDBConfig(raw, true, false, false)
 			require.Error(t, err, "the database would be fetched from the wrong host")
 			assert.NotContains(t, err.Error(), "SECRET")
 			assert.NotContains(t, err.Error(), "alice")
@@ -1332,7 +1332,7 @@ func TestNewDefaultDBConfig_UserinfoEndedByRawSeparator(t *testing.T) {
 func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 	t.Run("https URL with userinfo keeps fetch URL functional and redacts logs", func(t *testing.T) {
 		readLogs := captureImagescanLogs(t)
-		distCfg, _, _, err := NewDefaultDBConfig("https://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", false, false)
+		distCfg, _, _, err := NewDefaultDBConfig("https://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", false, false, false)
 		require.NoError(t, err)
 		assert.Equal(t, "https://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", distCfg.LatestURL)
 
@@ -1344,7 +1344,7 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 
 	t.Run("https URL with single bearer-style username redacts logs", func(t *testing.T) {
 		readLogs := captureImagescanLogs(t)
-		_, _, _, err := NewDefaultDBConfig("https://bearerValueOnly88@mirror.example.com/custom-db/listing.json", false, false)
+		_, _, _, err := NewDefaultDBConfig("https://bearerValueOnly88@mirror.example.com/custom-db/listing.json", false, false, false)
 		require.NoError(t, err)
 
 		logs := readLogs()
@@ -1354,7 +1354,7 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 
 	t.Run("http URL with embedded credentials is rejected without leaking credentials", func(t *testing.T) {
 		readLogs := captureImagescanLogs(t)
-		_, _, _, err := NewDefaultDBConfig("http://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", false, false)
+		_, _, _, err := NewDefaultDBConfig("http://alice:dbCredValue99@mirror.example.com/custom-db/listing.json", false, false, false)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "dbCredValue99")
 		assert.NotContains(t, err.Error(), "alice")
@@ -1366,7 +1366,7 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 
 	t.Run("malformed credentialed URL does not leak credentials in error or logs", func(t *testing.T) {
 		readLogs := captureImagescanLogs(t)
-		_, _, _, err := NewDefaultDBConfig("https://alice:a'bCred77@mirror.example.com/%zz", false, false)
+		_, _, _, err := NewDefaultDBConfig("https://alice:a'bCred77@mirror.example.com/%zz", false, false, false)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "a'bCred77")
 		assert.NotContains(t, err.Error(), "alice")
@@ -1378,7 +1378,7 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 
 	t.Run("unsupported scheme with credentials does not leak credentials", func(t *testing.T) {
 		readLogs := captureImagescanLogs(t)
-		_, _, _, err := NewDefaultDBConfig("ftp://alice:dbCredValue99@mirror.example.com/listing.json", false, false)
+		_, _, _, err := NewDefaultDBConfig("ftp://alice:dbCredValue99@mirror.example.com/listing.json", false, false, false)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "dbCredValue99")
 		assert.NotContains(t, err.Error(), "alice")
@@ -1390,7 +1390,7 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 
 	t.Run("malformed userinfo containing whitespace uses placeholder in error and logs", func(t *testing.T) {
 		readLogs := captureImagescanLogs(t)
-		_, _, _, err := NewDefaultDBConfig("https://alice:db Secret99@mirror.example.com/listing.json", false, false)
+		_, _, _, err := NewDefaultDBConfig("https://alice:db Secret99@mirror.example.com/listing.json", false, false, false)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "Secret99")
 		assert.NotContains(t, err.Error(), "alice")
@@ -1402,7 +1402,7 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 
 	t.Run("opaque URL with credentials is masked in error and logs", func(t *testing.T) {
 		readLogs := captureImagescanLogs(t)
-		_, _, _, err := NewDefaultDBConfig("https:alice:dbCredValue99@mirror.example.com/listing.json", false, false)
+		_, _, _, err := NewDefaultDBConfig("https:alice:dbCredValue99@mirror.example.com/listing.json", false, false, false)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "dbCredValue99")
 		assert.NotContains(t, err.Error(), "alice")
@@ -1414,7 +1414,7 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 
 	t.Run("parser error cause fragments with credentials are not exposed", func(t *testing.T) {
 		readLogs := captureImagescanLogs(t)
-		_, _, _, err := NewDefaultDBConfig("https://alice:dbCredValue99?@mirror.example.com/listing.json", false, false)
+		_, _, _, err := NewDefaultDBConfig("https://alice:dbCredValue99?@mirror.example.com/listing.json", false, false, false)
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "dbCredValue99")
 		assert.NotContains(t, err.Error(), "alice")
@@ -1424,6 +1424,87 @@ func TestNewDefaultDBConfig_CredentialRedactionAndHTTPGuard(t *testing.T) {
 		assert.NotContains(t, logs, "dbCredValue99")
 		assert.NotContains(t, logs, "alice")
 	})
+}
+
+func TestNewDefaultDBConfig_HTTPPolicyAndFragments(t *testing.T) {
+	tests := []struct {
+		name               string
+		grypeURL           string
+		allowInsecureDBURL bool
+		wantURL            string
+		wantErrContains    string
+		wantWarning        bool
+	}{
+		{
+			name:     "https OK without opt-in",
+			grypeURL: "https://mirror.example.com/custom-db/listing.json",
+			wantURL:  "https://mirror.example.com/custom-db/listing.json",
+		},
+		{
+			name:            "http rejected without opt-in",
+			grypeURL:        "http://mirror.example.com/custom-db/listing.json",
+			wantErrContains: "KS_ALLOW_INSECURE_DB_URL=true",
+		},
+		{
+			name:               "http with opt-in OK and logs warning without leaking query string",
+			grypeURL:           "http://mirror.example.com/custom-db/listing.json?token=querySecret42",
+			allowInsecureDBURL: true,
+			wantURL:            "http://mirror.example.com/custom-db/listing.json?token=querySecret42",
+			wantWarning:        true,
+		},
+		{
+			name:               "http with userinfo rejected even with opt-in",
+			grypeURL:           "http://alice:dbCredValue99@mirror.example.com/custom-db/listing.json",
+			allowInsecureDBURL: true,
+			wantErrContains:    "credentials over plain http",
+		},
+		{
+			name:            "uppercase HTTP scheme rejected without opt-in",
+			grypeURL:        "HTTP://mirror.example.com/custom-db/listing.json",
+			wantErrContains: "without --allow-insecure-db-url",
+		},
+		{
+			name:               "uppercase HTTP scheme normalized when opt-in is set",
+			grypeURL:           "HTTP://mirror.example.com/custom-db/listing.json",
+			allowInsecureDBURL: true,
+			wantURL:            "http://mirror.example.com/custom-db/listing.json",
+			wantWarning:        true,
+		},
+		{
+			name:            "URL with fragment rejected",
+			grypeURL:        "https://mirror.example.com/custom-db/listing.json#frag",
+			wantErrContains: "URL fragments are not allowed",
+		},
+		{
+			name:            "URL with trailing empty fragment rejected",
+			grypeURL:        "https://mirror.example.com/custom-db/listing.json#",
+			wantErrContains: "URL fragments are not allowed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			readLogs := captureImagescanLogs(t)
+			distCfg, _, _, err := NewDefaultDBConfig(tt.grypeURL, false, false, tt.allowInsecureDBURL)
+			logs := readLogs()
+
+			if tt.wantErrContains != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErrContains)
+				assert.NotContains(t, err.Error(), "dbCredValue99")
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantURL, distCfg.LatestURL)
+			assert.NotContains(t, logs, "querySecret42")
+			if tt.wantWarning {
+				assert.Contains(t, logs, "insecure plain HTTP Grype database URL")
+			} else {
+				assert.NotContains(t, logs, "insecure plain HTTP Grype database URL")
+			}
+		})
+	}
 }
 
 type staticTestKeychain struct{}

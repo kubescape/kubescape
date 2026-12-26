@@ -226,6 +226,7 @@ type ScanInfo struct {
 	contextResolved           bool
 	cleanups                  []func()
 	ListingURL                string                      //Grype vulnerability database URL
+	AllowInsecureDBURL        bool                        // Allow plain http:// Grype vulnerability database URLs (insecure)
 	SkipDBUpdate              bool                        // Do not update the vulnerability database before image scanning
 	FailOnStaleDB             bool                        // Fail image scans when the vulnerability DB is older than MaxDBAge (default: warn only)
 	FailOnStaleDBSet          bool                        // True when --fail-on-stale-db was explicitly passed (even false); the CLI populates this via Cobra Changed so explicit values win over KS_FAIL_ON_STALE_DB. Programmatic setters must set it alongside FailOnStaleDB.
