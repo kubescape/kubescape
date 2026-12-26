@@ -92,6 +92,46 @@ func TestExtractCredsFromAuthsPreservesBasicAuth(t *testing.T) {
 	}
 }
 
+func TestPullSecretWithUsernameAndAuth(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("user:password"))
+	tests := []struct {
+		name string
+		auth dockerAuthConfig
+	}{
+		{
+			name: "username and auth",
+			auth: dockerAuthConfig{Username: "user", Auth: encoded},
+		},
+		{
+			name: "password and auth",
+			auth: dockerAuthConfig{Password: "password", Auth: encoded},
+		},
+		{
+			name: "auth overrides a different username and password",
+			auth: dockerAuthConfig{Username: "other-user", Password: "other-password", Auth: encoded},
+		},
+		{
+			name: "undecodable auth keeps the explicit username and password",
+			auth: dockerAuthConfig{Username: "user", Password: "password", Auth: "not base64"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matches := extractCredsFromAuths(map[string]dockerAuthConfig{
+				"registry.example.com": tt.auth,
+			}, "registry.example.com", "team/app")
+
+			require.Len(t, matches, 1)
+			assert.Equal(t, imagescan.RegistryCredentials{
+				Authority: "registry.example.com",
+				Username:  "user",
+				Password:  "password",
+			}, matches[0].credentials)
+		})
+	}
+}
+
 func TestExtractCredsFromAuthsFollowsKubeletKeyMatching(t *testing.T) {
 	basic := func(user string) dockerAuthConfig {
 		return dockerAuthConfig{Username: user, Password: "password"}
