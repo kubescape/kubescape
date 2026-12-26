@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -2186,4 +2187,94 @@ func TestReadFileYAMLReportsTruncatedSecondJSONObject(t *testing.T) {
 		assert.Equal(t, "first", objs[0].GetName())
 		assert.Equal(t, "second", objs[1].GetName())
 	})
+}
+
+// On Windows, the backslash before a dot in a value is a path separator (`..\`,
+// `\.certs`) and must reach the file lookup. Elsewhere `\.` is a Helm escape for
+// a dot. In a key it is an escape on every platform.
+func TestSetFileKeepsSeparatorBeforeDotOnWindows(t *testing.T) {
+	const (
+		anyOS   = ""
+		windows = "windows"
+		posix   = "posix"
+	)
+	currentOS := posix
+	if runtime.GOOS == "windows" {
+		currentOS = windows
+	}
+
+	tests := []struct {
+		name      string
+		onlyOn    string
+		input     string
+		protected string
+		paths     []string
+	}{
+		{
+			name:      "parent directory traversal",
+			onlyOn:    windows,
+			input:     `ca=..\..\certs\ca.pem`,
+			protected: `ca=..\\..\\certs\\ca.pem`,
+			paths:     []string{`..\..\certs\ca.pem`},
+		},
+		{
+			name:      "dot directory in an absolute path",
+			onlyOn:    windows,
+			input:     `ca=C:\repo\.certs\ca.pem`,
+			protected: `ca=C:\\repo\\.certs\\ca.pem`,
+			paths:     []string{`C:\repo\.certs\ca.pem`},
+		},
+		{
+			name:      "dot directories in a brace list",
+			onlyOn:    windows,
+			input:     `ca={..\a.pem,C:\repo\.certs\b.pem}`,
+			protected: `ca={..\\a.pem,C:\\repo\\.certs\\b.pem}`,
+			paths:     []string{`..\a.pem`, `C:\repo\.certs\b.pem`},
+		},
+		{
+			name:      "escaped dot in keys stays an escape next to Windows paths",
+			onlyOn:    windows,
+			input:     `tls\.crt=..\.certs\a.pem,tls\.key=..\.certs\b.pem`,
+			protected: `tls\.crt=..\\.certs\\a.pem,tls\.key=..\\.certs\\b.pem`,
+			paths:     []string{`..\.certs\a.pem`, `..\.certs\b.pem`},
+		},
+		{
+			name:      "escaped dot in a key",
+			onlyOn:    anyOS,
+			input:     `tls\.crt=certs/a.pem`,
+			protected: `tls\.crt=certs/a.pem`,
+			paths:     []string{`certs/a.pem`},
+		},
+		{
+			name:      "escaped dot in a value",
+			onlyOn:    posix,
+			input:     `ca=cert\.pem`,
+			protected: `ca=cert\.pem`,
+			paths:     []string{`cert.pem`},
+		},
+		{
+			name:      "escaped dots in a brace list",
+			onlyOn:    posix,
+			input:     `ca={a\.pem,b\.pem}`,
+			protected: `ca={a\.pem,b\.pem}`,
+			paths:     []string{`a.pem`, `b.pem`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.onlyOn != anyOS && tt.onlyOn != currentOS {
+				t.Skipf("only applies on %s", tt.onlyOn)
+			}
+
+			assert.Equal(t, tt.protected, ProtectHelmPathSeparators(tt.input))
+
+			var paths []string
+			require.NoError(t, ParseHelmFileValuePaths(tt.input, func(filePath string) error {
+				paths = append(paths, filePath)
+				return nil
+			}))
+			assert.Equal(t, tt.paths, paths)
+		})
+	}
 }

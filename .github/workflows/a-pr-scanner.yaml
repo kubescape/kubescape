@@ -144,7 +144,7 @@ jobs:
         run: go test -v -count=1 ./core/pkg/resultshandling/printer/v2 -run '^(Test(SARIF|GitHubActions|GitLabSAST)Printer_RelativePathUsesForwardSlashes|Test(JSON|YAML|FinalizeResults)(Printer)?_SourceRelativePathUsesForwardSlashes|Test(JUnit|CSV)Printer_SourcePathUsesForwardSlashes|TestPrometheusPrinter_PathLabelUsesForwardSlashes|TestPrettyPrinter_ResourceTableSourceUsesForwardSlashes|TestResourceTable_KustomizeRemovedFieldByOverlayOmitsLine|TestReportRelativePath)$'
 
       - name: Test Windows Terraform module source case, config output color, atomic output DACL, and scan input paths
-        run: go test -v -count=1 ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*|TestWriteFileAtomically_PreservesDACLOnWindows|TestScanInputResolvesWindowsRootedAndDriveRelativePaths)$'
+        run: go test -v -count=1 ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*|TestWriteFileAtomically_PreservesDACLOnWindows|TestScanInputResolvesWindowsRootedAndDriveRelativePaths|TestSetFileKeepsSeparatorBeforeDotOnWindows)$'
 
       - name: Test Windows fixhandler locks
         run: go test -v -count=1 ./core/pkg/fixhandler -run '^TestWindowsLock_'
