@@ -301,7 +301,7 @@ func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName
 	for _, raw := range meta.Patches {
 		switch p := raw.(type) {
 		case string:
-			if selfPatchName != "" && (p == selfPatchName || filepath.Base(p) == selfPatchName) {
+			if isRemediationPatch(p, selfPatchName) {
 				continue
 			}
 			content := readPatchContent(p, overlayDir, sourceRoot)
@@ -310,7 +310,7 @@ func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName
 			}
 		case map[string]interface{}:
 			pPath, _ := p["path"].(string)
-			if selfPatchName != "" && (pPath == selfPatchName || filepath.Base(pPath) == selfPatchName) {
+			if isRemediationPatch(pPath, selfPatchName) {
 				continue
 			}
 			target, _ := p["target"].(map[string]interface{})
@@ -334,7 +334,7 @@ func hasPrecedingContainerPatches(meta kustomizationMeta, targetKind, targetName
 	for _, raw := range meta.PatchesStrategicMerge {
 		switch p := raw.(type) {
 		case string:
-			if selfPatchName != "" && (p == selfPatchName || filepath.Base(p) == selfPatchName) {
+			if isRemediationPatch(p, selfPatchName) {
 				continue
 			}
 			content, err := readOverlayFile(p, overlayDir, sourceRoot)
@@ -370,7 +370,7 @@ func patchesAfterSelf(meta kustomizationMeta, selfPatchName string) kustomizatio
 		if !ok {
 			continue
 		}
-		if pPath, _ := p["path"].(string); pPath != "" && isSamePatchPath(pPath, path.Join("patches", selfPatchName)) {
+		if pPath, _ := p["path"].(string); isRemediationPatch(pPath, selfPatchName) {
 			return kustomizationMeta{Patches: meta.Patches[i+1:]}
 		}
 	}
@@ -817,6 +817,12 @@ func findMergeKeyPatches(doc *yaml.Node) *yaml.Node {
 		}
 	}
 	return nil
+}
+
+// isRemediationPatch reports whether p is the path the remediation is
+// registered under. A file with the same name in another directory is not.
+func isRemediationPatch(p, selfPatchName string) bool {
+	return p != "" && selfPatchName != "" && isSamePatchPath(p, path.Join("patches", selfPatchName))
 }
 
 func isSamePatchPath(p1, p2 string) bool {

@@ -300,15 +300,20 @@ const insertSidecarFirst = `    patch: |-
           image: busybox
 `
 
-// appendSidecarPatch adds a patch behind the entries under patches, which has
-// to be the last field of the kustomization file.
-func appendSidecarPatch(t *testing.T, overlayDir string) {
+// appendPatch adds an entry behind the ones under patches, which has to be the
+// last field of the kustomization file.
+func appendPatch(t *testing.T, overlayDir, entry string) {
 	t.Helper()
 	f, err := os.OpenFile(filepath.Join(overlayDir, "kustomization.yaml"), os.O_APPEND|os.O_WRONLY, 0600)
 	require.NoError(t, err)
-	_, err = f.WriteString("  - target:\n      kind: Deployment\n      name: my-app\n" + insertSidecarFirst)
+	_, err = f.WriteString(entry)
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
+}
+
+func appendSidecarPatch(t *testing.T, overlayDir string) {
+	t.Helper()
+	appendPatch(t, overlayDir, "  - target:\n      kind: Deployment\n      name: my-app\n"+insertSidecarFirst)
 }
 
 // Kustomize reads the name and kind of a target as anchored regular
@@ -691,6 +696,37 @@ func TestApplyKustomizeOverlay_RetainedContainerFixIsNotMoved(t *testing.T) {
 			assert.Equal(t, want, overlayContainersByName(t, renderOverlay(t, overlayDir)))
 		})
 	}
+}
+
+// Only the registered path is the remediation. Another patch file can have the
+// same name.
+func TestApplyKustomizeOverlay_LaterPatchWithTheNameOfTheRemediation(t *testing.T) {
+	root, overlayDir := writeOverlay(t, "", nil)
+	_, errs := fixAppContainer(t, root, overlayDir)
+	require.Empty(t, errs)
+
+	generated, err := os.ReadDir(filepath.Join(overlayDir, "patches"))
+	require.NoError(t, err)
+	require.Len(t, generated, 1)
+	name := generated[0].Name()
+	require.NoError(t, os.Mkdir(filepath.Join(overlayDir, "other"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "other", name),
+		[]byte("- op: add\n  path: /spec/template/spec/containers/0\n  value:\n    name: sidecar\n    image: busybox\n"), 0600))
+	appendPatch(t, overlayDir, "  - path: other/"+name+"\n    target:\n      kind: Deployment\n      name: my-app\n")
+
+	requireProtected := func() {
+		t.Helper()
+		containers := overlayContainersByName(t, renderOverlay(t, overlayDir))
+		require.Len(t, containers, 2)
+		assert.Equal(t, true, containers["app"]["securityContext"].(map[string]interface{})["readOnlyRootFilesystem"])
+		assert.NotContains(t, containers["sidecar"], "securityContext")
+	}
+	requireProtected()
+	requireRefused(t, overlayDir, func() (int, []error) {
+		return fixOverlayPath(t, root, overlayDir, "spec.template.spec.automountServiceAccountToken")
+	})
+	requireRefused(t, overlayDir, func() (int, []error) { return fixAppContainer(t, root, overlayDir) })
+	requireProtected()
 }
 
 // Without container operations nothing in the remediation depends on the
