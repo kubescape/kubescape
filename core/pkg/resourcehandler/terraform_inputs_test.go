@@ -200,37 +200,89 @@ resource "kubernetes_manifest" "green" {
 	}
 }
 
-// The search for a free number is separate for every object of a file.
-func TestSeparateTerraformRenders_NextFreeNumber(t *testing.T) {
-	input := func(pods ...[2]string) loadedInput {
-		in := loadedInput{sources: map[string]reporthandling.Source{}, terraformLocations: map[string]cautils.SourceLocation{}}
-		for _, pod := range pods {
-			lw := localworkload.NewLocalWorkload(map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": pod[0]}, "spec": map[string]any{"value": len(in.workloads)}})
-			lw.SetPath(pod[1])
-			in.sources[lw.GetID()] = reporthandling.Source{FileType: terraformFileType}
-			in.workloads = append(in.workloads, lw)
-		}
-		return in
-	}
-	paths := func(in loadedInput) []string {
-		var result []string
-		for _, w := range in.workloads {
-			result = append(result, w.(*localworkload.LocalWorkload).GetPath())
-		}
-		return result
-	}
+func TestSeparateTerraformRenders(t *testing.T) {
+	type pod struct{ name, path, image string }
+	for _, tt := range []struct {
+		name   string
+		inputs [][]pod
+		want   [][]string
+	}{
+		{
+			name: "the search for a free number is separate for every object of a file",
+			inputs: [][]pod{
+				{{"web", "main.tf:1", "a"}, {"db", "main.tf:3", "a"}},
+				{{"db", "main.tf:3", "b"}, {"web", "main.tf:1", "b"}},
+			},
+			want: [][]string{{"main.tf:1", "main.tf:3"}, {"main.tf:4", "main.tf:2"}},
+		},
+		{
+			name: "a free number below one that was given before is not skipped",
+			inputs: [][]pod{
+				{{"web", "main.tf:1", "a"}, {"web", "main.tf:3", "b"}},
+				{{"web", "main.tf:3", "c"}},
+				{{"web", "main.tf:1", "d"}},
+				{{"web", "main.tf:1", "e"}},
+			},
+			want: [][]string{{"main.tf:1", "main.tf:3"}, {"main.tf:4"}, {"main.tf:2"}, {"main.tf:5"}},
+		},
+		{
+			name: "file names that differ only in bytes that are not UTF-8 are different files",
+			inputs: [][]pod{
+				{{"web", "\xfe.tf:0", "a"}},
+				{{"web", "\xff.tf:0", "a"}},
+			},
+			want: [][]string{{"\xfe.tf:0"}, {"\xff.tf:0"}},
+		},
+		{
+			name: "objects that share an ID get the earlier ID if all of them are the same",
+			inputs: [][]pod{
+				{{"web", "main.tf:1", "a"}, {"web", "main.tf:1", "b"}},
+				{{"web", "main.tf:1", "a"}, {"web", "main.tf:1", "b"}},
+			},
+			want: [][]string{{"main.tf:1", "main.tf:1"}, {"main.tf:1", "main.tf:1"}},
+		},
+		{
+			name: "objects that share an ID stay apart from an earlier ID if only the first is the same",
+			inputs: [][]pod{
+				{{"web", "main.tf:1", "a"}},
+				{{"web", "main.tf:1", "a"}, {"web", "main.tf:1", "b"}},
+			},
+			want: [][]string{{"main.tf:1"}, {"main.tf:2", "main.tf:2"}},
+		},
+		{
+			name: "an object stays apart from an earlier ID that it shared with another object",
+			inputs: [][]pod{
+				{{"web", "main.tf:1", "a"}, {"web", "main.tf:1", "b"}},
+				{{"web", "main.tf:1", "b"}},
+			},
+			want: [][]string{{"main.tf:1", "main.tf:1"}, {"main.tf:2"}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var inputs []loadedInput
+			for _, pods := range tt.inputs {
+				in := loadedInput{sources: map[string]reporthandling.Source{}, terraformLocations: map[string]cautils.SourceLocation{}}
+				for _, pod := range pods {
+					lw := localworkload.NewLocalWorkload(map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": pod.name}, "spec": map[string]any{"image": pod.image}})
+					lw.SetPath(pod.path)
+					in.sources[lw.GetID()] = reporthandling.Source{FileType: terraformFileType}
+					in.workloads = append(in.workloads, lw)
+				}
+				inputs = append(inputs, in)
+			}
 
-	inputs := []loadedInput{
-		input([2]string{"web", "main.tf:1"}, [2]string{"db", "main.tf:3"}),
-		input([2]string{"db", "main.tf:3"}, [2]string{"web", "main.tf:1"}),
-	}
-	separateTerraformRenders(inputs)
-	assert.Equal(t, []string{"main.tf:1", "main.tf:3"}, paths(inputs[0]))
-	assert.Equal(t, []string{"main.tf:4", "main.tf:2"}, paths(inputs[1]))
+			separateTerraformRenders(inputs)
 
-	// File names that differ only in bytes that are not UTF-8 are different files.
-	inputs = []loadedInput{input([2]string{"web", "\xfe.tf:0"}), input([2]string{"web", "\xff.tf:0"})}
-	separateTerraformRenders(inputs)
-	assert.Equal(t, []string{"\xfe.tf:0"}, paths(inputs[0]))
-	assert.Equal(t, []string{"\xff.tf:0"}, paths(inputs[1]))
+			for i, in := range inputs {
+				var paths, ids []string
+				for _, w := range in.workloads {
+					paths = append(paths, w.(*localworkload.LocalWorkload).GetPath())
+					ids = append(ids, w.GetID())
+				}
+				slices.Sort(ids)
+				assert.Equal(t, tt.want[i], paths, "input %d", i)
+				assert.ElementsMatch(t, slices.Compact(ids), slices.Collect(maps.Keys(in.sources)), "input %d", i)
+			}
+		})
+	}
 }

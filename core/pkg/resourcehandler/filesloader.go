@@ -404,91 +404,119 @@ func separateTerraformRenders(inputs []loadedInput) {
 	if len(inputs) < 2 {
 		return
 	}
-	earlier := map[string]*localworkload.LocalWorkload{} // by ID
-	sameRender := map[[sha256.Size]byte][]string{}       // IDs by block and object
-	nextNumber := map[string]int{}                       // by file and object name, where to look for a free one
+	taken := map[string]bool{}                       // IDs
+	earlierPaths := map[[sha256.Size]byte][]string{} // by digest
+	// By taken ID, a higher number of the same object below which none is free.
+	// The searches of many copies of a resource would otherwise try the same
+	// taken numbers over and over.
+	nextNumber := map[string]int{}
 	for i := range inputs {
 		input := &inputs[i]
-		newIDs := map[string]string{} // by the ID the input was loaded with
-		used := map[string]*localworkload.LocalWorkload{}
-		var usedIDs []string // in the order of the workloads
-		digests := map[*localworkload.LocalWorkload][sha256.Size]byte{}
-		reused := map[[sha256.Size]byte]int{} // how many IDs of sameRender are taken
+		reused := map[[sha256.Size]byte]int{} // how many of earlierPaths are taken
+		newPaths := map[[sha256.Size]byte][]string{}
 		sources := map[string]reporthandling.Source{}
 		locations := map[string]cautils.SourceLocation{}
-		for _, w := range input.workloads {
-			lw, ok := w.(*localworkload.LocalWorkload)
-			if !ok {
-				continue
-			}
-			oldID := lw.GetID()
-			source, ok := input.sources[oldID]
-			if !ok || source.FileType != terraformFileType {
-				continue
-			}
-			file, number, ok := splitTerraformWorkloadPath(lw.GetPath())
-			if !ok {
-				continue
-			}
-			location, hasLocation := input.terraformLocations[oldID]
-			digest, err := digestTerraformRender(file, location, lw)
+		renders := terraformRenders(input)
+		for _, render := range renders {
+			location, hasLocation := input.terraformLocations[render.id]
+			digest, err := render.digest(location)
 			if err != nil {
-				continue // unreachable, the object was made from JSON
+				continue // unreachable, the objects were made from JSON
 			}
-			digests[lw] = digest
-			name := file + "\n" + lw.BaseObject.GetID()
-			isFree := func(id string) bool { return used[id] == nil && earlier[id] == nil }
-			if newID, ok := newIDs[oldID]; ok {
-				// Objects of one input that share an ID go on sharing it.
-				lw.SetPath(used[newID].GetPath())
-			} else if n := reused[digest]; n < len(sameRender[digest]) {
-				lw.SetPath(earlier[sameRender[digest][n]].GetPath())
+			if n := reused[digest]; n < len(earlierPaths[digest]) {
+				render.setPath(earlierPaths[digest][n])
 				reused[digest]++
 			} else {
-				for !isFree(lw.GetID()) {
-					number = max(number+1, nextNumber[name])
-					nextNumber[name] = number + 1
-					lw.SetPath(fmt.Sprintf("%s:%d", file, number))
+				lw, number := render.workloads[0], render.number
+				var tried []string
+				for id := lw.GetID(); taken[id]; id = lw.GetID() {
+					tried = append(tried, id)
+					number = max(number+1, nextNumber[id])
+					lw.SetPath(fmt.Sprintf("%s:%d", render.file, number))
 				}
+				for _, id := range tried {
+					nextNumber[id] = number
+				}
+				render.setPath(lw.GetPath())
+				newPaths[digest] = append(newPaths[digest], render.workloads[0].GetPath())
 			}
-			id := lw.GetID()
-			if used[id] == nil {
-				usedIDs = append(usedIDs, id)
-			}
-			newIDs[oldID] = id
-			used[id] = lw
-			sources[id] = source
+			id := render.workloads[0].GetID()
+			taken[id] = true
+			sources[id] = input.sources[render.id]
 			if hasLocation {
 				locations[id] = location
 			}
 		}
-		for oldID := range newIDs {
-			delete(input.sources, oldID)
-			delete(input.terraformLocations, oldID)
+		for _, render := range renders {
+			delete(input.sources, render.id)
+			delete(input.terraformLocations, render.id)
 		}
 		maps.Copy(input.sources, sources)
 		maps.Copy(input.terraformLocations, locations)
-		for _, id := range usedIDs {
-			if earlier[id] == nil {
-				digest := digests[used[id]]
-				sameRender[digest] = append(sameRender[digest], id)
-			}
-			earlier[id] = used[id]
+		for digest, paths := range newPaths {
+			earlierPaths[digest] = append(earlierPaths[digest], paths...)
 		}
 	}
 }
 
-// digestTerraformRender returns the digest of a resource rendered from a
-// Terraform file: of the file, the position of the block and the object without
-// the path that the ID of the resource is derived from. Two blocks of a file can
-// render the same object, and each of them has to be reported.
-func digestTerraformRender(file string, location cautils.SourceLocation, lw *localworkload.LocalWorkload) ([sha256.Size]byte, error) {
-	object := maps.Clone(lw.GetObject())
-	delete(object, localworkload.PathKey)
+// terraformRender is what an input has for one ID of a Terraform file. It is
+// more than one object if they share the ID, like two items of a List with the
+// same name.
+type terraformRender struct {
+	id        string // the ID the input was loaded with
+	file      string
+	number    int
+	workloads []*localworkload.LocalWorkload
+}
+
+// terraformRenders returns the resources of input that were rendered from
+// Terraform files, in the order they were loaded in.
+func terraformRenders(input *loadedInput) []*terraformRender {
+	var renders []*terraformRender
+	byID := map[string]*terraformRender{}
+	for _, w := range input.workloads {
+		lw, ok := w.(*localworkload.LocalWorkload)
+		if !ok {
+			continue
+		}
+		id := lw.GetID()
+		if input.sources[id].FileType != terraformFileType {
+			continue
+		}
+		file, number, ok := splitTerraformWorkloadPath(lw.GetPath())
+		if !ok {
+			continue
+		}
+		if byID[id] == nil {
+			byID[id] = &terraformRender{id: id, file: file, number: number}
+			renders = append(renders, byID[id])
+		}
+		byID[id].workloads = append(byID[id].workloads, lw)
+	}
+	return renders
+}
+
+// setPath gives every object of the render the same path, and so the same ID.
+func (r *terraformRender) setPath(path string) {
+	for _, lw := range r.workloads {
+		lw.SetPath(path)
+	}
+}
+
+// digest returns the digest of the file, the position of the block and the
+// objects without the path that their ID is derived from. Two blocks of a file
+// can render the same object, and each of them has to be reported.
+func (r *terraformRender) digest(location cautils.SourceLocation) ([sha256.Size]byte, error) {
 	// JSON sorts the keys of maps. It would also replace the bytes of a file
 	// name that are not UTF-8, so the name is quoted.
-	content, err := json.Marshal([]any{strconv.Quote(file), location.Line, location.Column, object})
-	return sha256.Sum256(content), err
+	content := []any{strconv.Quote(r.file), location.Line, location.Column}
+	for _, lw := range r.workloads {
+		object := maps.Clone(lw.GetObject())
+		delete(object, localworkload.PathKey)
+		content = append(content, object)
+	}
+	encoded, err := json.Marshal(content)
+	return sha256.Sum256(encoded), err
 }
 
 // splitTerraformWorkloadPath splits the path of a resource from a Terraform
