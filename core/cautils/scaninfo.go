@@ -244,6 +244,7 @@ type ScanInfo struct {
 	BaselineFailOnNew         bool                        // Exit with code 1 when the baseline diff finds new or incomparable failures
 	BaselineSeverityThreshold string                      // Only count new/incomparable baseline failures at or above this severity when enforcing BaselineFailOnNew
 	BaselineGranularity       string                      // Comparison unit for the baseline diff: "evidence" (default) or "control"
+	BaselineMaxReportSize     int64                       // Bounded maximum size in bytes for baseline and generated head reports (0 uses diff.MaxReportSize)
 	KubeContexts              []string                    // --kube-contexts: scan each of these kube contexts sequentially, one report per context (fleet mode)
 	FleetReport               string                      // --fleet-report: with --kube-contexts, also write one combined JSON report across every context to this path
 	ReferenceCluster          string                      // --reference-cluster: with --fleet-report, the kube context whose findings the other clusters are read against

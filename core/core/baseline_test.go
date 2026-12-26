@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -112,4 +115,95 @@ func TestWriteBaselineHeadReport_CloseWriterError(t *testing.T) {
 	require.NotNil(t, injected)
 	assert.NotEmpty(t, injected.createdFile)
 	assert.NoFileExists(t, injected.createdFile)
+}
+
+func TestEnforceBaseline_ReportSizeLimit(t *testing.T) {
+	session := cautils.NewOPASessionObjMock()
+	session.Report.SummaryDetails.Controls = map[string]reportsummary.ControlSummary{
+		"C-0057": {ControlID: "C-0057", ScoreFactor: 7},
+	}
+	results := &resultshandling.ResultsHandler{ScanData: session}
+
+	// Render the real head report once so we know its exact byte size and can
+	// place the bounded limit just below and just above it.
+	headPath, cleanup, err := writeBaselineHeadReport(context.Background(), results)
+	require.NoError(t, err)
+	headBytes, err := os.ReadFile(headPath)
+	require.NoError(t, err)
+	cleanup()
+	require.Greater(t, len(headBytes), 32)
+
+	baselinePath := filepath.Join(t.TempDir(), "baseline.json")
+	require.NoError(t, os.WriteFile(baselinePath, headBytes, 0o600))
+
+	t.Run("generated head report exceeding limit reports clear error without temp path", func(t *testing.T) {
+		_, err := EnforceBaseline(context.Background(), results, &cautils.ScanInfo{
+			Baseline:              baselinePath,
+			BaselineMaxReportSize: int64(len(headBytes) - 1),
+		})
+		require.ErrorIs(t, err, diff.ErrReportTooLarge)
+		assert.Contains(t, err.Error(), "generated scan report")
+		assert.Contains(t, err.Error(), "--baseline-max-report-size")
+		assert.Contains(t, err.Error(), "--omit-raw-resources")
+		assert.NotContains(t, err.Error(), "kubescape-baseline-head-")
+	})
+
+	t.Run("generated head report with OmitRawResources already set advises only --baseline-max-report-size", func(t *testing.T) {
+		omitted := cautils.NewOPASessionObjMock()
+		omitted.OmitRawResources = true
+		omittedResults := &resultshandling.ResultsHandler{ScanData: omitted}
+
+		omittedHead, cleanOmitted, err := writeBaselineHeadReport(context.Background(), omittedResults)
+		require.NoError(t, err)
+		info, err := os.Stat(omittedHead)
+		require.NoError(t, err)
+		cleanOmitted()
+
+		_, err = EnforceBaseline(context.Background(), omittedResults, &cautils.ScanInfo{
+			Baseline:              baselinePath,
+			OmitRawResources:      true,
+			BaselineMaxReportSize: info.Size() - 1,
+		})
+		require.ErrorIs(t, err, diff.ErrReportTooLarge)
+		assert.Contains(t, err.Error(), "--baseline-max-report-size")
+		assert.NotContains(t, err.Error(), "--omit-raw-resources")
+	})
+
+	t.Run("raising BaselineMaxReportSize allows comparison to succeed", func(t *testing.T) {
+		newFailures, err := EnforceBaseline(context.Background(), results, &cautils.ScanInfo{
+			Baseline:              baselinePath,
+			BaselineMaxReportSize: int64(len(headBytes)),
+		})
+		require.NoError(t, err)
+		assert.Zero(t, newFailures)
+	})
+
+	t.Run("baseline file exceeding limit while head fits reports --baseline-max-report-size", func(t *testing.T) {
+		padded := append(append([]byte(nil), headBytes...), []byte("    ")...)
+		largeBaseline := filepath.Join(t.TempDir(), "large-baseline.json")
+		require.NoError(t, os.WriteFile(largeBaseline, padded, 0o600))
+
+		_, err := EnforceBaseline(context.Background(), results, &cautils.ScanInfo{
+			Baseline:              largeBaseline,
+			BaselineMaxReportSize: int64(len(headBytes)),
+		})
+		require.ErrorIs(t, err, diff.ErrReportTooLarge)
+		assert.Contains(t, err.Error(), "--baseline-max-report-size")
+
+		newFailures, err := EnforceBaseline(context.Background(), results, &cautils.ScanInfo{
+			Baseline:              largeBaseline,
+			BaselineMaxReportSize: int64(len(padded)),
+		})
+		require.NoError(t, err)
+		assert.Zero(t, newFailures)
+	})
+
+	t.Run("negative BaselineMaxReportSize is rejected", func(t *testing.T) {
+		_, err := EnforceBaseline(context.Background(), results, &cautils.ScanInfo{
+			Baseline:              baselinePath,
+			BaselineMaxReportSize: -1,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "must be a positive number of bytes")
+	})
 }

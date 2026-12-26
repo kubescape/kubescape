@@ -250,7 +250,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if err := validateBaselineInputs(cmd, scanInfo); err != nil {
 				return err
 			}
-			if err := validateImageBaselineReport(scanInfo.Baseline); err != nil {
+			if err := validateImageBaselineReport(scanInfo.Baseline, scanInfo.BaselineMaxReportSize); err != nil {
 				return err
 			}
 			if err := shared.ValidateImageScanInfo(scanInfo); err != nil {
@@ -796,16 +796,25 @@ func localArchiveReference(image string) string {
 	return "docker-archive:" + image
 }
 
-func validateImageBaselineReport(path string) error {
+func validateImageBaselineReport(path string, maxReportSize int64) error {
 	if path == "" {
 		return nil
 	}
-	switch resultsdiff.ReportKindOf(path) {
+	limit := maxReportSize
+	if limit == 0 {
+		limit = resultsdiff.MaxReportSize
+	}
+	switch resultsdiff.ReportKindOfWithLimit(path, limit) {
 	case resultsdiff.VulnerabilityReport:
 		return nil
 	case resultsdiff.PostureReport:
 		return fmt.Errorf("--baseline %q is a posture report: an image scan is compared against a report from %q", path, cautils.ExecName()+" scan image --format json")
 	default:
+		if limit > 0 {
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() > limit {
+				return fmt.Errorf("--baseline %q (%d bytes) exceeds the %d byte baseline report limit: %w; raise --baseline-max-report-size to compare larger reports", path, info.Size(), limit, resultsdiff.ErrReportTooLarge)
+			}
+		}
 		return fmt.Errorf("--baseline %q is not a readable image scan report: create one with %q", path, cautils.ExecName()+" scan image --format json")
 	}
 }
