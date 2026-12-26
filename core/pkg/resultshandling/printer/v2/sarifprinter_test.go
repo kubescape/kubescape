@@ -2646,3 +2646,32 @@ func TestSARIFLogicalIdentityRelatedResourcesAndRepositories(t *testing.T) {
 	require.Equal(t, first, moved)
 	require.NotEqual(t, first, other)
 }
+
+func TestSARIFLogicalIdentityPreservesIndexedCloneIDs(t *testing.T) {
+	const remote = "github.com/owner/one@main"
+	session := cautils.NewOPASessionObjMock()
+	root := t.TempDir()
+	session.CloneIdentities = map[string]string{root: remote}
+	session.CloneRoots = map[string]string{}
+	session.ResourceSource = map[string]reporthandling.Source{}
+	resources := map[string]workloadinterface.IMetadata{}
+	want := map[string]string{}
+	for i, name := range []string{"web", "web", ""} {
+		obj := map[string]interface{}{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]interface{}{"name": name}}
+		lw := localworkload.NewLocalWorkload(obj)
+		path := fmt.Sprintf("pods.yaml:%d", i)
+		lw.SetPath(filepath.Join(remote, path))
+		anchoredID := lw.GetID()
+		lw.SetPath(path)
+		id := lw.GetID()
+		resources[id] = lw
+		session.CloneRoots[id] = root
+		session.ResourceSource[id] = reporthandling.Source{RelativePath: "pods.yaml", FileType: reporthandling.SourceTypeYaml}
+		want[id] = anchoredID
+	}
+	session.SetCatalog(cautils.NewMapResourceCatalog(resources))
+	require.Equal(t, want, sarifLogicalResourceIDs(session, ""))
+	for id, resource := range resources {
+		require.Equal(t, id, resource.GetID(), "printing must leave catalog IDs intact")
+	}
+}

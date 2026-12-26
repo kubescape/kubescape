@@ -2356,3 +2356,16 @@ replacements:
 		})
 	}
 }
+
+func TestLogicalRemoteNamePreservesExistingAnchors(t *testing.T) {
+	for _, input := range []string{
+		"https://github.com/team/app/tree/main",
+		"https://gitlab.com/team/app/-/tree/main",
+		"https://bitbucket.org/team/app/src/main",
+		"https://dev.azure.com/team/project/_git/app?version=GTv1",
+	} {
+		gitURL, err := giturl.NewGitAPI(input)
+		require.NoError(t, err)
+		assert.Equal(t, gitRemoteName(gitURL), logicalRemoteName(gitURL), input)
+	}
+}

@@ -864,6 +864,31 @@ Scan coverage gaps (skipped or unevaluated controls, missing GVR permissions, pa
 - **PDF (`--format pdf`):** Displays scan coverage metrics alongside the resource summary and appends a `Skipped controls` section detailing severity, control reference, control name, and skip reasons (omitted on 100% clean scans).
 - **CSV (`--format csv`):** Emits unevaluated and skipped controls as rows with status `skipped`, populating remediation with the diagnostic reason. With `--scan-images` and `--output`, image vulnerabilities go to a `<name>-vulnerabilities.csv` file next to the report.
 
+### SARIF finding identity
+
+For plain YAML and JSON manifests scanned from Git URLs,
+`kubescapeLogicalFindingFingerprint` includes the repository and ref even
+when scanned alone. Adding a second repository keeps the same key for an
+unchanged finding. A unique named workload can move within its file.
+Duplicate or unnamed workloads still depend on the document index.
+
+Earlier single-repository keys omitted the repository and ref. Consumers
+that store these keys should refresh their baseline once for those scans.
+For multi-repository scans, refresh keys for Azure DevOps default and
+branch URLs and explicit commit URLs. These now include the Azure project
+or the requested commit SHA.
+
+The location-based `kubescapeFindingFingerprint` still requires an exact
+field location. If Git expanded a short Windows path or resolved a symlink
+in the checkout path, older reports could include a location key for a
+file-level fallback. Those findings now carry only the logical key. Use
+that key for correlation and refresh the baseline for affected checkouts.
+
+SARIF can only distinguish findings that reach the report. If two inputs
+produce the same catalog ID (for example, the same manifest in two Azure
+projects with matching repository and branch names), scan them separately
+to retain both findings.
+
 ### PolicyReport namespaces
 
 For manifest scans, `--format policyreport` uses the manifest's

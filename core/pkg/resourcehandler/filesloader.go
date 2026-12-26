@@ -55,6 +55,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	// load resources from all input paths
 	mappedResources := map[string][]workloadinterface.IMetadata{}
 	sessionObj.CloneRoots = make(map[string]string)
+	sessionObj.CloneIdentities = make(map[string]string)
 	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
 	var inputs []loadedInput
 	var inputErrors []error
@@ -88,7 +89,12 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				input.terraformLocations = map[string]cautils.SourceLocation{}
 				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, digests, scanInfo.WorkspaceDir)
 				input.cloneRoot = cautils.GetClonedPath(scanInfo.InputPatterns[path], cloneDepth)
-				input.remote = remoteName(scanInfo.InputPatterns[path], cloneDepth)
+				if input.cloneRoot != "" {
+					if gitURL, parseErr := giturl.NewGitAPI(scanInfo.InputPatterns[path]); parseErr == nil {
+						input.remote = gitRemoteName(gitURL)
+						sessionObj.CloneIdentities[input.cloneRoot] = logicalRemoteName(gitURL)
+					}
+				}
 			}
 		}
 		sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, skipped...)
@@ -532,17 +538,25 @@ func splitTerraformWorkloadPath(workloadPath string) (string, int, bool) {
 	return workloadPath[:colon], number, err == nil
 }
 
-// remoteName names a cloned remote repository by host, owner, repository and
-// branch or tag. It returns "" for a local input.
-func remoteName(input string, depthOpt ...int) string {
-	if cautils.GetClonedPath(input, depthOpt...) == "" {
-		return ""
+// logicalRemoteName keeps the catalog's existing anchor format except where
+// it omits the project or the requested commit. Keep catalog IDs unchanged.
+func logicalRemoteName(gitURL giturl.IGitAPI) string {
+	sha := cautils.GitURLCommit(gitURL)
+	if sha == "" && (gitURL.GetProvider() != "azure" || cautils.GitURLTag(gitURL) != "") {
+		return gitRemoteName(gitURL)
 	}
-	gitURL, err := giturl.NewGitAPI(input)
-	if err != nil {
-		return ""
+	owner := gitURL.GetOwnerName()
+	if project, ok := gitURL.(interface{ GetProjectName() string }); ok && gitURL.GetProvider() == "azure" {
+		owner = path.Join(owner, project.GetProjectName(), "_git")
 	}
-	return gitRemoteName(gitURL)
+	name := path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName())
+	if sha != "" {
+		return name + "@commit~" + strings.ToLower(sha)
+	}
+	if branch := gitURL.GetBranchName(); branch != "" {
+		return name + "@" + branch
+	}
+	return name
 }
 
 // gitRemoteName names the repository and the branch or tag that gitURL
@@ -1009,7 +1023,13 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// generic Helm renderer left them alone. CRDs are filtered separately according
 	// to includeCRDs, so an omitted CRD remains available to the raw-file pass.
 	coveredChartDirectories := append(append([]string{}, renderedCharts...), ownedHelmCharts...)
-	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
+	// Use the same spelling as CloneRoots for digest keys and relative paths.
+	// Git can resolve a symlink or expand a Windows short name in the temp path.
+	manifestRoot := repoRoot
+	if clonedRepo != "" {
+		manifestRoot = clonedRepo
+	}
+	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, manifestRoot, coveredChartDirectories, pathFilter, filesDir)
 	allSkips = append(allSkips, fileSkips...)
 	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
@@ -1096,16 +1116,16 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		// reliably remove the corresponding raw input. Exclude only paths covered by
 		// successful builds; broken nested configurations retain their raw fallback.
 		if kustomizeResult.OwnsPlainFile(source) {
-			rel, err := cautils.RelativeToRoot(repoRoot, source)
+			rel, err := cautils.RelativeToRoot(manifestRoot, source)
 			if err != nil {
 				rel = source
 			}
-			digests.Forget(filepath.Join(repoRoot, rel))
+			digests.Forget(filepath.Join(manifestRoot, rel))
 			continue
 		}
 		workloads = append(workloads, ws...)
 
-		relSource, err := cautils.RelativeToRoot(repoRoot, source)
+		relSource, err := cautils.RelativeToRoot(manifestRoot, source)
 
 		if err == nil {
 			source = relSource

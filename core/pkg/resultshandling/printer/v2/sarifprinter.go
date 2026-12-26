@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -873,7 +874,7 @@ func sarifLogicalResourceIDs(session *cautils.OPASessionObj, basePath string) ma
 	for _, id := range session.GetCatalog().ListIDs() {
 		resource, _ := session.GetResource(id)
 		local, ok := resource.(*localworkload.LocalWorkload)
-		if !ok || local == nil || local.BaseObject == nil || local.GetName() == "" {
+		if !ok || local == nil || local.BaseObject == nil {
 			continue
 		}
 		source := reportedSource(session, id)
@@ -884,17 +885,40 @@ func sarifLogicalResourceIDs(session *cautils.OPASessionObj, basePath string) ma
 		if i := strings.LastIndex(workloadPath, ":"); i >= 0 {
 			workloadPath = workloadPath[:i]
 		}
-		key := identity{file: filepath.Clean(filepath.Join(manifestRoot(session, id, source, basePath), source.RelativePath)), object: local.BaseObject.GetID(), logicalPath: filepath.ToSlash(workloadPath)}
+		// RelativePath is checkout-relative even when the catalog has added
+		// a prefix to the workload path to separate multiple inputs.
+		if remote := session.CloneIdentities[session.CloneRoots[id]]; remote != "" {
+			workloadPath = filepath.Join(remote, source.RelativePath)
+		}
+		key := identity{
+			file:        filepath.Join(manifestRoot(session, id, source, basePath), source.RelativePath),
+			object:      local.BaseObject.GetID(),
+			logicalPath: filepath.ToSlash(workloadPath),
+		}
+		if local.GetName() == "" {
+			key.object = ""
+		}
 		candidates[id] = key
 		counts[key]++
 	}
-	unique := make(map[string]string)
+	ids := make(map[string]string)
 	for id, key := range candidates {
-		if counts[key] == 1 {
-			unique[id] = "path=" + key.logicalPath + "/kubernetes=" + key.object
+		if key.object != "" && counts[key] == 1 {
+			ids[id] = "path=" + key.logicalPath + "/kubernetes=" + key.object
+		} else if session.CloneIdentities[session.CloneRoots[id]] != "" {
+			// Reproduce the indexed ID without changing the scanned workload.
+			resource, _ := session.GetResource(id)
+			indexed := localworkload.NewLocalWorkload(maps.Clone(resource.GetObject()))
+			indexedPath := filepath.FromSlash(key.logicalPath)
+			original := indexed.GetPath()
+			if i := strings.LastIndex(original, ":"); i >= 0 {
+				indexedPath += original[i:]
+			}
+			indexed.SetPath(indexedPath)
+			ids[id] = indexed.GetID()
 		}
 	}
-	return unique
+	return ids
 }
 
 // writeConfigurationSARIF writes a streaming SARIF v2.1.0 report for the given OPA session,
