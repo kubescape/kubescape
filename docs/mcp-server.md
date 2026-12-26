@@ -436,7 +436,7 @@ A workload's score is the score of its most urgent finding. Ties are broken by s
 
 Three filters narrow the answer to findings the caller can act on now. `loaded_only` keeps findings whose package is loaded (`yes`) and `unknown`, and drops `no`: a running profile is not proof the package is unused. `fixable_only` keeps findings with a fixed version. `exposure` keeps only workloads whose exposure is one of the given values. Findings are filtered before ranking and workloads after, so `counts`, `total` and `top_findings` all describe the filtered result, and a workload left without findings drops out. A filter that matches nothing is an empty, successful answer. `scope` lists the filters that were used.
 
-Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked, or when a Gateway API route to one of them has a route or listener hostname that is not valid as written. A workload with a confirmed external path is `external` in both cases.
+Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked, or when a route mirrors requests to one of them from a backend in another namespace and the grant for that backend could not be checked, or when a Gateway API route to one of them has a route or listener hostname that is not valid as written. A workload with a confirmed external path is `external` in all of these cases.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -630,9 +630,6 @@ When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives
     {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "grafana", "package": "libssl3", "version": "3.0.7", "loaded": "yes", "vulnerabilities": 4},
     {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "sidecar", "package": "libssl3", "version": "3.0.7", "loaded": "no", "vulnerabilities": 4},
     {"namespace": "staging", "kind": "DaemonSet", "name": "agent", "container": "agent", "package": "openssl", "version": "3.0.2", "loaded": "yes", "vulnerabilities": 2}
-  ]
-}
-```
   ]
 }
 ```
@@ -1524,6 +1521,8 @@ Compare two already-produced Kubescape scan report files (JSON) and return what 
 | `head_report` | string | Yes | Path to the current/head Kubescape scan report JSON file |
 | `include_unchanged` | boolean | No | Also list the findings that are the same in both reports (default false). `counts` always gives the number of new, resolved, unchanged and incomparable findings |
 | `min_severity` | string | No | Minimum finding severity to include: `Critical`, `High`, `Medium`, `Low` |
+| `limit` | number | No | Maximum changes returned per bucket (new, resolved, incomparable, and unchanged when included). Default 100, maximum 500. `counts` always gives the full size of every bucket |
+| `offset` | number | No | Number of changes to skip in every bucket. Pass the previous response's `paging.next_offset` to get the next page. Default 0 |
 
 **Example use case:** "What changed between these two Kubescape reports?"
 

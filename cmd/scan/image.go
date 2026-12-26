@@ -235,6 +235,15 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if commandFlagChanged(cmd, "contract-allow") {
 				return fmt.Errorf("--contract-allow is supported for posture scans, not image scans")
 			}
+			if scanInfo.Submit.GetBool() || commandFlagChanged(cmd, "submit") {
+				return fmt.Errorf("--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS")
+			}
+			if len(scanInfo.UseFrom) > 0 || commandFlagChanged(cmd, "use-from") {
+				return fmt.Errorf("--use-from is not supported for image scans: an image scan evaluates vulnerabilities, not posture policies")
+			}
+			if scanInfo.UseDefault || commandFlagChanged(cmd, "use-default") {
+				return fmt.Errorf("--use-default is not supported for image scans: an image scan evaluates vulnerabilities, not posture policies")
+			}
 			if err := shared.ValidateImageScanAnonymization(scanInfo); err != nil {
 				return err
 			}
@@ -278,6 +287,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if strings.TrimSpace(registryProvider) != "" {
 				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, registryURL, allowHTTPRegistry, credentials, registryFilters)
 				if err != nil {
+					err = &registryListingError{err: err}
 					var incomplete *imagescan.GHCRIncompleteListingError
 					if !errors.As(err, &incomplete) {
 						return err

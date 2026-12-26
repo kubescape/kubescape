@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"go.lsp.dev/protocol"
@@ -112,36 +113,58 @@ func scanWithDirtyOverlay(
 	remapPath := func(p string) string {
 		cp := canonical(p)
 		for _, m := range mappings {
-			if cp == m.staged {
-				return m.real
-			}
-			prefix := m.staged + string(filepath.Separator)
-			if strings.HasPrefix(cp, prefix) {
-				rel := strings.TrimPrefix(cp, prefix)
-				return filepath.Join(m.real, rel)
+			// Compare each ancestor as a path key, but retain the original
+			// components for the returned path. Case folding may change byte
+			// lengths, so a normalized prefix is not a safe slice offset.
+			for current, rel := cp, ""; ; {
+				if pathKey(current) == pathKey(m.staged) {
+					return filepath.Join(m.real, rel)
+				}
+				parent := filepath.Dir(current)
+				if parent == current {
+					break
+				}
+				rel = filepath.Join(filepath.Base(current), rel)
+				current = parent
 			}
 		}
 		return p
 	}
 
-	remapped := scanFindings{
-		byFile:      make(map[string][]protocol.Diagnostic, len(findings.byFile)),
-		findings:    make(map[string][]fileFinding, len(findings.findings)),
-		unreliable:  make(map[string]struct{}, len(findings.unreliable)),
-		complete:    findings.complete,
-		reportBytes: findings.reportBytes,
-		reportErr:   findings.reportErr,
-	}
+	// Only file paths change. Keep all scan-wide and resource-level metadata.
+	remapped := findings
+	remapped.byFile = make(map[string][]protocol.Diagnostic, len(findings.byFile))
+	remapped.findings = make(map[string][]fileFinding, len(findings.findings))
+	remapped.unreliable = make(map[string]struct{}, len(findings.unreliable))
+	remapped.refused = make(map[string]struct{}, len(findings.refused))
 	for p, ds := range findings.byFile {
 		rp := remapPath(p)
 		remapped.byFile[rp] = append(remapped.byFile[rp], ds...)
 	}
+	if findings.namespaceUnknown != nil {
+		remapped.namespaceUnknown = make(map[resourceControl]bool, len(findings.namespaceUnknown))
+		for key := range findings.namespaceUnknown {
+			if filepath.IsAbs(key.localPath) {
+				key.localPath = remapPath(key.localPath)
+			}
+			remapped.namespaceUnknown[key] = true
+		}
+	}
 	for p, fs := range findings.findings {
+		fs = slices.Clone(fs)
+		for i := range fs {
+			if filepath.IsAbs(fs[i].localPath) {
+				fs[i].localPath = remapPath(fs[i].localPath)
+			}
+		}
 		rp := remapPath(p)
 		remapped.findings[rp] = append(remapped.findings[rp], fs...)
 	}
 	for p := range findings.unreliable {
 		remapped.unreliable[pathKey(remapPath(p))] = struct{}{}
+	}
+	for p := range findings.refused {
+		remapped.refused[canonical(remapPath(p))] = struct{}{}
 	}
 	if len(remapped.reportBytes) > 0 {
 		remapped.reportBytes = remapReportJSON(remapped.reportBytes, mappings)

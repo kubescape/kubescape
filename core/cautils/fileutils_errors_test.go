@@ -825,6 +825,33 @@ func TestLoadResourcesFromFilesRecordsUnrenderedChartTemplatesAsSkips(t *testing
 	}
 }
 
+// A chart above the workspace is not in the scan. That the workspace is below
+// its templates directory does not make the manifests of the workspace its
+// templates, whether its Chart.yaml is one of a chart or not.
+func TestLoadResourcesFromFilesIgnoresChartAboveWorkspace(t *testing.T) {
+	for name, chartFile := range map[string]string{
+		"chart":       "apiVersion: v2\nname: above\nversion: 0.1.0\n",
+		"not a chart": "kind: Pod\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			above := t.TempDir()
+			writeManifestFixture(t, above, "Chart.yaml", chartFile)
+			workspace := filepath.Join(above, "templates", "workspace")
+			require.NoError(t, os.MkdirAll(workspace, 0o700))
+			pod := writeManifestFixture(t, workspace, "pod.yaml", "apiVersion: v1\nkind: Pod\nmetadata:\n  name: pod\n")
+
+			assert.False(t, isUnrenderedHelmTemplate(pod, workspace))
+			workloads, skips, err := LoadResourcesFromFilesFiltered(context.Background(), workspace, workspace, nil, nil, workspace)
+			require.NoError(t, err)
+			assert.Contains(t, workloads, pod)
+			assert.Empty(t, skips)
+
+			// Without a workspace the chart is in reach of the scan, as before.
+			assert.Equal(t, name == "chart", isUnrenderedHelmTemplate(pod))
+		})
+	}
+}
+
 func TestIsUnrenderedHelmTemplate(t *testing.T) {
 	dir := t.TempDir()
 	chart := filepath.Join(dir, "mychart")

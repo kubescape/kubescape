@@ -460,3 +460,19 @@ func TestBaselineIsSafeForConcurrentUse(t *testing.T) {
 	wg.Wait()
 	assert.True(t, baseline.Has(), fmt.Sprint("the baseline after ", 160, " scans"))
 }
+
+func TestBaselineMissingNamespaceWithPolicyFallback(t *testing.T) {
+	t.Parallel()
+	baseline := NewBaseline()
+	two := loadScan(t, "two_files")
+	require.True(t, observe(t, baseline, completeScan(t, two)).Advanced)
+	partial := withPolicyFallback(completeScan(t, two.without(t, "b.yaml")))
+	partial["scanCoverage"].(map[string]any)["missingNamespaceControls"] = []any{"C-0017"}
+	got := observe(t, baseline, partial)
+	assert.False(t, got.Advanced)
+	assert.NotEmpty(t, got.Gaps)
+	assert.NotEmpty(t, got.Notes)
+	next := observe(t, baseline, completeScan(t, two))
+	require.NotNil(t, next.Result)
+	assert.Empty(t, next.Result.New)
+}
