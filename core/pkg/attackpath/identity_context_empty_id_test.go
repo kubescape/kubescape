@@ -33,6 +33,38 @@ func TestMergeVulnerabilities_EmptyIDFindingsStaySeparate(t *testing.T) {
 	}
 }
 
+func TestMergeVulnerabilities_EmptyIDOrderIsDeterministic(t *testing.T) {
+	in := []VulnerabilityRef{
+		{ID: "", Severity: "Low", FixAvailable: true},
+		{ID: "", Severity: "High", FixAvailable: false},
+		{ID: "", Severity: "High", FixAvailable: true},
+	}
+	want := []VulnerabilityRef{
+		{ID: "", Severity: "High", FixAvailable: true},
+		{ID: "", Severity: "High", FixAvailable: false},
+		{ID: "", Severity: "Low", FixAvailable: true},
+	}
+	got := mergeVulnerabilities(in)
+	if len(got) != len(want) {
+		t.Fatalf("mergeVulnerabilities() = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("mergeVulnerabilities()[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	rev := make([]VulnerabilityRef, len(in))
+	for i, v := range in {
+		rev[len(in)-1-i] = v
+	}
+	gotRev := mergeVulnerabilities(rev)
+	for i := range want {
+		if gotRev[i] != want[i] {
+			t.Errorf("reversed mergeVulnerabilities()[%d] = %+v, want %+v", i, gotRev[i], want[i])
+		}
+	}
+}
+
 func TestCorrelateIdentity_EmptyIDFindingsStaySeparate(t *testing.T) {
 	idx := rbacgraph.NewIndex(nil, nil, nil, nil, []corev1.ServiceAccount{saObj("shop", "sa")})
 	w := wl("shop", "Deployment", "api")

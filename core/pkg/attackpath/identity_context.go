@@ -388,8 +388,11 @@ func ruleKey(r rbacgraph.ScopedRule) string {
 // empty severity never replaces a recognized one. Findings with no ID cannot be
 // matched to another copy, so each one stands alone (as in
 // collectVulnerabilities): merging them would let one finding's fix mask
-// another's missing fix. The input is not modified, and the findings the tool
-// reports elsewhere keep each source's own severity.
+// another's missing fix. Findings are sorted by ID, then severity descending,
+// fix availability and severity string, so same-ID entries (including empty ones)
+// have a deterministic order regardless of arrival order. The input is not
+// modified, and the findings the tool reports elsewhere keep each source's own
+// severity.
 func mergeVulnerabilities(in []VulnerabilityRef) []VulnerabilityRef {
 	byID := map[string]int{}
 	out := make([]VulnerabilityRef, 0, len(in))
@@ -408,7 +411,18 @@ func mergeVulnerabilities(in []VulnerabilityRef) []VulnerabilityRef {
 		out[i].Severity = higherSeverity(out[i].Severity, v.Severity)
 	}
 	slices.SortStableFunc(out, func(a, b VulnerabilityRef) int {
-		return cmp.Compare(a.ID, b.ID)
+		fixRank := func(v bool) int {
+			if v {
+				return 1
+			}
+			return 0
+		}
+		return cmp.Or(
+			cmp.Compare(a.ID, b.ID),
+			cmp.Compare(vulnexposure.ParseSeverity(b.Severity), vulnexposure.ParseSeverity(a.Severity)),
+			cmp.Compare(fixRank(b.FixAvailable), fixRank(a.FixAvailable)),
+			cmp.Compare(a.Severity, b.Severity),
+		)
 	})
 	return out
 }
