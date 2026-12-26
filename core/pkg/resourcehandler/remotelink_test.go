@@ -222,6 +222,12 @@ func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 }
 
 func TestCloneManifestRootStaysPrivate(t *testing.T) {
+	// Exercise a checkout path that Git resolves to a different spelling.
+	if runtime.GOOS != "windows" {
+		alias := filepath.Join(t.TempDir(), "alias")
+		require.NoError(t, os.Symlink(t.TempDir(), alias))
+		t.Setenv("TMPDIR", alias)
+	}
 	serveRepository(t)
 	const link = "https://github.com/kubescape/kubescape/tree/main/deploy"
 	ctx := context.Background()

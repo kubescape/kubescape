@@ -855,7 +855,13 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// generic Helm renderer left them alone. CRDs are filtered separately according
 	// to includeCRDs, so an omitted CRD remains available to the raw-file pass.
 	coveredChartDirectories := append(append([]string{}, renderedCharts...), ownedHelmCharts...)
-	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
+	// Use the same spelling as CloneRoots for digest keys and relative paths.
+	// Git can resolve a symlink or expand a Windows short name in the temp path.
+	manifestRoot := repoRoot
+	if clonedRepo != "" {
+		manifestRoot = clonedRepo
+	}
+	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, manifestRoot, coveredChartDirectories, pathFilter, filesDir)
 	allSkips = append(allSkips, fileSkips...)
 	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
@@ -942,16 +948,16 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		// reliably remove the corresponding raw input. Exclude only paths covered by
 		// successful builds; broken nested configurations retain their raw fallback.
 		if kustomizeResult.OwnsPlainFile(source) {
-			rel, err := cautils.RelativeToRoot(repoRoot, source)
+			rel, err := cautils.RelativeToRoot(manifestRoot, source)
 			if err != nil {
 				rel = source
 			}
-			digests.Forget(filepath.Join(repoRoot, rel))
+			digests.Forget(filepath.Join(manifestRoot, rel))
 			continue
 		}
 		workloads = append(workloads, ws...)
 
-		relSource, err := cautils.RelativeToRoot(repoRoot, source)
+		relSource, err := cautils.RelativeToRoot(manifestRoot, source)
 
 		if err == nil {
 			source = relSource
