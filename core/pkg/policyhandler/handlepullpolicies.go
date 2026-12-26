@@ -119,14 +119,19 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 	}
 	opaSessionObj := cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier)
 
-	// load user-authored custom rules, if any
+	// load user-authored custom rules, if any; defer Rego package validation
+	// until after --exclude-controls so an explicitly excluded custom control
+	// does not block the rest of the scan.
+	var loadedCustom *getter.LoadedCustomRules
+	customIdx := -1
 	if scanInfo != nil && scanInfo.CustomRules != "" {
-		customFramework, err := getter.LoadCustomRules(scanInfo.CustomRules)
+		loadedCustom, err = getter.LoadCustomRulesDeferred(scanInfo.CustomRules)
 		if err != nil {
 			return opaSessionObj, err
 		}
-		if customFramework != nil {
-			policies = append(policies, *customFramework)
+		if loadedCustom != nil && loadedCustom.Framework != nil {
+			customIdx = len(policies)
+			policies = append(policies, *loadedCustom.Framework)
 		}
 	}
 
@@ -141,6 +146,12 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 		}
 		logger.L().Info("Controls excluded from the scan", helpers.Int("count", result.excluded))
 		policies = result.policies
+	}
+
+	if loadedCustom != nil && customIdx >= 0 && customIdx < len(policies) {
+		if err := loadedCustom.ValidatePackages(policies[customIdx]); err != nil {
+			return opaSessionObj, err
+		}
 	}
 
 	opaSessionObj.Policies = policies
