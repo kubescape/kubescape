@@ -173,7 +173,7 @@ func TestGetReleasedExceptionsGetterReportsCacheFallback(t *testing.T) {
 		getter.DefaultLocalStore = t.TempDir()
 		t.Cleanup(func() { getter.DefaultLocalStore = originalStore })
 
-		want := []armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: "cached-exception"}}}
+		want := []armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: "cached-exception"}, PosturePolicies: []armotypes.PosturePolicy{{ControlID: "C-0001"}}}}
 		require.NoError(t, getter.SaveInFile(want, getter.GetDefaultPath(cautils.LocalExceptionsFilename)))
 
 		got, fromCache, err := getReleasedExceptionsGetter(context.Background(), &releasedExceptionsGetterStub{fallback: true}, false)
