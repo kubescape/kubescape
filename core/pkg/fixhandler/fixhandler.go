@@ -2273,8 +2273,9 @@ func applyFixToManifest(ctx context.Context, filePath string, content []byte, fi
 // written in. Emitting YAML into a .json manifest would break every tool that
 // reads it back. A JSON manifest is edited in place first as well, so what the
 // fixes don't touch stays as it was written: re-encoding it rounds an integer
-// above 2^53. It is re-encoded only when the in-place edit isn't JSON, as when
-// a fix adds a field.
+// above 2^53. A field a fix adds is written as JSON. The file is re-encoded
+// only when the in-place edit fails or isn't JSON, as when the editor can't
+// read the file (a "\/" escape) or a new string needs an escape JSON lacks.
 func applyFixToFileContent(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, error) {
 	if isJSONSource(filePath) {
 		bom, content := cutUTF8BOM(content)
@@ -2316,9 +2317,9 @@ func cutUTF8BOM(content string) (bom, rest string) {
 
 // ApplyFixesInPlace patches content, read from filePath, in memory and returns
 // it with the expressions in apply order. The source is edited in place, so
-// untouched text stays byte for byte. A JSON manifest stays JSON: when an edit
-// adds a field, the in-place editor writes YAML flow syntax (unquoted keys and
-// strings), and the document is then re-encoded as JSON instead.
+// untouched text stays byte for byte. A JSON manifest stays JSON: a field an
+// edit adds is written as JSON, and when the edit still isn't JSON the
+// document is re-encoded as JSON instead.
 func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, []string, error) {
 	if !isJSONSource(filePath) {
 		return (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
