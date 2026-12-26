@@ -126,6 +126,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 
 	anchorInputs(ctx, inputs)
 	separateTerraformRenders(inputs)
+	separateHelmRenders(inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
 		// Anchor first so two checkouts containing the same path stay distinct.
@@ -530,6 +531,138 @@ func splitTerraformWorkloadPath(workloadPath string) (string, int, bool) {
 	}
 	number, err := strconv.Atoi(workloadPath[colon+1:])
 	return workloadPath[:colon], number, err == nil
+}
+
+// separateHelmRenders keeps the resources apart that several inputs render
+// from the same Helm template file under different charts (for example when a
+// scan names both a parent chart and its subchart, "shop shop/charts/web").
+//
+// Each Helm resource's ID is derived from its LocalWorkload path
+// ("<templatePath>:<docIndex>" or "<templatePath>"). Unlike Terraform
+// resources, the trailing ":<docIndex>" is the YAML document position inside
+// the rendered template, which SARIF location resolution and fix helpers parse
+// from the last colon. Disambiguating colliding renders therefore prefixes the
+// chart path before the template path while keeping the trailing ":<docIndex>"
+// intact. Identical renders from the same chart still share one ID and are
+// reported once.
+func separateHelmRenders(inputs []loadedInput) {
+	if len(inputs) < 2 {
+		return
+	}
+	taken := map[string]bool{}
+	earlierPaths := map[[sha256.Size]byte][]string{}
+	for i := range inputs {
+		input := &inputs[i]
+		reused := map[[sha256.Size]byte]int{}
+		newPaths := map[[sha256.Size]byte][]string{}
+		sources := map[string]reporthandling.Source{}
+		renders := helmRenders(input)
+		for _, render := range renders {
+			source := input.sources[render.id]
+			digest, err := render.digest(source)
+			if err != nil {
+				continue
+			}
+			if n := reused[digest]; n < len(earlierPaths[digest]) {
+				render.setPath(earlierPaths[digest][n])
+				reused[digest]++
+			} else {
+				lw := render.workloads[0]
+				if taken[lw.GetID()] {
+					qualifier := source.HelmPath
+					if qualifier == "" {
+						qualifier = source.HelmChartName
+					}
+					candidate := fmt.Sprintf("%s#%s%s", qualifier, render.basePath, render.suffix)
+					lw.SetPath(candidate)
+					for n := 2; taken[lw.GetID()]; n++ {
+						candidate = fmt.Sprintf("%s#%d#%s%s", qualifier, n, render.basePath, render.suffix)
+						lw.SetPath(candidate)
+					}
+					render.setPath(lw.GetPath())
+				}
+				newPaths[digest] = append(newPaths[digest], lw.GetPath())
+			}
+			id := render.workloads[0].GetID()
+			taken[id] = true
+			sources[id] = source
+		}
+		for _, render := range renders {
+			delete(input.sources, render.id)
+		}
+		maps.Copy(input.sources, sources)
+		for digest, paths := range newPaths {
+			earlierPaths[digest] = append(earlierPaths[digest], paths...)
+		}
+	}
+}
+
+type helmRender struct {
+	id        string
+	basePath  string
+	suffix    string // ":<docIndex>" when present, or ""
+	workloads []*localworkload.LocalWorkload
+}
+
+func helmRenders(input *loadedInput) []*helmRender {
+	var renders []*helmRender
+	byID := map[string]*helmRender{}
+	for _, w := range input.workloads {
+		lw, ok := w.(*localworkload.LocalWorkload)
+		if !ok {
+			continue
+		}
+		id := lw.GetID()
+		if input.sources[id].FileType != reporthandling.SourceTypeHelmChart {
+			continue
+		}
+		if byID[id] == nil {
+			basePath, suffix := splitHelmWorkloadPath(lw.GetPath())
+			byID[id] = &helmRender{id: id, basePath: basePath, suffix: suffix}
+			renders = append(renders, byID[id])
+		}
+		byID[id].workloads = append(byID[id].workloads, lw)
+	}
+	return renders
+}
+
+func (r *helmRender) setPath(workloadPath string) {
+	for _, lw := range r.workloads {
+		lw.SetPath(workloadPath)
+	}
+}
+
+func (r *helmRender) digest(source reporthandling.Source) ([sha256.Size]byte, error) {
+	content := []any{
+		strconv.Quote(source.HelmPath),
+		strconv.Quote(source.RelativePath),
+		strconv.Quote(r.basePath),
+		r.suffix,
+	}
+	for _, lw := range r.workloads {
+		object := maps.Clone(lw.GetObject())
+		delete(object, localworkload.PathKey)
+		content = append(content, object)
+	}
+	encoded, err := json.Marshal(content)
+	return sha256.Sum256(encoded), err
+}
+
+// splitHelmWorkloadPath splits a Helm LocalWorkload path ("<template>:<docIndex>"
+// or "<template>") into its path prefix and optional ":<docIndex>" suffix,
+// ignoring a Windows drive-letter colon.
+func splitHelmWorkloadPath(workloadPath string) (basePath, suffix string) {
+	volume := filepath.VolumeName(workloadPath)
+	rest := workloadPath[len(volume):]
+	colon := strings.LastIndex(rest, ":")
+	if colon < 0 {
+		return workloadPath, ""
+	}
+	if idx, err := strconv.Atoi(rest[colon+1:]); err != nil || idx < 0 {
+		return workloadPath, ""
+	}
+	splitAt := len(volume) + colon
+	return workloadPath[:splitAt], workloadPath[splitAt:]
 }
 
 // remoteName names a cloned remote repository by host, owner, repository and
