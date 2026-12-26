@@ -2217,6 +2217,10 @@ fallback where supported.
 Inputs omitted from the selected local file are not inherited from
 another source. Controls may therefore fall back to their rule defaults.
 
+A source without any input, such as a file that contains only `{}`, counts as
+unavailable. The scan then uses the defaults bundled with Kubescape and records
+the degradation, and `list controls-config` warns and shows those defaults.
+
 To preserve existing settings:
 
 1. Start with a copy of the complete input map from the source your
