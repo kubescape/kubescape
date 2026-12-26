@@ -153,7 +153,8 @@ func LoadResourcesFromHelmChartsInClone(ctx context.Context, basePath, cloneDir 
 // (and within brace lists {path1,path2}) that do not precede Helm syntax delimiters
 // (',', '{', '}', '[', ']', '=') so that native Windows path separators (e.g. C:\dir\file.txt)
 // are preserved across strvals decoding rather than being consumed as escape prefixes.
-// A '.' is not a delimiter in a value, so the separator in ..\dir or dir\.hidden is preserved too.
+// Whether `\.` in a value is an escape depends on the platform. On Windows the backslash is a path
+// separator (..\dir, dir\.hidden) and is preserved; elsewhere `\.` is a Helm escape that decodes to '.'.
 // Backslashes in keys (such as `my\ key` or `my\,key`) are preserved verbatim according to Helm key syntax.
 func ProtectHelmPathSeparators(s string) string {
 	var sb strings.Builder
@@ -221,6 +222,13 @@ func ProtectHelmPathSeparators(s string) string {
 					sb.WriteRune(next)
 					i++
 					continue
+				case '.':
+					if runtime.GOOS != "windows" {
+						sb.WriteRune(r)
+						sb.WriteRune(next)
+						i++
+						continue
+					}
 				}
 			}
 			sb.WriteString(`\\`)
