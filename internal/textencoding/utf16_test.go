@@ -118,3 +118,12 @@ func TestEncodeLike(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeUTF16UTF32LEPrefixSaysWhy(t *testing.T) {
+	// FF FE 00 00 is the UTF-32LE mark, and also a UTF-16LE mark followed by NUL.
+	_, err := DecodeUTF16([]byte{0xFF, 0xFE, 0x00, 0x00, 'a', 0})
+	require.ErrorIs(t, err, ErrInvalidUTF16)
+	require.ErrorIs(t, err, ErrUTF32LEPrefix)
+	assert.Contains(t, err.Error(), "UTF-32LE")
+	assert.Contains(t, err.Error(), "first character is NUL")
+}
