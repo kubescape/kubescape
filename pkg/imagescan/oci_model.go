@@ -265,7 +265,7 @@ func provideOCIModelFromRegistryWithGuard(ctx context.Context, userInput string,
 		return nil, pkg.Context{}, nil, fmt.Errorf("invalid OCI model reference %q: %w", userInput, err)
 	}
 
-	_, remoteOpts, err := prepareGuardedRemoteClient(ctx, ref, creds, keychain, nil)
+	_, remoteOpts, _, err := prepareGuardedRemoteClient(ctx, ref, creds, keychain, nil)
 	if err != nil {
 		return nil, pkg.Context{}, nil, err
 	}

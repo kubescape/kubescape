@@ -903,11 +903,26 @@ func (ksServer *KubescapeMcpserver) runImageScan(ctx context.Context, args scanI
 	if err := sem.Acquire(ctx, 1); err != nil {
 		return nil, err
 	}
-	defer sem.Release(1)
+	var releaseOnce sync.Once
+	releaseSlot := func() {
+		releaseOnce.Do(func() { sem.Release(1) })
+	}
+	defer releaseSlot()
+
+	// Bound shared scans to defaultImageScanTimeout so optional VEX enrichment
+	// can budget within the caller wait window and return completed findings
+	// rather than letting the outer wait time out.
+	scanCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		scanCtx, cancel = context.WithTimeout(ctx, defaultImageScanTimeout)
+		defer cancel()
+	}
 
 	creds := resolveEnvRegistryCredentials()
-	data, err := scanner.ScanWithOptions(ctx, args.image, creds, nil, nil, imagescan.ScanOptions{
-		Platform: args.platform,
+	data, err := scanner.ScanWithOptions(scanCtx, args.image, creds, nil, nil, imagescan.ScanOptions{
+		Platform:       args.platform,
+		OnMatchesReady: releaseSlot,
 	})
 	if err != nil {
 		return nil, err

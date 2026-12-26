@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -37,10 +38,12 @@ func TestScanVerifiedVEX(t *testing.T) {
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
 	creds := RegistryCredentials{Username: "alice", Password: "test-only"}
 	handler, _, _ := newBasicAuthOCIRegistryHandler(t, creds.Username, creds.Password)
-	var rejectLegacy, rejectBundles, paginated, redirectListing atomic.Bool
-	var redirects, pageReads atomic.Int32
+	var rejectLegacy, rejectBundles, paginated, redirectListing, redirectComplete, redirectDowngrade atomic.Bool
+	var redirects, pageReads, page2Reads atomic.Int32
 	var deniedBlob atomic.Value
 	var reads atomic.Int32
+	var redirectBody atomic.Value
+	redirectBody.Store(`{"schemaVersion":2,"manifests":[]}`)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if path, _ := deniedBlob.Load().(string); path != "" && strings.HasSuffix(r.URL.Path, path) {
 			reads.Add(1)
@@ -52,18 +55,36 @@ func TestScanVerifiedVEX(t *testing.T) {
 			http.Error(w, "attestations unavailable", http.StatusForbidden)
 			return
 		}
+		if redirectDowngrade.Load() && strings.Contains(r.URL.Path, "/referrers/") {
+			redirects.Add(1)
+			http.Redirect(w, r, "http://"+r.Host+"/pages/complete", http.StatusTemporaryRedirect)
+			return
+		}
+		if redirectComplete.Load() && strings.Contains(r.URL.Path, "/referrers/") {
+			redirects.Add(1)
+			http.Redirect(w, r, "/pages/complete#section", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.URL.Path == "/pages/complete" {
+			pageReads.Add(1)
+			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+			body, _ := redirectBody.Load().(string)
+			_, _ = w.Write([]byte(body))
+			return
+		}
 		if redirectListing.Load() && strings.Contains(r.URL.Path, "/referrers/") {
 			redirects.Add(1)
 			http.Redirect(w, r, "/pages/vex", http.StatusTemporaryRedirect)
 			return
 		}
 		if r.URL.Path == "/pages/vex" {
-			pageReads.Add(1)
-			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
 			if r.URL.Query().Get("page") == "2" {
+				page2Reads.Add(1)
 				http.Error(w, "second page unavailable", http.StatusServiceUnavailable)
 				return
 			}
+			pageReads.Add(1)
+			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
 			w.Header().Set("Link", `</pages/vex?page=2>; rel="next"`)
 			_, _ = w.Write([]byte(`{"schemaVersion":2,"manifests":[]}`))
 			return
@@ -162,13 +183,38 @@ func TestScanVerifiedVEX(t *testing.T) {
 		require.Empty(t, scan(key))
 	})
 
+	t.Run("redirected complete single-page listing preserves valid legacy status", func(t *testing.T) {
+		redirects.Store(0)
+		pageReads.Store(0)
+		redirectBody.Store(`{"schemaVersion":2,"manifests":[]}`)
+		redirectComplete.Store(true)
+		defer redirectComplete.Store(false)
+		statuses := scan(key)
+		require.Positive(t, redirects.Load())
+		require.Positive(t, pageReads.Load(), "allowed redirect to a complete single-page index must be followed")
+		require.Equal(t, want, statuses)
+	})
+
 	t.Run("redirected listing with a second page invalidates the legacy status", func(t *testing.T) {
+		redirects.Store(0)
+		pageReads.Store(0)
+		page2Reads.Store(0)
 		redirectListing.Store(true)
 		defer redirectListing.Store(false)
 		statuses := scan(key)
 		require.Positive(t, redirects.Load())
+		require.Positive(t, pageReads.Load(), "follow allowed redirect before checking final completeness")
+		require.Zero(t, page2Reads.Load(), "do not fetch subsequent pages after rejecting Link header")
 		require.Empty(t, statuses)
-		require.Zero(t, pageReads.Load(), "reject the redirect before reading a partial index")
+	})
+
+	t.Run("redirected HTTPS to HTTP downgrade invalidates the legacy status", func(t *testing.T) {
+		redirects.Store(0)
+		redirectDowngrade.Store(true)
+		defer redirectDowngrade.Store(false)
+		statuses := scan(key)
+		require.Positive(t, redirects.Load())
+		require.Empty(t, statuses)
 	})
 
 	t.Run("bundle lookup fails with a valid legacy attestation", func(t *testing.T) {
@@ -201,6 +247,21 @@ func TestScanVerifiedVEX(t *testing.T) {
 	// Replace the valid legacy attestation so only the bundle can pass.
 	publish(strings.Repeat("a", 64), signer, false)
 	require.Equal(t, want, scan(key))
+	t.Run("redirected complete single-page listing delivers verified bundle status", func(t *testing.T) {
+		index, err := ociremote.Referrers(tag.Context().Digest(digest.String()), "", ociremote.WithRemoteOptions(opts...))
+		require.NoError(t, err)
+		rawIndex, err := json.Marshal(index)
+		require.NoError(t, err)
+		redirects.Store(0)
+		pageReads.Store(0)
+		redirectBody.Store(string(rawIndex))
+		redirectComplete.Store(true)
+		defer redirectComplete.Store(false)
+		statuses := scan(key)
+		require.Positive(t, redirects.Load())
+		require.Positive(t, pageReads.Load())
+		require.Equal(t, want, statuses)
+	})
 	require.Empty(t, scan(""))
 	t.Run("legacy lookup fails with a valid bundle", func(t *testing.T) {
 		rejectLegacy.Store(true)
@@ -310,4 +371,128 @@ func TestVEXClientErrors(t *testing.T) {
 	require.ErrorContains(t, err, "digest")
 	_, err = client.GetVexStatuses(context.Background(), "example.com/team/app@sha256:"+strings.Repeat("b", 64))
 	require.ErrorContains(t, err, "public key")
+}
+
+type deadlineTriggerContext struct {
+	context.Context
+	mu   sync.Mutex
+	done chan struct{}
+	err  error
+}
+
+func newDeadlineTriggerContext() *deadlineTriggerContext {
+	return &deadlineTriggerContext{
+		Context: context.Background(),
+		done:    make(chan struct{}),
+	}
+}
+
+func (c *deadlineTriggerContext) Done() <-chan struct{} { return c.done }
+
+func (c *deadlineTriggerContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *deadlineTriggerContext) trigger(err error) {
+	c.mu.Lock()
+	if c.err == nil {
+		c.err = err
+		close(c.done)
+	}
+	c.mu.Unlock()
+}
+
+func TestScanVerifiedVEX_DeadlinePreservesCompletedFindings(t *testing.T) {
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+	creds := RegistryCredentials{Username: "alice", Password: "test-only"}
+	handler, _, _ := newBasicAuthOCIRegistryHandler(t, creds.Username, creds.Password)
+
+	vexStarted := make(chan struct{}, 2)
+	vexUnblock := make(chan struct{})
+	t.Cleanup(func() { close(vexUnblock) })
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/referrers/") {
+			select {
+			case vexStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-vexUnblock:
+			}
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	prev := registryBaseTransport
+	registryBaseTransport = func() *http.Transport { return srv.Client().Transport.(*http.Transport).Clone() }
+	t.Cleanup(func() { registryBaseTransport = prev })
+
+	tag, err := name.NewTag(strings.TrimPrefix(srv.URL, "https://") + "/ns/app:v1")
+	require.NoError(t, err)
+	img := buildAlpineMuslTestImage(t)
+	creds.Authority = tag.Context().RegistryStr()
+	opts := []remote.Option{remote.WithTransport(srv.Client().Transport), remote.WithAuth(&authn.Basic{Username: creds.Username, Password: creds.Password})}
+	require.NoError(t, remote.Write(tag, img, opts...))
+
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(&signer.PublicKey)
+	require.NoError(t, err)
+	key := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	t.Setenv("KUBESCAPE_VEX_PUBLIC_KEY", key)
+
+	t.Run("caller deadline during slow VEX preserves completed scan results", func(t *testing.T) {
+		for len(vexStarted) > 0 {
+			<-vexStarted
+		}
+		svc := &Service{vp: stubVulnerabilityProvider{}, sources: []string{"registry"}}
+		ctx := newDeadlineTriggerContext()
+		go func() {
+			<-vexStarted
+			ctx.trigger(context.DeadlineExceeded)
+		}()
+
+		result, err := svc.ScanWithOptions(ctx, tag.String(), creds, nil, nil, ScanOptions{})
+		require.NoError(t, err, "optional VEX deadline expiry must not discard completed vulnerability scan results")
+		require.NotNil(t, result)
+		require.NotEmpty(t, result.Packages)
+		require.Empty(t, result.VexStatuses)
+	})
+
+	t.Run("explicit caller cancellation during VEX still returns context.Canceled", func(t *testing.T) {
+		for len(vexStarted) > 0 {
+			<-vexStarted
+		}
+		svc := &Service{vp: stubVulnerabilityProvider{}, sources: []string{"registry"}}
+		ctx := newDeadlineTriggerContext()
+		go func() {
+			<-vexStarted
+			ctx.trigger(context.Canceled)
+		}()
+
+		_, err := svc.ScanWithOptions(ctx, tag.String(), creds, nil, nil, ScanOptions{})
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+func TestHttpsOnlyAuthTransport_AllowsOrdinaryResponsesWithLinkOrRedirect(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", `</next>; rel="next"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	tr := &httpsOnlyAuthTransport{base: srv.Client().Transport}
+	req, err := http.NewRequest(http.MethodGet, srv.URL+"/v2/ns/app/referrers/sha256:"+strings.Repeat("a", 64), nil)
+	require.NoError(t, err)
+	resp, err := tr.RoundTrip(req)
+	require.NoError(t, err, "ordinary transport must not enforce VEX-specific referrers rules")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	_ = resp.Body.Close()
 }
