@@ -15,7 +15,10 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/spf13/cobra"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 )
 
@@ -210,7 +213,14 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 		if flags.namespace == "" && !flags.allNamespaces {
 			return fmt.Errorf("--namespace (-n) is required when scanning a live cluster (no file paths provided); use --all-namespaces (-A) to scan every namespace")
 		}
-		workloads, err := fetchClusterWorkloadsFn(ctx, flags.namespace, flags.workload)
+		stderr := flags.stderr
+		if stderr == nil {
+			stderr = os.Stderr
+		}
+
+		workloads, err := fetchClusterWorkloadsFn(
+			ctx, flags.namespace, flags.workload, stderr,
+		)
 		if err != nil {
 			return err
 		}
@@ -366,12 +376,27 @@ func fetchNamespaceEnforceLevelsWithWarnings(ctx context.Context) (map[string]ps
 }
 
 // fetchClusterWorkloads connects to the cluster and lists workloads.
-func fetchClusterWorkloads(ctx context.Context, namespace, workloadFilter string) ([]unstructured.Unstructured, error) {
+func fetchClusterWorkloads(
+	ctx context.Context,
+	namespace, workloadFilter string,
+	stderr io.Writer,
+) ([]unstructured.Unstructured, error) {
 	if err := k8sinterface.LoadK8sConfig(); err != nil {
 		return nil, fmt.Errorf("cannot connect to cluster: ensure KUBECONFIG is set or running inside a cluster: %w", err)
 	}
 	k8sinterface.SetConnectedToCluster(true)
 	k8sClient := k8sinterface.NewKubernetesApi()
+	return fetchClusterWorkloadsWithClient(
+		ctx, k8sClient.DynamicClient, namespace, workloadFilter, stderr,
+	)
+}
+
+func fetchClusterWorkloadsWithClient(
+	ctx context.Context,
+	client dynamic.Interface,
+	namespace, workloadFilter string,
+	stderr io.Writer,
+) ([]unstructured.Unstructured, error) {
 
 	targets := pss.DefaultWorkloadTargets
 	var filterKind string
@@ -387,12 +412,42 @@ func fetchClusterWorkloads(ctx context.Context, namespace, workloadFilter string
 
 	workloads, err := pss.FetchNamespaceWorkloads(
 		ctx,
-		k8sClient.DynamicClient,
+		client,
 		namespace,
 		targets,
 	)
 	if err != nil {
 		return nil, err
+	}
+
+	if len(workloads) == 0 && namespace != "" {
+		namespaceGVR := schema.GroupVersionResource{
+			Group:    "",
+			Version:  "v1",
+			Resource: "namespaces",
+		}
+
+		_, err := client.
+			Resource(namespaceGVR).
+			Get(ctx, namespace, metav1.GetOptions{})
+
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf(
+				"namespace %q does not exist: %w", namespace, err,
+			)
+		}
+
+		if apierrors.IsForbidden(err) {
+			fmt.Fprintf(
+				stderr,
+				"Warning: cannot verify namespace %q: %v\n",
+				namespace, err,
+			)
+		} else if err != nil {
+			return nil, fmt.Errorf(
+				"cannot verify namespace %q: %w", namespace, err,
+			)
+		}
 	}
 
 	// Apply workload name filter
