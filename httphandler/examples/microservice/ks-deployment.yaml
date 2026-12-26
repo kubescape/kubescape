@@ -40,6 +40,54 @@ subjects:
   name: kubescape-discovery
   namespace: kubescape
 ---
+# Lets the server create TokenReviews and SubjectAccessReviews to authenticate API callers
+kind: ClusterRoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: kubescape-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: kubescape-discovery
+  namespace: kubescape
+---
+# ------------------- API client Service Account & Role ------------------- #
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubescape-client
+  namespace: kubescape
+---
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: kubescape-client
+  namespace: kubescape
+rules:
+- apiGroups: ["kubescape.io"]
+  resources: ["scans"]
+  verbs: ["create", "get", "delete"]
+- apiGroups: ["kubescape.io"]
+  resources: ["scanresults"]
+  verbs: ["get", "delete"]
+---
+kind: RoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: kubescape-client
+  namespace: kubescape
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kubescape-client
+subjects:
+- kind: ServiceAccount
+  name: kubescape-client
+  namespace: kubescape
+---
 apiVersion: v1
 kind: Service
 metadata:
@@ -51,7 +99,7 @@ spec:
   type: NodePort
   ports:
     - port: 8080
-      name: http
+      name: https
       targetPort: 8080
       protocol: TCP
   selector:
@@ -77,23 +125,41 @@ spec:
       # Allow 25s for shutdown, 5s for telemetry, and a scheduling margin.
       terminationGracePeriodSeconds: 35
       serviceAccountName: kubescape-discovery
+      volumes:
+      - name: tls # create the secret before applying, see README.md
+        secret:
+          secretName: kubescape-tls
       containers:
       - name: kubescape
+        volumeMounts:
+        - name: tls
+          mountPath: /etc/tls
+          readOnly: true
         livenessProbe:
           httpGet:
             path: /livez
             port: 8080
+            scheme: HTTPS
           initialDelaySeconds: 3
           periodSeconds: 3
         readinessProbe:
           httpGet:
             path: /readyz
             port: 8080
+            scheme: HTTPS
           initialDelaySeconds: 3
           periodSeconds: 3
         image: quay.io/kubescape/kubescape:latest
         imagePullPolicy: Always
         env:
+        - name: KS_CERT_FILE # bearer tokens must not cross the network in clear text
+          value: /etc/tls/tls.crt
+        - name: KS_KEY_FILE
+          value: /etc/tls/tls.key
+        - name: POD_NAMESPACE # required for API authentication
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
         - name: KS_DEFAULT_CONFIGMAP_NAMESPACE
           valueFrom:
             fieldRef:
@@ -107,7 +173,7 @@ spec:
           value: "true" 
         ports:
         - containerPort: 8080
-          name: http
+          name: https
           protocol: TCP
         command:
         - ksserver
