@@ -552,14 +552,79 @@ func inlineExceptionFromResource(obj workloadinterface.IMetadata, clusterName st
 // gatherInlineExceptions scans all collected resources and returns exception
 // policies synthesised from their kubescape.io/skip-* annotations.
 func (opap *OPAProcessor) gatherInlineExceptions() []armotypes.PostureExceptionPolicy {
-	var exceptions []armotypes.PostureExceptionPolicy
+	serviceAccounts := map[string]int{}
 	opap.GetCatalog().ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
-		if resource != nil {
-			exceptions = append(exceptions, inlineExceptionFromResource(resource, opap.clusterName)...)
+		if resource != nil && isCoreServiceAccount(resource) {
+			serviceAccounts[serviceAccountIdentity(resource)]++
 		}
 		return true
 	})
+
+	var exceptions []armotypes.PostureExceptionPolicy
+	opap.GetCatalog().ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
+		if resource == nil {
+			return true
+		}
+		policies := inlineExceptionFromResource(resource, opap.clusterName)
+		if len(policies) > 0 && isCoreServiceAccount(resource) {
+			policies = withSubjectScope(policies, resource, serviceAccounts[serviceAccountIdentity(resource)])
+		}
+		exceptions = append(exceptions, policies...)
+		return true
+	})
 	return exceptions
+}
+
+func isCoreServiceAccount(obj workloadinterface.IMetadata) bool {
+	return obj.GetKind() == "ServiceAccount" && obj.GetApiVersion() == "v1"
+}
+
+func serviceAccountIdentity(obj workloadinterface.IMetadata) string {
+	return obj.GetNamespace() + "/" + obj.GetName()
+}
+
+// withSubjectScope lets the exception of an annotated ServiceAccount cover the
+// RBAC findings reported against it.
+//
+// The RBAC controls report a ServiceAccount subject under a composite ID made
+// from the binding and the role, not the ServiceAccount's own ID, so the
+// resourceID pin of the exception never matches those findings. The subject
+// carries only a kind, a name, a namespace and an API group, and no source
+// file, so it can be matched by identity only. That is safe when exactly one
+// scanned ServiceAccount has that identity: the annotation cannot be mistaken
+// for one on another file, so that identity selects the annotated object itself
+// as well as its subject findings, and the findings on any other object stay
+// pinned to their own resource. When the same ServiceAccount is declared more than once
+// (alternative configurations scanned together), or when it has no name or
+// namespace to match by, the exception keeps covering only the annotated
+// object itself.
+func withSubjectScope(policies []armotypes.PostureExceptionPolicy, obj workloadinterface.IMetadata, declarations int) []armotypes.PostureExceptionPolicy {
+	if obj.GetName() == "" || obj.GetNamespace() == "" {
+		return policies
+	}
+	if declarations != 1 {
+		logger.L().Warning("a kubescape.io/skip-controls annotation on a ServiceAccount covers only that object, because the same ServiceAccount is declared more than once",
+			helpers.String("namespace", obj.GetNamespace()),
+			helpers.String("name", obj.GetName()))
+		return policies
+	}
+	subject := identifiers.PortalDesignator{
+		DesignatorType: identifiers.DesignatorAttributes,
+		Attributes: map[string]string{
+			"kind":                        "ServiceAccount",
+			"name":                        regexp.QuoteMeta(obj.GetName()),
+			"namespace":                   regexp.QuoteMeta(obj.GetNamespace()),
+			identifiers.AttributeApiGroup: "",
+		},
+	}
+	// The subject designator replaces the resourceID pin instead of joining it:
+	// with a single declaration it identifies the annotated object just as
+	// exactly, and two designators matching the same finding would be counted
+	// twice by the exception audit.
+	for i := range policies {
+		policies[i].Resources = []identifiers.PortalDesignator{subject}
+	}
+	return policies
 }
 
 // matchingControlExceptions returns the exception policies that explicitly target
