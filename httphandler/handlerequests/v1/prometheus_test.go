@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/core"
@@ -910,4 +912,146 @@ func TestMetrics_PanicReturnsJSON(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
 	assert.Equal(t, utilsapisv1.ErrorScanResponseType, decodeScanResponse(t, w).Type)
+}
+
+// TestMetrics_AllKeywordReservedWithCachedAllFramework pins the chosen
+// compatibility contract for #7481: "all" (any case) is reserved as the
+// scan-all keyword even when a cached all.json exists in DefaultLocalStore,
+// an explicit frameworks=all scrape logs a migration warning pointing at that
+// cached file, an omitted frameworks parameter stays quiet, and renaming the
+// custom framework restores literal-only selection and cache initialization.
+func TestMetrics_AllKeywordReservedWithCachedAllFramework(t *testing.T) {
+	captureLogs := func(t *testing.T, fn func()) string {
+		t.Helper()
+		rPipe, wPipe, err := os.Pipe()
+		require.NoError(t, err)
+		oldWriter := logger.L().GetWriter()
+		logger.L().SetWriter(wPipe)
+		defer func() {
+			logger.L().SetWriter(oldWriter)
+		}()
+
+		fn()
+
+		require.NoError(t, wPipe.Close())
+		out, err := io.ReadAll(rPipe)
+		require.NoError(t, err)
+		require.NoError(t, rPipe.Close())
+		return string(out)
+	}
+
+	writeCachedFramework := func(t *testing.T, dir, filename, name string) string {
+		t.Helper()
+		p := filepath.Join(dir, filename)
+		body := fmt.Sprintf(`{"name":%q,"controls":[{"controlID":"C-0001","name":"demo"}]}`, name)
+		require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
+		return p
+	}
+
+	runMetricsScrape := func(t *testing.T, target string) (*cautils.ScanInfo, []cautils.PolicyIdentifier, string) {
+		t.Helper()
+		withTempOutputDirs(t)
+
+		defer func(o scanner) { scanImpl = o }(scanImpl)
+		type captured struct {
+			scanInfo *cautils.ScanInfo
+			ids      []cautils.PolicyIdentifier
+		}
+		gotCh := make(chan captured, 1)
+		scanImpl = func(_ context.Context, scanInfo *cautils.ScanInfo, ids []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+			gotCh <- captured{scanInfo: scanInfo, ids: ids}
+			resolved, _ := printer.ResolveOutputFile(printer.PrometheusFormat, scanInfo.Output, "")
+			require.NoError(t, os.WriteFile(resolved, []byte("# metrics\n"), 0o600))
+			return nil, nil
+		}
+
+		h := NewHTTPHandler(false)
+
+		var w *httptest.ResponseRecorder
+		logs := captureLogs(t, func() {
+			w = httptest.NewRecorder()
+			h.Metrics(w, httptest.NewRequest(http.MethodGet, target, nil))
+			require.NoError(t, h.Shutdown(context.Background(), time.Second))
+		})
+		require.Equal(t, http.StatusOK, w.Result().StatusCode)
+
+		select {
+		case got := <-gotCh:
+			return got.scanInfo, got.ids, logs
+		case <-time.After(5 * time.Second):
+			t.Fatal("scan was not invoked")
+			return nil, nil, ""
+		}
+	}
+
+	t.Run("explicit frameworks=all with cached all.json keeps ScanAll and emits migration warning", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		oldStore := getter.DefaultLocalStore
+		getter.DefaultLocalStore = cacheDir
+		t.Cleanup(func() { getter.DefaultLocalStore = oldStore })
+
+		allPath := writeCachedFramework(t, cacheDir, "all.json", "all")
+		nsaPath := writeCachedFramework(t, cacheDir, "nsa.json", "NSA")
+
+		scanInfo, ids, logs := runMetricsScrape(t, "/v1/metrics?frameworks=all")
+		assert.True(t, scanInfo.ScanAll, "all remains reserved as the scan-all keyword")
+		assert.Empty(t, ids, "all must not be forwarded as a literal framework identifier")
+		assert.Contains(t, logs, `frameworks="all" is reserved as the scan-all keyword`)
+		assert.Contains(t, logs, allPath)
+
+		// Cache initialization loads all cached frameworks from DefaultLocalStore.
+		require.NoError(t, scanInfo.Init(context.Background(), ids))
+		assert.ElementsMatch(t, []string{allPath, nsaPath}, scanInfo.UseFrom)
+	})
+
+	t.Run("explicit frameworks=ALL without cached all.json stays quiet", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		oldStore := getter.DefaultLocalStore
+		getter.DefaultLocalStore = cacheDir
+		t.Cleanup(func() { getter.DefaultLocalStore = oldStore })
+
+		writeCachedFramework(t, cacheDir, "nsa.json", "NSA")
+
+		scanInfo, ids, logs := runMetricsScrape(t, "/v1/metrics?frameworks=ALL")
+		assert.True(t, scanInfo.ScanAll)
+		assert.Empty(t, ids)
+		assert.NotContains(t, logs, `frameworks="all" is reserved`)
+	})
+
+	t.Run("omitted frameworks parameter does not warn even when cached all.json exists", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		oldStore := getter.DefaultLocalStore
+		getter.DefaultLocalStore = cacheDir
+		t.Cleanup(func() { getter.DefaultLocalStore = oldStore })
+
+		writeCachedFramework(t, cacheDir, "all.json", "all")
+
+		scanInfo, ids, logs := runMetricsScrape(t, "/v1/metrics")
+		assert.True(t, scanInfo.ScanAll)
+		assert.Empty(t, ids)
+		assert.NotContains(t, logs, `frameworks="all" is reserved`)
+	})
+
+	t.Run("renamed custom framework selects only that framework from cache", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		oldStore := getter.DefaultLocalStore
+		getter.DefaultLocalStore = cacheDir
+		t.Cleanup(func() { getter.DefaultLocalStore = oldStore })
+
+		customPath := writeCachedFramework(t, cacheDir, "custom-all.json", "custom-all")
+		nsaPath := writeCachedFramework(t, cacheDir, "nsa.json", "NSA")
+
+		scanInfo, ids, logs := runMetricsScrape(t, "/v1/metrics?frameworks=custom-all")
+		assert.False(t, scanInfo.ScanAll, "a non-reserved custom framework must select only itself")
+		require.Len(t, ids, 1)
+		assert.Equal(t, "custom-all", ids[0].Identifier)
+		assert.NotContains(t, logs, `frameworks="all" is reserved`)
+
+		require.NoError(t, scanInfo.Init(context.Background(), ids))
+		assert.ElementsMatch(t, []string{customPath, nsaPath}, scanInfo.UseFrom)
+		fw, err := getter.NewLoadPolicy(scanInfo.UseFrom).GetFramework("custom-all")
+		require.NoError(t, err)
+		require.NotNil(t, fw)
+		assert.Equal(t, "custom-all", fw.Name)
+	})
 }

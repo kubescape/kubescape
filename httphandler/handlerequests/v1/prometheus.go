@@ -24,8 +24,9 @@ import (
 type MetricsQueryParams struct {
 	// Frameworks is a comma-separated list of frameworks to scan
 	// Example: "nsa,mitre,cis-v1.10.0"
-	// If not provided, or if one of the names is "all" (any case), all available frameworks will be scanned
-	// The other names are still looked up, so an unknown name fails the scrape even when "all" is present
+	// If not provided, or if one of the names is "all" (any case), all available frameworks will be scanned.
+	// "all" is reserved as the scan-all keyword across the CLI, POST /v1/scan, and GET /v1/metrics and cannot select a literal custom framework named "all".
+	// The other names are still looked up, so an unknown name fails the scrape even when "all" is present.
 	Frameworks string `schema:"frameworks" json:"frameworks"`
 
 	// SkipPersistence is deprecated and ignored: a metrics scrape is always
@@ -67,6 +68,7 @@ func (handler *HTTPHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	resultsFile := filepath.Join(OutputDir, scanID)
+	warnIfCachedAllFramework(r.Context(), metricsQueryParams.Frameworks)
 	scanInfo, policyIdentifiers := getPrometheusDefaultScanCommand(scanID, resultsFile, metricsQueryParams.Frameworks)
 
 	scanCtx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
@@ -178,14 +180,37 @@ func getPrometheusDefaultScanCommand(scanID, resultsFile, frameworksParam string
 	// Scan the frameworks requested via the query parameter (comma-separated
 	// list). Without any, scan all available frameworks (including CIS); the
 	// scan process sets their identifiers when ScanAll is true. As for
-	// POST /v1/scan with targetType "framework", the "all" keyword also selects
-	// all frameworks and is not looked up as a framework name, and the other
-	// names are still scanned.
+	// POST /v1/scan with targetType "framework" and the CLI, "all" (any case)
+	// is reserved as the scan-all keyword and is never looked up as a literal
+	// framework name, while other names in the list are still scanned.
 	frameworks := splitAndTrim(frameworksParam, ",")
 	scanInfo.ScanAll = len(frameworks) == 0 || slices.ContainsFunc(frameworks, getter.IsAllFrameworks)
 	policyIdentifiers := cautils.BuildPolicyIdentifiers(slices.DeleteFunc(frameworks, getter.IsAllFrameworks), utilsapisv1.KindFramework)
 
 	return scanInfo, policyIdentifiers
+}
+
+// warnIfCachedAllFramework logs a migration warning when a scrape explicitly
+// sends the reserved "all" keyword while a cached "all.json" file is present in
+// the local policy store. "all" is reserved across the CLI, POST /v1/scan, and
+// GET /v1/metrics as the scan-all keyword and does not select a literal custom
+// framework named "all".
+func warnIfCachedAllFramework(ctx context.Context, frameworksParam string) {
+	if !slices.ContainsFunc(splitAndTrim(frameworksParam, ","), getter.IsAllFrameworks) {
+		return
+	}
+	cachePath, err := getter.PolicyCachePath("all")
+	if err != nil {
+		return
+	}
+	info, err := os.Stat(cachePath)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	logger.L().Ctx(ctx).Warning(
+		`frameworks="all" is reserved as the scan-all keyword and does not select a literal framework named "all"; rename the cached framework and update the frameworks query parameter`,
+		helpers.String("path", cachePath),
+	)
 }
 
 // splitAndTrim splits a string by delimiter and trims whitespace from each element
