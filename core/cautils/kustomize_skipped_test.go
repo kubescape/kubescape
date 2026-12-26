@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -216,6 +217,32 @@ func TestLoadResourcesFromKustomizeDirectories_ExplicitInputStillFails(t *testin
 	result, err := LoadResourcesFromKustomizeDirectories(context.Background(), dir)
 	require.Error(t, err)
 	assert.Empty(t, result.Skipped)
+}
+
+func TestLoadResourcesFromKustomizeDirectories_KeepsRefusalFromOtherLoaderContext(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra rights on Windows")
+	}
+	root := t.TempDir()
+	workspace := filepath.Join(root, "ws")
+	sharedDir := filepath.Join(workspace, "a")
+	canonical := filepath.Join(sharedDir, "b", "c", "d")
+	// Loaded from the canonical directory, ../../outside stays inside the
+	// workspace. Loaded through the lexical parent, it escapes the workspace.
+	writeKustomizeFixture(t, canonical, "kustomization.yaml", "resources:\n- ../../outside\n")
+	runOutside := filepath.Join(sharedDir, "b", "outside")
+	writeKustomizeFixture(t, runOutside, "kustomization.yaml", "resources:\n- deployment.yaml\n")
+	writeKustomizeFixture(t, runOutside, "deployment.yaml", kustomizeSkipDeployment)
+	writeKustomizeFixture(t, filepath.Join(root, "outside"), "deployment.yaml", kustomizeSkipDeployment)
+	require.NoError(t, os.Symlink(filepath.Join("b", "c", "d", "kustomization.yaml"), filepath.Join(sharedDir, "kustomization.yaml")))
+
+	result, err := LoadResourcesFromKustomizeDirectoriesFiltered(context.Background(), workspace, nil, workspace)
+	require.NoError(t, err)
+
+	require.Len(t, result.Skipped, 1, "the refused loader context must stay reported")
+	assert.Equal(t, sharedDir, result.Skipped[0].Path)
+	assert.Equal(t, kustomizeOutsideWorkspaceReason, result.Skipped[0].Reason)
+	assert.NotEmpty(t, result.SourceToWorkloads[canonical])
 }
 
 func TestLoadResourcesFromKustomizeDirectoriesFiltered_ReportsNestedOutsideWorkspace(t *testing.T) {

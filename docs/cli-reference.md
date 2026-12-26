@@ -878,16 +878,42 @@ For multi-repository scans, refresh keys for Azure DevOps default and
 branch URLs and explicit commit URLs. These now include the Azure project
 or the requested commit SHA.
 
-The location-based `kubescapeFindingFingerprint` still requires an exact
-field location. If Git expanded a short Windows path or resolved a symlink
-in the checkout path, older reports could include a location key for a
-file-level fallback. Those findings now carry only the logical key. Use
-that key for correlation and refresh the baseline for affected checkouts.
-
 SARIF can only distinguish findings that reach the report. If two inputs
 produce the same catalog ID (for example, the same manifest in two Azure
 projects with matching repository and branch names), scan them separately
 to retain both findings.
+
+#### Migrating location-only consumers
+
+When Git resolves a symlink in the temporary checkout path or expands a
+short Windows path, reports from before [#7475](https://github.com/kubescape/kubescape/pull/7475)
+could include `kubescapeFindingFingerprint` for a file-level fallback.
+The same finding now carries only `kubescapeLogicalFindingFingerprint`.
+The reported line (often line 1) is a display fallback. Reusing the old
+key or deriving one from that line would imply an exact field match.
+
+To audit a Git manifest report, list the findings a location-only index
+would miss. The last column is empty when no logical key is available.
+
+```sh
+jq -r '
+  .runs[].results[]?
+  | select(.partialFingerprints.kubescapeFindingFingerprint == null)
+  | [.ruleId, .locations[0].physicalLocation.artifactLocation.uri,
+     .partialFingerprints.kubescapeLogicalFindingFingerprint]
+  | @tsv
+' scan.sarif
+```
+
+- **If you can change the consumer**, index logical keys separately from
+  location keys. Rescan the same revision with the same Git URL, ref and
+  policies to seed a logical baseline. Review unmatched findings before
+  carrying over suppressions. An old location key alone cannot be converted
+  to a logical key.
+- **If the consumer requires a location key**, keep the original SARIF and
+  review unindexed results separately. A baseline refresh alone cannot
+  supply a missing key. Keep previously tracked findings open for review
+  when their location key disappears. Its absence does not prove a fix.
 
 ### PolicyReport namespaces
 

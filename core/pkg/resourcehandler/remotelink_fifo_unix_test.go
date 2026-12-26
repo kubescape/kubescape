@@ -78,9 +78,13 @@ func TestChartFileOutsideClonedRepositoryIsNotOpened(t *testing.T) {
 					return
 				}
 				require.NoError(t, got.err)
-				require.Len(t, got.skipped, 1)
-				assert.Equal(t, filepath.Join(cautils.GetClonedPath(tt.link), "chart", "templates", "pod.yaml"), got.skipped[0].Path)
-				assert.Contains(t, got.skipped[0].Reason, "its chart was not rendered")
+				require.Len(t, got.skipped, 2)
+				reasons := map[string]string{}
+				for _, skipped := range got.skipped {
+					reasons[skipped.Path] = skipped.Reason
+				}
+				assert.Contains(t, reasons[filepath.Join(cautils.GetClonedPath(tt.link), "chart")], "outside workspace root")
+				assert.Contains(t, reasons[filepath.Join(cautils.GetClonedPath(tt.link), "chart", "templates", "pod.yaml")], "its chart was not rendered")
 			case <-time.After(5 * time.Second):
 				t.Fatal("the scan opened the Chart.yaml that leads out of the clone")
 			}

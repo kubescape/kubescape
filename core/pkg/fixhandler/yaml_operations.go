@@ -139,7 +139,8 @@ func splitYAMLPipeline(s string) ([]string, error) {
 }
 
 func parseYAMLPath(path string) ([]yamlPathPart, error) {
-	if !safeFixPath.MatchString(path) {
+	path, ok := normalizeFixPath(path)
+	if !ok {
 		return nil, fmt.Errorf("unsupported YAML fix path")
 	}
 	var parts []yamlPathPart

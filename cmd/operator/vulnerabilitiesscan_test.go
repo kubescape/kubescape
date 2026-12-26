@@ -203,3 +203,109 @@ func TestOperatorScanVulnerabilitiesCmd_RejectsUnexpectedArgs(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `unknown command "unexpected-arg" for "scan vulnerabilities"`)
 }
+
+// TestOperatorScanVulnerabilitiesCmd_NamespaceValidation verifies that explicitly passing empty,
+// whitespace-only, or comma-only --include-namespaces values fails before newOperatorAdapter is called,
+// while omitting the flag keeps the default cluster-wide scan behavior.
+func TestOperatorScanVulnerabilitiesCmd_NamespaceValidation(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		errContains string
+	}{
+		{
+			name:        "whitespace-only include-namespaces",
+			args:        []string{"vulnerabilities", "--include-namespaces", " "},
+			errContains: `--include-namespaces value " " contains no valid namespace names`,
+		},
+		{
+			name:        "empty include-namespaces",
+			args:        []string{"vulnerabilities", "--include-namespaces", ""},
+			errContains: `--include-namespaces value "" contains no valid namespace names`,
+		},
+		{
+			name:        "empty include-namespaces with equals syntax",
+			args:        []string{"vulnerabilities", "--include-namespaces="},
+			errContains: `--include-namespaces value "" contains no valid namespace names`,
+		},
+		{
+			name:        "comma-only include-namespaces",
+			args:        []string{"vulnerabilities", "--include-namespaces", " , "},
+			errContains: `--include-namespaces value " , " contains no valid namespace names`,
+		},
+		{
+			name:        "bare comma include-namespaces",
+			args:        []string{"vulnerabilities", "--include-namespaces", ","},
+			errContains: `--include-namespaces value "," contains no valid namespace names`,
+		},
+		{
+			name:        "repeated empty include-namespaces",
+			args:        []string{"vulnerabilities", "--include-namespaces", "", "--include-namespaces", " "},
+			errContains: `--include-namespaces value " " contains no valid namespace names`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adapterCalled := false
+			prevAdapter := newOperatorAdapter
+			newOperatorAdapter = func(_ cautils.OperatorScanInfo, _ string, _ ...context.Context) (*core.OperatorAdapter, error) {
+				adapterCalled = true
+				return nil, errors.New("should not be called")
+			}
+			t.Cleanup(func() { newOperatorAdapter = prevAdapter })
+
+			cmd := getOperatorScanCmd(&mocks.MockIKubescape{}, &cautils.OperatorInfo{})
+			cmd.SetArgs(tt.args)
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errContains)
+			assert.False(t, adapterCalled, "newOperatorAdapter must not be called when namespace validation fails")
+		})
+	}
+
+	t.Run("omitted include-namespaces proceeds to operator adapter", func(t *testing.T) {
+		previousContext := k8sinterface.GetContextName()
+		k8sinterface.SetClusterContextName("test-cluster")
+		t.Cleanup(func() { k8sinterface.SetClusterContextName(previousContext) })
+
+		op := newFakeOperator(t, "")
+		op.install(t)
+
+		cmd := getOperatorScanCmd(&mocks.MockIKubescape{}, &cautils.OperatorInfo{})
+		cmd.SetArgs([]string{"vulnerabilities"})
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+
+		require.NoError(t, cmd.Execute())
+		cmds := op.commands(t)
+		require.Len(t, cmds, 1)
+		assert.Equal(t, apis.TypeScanImages, cmds[0].CommandName)
+		assert.Equal(t, "wlid://cluster-test-cluster/namespace-", cmds[0].WildWlid)
+	})
+
+	t.Run("mixed valid and empty include-namespaces keeps valid namespaces", func(t *testing.T) {
+		previousContext := k8sinterface.GetContextName()
+		k8sinterface.SetClusterContextName("test-cluster")
+		t.Cleanup(func() { k8sinterface.SetClusterContextName(previousContext) })
+
+		op := newFakeOperator(t, "")
+		op.install(t)
+
+		cmd := getOperatorScanCmd(&mocks.MockIKubescape{}, &cautils.OperatorInfo{})
+		cmd.SetArgs([]string{"vulnerabilities", "--include-namespaces", "dev, ,staging"})
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+
+		require.NoError(t, cmd.Execute())
+		cmds := op.commands(t)
+		require.Len(t, cmds, 2)
+		assert.Equal(t, apis.TypeScanImages, cmds[0].CommandName)
+		assert.Equal(t, "wlid://cluster-test-cluster/namespace-dev", cmds[0].WildWlid)
+		assert.Equal(t, apis.TypeScanImages, cmds[1].CommandName)
+		assert.Equal(t, "wlid://cluster-test-cluster/namespace-staging", cmds[1].WildWlid)
+	})
+}
