@@ -910,3 +910,81 @@ resource "kubernetes_config_map_v1" "config" {
   "port": 8080
 `}, config["data"])
 }
+
+// A checksum of the configuration in the Pod template restarts the Pods when
+// the configuration changes, and sensitive keeps a value out of Terraform's
+// output. Neither may keep the workload out of the scan.
+func TestGetWorkloads_HashAndSensitiveFunctions(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFiles(t, dir, map[string]string{
+		"main.tf": `
+variable "token" {
+  default   = "s3cr3t"
+  sensitive = true
+}
+
+locals {
+  config = { color = "blue" }
+}
+
+resource "kubernetes_deployment_v1" "web" {
+  metadata {
+    name = "web"
+  }
+  spec {
+    template {
+      metadata {
+        annotations = { "checksum/config" = sha256(jsonencode(local.config)) }
+      }
+      spec {
+        container {
+          name  = "web"
+          image = "nginx"
+          env {
+            name  = "TOKEN"
+            value = sensitive(var.token)
+          }
+          security_context {
+            privileged = true
+          }
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_manifest" "job" {
+  manifest = {
+    apiVersion = "batch/v1"
+    kind       = "Job"
+    metadata   = { name = "job-${substr(md5(jsonencode(local.config)), 0, 8)}" }
+    spec = {
+      template = {
+        spec = { containers = [{ name = "job", image = nonsensitive("busybox") }] }
+      }
+    }
+  }
+}
+`,
+	})
+
+	workloads, errs := NewTerraformDirectory(dir).GetWorkloads(dir)
+	require.Empty(t, errs)
+	wls := workloads[filepath.Join(dir, "main.tf")]
+	require.Len(t, wls, 2)
+	names := map[string]map[string]interface{}{}
+	for _, wl := range wls {
+		names[wl.GetName()] = wl.GetObject()["spec"].(map[string]interface{})["template"].(map[string]interface{})
+	}
+	require.Contains(t, names, "web")
+	require.Contains(t, names, "job-27a23927")
+
+	web := names["web"]
+	assert.Equal(t, map[string]interface{}{
+		"checksum/config": "f234cb93c08ad64e15e04f6bfce153d704a2da911fb50a45fd45c81064b62617",
+	}, web["metadata"].(map[string]interface{})["annotations"])
+	container := terraformFirstContainer(t, web)
+	assert.Equal(t, []interface{}{map[string]interface{}{"name": "TOKEN", "value": "s3cr3t"}}, container["env"])
+	assert.Equal(t, map[string]interface{}{"privileged": true}, container["securityContext"])
+	assert.Equal(t, "busybox", terraformFirstContainer(t, names["job-27a23927"])["image"])
+}

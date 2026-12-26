@@ -2,6 +2,7 @@ package cautils
 
 import (
 	"fmt"
+	"hash"
 	"strings"
 
 	ctyyaml "github.com/zclconf/go-cty-yaml"
@@ -177,6 +178,38 @@ var listIndexFunc = function.New(&function.Spec{
 			}
 		}
 		return cty.NilVal, fmt.Errorf("item not found")
+	},
+})
+
+// stringHashFunc implements Terraform's hash functions of a string, such as
+// sha256 and base64sha256.
+func stringHashFunc(newHash func() hash.Hash, encode func([]byte) string) function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "str", Type: cty.String}},
+		Type:   function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			h := newHash()
+			h.Write([]byte(args[0].AsString()))
+			return cty.StringVal(encode(h.Sum(nil))), nil
+		},
+	})
+}
+
+// unchangedFunc implements sensitive and nonsensitive. They only control
+// whether Terraform shows a value in its output, not the value it deploys.
+var unchangedFunc = function.New(&function.Spec{
+	Params: []function.Parameter{{
+		Name:             "value",
+		Type:             cty.DynamicPseudoType,
+		AllowNull:        true,
+		AllowUnknown:     true,
+		AllowDynamicType: true,
+	}},
+	Type: func(args []cty.Value) (cty.Type, error) {
+		return args[0].Type(), nil
+	},
+	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+		return args[0], nil
 	},
 })
 
