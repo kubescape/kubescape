@@ -34,6 +34,25 @@ func TestNewCtxDistributionClient_RejectsFIFOCACert(t *testing.T) {
 	assert.Contains(t, err.Error(), "CA certificate path is not a regular file")
 }
 
+// Opening a FIFO that nobody writes to blocks, so the load must not try it.
+func TestNewVulnerabilityDB_UpdateRejectsFIFOCustomCA(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "ca.fifo")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	installCfg, _ := cachedVulnerabilityDB(t)
+	loaded := make(chan error, 1)
+	go func() {
+		_, _, err := NewVulnerabilityDB(distribution.Config{LatestURL: "http://127.0.0.1:9/latest.json", CACert: fifo}, installCfg, true)
+		loaded <- err
+	}()
+
+	select {
+	case err := <-loaded:
+		require.ErrorContains(t, err, "CA certificate path is not a regular file")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the load blocked on a FIFO")
+	}
+}
+
 func TestBuildDBHTTPClient_PreservesKernelSymlinkDotDotResolution(t *testing.T) {
 	base := t.TempDir()
 	mountedChild := filepath.Join(base, "mounted", "child")
