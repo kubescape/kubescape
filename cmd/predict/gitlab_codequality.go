@@ -95,15 +95,22 @@ type violationGroup struct {
 //
 // When several distinct offending values share one ambiguous identity (for
 // example two Pod/app documents with the same named port http and hostPorts 80
-// and 443), the sorted details are assigned deterministic, value-keyed
-// fingerprints: the first (anchor) detail keeps the value-independent
-// fingerprint, and every other distinct detail gets a fingerprint derived from
-// both the identity and that detail. This preserves the anchor finding's
-// identity when a sibling is removed, while making a simultaneously removed or
-// added distinct detail visible as a resolved or new finding. The sorted order
-// is independent of document order, line numbers, and unrelated changes; a
-// size/count-based discriminator would rotate the survivor's fingerprint when
-// a sibling is removed and miss a simultaneous removal/addition.
+// and 443), the sorted details are assigned deterministic fingerprints: the
+// first (anchor) detail keeps the value-independent fingerprint, and every
+// other distinct detail gets a fingerprint derived from both the identity and
+// that detail. This keeps a single finding's fingerprint stable when its value
+// changes and makes an added distinct detail visible as a new finding.
+//
+// Because every detail in an ambiguous group has the same value-independent
+// identity, the anchor is necessarily chosen from the current detail set:
+// removing the anchor detail transfers the anchor fingerprint to the surviving
+// detail, and adding an earlier-sorting detail moves the anchor to that new
+// detail. Removing a non-anchor detail or replacing it keeps the anchor's
+// identity intact. No deterministic, stateless fingerprint can avoid that
+// transfer while also excluding line numbers, @hostPort, occurrence indices and
+// detail counts and keeping single-value edits stable; the trade-off is
+// documented and verified by
+// TestPSSCodeQualityFingerprint_AnchorTransferOnAmbiguousSiblingChanges.
 //
 // Manifest line numbers are deliberately excluded from fingerprints so that
 // inserting, removing, or reordering documents does not rotate surviving
