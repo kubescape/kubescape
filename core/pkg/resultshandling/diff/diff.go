@@ -243,16 +243,30 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 		return cs
 	}
 
-	baseToHead := matchLocalManifestIDs(base, head)
+	baseToHead, ambiguous := matchLocalManifestIDs(base, head)
 	headToBase := make(map[string]string, len(baseToHead))
 	for baseID, headID := range baseToHead {
 		headToBase[headID] = baseID
 	}
-	for baseKey, control := range baseMap {
-		if headID, ok := baseToHead[baseKey.resourceID]; ok {
-			delete(baseMap, baseKey)
-			baseMap[key{resourceID: headID, controlID: baseKey.controlID}] = control
+	// A new local file can take an Azure workload's old ID. Rebuild
+	// the index so neither that file nor a moved workload overwrites a
+	// control, including when comparing the same scans in reverse.
+	if len(baseToHead) > 0 || len(base.AzureManifestIDs) > 0 || len(head.AzureManifestIDs) > 0 {
+		reassigned := azureSourceChanges(base, head)
+		aligned := make(map[key]controlEntry, len(baseMap))
+		for k, control := range baseMap {
+			id := k.resourceID
+			if target := baseToHead[id]; target != "" {
+				k.resourceID = target
+			} else if headToBase[id] != "" || reassigned[id] || differentAzureManifests(base, head, id, id) {
+				if control.Status.InnerStatus == string(apis.StatusFailed) {
+					classifyBaseFailure(cs, head, k, control, controlEntry{}, false, statusAbsent, baseSeverity, granularity)
+				}
+				continue
+			}
+			aligned[k] = control
 		}
+		baseMap = aligned
 	}
 
 	keys := unionKeys(baseMap, headMap)
@@ -266,9 +280,22 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 		baseStatus := statusOf(baseControl, inBase)
 		headStatus := statusOf(headControl, inHead)
 
+		// A path hash can change when a formerly merged resource splits
+		// into project-specific IDs. Missing IDs alone cannot prove a change.
+		if ambiguous[controlKey.resourceID] {
+			const reason = "multiple resources share a legacy Azure manifest ID"
+			if baseStatus == string(apis.StatusFailed) {
+				appendFindings(&cs.Incomparable, findingsForControl(baseKey, baseControl, baseSeverity[controlKey.controlID], granularity), baseStatus, headStatus, reason)
+			}
+			if headStatus == string(apis.StatusFailed) {
+				appendFindings(&cs.Incomparable, findingsForControl(controlKey, headControl, headSeverity[controlKey.controlID], granularity), baseStatus, headStatus, reason)
+			}
+			continue
+		}
+
 		switch {
 		case baseStatus == string(apis.StatusFailed) && headStatus == string(apis.StatusFailed):
-			compareFailedPair(cs, base, head, baseKey, controlKey, baseControl, headControl, baseSeverity, headSeverity, granularity, baseToHead)
+			compareFailedPair(cs, base, head, baseKey, controlKey, baseControl, headControl, baseSeverity, headSeverity, granularity, baseToHead, ambiguous)
 		case headStatus == string(apis.StatusFailed):
 			classifyHeadFailure(cs, base, controlKey, baseControl, headControl, inBase, baseStatus, headSeverity, granularity)
 		case baseStatus == string(apis.StatusFailed):
@@ -281,51 +308,226 @@ func compareReports(base, head *scanReport, granularity Granularity) *ChangeSet 
 	return cs
 }
 
-// matchLocalManifestIDs pairs shifted IDs only when both reports identify one
-// resource in the same file. Exact IDs take precedence over these matches.
-func matchLocalManifestIDs(base, head *scanReport) map[string]string {
-	if len(base.Resources) == 0 || len(head.Resources) == 0 {
-		return nil
-	}
-	headManifestIDs := localManifestIDs(head)
-	if len(headManifestIDs) == 0 {
-		return nil
-	}
+// matchLocalManifestIDs reconciles recorded Azure ID transitions and unique
+// local manifest document shifts. A unique project match takes precedence
+// when the same ID has been reassigned to another file.
+func matchLocalManifestIDs(base, head *scanReport) (map[string]string, map[string]bool) {
 	matches := make(map[string]string)
-	for identity, baseID := range localManifestIDs(base) {
-		headID := headManifestIDs[identity]
-		if baseID != "" && headID != "" && baseID != headID {
-			matches[baseID] = headID
-		}
-	}
-	if len(matches) == 0 {
-		return nil
-	}
-
-	originalIDs := func(report *scanReport) map[string]int {
-		ids := make(map[string]int, len(report.Resources))
-		for _, resource := range report.Resources {
-			ids[resource.ResourceID]++
-		}
-		for _, result := range report.Results {
-			if ids[result.ResourceID] == 0 {
-				ids[result.ResourceID] = 1
+	ambiguous := make(map[string]bool)
+	var leftIDs, rightIDs map[string]string
+	if len(base.AzureManifestIDs) > 0 && len(head.AzureManifestIDs) > 0 {
+		leftIDs, rightIDs = uniqueAzureIDs(base), uniqueAzureIDs(head)
+		for stable, b := range leftIDs {
+			if h := rightIDs[stable]; b != "" && h != "" && b != h {
+				matches[b] = h
 			}
 		}
-		return ids
 	}
-
-	baseIDs, headIDs := originalIDs(base), originalIDs(head)
-	for baseID, headID := range matches {
-		if baseIDs[baseID] > 1 || headIDs[headID] > 1 || baseIDs[headID] != 0 || headIDs[baseID] != 0 {
-			delete(matches, baseID)
+	// Ref-qualified identities disambiguate concurrent refs while preserving
+	// repository-level matching when there is only one candidate on each side.
+	if len(base.AzureRefManifestIDs) > 0 && len(head.AzureRefManifestIDs) > 0 {
+		refReport := func(report *scanReport) *scanReport {
+			return &scanReport{AzureManifestIDs: report.AzureRefManifestIDs, AzureAmbiguousManifestIDs: refAmbiguousIDs(report), Resources: report.Resources, Results: report.Results}
+		}
+		baseRef := refReport(base)
+		headRef := refReport(head)
+		headRefs := uniqueAzureIDs(headRef)
+		for ref, b := range uniqueAzureIDs(baseRef) {
+			h := headRefs[ref]
+			stable := base.AzureManifestIDs[b]
+			if b != "" && h != "" && b != h && stable != "" && stable == head.AzureManifestIDs[h] && (leftIDs[stable] == "" || leftIDs[stable] == b) && (rightIDs[stable] == "" || rightIDs[stable] == h) {
+				matches[b] = h
+			}
 		}
 	}
-	return matches
+	claimedHeads := make(map[string]bool, len(matches))
+	for _, headID := range matches {
+		claimedHeads[headID] = true
+	}
+	if len(base.LegacyAzureResourceIDs) > 0 || len(head.LegacyAzureResourceIDs) > 0 {
+		matchAzureAnchorChanges(base, head, matches, claimedHeads, ambiguous)
+	}
+	var baseIDs, headIDs map[string]int
+	baseRefAmbiguous, headRefAmbiguous := make(map[string]bool), make(map[string]bool)
+	for _, id := range refAmbiguousIDs(base) {
+		baseRefAmbiguous[id] = true
+	}
+	for _, id := range refAmbiguousIDs(head) {
+		headRefAmbiguous[id] = true
+	}
+	headManifestIDs := localManifestIDs(head)
+	for identity, left := range localManifestIDs(base) {
+		right := headManifestIDs[identity]
+		if len(left) != 1 || len(right) != 1 || left[0] == right[0] {
+			continue
+		}
+		b, h := left[0], right[0]
+		stable := base.AzureManifestIDs[b]
+		baseRef, headRef := base.AzureRefManifestIDs[b], head.AzureRefManifestIDs[h]
+		concurrentRefs := stable != "" && stable == head.AzureManifestIDs[h] && baseRef != "" && headRef != "" && baseRef != headRef && (leftIDs[stable] == "" || rightIDs[stable] == "")
+		if differentAzureManifests(base, head, b, h) || ambiguous[b] || ambiguous[h] || baseRefAmbiguous[b] || headRefAmbiguous[h] || concurrentRefs || matches[b] != "" || claimedHeads[h] {
+			continue
+		}
+		if baseIDs == nil {
+			baseIDs, headIDs = originalManifestIDCounts(base), originalManifestIDCounts(head)
+		}
+		// Older reports lack stable IDs. An aliased file can still be
+		// identified after a local file takes its old qualified path.
+		displaced := identity[2] != "" && base.LegacyAzureResourceIDs[b] != "" && head.LegacyAzureResourceIDs[h] != "" &&
+			head.LegacyAzureResourceIDs[b] == "" && base.LegacyAzureResourceIDs[h] == ""
+		if baseIDs[b] == 1 && headIDs[h] == 1 && (headIDs[b] == 0 && baseIDs[h] == 0 || displaced) {
+			matches[b] = h
+		}
+	}
+	return matches, ambiguous
 }
 
-func localManifestIDs(report *scanReport) map[[2]string]string {
-	ids := make(map[[2]string]string)
+func refAmbiguousIDs(report *scanReport) []string {
+	if report.AzureAmbiguousRefManifestIDs != nil {
+		return report.AzureAmbiguousRefManifestIDs
+	}
+	// Older filtered reports cannot distinguish duplicate refs from duplicate
+	// documents within one ref.
+	return report.AzureAmbiguousManifestIDs
+}
+
+func differentAzureManifests(base, head *scanReport, b, h string) bool {
+	// An explicit empty object means a file scan with no Azure workloads.
+	// A missing field (nil) is an older or anonymized report.
+	return base.AzureManifestIDs != nil && head.AzureManifestIDs != nil && base.AzureManifestIDs[b] != head.AzureManifestIDs[h]
+}
+
+// An exact ID can pass from a removed Azure workload to a local file.
+// If one report has no Azure metadata, it could also be an older report.
+// Only reject that pairing when the recorded source files differ.
+func azureSourceChanges(base, head *scanReport) map[string]bool {
+	baseHasIDs, headHasIDs := base.AzureManifestIDs != nil, head.AzureManifestIDs != nil
+	if baseHasIDs == headHasIDs {
+		return nil
+	}
+	changed := map[string]bool{}
+	left, right := buildSourcePathMap(base), buildSourcePathMap(head)
+	for id, file := range left {
+		if file != "" && right[id] != "" && file != right[id] && (base.AzureManifestIDs[id] != "" || head.AzureManifestIDs[id] != "") {
+			changed[id] = true
+		}
+	}
+	return changed
+}
+
+// Multiple documents with the same identity in a file cannot be paired
+// by their index-independent ID. Leave them to exact and legacy ID matching.
+func uniqueAzureIDs(report *scanReport) map[string]string {
+	byManifest := make(map[string]string)
+	counts := manifestIDsWithEvidence(report)
+	// Identities without findings still establish that a repository identity
+	// is shared by multiple scanned resources (for example, two refs).
+	for id := range report.AzureManifestIDs {
+		if counts[id] == 0 {
+			counts[id] = 1
+		}
+	}
+	for id, count := range counts {
+		stable := report.AzureManifestIDs[id]
+		if stable == "" {
+			continue
+		}
+		if _, exists := byManifest[stable]; exists || count != 1 {
+			byManifest[stable] = ""
+		} else {
+			byManifest[stable] = id
+		}
+	}
+	for _, id := range report.AzureAmbiguousManifestIDs {
+		if stable := report.AzureManifestIDs[id]; stable != "" {
+			byManifest[stable] = ""
+		}
+	}
+	return byManifest
+}
+
+// Match only explicitly recorded Azure anchor changes. Identical relative paths
+// and workload names alone do not distinguish a split from unrelated changes.
+func matchAzureAnchorChanges(base, head *scanReport, matches map[string]string, claimedHeads, ambiguous map[string]bool) {
+	baseIDs, headIDs := manifestIDsWithEvidence(base), manifestIDsWithEvidence(head)
+	add := func(previous, current map[string]int, aliases map[string]string, duplicated []string, reverse bool) {
+		duplicates := make(map[string]bool, len(duplicated))
+		for _, id := range duplicated {
+			duplicates[id] = true
+		}
+		groups := make(map[string][]string)
+		for id, legacy := range aliases {
+			// A duplicate stable identity can still have a unique legacy ID
+			// per document. Reserve both endpoints of every stronger match.
+			b, h := legacy, id
+			if reverse {
+				b, h = h, b
+			}
+			if matches[b] != "" || claimedHeads[h] || ambiguous[b] || ambiguous[h] || differentAzureManifests(base, head, b, h) {
+				continue
+			}
+			if previous[id] == 0 && current[id] == 1 && previous[legacy] == 1 && current[legacy] == 0 {
+				groups[legacy] = append(groups[legacy], id)
+			}
+		}
+		for legacy, qualified := range groups {
+			if len(qualified) == 1 && !duplicates[qualified[0]] {
+				if reverse {
+					matches[qualified[0]] = legacy
+					claimedHeads[legacy] = true
+				} else {
+					matches[legacy] = qualified[0]
+					claimedHeads[qualified[0]] = true
+				}
+				continue
+			}
+			ambiguous[legacy] = true
+			for _, id := range qualified {
+				ambiguous[id] = true
+			}
+		}
+	}
+	add(baseIDs, headIDs, head.LegacyAzureResourceIDs, head.AzureAmbiguousLegacyIDs, false)
+	add(headIDs, baseIDs, base.LegacyAzureResourceIDs, base.AzureAmbiguousLegacyIDs, true)
+}
+
+func manifestIDsWithEvidence(report *scanReport) map[string]int {
+	ids := originalManifestIDCounts(report)
+	note := func(id string) {
+		if id != "" && ids[id] == 0 {
+			ids[id] = 1
+		}
+	}
+	for _, result := range report.Results {
+		for _, control := range result.AssociatedControls {
+			for _, rule := range control.Rules {
+				for _, id := range rule.RelatedResourcesIDs {
+					note(id)
+				}
+				for _, path := range rule.Paths {
+					note(path.ResourceID)
+				}
+			}
+		}
+	}
+	return ids
+}
+
+func originalManifestIDCounts(report *scanReport) map[string]int {
+	ids := make(map[string]int, len(report.Resources))
+	for _, resource := range report.Resources {
+		ids[resource.ResourceID]++
+	}
+	for _, result := range report.Results {
+		if ids[result.ResourceID] == 0 {
+			ids[result.ResourceID] = 1
+		}
+	}
+	return ids
+}
+
+func localManifestIDs(report *scanReport) map[[3]string][]string {
+	ids := make(map[[3]string][]string)
 	for _, resource := range report.Resources {
 		if resource.Source == nil {
 			continue
@@ -338,12 +540,37 @@ func localManifestIDs(report *scanReport) map[[2]string]string {
 		if !ok {
 			continue
 		}
-		key := [2]string{file, identity}
-		if _, duplicate := ids[key]; duplicate {
-			ids[key] = ""
-		} else {
-			ids[key] = resource.ResourceID
+		// Relative paths alone cannot distinguish Azure projects. Match
+		// aliased workloads only within the same anchored file across index shifts.
+		var anchored string
+		if report.LegacyAzureResourceIDs[resource.ResourceID] != "" {
+			if resource.Object == nil {
+				continue
+			}
+			path := resource.Object.SourcePath
+			i := strings.LastIndexByte(path, ':')
+			if i <= 0 {
+				continue
+			}
+			if _, err := strconv.ParseUint(path[i+1:], 10, 64); err != nil {
+				continue
+			}
+			anchored, ok = normalizeRepoRelativePath(path[:i])
+			if !ok {
+				continue
+			}
+			// The loader adds this prefix only to avoid a reserved local ID.
+			if prefix, rest, found := strings.Cut(anchored, "/"); found && strings.HasPrefix(prefix, "~azure-") {
+				if _, err := strconv.ParseUint(strings.TrimPrefix(prefix, "~azure-"), 10, 64); err == nil {
+					anchored = rest
+				}
+			}
+			if anchored == file {
+				anchored = ""
+			}
 		}
+		key := [3]string{file, identity, anchored}
+		ids[key] = append(ids[key], resource.ResourceID)
 	}
 	return ids
 }
@@ -478,7 +705,7 @@ func normalizeRepoRelativePath(raw string) (string, bool) {
 	return cleaned, true
 }
 
-func compareFailedPair(cs *ChangeSet, base, head *scanReport, baseKey, headKey key, baseControl, headControl controlEntry, baseSeverity, headSeverity map[string]string, granularity Granularity, baseToHead map[string]string) {
+func compareFailedPair(cs *ChangeSet, base, head *scanReport, baseKey, headKey key, baseControl, headControl controlEntry, baseSeverity, headSeverity map[string]string, granularity Granularity, baseToHead map[string]string, ambiguous map[string]bool) {
 	baseFindings := findingsForControl(baseKey, baseControl, baseSeverity[baseKey.controlID], granularity)
 	headFindings := findingsForControl(headKey, headControl, headSeverity[headKey.controlID], granularity)
 
@@ -489,12 +716,20 @@ func compareFailedPair(cs *ChangeSet, base, head *scanReport, baseKey, headKey k
 		return
 	}
 
-	baseByFingerprint := indexFindings(baseFindings, baseToHead)
-	headByFingerprint := indexFindings(headFindings, nil)
+	var baseIDs, headIDs map[string]string
+	if base.AzureManifestIDs != nil && head.AzureManifestIDs != nil {
+		baseIDs, headIDs = base.AzureManifestIDs, head.AzureManifestIDs
+	}
+	baseByFingerprint := indexFindings(baseFindings, baseToHead, baseIDs)
+	headByFingerprint := indexFindings(headFindings, nil, headIDs)
 	for fingerprint, finding := range headByFingerprint {
 		if _, exists := baseByFingerprint[fingerprint]; exists {
 			cs.Unchanged = append(cs.Unchanged, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), ""))
 		} else {
+			if ambiguous[fingerprint.evidenceResourceID] {
+				cs.Incomparable = append(cs.Incomparable, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), "evidence refers to an ambiguous manifest ID"))
+				continue
+			}
 			if reason := existingFailureNewRisk(base, baseControl, headKey.controlID, finding.fingerprint.ruleName); reason != "" {
 				cs.Incomparable = append(cs.Incomparable, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), reason))
 				continue
@@ -504,6 +739,10 @@ func compareFailedPair(cs *ChangeSet, base, head *scanReport, baseKey, headKey k
 	}
 	for fingerprint, finding := range baseByFingerprint {
 		if _, exists := headByFingerprint[fingerprint]; !exists {
+			if ambiguous[fingerprint.evidenceResourceID] {
+				cs.Incomparable = append(cs.Incomparable, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), "evidence refers to an ambiguous manifest ID"))
+				continue
+			}
 			if reason := existingFailureResolutionRisk(head, headControl, headKey.controlID, finding.fingerprint.ruleName); reason != "" {
 				cs.Incomparable = append(cs.Incomparable, finding.change(string(apis.StatusFailed), string(apis.StatusFailed), reason))
 				continue

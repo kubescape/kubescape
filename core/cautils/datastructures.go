@@ -134,6 +134,12 @@ type OPASessionObj struct {
 	CloneRoots           map[string]string                  `json:"-"` // private checkout roots by final resource ID
 	CloneIdentities      map[string]string                  `json:"-"` // stable logical repository and ref by private checkout root
 	ManifestDigests      ManifestDigests                    `json:"-"`
+	// LegacyAzureResourceIDs records the pre-qualification ID of rekeyed manifests.
+	LegacyAzureResourceIDs map[string]string `json:"-"`
+	// AzureManifestIDs identifies a workload by project and file across document index changes.
+	AzureManifestIDs           map[string]string `json:"-"`
+	AzureRefManifestIDs        map[string]string `json:"-"`
+	AzureManifestIDsAnonymized bool              `json:"-"` // Both manifest maps use pseudonyms for keys and values.
 	// TerraformSourceLocations maps each resource ID to its Terraform block
 	// and the source positions of fields written in that file. It is
 	// per scan, so scans in one process don't share or overwrite locations.

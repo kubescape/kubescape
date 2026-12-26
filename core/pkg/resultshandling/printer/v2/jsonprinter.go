@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -20,6 +21,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -33,6 +35,62 @@ var _ printer.IPrinter = &JsonPrinter{}
 
 type JsonPrinter struct {
 	writer *os.File
+}
+
+// reportAzureIDs includes the corresponding IDs of RBAC vectors,
+// whose IDs are the sorted IDs of their related manifests plus the subject.
+func reportAzureIDs(session *cautils.OPASessionObj, ids map[string]string) map[string]string {
+	aliases := maps.Clone(ids)
+	for _, result := range session.ResourcesResult {
+		id := result.ResourceID
+		resource, _ := session.GetResource(id)
+		subject, ok := resource.(*objectsenvelopes.RegoResponseVectorObject)
+		if !ok {
+			continue
+		}
+		parts := []string{fmt.Sprintf("%s/%s/%s/%s", subject.GetApiVersion(), subject.GetNamespace(), subject.GetKind(), subject.GetName())}
+		changed := false
+		for _, related := range subject.GetRelatedObjects() {
+			if related == nil {
+				continue
+			}
+			id := related.GetID()
+			if legacy, ok := ids[id]; ok {
+				id, changed = legacy, true
+			}
+			parts = append(parts, id)
+		}
+		if changed {
+			sort.Strings(parts)
+			aliases[id] = strings.Join(parts, "/")
+		}
+	}
+	return aliases
+}
+
+// Only expose identities of resources present in results or their evidence.
+func reportedAzureIDs(session *cautils.OPASessionObj, ids map[string]string) map[string]string {
+	all := reportAzureIDs(session, ids)
+	selected := make(map[string]string)
+	include := func(id string) {
+		if value, ok := all[id]; ok {
+			selected[id] = value
+		}
+	}
+	for _, result := range session.ResourcesResult {
+		include(result.ResourceID)
+		for _, control := range result.AssociatedControls {
+			for _, rule := range control.ResourceAssociatedRules {
+				for _, id := range rule.RelatedResourcesIDs {
+					include(id)
+				}
+				for _, path := range rule.Paths {
+					include(path.ResourceID)
+				}
+			}
+		}
+	}
+	return selected
 }
 
 func NewJsonPrinter() *JsonPrinter {
@@ -225,6 +283,65 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 	}
 	if opaSessionObj.ExceptionAudit != nil {
 		s.field(&first, "exceptionAudit", opaSessionObj.ExceptionAudit)
+	}
+	if len(opaSessionObj.LegacyAzureResourceIDs) != 0 && !opaSessionObj.SourcePathsAnonymized {
+		if ids := reportedAzureIDs(opaSessionObj, opaSessionObj.LegacyAzureResourceIDs); len(ids) > 0 {
+			s.field(&first, "legacyAzureResourceIDs", ids)
+			counts := make(map[string]int)
+			for _, legacy := range opaSessionObj.LegacyAzureResourceIDs {
+				counts[legacy]++
+			}
+			var ambiguous []string
+			for id, legacy := range ids {
+				if counts[legacy] > 1 {
+					ambiguous = append(ambiguous, id)
+				}
+			}
+			if len(ambiguous) > 0 {
+				sort.Strings(ambiguous)
+				s.field(&first, "azureAmbiguousLegacyIDs", ambiguous)
+			}
+		}
+	}
+	showManifestIDs := !opaSessionObj.SourcePathsAnonymized || opaSessionObj.AzureManifestIDsAnonymized
+	if opaSessionObj.AzureManifestIDs != nil && showManifestIDs {
+		ids := opaSessionObj.AzureManifestIDs
+		if len(ids) > 0 {
+			ids = reportedAzureIDs(opaSessionObj, ids)
+		}
+		s.field(&first, "azureManifestIDs", ids)
+		counts := make(map[string]int)
+		for _, stable := range opaSessionObj.AzureManifestIDs {
+			counts[stable]++
+		}
+		var ambiguous []string
+		for id, stable := range ids {
+			if counts[stable] > 1 {
+				ambiguous = append(ambiguous, id)
+			}
+		}
+		if len(ambiguous) > 0 {
+			sort.Strings(ambiguous)
+			s.field(&first, "azureAmbiguousManifestIDs", ambiguous)
+		}
+	}
+	if len(opaSessionObj.AzureRefManifestIDs) > 0 && showManifestIDs {
+		if ids := reportedAzureIDs(opaSessionObj, opaSessionObj.AzureRefManifestIDs); len(ids) > 0 {
+			s.field(&first, "azureRefManifestIDs", ids)
+			counts := make(map[string]int)
+			for _, ref := range opaSessionObj.AzureRefManifestIDs {
+				counts[ref]++
+			}
+			ambiguous := make([]string, 0)
+			for id, ref := range ids {
+				if counts[ref] > 1 {
+					ambiguous = append(ambiguous, id)
+				}
+			}
+			sort.Strings(ambiguous)
+			// An empty array confirms that the full ref inventory was checked.
+			s.field(&first, "azureAmbiguousRefManifestIDs", ambiguous)
+		}
 	}
 	if len(opaSessionObj.NamespaceSummaries) > 0 {
 		s.field(&first, "namespaceSummaries", opaSessionObj.NamespaceSummaries)
