@@ -695,11 +695,18 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 	if !ok {
 		return fmt.Errorf("scan report resource is not an object; cannot verify the chart render matches the scan")
 	}
+	var rawObj map[string]interface{}
+	if reportRedactor != nil {
+		rawObj, err = jsonRoundTripMap(obj)
+		if err != nil {
+			return err
+		}
+	}
 	cleaned, err := asReportedResource(obj)
 	if err != nil {
 		return err
 	}
-	if err := compareReportResource(reportObj, cleaned, obj, "resource"); err != nil {
+	if err := compareReportResource(reportObj, cleaned, rawObj, rawObj != nil, "resource"); err != nil {
 		return fmt.Errorf("the chart rendered with the Helm options supplied to fix does not match the scan report (%w); pass the scan's Helm values flags (--values, --set, --set-string, --set-file, --release-name, --release-namespace) so the override is verified against the same render", err)
 	}
 	return nil
@@ -711,12 +718,26 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 // SetReportRedactor.
 var reportRedactor func(map[string]interface{})
 
+const redactedPlaceholder = "XXXXXX"
+
 // SetReportRedactor installs the function the scan uses to clean a resource
 // before reporting it (opaprocessor.RedactForReport). verifyHelmRenderFidelity
 // applies it to the chart render, so the render is compared with the report as
 // the scan wrote it. Without it the raw render is compared.
 func SetReportRedactor(redact func(map[string]interface{})) {
 	reportRedactor = redact
+}
+
+func jsonRoundTripMap(obj map[string]interface{}) (map[string]interface{}, error) {
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
+	}
+	var normalized map[string]interface{}
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
+	}
+	return normalized, nil
 }
 
 // asReportedResource returns the rendered object as the scan would have
@@ -735,28 +756,25 @@ func asReportedResource(obj map[string]interface{}) (map[string]interface{}, err
 	// Keep the original render for exact comparisons with older reports.
 	obj = deepCopyMap(obj)
 	reportRedactor(obj)
-	raw, err := json.Marshal(obj)
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
-	}
-	var reported map[string]interface{}
-	if err := json.Unmarshal(raw, &reported); err != nil {
-		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
-	}
-	return reported, nil
+	return jsonRoundTripMap(obj)
 }
 
 // compareReportResource checks the fields recorded by the scan. A fully
 // masked value is unknown. For partially masked commands the surrounding
-// text must still match. Never include either side's values in errors.
-func compareReportResource(reportVal, renderedVal, rawVal interface{}, path string) error {
+// text must still match. When reportRedactor masked a rendered string
+// differently from the scan binary that wrote the report (for example across
+// an upgrade or rollback), reportStringMatchesRendered reconciles the
+// difference using the unredacted rendered value rawVal without treating
+// rendered placeholders as wildcards. Never include either side's values in
+// errors.
+func compareReportResource(reportVal, renderedVal, rawVal interface{}, hasRaw bool, path string) error {
 	switch rv := reportVal.(type) {
 	case map[string]interface{}:
 		renderedMap, ok := renderedVal.(map[string]interface{})
 		if !ok {
 			return fmt.Errorf("%s: report has an object, rendered value is %T", path, renderedVal)
 		}
-		rawMap, _ := rawVal.(map[string]interface{})
+		rawMap, rawIsMap := rawVal.(map[string]interface{})
 		keys := make([]string, 0, len(rv))
 		for k := range rv {
 			keys = append(keys, k)
@@ -767,7 +785,12 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, path stri
 			if !exists {
 				return fmt.Errorf("%s.%s: present in report, missing from rendered chart", path, k)
 			}
-			if err := compareReportResource(rv[k], renderedChild, rawMap[k], path+"."+k); err != nil {
+			var rawChild interface{}
+			childHasRaw := false
+			if hasRaw && rawIsMap {
+				rawChild, childHasRaw = rawMap[k]
+			}
+			if err := compareReportResource(rv[k], renderedChild, rawChild, childHasRaw, path+"."+k); err != nil {
 				return err
 			}
 		}
@@ -777,24 +800,30 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, path stri
 		if !ok || len(renderedSlice) != len(rv) {
 			return fmt.Errorf("%s: list length differs between report and rendered chart", path)
 		}
-		rawSlice, _ := rawVal.([]interface{})
+		rawSlice, rawIsSlice := rawVal.([]interface{})
+		rawAligned := hasRaw && rawIsSlice && len(rawSlice) == len(renderedSlice)
 		for i := range rv {
 			var rawChild interface{}
-			if i < len(rawSlice) {
+			if rawAligned {
 				rawChild = rawSlice[i]
 			}
-			if err := compareReportResource(rv[i], renderedSlice[i], rawChild, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			if err := compareReportResource(rv[i], renderedSlice[i], rawChild, rawAligned, fmt.Sprintf("%s[%d]", path, i)); err != nil {
 				return err
 			}
 		}
 		return nil
 	case string:
-		if rv == "XXXXXX" || renderedValuesEqual(rv, renderedVal) {
-			return nil
+		renderedStr, isStr := renderedVal.(string)
+		if isStr {
+			rawStr, hasRawStr := "", false
+			if hasRaw {
+				rawStr, hasRawStr = rawVal.(string)
+			}
+			if reportStringMatchesRendered(rv, renderedStr, rawStr, hasRawStr) {
+				return nil
+			}
 		}
-		// An older scanner may have recorded a string that is now masked.
-		// Accept it only if it exactly matches the original chart string.
-		if masked, ok := renderedVal.(string); ok && strings.Contains(masked, "XXXXXX") && rawVal == rv {
+		if renderedValuesEqual(reportVal, renderedVal) {
 			return nil
 		}
 	case nil:
@@ -810,6 +839,248 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, path stri
 		}
 	}
 	return fmt.Errorf("%s: value differs between report and rendered chart", path)
+}
+
+// reportStringMatchesRendered reports whether a string recorded in the scan
+// report matches the rendered chart string.
+//
+// In the same-version case, renderedStr (after reportRedactor) equals
+// reportStr directly. Across redaction changes:
+//
+//  1. Old-report / new-fix: reportStr contains "XXXXXX" placeholders where the
+//     older scanner masked values that the newer fix binary keeps literally (or
+//     masks more narrowly inside the same argument); every unmasked literal
+//     segment of reportStr must still match renderedStr in order, and a
+//     placeholder fill containing "XXXXXX" must stay within a single argument
+//     (rejecting added arguments such as "XXXXXX --insecure").
+//  2. New-report / stricter-fix: this binary's redactor modified rawStr to
+//     produce renderedStr containing "XXXXXX". Rather than treating a
+//     rendered-side placeholder as a wildcard, compare reportStr against the
+//     pre-redaction rendered string rawStr: verbatim when reportStr has no
+//     placeholders, or — when reportStr also contains placeholders — requiring
+//     both that renderedStr's unmasked segments match reportStr and that
+//     reportStr's unmasked segments match rawStr (accounting for opaprocessor's
+//     `Header: XXXXXX` space normalization and quote stripping on git -c
+//     config headers).
+func reportStringMatchesRendered(reportStr, renderedStr, rawStr string, hasRaw bool) bool {
+	if renderedStr == reportStr {
+		return true
+	}
+	reportMasked := strings.Contains(reportStr, redactedPlaceholder)
+	renderedMasked := hasRaw && renderedStr != rawStr && strings.Contains(renderedStr, redactedPlaceholder)
+
+	if !reportMasked {
+		return renderedMasked && rawStr == reportStr
+	}
+	if matchesRedactedTemplate(reportStr, renderedStr, true, false) {
+		return true
+	}
+	return renderedMasked &&
+		matchesRedactedTemplate(renderedStr, reportStr, true, false) &&
+		matchesRedactedTemplate(reportStr, rawStr, false, true)
+}
+
+// matchesRedactedTemplate reports whether candidate matches pattern when each
+// "XXXXXX" placeholder in pattern stands for a substring, while every literal
+// segment around and between placeholders must match in order.
+//
+// When forbidCrossArgPlaceholder is true (comparing two already-redacted
+// strings where pattern is not the whole-value placeholder "XXXXXX"), a
+// placeholder may match an unredacted substring, "XXXXXX" itself, or a
+// narrower redaction / literal marker within the same single argument (such as
+// "username=team:XXXXXX" or "prefixXXXXXXsuffix"), but never a fill combining
+// "XXXXXX" with whitespace or shell separators (such as "XXXXXX --verbose").
+//
+// When allowRedactorNormalization is true (matching a redacted report string
+// against the pre-redaction raw string), literal segments immediately before a
+// placeholder tolerate opaprocessor's `Header: XXXXXX` space normalization and
+// shell quote removal around `git -c` header assignments.
+func matchesRedactedTemplate(pattern, candidate string, forbidCrossArgPlaceholder, allowRedactorNormalization bool) bool {
+	if pattern == redactedPlaceholder {
+		return true
+	}
+	parts := strings.Split(pattern, redactedPlaceholder)
+	if len(parts) < 2 {
+		return pattern == candidate
+	}
+
+	var rem string
+	if allowRedactorNormalization {
+		matchedPrefix := false
+		for _, variant := range rawSegmentVariants(parts[0]) {
+			if strings.HasPrefix(candidate, variant) {
+				rem = candidate[len(variant):]
+				matchedPrefix = true
+				break
+			}
+		}
+		if !matchedPrefix {
+			return false
+		}
+	} else {
+		if !strings.HasPrefix(candidate, parts[0]) {
+			return false
+		}
+		rem = candidate[len(parts[0]):]
+	}
+
+	last := parts[len(parts)-1]
+	if !strings.HasSuffix(rem, last) {
+		return false
+	}
+	rem = rem[:len(rem)-len(last)]
+
+	validFill := func(fill string) bool {
+		if !forbidCrossArgPlaceholder {
+			return true
+		}
+		return isSingleArgPlaceholderFill(fill)
+	}
+
+	middle := parts[1 : len(parts)-1]
+	if len(middle) == 0 {
+		return validFill(rem)
+	}
+
+	if !forbidCrossArgPlaceholder {
+		for _, part := range middle {
+			if allowRedactorNormalization {
+				bestIdx, bestLen := -1, 0
+				for _, variant := range rawSegmentVariants(part) {
+					if idx := strings.Index(rem, variant); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+						bestIdx = idx
+						bestLen = len(variant)
+					}
+				}
+				if bestIdx < 0 {
+					return false
+				}
+				rem = rem[bestIdx+bestLen:]
+			} else {
+				idx := strings.Index(rem, part)
+				if idx < 0 {
+					return false
+				}
+				rem = rem[idx+len(part):]
+			}
+		}
+		return true
+	}
+
+	type state struct {
+		partIdx int
+		offset  int
+	}
+	failed := make(map[state]struct{})
+	var dfs func(partIdx, offset int) bool
+	dfs = func(partIdx, offset int) bool {
+		if partIdx == len(middle) {
+			return validFill(rem[offset:])
+		}
+		key := state{partIdx: partIdx, offset: offset}
+		if _, seen := failed[key]; seen {
+			return false
+		}
+		part := middle[partIdx]
+		searchFrom := offset
+		for {
+			rel := strings.Index(rem[searchFrom:], part)
+			if rel < 0 {
+				break
+			}
+			pos := searchFrom + rel
+			fill := rem[offset:pos]
+			if validFill(fill) {
+				if dfs(partIdx+1, pos+len(part)) {
+					return true
+				}
+			} else if strings.Contains(fill, redactedPlaceholder) {
+				break
+			}
+			if pos >= len(rem) {
+				break
+			}
+			searchFrom = pos + 1
+		}
+		failed[key] = struct{}{}
+		return false
+	}
+	return dfs(0, 0)
+}
+
+// isSingleArgPlaceholderFill reports whether fill is a compatible substitute
+// for a "XXXXXX" placeholder in a partial redacted template. Unredacted fills
+// and exact "XXXXXX" matches are accepted; a fill that contains "XXXXXX" plus
+// surrounding text is accepted only when it remains within a single argument
+// (no whitespace or shell command separators), so narrower redactions or
+// literal "XXXXXX" filenames match while inserted flags/arguments are rejected.
+func isSingleArgPlaceholderFill(fill string) bool {
+	if fill == redactedPlaceholder || !strings.Contains(fill, redactedPlaceholder) {
+		return true
+	}
+	for i := 0; i < len(fill); i++ {
+		switch fill[i] {
+		case ' ', '\t', '\n', '\r', ';', '|', '&', '<', '>', '(', ')', '`':
+			return false
+		}
+	}
+	return true
+}
+
+func rawSegmentVariants(part string) []string {
+	base := trimRedactedHeaderSpace(part)
+	variants := []string{base}
+	if !strings.HasSuffix(base, ":") {
+		return variants
+	}
+	headerStart := len(base) - 1
+	for headerStart > 0 && isHeaderNameByte(base[headerStart-1]) {
+		headerStart--
+	}
+	if headerStart == len(base)-1 || headerStart == 0 || base[headerStart-1] != '=' {
+		return variants
+	}
+	eqIdx := headerStart - 1
+	variants = append(variants,
+		base[:eqIdx+1]+"'"+base[eqIdx+1:],
+		base[:eqIdx+1]+`"`+base[eqIdx+1:],
+	)
+	keyStart := gitConfigKeyStart(base[:eqIdx])
+	variants = append(variants,
+		base[:keyStart]+"'"+base[keyStart:],
+		base[:keyStart]+`"`+base[keyStart:],
+	)
+	return variants
+}
+
+func gitConfigKeyStart(prefix string) int {
+	if idx := strings.LastIndex(prefix, "-c "); idx >= 0 {
+		i := idx + 2
+		for i < len(prefix) && (prefix[i] == ' ' || prefix[i] == '\t') {
+			i++
+		}
+		if i < len(prefix) {
+			return i
+		}
+	}
+	for i := len(prefix); i > 0; i-- {
+		switch prefix[i-1] {
+		case ' ', '\t', '\n', '\r', ';', '|', '&':
+			return i
+		}
+	}
+	return 0
+}
+
+func trimRedactedHeaderSpace(part string) string {
+	if len(part) >= 3 && strings.HasSuffix(part, ": ") && isHeaderNameByte(part[len(part)-3]) {
+		return part[:len(part)-1]
+	}
+	return part
+}
+
+func isHeaderNameByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
 }
 
 // errAmbiguousRenderedResource is returned by findRenderedResource when more
