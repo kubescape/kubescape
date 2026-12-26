@@ -122,6 +122,10 @@ func TestPullSecretWithUsernameAndAuth(t *testing.T) {
 			name: "auth without a username keeps the explicit username and password",
 			auth: dockerAuthConfig{Username: "user", Password: "password", Auth: base64.StdEncoding.EncodeToString([]byte(":other"))},
 		},
+		{
+			name: "auth with a whitespace-only username and password keeps the explicit username and password",
+			auth: dockerAuthConfig{Username: "user", Password: "password", Auth: base64.StdEncoding.EncodeToString([]byte(" : "))},
+		},
 	}
 
 	for _, tt := range tests {
