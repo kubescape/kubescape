@@ -412,7 +412,7 @@ deny contains msg if {
 // annotation if its name or value looks like a secret, so the resource is left
 // out and named instead. A hash in an annotation does not keep a resource out.
 func TestScanContext_TerraformSensitiveValueIsNotInTheReport(t *testing.T) {
-	const secret = "tr0ub4dor-and-3"
+	const configValue = "value-of-the-config"
 	dir := t.TempDir()
 	writeFile := func(name, contents string) string {
 		path := filepath.Join(dir, name)
@@ -439,7 +439,7 @@ resource "kubernetes_pod_v1" "` + name + `" {
 	}
 	writeFile("input/main.tf", `
 variable "config" {
-  default = "`+secret+`"
+  default = "`+configValue+`"
 }
 `+pod("hashed", "sha256(var.config)")+
 		pod("secret", "sensitive(var.config)")+
@@ -491,7 +491,7 @@ deny contains msg if {
 
 	raw, err := os.ReadFile(scanInfo.Output)
 	require.NoError(t, err)
-	assert.NotContains(t, string(raw), secret)
+	assert.NotContains(t, string(raw), configValue)
 
 	var report struct {
 		Resources []struct {
@@ -514,7 +514,7 @@ deny contains msg if {
 	for _, resource := range report.Resources {
 		annotations[resource.Object.Metadata.Name] = resource.Object.Metadata.Annotations["config"]
 	}
-	assert.Equal(t, map[string]string{"hashed": "c51bbeb81253621f0130527387d656d1b332a2c1c70c255fd36b2f4297dd7efc"}, annotations)
+	assert.Equal(t, map[string]string{"hashed": "9e7548f3a1b9cb722149aa64efd57df3f4a46fee3fc0f65379bab55e14954e81"}, annotations)
 	require.Len(t, report.ScanCoverage.SkippedManifests, 1)
 	assert.ElementsMatch(t, []string{
 		"kubernetes_pod_v1.secret", "kubernetes_pod_v1.nested", "kubernetes_pod_v1.hashed-secret",
