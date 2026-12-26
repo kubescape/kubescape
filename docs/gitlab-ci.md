@@ -141,6 +141,29 @@ The `KUBESCAPE_REGISTRY_USERNAME` and `KUBESCAPE_REGISTRY_PASSWORD` variables le
 
 When the same image is scanned for several platforms, each finding names its platform in the operating system field and in its description. GitLab's vulnerability report, though, tracks a container finding by the image name and the package, with the tag left out unless it is a version, and does not look at the operating system, so it merges the same vulnerability found in the `linux/amd64` and `linux/arm64` variants of one image into a single entry. Writing each platform to its own report keeps the per-platform results in the report files, but GitLab still shows them as one vulnerability.
 
+### Protected Image Identifiers and Recovery
+
+`--hide` and `--encrypt` are supported with `kubescape scan --scan-images --format gitlab-container-scanning`. `kubescape scan image` rejects both flags because a standalone image scan also carries packages and SBOM data that anonymization cannot rewrite.
+
+With `--hide` the image reference becomes a deterministic `img-<32-hex>` pseudonym; with `--encrypt` it becomes an `ENC[AES256_GCM,<nonce>,<ciphertext>]` value bound to that report's data key. Kubescape appends `:latest` to any untagged reference before writing `location.image`, including these protected references, so the report contains `img-<32-hex>:latest` or `ENC[AES256_GCM,...]:latest`. GitLab's container scanning parser drops a trailing suffix that is not version-like when it derives the image name, and combines that name with the package to fingerprint the finding. Keeping `:latest` leaves the full protected identifier as the image name instead of an empty component, so two protected images sharing the same package and advisory remain separate in GitLab alongside the existing normalization for ordinary untagged images. Do not remove `:latest` or move the protected identifier into the tag. Because `--encrypt` produces a new ciphertext for the same image on each scan and GitLab uses that ciphertext as the image name in the finding identity, unchanged vulnerabilities can appear as new across scans and dismissals may not carry over.
+
+- Under `--hide`, the pseudonym is deterministic (the same image gets the same `img-<32-hex>` in every report, and different images get different identifiers) and `kubescape decrypt` does not reverse it. However, `--hide` is not a confidentiality guarantee; use `--encrypt` if you require confidentiality. In protected scans (`--hide` or `--encrypt`), `location.operating_system` emits `Unknown` instead of the image's distribution string (while retaining platform when present); older releases emitted the raw distribution string (`VERSION_ID` or `VERSION_CODENAME`). Strip the trailing `:latest` from `location.image` and correlate findings with another report from the same scan, such as `summaryDetails.vulnerabilities.images` in the native JSON report, by matching the pseudonym.
+- Under `--encrypt`, the GitLab Container Scanning artifact does not include the native report's `metadata.encryptionMetadata`, so `kubescape decrypt` cannot decrypt the GitLab file directly. Generate the native JSON report in the same scan and keep it with the GitLab report:
+
+```bash
+KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan --scan-images --encrypt \
+    --format json,gitlab-container-scanning \
+    --output reports/
+# reports/report.json and reports/gl-container-scanning-report.json share
+# one data key and binding.
+unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+private_dir="$(mktemp -d)"
+(umask 077 && kubescape decrypt reports/report.json > "$private_dir/decrypted-report.json")
+```
+
+The encrypted native report lists the ciphertext identifiers in `summaryDetails.vulnerabilities.images`, and the decrypted report lists the original image names at the same positions. Strip the trailing `:latest` from a GitLab `location.image` to match its entry in the encrypted native report, then read the original image from the same index in `"$private_dir/decrypted-report.json"`. A separate encrypted scan uses a different data key and cannot recover identifiers from the GitLab report, so emit both formats in one scan. Keep the decrypted native report and master key private; do not upload them to GitLab artifacts.
+
 ### Using Differential Reports (`kubescape diff`) Safely
 
 `kubescape diff` reports (such as `gitlab-sast` for posture diffs) include **only new and incomparable regressions** relative to the base scan—unchanged existing findings are omitted. `kubescape diff --format gitlab-sast` sets `location.file` to the manifest path, or to the resource ID when the file is not known, such as for a resource that can only be traced to its Kustomize directory.
