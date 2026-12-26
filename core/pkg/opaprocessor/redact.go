@@ -1910,6 +1910,10 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		if !redirection && !inSpans(bodies, span[0]) {
 			if m := redirectionPattern.FindStringSubmatch(source); m != nil {
 				redirection, redirectTarget = true, m[1] == ""
+			} else if i := attachedRedirection(source); i >= 0 {
+				// The shell reads -u>log as -u and >log.
+				original = shellUnquote(source[:i])
+				redirectTarget = redirectionPattern.FindStringSubmatch(source[i:])[1] == ""
 			}
 		}
 		state.groupOpeners = opens
@@ -1992,6 +1996,38 @@ func redactShellWords(script string, state argState) []lftpEdit {
 // word, as in > log. Heredocs, here-strings and process substitutions, as in
 // <(cmd), are not matched, as their text can hold a secret.
 var redirectionPattern = regexp.MustCompile(`^(?:[0-9]*(?:>>|>&|>\||<>|<&|>|<)|&>>?)([^<>(]|$)`)
+
+// attachedRedirection returns the index of the first unquoted redirection in a
+// raw shell word, as in -u>log or -u>&2, or -1. Digits before it are part of
+// the word. Like redirectionPattern, it skips <<, <<< and <(cmd).
+func attachedRedirection(raw string) int {
+	var quote byte
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		case isSubstitutionStart(raw, i):
+			i, _ = scanSubstitution(raw, i)
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '<' || c == '>':
+			if redirectionPattern.MatchString(raw[i:]) {
+				return i
+			}
+			return -1
+		}
+	}
+	return -1
+}
 
 // groupEndPattern matches what may follow the last word of a group: its
 // closing ) and plain redirections, as in )>/dev/null or )2>&1. A here-string
