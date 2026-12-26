@@ -645,8 +645,9 @@ func TestCallbackAllowlist_IPv4MappedIPv6(t *testing.T) {
 			},
 			{
 				// The lowest accepted prefix is 0.0.0.0/0: every IPv4 address, but no IPv6 one.
+				// 203.0.113.7 and 8.8.8.8 differ in the first bit, so no narrower prefix has both.
 				allowlist: "::ffff:203.0.113.0/96",
-				allowed:   []string{"203.0.113.7", "::ffff:203.0.113.7", "198.51.100.1", "::ffff:198.51.100.1"},
+				allowed:   []string{"203.0.113.7", "::ffff:203.0.113.7", "8.8.8.8", "::ffff:8.8.8.8"},
 				denied:    []string{"::1", "::169.254.169.254", "2001:db8::1"},
 			},
 			{
