@@ -305,12 +305,13 @@ type scanMetadata struct {
 }
 
 type scanCoverage struct {
-	FailedGVRPulls       []failedGVRPull       `json:"failedGVRPulls,omitempty"`
-	PartialGVRPulls      []json.RawMessage     `json:"partialGVRPulls,omitempty"`
-	PolicyDegradations   []json.RawMessage     `json:"policyDegradations,omitempty"`
-	SkippedManifests     []json.RawMessage     `json:"skippedManifests,omitempty"`
-	NotEvaluatedControls []notEvaluatedControl `json:"notEvaluatedControls,omitempty"`
-	Degraded             bool                  `json:"degraded,omitempty"`
+	MissingNamespaceControls []string              `json:"missingNamespaceControls,omitempty"`
+	FailedGVRPulls           []failedGVRPull       `json:"failedGVRPulls,omitempty"`
+	PartialGVRPulls          []json.RawMessage     `json:"partialGVRPulls,omitempty"`
+	PolicyDegradations       []json.RawMessage     `json:"policyDegradations,omitempty"`
+	SkippedManifests         []json.RawMessage     `json:"skippedManifests,omitempty"`
+	NotEvaluatedControls     []notEvaluatedControl `json:"notEvaluatedControls,omitempty"`
+	Degraded                 bool                  `json:"degraded,omitempty"`
 }
 
 type failedGVRPull struct {
@@ -700,12 +701,15 @@ func coverageGapAffects(coverage scanCoverage, controlID string) bool {
 	if len(coverage.PartialGVRPulls) > 0 || len(coverage.PolicyDegradations) > 0 || len(coverage.SkippedManifests) > 0 {
 		return true
 	}
+	if slices.Contains(coverage.MissingNamespaceControls, controlID) {
+		return true
+	}
 	for _, pull := range coverage.FailedGVRPulls {
 		if len(pull.Controls) == 0 || slices.Contains(pull.Controls, controlID) {
 			return true
 		}
 	}
-	return coverage.Degraded && len(coverage.FailedGVRPulls) == 0 && len(coverage.NotEvaluatedControls) == 0
+	return coverage.Degraded && len(coverage.FailedGVRPulls) == 0 && len(coverage.NotEvaluatedControls) == 0 && len(coverage.MissingNamespaceControls) == 0
 }
 
 func summaryContainsControl(report *scanReport, controlID string) bool {

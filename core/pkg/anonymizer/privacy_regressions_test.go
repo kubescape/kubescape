@@ -111,6 +111,7 @@ func TestAnonymizerTransformsControlIDEmbeddedInCoverageReason(t *testing.T) {
 				customPolicyControlID,
 			)
 			session.ScanCoverage.NotEvaluatedControls[0].Reason = originalReason
+			session.ScanCoverage.MissingNamespaceControls = []string{customPolicyControlID}
 
 			handler := &resultshandling.ResultsHandler{ScanData: session}
 			applyPrivacyMode(t, handler, encrypt)
@@ -118,6 +119,7 @@ func TestAnonymizerTransformsControlIDEmbeddedInCoverageReason(t *testing.T) {
 			require.Len(t, session.ScanCoverage.NotEvaluatedControls, 1)
 			notEvaluated := session.ScanCoverage.NotEvaluatedControls[0]
 			assert.NotEqual(t, customPolicyControlID, notEvaluated.ControlID)
+			assert.Equal(t, []string{notEvaluated.ControlID}, session.ScanCoverage.MissingNamespaceControls)
 			assert.NotContains(t, notEvaluated.Reason, customPolicyControlID)
 			assert.Contains(t, notEvaluated.Reason, "skipped by execution policy")
 			assert.Contains(t, notEvaluated.Reason, "policy: skip")
@@ -139,6 +141,7 @@ func TestAnonymizerTransformsControlIDEmbeddedInCoverageReason(t *testing.T) {
 			require.NoError(t, json.Unmarshal(decrypted, &output))
 			require.Len(t, output.ScanCoverage.NotEvaluatedControls, 1)
 			assert.Equal(t, originalReason, output.ScanCoverage.NotEvaluatedControls[0].Reason)
+			assert.Equal(t, []string{customPolicyControlID}, output.ScanCoverage.MissingNamespaceControls)
 		})
 	}
 }

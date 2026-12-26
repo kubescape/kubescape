@@ -1,6 +1,9 @@
 package resourcehandler
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"os"
@@ -21,6 +24,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/reporthandling"
 )
 
@@ -48,6 +52,22 @@ func serveRepository(t *testing.T, addFiles ...func(dir string)) {
 	t.Cleanup(func() { client.InstallProtocol("https", githttp.DefaultClient) })
 	// With a token, the clone doesn't ask GitHub first if the repository is public.
 	t.Setenv("GITHUB_TOKEN", "test-token")
+}
+
+// chartArchive returns a packaged Helm chart that has files.
+func chartArchive(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	var archive bytes.Buffer
+	compressed := gzip.NewWriter(&archive)
+	packaged := tar.NewWriter(compressed)
+	for name, content := range files {
+		require.NoError(t, packaged.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(content))}))
+		_, err := packaged.Write([]byte(content))
+		require.NoError(t, err)
+	}
+	require.NoError(t, packaged.Close())
+	require.NoError(t, compressed.Close())
+	return archive.Bytes()
 }
 
 // logTo sends the log to a file for the rest of the test and returns a reader
@@ -184,17 +204,28 @@ func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 		require.NoError(t, os.Symlink("../../../outside.tf", filepath.Join(dir, "deploy", "module", "outside.tf")))
 	})
 
-	for _, link := range []string{
-		"https://github.com/kubescape/kubescape/tree/main/deploy",
-		"https://github.com/kubescape/kubescape",
+	const (
+		folder = "https://github.com/kubescape/kubescape/tree/main/deploy"
+		root   = "https://github.com/kubescape/kubescape"
+	)
+	for _, tt := range []struct {
+		name, link string
+		workspace  []string
+	}{
+		{name: "folder", link: folder},
+		{name: "root", link: root},
+		// The workspace holds the clone and the files next to it.
+		{name: "folder in a workspace", link: folder, workspace: []string{outside}},
+		{name: "root in a workspace", link: root, workspace: []string{outside}},
 	} {
-		t.Run(link, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
+			link := tt.link
 			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
 			t.Cleanup(scanInfo.Cleanup)
 			require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
 			require.FileExists(t, filepath.Join(cautils.GetClonedPath(link), "deploy", "outside.yaml"), "the symlink must lead to the file")
 
-			sources, workloads, skipped, err := getResourcesFromPath(context.Background(), link, cautils.HelmValueOptions{}, nil)
+			sources, workloads, skipped, err := getResourcesFromPath(context.Background(), link, cautils.HelmValueOptions{}, nil, tt.workspace...)
 			require.NoError(t, err)
 			names := map[string]bool{}
 			for _, workload := range workloads {
@@ -217,6 +248,214 @@ func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 				assert.Contains(t, skip.Reason, "escapes")
 			}
 			assert.ElementsMatch(t, []string{"deploy/outside.yaml", "deploy/outside.tf", "deploy/terraform.tfvars", "deploy/module/outside.tf"}, files)
+		})
+	}
+}
+
+// A chart of a repository can hold symlinks to files of the machine that
+// scans it. Helm follows them: it would render such a template, give such a
+// file to the templates and apply such a .helmignore. The values files the
+// user names are not the repository's, and are still read.
+func TestHelmChartsOfClonedRepositoryStayInTheClone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks needs extra rights on Windows")
+	}
+	const (
+		chart     = "apiVersion: v2\nname: %s\nversion: 0.1.0\n"
+		pod       = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: %s\n"
+		configMap = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: files\ndata:\n  leak: {{ .Files.Get \"leak.txt\" | quote }}\n"
+	)
+	outside := t.TempDir()
+	t.Setenv("TMPDIR", outside) // the clone is made next to the files
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.yaml"), fmt.Appendf(nil, pod, "outside"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.txt"), []byte("outside-content"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.helmignore"), []byte("templates/hidden.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "outside.chart"), fmt.Appendf(nil, chart, "outside"), 0o600))
+	values := filepath.Join(outside, "values.yaml")
+	require.NoError(t, os.WriteFile(values, []byte("name: from-values\n"), 0o600))
+	newChart := func(dir, name string) string {
+		chartDir := filepath.Join(dir, "charts", name)
+		require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), fmt.Appendf(nil, chart, name), 0o600))
+		return chartDir
+	}
+	serveRepository(t, func(dir string) {
+		require.NoError(t, os.Mkdir(filepath.Join(dir, "shared"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "shared", "web.txt"), fmt.Appendf(nil, pod, "shared"), 0o600))
+
+		safe := newChart(dir, "safe")
+		require.NoError(t, os.WriteFile(filepath.Join(safe, "values.yaml"), []byte("name: default\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(safe, "templates", "pod.yaml"), fmt.Appendf(nil, pod, "{{ .Values.name }}"), 0o600))
+		require.NoError(t, os.Symlink("../../../shared/web.txt", filepath.Join(safe, "templates", "shared.yaml")))
+		// Helm reads a packaged dependency from its archive, so the templates
+		// it renders are not files of the clone.
+		require.NoError(t, os.Mkdir(filepath.Join(safe, "charts"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(safe, "charts", "child-0.1.0.tgz"), chartArchive(t, map[string]string{
+			"child/Chart.yaml":         fmt.Sprintf(chart, "child"),
+			"child/templates/pod.yaml": fmt.Sprintf(pod, "packaged"),
+		}), 0o600))
+
+		template := newChart(dir, "template")
+		require.NoError(t, os.Symlink("../../../../outside.yaml", filepath.Join(template, "templates", "outside.yaml")))
+
+		files := newChart(dir, "files")
+		require.NoError(t, os.WriteFile(filepath.Join(files, "templates", "configmap.yaml"), []byte(configMap), 0o600))
+		require.NoError(t, os.Symlink("../../../outside.txt", filepath.Join(files, "leak.txt")))
+
+		// The .helmignore outside the clone hides a template.
+		ignore := newChart(dir, "ignore")
+		require.NoError(t, os.WriteFile(filepath.Join(ignore, "templates", "hidden.yaml"), fmt.Appendf(nil, pod, "hidden"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(ignore, "templates", "shown.yaml"), fmt.Appendf(nil, pod, "shown"), 0o600))
+		require.NoError(t, os.Symlink("../../../outside.helmignore", filepath.Join(ignore, ".helmignore")))
+
+		// A Chart.yaml that leads out of the clone is not read, whether the
+		// file it leads to is one of a chart or not.
+		for name, target := range map[string]string{"chartfile": "outside.chart", "notchartfile": "outside.yaml"} {
+			chartDir := newChart(dir, name)
+			require.NoError(t, os.Remove(filepath.Join(chartDir, "Chart.yaml")))
+			require.NoError(t, os.Symlink("../../../"+target, filepath.Join(chartDir, "Chart.yaml")))
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "pod.yaml"), fmt.Appendf(nil, pod, name), 0o600))
+		}
+
+		// A Chart.yaml that leads to no file leads out of the clone too when
+		// the file would be outside. With the file in the clone, the directory
+		// has no Chart.yaml, and is not a chart.
+		for name, target := range map[string]string{"dangling": "../../../missing.chart", "danglinginside": "../missing.chart"} {
+			chartDir := newChart(dir, name)
+			require.NoError(t, os.Remove(filepath.Join(chartDir, "Chart.yaml")))
+			require.NoError(t, os.Symlink(target, filepath.Join(chartDir, "Chart.yaml")))
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "pod.yaml"), fmt.Appendf(nil, pod, name), 0o600))
+		}
+
+		// Where a Chart.yaml leads is followed as the file system follows it:
+		// through every link, and through a linked directory before the ".."
+		// after it.
+		for name, links := range map[string]map[string]string{
+			"danglingchain":        {"Chart.yaml": "alias.chart", "alias.chart": "../missing.chart"},
+			"danglingabove":        {"Chart.yaml": "above/../missing.chart", "above": "../../../above"},
+			"danglingabovemissing": {"Chart.yaml": "above/../missing.chart", "above": "../../../above/missing"},
+		} {
+			chartDir := newChart(dir, name)
+			require.NoError(t, os.Remove(filepath.Join(chartDir, "Chart.yaml")))
+			for link, target := range links {
+				require.NoError(t, os.Symlink(target, filepath.Join(chartDir, link)))
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "pod.yaml"), fmt.Appendf(nil, pod, name), 0o600))
+		}
+
+		// A file Helm ignores is where the directory of a packaged dependency
+		// would be, so its templates are named below a file.
+		shadowed := newChart(dir, "shadowed")
+		require.NoError(t, os.Mkdir(filepath.Join(shadowed, "charts"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(shadowed, ".helmignore"), []byte("charts/child\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(shadowed, "charts", "child"), []byte("ignored\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(shadowed, "charts", "child-0.1.0.tgz"), chartArchive(t, map[string]string{
+			"child/Chart.yaml":         fmt.Sprintf(chart, "child"),
+			"child/templates/pod.yaml": fmt.Sprintf(pod, "shadowed"),
+		}), 0o600))
+	})
+	require.NoError(t, os.Mkdir(filepath.Join(outside, "above"), 0o750))
+	helmValueOpts := cautils.HelmValueOptions{ValueFiles: []string{values}}
+
+	for _, link := range []string{
+		"https://github.com/kubescape/kubescape/tree/main/charts",
+		"https://github.com/kubescape/kubescape",
+	} {
+		t.Run(link, func(t *testing.T) {
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
+			t.Cleanup(scanInfo.Cleanup)
+			require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
+			clone := cautils.GetClonedPath(link)
+			for _, symlink := range []string{"template/templates/outside.yaml", "files/leak.txt", "ignore/.helmignore", "chartfile/Chart.yaml", "notchartfile/Chart.yaml"} {
+				require.FileExists(t, filepath.Join(clone, "charts", filepath.FromSlash(symlink)), "the symlink must lead to the file")
+			}
+
+			_, workloads, skipped, err := getResourcesFromPath(context.Background(), link, helmValueOpts, nil)
+			require.NoError(t, err)
+			names := map[string]bool{}
+			for _, workload := range workloads {
+				names[workload.GetName()] = true
+				assert.NotContains(t, fmt.Sprint(workload.GetObject()), "outside-content")
+			}
+			assert.True(t, names["from-values"], "a values file of the user must still be read")
+			assert.True(t, names["shared"], "a symlink in the clone must still be read")
+			assert.True(t, names["packaged"], "a packaged dependency in the clone must still be read")
+			assert.False(t, names["outside"])
+			assert.False(t, names["files"])
+			assert.False(t, names["shown"], "the .helmignore outside the clone must not be applied")
+			assert.False(t, names["chartfile"])
+			assert.False(t, names["notchartfile"], "a template is not a manifest, whatever the Chart.yaml leads to")
+			assert.False(t, names["dangling"], "nor when the Chart.yaml leads to no file outside the clone")
+			assert.True(t, names["danglinginside"], "a directory with no Chart.yaml is not a chart")
+			assert.True(t, names["danglingchain"], "nor is one whose Chart.yaml leads to no file by two links in the clone")
+			assert.False(t, names["danglingabove"], "a linked directory is followed before the \"..\" after it")
+			assert.False(t, names["danglingabovemissing"], "whether the directory is there or not")
+			assert.True(t, names["shadowed"], "a packaged dependency named below a file must still be read")
+
+			reasons := map[string]string{}
+			for _, skip := range skipped {
+				file, err := filepath.Rel(clone, skip.Path)
+				require.NoError(t, err)
+				reasons[filepath.ToSlash(file)] = skip.Reason
+			}
+			require.Len(t, reasons, 9)
+			assert.Contains(t, reasons["charts/template/templates/outside.yaml"], "escapes")
+			for _, file := range []string{
+				"charts/files/templates/configmap.yaml", "charts/ignore/templates/hidden.yaml", "charts/ignore/templates/shown.yaml",
+				"charts/chartfile/templates/pod.yaml", "charts/notchartfile/templates/pod.yaml", "charts/dangling/templates/pod.yaml",
+				"charts/danglingabove/templates/pod.yaml", "charts/danglingabovemissing/templates/pod.yaml",
+			} {
+				assert.Contains(t, reasons[file], "its chart was not rendered", file)
+			}
+		})
+	}
+
+	// A link to such a chart itself fails the scan, as a chart that fails to
+	// render does.
+	for _, name := range []string{"template", "files", "ignore", "chartfile", "notchartfile", "dangling", "danglingabove", "danglingabovemissing"} {
+		t.Run(name, func(t *testing.T) {
+			link := "https://github.com/kubescape/kubescape/tree/main/charts/" + name
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
+			t.Cleanup(scanInfo.Cleanup)
+			require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
+
+			_, workloads, _, err := getResourcesFromPath(context.Background(), link, helmValueOpts, nil)
+			require.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
+			assert.Empty(t, workloads)
+		})
+	}
+}
+
+// A chart above the clone is not one of the repository. That the clone is
+// below its templates directory does not make the manifests of the repository
+// templates of that chart, whether its Chart.yaml is one of a chart or not.
+func TestChartAboveClonedRepositoryDoesNotClaimItsManifests(t *testing.T) {
+	const link = "https://github.com/kubescape/kubescape"
+	for name, chartFile := range map[string]string{
+		"chart":       "apiVersion: v2\nname: above\nversion: 0.1.0\n",
+		"not a chart": "kind: Pod\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			above := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(above, "Chart.yaml"), []byte(chartFile), 0o600))
+			templates := filepath.Join(above, "templates")
+			require.NoError(t, os.Mkdir(templates, 0o750))
+			// The clone is made in it. os.TempDir reads TMPDIR on Unix and TMP,
+			// then TEMP, on Windows.
+			t.Setenv("TMPDIR", templates)
+			t.Setenv("TMP", templates)
+			t.Setenv("TEMP", templates)
+			serveRepository(t)
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{link}}
+			t.Cleanup(scanInfo.Cleanup)
+			require.NoError(t, scanInfo.MaterializeRemoteInputs(context.Background()))
+			require.Equal(t, templates, filepath.Dir(cautils.GetClonedPath(link)))
+
+			_, workloads, skipped, err := getResourcesFromPath(context.Background(), link, cautils.HelmValueOptions{}, nil)
+			require.NoError(t, err)
+			require.Len(t, workloads, 1)
+			assert.Equal(t, "test-pod", workloads[0].GetName())
+			assert.Empty(t, skipped)
 		})
 	}
 }

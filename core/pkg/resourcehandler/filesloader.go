@@ -2,6 +2,8 @@ package resourcehandler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -9,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -128,6 +131,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	}
 
 	anchorInputs(ctx, inputs)
+	separateTerraformRenders(inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
 		// Anchor first so two checkouts containing the same path stay distinct.
@@ -294,6 +298,10 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	return k8sResources, allResources, externalResources, excludedRulesMap, nil
 }
 
+// terraformFileType is the FileType of the sources of resources converted from
+// .tf files.
+const terraformFileType = "Terraform"
+
 // loadedInput is one scan input's resources before they are merged with those
 // of the other inputs.
 type loadedInput struct {
@@ -383,6 +391,151 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 		rebased[lw.GetID()] = rebase(source)
 	}
 	input.sources = rebased
+}
+
+// separateTerraformRenders keeps the resources apart that several inputs render
+// from the same Terraform file with different values.
+//
+// The ID of such a resource is derived from its file and its number among the
+// resources rendered from that file. A scan of one directory goes on counting
+// when a module is called again, but every input starts at 0. A configuration
+// and the local module it calls, both named as inputs, gave the Pod with the
+// values of the call and the Pod with the module's defaults the same ID, and
+// the later input silently replaced the other.
+//
+// A resource whose ID an earlier input uses for something else gets the next
+// free number. One that an earlier input has from the same block, with the same
+// values on the same lines, gets the ID it has there, so it is still reported
+// once.
+func separateTerraformRenders(inputs []loadedInput) {
+	if len(inputs) < 2 {
+		return
+	}
+	taken := map[string]bool{}                       // IDs
+	earlierPaths := map[[sha256.Size]byte][]string{} // by digest
+	// By taken ID, a higher number of the same object below which none is free.
+	// The searches of many copies of a resource would otherwise try the same
+	// taken numbers over and over.
+	nextNumber := map[string]int{}
+	for i := range inputs {
+		input := &inputs[i]
+		reused := map[[sha256.Size]byte]int{} // how many of earlierPaths are taken
+		newPaths := map[[sha256.Size]byte][]string{}
+		sources := map[string]reporthandling.Source{}
+		locations := map[string]cautils.SourceLocation{}
+		renders := terraformRenders(input)
+		for _, render := range renders {
+			location, hasLocation := input.terraformLocations[render.id]
+			digest, err := render.digest(location)
+			if err != nil {
+				continue // unreachable, the objects were made from JSON
+			}
+			if n := reused[digest]; n < len(earlierPaths[digest]) {
+				render.setPath(earlierPaths[digest][n])
+				reused[digest]++
+			} else {
+				lw, number := render.workloads[0], render.number
+				var tried []string
+				for id := lw.GetID(); taken[id]; id = lw.GetID() {
+					tried = append(tried, id)
+					number = max(number+1, nextNumber[id])
+					lw.SetPath(fmt.Sprintf("%s:%d", render.file, number))
+				}
+				for _, id := range tried {
+					nextNumber[id] = number
+				}
+				render.setPath(lw.GetPath())
+				newPaths[digest] = append(newPaths[digest], render.workloads[0].GetPath())
+			}
+			id := render.workloads[0].GetID()
+			taken[id] = true
+			sources[id] = input.sources[render.id]
+			if hasLocation {
+				locations[id] = location
+			}
+		}
+		for _, render := range renders {
+			delete(input.sources, render.id)
+			delete(input.terraformLocations, render.id)
+		}
+		maps.Copy(input.sources, sources)
+		maps.Copy(input.terraformLocations, locations)
+		for digest, paths := range newPaths {
+			earlierPaths[digest] = append(earlierPaths[digest], paths...)
+		}
+	}
+}
+
+// terraformRender is what an input has for one ID of a Terraform file. It is
+// more than one object if they share the ID, like two items of a List with the
+// same name.
+type terraformRender struct {
+	id        string // the ID the input was loaded with
+	file      string
+	number    int
+	workloads []*localworkload.LocalWorkload
+}
+
+// terraformRenders returns the resources of input that were rendered from
+// Terraform files, in the order they were loaded in.
+func terraformRenders(input *loadedInput) []*terraformRender {
+	var renders []*terraformRender
+	byID := map[string]*terraformRender{}
+	for _, w := range input.workloads {
+		lw, ok := w.(*localworkload.LocalWorkload)
+		if !ok {
+			continue
+		}
+		id := lw.GetID()
+		if input.sources[id].FileType != terraformFileType {
+			continue
+		}
+		file, number, ok := splitTerraformWorkloadPath(lw.GetPath())
+		if !ok {
+			continue
+		}
+		if byID[id] == nil {
+			byID[id] = &terraformRender{id: id, file: file, number: number}
+			renders = append(renders, byID[id])
+		}
+		byID[id].workloads = append(byID[id].workloads, lw)
+	}
+	return renders
+}
+
+// setPath gives every object of the render the same path, and so the same ID.
+func (r *terraformRender) setPath(path string) {
+	for _, lw := range r.workloads {
+		lw.SetPath(path)
+	}
+}
+
+// digest returns the digest of the file, the positions of the block and its
+// fields, and the objects without the path that their ID is derived from. Two
+// blocks of a file can render the same object, and so can one block that writes
+// a field on another line when its keys are computed. Each has to be reported.
+func (r *terraformRender) digest(location cautils.SourceLocation) ([sha256.Size]byte, error) {
+	// JSON sorts the keys of maps. It would also replace the bytes of a file
+	// name that are not UTF-8, so the name is quoted.
+	content := []any{strconv.Quote(r.file), location.Positions()}
+	for _, lw := range r.workloads {
+		object := maps.Clone(lw.GetObject())
+		delete(object, localworkload.PathKey)
+		content = append(content, object)
+	}
+	encoded, err := json.Marshal(content)
+	return sha256.Sum256(encoded), err
+}
+
+// splitTerraformWorkloadPath splits the path of a resource from a Terraform
+// file, "<file>:<number>".
+func splitTerraformWorkloadPath(workloadPath string) (string, int, bool) {
+	colon := strings.LastIndex(workloadPath, ":")
+	if colon < 0 {
+		return "", 0, false
+	}
+	number, err := strconv.Atoi(workloadPath[colon+1:])
+	return workloadPath[:colon], number, err == nil
 }
 
 // logicalRemoteName keeps the catalog's existing anchor format except where
@@ -627,7 +780,7 @@ func getWorkloadFromHelmChart(ctx context.Context, path, helmPath, workloadPath 
 		workloadPath = filepath.Join(clonedRepo, workloadPath)
 	}
 
-	helmSourceToWorkloads, helmSourceToChart, _, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, helmPath, helmValueOpts, nil, nil, workspaceOpt...)
+	helmSourceToWorkloads, helmSourceToChart, _, err := cautils.LoadResourcesFromHelmChartsInClone(ctx, helmPath, clonedRepo, helmValueOpts, nil, nil, workspaceOpt...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -811,9 +964,11 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	}
 
 	// The files of a cloned repository are untrusted. A manifest or Terraform
-	// file that is a symlink out of the clone is skipped.
+	// file that is a symlink out of the clone is skipped, also when it leads
+	// to a file in the workspace. A clone that is not in the workspace is held
+	// to the workspace, which leaves out all its files.
 	filesDir := workspaceDir
-	if filesDir == "" {
+	if clonedRepo != "" && (workspaceDir == "" || pathcontainment.IsPathContained(workspaceDir, clonedRepo)) {
 		filesDir = clonedRepo
 	}
 
@@ -851,7 +1006,10 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	} else {
 		ownedHelmCharts = kustomizeResult.OwnedHelmChartDirectories
 	}
-	helmSourceToWorkloads, helmSourceToChart, renderedCharts, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, path, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
+	// A chart of a cloned repository must stay in the clone, like its other
+	// files. The values files are the user's, so the clone is not passed as
+	// the workspace, which would hold them to it too.
+	helmSourceToWorkloads, helmSourceToChart, renderedCharts, err := cautils.LoadResourcesFromHelmChartsInClone(ctx, path, clonedRepo, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
@@ -926,14 +1084,14 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 			workloadSource = reporthandling.Source{
 				Path:         "",
 				RelativePath: source,
-				FileType:     "Terraform",
+				FileType:     terraformFileType,
 				LastCommit:   lastCommit,
 			}
 		} else {
 			workloadSource = reporthandling.Source{
 				Path:         repoRoot,
 				RelativePath: source,
-				FileType:     "Terraform",
+				FileType:     terraformFileType,
 				LastCommit:   lastCommit,
 			}
 		}

@@ -59,6 +59,15 @@ var (
 	// What a flag looks like: --debug, --port=80, -v, - or --.
 	flagPattern = regexp.MustCompile(`^(--?|-[A-Za-z]|--[A-Za-z][A-Za-z0-9._-]*(=.*)?)$`)
 
+	// modifierFlagPattern is a flag with an :env or :file modifier. It holds
+	// no secret itself, and headerPattern would read it as a header.
+	modifierFlagPattern = regexp.MustCompile(`^-{1,2}[A-Za-z0-9_.-]+:(env|file)$`)
+	// keytoolReferencePattern is a keytool or jarsigner password option that
+	// takes a variable name (:env) or a file name (:file) instead of the
+	// password, as in -storepass:env STOREPASS.
+	keytoolReferencePattern = regexp.MustCompile(`^-(storepass|keypass|new|srcstorepass|deststorepass|srckeypass|destkeypass):(env|file)$`)
+	envNamePattern          = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 	secretHeaders = map[string]struct{}{
 		"authorization":       {},
 		"proxy-authorization": {},
@@ -66,6 +75,20 @@ var (
 		"set-cookie":          {},
 	}
 )
+
+// isReferenceValue reports whether word is a plain variable name after an
+// :env option or a plain file name after a :file option. Any other word is
+// masked as the password.
+func isReferenceValue(kind, word string) bool {
+	switch kind {
+	case "env":
+		return envNamePattern.MatchString(word)
+	case "file":
+		// With $ or ` the word may run a command.
+		return isFlagValue(word) && !strings.ContainsAny(word, "$`")
+	}
+	return false
+}
 
 func isBool(value string) bool {
 	return value == "true" || value == "false"
@@ -249,6 +272,9 @@ func redactWord(word string) string {
 func redactWordAt(word string, depth int) string {
 	if !redactionWithinLimits(word, depth) {
 		return redactedValue
+	}
+	if modifierFlagPattern.MatchString(word) {
+		return word
 	}
 	if m := headerPattern.FindStringSubmatch(word); m != nil && isSecretHeader(m[1]) {
 		return m[1] + ": " + redactedValue
@@ -548,6 +574,14 @@ type argState struct {
 	// kubectlValue is set when the next word is the value of an option there.
 	kubectl      kubectlStage
 	kubectlValue bool
+	// keytool is set only when keytool or jarsigner is the command being
+	// run. Elsewhere the name is just an argument.
+	keytool bool
+	// noCommand marks args with no command: the image's entrypoint runs
+	// them, so no word of theirs is known to be the program.
+	noCommand bool
+	// pendingRef is "env" or "file" after a keytool option like -storepass:env.
+	pendingRef string
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
@@ -1218,6 +1252,9 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		default:
 			s.registryOther = !s.entrypoint
 		}
+		if (name == "keytool" || name == "jarsigner") && !s.noCommand && (!s.started || afterWrapper) {
+			s.keytool = true
+		}
 		// Only a wrapper at the command position runs the next word.
 		_, wrapper := wrapperCommands[name]
 		s.afterWrapper = wrapper && (!s.started || afterWrapper)
@@ -1255,6 +1292,14 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
 	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || clientPassword
+	// After --, a word is an argument, not a keytool option.
+	s.keytool = s.keytool && word != "--"
+	s.pendingRef = ""
+	if m := keytoolReferencePattern.FindStringSubmatch(word); m != nil && s.keytool && !s.pendingScript {
+		s.pendingRef = m[2]
+		// A value that is not a plain name is masked as the password.
+		s.pendingSecret = true
+	}
 	// An lftp option group ending in c, e or u, such as -du, takes the next
 	// word as its value.
 	var lftpOpt byte
@@ -1291,7 +1336,7 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	// next word no meaning: in sshpass -P -c -pSECRET, -c is the prompt.
 	if wasSSHPassValue {
 		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
-		s.pendingUser = ""
+		s.pendingUser, s.pendingRef = "", ""
 	}
 	// A file name is not read as flags, as -sEreport:v2 in curl -o
 	// -sEreport:v2, so it gives the next word no meaning either.
@@ -1843,6 +1888,9 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		redacted := raw
 		var masked string
 		switch {
+		case isReferenceValue(state.pendingRef, word):
+			// A file name may look like NAME=value, so only URL passwords go.
+			masked = redactURLPasswords(word)
 		// A value such as --abc is told from a flag with the ) after it.
 		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
@@ -1890,6 +1938,10 @@ func redactShellStateAt(script string, state argState, depth int) string {
 		}
 		jsonKey = jsonKeyState(written, jsonKey)
 		state.next(original)
+		// A masked word was a secret, not a keytool option.
+		if masked != word {
+			state.pendingRef = ""
+		}
 		b.WriteString(script[last:span[0]])
 		b.WriteString(redacted)
 		b.WriteString(closing)
@@ -2387,6 +2439,7 @@ func redactCommandLine(parts ...[]string) {
 	var state argState
 	totalBytes := 0
 	overBudget := false
+	state.noCommand = len(parts) > 1 && len(parts[0]) == 0
 	for _, argv := range parts {
 		for i, arg := range argv {
 			if overBudget || len(arg) > maxRedactionCommandBytes-totalBytes {
@@ -2401,6 +2454,8 @@ func redactCommandLine(parts ...[]string) {
 				continue
 			}
 			switch {
+			case isReferenceValue(state.pendingRef, arg):
+				argv[i] = redactURLPasswords(arg)
 			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg) || state.pendingPassword && isBool(arg)):
 				argv[i] = redactedValue
 			case state.pendingFile:
@@ -2421,6 +2476,10 @@ func redactCommandLine(parts ...[]string) {
 				}
 			}
 			state.next(arg)
+			// A masked word was a secret, not a keytool option.
+			if argv[i] != arg {
+				state.pendingRef = ""
+			}
 		}
 	}
 }
