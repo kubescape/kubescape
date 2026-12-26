@@ -3,6 +3,7 @@ package cautils
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -240,6 +241,13 @@ func TestAttributeValueFor(t *testing.T) {
 			attrName: "port",
 			in:       "",
 			want:     "",
+		},
+		{
+			name:     "nested replicas in a ReplicationController pod spec stays a string",
+			path:     "kubernetes_replication_controller.web.spec.template.spec",
+			attrName: "replicas",
+			in:       "2",
+			want:     "2",
 		},
 		{
 			name:     "quoted numeric min_available in PDB converts to json.Number",
@@ -779,6 +787,53 @@ resource "`+resourceType+`" "web" {
 				},
 			}, byName["ReplicationController/web"])
 		})
+	}
+}
+
+func TestTerraformDirectory_ReplicationControllerReplicas(t *testing.T) {
+	almostTwo := "2." + strings.Repeat("0", 160) + "1"
+	for _, resourceType := range []string{"kubernetes_replication_controller", "kubernetes_replication_controller_v1"} {
+		for _, tc := range []struct {
+			name string
+			expr string
+			want any
+		}{
+			{"literal", "2", json.Number("2")},
+			{"quoted", `"2"`, json.Number("2")},
+			{"resolved", "local.replicas", json.Number("3")},
+			{"zero", `"0"`, json.Number("0")},
+			{"whole decimal", `"2.0"`, json.Number("2")},
+			{"whole exponent", `"20e-1"`, json.Number("2")},
+			{"large exponent", `"1e100000000"`, "1e100000000"},
+			{"precise fraction", `"` + almostTwo + `"`, almostTwo},
+			{"empty", `""`, ""},
+			{"invalid", `"many"`, "many"},
+			{"fraction", `"1.5"`, "1.5"},
+			{"maximum int32", `"2147483647"`, json.Number("2147483647")},
+			{"minimum int32", `"-2147483648"`, json.Number("-2147483648")},
+			{"overflow", `"2147483648"`, "2147483648"},
+			{"underflow", `"-2147483649"`, "-2147483649"},
+			{"unresolved", "var.missing", nil},
+		} {
+			t.Run(resourceType+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeTerraformFiles(t, dir, map[string]string{"main.tf": `
+locals { replicas = "003" }
+resource "` + resourceType + `" "web" {
+  metadata { name = "web" }
+  spec { replicas = ` + tc.expr + ` }
+}
+`})
+				obj, errs := terraformObject(t, dir)
+				if tc.want == nil {
+					require.NotEmpty(t, errs)
+					require.Nil(t, obj)
+					return
+				}
+				require.Empty(t, errs)
+				assert.Equal(t, tc.want, obj["spec"].(map[string]interface{})["replicas"])
+			})
+		}
 	}
 }
 

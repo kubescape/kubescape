@@ -218,15 +218,457 @@ func TestRedactCommandLine_GitConfigHeader(t *testing.T) {
 			[]string{"sh", "-c", "a.b=Authorization: --token " + fake},
 			[]string{"sh", "-c", "a.b=Authorization: --token XXXXXX"},
 		},
-		// A script that only looks like a key keeps its secrets masked, when
-		// git is only a wrapper's option value or the entrypoint is a shell.
+		// When git is only a wrapper option operand or non-command argument,
+		// the later shell command keeps its script evidence while still masking
+		// secrets; an args-only entrypoint without a command name still masks
+		// both forms.
 		{
 			[]string{"sudo", "-u", "git", "sh", "-c", "x. --token " + fake + " a.b=Authorization: x"},
-			[]string{"sudo", "-u", "git", "sh", "-c", "x. --token XXXXXX a.b=Authorization: XXXXXX"},
+			[]string{"sudo", "-u", "git", "sh", "-c", "x. --token XXXXXX a.b=Authorization: x"},
 		},
 		{
 			[]string{"-c", "x. --token " + fake + " a.b=Authorization: x"},
 			[]string{"-c", "x. --token XXXXXX a.b=Authorization: XXXXXX"},
+		},
+		{
+			[]string{"env", "-u", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"env", "-u", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"env", "--unset", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"env", "--unset", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"env", "-iu", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"env", "-iu", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"sudo", "-u", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"sudo", "-u", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"sudo", "-u", "root", "env", "-u", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"sudo", "-u", "root", "env", "-u", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"exec", "-a", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"exec", "-a", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"xargs", "-I", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"xargs", "-I", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"sshpass", "-p", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"sshpass", "-p", "XXXXXX", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"timeout", "30", "env", "-u", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"timeout", "30", "env", "-u", "git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"chroot", "/git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"chroot", "/git", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"chroot", "--userspec", "git", "/mnt/sys", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"chroot", "--userspec", "git", "/mnt/sys", "sh", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"env", "-u", "git", "mytool", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"env", "-u", "git", "mytool", "-c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"env", "-S", "env -u git sh -c", "a.b=Authorization: --token " + fake},
+			[]string{"env", "-S", "env -u git sh -c", "a.b=Authorization: --token XXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "env -u git sh -c 'a.b=Authorization: --token " + fake + "'"},
+			[]string{"sh", "-c", "env -u git sh -c 'a.b=Authorization: --token XXXXXX'"},
+		},
+		// Wrapped Git invocations (known, unknown, optional-arg flags, env -S,
+		// shell groups) and args-only Git entrypoints still redact secret
+		// headers in -c config values.
+		{
+			[]string{"env", "-u", "VAR", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-u", "VAR", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-i", "-u", "VAR", "FOO=bar", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-i", "-u", "VAR", "FOO=bar", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-u", "VAR", "--", "/usr/bin/git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-u", "VAR", "--", "/usr/bin/git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "--ignore-signal", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "--ignore-signal", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "--block-signal", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "--block-signal", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "--default-signal", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "--default-signal", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-S", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-S", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-S", "git -c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-S", "git -c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "--split-string=git -c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "--split-string=git -c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-S", `git -c "http.extraheader=Authorization:\_Bearer\_abc;` + fake + `" fetch`},
+			[]string{"env", "-S", `git -c "http.extraheader=Authorization: XXXXXX" fetch`},
+		},
+		{
+			[]string{"env", `-Sgit -c "http.extraheader=Authorization:\_Bearer\_abc;` + fake + `" fetch`},
+			[]string{"env", `-Sgit -c "http.extraheader=Authorization: XXXXXX" fetch`},
+		},
+		{
+			[]string{"env", `--split-string=git -c "http.extraheader=Authorization:\_Bearer\_abc;` + fake + `" fetch`},
+			[]string{"env", `--split-string=git -c "http.extraheader=Authorization: XXXXXX" fetch`},
+		},
+		// Unquoted \_ separates arguments in GNU env -S, while double-quoted \_
+		// inserts a literal space inside the same argument.
+		{
+			[]string{"env", "-S", `git\_-c\_"http.extraheader=Authorization: Bearer ` + fake + `"`},
+			[]string{"env", "-S", `git\_-c\_"http.extraheader=Authorization: XXXXXX"`},
+		},
+		{
+			[]string{"env", `-Sgit\_-c\_"http.extraheader=Authorization: Bearer ` + fake + `"`},
+			[]string{"env", `-Sgit\_-c\_"http.extraheader=Authorization: XXXXXX"`},
+		},
+		{
+			[]string{"env", `--split-string=git\_-c\_"http.extraheader=Authorization: Bearer ` + fake + `"`},
+			[]string{"env", `--split-string=git\_-c\_"http.extraheader=Authorization: XXXXXX"`},
+		},
+		{
+			[]string{"env", "-S", `git\_-c\_"http.extraheader=Authorization:\_Bearer\_abc;` + fake + `"\_fetch`},
+			[]string{"env", "-S", `git\_-c\_"http.extraheader=Authorization: XXXXXX"\_fetch`},
+		},
+		// Git expanded via env -S / -Sgit / --split-string=git confirms Git
+		// ownership so a later shell-named Git alias does not clear Git state.
+		{
+			[]string{"env", "-S", "git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-S", "git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-Sgit", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-Sgit", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "--split-string=git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "--split-string=git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-S", "git -c alias.sh=!git sh -c 'http.extraheader=Authorization: Bearer " + fake + "' fetch"},
+			[]string{"env", "-S", "git -c alias.sh=!git sh -c 'http.extraheader=Authorization: XXXXXX' fetch"},
+		},
+		// env -S payloads starting with env options still track wrapper
+		// ownership and keep ordinary wrapper operands opaque.
+		{
+			[]string{"env", "-S", "-i sh -c 'a.b=Authorization: --token " + fake + "'"},
+			[]string{"env", "-S", "-i sh -c 'a.b=Authorization: --token XXXXXX'"},
+		},
+		{
+			[]string{"env", "-S", "-u git sh -c 'a.b=Authorization: --token " + fake + "'"},
+			[]string{"env", "-S", "-u git sh -c 'a.b=Authorization: --token XXXXXX'"},
+		},
+		{
+			[]string{"env", "-S", "git -c 'http.extraheader=Authorization: Bearer " + fake + "' fetch"},
+			[]string{"env", "-S", "git -c 'http.extraheader=Authorization: XXXXXX' fetch"},
+		},
+		{
+			[]string{"env", "-S", "env -u git sh -c 'a.b=Authorization: --token " + fake + "'"},
+			[]string{"env", "-S", "env -u git sh -c 'a.b=Authorization: --token XXXXXX'"},
+		},
+		// GNU env -S treats \' and \\ as escape pairs inside single quotes;
+		// an escaped quote stays in the header span while an escaped backslash
+		// right before the closing quote still closes it.
+		{
+			[]string{"env", "-S", `git -c 'http.extraheader=Authorization: Bearer a\' ` + fake + `' fetch`},
+			[]string{"env", "-S", `git -c 'http.extraheader=Authorization: XXXXXX' fetch`},
+		},
+		{
+			[]string{"env", `--split-string=git -c 'http.extraheader=Authorization: Bearer a\' ` + fake + `' fetch`},
+			[]string{"env", `--split-string=git -c 'http.extraheader=Authorization: XXXXXX' fetch`},
+		},
+		{
+			[]string{"env", `-Sgit -c 'http.extraheader=Authorization: Bearer a\' ` + fake + `' fetch`},
+			[]string{"env", `-Sgit -c 'http.extraheader=Authorization: XXXXXX' fetch`},
+		},
+		{
+			[]string{"env", "-S", `git -c 'http.extraheader=Authorization: Bearer a\\' fetch`},
+			[]string{"env", "-S", `git -c 'http.extraheader=Authorization: XXXXXX' fetch`},
+		},
+		{
+			[]string{"env", `--split-string=git -c 'http.extraheader=Authorization: Bearer a\\' fetch`},
+			[]string{"env", `--split-string=git -c 'http.extraheader=Authorization: XXXXXX' fetch`},
+		},
+		// env -S payloads must handle pendingUser via redactUserValue (so an
+		// attached MySQL -p password after -E is masked even when curl appeared
+		// earlier) and pendingProxy for scheme-less curl -x / --proxy operands.
+		{
+			[]string{"env", "-S", "kubectl exec -c curl pod -- mysql -E -p" + fake},
+			[]string{"env", "-S", "kubectl exec -c curl pod -- mysql -E -pXXXXXX"},
+		},
+		{
+			[]string{"env", "--split-string=kubectl exec -c curl pod -- mysql -E -p" + fake},
+			[]string{"env", "--split-string=kubectl exec -c curl pod -- mysql -E -pXXXXXX"},
+		},
+		{
+			[]string{"env", "-S", "curl -x alice:" + fake + "@proxy.example https://example.com"},
+			[]string{"env", "-S", "curl -x alice:XXXXXX@proxy.example https://example.com"},
+		},
+		{
+			[]string{"env", "-S", "curl --proxy alice:" + fake + "@proxy.example https://example.com"},
+			[]string{"env", "-S", "curl --proxy alice:XXXXXX@proxy.example https://example.com"},
+		},
+		{
+			[]string{"env", "-Scurl -x alice:" + fake + "@proxy.example https://example.com"},
+			[]string{"env", "-Scurl -x alice:XXXXXX@proxy.example https://example.com"},
+		},
+		{
+			[]string{"env", "--split-string=curl --proxy alice:" + fake + "@proxy.example https://example.com"},
+			[]string{"env", "--split-string=curl --proxy alice:XXXXXX@proxy.example https://example.com"},
+		},
+		{
+			[]string{"env", "-S", "curl -x 'alice:" + fake + ";extra@proxy.example' https://example.com"},
+			[]string{"env", "-S", "curl -x 'alice:XXXXXX@proxy.example' https://example.com"},
+		},
+		// GNU env's unquoted \c terminator and word-start # comments stop
+		// split-string parsing so trailing ignored options cannot consume the
+		// following git command as an operand.
+		{
+			[]string{"env", "-S", `-u FOO\c -u`, "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "--version"},
+			[]string{"env", "-S", `-u FOO\c -u`, "git", "-c", "http.extraheader=Authorization: XXXXXX", "--version"},
+		},
+		{
+			[]string{"env", `-S-u FOO\c -u`, "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "--version"},
+			[]string{"env", `-S-u FOO\c -u`, "git", "-c", "http.extraheader=Authorization: XXXXXX", "--version"},
+		},
+		{
+			[]string{"env", `--split-string=-u FOO\c -u`, "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "--version"},
+			[]string{"env", `--split-string=-u FOO\c -u`, "git", "-c", "http.extraheader=Authorization: XXXXXX", "--version"},
+		},
+		{
+			[]string{"sh", "-c", `env -S '-u FOO\c -u' git -c 'http.extraheader=Authorization: Bearer ` + fake + `' --version`},
+			[]string{"sh", "-c", `env -S '-u FOO\c -u' git -c 'http.extraheader=Authorization: XXXXXX' --version`},
+		},
+		{
+			[]string{"sh", "-c", `env --split-string='-u FOO\c -u' git -c 'http.extraheader=Authorization: Bearer ` + fake + `' --version`},
+			[]string{"sh", "-c", `env --split-string='-u FOO\c -u' git -c 'http.extraheader=Authorization: XXXXXX' --version`},
+		},
+		{
+			[]string{"env", "-S", "-u FOO # -u", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "--version"},
+			[]string{"env", "-S", "-u FOO # -u", "git", "-c", "http.extraheader=Authorization: XXXXXX", "--version"},
+		},
+		// GNU env decodes control-character escapes (\t, \n, \f, \r, \v)
+		// outside single quotes while keeping them literal inside single quotes.
+		{
+			[]string{"env", "-S", `/bin/sh -c tool\t--password\t` + fake},
+			[]string{"env", "-S", "/bin/sh -c tool\t--password\tXXXXXX"},
+		},
+		{
+			[]string{"env", "-S", `/bin/sh -c "tool\t--password\t` + fake + `"`},
+			[]string{"env", "-S", "/bin/sh -c \"tool\t--password\tXXXXXX\""},
+		},
+		{
+			[]string{"env", "-S", `/bin/sh -c 'tool\t--password\t` + fake + `'`},
+			[]string{"env", "-S", `/bin/sh -c 'tool\t--password\t` + fake + `'`},
+		},
+		{
+			[]string{"env", "-S", `/bin/sh -c echo\nhi\t--password\t` + fake},
+			[]string{"env", "-S", "/bin/sh -c echo\nhi\t--password\tXXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", `env -S '/bin/sh -c tool\t--password\t` + fake + `'`},
+			[]string{"sh", "-c", "env -S '/bin/sh -c tool\t--password\tXXXXXX'"},
+		},
+		// Nested env -S payloads must expand in both outer command state and
+		// inner payload redaction state.
+		{
+			[]string{"env", "-S", "git -c", "http.https://git.example.com/.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-S", "git -c", "http.https://git.example.com/.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-S", "env -S 'git -c'", "http.https://git.example.com/.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-S", "env -S 'git -c'", "http.https://git.example.com/.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-S", "env --split-string='git -c'", "http.https://git.example.com/.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-S", "env --split-string='git -c'", "http.https://git.example.com/.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-S", `env -S "git -c 'http.extraheader=Authorization: Bearer ` + fake + `' fetch"`},
+			[]string{"env", "-S", `env -S "git -c 'http.extraheader=Authorization: XXXXXX' fetch"`},
+		},
+		{
+			[]string{"env", "-S", `env -S 'git -c' 'http.https://git.example.com/.extraheader=Authorization: Bearer ` + fake + `' fetch`},
+			[]string{"env", "-S", `env -S 'git -c' 'http.https://git.example.com/.extraheader=Authorization: XXXXXX' fetch`},
+		},
+		{
+			[]string{"sudo", "-u", "git", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"sudo", "-u", "git", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"sudo", "-u", "root", "env", "-u", "VAR", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"sudo", "-u", "root", "env", "-u", "VAR", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"nice", "-n", "10", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"nice", "-n", "10", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"timeout", "-k", "5", "30", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"timeout", "-k", "5", "30", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		// timeout's required duration and chroot's required NEWROOT must not
+		// consume wrapper provenance, and shell-named Git aliases remain masked.
+		{
+			[]string{"timeout", "30", "git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "--version"},
+			[]string{"timeout", "30", "git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: XXXXXX", "--version"},
+		},
+		{
+			[]string{"timeout", "-k", "5", "--signal=TERM", "30s", "git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "--version"},
+			[]string{"timeout", "-k", "5", "--signal=TERM", "30s", "git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: XXXXXX", "--version"},
+		},
+		{
+			[]string{"timeout", "--", "30", "git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "--version"},
+			[]string{"timeout", "--", "30", "git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: XXXXXX", "--version"},
+		},
+		{
+			[]string{"chroot", "/mnt/sys", "git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "--version"},
+			[]string{"chroot", "/mnt/sys", "git", "-c", "alias.sh=!git", "sh", "-c", "http.extraheader=Authorization: XXXXXX", "--version"},
+		},
+		// Wrapper names appearing as non-wrapper arguments must not activate
+		// positional-operand skipping and swallow a following git command.
+		{
+			[]string{"docker", "run", "--name", "timeout", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"docker", "run", "--name", "timeout", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"docker", "run", "--name", "chroot", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"docker", "run", "--name", "chroot", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"/usr/bin/time", "-o", "/tmp/stats", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"/usr/bin/time", "-o", "/tmp/stats", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"xargs", "--replace", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"xargs", "--replace", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"xargs", "-eS", "/usr/bin/git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"xargs", "-eS", "/usr/bin/git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"xargs", "-iI", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"xargs", "-iI", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"xargs", "-0eS", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"xargs", "-0eS", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"xargs", "-l1", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"xargs", "-l1", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"xargs", "--process-slot-var", "SLOT", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"xargs", "--process-slot-var", "SLOT", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"unbuffer", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"unbuffer", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"unbuffer", "-p", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"unbuffer", "-p", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"setsid", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"setsid", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"ionice", "-c", "3", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"ionice", "-c", "3", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"kubectl", "exec", "pod", "-c", "app", "--", "git", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"kubectl", "exec", "pod", "-c", "app", "--", "git", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"git", "-C", "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"git", "-C", "sh", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"env", "-u", "VAR", "git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"env", "-u", "VAR", "git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		// Unknown/ambiguous wrappers fail closed and preserve Git header
+		// masking across shell-named Git aliases.
+		{
+			[]string{"unbuffer", "git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"unbuffer", "git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"unbuffer", "-p", "git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"unbuffer", "-p", "git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"setsid", "git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"setsid", "git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"kubectl", "exec", "pod", "-c", "app", "--", "git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"kubectl", "exec", "pod", "-c", "app", "--", "git", "-c", `alias.sh=!git "$@"`, "sh", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
+		},
+		{
+			[]string{"unbuffer", "-u", "git", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"unbuffer", "-u", "git", "sh", "-c", "a.b=Authorization: XXXXXX"},
+		},
+		{
+			[]string{"kubectl", "exec", "pod", "-c", "git", "--", "sh", "-c", "a.b=Authorization: --token " + fake},
+			[]string{"kubectl", "exec", "pod", "-c", "git", "--", "sh", "-c", "a.b=Authorization: XXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "env -u VAR git -c 'http.extraheader=Authorization: Bearer " + fake + "' fetch"},
+			[]string{"sh", "-c", "env -u VAR git -c 'http.extraheader=Authorization: XXXXXX' fetch"},
+		},
+		{
+			[]string{"sh", "-c", "if env -u VAR git -c 'http.extraheader=Authorization: Bearer " + fake + "' fetch; then echo ok; fi"},
+			[]string{"sh", "-c", "if env -u VAR git -c 'http.extraheader=Authorization: XXXXXX' fetch; then echo ok; fi"},
+		},
+		{
+			[]string{"sh", "-c", "( git -c 'http.extraheader=Authorization: Bearer " + fake + "' fetch )"},
+			[]string{"sh", "-c", "( git -c 'http.extraheader=Authorization: XXXXXX' fetch )"},
+		},
+		{
+			[]string{"sh", "-c", "(git -c 'http.extraheader=Authorization: Bearer " + fake + "' fetch)"},
+			[]string{"sh", "-c", "(git -c 'http.extraheader=Authorization: XXXXXX' fetch)"},
+		},
+		{
+			[]string{"sh", "-c", "{ git -c 'http.extraheader=Authorization: Bearer " + fake + "' fetch; }"},
+			[]string{"sh", "-c", "{ git -c 'http.extraheader=Authorization: XXXXXX' fetch; }"},
+		},
+		{
+			[]string{"FOO=bar", "-c", "http.extraheader=Authorization: Bearer " + fake, "fetch"},
+			[]string{"FOO=bar", "-c", "http.extraheader=Authorization: XXXXXX", "fetch"},
 		},
 		// An = inside a URL password does not end a key.
 		{
@@ -244,8 +686,133 @@ func TestRedactCommandLine_GitConfigHeader(t *testing.T) {
 			[]string{"mysql", "-c", "-pXXXXXX", "db"},
 		},
 	} {
-		redactCommandLine(tc.in)
-		assert.Equal(t, tc.want, tc.in)
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+}
+
+// Words that only look like curl's flags, or only name curl, stay as written,
+// while a real curl command in the same place is still masked.
+func TestRedactCommandLine_CurlLookalikes(t *testing.T) {
+	for _, tc := range []struct{ in, want []string }{
+		{[]string{"kubectl", "exec", "-c", "curl", "pod", "--", "rsync", "-sU", "a:b", "host"}, []string{"kubectl", "exec", "-c", "curl", "pod", "--", "rsync", "-sU", "a:b", "host"}},
+		{[]string{"kubectl", "-n", "curl", "exec", "pod", "--", "rsync", "-sU", "a:b"}, []string{"kubectl", "-n", "curl", "exec", "pod", "--", "rsync", "-sU", "a:b"}},
+		{[]string{"kubectl", "exec", "curl", "--", "rsync", "-sU", "a:b"}, []string{"kubectl", "exec", "curl", "--", "rsync", "-sU", "a:b"}},
+		{[]string{"curl", "-o", "-sEreport:v2", "http://x"}, []string{"curl", "-o", "-sEreport:v2", "http://x"}},
+		{[]string{"curl", "-so", "-uout:v2", "http://x"}, []string{"curl", "-so", "-uout:v2", "http://x"}},
+		{[]string{"kubectl", "exec", "pod", "--", "curl", "-o", "-sEreport:v2", "http://x"}, []string{"kubectl", "exec", "pod", "--", "curl", "-o", "-sEreport:v2", "http://x"}},
+		{[]string{"curl", "-u", "-busername=team", "http://x"}, []string{"curl", "-u", "-busername=team", "http://x"}},
+		{[]string{"curl", "--silent", "--location", "-o", "-sEreport:v2", "http://x"}, []string{"curl", "--silent", "--location", "-o", "-sEreport:v2", "http://x"}},
+		{[]string{"curl", "--header", "-o", "-ua:" + fake}, []string{"curl", "--header", "-o", "-ua:XXXXXX"}},
+		{[]string{"kubectl", "exec", "-c", "curl", "pod", "--", "curl", "-u", "a:" + fake}, []string{"kubectl", "exec", "-c", "curl", "pod", "--", "curl", "-u", "a:XXXXXX"}},
+		{[]string{"kubectl", "exec", "-c", "curl", "pod", "curl", "-u", "a:" + fake}, []string{"kubectl", "exec", "-c", "curl", "pod", "curl", "-u", "a:XXXXXX"}},
+		{[]string{"kubectl", "exec", "pod", "sudo", "-n", "curl", "-u", "a:" + fake}, []string{"kubectl", "exec", "pod", "sudo", "-n", "curl", "-u", "a:XXXXXX"}},
+		{[]string{"curl", "-o", "out", "-u", "a:" + fake}, []string{"curl", "-o", "out", "-u", "a:XXXXXX"}},
+		{[]string{"curl", "--output", "-o", "-u", "a:" + fake}, []string{"curl", "--output", "-o", "-u", "a:XXXXXX"}},
+		// Here -o or -u is the value of the flag before it.
+		{[]string{"curl", "-d", "-o", "-u", "a:" + fake}, []string{"curl", "-d", "-o", "-u", "a:XXXXXX"}},
+		{[]string{"curl", "-H", "-o", "-ua:" + fake}, []string{"curl", "-H", "-o", "-ua:XXXXXX"}},
+		{[]string{"curl", "-d", "-u", "-bsid=" + fake}, []string{"curl", "-d", "-u", "-bXXXXXX"}},
+		// Behind a wrapper option the -o may belong to another program.
+		{[]string{"sudo", "-u", "curl", "tool", "-o", "-ua:" + fake}, []string{"sudo", "-u", "curl", "tool", "-o", "-ua:XXXXXX"}},
+		{[]string{"kubectl", "--context=x", "exec", "-it", "curl", "-c", "curl", "--", "rsync", "-sU", "a:b"}, []string{"kubectl", "--context=x", "exec", "-it", "curl", "-c", "curl", "--", "rsync", "-sU", "a:b"}},
+		// Here the first -- is the value of --context, and curl is the pod.
+		{[]string{"kubectl", "--context", "--", "exec", "curl", "--", "mysql", "-E", "-p" + fake}, []string{"kubectl", "--context", "--", "exec", "curl", "--", "mysql", "-E", "-pXXXXXX"}},
+		{[]string{"kubectl", "exec", "--context", "--", "curl", "--", "mysql", "-E", "-p" + fake}, []string{"kubectl", "exec", "--context", "--", "curl", "--", "mysql", "-E", "-pXXXXXX"}},
+		// The command run in the container is not certain, so mysql counts.
+		{[]string{"kubectl", "--unknown", "--", "exec", "curl", "--", "mysql", "-E", "-p" + fake}, []string{"kubectl", "--unknown", "--", "exec", "curl", "--", "mysql", "-E", "-pXXXXXX"}},
+		{[]string{"kubectl", "exec", "pod", "mysql", "--", "-p" + fake}, []string{"kubectl", "exec", "pod", "mysql", "--", "-pXXXXXX"}},
+		{[]string{"kubectl", "run", "mysql", "--image=mysql", "--", "-p" + fake}, []string{"kubectl", "run", "mysql", "--image=mysql", "--", "-pXXXXXX"}},
+		{[]string{"kubectl", "exec", "mysql", "--", "-p" + fake}, []string{"kubectl", "exec", "mysql", "--", "-pXXXXXX"}},
+	} {
+		t.Run(strings.Join(tc.in, " "), func(t *testing.T) {
+			script := strings.Join(tc.in, " ")
+			assert.Equal(t, strings.Join(tc.want, " "), redactShellAt(script, 0), "as a shell script")
+			redactCommandLine(tc.in)
+			assert.Equal(t, tc.want, tc.in)
+		})
+	}
+}
+
+// Shell syntax can make curl a name that is not run, or a word that looks like
+// its flag something else. The masking for curl's own values must not relax then.
+func TestRedactShell_CurlNotTheCommand(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"curl () { mysql -E -p" + fake + "; }; curl", "curl () { mysql -E -pXXXXXX; }; curl"},
+		{"curl ( ) { mysql -E -p" + fake + "; }", "curl ( ) { mysql -E -pXXXXXX; }"},
+		{"curl () ( mysql -E -p" + fake + " )", "curl () ( mysql -E -pXXXXXX )"},
+		{"curl() { mysql -E -p" + fake + "; }", "curl() { mysql -E -pXXXXXX; }"},
+		{"curl () if mysql -E -p" + fake + "; then :; fi", "curl () if mysql -E -pXXXXXX; then :; fi"},
+		{"function curl { mysql -E -p" + fake + "; }", "function curl { mysql -E -pXXXXXX; }"},
+		{"kubectl () { exec curl -- mysql -E -p" + fake + "; }", "kubectl () { exec curl -- mysql -E -pXXXXXX; }"},
+		{"case $1 in\ncurl ) mysql -E -p" + fake + " ;;\nesac", "case $1 in\ncurl ) mysql -E -pXXXXXX ;;\nesac"},
+		{"curl > -o -ua:" + fake + " http://x", "curl > -o -ua:XXXXXX http://x"},
+		{"curl $OPTS -o -ua:" + fake + " http://x", "curl $OPTS -o -ua:XXXXXX http://x"},
+		{`curl() { mysql "$@"; }; curl -h mysql -E -p` + fake, `curl() { mysql "$@"; }; curl -h mysql -E -pXXXXXX`},
+		{`RUN="mysql -h"; $RUN/curl -h mysql -E -p` + fake, `RUN="mysql -h"; $RUN/curl -h mysql -E -pXXXXXX`},
+		{"$RUN/curl -o -ua:" + fake, "$RUN/curl -o -ua:XXXXXX"},
+		{"kubectl exec -c curl --tty=true pod -- curl -o -sEreport:v2 http://x", "kubectl exec -c curl --tty=true pod -- curl -o -sEreport:v2 http://x"},
+		// Once curl may be a function or an alias, its flags may be another
+		// client's, also when that client is not named.
+		{`curl() { smbclient "$@"; }; curl //server/share -W smbclient -E -Ubob%` + fake, `curl() { smbclient "$@"; }; curl //server/share -W smbclient -E -Ubob%XXXXXX`},
+		{`curl() { mysql "$@"; }; curl -o mysql -p` + fake, `curl() { mysql "$@"; }; curl -o mysql -pXXXXXX`},
+		{`curl () { "$@"; }; curl -o -ua:` + fake, `curl () { "$@"; }; curl -o -ua:XXXXXX`},
+		{"function curl\n{ :; }\ncurl -o -ua:" + fake, "function curl\n{ :; }\ncurl -o -ua:XXXXXX"},
+		{"alias curl=tool\ncurl -o -ua:" + fake, "alias curl=tool\ncurl -o -ua:XXXXXX"},
+		// The declaration can be in evaluated or sourced code.
+		{`eval "alias curl='curl -d'"` + "\ncurl -o -ua:" + fake, `eval "alias curl='curl -d'"` + "\ncurl -o -ua:XXXXXX"},
+		{". ./lib.sh; curl -o -ua:" + fake, ". ./lib.sh; curl -o -ua:XXXXXX"},
+		{"$INIT; curl -o -ua:" + fake, "$INIT; curl -o -ua:XXXXXX"},
+		// So can code loaded in a group, after a shell word or at startup.
+		{"(source ./lib.sh; curl -o -ua:" + fake + ")", "(source ./lib.sh; curl -o -ua:XXXXXX)"},
+		{"(. ./lib.sh; curl -o -ua:" + fake + ")", "(. ./lib.sh; curl -o -ua:XXXXXX)"},
+		{"(eval \"$X\"); curl -o -ua:" + fake, "(eval \"$X\"); curl -o -ua:XXXXXX"},
+		{"case $1 in\na)source ./lib.sh;;\nesac\ncurl -o -ua:" + fake, "case $1 in\na)source ./lib.sh;;\nesac\ncurl -o -ua:XXXXXX"},
+		{"INIT=.; ! \"$INIT\" ./lib.sh; curl -o -ua:" + fake, "INIT=.; ! \"$INIT\" ./lib.sh; curl -o -ua:XXXXXX"},
+		{"if true; then $INIT ./lib.sh; fi; curl -o -ua:" + fake, "if true; then $INIT ./lib.sh; fi; curl -o -ua:XXXXXX"},
+		{"builtin $INIT ./lib.sh; curl -o -ua:" + fake, "builtin $INIT ./lib.sh; curl -o -ua:XXXXXX"},
+		{"case $1 in\na) $INIT ./lib.sh ;;\nesac\ncurl -o -ua:" + fake, "case $1 in\na) $INIT ./lib.sh ;;\nesac\ncurl -o -ua:XXXXXX"},
+		{">/dev/null $INIT ./lib.sh; curl -o -ua:" + fake, ">/dev/null $INIT ./lib.sh; curl -o -ua:XXXXXX"},
+		{"BASH_ENV=./lib.sh bash -c 'curl -o -ua:" + fake + "'", "BASH_ENV=./lib.sh bash -c 'curl -o -ua:XXXXXX'"},
+		{"export BASH_ENV=./lib.sh; bash -c 'curl -o -ua:" + fake + "'", "export BASH_ENV=./lib.sh; bash -c 'curl -o -ua:XXXXXX'"},
+		{"bash --rcfile ./lib.sh -ic 'curl -o -ua:" + fake + "'", "bash --rcfile ./lib.sh -ic 'curl -o -ua:XXXXXX'"},
+		{"bash --init-file=./lib.sh -ic 'curl -o -ua:" + fake + "'", "bash --init-file=./lib.sh -ic 'curl -o -ua:XXXXXX'"},
+		// Scripts inside the script run with what it declared.
+		{`curl () { command curl -d "$@"; }; echo $(curl -o -ua:` + fake + ")", `curl () { command curl -d "$@"; }; echo $(curl -o -ua:XXXXXX)`},
+		{`curl () { command curl -d "$@"; }; echo ` + "`curl -o -ua:" + fake + "`", `curl () { command curl -d "$@"; }; echo ` + "`curl -o -ua:XXXXXX`"},
+		{`curl () { command curl -d "$@"; }; export -f curl; bash -c 'curl -o -ua:` + fake + "'", `curl () { command curl -d "$@"; }; export -f curl; bash -c 'curl -o -ua:XXXXXX'`},
+		// env -S runs its words as a command, so they inherit the same.
+		{`curl () { command curl -d "$@"; }; export -f curl; env -S "bash -c 'curl -o -ua:` + fake + `'"`, `curl () { command curl -d "$@"; }; export -f curl; env -S "bash -c 'curl -o -ua:XXXXXX'"`},
+		{`BASH_ENV=./lib.sh env -S "bash -c 'curl -o -ua:` + fake + `'"`, `BASH_ENV=./lib.sh env -S "bash -c 'curl -o -ua:XXXXXX'"`},
+		// Another client is named without a declaration in the script.
+		{"curl //server/share -W smbclient -E -Ubob%" + fake, "curl //server/share -W smbclient -E -Ubob%XXXXXX"},
+		{"curl -o mysql -p" + fake, "curl -o mysql -pXXXXXX"},
+		// An earlier word can expand to a flag that takes the next one.
+		{`OPTS="out -H"; curl -o $OPTS -o -ua:` + fake, `OPTS="out -H"; curl -o $OPTS -o -ua:XXXXXX`},
+		{"curl {x,-d} -o -ua:" + fake, "curl {x,-d} -o -ua:XXXXXX"},
+		{"curl {x,-d} -u -bsid=" + fake, "curl {x,-d} -u -bXXXXXX"},
+		{"curl * -o -ua:" + fake, "curl * -o -ua:XXXXXX"},
+		// The curl after the redirection is a file, and -o is the data.
+		{"curl -d &> curl -o -ua:" + fake, "curl -d &> curl -o -ua:XXXXXX"},
+		{"curl -d >& curl -o -ua:" + fake, "curl -d >& curl -o -ua:XXXXXX"},
+		{"curl -d >| curl -u -bsid=" + fake, "curl -d >| curl -u -bXXXXXX"},
+		// The command run in the container may be the curl named before it.
+		{"kubectl exec -c curl pod -- $CMD -u a:" + fake, "kubectl exec -c curl pod -- $CMD -u a:XXXXXX"},
+		{"kubectl exec -c curl pod -- env $CMD -u a:" + fake, "kubectl exec -c curl pod -- env $CMD -u a:XXXXXX"},
+		// Expansions after the flags, and in another command, change nothing.
+		{"echo $HOME; curl -o -sEreport:v2 -u -busername=team $URL", "echo $HOME; curl -o -sEreport:v2 -u -busername=team $URL"},
+		// The file name of curl is no command.
+		{"curl -o source http://a -o -sEreport:v2 http://x", "curl -o source http://a -o -sEreport:v2 http://x"},
+		{"(cd /tmp); curl -o -sEreport:v2 http://x", "(cd /tmp); curl -o -sEreport:v2 http://x"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactShellAt(tc.in, 0))
+			argv := []string{"sh", "-c", tc.in}
+			redactCommandLine(argv)
+			assert.Equal(t, []string{"sh", "-c", tc.want}, argv)
+		})
 	}
 }
 
@@ -1093,6 +1660,42 @@ func TestRedactCommandLine_ClientPasswordFlags(t *testing.T) {
 	assert.Equal(t, []string{"XXXXXX", "-Q", "SELECT 1"}, args)
 }
 
+func TestRedactArg_ShellGroupEnd(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{`(docker login -p "$(printf "(")")`, `(docker login -p XXXXXX)`},
+		{"(docker login -p " + fake + ")>/dev/null", "(docker login -p XXXXXX)>/dev/null"},
+		{"(docker login -p " + fake + ")2>&1", "(docker login -p XXXXXX)2>&1"},
+		{"(docker login -p " + fake + ")<<<x", "(docker login -p XXXXXX"},
+		{"(docker login -p )", "(docker login -p )"},
+		{"(docker login -p ) && echo ok", "(docker login -p ) && echo ok"},
+		{"(\\\n(docker login -p " + fake + "))", "(\\\n(docker login -p XXXXXX))"},
+		{"('('docker login -p 8080:80)", "('('docker login -p 8080:80)"},
+		{"(tool --password --" + fake + ")", "(tool --password XXXXXX)"},
+		{"(docker login -p) ; echo ok", "(docker login -p) ; echo ok"},
+		// In a heredoc body a ) is text, so it stays part of the password.
+		{"(cat <<EOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF\n--password XXXXXX\nEOF\n)"},
+		{"(cat <<-EOF\n--password )" + fake + "\nEOF\n)", "(cat <<-EOF\n--password XXXXXX\nEOF\n)"},
+		{"(docker login -p " + fake + "); cat <<EOF\nx\nEOF", "(docker login -p XXXXXX); cat <<EOF\nx\nEOF"},
+		// Only a real heredoc keeps the ) on a word, and only in its body.
+		{"echo '<<'; (docker login -p " + fake + ")", "echo '<<'; (docker login -p XXXXXX)"},
+		{"echo \"<<EOF\"; (docker login -p " + fake + ")", "echo \"<<EOF\"; (docker login -p XXXXXX)"},
+		{"echo \\<<EOF; (docker login -p " + fake + ")", "echo \\<<EOF; (docker login -p XXXXXX)"},
+		{"# <<EOF\n(docker login -p " + fake + ")", "# <<EOF\n(docker login -p XXXXXX)"},
+		{"cat <<< EOF; (docker login -p " + fake + ")", "cat <<< EOF; (docker login -p XXXXXX)"},
+		{"((x = 1<<2)); (docker login -p " + fake + ")", "((x = 1<<2)); (docker login -p XXXXXX)"},
+		{"for ((i=0; i<1<<2; i++)); do :; done\n(docker login -p " + fake + ")", "for ((i=0; i<1<<2; i++)); do :; done\n(docker login -p XXXXXX)"},
+		{"cat <<EOF\nx\nEOF\n(docker login -p " + fake + ")", "cat <<EOF\nx\nEOF\n(docker login -p XXXXXX)"},
+		{"cat <<'A' <<-B\n)\nA\n\t)\n\tB\n(docker login -p " + fake + ")", "cat <<'A' <<-B\n)\nA\n\t)\n\tB\n(docker login -p XXXXXX)"},
+		// A quoted ( after a path is part of the name, so this is not docker.
+		{"(./'('docker login -p 8080:80)", "(./'('docker login -p 8080:80)"},
+		{"(/usr/bin/docker login -p " + fake + ")", "(/usr/bin/docker login -p XXXXXX)"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
 func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 	for _, tc := range []struct{ in, want []string }{
 		{
@@ -1160,6 +1763,78 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 		{
 			[]string{"podman", "--max-workers", "4", "login", "-u", "ci", "-p" + fake, "quay.io"},
 			[]string{"podman", "--max-workers", "4", "login", "-u", "ci", "-pXXXXXX", "quay.io"},
+		},
+		// A client named right after a ( group opener still logs in, and the
+		// ) that closes the group stays.
+		{
+			[]string{"sh", "-c", "(docker login -p " + fake + " r)"},
+			[]string{"sh", "-c", "(docker login -p XXXXXX r)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login -u ci -p " + fake + ")"},
+			[]string{"sh", "-c", "(docker login -u ci -p XXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "true && (sudo docker login -p " + fake + " r) && echo done"},
+			[]string{"sh", "-c", "true && (sudo docker login -p XXXXXX r) && echo done"},
+		},
+		{
+			[]string{"sh", "-c", "(true && docker login -p " + fake + ")"},
+			[]string{"sh", "-c", "(true && docker login -p XXXXXX)"},
+		},
+		// The ) stays for every way the password is written.
+		{
+			[]string{"sh", "-c", `(docker login -p "` + fake + `")`},
+			[]string{"sh", "-c", "(docker login -p XXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login -p" + fake + ")"},
+			[]string{"sh", "-c", "(docker login -pXXXXXX)"},
+		},
+		{
+			[]string{"sh", "-c", "(docker login --password=" + fake + ")"},
+			[]string{"sh", "-c", "(docker login --password=XXXXXX)"},
+		},
+		// A quoted ) does not close the group.
+		{
+			[]string{"sh", "-c", "(echo ')'; docker login -p " + fake + ")"},
+			[]string{"sh", "-c", "(echo ')'; docker login -p XXXXXX)"},
+		},
+		// sshpass is named right after a group opener too.
+		{
+			[]string{"sh", "-c", "(sshpass -p " + fake + " ssh host)"},
+			[]string{"sh", "-c", "(sshpass -p XXXXXX ssh host)"},
+		},
+		{
+			[]string{"sh", "-c", "(sshpass -p" + fake + " ssh host)"},
+			[]string{"sh", "-c", "(sshpass -pXXXXXX ssh host)"},
+		},
+		// A quoted ( is text, so it names no client.
+		{
+			[]string{"sh", "-c", `echo "(docker" login -p 8080:80`},
+			[]string{"sh", "-c", `echo "(docker" login -p 8080:80`},
+		},
+		{
+			[]string{"sh", "-c", `echo '(docker' login -p 8080:80`},
+			[]string{"sh", "-c", `echo '(docker' login -p 8080:80`},
+		},
+		{
+			[]string{"sh", "-c", `echo \(docker login -p 8080:80`},
+			[]string{"sh", "-c", `echo \(docker login -p 8080:80`},
+		},
+		// A literal (sshpass reads no sshpass options, so curl -u stays masked.
+		{
+			[]string{"curl", "(sshpass", "-P", "-u", "user:" + fake},
+			[]string{"curl", "(sshpass", "-P", "-u", "user:XXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "curl '(sshpass' -P -u user:" + fake},
+			[]string{"sh", "-c", "curl '(sshpass' -P -u user:XXXXXX"},
+		},
+		// Text that is not a group is left as written.
+		{
+			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},
+			[]string{"sh", "-c", "echo (docker) login -p 8080:80"},
 		},
 		// A registry client run inside a container still logs in.
 		{

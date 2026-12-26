@@ -111,6 +111,31 @@ func NewIndex(services []corev1.Service, ingresses []networkingv1.Ingress, route
 	return idx
 }
 
+// Uncertainty says why an exposure question about a Service could not be
+// settled. The zero value means it could.
+type Uncertainty struct {
+	// Unavailable: there is no Index to ask.
+	Unavailable bool
+	// ReferenceGrant: a cross-namespace route backendRef names the Service and
+	// the grants that would decide it were not collected.
+	ReferenceGrant bool
+	// Hostname: a route referencing the Service was left out because its own
+	// hostname, or its listener's, is not valid as written.
+	Hostname bool
+}
+
+// Any reports whether anything was left unsettled.
+func (u Uncertainty) Any() bool { return u != Uncertainty{} }
+
+// Merge adds the causes of other to u.
+func (u Uncertainty) Merge(other Uncertainty) Uncertainty {
+	return Uncertainty{
+		Unavailable:    u.Unavailable || other.Unavailable,
+		ReferenceGrant: u.ReferenceGrant || other.ReferenceGrant,
+		Hostname:       u.Hostname || other.Hostname,
+	}
+}
+
 // ServiceExposure reports every path that exposes the named Service to
 // traffic from outside the cluster, plus whether at least one plausible but
 // unconfirmable exposure path exists that this function cannot settle either
@@ -118,20 +143,28 @@ func NewIndex(services []corev1.Service, ingresses []networkingv1.Ingress, route
 // exposes the Service -- it is only reachable from inside the cluster (or
 // not collected/does not exist at all, which this function cannot tell
 // apart from "exists but not exposed"). unclear=true means paths must NOT
-// be read as a confirmed all-clear: a cross-namespace route backendRef
-// names this Service, and the Index was not given the cluster's
-// ReferenceGrants (see WithReferenceGrants), so whether that reference is
-// authorized is genuinely unknown. With grants supplied, an authorized
-// cross-namespace reference is a path like any other and an unauthorized one
-// is not exposure, so unclear is never set. A nil idx safely returns (nil, true)
-// to signal that exposure is undetermined/unavailable (not confirmed unexposed).
+// be read as a confirmed all-clear; ServiceExposureWithCause says why.
+// A nil idx safely returns (nil, true) to signal that exposure is
+// undetermined/unavailable (not confirmed unexposed).
 func (idx *Index) ServiceExposure(ref ServiceRef) (paths []ExposurePath, unclear bool) {
+	paths, why := idx.ServiceExposureWithCause(ref)
+	return paths, why.Any()
+}
+
+// ServiceExposureWithCause is ServiceExposure with the reason for the
+// uncertainty. A cross-namespace route backendRef that names this Service
+// leaves it unsettled when the Index was not given the cluster's
+// ReferenceGrants (see WithReferenceGrants). With grants supplied, an
+// authorized reference is a path like any other and an unauthorized one is not
+// exposure. A route referencing the Service that no listener accepts because a
+// hostname is not valid as written also leaves it unsettled.
+func (idx *Index) ServiceExposureWithCause(ref ServiceRef) (paths []ExposurePath, why Uncertainty) {
 	if idx == nil {
-		return nil, true
+		return nil, Uncertainty{Unavailable: true}
 	}
 	svc, ok := idx.services[ref]
 	if !ok {
-		return nil, false
+		return nil, Uncertainty{}
 	}
 
 	switch svc.Spec.Type {
@@ -149,7 +182,7 @@ func (idx *Index) ServiceExposure(ref ServiceRef) (paths []ExposurePath, unclear
 	}
 
 	for _, route := range idx.routesByBackend[ref] {
-		confirmedReference, possibleReference, unresolvedAuthorization := idx.routeReferencesService(route, ref, svc)
+		confirmedReference, possibleReference, unresolvedAuthorization, unresolvedParent := idx.routeReferencesService(route, ref, svc)
 		if !confirmedReference && !possibleReference && !unresolvedAuthorization {
 			continue
 		}
@@ -157,11 +190,14 @@ func (idx *Index) ServiceExposure(ref ServiceRef) (paths []ExposurePath, unclear
 		if len(hosts) == 0 {
 			// A hostname that is not valid yet, such as an unrendered
 			// app.${DOMAIN}, can still expose the Service once it is filled in.
-			unclear = unclear || rejected
+			if rejected {
+				why.Hostname = true
+				why.ReferenceGrant = why.ReferenceGrant || !confirmedReference && (!possibleReference || unresolvedParent)
+			}
 			continue
 		}
 		if !confirmedReference && !possibleReference {
-			unclear = true
+			why.ReferenceGrant = true
 			continue
 		}
 		source := fmt.Sprintf("%s/%s", route.Namespace, route.Name)
@@ -191,7 +227,7 @@ func (idx *Index) ServiceExposure(ref ServiceRef) (paths []ExposurePath, unclear
 		}
 	}
 
-	return paths, unclear
+	return paths, why
 }
 
 // isProxiedService reports whether kube-proxy programs svc at all. It skips
@@ -256,15 +292,17 @@ func backendNamesService(backend *networkingv1.IngressBackend, svc *corev1.Servi
 // authorized; undetermined is true when the route has such a reference but
 // whether it is authorized cannot be told (a cross-namespace backendRef and no
 // grants supplied). A reference that is known unauthorized sets neither.
+// unresolvedParent is true when what cannot be told is whether the backend that
+// carries a request mirror is authorized.
 //
 // Zero-weight backends receive no requests. Only effective core-Service
 // backends count (per Gateway API's group/kind defaults -- a backendRef naming
 // another kind must not produce a Service exposure path however closely its
 // name matches). A backendRef with no Namespace defaults to the route's own
 // namespace, per Gateway API's own defaulting rules.
-func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, svc *corev1.Service) (confirmed, possible, unresolvedAuthorization bool) {
+func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, svc *corev1.Service) (confirmed, possible, unresolvedAuthorization, unresolvedParent bool) {
 	if idx == nil {
-		return false, false, false
+		return false, false, false, false
 	}
 	for _, rule := range route.Rules {
 		for _, backend := range rule.BackendRefs {
@@ -288,13 +326,14 @@ func (idx *Index) routeReferencesService(route *gatewayRoute, ref ServiceRef, sv
 					confirmed = true
 				} else {
 					possible = true
+					unresolvedParent = unresolvedParent || idx.mirrorParentGrantUndetermined(backend, route)
 				}
 			case referenceUndetermined:
 				unresolvedAuthorization = true
 			}
 		}
 	}
-	return confirmed, possible, unresolvedAuthorization
+	return confirmed, possible, unresolvedAuthorization, unresolvedParent
 }
 
 // referenceVerdict is the outcome of authorizing a route's reference to a

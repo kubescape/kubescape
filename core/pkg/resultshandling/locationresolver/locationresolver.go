@@ -152,6 +152,15 @@ type Location struct {
 }
 
 func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationResolver, error) {
+	data, err := ReadManifest(yamlPath)
+	if err != nil {
+		return nil, err
+	}
+	return NewPathLocationResolverFromBytes(yamlPath, data, opts...)
+}
+
+// ReadManifest reads a bounded regular file for location resolution.
+func ReadManifest(yamlPath string) ([]byte, error) {
 	file, err := openManifestFile(yamlPath)
 	if err != nil {
 		return nil, err
@@ -176,6 +185,13 @@ func NewPathLocationResolver(yamlPath string, opts ...Option) (*PathLocationReso
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrManifestTooLarge, yamlPath, limit)
 	}
+	return data, nil
+}
+
+// NewPathLocationResolverFromBytes resolves against the exact bytes the caller
+// validated, without reopening a path that may have changed.
+func NewPathLocationResolverFromBytes(yamlPath string, data []byte, opts ...Option) (*PathLocationResolver, error) {
+	var err error
 	// The scanner reads a UTF-16 file as text, so the same is done here: the
 	// JSON stream check below looks for "{" in the raw bytes.
 	if data, err = textencoding.DecodeUTF16(data); err != nil {
@@ -331,25 +347,33 @@ func moveNode(node *yqlib.CandidateNode, lines decoderLines) {
 // documents. Otherwise, and in a file without workloads, nodeIndex is the
 // document's position in the file.
 func (l *PathLocationResolver) ResolveLocation(path string, nodeIndex int) (Location, error) {
+	location, _, err := l.ResolveLocationWithPrecision(path, nodeIndex)
+	return location, err
+}
+
+// ResolveLocationWithPrecision also reports whether the location belongs to the
+// requested field. An ancestor or alias location can still guide the reader.
+func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeIndex int) (Location, bool, error) {
 	if l.unmatched != nil {
-		return Location{}, l.unmatched
+		return Location{}, false, l.unmatched
 	}
 	if nodeIndex >= 0 && nodeIndex < len(l.workloadDocuments) {
 		workload := l.workloadDocuments[nodeIndex]
 		if workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
-			return Location{}, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
+			return Location{}, false, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
 		}
 		l.keepAsRead(workload.Document)
 		item := listItem(l.yamlNodes[workload.Document], workload.Items)
 		if item == nil {
-			return Location{}, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
+			return Location{}, false, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
 		}
 		return l.resolveIn(path, item)
 	}
 	if nodeIndex < 0 || nodeIndex >= len(l.yamlNodes) {
-		return Location{}, fmt.Errorf("node index [%d] out of range [%d]", nodeIndex, len(l.yamlNodes))
+		return Location{}, false, fmt.Errorf("node index [%d] out of range [%d]", nodeIndex, len(l.yamlNodes))
 	}
-	return l.ResolveDocumentLocation(path, nodeIndex)
+	l.keepAsRead(nodeIndex)
+	return l.resolveIn(path, l.yamlNodes[nodeIndex])
 }
 
 // listItem follows items from a document to the item of a List or YAML list
@@ -507,7 +531,8 @@ func (l *PathLocationResolver) ResolveDocumentLocation(path string, docIndex int
 		return Location{}, fmt.Errorf("document index [%d] out of range [%d]", docIndex, len(l.yamlNodes))
 	}
 	l.keepAsRead(docIndex)
-	return l.resolveIn(path, l.yamlNodes[docIndex])
+	location, _, err := l.resolveIn(path, l.yamlNodes[docIndex])
+	return location, err
 }
 
 // keepAsRead copies document docIndex, the first time a path is about to be
@@ -525,25 +550,31 @@ func (l *PathLocationResolver) keepAsRead(docIndex int) {
 }
 
 // resolveIn resolves path in the object at root: a document, or an item of one.
-func (l *PathLocationResolver) resolveIn(path string, root *yqlib.CandidateNode) (Location, error) {
+func (l *PathLocationResolver) resolveIn(path string, root *yqlib.CandidateNode) (Location, bool, error) {
 	// A malformed path is rejected before any walking up. Walking up exists for
 	// a well-formed path whose field is absent; applied to a path that could
 	// not be read, it would hand back the line of some ancestor as though the
 	// rule had named it.
 	segments, err := pathparse.ParsePath(path)
 	if err != nil {
-		return Location{}, err
+		return Location{}, false, err
+	}
+	// A path with no segments ("" or "=value") names no field. ownPath would
+	// return root itself, and the root's line would read as a finding on the
+	// whole object, so leave it unresolved, as the walk up below does.
+	if len(segments) == 0 {
+		return Location{}, false, nil
 	}
 	if boundary := aliasBoundary(root, segments); boundary != nil {
-		return Location{Line: boundary.Line, Column: boundary.Column}, nil
+		return Location{Line: boundary.Line, Column: boundary.Column}, false, nil
 	}
 	own, merged := ownPath(root, segments)
 	if own != nil && own.Line != 0 {
-		return Location{Line: own.Line, Column: own.Column}, nil
+		return Location{Line: own.Line, Column: own.Column}, true, nil
 	}
 	if merged {
 		// yq would look for the missing field in the anchor, too.
-		return Location{}, fmt.Errorf("path %q: a field missing beside a \"<<\" merge has no certain line", path)
+		return Location{}, false, fmt.Errorf("path %q: a field missing beside a \"<<\" merge has no certain line", path)
 	}
 
 	// Walking up drops a parsed segment rather than trimming text off the
@@ -551,24 +582,26 @@ func (l *PathLocationResolver) resolveIn(path string, root *yqlib.CandidateNode)
 	// holds dots of its own, so on
 	// metadata.labels[app.kubernetes.io/name] it would peel the key apart one
 	// fragment at a time and ask yq about paths that never existed.
+	exact := true
 	for len(segments) > 0 {
 		yamlExpression := segmentsToYamlExpression(segments)
 
 		candidateNodes, err := l.yqlibEvaluator.EvaluateNodes(yamlExpression, root)
 		if err != nil {
-			return Location{}, fmt.Errorf("failed to evaluate yaml expression %q: %w", yamlExpression, err)
+			return Location{}, false, fmt.Errorf("failed to evaluate yaml expression %q: %w", yamlExpression, err)
 		}
 
 		if backElement := candidateNodes.Back(); backElement != nil {
 			candidateNode := backElement.Value.(*yqlib.CandidateNode)
 			if candidateNode.Line != 0 {
-				return Location{Line: candidateNode.Line, Column: candidateNode.Column}, nil
+				return Location{Line: candidateNode.Line, Column: candidateNode.Column}, exact, nil
 			}
 		}
 
 		segments = segments[:len(segments)-1]
+		exact = false
 	}
-	return Location{}, nil
+	return Location{}, false, nil
 }
 
 // segmentsToYamlExpression renders parsed segments as a yq expression.

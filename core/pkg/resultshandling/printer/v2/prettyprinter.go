@@ -58,7 +58,7 @@ func NewPrettyPrinter(verboseMode bool, formatVersion string, attackTree bool, v
 		viewType:        viewType,
 		printAttackTree: attackTree,
 		scanType:        scanType,
-		inputPatterns:   inputPatterns,
+		inputPatterns:   cautils.DisplayInputs(inputPatterns),
 		clusterName:     clusterName,
 		showEvidence:    showEvidence,
 		showSecrets:     showSecrets,

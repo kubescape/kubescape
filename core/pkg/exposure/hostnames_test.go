@@ -57,6 +57,13 @@ func TestListenerRouteHostnameIntersection(t *testing.T) {
 		{"listener rejects characters outside a hostname", "a/b.example.com", nil, nil},
 		{"hyphens and digits inside labels accepted", "*.example.com", []string{"a-1.2b.example.com"}, []string{"a-1.2b.example.com"}},
 		{"longest hostname accepted", "", []string{strings.Repeat("a.", 126) + "a"}, []string{strings.Repeat("a.", 126) + "a"}},
+		{"route rejects IPv4 address", "", []string{"192.0.2.1", "app.example.com"}, []string{"app.example.com"}},
+		{"listener rejects IPv4 address", "192.0.2.1", nil, nil},
+		{"same IPv4 address on both sides rejected", "192.0.2.1", []string{"192.0.2.1"}, nil},
+		{"wildcard in front of IPv4 address rejected", "", []string{"*.192.0.2.1"}, nil},
+		{"IPv6 address rejected", "", []string{"2001:db8::1"}, nil},
+		{"wildcard does not match IPv4 address", "*.2.1", []string{"192.0.2.1"}, nil},
+		{"names with numeric labels accepted", "", []string{"192.0.2.1.example.com", "1.2.3"}, []string{"192.0.2.1.example.com", "1.2.3"}},
 		{"overlong hostname rejected", "", []string{strings.Repeat("a.", 126) + "aa"}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -85,6 +92,7 @@ func TestServiceExposure_GatewayHostnameAdmission(t *testing.T) {
 				{"wildcard apex excluded", "*.example.com", []string{"example.com"}, nil},
 				{"case-insensitive matching host", "APP.Example.com", []string{"app.example.com"}, []string{"app.example.com"}},
 				{"wildcard empty prefix is not exposure", "*.example.com", []string{".example.com"}, nil},
+				{"IPv4 address is not exposure", "192.0.2.1", []string{"192.0.2.1"}, nil},
 			} {
 				t.Run(tt.name, func(t *testing.T) {
 					route := gatewayRoute{
@@ -96,7 +104,7 @@ func TestServiceExposure_GatewayHostnameAdmission(t *testing.T) {
 					idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
 					paths, unclear := idx.ServiceExposure(ref("ns", "app"))
 					// A rejected hostname yields no path but is not a clear no.
-					if unclear != (tt.name == "wildcard empty prefix is not exposure") {
+					if unclear != (tt.name == "wildcard empty prefix is not exposure" || tt.name == "IPv4 address is not exposure") {
 						t.Fatalf("unclear=%v for paths %+v", unclear, paths)
 					}
 					var hosts []string

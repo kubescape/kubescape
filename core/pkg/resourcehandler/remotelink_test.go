@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,6 +123,37 @@ func TestMissingPathInRepositoryLinkIsReportedWithoutCredentials(t *testing.T) {
 	}
 }
 
+func TestTerraformFileScanScope(t *testing.T) {
+	var local string
+	serveRepository(t, func(dir string) {
+		deploy := filepath.Join(dir, "deploy")
+		local = writeTerraformFixture(t, deploy, `module "web" { source = "./web" }`)
+		require.NoError(t, os.WriteFile(filepath.Join(deploy, "pods.tf"), []byte(terraformPodFixture), 0o600))
+		for _, name := range []string{"web", "other"} {
+			module := filepath.Join(deploy, name)
+			require.NoError(t, os.Mkdir(module, 0o750))
+			writeTerraformFixture(t, module, strings.ReplaceAll(terraformPodFixture, "terraform-pod", name))
+		}
+	})
+
+	const link = "https://github.com/kubescape/kubescape/blob/main/deploy/main.tf"
+	scan := &cautils.ScanInfo{InputPatterns: []string{link}}
+	t.Cleanup(scan.Cleanup)
+	require.NoError(t, scan.MaterializeRemoteInputs(t.Context()))
+	for _, input := range []string{local, link} {
+		sources, workloads, skipped, err := getResourcesFromPath(t.Context(), input, cautils.HelmValueOptions{}, nil)
+		require.NoError(t, err)
+		assert.Empty(t, skipped)
+		var paths []string
+		for _, workload := range workloads {
+			paths = append(paths, filepath.ToSlash(sources[workload.GetID()].RelativePath))
+		}
+		// The sibling file and called module contribute resources. The unrelated
+		// module and the YAML file next to main.tf are outside the file scan.
+		assert.ElementsMatch(t, []string{"deploy/pods.tf", "deploy/web/main.tf"}, paths, input)
+	}
+}
+
 // A repository can hold symlinks to files of the machine that scans it.
 func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -186,5 +218,34 @@ func TestFilesOfClonedRepositoryStayInTheClone(t *testing.T) {
 			}
 			assert.ElementsMatch(t, []string{"deploy/outside.yaml", "deploy/outside.tf", "deploy/terraform.tfvars", "deploy/module/outside.tf"}, files)
 		})
+	}
+}
+
+func TestCloneManifestRootStaysPrivate(t *testing.T) {
+	serveRepository(t)
+	const link = "https://github.com/kubescape/kubescape/tree/main/deploy"
+	ctx := context.Background()
+	info := &cautils.ScanInfo{InputPatterns: []string{link}}
+	t.Cleanup(info.Cleanup)
+	require.NoError(t, info.MaterializeRemoteInputs(ctx))
+	framework := *mockFramework("test-framework", []reporthandling.Control{
+		mockControl("test-control", []reporthandling.PolicyRule{
+			mockRule("test-rule", []reporthandling.RuleMatchObjects{{
+				APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"},
+			}}, ""),
+		}),
+	})
+	session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{framework}, nil, info, nil)
+	_, _, _, _, err := NewFileResourceHandler().GetResources(ctx, session, info)
+	require.NoError(t, err)
+	require.Len(t, session.CloneRoots, 1)
+	for id, root := range session.CloneRoots {
+		source := session.ResourceSource[id]
+		assert.Empty(t, source.Path)
+		assert.Equal(t, "deploy/pod.yaml", filepath.ToSlash(source.RelativePath))
+		assert.Equal(t, cautils.GetClonedPath(link), root)
+		path := filepath.Join(root, source.RelativePath)
+		assert.NoError(t, session.ManifestDigests.Check(path, []byte(singlePodManifest)))
+		assert.Error(t, session.ManifestDigests.Check(path, []byte("changed")))
 	}
 }

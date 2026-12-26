@@ -2,17 +2,25 @@ package lsp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
+	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.lsp.dev/protocol"
@@ -190,13 +198,19 @@ func realScanner(t *testing.T) *core.LocalScanner {
 // realScannerFor is realScanner with the given controls.
 func realScannerFor(t *testing.T, controlIDs ...string) *core.LocalScanner {
 	t.Helper()
+	return realScannerFrom(t, filepath.Join("..", "..", "cautils", "getter", "testdata", "NSA.json"), controlIDs...)
+}
+
+// realScannerFrom is realScannerFor with the policies in the given file.
+func realScannerFrom(t *testing.T, policies string, controlIDs ...string) *core.LocalScanner {
+	t.Helper()
 	abs := func(parts ...string) string {
 		p, err := filepath.Abs(filepath.Join(parts...))
 		require.NoError(t, err)
 		return p
 	}
 	info := &cautils.ScanInfo{
-		UseFrom:         []string{abs("..", "..", "cautils", "getter", "testdata", "NSA.json")},
+		UseFrom:         []string{abs(policies)},
 		UseExceptions:   abs("..", "..", "core", "testdata", "empty_exceptions.json"),
 		ControlsInputs:  abs("..", "..", "cautils", "getter", "testdata", "controls-inputs.json"),
 		Local:           true,
@@ -280,6 +294,157 @@ func TestFindingsOfAnRBACSubjectAreInTheBindingsFile(t *testing.T) {
 		})
 	}
 	require.Len(t, findings.findings[path], len(tests), "each diagnostic has a finding for hover and code actions")
+}
+
+// rbacPathsControl reports the paths the regolibrary's RBAC rules report: the
+// role's fields, then the subject's entry and the roleRef of the binding.
+const rbacPathsControl = `{
+  "controlID": "C-0035",
+  "name": "Administrative Roles",
+  "baseScore": 6,
+  "rules": [{
+    "name": "rule-list-all-cluster-admins-v1",
+    "ruleLanguage": "Rego",
+    "match": [{
+      "apiGroups": ["rbac.authorization.k8s.io"],
+      "apiVersions": ["v1"],
+      "resources": ["Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding"]
+    }],
+    "attributes": {"resourcesAggregator": "subject-role-rolebinding", "useFromKubescapeVersion": "v1.0.133"},
+    "rule": %q
+  }]
+}`
+
+const rbacPathsRule = `package armo_builtins
+
+import rego.v1
+
+deny contains msg if {
+	vector := input[_]
+	role := vector.relatedObjects[i]
+	binding := vector.relatedObjects[j]
+	endswith(role.kind, "Role")
+	endswith(binding.kind, "Binding")
+	role.rules[p].verbs[v] == "*"
+	subject := binding.subjects[k]
+	subject.kind == vector.kind
+	subject.name == vector.name
+	paths := [
+		sprintf("relatedObjects[%d].rules[%d].verbs[%d]", [i, p, v]),
+		sprintf("relatedObjects[%d].subjects[%d]", [j, k]),
+		sprintf("relatedObjects[%d].roleRef.name", [j]),
+	]
+	msg := {
+		"alertMessage": "high privileges",
+		"alertScore": 3,
+		"fixPaths": [],
+		"reviewPaths": paths,
+		"failedPaths": paths,
+		"packagename": "armo_builtins",
+		"alertObject": {"k8sApiObjects": [], "externalObjects": vector},
+	}
+}
+`
+
+// With the paths the regolibrary's rules report, an RBAC subject's diagnostic is
+// on its own entry in the binding, and its hover names paths that exist there.
+func TestAnRBACSubjectsPathsAreInItsBinding(t *testing.T) {
+	policies := filepath.Join(t.TempDir(), "control.json")
+	require.NoError(t, os.WriteFile(policies, fmt.Appendf(nil, rbacPathsControl, rbacPathsRule), 0o600))
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rbac.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(rbacManifest), 0o600))
+	lines := splitLines(rbacManifest)
+
+	findings, err := scanWith(realScannerFrom(t, policies, "C-0035"))(context.Background(), []string{dir})
+	require.NoError(t, err)
+
+	tests := []struct {
+		subject string
+		line    string
+		entry   string
+	}{
+		{subject: "robot", line: "- kind: ServiceAccount", entry: "subjects[0]"},
+		{subject: "alice", line: "- kind: User", entry: "subjects[1]"},
+	}
+	require.Len(t, findings.findings[path], len(tests))
+	for _, tt := range tests {
+		t.Run(tt.subject, func(t *testing.T) {
+			i := slices.IndexFunc(findings.findings[path], func(f fileFinding) bool { return f.ResourceName == tt.subject })
+			require.GreaterOrEqual(t, i, 0)
+			finding := findings.findings[path][i]
+			assert.Equal(t, tt.line, lines[finding.Diagnostic.Range.Start.Line])
+			assert.Equal(t, []string{tt.entry, "roleRef.name", "ClusterRole/everything: rules[0].verbs[0]"}, finding.FailedPaths)
+			assert.Empty(t, finding.FixPaths)
+			assert.True(t, finding.RBACSubject)
+			assert.NotContains(t, formatHoverMarkdown([]fileFinding{finding}), "relatedObjects")
+		})
+	}
+	assert.Contains(t, string(findings.reportBytes), "relatedObjects[0].subjects[0]", "the fix planner still gets the original evidence")
+}
+
+// The hover's fix paths are mapped like its failed paths. The RBAC rule above
+// reports none, so the evidence is given here.
+func TestBuildFileFindingMapsAnRBACSubjectsFixPaths(t *testing.T) {
+	object := func(kind string) map[string]any {
+		return map[string]any{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind, "metadata": map[string]any{"name": "admin"}}
+	}
+	subject := objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
+		"kind": "User", "name": "alice", "apiGroup": "rbac.authorization.k8s.io",
+		"relatedObjects": []any{object("ClusterRoleBinding"), object("ClusterRole")},
+	})
+	require.NotNil(t, subject)
+	fix := func(path string) armotypes.PosturePaths {
+		return armotypes.PosturePaths{FixPath: armotypes.FixPath{Path: path, Value: "x"}}
+	}
+	evidence := &resourcesresults.ResourceAssociatedControl{
+		ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+			Paths: []armotypes.PosturePaths{fix("relatedObjects[1].rules[0].verbs[0]"), fix("relatedObjects[0].roleRef.name")},
+		}},
+	}
+
+	finding := buildFileFinding(protocol.Diagnostic{}, &reportsummary.ControlSummary{}, subject, evidence, 0, true)
+
+	assert.Equal(t, []string{"roleRef.name", "ClusterRole/admin: rules[0].verbs[0]"}, finding.FixPaths)
+	assert.Equal(t, []string{"roleRef.name=x", "ClusterRole/admin: rules[0].verbs[0]=x"}, finding.FailedPaths)
+	assert.Equal(t, "relatedObjects[1].rules[0].verbs[0]", evidence.ResourceAssociatedRules[0].Paths[0].FixPath.Path, "the evidence is unchanged")
+}
+
+func TestSubjectDisplayPaths(t *testing.T) {
+	object := func(kind, name string) map[string]any {
+		return map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind,
+			"metadata": map[string]any{"name": name},
+		}
+	}
+	// The role comes first here: the binding is found by its kind.
+	subject := objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
+		"kind": "User", "name": "alice", "apiGroup": "rbac.authorization.k8s.io",
+		"relatedObjects": []any{object("ClusterRole", "admin"), object("ClusterRoleBinding", "admins")},
+	})
+	require.NotNil(t, subject)
+	tests := []struct {
+		name  string
+		paths []string
+		want  []string
+	}{
+		{name: "no paths"},
+		{
+			name:  "the binding's paths come first",
+			paths: []string{"relatedObjects[0].rules[0].verbs[0]", "relatedObjects[1].subjects[0]"},
+			want:  []string{"subjects[0]", "ClusterRole/admin: rules[0].verbs[0]"},
+		},
+		{
+			name:  "paths it can't map are kept",
+			paths: []string{"relatedObjects[7].kind", "relatedObjects[x].kind", "relatedObjects[1]", "metadata.name"},
+			want:  []string{"relatedObjects[7].kind", "relatedObjects[x].kind", "relatedObjects[1]", "metadata.name"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, subjectDisplayPaths(subject, tt.paths))
+		})
+	}
 }
 
 // A finding after an empty or comment-only document in the same file is put on
@@ -570,5 +735,72 @@ func TestCoordinator_SerializationWarningDeduplicatedAndResetsAfterSuccess(t *te
 		require.Len(t, shown, before+1, "scan %d: one warning should be shown", i)
 		assert.Equal(t, protocol.MessageTypeWarning, shown[before].Type, "scan %d", i)
 		assert.Contains(t, shown[before].Message, w.message, "scan %d", i)
+	}
+}
+
+func TestChangedManifestLocations(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		list, duplicate bool
+	}{
+		{name: "documents"},
+		{name: "list", list: true},
+		{name: "duplicate identity", duplicate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "pods.yaml")
+			bad, good := podManifest("web", false), podManifest("other", true)
+			if tc.duplicate {
+				good = podManifest("web", true)
+			}
+			write := func(first, second string) {
+				t.Helper()
+				data := first + "---\n" + second
+				if tc.list {
+					item := func(s string) string {
+						return "- " + strings.ReplaceAll(strings.TrimSuffix(s, "\n"), "\n", "\n  ") + "\n"
+					}
+					data = "apiVersion: v1\nkind: List\nitems:\n" + item(first) + item(second)
+				}
+				require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+			}
+			write(bad, good)
+			ctx := context.Background()
+			result, err := realScanner(t).Scan(ctx, core.LocalInput{Paths: []string{dir}})
+			require.NoError(t, err)
+			reportLine := func() int {
+				t.Helper()
+				output := filepath.Join(t.TempDir(), "issues.json")
+				p := printerv2.NewGitLabCodeQualityPrinter(false)
+				require.NoError(t, p.SetWriter(ctx, output))
+				require.NoError(t, p.ActionPrint(ctx, result.Session, nil))
+				require.NoError(t, p.CloseWriter())
+				raw, err := os.ReadFile(output)
+				require.NoError(t, err)
+				var issues []struct {
+					Location struct{ Lines struct{ Begin int } }
+				}
+				require.NoError(t, json.Unmarshal(raw, &issues))
+				require.Len(t, issues, 1)
+				t.Logf("GitLab Code Quality report: %s", raw)
+				return issues[0].Location.Lines.Begin
+			}
+			before := findingsOf(result.Session, result.Coverage)
+			require.Len(t, before.byFile[path], 1)
+			require.Positive(t, before.byFile[path][0].Range.Start.Line)
+			initialLine := reportLine()
+			t.Logf("GitLab Code Quality report before edit: begin=%d", initialLine)
+			require.Greater(t, initialLine, 1)
+
+			write(good, bad)
+			after := findingsOf(result.Session, result.Coverage)
+			changedLine := reportLine()
+			t.Logf("GitLab Code Quality report after reorder: begin=%d", changedLine)
+			require.Len(t, after.byFile[path], 1)
+			assert.Equal(t, protocol.String("Manifest changed or its scan snapshot is unavailable; finding locations are unavailable. Scan again."), after.byFile[path][0].Message)
+			assert.NotContains(t, after.unreliable, pathKey(path))
+			assert.Equal(t, 1, changedLine, "use the report's file-level fallback")
+		})
 	}
 }

@@ -118,10 +118,16 @@ type excludeTargetKey struct {
 }
 
 func excludeActionTitle(f fileFinding) string {
+	title := fmt.Sprintf("Kubescape: Exclude %s for %s/%s", f.ControlID, f.ResourceKind, f.ResourceName)
 	if f.ResourceNamespace != "" {
-		return fmt.Sprintf("Kubescape: Exclude %s for %s/%s (%s)", f.ControlID, f.ResourceKind, f.ResourceName, f.ResourceNamespace)
+		title += fmt.Sprintf(" (%s)", f.ResourceNamespace)
 	}
-	return fmt.Sprintf("Kubescape: Exclude %s for %s/%s", f.ControlID, f.ResourceKind, f.ResourceName)
+	if f.RBACSubject {
+		// The exception selects only the subject, so it hides the control's
+		// findings for that subject from all of its bindings.
+		title += " in every binding"
+	}
+	return title
 }
 
 func namespaceAttribute(kind, namespace, name string) string {

@@ -395,15 +395,15 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
 		})
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
-		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab SAST")
 
 		for _, toPin := range opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls {
 			ac := toPin
@@ -420,7 +420,11 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 			// resolve the location from the same evidence the report shows, so it never
 			// points at a field that an exception removed from the description
 			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
-			location := resolveFixLocation(opaSessionObj, locationResolver, &evidence, resource.resourceID)
+			location := locationresolver.Location{Line: 1, Column: 1}
+			if !resource.privateCheckout {
+				resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitLab SAST")
+				location = resolveFixLocation(opaSessionObj, resolver, &evidence, resource.resourceID)
+			}
 			res, _ := opaSessionObj.GetResource(resource.resourceID)
 			report.Vulnerabilities = append(report.Vulnerabilities, toGitLabVulnerability(ctl, &evidence, res, resource.resourceID, resource.relPath, location, gp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID)))
 		}

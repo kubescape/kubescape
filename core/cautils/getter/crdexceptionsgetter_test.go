@@ -681,6 +681,131 @@ func TestConvertCRDObjectToPosturePolicies_ObjectSelector(t *testing.T) {
 	}
 }
 
+// The CRD schemas preserve unknown fields under both selectors, so a key that
+// metav1.LabelSelector does not have (a typo such as matchLabel) reaches the getter.
+// Decoded leniently it is dropped and leaves an empty selector, which selects
+// everything; the conversion must fail instead.
+func TestConvertCRDObjectToPosturePolicies_RejectsUnknownSelectorFields(t *testing.T) {
+	tests := []struct {
+		name      string
+		kind      string
+		namespace string
+		selector  string
+		match     map[string]any
+		wantErr   string
+	}{
+		{
+			name:      "misspelled matchLabels in objectSelector",
+			kind:      "SecurityException",
+			namespace: "team-a",
+			selector:  "objectSelector",
+			match: map[string]any{
+				"objectSelector": map[string]any{"matchLabel": map[string]any{"app": "nginx"}},
+			},
+			wantErr: `unknown field "matchLabel"`,
+		},
+		{
+			name:      "misspelled matchExpressions next to valid matchLabels in objectSelector",
+			kind:      "SecurityException",
+			namespace: "team-a",
+			selector:  "objectSelector",
+			match: map[string]any{
+				"objectSelector": map[string]any{
+					"matchLabels": map[string]any{"app": "nginx"},
+					"matchExpression": []any{
+						map[string]any{"key": "tier", "operator": "In", "values": []any{"frontend"}},
+					},
+				},
+			},
+			wantErr: `unknown field "matchExpression"`,
+		},
+		{
+			name:      "misspelled operator inside an objectSelector requirement",
+			kind:      "SecurityException",
+			namespace: "team-a",
+			selector:  "objectSelector",
+			match: map[string]any{
+				"objectSelector": map[string]any{
+					"matchExpressions": []any{
+						map[string]any{"key": "tier", "operater": "In", "values": []any{"frontend"}},
+					},
+				},
+			},
+			wantErr: `unknown field "matchExpressions[0].operater"`,
+		},
+		{
+			name:     "misspelled matchLabels in namespaceSelector",
+			kind:     "ClusterSecurityException",
+			selector: "namespaceSelector",
+			match: map[string]any{
+				"namespaceSelector": map[string]any{"matchLabel": map[string]any{"env": "staging"}},
+			},
+			wantErr: `unknown field "matchLabel"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "kubescape.io/v1beta1",
+				"kind":       tc.kind,
+				"metadata":   map[string]any{"name": "exception-a", "namespace": tc.namespace},
+				"spec": map[string]any{
+					"match":   tc.match,
+					"posture": []any{map[string]any{"controlID": "C-0001", "action": "ignore"}},
+				},
+			}}
+
+			resolved := false
+			policies, err := convertCRDObjectToPosturePoliciesWithNamespaceResolver(context.TODO(), obj, tc.kind,
+				func(context.Context, metav1.LabelSelector) ([]string, error) {
+					resolved = true
+					return []string{"prod", "staging"}, nil
+				})
+			require.ErrorContains(t, err, "decode "+tc.selector)
+			assert.ErrorContains(t, err, tc.wantErr)
+			assert.Empty(t, policies)
+			assert.False(t, resolved, "a selector that failed to decode must not be resolved against the cluster")
+		})
+	}
+}
+
+func TestCRDExceptionsGetter_SkipsExceptionWithMisspelledSelector(t *testing.T) {
+	listKinds := map[schema.GroupVersionResource]string{
+		securityExceptionGVR:        "SecurityExceptionList",
+		clusterSecurityExceptionGVR: "ClusterSecurityExceptionList",
+	}
+	client := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds,
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kubescape.io/v1beta1",
+			"kind":       "SecurityException",
+			"metadata":   map[string]any{"name": "se-good", "namespace": "team-a", "uid": "uid-good"},
+			"spec": map[string]any{
+				"match":   map[string]any{"objectSelector": map[string]any{"matchLabels": map[string]any{"app": "nginx"}}},
+				"posture": []any{map[string]any{"controlID": "C-0001", "action": "ignore"}},
+			},
+		}},
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kubescape.io/v1beta1",
+			"kind":       "SecurityException",
+			"metadata":   map[string]any{"name": "se-typo", "namespace": "team-a", "uid": "uid-typo"},
+			"spec": map[string]any{
+				// matchLabel instead of matchLabels: meant for app=legacy only.
+				"match":   map[string]any{"objectSelector": map[string]any{"matchLabel": map[string]any{"app": "legacy"}}},
+				"posture": []any{map[string]any{"controlID": "C-0002", "action": "ignore"}},
+			},
+		}},
+	)
+
+	getter := &CRDExceptionsGetter{client: client}
+	exceptions, err := getter.GetExceptions(context.TODO(), "cluster-a")
+	require.NoError(t, err)
+	require.Len(t, exceptions, 1, "an exception whose selector has an unknown field must not be applied without its label constraint")
+	assert.Equal(t, "C-0001", exceptions[0].PosturePolicies[0].ControlID)
+	require.NotNil(t, exceptions[0].ObjectSelector)
+	assert.Equal(t, map[string]string{"app": "nginx"}, exceptions[0].ObjectSelector.MatchLabels)
+}
+
 func TestBuildResourceDesignators_NamespaceSelector(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))

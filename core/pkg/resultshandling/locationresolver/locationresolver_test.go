@@ -351,6 +351,33 @@ func TestResolveLocationInAList(t *testing.T) {
 	}
 }
 
+// A path with no segments names no field, so it stays unresolved instead of
+// getting the line of the document, or of the List item, it was resolved in.
+func TestResolveLocationOfAPathWithNoSegments(t *testing.T) {
+	resolver, err := NewPathLocationResolver(filepath.Join(onlineBoutiquePath(), "adservice.yaml"))
+	require.NoError(t, err)
+	pod := "apiVersion: v1\nkind: Pod\nmetadata:\n  name: x\nspec:\n  containers:\n  - name: c\n    image: nginx\n"
+	list := newWorkloadResolverFor(t, "apiVersion: v1\nkind: List\nitems:\n- "+strings.ReplaceAll(pod, "\n", "\n  ")+"\n")
+
+	for _, path := range []string{"", "=x", "=YOUR_VALUE"} {
+		for _, tt := range []struct {
+			name     string
+			resolver *PathLocationResolver
+			index    int
+		}{
+			{"first document", resolver, 0},
+			{"second document", resolver, 1},
+			{"a List item", list, 0},
+		} {
+			t.Run(fmt.Sprintf("%s %q", tt.name, path), func(t *testing.T) {
+				location, err := tt.resolver.ResolveLocation(path, tt.index)
+				require.NoError(t, err)
+				assert.Equal(t, Location{}, location)
+			})
+		}
+	}
+}
+
 // A List the loader rejects as a whole yields no workload, so no path of its
 // items may be given to a workload read after it. Here the loader drops the
 // first List for its item with a numeric kind, and reads only "real", whose

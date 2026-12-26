@@ -23,12 +23,12 @@ import (
 // "[ref]" inputs, so that a reference link would resolve if it were parsed.
 const mdRenderRefDefinition = "\n\n[ref]: https://example.com\n"
 
-// mdRenderHTML renders Markdown as CommonMark with GFM tables and
-// strikethrough. Raw HTML is kept, as GitHub keeps tags such as <img> and <b>.
+// mdRenderHTML includes GFM autolinks and keeps raw HTML so a name that
+// produces a link or a tag is visible to the assertions below.
 func mdRenderHTML(t *testing.T, markdown string) string {
 	t.Helper()
 	md := goldmark.New(
-		goldmark.WithExtensions(extension.Table, extension.Strikethrough),
+		goldmark.WithExtensions(extension.GFM),
 		goldmark.WithRendererOptions(goldmarkhtml.WithUnsafe()),
 	)
 	var buf bytes.Buffer
@@ -103,6 +103,13 @@ func TestMarkdownPrinter_RenderedNamesShowAsWritten(t *testing.T) {
 			"[text][ref]",
 			"[ref]",
 			"<https://example.com>",
+		}},
+		{"bare URL", []string{
+			"https://example.com/a_b",
+			"check http://example.com/a_b?x=1&y=2",
+			"www.example.com/a_b",
+			"`https://example.com/a_b`",
+			"https://example.com/a_b|<img src=x>",
 		}},
 		{"emphasis", []string{
 			"a*b*",

@@ -54,23 +54,26 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 
 	// load resources from all input paths
 	mappedResources := map[string][]workloadinterface.IMetadata{}
+	sessionObj.CloneRoots = make(map[string]string)
+	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
 	var inputs []loadedInput
 	var inputErrors []error
 	helmRendered := false
 	for path := range scanInfo.InputPatterns {
 		var input loadedInput
+		digests := make(cautils.ManifestDigests)
 		var skipped []cautils.SkippedManifest
 		var ignoreFile string
 		var inputRenderedHelm bool
-		var err error
 
 		cloneDepth := scanInfo.EffectiveGitCloneDepth()
 		helmValueOpts := helmValueOptionsFromScanInfo(scanInfo)
-		if scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
+		err := cautils.CheckInputURL(scanInfo.InputPatterns[path])
+		if err == nil && scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
 			// A chart-and-file input names one workload, leaving nothing to narrow.
 			input.sources, input.workloads, err = getWorkloadFromHelmChart(ctx, scanInfo.InputPatterns[path], scanInfo.ChartPath, scanInfo.FilePath, helmValueOpts, cloneDepth, scanInfo.WorkspaceDir)
 			inputRenderedHelm = err == nil
-		} else {
+		} else if err == nil {
 			pathFilter, filterErr := pathFilterFromScanInfo(ctx, scanInfo.InputPatterns[path], scanInfo)
 			if filterErr != nil {
 				err = filterErr
@@ -83,7 +86,8 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			} else {
 				input.terraformLocations = map[string]cautils.SourceLocation{}
-				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, scanInfo.WorkspaceDir)
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, digests, scanInfo.WorkspaceDir)
+				input.cloneRoot = cautils.GetClonedPath(scanInfo.InputPatterns[path], cloneDepth)
 				input.remote = remoteName(scanInfo.InputPatterns[path], cloneDepth)
 			}
 		}
@@ -112,6 +116,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		if len(input.workloads) == 0 {
 			continue
 		}
+		sessionObj.ManifestDigests.Merge(digests)
 		inputs = append(inputs, input)
 	}
 
@@ -123,6 +128,14 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	separateTerraformRenders(inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
+		// Anchor first so two checkouts containing the same path stay distinct.
+		if input.cloneRoot != "" {
+			for id, source := range input.sources {
+				if isPlainManifest(source) {
+					sessionObj.CloneRoots[id] = input.cloneRoot
+				}
+			}
+		}
 		if len(input.terraformLocations) > 0 {
 			if sessionObj.TerraformSourceLocations == nil {
 				sessionObj.TerraformSourceLocations = map[string]cautils.SourceLocation{}
@@ -286,6 +299,7 @@ const terraformFileType = "Terraform"
 // loadedInput is one scan input's resources before they are merged with those
 // of the other inputs.
 type loadedInput struct {
+	cloneRoot string
 	root      string // local root its paths are reported against; "" when it has none
 	remote    string // stable name of a cloned remote repository; "" for a local input
 	sources   map[string]reporthandling.Source
@@ -384,21 +398,22 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 // the later input silently replaced the other.
 //
 // A resource whose ID an earlier input uses for something else gets the next
-// free number. One that an earlier input has with the same values gets the ID
-// it has there, so it is still reported once.
+// free number. One that an earlier input has from the same block and with the
+// same values gets the ID it has there, so it is still reported once.
 func separateTerraformRenders(inputs []loadedInput) {
 	if len(inputs) < 2 {
 		return
 	}
 	earlier := map[string]*localworkload.LocalWorkload{} // by ID
-	sameObject := map[[sha256.Size]byte][]string{}       // IDs by file and object
-	nextNumber := map[string]int{}                       // by file, where to look for a free one
+	sameRender := map[[sha256.Size]byte][]string{}       // IDs by block and object
+	nextNumber := map[string]int{}                       // by file and object name, where to look for a free one
 	for i := range inputs {
 		input := &inputs[i]
 		newIDs := map[string]string{} // by the ID the input was loaded with
 		used := map[string]*localworkload.LocalWorkload{}
 		var usedIDs []string // in the order of the workloads
 		digests := map[*localworkload.LocalWorkload][sha256.Size]byte{}
+		reused := map[[sha256.Size]byte]int{} // how many IDs of sameRender are taken
 		sources := map[string]reporthandling.Source{}
 		locations := map[string]cautils.SourceLocation{}
 		for _, w := range input.workloads {
@@ -415,23 +430,24 @@ func separateTerraformRenders(inputs []loadedInput) {
 			if !ok {
 				continue
 			}
-			digest, err := digestExceptPath(file, lw)
+			location, hasLocation := input.terraformLocations[oldID]
+			digest, err := digestTerraformRender(file, location, lw)
 			if err != nil {
 				continue // unreachable, the object was made from JSON
 			}
 			digests[lw] = digest
+			name := file + "\n" + lw.BaseObject.GetID()
 			isFree := func(id string) bool { return used[id] == nil && earlier[id] == nil }
 			if newID, ok := newIDs[oldID]; ok {
 				// Objects of one input that share an ID go on sharing it.
 				lw.SetPath(used[newID].GetPath())
-			} else if same := slices.IndexFunc(sameObject[digest], func(id string) bool {
-				return used[id] == nil
-			}); same >= 0 {
-				lw.SetPath(earlier[sameObject[digest][same]].GetPath())
+			} else if n := reused[digest]; n < len(sameRender[digest]) {
+				lw.SetPath(earlier[sameRender[digest][n]].GetPath())
+				reused[digest]++
 			} else {
 				for !isFree(lw.GetID()) {
-					number = max(number+1, nextNumber[file])
-					nextNumber[file] = number + 1
+					number = max(number+1, nextNumber[name])
+					nextNumber[name] = number + 1
 					lw.SetPath(fmt.Sprintf("%s:%d", file, number))
 				}
 			}
@@ -442,7 +458,7 @@ func separateTerraformRenders(inputs []loadedInput) {
 			newIDs[oldID] = id
 			used[id] = lw
 			sources[id] = source
-			if location, ok := input.terraformLocations[oldID]; ok {
+			if hasLocation {
 				locations[id] = location
 			}
 		}
@@ -455,20 +471,23 @@ func separateTerraformRenders(inputs []loadedInput) {
 		for _, id := range usedIDs {
 			if earlier[id] == nil {
 				digest := digests[used[id]]
-				sameObject[digest] = append(sameObject[digest], id)
+				sameRender[digest] = append(sameRender[digest], id)
 			}
 			earlier[id] = used[id]
 		}
 	}
 }
 
-// digestExceptPath returns the digest of a Terraform file and of a resource
-// rendered from it, without the path that the ID of the resource is derived
-// from. Resources with the same digest are the same object.
-func digestExceptPath(file string, lw *localworkload.LocalWorkload) ([sha256.Size]byte, error) {
+// digestTerraformRender returns the digest of a resource rendered from a
+// Terraform file: of the file, the position of the block and the object without
+// the path that the ID of the resource is derived from. Two blocks of a file can
+// render the same object, and each of them has to be reported.
+func digestTerraformRender(file string, location cautils.SourceLocation, lw *localworkload.LocalWorkload) ([sha256.Size]byte, error) {
 	object := maps.Clone(lw.GetObject())
 	delete(object, localworkload.PathKey)
-	content, err := json.Marshal([]any{file, object}) // sorts the keys of maps
+	// JSON sorts the keys of maps. It would also replace the bytes of a file
+	// name that are not UTF-8, so the name is quoted.
+	content, err := json.Marshal([]any{strconv.Quote(file), location.Line, location.Column, object})
 	return sha256.Sum256(content), err
 }
 
@@ -869,7 +888,7 @@ func excludeFilesUnderDirectories(sourceToWorkloads map[string][]workloadinterfa
 // source file it came from. When workspace containment is configured via workspaceOpt,
 // external references and symlinks outside the workspace are contained or skipped.
 func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, workspaceOpt ...string) (map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
-	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, nil, workspaceOpt...)
+	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, nil, nil, workspaceOpt...)
 	return workloadIDToSource, workloads, skips, err
 }
 
@@ -879,7 +898,7 @@ func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautil
 // is not nil, it is filled with the Terraform resource block of each resource
 // converted from a .tf file, by resource ID. When helmRendered is not nil, it
 // is set to true if a Helm chart was rendered.
-func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
+func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
@@ -955,7 +974,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// generic Helm renderer left them alone. CRDs are filtered separately according
 	// to includeCRDs, so an omitted CRD remains available to the raw-file pass.
 	coveredChartDirectories := append(append([]string{}, renderedCharts...), ownedHelmCharts...)
-	sourceToWorkloads, fileSkips, filesErr := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
+	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
 	allSkips = append(allSkips, fileSkips...)
 	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
@@ -973,7 +992,14 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		}
 	}
 	terraformSourceToWorkloads, terraformSkips, terraformPathLocations, err := cautils.LoadResourcesFromTerraformWithLocations(ctx, path, pathFilter, filesDir)
-	allSkips = cautils.DeduplicateSkippedManifests(append(allSkips, terraformSkips...))
+	// Both loaders report a file that leads out of the workspace root. The other
+	// Terraform entries are all kept, also when two calls to a module leave out
+	// the same: each of them lowers the coverage score.
+	allSkips = append(allSkips, slices.DeleteFunc(terraformSkips, func(skip cautils.SkippedManifest) bool {
+		return slices.ContainsFunc(allSkips, func(other cautils.SkippedManifest) bool {
+			return other.Path == skip.Path && other.Reason == skip.Reason
+		})
+	})...)
 	if err != nil {
 		return "", nil, nil, allSkips, err
 	}
@@ -1035,6 +1061,11 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		// reliably remove the corresponding raw input. Exclude only paths covered by
 		// successful builds; broken nested configurations retain their raw fallback.
 		if kustomizeResult.OwnsPlainFile(source) {
+			rel, err := cautils.RelativeToRoot(repoRoot, source)
+			if err != nil {
+				rel = source
+			}
+			digests.Forget(filepath.Join(repoRoot, rel))
 			continue
 		}
 		workloads = append(workloads, ws...)

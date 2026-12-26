@@ -82,7 +82,12 @@ func ValidateWorkloadImageCredentials(credentials ImageCredentials) error {
 	if err := ValidateImageCredentials(credentials); err != nil {
 		return err
 	}
-	return imagescan.RegistryCredentials(credentials).ValidateWorkloadAuthority()
+	return imagescan.RegistryCredentials{
+		Authority: credentials.Authority,
+		Username:  credentials.Username,
+		Password:  credentials.Password,
+		Token:     credentials.Token,
+	}.ValidateWorkloadAuthority()
 }
 
 func ValidateRegistryCredentials(username, password, token, authority string) error {

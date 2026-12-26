@@ -3,6 +3,7 @@ package lsp
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
@@ -60,8 +62,14 @@ type fileFinding struct {
 	ResourceNamespace string
 	DocumentIndex     int
 	HasDocumentIndex  bool
-	FailedPaths       []string
-	FixPaths          []string
+	// FailedPaths and FixPaths are for display: an RBAC subject's paths are
+	// relative to the manifests they are in. The fix planner reads the original
+	// evidence from the report instead.
+	FailedPaths []string
+	FixPaths    []string
+	// RBACSubject is true for a subject the scan built from a binding, which has
+	// one finding per binding.
+	RBACSubject bool
 }
 
 // scanFindings is what one scan says about the files it read.
@@ -73,6 +81,8 @@ type scanFindings struct {
 	// unreliable holds the files whose findings could not be placed or whose
 	// manifest the scan could not load. What is known of them is kept as it is.
 	unreliable map[string]struct{}
+	// refused holds files whose scanned findings have unsafe snapshot locations.
+	refused map[string]struct{}
 	// complete is false when the scan could not evaluate everything it was asked
 	// to, so the absence of a finding proves nothing.
 	complete bool
@@ -90,6 +100,7 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		byFile:     make(map[string][]protocol.Diagnostic),
 		findings:   make(map[string][]fileFinding),
 		unreliable: make(map[string]struct{}),
+		refused:    make(map[string]struct{}),
 		complete:   !degradedBeyondSkippedManifests(coverage),
 	}
 	for _, skipped := range coverage.SkippedManifests {
@@ -99,7 +110,11 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 		return out
 	}
 
-	files := make(map[string]*manifest) // by path
+	type manifestKey struct {
+		path          string
+		checkSnapshot bool
+	}
+	files := make(map[manifestKey]*manifest)
 	for resourceID, result := range session.ResourcesResult {
 		if !cautils.ResourceStatus(&session.Report.SummaryDetails, &result).IsFailed() {
 			continue
@@ -116,13 +131,29 @@ func findingsOf(session *cautils.OPASessionObj, coverage cautils.ScanCoverage) s
 			continue
 		}
 		path := filepath.Join(root, source.RelativePath)
-		file, ok := files[path]
+		key := manifestKey{path: path, checkSnapshot: cautils.IsPlainManifestSource(source) && session.ManifestDigests.Has(path)}
+		file, ok := files[key]
 		if !ok {
-			file = loadManifest(path)
-			files[path] = file
+			var digests cautils.ManifestDigests
+			if key.checkSnapshot {
+				digests = session.ManifestDigests
+			}
+			file = loadManifest(path, digests)
+			files[key] = file
 		}
 		if file.err != nil {
-			out.unreliable[pathKey(path)] = struct{}{}
+			if errors.Is(file.err, cautils.ErrManifestChanged) {
+				if _, exists := out.refused[canonical(path)]; !exists {
+					out.byFile[path] = append(out.byFile[path], protocol.Diagnostic{
+						Severity: protocol.DiagnosticSeverityWarning,
+						Source:   protocol.NewOptional(diagnosticSource),
+						Message:  protocol.String("Manifest changed or its scan snapshot is unavailable; finding locations are unavailable. Scan again."),
+					})
+					out.refused[canonical(path)] = struct{}{}
+				}
+			} else {
+				out.unreliable[pathKey(path)] = struct{}{}
+			}
 			continue
 		}
 		docIndex, hasDoc := documentIndex(resource)
@@ -235,6 +266,7 @@ func buildFileFinding(
 		f.ResourceKind = resource.GetKind()
 		f.ResourceName = resource.GetName()
 		f.ResourceNamespace = resource.GetNamespace()
+		_, _, f.RBACSubject = cautils.RBACSubjectBinding(resource)
 	}
 	if evidence != nil {
 		f.FailedPaths = printerv2.AssistedRemediationPathsToString(evidence)
@@ -249,8 +281,44 @@ func buildFileFinding(
 				}
 			}
 		}
+		if f.RBACSubject {
+			f.FailedPaths = subjectDisplayPaths(resource, f.FailedPaths)
+			f.FixPaths = subjectDisplayPaths(resource, f.FixPaths)
+		}
 	}
 	return f
+}
+
+// subjectDisplayPaths rewrites an RBAC subject's paths, relatedObjects[i].<path>,
+// to paths that exist in a manifest. The finding is shown in the binding, so a
+// path in the binding is written as it is there and comes first. A path in
+// another object, the role, follows its kind and name, as the role can be in
+// another document or file. Any other path is kept as it is.
+func subjectDisplayPaths(subject workloadinterface.IMetadata, paths []string) []string {
+	vector, ok := subject.(*objectsenvelopes.RegoResponseVectorObject)
+	if !ok {
+		return paths
+	}
+	_, bindingIndex, ok := cautils.RBACSubjectBinding(subject)
+	if !ok {
+		return paths
+	}
+	related := vector.GetRelatedObjects()
+	var inBinding, elsewhere []string
+	for _, path := range paths {
+		inner, found := strings.CutPrefix(path, "relatedObjects[")
+		number, rest, cut := strings.Cut(inner, "].")
+		index, err := strconv.Atoi(number)
+		switch {
+		case !found || !cut || err != nil || index < 0 || index >= len(related):
+			elsewhere = append(elsewhere, path)
+		case index == bindingIndex:
+			inBinding = append(inBinding, rest)
+		default:
+			elsewhere = append(elsewhere, fmt.Sprintf("%s/%s: %s", related[index].GetKind(), related[index].GetName(), rest))
+		}
+	}
+	return append(inBinding, elsewhere...)
 }
 
 // sortFileFindings mirrors sortDiagnostics so finding metadata stays aligned
@@ -300,11 +368,15 @@ type manifest struct {
 
 // loadManifest reads path, which must be a regular file within the size limit
 // the scanner uses for manifests.
-func loadManifest(path string) *manifest {
+func loadManifest(path string, digests cautils.ManifestDigests) *manifest {
 	data, err := readBounded(path)
 	if err != nil {
 		return &manifest{err: err}
 	}
+	if err := digests.Check(path, data); err != nil {
+		return &manifest{err: err}
+	}
+	raw := data
 	// The resolver reads a UTF-16 file as UTF-8, so the lines and the columns
 	// must be taken from the same text.
 	if data, err = textencoding.DecodeUTF16(data); err != nil {
@@ -313,7 +385,7 @@ func loadManifest(path string) *manifest {
 	m := &manifest{lines: splitLines(string(data))}
 	// A resolver that cannot be made leaves the diagnostics at the fallback
 	// position: the findings are still real.
-	m.resolver, _ = locationresolver.NewPathLocationResolver(path, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
+	m.resolver, _ = locationresolver.NewPathLocationResolverFromBytes(path, raw, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
 	return m
 }
 

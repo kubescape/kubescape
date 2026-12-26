@@ -875,8 +875,6 @@ func validateCallbackURL(rawURL string) (*url.URL, error) {
 		return nil, fmt.Errorf("callback URL must contain a host")
 	}
 	if _, err := callbackAllowlist(); err != nil {
-		// The detail holds the rejected entry, which can name an internal
-		// destination, so it is logged rather than returned to the submitter.
 		logger.L().Error("invalid callback allowlist", helpers.Error(err))
 		return nil, fmt.Errorf("scan completion callbacks are unavailable: %s is not configured correctly", callbackAllowlistEnv)
 	}
@@ -1063,7 +1061,7 @@ func callbackAllowlist() ([]*net.IPNet, error) {
 		return nil, nil
 	}
 	var nets []*net.IPNet
-	for _, entry := range strings.Split(raw, ",") {
+	for i, entry := range strings.Split(raw, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
@@ -1077,7 +1075,9 @@ func callbackAllowlist() ([]*net.IPNet, error) {
 		}
 		_, n, err := net.ParseCIDR(entry)
 		if err != nil {
-			return nil, fmt.Errorf("invalid %s entry %q: %w", callbackAllowlistEnv, entry, err)
+			// ParseCIDR includes the input in its error. Logs can be exported over
+			// plain HTTP, so identify the field by its one-based position instead.
+			return nil, fmt.Errorf("invalid %s entry %d: expected an IP address or CIDR", callbackAllowlistEnv, i+1)
 		}
 		nets = append(nets, n)
 	}

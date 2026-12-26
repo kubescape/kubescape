@@ -138,7 +138,7 @@ func initEnvironment(ctx context.Context) error {
 	}
 
 	if err = tenant.UpdateCachedConfig(); err != nil {
-		logger.L().Error("failed to update cached config", helpers.Error(err))
+		logger.L().Error("service discovery succeeded but failed to update cached config. The backend settings apply to this run only. Pass --server again on later runs until the cache can be saved", helpers.Error(err))
 		// The selection could not be saved, so keep it for this run: a later
 		// load of the unreadable cache would otherwise fall back to the
 		// cluster ConfigMap's URLs and could send a scan to another backend.

@@ -330,8 +330,8 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 		switch {
 		case c.externalIncomplete:
 			return "Services, Ingresses or Gateway API routes could not all be listed, so an external path may exist that was not seen"
-		case c.externalUnclear[w]:
-			return "a Gateway API route in another namespace points at one of its Services, and whether a ReferenceGrant allows it could not be checked"
+		case c.externalUnclear[w].Any():
+			return unclearExposureReason(c.externalUnclear[w])
 		}
 		return ""
 	}
@@ -781,4 +781,17 @@ func marshalToolResult(v any) *mcp.CallToolResult {
 		return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal result: %v", err), nil)
 	}
 	return mcp.NewToolResultText(string(b))
+}
+
+// unclearExposureReason says why a route to one of the workload's Services
+// could not be settled.
+func unclearExposureReason(why exposure.Uncertainty) string {
+	var causes []string
+	if why.ReferenceGrant {
+		causes = append(causes, "a Gateway API route in another namespace points at one of its Services, and whether a ReferenceGrant allows it could not be checked")
+	}
+	if why.Hostname {
+		causes = append(causes, "a Gateway API route to one of its Services has a route or listener hostname that is not valid as written, so it may expose the Service once filled in")
+	}
+	return strings.Join(causes, "; also, ")
 }

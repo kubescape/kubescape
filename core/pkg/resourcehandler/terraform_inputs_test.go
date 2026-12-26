@@ -2,16 +2,62 @@ package resourcehandler
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// renderedPod is a Pod that a scan of Terraform files found.
+type renderedPod struct {
+	name  string
+	image string
+	line  int // of the block that it is reported at
+}
+
+// scanTerraformPods returns the Pods by ID that are loaded from the inputs in dir.
+func scanTerraformPods(t *testing.T, dir string, inputs ...string) map[string]renderedPod {
+	t.Helper()
+	patterns := make([]string, len(inputs))
+	for i, input := range inputs {
+		patterns[i] = filepath.Join(dir, input)
+	}
+	framework := *mockFramework("test-framework", []reporthandling.Control{
+		mockControl("test-control", []reporthandling.PolicyRule{
+			mockRule("test-rule", []reporthandling.RuleMatchObjects{{
+				APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"},
+			}}, ""),
+		}),
+	})
+	scanInfo := &cautils.ScanInfo{InputPatterns: patterns}
+	session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, scanInfo, nil)
+	_, resources, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+	require.NoError(t, err)
+
+	pods := map[string]renderedPod{}
+	for id, resource := range resources {
+		assert.Equal(t, id, resource.GetID())
+		containers, err := workloadinterface.NewWorkloadObj(resource.GetObject()).GetContainers()
+		require.NoError(t, err)
+		require.Len(t, containers, 1)
+		assert.Equal(t, terraformFileType, session.ResourceSource[id].FileType)
+		assert.Equal(t, "main.tf", filepath.Base(session.ResourceSource[id].RelativePath))
+		require.Contains(t, session.TerraformSourceLocations, id)
+		pods[id] = renderedPod{name: resource.GetName(), image: containers[0].Image, line: session.TerraformSourceLocations[id].Line}
+	}
+	assert.Len(t, session.ResourceSource, len(resources))
+	assert.Len(t, session.TerraformSourceLocations, len(resources))
+	return pods
+}
 
 // A Terraform configuration and a local module it calls render the same file
 // with different values when both are named as inputs. Neither may replace the
@@ -46,39 +92,14 @@ resource "kubernetes_manifest" "web" {
 		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o750))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
 	}
-	framework := *mockFramework("test-framework", []reporthandling.Control{
-		mockControl("test-control", []reporthandling.PolicyRule{
-			mockRule("test-rule", []reporthandling.RuleMatchObjects{{
-				APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"},
-			}}, ""),
-		}),
-	})
 	// scan returns the ID of the resource with each image.
 	scan := func(t *testing.T, inputs ...string) map[string]string {
 		t.Helper()
-		patterns := make([]string, len(inputs))
-		for i, input := range inputs {
-			patterns[i] = filepath.Join(dir, input)
-		}
-		scanInfo := &cautils.ScanInfo{InputPatterns: patterns}
-		session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, scanInfo, nil)
-		_, resources, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
-		require.NoError(t, err)
-
 		ids := map[string]string{}
-		for id, resource := range resources {
-			assert.Equal(t, id, resource.GetID())
-			containers, err := workloadinterface.NewWorkloadObj(resource.GetObject()).GetContainers()
-			require.NoError(t, err)
-			require.Len(t, containers, 1)
-			assert.NotContains(t, ids, containers[0].Image, "the same resource must be reported once")
-			ids[containers[0].Image] = id
-			assert.Equal(t, terraformFileType, session.ResourceSource[id].FileType)
-			assert.Equal(t, "main.tf", filepath.Base(session.ResourceSource[id].RelativePath))
-			assert.Contains(t, session.TerraformSourceLocations, id)
+		for id, pod := range scanTerraformPods(t, dir, inputs...) {
+			assert.NotContains(t, ids, pod.image, "the same resource must be reported once")
+			ids[pod.image] = id
 		}
-		assert.Len(t, session.ResourceSource, len(resources))
-		assert.Len(t, session.TerraformSourceLocations, len(resources))
 		return ids
 	}
 
@@ -113,4 +134,103 @@ resource "kubernetes_manifest" "web" {
 	// The first input keeps the IDs it has when it is scanned alone.
 	assert.Equal(t, scan(t, "infra")["called"], scan(t, "infra", "infra/web")["called"])
 	assert.Equal(t, scan(t, "infra/web")["default"], scan(t, "infra/web", "infra")["default"])
+}
+
+// Two blocks of a file can render the same object. Each of them is a place to
+// fix, so an input that uses another block must not take the ID, and with it the
+// reported line, of the block that an earlier input uses.
+func TestGetResources_TerraformBlocksWithEqualObjects(t *testing.T) {
+	const module = `
+variable "extra" { default = 0 }
+variable "blue" { default = 1 }
+variable "green" { default = 0 }
+
+resource "kubernetes_manifest" "extra" {
+  count    = var.extra
+  manifest = { apiVersion = "v1", kind = "Pod", metadata = { name = "extra" }, spec = { containers = [{ name = "c", image = "extra" }] } }
+}
+
+resource "kubernetes_manifest" "blue" {
+  count    = var.blue
+  manifest = { apiVersion = "v1", kind = "Pod", metadata = { name = "web" }, spec = { containers = [{ name = "c", image = "web" }] } }
+}
+
+resource "kubernetes_manifest" "green" {
+  count    = var.green
+  manifest = { apiVersion = "v1", kind = "Pod", metadata = { name = "web" }, spec = { containers = [{ name = "c", image = "web" }] } }
+}
+`
+	dir := t.TempDir()
+	// Every configuration has its own copy of the module, whose defaults use the blue block.
+	for name, inputs := range map[string]string{
+		"green":   "blue = 0, green = 1",
+		"shifted": "extra = 1, blue = 0, green = 1",
+		"later":   "extra = 1",
+		"twice":   "blue = 2",
+	} {
+		call := "module \"web\" {\n  source = \"./web\"\n  " + strings.ReplaceAll(inputs, ", ", "\n  ") + "\n}\n"
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, name, "web"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name, "main.tf"), []byte(call), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name, "web", "main.tf"), []byte(module), 0o600))
+	}
+	extra := renderedPod{name: "extra", image: "extra", line: 6}
+	blue := renderedPod{name: "web", image: "web", line: 11}
+	green := renderedPod{name: "web", image: "web", line: 16}
+
+	for _, tt := range []struct {
+		name   string
+		inputs []string
+		want   []renderedPod
+	}{
+		{name: "blocks with the same number", inputs: []string{"green/web", "green"}, want: []renderedPod{blue, green}},
+		{name: "blocks with the same number, reversed", inputs: []string{"green", "green/web"}, want: []renderedPod{blue, green}},
+		{name: "blocks with different numbers", inputs: []string{"shifted/web", "shifted"}, want: []renderedPod{blue, extra, green}},
+		{name: "blocks with different numbers, reversed", inputs: []string{"shifted", "shifted/web"}, want: []renderedPod{blue, extra, green}},
+		{name: "blocks scanned twice", inputs: []string{"shifted/web", "shifted", "shifted/web/main.tf", "shifted/main.tf"}, want: []renderedPod{blue, extra, green}},
+		{name: "one block with different numbers", inputs: []string{"later/web", "later"}, want: []renderedPod{blue, extra}},
+		{name: "one block with different numbers, reversed", inputs: []string{"later", "later/web"}, want: []renderedPod{blue, extra}},
+		{name: "two copies in one input", inputs: []string{"twice/web", "twice"}, want: []renderedPod{blue, blue}},
+		{name: "two copies in one input, reversed", inputs: []string{"twice", "twice/web"}, want: []renderedPod{blue, blue}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pods := scanTerraformPods(t, dir, tt.inputs...)
+			assert.ElementsMatch(t, tt.want, slices.Collect(maps.Values(pods)))
+			assert.Equal(t, pods, scanTerraformPods(t, dir, tt.inputs...), "the IDs must not change from one scan to the next")
+		})
+	}
+}
+
+// The search for a free number is separate for every object of a file.
+func TestSeparateTerraformRenders_NextFreeNumber(t *testing.T) {
+	input := func(pods ...[2]string) loadedInput {
+		in := loadedInput{sources: map[string]reporthandling.Source{}, terraformLocations: map[string]cautils.SourceLocation{}}
+		for _, pod := range pods {
+			lw := localworkload.NewLocalWorkload(map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": pod[0]}, "spec": map[string]any{"value": len(in.workloads)}})
+			lw.SetPath(pod[1])
+			in.sources[lw.GetID()] = reporthandling.Source{FileType: terraformFileType}
+			in.workloads = append(in.workloads, lw)
+		}
+		return in
+	}
+	paths := func(in loadedInput) []string {
+		var result []string
+		for _, w := range in.workloads {
+			result = append(result, w.(*localworkload.LocalWorkload).GetPath())
+		}
+		return result
+	}
+
+	inputs := []loadedInput{
+		input([2]string{"web", "main.tf:1"}, [2]string{"db", "main.tf:3"}),
+		input([2]string{"db", "main.tf:3"}, [2]string{"web", "main.tf:1"}),
+	}
+	separateTerraformRenders(inputs)
+	assert.Equal(t, []string{"main.tf:1", "main.tf:3"}, paths(inputs[0]))
+	assert.Equal(t, []string{"main.tf:4", "main.tf:2"}, paths(inputs[1]))
+
+	// File names that differ only in bytes that are not UTF-8 are different files.
+	inputs = []loadedInput{input([2]string{"web", "\xfe.tf:0"}), input([2]string{"web", "\xff.tf:0"})}
+	separateTerraformRenders(inputs)
+	assert.Equal(t, []string{"\xfe.tf:0"}, paths(inputs[0]))
+	assert.Equal(t, []string{"\xff.tf:0"}, paths(inputs[1]))
 }
