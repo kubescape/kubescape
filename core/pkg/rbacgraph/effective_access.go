@@ -9,7 +9,6 @@ import (
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	rbacv1 "k8s.io/api/rbac/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/authentication/serviceaccount"
 	"k8s.io/apiserver/pkg/authentication/user"
 )
@@ -84,29 +83,196 @@ var builtinAPIGroups = map[string]bool{
 	"storage.k8s.io":               true,
 }
 
+// builtinResourceScopes maps immutable built-in Kubernetes (apiGroup, resource)
+// pairs directly to their API scope in O(1) without consulting or copying
+// k8s-interface's process-global discovery slices. Kubernetes API guarantees
+// prohibit changing the scope of built-in resources across versions.
+var builtinResourceScopes = map[groupResourceKey]ResourceScope{
+	// Core ("")
+	{group: "", resource: "bindings"}:               ResourceScopeNamespaced,
+	{group: "", resource: "configmaps"}:             ResourceScopeNamespaced,
+	{group: "", resource: "endpoints"}:              ResourceScopeNamespaced,
+	{group: "", resource: "events"}:                 ResourceScopeNamespaced,
+	{group: "", resource: "limitranges"}:            ResourceScopeNamespaced,
+	{group: "", resource: "persistentvolumeclaims"}: ResourceScopeNamespaced,
+	{group: "", resource: "pods"}:                   ResourceScopeNamespaced,
+	{group: "", resource: "podtemplates"}:           ResourceScopeNamespaced,
+	{group: "", resource: "replicationcontrollers"}: ResourceScopeNamespaced,
+	{group: "", resource: "resourcequotas"}:         ResourceScopeNamespaced,
+	{group: "", resource: "secrets"}:                ResourceScopeNamespaced,
+	{group: "", resource: "serviceaccounts"}:        ResourceScopeNamespaced,
+	{group: "", resource: "services"}:               ResourceScopeNamespaced,
+	{group: "", resource: "componentstatuses"}:      ResourceScopeCluster,
+	{group: "", resource: "namespaces"}:             ResourceScopeCluster,
+	{group: "", resource: "nodes"}:                  ResourceScopeCluster,
+	{group: "", resource: "persistentvolumes"}:      ResourceScopeCluster,
+
+	// admissionregistration.k8s.io
+	{group: "admissionregistration.k8s.io", resource: "mutatingadmissionpolicies"}:         ResourceScopeCluster,
+	{group: "admissionregistration.k8s.io", resource: "mutatingadmissionpolicybindings"}:   ResourceScopeCluster,
+	{group: "admissionregistration.k8s.io", resource: "mutatingwebhookconfigurations"}:     ResourceScopeCluster,
+	{group: "admissionregistration.k8s.io", resource: "validatingadmissionpolicies"}:       ResourceScopeCluster,
+	{group: "admissionregistration.k8s.io", resource: "validatingadmissionpolicybindings"}: ResourceScopeCluster,
+	{group: "admissionregistration.k8s.io", resource: "validatingwebhookconfigurations"}:   ResourceScopeCluster,
+
+	// apiextensions.k8s.io
+	{group: "apiextensions.k8s.io", resource: "customresourcedefinitions"}: ResourceScopeCluster,
+
+	// apiregistration.k8s.io
+	{group: "apiregistration.k8s.io", resource: "apiservices"}: ResourceScopeCluster,
+
+	// apps
+	{group: "apps", resource: "controllerrevisions"}: ResourceScopeNamespaced,
+	{group: "apps", resource: "daemonsets"}:          ResourceScopeNamespaced,
+	{group: "apps", resource: "deployments"}:         ResourceScopeNamespaced,
+	{group: "apps", resource: "replicasets"}:         ResourceScopeNamespaced,
+	{group: "apps", resource: "statefulsets"}:        ResourceScopeNamespaced,
+
+	// authentication.k8s.io
+	{group: "authentication.k8s.io", resource: "selfsubjectreviews"}: ResourceScopeCluster,
+	{group: "authentication.k8s.io", resource: "tokenreviews"}:       ResourceScopeCluster,
+
+	// authorization.k8s.io
+	{group: "authorization.k8s.io", resource: "localsubjectaccessreviews"}: ResourceScopeNamespaced,
+	{group: "authorization.k8s.io", resource: "selfsubjectaccessreviews"}:  ResourceScopeCluster,
+	{group: "authorization.k8s.io", resource: "selfsubjectrulesreviews"}:   ResourceScopeCluster,
+	{group: "authorization.k8s.io", resource: "subjectaccessreviews"}:      ResourceScopeCluster,
+
+	// autoscaling
+	{group: "autoscaling", resource: "horizontalpodautoscalers"}: ResourceScopeNamespaced,
+
+	// batch
+	{group: "batch", resource: "cronjobs"}: ResourceScopeNamespaced,
+	{group: "batch", resource: "jobs"}:     ResourceScopeNamespaced,
+
+	// certificates.k8s.io
+	{group: "certificates.k8s.io", resource: "certificatesigningrequests"}: ResourceScopeCluster,
+	{group: "certificates.k8s.io", resource: "clustertrustbundles"}:        ResourceScopeCluster,
+
+	// coordination.k8s.io
+	{group: "coordination.k8s.io", resource: "leasecandidates"}: ResourceScopeNamespaced,
+	{group: "coordination.k8s.io", resource: "leases"}:          ResourceScopeNamespaced,
+
+	// discovery.k8s.io
+	{group: "discovery.k8s.io", resource: "endpointslices"}: ResourceScopeNamespaced,
+
+	// events.k8s.io
+	{group: "events.k8s.io", resource: "events"}: ResourceScopeNamespaced,
+
+	// flowcontrol.apiserver.k8s.io
+	{group: "flowcontrol.apiserver.k8s.io", resource: "flowschemas"}:                 ResourceScopeCluster,
+	{group: "flowcontrol.apiserver.k8s.io", resource: "prioritylevelconfigurations"}: ResourceScopeCluster,
+
+	// networking.k8s.io
+	{group: "networking.k8s.io", resource: "ingresses"}:       ResourceScopeNamespaced,
+	{group: "networking.k8s.io", resource: "networkpolicies"}: ResourceScopeNamespaced,
+	{group: "networking.k8s.io", resource: "ingressclasses"}:  ResourceScopeCluster,
+	{group: "networking.k8s.io", resource: "ipaddresses"}:     ResourceScopeCluster,
+	{group: "networking.k8s.io", resource: "servicecidrs"}:    ResourceScopeCluster,
+
+	// node.k8s.io
+	{group: "node.k8s.io", resource: "runtimeclasses"}: ResourceScopeCluster,
+
+	// policy
+	{group: "policy", resource: "poddisruptionbudgets"}: ResourceScopeNamespaced,
+	{group: "policy", resource: "podsecuritypolicies"}:  ResourceScopeCluster,
+
+	// rbac.authorization.k8s.io
+	{group: "rbac.authorization.k8s.io", resource: "rolebindings"}:        ResourceScopeNamespaced,
+	{group: "rbac.authorization.k8s.io", resource: "roles"}:               ResourceScopeNamespaced,
+	{group: "rbac.authorization.k8s.io", resource: "clusterrolebindings"}: ResourceScopeCluster,
+	{group: "rbac.authorization.k8s.io", resource: "clusterroles"}:        ResourceScopeCluster,
+
+	// resource.k8s.io
+	{group: "resource.k8s.io", resource: "podschedulingcontexts"}:  ResourceScopeNamespaced,
+	{group: "resource.k8s.io", resource: "resourceclaims"}:         ResourceScopeNamespaced,
+	{group: "resource.k8s.io", resource: "resourceclaimtemplates"}: ResourceScopeNamespaced,
+	{group: "resource.k8s.io", resource: "deviceclasses"}:          ResourceScopeCluster,
+	{group: "resource.k8s.io", resource: "resourceclasses"}:        ResourceScopeCluster,
+	{group: "resource.k8s.io", resource: "resourceslices"}:         ResourceScopeCluster,
+
+	// scheduling.k8s.io
+	{group: "scheduling.k8s.io", resource: "priorityclasses"}: ResourceScopeCluster,
+
+	// storage.k8s.io
+	{group: "storage.k8s.io", resource: "csistoragecapacities"}:    ResourceScopeNamespaced,
+	{group: "storage.k8s.io", resource: "csidrivers"}:              ResourceScopeCluster,
+	{group: "storage.k8s.io", resource: "csinodes"}:                ResourceScopeCluster,
+	{group: "storage.k8s.io", resource: "storageclasses"}:          ResourceScopeCluster,
+	{group: "storage.k8s.io", resource: "volumeattachments"}:       ResourceScopeCluster,
+	{group: "storage.k8s.io", resource: "volumeattributesclasses"}: ResourceScopeCluster,
+}
+
 // DefaultResourceScopeResolver resolves built-in Kubernetes resource scopes
-// using k8s-interface's discovery table. Wildcards, non-built-in groups (CRDs,
-// which could be recreated with a different scope independently of a cached
-// discovery table), and unrecognized (group, resource) pairs return
+// using an O(1) table of immutable built-in API resources, falling back to an
+// indexed lookup over k8s-interface's discovery snapshot only for built-in
+// group resources not listed in the static table. Wildcards, non-built-in
+// groups (CRDs, which could be recreated with a different scope independently
+// of a cached discovery table), and unrecognized (group, resource) pairs return
 // ResourceScopeUnknown. Callers with a fresh cluster discovery snapshot can
 // supply a custom EffectiveAccessOptions.ResourceScope instead.
 func DefaultResourceScopeResolver(apiGroup, resource string) ResourceScope {
+	return resolveBuiltinResourceScope(apiGroup, resource, nil)
+}
+
+// newDefaultResourceScopeResolver returns a per-evaluation scope resolver that
+// resolves known built-in resources in O(1) and lazily indexes k8s-interface's
+// namespaced discovery list at most once per evaluation if an unlisted built-in
+// resource is encountered.
+func newDefaultResourceScopeResolver() ResourceScopeResolver {
+	var namespacedSet map[string]struct{}
+	loadNamespacedSet := func() map[string]struct{} {
+		if namespacedSet == nil {
+			namespaced := k8sinterface.GetResourceNamesapcedScope()
+			namespacedSet = make(map[string]struct{}, len(namespaced))
+			for _, triplet := range namespaced {
+				namespacedSet[triplet] = struct{}{}
+			}
+		}
+		return namespacedSet
+	}
+	return func(apiGroup, resource string) ResourceScope {
+		return resolveBuiltinResourceScope(apiGroup, resource, loadNamespacedSet)
+	}
+}
+
+func resolveBuiltinResourceScope(apiGroup, resource string, loadNamespacedSet func() map[string]struct{}) ResourceScope {
 	base, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(resource)), "/")
 	if base == "" || base == "*" || apiGroup == "*" || !builtinAPIGroups[apiGroup] {
 		return ResourceScopeUnknown
+	}
+	if scope, ok := builtinResourceScopes[groupResourceKey{group: apiGroup, resource: base}]; ok {
+		return scope
 	}
 	gvs, ok := k8sinterface.GetResourceFromGroupMapping(base)
 	if !ok || len(gvs) == 0 {
 		return ResourceScopeUnknown
 	}
-	var sawNamespaced, sawCluster bool
+	var matchingVersions []string
 	for _, gv := range gvs {
 		group, version, found := strings.Cut(gv, "/")
 		if !found || group != apiGroup {
 			continue
 		}
-		gvr := schema.GroupVersionResource{Group: group, Version: version, Resource: base}
-		if k8sinterface.IsNamespaceScope(&gvr) {
+		matchingVersions = append(matchingVersions, version)
+	}
+	if len(matchingVersions) == 0 {
+		return ResourceScopeUnknown
+	}
+	var namespacedSet map[string]struct{}
+	if loadNamespacedSet != nil {
+		namespacedSet = loadNamespacedSet()
+	} else {
+		namespaced := k8sinterface.GetResourceNamesapcedScope()
+		namespacedSet = make(map[string]struct{}, len(namespaced))
+		for _, triplet := range namespaced {
+			namespacedSet[triplet] = struct{}{}
+		}
+	}
+	var sawNamespaced, sawCluster bool
+	for _, version := range matchingVersions {
+		triplet := k8sinterface.JoinResourceTriplets(apiGroup, version, base)
+		if _, isNamespaced := namespacedSet[triplet]; isNamespaced {
 			sawNamespaced = true
 		} else {
 			sawCluster = true
@@ -474,7 +640,7 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 	budget := normalizeBudget(opts.Budget)
 	resolver := opts.ResourceScope
 	if resolver == nil {
-		resolver = DefaultResourceScopeResolver
+		resolver = newDefaultResourceScopeResolver()
 	}
 
 	// Per-call caches isolate all mutable state to this request.
@@ -813,9 +979,14 @@ func (idx *Index) EffectiveAccessWithOptions(ctx context.Context, subject Subjec
 						cacheComplete = false
 						break
 					}
-					chunks, pairsUsed, pairTruncated := classifyRuleChunks(g.ScopeKind, g.Scope, br, resolveScope, pairBudgetLeft)
+					chunks, pairsUsed, pairTruncated, canceled := classifyRuleChunks(ctx, g.ScopeKind, g.Scope, br, resolveScope, pairBudgetLeft)
 					res.RulesExamined += pairsUsed
 					pairBudgetLeft -= pairsUsed
+					if canceled {
+						res.Truncation.mark(TruncationReasonContextCanceled)
+						cacheComplete = false
+						break
+					}
 					if pairTruncated {
 						res.Truncation.mark(TruncationReasonRulesExamined)
 						cacheComplete = false
@@ -949,7 +1120,7 @@ func finalizePermEntries(entries []permEntry) []EffectivePermission {
 // resolveScope. Pairs whose scope cannot be established (wildcards, CRDs,
 // truncated group/resource lists, or missing discovery data) are classified as
 // ApplicabilityUnknown and are never promoted to effective Permissions.
-func classifyRuleChunks(scopeKind ScopeKind, bindingScope string, br boundedRule, resolveScope ResourceScopeResolver, pairBudget int) ([]scopedRuleChunk, int, bool) {
+func classifyRuleChunks(ctx context.Context, scopeKind ScopeKind, bindingScope string, br boundedRule, resolveScope ResourceScopeResolver, pairBudget int) ([]scopedRuleChunk, int, bool, bool) {
 	r := br.rule
 	if scopeKind == ScopeCluster {
 		return []scopedRuleChunk{{
@@ -958,7 +1129,7 @@ func classifyRuleChunks(scopeKind ScopeKind, bindingScope string, br boundedRule
 			truncatedFields: br.truncatedFields,
 			fieldTotals:     cloneFieldTotals(br.fieldTotals),
 			valueCount:      br.valueCount,
-		}}, 0, false
+		}}, 0, false, false
 	}
 
 	var chunks []scopedRuleChunk
@@ -978,7 +1149,7 @@ func classifyRuleChunks(scopeKind ScopeKind, bindingScope string, br boundedRule
 
 	hasResourceFields := len(r.APIGroups) > 0 || len(r.Resources) > 0 || len(r.ResourceNames) > 0
 	if !hasResourceFields {
-		return chunks, 0, false
+		return chunks, 0, false, false
 	}
 
 	resTruncatedFields := filterFields(br.truncatedFields, "api_groups", "resources", "resource_names", "verbs")
@@ -1001,7 +1172,7 @@ func classifyRuleChunks(scopeKind ScopeKind, bindingScope string, br boundedRule
 			fieldTotals:     resFieldTotals,
 			valueCount:      policyRuleValueCount(resRule),
 		})
-		return chunks, 0, false
+		return chunks, 0, false, false
 	}
 
 	// Check pair-expansion budget to prevent |APIGroups|*|Resources| blowup.
@@ -1014,7 +1185,7 @@ func classifyRuleChunks(scopeKind ScopeKind, bindingScope string, br boundedRule
 			fieldTotals:     resFieldTotals,
 			valueCount:      policyRuleValueCount(resRule),
 		})
-		return chunks, 0, true
+		return chunks, 0, true, false
 	}
 
 	type groupBucket struct {
@@ -1035,9 +1206,14 @@ func classifyRuleChunks(scopeKind ScopeKind, bindingScope string, br boundedRule
 	var mergedOrder []mergedKey
 	var buf strings.Builder
 
+	pairsChecked := 0
 	for _, group := range r.APIGroups {
 		var appRes, inappRes, unkRes []string
 		for _, resource := range r.Resources {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, pairsChecked, false, true
+			}
+			pairsChecked++
 			if isNamespaceObjectResource(group, resource) {
 				chunks = append(chunks, classifyNamespaceObjectRule(bindingScope, resource, r, br.truncatedFields, br.fieldTotals)...)
 				continue
@@ -1088,7 +1264,7 @@ func classifyRuleChunks(scopeKind ScopeKind, bindingScope string, br boundedRule
 			valueCount:      policyRuleValueCount(cr),
 		})
 	}
-	return chunks, pairsNeeded, false
+	return chunks, pairsNeeded, false, false
 }
 
 // isNamespaceObjectResource reports whether (apiGroup, resource) targets the
