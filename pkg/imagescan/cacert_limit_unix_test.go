@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"math/big"
+	"net/http"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -48,6 +49,22 @@ func TestBuildDBHTTPClient_PreservesKernelSymlinkDotDotResolution(t *testing.T) 
 	client, err := buildDBHTTPClient(rawPath, 0)
 	require.NoError(t, err)
 	require.NotNil(t, client)
+}
+
+// Only spaces is a valid file name on Unix.
+func TestBuildDBHTTPClient_AcceptsCACertNamedWithOnlySpaces(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("  ", generateSelfSignedTestCertPEM(t), 0o600))
+
+	client, err := buildDBHTTPClient("  ", 0)
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	checked, ok := client.Transport.(redirectCheckTransport)
+	require.True(t, ok)
+	transport, ok := checked.RoundTripper.(*http.Transport)
+	require.True(t, ok)
+	require.NotNil(t, transport.TLSClientConfig, "the custom CA must be used")
+	assert.NotNil(t, transport.TLSClientConfig.RootCAs)
 }
 
 func generateSelfSignedTestCertPEM(t *testing.T) []byte {
