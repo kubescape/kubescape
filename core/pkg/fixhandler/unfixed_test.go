@@ -1379,6 +1379,59 @@ func TestPrepareResourcesToFix_JsonFileWithSeveralResources(t *testing.T) {
 	assert.Contains(t, h.UnfixedControls()[0].Reason, "several resources in one document")
 }
 
+// A list of one item has one document and one resource, so counting them does
+// not tell it apart from a plain manifest. It used to reach the apply step,
+// which refused the edit and made the whole run fail.
+func TestPrepareResourcesToFix_ListWithSingleItem(t *testing.T) {
+	const pod = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"api"}}`
+	tests := []struct {
+		name, file, content string
+		wrapped             bool
+	}{
+		{"yaml List", "list.yaml", "apiVersion: v1\nkind: List\nitems:\n- " + pod + "\n", true},
+		{"yaml typed list", "list.yaml", "apiVersion: v1\nkind: PodList\nitems:\n- " + pod + "\n", true},
+		{"yaml sequence", "list.yaml", "- " + pod + "\n", true},
+		{"json List", "list.json", `{"apiVersion":"v1","kind":"List","items":[` + pod + `]}`, true},
+		{"json typed list", "list.json", `{"apiVersion":"v1","kind":"PodList","metadata":{},"items":[` + pod + `]}`, true},
+		{"json typed list with a null name", "list.json", `{"apiVersion":"v1","kind":"PodList","metadata":{"name":null},"items":[` + pod + `]}`, true},
+		{"yaml typed list with a null name", "list.yaml", "apiVersion: v1\nkind: PodList\nmetadata:\n  name: null\nitems:\n- " + pod + "\n", true},
+		{"json array", "list.json", "[" + pod + "]", true},
+		{"yaml plain manifest", "pod.yaml", pod + "\n", false},
+		{"json plain manifest", "pod.json", pod, false},
+		{"json named kind ending in List", "a.json", `{"apiVersion":"x.io/v1","kind":"AllowList","metadata":{"name":"api"}}`, false},
+		{"json name repeated after a null", "a.json", `{"apiVersion":"x.io/v1","kind":"AllowList","metadata":{"name":null,"name":"api"}}`, false},
+		{"json null repeated after a name", "a.json", `{"apiVersion":"x.io/v1","kind":"AllowList","metadata":{"name":"api","name":null}}`, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			manifest := writeManifest(t, dir, tt.file, tt.content)
+			res := buildResource(t, dir, filepath.Base(manifest), "Pod", "api", 0)
+			if strings.HasSuffix(tt.file, ".json") {
+				res.Source.FileType = reporthandling.SourceTypeJson
+			}
+			h := newHandlerForResources(dir, []resourcesresults.Result{{
+				ResourceID:  res.GetID(),
+				RawResource: res,
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					failedControl("C-0057", "Privileged", failedRuleWithFix("spec.privileged", "false")),
+				},
+			}}, nil, false)
+
+			toFix := h.PrepareResourcesToFix(context.Background())
+
+			if !tt.wrapped {
+				assert.Len(t, toFix, 1)
+				assert.Empty(t, h.UnfixedControls())
+				return
+			}
+			assert.Empty(t, toFix, "a list must not reach the apply step")
+			require.Len(t, h.UnfixedControls(), 1)
+			assert.Contains(t, h.UnfixedControls()[0].Reason, "item of a list")
+		})
+	}
+}
+
 // TestPrepareResourcesToFix_MultiDocumentYamlIsUnaffected keeps the guard from
 // over-reaching: each YAML document is a resource in its own right.
 func TestPrepareResourcesToFix_MultiDocumentYamlIsUnaffected(t *testing.T) {
