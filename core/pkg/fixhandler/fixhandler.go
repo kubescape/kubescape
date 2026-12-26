@@ -43,6 +43,16 @@ import (
 
 const UserValuePrefix = "YOUR_"
 
+// userValuePattern matches a value, or the value of a command line flag, that
+// is a placeholder: YOUR_VALUE or <your-tls-definition>.
+var userValuePattern = regexp.MustCompile(`(^|=)(` + UserValuePrefix + `|<[^<>]+>$)`)
+
+// needsUserValue reports whether the value of a fix is a placeholder the user
+// has to replace.
+func needsUserValue(value string) bool {
+	return userValuePattern.MatchString(value)
+}
+
 const windowsNewline = "\r\n"
 const unixNewline = "\n"
 const oldMacNewline = "\r"
@@ -1437,7 +1447,7 @@ func (h *FixHandler) PrepareHelmSuggestions(ctx context.Context) []HelmFixSugges
 					if rp.FixPath.Path == "" {
 						continue
 					}
-					if strings.HasPrefix(rp.FixPath.Value, UserValuePrefix) && h.fixInfo.SkipUserValues {
+					if needsUserValue(rp.FixPath.Value) && h.fixInfo.SkipUserValues {
 						continue
 					}
 					fixPaths = append(fixPaths, rp.FixPath)
@@ -2433,7 +2443,7 @@ func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool
 		return false
 	}
 	for _, fp := range exprs {
-		if fp.Path == path && fp.Value != "" && !strings.HasPrefix(fp.Value, UserValuePrefix) {
+		if fp.Path == path && fp.Value != "" && !needsUserValue(fp.Value) {
 			return true
 		}
 	}
@@ -2470,7 +2480,7 @@ func mergeDropElementWrites(exprs map[string]armotypes.FixPath, profileFix FixSu
 			delete(exprs, expr)
 			continue
 		}
-		if strings.HasPrefix(fix.Value, UserValuePrefix) || !isValidCapability(fix.Value) {
+		if needsUserValue(fix.Value) || !isValidCapability(fix.Value) {
 			continue
 		}
 		if !slices.Contains(drops, fix.Value) {
@@ -2507,12 +2517,12 @@ func mergeDropElementWrites(exprs map[string]armotypes.FixPath, profileFix FixSu
 // fill in, so dropping the placeholder loses nothing.
 func dropShadowedPlaceholders(exprs map[string]armotypes.FixPath) {
 	for expr, fp := range exprs {
-		if !strings.HasPrefix(fp.Value, UserValuePrefix) {
+		if !needsUserValue(fp.Value) {
 			continue
 		}
 		for _, other := range exprs {
 			under := other.Path != fp.Path && yamlPathCovers(fp.Path, other.Path)
-			concreteSamePath := other.Path == fp.Path && !strings.HasPrefix(other.Value, UserValuePrefix)
+			concreteSamePath := other.Path == fp.Path && !needsUserValue(other.Value)
 			if under || concreteSamePath {
 				delete(exprs, expr)
 				break
@@ -2696,7 +2706,7 @@ func (rfi *ResourceFixInfo) addYamlExpressionsFromResourceAssociatedControl(docu
 			}
 			ruleHadFixPath = true
 
-			if strings.HasPrefix(rulePaths.FixPath.Value, UserValuePrefix) && skipUserValues {
+			if needsUserValue(rulePaths.FixPath.Value) && skipUserValues {
 				skippedReasons = append(skippedReasons, "skipped: auto-fix requires a user-supplied value (--skip-user-values is set)")
 				continue
 			}
