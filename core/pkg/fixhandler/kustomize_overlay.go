@@ -1356,7 +1356,7 @@ func planOverlayChanges(overlayDir string, fixes []ResourceFixInfo, sourceRoots 
 		// Registering the patch again moves it to the end of patches. Container
 		// operations it already holds must not move behind a container patch.
 		if holdsContainerOps(existingOps) &&
-			hasPrecedingContainerPatches(patchesAfterSelf(kustMeta, patchFileName), fix.Resource.GetKind(), fix.Resource.GetName(), patchFileName, plan.overlayDir, callerRoot) {
+			hasPrecedingContainerPatches(patchesAfterSelf(kustMeta, patchFileName), fix.Resource.GetKind(), selectableName(kustMeta, fix.Resource.GetName()), patchFileName, plan.overlayDir, callerRoot) {
 			return nil, fmt.Errorf("unsupported: cannot update patch %s for %s/%s: the overlay modifies containers after the remediation", patchFileName, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
 

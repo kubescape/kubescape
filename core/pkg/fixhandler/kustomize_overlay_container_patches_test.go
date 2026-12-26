@@ -501,9 +501,7 @@ securityContext:
 	requireRefused(t, overlayDir, func() (int, []error) { return fixAppContainer(t, root, overlayDir) })
 }
 
-// A patch may rename a resource, and later selectors can still use the old name.
-func TestApplyKustomizeOverlay_LaterChangeOfRenamedResourceIsRefused(t *testing.T) {
-	rename := `patches:
+const renameApp = `patches:
   - target:
       kind: Deployment
       name: my-app
@@ -514,8 +512,11 @@ func TestApplyKustomizeOverlay_LaterChangeOfRenamedResourceIsRefused(t *testing.
     options:
       allowNameChange: true
 `
+
+// A patch may rename a resource, and later selectors can still use the old name.
+func TestApplyKustomizeOverlay_LaterChangeOfRenamedResourceIsRefused(t *testing.T) {
 	t.Run("container patch", func(t *testing.T) {
-		root, overlayDir := writeOverlay(t, rename+"patchesJson6902:\n  - target:\n      version: v1\n      kind: Deployment\n      name: my-app\n"+insertSidecarFirst, nil)
+		root, overlayDir := writeOverlay(t, renameApp+"patchesJson6902:\n  - target:\n      version: v1\n      kind: Deployment\n      name: my-app\n"+insertSidecarFirst, nil)
 		rendered := renderOverlay(t, overlayDir)
 		require.Equal(t, "renamed", rendered["metadata"].(map[string]interface{})["name"])
 		require.Len(t, overlayContainersByName(t, rendered), 2)
@@ -523,7 +524,7 @@ func TestApplyKustomizeOverlay_LaterChangeOfRenamedResourceIsRefused(t *testing.
 	})
 
 	t.Run("replacement", func(t *testing.T) {
-		root, overlayDir := writeOverlay(t, "  - source.yaml\n"+rename+`replacements:
+		root, overlayDir := writeOverlay(t, "  - source.yaml\n"+renameApp+`replacements:
   - source:
       kind: ConfigMap
       name: source
@@ -574,18 +575,25 @@ func TestApplyKustomizeOverlay_LaterPatchOverSizeLimitIsRefused(t *testing.T) {
 }
 
 func TestApplyKustomizeOverlay_RetainedContainerFixIsNotMoved(t *testing.T) {
-	root, overlayDir := writeOverlay(t, "", nil)
-	_, errs := fixAppContainer(t, root, overlayDir)
-	require.Empty(t, errs)
+	for _, tt := range []struct{ name, fields string }{
+		{name: "same name"},
+		{name: "a patch renames the resource", fields: renameApp},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, overlayDir := writeOverlay(t, tt.fields, nil)
+			_, errs := fixAppContainer(t, root, overlayDir)
+			require.Empty(t, errs)
 
-	appendSidecarPatch(t, overlayDir)
-	want := overlayContainersByName(t, renderOverlay(t, overlayDir))
-	require.Len(t, want, 2)
+			appendSidecarPatch(t, overlayDir)
+			want := overlayContainersByName(t, renderOverlay(t, overlayDir))
+			require.Len(t, want, 2)
 
-	requireRefused(t, overlayDir, func() (int, []error) {
-		return fixOverlayPath(t, root, overlayDir, "spec.template.spec.automountServiceAccountToken")
-	})
-	assert.Equal(t, want, overlayContainersByName(t, renderOverlay(t, overlayDir)))
+			requireRefused(t, overlayDir, func() (int, []error) {
+				return fixOverlayPath(t, root, overlayDir, "spec.template.spec.automountServiceAccountToken")
+			})
+			assert.Equal(t, want, overlayContainersByName(t, renderOverlay(t, overlayDir)))
+		})
+	}
 }
 
 // Without container operations nothing in the remediation depends on the
