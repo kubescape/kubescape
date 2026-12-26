@@ -3,6 +3,7 @@ package diff
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
@@ -24,10 +25,20 @@ type headLines struct {
 }
 
 // headFile is a head manifest as read now, with the index of each of its
-// workloads by resource ID.
+// workloads by resource ID, or sharedWorkloadID for an ID that two of them
+// have.
 type headFile struct {
 	resolver  *locationresolver.PathLocationResolver
 	workloads map[string]int
+}
+
+const sharedWorkloadID = -1
+
+func (f *headFile) add(id string, index int) {
+	if other, ok := f.workloads[id]; ok && other != index {
+		index = sharedWorkloadID
+	}
+	f.workloads[id] = index
 }
 
 func newHeadLines(cs *ChangeSet) *headLines {
@@ -81,20 +92,25 @@ func (h *headLines) workload(resourceID string) (*headFile, int, bool) {
 	name := filepath.Join(source.Path, filepath.FromSlash(relative))
 	file, read := h.files[name]
 	if !read {
-		file = readHeadFile(name, source)
+		file = readHeadFile(name, filepath.FromSlash(relative), source)
 		h.files[name] = file
 	}
 	if file == nil {
 		return nil, 0, false
 	}
 	index, ok := file.workloads[resourceID]
+	if !ok || index == sharedWorkloadID {
+		return nil, 0, false
+	}
 	return file, index, ok
 }
 
-// readHeadFile reads a head manifest, or returns nil if it can't be read or
-// parsed in full: a partial parse would shift the workloads' indices.
-func readHeadFile(name string, source *resourceSourceInfo) *headFile {
-	data, err := locationresolver.ReadManifest(name)
+// readHeadFile reads the head manifest name, relative in the scan root, or
+// returns nil if it can't be read or parsed in full: a partial parse would
+// shift the workloads' indices. It reads no file out of the scan root, even
+// through a symbolic link, as the scan doesn't.
+func readHeadFile(name, relative string, source *resourceSourceInfo) *headFile {
+	data, err := locationresolver.ReadManifestInRoot(source.Path, relative)
 	if err != nil {
 		return nil
 	}
@@ -111,11 +127,20 @@ func readHeadFile(name string, source *resourceSourceInfo) *headFile {
 		return nil
 	}
 	file := &headFile{resolver: resolver, workloads: make(map[string]int, len(workloads))}
+	// As the scan names them, in cautils.loadFiles. That hashes the native
+	// relative path, which a scan on Windows spells with `\`, into the ID,
+	// but the report gives the path with "/" on every OS. Either spelling
+	// can be the one in the ID, so both are.
+	spellings := []string{source.RelativePath}
+	if windows := strings.ReplaceAll(source.RelativePath, "/", `\`); windows != source.RelativePath {
+		spellings = append(spellings, windows)
+	}
 	for i, w := range workloads {
-		// As the scan names them: cautils.loadFiles.
-		lw := localworkload.NewLocalWorkload(w.GetObject())
-		lw.SetPath(fmt.Sprintf("%s:%d", source.RelativePath, i))
-		file.workloads[lw.GetID()] = i
+		for _, spelling := range spellings {
+			lw := localworkload.NewLocalWorkload(w.GetObject())
+			lw.SetPath(fmt.Sprintf("%s:%d", spelling, i))
+			file.add(lw.GetID(), i)
+		}
 	}
 	return file
 }

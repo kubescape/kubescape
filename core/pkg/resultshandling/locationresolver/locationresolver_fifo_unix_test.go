@@ -70,3 +70,28 @@ func TestNewPathLocationResolver_FIFOWithLiveWriterIsRejectedPromptly(t *testing
 		t.Fatal("NewPathLocationResolver blocked on a FIFO with a live writer")
 	}
 }
+
+// ReadManifestInRoot rejects a FIFO without a writer as promptly.
+func TestReadManifestInRoot_FIFOWithoutWriterIsRejectedPromptly(t *testing.T) {
+	root := t.TempDir()
+	fifo := filepath.Join(root, "manifest.yaml")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	t.Cleanup(func() {
+		if f, err := os.OpenFile(fifo, os.O_RDWR|syscall.O_NONBLOCK, 0); err == nil {
+			_ = f.Close()
+		}
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := ReadManifestInRoot(root, "manifest.yaml")
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, ErrManifestNotRegular)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReadManifestInRoot blocked on a FIFO with no writer")
+	}
+}

@@ -47,7 +47,16 @@ func getMaxFileSize() int64 {
 
 func openManifestFile(path string) (*os.File, error) {
 	cleanPath := filepath.Clean(path)
-	preStat, err := os.Stat(cleanPath)
+	return openRegularManifest(path,
+		func() (os.FileInfo, error) { return os.Stat(cleanPath) },
+		func() (*os.File, error) { return os.OpenFile(cleanPath, os.O_RDONLY|syscall.O_NONBLOCK, 0) })
+}
+
+// openRegularManifest opens a manifest with open, after stat, and returns it
+// only if it is a regular file both before and after it is opened. path names
+// it in errors.
+func openRegularManifest(path string, stat func() (os.FileInfo, error), open func() (*os.File, error)) (*os.File, error) {
+	preStat, err := stat()
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +67,7 @@ func openManifestFile(path string) (*os.File, error) {
 		return nil, fmt.Errorf("%w: %q", ErrManifestNotRegular, path)
 	}
 
-	file, err := os.OpenFile(cleanPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := open()
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +175,32 @@ func ReadManifest(yamlPath string) ([]byte, error) {
 		return nil, err
 	}
 	defer file.Close()
+	return readManifestFile(file, yamlPath)
+}
 
+// ReadManifestInRoot is ReadManifest for name, a path relative to root, that
+// can't leave root: it fails if name, or a symbolic link on its way, leads
+// out of root. Links that stay in root are followed. The data is read from
+// the file it opened, which a later change to the path can't swap.
+func ReadManifestInRoot(root, name string) ([]byte, error) {
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	display := filepath.Join(root, name)
+	file, err := openRegularManifest(display,
+		func() (os.FileInfo, error) { return dir.Stat(name) },
+		func() (*os.File, error) { return dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0) })
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return readManifestFile(file, display)
+}
+
+// readManifestFile reads an opened manifest, up to the size limit.
+func readManifestFile(file *os.File, yamlPath string) ([]byte, error) {
 	limit := getMaxFileSize()
 	info, err := file.Stat()
 	if err == nil && info.Size() > limit {
