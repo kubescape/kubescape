@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -43,11 +44,18 @@ func renderOverlay(t *testing.T, overlayDir string) map[string]interface{} {
 	t.Helper()
 	m, err := krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(filesys.MakeFsOnDisk(), overlayDir)
 	require.NoError(t, err)
-	out, err := m.AsYaml()
-	require.NoError(t, err)
-	var obj map[string]interface{}
-	require.NoError(t, yaml.Unmarshal(out, &obj))
-	return obj
+	for _, res := range m.Resources() {
+		if !strings.HasSuffix(res.GetName(), "my-app") {
+			continue
+		}
+		out, err := res.AsYAML()
+		require.NoError(t, err)
+		var obj map[string]interface{}
+		require.NoError(t, yaml.Unmarshal(out, &obj))
+		return obj
+	}
+	require.FailNow(t, "my-app is not in the rendered overlay")
+	return nil
 }
 
 func overlayContainersByName(t *testing.T, obj map[string]interface{}) map[string]map[string]interface{} {
@@ -97,6 +105,12 @@ func fixAppContainer(t *testing.T, root, overlayDir string) (int, []error) {
 		{key: "spec"}, {key: "template"}, {key: "spec"}, {key: "containers"},
 		{sequence: true, index: index}, {key: "securityContext"}, {key: "readOnlyRootFilesystem"},
 	})
+	return fixOverlayPath(t, root, overlayDir, path)
+}
+
+func fixOverlayPath(t *testing.T, root, overlayDir, path string) (int, []error) {
+	t.Helper()
+	rendered := renderOverlay(t, overlayDir)
 	handler := &FixHandler{localBasePath: root, reportObj: &reporthandlingv2.PostureReport{}}
 	return handler.ApplyChanges(context.Background(), []ResourceFixInfo{{
 		Resource: &reporthandling.Resource{
@@ -252,4 +266,195 @@ func TestApplyKustomizeOverlay_ContainerPatchAddedAfterRemediationIsRefused(t *t
 			assert.Equal(t, string(before), string(after))
 		})
 	}
+}
+
+// requireRefused runs the fix and checks that it reports an error and leaves
+// the overlay as it was.
+func requireRefused(t *testing.T, overlayDir string, fix func() (int, []error)) {
+	t.Helper()
+	kustPath := filepath.Join(overlayDir, "kustomization.yaml")
+	before, err := os.ReadFile(kustPath)
+	require.NoError(t, err)
+
+	_, errs := fix()
+	require.Len(t, errs, 1)
+	assert.ErrorContains(t, errs[0], "modifies containers after the remediation")
+
+	after, err := os.ReadFile(kustPath)
+	require.NoError(t, err)
+	assert.Equal(t, string(before), string(after))
+}
+
+const insertSidecarFirst = `    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0
+        value:
+          name: sidecar
+          image: busybox
+`
+
+// appendSidecarPatch adds a patch behind the entries under patches, which has
+// to be the last field of the kustomization file.
+func appendSidecarPatch(t *testing.T, overlayDir string) {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(overlayDir, "kustomization.yaml"), os.O_APPEND|os.O_WRONLY, 0600)
+	require.NoError(t, err)
+	_, err = f.WriteString("  - target:\n      kind: Deployment\n      name: my-app\n" + insertSidecarFirst)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+}
+
+// Kustomize reads the name and kind of a target as anchored regular
+// expressions, matched against the name before namePrefix is applied.
+func TestApplyKustomizeOverlay_LaterPatchSelectsByPattern(t *testing.T) {
+	for _, tt := range []struct{ name, fields, kind, target string }{
+		{name: "name pattern", kind: "Deployment", target: "my-.*"},
+		{name: "anchored name pattern", kind: "Deployment", target: "^my-[a-z]+$"},
+		{name: "kind pattern", kind: "Deploy.*|StatefulSet", target: "my-app"},
+		{name: "renamed resource", fields: "namePrefix: prod-\n", kind: "Deployment", target: "^my-.*$"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, overlayDir := writeOverlay(t, tt.fields+"patchesJson6902:\n  - target:\n      version: v1\n      kind: "+tt.kind+
+				"\n      name: "+tt.target+"\n"+insertSidecarFirst, nil)
+			require.Len(t, overlayContainersByName(t, renderOverlay(t, overlayDir)), 2)
+			requireRefused(t, overlayDir, func() (int, []error) { return fixAppContainer(t, root, overlayDir) })
+		})
+	}
+
+	t.Run("pattern for another resource", func(t *testing.T) {
+		root, overlayDir := writeOverlay(t, "patchesJson6902:\n  - target:\n      version: v1\n      kind: Deployment\n      name: other-.*\n"+insertSidecarFirst, nil)
+		_, errs := fixAppContainer(t, root, overlayDir)
+		require.Empty(t, errs)
+	})
+}
+
+// replacements run after patches. One that sets the container list, or an
+// object around it, can put the rendered containers in another order.
+func TestApplyKustomizeOverlay_ReplacementOfContainersIsRefused(t *testing.T) {
+	source := `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: source
+  annotations:
+    config.kubernetes.io/local-config: "true"
+image: nginx:1.29
+podSpec:
+  containers:
+    - name: sidecar
+      image: busybox
+      securityContext:
+        runAsUser: 1000
+    - name: app
+      image: nginx
+      securityContext:
+        runAsUser: 1000
+`
+	replacement := func(from, to string) string {
+		return `source:
+  kind: ConfigMap
+  name: source
+  fieldPath: ` + from + `
+targets:
+  - select:
+      kind: Deployment
+      name: my-app
+    fieldPaths:
+      - ` + to + `
+`
+	}
+	for _, tt := range []struct {
+		name, from, to string
+		refused        bool
+	}{
+		{name: "container list", from: "podSpec.containers", to: "spec.template.spec.containers", refused: true},
+		{name: "pod spec", from: "podSpec", to: "spec.template.spec", refused: true},
+		{name: "one container", from: "podSpec.containers.1", to: "spec.template.spec.containers.[name=app]", refused: true},
+		{name: "image of a container", from: "image", to: "spec.template.spec.containers.[name=app].image"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, overlayDir := writeOverlay(t, "  - source.yaml\nreplacements:\n  - path: replacement.yaml\n", map[string]string{
+				"source.yaml":      source,
+				"replacement.yaml": replacement(tt.from, tt.to),
+			})
+			fix := func() (int, []error) { return fixAppContainer(t, root, overlayDir) }
+			if tt.refused {
+				requireRefused(t, overlayDir, fix)
+				return
+			}
+			_, errs := fix()
+			require.Empty(t, errs)
+			app := overlayContainersByName(t, renderOverlay(t, overlayDir))["app"]
+			assert.Equal(t, "nginx:1.29", app["image"])
+			assert.Equal(t, true, app["securityContext"].(map[string]interface{})["readOnlyRootFilesystem"])
+		})
+	}
+
+	t.Run("list of replacements in a file", func(t *testing.T) {
+		root, overlayDir := writeOverlay(t, "  - source.yaml\nreplacements:\n  - path: replacement.yaml\n", map[string]string{
+			"source.yaml":      source,
+			"replacement.yaml": "- " + strings.ReplaceAll(strings.TrimSpace(replacement("podSpec.containers", "spec.template.spec.containers")), "\n", "\n  ") + "\n",
+		})
+		requireRefused(t, overlayDir, func() (int, []error) { return fixAppContainer(t, root, overlayDir) })
+	})
+
+	t.Run("another resource", func(t *testing.T) {
+		other := strings.ReplaceAll(overlayContainersBase, "my-app", "other") + "---\n" + source
+		root, overlayDir := writeOverlay(t, "  - source.yaml\nreplacements:\n  - path: replacement.yaml\n", map[string]string{
+			"source.yaml":      other,
+			"replacement.yaml": strings.ReplaceAll(replacement("podSpec.containers", "spec.template.spec.containers"), "name: my-app", "name: other"),
+		})
+		_, errs := fixAppContainer(t, root, overlayDir)
+		require.Empty(t, errs)
+	})
+
+	t.Run("inline replacement", func(t *testing.T) {
+		root, overlayDir := writeOverlay(t, `  - source.yaml
+replacements:
+  - source:
+      kind: ConfigMap
+      name: source
+      fieldPath: podSpec.containers
+    targets:
+      - select:
+          kind: Deployment
+        fieldPaths:
+          - spec.template.spec.containers
+`, map[string]string{"source.yaml": source})
+		requireRefused(t, overlayDir, func() (int, []error) { return fixAppContainer(t, root, overlayDir) })
+	})
+}
+
+// A fix for another field also registers the remediation again, together with
+// the container operations it already holds.
+func TestApplyKustomizeOverlay_RetainedContainerFixIsNotMoved(t *testing.T) {
+	root, overlayDir := writeOverlay(t, "", nil)
+	_, errs := fixAppContainer(t, root, overlayDir)
+	require.Empty(t, errs)
+
+	appendSidecarPatch(t, overlayDir)
+	want := overlayContainersByName(t, renderOverlay(t, overlayDir))
+	require.Len(t, want, 2)
+
+	requireRefused(t, overlayDir, func() (int, []error) {
+		return fixOverlayPath(t, root, overlayDir, "spec.template.spec.automountServiceAccountToken")
+	})
+	assert.Equal(t, want, overlayContainersByName(t, renderOverlay(t, overlayDir)))
+}
+
+// Without container operations nothing in the remediation depends on the
+// container order, so it can move behind a container patch.
+func TestApplyKustomizeOverlay_RetainedPodFixCanMove(t *testing.T) {
+	root, overlayDir := writeOverlay(t, "", nil)
+	_, errs := fixOverlayPath(t, root, overlayDir, "spec.template.spec.hostUsers")
+	require.Empty(t, errs)
+
+	appendSidecarPatch(t, overlayDir)
+
+	_, errs = fixOverlayPath(t, root, overlayDir, "spec.template.spec.automountServiceAccountToken")
+	require.Empty(t, errs)
+	assert.Len(t, overlayContainersByName(t, renderOverlay(t, overlayDir)), 2)
+}
+
+func TestPatchTargetsResource_InvalidPatternCounts(t *testing.T) {
+	assert.True(t, patchTargetsResource(map[string]interface{}{"kind": "Deployment", "name": "my-(app"}, "Deployment", "my-app"))
 }
