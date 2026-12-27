@@ -16,6 +16,10 @@ import (
 )
 
 const (
+	// defaultMaxKeySize bounds PEM private/public key and certificate files read
+	// by attest/verify so oversized or special files cannot exhaust memory (CWE-400).
+	defaultMaxKeySize int64 = 1 * 1024 * 1024
+
 	attestCmdExamples = `  # Sign a report and write report.json.att.json next to it
   kubescape attest report.json --key signing-key.pem
 
@@ -80,9 +84,9 @@ Use "kubescape verify" to check an attestation against the public key.`,
 			if err != nil {
 				return err
 			}
-			keyPEM, err := os.ReadFile(keyPath)
+			keyPEM, err := readLimitedFile(keyPath, defaultMaxKeySize, "key", "")
 			if err != nil {
-				return fmt.Errorf("failed to read private key %q: %w", keyPath, err)
+				return err
 			}
 			signer, err := attestation.NewSignerFromPEM(keyPEM)
 			if err != nil {
@@ -128,7 +132,7 @@ Use "kubescape verify" to check an attestation against the public key.`,
 		},
 	}
 
-	cmd.Flags().StringVar(&keyPath, "key", "", "Path to a PEM private key (Ed25519, ECDSA or RSA)")
+	cmd.Flags().StringVar(&keyPath, "key", "", "Path to a PEM private key (Ed25519, ECDSA or RSA; regular file, max 1 MiB)")
 	cmd.Flags().StringVarP(&outPath, "out", "o", "", "Write the attestation here instead of <report>.att.json")
 	cmd.Flags().StringVar(&cluster, "cluster", "", "Cluster name the report describes (optional)")
 	cmd.Flags().StringVar(&policyVersion, "policy-version", "", "Policy release the report was evaluated against (optional)")
@@ -183,9 +187,9 @@ not a Kubescape posture statement, or when the report changed after signing.`,
 			if err := json.Unmarshal(envelopeJSON, &envelope); err != nil {
 				return fmt.Errorf("failed to decode attestation %q: %w", attPath, err)
 			}
-			keyPEM, err := os.ReadFile(keyPath)
+			keyPEM, err := readLimitedFile(keyPath, defaultMaxKeySize, "key", "")
 			if err != nil {
-				return fmt.Errorf("failed to read public key %q: %w", keyPath, err)
+				return err
 			}
 			verifier, err := attestation.NewVerifierFromPEM(keyPEM)
 			if err != nil {
@@ -211,7 +215,7 @@ not a Kubescape posture statement, or when the report changed after signing.`,
 	}
 
 	cmd.Flags().StringVar(&attestationPath, "attestation", "", "Path to the attestation (default <report>.att.json)")
-	cmd.Flags().StringVar(&keyPath, "key", "", "Path to a PEM public key or certificate")
+	cmd.Flags().StringVar(&keyPath, "key", "", "Path to a PEM public key or certificate (regular file, max 1 MiB)")
 	cmd.Flags().Int64Var(&maxReportSize, "max-report-size", attestation.DefaultMaxReportSize, "Maximum report size to read, in bytes")
 	cmd.Flags().Int64Var(&maxAttestationSize, "max-attestation-size", attestation.DefaultMaxAttestationSize, "Maximum attestation size to read, in bytes")
 	return cmd
@@ -230,6 +234,16 @@ func readLimitedFile(path string, limit int64, what, sizeFlag string) ([]byte, e
 	if limit <= 0 {
 		return nil, fmt.Errorf("maximum %s size must be positive, got %d", what, limit)
 	}
+	preInfo, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read %s %q: %w", what, path, err)
+	}
+	if preInfo.IsDir() {
+		return nil, fmt.Errorf("%s path %q is a directory", what, path)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s path %q is not a regular file", what, path)
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s %q: %w", what, path, err)
@@ -242,6 +256,9 @@ func readLimitedFile(path string, limit int64, what, sizeFlag string) ([]byte, e
 	if info.IsDir() {
 		return nil, fmt.Errorf("%s path %q is a directory", what, path)
 	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s path %q is not a regular file", what, path)
+	}
 	// One byte past the limit tells an oversized report from one that fits,
 	// without reading it all.
 	readLimit := limit
@@ -253,6 +270,9 @@ func readLimitedFile(path string, limit int64, what, sizeFlag string) ([]byte, e
 		return nil, fmt.Errorf("failed to read %s %q: %w", what, path, err)
 	}
 	if int64(len(data)) > limit {
+		if sizeFlag == "" {
+			return nil, fmt.Errorf("%s %q is above the %d byte limit", what, path, limit)
+		}
 		return nil, fmt.Errorf("%s %q is above the %d byte limit; raise %s to read it", what, path, limit, sizeFlag)
 	}
 	return data, nil
