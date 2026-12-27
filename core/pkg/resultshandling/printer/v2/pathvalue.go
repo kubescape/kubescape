@@ -536,6 +536,27 @@ var safeFieldRules = map[string][]safeFieldRule{
 			{key: "volumes", list: true}, {key: "projected"}, {key: "sources", list: true}, {key: "serviceAccountToken"},
 		}},
 	},
+	// Reference blocks that name a Secret rather than hold its content. Their
+	// own name is credential-shaped, so without these a field inside them,
+	// such as volumes[0].secret.defaultMode, would be redacted as a descendant
+	// of a credential. A container's secretKeyRef and secretRef are handled
+	// by isEnvSecretReference.
+	"secret": {
+		// SecretVolumeSource, and a projected volume's SecretProjection.
+		{onPodSpec: true, podSpecParents: []parentSegment{{key: "volumes", list: true}}},
+		{onPodSpec: true, podSpecParents: []parentSegment{
+			{key: "volumes", list: true}, {key: "projected"}, {key: "sources", list: true},
+		}},
+	},
+	// LocalObjectReference lists: each entry is a Secret's name.
+	"imagepullsecrets": {
+		{onPodSpec: true},
+		{kinds: []string{"ServiceAccount"}},
+	},
+	// ServiceAccount.secrets is a list of ObjectReferences to Secrets.
+	"secrets": {
+		{kinds: []string{"ServiceAccount"}},
+	},
 	// A reference to a Secret by name (SecretVolumeSource, and Ingress TLS).
 	// The referenced object holds the sensitive value, and that object is
 	// redacted separately by kind ("Secret").
@@ -614,8 +635,13 @@ func matchesSafeField(kind, name string, parents []pathSegment) bool {
 	return false
 }
 
-// hasSecretShapedFieldName reports whether path's final segment looks like a
-// credential field name (e.g. "apiKey", "db_password", "clientSecret"). The
+// hasSecretShapedFieldName reports whether path's final segment, or any
+// segment above it, looks like a credential field name (e.g. "apiKey",
+// "db_password", "clientSecret"). Checking the ancestors covers a value nested
+// under a credential-shaped key, such as spec.credentials.raw or
+// spec.auth.token.value: the leaf name says nothing, but the object it sits in
+// is the credential. A safe field (see safeFieldRules) at its documented
+// location does not make its descendants sensitive. The
 // match itself is kind-independent - a hardcoded secret can live in a plain
 // field on any resource - but kind is still consulted, to place a field
 // against safeFieldRules before concluding it is credential-shaped. This only
@@ -624,17 +650,44 @@ func matchesSafeField(kind, name string, parents []pathSegment) bool {
 // it (e.g. that same env var's "name"), which is a separate, harder problem
 // left out of scope here.
 func hasSecretShapedFieldName(kind string, segments []pathSegment) bool {
-	if len(segments) == 0 {
-		return false
+	for i := range segments {
+		if isSecretShapedSegment(kind, segments[:i+1]) {
+			return true
+		}
 	}
+	return false
+}
+
+// isSecretShapedSegment reports whether the last of segments has a
+// credential-shaped name and is not one of safeFieldRules' fields at its
+// documented location.
+func isSecretShapedSegment(kind string, segments []pathSegment) bool {
 	name := normalizeFieldName(segments[len(segments)-1].Key)
-	if matchesSafeField(kind, name, segments[:len(segments)-1]) {
+	if matchesSafeField(kind, name, segments[:len(segments)-1]) || isEnvSecretReference(segments) {
 		return false
 	}
 	for _, pattern := range secretFieldPatterns {
 		if strings.Contains(name, pattern) {
 			return true
 		}
+	}
+	return false
+}
+
+// isEnvSecretReference reports whether the last of segments is a container's
+// reference to a Secret: env[N].valueFrom.secretKeyRef (EnvVarSource) or
+// envFrom[N].secretRef (EnvFromSource). They hold the Secret's name and key,
+// not its content. Like isContainerEnvValue, this matches the end of the path,
+// which covers every container list and pod-template nesting.
+func isEnvSecretReference(segments []pathSegment) bool {
+	n := len(segments)
+	switch {
+	case n >= 3 && segments[n-1].Key == "secretKeyRef" && segments[n-1].Index < 0:
+		valueFrom, env := segments[n-2], segments[n-3]
+		return valueFrom.Key == "valueFrom" && valueFrom.Index < 0 && env.Key == "env" && env.Index >= 0
+	case n >= 2 && segments[n-1].Key == "secretRef" && segments[n-1].Index < 0:
+		envFrom := segments[n-2]
+		return envFrom.Key == "envFrom" && envFrom.Index >= 0
 	}
 	return false
 }
@@ -648,7 +701,8 @@ func hasSecretShapedFieldName(kind string, segments []pathSegment) bool {
 //   - Container env[N].value holds the C-0012 plaintext credentials, which
 //     live on the workload rather than on a Secret.
 //   - Beyond those kind- and shape-specific cases, any path whose final
-//     field name looks like a credential is masked regardless of kind, since
+//     field name, or the name of a field above it, looks like a credential
+//     is masked regardless of kind, since
 //     a hardcoded secret can live in a plain field on any resource - a
 //     ConfigMap entry named apiKey, a CRD's spec.auth.token, and so on.
 func isSensitivePath(kind, path string) bool {
