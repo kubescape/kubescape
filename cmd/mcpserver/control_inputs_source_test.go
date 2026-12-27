@@ -6,17 +6,22 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
-	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	dsv1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	discoveryfake "k8s.io/client-go/discovery/fake"
+	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -90,7 +95,7 @@ func listedCapabilities(t *testing.T, ksServer *KubescapeMcpserver) []string {
 	t.Helper()
 	text, ok := callToolText(t, ksServer, "list_controls_config", map[string]any{"control_id": "C-0046"})
 	require.True(t, ok, text)
-	var entries []metav1.ControlConfigEntry
+	var entries []dsv1.ControlConfigEntry
 	require.NoError(t, json.Unmarshal([]byte(text), &entries))
 	require.Len(t, entries, 1)
 	require.Equal(t, "insecureCapabilities", entries[0].Name)
@@ -180,19 +185,85 @@ func TestScanControls_UsesTheListedInputs(t *testing.T) {
 	}
 }
 
-// A resource that cannot be read does not stop a scan, as in the CLI. The
-// listing reports the error, so it never shows values it cannot vouch for.
+// blockedControlInputs is a cluster that never answers for the ControlInput
+// resource.
+type blockedControlInputs struct {
+	dynamic.Interface
+}
+
+func (b blockedControlInputs) Resource(resource schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	client := b.Interface.Resource(resource)
+	if resource.Resource == "controlinputs" {
+		return blockedGet{client}
+	}
+	return client
+}
+
+type blockedGet struct {
+	dynamic.NamespaceableResourceInterface
+}
+
+func (blockedGet) Get(ctx context.Context, _ string, _ metav1.GetOptions, _ ...string) (*unstructured.Unstructured, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A resource that cannot be read does not stop a scan, as in the CLI, but the
+// response says that the scan is degraded.
 func TestScanControls_ControlInputCannotBeRead(t *testing.T) {
-	cluster := newFakeLiveCluster(t, deploymentWithCapability("setuid", "SETUID"), deploymentWithCapability("net-raw", "NET_RAW"))
-	cluster.DynamicClient.(*dynamicfake.FakeDynamicClient).PrependReactor("get", "controlinputs", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "kubescape.io", Resource: "controlinputs"}, "default", nil)
-	})
+	defaultTimeout := controlInputsTimeout
+	controlInputsTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { controlInputsTimeout = defaultTimeout })
+
+	forbid := func(cluster *k8sinterface.KubernetesApi) {
+		cluster.DynamicClient.(*dynamicfake.FakeDynamicClient).PrependReactor("get", "controlinputs", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "kubescape.io", Resource: "controlinputs"}, "default", nil)
+		})
+	}
+	tests := []struct {
+		name     string
+		crd      bool
+		breakIt  func(*k8sinterface.KubernetesApi)
+		degraded bool
+	}{
+		{"no permission", true, forbid, true},
+		// The API server answers the same, but there is nothing to read.
+		{"no permission and no CRD", false, forbid, false},
+		{"no answer", true, func(cluster *k8sinterface.KubernetesApi) {
+			cluster.DynamicClient = blockedControlInputs{cluster.DynamicClient}
+		}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster := newFakeLiveCluster(t, deploymentWithCapability("setuid", "SETUID"), deploymentWithCapability("net-raw", "NET_RAW"))
+			if tt.crd {
+				discovery := cluster.DiscoveryClient.(*discoveryfake.FakeDiscovery)
+				discovery.Resources = append(discovery.Resources, &metav1.APIResourceList{
+					GroupVersion: "kubescape.io/v1",
+					APIResources: []metav1.APIResource{{Name: "controlinputs", Kind: "ControlInput", Verbs: []string{"get", "list"}}},
+				})
+			}
+			tt.breakIt(cluster)
+			ksServer := &KubescapeMcpserver{policyGetter: newPolicySource("NET_RAW"), k8sClient: cluster}
+
+			failed, degraded := failedDeployments(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046"})
+			assert.Equal(t, []string{"net-raw"}, failed)
+			assert.Equal(t, tt.degraded, degraded)
+		})
+	}
+}
+
+// A caller that gives up ends the scan instead of getting other inputs.
+func TestScanControls_CanceledWhileReadingTheControlInput(t *testing.T) {
+	cluster := newFakeLiveCluster(t)
+	cluster.DynamicClient = blockedControlInputs{cluster.DynamicClient}
 	ksServer := &KubescapeMcpserver{policyGetter: newPolicySource("NET_RAW"), k8sClient: cluster}
 
-	failed, _ := failedDeployments(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046"})
-	assert.Equal(t, []string{"net-raw"}, failed)
-	_, ok := callToolText(t, ksServer, "list_controls_config", nil)
-	assert.False(t, ok, "the listing must report that it cannot read the resource")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := runControlScan(ctx, ksServer, "", []string{"C-0046"}, "Controls")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "failed to read the control inputs")
 }
 
 // Files are not part of the cluster: their scan keeps the inputs of the policy

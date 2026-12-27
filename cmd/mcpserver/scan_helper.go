@@ -24,6 +24,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/kubescape/opa-utils/resources"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 const maxFailedResources = 100
@@ -114,6 +115,27 @@ func runControlScan(ctx context.Context, ksServer *KubescapeMcpserver, namespace
 	return runScan(ctx, ksServer, req)
 }
 
+// controlInputsTimeout limits how long a scan waits for the ControlInput
+// resource. It is not part of the scan's own timeout, so a slow answer leaves
+// the scan its full time.
+var controlInputsTimeout = 5 * time.Second
+
+// scanControlInputs reads the control inputs of the cluster for a scan. Like
+// clusterControlInputs, it returns nil when there is no ControlInput resource.
+func scanControlInputs(ctx context.Context, client *k8sinterface.KubernetesApi) (controlInputs, error) {
+	ctx, cancel := context.WithTimeout(ctx, controlInputsTimeout)
+	defer cancel()
+	inputs, err := clusterControlInputs(ctx, client.DynamicClient)
+	// Without the permission, the API server answers "forbidden" even when the
+	// cluster does not have the CRD. Then there is nothing to report.
+	if apierrors.IsForbidden(err) && client.DiscoveryClient != nil {
+		if _, discoveryErr := client.DiscoveryClient.ServerResourcesForGroupVersion("kubescape.io/v1"); apierrors.IsNotFound(discoveryErr) {
+			return nil, nil
+		}
+	}
+	return inputs, err
+}
+
 // executeScan runs the collect-policies → collect-resources → OPA pipeline and
 // returns the raw session object. It is the shared core of runScan (which
 // summarizes the session for scan tools) and runIaCScanControlsReport (which
@@ -170,22 +192,25 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 		getters = *req.customGetters
 	}
 
-	scanCtx, cancel := context.WithTimeout(ctx, scanInfo.ScanTimeout)
-	defer cancel()
-
 	// As in the CLI, only a scan of the live cluster reads the ControlInput
-	// resource. A resource that cannot be read does not stop the scan.
+	// resource. A resource that cannot be read does not stop the scan, but the
+	// scan then reports itself as degraded.
+	var degradations []cautils.PolicyDegradation
 	if client != nil && req.customGetters == nil {
-		inputs, err := clusterControlInputs(scanCtx, client.DynamicClient)
+		inputs, err := scanControlInputs(ctx, client)
 		switch {
-		case scanCtx.Err() != nil:
-			return nil, nil, fmt.Errorf("failed to read the control inputs for the %s scan: %w", req.label, scanCtx.Err())
+		case ctx.Err() != nil:
+			return nil, nil, fmt.Errorf("failed to read the control inputs for the %s scan: %w", req.label, ctx.Err())
 		case err != nil:
 			logger.L().Ctx(ctx).Warning("failed to read the ControlInput resource, using the control inputs of the policy source", helpers.Error(err))
+			degradations = append(degradations, cautils.PolicyDegradation{Component: "controlInputs", Reason: err.Error()})
 		case inputs != nil:
 			getters.ControlsInputsGetter = inputs
 		}
 	}
+
+	scanCtx, cancel := context.WithTimeout(ctx, scanInfo.ScanTimeout)
+	defer cancel()
 
 	policyHandler := policyhandler.NewRequestScopedPolicyHandler("")
 	defer policyHandler.Close()
@@ -193,6 +218,7 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to collect %s policies: %w", req.label, err)
 	}
+	scanData.PolicyDegradations = append(scanData.PolicyDegradations, degradations...)
 	if req.exceptionsPath != "" && scanData != nil {
 		for _, deg := range scanData.ScanCoverage.PolicyDegradations {
 			if deg.Component == "exceptions" {
