@@ -1041,6 +1041,32 @@ func endsInBlockScalar(n *yaml.Node) bool {
 	return lastBlockNode(n).Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0
 }
 
+// lineStart returns the offset of the line that holds offset.
+func (s *yamlSource) lineStart(offset int) int {
+	return s.lines[sort.SearchInts(s.lines, offset+1)-1]
+}
+
+// dash returns the offset of the indicator of an item of the block sequence
+// parent. The item itself can start on a later line, after comments, and an
+// empty item is reported right after its dash.
+func (s *yamlSource) dash(parent, item *yaml.Node) int {
+	for line := item.Line - 1; line >= parent.Line-1; line-- {
+		// The dashes of a sequence share a column, and only spaces or the dashes
+		// of outer sequences can come before one.
+		at := s.lines[line] + parent.Column - 1
+		if at < len(s.text) && s.text[at] == '-' && strings.Trim(s.text[s.lines[line]:at], " -") == "" {
+			return at
+		}
+	}
+	return s.offset(item)
+}
+
+// endsInKeptScalar reports whether n ends in a block scalar that keeps its
+// trailing line breaks.
+func (s *yamlSource) endsInKeptScalar(n *yaml.Node) bool {
+	return endsInBlockScalar(n) && strings.Contains(s.blockScalarHeader(s.tokenStart(s.offset(lastBlockNode(n)))), "+")
+}
+
 func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, error) {
 	n := parent.Content[index]
 	last := n
@@ -1066,18 +1092,28 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 				return nil, err
 			}
 			start = previousEnd
+		} else if comma := s.skipBlank(end); strings.HasPrefix(s.text[comma:], ",") {
+			// A collection left empty cannot keep its trailing comma.
+			end = comma + 1
 		}
 	} else {
-		if index == 0 && parent.Kind == yaml.MappingNode && len(parent.Content) > stride {
-			lineStart := s.lines[n.Line-1]
+		if parent.Kind == yaml.SequenceNode {
+			start = s.dash(parent, n)
+		}
+		lineStart := s.lineStart(start)
+		if index == 0 && len(parent.Content) > stride {
 			prefix := s.text[lineStart:start]
-			if strings.TrimSpace(prefix) == "-" {
-				// The first key can share its line with a sequence indicator.
-				// Move that indicator to the next key, preserving comments between.
-				next := parent.Content[stride]
+			if strings.Contains(prefix, "-") && strings.Trim(prefix, " -") == "" {
+				// The first entry can share its line with the indicators of the
+				// sequences around it. Move those to the next entry, preserving
+				// comments between.
+				next := s.offset(parent.Content[stride])
+				if parent.Kind == yaml.SequenceNode {
+					next = s.dash(parent, parent.Content[stride])
+				}
 				return []yamlSourceEdit{
 					{lineStart, s.afterLine(end), ""},
-					{s.lines[next.Line-1], s.offset(next), prefix},
+					{s.lineStart(next), next, prefix},
 				}, nil
 			}
 		}
@@ -1106,8 +1142,13 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 			}
 			return []yamlSourceEdit{{start, end, empty}}, nil
 		}
-		start = s.lines[n.Line-1]
+		start = lineStart
 		end = s.afterLine(end)
+		// A "|+" or ">+" scalar takes in the blank lines that follow it, so the
+		// ones after the removed entry would become part of its value.
+		for index > 0 && s.endsInKeptScalar(parent.Content[index-1]) && end < len(s.text) && strings.TrimSpace(s.text[end:s.lineEnd(end)]) == "" {
+			end = s.lineEnd(end)
+		}
 		// Keep the file's final-newline convention when removing its last item.
 		// The line break of a block scalar before it is part of that value.
 		if end == len(s.text) && !endsInLineBreak(s.text[:end]) && start > 0 && (index == 0 || !endsInBlockScalar(parent.Content[index-1])) {
