@@ -110,15 +110,17 @@ func (t *replacementTarget) isOtherContainer(part string, path []yamlPathPart) b
 // overlaySources is what the local files of an overlay show and the rendered
 // resource does not.
 type overlaySources struct {
-	root           *os.Root
-	namespace      string // of the rendered resource
-	movesNamespace bool   // replacements can still select the old namespace
-	comments       string
-	visited        []string
+	root                  *os.Root
+	kind, name, namespace string // of the rendered resource
+	renames               bool   // replacements can still select an old name or kind
+	movesNamespace        bool   // the same for the namespace
+	comments              string
+	visited               []string
 }
 
 // readDir reads a kustomization with its bases, components and patches. It
-// fails if one of them is remote, unreadable or has a field that is not known.
+// fails if one of them is remote, unreadable or has a field that is not known,
+// but it still reads the rest, because every rename that is found counts.
 func (s *overlaySources) readDir(dir string) bool {
 	if slices.Contains(s.visited, dir) {
 		return true
@@ -126,9 +128,15 @@ func (s *overlaySources) readDir(dir string) bool {
 	s.visited = append(s.visited, dir)
 	content, ok := s.readFile(dir, filepath.Base(findKustomizationFile(dir, s.root)))
 	var fields map[string]interface{}
-	if !ok || yaml.Unmarshal(content, &fields) != nil {
+	var meta kustomizationMeta
+	if !ok || yaml.Unmarshal(content, &fields) != nil || yaml.Unmarshal(content, &meta) != nil {
 		return false
 	}
+	replacements, err := loadReplacements(meta, dir, s.root)
+	ok = err == nil
+	s.renames = s.renames || selectableKind(meta, s.kind, dir, s.root) == "" || selectableName(meta, s.kind, s.name, dir, s.root) == "" ||
+		replacementOverwrites(replacements, &replacementTarget{}, "kind") ||
+		replacementOverwrites(replacements, &replacementTarget{kind: s.kind}, "metadata.name")
 	for field, value := range fields {
 		entries, _ := value.([]interface{})
 		switch field {
@@ -140,10 +148,9 @@ func (s *overlaySources) readDir(dir string) bool {
 			for _, entry := range entries {
 				path, _ := entry.(string)
 				if strings.Contains(path, ":") || strings.Contains(path, "github.com") {
-					return false
-				}
-				if _, ok := s.readFile(dir, path); !ok && !s.readDir(filepath.Join(dir, path)) {
-					return false
+					ok = false
+				} else if _, isFile := s.readFile(dir, path); !isFile && !s.readDir(filepath.Join(dir, path)) {
+					ok = false
 				}
 			}
 		case "patches", "patchesJson6902":
@@ -153,16 +160,16 @@ func (s *overlaySources) readDir(dir string) bool {
 				inline, _ := patch["patch"].(string)
 				s.addComments(inline)
 				if path, _ := patch["path"].(string); inline == "" {
-					if _, ok := s.readFile(dir, path); !ok {
-						return false
+					if _, isFile := s.readFile(dir, path); !isFile {
+						ok = false
 					}
 				}
 			}
 		default:
-			return false
+			ok = false
 		}
 	}
-	return true
+	return ok
 }
 
 func (s *overlaySources) readFile(dir, path string) ([]byte, bool) {

@@ -699,14 +699,15 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 	if err != nil {
 		return nil, err
 	}
-	resource := &replacementTarget{
-		kind:         selectableKind(meta, fix.Resource.GetKind(), overlayDir, sourceRoot),
-		name:         selectableName(meta, fix.Resource.GetKind(), fix.Resource.GetName(), overlayDir, sourceRoot),
-		object:       workingObj,
-		replacements: replacements,
-	}
-	if sources := (&overlaySources{root: sourceRoot, namespace: fix.Resource.GetNamespace()}); len(replacements) > 0 && sources.readDir(overlayDir) {
-		resource.sources = sources
+	resource := &replacementTarget{object: workingObj, replacements: replacements}
+	if len(replacements) > 0 {
+		sources := &overlaySources{root: sourceRoot, kind: fix.Resource.GetKind(), name: fix.Resource.GetName(), namespace: fix.Resource.GetNamespace()}
+		if sources.readDir(overlayDir) {
+			resource.sources = sources
+		}
+		if !sources.renames {
+			resource.kind, resource.name = sources.kind, sources.name
+		}
 	}
 
 	var expandedFixPaths []armotypes.FixPath

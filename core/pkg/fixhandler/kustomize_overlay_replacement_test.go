@@ -263,6 +263,71 @@ func TestApplyKustomizeOverlay_ReplacementOfAnotherResource(t *testing.T) {
 	})
 }
 
+// Kustomize still selects the name and the kind a resource had before a patch or
+// a later replacement changed them.
+func TestApplyKustomizeOverlay_ReplacementSelectsOldIdentity(t *testing.T) {
+	const (
+		path        = "spec.template.spec.containers.*.securityContext"
+		baseKust    = "../../base/kustomization.yaml"
+		inner       = "../../base/inner/"
+		setName     = `[{"op": "replace", "path": "/metadata/name", "value": "my-app"}]`
+		setReplicas = `[{"op": "add", "path": "/spec/replicas", "value": 2}]`
+		setKind     = `[{"op": "replace", "path": "/kind", "value": "Deployment"}]`
+		patched     = "apiVersion: apps/v1\n      kind: Deployment\n      metadata: {name: my-app, namespace: prod}\n"
+	)
+	legacy := strings.Replace(replacementBase, "name: my-app", "name: legacy", 1)
+	replicaSet := strings.Replace(replacementBase, "kind: Deployment", "kind: ReplicaSet", 1)
+	source := func(field, value string) string {
+		return strings.Replace(replacementSource, "value: other", field+": "+value, 1)
+	}
+	sel := func(target string) string {
+		return "replacements:\n" + replaceField("securityContext", "select: {"+target+"}", path)
+	}
+	base := func(fields string) map[string]string {
+		return map[string]string{baseKust: "resources: [deployment.yaml]\n" + fields}
+	}
+	patches := func(target, patch string) string {
+		return "patches:\n  - target: {kind: " + target + "}\n    patch: '" + patch + "'\n"
+	}
+	runReplacementCases(t, []replacementCase{
+		{name: "renamed by a base", overlay: sel("name: legacy"), base: legacy, hit: true, refused: true, files: base(patches("Deployment", setName))},
+		{name: "renamed by a merge patch of a base", overlay: sel("name: legacy"), base: legacy, hit: true, refused: true,
+			files: base("patches:\n  - target: {kind: Deployment}\n    options: {allowNameChange: true}\n    patch: |-\n      " + patched)},
+		{name: "renamed by a patch file of a base", overlay: sel("name: legacy"), base: legacy, hit: true, refused: true,
+			files: map[string]string{baseKust: "resources: [deployment.yaml]\npatches:\n  - {path: rename.json, target: {kind: Deployment}}\n", "../../base/rename.json": setName}},
+		{name: "renamed by a base of the base", overlay: sel("name: legacy"), base: legacy, hit: true, refused: true,
+			files: map[string]string{baseKust: "resources: [inner]\n", inner + "deployment.yaml": legacy, inner + "kustomization.yaml": "resources: [deployment.yaml]\n" + patches("Deployment", setName)}},
+		{name: "renamed by a component", overlay: "components: [rename]\n" + sel("name: legacy"), base: legacy, hit: true, refused: true,
+			files: map[string]string{"rename/kustomization.yaml": "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\n" + patches("Deployment", setName)}},
+		{name: "renamed by a base that is not fully known", overlay: sel("name: legacy"), base: legacy, hit: true, refused: true,
+			files: base("buildMetadata: [managedByLabel]\nsortOptions: {order: fifo}\n" + patches("Deployment", setName))},
+		{name: "renamed by a later replacement", base: legacy, hit: true, refused: true,
+			overlay: sel("name: legacy") + replaceField("to", "select: {kind: Deployment}", "metadata.name"),
+			files:   map[string]string{"source.yaml": source("to", "my-app")}},
+		{name: "renamed by a replacement of a base", overlay: sel("name: legacy"), base: legacy, hit: true, refused: true,
+			files: map[string]string{baseKust: "resources: [deployment.yaml, to.yaml]\n" + patches("Deployment", setReplicas) +
+				"replacements:\n" + strings.Replace(replaceField("to", "select: {kind: Deployment}", "metadata.name"), "name: source", "name: to", 1),
+				"../../base/to.yaml": strings.Replace(source("to", "my-app"), "name: source", "name: to", 1)}},
+
+		{name: "kind changed by a base", overlay: sel("kind: ReplicaSet"), base: replicaSet, hit: true, refused: true, files: base(patches("ReplicaSet", setKind))},
+		{name: "kind changed by a merge patch of a base", overlay: sel("kind: ReplicaSet"), base: replicaSet, hit: true, refused: true,
+			files: base("patches:\n  - target: {kind: ReplicaSet}\n    options: {allowKindChange: true}\n    patch: |-\n      " + patched)},
+		{name: "kind changed by a later replacement", base: replicaSet, hit: true, refused: true,
+			overlay: sel("kind: ReplicaSet") + replaceField("to", "select: {name: my-app}", "kind"),
+			files:   map[string]string{"source.yaml": source("to", "Deployment")}},
+
+		{name: "name and kind changed by later replacements", base: strings.Replace(legacy, "kind: Deployment", "kind: ReplicaSet", 1), hit: true, refused: true,
+			// The patch makes Kustomize remember the first identity.
+			overlay: sel("kind: ReplicaSet, name: legacy") + replaceField("to", "select: {name: legacy}", "kind") + replaceField("name", "select: {kind: ReplicaSet}", "metadata.name"),
+			files:   map[string]string{"source.yaml": source("to", "Deployment\nname: my-app"), baseKust: "resources: [deployment.yaml]\n" + patches("ReplicaSet", setReplicas)}},
+
+		{name: "another resource renamed by a base", overlay: sel("name: legacy"),
+			files: map[string]string{baseKust: "resources: [deployment.yaml, other.yaml]\npatches:\n  - target: {name: legacy}\n    patch: '" + strings.Replace(setName, "my-app", "site", 1) + "'\n", "../../base/other.yaml": legacy}},
+		{name: "another resource renamed by a replacement", overlay: sel("name: legacy") + replaceField("to", "select: {kind: ReplicaSet}", "metadata.name"),
+			files: map[string]string{"source.yaml": source("to", "site") + "---\n" + strings.Replace(replicaSet, "my-app", "legacy", 1)}},
+	})
+}
+
 // A replacement that is limited by a label can start to match because of the
 // fix itself, or because of another fix for the same resource.
 func TestApplyKustomizeOverlay_FixThatChangesTheMatchIsRefused(t *testing.T) {
@@ -287,6 +352,7 @@ func TestOverlaySources_NotLocal(t *testing.T) {
 		"patches: [{path: missing.yaml}]":            false,
 		"patchesJson6902: [{path: missing.yaml}]":    false,
 		"transformers: [deployment.yaml]":            false,
+		"replacements: [{path: missing.yaml}]":       false,
 		"vars: [{name: A, objref: {kind: Service}}]": false,
 		"resources: [":                               false,
 	} {
@@ -296,6 +362,31 @@ func TestOverlaySources_NotLocal(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Join(dir, "github.com", "a", "b"), 0755))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "github.com", "a", "b", "kustomization.yaml"), nil, 0600))
 		assert.Equal(t, want, (&overlaySources{}).readDir(dir), fields)
+	}
+}
+
+// A rename counts even if another part of the build is not understood.
+func TestOverlaySources_RenameNextToAnUnclearPart(t *testing.T) {
+	for _, fields := range []string{
+		"resources: ['https://example.com/a.yaml', inner]",
+		"resources: [missing.yaml, inner]",
+		"resources: [inner]\nvars: []",
+		"resources: [inner]\npatches: [{path: marked.yaml}]",
+	} {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "inner"), 0755))
+		for name, content := range map[string]string{
+			"kustomization.yaml":       fields,
+			"marked.yaml":              "metadata: {annotations: {internal.config.kubernetes.io/index: '1'}}",
+			"inner/kustomization.yaml": "patches:\n  - patch: '[{\"op\": \"replace\", \"path\": \"/metadata/name\", \"value\": \"my-app\"}]'",
+		} {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte(content), 0600))
+		}
+		for range 20 { // the fields are read in random order
+			sources := &overlaySources{kind: "Deployment", name: "my-app"}
+			require.False(t, sources.readDir(dir), fields)
+			require.True(t, sources.renames, fields)
+		}
 	}
 }
 
