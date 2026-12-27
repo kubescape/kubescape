@@ -868,3 +868,22 @@ func TestLoadIgnoreFilePatterns_MaxFileSizeEnvVar(t *testing.T) {
 		assert.Len(t, patterns, 50)
 	})
 }
+
+func TestIgnoreRules_LiteralBraces(t *testing.T) {
+	root := t.TempDir()
+	filter, err := NewPathFilter(root, []string{
+		"{a,b}.yaml",
+		"dir/{}/file.yaml",
+		"{unclosed",
+	})
+	require.NoError(t, err)
+
+	assert.True(t, filter.Excluded(filepath.Join(root, "{a,b}.yaml"), false))
+	assert.False(t, filter.Excluded(filepath.Join(root, "a.yaml"), false))
+	assert.False(t, filter.Excluded(filepath.Join(root, "b.yaml"), false))
+
+	assert.True(t, filter.Excluded(filepath.Join(root, "dir/{}/file.yaml"), false))
+	assert.False(t, filter.Excluded(filepath.Join(root, "dir/file.yaml"), false))
+
+	assert.True(t, filter.Excluded(filepath.Join(root, "sub/{unclosed"), false))
+}

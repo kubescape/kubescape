@@ -349,8 +349,32 @@ func (r ignoreRule) matches(target, segment string, isDir bool) bool {
 }
 
 func globMatch(pattern, subject string) bool {
-	matched, err := doublestar.Match(pattern, subject)
+	matched, err := doublestar.Match(escapeGlobBraces(pattern), subject)
 	return err == nil && matched
+}
+
+// escapeGlobBraces escapes unescaped '{' and '}' so .kubescapeignore patterns
+// treat braces as literal characters instead of doublestar brace alternation.
+func escapeGlobBraces(pattern string) string {
+	if !strings.ContainsAny(pattern, "{}") {
+		return pattern
+	}
+	var b strings.Builder
+	b.Grow(len(pattern) + 4)
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		if ch == '\\' && i+1 < len(pattern) {
+			b.WriteByte(ch)
+			b.WriteByte(pattern[i+1])
+			i++
+			continue
+		}
+		if ch == '{' || ch == '}' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
 }
 
 func (r ignoreRule) String() string {
@@ -401,7 +425,7 @@ func parseIgnoreRule(line string) (ignoreRule, bool, error) {
 	if pattern == "" {
 		return ignoreRule{}, false, fmt.Errorf("%w: %q", ErrEmptyIgnorePattern, line)
 	}
-	if !doublestar.ValidatePattern(pattern) {
+	if !doublestar.ValidatePattern(escapeGlobBraces(pattern)) {
 		return ignoreRule{}, false, fmt.Errorf("%w: %q", ErrInvalidIgnorePattern, line)
 	}
 
