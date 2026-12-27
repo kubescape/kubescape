@@ -573,7 +573,9 @@ func (ksServer *KubescapeMcpserver) callScanImage(ctx context.Context, arguments
 		defer ksServer.work.end()
 		defer waitCancel()
 
-		v, scanErr := ksServer.doScanChan(waitCtx, key, func(sharedCtx context.Context) (interface{}, error) {
+		// Not doScanChan: runImageScan takes the scan slot itself, once the
+		// image scanner is ready.
+		v, scanErr := ksServer.doSharedChan(waitCtx, key, false, func(sharedCtx context.Context) (interface{}, error) {
 			return ksServer.runImageScan(sharedCtx, parsed)
 		})
 		var fullResp *imageScanResponse
@@ -888,11 +890,20 @@ func initRemoteImageScannerWithDBDir(ctx context.Context, dbRootDir string) (ima
 	return imagescan.NewRemoteOnlyScanServiceWithContext(ctx, distCfg, installCfg)
 }
 
+// runImageScan waits for the image scanner before it takes a scan slot. The
+// first initialization can wait on a slow vulnerability database mirror, and
+// scans that do not need the database must not queue behind it.
 func (ksServer *KubescapeMcpserver) runImageScan(ctx context.Context, args scanImageArgs) (*imageScanResponse, error) {
 	scanner, err := ksServer.getImageScanner(ctx)
 	if err != nil {
 		return nil, err
 	}
+
+	sem := ksServer.getScanSem()
+	if err := sem.Acquire(ctx, 1); err != nil {
+		return nil, err
+	}
+	defer sem.Release(1)
 
 	creds := resolveEnvRegistryCredentials()
 	data, err := scanner.ScanWithOptions(ctx, args.image, creds, nil, nil, imagescan.ScanOptions{

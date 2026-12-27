@@ -115,6 +115,10 @@ type OPAProcessor struct {
 	// evaluation. Like a timed-out control, such a control is reported as not
 	// evaluated instead of failing the whole scan.
 	ErroredControls map[string]string
+	// missingNamespaceControls records controls with at least one applicable
+	// validation left unresolved by missing Namespace data. It does not
+	// suppress later scopes or overwrite the control's known verdicts.
+	missingNamespaceControls map[string]struct{}
 	// celEvaluator is the CEL engine shared across the whole scan, built once
 	// via celEvaluatorOnce. One evaluator (and its compiled-program cache) is
 	// reused for every control and object because building the CEL env is far
@@ -308,6 +312,7 @@ func (opap *OPAProcessor) ProcessRulesListener(ctx context.Context, progressList
 	// reflected in NotEvaluatedControls alongside any collection-phase failures
 	opap.ScanCoverage = cautils.BuildScanCoverage(opap.InfoMap, opap.ResourceToControlsMap, opap.notEvaluatedReasons(), opap.PartialGVRFailures, opap.PolicyDegradations, opap.SkippedManifests, opap.inScopeControlIDs())
 	opap.appendSkippedWholeClusterControlsToCoverage()
+	opap.ScanCoverage.MissingNamespaceControls = opap.missingNamespaceControlIDs()
 	opap.ScanCoverage.ComputeCoverageScore(len(opap.Report.SummaryDetails.Controls))
 
 	// edit results
@@ -599,6 +604,7 @@ done:
 	// Rebuild scan coverage
 	opap.ScanCoverage = cautils.BuildScanCoverage(opap.InfoMap, opap.ResourceToControlsMap, opap.notEvaluatedReasons(), opap.PartialGVRFailures, opap.PolicyDegradations, opap.SkippedManifests, opap.inScopeControlIDs())
 	opap.appendSkippedWholeClusterControlsToCoverage()
+	opap.ScanCoverage.MissingNamespaceControls = opap.missingNamespaceControlIDs()
 	opap.ScanCoverage.ComputeCoverageScore(len(opap.Report.SummaryDetails.Controls))
 
 	// Update results
@@ -2037,6 +2043,15 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		return resources, attribution, fmt.Errorf("%s eval failed for namespace %q: %w", ruleEvalLanguage(rule), scope.name, err)
 	}
 
+	if celOut.missingNamespace {
+		opap.mu.Lock()
+		if opap.missingNamespaceControls == nil {
+			opap.missingNamespaceControls = make(map[string]struct{})
+		}
+		opap.missingNamespaceControls[controlID] = struct{}{}
+		opap.mu.Unlock()
+	}
+
 	// Record CEL resources with unknown verdicts as skipped before pass-inference.
 	opap.seedCELSkips(resources, rule, ruleRegoDependenciesData, celOut.skipped)
 
@@ -2376,6 +2391,12 @@ func (opap *OPAProcessor) notEvaluatedReasons() map[string]string {
 	return merged
 }
 
+func (opap *OPAProcessor) missingNamespaceControlIDs() []string {
+	opap.mu.Lock()
+	defer opap.mu.Unlock()
+	return slices.Sorted(maps.Keys(opap.missingNamespaceControls))
+}
+
 // policyResources restores the selected workload's manifest identity when
 // policy output uses the Kubernetes object without the loader's source path.
 func (opap *OPAProcessor) policyResources(objects []map[string]any) []workloadinterface.IMetadata {
@@ -2464,6 +2485,9 @@ type celOutcome struct {
 	// admission would never match them, so they must not appear in the rule's
 	// results at all.
 	excluded map[string]struct{}
+	// missingNamespace tracks incomplete validation even if a different
+	// validation established a failure and the resource is not skipped.
+	missingNamespace bool
 }
 
 type skippedCELResource struct {
@@ -2553,6 +2577,7 @@ func (opap *OPAProcessor) runCELOnK8s(ctx context.Context, rule *reporthandling.
 	}
 	findParam := opap.celParamObjectFinder()
 	readsNamespaceObject := evaluator.ReadsNamespaceObjectInValidations(vap)
+	var withoutNamespace *cel.VAP
 
 	var responses []reporthandling.RuleResponse
 	outcome := celOutcome{excluded: make(map[string]struct{})}
@@ -2614,13 +2639,21 @@ func (opap *OPAProcessor) runCELOnK8s(ctx context.Context, rule *reporthandling.
 			outcome.excluded[celResourceID(obj)] = struct{}{}
 			continue
 		}
+		var namespaceErr error
 		if len(eval.Results) == 0 {
 			namespaceObject := opap.celNamespaceObjectFor(obj)
-			if missingNamespaceObject(readsNamespaceObject, celResourceNamespace(obj), namespaceObject) {
-				outcome.skipped = append(outcome.skipped, skippedCELResource{obj: obj, err: fmt.Errorf("namespace %q was not collected; cannot evaluate namespaceObject", celResourceNamespace(obj))})
-				continue
+			validationPolicy := vap
+			namespaceErr = namespaceObjectError(readsNamespaceObject, obj, namespaceObject)
+			if namespaceErr != nil {
+				if withoutNamespace == nil {
+					withoutNamespace = evaluator.WithoutNamespaceValidations(vap)
+				}
+				validationPolicy = withoutNamespace
+				if meta := objectsenvelopes.NewObject(obj); meta != nil && !opap.skipObject(meta) {
+					outcome.missingNamespace = true
+				}
 			}
-			eval, err = evaluator.EvaluateVAPValidations(ctx, vap, obj, namespaceObject, params)
+			eval, err = evaluator.EvaluateVAPValidations(ctx, validationPolicy, obj, namespaceObject, params)
 			if err != nil {
 				return nil, celOutcome{}, fmt.Errorf("rule: '%s', %w", rule.Name, err)
 			}
@@ -2661,6 +2694,12 @@ func (opap *OPAProcessor) runCELOnK8s(ctx context.Context, rule *reporthandling.
 				helpers.Error(errors.Join(objErrs...)))
 		}
 
+		// Missing offline input is not an admission expression error and
+		// cannot become a denial via failurePolicy. A known failure still wins.
+		if namespaceErr != nil {
+			objErrs = append(objErrs, namespaceErr)
+		}
+
 		switch {
 		case violated:
 			responses = append(responses, celRuleResponse(rule, obj, messages, hints))
@@ -2677,10 +2716,19 @@ func (opap *OPAProcessor) runCELOnK8s(ctx context.Context, rule *reporthandling.
 	return responses, outcome, nil
 }
 
-// missingNamespaceObject distinguishes incomplete offline collection from the
+// namespaceObjectError distinguishes missing Namespace context from the
 // legitimate null binding for a cluster-scoped object.
-func missingNamespaceObject(policyReadsNamespace bool, resourceNamespace string, namespaceObject map[string]any) bool {
-	return policyReadsNamespace && resourceNamespace != "" && namespaceObject == nil
+func namespaceObjectError(policyReadsNamespace bool, obj, namespaceObject map[string]any) error {
+	if !policyReadsNamespace || namespaceObject != nil {
+		return nil
+	}
+	if ns := celResourceNamespace(obj); ns != "" {
+		return fmt.Errorf("namespace %q was not collected; cannot evaluate namespaceObject", ns)
+	}
+	if cel.IsKnownNamespaced(obj) {
+		return errors.New("destination namespace is unknown; cannot evaluate namespaceObject")
+	}
+	return nil
 }
 
 // seedCELSkips records the CEL rule's unknown-verdict resources as StatusSkipped
@@ -2727,13 +2775,8 @@ func (opap *OPAProcessor) getCELEvaluator() (*cel.Evaluator, error) {
 	return opap.celEvaluator, opap.celEvaluatorErr
 }
 
-// celNamespaceObjectFor resolves the Namespace object a scanned resource lives
-// in, for the evaluator's namespaceObject binding. It returns nil for a
-// cluster-scoped resource (no namespace to resolve) and for a namespace the
-// scan did not collect; the evaluator binds null in both cases, exactly as the
-// apiserver binds null for cluster-scoped resources. The namespaced test is
-// the same one stub.go's isNamespaced applies to the same object a moment
-// later: a non-empty metadata.namespace.
+// celNamespaceObjectFor returns the collected Namespace, if any.
+// namespaceObjectError decides whether a validation can proceed without it.
 func (opap *OPAProcessor) celNamespaceObjectFor(obj map[string]any) map[string]any {
 	meta := objectsenvelopes.NewObject(obj)
 	if meta == nil || meta.GetNamespace() == "" {

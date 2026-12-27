@@ -436,7 +436,7 @@ A workload's score is the score of its most urgent finding. Ties are broken by s
 
 Three filters narrow the answer to findings the caller can act on now. `loaded_only` keeps findings whose package is loaded (`yes`) and `unknown`, and drops `no`: a running profile is not proof the package is unused. `fixable_only` keeps findings with a fixed version. `exposure` keeps only workloads whose exposure is one of the given values. Findings are filtered before ranking and workloads after, so `counts`, `total` and `top_findings` all describe the filtered result, and a workload left without findings drops out. A filter that matches nothing is an empty, successful answer. `scope` lists the filters that were used.
 
-Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked, or when a Gateway API route to one of them has a route or listener hostname that is not valid as written. A workload with a confirmed external path is `external` in both cases.
+Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked, or when a route mirrors requests to one of them from a backend in another namespace and the grant for that backend could not be checked, or when a Gateway API route to one of them has a route or listener hostname that is not valid as written. A workload with a confirmed external path is `external` in all of these cases.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -630,9 +630,6 @@ When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives
     {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "grafana", "package": "libssl3", "version": "3.0.7", "loaded": "yes", "vulnerabilities": 4},
     {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "sidecar", "package": "libssl3", "version": "3.0.7", "loaded": "no", "vulnerabilities": 4},
     {"namespace": "staging", "kind": "DaemonSet", "name": "agent", "container": "agent", "package": "openssl", "version": "3.0.2", "loaded": "yes", "vulnerabilities": 2}
-  ]
-}
-```
   ]
 }
 ```
@@ -1081,6 +1078,10 @@ Scan a Kubernetes YAML or JSON manifest string in memory for security misconfigu
 
 Run an on-demand container image vulnerability scan against a remote registry image without requiring a running Kubernetes cluster or the Kubescape Operator. Local filesystem paths and non-registry archive/SBOM/PURL/CPE inputs are rejected. Explicit registry credentials from server environment variables (`KUBESCAPE_REGISTRY_USERNAME`, `KUBESCAPE_REGISTRY_PASSWORD`, `KUBESCAPE_REGISTRY_TOKEN`) are only applied when bound to `KUBESCAPE_REGISTRY_AUTHORITY`; other registries use the Docker keychain or anonymous access. `KS_GRYPE_LISTING_URL` / `GRYPE_DB_LISTING_URL` can point to an air-gapped vulnerability DB mirror.
 
+During shared image scanner initialization, the mirror has up to 30 seconds to return `latest.json`. An earlier initialization deadline shortens that window. An individual scan can stop waiting without canceling the shared request. The entire listing body, including any bytes after the first JSON value, must fit in 4 MiB. The database archive has a separate download timeout and is exempt from this size limit.
+
+If the mirror check fails, Grype can still use a cached database. The server logs the update failure and reuses the initialized scanner. After repairing the mirror, restart the MCP server to retry the check on the next image scan. The scan's `degraded` flag reflects database age, so a recent cache can be used without setting that flag.
+
 When `async` is `true` (or when a scan exceeds the short synchronous wait window), `scan_image` returns `"status": "running"` with a `scan_id`. Pass that `scan_id` to `get_scan_results` with `offset` and `limit` to poll for completion and page through filtered vulnerabilities. Explicit `async: true` requests require an active MCP session (ownerless callers receive `INVALID_ARGUMENT` when `async` is `true`). If a scan result exceeds the 32 MiB result cache budget, `get_scan_results` returns summary totals and `pagination_warning` without vulnerability pages or `next_offset`; retry with a higher `min_severity` or with `only_fixable` enabled to narrow the result set.
 
 | Parameter | Type | Required | Description |
@@ -1394,6 +1395,8 @@ It also records one path to each identity it reaches: the first one it finds. Ot
 
 RBAC objects that could not be read are listed in `decode_warnings`.
 
+The response also includes an `effective_access` field with direct, scope-aware, evidence-backed RBAC access (`Subject -> Binding -> Role -> Scope -> Permissions`). It separates raw binding provenance (`grants`, including resolved role rules, `applicability`, and per-rule totals at `grants[].rules[].field_totals`) from permissions demonstrably usable at the binding scope (`permissions`), placing unusable namespace-bound rules (cluster-scoped resources such as `nodes`, namespace collection verbs, and `nonResourceURLs`) in `inapplicable_permissions` and unresolvable-scope rules (wildcards, non-built-in/CRD groups, truncated group/resource lists, or missing discovery metadata) in `unknown_permissions`. For a `RoleBinding` targeting the core `namespaces` resource, object-scoped verbs (`get`, `update`, `patch`, `delete`) on the binding's own namespace remain `applicable`, as does the legacy named `watch` on the Namespace itself. Collection operations and mismatched `resourceNames` are `inapplicable`, and `*` or unknown verbs are `unknown`. Default scope resolution is limited to immutable built-in Kubernetes API groups so cached CRD discovery cannot misclassify recreated custom resources. It preserves `direct` vs implicit Kubernetes `group` provenance (`system:serviceaccounts`, `system:serviceaccounts:<namespace>`, `system:authenticated`, `system:unauthenticated`), wildcard indicators (`wildcard_api_groups`, `wildcard_resources`, `wildcard_verbs`; `resourceNames: ["*"]` stays literal), and missing/invalid role refs (`resolved: false`, `resolution_status`). Both evaluation and output enforce shared bounds (`1000` bindings examined, `10000` binding subject entries examined, `100` grants, `1000` rules examined, `100` permission entries across all three buckets, `20` evidence refs per permission, `64` values per rule field, and `2000` total retained rule values) and honor request cancellation; incomplete results set `evaluation_truncated`, `output_truncated`, and `truncation: {truncated, reasons}`, report per-field raw pre-deduplication input lengths in `field_totals` / `truncated_field_totals` (captured in O(1) without scanning omitted values), and omit `total_grants`/`total_permissions` instead of claiming exact totals. `effective_access` is static analysis only: it does not infer external identity-provider or employee-directory relationships or evaluate admission controllers.
+
 **Parameters:**
 
 | Parameter | Type | Required | Description |
@@ -1524,6 +1527,8 @@ Compare two already-produced Kubescape scan report files (JSON) and return what 
 | `head_report` | string | Yes | Path to the current/head Kubescape scan report JSON file |
 | `include_unchanged` | boolean | No | Also list the findings that are the same in both reports (default false). `counts` always gives the number of new, resolved, unchanged and incomparable findings |
 | `min_severity` | string | No | Minimum finding severity to include: `Critical`, `High`, `Medium`, `Low` |
+| `limit` | number | No | Maximum changes returned per bucket (new, resolved, incomparable, and unchanged when included). Default 100, maximum 500. `counts` always gives the full size of every bucket |
+| `offset` | number | No | Number of changes to skip in every bucket. Pass the previous response's `paging.next_offset` to get the next page. Default 0 |
 
 **Example use case:** "What changed between these two Kubescape reports?"
 

@@ -16,6 +16,26 @@ You can also specify a specific tag:
 kubescape scan image "nginx:1.27"
 ```
 
+## Verify image VEX attestations
+
+To trust vulnerability statements from a specific publisher, set
+`KUBESCAPE_VEX_PUBLIC_KEY` to the contents of its PEM-encoded Cosign public key.
+Obtain the key independently from the publisher. Scope it to the scan where
+you trust that publisher to mark vulnerabilities as fixed or not affected.
+
+```bash
+KUBESCAPE_VEX_PUBLIC_KEY="$(cat publisher.pub)" kubescape scan image registry.example.com/team/app:v1 --format csv
+```
+
+Without a key, Kubescape makes no attestation requests. For registry images,
+it checks Sigstore bundles and legacy Cosign attestations against the selected
+platform manifest digest using the image pull credentials. This is public-key
+verification only. It does not establish a keyless identity or require a
+transparency log. Local files and daemon images do not trigger lookups.
+
+See [image VEX output](image-vex-output.md) for supported documents and how
+the results appear.
+
 ## Advanced Usage
 
 ### Scanning Multiple Images

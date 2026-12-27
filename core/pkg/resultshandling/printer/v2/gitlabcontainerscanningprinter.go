@@ -37,7 +37,8 @@ var imageSourceSchemes = map[string]bool{
 var _ printer.IPrinter = &GitLabContainerScanningPrinter{}
 
 type GitLabContainerScanningPrinter struct {
-	writer *os.File
+	writer     *os.File
+	anonymized bool
 }
 
 type gitLabContainerScanningReport struct {
@@ -65,6 +66,15 @@ type gitLabContainerLocation struct {
 
 func NewGitLabContainerScanningPrinter() *GitLabContainerScanningPrinter {
 	return &GitLabContainerScanningPrinter{}
+}
+
+// SetAnonymized tells the printer that the session was anonymized by --hide or
+// --encrypt, so image OS distribution metadata must be suppressed.
+func (cp *GitLabContainerScanningPrinter) SetAnonymized(anonymized bool) {
+	if cp == nil {
+		return
+	}
+	cp.anonymized = anonymized
 }
 
 func (cp *GitLabContainerScanningPrinter) Score(float32) {}
@@ -109,7 +119,7 @@ func (cp *GitLabContainerScanningPrinter) ActionPrint(ctx context.Context, _ *ca
 	for i := range imageScanData {
 		data := &imageScanData[i]
 		image := normalizeImageRef(data.Image)
-		operatingSystem := imageOperatingSystem(data)
+		operatingSystem := imageOperatingSystem(data, cp.anonymized)
 		for _, cve := range extractCVEs(data.Matches, data.Image, nil) {
 			vulnerability := toGitLabContainerVulnerability(image, data.Platform, operatingSystem, cve)
 			if idx, duplicate := seen[vulnerability.ID]; duplicate {
@@ -154,9 +164,9 @@ func (cp *GitLabContainerScanningPrinter) ActionPrint(ctx context.Context, _ *ca
 	return nil
 }
 
-func imageOperatingSystem(data *cautils.ImageScanData) string {
+func imageOperatingSystem(data *cautils.ImageScanData, anonymized bool) string {
 	osName := gitLabUnknownOperatingSystem
-	if data.Context.Distro != nil {
+	if !anonymized && data.Context.Distro != nil {
 		if name := strings.TrimSpace(data.Context.Distro.String()); name != "" {
 			osName = name
 		}
@@ -170,7 +180,9 @@ func imageOperatingSystem(data *cautils.ImageScanData) string {
 // normalizeImageRef appends the default ":latest" tag to untagged image references
 // (e.g. "nginx" -> "nginx:latest", "localhost:5000/app" -> "localhost:5000/app:latest").
 // This ensures GitLab's location parser identifies the image tag component and does
-// not generate empty-component fingerprint collisions across untagged images.
+// not generate empty-component fingerprint collisions across untagged images,
+// including protected identifiers produced by --hide ("img-<32-hex>") and
+// --encrypt ("ENC[AES256_GCM,...]").
 //
 // A source scheme is not part of the reference: GitLab keeps only what comes before
 // the last ":" when what follows isn't a version, so "docker-archive:frontend.tar"

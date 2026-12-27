@@ -611,6 +611,64 @@ func TestEnrichResultsWithSeverity_NoResourceMatchLeavesEvidenceNil(t *testing.T
 
 // The reference uses the established report conversion on an independent
 // fixture: FinalizeResults mutates defaults and shared control slice order.
+func TestConfigurationJSONAzureAliasesWithResultsOnly(t *testing.T) {
+	session := configurationOutputFixture(t, 1)
+	session.OmitRawResources = true
+	session.AzureManifestIDs = map[string]string{"resource-000000": "stable-resource"}
+	session.LegacyAzureResourceIDs = map[string]string{"resource-000000": "legacy-resource"}
+	var output bytes.Buffer
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	var body map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(output.Bytes(), &body))
+	assert.NotContains(t, body, "resources")
+	assert.JSONEq(t, `{"resource-000000":"stable-resource"}`, string(body["azureManifestIDs"]))
+	assert.JSONEq(t, `{"resource-000000":"legacy-resource"}`, string(body["legacyAzureResourceIDs"]))
+
+	session.SourcePathsAnonymized = true
+	output.Reset()
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	assert.NotContains(t, output.String(), "azureManifestIDs")
+	assert.NotContains(t, output.String(), "stable-resource")
+	assert.NotContains(t, output.String(), "legacy-resource")
+
+	session.SourcePathsAnonymized = false
+	session.AzureManifestIDs = map[string]string{}
+	session.LegacyAzureResourceIDs = nil
+	output.Reset()
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	body = nil
+	require.NoError(t, json.Unmarshal(output.Bytes(), &body))
+	assert.JSONEq(t, "{}", string(body["azureManifestIDs"]))
+}
+
+func TestConfigurationJSONAzureMetadataExcludesUnreportedObjects(t *testing.T) {
+	session := configurationOutputFixture(t, 1)
+	session.OmitRawResources = true
+	session.AzureManifestIDs = map[string]string{"resource-000000": "shared", "secret-object": "shared", "other-secret": "other"}
+	session.AzureRefManifestIDs = map[string]string{"resource-000000": "main", "secret-object": "release"}
+	session.LegacyAzureResourceIDs = map[string]string{"resource-000000": "legacy", "secret-object": "legacy", "other-secret": "secret-legacy"}
+	var output bytes.Buffer
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	var body map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(output.Bytes(), &body))
+	assert.JSONEq(t, `{"resource-000000":"shared"}`, string(body["azureManifestIDs"]))
+	assert.JSONEq(t, `["resource-000000"]`, string(body["azureAmbiguousManifestIDs"]))
+	assert.JSONEq(t, `["resource-000000"]`, string(body["azureAmbiguousLegacyIDs"]))
+	assert.JSONEq(t, `{"resource-000000":"main"}`, string(body["azureRefManifestIDs"]))
+	assert.JSONEq(t, `[]`, string(body["azureAmbiguousRefManifestIDs"]))
+	assert.NotContains(t, output.String(), "secret-object")
+	assert.NotContains(t, output.String(), "other-secret")
+	assert.NotContains(t, output.String(), "secret-legacy")
+
+	session.AzureRefManifestIDs["secret-object"] = "main"
+	output.Reset()
+	require.NoError(t, writeConfigurationJSON(&output, session, nil))
+	var duplicate map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(output.Bytes(), &duplicate))
+	assert.JSONEq(t, `["resource-000000"]`, string(duplicate["azureAmbiguousRefManifestIDs"]))
+	assert.NotContains(t, output.String(), "secret-object")
+}
+
 func TestConfigurationJSONStreamingMatchesConversion(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

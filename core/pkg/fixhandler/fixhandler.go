@@ -2,11 +2,13 @@ package fixhandler
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -37,10 +39,21 @@ import (
 	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/mattn/go-isatty"
 	"github.com/mikefarah/yq/v4/pkg/yqlib"
+	"golang.org/x/mod/semver"
 	"gopkg.in/yaml.v3"
 )
 
 const UserValuePrefix = "YOUR_"
+
+// userValuePattern matches a value, or the value of a command line flag, that
+// is a placeholder: YOUR_VALUE or <your-tls-definition>.
+var userValuePattern = regexp.MustCompile(`(^|=)(` + UserValuePrefix + `|<[^<>]+>$)`)
+
+// needsUserValue reports whether the value of a fix is a placeholder the user
+// has to replace.
+func needsUserValue(value string) bool {
+	return userValuePattern.MatchString(value)
+}
 
 const windowsNewline = "\r\n"
 const unixNewline = "\n"
@@ -752,6 +765,43 @@ type resourceSource struct {
 	skipReason string
 }
 
+// lastUnmarkedEnvFromVersion is the last release whose scan removed envFrom
+// from a cluster workload without leaving a placeholder.
+const lastUnmarkedEnvFromVersion = "v4.0.23"
+
+const envFromUnknown = "skipped: this report may have dropped envFrom without a marker; rescan with a Kubescape release newer than " + lastUnmarkedEnvFromVersion
+
+// envFromMayBeMissing reports whether a container of obj could have had an
+// envFrom that the report does not show. A report that names no release newer
+// than lastUnmarkedEnvFromVersion, or no release at all, cannot prove otherwise.
+func envFromMayBeMissing(obj map[string]any, version string) bool {
+	if semver.IsValid(version) && semver.Compare(version, lastUnmarkedEnvFromVersion) > 0 {
+		return false
+	}
+	workload := podWorkload(obj)
+	if workload == nil {
+		return false
+	}
+	// envFrom is only ever set on a container, so a resource without one, such
+	// as a Role, has nothing to lose.
+	containers, _ := workload.GetContainers()
+	initContainers, _ := workload.GetInitContainers()
+	ephemeral, _ := workload.GetEphemeralContainers()
+	return len(containers)+len(initContainers)+len(ephemeral) > 0
+}
+
+// podWorkload wraps obj so its containers can be read. A PodTemplate keeps its
+// pod spec at template.spec, where workloadinterface does not look, so it is
+// returned as the Pod it describes.
+func podWorkload(obj map[string]any) *workloadinterface.Workload {
+	if kind, _ := obj["kind"].(string); kind == "PodTemplate" {
+		if spec, ok := workloadinterface.InspectMap(obj, "template", "spec"); ok {
+			obj = map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": obj["metadata"], "spec": spec}
+		}
+	}
+	return workloadinterface.NewWorkloadObj(obj)
+}
+
 // redactedContentReason reports why a resource's recorded copy is not a
 // faithful one, or "" when it is.
 //
@@ -783,14 +833,14 @@ type resourceSource struct {
 // (opaprocessor redactEnvFrom), so a container that used only envFrom is
 // declined by the envFrom check below. Reports written by earlier versions
 // dropped envFrom without a marker and cannot be told apart from a workload
-// that never had one; rescan to get a fix for those.
+// that never had one; envFromMayBeMissing declines those.
 func redactedContentReason(obj map[string]any) string {
 	switch kind, _ := obj["kind"].(string); kind {
 	case "Secret", "ConfigMap":
 		return "skipped: scan reports redact this resource's data, so a rendered manifest would not be faithful"
 	}
 
-	workload := workloadinterface.NewWorkloadObj(obj)
+	workload := podWorkload(obj)
 	if workload == nil {
 		return ""
 	}
@@ -920,6 +970,10 @@ func (h *FixHandler) resolveClusterResourceSource(resourceObj *reporthandling.Re
 	// Last, because it is the most expensive check and the least likely to fire.
 	if reason := redactedContentReason(obj); reason != "" {
 		src.skipReason = reason
+		return src
+	}
+	if envFromMayBeMissing(obj, h.RecordedKubescapeVersion()) {
+		src.skipReason = envFromUnknown
 		return src
 	}
 
@@ -1222,6 +1276,8 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 		}
 
 		dropShadowedPlaceholders(rfi.YamlExpressions)
+		planned := dropWeakerPodSecurityLevels(resourceObj.GetKind(), slices.Collect(maps.Values(rfi.YamlExpressions)))
+		maps.DeleteFunc(rfi.YamlExpressions, func(_ string, fp armotypes.FixPath) bool { return !slices.Contains(planned, fp) })
 
 		// Reconcile tentative-unfixed entries against the final set of planned
 		// YamlExpressions for this resource: a control's failed paths may be
@@ -1297,8 +1353,10 @@ func (h *FixHandler) addCoveringFixes(rfi *ResourceFixInfo, documentIndex int, c
 //
 // A file yielding fewer documents than the resources read from it is wrapped.
 // The count comes from every resource the scan recorded, not from the failing
-// ones: a List whose other members passed is still a List.  Genuine
-// multi-document YAML has one document per resource and is untouched.
+// ones: a List whose other members passed is still a List. A List of a single
+// item has as many documents as resources, so its document is recognised by its
+// shape instead. Genuine multi-document YAML has one document per resource and
+// is untouched.
 func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []ResourceFixInfo, resourcesPerFile map[string]int, resourcesPerDoc map[fileDocKey]int) []ResourceFixInfo {
 	type fileDocInfo struct {
 		checked     bool
@@ -1316,7 +1374,7 @@ func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []
 		}
 		filePath := resourcesToFix[i].FilePath
 		resources := resourcesPerFile[resourcesToFix[i].fileKey]
-		if fileInfo[filePath].checked || resources < 2 {
+		if fileInfo[filePath].checked {
 			continue
 		}
 		documents, wrappedDocs, err := inspectDocumentsWithRoot(ctx, filePath, h.sourceRoot)
@@ -1326,7 +1384,7 @@ func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []
 		}
 		fileInfo[filePath] = fileDocInfo{
 			checked:     true,
-			hasWrapped:  documents < resources || len(wrappedDocs) > 0,
+			hasWrapped:  resources > 1 && (documents < resources || len(wrappedDocs) > 0),
 			totalDocs:   documents,
 			wrappedDocs: wrappedDocs,
 		}
@@ -1342,16 +1400,23 @@ func (h *FixHandler) dropWrappedResources(ctx context.Context, resourcesToFix []
 		info := fileInfo[rfi.FilePath]
 		docCount := resourcesPerDoc[fileDocKey{rfi.fileKey, rfi.DocumentIndex}]
 		isWrappedDoc := docCount > 1 || (info.checked && info.hasWrapped && (rfi.DocumentIndex < 0 || rfi.DocumentIndex >= info.totalDocs || info.wrappedDocs[rfi.DocumentIndex]))
-		if !isWrappedDoc {
+		// The only resource of its file: a document index that no longer matches
+		// is left to the apply step, which names the resource it expected.
+		onlyItem := !isWrappedDoc && info.wrappedDocs[rfi.DocumentIndex]
+		if !isWrappedDoc && !onlyItem {
 			kept = append(kept, rfi)
 			continue
 		}
 
+		reason := "skipped: the file declares several resources in one document or changed since the scan; re-scan if it changed"
+		if onlyItem {
+			reason = "skipped: the resource is an item of a list document (such as kind: List), which fix does not edit"
+		}
 		h.fixedControlsCount -= rfi.fixedCount
 		h.withdrawFixedControls(rfi.fixedControls)
 		h.withdrawPartialControls(rfi.failedControls)
 		for _, unfixed := range rfi.failedControls {
-			unfixed.Reason = "skipped: the file declares several resources in one document or changed since the scan; re-scan if it changed"
+			unfixed.Reason = reason
 			h.unfixedControls = append(h.unfixedControls, unfixed)
 		}
 	}
@@ -1395,7 +1460,7 @@ func (h *FixHandler) PrepareHelmSuggestions(ctx context.Context) []HelmFixSugges
 					if rp.FixPath.Path == "" {
 						continue
 					}
-					if strings.HasPrefix(rp.FixPath.Value, UserValuePrefix) && h.fixInfo.SkipUserValues {
+					if needsUserValue(rp.FixPath.Value) && h.fixInfo.SkipUserValues {
 						continue
 					}
 					fixPaths = append(fixPaths, rp.FixPath)
@@ -2390,8 +2455,9 @@ func hasConcretePlannedFix(exprs map[string]armotypes.FixPath, path string) bool
 	if path == "" {
 		return false
 	}
+	path = comparableFixPath(path)
 	for _, fp := range exprs {
-		if fp.Path == path && fp.Value != "" && !strings.HasPrefix(fp.Value, UserValuePrefix) {
+		if comparableFixPath(fp.Path) == path && fp.Value != "" && !needsUserValue(fp.Value) {
 			return true
 		}
 	}
@@ -2428,7 +2494,7 @@ func mergeDropElementWrites(exprs map[string]armotypes.FixPath, profileFix FixSu
 			delete(exprs, expr)
 			continue
 		}
-		if strings.HasPrefix(fix.Value, UserValuePrefix) || !isValidCapability(fix.Value) {
+		if needsUserValue(fix.Value) || !isValidCapability(fix.Value) {
 			continue
 		}
 		if !slices.Contains(drops, fix.Value) {
@@ -2451,6 +2517,32 @@ func mergeDropElementWrites(exprs map[string]armotypes.FixPath, profileFix FixSu
 	return merged
 }
 
+// podSecurityEnforcePath is the namespace label that sets the level Pod Security
+// Admission enforces, as comparableFixPath writes it.
+const podSecurityEnforcePath = `metadata.labels."pod-security.kubernetes.io/enforce"`
+
+// dropWeakerPodSecurityLevels returns fixPaths with only the strictest level for
+// a namespace's Pod Security label. Some controls ask for "baseline" and others
+// for "restricted" on the same label. The restricted level includes every check
+// of the baseline one, so it passes both, while baseline fails the others. On
+// any other kind the label is an ordinary one, and its fixes are kept.
+func dropWeakerPodSecurityLevels(kind string, fixPaths []armotypes.FixPath) []armotypes.FixPath {
+	if kind != "Namespace" || !slices.ContainsFunc(fixPaths, func(fp armotypes.FixPath) bool { return setsPodSecurityLevel(fp, "restricted") }) {
+		return fixPaths
+	}
+	kept := make([]armotypes.FixPath, 0, len(fixPaths))
+	for _, fp := range fixPaths {
+		if !setsPodSecurityLevel(fp, "baseline") {
+			kept = append(kept, fp)
+		}
+	}
+	return kept
+}
+
+func setsPodSecurityLevel(fp armotypes.FixPath, level string) bool {
+	return fp.Value == level && comparableFixPath(fp.Path) == podSecurityEnforcePath
+}
+
 // dropShadowedPlaceholders removes user-value placeholder fixes (YOUR_...)
 // that would break or undo another planned fix for the same resource:
 //   - a fix under the placeholder's path: the placeholder is written as a
@@ -2465,12 +2557,13 @@ func mergeDropElementWrites(exprs map[string]armotypes.FixPath, profileFix FixSu
 // fill in, so dropping the placeholder loses nothing.
 func dropShadowedPlaceholders(exprs map[string]armotypes.FixPath) {
 	for expr, fp := range exprs {
-		if !strings.HasPrefix(fp.Value, UserValuePrefix) {
+		if !needsUserValue(fp.Value) {
 			continue
 		}
 		for _, other := range exprs {
-			under := other.Path != fp.Path && yamlPathCovers(fp.Path, other.Path)
-			concreteSamePath := other.Path == fp.Path && !strings.HasPrefix(other.Value, UserValuePrefix)
+			path, otherPath := comparableFixPath(fp.Path), comparableFixPath(other.Path)
+			under := otherPath != path && yamlPathCovers(path, otherPath)
+			concreteSamePath := otherPath == path && !needsUserValue(other.Value)
 			if under || concreteSamePath {
 				delete(exprs, expr)
 				break
@@ -2654,7 +2747,7 @@ func (rfi *ResourceFixInfo) addYamlExpressionsFromResourceAssociatedControl(docu
 			}
 			ruleHadFixPath = true
 
-			if strings.HasPrefix(rulePaths.FixPath.Value, UserValuePrefix) && skipUserValues {
+			if needsUserValue(rulePaths.FixPath.Value) && skipUserValues {
 				skippedReasons = append(skippedReasons, "skipped: auto-fix requires a user-supplied value (--skip-user-values is set)")
 				continue
 			}
@@ -2707,6 +2800,39 @@ func sortedYamlExpressions(resource *ResourceFixInfo) []string {
 // such as strenv() or load_str()) is expression syntax, not a path.
 var safeFixPath = regexp.MustCompile(`^(?:[A-Za-z0-9_/-]+|"[^"\\]*")(?:\[(?:\d+|\*)\])*(?:\.(?:[A-Za-z0-9_/-]+|"[^"\\]*")(?:\[(?:\d+|\*)\])*)*$`)
 
+// bracketedMetadataKey matches a label or annotation key written in brackets.
+// Unquoted digits are left alone: they are an index.
+var bracketedMetadataKey = regexp.MustCompile(`(^|\.)(labels|annotations)\[(?:([0-9]*[A-Za-z_./-][A-Za-z0-9_./-]*)|'([^'"\\]+)'|"([^"\\]+)")\]`)
+
+// normalizeFixPath returns fixPath in the grammar of safeFixPath, or false when
+// it is not a plain yaml path.
+//
+// Rules write a label or annotation key in brackets, as in
+// metadata.labels[pod-security.kubernetes.io/enforce], where the grammar takes
+// an index. The key is rewritten to its quoted form,
+// metadata.labels."pod-security.kubernetes.io/enforce". The whole result is
+// checked, so nothing else in a crafted path can pass along with the key.
+func normalizeFixPath(fixPath string) (string, bool) {
+	if !safeFixPath.MatchString(fixPath) {
+		fixPath = bracketedMetadataKey.ReplaceAllString(fixPath, `${1}${2}."${3}${4}${5}"`)
+	}
+	return fixPath, safeFixPath.MatchString(fixPath)
+}
+
+// needlesslyQuotedKey matches a quoted key that the path grammar also takes
+// without quotes.
+var needlesslyQuotedKey = regexp.MustCompile(`(^|\.)"([A-Za-z0-9_/-]+)"`)
+
+// comparableFixPath returns fixPath with its keys spelled one way, so that
+// labels[team], labels."team" and labels.team compare equal.
+func comparableFixPath(fixPath string) string {
+	normalized, ok := normalizeFixPath(fixPath)
+	if !ok {
+		return fixPath
+	}
+	return needlesslyQuotedKey.ReplaceAllString(normalized, "${1}${2}")
+}
+
 // safeSequenceValue matches a flow sequence of plain scalars, which is the
 // only shape of value that may be spliced into the expression unquoted.
 var safeSequenceValue = regexp.MustCompile(`^\[\s*(?:(?:"[^"\\]*"|-?\d+(?:\.\d+)?|true|false)(?:\s*,\s*(?:"[^"\\]*"|-?\d+(?:\.\d+)?|true|false))*\s*)?\]$`)
@@ -2726,7 +2852,8 @@ var safeSequenceValue = regexp.MustCompile(`^\[\s*(?:(?:"[^"\\]*"|-?\d+(?:\.\d+)
 // back to disk. Validating both operands against a path/scalar grammar keeps a
 // crafted report from steering the expression.
 func FixPathToValidYamlExpression(fixPath, value string, documentIndexInYaml int) string {
-	if !safeFixPath.MatchString(fixPath) {
+	fixPath, ok := normalizeFixPath(fixPath)
+	if !ok {
 		return ""
 	}
 
@@ -2750,7 +2877,13 @@ func FixPathToValidYamlExpression(fixPath, value string, documentIndexInYaml int
 	// as a literal sequence. Anything that is not a sequence of plain scalars
 	// is quoted like any other string value.
 	if isStringValue && !safeSequenceValue.MatchString(value) {
-		value = `"` + strings.ReplaceAll(value, `"`, `\"`) + `"`
+		// An odd run of trailing backslashes escapes the closing quote.
+		// Use a literal decode expression understood by both fix editors.
+		if (len(value)-len(strings.TrimRight(value, `\`)))%2 != 0 {
+			value = fmt.Sprintf(`("%s" | @base64d)`, base64.StdEncoding.EncodeToString([]byte(value)))
+		} else {
+			value = `"` + strings.ReplaceAll(value, `"`, `\"`) + `"`
+		}
 	}
 
 	// select document index and add a dot for the root node

@@ -84,6 +84,33 @@ func TestLoadRejectsNullStringListEntries(t *testing.T) {
 	}
 }
 
+func TestLoadNamespaceFilters(t *testing.T) {
+	for _, field := range []string{"includeNamespaces", "excludeNamespaces"} {
+		for _, tc := range []struct {
+			name    string
+			list    string
+			wantErr bool
+		}{
+			{"comma", `[","]`, true},
+			{"padded separators", `[" , ", ", ,"]`, true},
+			{"empty list", "[]", false},
+			{"usable name", `[",", "prod"]`, false},
+		} {
+			t.Run(field+"/"+tc.name, func(t *testing.T) {
+				input := strings.Replace(validContract, "excludeNamespaces: [kube-system]", field+": "+tc.list, 1)
+				opts := testOptions()
+				opts.ContractName = "ci"
+				_, err := Load([]byte(input), opts)
+				if tc.wantErr {
+					require.ErrorContains(t, err, "spec.contracts.ci.scope."+field+" contains no valid namespace names")
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
 func TestLoadPreservesExplicitEmptyStringLists(t *testing.T) {
 	input := strings.ReplaceAll(validContract, "frameworks: [nsa]", "frameworks: []\n        controls: []")
 	input = strings.ReplaceAll(input, "excludeNamespaces: [kube-system]", "includeNamespaces: []\n        excludeNamespaces: []")

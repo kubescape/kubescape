@@ -1,0 +1,82 @@
+//go:build unix
+
+package imagescan
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
+	"net/http"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/anchore/grype/grype/db/v6/distribution"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNewCtxDistributionClient_RejectsFIFOCACert(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "ca.fifo")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+
+	client, err := newCtxDistributionClient(context.Background(), distribution.Config{
+		LatestURL: "https://example.invalid/latest.json",
+		CACert:    fifo,
+	})
+	require.Error(t, err)
+	assert.Nil(t, client)
+	assert.Contains(t, err.Error(), "CA certificate path is not a regular file")
+}
+
+func TestBuildDBHTTPClient_PreservesKernelSymlinkDotDotResolution(t *testing.T) {
+	base := t.TempDir()
+	mountedChild := filepath.Join(base, "mounted", "child")
+	require.NoError(t, os.MkdirAll(mountedChild, 0o755))
+
+	certPEM := generateSelfSignedTestCertPEM(t)
+	require.NoError(t, os.WriteFile(filepath.Join(base, "mounted", "ca.pem"), certPEM, 0o600))
+
+	link := filepath.Join(base, "link")
+	require.NoError(t, os.Symlink(mountedChild, link))
+
+	rawPath := link + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "ca.pem"
+	client, err := buildDBHTTPClient(rawPath, 0)
+	require.NoError(t, err)
+	require.NotNil(t, client)
+}
+
+// Only spaces is a valid file name on Unix.
+func TestBuildDBHTTPClient_AcceptsCACertNamedWithOnlySpaces(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("  ", generateSelfSignedTestCertPEM(t), 0o600))
+
+	client, err := buildDBHTTPClient("  ", 0)
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	checked, ok := client.Transport.(redirectCheckTransport)
+	require.True(t, ok)
+	transport, ok := checked.RoundTripper.(*http.Transport)
+	require.True(t, ok)
+	require.NotNil(t, transport.TLSClientConfig, "the custom CA must be used")
+	assert.NotNil(t, transport.TLSClientConfig.RootCAs)
+}
+
+func generateSelfSignedTestCertPEM(t *testing.T) []byte {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}

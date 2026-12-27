@@ -276,7 +276,8 @@ func (ksServer *KubescapeMcpserver) doScanChan(ctx context.Context, key string, 
 // with the same key join one execution, each caller can stop waiting on its
 // own, and the execution's context is cancelled once no caller is left. When
 // limited is true the execution first takes a scan-semaphore slot; analysis
-// tools pass false so cheap read-only requests never queue behind scans.
+// tools pass false so cheap read-only requests never queue behind scans, and
+// scan_image does because it takes its slot later, in runImageScan.
 func (ksServer *KubescapeMcpserver) doSharedChan(ctx context.Context, key string, limited bool, scanFunc func(context.Context) (interface{}, error)) (interface{}, error) {
 	ksServer.scanCtxMu.Lock()
 	if ksServer.scanCtxs == nil {

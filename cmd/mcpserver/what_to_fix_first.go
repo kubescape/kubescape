@@ -790,6 +790,9 @@ func unclearExposureReason(why exposure.Uncertainty) string {
 	if why.ReferenceGrant {
 		causes = append(causes, "a Gateway API route in another namespace points at one of its Services, and whether a ReferenceGrant allows it could not be checked")
 	}
+	if why.MirrorBackendGrant {
+		causes = append(causes, "a Gateway API route mirrors requests to one of its Services from a backend in another namespace, and whether a ReferenceGrant allows the route to use that backend could not be checked")
+	}
 	if why.Hostname {
 		causes = append(causes, "a Gateway API route to one of its Services has a route or listener hostname that is not valid as written, so it may expose the Service once filled in")
 	}

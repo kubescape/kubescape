@@ -49,6 +49,16 @@ func TestApplyFixToJSONContentRewritesTheValue(t *testing.T) {
 	assert.Equal(t, false, securityContext["allowPrivilegeEscalation"])
 }
 
+func TestApplyFixToJSONContentPreservesTrailingBackslash(t *testing.T) {
+	value := `C:\new\`
+	expression := FixPathToValidYamlExpression("target", value, 0)
+	got, err := applyFixToJSONContent(context.Background(), `{"target":"old"}`, expression, nil)
+	require.NoError(t, err)
+	var decoded map[string]string
+	require.NoError(t, json.Unmarshal([]byte(got), &decoded))
+	require.Equal(t, value, decoded["target"])
+}
+
 func TestApplyFixToJSONContentAddsAMissingField(t *testing.T) {
 	fixed, err := applyFixToJSONContent(context.Background(), jsonDeployment,
 		`select(di==0) | .spec.template.spec.automountServiceAccountToken |= false`, nil)

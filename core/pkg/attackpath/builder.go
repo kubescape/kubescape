@@ -242,6 +242,10 @@ func (b *builder) addExposureEdges(from, to NodeID, paths []exposurepkg.Exposure
 		otherExposure = true
 		undetermined("cross-namespace route reference without ReferenceGrant data")
 	}
+	if why.MirrorBackendGrant {
+		otherExposure = true
+		undetermined("request mirror on a cross-namespace backend without ReferenceGrant data")
+	}
 	if why.Hostname {
 		// Whatever the hostname becomes, the route goes through a Gateway
 		// controller, so beside an Ingress or route path it is not one more

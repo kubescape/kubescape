@@ -347,7 +347,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	ctx, span := otel.Tracer(telemetry.TracerName).Start(ctx, "reporting")
 	defer func() {
 		if err != nil {
-			span.RecordError(err)
+			span.RecordError(telemetry.TraceError(err))
 		}
 		span.End()
 	}()
@@ -640,7 +640,11 @@ func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanI
 	case printer.GitLabCodeQualityFormat:
 		return printerv2.NewGitLabCodeQualityPrinter(scanInfo.ShowSecrets)
 	case printer.GitLabContainerScanningFormat:
-		return printerv2.NewGitLabContainerScanningPrinter()
+		gp := printerv2.NewGitLabContainerScanningPrinter()
+		if scanInfo != nil {
+			gp.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
+		}
+		return gp
 	case printer.GitHubActionsFormat:
 		return printerv2.NewGitHubActionsPrinter()
 	case printer.CycloneDXFormat:

@@ -1558,7 +1558,8 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 // imagePullSecrets win per registry host, in the order collectImageScanTargets
 // put them in, which is the order the scan tries them; the CLI registry
 // credentials are evaluated independently for the original and mapped mirror
-// hosts and added when no workload credential resolved for that host.
+// hosts and added last when no pull secret that a workload names itself resolved
+// for that host. A credential from a service account does not displace them.
 func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageToCreds map[string][]imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, registryMapping map[string]string) []ImageScanJob {
 	jobs := make([]ImageScanJob, 0, imagesToScan.Cardinality())
 	for target := range imagesToScan.Iter() {
@@ -1593,6 +1594,9 @@ func shouldAppendDefaultCreds(credsList []imagescan.RegistryCredentials, default
 	if defaultCreds.Token == "" && defaultCreds.Username == "" && defaultCreds.Password == "" {
 		return false
 	}
+	credsList = slices.DeleteFunc(slices.Clone(credsList), func(creds imagescan.RegistryCredentials) bool {
+		return creds.FromServiceAccount
+	})
 	if len(credsList) == 0 {
 		return true
 	}

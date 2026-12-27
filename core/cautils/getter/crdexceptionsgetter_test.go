@@ -742,6 +742,19 @@ func TestConvertCRDObjectToPosturePolicies_RejectsUnknownSelectorFields(t *testi
 			},
 			wantErr: `unknown field "matchLabel"`,
 		},
+		{
+			name:     "misspelled operator inside a namespaceSelector requirement",
+			kind:     "ClusterSecurityException",
+			selector: "namespaceSelector",
+			match: map[string]any{
+				"namespaceSelector": map[string]any{
+					"matchExpressions": []any{
+						map[string]any{"key": "env", "operater": "In", "values": []any{"staging"}},
+					},
+				},
+			},
+			wantErr: `unknown field "matchExpressions[0].operater"`,
+		},
 	}
 
 	for _, tc := range tests {

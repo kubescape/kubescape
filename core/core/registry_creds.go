@@ -36,16 +36,22 @@ type dockerAuthConfig struct {
 // pull secret reuse one read and the next scan reads the secrets again. A
 // failed read is not cached and is retried on the next lookup. It is not safe
 // for concurrent use; collectImageScanTargets visits workloads one at a time.
+// It also keeps the pull secret references of each service account it reads.
 type pullSecretCache struct {
-	k8sApi  *k8sinterface.KubernetesApi
-	secrets map[string]*corev1.Secret
+	k8sApi          *k8sinterface.KubernetesApi
+	secrets         map[string]*corev1.Secret
+	serviceAccounts map[string][]corev1.LocalObjectReference
 }
 
 func newPullSecretCache(k8sApi *k8sinterface.KubernetesApi) *pullSecretCache {
 	if k8sApi == nil || k8sApi.KubernetesClient == nil {
 		return nil
 	}
-	return &pullSecretCache{k8sApi: k8sApi, secrets: make(map[string]*corev1.Secret)}
+	return &pullSecretCache{
+		k8sApi:          k8sApi,
+		secrets:         make(map[string]*corev1.Secret),
+		serviceAccounts: make(map[string][]corev1.LocalObjectReference),
+	}
 }
 
 func (c *pullSecretCache) get(ctx context.Context, namespace, name string) (*corev1.Secret, error) {
@@ -61,25 +67,55 @@ func (c *pullSecretCache) get(ctx context.Context, namespace, name string) (*cor
 	return secret, nil
 }
 
-// resolveRegistryCredentials extracts imagePullSecrets from a workload, fetches
-// them through the scan's secret cache, and returns every usable credential
-// that applies to the image registry. Like the kubelet, which adds all of a
-// pod's pull secrets to one keyring and tries every match, it does not stop at
-// the first secret with a match; orderRegistryCredentials puts the result in
-// the kubelet's order.
+// serviceAccountPullSecrets returns the imagePullSecrets of a service account.
+// Unlike a secret, a failed read is kept, so a missing service account or
+// missing RBAC is reported once and not for every image that uses it.
+func (c *pullSecretCache) serviceAccountPullSecrets(ctx context.Context, namespace, name string) []corev1.LocalObjectReference {
+	key := namespace + "/" + name
+	if refs, ok := c.serviceAccounts[key]; ok {
+		return refs
+	}
+	var refs []corev1.LocalObjectReference
+	serviceAccount, err := c.k8sApi.KubernetesClient.CoreV1().ServiceAccounts(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		logger.L().Ctx(ctx).Warning("failed to fetch service account for its imagePullSecrets", helpers.String("serviceAccount", name), helpers.String("namespace", namespace), helpers.Error(err))
+	} else {
+		refs = serviceAccount.ImagePullSecrets
+	}
+	c.serviceAccounts[key] = refs
+	return refs
+}
+
+// resolveRegistryCredentials extracts imagePullSecrets from a workload, or from
+// its service account when its pod template names none, as the ServiceAccount
+// admission plugin does when it creates the pod. It fetches them through the
+// scan's secret cache, and returns every usable credential that applies to the
+// image registry. Like the kubelet, which adds all of a pod's pull secrets to
+// one keyring and tries every match, it does not stop at the first secret with a
+// match; orderRegistryCredentials puts the result in the kubelet's order.
 func resolveRegistryCredentials(ctx context.Context, secrets *pullSecretCache, wl workloadinterface.IWorkload, image string) []registryCredential {
 	if secrets == nil {
 		return nil
 	}
 
 	imagePullSecrets, err := wl.GetImagePullSecret()
-	if err != nil || len(imagePullSecrets) == 0 {
+	if err != nil {
 		return nil
 	}
 
 	namespace := wl.GetNamespace()
 	if namespace == "" {
 		namespace = "default"
+	}
+
+	fromServiceAccount := len(imagePullSecrets) == 0
+	if fromServiceAccount {
+		// Admission has already copied them to a pod, so a pod without any uses none.
+		if wl.GetKind() == "Pod" {
+			return nil
+		}
+		serviceAccountName := cmp.Or(wl.GetServiceAccountName(), "default")
+		imagePullSecrets = secrets.serviceAccountPullSecrets(ctx, namespace, serviceAccountName)
 	}
 
 	ref, err := reference.ParseNormalizedNamed(image)
@@ -115,6 +151,7 @@ func resolveRegistryCredentials(ctx context.Context, secrets *pullSecretCache, w
 
 		for _, m := range matches {
 			m.secret = i
+			m.credentials.FromServiceAccount = fromServiceAccount
 			resolved = append(resolved, m)
 		}
 	}
@@ -124,7 +161,7 @@ func resolveRegistryCredentials(ctx context.Context, secrets *pullSecretCache, w
 
 // registryCredential is a usable credential for an image, with the normalized
 // key (host and path) that matched it and the position of its pull secret in
-// the workload's imagePullSecrets. Both decide the order the kubelet tries it in.
+// the imagePullSecrets it came from. Both decide the order the kubelet tries it in.
 type registryCredential struct {
 	key         string
 	secret      int
