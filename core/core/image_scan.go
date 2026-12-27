@@ -2269,6 +2269,28 @@ func imageRegistryHostWithCtx(ctx context.Context, imgName string) (string, bool
 	return reference.Domain(ref), true
 }
 
+// imageHasImmutableDigest reports whether imgName resolves to a registry
+// reference pinned to an immutable digest (for example, repo@sha256:... or
+// repo:tag@sha256:...). A mutable tag resolves independently on each credential
+// attempt and can point to a different manifest by the time a later attempt
+// runs, so an earlier platform mismatch is only safe to retain across later
+// failures when tied to an immutable digest.
+func imageHasImmutableDigest(ctx context.Context, imgName string) bool {
+	imageReference, _, nonRegistry := extractImageReferenceAndSelectorWithCtx(ctx, imgName)
+	if nonRegistry || imageReference == "" {
+		return false
+	}
+	if rest, _, ok := stripRegistrySelectorScheme(imageReference); ok {
+		imageReference = rest
+	}
+	ref, err := reference.ParseNormalizedNamed(imageReference)
+	if err != nil {
+		return false
+	}
+	_, digested := ref.(reference.Digested)
+	return digested
+}
+
 func applyRegistryMapping(imgName string, registryMapping map[string]string) (string, bool, error) {
 	if len(registryMapping) == 0 {
 		return imgName, false, nil
@@ -2452,6 +2474,7 @@ func scanWithRegistryMapping(
 	}
 
 	origCreds := credentialsForImageWithCtx(ctx, img, credsList)
+	immutableManifest := imageHasImmutableDigest(ctx, img)
 	var lastErr, platformErr error
 	var scanData *cautils.ImageScanData
 
@@ -2472,10 +2495,18 @@ func scanWithRegistryMapping(
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// The registry let this credential read the image, so the failure of a later
-		// one must not hide that the platform is not available.
-		if platformErr == nil && isUnavailablePlatformError(lastErr) {
-			platformErr = lastErr
+		// Only retain an earlier platform mismatch across later credential
+		// failures when the image reference is pinned to an immutable digest.
+		// A mutable tag can move between attempts, so stale mismatch evidence
+		// must not hide a later pull failure or turn it into a skipped job.
+		if isUnavailablePlatformError(lastErr) {
+			if immutableManifest {
+				if platformErr == nil {
+					platformErr = lastErr
+				}
+			} else {
+				logger.L().Warning(fmt.Sprintf("Credential attempt for mutable image %s reported unavailable platform: %s", img, lastErr))
+			}
 		}
 
 		if len(registryMapping) > 0 && isResolutionError(lastErr) {

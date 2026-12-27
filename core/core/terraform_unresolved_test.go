@@ -407,3 +407,116 @@ deny contains msg if {
 	assert.Equal(t, filepath.Join(dir, "input", "infra"), skipped.Path)
 	assert.Equal(t, []string{"kubernetes_manifest.try_pod"}, skipped.Resources)
 }
+
+// A value inside sensitive() must not get into a report. Reports only mask an
+// annotation if its name or value looks like a secret, so the resource is left
+// out and named instead. A hash in an annotation does not keep a resource out.
+func TestScanContext_TerraformSensitiveValueIsNotInTheReport(t *testing.T) {
+	const configValue = "value-of-the-config"
+	dir := t.TempDir()
+	writeFile := func(name, contents string) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
+		return path
+	}
+	pod := func(name, annotation string) string {
+		return `
+resource "kubernetes_pod_v1" "` + name + `" {
+  metadata {
+    name        = "` + name + `"
+    annotations = { config = ` + annotation + ` }
+  }
+  spec {
+    container {
+      name  = "c"
+      image = "nginx:1.27"
+      security_context { privileged = true }
+    }
+  }
+}
+`
+	}
+	writeFile("input/main.tf", `
+variable "config" {
+  default = "`+configValue+`"
+}
+`+pod("hashed", "sha256(var.config)")+
+		pod("secret", "sensitive(var.config)")+
+		pod("nested", `"config: ${sensitive(var.config)}"`)+
+		pod("hashed-secret", "sha256(sensitive(var.config))"))
+
+	rule := reporthandling.PolicyRule{
+		RuleLanguage: reporthandling.RegoLanguage,
+		Match: []reporthandling.RuleMatchObjects{{
+			APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"},
+		}},
+		Rule: `package armo_builtins
+import rego.v1
+
+deny contains msg if {
+	pod := input[_]
+	pod.spec.containers[_].securityContext.privileged
+	msg := {"alertObject": {"k8sApiObjects": [pod]}, "reviewPaths": ["spec.containers[0].securityContext.privileged"]}
+}
+`,
+	}
+	rule.Name = "privileged-containers"
+	control := reporthandling.Control{ControlID: "C-0057", BaseScore: 7, Rules: []reporthandling.PolicyRule{rule}}
+	control.Name = "Privileged container"
+	framework := reporthandling.Framework{Controls: []reporthandling.Control{control}}
+	framework.Name = "terraform-sensitive"
+	policyJSON, err := json.Marshal(framework)
+	require.NoError(t, err)
+
+	scanInfo := &cautils.ScanInfo{
+		InputPatterns:   []string{filepath.Join(dir, "input")},
+		UseFrom:         []string{writeFile("terraform-sensitive.json", string(policyJSON))},
+		ControlsInputs:  writeFile("controls-inputs.json", `{"probe":["value"]}`),
+		UseExceptions:   writeFile("exceptions.json", "[]"),
+		AttackTracks:    writeFile("attack-tracks.json", "[]"),
+		ScanType:        cautils.ScanTypeFramework,
+		FrameworkScan:   true,
+		NoClusterAccess: true,
+		Local:           true,
+		Format:          printer.JsonFormat,
+		Output:          filepath.Join(t.TempDir(), "report.json"),
+	}
+	scanInfo.Submit.SetBool(false)
+	policies := cautils.BuildPolicyIdentifiers([]string{framework.Name}, apisv1.KindFramework)
+
+	results, err := NewKubescape(t.Context()).ScanContext(t.Context(), scanInfo, policies)
+	require.NoError(t, err)
+	require.NoError(t, results.HandleResults(t.Context(), scanInfo))
+
+	raw, err := os.ReadFile(scanInfo.Output)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), configValue)
+
+	var report struct {
+		Resources []struct {
+			Object struct {
+				Metadata struct {
+					Name        string            `json:"name"`
+					Annotations map[string]string `json:"annotations"`
+				} `json:"metadata"`
+			} `json:"object"`
+		} `json:"resources"`
+		ScanCoverage struct {
+			SkippedManifests []struct {
+				Resources []string `json:"resources"`
+			} `json:"skippedManifests"`
+		} `json:"scanCoverage"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &report))
+
+	annotations := map[string]string{}
+	for _, resource := range report.Resources {
+		annotations[resource.Object.Metadata.Name] = resource.Object.Metadata.Annotations["config"]
+	}
+	assert.Equal(t, map[string]string{"hashed": "9e7548f3a1b9cb722149aa64efd57df3f4a46fee3fc0f65379bab55e14954e81"}, annotations)
+	require.Len(t, report.ScanCoverage.SkippedManifests, 1)
+	assert.ElementsMatch(t, []string{
+		"kubernetes_pod_v1.secret", "kubernetes_pod_v1.nested", "kubernetes_pod_v1.hashed-secret",
+	}, report.ScanCoverage.SkippedManifests[0].Resources)
+}

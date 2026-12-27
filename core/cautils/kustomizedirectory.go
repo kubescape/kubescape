@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	helmignore "helm.sh/helm/v3/pkg/ignore"
 	"sigs.k8s.io/kustomize/api/krusty"
@@ -46,7 +47,15 @@ var (
 	// ErrKustomizeRemoteHelmRepo rejects a remote Helm chart repository during a
 	// scan unless remote resources are explicitly enabled.
 	ErrKustomizeRemoteHelmRepo = errors.New("kustomization uses a remote Helm chart repository, which a scan does not fetch unless remote resources are enabled")
+	// ErrKustomizeInputOwnershipLimit is returned when the ownership traversal
+	// reaches its visit budget, such as for a symlink alias expansion cycle.
+	ErrKustomizeInputOwnershipLimit = errors.New("kustomize input ownership traversal exceeded its visit limit")
 )
+
+// maxKustomizeInputOwnershipVisits bounds ownership traversal. A Kustomization
+// can be reached through many (canonical file, lexical loader directory) pairs
+// through symlink aliases, so cap the total distinct visits before reading.
+const maxKustomizeInputOwnershipVisits = 1024
 
 // scpStyleGitUser matches the "user@host" part of an scp-style git URL
 // (user@host:path), which Kustomize accepts as a remote base without a scheme.
@@ -272,6 +281,28 @@ type KustomizeInputOwnership struct {
 	KustomizationFiles   []string
 	HelmChartDirectories []string
 	HelmCRDDirectories   []string
+
+	// renderedContexts pairs each rendered Kustomization file with the lexical
+	// directory Kustomize loaded it from. The same physical file can resolve
+	// relative inputs differently through different loader directories.
+	renderedContexts []kustomizationContext
+}
+
+type kustomizationContext struct {
+	canonical string
+	loaderDir string
+}
+
+func kustomizationContextFor(kustomizationPath string) (kustomizationContext, error) {
+	canonical, err := canonicalPath(kustomizationPath)
+	if err != nil {
+		return kustomizationContext{}, err
+	}
+	loaderDir, err := filepath.Abs(filepath.Dir(kustomizationPath))
+	if err != nil {
+		loaderDir = filepath.Dir(canonical)
+	}
+	return kustomizationContext{canonical: canonical, loaderDir: loaderDir}, nil
 }
 
 // KustomizeHelmChartDirectories returns the local chart directories owned by the
@@ -284,14 +315,30 @@ func KustomizeHelmChartDirectories(ctx context.Context, path string) ([]string, 
 }
 
 // KustomizeInputOwnershipForPath returns the local source and chart inputs owned
-// by the selected Kustomize build.
-func KustomizeInputOwnershipForPath(ctx context.Context, path string) (KustomizeInputOwnership, error) {
+// by the selected Kustomize build. When workspaceOpt is provided, external files
+// and chart directories outside the workspace are recorded without opening or
+// walking them.
+func KustomizeInputOwnershipForPath(ctx context.Context, path string, workspaceOpt ...string) (KustomizeInputOwnership, error) {
+	return kustomizeInputOwnershipForPathWithReader(ctx, path, readKustomizationFile, workspaceOpt...)
+}
+
+func kustomizeInputOwnershipForPathWithReader(
+	ctx context.Context,
+	path string,
+	readFile func(string) ([]byte, error),
+	workspaceOpt ...string,
+) (KustomizeInputOwnership, error) {
+	var workspaceDir string
+	if len(workspaceOpt) > 0 {
+		workspaceDir = workspaceOpt[0]
+	}
 	kustomizationPath := selectedKustomizationFile(path)
 	if kustomizationPath == "" {
 		return KustomizeInputOwnership{}, nil
 	}
 	ownership := KustomizeInputOwnership{}
-	seenKustomizations := map[string]struct{}{}
+	seenVisits := map[[2]string]struct{}{}
+	activeKustomizations := map[string]struct{}{}
 	seenSourcePaths := map[string]struct{}{}
 	seenChartDirectories := map[string]struct{}{}
 	seenCRDDirectories := map[string]struct{}{}
@@ -299,7 +346,10 @@ func KustomizeInputOwnershipForPath(ctx context.Context, path string) (Kustomize
 	if err := collectKustomizeInputOwnership(
 		ctx,
 		kustomizationPath,
-		seenKustomizations,
+		workspaceDir,
+		readFile,
+		seenVisits,
+		activeKustomizations,
 		seenSourcePaths,
 		seenChartDirectories,
 		seenCRDDirectories,
@@ -314,25 +364,49 @@ func KustomizeInputOwnershipForPath(ctx context.Context, path string) (Kustomize
 func collectKustomizeInputOwnership(
 	ctx context.Context,
 	kustomizationPath string,
-	seenKustomizations map[string]struct{},
+	workspaceDir string,
+	readFile func(string) ([]byte, error),
+	seenVisits map[[2]string]struct{},
+	activeKustomizations map[string]struct{},
 	seenSourcePaths map[string]struct{},
 	seenChartDirectories map[string]struct{},
 	seenCRDDirectories map[string]struct{},
 	chartTrees map[string][]string,
 	ownership *KustomizeInputOwnership,
 ) error {
-	absKustomizationPath, err := canonicalPath(kustomizationPath)
+	context, err := kustomizationContextFor(kustomizationPath)
 	if err != nil {
 		return fmt.Errorf("failed to resolve Kustomization path %q: %w", kustomizationPath, err)
 	}
-	if _, ok := seenKustomizations[absKustomizationPath]; ok {
+	absKustomizationPath := context.canonical
+	// Kustomize resolves relative chart and resource paths from the lexical
+	// directory of the kustomization file, even when kustomization.yaml is a
+	// symlink to another directory.
+	loaderDir := context.loaderDir
+
+	if _, active := activeKustomizations[absKustomizationPath]; active {
 		return nil
 	}
-	seenKustomizations[absKustomizationPath] = struct{}{}
+	visitKey := [2]string{context.canonical, context.loaderDir}
+	if _, seen := seenVisits[visitKey]; seen {
+		return nil
+	}
+	if len(seenVisits) >= maxKustomizeInputOwnershipVisits {
+		return fmt.Errorf("%w: more than %d visits while inspecting %q", ErrKustomizeInputOwnershipLimit, maxKustomizeInputOwnershipVisits, kustomizationPath)
+	}
+	seenVisits[visitKey] = struct{}{}
+	activeKustomizations[absKustomizationPath] = struct{}{}
+	defer delete(activeKustomizations, absKustomizationPath)
+
 	ownership.KustomizationFiles = append(ownership.KustomizationFiles, absKustomizationPath)
+	ownership.renderedContexts = append(ownership.renderedContexts, context)
 	appendUniquePath(absKustomizationPath, seenSourcePaths, &ownership.SourcePaths)
 
-	contents, err := readKustomizationFile(absKustomizationPath)
+	if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, absKustomizationPath) {
+		return nil
+	}
+
+	contents, err := readFile(absKustomizationPath)
 	if err != nil {
 		return fmt.Errorf("failed to read Kustomization %q: %w", absKustomizationPath, err)
 	}
@@ -343,46 +417,18 @@ func collectKustomizeInputOwnership(
 	kustomization.FixKustomization()
 
 	for _, chart := range kustomization.HelmCharts {
-		if chart.Name == "" {
-			continue
-		}
-		directory := kustomizeChartDirectory(filepath.Dir(absKustomizationPath), kustomization.HelmGlobals, chart)
-		chartKey := normalizePath(directory)
-		chartTree, ok := chartTrees[chartKey]
-		if !ok {
-			chartTree = make([]string, 0, 1)
-			appendOwnedHelmChartTree(ctx, directory, map[string]struct{}{}, &chartTree)
-			chartTrees[chartKey] = chartTree
-		}
-		for _, chartDirectory := range chartTree {
-			if _, ok := seenChartDirectories[chartDirectory]; !ok {
-				seenChartDirectories[chartDirectory] = struct{}{}
-				ownership.HelmChartDirectories = append(ownership.HelmChartDirectories, chartDirectory)
-			}
-			if !chart.IncludeCRDs {
-				continue
-			}
-			crdDirectory := normalizePath(filepath.Join(chartDirectory, "crds"))
-			if _, ok := seenCRDDirectories[crdDirectory]; ok {
-				continue
-			}
-			seenCRDDirectories[crdDirectory] = struct{}{}
-			ownership.HelmCRDDirectories = append(ownership.HelmCRDDirectories, crdDirectory)
-		}
-
-		valuesFiles := append([]string{}, chart.AdditionalValuesFiles...)
-		if chart.ValuesFile != "" {
-			valuesFiles = append(valuesFiles, chart.ValuesFile)
-		} else {
-			valuesFiles = append(valuesFiles, filepath.Join(directory, "values.yaml"))
-		}
-		for _, valuesFile := range valuesFiles {
-			candidate, ok := localKustomizeReference(filepath.Dir(absKustomizationPath), valuesFile)
-			if !ok {
-				continue
-			}
-			appendUniquePath(normalizePath(candidate), seenSourcePaths, &ownership.SourcePaths)
-		}
+		collectOwnedHelmChart(
+			ctx,
+			loaderDir,
+			workspaceDir,
+			kustomization.HelmGlobals,
+			chart,
+			seenSourcePaths,
+			seenChartDirectories,
+			seenCRDDirectories,
+			chartTrees,
+			ownership,
+		)
 	}
 
 	// Follow only explicit references to local builds.
@@ -392,13 +438,13 @@ func collectKustomizeInputOwnership(
 	// Transformer files are read as plugin configuration, but Kustomize builds
 	// transformer directories to produce that configuration.
 	for _, transformer := range kustomization.Transformers {
-		candidate, ok := localKustomizeReference(filepath.Dir(absKustomizationPath), transformer)
+		candidate, ok := localKustomizeReference(loaderDir, transformer)
 		if ok && isDir(candidate) {
 			references = append(references, transformer)
 		}
 	}
 	for _, reference := range references {
-		candidate, ok := localKustomizeReference(filepath.Dir(absKustomizationPath), reference)
+		candidate, ok := localKustomizeReference(loaderDir, reference)
 		if !ok {
 			continue
 		}
@@ -415,7 +461,10 @@ func collectKustomizeInputOwnership(
 		if err := collectKustomizeInputOwnership(
 			ctx,
 			childKustomization,
-			seenKustomizations,
+			workspaceDir,
+			readFile,
+			seenVisits,
+			activeKustomizations,
 			seenSourcePaths,
 			seenChartDirectories,
 			seenCRDDirectories,
@@ -423,6 +472,72 @@ func collectKustomizeInputOwnership(
 			ownership,
 		); err != nil {
 			return err
+		}
+	}
+
+	for _, genRef := range kustomization.Generators {
+		genPath, ok := localKustomizeReference(loaderDir, genRef)
+		if !ok {
+			continue
+		}
+		// Enforce containment before opening/walking external generator files or directories.
+		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, genPath) {
+			appendUniquePath(normalizePath(genPath), seenSourcePaths, &ownership.SourcePaths)
+			continue
+		}
+		if isDir(genPath) {
+			childKustomization := selectedKustomizationFile(genPath)
+			if childKustomization == "" {
+				appendUniquePath(normalizePath(genPath), seenSourcePaths, &ownership.SourcePaths)
+				continue
+			}
+			if err := collectKustomizeInputOwnership(
+				ctx,
+				childKustomization,
+				workspaceDir,
+				readFile,
+				seenVisits,
+				activeKustomizations,
+				seenSourcePaths,
+				seenChartDirectories,
+				seenCRDDirectories,
+				chartTrees,
+				ownership,
+			); err != nil {
+				return err
+			}
+			continue
+		}
+		genContents, err := readFile(genPath)
+		if err != nil {
+			continue
+		}
+		generators, err := resmap.NewFactory(provider.NewDepProvider().GetResourceFactory()).NewResMapFromBytes(genContents)
+		if err != nil {
+			continue
+		}
+		for _, generator := range generators.Resources() {
+			if generator.GetApiVersion() != "builtin" || generator.GetKind() != "HelmChartInflationGenerator" {
+				continue
+			}
+			var config struct {
+				types.HelmGlobals
+				types.HelmChart
+			}
+			if data, err := generator.AsYAML(); err == nil && yaml.Unmarshal(data, &config) == nil {
+				collectOwnedHelmChart(
+					ctx,
+					loaderDir,
+					workspaceDir,
+					&config.HelmGlobals,
+					config.HelmChart,
+					seenSourcePaths,
+					seenChartDirectories,
+					seenCRDDirectories,
+					chartTrees,
+					ownership,
+				)
+			}
 		}
 	}
 
@@ -462,13 +577,80 @@ func collectKustomizeInputOwnership(
 		inputReferences = append(inputReferences, generatorInputPaths(generator.FileSources, generator.EnvSources, generator.EnvSource)...)
 	}
 	for _, reference := range inputReferences {
-		candidate, ok := localKustomizeReference(filepath.Dir(absKustomizationPath), reference)
+		candidate, ok := localKustomizeReference(loaderDir, reference)
 		if !ok {
 			continue
 		}
 		appendUniquePath(normalizePath(candidate), seenSourcePaths, &ownership.SourcePaths)
 	}
 	return nil
+}
+
+func collectOwnedHelmChart(
+	ctx context.Context,
+	loaderDir string,
+	workspaceDir string,
+	globals *types.HelmGlobals,
+	chart types.HelmChart,
+	seenSourcePaths map[string]struct{},
+	seenChartDirectories map[string]struct{},
+	seenCRDDirectories map[string]struct{},
+	chartTrees map[string][]string,
+	ownership *KustomizeInputOwnership,
+) {
+	if chart.Name == "" {
+		return
+	}
+	directory := kustomizeChartDirectory(loaderDir, globals, chart)
+	valuesFiles := append([]string{}, chart.AdditionalValuesFiles...)
+	if chart.ValuesFile != "" {
+		valuesFiles = append(valuesFiles, chart.ValuesFile)
+	} else {
+		valuesFiles = append(valuesFiles, filepath.Join(directory, "values.yaml"))
+	}
+	for _, valuesFile := range valuesFiles {
+		candidate, ok := localKustomizeReference(loaderDir, valuesFile)
+		if !ok {
+			continue
+		}
+		appendUniquePath(normalizePath(candidate), seenSourcePaths, &ownership.SourcePaths)
+	}
+	if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, directory) {
+		normDir := normalizePath(directory)
+		if _, ok := seenChartDirectories[normDir]; !ok {
+			seenChartDirectories[normDir] = struct{}{}
+			ownership.HelmChartDirectories = append(ownership.HelmChartDirectories, normDir)
+		}
+		if chart.IncludeCRDs {
+			crdDir := normalizePath(filepath.Join(normDir, "crds"))
+			if _, ok := seenCRDDirectories[crdDir]; !ok {
+				seenCRDDirectories[crdDir] = struct{}{}
+				ownership.HelmCRDDirectories = append(ownership.HelmCRDDirectories, crdDir)
+			}
+		}
+		return
+	}
+	chartKey := normalizePath(directory)
+	chartTree, ok := chartTrees[chartKey]
+	if !ok {
+		chartTree = ownedHelmChartTree(ctx, directory, workspaceDir)
+		chartTrees[chartKey] = chartTree
+	}
+	for _, chartDirectory := range chartTree {
+		if _, ok := seenChartDirectories[chartDirectory]; !ok {
+			seenChartDirectories[chartDirectory] = struct{}{}
+			ownership.HelmChartDirectories = append(ownership.HelmChartDirectories, chartDirectory)
+		}
+		if !chart.IncludeCRDs {
+			continue
+		}
+		crdDirectory := normalizePath(filepath.Join(chartDirectory, "crds"))
+		if _, ok := seenCRDDirectories[crdDirectory]; ok {
+			continue
+		}
+		seenCRDDirectories[crdDirectory] = struct{}{}
+		ownership.HelmCRDDirectories = append(ownership.HelmCRDDirectories, crdDirectory)
+	}
 }
 
 func kustomizeChartDirectory(loaderRoot string, globals *types.HelmGlobals, chart types.HelmChart) string {
@@ -525,11 +707,47 @@ func appendUniquePath(path string, seen map[string]struct{}, paths *[]string) {
 
 type helmChartDirectoryLister func(string) ([]string, []error)
 
-func appendOwnedHelmChartTree(ctx context.Context, directory string, seen map[string]struct{}, directories *[]string) {
+// ownedHelmChartTree returns the referenced chart directory and the unpacked
+// dependencies Helm actually loads for it. Discovering charts below the parent
+// is not enough: an independent chart nested outside its loaded dependency graph
+// is not rendered by the Kustomize build and must remain available to standalone
+// rendering. A chart tree that escapes workspaceDir is not loaded during
+// ownership inspection; containment validation rejects it before the build.
+func ownedHelmChartTree(ctx context.Context, directory, workspaceDir string) []string {
+	var roots []string
+	if workspaceDir != "" {
+		roots = []string{workspaceDir}
+	}
+	var chartTree []string
+	appendOwnedHelmChartTree(ctx, directory, roots, map[string]struct{}{}, &chartTree)
+	if len(chartTree) <= 1 {
+		return chartTree
+	}
+	if workspaceDir != "" {
+		if err := walkTreeContained(workspaceDir, chartTree[0], "Helm chart", chartTree[0]); err != nil {
+			return chartTree[:1]
+		}
+	}
+	chart, err := NewHelmChart(chartTree[0])
+	if err != nil {
+		return chartTree[:1]
+	}
+	owned := make([]string, 0, len(chartTree))
+	owned = append(owned, chartTree[0])
+	for _, candidate := range chartTree[1:] {
+		if chart.ownsUnpackedDependency(candidate) {
+			owned = append(owned, candidate)
+		}
+	}
+	return owned
+}
+
+func appendOwnedHelmChartTree(ctx context.Context, directory string, chartRoots []string, seen map[string]struct{}, directories *[]string) {
 	// Unfiltered on purpose: an excluded chart leaves discovery, not the record of
-	// what the build owns.
+	// what the build owns. Chart roots make discovery skip opening a Chart.yaml
+	// that leads out of the workspace, before containment validation can reject it.
 	appendOwnedHelmChartTreeWithLister(ctx, directory, seen, directories, func(path string) ([]string, []error) {
-		return listHelmChartDirs(path, nil)
+		return listHelmChartDirs(path, nil, chartRoots...)
 	})
 }
 

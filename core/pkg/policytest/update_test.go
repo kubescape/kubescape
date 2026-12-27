@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -200,7 +201,7 @@ func TestCheckUpdateDestinationsAllowsIndependentCases(t *testing.T) {
 }
 
 func TestCheckUpdateDestinationsRejectsDanglingSharedBaseline(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedTempDir(t)
 	ruleACase := filepath.Join(root, "rule-a", "test", "alias")
 	ruleBCase := filepath.Join(root, "rule-b", "test", "flagged")
 	require.NoError(t, os.MkdirAll(ruleACase, 0o750))
@@ -221,7 +222,7 @@ func TestCheckUpdateDestinationsRejectsDanglingSharedBaseline(t *testing.T) {
 }
 
 func TestCheckUpdateDestinationsRejectsDanglingLinksToSameMissingBaseline(t *testing.T) {
-	root := t.TempDir()
+	root := resolvedTempDir(t)
 	ruleACase := filepath.Join(root, "rule-a", "test", "alias")
 	ruleBCase := filepath.Join(root, "rule-b", "test", "flagged")
 	require.NoError(t, os.MkdirAll(ruleACase, 0o750))
@@ -263,10 +264,100 @@ func TestCheckUpdateDestinationsResolvesDirectorySymlinkBeforeDotDot(t *testing.
 	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/alias$"))
 
 	updateErr := CheckUpdateDestinations(allRules, selected)
+	if runtime.GOOS == "windows" {
+		// Windows applies ".." before it follows jump, so the link leads to the
+		// suite directory and not to rule-b.
+		require.NoError(t, updateErr)
+		return
+	}
 	require.Error(t, updateErr)
 	assert.Contains(t, updateErr.Error(), "rule-a/alias")
 	assert.Contains(t, updateErr.Error(), "rule-b/flagged")
 	assert.Contains(t, updateErr.Error(), filepath.Join(ruleBCase, expectedFileName))
+}
+
+// resolvedTempDir returns a temporary directory in the spelling that error
+// messages use. On Windows, t.TempDir can contain a short name like RUNNER~1.
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	return dir
+}
+
+// Systems disagree on ".." behind a directory symlink, so the test writes
+// through each link and checks that the resolved destination is that file.
+func TestExpectedDestinationIsTheFileThatIsWritten(t *testing.T) {
+	up := ".." + string(filepath.Separator)
+	jumpUp := "jump" + string(filepath.Separator) + up
+	for _, tt := range []struct {
+		name, link, target string
+		absolute           bool
+		withoutVolume      bool
+	}{
+		{name: "relative file link", link: filepath.Join("case", expectedFileName), target: up + jumpUp + expectedFileName},
+		{name: "relative file link to a subdirectory", link: filepath.Join("case", expectedFileName), target: up + jumpUp + "data" + string(filepath.Separator) + expectedFileName},
+		{name: "absolute file link", link: filepath.Join("case", expectedFileName), target: jumpUp + expectedFileName, absolute: true},
+		{name: "relative directory link", link: "linked", target: jumpUp + "data"},
+		{name: "file link without a volume", link: filepath.Join("case", expectedFileName), target: "data" + string(filepath.Separator) + expectedFileName, absolute: true, withoutVolume: true},
+		{name: "file link without a volume, through a link", link: filepath.Join("case", expectedFileName), target: jumpUp + expectedFileName, absolute: true, withoutVolume: true},
+		{name: "directory link without a volume", link: "linked", target: "data", absolute: true, withoutVolume: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			for _, dir := range []string{"case", "data", filepath.Join("other", "sub"), filepath.Join("other", "data")} {
+				require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0o750))
+			}
+			symlinkOrSkip(t, filepath.Join(root, "other", "sub"), filepath.Join(root, "jump"))
+			target := tt.target
+			if tt.absolute {
+				target = root + string(filepath.Separator) + target
+			}
+			if tt.withoutVolume {
+				// On Windows this is a path like \dir\file, on the drive of the link.
+				target = strings.TrimPrefix(target, filepath.VolumeName(target))
+			}
+			symlinkOrSkip(t, target, filepath.Join(root, tt.link))
+			c := Case{Name: "case", Dir: filepath.Join(root, tt.link)}
+			if filepath.Base(tt.link) == expectedFileName {
+				c.Dir = filepath.Dir(c.Dir)
+			}
+
+			destination, err := expectedDestination(c)
+			require.NoError(t, err)
+			require.NoFileExists(t, destination)
+
+			_, err = WriteExpected(c, nil)
+			require.NoError(t, err)
+			assert.FileExists(t, destination)
+		})
+	}
+}
+
+func TestCheckUpdateDestinationsFollowsRelativeLinkLikeTheSystem(t *testing.T) {
+	root := t.TempDir()
+	ruleACase := filepath.Join(root, "rule-a", "test", "alias")
+	ruleBCase := filepath.Join(root, "rule-b", "test", "flagged")
+	copyOfB := filepath.Join(root, "copy", "rule-b", "test", "flagged")
+	for _, dir := range []string{ruleACase, ruleBCase, copyOfB, filepath.Join(root, "copy", "sub")} {
+		require.NoError(t, os.MkdirAll(dir, 0o750))
+	}
+	symlinkOrSkip(t, filepath.Join(root, "copy", "sub"), filepath.Join(root, "jump"))
+	up := ".." + string(filepath.Separator)
+	target := up + up + up + "jump" + string(filepath.Separator) + up + filepath.Join("rule-b", "test", "flagged", expectedFileName)
+	symlinkOrSkip(t, target, filepath.Join(ruleACase, expectedFileName))
+
+	allRules := []RuleUnderTest{
+		{Name: "rule-a", Cases: []Case{{Name: "alias", Dir: ruleACase}}},
+		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: ruleBCase}}},
+		{Name: "copy", Cases: []Case{{Name: "flagged", Dir: copyOfB}}},
+	}
+	sharedWith := "copy/flagged"
+	if runtime.GOOS == "windows" {
+		sharedWith = "rule-b/flagged"
+	}
+	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/alias$"))
+	require.ErrorContains(t, CheckUpdateDestinations(allRules, selected), "is shared with "+sharedWith+";")
 }
 
 func TestCheckUpdateDestinationsIgnoresUnselectedLinkThroughMissingComponent(t *testing.T) {
@@ -283,7 +374,14 @@ func TestCheckUpdateDestinationsIgnoresUnselectedLinkThroughMissingComponent(t *
 		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: unselectedCase}}},
 	}
 	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/flagged$"))
-	assert.NoError(t, CheckUpdateDestinations(allRules, selected))
+	updateErr := CheckUpdateDestinations(allRules, selected)
+	if runtime.GOOS == "windows" {
+		// Windows applies ".." to the text of the path, so the link works and
+		// leads to the baseline of the selected case.
+		require.ErrorContains(t, updateErr, "is shared with rule-b/flagged")
+		return
+	}
+	assert.NoError(t, updateErr)
 }
 
 func TestCheckUpdateDestinationsIgnoresUnselectedLinkThroughRegularFile(t *testing.T) {
@@ -301,7 +399,14 @@ func TestCheckUpdateDestinationsIgnoresUnselectedLinkThroughRegularFile(t *testi
 		{Name: "rule-b", Cases: []Case{{Name: "flagged", Dir: unselectedCase}}},
 	}
 	selected := FilterCases(allRules, regexp.MustCompile("^rule-a/flagged$"))
-	assert.NoError(t, CheckUpdateDestinations(allRules, selected))
+	updateErr := CheckUpdateDestinations(allRules, selected)
+	if runtime.GOOS == "windows" {
+		// Windows applies ".." to the text of the path, so the link works and
+		// leads to the baseline of the selected case.
+		require.ErrorContains(t, updateErr, "is shared with rule-b/flagged")
+		return
+	}
+	assert.NoError(t, updateErr)
 }
 
 func TestCheckUpdateDestinationsCanonicalizesWindowsParentCase(t *testing.T) {
