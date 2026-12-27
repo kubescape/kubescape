@@ -15,6 +15,11 @@ Example:
 
 When no vulnerability has VEX data, the two VEX columns are omitted.
 
+In JUnit reports, a vulnerability with the status `not_affected` or `fixed` is a
+skipped test case with the status and justification as its message. Any other
+status stays a failure. This does not change the exit code set by
+`--severity-threshold`.
+
 ## Which statements apply
 
 [Enable verification](image-scanning.md#verify-image-vex-attestations) with
