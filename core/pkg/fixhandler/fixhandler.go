@@ -2367,7 +2367,13 @@ func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []Re
 	}
 	bom, content := cutUTF8BOM(content)
 	patched, expressions, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
-	if errors.Is(err, errUnreadableYAML) || (err == nil && !json.Valid([]byte(patched))) {
+	unreadable := errors.Is(err, errUnreadableYAML)
+	if unreadable {
+		// The evaluator pads a list up to an index that is not there, so the
+		// editor's refusals are asked for first, on a copy it can read.
+		err = checkJSONFixes(ctx, content, fixes)
+	}
+	if (unreadable && err == nil) || (err == nil && !json.Valid([]byte(patched))) {
 		// The JSON evaluator does not watch the context.
 		if err = ctx.Err(); err == nil {
 			patched, err = applyFixToJSONContent(ctx, content, strings.Join(expressions, " | "), fixes)
@@ -2377,6 +2383,26 @@ func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []Re
 		return "", expressions, err
 	}
 	return bom + patched, expressions, nil
+}
+
+// checkJSONFixes reports whether the in-place editor refuses fixes on the
+// manifest content describes. It edits a copy written without the escapes YAML
+// rejects, and discards the result.
+func checkJSONFixes(ctx context.Context, content string, fixes []ResourceFixInfo) error {
+	decoder := json.NewDecoder(strings.NewReader(content))
+	decoder.UseNumber()
+	var manifest any
+	if err := decoder.Decode(&manifest); err != nil {
+		return fmt.Errorf("cannot decode file as JSON: %w", err)
+	}
+	var readable strings.Builder
+	encoder := json.NewEncoder(&readable)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(manifest); err != nil {
+		return fmt.Errorf("cannot encode file as JSON: %w", err)
+	}
+	_, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, readable.String(), fixes)
+	return err
 }
 
 // plannedFix is one planned YAML edit's location and the value it writes

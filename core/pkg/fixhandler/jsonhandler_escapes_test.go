@@ -60,10 +60,17 @@ func TestApplyFixesInPlaceStopsOnACanceledContext(t *testing.T) {
 // An edit the editor refuses stays refused: only a manifest it cannot read is
 // left to the fallback.
 func TestApplyFixesInPlaceKeepsTheEditorsRefusal(t *testing.T) {
+	// An older report can name a container that has since been removed.
 	expression := `select(di==0) | .spec.containers[3].image |= "nginx:1.25"`
+	for name, content := range map[string]string{
+		"readable":   podWithALargeInteger,
+		"unreadable": strings.Replace(podWithALargeInteger, `"name": "first"`, `"name": "first", "annotations": {"note": "a\/b"}`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			fixed, _, err := ApplyFixesInPlace(context.Background(), "/tmp/pod.json", content, bomFix(expression))
 
-	fixed, _, err := ApplyFixesInPlace(context.Background(), "/tmp/pod.json", podWithALargeInteger, bomFix(expression))
-
-	assert.Error(t, err)
-	assert.Empty(t, fixed)
+			assert.ErrorContains(t, err, "sequence index 3 out of range")
+			assert.Empty(t, fixed)
+		})
+	}
 }
