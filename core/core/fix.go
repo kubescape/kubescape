@@ -141,6 +141,11 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 			}
 		}
 		if len(helmGuidance) > 0 {
+			if fixInfo.KustomizeDir != "" && !fixInfo.DryRun {
+				if entries, err := os.ReadDir(fixInfo.KustomizeDir); err == nil && len(entries) > 0 {
+					logger.L().Warning(fmt.Sprintf("nothing was written to %s; the files already there are not from this run", fixInfo.KustomizeDir))
+				}
+			}
 			logger.L().Info(onlyManualHelmFixes)
 		} else {
 			logger.L().Info(noResourcesToFix)

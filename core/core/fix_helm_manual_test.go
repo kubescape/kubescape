@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -106,10 +107,22 @@ func TestFix_HelmMixedFixPathsExportOnlyKnownValues(t *testing.T) {
 
 	reportPath := writeReportFile(t, dir, report)
 	valuesFile := filepath.Join(t.TempDir(), "values-fix.yaml")
+	kustomizeDir := filepath.Join(t.TempDir(), "kustomize")
 	readLog := captureLoggerOutput(t)
 
 	ks := &Kubescape{Ctx: context.Background()}
-	require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, SkipUserValues: true, NoConfirm: true, HelmValuesFile: valuesFile}))
+	require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, SkipUserValues: true, NoConfirm: true, HelmValuesFile: valuesFile, KustomizeDir: kustomizeDir}))
+
+	files, err := os.ReadDir(kustomizeDir)
+	require.NoError(t, err)
+	var kustomized strings.Builder
+	for _, f := range files {
+		data, err := os.ReadFile(filepath.Join(kustomizeDir, f.Name()))
+		require.NoError(t, err)
+		kustomized.Write(data)
+	}
+	assert.Contains(t, kustomized.String(), "NodePort")
+	assert.NotContains(t, kustomized.String(), "YOUR_EXTERNAL_NAME")
 
 	written, err := os.ReadFile(valuesFile)
 	require.NoError(t, err)
@@ -120,4 +133,18 @@ func TestFix_HelmMixedFixPathsExportOnlyKnownValues(t *testing.T) {
 	assert.Contains(t, logs, "spec.type = NodePort")
 	assert.Contains(t, logs, "spec.externalName = YOUR_EXTERNAL_NAME")
 	assert.Contains(t, logs, "Chart: other-chart")
+}
+
+func TestFix_HelmManualOnlyWarnsAboutEarlierKustomizeFiles(t *testing.T) {
+	dir := t.TempDir()
+	report := buildHelmReportWithFixPaths(t, dir, armotypes.FixPath{Path: "spec.externalName", Value: "YOUR_EXTERNAL_NAME"})
+	reportPath := writeReportFile(t, dir, report)
+	kustomizeDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(kustomizeDir, "kustomization.yaml"), []byte("resources: []\n"), 0600))
+	readLog := captureLoggerOutput(t)
+
+	ks := &Kubescape{Ctx: context.Background()}
+	require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, SkipUserValues: true, NoConfirm: true, KustomizeDir: kustomizeDir}))
+
+	assert.Contains(t, readLog(), "nothing was written to "+kustomizeDir+"; the files already there are not from this run")
 }
