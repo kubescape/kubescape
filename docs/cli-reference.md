@@ -47,6 +47,32 @@ reported resource (`resources[].source.relativePath` in JSON v2) and any
 skipped modules. Switching from a directory to a file can remove a workload
 from the report while its finding remains unresolved.
 
+#### Sensitive Terraform variables
+
+Controls see the real value of a variable declared `sensitive = true`, but scan
+results do not carry it. Every field whose value comes from such a variable is
+overwritten, also when the value passes through locals, expressions, `for_each`,
+`dynamic` blocks or the inputs of a local module. Text becomes `XXXXXX`; a
+number, a boolean or a value under `resources` becomes `null`. As in Terraform,
+`nonsensitive()` declares that a value may be shown, and a value computed from a
+sensitive one, such as its hash, is sensitive too.
+
+What this does not cover:
+
+- The `apiVersion`, `kind`, name and namespace of a resource and the names of its
+  containers and environment variables, which the results use to say what a
+  finding is about, and the keys of maps.
+- The names of the scanned images in the results of `--scan-images`.
+- What a finding says by itself. A failed control for privileged containers tells
+  that `privileged` is `true`.
+- Evidence shown with `--show-secrets`.
+- Warnings in the scan log, which can quote a value if an expression fails.
+
+A manifest decoded from text that contains a sensitive value, for example with
+`yamldecode()`, is sensitive as a whole. In a `List`, a field that is sensitive in
+one item is overwritten in all of them. A resource that uses the `sensitive()`
+function is not scanned, and is listed among the skipped manifests.
+
 ### Flags
 
 | Flag | Description | Default |

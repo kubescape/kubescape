@@ -209,6 +209,7 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	if processErr != nil {
 		logger.L().Ctx(ctx).Warning(fmt.Sprintf("failed to fully process %s rules (partial results will be returned)", req.label), helpers.Error(processErr))
 	}
+	opaprocessor.RedactTerraformValues(scanData)
 
 	return scanData, processErr, nil
 }
