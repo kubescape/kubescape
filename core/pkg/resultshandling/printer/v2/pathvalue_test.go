@@ -618,8 +618,9 @@ func TestAssistedRemediationPathsWithCurrentValuesRedacts(t *testing.T) {
 	t.Run("credential in a command-line argument", func(t *testing.T) {
 		ctrl := makeControlWithPaths(nil, []string{"spec.containers[0].args[0]"})
 		got := AssistedRemediationPathsWithCurrentValues(ctrl, pod)
+		require.NotEmpty(t, got)
 		assert.Equal(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, pod, false), got)
-		assert.NotContains(t, strings.Join(got, "\n"), "super-secret-cli-pass")
+		assert.Equal(t, []string{"spec.containers[0].args[0] (current: --password=" + redactedValue + ")"}, got)
 	})
 
 	t.Run("fix value on a Secret's data", func(t *testing.T) {
@@ -632,7 +633,9 @@ func TestAssistedRemediationPathsWithCurrentValuesRedacts(t *testing.T) {
 			}},
 		}
 		got := AssistedRemediationPathsWithCurrentValues(ctrl, secret)
+		require.NotEmpty(t, got)
 		assert.Equal(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, secret, false), got)
+		assert.Contains(t, got, "data.password="+redactedValue)
 		joined := strings.Join(got, "\n")
 		assert.NotContains(t, joined, "new-plaintext-password")
 		assert.NotContains(t, joined, "test-secret-data-value")
@@ -644,6 +647,65 @@ func TestAssistedRemediationPathsWithCurrentValuesRedacts(t *testing.T) {
 		assert.NotPanics(t, func() {
 			assert.Equal(t, []string{"spec.hostPID"}, AssistedRemediationPathsWithCurrentValues(ctrl, nil))
 		})
+	})
+
+	t.Run("nil resource hides every fix value", func(t *testing.T) {
+		// Without the resource its kind is unknown, so data.password cannot be
+		// told apart from a Secret's data.
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Paths: []armotypes.PosturePaths{
+					{FixPath: armotypes.FixPath{Path: "data.password", Value: "new-plaintext-password"}},
+					{FixPath: armotypes.FixPath{Path: "spec.hostPID", Value: "false"}},
+					{ReviewPath: "spec.hostNetwork"},
+				},
+			}},
+		}
+		assert.Equal(t, []string{
+			"data.password=" + redactedValue,
+			"spec.hostPID=" + redactedValue,
+			"spec.hostNetwork",
+		}, AssistedRemediationPathsWithCurrentValues(ctrl, nil))
+		assert.Contains(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, nil, true),
+			"data.password=new-plaintext-password", "--show-secrets still shows the value")
+	})
+
+	t.Run("credential in a command-line fix value", func(t *testing.T) {
+		withArgs := &mockResource{kind: "Pod", name: "app", obj: map[string]any{
+			"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "app"},
+			"spec": map[string]any{"containers": []any{map[string]any{
+				"name": "app", "args": []any{"--password", "old-value", "--verbose"},
+			}}},
+		}}
+		fix := func(path, value string) *resourcesresults.ResourceAssociatedControl {
+			return &resourcesresults.ResourceAssociatedControl{
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+					Paths: []armotypes.PosturePaths{{FixPath: armotypes.FixPath{Path: path, Value: value}}},
+				}},
+			}
+		}
+		cases := []struct {
+			name, path, value, want string
+		}{
+			{"flag and value in one element", "spec.containers[0].args[2]", "--password=new-secret-value",
+				"spec.containers[0].args[2]=--password=" + redactedValue},
+			{"value after a bare credential flag", "spec.containers[0].args[1]", "new-secret-value",
+				"spec.containers[0].args[1]=" + redactedValue},
+			{"value appended after the list", "spec.containers[0].args[3]", "--token=new-secret-value",
+				"spec.containers[0].args[3]=--token=" + redactedValue},
+			{"list not in the resource", "spec.initContainers[0].args[0]", "--api-key=new-secret-value",
+				"spec.initContainers[0].args[0]=--api-key=" + redactedValue},
+			{"ordinary argument is kept", "spec.containers[0].args[2]", "--log-level=debug",
+				"spec.containers[0].args[2]=--log-level=debug"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := AssistedRemediationPathsWithCurrentValues(fix(tc.path, tc.value), withArgs)
+				assert.Equal(t, []string{tc.want}, got)
+				shown := AssistedRemediationPathsWithCurrentValuesFiltered(fix(tc.path, tc.value), withArgs, true)
+				assert.Equal(t, []string{tc.path + "=" + tc.value}, shown, "--show-secrets still shows the value")
+			})
+		}
 	})
 }
 
