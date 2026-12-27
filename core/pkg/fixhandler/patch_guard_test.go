@@ -141,31 +141,35 @@ spec:
 	})
 }
 
-// A map the chart writes as empty has to stay in what the guards are built from,
-// or they test the render for a field that it has.
+// A map the chart writes as empty or null has to build, unchanged, both from
+// base.yaml and from the render the post-renderer gets.
 func TestEmitKustomizePatch_EmptyAnnotationsStillBuild(t *testing.T) {
-	dir := t.TempDir()
-	res := makeResource("Deployment", "my-app")
-	res.GetObject()["metadata"].(map[string]interface{})["annotations"] = map[string]interface{}{}
-	render, err := yaml.Marshal(res.GetObject())
-	require.NoError(t, err)
-	require.Contains(t, string(render), "annotations: {}")
+	for written, annotations := range map[string]interface{}{"annotations: {}": map[string]interface{}{}, "annotations: null": nil} {
+		t.Run(written, func(t *testing.T) {
+			dir := t.TempDir()
+			res := makeResource("Deployment", "my-app")
+			res.GetObject()["metadata"].(map[string]interface{})["annotations"] = annotations
+			render, err := yaml.Marshal(res.GetObject())
+			require.NoError(t, err)
+			require.Contains(t, string(render), written)
 
-	_, err = EmitKustomizePatch([]HelmFixSuggestion{{
-		Resource:           res,
-		ChartName:          "my-chart",
-		FidelityProvenance: true,
-		FixPaths:           []armotypes.FixPath{{Path: "metadata.annotations.owner", Value: "team"}},
-	}}, dir)
-	require.NoError(t, err)
+			_, err = EmitKustomizePatch([]HelmFixSuggestion{{
+				Resource:           res,
+				ChartName:          "my-chart",
+				FidelityProvenance: true,
+				FixPaths:           []armotypes.FixPath{{Path: "metadata.annotations.owner", Value: "team"}},
+			}}, dir)
+			require.NoError(t, err)
 
-	for _, base := range []string{"base.yaml", "raw render"} {
-		t.Run(base, func(t *testing.T) {
-			if base == "raw render" {
-				require.NoError(t, os.WriteFile(filepath.Join(dir, "base.yaml"), render, 0o600))
+			for _, base := range []string{"base.yaml", "raw render"} {
+				t.Run(base, func(t *testing.T) {
+					if base == "raw render" {
+						require.NoError(t, os.WriteFile(filepath.Join(dir, "base.yaml"), render, 0o600))
+					}
+					_, err := krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(filesys.MakeFsOnDisk(), dir)
+					assert.NoError(t, err)
+				})
 			}
-			_, err := krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(filesys.MakeFsOnDisk(), dir)
-			assert.NoError(t, err)
 		})
 	}
 }

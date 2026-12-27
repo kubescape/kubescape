@@ -46,7 +46,7 @@ func keepInternalAnnotations(original map[string]interface{}, ops []kustomizePat
 	if !ok {
 		return original, ops
 	}
-	if _, ok := metadata["annotations"]; ok {
+	if metadata["annotations"] != nil {
 		return original, ops
 	}
 
