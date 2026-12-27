@@ -20,8 +20,9 @@ func CreateKsObjectConnection(namespace string, maxElapsedTime time.Duration, ku
 		return nil, err
 	}
 
-	// disable rate limiting
-	cfg.QPS = 0
+	// Disable client-side rate limiting. Zero would select client-go's default
+	// of 5 requests per second.
+	cfg.QPS = -1
 	cfg.RateLimiter = nil
 	// force GRPC
 	cfg.AcceptContentTypes = "application/vnd.kubernetes.protobuf"
