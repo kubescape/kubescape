@@ -135,4 +135,22 @@ func TestSavedSARIFReport(t *testing.T) {
 	} {
 		assert.False(t, isJSONReport([]byte(data)), name)
 	}
+	for _, tc := range []struct{ old, replacement string }{
+		{`"tool":`, `"columnKind":"unicodeCodePoints","tool":`},
+		{`"runs":`, `"runs":[],"Runs":`},
+		{`"runs":`, `"runs":[],"runs":`},
+		{`"tool":`, `"Tool":`},
+		{`"driver":`, `"Driver":`},
+		{`"name":`, `"name":"other","name":`},
+		{`"informationUri":`, `"informationURI":`},
+		{`}},"results"`, `}},"tool":null,"results"`},
+		{`}},"results"`, `},"driver":null},"results"`},
+		{`"id":`, `"id":"other","id":`},
+		{`"ruleId":`, `"ruleId":"other","ruleId":`},
+		{`"ruleId":`, `"RuleId":"other","ruleId":`},
+	} {
+		data := strings.Replace(report, tc.old, tc.replacement, 1)
+		require.NotEqual(t, report, data)
+		assert.False(t, isJSONReport([]byte(data)), tc.replacement)
+	}
 }
