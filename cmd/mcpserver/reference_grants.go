@@ -71,5 +71,4 @@ func exposureUnclearNote(why exposure.Uncertainty, grantsUnavailable string) str
 		causes = append(causes, "a Gateway API HTTPRoute/GRPCRoute references this Service, but its hostname or its listener's is not valid as written (for example an unrendered placeholder), so it may expose the Service once filled in")
 	}
 	return strings.Join(causes, ". Also, ") + ". An empty paths here is not a confirmed all-clear"
-
 }
