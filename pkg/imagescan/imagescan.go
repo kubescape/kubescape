@@ -62,6 +62,7 @@ import (
 	containerregistryV1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/hashicorp/go-cleanhttp"
 	"github.com/hashicorp/go-getter"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -1659,7 +1660,9 @@ func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, 
 }
 
 func buildDBHTTPClientWithPEM(caCertPath string, pemBytes []byte, timeout time.Duration) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// As in Grype, this does not depend on http.DefaultTransport, which a Go
+	// caller can replace with a RoundTripper of another type.
+	transport := cleanhttp.DefaultTransport()
 	if caCertPath != "" {
 		rootCAs := x509.NewCertPool()
 		rootCAs.AppendCertsFromPEM(pemBytes)

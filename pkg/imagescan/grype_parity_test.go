@@ -90,6 +90,23 @@ func TestLoadVulnerabilityDB_SendsTheUserAgentForListingAndArchive(t *testing.T)
 	}
 }
 
+type wrappedTransport struct{ http.RoundTripper }
+
+// A Go caller can wrap http.DefaultTransport, for example to trace requests.
+func TestNewVulnerabilityDB_CustomCAWithAWrappedDefaultTransport(t *testing.T) {
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = wrappedTransport{original}
+	sourceCfg, description := cachedVulnerabilityDB(t)
+	mirror := newDBMirror(t, distribution.LatestDocument{Archive: distribution.Archive{Description: description, Path: "db.tar.gz"}}, vulnerabilityDBArchive(t, sourceCfg))
+
+	provider, status, err := NewVulnerabilityDB(mirror.distCfg, installation.Config{DBRootDir: t.TempDir()}, true)
+
+	require.NoError(t, err)
+	require.NoError(t, provider.Close())
+	assert.NoError(t, status.Error)
+}
+
 // Only the schema model decides whether this version can read a database.
 func TestLoadVulnerabilityDB_NewerDatabaseIsOnlyUsedWithTheSameSchemaModel(t *testing.T) {
 	tests := map[string]struct {
