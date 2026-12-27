@@ -615,6 +615,21 @@ func extractCVEs(matches match.Matches, image string, vexStatuses map[string]cau
 	return CVEs
 }
 
+func normalizeVEXStatus(status string) string {
+	return strings.ToLower(strings.TrimSpace(status))
+}
+
+// isVEXSuppressed reports whether a VEX status says the image is not exposed
+// to the vulnerability, so the finding must not be reported as a failure.
+func isVEXSuppressed(status string) bool {
+	switch normalizeVEXStatus(status) {
+	case "not_affected", "fixed":
+		return true
+	default:
+		return false
+	}
+}
+
 // highestEPSS returns the highest of a match's EPSS scores, or nil when it has
 // none. Grype attaches one score per CVE the vulnerability maps to, so a
 // non-CVE ID such as a GHSA can carry several.
