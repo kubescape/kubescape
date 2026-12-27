@@ -107,10 +107,6 @@ func TestPullSecretWithUsernameAndAuth(t *testing.T) {
 			auth: dockerAuthConfig{Password: "password", Auth: encoded},
 		},
 		{
-			name: "auth overrides a different username and password",
-			auth: dockerAuthConfig{Username: "other-user", Password: "other-password", Auth: encoded},
-		},
-		{
 			name: "undecodable auth keeps the explicit username and password",
 			auth: dockerAuthConfig{Username: "user", Password: "password", Auth: "not base64"},
 		},

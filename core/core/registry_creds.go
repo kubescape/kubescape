@@ -162,9 +162,11 @@ func resolveRegistryCredentials(ctx context.Context, secrets *pullSecretCache, w
 // registryCredential is a usable credential for an image, with the normalized
 // key (host and path) that matched it and the position of its pull secret in
 // the imagePullSecrets it came from. Both decide the order the kubelet tries it in.
+// The kubelet never tries a fallback, so it comes after every other credential.
 type registryCredential struct {
 	key         string
 	secret      int
+	fallback    bool
 	credentials imagescan.RegistryCredentials
 }
 
@@ -172,13 +174,20 @@ type registryCredential struct {
 // tries them (BasicDockerKeyring in Kubernetes' pkg/credentialprovider): keys
 // in reverse lexical order, so a key scoped to a repository path comes before
 // the bare host and a literal host before a wildcard one, and credentials for
-// the same key in pull secret order. Credentials that are otherwise equal are
+// the same key in pull secret order. Fallbacks, which the kubelet does not try,
+// follow in the same order. Credentials that are otherwise equal are
 // compared field by field, so the result does not depend on the order the
 // workloads were visited in. Repeated credentials are kept only at their first
 // position.
 func orderRegistryCredentials(resolved []registryCredential) []imagescan.RegistryCredentials {
 	sorted := slices.Clone(resolved)
 	slices.SortFunc(sorted, func(a, b registryCredential) int {
+		if a.fallback != b.fallback {
+			if a.fallback {
+				return 1
+			}
+			return -1
+		}
 		if c := strings.Compare(b.key, a.key); c != 0 {
 			return c
 		}
@@ -288,7 +297,8 @@ func splitRegistryHost(hostport string) (labels []string, port string) {
 // kubelet, it orders the matching keys in reverse lexical order, so a key
 // scoped to a repository path comes before the bare registry host and a
 // literal host before a wildcard one. The order is deterministic even when
-// several keys match.
+// several keys match. An explicit username and password that auth overrides
+// follow it as a fallback.
 func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository string) []registryCredential {
 	keys := make([]registryKey, 0, len(auths))
 	for raw := range auths {
@@ -306,6 +316,7 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 	var matches []registryCredential
 	for _, key := range keys {
 		auth := auths[key.raw]
+		var overridden *imagescan.RegistryCredentials
 		creds := imagescan.RegistryCredentials{
 			// The scanner matches credentials to the registry an image is
 			// pulled from, so a wildcard key must not become the authority.
@@ -322,6 +333,12 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 			username, password, found := strings.Cut(string(decoded), ":")
 			if err == nil && found {
 				if strings.TrimSpace(username) != "" && strings.TrimSpace(password) != "" {
+					// The scanner ignores blank fields, so only a complete
+					// explicit pair is worth a retry.
+					if strings.TrimSpace(auth.Username) != "" && strings.TrimSpace(auth.Password) != "" {
+						explicit := creds
+						overridden = &explicit
+					}
 					creds.Username = username
 					creds.Password = password
 				}
@@ -333,6 +350,9 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 		}
 		if creds.Token != "" || (creds.Username != "" && creds.Password != "") {
 			matches = append(matches, registryCredential{key: key.host + key.path, credentials: creds})
+		}
+		if overridden != nil {
+			matches = append(matches, registryCredential{key: key.host + key.path, fallback: true, credentials: *overridden})
 		}
 	}
 	return matches
