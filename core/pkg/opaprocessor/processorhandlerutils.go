@@ -431,11 +431,19 @@ func getAnnotation(obj workloadinterface.IMetadata, key string) (string, bool, b
 }
 
 func inspectAnnotation(object map[string]any, key string, path []string) (string, bool, bool) {
-	val, ok := workloadinterface.InspectMap(object, append(path, key)...)
-	if !ok {
+	node := object
+	for _, segment := range path {
+		next, ok := node[segment].(map[string]any)
+		if !ok {
+			return "", false, false
+		}
+		node = next
+	}
+	raw, present := node[key]
+	if !present {
 		return "", false, false
 	}
-	value, ok := val.(string)
+	value, ok := raw.(string)
 	if !ok {
 		// The key is present even though its value is invalid; report it as
 		// found so a malformed top-level annotation still takes precedence.

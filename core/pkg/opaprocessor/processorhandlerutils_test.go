@@ -1670,6 +1670,94 @@ func TestInlineExceptionFromResource_NonStringExpiryInvalidatesException(t *test
 	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
 }
 
+func TestInlineExceptionFromResource_NullAnnotations(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "top-level skip-controls null overrides template controls",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {
+					"name": "web",
+					"namespace": "prod",
+					"annotations": {"kubescape.io/skip-controls": null}
+				},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {"kubescape.io/skip-controls": "C-0016"}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "top-level skip-expiry null invalidates template controls",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {
+					"name": "web",
+					"namespace": "prod",
+					"annotations": {"kubescape.io/skip-expiry": null}
+				},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {
+								"kubescape.io/skip-controls": "C-0016",
+								"kubescape.io/skip-expiry": "2099-12-31T23:59:59Z"
+							}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "template skip-controls null creates no exception",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {"kubescape.io/skip-controls": null}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "template skip-expiry null invalidates template controls",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {
+								"kubescape.io/skip-controls": "C-0016",
+								"kubescape.io/skip-expiry": null
+							}
+						}
+					}
+				}
+			}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Empty(t, inlineExceptionFromResource(makeTestWorkload(t, tt.raw), "test-cluster"))
+		})
+	}
+}
+
 func TestInlineExceptionFromResource_EmptyExpiryIsNoExpiry(t *testing.T) {
 	workload := makeTestWorkload(t, `{
 		"apiVersion": "v1",
