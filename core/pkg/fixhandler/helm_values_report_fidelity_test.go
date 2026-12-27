@@ -245,3 +245,42 @@ func TestWriteHelmValuesFile_LftpReportCompatibility(t *testing.T) {
 		})
 	}
 }
+
+// Masking a password must not hide where the command writes its output.
+func TestWriteHelmValuesFile_RedirectionAfterAPassword(t *testing.T) {
+	useScanReportRedactor(t)
+	for _, tt := range []struct {
+		name, scanned, rendered string
+		changed                 bool
+	}{
+		{"same descriptor", "mysql -pfake>&1 app", "mysql -pfake>&1 app", false},
+		{"another descriptor", "mysql -pfake>&1 app", "mysql -pfake>&2 app", true},
+		{"another file", "mysql -pfake>a app", "mysql -pfake>b app", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// The report holds what the scan writes for the scanned chart.
+			resource := reportResource(t, `[{"name":"app","image":"nginx","command":["sh","-c"],"args":["`+tt.scanned+`"],"resources":{},"securityContext":{"privileged":true}}]`)
+			reported, err := asReportedResource(resource.Object.(map[string]interface{}))
+			require.NoError(t, err)
+			data, err := json.Marshal(reported)
+			require.NoError(t, err)
+			require.NotContains(t, string(data), "fake")
+			resource.Object = reported
+
+			chartDir := writeFidelityChart(t, `      - name: app
+        image: nginx
+        command: ["sh", "-c"]
+        args: ["`+tt.rendered+`"]
+`)
+			out := filepath.Join(t.TempDir(), "values.yaml")
+			err = WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chartDir, resource)}, out, false)
+			if tt.changed {
+				require.ErrorContains(t, err, "containers[0].args[0]")
+				assert.NoFileExists(t, out)
+				return
+			}
+			require.NoError(t, err)
+			assert.FileExists(t, out)
+		})
+	}
+}

@@ -1871,12 +1871,16 @@ func redactShellWords(script string, state argState) []lftpEdit {
 	// In a heredoc body a ) is text, so none is split off there.
 	bodies := heredocBodies(script)
 	redirectTarget, hereTarget := false, false
-	for _, span := range shellWordsIn(script, state.lftpScript) {
+	// maskedWord is set while the words joined to a masked one are read.
+	maskedWord := false
+	for _, piece := range shellPieces(script, bodies, state.lftpScript) {
+		span := piece.span
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
 			redirectTarget, hereTarget = false, false
 		}
+		maskedWord = maskedWord && span[0] == last
 		source := script[span[0]:span[1]]
 		// The ( and ) of a group are shell syntax, not part of the word, so
 		// they are read from the source word, where quotes still show.
@@ -1906,21 +1910,12 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		// client tracking goes on as if they were not there. In a heredoc body
 		// they are text. The text of a here-string can be a secret, so it is still
 		// masked like an argument.
-		redirection, here := redirectTarget, hereTarget
-		redirectTarget, hereTarget = false, false
-		if !inSpans(bodies, span[0]) {
-			at, open, text := attachedRedirection(source)
-			redirectTarget, hereTarget = open && !text, open && text
-			switch {
-			case redirection, here:
-			case redirectionPattern.MatchString(source):
-				redirection = true
-			case hereTextPattern.MatchString(source):
-				here = true
-			case at >= 0:
-				// The shell reads -u>log as -u and >log.
-				original = shellUnquote(source[:at])
-			}
+		redirection := redirectTarget || piece.kind == redirectFile
+		here := hereTarget || piece.kind == redirectText
+		redirectTarget, hereTarget = piece.next == redirectFile, piece.next == redirectText
+		if piece.arg < len(source) {
+			// The shell reads -u<<EOF as -u and <<EOF.
+			original = shellUnquote(source[:piece.arg])
 		}
 		state.groupOpeners = opens
 		redacted := raw
@@ -1928,6 +1923,9 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		switch {
 		case redirection:
 			masked = redactArgAt(word, state.depth)
+		case here && maskedWord:
+			// Joined to a password, as in -pX>log<<<text, so it is masked with it.
+			masked = redactedValue
 		case isReferenceValue(state.pendingRef, word):
 			// A file name may look like NAME=value, so only URL passwords go.
 			masked = redactURLPasswords(word)
@@ -1987,6 +1985,7 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		// Leave the group terminator and any redirection outside the edit.
 		if source != redacted {
 			edits = append(edits, lftpEdit{span[0], span[1] - len(closing), redacted})
+			maskedWord = true
 		}
 		last = span[1]
 		// The group's command has ended, so nothing is pending after it.
@@ -1997,25 +1996,63 @@ func redactShellWords(script string, state argState) []lftpEdit {
 	return edits
 }
 
-// redirectionPattern matches a word that starts with a redirection, as in
-// 2>/dev/null, 2>&1, {fd}>log or &>log. The group is empty when nothing follows
-// the operator. Heredocs, here-strings and process substitutions, as in
-// <(cmd), are not matched, as their text can hold a secret.
-var redirectionPattern = regexp.MustCompile(`^(?:(?:[0-9]*|\{\w+\})(?:>>|>&|>\||<>|<&|>|<)|&>>?)([^<>(]|$)`)
+// The kinds of redirection: to or from a file or descriptor, as in >log and
+// 2>&1, and a heredoc or here-string, as in <<EOF and <<<text.
+const (
+	redirectFile = '>'
+	redirectText = '<'
+)
 
-// hereTextPattern matches a word that starts with a heredoc or here-string
-// operator, as in <<EOF or <<<text.
-var hereTextPattern = regexp.MustCompile(`^(?:[0-9]*|\{\w+\})<<`)
+// shellPiece is a shell word, or a redirection and the target joined to it.
+type shellPiece struct {
+	span [2]int
+	// kind is the redirection the piece starts with, or 0 for a word.
+	kind byte
+	// next is the redirection whose target is the next word, as in >& log, or 0.
+	next byte
+	// arg is the length of the word without a heredoc or here-string joined to
+	// it, as in -u<<EOF.
+	arg int
+}
 
-// attachedRedirection returns the index of the first unquoted redirection in a
-// raw shell word, as in -u>log or -u<<EOF, or -1. Digits before it are part of
-// the word. open is true when the target of the last one is the next word, as
-// in -u> log or -u>a> b, and here when that one is a heredoc or here-string.
-// It stops at a process substitution, as in <(cmd).
-func attachedRedirection(raw string) (first int, open, here bool) {
-	first = -1
+// shellPieces splits script into words, and splits a word before each file
+// redirection joined to it, as the shell does: -u>a>&2 is -u, >a and >&2. A
+// heredoc or here-string stays in the word before it, as its text can be a
+// secret. Heredoc bodies and lftp commands have no shell redirections.
+func shellPieces(script string, bodies [][2]int, lftp bool) []shellPiece {
+	var pieces []shellPiece
+	for _, span := range shellWordsIn(script, lftp) {
+		if lftp || inSpans(bodies, span[0]) {
+			pieces = append(pieces, shellPiece{span: span, arg: span[1] - span[0]})
+		} else {
+			pieces = appendRedirectionPieces(pieces, script, span)
+		}
+	}
+	return pieces
+}
+
+// redirectionPrefix matches what may come before the < or > of a redirection:
+// a descriptor, as in 2> or {fd}>, or the & of &>.
+var redirectionPrefix = regexp.MustCompile(`^(?:(?:[0-9]|\\\n)*|(?:\\\n)*\{(?:\w|\\\n)+\}(?:\\\n)*|&(?:\\\n)*)$`)
+
+// appendRedirectionPieces splits the word at span. A process substitution, as
+// in <(cmd), is part of a word and no redirection.
+func appendRedirectionPieces(pieces []shellPiece, script string, span [2]int) []shellPiece {
+	raw := script[:span[1]]
+	cur := shellPiece{span: span, arg: -1}
+	emit := func(end int) {
+		cur.span[1] = end
+		if cur.arg < 0 {
+			cur.arg = end - cur.span[0]
+		}
+		pieces = append(pieces, cur)
+	}
+	// prefix is where the descriptor of a redirection can start: at the start
+	// of the word or after the ) of a group.
+	prefix := span[0]
 	var quote byte
-	for i := 0; i < len(raw); i++ {
+scan:
+	for i := span[0]; i < len(raw); i++ {
 		c := raw[i]
 		switch {
 		case quote == '\'':
@@ -2032,37 +2069,73 @@ func attachedRedirection(raw string) (first int, open, here bool) {
 			}
 		case c == '"' || c == '\'':
 			quote = c
+		case isProcessSubstitutionStart(raw, i):
+			i = scanCommandSubstitution(raw, i)
+		case c == ')':
+			prefix = i + 1
 		case c == '<' || c == '>':
-			// size is the length of the operator.
-			size := 0
-			here = strings.HasPrefix(raw[i:], "<<")
-			if m := redirectionPattern.FindStringSubmatchIndex(raw[i:]); m != nil {
-				size = m[2]
-			} else if here {
-				size = 2
-				if i+2 < len(raw) && (raw[i+2] == '<' || raw[i+2] == '-') {
-					size = 3
-				}
-			} else {
-				return first, false, false
+			end, kind := redirectionOperator(raw, i)
+			begin := i
+			if prefix >= cur.span[0] && redirectionPrefix.MatchString(raw[prefix:i]) {
+				begin = prefix
 			}
-			if first < 0 {
-				first = i
+			switch {
+			case begin == cur.span[0]:
+				cur.kind = kind
+			case kind == redirectFile || cur.kind == redirectFile:
+				emit(begin)
+				cur = shellPiece{span: [2]int{begin, span[1]}, kind: kind, arg: -1}
+			case kind == redirectText && cur.arg < 0:
+				cur.arg = i - cur.span[0]
 			}
-			i += size
-			if strings.ReplaceAll(raw[i:], "\\\n", "") == "" {
-				return first, true, here
+			if kind == 0 {
+				break scan
 			}
-			i--
+			if skipContinuations(raw, end) == len(raw) {
+				cur.next = kind
+			}
+			i = end - 1
 		}
 	}
-	return first, false, false
+	emit(span[1])
+	return pieces
+}
+
+// redirectionOperator returns the end and the kind of the redirection operator
+// at s[i], a < or >. A line continuation can split it. The kind is 0 for a
+// process substitution.
+func redirectionOperator(s string, i int) (int, byte) {
+	j := skipContinuations(s, i+1)
+	if j == len(s) {
+		return i + 1, redirectFile
+	}
+	switch next := s[j]; {
+	case next == '(':
+		return i + 1, 0
+	case s[i] == '<' && next == '<':
+		if k := skipContinuations(s, j+1); k < len(s) && (s[k] == '<' || s[k] == '-') {
+			return k + 1, redirectText
+		}
+		return j + 1, redirectText
+	case next == '&', next == '>', next == '|' && s[i] == '>':
+		return j + 1, redirectFile
+	}
+	return i + 1, redirectFile
+}
+
+// skipContinuations returns the index of the first byte of s from i on that is
+// not in a line continuation, or len(s).
+func skipContinuations(s string, i int) int {
+	for i < len(s) && isShellContinuation(s, i) {
+		i += 2
+	}
+	return i
 }
 
 // groupEndPattern matches what may follow the last word of a group: its
-// closing ) and plain redirections, as in )>/dev/null or )2>&1. A here-string
-// is not one, as its text can be a secret.
-var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>&|>\||<>|>|<&|<)[A-Za-z0-9_./-]+)*(?:[0-9]*(?:>>|>&|>\||<>|>|<&|<))?$`)
+// closing ) and plain redirections, as in )>/dev/null or )2> of )2>&1. A
+// here-string is not one, as its text can be a secret.
+var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
 
 // heredocBodies returns the byte span of each heredoc body in script. A <<
 // that is quoted, escaped, commented out, in a substitution or in ((
@@ -2335,7 +2408,8 @@ func shellWords(script string) [][2]int {
 }
 
 // shellWordsIn is shellWords for a shell script or, with lftp set, for lftp
-// commands, which have no process substitutions.
+// commands, which have no process substitutions and where an & or | always
+// ends the command.
 func shellWordsIn(script string, lftp bool) [][2]int {
 	var spans [][2]int
 	start := -1
@@ -2377,9 +2451,9 @@ func shellWordsIn(script string, lftp bool) [][2]int {
 				start = i
 			}
 			i, _ = scanSubstitution(script, i)
-		case c == '&' && prev != 0, c == '|' && prev == '>':
+		case !lftp && (c == '&' && prev != 0 || c == '|' && prev == '>'):
 			// The rest of >&, <& or >|, so the word goes on.
-		case c == '&' && i+1 < len(script) && script[i+1] == '>':
+		case !lftp && c == '&' && strings.HasPrefix(script[skipContinuations(script, i+1):], ">"):
 			// &> starts a redirection, also right after a word.
 			if start >= 0 {
 				spans = append(spans, [2]int{start, i})

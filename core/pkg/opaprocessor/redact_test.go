@@ -1,6 +1,7 @@
 package opaprocessor
 
 import (
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1814,13 +1815,50 @@ func TestRedactArg_ShellRedirections(t *testing.T) {
 		{"mysql '>'& ssh -p2222 host", "mysql '>'& ssh -p2222 host"},
 		{"mysql \\>& ssh -p2222 host", "mysql \\>& ssh -p2222 host"},
 		{"echo x\\>&sshpass -p " + fake + " ssh host", "echo x\\>&sshpass -p XXXXXX ssh host"},
-		// A redirection attached to a password is masked with it, as in -pX>log.
-		{"mysql -p" + fake + ">&2", "mysql -pXXXXXX"},
+		// A redirection attached to a password stays, as it is not part of it.
+		{"mysql -p" + fake + ">&1", "mysql -pXXXXXX>&1"},
+		{"mysql -p" + fake + ">&2", "mysql -pXXXXXX>&2"},
+		{"mysql -p" + fake + "2>&1 app", "mysql -pXXXXXX>&1 app"},
+		{"mysql -p" + fake + ">log>&2 app", "mysql -pXXXXXX>log>&2 app"},
+		{"mysql -p'" + fake + "'>\"$LOG\" app", "mysql -pXXXXXX>\"$LOG\" app"},
+		{"mysql -p\"a>&2" + fake + "\" app", "mysql -pXXXXXX app"},
+		{"mysql -pa\\>\\&2" + fake + " app", "mysql -pXXXXXX app"},
+		{"curl -u me:" + fake + ">&2 https://x", "curl -u me:XXXXXX>&2 https://x"},
+		{"(docker login -p " + fake + ")2>&1", "(docker login -p XXXXXX)2>&1"},
+		{"(docker login -p " + fake + ">&2)", "(docker login -p XXXXXX>&2)"},
+		// Heredoc and here-string text is still masked with it.
+		{"cat <<EOF\nmysql -pa>&2" + fake + "\nEOF", "cat <<EOF\nmysql -pXXXXXX\nEOF"},
+		{"mysql -pa<<<" + fake, "mysql -pXXXXXX"},
+		{"mysql -pa>log<<<" + fake, "mysql -pXXXXXX>logXXXXXX"},
+		// A line continuation can split an operator.
+		{"curl -u>\\\n& 2 me:" + fake, "curl -u>\\\n& 2 me:XXXXXX"},
+		{"curl -u <\\\n> log me:" + fake, "curl -u <\\\n> log me:XXXXXX"},
+		{"curl -u &\\\n>log me:" + fake, "curl -u &\\\n>log me:XXXXXX"},
+		{"curl -u 2\\\n>&1 me:" + fake, "curl -u 2\\\n>&1 me:XXXXXX"},
+		// A process substitution is part of a word or a target, not a redirection.
+		{"curl -u > >(tee log) me:" + fake, "curl -u > >(tee log) me:XXXXXX"},
+		{"curl -u 2> >(mysql -p" + fake + ") me:" + fake, "curl -u 2> >(mysql -pXXXXXX) me:XXXXXX"},
+		{"curl -K <(echo x)>log -u me:" + fake, "curl -K <(echo x)>log -u me:XXXXXX"},
+		{"curl -K <(echo x)> log -u me:" + fake, "curl -K <(echo x)> log -u me:XXXXXX"},
+		{"mysql <(cat x 2>&1)>&2 -p" + fake, "mysql <(cat x 2>&1)>&2 -pXXXXXX"},
+		// In lftp commands & always ends the command.
+		{"lftp -c 'ls >& open -u me," + fake + " host'", "lftp -c 'ls >& open -u me,XXXXXX host'"},
 	} {
 		t.Run(tc.in, func(t *testing.T) {
 			assert.Equal(t, tc.want, redactArg(tc.in))
 		})
 	}
+
+	t.Run("many joined redirections", func(t *testing.T) {
+		script := "true " + strings.Repeat(">x\\\n", (maxRedactionInputBytes-64)/4) + " ; mysql -p" + fake
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		got := redactArg(script)
+		runtime.ReadMemStats(&after)
+		assert.Equal(t, strings.Replace(script, fake, "XXXXXX", 1), got)
+		// Copying the rest of the word for each one takes over 250 MB.
+		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(100<<20))
+	})
 }
 
 func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
