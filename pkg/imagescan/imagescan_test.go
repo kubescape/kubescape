@@ -1447,9 +1447,9 @@ func TestNewDefaultDBConfig_HTTPPolicyAndFragments(t *testing.T) {
 		},
 		{
 			name:               "http with opt-in OK and logs warning without leaking query string",
-			grypeURL:           "http://mirror.example.com/custom-db/listing.json?token=querySecret42",
+			grypeURL:           "http://mirror.example.com/custom-db/listing.json?sig=redactme42",
 			allowInsecureDBURL: true,
-			wantURL:            "http://mirror.example.com/custom-db/listing.json?token=querySecret42",
+			wantURL:            "http://mirror.example.com/custom-db/listing.json?sig=redactme42",
 			wantWarning:        true,
 		},
 		{
@@ -1471,8 +1471,8 @@ func TestNewDefaultDBConfig_HTTPPolicyAndFragments(t *testing.T) {
 			wantWarning:        true,
 		},
 		{
-			name:            "URL with fragment rejected",
-			grypeURL:        "https://mirror.example.com/custom-db/listing.json#frag",
+			name:            "URL with fragment and query strips query from error and logs",
+			grypeURL:        "https://mirror.example.com/custom-db/listing.json?sig=redactme42#frag",
 			wantErrContains: "URL fragments are not allowed",
 		},
 		{
@@ -1492,12 +1492,14 @@ func TestNewDefaultDBConfig_HTTPPolicyAndFragments(t *testing.T) {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.wantErrContains)
 				assert.NotContains(t, err.Error(), "dbCredValue99")
+				assert.NotContains(t, err.Error(), "redactme42")
+				assert.NotContains(t, logs, "redactme42")
 				return
 			}
 
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantURL, distCfg.LatestURL)
-			assert.NotContains(t, logs, "querySecret42")
+			assert.NotContains(t, logs, "redactme42")
 			if tt.wantWarning {
 				assert.Contains(t, logs, "insecure plain HTTP Grype database URL")
 			} else {
@@ -1505,6 +1507,54 @@ func TestNewDefaultDBConfig_HTTPPolicyAndFragments(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCtxDistributionClient_EnforcesInsecureHTTPPolicy(t *testing.T) {
+	t.Run("redirect from https to http is rejected without opt-in", func(t *testing.T) {
+		httpTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer httpTarget.Close()
+
+		httpsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, httpTarget.URL+"/latest.json", http.StatusFound)
+		}))
+		defer httpsServer.Close()
+
+		client, err := buildDBHTTPClientWithPEM("", nil, 5*time.Second, false)
+		require.NoError(t, err)
+		tlsTransport := httpsServer.Client().Transport.(*http.Transport).Clone()
+		client.Transport = redirectCheckTransport{tlsTransport}
+
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, httpsServer.URL+"/latest.json", nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing redirect to plain http")
+	})
+
+	t.Run("archive download over http is rejected without opt-in", func(t *testing.T) {
+		rawClient, err := newCtxDistributionClient(context.Background(), distribution.Config{
+			LatestURL: "https://mirror.example.com/custom-db/listing.json",
+		})
+		require.NoError(t, err)
+		c := rawClient.(*ctxDistributionClient)
+		_, err = c.Download("http://mirror.example.com/db.tar.gz", t.TempDir(), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refusing plain http Grype database archive URL")
+	})
+
+	t.Run("latestURL appends version path before query string", func(t *testing.T) {
+		rawClient, err := newCtxDistributionClient(context.Background(), distribution.Config{
+			LatestURL: "https://mirror.example.com/custom-db?sig=val1",
+		})
+		require.NoError(t, err)
+		c := rawClient.(*ctxDistributionClient)
+		assert.Equal(t, "https://mirror.example.com/custom-db/v6/latest.json?sig=val1", c.latestURL())
+	})
 }
 
 type staticTestKeychain struct{}

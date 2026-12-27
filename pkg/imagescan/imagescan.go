@@ -159,15 +159,42 @@ func (c RegistryCredentials) Trimmed() RegistryCredentials {
 	}
 }
 
-// redactDBURLForLogging redacts credentials and strips query strings from a DB URL for safe logging.
-func redactDBURLForLogging(rawURL string) string {
+// RedactDBURLForLogging strips userinfo credentials, query strings, and fragments
+// from a database URL so it is safe to include in logs and validation errors.
+func RedactDBURLForLogging(rawURL string) string {
 	safe := RedactDBURLCredentials(rawURL)
 	if u, err := url.Parse(safe); err == nil {
 		u.RawQuery = ""
 		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
 		return u.String()
 	}
+	safe = strings.SplitN(safe, "#", 2)[0]
 	return strings.SplitN(safe, "?", 2)[0]
+}
+
+type allowInsecureDBURLContextKey struct{}
+
+// WithAllowInsecureDBURL marks ctx as explicitly allowing plain http:// Grype
+// database fetches (listing, archive, and redirects).
+func WithAllowInsecureDBURL(ctx context.Context, allow bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, allowInsecureDBURLContextKey{}, allow)
+}
+
+func ctxAllowsInsecureDBURL(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	allow, _ := ctx.Value(allowInsecureDBURLContextKey{}).(bool)
+	return allow
+}
+
+func isPlainHTTPURL(raw string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "http://")
 }
 
 // NewDefaultDBConfig builds the Grype distribution/installation configs.
@@ -185,19 +212,18 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool, al
 	cleanedGrypeURL := strings.TrimSpace(grypeURL)
 
 	if cleanedGrypeURL != "" {
-		safeURL := RedactDBURLCredentials(cleanedGrypeURL)
-		logSafeURL := redactDBURLForLogging(cleanedGrypeURL)
+		logSafeURL := RedactDBURLForLogging(cleanedGrypeURL)
 		logger.L().Info("Using custom Grype database URL", helpers.String("url", logSafeURL))
 
 		if u, err := url.Parse(cleanedGrypeURL); err == nil && hasHiddenDBURLUserinfo(cleanedGrypeURL, u) {
 			// The database would be fetched from the wrong host, with the
 			// rest of the secret in its path, query or fragment.
-			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: '@' after the host; percent-encode '/', '?', '#' and '@' in its user info and path", safeURL)
+			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: '@' after the host; percent-encode '/', '?', '#' and '@' in its user info and path", logSafeURL)
 		}
 
 		parsed, err := url.ParseRequestURI(cleanedGrypeURL)
 		if err != nil {
-			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: malformed URL", safeURL)
+			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: malformed URL", logSafeURL)
 		}
 
 		if parsed.Host == "" {
@@ -210,7 +236,7 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool, al
 		}
 
 		if parsed.Fragment != "" || strings.Contains(cleanedGrypeURL, "#") {
-			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: URL fragments are not allowed", safeURL)
+			return distribution.Config{}, installation.Config{}, false, fmt.Errorf("invalid grype DB URL %q: URL fragments are not allowed", logSafeURL)
 		}
 
 		if scheme == "http" && parsed.User != nil {
@@ -1631,10 +1657,11 @@ func (s *Service) VulnDBStatus() *vulnerability.ProviderStatus {
 
 type ctxDistributionClient struct {
 	ctx          context.Context
-	cfg          distribution.Config
-	inner        distribution.Client
-	latestClient *http.Client
-	dbClient     *http.Client
+	cfg               distribution.Config
+	inner             distribution.Client
+	latestClient      *http.Client
+	dbClient          *http.Client
+	allowInsecureHTTP bool
 }
 
 func newCtxDistributionClient(ctx context.Context, cfg distribution.Config) (distribution.Client, error) {
@@ -1656,11 +1683,12 @@ func newCtxDistributionClient(ctx context.Context, cfg distribution.Config) (dis
 	if err != nil {
 		return nil, err
 	}
-	latestClient, err := buildDBHTTPClientWithPEM(cfg.CACert, caPEM, cfg.CheckTimeout)
+	allowInsecureHTTP := ctxAllowsInsecureDBURL(ctx) || isPlainHTTPURL(cfg.LatestURL)
+	latestClient, err := buildDBHTTPClientWithPEM(cfg.CACert, caPEM, cfg.CheckTimeout, allowInsecureHTTP)
 	if err != nil {
 		return nil, err
 	}
-	dbClient, err := buildDBHTTPClientWithPEM(cfg.CACert, caPEM, cfg.UpdateTimeout)
+	dbClient, err := buildDBHTTPClientWithPEM(cfg.CACert, caPEM, cfg.UpdateTimeout, allowInsecureHTTP)
 	if err != nil {
 		return nil, err
 	}
@@ -1668,11 +1696,12 @@ func newCtxDistributionClient(ctx context.Context, cfg distribution.Config) (dis
 		ctx = context.Background()
 	}
 	return &ctxDistributionClient{
-		ctx:          ctx,
-		cfg:          cfg,
-		inner:        inner,
-		latestClient: latestClient,
-		dbClient:     dbClient,
+		ctx:               ctx,
+		cfg:               cfg,
+		inner:             inner,
+		latestClient:      latestClient,
+		dbClient:          dbClient,
+		allowInsecureHTTP: allowInsecureHTTP,
 	}, nil
 }
 
@@ -1685,10 +1714,10 @@ func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, 
 			return nil, fmt.Errorf("unable to configure root CAs for curator: %w", err)
 		}
 	}
-	return buildDBHTTPClientWithPEM(caCertPath, caPEM, timeout)
+	return buildDBHTTPClientWithPEM(caCertPath, caPEM, timeout, false)
 }
 
-func buildDBHTTPClientWithPEM(caCertPath string, pemBytes []byte, timeout time.Duration) (*http.Client, error) {
+func buildDBHTTPClientWithPEM(caCertPath string, pemBytes []byte, timeout time.Duration, allowInsecureHTTP bool) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if caCertPath != "" {
 		rootCAs := x509.NewCertPool()
@@ -1701,6 +1730,15 @@ func buildDBHTTPClientWithPEM(caCertPath string, pemBytes []byte, timeout time.D
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: redirectCheckTransport{transport},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if !allowInsecureHTTP && strings.EqualFold(req.URL.Scheme, "http") {
+				return errors.New("refusing redirect to plain http Grype database URL without --allow-insecure-db-url (or KS_ALLOW_INSECURE_DB_URL=true for MCP); use https instead")
+			}
+			return nil
+		},
 	}, nil
 }
 
@@ -1872,6 +1910,13 @@ func redactDBURLs(text string) (string, bool) {
 
 func (c *ctxDistributionClient) latestURL() string {
 	u := c.cfg.LatestURL
+	if parsed, err := url.Parse(u); err == nil {
+		if !strings.HasSuffix(parsed.Path, ".json") {
+			parsed.Path = fmt.Sprintf("%s/v%d/%s", strings.TrimRight(parsed.Path, "/"), v6.ModelVersion, distribution.LatestFileName)
+			return parsed.String()
+		}
+		return u
+	}
 	if !strings.HasSuffix(u, ".json") {
 		u = strings.TrimRight(u, "/")
 		u = fmt.Sprintf("%s/v%d/%s", u, v6.ModelVersion, distribution.LatestFileName)
@@ -1944,6 +1989,9 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 	if downloadProgress != nil {
 		defer downloadProgress.SetCompleted()
 	}
+	if parsedArchive, err := url.Parse(archiveURL); err == nil && strings.EqualFold(parsedArchive.Scheme, "http") && !c.allowInsecureHTTP {
+		return "", errors.New("unable to download db: refusing plain http Grype database archive URL without --allow-insecure-db-url (or KS_ALLOW_INSECURE_DB_URL=true for MCP); use https instead")
+	}
 	if err := os.MkdirAll(dest, 0o700); err != nil {
 		return "", fmt.Errorf("unable to create db download root dir: %w", err)
 	}
@@ -1955,15 +2003,18 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 		Client:      c.dbClient,
 		ReadTimeout: c.cfg.UpdateTimeout,
 	}
+	getters := map[string]getter.Getter{
+		"https": httpGetter,
+	}
+	if c.allowInsecureHTTP {
+		getters["http"] = httpGetter
+	}
 	client := &getter.Client{
-		Ctx: c.ctx,
-		Src: archiveURL,
-		Dst: tempDir,
-		Dir: true,
-		Getters: map[string]getter.Getter{
-			"https": httpGetter,
-			"http":  httpGetter,
-		},
+		Ctx:     c.ctx,
+		Src:     archiveURL,
+		Dst:     tempDir,
+		Dir:     true,
+		Getters: getters,
 	}
 	if err := client.Get(); err != nil {
 		_ = os.RemoveAll(tempDir)
@@ -1975,11 +2026,7 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 // NewVulnerabilityDB loads the Grype vulnerability DB, after updating it when
 // update is set.
 func NewVulnerabilityDB(distCfg distribution.Config, installCfg installation.Config, update bool) (vulnerability.Provider, *vulnerability.ProviderStatus, error) {
-	if !update {
-		// Grype reads the custom CA bundle even when it does not update.
-		return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, false)
-	}
-	return grype.LoadVulnerabilityDB(distCfg, installCfg, update)
+	return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, update)
 }
 
 // NewVulnerabilityDBWithContext loads the Grype vulnerability DB while binding

@@ -893,7 +893,7 @@ func initRemoteImageScannerWithDBDir(ctx context.Context, dbRootDir string) (ima
 	}
 	distCfg.CheckTimeout = 30 * time.Second
 	distCfg.UpdateTimeout = defaultImageScanTimeout
-	return imagescan.NewRemoteOnlyScanServiceWithContext(ctx, distCfg, installCfg)
+	return imagescan.NewRemoteOnlyScanServiceWithContext(imagescan.WithAllowInsecureDBURL(ctx, allowInsecureDBURL), distCfg, installCfg)
 }
 
 // runImageScan waits for the image scanner before it takes a scan slot. The

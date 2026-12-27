@@ -367,7 +367,6 @@ func buildScanInfo(req scanRequest) *cautils.ScanInfo {
 	if namespace == "*" {
 		namespace = ""
 	}
-	listingURL, allowInsecureDBURL := resolveMCPGrypeDBConfig()
 	scanInfo := &cautils.ScanInfo{
 		ScanAll:            false,
 		IncludeNamespaces:  namespace,
@@ -382,8 +381,6 @@ func buildScanInfo(req scanRequest) *cautils.ScanInfo {
 		LabelSelector:      req.labelSelector,
 		ExcludeControls:    req.excludeControls,
 		UseExceptions:      req.exceptionsPath,
-		ListingURL:         listingURL,
-		AllowInsecureDBURL: allowInsecureDBURL,
 	}
 	scanInfo.HonorInlineExceptions.SetBool(req.honorInlineExceptions)
 	return scanInfo
