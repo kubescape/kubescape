@@ -20,10 +20,11 @@ func guardedPatch(original map[string]interface{}, ops []kustomizePatchOp) []int
 	var patch []interface{}
 	seen := make(map[string]bool, len(ops))
 	for _, op := range ops {
-		guard := patchGuard(original, op.Path)
-		if !seen[guard.Path] {
-			seen[guard.Path] = true
-			patch = append(patch, guard)
+		for _, guard := range patchGuards(original, op.Path) {
+			if !seen[guard.Path] {
+				seen[guard.Path] = true
+				patch = append(patch, guard)
+			}
 		}
 	}
 	for _, op := range ops {
@@ -32,14 +33,19 @@ func guardedPatch(original map[string]interface{}, ops []kustomizePatchOp) []int
 	return patch
 }
 
-// patchGuard returns the test for the field at pointer. A field that original
+// patchGuards returns the tests for the field at pointer. A field that original
 // lacks is tested as null at the first key missing on the way to it. A list item
 // past the end cannot be tested, so the whole list is.
-func patchGuard(original map[string]interface{}, pointer string) kustomizeTestOp {
+//
+// A patch reaches a list item by its position, so each item on the way is also
+// tested to be the one that was scanned, by its name. A list whose items have no
+// name of their own is tested whole.
+func patchGuards(original map[string]interface{}, pointer string) []kustomizeTestOp {
 	tokens := strings.Split(strings.TrimPrefix(pointer, "/"), "/")
 	at := func(n int, value interface{}) kustomizeTestOp {
 		return kustomizeTestOp{Op: "test", Path: "/" + strings.Join(tokens[:n], "/"), Value: value}
 	}
+	var guards []kustomizeTestOp
 
 	var current interface{} = original
 	for i, token := range tokens {
@@ -47,18 +53,44 @@ func patchGuard(original map[string]interface{}, pointer string) kustomizeTestOp
 		case map[string]interface{}:
 			value, ok := node[strings.NewReplacer("~1", "/", "~0", "~").Replace(token)]
 			if !ok {
-				return at(i+1, nil)
+				return append(guards, at(i+1, nil))
 			}
 			current = value
 		case []interface{}:
 			index, err := strconv.Atoi(token)
 			if err != nil || index < 0 || index >= len(node) {
-				return at(i, node)
+				return append(guards, at(i, node))
 			}
+			name, ok := itemName(node, index)
+			if !ok {
+				return append(guards, at(i, node))
+			}
+			guard := at(i+1, name)
+			guard.Path += "/name"
+			guards = append(guards, guard)
 			current = node[index]
 		default:
-			return at(i, node)
+			return append(guards, at(i, node))
 		}
 	}
-	return at(len(tokens), current)
+	return append(guards, at(len(tokens), current))
+}
+
+// itemName returns the name of list[index] if no other item of list has it.
+func itemName(list []interface{}, index int) (string, bool) {
+	nameOf := func(item interface{}) string {
+		fields, _ := item.(map[string]interface{})
+		name, _ := fields["name"].(string)
+		return name
+	}
+	name := nameOf(list[index])
+	if name == "" {
+		return "", false
+	}
+	for i, item := range list {
+		if i != index && nameOf(item) == name {
+			return "", false
+		}
+	}
+	return name, true
 }

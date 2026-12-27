@@ -1,9 +1,12 @@
 package fixhandler
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -79,6 +82,90 @@ spec:
 			err := build(t, strings.Replace(original, tt.old, tt.new, 1), tt.ops)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "test")
+		})
+	}
+}
+
+func TestGuardedPatchRejectsAReorderedList(t *testing.T) {
+	const original = `apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  ports:
+  - name: http
+    port: 80
+    protocol: TCP
+  - name: admin
+    port: 90
+    protocol: TCP
+`
+	const reordered = `apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  ports:
+  - name: admin
+    port: 90
+    protocol: TCP
+  - name: http
+    port: 80
+    protocol: TCP
+`
+	ops := []kustomizePatchOp{{Op: "replace", Path: "/spec/ports/0/protocol", Value: "UDP"}}
+	unnamed := strings.NewReplacer("  - name: http\n    port", "  - port", "  - name: admin\n    port", "  - port")
+
+	build := func(t *testing.T, scanned, render string) error {
+		obj := map[string]interface{}{}
+		require.NoError(t, yaml.Unmarshal([]byte(scanned), &obj))
+		patch, err := yaml.Marshal(guardedPatch(obj, ops))
+		require.NoError(t, err)
+		fSys := filesys.MakeFsInMemory()
+		require.NoError(t, fSys.WriteFile("/k/all.yaml", []byte(render)))
+		require.NoError(t, fSys.WriteFile("/k/patch.yaml", patch))
+		require.NoError(t, fSys.WriteFile("/k/kustomization.yaml",
+			[]byte("resources: [all.yaml]\npatches:\n- path: patch.yaml\n  target:\n    kind: Service\n")))
+		_, err = krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(fSys, "/k")
+		return err
+	}
+
+	t.Run("named items reordered", func(t *testing.T) {
+		assert.ErrorContains(t, build(t, original, reordered), "test")
+	})
+	t.Run("unnamed items reordered", func(t *testing.T) {
+		assert.ErrorContains(t, build(t, unnamed.Replace(original), unnamed.Replace(reordered)), "test")
+	})
+	t.Run("another field of a named item changed", func(t *testing.T) {
+		assert.NoError(t, build(t, original, strings.Replace(original, "port: 80", "port: 8080", 1)))
+	})
+}
+
+// A map the chart writes as empty has to stay in what the guards are built from,
+// or they test the render for a field that it has.
+func TestEmitKustomizePatch_EmptyAnnotationsStillBuild(t *testing.T) {
+	dir := t.TempDir()
+	res := makeResource("Deployment", "my-app")
+	res.GetObject()["metadata"].(map[string]interface{})["annotations"] = map[string]interface{}{}
+	render, err := yaml.Marshal(res.GetObject())
+	require.NoError(t, err)
+	require.Contains(t, string(render), "annotations: {}")
+
+	_, err = EmitKustomizePatch([]HelmFixSuggestion{{
+		Resource:           res,
+		ChartName:          "my-chart",
+		FidelityProvenance: true,
+		FixPaths:           []armotypes.FixPath{{Path: "metadata.annotations.owner", Value: "team"}},
+	}}, dir)
+	require.NoError(t, err)
+
+	for _, base := range []string{"base.yaml", "raw render"} {
+		t.Run(base, func(t *testing.T) {
+			if base == "raw render" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "base.yaml"), render, 0o600))
+			}
+			_, err := krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(filesys.MakeFsOnDisk(), dir)
+			assert.NoError(t, err)
 		})
 	}
 }
