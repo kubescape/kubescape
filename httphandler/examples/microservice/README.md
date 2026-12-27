@@ -248,7 +248,7 @@ spec:
             - /bin/sh
             - -c
             - |
-              curl --cacert /etc/kubescape-ca/tls.crt -X POST https://kubescape:8080/v1/scan \
+              curl --fail --cacert /etc/kubescape-ca/tls.crt -X POST https://kubescape:8080/v1/scan \
                 -H "Authorization: Bearer $(cat /var/run/secrets/kubescape/token)" \
                 -H "Content-Type: application/json" \
                 -d '{"targetType": "framework", "targetNames": ["nsa", "mitre"]}'
@@ -292,8 +292,8 @@ while true; do
   sleep 10
 done
 
-# Get results
-curl --cacert tls.crt -H "Authorization: Bearer $TOKEN" "https://127.0.0.1:8080/v1/results?id=$SCAN_ID" -o results.json
+# Get results (keep=true leaves them on the server if the download fails)
+curl --cacert tls.crt -H "Authorization: Bearer $TOKEN" "https://127.0.0.1:8080/v1/results?id=$SCAN_ID&keep=true" -o results.json
 ```
 
 ### Permission Errors
