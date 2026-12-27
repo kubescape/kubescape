@@ -1577,6 +1577,27 @@ func TestInlineExceptionFromResource_TopLevelAnnotationTakesPrecedence(t *testin
 	assert.Equal(t, "C-0017", got[0].PosturePolicies[0].ControlID)
 }
 
+func TestInlineExceptionFromResource_NonStringTopLevelAnnotationTakesPrecedence(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "web",
+			"namespace": "prod",
+			"annotations": {"kubescape.io/skip-controls": 16}
+		},
+		"spec": {
+			"template": {
+				"metadata": {
+					"annotations": {"kubescape.io/skip-controls": "C-0016"}
+				}
+			}
+		}
+	}`)
+
+	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
+}
+
 func TestInlineExceptionFromResource_PodTemplateReasonAndExpiry(t *testing.T) {
 	workload := makeTestWorkload(t, `{
 		"apiVersion": "apps/v1",

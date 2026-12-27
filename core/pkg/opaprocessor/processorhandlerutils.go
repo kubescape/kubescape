@@ -434,7 +434,12 @@ func inspectAnnotation(object map[string]any, key string, path []string) (string
 		return "", false
 	}
 	value, ok := val.(string)
-	return value, ok
+	if !ok {
+		// The key is present even though its value is invalid; report it as
+		// found so a malformed top-level annotation still takes precedence.
+		return "", true
+	}
+	return value, true
 }
 
 // parseControlList splits a comma-separated control ID list and trims whitespace.
