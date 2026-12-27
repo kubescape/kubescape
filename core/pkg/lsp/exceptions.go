@@ -576,10 +576,16 @@ func prepareExceptionsDocument(origText string, encoding exceptionsEncoding, has
 			if err != nil {
 				return nil, err
 			}
-			// Coverage counts only what a scan would apply: a file the scan
-			// rejects covers nothing, and the quick fix still appends to it.
-			if doc.policies, err = getter.ParseExceptions([]byte(trimmed)); err != nil {
-				doc.policies = nil
+			// Coverage counts only entries a scan would accept. An invalid one
+			// gets the file rejected, but the others still stop duplicates.
+			var entries []json.RawMessage
+			if err := json.Unmarshal([]byte(trimmed), &entries); err != nil {
+				return nil, fmt.Errorf("decode exception policies: %w", err)
+			}
+			for _, entry := range entries {
+				if accepted, err := getter.ParseExceptions([]byte("[" + string(entry) + "]")); err == nil {
+					doc.policies = append(doc.policies, accepted...)
+				}
 			}
 			doc.usedNames = make(map[string]struct{}, len(parsed))
 			for _, p := range parsed {
