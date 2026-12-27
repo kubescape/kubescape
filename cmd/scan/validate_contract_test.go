@@ -55,6 +55,19 @@ func TestValidateContractCommandRejectsNullNamespaces(t *testing.T) {
 	assert.NotContains(t, output.String(), `is valid`, "an invalid contract must not be reported as valid")
 }
 
+func TestValidateContractCommandRejectsSeparatorOnlyNamespaces(t *testing.T) {
+	path := writeScanContract(t, `
+      scope:
+        includeNamespaces: [","]`)
+	cmd := GetScanCommand(core.NewKubescape(context.Background()))
+	output := &bytes.Buffer{}
+	cmd.SetOut(output)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"validate-contract", path})
+	require.ErrorContains(t, cmd.Execute(), "spec.contracts.ci.scope.includeNamespaces contains no valid namespace names")
+	assert.NotContains(t, output.String(), `is valid`, "an invalid contract must not be reported as valid")
+}
+
 func TestValidateContractCommand(t *testing.T) {
 	originalBuildNumber := versioncheck.BuildNumber
 	versioncheck.BuildNumber = "v4.1.0"
