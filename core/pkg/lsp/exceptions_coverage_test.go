@@ -1,23 +1,33 @@
 package lsp
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.lsp.dev/protocol"
 )
 
-// A file the scan rejects covers nothing, so it must not withhold the Exclude quick fix.
-func TestExcludeOfferedWhenScanIgnoresCoveringEntry(t *testing.T) {
-	text := `[{"name":"e","note":"ticket 123","actions":["disable"],"resources":[{"designatorType":"Attributes","attributes":{"kind":"Pod","name":"redis","namespace":"default"}}]}]`
+// One invalid entry makes a scan drop the whole file, valid siblings included,
+// so no Exclude edit is offered and the user is told which entry is at fault.
+func TestExcludeWithheldOnRejectedFile(t *testing.T) {
+	const valid = `{"name":"ok","actions":["disable"],"resources":[{"designatorType":"Attributes","attributes":{"kind":"Pod","name":"redis"}}]}`
+	const invalid = `{"name":"bad","note":"ticket 123","actions":["disable"],"resources":[{"designatorType":"Attributes","attributes":{"kind":"Pod","name":"web"}}]}`
+	path := filepath.Join(t.TempDir(), "exceptions.json")
+	require.NoError(t, os.WriteFile(path, []byte("["+valid+","+invalid+"]"), 0o600))
 
-	doc, err := prepareExceptionsDocument(text, encodingUTF8, false)
-	require.NoError(t, err)
+	var rejected error
+	actions := buildExcludeCodeActions(
+		[]fileFinding{{ControlID: "C-0017", ResourceKind: "Pod", ResourceName: "web"}},
+		nil,
+		&protocol.CodeActionParams{},
+		path,
+		func(string) (document, bool) { return document{}, false },
+		excludeCapabilities{useDocChanges: true, supportsCreate: true, onRejected: func(err error) { rejected = err }},
+	)
 
-	insert, offered, err := doc.buildInsertion(fileFinding{ControlID: "C-0017", ResourceKind: "Pod", ResourceName: "redis", ResourceNamespace: "default"})
-	require.NoError(t, err)
-	assert.True(t, offered)
-	assert.Contains(t, insert, "C-0017")
-	assert.Contains(t, doc.usedNames, "e")
-	assert.Equal(t, len(text)-1, doc.insertStart, "the invalid entry stays in the file")
+	assert.Empty(t, actions)
+	assert.ErrorContains(t, rejected, `invalid exception at index 1 (name "bad")`)
 }

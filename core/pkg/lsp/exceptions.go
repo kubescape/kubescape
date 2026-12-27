@@ -51,7 +51,12 @@ type excludeCapabilities struct {
 	useDocChanges   bool
 	supportsCreate  bool
 	supportsResolve bool
+	// onRejected is told why no Exclude action is offered on a rejected file.
+	onRejected func(error)
 }
+
+// errExceptionsRejected marks a file that a scan would not load at all.
+var errExceptionsRejected = errors.New("the scan rejects this exceptions file")
 
 type excludeActionFinding struct {
 	ControlID         string `json:"controlID"`
@@ -191,6 +196,9 @@ func buildExcludeCodeActions(
 
 	snap, err := loadExceptionsSnapshot(exceptionsPath, openDoc, caps.useDocChanges, caps.supportsCreate)
 	if err != nil {
+		if errors.Is(err, errExceptionsRejected) && caps.onRejected != nil {
+			caps.onRejected(err)
+		}
 		return nil
 	}
 	if snap.exists && (snap.version == nil || !caps.useDocChanges) {
@@ -333,6 +341,9 @@ func loadExceptionsSnapshot(
 	doc, err := prepareExceptionsDocument(origText, encoding, hasUTF8BOM)
 	if err != nil {
 		return exceptionsSnapshot{}, err
+	}
+	if doc.rejected != nil {
+		return exceptionsSnapshot{}, fmt.Errorf("%w: %w", errExceptionsRejected, doc.rejected)
 	}
 	return exceptionsSnapshot{
 		doc:       doc,
@@ -497,6 +508,7 @@ func probeExceptionsEncoding(exceptionsPath string) (encoding exceptionsEncoding
 // actions can each emit a small O(1) TextEdit without re-parsing, re-encoding,
 // or diffing the existing file body.
 type exceptionsDocument struct {
+	rejected             error // why a scan would not load the file
 	policies             []armotypes.PostureExceptionPolicy
 	usedNames            map[string]struct{}
 	emptyFile            bool
@@ -576,17 +588,9 @@ func prepareExceptionsDocument(origText string, encoding exceptionsEncoding, has
 			if err != nil {
 				return nil, err
 			}
-			// Coverage counts only entries a scan would accept. An invalid one
-			// gets the file rejected, but the others still stop duplicates.
-			var entries []json.RawMessage
-			if err := json.Unmarshal([]byte(trimmed), &entries); err != nil {
-				return nil, fmt.Errorf("decode exception policies: %w", err)
-			}
-			for _, entry := range entries {
-				if accepted, err := getter.ParseExceptions([]byte("[" + string(entry) + "]")); err == nil {
-					doc.policies = append(doc.policies, accepted...)
-				}
-			}
+			// One invalid entry makes a scan drop the whole file, so an edit
+			// appended to it would exclude nothing: no action is offered.
+			doc.policies, doc.rejected = getter.ParseExceptions([]byte(trimmed))
 			doc.usedNames = make(map[string]struct{}, len(parsed))
 			for _, p := range parsed {
 				if p.Name != "" {
