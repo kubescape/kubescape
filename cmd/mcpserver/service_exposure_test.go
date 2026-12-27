@@ -416,8 +416,44 @@ func TestAnalyzeServiceExposure_TCPAndUDPRoutesExposeService(t *testing.T) {
 			path := paths[0].(map[string]any)
 			require.Equal(t, tc.kind, path["kind"])
 			require.Equal(t, "", path["host"], "L4 routes do not have HTTP host constraints")
+			require.Equal(t, false, path["possible"], "an admitted route on a compatible listener is confirmed")
 		})
 	}
+}
+
+func TestAnalyzeServiceExposure_UnknownGatewayMarksRoutePossible(t *testing.T) {
+	svc := unstructuredService("prod", "app", "ClusterIP")
+	svc.Object["spec"] = map[string]any{
+		"type":  "ClusterIP",
+		"ports": []any{map[string]any{"port": int64(8080), "protocol": "TCP"}},
+	}
+	ksServer := newServiceExposureTestServer(t, svc)
+	route := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1alpha2",
+		"kind":       "TCPRoute",
+		"metadata":   map[string]any{"name": "l4-route", "namespace": "prod"},
+		"spec": map[string]any{
+			"parentRefs": []any{map[string]any{"name": "missing-gateway"}},
+			"rules": []any{map[string]any{
+				"backendRefs": []any{map[string]any{"name": "app", "port": int64(8080)}},
+			}},
+		},
+	}}
+	_, err := ksServer.k8sClient.DynamicClient.Resource(tcpRouteGVR).Namespace("prod").Create(context.Background(), route, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_service_exposure", map[string]any{
+		"namespace": "prod", "service_name": "app",
+	}))
+	require.False(t, result.IsError)
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &parsed))
+	services := parsed["services"].(map[string]any)
+	paths := findingPaths(t, services, "app")
+	require.Len(t, paths, 1)
+	path := paths[0].(map[string]any)
+	require.Equal(t, "TCPRoute", path["kind"])
+	require.Equal(t, true, path["possible"], "a route with an uncollected parent Gateway is only possible exposure")
 }
 
 // TestAnalyzeServiceExposure_CrossNamespaceGatewayWithAllowedRoutesFromAllExposesService
