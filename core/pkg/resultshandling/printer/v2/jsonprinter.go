@@ -19,6 +19,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/findinglocations"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
@@ -432,6 +433,9 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 		if !firstLabels {
 			s.raw("}")
 		}
+	}
+	if locations := findingLocations(opaSessionObj); len(locations) > 0 && s.err == nil {
+		s.field(&first, findinglocations.FieldName, locations)
 	}
 	s.raw("}\n")
 	return s.err

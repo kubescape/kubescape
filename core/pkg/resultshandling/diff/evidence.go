@@ -4,6 +4,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/findinglocations"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 )
 
@@ -127,14 +128,9 @@ func makeEvidenceFinding(controlKey key, control controlEntry, ruleName, evidenc
 // normalizeEvidencePath only removes equivalent JSONPath root notation and
 // surrounding whitespace. It deliberately avoids case conversion, index
 // rewriting, or wildcard expansion because those can merge distinct evidence.
+// The findingLocations field keys its paths the same way.
 func normalizeEvidencePath(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "$" {
-		return ""
-	}
-	value = strings.TrimPrefix(value, "$")
-	value = strings.TrimPrefix(value, ".")
-	return strings.TrimSpace(value)
+	return findinglocations.NormalizePath(value)
 }
 
 func normalizeEvidenceCommand(value string) string {
