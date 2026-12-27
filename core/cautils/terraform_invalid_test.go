@@ -222,6 +222,7 @@ resource "kubernetes_manifest" "both" {
 
 // A schema error does not leave the resource out: its workload is still scanned.
 func TestDecodeTerraformManifests_KeepsWorkloadWithSchemaError(t *testing.T) {
+	logs := captureFilterWarnings(t)
 	manifests, errs := decodeTerraformManifests("main.tf", []terraformManifest{{
 		resource: "kubernetes_manifest.app",
 		object: map[string]any{
@@ -235,4 +236,7 @@ func TestDecodeTerraformManifests_KeepsWorkloadWithSchemaError(t *testing.T) {
 	require.Len(t, manifests, 1)
 	require.Len(t, manifests[0].workloads, 1)
 	assert.Equal(t, "app", manifests[0].workloads[0].GetName())
+	logged := logs()
+	assert.Contains(t, logged, "kubernetes_manifest.app")
+	assert.Contains(t, logged, "structurally invalid")
 }

@@ -221,8 +221,10 @@ func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terr
 		if err == nil {
 			manifests[i].workloads, err = ReadFile(data, JSON_FILE_FORMAT)
 		}
-		// A schema error comes with the workloads, which are still scanned.
-		if err != nil && len(manifests[i].workloads) == 0 {
+		if err != nil && len(manifests[i].workloads) > 0 {
+			// A schema error comes with the workloads, which are still scanned.
+			logger.L().Warning("Terraform manifest does not match the Kubernetes schema", helpers.String("resource", manifests[i].resource), helpers.Error(err))
+		} else if err != nil {
 			resource := manifests[i].resource
 			invalid[resource] = true
 			errs = append(errs, &terraformResourceError{resource: resource, invalid: true,
