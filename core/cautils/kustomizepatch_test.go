@@ -54,6 +54,8 @@ func TestCleanFindingPath(t *testing.T) {
 	assert.Equal(t, "spec.containers[0].securityContext.privileged", CleanFindingPath("spec.containers[0].securityContext.privileged=false"))
 	assert.Equal(t, "spec.containers[0].image", CleanFindingPath("spec.containers[0].image (app) (current: nginx:1.27)"))
 	assert.Equal(t, "spec.containers[0].securityContext.privileged", CleanFindingPath("spec.containers[0].securityContext.privileged (line 42)"))
+	assert.Equal(t, "spec['a=b']", CleanFindingPath("spec['a=b']"))
+	assert.Equal(t, "spec['a=b']", CleanFindingPath("spec['a=b']=VALUE"))
 }
 
 func TestTraceKustomizePatch_StrategicMergeFile(t *testing.T) {
@@ -609,8 +611,8 @@ func TestTraceKustomizePatch_InvalidDocument(t *testing.T) {
 
 func TestTraceKustomizePatch_DottedKeys(t *testing.T) {
 	patches := map[string]string{
-		"strategic merge": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n  annotations: {example.com/owner: team}\nspec: {template: {metadata: {labels: {app.kubernetes.io/name: web}}}}\n",
-		"json 6902":       "- {op: add, path: /metadata/annotations/example.com~1owner, value: team}\n- {op: add, path: /spec/template/metadata/labels/app.kubernetes.io~1name, value: web}\n",
+		"strategic merge": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n  annotations: {example.com/owner: team, example.metadata.annotations.owner: team}\nspec: {template: {metadata: {labels: {app.kubernetes.io/name: web}}}}\n",
+		"json 6902":       "- {op: add, path: /metadata/annotations/example.com~1owner, value: team}\n- {op: add, path: /metadata/annotations/example.metadata.annotations.owner, value: team}\n- {op: add, path: /spec/template/metadata/labels/app.kubernetes.io~1name, value: web}\n",
 	}
 	tests := []struct {
 		path string
@@ -623,6 +625,8 @@ func TestTraceKustomizePatch_DottedKeys(t *testing.T) {
 		// Keys the patch does not write.
 		{path: "spec.template.metadata.labels[app.kubernetes.io/version]", want: ""},
 		{path: "metadata.annotations['example.com/other']", want: ""},
+		// The end of a dotted key the patch does write is not itself a path.
+		{path: "metadata.annotations['owner']", want: ""},
 	}
 	for name, patch := range patches {
 		t.Run(name, func(t *testing.T) {
@@ -636,6 +640,15 @@ func TestTraceKustomizePatch_DottedKeys(t *testing.T) {
 				assert.Equal(t, tt.want, TraceKustomizePatch(localworkload.NewLocalWorkload(obj), []string{tt.path}, src), tt.path)
 			}
 		})
+	}
+}
+
+func TestPatchMatchesPaths_Json6902ListIndex(t *testing.T) {
+	patch := []byte("- {op: replace, path: /spec/template/spec/containers/0/image, value: nginx}\n")
+	for path, want := range map[string]bool{"spec.containers[0].image": true, "spec.containers[1].image": false} {
+		got, err := patchMatchesPaths(patch, nil, nil, "", []string{path})
+		require.NoError(t, err)
+		assert.Equal(t, want, got, path)
 	}
 }
 
