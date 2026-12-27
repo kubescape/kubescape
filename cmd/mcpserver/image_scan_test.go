@@ -346,6 +346,7 @@ func TestScanImage_StalledMirrorAbortsAndAllowsRetry(t *testing.T) {
 	defer srv.Close()
 
 	t.Setenv("KS_GRYPE_LISTING_URL", srv.URL)
+	t.Setenv("KS_ALLOW_INSECURE_DB_URL", "true")
 	ksServer := &KubescapeMcpserver{
 		imageScanInitTimeout: 60 * time.Millisecond,
 		imageScanInit: func(ctx context.Context) (imageScanner, error) {
