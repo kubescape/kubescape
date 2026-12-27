@@ -187,17 +187,18 @@ Configure the microservice using environment variables in your deployment:
 ```bash
 #!/bin/bash
 # Trigger scan and wait for results ($TOKEN as above)
-RESULT=$(curl -s --cacert tls.crt --header "Authorization: Bearer $TOKEN" \
+set -euo pipefail  # a failed request or a missing score must fail the pipeline
+RESULT=$(curl -sS --fail --cacert tls.crt --header "Authorization: Bearer $TOKEN" \
   --header "Content-Type: application/json" \
   --request POST \
   --data '{"targetType": "framework", "targetNames": ["nsa"]}' \
   "https://kubescape:8080/v1/scan?wait=true")
 
-# Extract compliance score
-SCORE=$(echo $RESULT | jq '.response.summaryDetails.complianceScore')
+# Extract compliance score; anything that is not a number is an error
+SCORE=$(echo "$RESULT" | jq '.response.summaryDetails.complianceScore | numbers // error("no compliance score in the response")')
 
-# Fail pipeline if score is below threshold
-if (( $(echo "$SCORE < 80" | bc -l) )); then
+# Fail pipeline unless the score reaches the threshold
+if ! jq -en --argjson score "$SCORE" '$score >= 80' >/dev/null; then
   echo "Compliance score $SCORE is below threshold (80)"
   exit 1
 fi
