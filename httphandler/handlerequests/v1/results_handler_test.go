@@ -510,3 +510,36 @@ func TestResults_GetOversizedReturns500(t *testing.T) {
 
 	assert.Equal(t, http.StatusNoContent, wMissing.Code)
 }
+
+func TestResults_GetUnreadableFailedArtifactReturns500(t *testing.T) {
+	const scanID = "55555555-6666-7777-8888-999999999999"
+	out := withTempOutputDirs(t)
+
+	// Non-regular entry in FailedOutputDir + stale success file in OutputDir.
+	require.NoError(t, os.Mkdir(filepath.Join(FailedOutputDir, scanID+".json"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(out, scanID+".json"), []byte(`{"customerGUID":"stale"}`), 0o600))
+
+	h := newResultsHandler(false)
+	rq := httptest.NewRequest(http.MethodGet, "/v1/results?id="+scanID, nil)
+	w := httptest.NewRecorder()
+	h.GetResults(w, rq)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	resp := decodeResultsResponse(t, w)
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
+	assert.Contains(t, resp.Response, "is not a regular file")
+}
+
+func TestResults_GetInvalidUUIDReturns400(t *testing.T) {
+	_ = withTempOutputDirs(t)
+	h := newResultsHandler(false)
+
+	rq := httptest.NewRequest(http.MethodGet, "/v1/results?id=not-a-uuid", nil)
+	w := httptest.NewRecorder()
+	h.GetResults(w, rq)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	resp := decodeResultsResponse(t, w)
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
+	assert.Equal(t, errInvalidScanID.Error(), resp.Response)
+}
