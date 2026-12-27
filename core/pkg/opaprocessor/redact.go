@@ -84,8 +84,8 @@ func isReferenceValue(kind, word string) bool {
 	case "env":
 		return envNamePattern.MatchString(word)
 	case "file":
-		// With $ or ` the word may run a command.
-		return isFlagValue(word) && !strings.ContainsAny(word, "$`")
+		// With $, ` or <( the word may run a command.
+		return isFlagValue(word) && !strings.ContainsAny(word, "$`") && !strings.Contains(word, "<(")
 	}
 	return false
 }
@@ -148,7 +148,7 @@ func redactionWithinLimits(s string, depth int) bool {
 				f.quote = c
 				continue
 			}
-			if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+			if c == '$' && i+1 < len(s) && s[i+1] == '(' || f.quote == 0 && isProcessSubstitutionStart(s, i) {
 				if !push(frame{kind: '(', parens: 1}) {
 					return false
 				}
@@ -196,7 +196,7 @@ func redactionWithinLimits(s string, depth int) bool {
 			if !push(frame{kind: '`'}) {
 				return false
 			}
-		case c == '$' && i+1 < len(s) && s[i+1] == '(':
+		case c == '$' && i+1 < len(s) && s[i+1] == '(', isProcessSubstitutionStart(s, i):
 			if !push(frame{kind: '(', parens: 1}) {
 				return false
 			}
@@ -1996,6 +1996,8 @@ func heredocBodies(script string) [][2]int {
 			} else if end, ok := scanSubstitution(script, i); ok {
 				i = end
 			}
+		case isProcessSubstitutionStart(script, i):
+			i = scanCommandSubstitution(script, i)
 		case isSubstitutionStart(script, i):
 			i, _ = scanSubstitution(script, i)
 		case c == '"' || c == '\'':
@@ -2168,6 +2170,8 @@ scan:
 			}
 		case c == '\\':
 			i++
+		case quote == 0 && isProcessSubstitutionStart(raw, i):
+			i = scanCommandSubstitution(raw, i)
 		case isSubstitutionStart(raw, i):
 			i, _ = scanSubstitution(raw, i)
 		case quote == '"':
@@ -2254,6 +2258,12 @@ func shellWords(script string) [][2]int {
 			} else if end, ok := scanSubstitution(script, i); ok {
 				i = end
 			}
+		case isProcessSubstitutionStart(script, i):
+			// Kept inside the word like $(cmd).
+			if start < 0 {
+				start = i
+			}
+			i = scanCommandSubstitution(script, i)
 		case isSubstitutionStart(script, i):
 			if start < 0 {
 				start = i
@@ -2283,6 +2293,12 @@ func isSubstitutionStart(s string, i int) bool {
 	return s[i] == '`' || (s[i] == '$' && i+1 < len(s) && s[i+1] == '(')
 }
 
+// isProcessSubstitutionStart reports whether s[i] starts a <( or >(. The shell
+// reads neither in double quotes, so callers check that i is not quoted.
+func isProcessSubstitutionStart(s string, i int) bool {
+	return (s[i] == '<' || s[i] == '>') && i+1 < len(s) && s[i+1] == '('
+}
+
 func scanSubstitution(s string, i int) (int, bool) {
 	if s[i] == '$' && i+1 < len(s) && s[i+1] == '(' {
 		return scanCommandSubstitution(s, i), true
@@ -2293,9 +2309,10 @@ func scanSubstitution(s string, i int) (int, bool) {
 	return i, false
 }
 
-// scanCommandSubstitution starts at the '$' of "$(" and returns the index of
-// the matching ')' (or len(s) if unclosed). Quotes and nested substitutions
-// inside "$(...)" have their own quoting scope, matching POSIX sh rules.
+// scanCommandSubstitution starts at the first byte of "$(", "<(" or ">(" and
+// returns the index of the matching ')' (or len(s) if unclosed). Quotes and
+// nested substitutions inside it have their own quoting scope, matching POSIX
+// sh rules.
 func scanCommandSubstitution(s string, i int) int {
 	depth := 1
 	var quote byte
@@ -2316,6 +2333,8 @@ func scanCommandSubstitution(s string, i int) int {
 			}
 		case c == '\'' || c == '"':
 			quote = c
+		case isProcessSubstitutionStart(s, i):
+			i = scanCommandSubstitution(s, i)
 		case isSubstitutionStart(s, i):
 			i, _ = scanSubstitution(s, i)
 		case c == '(':
@@ -2345,10 +2364,11 @@ func scanBacktickSubstitution(s string, i int) int {
 	return len(s)
 }
 
-// redactSubstitutions masks secrets inside any $(...) or `...` command
+// redactSubstitutions masks secrets inside any $(...), `...`, <(...) or >(...)
 // substitutions embedded in a single word.
 func redactSubstitutionsAt(word string, depth int) string {
-	if !strings.Contains(word, "$(") && !strings.ContainsRune(word, '`') {
+	if !strings.Contains(word, "$(") && !strings.ContainsRune(word, '`') &&
+		!strings.Contains(word, "<(") && !strings.Contains(word, ">(") {
 		return word
 	}
 	if !redactionWithinLimits(word, depth) {
@@ -2367,6 +2387,14 @@ func redactSubstitutionsAt(word string, depth int) string {
 		case c == '\\' && i+1 < len(word):
 			b.WriteString(word[i : i+2])
 			i++
+		case quote == 0 && isProcessSubstitutionStart(word, i):
+			end := scanCommandSubstitution(word, i)
+			b.WriteString(word[i : i+2])
+			b.WriteString(redactShellAt(word[i+2:end], depth+1))
+			if end < len(word) {
+				b.WriteByte(')')
+			}
+			i = end
 		case isSubstitutionStart(word, i):
 			end, _ := scanSubstitution(word, i)
 			if word[i] == '$' {
@@ -2417,8 +2445,13 @@ func shellUnquote(word string) string {
 		case c == '\\' && i+1 < len(word):
 			i++
 			c = word[i]
-		case isSubstitutionStart(word, i):
-			end, _ := scanSubstitution(word, i)
+		case isSubstitutionStart(word, i), quote == 0 && isProcessSubstitutionStart(word, i):
+			var end int
+			if word[i] == '`' {
+				end = scanBacktickSubstitution(word, i)
+			} else {
+				end = scanCommandSubstitution(word, i)
+			}
 			if end < len(word) {
 				b.WriteString(word[i : end+1])
 			} else {
