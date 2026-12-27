@@ -115,11 +115,17 @@ func containsCiphertext(data []byte) bool {
 // identity, severity, scope, and evaluation completeness. Unknown fields from
 // newer Kubescape versions remain forward compatible.
 type scanReport struct {
-	Resources      []resourceEntry `json:"resources,omitempty"`
-	Results        []resultEntry   `json:"results"`
-	SummaryDetails summaryDetails  `json:"summaryDetails"`
-	Metadata       reportMetadata  `json:"metadata,omitempty"`
-	ScanCoverage   scanCoverage    `json:"scanCoverage,omitempty"`
+	AzureAmbiguousRefManifestIDs []string          `json:"azureAmbiguousRefManifestIDs,omitempty"`
+	AzureAmbiguousManifestIDs    []string          `json:"azureAmbiguousManifestIDs,omitempty"`
+	AzureAmbiguousLegacyIDs      []string          `json:"azureAmbiguousLegacyIDs,omitempty"`
+	AzureRefManifestIDs          map[string]string `json:"azureRefManifestIDs,omitempty"`
+	AzureManifestIDs             map[string]string `json:"azureManifestIDs,omitempty"`
+	LegacyAzureResourceIDs       map[string]string `json:"legacyAzureResourceIDs,omitempty"`
+	Resources                    []resourceEntry   `json:"resources,omitempty"`
+	Results                      []resultEntry     `json:"results"`
+	SummaryDetails               summaryDetails    `json:"summaryDetails"`
+	Metadata                     reportMetadata    `json:"metadata,omitempty"`
+	ScanCoverage                 scanCoverage      `json:"scanCoverage,omitempty"`
 }
 
 type resourceEntry struct {
@@ -137,9 +143,10 @@ type resourceSourceInfo struct {
 
 // relatedObjectsRef keeps what identifies a subject (an RBAC user, group or
 // service account) and the objects related to it: its resource ID joins their
-// IDs, so a local manifest's path hashes end up inside it. Other objects are
-// left empty.
+// IDs, so a local manifest's path hashes end up inside it. Local workloads
+// also carry the anchored source path, including the document index.
 type relatedObjectsRef struct {
+	SourcePath     string
 	Ref            objectRef
 	RelatedObjects []objectRef
 }
@@ -165,12 +172,13 @@ func (r relatedObjectsRef) MarshalJSON() ([]byte, error) {
 		Metadata   metadata `json:"metadata"`
 	}
 	out := struct {
+		SourcePath     string    `json:"sourcePath,omitempty"`
 		APIVersion     string    `json:"apiVersion,omitempty"`
 		Kind           string    `json:"kind,omitempty"`
 		Name           string    `json:"name,omitempty"`
 		Namespace      string    `json:"namespace,omitempty"`
 		RelatedObjects []related `json:"relatedObjects,omitempty"`
-	}{APIVersion: r.Ref.APIVersion, Kind: r.Ref.Kind, Name: r.Ref.Name, Namespace: r.Ref.Namespace}
+	}{SourcePath: r.SourcePath, APIVersion: r.Ref.APIVersion, Kind: r.Ref.Kind, Name: r.Ref.Name, Namespace: r.Ref.Namespace}
 	for _, object := range r.RelatedObjects {
 		out.RelatedObjects = append(out.RelatedObjects, related{
 			APIVersion: object.APIVersion, Kind: object.Kind,
@@ -188,6 +196,7 @@ func (r *relatedObjectsRef) UnmarshalJSON(data []byte) error {
 		Namespace string `json:"namespace"`
 	}
 	type object struct {
+		SourcePath string   `json:"sourcePath"`
 		APIVersion string   `json:"apiVersion"`
 		APIGroup   string   `json:"apiGroup"`
 		Kind       string   `json:"kind"`
@@ -200,7 +209,11 @@ func (r *relatedObjectsRef) UnmarshalJSON(data []byte) error {
 		RelatedObjects []object `json:"relatedObjects"`
 	}
 	*r = relatedObjectsRef{}
-	if err := json.Unmarshal(data, &raw); err != nil || len(raw.RelatedObjects) == 0 {
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	r.SourcePath = raw.SourcePath
+	if len(raw.RelatedObjects) == 0 {
 		return nil
 	}
 	// The subject's fields are top-level, as in opa-utils' RegoResponseVectorObject.
@@ -210,6 +223,10 @@ func (r *relatedObjectsRef) UnmarshalJSON(data []byte) error {
 	}
 	r.Ref = objectRef{APIVersion: apiVersion, Namespace: raw.Namespace, Kind: raw.Kind, Name: raw.Name}
 	for _, related := range raw.RelatedObjects {
+		// RBAC subjects inherit the binding's manifest source.
+		if r.SourcePath == "" && strings.HasSuffix(related.Kind, "Binding") {
+			r.SourcePath = related.SourcePath
+		}
 		r.RelatedObjects = append(r.RelatedObjects, objectRef{
 			APIVersion: related.APIVersion, Namespace: related.Metadata.Namespace,
 			Kind: related.Kind, Name: related.Metadata.Name,
@@ -446,6 +463,36 @@ func parseReport(data []byte) (*scanReport, error) {
 	if metadataJSON, exists := topLevel["metadata"]; exists && !isJSONNull(metadataJSON) {
 		if err := json.Unmarshal(metadataJSON, &report.Metadata); err != nil {
 			return nil, fmt.Errorf("invalid report metadata: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureRefManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureRefManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureRefManifestIDs: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureManifestIDs: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureAmbiguousManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureAmbiguousManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureAmbiguousManifestIDs: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureAmbiguousRefManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureAmbiguousRefManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureAmbiguousRefManifestIDs: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureAmbiguousLegacyIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureAmbiguousLegacyIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureAmbiguousLegacyIDs: %w", err)
+		}
+	}
+	if aliasesJSON, ok := topLevel["legacyAzureResourceIDs"]; ok {
+		if err := json.Unmarshal(aliasesJSON, &report.LegacyAzureResourceIDs); err != nil {
+			return nil, fmt.Errorf("invalid legacyAzureResourceIDs: %w", err)
 		}
 	}
 	if resourcesJSON, exists := topLevel["resources"]; exists && !isJSONNull(resourcesJSON) {

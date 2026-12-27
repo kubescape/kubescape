@@ -78,10 +78,10 @@ func validateContract(name string, contract Contract, options LoadOptions) error
 		}
 	}
 	if contract.Scope != nil {
-		if err := validateStringList(prefix+".scope.includeNamespaces", contract.Scope.IncludeNamespaces); err != nil {
+		if err := validateNamespaceList(prefix+".scope.includeNamespaces", contract.Scope.IncludeNamespaces); err != nil {
 			return err
 		}
-		if err := validateStringList(prefix+".scope.excludeNamespaces", contract.Scope.ExcludeNamespaces); err != nil {
+		if err := validateNamespaceList(prefix+".scope.excludeNamespaces", contract.Scope.ExcludeNamespaces); err != nil {
 			return err
 		}
 		if contract.Scope.IncludeNamespaces != nil && len(*contract.Scope.IncludeNamespaces) > 0 &&
@@ -134,6 +134,24 @@ func validateContract(name string, contract Contract, options LoadOptions) error
 		}
 	}
 	return nil
+}
+
+func validateNamespaceList(path string, values *StringList) error {
+	if err := validateStringList(path, values); err != nil {
+		return err
+	}
+	if values == nil || len(*values) == 0 {
+		return nil
+	}
+	// The scan command joins these entries into a comma-separated filter.
+	for _, value := range *values {
+		for ns := range strings.SplitSeq(value, ",") {
+			if strings.TrimSpace(ns) != "" {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%s contains no valid namespace names", path)
 }
 
 func validateStringList(path string, values *StringList) error {

@@ -37,6 +37,37 @@ const (
 	maxCustomRuleBaseScore     = 10.0
 )
 
+// LoadedCustomRules holds a custom-rules framework together with the source
+// path of each Rego control so callers (such as policyhandler) can apply
+// explicit control exclusions before enforcing the armo_builtins package check
+// while keeping file-specific error messages.
+type LoadedCustomRules struct {
+	Framework *reporthandling.Framework
+	regoPaths map[string]string
+}
+
+// ValidatePackages verifies that every Rego control remaining in framework that
+// was loaded from this custom-rules source declares package armo_builtins.
+func (l *LoadedCustomRules) ValidatePackages(framework reporthandling.Framework) error {
+	if l == nil {
+		return nil
+	}
+	for _, control := range framework.Controls {
+		path, ok := l.regoPaths[control.ControlID]
+		if !ok {
+			continue
+		}
+		for _, policy := range control.Rules {
+			if policy.RuleLanguage == "" || policy.RuleLanguage == reporthandling.RegoLanguage || policy.RuleLanguage == reporthandling.RegoLanguage2 {
+				if err := requireCustomRulePackage(policy.Rule); err != nil {
+					return fmt.Errorf("custom rule %q: %w", path, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // LoadCustomRules builds a synthetic framework from user-authored rules under
 // path. These layouts may be mixed in one directory:
 //
@@ -51,6 +82,20 @@ const (
 //
 // An empty path is not an error and returns a nil framework.
 func LoadCustomRules(path string) (*reporthandling.Framework, error) {
+	loaded, err := LoadCustomRulesDeferred(path)
+	if err != nil || loaded == nil {
+		return nil, err
+	}
+	if err := loaded.ValidatePackages(*loaded.Framework); err != nil {
+		return nil, err
+	}
+	return loaded.Framework, nil
+}
+
+// LoadCustomRulesDeferred loads user-authored custom rules under path without
+// running the armo_builtins package check yet, so callers can apply control
+// exclusions first and then call ValidatePackages on the surviving controls.
+func LoadCustomRulesDeferred(path string) (*LoadedCustomRules, error) {
 	if path == "" {
 		return nil, nil
 	}
@@ -59,6 +104,8 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 	if err != nil {
 		return nil, fmt.Errorf("custom rules path %q: %w", path, err)
 	}
+
+	regoPaths := make(map[string]string)
 
 	if !info.IsDir() {
 		ext := strings.ToLower(filepath.Ext(path))
@@ -70,7 +117,7 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 			if err := rejectDuplicateControls(controls); err != nil {
 				return nil, err
 			}
-			return customFramework(controls), nil
+			return &LoadedCustomRules{Framework: customFramework(controls), regoPaths: regoPaths}, nil
 		}
 		if !strings.HasSuffix(path, ".rego") {
 			return nil, fmt.Errorf("custom rules path %q is not a .rego, .yaml, or .yml file or directory", path)
@@ -79,7 +126,11 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 		if err != nil {
 			return nil, err
 		}
-		return customFramework([]reporthandling.Control{control}), nil
+		regoPaths[control.ControlID] = path
+		return &LoadedCustomRules{
+			Framework: customFramework([]reporthandling.Control{control}),
+			regoPaths: regoPaths,
+		}, nil
 	}
 
 	// A path that is itself a rule directory describes exactly one rule; its
@@ -91,7 +142,11 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 		if err != nil {
 			return nil, err
 		}
-		return customFramework([]reporthandling.Control{control}), nil
+		regoPaths[control.ControlID] = filepath.Join(rule.Dir, ruledir.RegoFileName)
+		return &LoadedCustomRules{
+			Framework: customFramework([]reporthandling.Control{control}),
+			regoPaths: regoPaths,
+		}, nil
 	}
 
 	ruleDirs, err := ruledir.Discover(path)
@@ -105,6 +160,7 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 		if err != nil {
 			return nil, err
 		}
+		regoPaths[control.ControlID] = filepath.Join(rule.Dir, ruledir.RegoFileName)
 		controls = append(controls, control)
 	}
 
@@ -117,6 +173,7 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 		if err != nil {
 			return nil, err
 		}
+		regoPaths[control.ControlID] = file
 		controls = append(controls, control)
 	}
 
@@ -140,7 +197,7 @@ func LoadCustomRules(path string) (*reporthandling.Framework, error) {
 		return nil, err
 	}
 
-	return customFramework(controls), nil
+	return &LoadedCustomRules{Framework: customFramework(controls), regoPaths: regoPaths}, nil
 }
 
 // rejectDuplicateControls guards the one collision the layouts allow: multiple
@@ -248,12 +305,6 @@ func controlFromRuleDir(rule ruledir.Rule) (reporthandling.Control, error) {
 	}
 
 	regoPath := filepath.Join(rule.Dir, ruledir.RegoFileName)
-	// The evaluator runs both spellings as Rego; CEL rules have no package.
-	if policy.RuleLanguage == reporthandling.RegoLanguage || policy.RuleLanguage == reporthandling.RegoLanguage2 {
-		if err := requireCustomRulePackage(policy.Rule); err != nil {
-			return reporthandling.Control{}, fmt.Errorf("custom rule %q: %w", regoPath, err)
-		}
-	}
 	baseScore, err := baseScoreFromRego(policy.Rule)
 	if err != nil {
 		return reporthandling.Control{}, fmt.Errorf("custom rule %q: %w", regoPath, err)
@@ -275,10 +326,6 @@ func controlFromRegoFile(file string) (reporthandling.Control, error) {
 	raw, err := ruledir.ReadFile(file)
 	if err != nil {
 		return reporthandling.Control{}, fmt.Errorf("read custom rule %q: %w", file, err)
-	}
-
-	if err := requireCustomRulePackage(string(raw)); err != nil {
-		return reporthandling.Control{}, fmt.Errorf("custom rule %q: %w", file, err)
 	}
 
 	baseScore, err := baseScoreFromRego(string(raw))
