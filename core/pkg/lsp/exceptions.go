@@ -576,9 +576,10 @@ func prepareExceptionsDocument(origText string, encoding exceptionsEncoding, has
 			if err != nil {
 				return nil, err
 			}
-			// Coverage counts only what a scan would apply.
+			// Coverage counts only what a scan would apply: a file the scan
+			// rejects covers nothing, and the quick fix still appends to it.
 			if doc.policies, err = getter.ParseExceptions([]byte(trimmed)); err != nil {
-				return nil, fmt.Errorf("decode exception policies: %w", err)
+				doc.policies = nil
 			}
 			doc.usedNames = make(map[string]struct{}, len(parsed))
 			for _, p := range parsed {
