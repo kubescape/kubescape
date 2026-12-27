@@ -12,9 +12,10 @@ import (
 // resource aggregation, the ResourceEnumerator pre-pass, and Rego/CEL
 // evaluation, the same path a real scan takes for one rule. It exists so
 // callers outside a full scan session, such as a policy-testing harness, can
-// validate a rule's behavior in isolation.
+// validate a rule's behavior in isolation. The resources are treated as
+// manifests.
 func (opap *OPAProcessor) EvaluateRule(ctx context.Context, rule *reporthandling.PolicyRule, resourcesToScan []workloadinterface.IMetadata, controlID string) ([]reporthandling.RuleResponse, error) {
-	inputResources, err := aggregateRuleInput(rule, resourcesToScan)
+	inputResources, err := aggregateRuleInput(rule, resourcesToScan, true)
 	if err != nil {
 		return nil, fmt.Errorf("aggregator failed: %w", err)
 	}
@@ -22,7 +23,9 @@ func (opap *OPAProcessor) EvaluateRule(ctx context.Context, rule *reporthandling
 		return nil, nil
 	}
 
-	inputRawResources := workloadinterface.ListMetaToMap(inputResources)
+	// Before the enumerator, which can drop the ClusterRoles that supply the
+	// rules of an aggregated one.
+	inputRawResources := evaluationInput(rule, workloadinterface.ListMetaToMap(inputResources), true)
 
 	enumeratedData, err := opap.enumerateData(ctx, rule, inputRawResources, controlID)
 	if err != nil {
@@ -30,7 +33,7 @@ func (opap *OPAProcessor) EvaluateRule(ctx context.Context, rule *reporthandling
 	}
 
 	ruleRegoDependenciesData := opap.makeRegoDeps(rule.ControlConfigInputs, nil)
-	ruleResponses, outcome, err := opap.runOPAOnSingleRule(ctx, rule, evaluationInput(rule, enumeratedData), ruleData, ruleRegoDependenciesData, controlID)
+	ruleResponses, outcome, err := opap.runOPAOnSingleRule(ctx, rule, enumeratedData, ruleData, ruleRegoDependenciesData, controlID)
 	if err != nil {
 		return ruleResponses, err
 	}

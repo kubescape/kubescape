@@ -1950,6 +1950,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	inputResources, err := aggregateRuleInput(
 		rule,
 		resourceToScan, // NOTE: this uses the initial snapshot of AllResources
+		opap.scansManifests(),
 	)
 	if err != nil {
 		opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, resourceToScan, err)
@@ -2037,7 +2038,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		}
 	}
 
-	ruleResponses, celOut, err := opap.runOPAOnSingleRule(ctx, rule, evaluationInput(rule, inputRawResources), ruleData, ruleRegoDependenciesData, controlID)
+	ruleResponses, celOut, err := opap.runOPAOnSingleRule(ctx, rule, evaluationInput(rule, inputRawResources, opap.scansManifests()), ruleData, ruleRegoDependenciesData, controlID)
 	if err != nil {
 		opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, inputResources, err)
 		return resources, attribution, fmt.Errorf("%s eval failed for namespace %q: %w", ruleEvalLanguage(rule), scope.name, err)

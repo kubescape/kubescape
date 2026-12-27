@@ -7,6 +7,7 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/opa-utils/reporthandling"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -22,22 +23,36 @@ import (
 // They work on copies used only as rule input. The report and `kubescape fix`
 // keep the manifest as it was written.
 
-// aggregateRuleInput runs the rule's resource aggregator on resources whose
-// aggregated ClusterRoles have their rules filled in.
-func aggregateRuleInput(rule *reporthandling.PolicyRule, resources []workloadinterface.IMetadata) ([]workloadinterface.IMetadata, error) {
-	if _, ok := rule.Attributes["resourcesAggregator"]; ok {
+// subjectAggregator is the resource aggregator that joins a subject with its
+// bindings and roles. The others return the scanned objects themselves, which
+// end up in the report, so they must not get the copies.
+const subjectAggregator = "subject-role-rolebinding"
+
+// scansManifests reports whether the scan reads files. In a cluster scan the
+// rules of a ClusterRole are the ones the API server returned. A session
+// without metadata counts as a cluster scan, like the zero ScanningTarget.
+func (opap *OPAProcessor) scansManifests() bool {
+	return opap.OPASessionObj != nil && opap.Metadata != nil &&
+		opap.Metadata.ScanMetadata.ScanningTarget != reporthandlingv2.Cluster
+}
+
+// aggregateRuleInput runs the rule's resource aggregator. If the resources come
+// from manifests and the aggregator joins roles, their aggregated ClusterRoles
+// have their rules filled in first.
+func aggregateRuleInput(rule *reporthandling.PolicyRule, resources []workloadinterface.IMetadata, manifests bool) ([]workloadinterface.IMetadata, error) {
+	if manifests && rule.RuleLanguage != reporthandling.CELLanguage && rule.Attributes["resourcesAggregator"] == subjectAggregator {
 		resources = withAggregatedClusterRoles(resources)
 	}
 	return reporthandling.RegoResourcesAggregator(rule, resources)
 }
 
-// evaluationInput returns the objects to evaluate a rule on. A Rego rule that
-// joins roles and bindings by itself, instead of through a resource
-// aggregator, gets the aggregated ClusterRoles with their rules filled in. A
-// CEL rule gets the objects as they are, like the API server does when it
-// admits them.
-func evaluationInput(rule *reporthandling.PolicyRule, objects []map[string]any) []map[string]any {
-	if rule.RuleLanguage == reporthandling.CELLanguage {
+// evaluationInput returns the objects to evaluate a rule on. If they come from
+// manifests, a Rego rule that joins roles and bindings by itself, instead of
+// through a resource aggregator, gets the aggregated ClusterRoles with their
+// rules filled in. A CEL rule gets the objects as they are, like the API server
+// does when it admits them.
+func evaluationInput(rule *reporthandling.PolicyRule, objects []map[string]any, manifests bool) []map[string]any {
+	if !manifests || rule.RuleLanguage == reporthandling.CELLanguage {
 		return objects
 	}
 	resolved := aggregatedClusterRoles(objects)
@@ -201,6 +216,8 @@ func aggregationSelectors(aggregationRule any) []labels.Selector {
 // effectiveRules returns the rules of the ClusterRole at index, followed by
 // the ones it gains by aggregation. A selected role can be aggregated itself,
 // so its rules are followed too, each role once in case they select each other.
+// Files can repeat a name. A role with the name of the one that selects it, or
+// of the one at index, is another version of that role and adds nothing to it.
 //
 // The controller replaces the rules written in the manifest. They are kept
 // here and come first: the ClusterRoles that supply them, such as the built-in
@@ -211,12 +228,12 @@ func (graph clusterRoleGraph) effectiveRules(index int) []any {
 	seen := map[string]struct{}{}
 	visited := map[*clusterRoleNode]struct{}{}
 
-	var visit func(node *clusterRoleNode, root bool)
-	visit = func(node *clusterRoleNode, root bool) {
+	var visit func(node, root *clusterRoleNode)
+	visit = func(node, root *clusterRoleNode) {
 		visited[node] = struct{}{}
 		for _, rule := range node.rules {
 			key, err := json.Marshal(rule)
-			if _, duplicate := seen[string(key)]; err == nil && duplicate && !root {
+			if _, duplicate := seen[string(key)]; err == nil && duplicate && node != root {
 				continue
 			}
 			seen[string(key)] = struct{}{}
@@ -224,16 +241,18 @@ func (graph clusterRoleGraph) effectiveRules(index int) []any {
 		}
 		for _, selector := range node.selectors {
 			for _, selected := range graph {
-				if _, ok := visited[selected]; ok || selected.name == node.name || !selector.Matches(selected.labels) {
+				if selected.name == node.name || selected.name == root.name || !selector.Matches(selected.labels) {
 					continue
 				}
-				visit(selected, false)
+				if _, ok := visited[selected]; !ok {
+					visit(selected, root)
+				}
 			}
 		}
 	}
 	for _, node := range graph {
 		if node.index == index {
-			visit(node, true)
+			visit(node, node)
 		}
 	}
 	return rules

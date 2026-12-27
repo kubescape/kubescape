@@ -32,7 +32,7 @@ aggregationRule:
         example.com/aggregate-to-platform-ops: "true"
 rules: []
 `
-	aggregatedSecretsManifest = `
+	contributingRoleManifest = `
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -73,7 +73,7 @@ metadata:
 
 // Same shape as the RBAC controls: the aggregator pairs a subject with its
 // binding and role.
-const subjectListsSecretsRule = `package armo_builtins
+const subjectAggregatorRule = `package armo_builtins
 import rego.v1
 
 deny contains msga if {
@@ -96,7 +96,7 @@ deny contains msga if {
 `
 
 // Same shape as C-0267 and C-0272: the rule joins the objects by itself.
-const accountListsSecretsRule = `package armo_builtins
+const joiningRule = `package armo_builtins
 import rego.v1
 
 deny contains msga if {
@@ -167,8 +167,13 @@ func rbacResources(objects []workloadinterface.IMetadata) (cautils.K8SResources,
 	return k8sResources, all
 }
 
-// scanRBAC evaluates the control on objects, eagerly or streamed.
+// scanRBAC evaluates the control on objects from files, eagerly or streamed.
 func scanRBAC(t *testing.T, control reporthandling.Control, objects []workloadinterface.IMetadata, streaming bool) *OPAProcessor {
+	t.Helper()
+	return scanRBACTarget(t, control, objects, streaming, reporthandlingv2.Directory)
+}
+
+func scanRBACTarget(t *testing.T, control reporthandling.Control, objects []workloadinterface.IMetadata, streaming bool, target reporthandlingv2.ScanningTarget) *OPAProcessor {
 	t.Helper()
 	frameworks := []reporthandling.Framework{{Controls: []reporthandling.Control{control}}}
 	policies := convertFrameworksToPolicies(frameworks, nil, reporthandling.ScopeCluster)
@@ -176,6 +181,7 @@ func scanRBAC(t *testing.T, control reporthandling.Control, objects []workloadin
 
 	session := cautils.NewOPASessionObjMock()
 	session.Policies = frameworks
+	session.Metadata.ScanMetadata.ScanningTarget = target
 	session.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{}
 	if !streaming {
 		session.AllPolicies = policies
@@ -212,8 +218,8 @@ func failedRBACResults(opap *OPAProcessor) []string {
 
 func TestAggregatedClusterRole_IsEvaluatedWithItsRules(t *testing.T) {
 	controls := map[string]reporthandling.Control{
-		"subject aggregator":      rbacControl(subjectListsSecretsRule, map[string]any{subjectAggregatorKey: "subject-role-rolebinding"}),
-		"rule that joins objects": rbacControl(accountListsSecretsRule, nil),
+		"subject aggregator":      rbacControl(subjectAggregatorRule, map[string]any{subjectAggregatorKey: "subject-role-rolebinding"}),
+		"rule that joins objects": rbacControl(joiningRule, nil),
 	}
 	for name, control := range controls {
 		for _, streaming := range []bool{false, true} {
@@ -223,7 +229,7 @@ func TestAggregatedClusterRole_IsEvaluatedWithItsRules(t *testing.T) {
 			}
 			t.Run(name+"/"+mode, func(t *testing.T) {
 				t.Setenv("LARGE_CLUSTER_SIZE", "1")
-				bound := scanRBAC(t, control, rbacObjects(t, aggregatedRoleManifest, aggregatedSecretsManifest,
+				bound := scanRBAC(t, control, rbacObjects(t, aggregatedRoleManifest, contributingRoleManifest,
 					aggregatedBindingManifest, aggregatedServiceAccountManifest), streaming)
 				assert.Len(t, failedRBACResults(bound), 1, "the account can list secrets through the aggregated role")
 
@@ -232,7 +238,7 @@ func TestAggregatedClusterRole_IsEvaluatedWithItsRules(t *testing.T) {
 				assert.Empty(t, failedRBACResults(unmatched), "no scanned ClusterRole adds the permission")
 
 				unbound := scanRBAC(t, control, rbacObjects(t, aggregatedRoleManifest,
-					aggregatedSecretsManifest, aggregatedServiceAccountManifest), streaming)
+					contributingRoleManifest, aggregatedServiceAccountManifest), streaming)
 				assert.Empty(t, failedRBACResults(unbound), "nobody is bound to the role")
 			})
 		}
@@ -243,11 +249,11 @@ func TestAggregatedClusterRole_IsEvaluatedWithItsRules(t *testing.T) {
 // as written, which is also what `kubescape fix` compares with the file.
 func TestAggregatedClusterRole_ReportKeepsTheManifest(t *testing.T) {
 	for name, control := range map[string]reporthandling.Control{
-		"subject aggregator":      rbacControl(subjectListsSecretsRule, map[string]any{subjectAggregatorKey: "subject-role-rolebinding"}),
-		"rule that joins objects": rbacControl(accountListsSecretsRule, nil),
+		"subject aggregator":      rbacControl(subjectAggregatorRule, map[string]any{subjectAggregatorKey: "subject-role-rolebinding"}),
+		"rule that joins objects": rbacControl(joiningRule, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
-			objects := rbacObjects(t, aggregatedRoleManifest, aggregatedSecretsManifest,
+			objects := rbacObjects(t, aggregatedRoleManifest, contributingRoleManifest,
 				aggregatedBindingManifest, aggregatedServiceAccountManifest)
 			opap := scanRBAC(t, control, objects, false)
 			require.Len(t, failedRBACResults(opap), 1)
@@ -263,8 +269,8 @@ func TestAggregatedClusterRole_ReportKeepsTheManifest(t *testing.T) {
 
 // The finding holds the rules it is about, so its path leads to one.
 func TestAggregatedClusterRole_FindingShowsTheResolvedRule(t *testing.T) {
-	control := rbacControl(subjectListsSecretsRule, map[string]any{subjectAggregatorKey: "subject-role-rolebinding"})
-	opap := scanRBAC(t, control, rbacObjects(t, aggregatedRoleManifest, aggregatedSecretsManifest,
+	control := rbacControl(subjectAggregatorRule, map[string]any{subjectAggregatorKey: "subject-role-rolebinding"})
+	opap := scanRBAC(t, control, rbacObjects(t, aggregatedRoleManifest, contributingRoleManifest,
 		aggregatedBindingManifest, aggregatedServiceAccountManifest), false)
 
 	failed := failedRBACResults(opap)
@@ -288,15 +294,61 @@ func TestAggregatedClusterRole_FindingShowsTheResolvedRule(t *testing.T) {
 // The rule testing harness evaluates a rule through EvaluateRule.
 func TestAggregatedClusterRole_EvaluateRule(t *testing.T) {
 	for name, control := range map[string]reporthandling.Control{
-		"subject aggregator":      rbacControl(subjectListsSecretsRule, map[string]any{subjectAggregatorKey: "subject-role-rolebinding"}),
-		"rule that joins objects": rbacControl(accountListsSecretsRule, nil),
+		"subject aggregator":      rbacControl(subjectAggregatorRule, map[string]any{subjectAggregatorKey: "subject-role-rolebinding"}),
+		"rule that joins objects": rbacControl(joiningRule, nil),
 	} {
 		t.Run(name, func(t *testing.T) {
 			opap := NewOPAProcessor(cautils.NewOPASessionObjMock(), resources.NewRegoDependenciesDataMock(), "", "", "", false, nil)
 			responses, err := opap.EvaluateRule(context.Background(), &control.Rules[0], rbacObjects(t, aggregatedRoleManifest,
-				aggregatedSecretsManifest, aggregatedBindingManifest, aggregatedServiceAccountManifest), control.ControlID)
+				contributingRoleManifest, aggregatedBindingManifest, aggregatedServiceAccountManifest), control.ControlID)
 			require.NoError(t, err)
 			assert.Len(t, responses, 1)
 		})
 	}
+}
+
+// A cluster scan evaluates the rules the API server returned.
+func TestAggregatedClusterRole_ClusterScanUsesTheReturnedRules(t *testing.T) {
+	for name, control := range map[string]reporthandling.Control{
+		"subject aggregator":      rbacControl(subjectAggregatorRule, map[string]any{subjectAggregatorKey: "subject-role-rolebinding"}),
+		"rule that joins objects": rbacControl(joiningRule, nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			opap := scanRBACTarget(t, control, rbacObjects(t, aggregatedRoleManifest, contributingRoleManifest,
+				aggregatedBindingManifest, aggregatedServiceAccountManifest), false, reporthandlingv2.Cluster)
+			assert.Empty(t, failedRBACResults(opap))
+		})
+	}
+}
+
+// An aggregator that returns the scanned objects themselves, like an unknown
+// one, must not put the resolved role in the report.
+func TestAggregatedClusterRole_OtherAggregatorKeepsTheManifest(t *testing.T) {
+	for _, aggregator := range []string{"", "unknown"} {
+		control := rbacControl(joiningRule, map[string]any{subjectAggregatorKey: aggregator})
+		opap := scanRBAC(t, control, rbacObjects(t, aggregatedRoleManifest, contributingRoleManifest,
+			aggregatedBindingManifest, aggregatedServiceAccountManifest), false)
+		assert.Len(t, failedRBACResults(opap), 1)
+		assert.Empty(t, opap.AllResources[aggregatedRoleID].GetObject()["rules"])
+	}
+}
+
+// The enumerator can leave out the ClusterRoles that supply the rules.
+func TestAggregatedClusterRole_EvaluateRuleWithEnumerator(t *testing.T) {
+	control := rbacControl(joiningRule, nil)
+	control.Rules[0].ResourceEnumerator = `package armo_builtins
+import rego.v1
+
+deny contains msga if {
+	resource := input[_]
+	resource.metadata.name != "platform-ops-secrets"
+	msga := {"alertMessage": "", "packagename": "armo_builtins", "alertScore": 0,
+		"failedPaths": [], "fixPaths": [], "alertObject": {"k8sApiObjects": [resource]}}
+}
+`
+	opap := NewOPAProcessor(cautils.NewOPASessionObjMock(), resources.NewRegoDependenciesDataMock(), "", "", "", false, nil)
+	responses, err := opap.EvaluateRule(context.Background(), &control.Rules[0], rbacObjects(t, aggregatedRoleManifest,
+		contributingRoleManifest, aggregatedBindingManifest, aggregatedServiceAccountManifest), control.ControlID)
+	require.NoError(t, err)
+	assert.Len(t, responses, 1)
 }

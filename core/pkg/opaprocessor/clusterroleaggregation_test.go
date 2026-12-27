@@ -136,6 +136,24 @@ func TestAggregatedClusterRoles(t *testing.T) {
 			},
 		},
 		{
+			name: "another copy of a role is not reached through a third one",
+			roles: []map[string]any{
+				clusterRole(t, "ops", "", selectLabel(`x: "1"`), "services"),
+				clusterRole(t, "a", `x: "1"`, selectLabel(`y: "1"`), "pods"),
+				clusterRole(t, "ops", `y: "1"`, "", "secrets"),
+			},
+			want: map[int][]string{0: {"services", "pods"}, 1: {"pods", "secrets"}},
+		},
+		{
+			name: "every copy of a selected role counts",
+			roles: []map[string]any{
+				clusterRole(t, "ops", "", selectLabel(`x: "1"`)),
+				clusterRole(t, "a", `x: "1"`, "", "pods"),
+				clusterRole(t, "a", `x: "1"`, "", "secrets"),
+			},
+			want: map[int][]string{0: {"pods", "secrets"}},
+		},
+		{
 			name: "an invalid selector leaves the role as it is",
 			roles: []map[string]any{
 				clusterRole(t, "ops", "", `{clusterRoleSelectors: [{matchLabels: {x: "1"}}, {matchExpressions: [{key: x, operator: Near}]}]}`),
@@ -198,15 +216,15 @@ func TestEvaluationInput_CELRuleGetsTheManifest(t *testing.T) {
 		clusterRole(t, "a", `x: "1"`, "", "pods"),
 		anyBinding(),
 	}
-	cel := evaluationInput(&reporthandling.PolicyRule{RuleLanguage: reporthandling.CELLanguage}, objects)
+	cel := evaluationInput(&reporthandling.PolicyRule{RuleLanguage: reporthandling.CELLanguage}, objects, true)
 	assert.Empty(t, cel[0]["rules"])
-	rego := evaluationInput(&reporthandling.PolicyRule{RuleLanguage: reporthandling.RegoLanguage}, objects)
+	rego := evaluationInput(&reporthandling.PolicyRule{RuleLanguage: reporthandling.RegoLanguage}, objects, true)
 	assert.Equal(t, []string{"pods"}, ruleResources(rego[0]))
 	assert.Empty(t, objects[0]["rules"])
 }
 
-// A cluster scan runs this for every rule on roles that already have every
-// rule, so it must stay small next to the evaluation.
+// This runs for every rule that gets roles and bindings, so it must stay small
+// next to the evaluation.
 func BenchmarkAggregatedClusterRoles(b *testing.B) {
 	objects := []map[string]any{anyBinding()}
 	var all []string
