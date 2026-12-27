@@ -663,9 +663,14 @@ func (s *yamlSource) tokenStart(at int) int {
 	return at
 }
 
-// propertyEnd returns where the tag or anchor at offset ends.
+// propertyEnd returns where the tag or anchor at offset ends. An anchor also
+// ends at a flow indicator, which its name cannot contain.
 func (s *yamlSource) propertyEnd(offset int) int {
-	if width := strings.IndexAny(s.text[offset:], yamlBlanks); width >= 0 {
+	ends := yamlBlanks
+	if strings.HasPrefix(s.text[offset:], "&") {
+		ends += ",[]{}"
+	}
+	if width := strings.IndexAny(s.text[offset:], ends); width >= 0 {
 		return offset + width
 	}
 	return len(s.text)
@@ -685,11 +690,15 @@ func (s *yamlSource) skipBlank(offset int) int {
 }
 
 // propertiesEnd returns where the tag and anchor of the empty plain scalar at
-// offset end. It has no token after them: what follows is the next node, which
-// may have properties of its own. A scalar that is empty but not null has a tag.
+// offset end, or offset if it has none. It has no token after them: what follows
+// is the next node, which may have properties of its own, so only those of n are
+// counted. A scalar that is empty but not null has a tag.
 func (s *yamlSource) propertiesEnd(offset int, n *yaml.Node) int {
-	properties := 1
+	properties := 0
 	if n.Anchor != "" {
+		properties++
+	}
+	if n.Style&yaml.TaggedStyle != 0 || n.Tag != "!!null" {
 		properties++
 	}
 	end := offset
@@ -706,8 +715,9 @@ func (s *yamlSource) span(n *yaml.Node) (int, int, error) {
 	if start < 0 || start > len(s.text) {
 		return 0, 0, fmt.Errorf("missing YAML source position")
 	}
+	// An empty value has no token, but its anchor and tag are source text.
 	if n.Tag == "!!null" && n.Value == "" {
-		return start, start, nil
+		return start, s.propertiesEnd(start, n), nil
 	}
 	// Positions include node properties. Untouched anchored/tagged siblings
 	// still need accurate spans when inserting after their containing node.
