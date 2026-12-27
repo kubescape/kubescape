@@ -134,6 +134,8 @@ func TestSavedSARIFReport(t *testing.T) {
 		"api version":       `{"apiVersion":"v1",` + report[1:],
 		"trailing document": report + `{"kind":"Pod"}`,
 		"other column kind": strings.Replace(withColumnKind, "utf16CodeUnits", "unicodeCodePoints", 1),
+		"empty column kind": strings.Replace(withColumnKind, "utf16CodeUnits", "", 1),
+		"null column kind":  strings.Replace(withColumnKind, `"utf16CodeUnits"`, "null", 1),
 		"missing results":   strings.Replace(report, `,"results":[{"ruleId":"PSS/test"}]`, "", 1),
 	} {
 		assert.False(t, isJSONReport([]byte(data)), name)

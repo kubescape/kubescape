@@ -360,14 +360,14 @@ func isPSSSARIFReport(data []byte) bool {
 			}
 		}
 		Results    json.RawMessage
-		ColumnKind string // absent without a located result, and in reports of older versions
+		ColumnKind json.RawMessage // absent without a located result, and in reports of older versions
 	}
 	dec := json.NewDecoder(bytes.NewReader(report.Runs))
 	dec.DisallowUnknownFields()
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') || dec.Decode(&run) != nil || dec.More() {
 		return false
 	}
-	if run.ColumnKind != "" && run.ColumnKind != "utf16CodeUnits" {
+	if run.ColumnKind != nil && string(run.ColumnKind) != `"utf16CodeUnits"` {
 		return false
 	}
 	driver := run.Tool.Driver
