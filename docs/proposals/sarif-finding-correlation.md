@@ -1,69 +1,48 @@
 # Correlating configuration findings across source edits
 
-Proposal for [#7278](https://github.com/kubescape/kubescape/issues/7278).
-The existing SARIF output stays unchanged. This proposal concerns consumers
-that compare Kubescape configuration fingerprints directly. It makes no
-assumption about how a particular code scanning service matches alerts.
+[Issue #7278](https://github.com/kubescape/kubescape/issues/7278) asks how a
+consumer can recognize a finding that moved while keeping distinct findings
+separate. For plain YAML and JSON with a recorded scan snapshot, the scanner
+already emits a second key. This proposal describes how to compare the two
+keys without changing the SARIF format.
 
-## What changes when a line moves
+## What the scanner emits
 
-The configuration writer includes the control, resource ID, normalized file
-path, primary line and column, and failed rule evidence in
-`kubescapeFindingFingerprint`. A comment above the manifest can change the
-fingerprint without changing the failure. A more precise column can do the
-same. Existing consumers may also rely on those coordinates to keep two
-otherwise identical occurrences separate.
+I scanned the same Pod with control C-0016, added one comment above it, then
+scanned it again. The table shows the first 12 characters of each value in
+`partialFingerprints`. Compare full values in a consumer.
 
-In a local experiment I calculated a second value with the same writer and
-a zero line and column. The reported locations and original fingerprint
-were left intact. The table shows the first 12 hex characters for one
-C-0057 fixture in `deploy.yaml`.
-
-| Evidence | Position | Existing fingerprint | Without coordinates |
+| Scanner | Line | `kubescapeFindingFingerprint` | `kubescapeLogicalFindingFingerprint` |
 | --- | --- | --- | --- |
-| Container 0 | 12, 9 | `50b24f302fea` | `1ec55c1b5d07` |
-| Same field after a line shift | 13, 9 | `1f06090ec762` | `1ec55c1b5d07` |
-| Same field at a more precise column | 12, 12 | `6722c659c2b4` | `1ec55c1b5d07` |
-| Container 1 in the same deployment | 12, 9 | `430e34f278ca` | `0e4aaf43c44a` |
-| Second occurrence with identical evidence | 28, 9 | `ec30e3aca1bc` | `1ec55c1b5d07` |
+| Before snapshot support (`db49f2ec`) | 10 | `628bf557321b` | Absent |
+| Before snapshot support (`db49f2ec`) | 11 | `34f21c8edc52` | Absent |
+| With snapshot support (`14b9a4a8`) | 10 | `628bf557321b` | `9aba5cdf0551` |
+| With snapshot support (`14b9a4a8`) | 11 | `34f21c8edc52` | `9aba5cdf0551` |
 
-For reproduction, use the inputs in `TestSARIFLegacyFingerprintCompatibility`
-and compare the result with `sarifFindingFingerprint` called with the same
-arguments and `locationresolver.Location{}`. The last row repeats the first
-review path at line 28. The shorter strings here are for display only.
+The location key includes the primary line and column. The logical key
+omits both, while retaining the control, file, resource identity and rule
+evidence. Different container review paths still distinguish findings in
+one Deployment. When the writer cannot resolve a precise field in a
+snapshot, it omits the location key. Other sources can still have only
+the location key.
 
-## Proposed matching policy
+## Matching policy for consumers
 
-Keep emitting the original key byte for byte. If consumers need a secondary
-key, publish it alongside the original under a separate name and describe it
-as a candidate match. Compare full values within the same project and scan
-scope.
+1. Compare reports within the same project and scan scope. Match exact
+   location keys that occur once on each side and remove those pairs.
+2. For the remaining findings, compare logical keys only when present and
+   unique on both sides. Check that the resource identities are comparable.
+3. Keep ambiguous groups separate. Two identical occurrences at different
+   positions can share a logical key. If one disappears and another appears,
+   the key alone cannot prove continuity.
 
-1. Match unique exact fingerprints first. Remove matched pairs from both
-   reports.
-2. For the remaining findings, consider the second key only if both reports
-   supply it. Accept a pair only when it is unique on both sides and the
-   underlying resource identity is comparable.
-3. If two findings have identical evidence and differ only by position,
-   keep an ambiguous group separate for review. Never collapse the group
-   into a single alert. If one occurrence disappears and another identical
-   one appears, coordinates alone cannot establish continuity.
+An older report cannot supply a logical key from its location digest. If
+the original revision is available, rescan it with the same inputs to seed
+a baseline. Otherwise, review unmatched findings during migration. See the
+[CLI migration guidance](../cli-reference.md#sarif-finding-identity) for
+Git checkouts, fallback locations and duplicate resource names.
 
-An old report has only the original key. Compare that key during rollout.
-A moved finding can appear new on the first comparison. Consumers cannot
-recover the second key from the old digest. A file rename, a changed
-resource ID or a reordered list that changes an evidence path can still
-break a match.
-
-## Decision before changing the writer
-
-[PR #7375](https://github.com/kubescape/kubescape/pull/7375) proposes
-`kubescapeFindingFingerprint/v2` for Terraform instance identity. That
-proposal retains source coordinates. Agree on instance identity and key
-naming before introducing a position-independent key. Reusing that name
-for different semantics would make reports difficult to compare.
-
-The next step is to confirm that a consumer can use the one-to-one matching
-policy and report ambiguous groups. A consumer that treats every equal key
-as proof of identity could merge the last row with the first. Until that
-decision, retain the current key and test its compatibility.
+A file rename, reordered evidence path or changed resource identity can still
+break a match. [PR #7375](https://github.com/kubescape/kubescape/pull/7375)
+addresses Terraform instance identity separately. These observations concern
+the emitted values. Hosted services may use other signals to match alerts.
