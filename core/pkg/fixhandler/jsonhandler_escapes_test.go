@@ -13,7 +13,7 @@ import (
 // JSON allows escapes that the YAML editor cannot read. MCP and LSP fix through
 // ApplyFixesInPlace, which has to fix such a manifest as kubescape fix does.
 func TestApplyFixesInPlaceFixesAJSONManifestWithJSONOnlyEscapes(t *testing.T) {
-	for name, note := range map[string][2]string{"solidus": {`a\/b`, "a/b"}, "surrogate pair": {`\ud83d\ude00`, "\U0001F600"}} {
+	for name, note := range map[string][2]string{"solidus": {`a\/b`, "a/b"}, "surrogate pair": {`\ud83d\ude00`, "\U0001F600"}, "characters YAML rejects raw": {`a\/b\u007f\u009f\uffff`, "a/b\u007f\u009f\uffff"}} {
 		escaped, decoded := note[0], note[1]
 		content := strings.Replace(podWithALargeInteger, `"name": "first"`, `"name": "first", "annotations": {"note": "`+escaped+`"}`, 1)
 		for fix, expression := range bomFixes {
@@ -73,4 +73,23 @@ func TestApplyFixesInPlaceKeepsTheEditorsRefusal(t *testing.T) {
 			assert.Empty(t, fixed)
 		})
 	}
+}
+
+// The evaluator does not watch the context, so a cancellation while it runs has
+// to be seen afterwards.
+func TestApplyFixesInPlaceStopsWhenCanceledDuringTheFallback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	evaluate := evaluateJSONFix
+	defer func() { evaluateJSONFix = evaluate }()
+	evaluateJSONFix = func(ctx context.Context, content, expression string, fixes []ResourceFixInfo) (string, error) {
+		defer cancel()
+		return evaluate(ctx, content, expression, fixes)
+	}
+	content := strings.Replace(podWithALargeInteger, `"name": "first"`, `"name": "first", "annotations": {"note": "a\/b"}`, 1)
+
+	fixed, _, err := ApplyFixesInPlace(ctx, "/tmp/pod.json", content, bomFix(bomFixes["a fix that sets a value"]))
+
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, fixed)
 }

@@ -2357,10 +2357,10 @@ func cutUTF8BOM(content string) (bom, rest string) {
 
 // ApplyFixesInPlace patches content, read from filePath, in memory and returns
 // it with the expressions in apply order. The source is edited in place, so
-// untouched text stays byte for byte. A JSON manifest stays JSON: it is
-// re-encoded when an edit adds a field, which the in-place editor writes as YAML
-// flow syntax, and when the editor cannot read it, as with the \/ escape that
-// YAML rejects. An edit the editor refuses, or a canceled one, is an error.
+// untouched text stays byte for byte. A JSON manifest stays JSON: a field an
+// edit adds is written as JSON, and the document is re-encoded when the edit
+// still isn't JSON or the editor cannot read it, as with the \/ escape that YAML
+// rejects. An edit the editor refuses, or a canceled one, is an error.
 func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, []string, error) {
 	if !isJSONSource(filePath) {
 		return (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
@@ -2376,7 +2376,11 @@ func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []Re
 	if (unreadable && err == nil) || (err == nil && !json.Valid([]byte(patched))) {
 		// The JSON evaluator does not watch the context.
 		if err = ctx.Err(); err == nil {
-			patched, err = applyFixToJSONContent(ctx, content, strings.Join(expressions, " | "), fixes)
+			patched, err = evaluateJSONFix(ctx, content, strings.Join(expressions, " | "), fixes)
+		}
+		// It may have been canceled while the evaluator ran.
+		if err == nil {
+			err = ctx.Err()
 		}
 	}
 	if err != nil {
@@ -2401,9 +2405,26 @@ func checkJSONFixes(ctx context.Context, content string, fixes []ResourceFixInfo
 	if err := encoder.Encode(manifest); err != nil {
 		return fmt.Errorf("cannot encode file as JSON: %w", err)
 	}
-	_, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, readable.String(), fixes)
+	_, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, escapeForYAML(readable.String()), fixes)
 	return err
 }
+
+// escapeForYAML escapes the characters JSON allows raw in a string and the YAML
+// decoder does not. JSON text has them nowhere else.
+func escapeForYAML(jsonText string) string {
+	var escaped strings.Builder
+	for _, r := range jsonText {
+		if (r >= 0x7f && r <= 0x9f) || r == 0xfffe || r == 0xffff {
+			fmt.Fprintf(&escaped, `\u%04x`, r)
+			continue
+		}
+		escaped.WriteRune(r)
+	}
+	return escaped.String()
+}
+
+// evaluateJSONFix is replaced by a test to cancel while it runs.
+var evaluateJSONFix = applyFixToJSONContent
 
 // plannedFix is one planned YAML edit's location and the value it writes
 // there, kept together so a caller can tell not just that a planned edit
