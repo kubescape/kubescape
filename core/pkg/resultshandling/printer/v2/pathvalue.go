@@ -933,10 +933,10 @@ func reviewPathsWithCurrentValuesRedacted(control *resourcesresults.ResourceAsso
 	return enrichedPathsForFieldWithShowSecrets(control, resource, func(p armotypes.PosturePaths) string { return p.ReviewPath }, false, nil)
 }
 
+// AssistedRemediationPathsWithCurrentValues is
+// AssistedRemediationPathsWithCurrentValuesFiltered without --show-secrets:
+// sensitive fix values and current values are redacted, and a nil control or
+// resource is handled the same way.
 func AssistedRemediationPathsWithCurrentValues(control *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata) []string {
-	fixPaths := fixPathsToString(control, false)
-	deletePaths := deletePathsToString(control)
-	enrichedReview := reviewPathsWithCurrentValues(control, resource)
-	paths := append(fixPaths, append(deletePaths, enrichedReview...)...)
-	return deduplicatePaths(paths)
+	return AssistedRemediationPathsWithCurrentValuesFiltered(control, resource, false)
 }

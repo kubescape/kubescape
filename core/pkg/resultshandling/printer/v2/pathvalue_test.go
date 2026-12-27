@@ -2,6 +2,7 @@ package printer
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -599,6 +600,50 @@ func TestAssistedRemediationPathsWithCurrentValues(t *testing.T) {
 		}
 		got := AssistedRemediationPathsWithCurrentValues(ctrl, resource)
 		assert.Equal(t, []string{"spec.hostPID"}, got)
+	})
+}
+
+func TestAssistedRemediationPathsWithCurrentValuesRedacts(t *testing.T) {
+	pod := &mockResource{kind: "Pod", name: "app", obj: map[string]any{
+		"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "app"},
+		"spec": map[string]any{"containers": []any{map[string]any{
+			"name": "app", "args": []any{"--password=super-secret-cli-pass"},
+		}}},
+	}}
+	secret := &mockResource{kind: "Secret", name: "db-creds", obj: map[string]any{
+		"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"name": "db-creds"},
+		"data": map[string]any{"password": "test-secret-data-value"},
+	}}
+
+	t.Run("credential in a command-line argument", func(t *testing.T) {
+		ctrl := makeControlWithPaths(nil, []string{"spec.containers[0].args[0]"})
+		got := AssistedRemediationPathsWithCurrentValues(ctrl, pod)
+		assert.Equal(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, pod, false), got)
+		assert.NotContains(t, strings.Join(got, "\n"), "super-secret-cli-pass")
+	})
+
+	t.Run("fix value on a Secret's data", func(t *testing.T) {
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Paths: []armotypes.PosturePaths{
+					{FixPath: armotypes.FixPath{Path: "data.password", Value: "new-plaintext-password"}},
+					{ReviewPath: "data.password"},
+				},
+			}},
+		}
+		got := AssistedRemediationPathsWithCurrentValues(ctrl, secret)
+		assert.Equal(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, secret, false), got)
+		joined := strings.Join(got, "\n")
+		assert.NotContains(t, joined, "new-plaintext-password")
+		assert.NotContains(t, joined, "test-secret-data-value")
+	})
+
+	t.Run("nil control or resource", func(t *testing.T) {
+		ctrl := makeControlWithPaths(nil, []string{"spec.hostPID"})
+		assert.Nil(t, AssistedRemediationPathsWithCurrentValues(nil, pod))
+		assert.NotPanics(t, func() {
+			assert.Equal(t, []string{"spec.hostPID"}, AssistedRemediationPathsWithCurrentValues(ctrl, nil))
+		})
 	})
 }
 
