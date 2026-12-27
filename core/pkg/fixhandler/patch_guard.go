@@ -1,6 +1,7 @@
 package fixhandler
 
 import (
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -17,6 +18,7 @@ type kustomizeTestOp struct {
 // original, the manifest they were generated from. Kustomize then fails the
 // build instead of overwriting a value that a later render has changed.
 func guardedPatch(original map[string]interface{}, ops []kustomizePatchOp) []interface{} {
+	original, ops = keepInternalAnnotations(original, ops)
 	var patch []interface{}
 	seen := make(map[string]bool, len(ops))
 	for _, op := range ops {
@@ -31,6 +33,53 @@ func guardedPatch(original map[string]interface{}, ops []kustomizePatchOp) []int
 		patch = append(patch, op)
 	}
 	return patch
+}
+
+const annotationsPointer = "/metadata/annotations"
+
+// keepInternalAnnotations adapts a patch for a manifest without annotations.
+// Kustomize has given the object annotations of its own by the time it patches,
+// so the map is there: a test of it as missing fails, and adding it whole would
+// replace what is in it. Each annotation is added, and tested, by itself.
+func keepInternalAnnotations(original map[string]interface{}, ops []kustomizePatchOp) (map[string]interface{}, []kustomizePatchOp) {
+	metadata, ok := original["metadata"].(map[string]interface{})
+	if !ok {
+		return original, ops
+	}
+	if _, ok := metadata["annotations"]; ok {
+		return original, ops
+	}
+
+	var rewritten []kustomizePatchOp
+	for _, op := range ops {
+		annotations, isMap := op.Value.(map[string]interface{})
+		if op.Op != "add" || op.Path != annotationsPointer || !isMap {
+			rewritten = append(rewritten, op)
+			continue
+		}
+		keys := make([]string, 0, len(annotations))
+		for key := range annotations {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			rewritten = append(rewritten, kustomizePatchOp{
+				Op: "add", Path: annotationsPointer + "/" + escapeJSONPointerToken(key), Value: annotations[key],
+			})
+		}
+	}
+
+	withMap := make(map[string]interface{}, len(metadata)+1)
+	for k, v := range metadata {
+		withMap[k] = v
+	}
+	withMap["annotations"] = map[string]interface{}{}
+	copied := make(map[string]interface{}, len(original))
+	for k, v := range original {
+		copied[k] = v
+	}
+	copied["metadata"] = withMap
+	return copied, rewritten
 }
 
 // patchGuards returns the tests for the field at pointer. A field that original

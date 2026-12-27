@@ -169,3 +169,54 @@ func TestEmitKustomizePatch_EmptyAnnotationsStillBuild(t *testing.T) {
 		})
 	}
 }
+
+// Kustomize gives every object annotations of its own before it patches, so the
+// map is never missing then, and must not be tested or added as a whole.
+func TestEmitKustomizePatch_AbsentAnnotationsStillBuild(t *testing.T) {
+	dir := t.TempDir()
+	res := makeResource("Deployment", "my-app")
+	render, err := yaml.Marshal(res.GetObject())
+	require.NoError(t, err)
+	require.NotContains(t, string(render), "annotations")
+
+	_, err = EmitKustomizePatch([]HelmFixSuggestion{{
+		Resource:           res,
+		ChartName:          "my-chart",
+		FidelityProvenance: true,
+		FixPaths:           []armotypes.FixPath{{Path: "metadata.annotations.owner", Value: "team"}},
+	}}, dir)
+	require.NoError(t, err)
+
+	build := func(t *testing.T, annotations map[string]interface{}) (string, error) {
+		changed := map[string]interface{}{}
+		require.NoError(t, yaml.Unmarshal(render, &changed))
+		if annotations != nil {
+			changed["metadata"].(map[string]interface{})["annotations"] = annotations
+		}
+		content, err := yaml.Marshal(changed)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "base.yaml"), content, 0o600))
+		resources, err := krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(filesys.MakeFsOnDisk(), dir)
+		if err != nil {
+			return "", err
+		}
+		built, err := resources.AsYaml()
+		return string(built), err
+	}
+
+	t.Run("unchanged render", func(t *testing.T) {
+		built, err := build(t, nil)
+		require.NoError(t, err)
+		assert.Contains(t, built, "owner: team")
+	})
+	t.Run("render with another annotation keeps it", func(t *testing.T) {
+		built, err := build(t, map[string]interface{}{"note": "keep"})
+		require.NoError(t, err)
+		assert.Contains(t, built, "owner: team")
+		assert.Contains(t, built, "note: keep")
+	})
+	t.Run("render that sets the annotation", func(t *testing.T) {
+		_, err := build(t, map[string]interface{}{"owner": "other"})
+		assert.ErrorContains(t, err, "test")
+	})
+}
