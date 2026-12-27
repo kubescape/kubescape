@@ -21,7 +21,7 @@ This guide covers all the ways to install Kubescape on your system.
 script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
-The command runs the script only after it has arrived. A shell that reads it from a pipe still reports success when the download is empty or fails. In a CI job, add `|| exit 1` at the end so that a failed installation stops the job.
+The command runs the script only after it has arrived. A shell that reads it from a pipe still reports success when the download is empty or fails. In a CI job, add `|| exit 1` at the end so that a failed installation stops the job. The command is written for bash, zsh and other POSIX shells; in fish, start `bash` first.
 
 This script:
 - Detects your OS and architecture (x86_64, ARM64/M1/M2)

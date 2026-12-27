@@ -23,8 +23,6 @@ const installScriptURL = "https://raw.githubusercontent.com/kubescape/kubescape/
 var (
 	// pipedInstallRe matches install.sh piped into a shell, in any spelling.
 	pipedInstallRe = regexp.MustCompile(`install\.sh[^|]*\|\s*(sudo\s+)?(/\S*/)?(env\s+)?(ba|da|z|k)?sh\b`)
-	// downloadRe matches any command that downloads install.sh.
-	downloadRe = regexp.MustCompile(`\b(curl|wget)\b.*` + regexp.QuoteMeta(installScriptURL))
 	// installCommandRe matches the documented command. Only text of exactly this
 	// form is run, so a document cannot bring other commands into the test.
 	installCommandRe = regexp.MustCompile(`script=\$\(curl -fsSL ` + regexp.QuoteMeta(installScriptURL) + `\)` +
@@ -47,7 +45,8 @@ type installCommand struct {
 
 // documentedInstallCommands reads the commands from every Markdown file of the
 // repository and from the hint in install.sh. It reports each line that pipes
-// install.sh into a shell or downloads it with a different command.
+// install.sh into a shell or shows its URL in any other command, also in one
+// that goes over several lines.
 func documentedInstallCommands(t *testing.T) []installCommand {
 	t.Helper()
 
@@ -80,8 +79,9 @@ func documentedInstallCommands(t *testing.T) []installCommand {
 		for i, line := range lines {
 			if pipedInstallRe.MatchString(line) {
 				t.Errorf("%s:%d pipes install.sh into a shell, which exits 0 when the download is empty or fails", rel, i+1)
+				continue
 			}
-			if !downloadRe.MatchString(line) {
+			if !strings.Contains(line, installScriptURL) {
 				continue
 			}
 			shown := strings.TrimSpace(line)
@@ -91,7 +91,7 @@ func documentedInstallCommands(t *testing.T) []installCommand {
 			text := installCommandRe.FindString(shown)
 			// In a document nothing may follow the command on its line.
 			if text == "" || (isDoc && !strings.HasSuffix(shown, text)) {
-				t.Errorf("%s:%d downloads install.sh with a command that this test does not know", rel, i+1)
+				t.Errorf("%s:%d shows the URL of install.sh in a command that this test does not know", rel, i+1)
 				continue
 			}
 			var next string
@@ -213,17 +213,11 @@ func TestDocumentedInstallCommand(t *testing.T) {
 }
 
 // TestRepoHygieneWatchesTheInstallCommands keeps the test above running on a PR
-// that changes only one of these documents.
+// that changes only documents, also when one shows the command for the first time.
 func TestRepoHygieneWatchesTheInstallCommands(t *testing.T) {
 	var workflow hygieneWorkflow
 	loadWorkflow(t, hygieneWorkflowName, &workflow)
 
-	for _, command := range documentedInstallCommands(t) {
-		covered := false
-		for _, pattern := range workflow.On.PullRequest.Paths {
-			covered = covered || pathCoveredBy(pattern, command.file)
-		}
-		assert.Truef(t, covered, "%s:%d shows the install command, but %s does not list the file in its pull_request paths",
-			command.file, command.line, hygieneWorkflowName)
-	}
+	assert.Contains(t, workflow.On.PullRequest.Paths, "**.md")
+	assert.Contains(t, workflow.On.PullRequest.Paths, "install.sh")
 }
