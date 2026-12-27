@@ -1887,6 +1887,57 @@ func TestSetPkgNameToScoreMap_EmptySeverityMatchesSummaryBucket(t *testing.T) {
 	assert.Equal(t, utils.ImageSeverityToInt("High")+3*utils.ImageSeverityToInt("Unknown"), got.Score)
 }
 
+// TestJsonReportPackageScoresEmptySeverity writes a JSON report with the
+// JsonPrinter for matches whose severity is empty, whitespace-only or missing,
+// and logs the report's packageScores and severity summary.
+func TestJsonReportPackageScoresEmptySeverity(t *testing.T) {
+	matches := match.NewMatches(
+		match.Match{
+			Package:       pkg.Package{ID: "1", Name: "openssl", Version: "3.0.1"},
+			Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "CVE-2026-0001"}, Metadata: &vulnerability.Metadata{Severity: ""}},
+		},
+		match.Match{
+			Package:       pkg.Package{ID: "2", Name: "openssl", Version: "3.0.1"},
+			Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "CVE-2026-0002"}, Metadata: &vulnerability.Metadata{Severity: "   "}},
+		},
+		match.Match{
+			Package:       pkg.Package{ID: "3", Name: "openssl", Version: "3.0.1"},
+			Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "CVE-2026-0003"}},
+		},
+		match.Match{
+			Package:       pkg.Package{ID: "4", Name: "openssl", Version: "3.0.1"},
+			Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "CVE-2026-0004"}, Metadata: &vulnerability.Metadata{Severity: "High"}},
+		},
+	)
+
+	tmp, err := os.CreateTemp(t.TempDir(), "report-*.json")
+	require.NoError(t, err)
+	defer tmp.Close()
+	jp := NewJsonPrinter()
+	jp.writer = tmp
+	require.NoError(t, jp.ActionPrint(context.Background(), cautils.NewOPASessionObjMock(), []cautils.ImageScanData{{
+		Image:    "example/app:1.0",
+		Platform: "linux/amd64",
+		Matches:  matches,
+	}}))
+
+	raw, err := os.ReadFile(tmp.Name())
+	require.NoError(t, err)
+	var doc PostureReportWithSeverity
+	require.NoError(t, json.Unmarshal(raw, &doc))
+
+	scores, err := json.MarshalIndent(doc.SummaryDetails.Vulnerabilities.PackageScores, "", "  ")
+	require.NoError(t, err)
+	t.Logf("generated JSON report summaryDetails.vulnerabilities.packageScores:\n%s", scores)
+	summary, err := json.MarshalIndent(doc.SummaryDetails.Vulnerabilities.MapsSeverityToSummary, "", "  ")
+	require.NoError(t, err)
+	t.Logf("generated JSON report summaryDetails.vulnerabilities.mapsSeverityToSummary:\n%s", summary)
+
+	pkgSummary := doc.SummaryDetails.Vulnerabilities.PackageScores["openssl@3.0.1"]
+	require.NotNil(t, pkgSummary)
+	assert.Equal(t, map[string]int{"High": 1, "Unknown": 3}, pkgSummary.MapSeverityToCVEsNumber)
+}
+
 func TestSetPkgNameToScoreMap_CanonicalizesSeverityKeys(t *testing.T) {
 	matches := match.NewMatches(
 		match.Match{
