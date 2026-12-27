@@ -208,6 +208,16 @@ func (blockedGet) Get(ctx context.Context, _ string, _ metav1.GetOptions, _ ...s
 	return nil, ctx.Err()
 }
 
+// blockedDiscovery is a cluster that never says which resources it has.
+type blockedDiscovery struct {
+	*discoveryfake.FakeDiscovery
+}
+
+func (blockedDiscovery) ServerResourcesForGroupVersionWithContext(ctx context.Context, _ string) (*metav1.APIResourceList, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 // A resource that cannot be read does not stop a scan, as in the CLI, but the
 // response says that the scan is degraded.
 func TestScanControls_ControlInputCannotBeRead(t *testing.T) {
@@ -229,6 +239,10 @@ func TestScanControls_ControlInputCannotBeRead(t *testing.T) {
 		{"no permission", true, forbid, true},
 		// The API server answers the same, but there is nothing to read.
 		{"no permission and no CRD", false, forbid, false},
+		{"no permission and no answer about the CRD", false, func(cluster *k8sinterface.KubernetesApi) {
+			forbid(cluster)
+			cluster.DiscoveryClient = blockedDiscovery{cluster.DiscoveryClient.(*discoveryfake.FakeDiscovery)}
+		}, true},
 		{"no answer", true, func(cluster *k8sinterface.KubernetesApi) {
 			cluster.DynamicClient = blockedControlInputs{cluster.DynamicClient}
 		}, true},

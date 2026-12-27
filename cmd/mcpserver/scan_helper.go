@@ -25,6 +25,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/kubescape/opa-utils/resources"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/discovery"
 )
 
 const maxFailedResources = 100
@@ -129,7 +130,8 @@ func scanControlInputs(ctx context.Context, client *k8sinterface.KubernetesApi) 
 	// Without the permission, the API server answers "forbidden" even when the
 	// cluster does not have the CRD. Then there is nothing to report.
 	if apierrors.IsForbidden(err) && client.DiscoveryClient != nil {
-		if _, discoveryErr := client.DiscoveryClient.ServerResourcesForGroupVersion("kubescape.io/v1"); apierrors.IsNotFound(discoveryErr) {
+		discoveryClient := discovery.ToDiscoveryInterfaceWithContext(client.DiscoveryClient)
+		if _, discoveryErr := discoveryClient.ServerResourcesForGroupVersionWithContext(ctx, "kubescape.io/v1"); apierrors.IsNotFound(discoveryErr) {
 			return nil, nil
 		}
 	}
