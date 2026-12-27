@@ -14,7 +14,7 @@ import (
 // callers outside a full scan session, such as a policy-testing harness, can
 // validate a rule's behavior in isolation.
 func (opap *OPAProcessor) EvaluateRule(ctx context.Context, rule *reporthandling.PolicyRule, resourcesToScan []workloadinterface.IMetadata, controlID string) ([]reporthandling.RuleResponse, error) {
-	inputResources, err := reporthandling.RegoResourcesAggregator(rule, resourcesToScan)
+	inputResources, err := aggregateRuleInput(rule, resourcesToScan)
 	if err != nil {
 		return nil, fmt.Errorf("aggregator failed: %w", err)
 	}
@@ -30,7 +30,7 @@ func (opap *OPAProcessor) EvaluateRule(ctx context.Context, rule *reporthandling
 	}
 
 	ruleRegoDependenciesData := opap.makeRegoDeps(rule.ControlConfigInputs, nil)
-	ruleResponses, outcome, err := opap.runOPAOnSingleRule(ctx, rule, enumeratedData, ruleData, ruleRegoDependenciesData, controlID)
+	ruleResponses, outcome, err := opap.runOPAOnSingleRule(ctx, rule, evaluationInput(rule, enumeratedData), ruleData, ruleRegoDependenciesData, controlID)
 	if err != nil {
 		return ruleResponses, err
 	}

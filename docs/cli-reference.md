@@ -47,6 +47,19 @@ reported resource (`resources[].source.relativePath` in JSON v2) and any
 skipped modules. Switching from a directory to a file can remove a workload
 from the report while its finding remains unresolved.
 
+#### Aggregated ClusterRoles in files
+
+Kubernetes fills in the rules of a ClusterRole that has an `aggregationRule`
+from the ClusterRoles its selectors match, so its manifest usually says
+`rules: []`. When you scan files, Kubescape collects those rules from the
+scanned ClusterRoles before it runs the controls that follow a binding to its
+role. The manifest is not changed. In a JSON report, a subject that fails a
+control lists the role under `relatedObjects` with the collected rules.
+
+Only scanned ClusterRoles count. If a selector matches a role that is not in
+the files, such as the built-in `system:aggregate-to-view`, scan the cluster to
+include its rules.
+
 ### Flags
 
 | Flag | Description | Default |
