@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf16"
 
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -134,10 +135,13 @@ type Source struct {
 	File string
 
 	// Line and Column are 1-based and point at the start of the YAML
-	// document or JSON value holding the workload. A workload taken from a
-	// List is located at the List.
+	// document or JSON value holding the workload. Column counts UTF-8 bytes.
+	// A workload taken from a List is located at the List.
 	Line   int
 	Column int
+
+	// UTF16Column is the 1-based column in UTF-16 code units, or zero if unknown.
+	UTF16Column int `json:"-"`
 }
 
 // ParseLocalWorkloadSources is ParseLocalWorkloads, but records the file and
@@ -433,6 +437,8 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 		// A YAML reader segment can contain a stream of JSON values. Decode
 		// through EOF so neither later workloads nor trailing errors disappear.
 		searchFrom := 0
+		start := Source{File: file, Line: docLine, Column: 1, UTF16Column: 1}
+		location, previousOffset := start, 0
 		for recordIndex := 0; ; recordIndex++ {
 			var raw json.RawMessage
 			if err := decoder.Decode(&raw); err == io.EOF {
@@ -447,8 +453,14 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 			if file != "" {
 				var offset int
 				offset, searchFrom = recordOffset(doc, raw, searchFrom)
-				src = &Source{File: file}
-				src.Line, src.Column = position(doc, docLine, offset)
+				// A fallback to the document's first content may move backwards.
+				if offset < previousOffset {
+					location, previousOffset = start, 0
+				}
+				location.advance(doc[previousOffset:offset])
+				previousOffset = offset
+				current := location
+				src = &current
 			}
 			var object map[string]any
 			if err := k8sjson.Unmarshal(raw, &object); err != nil {
@@ -531,13 +543,18 @@ func isDocumentMarker(line []byte) bool {
 	return len(rest) == 0 || rest[0] == '#'
 }
 
-// position converts offset in doc, a document starting on line docLine, to a
-// 1-based line and column.
-func position(doc []byte, docLine, offset int) (line, column int) {
-	before := doc[:offset]
-	line = docLine + bytes.Count(before, []byte("\n"))
-	column = offset - (bytes.LastIndexByte(before, '\n') + 1) + 1
-	return line, column
+// advance counts only the bytes between record starts so records on a long
+// JSON line do not repeatedly scan the same prefix.
+func (src *Source) advance(between []byte) {
+	if lastNewline := bytes.LastIndexByte(between, '\n'); lastNewline >= 0 {
+		src.Line += bytes.Count(between[:lastNewline+1], []byte("\n"))
+		between = between[lastNewline+1:]
+		src.Column, src.UTF16Column = 1, 1
+	}
+	src.Column += len(between)
+	for _, r := range string(between) {
+		src.UTF16Column += utf16.RuneLen(r)
+	}
 }
 
 // listEnvelopeKind recognizes the canonical List kind and typed list
