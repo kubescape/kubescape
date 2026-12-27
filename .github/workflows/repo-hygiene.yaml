@@ -34,8 +34,22 @@ on:
     # embeds a copy of it matches "**.md". Neither was checked, and the template
     # drifted into a form that could not render at all while its own
     # documentation drifted into a different one.
+    #
+    # README.md and the documents listed after it show the command that
+    # downloads and runs install.sh. TestDocumentedInstallCommand runs that
+    # command from each of them, and they match "**.md" as well.
     paths:
       - ".github/**"
+      - "README.md"
+      - "docs/azure-pipelines.md"
+      - "docs/circleci.md"
+      - "docs/getting-started.md"
+      - "docs/github-code-scanning.md"
+      - "docs/gitlab-ci.md"
+      - "docs/installation.md"
+      - "docs/jenkins.md"
+      - "docs/providers/armo.md"
+      - "docs/troubleshooting.md"
       - "docs/README.md"
       - "docs/security/self-assessment.md"
       - "internal/ghworkflows/**"

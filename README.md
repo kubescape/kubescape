@@ -73,7 +73,7 @@ _Please [star ⭐](https://github.com/kubescape/kubescape/stargazers) the repo i
 ### 1. Install Kubescape
 
 ```sh
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh
 ```
 
 > 💡 See [Installation](#-installation) for more options (Homebrew, Krew, Windows, etc.)
@@ -107,7 +107,7 @@ Kubescape provides a detailed security posture overview including:
 ### One-Line Install (Linux/macOS)
 
 ```bash
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh
 ```
 
 ### Package Managers
