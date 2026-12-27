@@ -84,8 +84,9 @@ func isReferenceValue(kind, word string) bool {
 	case "env":
 		return envNamePattern.MatchString(word)
 	case "file":
-		// With $, ` or <( the word may run a command.
-		return isFlagValue(word) && !strings.ContainsAny(word, "$`") && !strings.Contains(word, "<(")
+		// With $, `, <( or >( the word may run a command.
+		return isFlagValue(word) && !strings.ContainsAny(word, "$`") &&
+			!strings.Contains(word, "<(") && !strings.Contains(word, ">(")
 	}
 	return false
 }
@@ -1790,7 +1791,12 @@ func redactUserPasswordAt(value, seps string, depth int) string {
 	if i < 0 || i == len(value)-1 {
 		return redactArgAt(value, depth)
 	}
-	return redactArgAt(value[:i], depth) + value[i:i+1] + redactedValue
+	masked := redactArgAt(value[:i], depth) + value[i:i+1] + redactedValue
+	// The ) of a process substitution, as in <(printf user:password), stays.
+	if isProcessSubstitutionStart(value, 0) && i > 1 && scanCommandSubstitution(value, 0) == len(value)-1 {
+		masked += ")"
+	}
+	return masked
 }
 
 // isQuoted reports whether a raw shell word starts with a quote, which makes
@@ -1859,7 +1865,7 @@ func redactShellWords(script string, state argState) []lftpEdit {
 	jsonKey := 0
 	// In a heredoc body a ) is text, so none is split off there.
 	bodies := heredocBodies(script)
-	for _, span := range shellWords(script) {
+	for _, span := range shellWordsIn(script, state.lftpScript) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
@@ -2234,6 +2240,12 @@ func shellCommandBoundary(gap string) bool {
 // of each word. Quotes, backslash escapes, and command substitutions are kept
 // inside the word.
 func shellWords(script string) [][2]int {
+	return shellWordsIn(script, false)
+}
+
+// shellWordsIn is shellWords for a shell script or, with lftp set, for lftp
+// commands, which have no process substitutions.
+func shellWordsIn(script string, lftp bool) [][2]int {
 	var spans [][2]int
 	start := -1
 	var quote byte
@@ -2258,7 +2270,7 @@ func shellWords(script string) [][2]int {
 			} else if end, ok := scanSubstitution(script, i); ok {
 				i = end
 			}
-		case isProcessSubstitutionStart(script, i):
+		case !lftp && isProcessSubstitutionStart(script, i):
 			// Kept inside the word like $(cmd).
 			if start < 0 {
 				start = i

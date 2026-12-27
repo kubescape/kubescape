@@ -1398,6 +1398,11 @@ func TestRedactArg_ProcessSubstitutions(t *testing.T) {
 		// As the value of a secret option it can print the secret.
 		{"app --password <(echo " + fake + ") --port 80", "app --password XXXXXX --port 80"},
 		{"keytool -list -storepass:file <(echo " + fake + ") -v", "keytool -list -storepass:file XXXXXX -v"},
+		{"keytool -list -storepass:file >(mysql --password=" + fake + ") -v", "keytool -list -storepass:file XXXXXX -v"},
+		{"curl -u <(printf user:" + fake + ") https://x", "curl -u <(printf user:XXXXXX) https://x"},
+		// lftp has no process substitution, so its commands still end at a ;.
+		{"lftp -c 'echo <( ; open -u me," + fake + " host'", "lftp -c 'echo <( ; open -u me,XXXXXX host'"},
+		{"echo 'echo <( ; open -u me," + fake + " host' | lftp", "echo 'echo <( ; open -u me,XXXXXX host' | lftp"},
 		// Nothing here is a secret.
 		{"keytool -list -storepass:file /run/pw -v", "keytool -list -storepass:file /run/pw -v"},
 		{"diff <(mkdir -p a) <(ssh -p2222 host)", "diff <(mkdir -p a) <(ssh -p2222 host)"},
