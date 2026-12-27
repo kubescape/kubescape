@@ -56,6 +56,8 @@ func TestCleanFindingPath(t *testing.T) {
 	assert.Equal(t, "spec.containers[0].securityContext.privileged", CleanFindingPath("spec.containers[0].securityContext.privileged (line 42)"))
 	assert.Equal(t, "spec['a=b']", CleanFindingPath("spec['a=b']"))
 	assert.Equal(t, "spec['a=b']", CleanFindingPath("spec['a=b']=VALUE"))
+	assert.Equal(t, "spec.replicas", CleanFindingPath(".spec.replicas"))
+	assert.Equal(t, "", CleanFindingPath("..spec.replicas"))
 }
 
 func TestTraceKustomizePatch_StrategicMergeFile(t *testing.T) {
@@ -649,6 +651,44 @@ func TestPatchMatchesPaths_Json6902ListIndex(t *testing.T) {
 		got, err := patchMatchesPaths(patch, nil, nil, "", []string{path})
 		require.NoError(t, err)
 		assert.Equal(t, want, got, path)
+	}
+}
+
+func TestPatchMatchesPaths_Json6902ListIndexOrKey(t *testing.T) {
+	tests := []struct {
+		pointer string
+		path    string
+		want    bool
+	}{
+		// A quoted key that looks like an index is still a key.
+		{pointer: "/spec/settings/foo/1", path: "spec.settings['foo[1]']", want: false},
+		{pointer: "/spec/settings/foo[1]", path: "spec.settings['foo[1]']", want: true},
+		{pointer: "/spec/settings/foo[1]", path: "spec.settings.foo[1]", want: false},
+		{pointer: "/spec/settings/foo/1", path: "spec.settings.foo[1]", want: true},
+		// Numeric ConfigMap keys.
+		{pointer: "/data/0", path: "data['0']", want: true},
+		{pointer: "/data/1", path: "data['0']", want: false},
+		// A suffix never starts between a key and its index.
+		{pointer: "/0/image", path: "spec.containers[0].image", want: false},
+		{pointer: "/containers/0/image", path: "spec.containers[0].image", want: true},
+	}
+	for _, tt := range tests {
+		patch := []byte("- {op: replace, path: '" + tt.pointer + "', value: x}\n")
+		got, err := patchMatchesPaths(patch, nil, nil, "", []string{tt.path})
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, got, "%s against %s", tt.path, tt.pointer)
+	}
+}
+
+func TestTraceKustomizePatch_LeadingDot(t *testing.T) {
+	root, obj := renderKustomization(t, map[string]string{
+		"kustomization.yaml": "resources: [deployment.yaml]\npatches:\n- path: patch.yaml\n  target: {kind: Deployment, name: demo}\n",
+		"deployment.yaml":    "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: demo, namespace: a}\nspec: {replicas: 1}\n",
+		"patch.yaml":         "- {op: replace, path: /spec/replicas, value: 3}\n",
+	}, ".", "a")
+	src := reporthandling.Source{Path: root, RelativePath: "deployment.yaml", FileType: reporthandling.SourceTypeKustomizeDirectory, KustomizeDirectoryName: root}
+	for path, want := range map[string]string{".spec.replicas": "patch.yaml", "..spec.replicas": ""} {
+		assert.Equal(t, want, TraceKustomizePatch(localworkload.NewLocalWorkload(obj), []string{path}, src), path)
 	}
 }
 

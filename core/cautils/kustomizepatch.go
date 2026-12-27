@@ -130,7 +130,7 @@ func TraceKustomizePatch(resource workloadinterface.IMetadata, paths []string, s
 	// the resource has had. An entry that may name it decides the count.
 	// Names a nested base gave it between its origin and this overlay are
 	// never recorded, so a nested input only rules entries out by count.
-	if slices.ContainsFunc(cleanPaths, func(p string) bool { return pathMatches(splitDotPath(p), []string{"spec", "replicas"}) }) {
+	if slices.ContainsFunc(cleanPaths, func(p string) bool { return pointerMatchesPath([]string{"spec", "replicas"}, p) }) {
 		spec, _ := resource.GetObject()["spec"].(map[string]any)
 		names := []string{orgName, originalName, kustomization.NamePrefix + originalName, resource.GetName()}
 		for _, r := range kustomization.Replicas {
@@ -379,7 +379,9 @@ func directPatchInput(resources []string, source reporthandling.Source, rendered
 }
 
 // CleanFindingPath extracts the raw dot-notation field path from an evidence entry,
-// stripping current value markers, container names, line numbers, or assignment values.
+// stripping current value markers, container names, line numbers, or assignment values,
+// and one optional leading dot. A path with more than one leading dot is malformed and
+// yields "", since parsing the result would strip the next dot too.
 func CleanFindingPath(p string) string {
 	p = strings.TrimSpace(p)
 	if strings.HasPrefix(p, "@ ") {
@@ -391,7 +393,11 @@ func CleanFindingPath(p string) string {
 	if idx := strings.Index(p, " ("); idx >= 0 {
 		p = p[:idx]
 	}
-	return strings.TrimSpace(pathparse.TruncateAtValueSeparator(p))
+	p = strings.TrimSpace(pathparse.TruncateAtValueSeparator(p))
+	if strings.HasPrefix(p, ".") {
+		return ""
+	}
+	return p
 }
 
 func getMetadataMap(resource workloadinterface.IMetadata, key string) map[string]string {
@@ -484,9 +490,9 @@ func patchMatchesPaths(patchData []byte, target *types.Selector, resource worklo
 			if strings.EqualFold(op.Op, "test") {
 				continue
 			}
-			opTokens := splitJSONPointer(op.Path)
+			pointer := splitJSONPointer(op.Path)
 			for _, cp := range cleanPaths {
-				if pathMatches(opTokens, splitDotPath(cp)) {
+				if pointerMatchesPath(pointer, cp) {
 					return true, nil
 				}
 			}
@@ -509,43 +515,42 @@ func patchMatchesPaths(patchData []byte, target *types.Selector, resource worklo
 	return false, nil
 }
 
-// splitJSONPointer splits a JSON pointer into decoded tokens of the same form
-// as splitDotPath: each key with its list index if it has one.
+// splitJSONPointer splits a JSON pointer into its decoded segments. A numeric
+// segment stays as written: the pointer alone does not say whether it is a list
+// index or a map key.
 func splitJSONPointer(ptr string) []string {
 	ptr = strings.TrimPrefix(ptr, "/")
 	if ptr == "" {
 		return nil
 	}
-	segments := strings.Split(ptr, "/")
-	var parts []string
-	for _, seg := range segments {
-		seg = strings.ReplaceAll(seg, "~1", "/")
-		seg = strings.ReplaceAll(seg, "~0", "~")
-		if _, err := strconv.Atoi(seg); err == nil && len(parts) > 0 {
-			parts[len(parts)-1] = fmt.Sprintf("%s[%s]", parts[len(parts)-1], seg)
-		} else {
-			parts = append(parts, seg)
-		}
+	parts := strings.Split(ptr, "/")
+	for i, seg := range parts {
+		parts[i] = strings.ReplaceAll(strings.ReplaceAll(seg, "~1", "/"), "~0", "~")
 	}
 	return parts
 }
 
-// pathMatches reports whether two tokenized paths are equal, ignoring [0]
-// indexes, or one ends with the other. Whole tokens are compared, so a dot
-// inside a key is never taken for a path boundary.
-func pathMatches(a, b []string) bool {
-	if len(a) == 0 || len(b) == 0 {
+// pointerMatchesPath reports whether a decoded JSON pointer and a finding path
+// are equal, or one ends with the other. An indexed path segment stands for two
+// pointer segments, its key and its index, and is never split by a suffix. A
+// malformed path matches nothing.
+func pointerMatchesPath(pointer []string, path string) bool {
+	segments, err := pathparse.ParsePath(path)
+	if err != nil || len(segments) == 0 || len(pointer) == 0 {
 		return false
 	}
-	if slices.EqualFunc(a, b, func(x, y string) bool {
-		return strings.TrimSuffix(x, "[0]") == strings.TrimSuffix(y, "[0]")
-	}) {
-		return true
+	var suffix []string
+	for _, seg := range slices.Backward(segments) {
+		if seg.Index >= 0 {
+			suffix = slices.Insert(suffix, 0, seg.Key, strconv.Itoa(seg.Index))
+		} else {
+			suffix = slices.Insert(suffix, 0, seg.Key)
+		}
+		if slices.Equal(pointer, suffix) {
+			return true
+		}
 	}
-	if len(a) < len(b) {
-		a, b = b, a
-	}
-	return slices.Equal(a[len(a)-len(b):], b)
+	return len(pointer) > len(suffix) && slices.Equal(pointer[len(pointer)-len(suffix):], suffix)
 }
 
 func yamlDefinesField(obj map[string]any, dotPath string, resource workloadinterface.IMetadata) bool {
