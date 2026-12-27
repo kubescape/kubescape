@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"math/big"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/anchore/grype/grype/db/v6/distribution"
+	"github.com/anchore/grype/grype/db/v6/installation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -107,6 +110,54 @@ func TestNewVulnerabilityDB_CustomCAWithReadOnlyDatabaseDirectoryChecksForAnUpda
 			require.NoError(t, provider.Close())
 			assert.NoError(t, status.Error)
 			assert.True(t, checked.Load(), "the mirror must be asked for an update")
+		})
+	}
+}
+
+// Grype also takes a listing from a file. The custom CA is not used for it, but
+// has to be valid.
+func TestNewVulnerabilityDB_CustomCAWithListingInAFile(t *testing.T) {
+	sourceCfg, description := cachedVulnerabilityDB(t)
+	archive := vulnerabilityDBArchive(t, sourceCfg)
+	checksum := sha256.Sum256(archive)
+	latest := distribution.LatestDocument{Archive: distribution.Archive{
+		Description: description,
+		Path:        "db.tar.gz",
+		Checksum:    "sha256:" + hex.EncodeToString(checksum[:]),
+	}}
+	mirror := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(mirror, "db.tar.gz"), archive, 0o600))
+	listing, err := os.Create(filepath.Join(mirror, "latest.json"))
+	require.NoError(t, err)
+	require.NoError(t, latest.Write(listing))
+	require.NoError(t, listing.Close())
+	caCert := filepath.Join(t.TempDir(), "ca.pem")
+	require.NoError(t, os.WriteFile(caCert, generateSelfSignedTestCertPEM(t), 0o600))
+	fifo := filepath.Join(t.TempDir(), "ca.fifo")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+
+	for name, prefix := range map[string]string{"path": "", "file URL": "file://"} {
+		t.Run(name, func(t *testing.T) {
+			distCfg := distribution.Config{LatestURL: prefix + listing.Name(), CACert: caCert, RequireUpdateCheck: true}
+
+			provider, status, err := NewVulnerabilityDB(distCfg, installation.Config{DBRootDir: t.TempDir()}, true)
+
+			require.NoError(t, err)
+			require.NoError(t, provider.Close())
+			assert.NoError(t, status.Error)
+
+			distCfg.CACert = fifo
+			loaded := make(chan error, 1)
+			go func() {
+				_, _, err := NewVulnerabilityDB(distCfg, installation.Config{DBRootDir: t.TempDir()}, true)
+				loaded <- err
+			}()
+			select {
+			case err := <-loaded:
+				require.ErrorContains(t, err, "CA certificate path is not a regular file")
+			case <-time.After(10 * time.Second):
+				t.Fatal("the load blocked on a FIFO")
+			}
 		})
 	}
 }

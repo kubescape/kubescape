@@ -1712,24 +1712,6 @@ func readBoundedCACert(caCertPath string) ([]byte, error) {
 	return data, nil
 }
 
-// writeCACertCopy writes caPEM to a new file in dir and returns its path. The
-// caller has to remove it.
-func writeCACertCopy(dir string, caPEM []byte) (string, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	file, err := os.CreateTemp(dir, "kubescape-db-ca-*.pem")
-	if err != nil {
-		return "", err
-	}
-	_, err = file.Write(caPEM)
-	if err = errors.Join(err, file.Close()); err != nil {
-		_ = os.Remove(file.Name())
-		return "", err
-	}
-	return file.Name(), nil
-}
-
 // redirectCheckTransport rejects a redirect whose Location is not a valid URL,
 // and a response that is not valid HTTP. They would be rejected without it too,
 // but with the whole Location or response line in the text of the error, and
@@ -1867,13 +1849,17 @@ func (c *ctxDistributionClient) latestURL() string {
 	return u
 }
 
+func (c *ctxDistributionClient) userAgent() string {
+	return fmt.Sprintf("%s %s", c.cfg.ID.Name, c.cfg.ID.Version)
+}
+
 func (c *ctxDistributionClient) Latest() (*distribution.LatestDocument, error) {
 	req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, c.latestURL(), nil)
 	if err != nil {
 		return nil, err
 	}
 	if c.cfg.ID.Name != "" {
-		req.Header.Set("User-Agent", fmt.Sprintf("%s %s", c.cfg.ID.Name, c.cfg.ID.Version))
+		req.Header.Set("User-Agent", c.userAgent())
 	}
 	resp, err := c.latestClient.Do(req)
 	if err != nil {
@@ -1917,20 +1903,66 @@ func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*dis
 	if latestDoc == nil {
 		return nil, nil
 	}
-	if current == nil || latestDoc.Built.After(current.Built.Time) {
-		archive := latestDoc.Archive
-		return &archive, nil
+	switch latestDoc.Status {
+	case distribution.StatusDeprecated:
+		logger.L().Warning("this version of Kubescape will soon stop receiving vulnerability database updates, please update Kubescape")
+	case distribution.StatusEndOfLife:
+		logger.L().Warning("this version of Kubescape is no longer receiving vulnerability database updates, please update Kubescape")
 	}
-	return nil, nil
+	if !supersedesDB(latestDoc.Description, current) {
+		return nil, nil
+	}
+	archive := latestDoc.Archive
+	return &archive, nil
+}
+
+// supersedesDB reports whether candidate should replace the current database. As
+// in Grype, any candidate is better than no database, and one with another schema
+// model is not an update, because this version can't read it.
+func supersedesDB(candidate v6.Description, current *v6.Description) bool {
+	if current == nil {
+		return true
+	}
+	if !current.SchemaVersion.Valid() || !candidate.SchemaVersion.Valid() {
+		logger.L().Warning("skipping the vulnerability database update: the schema version is missing")
+		return false
+	}
+	if candidate.SchemaVersion.Model != current.SchemaVersion.Model {
+		logger.L().Warning("skipping the vulnerability database update: it has a different schema",
+			helpers.Int("current", current.SchemaVersion.Model), helpers.Int("available", candidate.SchemaVersion.Model))
+		return false
+	}
+	return candidate.Built.After(current.Built.Time)
 }
 
 func (c *ctxDistributionClient) ResolveArchiveURL(archive distribution.Archive) (string, error) {
 	return c.inner.ResolveArchiveURL(archive)
 }
 
+// maxUnpackedDBBytes is Grype's limit for the unpacked database.
+const maxUnpackedDBBytes = 5 * stereoscopeFile.GB
+
+func isArchiveURL(archiveURL string, decompressors map[string]getter.Decompressor) bool {
+	u, err := url.Parse(archiveURL)
+	if err != nil {
+		return false
+	}
+	for extension := range decompressors {
+		if strings.HasSuffix(u.Path, "."+extension) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgress *progress.Manual) (string, error) {
 	if downloadProgress != nil {
 		defer downloadProgress.SetCompleted()
+	}
+	decompressors := getter.LimitedDecompressors(0, maxUnpackedDBBytes)
+	// go-getter treats any other file as a page that names the real source.
+	if !isArchiveURL(archiveURL, decompressors) {
+		return "", errors.New("unable to download db: non-archive sources are not supported")
 	}
 	if err := os.MkdirAll(dest, 0o700); err != nil {
 		return "", fmt.Errorf("unable to create db download root dir: %w", err)
@@ -1943,6 +1975,9 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 		Client:      c.dbClient,
 		ReadTimeout: c.cfg.UpdateTimeout,
 	}
+	if c.cfg.ID.Name != "" {
+		httpGetter.Header = http.Header{"User-Agent": []string{c.userAgent()}}
+	}
 	client := &getter.Client{
 		Ctx: c.ctx,
 		Src: archiveURL,
@@ -1952,6 +1987,7 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 			"https": httpGetter,
 			"http":  httpGetter,
 		},
+		Decompressors: decompressors,
 	}
 	if err := client.Get(); err != nil {
 		_ = os.RemoveAll(tempDir)
@@ -1968,21 +2004,26 @@ func NewVulnerabilityDB(distCfg distribution.Config, installCfg installation.Con
 		return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, false)
 	}
 	if distCfg.CACert != "" {
-		// Grype reads the bundle without a limit and blocks on a FIFO.
-		caPEM, err := readBoundedCACert(distCfg.CACert)
-		if err != nil {
+		// Grype only takes the path of the bundle. It reads it without a limit,
+		// blocks on a FIFO, and can get another file than the one checked here.
+		if usesHTTP(distCfg.LatestURL) {
+			return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, true)
+		}
+		// Grype also takes a listing from a file or a bucket. The bundle is not
+		// used for those, but it still has to be valid.
+		if _, err := readBoundedCACert(distCfg.CACert); err != nil {
 			return nil, nil, fmt.Errorf("unable to create distribution client: unable to configure root CAs for curator: %w", err)
 		}
-		// Give Grype a copy, so it reads what was checked. Grype opens it by name,
-		// and whoever can replace it in the database directory can replace the
-		// database too. That directory can be read-only when there is nothing to
-		// download, and then Grype reads the bundle that was just checked.
-		if caCert, err := writeCACertCopy(filepath.Clean(installCfg.DBRootDir), caPEM); err == nil {
-			defer func() { _ = os.Remove(caCert) }()
-			distCfg.CACert = caCert
-		}
+		distCfg.CACert = ""
 	}
 	return grype.LoadVulnerabilityDB(distCfg, installCfg, update)
+}
+
+// usesHTTP reports whether the listing at listingURL is fetched over HTTP. A URL
+// that can't be parsed counts as one, so that its error does not show it.
+func usesHTTP(listingURL string) bool {
+	u, err := url.Parse(listingURL)
+	return err != nil || u.Scheme == "http" || u.Scheme == "https"
 }
 
 // NewVulnerabilityDBWithContext loads the Grype vulnerability DB while binding

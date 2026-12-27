@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/pem"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -138,37 +139,45 @@ func TestLoadVulnerabilityDB_CustomCAIsUsedForListingAndArchive(t *testing.T) {
 			assert.NoError(t, status.Error)
 			assert.EqualValues(t, 1, listings.Load())
 			assert.EqualValues(t, 1, archives.Load())
-			copies, err := filepath.Glob(filepath.Join(installCfg.DBRootDir, "kubescape-db-ca-*"))
-			require.NoError(t, err)
-			assert.Empty(t, copies, "the copy of the CA must be removed")
 		})
 	}
 }
 
-// Grype opens the copy by name, so it must be where only someone who can replace
-// the database can replace it.
-func TestNewVulnerabilityDB_CustomCACopyIsInTheDatabaseDirectory(t *testing.T) {
+// Whoever can write to the database or temporary directory could replace a copy
+// of the bundle there, and with it the CA that the mirror is trusted through.
+func TestNewVulnerabilityDB_CustomCAIsNotCopiedToDisk(t *testing.T) {
 	installCfg, _ := cachedVulnerabilityDB(t)
-	pattern := filepath.Join(installCfg.DBRootDir, "kubescape-db-ca-*")
-	var copied atomic.Bool
-	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		found, err := filepath.Glob(pattern)
-		assert.NoError(t, err)
-		copied.Store(len(found) == 1)
+	tempDir := t.TempDir()
+	var bundle []byte
+	var requested atomic.Bool
+	mirror := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requested.Store(true)
+		for _, dir := range []string{installCfg.DBRootDir, tempDir} {
+			assert.NoError(t, fs.WalkDir(os.DirFS(dir), ".", func(path string, entry fs.DirEntry, err error) error {
+				if err != nil || entry.IsDir() {
+					return err
+				}
+				data, err := fs.ReadFile(os.DirFS(dir), path)
+				assert.False(t, bytes.Contains(data, bundle), "%s in %s has a copy of the custom CA", path, dir)
+				return err
+			}))
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
+	mirror.StartTLS()
 	defer mirror.Close()
+	bundle = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: mirror.Certificate().Raw})
 	caCert := filepath.Join(t.TempDir(), "ca.pem")
-	require.NoError(t, os.WriteFile(caCert, nil, 0o600))
+	require.NoError(t, os.WriteFile(caCert, bundle, 0o600))
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, tempDir)
+	}
 
 	provider, _, err := NewVulnerabilityDB(distribution.Config{LatestURL: mirror.URL + "/latest.json", CACert: caCert}, installCfg, true)
 
 	require.NoError(t, err)
 	require.NoError(t, provider.Close())
-	assert.True(t, copied.Load(), "the copy must be in the database directory during the update")
-	left, err := filepath.Glob(pattern)
-	require.NoError(t, err)
-	assert.Empty(t, left)
+	assert.True(t, requested.Load(), "the mirror must be asked for an update")
 }
 
 // The listing needs the temporary directory, so the update fails without one,
