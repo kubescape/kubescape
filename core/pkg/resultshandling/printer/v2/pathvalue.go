@@ -536,27 +536,6 @@ var safeFieldRules = map[string][]safeFieldRule{
 			{key: "volumes", list: true}, {key: "projected"}, {key: "sources", list: true}, {key: "serviceAccountToken"},
 		}},
 	},
-	// Reference blocks that name a Secret rather than hold its content. Their
-	// own name is credential-shaped, so without these a field inside them,
-	// such as volumes[0].secret.defaultMode, would be redacted as a descendant
-	// of a credential. A container's secretKeyRef and secretRef are handled
-	// by isEnvSecretReference.
-	"secret": {
-		// SecretVolumeSource, and a projected volume's SecretProjection.
-		{onPodSpec: true, podSpecParents: []parentSegment{{key: "volumes", list: true}}},
-		{onPodSpec: true, podSpecParents: []parentSegment{
-			{key: "volumes", list: true}, {key: "projected"}, {key: "sources", list: true},
-		}},
-	},
-	// LocalObjectReference lists: each entry is a Secret's name.
-	"imagepullsecrets": {
-		{onPodSpec: true},
-		{kinds: []string{"ServiceAccount"}},
-	},
-	// ServiceAccount.secrets is a list of ObjectReferences to Secrets.
-	"secrets": {
-		{kinds: []string{"ServiceAccount"}},
-	},
 	// A reference to a Secret by name (SecretVolumeSource, and Ingress TLS).
 	// The referenced object holds the sensitive value, and that object is
 	// redacted separately by kind ("Secret").
@@ -568,6 +547,64 @@ var safeFieldRules = map[string][]safeFieldRule{
 			{key: "spec"}, {key: "tls", list: true},
 		}},
 	},
+}
+
+// referenceBlockRule places a block that names a Secret, rather than holding
+// its content, at one documented Kubernetes location. list is the shape of the
+// block's own segment: a reference list (imagePullSecrets) is reached through
+// an element, a reference object (a secret volume source) is not.
+type referenceBlockRule struct {
+	safeFieldRule
+	list bool
+}
+
+// referenceBlockRules lists Kubernetes blocks whose names match a
+// secretFieldPatterns substring but which only reference a Secret. They are
+// consulted for the segments above a path's final field, never for the field
+// itself, so a path that selects one of these blocks is classified exactly as
+// before: hasSecretShapedFieldName only ever adds redaction. Without them,
+// every field inside a reference, such as volumes[0].secret.defaultMode, would
+// be redacted as a descendant of a credential.
+//
+// A container's secretKeyRef and secretRef are matched by
+// isEnvSecretReference instead. Other references are not listed, so the names
+// inside them stay hidden: a CSI volume's nodePublishSecretRef, a
+// PersistentVolume's csi.*SecretRef, and the secretRef of volume sources such
+// as cephfs, rbd or iscsi. That fails closed, at the cost of hiding a
+// Secret's name there.
+var referenceBlockRules = map[string][]referenceBlockRule{
+	// SecretVolumeSource, and a projected volume's SecretProjection.
+	"secret": {
+		{safeFieldRule: safeFieldRule{onPodSpec: true, podSpecParents: []parentSegment{{key: "volumes", list: true}}}},
+		{safeFieldRule: safeFieldRule{onPodSpec: true, podSpecParents: []parentSegment{
+			{key: "volumes", list: true}, {key: "projected"}, {key: "sources", list: true},
+		}}},
+	},
+	// LocalObjectReference lists: each entry is a Secret's name.
+	"imagepullsecrets": {
+		{safeFieldRule: safeFieldRule{onPodSpec: true}, list: true},
+		{safeFieldRule: safeFieldRule{kinds: []string{"ServiceAccount"}}, list: true},
+	},
+	// ServiceAccount.secrets is a list of ObjectReferences to Secrets.
+	"secrets": {
+		{safeFieldRule: safeFieldRule{kinds: []string{"ServiceAccount"}}, list: true},
+	},
+}
+
+// isReferenceBlock reports whether the last of segments is one of
+// referenceBlockRules' blocks, in its documented shape and location.
+func isReferenceBlock(kind string, segments []pathSegment) bool {
+	block := segments[len(segments)-1]
+	name := normalizeFieldName(block.Key)
+	for _, rule := range referenceBlockRules[name] {
+		if rule.list != (block.Index >= 0) {
+			continue
+		}
+		if matchesSafeFieldRule(rule.safeFieldRule, kind, segments[:len(segments)-1]) {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeFieldName lowercases a path segment's key and strips separators, so
@@ -612,27 +649,27 @@ func equalParentPath(parents []pathSegment, want []parentSegment) bool {
 // so anything off-schema falls through and is redacted.
 func matchesSafeField(kind, name string, parents []pathSegment) bool {
 	for _, rule := range safeFieldRules[name] {
-		if rule.onPodSpec {
-			prefix, ok := podSpecPrefixes[kind]
-			if !ok {
-				continue
-			}
-			canonical := make([]parentSegment, 0, len(prefix)+len(rule.podSpecParents))
-			canonical = append(canonical, prefix...)
-			canonical = append(canonical, rule.podSpecParents...)
-			if equalParentPath(parents, canonical) {
-				return true
-			}
-			continue
-		}
-		if !slices.Contains(rule.kinds, kind) {
-			continue
-		}
-		if equalParentPath(parents, rule.parents) {
+		if matchesSafeFieldRule(rule, kind, parents) {
 			return true
 		}
 	}
 	return false
+}
+
+// matchesSafeFieldRule reports whether kind and parents place a field at
+// rule's documented location.
+func matchesSafeFieldRule(rule safeFieldRule, kind string, parents []pathSegment) bool {
+	if rule.onPodSpec {
+		prefix, ok := podSpecPrefixes[kind]
+		if !ok {
+			return false
+		}
+		canonical := make([]parentSegment, 0, len(prefix)+len(rule.podSpecParents))
+		canonical = append(canonical, prefix...)
+		canonical = append(canonical, rule.podSpecParents...)
+		return equalParentPath(parents, canonical)
+	}
+	return slices.Contains(rule.kinds, kind) && equalParentPath(parents, rule.parents)
 }
 
 // hasSecretShapedFieldName reports whether path's final segment, or any
@@ -641,7 +678,10 @@ func matchesSafeField(kind, name string, parents []pathSegment) bool {
 // under a credential-shaped key, such as spec.credentials.raw or
 // spec.auth.token.value: the leaf name says nothing, but the object it sits in
 // is the credential. A safe field (see safeFieldRules) at its documented
-// location does not make its descendants sensitive. The
+// location does not make its descendants sensitive, and neither does a block
+// that only references a Secret (referenceBlockRules, isEnvSecretReference).
+// Those exceptions apply to ancestors only, so the final field is classified
+// as it always was and this check can only add redaction. The
 // match itself is kind-independent - a hardcoded secret can live in a plain
 // field on any resource - but kind is still consulted, to place a field
 // against safeFieldRules before concluding it is credential-shaped. This only
@@ -650,8 +690,19 @@ func matchesSafeField(kind, name string, parents []pathSegment) bool {
 // it (e.g. that same env var's "name"), which is a separate, harder problem
 // left out of scope here.
 func hasSecretShapedFieldName(kind string, segments []pathSegment) bool {
-	for i := range segments {
-		if isSecretShapedSegment(kind, segments[:i+1]) {
+	if len(segments) == 0 {
+		return false
+	}
+	last := len(segments) - 1
+	if isSecretShapedSegment(kind, segments) {
+		return true
+	}
+	for i := range last {
+		ancestor := segments[:i+1]
+		if isReferenceBlock(kind, ancestor) || isEnvSecretReference(ancestor) {
+			continue
+		}
+		if isSecretShapedSegment(kind, ancestor) {
 			return true
 		}
 	}
@@ -663,7 +714,7 @@ func hasSecretShapedFieldName(kind string, segments []pathSegment) bool {
 // documented location.
 func isSecretShapedSegment(kind string, segments []pathSegment) bool {
 	name := normalizeFieldName(segments[len(segments)-1].Key)
-	if matchesSafeField(kind, name, segments[:len(segments)-1]) || isEnvSecretReference(segments) {
+	if matchesSafeField(kind, name, segments[:len(segments)-1]) {
 		return false
 	}
 	for _, pattern := range secretFieldPatterns {

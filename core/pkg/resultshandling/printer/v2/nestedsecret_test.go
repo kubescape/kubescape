@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+// TestIsSensitivePathNestedUnderCredential checks the ancestor check in
+// hasSecretShapedFieldName and its reference-block exceptions.
 func TestIsSensitivePathNestedUnderCredential(t *testing.T) {
 	cases := []struct {
 		name string
@@ -38,6 +40,18 @@ func TestIsSensitivePathNestedUnderCredential(t *testing.T) {
 		{name: "ServiceAccount secrets name", kind: "ServiceAccount", path: "secrets[0].name", want: false},
 		{name: "projected serviceAccountToken audience", kind: "Pod", path: "spec.volumes[0].projected.sources[0].serviceAccountToken.audience", want: false},
 
+		// A reference block selected as the field itself is classified as
+		// before this change: its own name is credential-shaped, so a
+		// look-alike field holding a credential is not shown.
+		{name: "CRD envFrom secretRef string", kind: "MyCustomResource", path: "spec.envFrom[0].secretRef", want: true},
+		{name: "CRD env secretKeyRef string", kind: "MyCustomResource", path: "spec.env[0].valueFrom.secretKeyRef", want: true},
+		{name: "secret volume source itself", kind: "Pod", path: "spec.volumes[0].secret", want: true},
+		{name: "secret volume written as a list", kind: "Pod", path: "spec.volumes[0].secret[0]", want: true},
+		{name: "field under a list-shaped secret", kind: "Pod", path: "spec.volumes[0].secret[0].name", want: true},
+		{name: "imagePullSecrets entry itself", kind: "Pod", path: "spec.imagePullSecrets[0]", want: true},
+		{name: "imagePullSecrets written as an object", kind: "Pod", path: "spec.imagePullSecrets.name", want: true},
+		{name: "CSI nodePublishSecretRef name stays hidden", kind: "Pod", path: "spec.volumes[0].csi.nodePublishSecretRef.name", want: true},
+
 		// Leaves inside a reference block are still checked on their own name.
 		{name: "credential-named leaf inside a reference", kind: "Pod", path: "spec.containers[0].env[0].valueFrom.secretKeyRef.password", want: true},
 	}
@@ -60,6 +74,7 @@ func TestAssistedRemediationRedactsNestedSecret(t *testing.T) {
 	}
 
 	hidden := AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, crd, false)
+	assert.Equal(t, []string{"spec.credentials.raw (current: " + redactedValue + ")"}, hidden)
 	assert.NotContains(t, strings.Join(hidden, "\n"), "test-nested-credential-value")
 
 	shown := AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, crd, true)
