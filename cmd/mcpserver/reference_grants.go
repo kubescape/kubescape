@@ -61,6 +61,7 @@ func collectReferenceGrants(ctx context.Context, dynClient dynamic.Interface) (o
 // collectReferenceGrants reason; it is non-empty whenever unclear is possible.
 func referenceGrantUnclearNote(unavailable string) string {
 	return "a cross-namespace Gateway API HTTPRoute/GRPCRoute/TCPRoute/UDPRoute backendRef (or request mirror) references this Service, and whether a ReferenceGrant authorizes it is unknown: " + unavailable + ". An empty paths here is not a confirmed all-clear"
+}
 
 // exposureUnclearNote explains an unclear result. grantsUnavailable is the
 // collectReferenceGrants reason; it is non-empty whenever why.ReferenceGrant or
@@ -68,7 +69,7 @@ func referenceGrantUnclearNote(unavailable string) string {
 func exposureUnclearNote(why exposure.Uncertainty, grantsUnavailable string) string {
 	var causes []string
 	if why.ReferenceGrant {
-		causes = append(causes, "a cross-namespace Gateway API HTTPRoute/GRPCRoute backendRef (or request mirror) references this Service, and whether a ReferenceGrant authorizes it is unknown: "+grantsUnavailable)
+		causes = append(causes, "a cross-namespace Gateway API HTTPRoute/GRPCRoute/TCPRoute/UDPRoute backendRef (or request mirror) references this Service, and whether a ReferenceGrant authorizes it is unknown: "+grantsUnavailable)
 	}
 	if why.MirrorBackendGrant {
 		causes = append(causes, "a Gateway API HTTPRoute/GRPCRoute mirrors requests to this Service from a backend in another namespace, and whether a ReferenceGrant authorizes the route to use that backend is unknown (the mirror to this Service needs no grant of its own): "+grantsUnavailable)
