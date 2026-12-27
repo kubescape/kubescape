@@ -21,6 +21,9 @@ func (opap *OPAProcessor) EvaluateRule(ctx context.Context, rule *reporthandling
 		return nil, fmt.Errorf("aggregator failed: %w", err)
 	}
 	if len(inputResources) == 0 {
+		if err := opap.validateRule(ctx, rule, controlID); err != nil {
+			return nil, err
+		}
 		return nil, nil
 	}
 
@@ -68,4 +71,33 @@ func (opap *OPAProcessor) limitResponses(responses []reporthandling.RuleResponse
 		}
 	}
 	return limited
+}
+
+// validateRule checks rule language and compiles the rule (and any Rego
+// ResourceEnumerator or CEL ValidatingAdmissionPolicy) when no resources match,
+// so broken rules or unsupported ruleLanguage values still fail evaluation on
+// empty inputs.
+func (opap *OPAProcessor) validateRule(ctx context.Context, rule *reporthandling.PolicyRule, controlID string) error {
+	switch rule.RuleLanguage {
+	case reporthandling.RegoLanguage, reporthandling.RegoLanguage2:
+		registerOPABuiltins()
+		deps := opap.makeRegoDeps(rule.ControlConfigInputs, nil)
+		if enumData := ruleEnumeratorData(rule); enumData != "" {
+			if _, err := opap.getPreparedQuery(ctx, rule.Name, enumData, deps); err != nil {
+				return fmt.Errorf("enumerator failed: %w", err)
+			}
+		}
+		if _, err := opap.getPreparedQuery(ctx, rule.Name, ruleData(rule), deps); err != nil {
+			return err
+		}
+		return nil
+	case reporthandling.CELLanguage:
+		if ruleEnumeratorData(rule) != "" {
+			return fmt.Errorf("rule: '%s', CEL rules must not declare a ResourceEnumerator; they scope via the policy's matchConstraints", rule.Name)
+		}
+		_, _, err := opap.runCELOnK8s(ctx, rule, nil, ruleData, controlID)
+		return err
+	default:
+		return fmt.Errorf("rule: '%s', language '%v' not supported", rule.Name, rule.RuleLanguage)
+	}
 }
