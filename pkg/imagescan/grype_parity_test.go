@@ -162,6 +162,15 @@ func TestLoadVulnerabilityDB_RejectsAnArchiveOverTheUnpackedLimit(t *testing.T) 
 			assert.Empty(t, left)
 		})
 	}
+	t.Run("format named by the archive parameter", func(t *testing.T) {
+		_, description := cachedVulnerabilityDB(t)
+		mirror := newDBMirror(t, distribution.LatestDocument{Archive: distribution.Archive{Description: description, Path: "db"}}, archive.Bytes())
+		mirror.distCfg.LatestURL += "?archive=tar.gz&x=.json"
+
+		_, _, err := NewVulnerabilityDBWithContext(t.Context(), mirror.distCfg, installation.Config{DBRootDir: t.TempDir()}, true)
+
+		require.ErrorContains(t, err, "tar archive larger than limit: 5368709120")
+	})
 }
 
 // go-getter would read such a file as a page that names another source.
@@ -175,6 +184,43 @@ func TestLoadVulnerabilityDB_RejectsADatabaseThatIsNotAnArchive(t *testing.T) {
 
 			require.ErrorContains(t, err, "non-archive sources are not supported")
 			assert.Empty(t, mirror.requests("/db.html"))
+		})
+	}
+}
+
+// The query of the listing URL is kept for the archive, where go-getter reads the
+// archive parameter. It decides over the extension.
+func TestNewVulnerabilityDBWithContext_ArchiveParameterDecidesTheFormat(t *testing.T) {
+	tests := map[string]struct {
+		query, path string
+		rejected    bool
+	}{
+		"format without an extension":      {"archive=tar.gz", "db", false},
+		"format over another extension":    {"archive=tar.gz", "db.tar.zst", false},
+		"empty, with an extension":         {"archive=", "db.tar.gz", false},
+		"empty, without an extension":      {"archive=", "db", true},
+		"turned off, with an extension":    {"archive=false", "db.tar.gz", true},
+		"turned off as 0":                  {"archive=0", "db.tar.gz", true},
+		"unknown format with an extension": {"archive=rar", "db.tar.gz", true},
+		"true is not a format":             {"archive=true", "db.tar.gz", true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			sourceCfg, description := cachedVulnerabilityDB(t)
+			mirror := newDBMirror(t, distribution.LatestDocument{Archive: distribution.Archive{Description: description, Path: tt.path}}, vulnerabilityDBArchive(t, sourceCfg))
+			mirror.distCfg.LatestURL += "?" + tt.query + "&x=.json"
+
+			provider, status, err := NewVulnerabilityDBWithContext(t.Context(), mirror.distCfg, installation.Config{DBRootDir: t.TempDir()}, true)
+
+			if tt.rejected {
+				require.ErrorContains(t, err, "non-archive sources are not supported")
+				assert.Empty(t, mirror.requests("/"+tt.path))
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, provider.Close())
+			assert.NoError(t, status.Error)
+			assert.NotEmpty(t, mirror.requests("/"+tt.path))
 		})
 	}
 }

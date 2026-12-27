@@ -1945,10 +1945,17 @@ func (c *ctxDistributionClient) ResolveArchiveURL(archive distribution.Archive) 
 // maxUnpackedDBBytes is Grype's limit for the unpacked database.
 const maxUnpackedDBBytes = 5 * stereoscopeFile.GB
 
+// isArchiveURL reports whether go-getter unpacks the file at archiveURL with one
+// of decompressors. Like go-getter, it looks at the extension only when the
+// archive parameter, which the listing URL can set, does not name a format or
+// turn unpacking off.
 func isArchiveURL(archiveURL string, decompressors map[string]getter.Decompressor) bool {
 	u, err := url.Parse(archiveURL)
 	if err != nil {
 		return false
+	}
+	if format := u.Query().Get("archive"); format != "" {
+		return decompressors[format] != nil
 	}
 	for extension := range decompressors {
 		if strings.HasSuffix(u.Path, "."+extension) {
