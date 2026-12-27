@@ -1255,6 +1255,9 @@ func resolveBaseObject(s HelmFixSuggestion, chartCache map[string]map[string][]w
 	if s.Resource == nil {
 		return nil, "declined: nil resource"
 	}
+	if s.Resource.GetObject() == nil {
+		return nil, "declined: nil resource object"
+	}
 
 	// If the scan report comes from a scan (not an unredacted base or proven fidelity),
 	// container environment configuration cannot be verified without complete render provenance

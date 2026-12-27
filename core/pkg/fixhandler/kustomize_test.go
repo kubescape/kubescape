@@ -6444,6 +6444,14 @@ func TestResolveBaseObjectNilResource(t *testing.T) {
 			reason: "declined: nil resource",
 		},
 		{
+			name: "candidate with missing scanned object",
+			suggestion: HelmFixSuggestion{
+				Resource:       &reporthandling.Resource{},
+				UnredactedBase: base,
+			},
+			reason: "declined: nil resource object",
+		},
+		{
 			name: "matching resource",
 			suggestion: HelmFixSuggestion{
 				Resource:       &reporthandling.Resource{Object: base},
