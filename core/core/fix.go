@@ -26,6 +26,7 @@ func init() {
 const (
 	noChangesApplied     = "No changes were applied."
 	noResourcesToFix     = "No issues to fix."
+	onlyManualHelmFixes  = "Nothing can be fixed automatically. Apply the Helm changes above by hand."
 	confirmationQuestion = "Would you like to apply the changes to the files above? [y|n]: "
 
 	// maxConfirmRetries bounds retries on a read error we don't recognize as
@@ -115,9 +116,15 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 	}
 
 	resourcesToFix := handler.PrepareResourcesToFix(ks.Context())
-	helmSuggestions := handler.PrepareHelmSuggestions(ks.Context())
+	helmGuidance := handler.PrepareHelmSuggestions(ks.Context())
+	// Everything that writes a file works from this list, which leaves out
+	// resources whose only edits need a value from the user.
+	helmSuggestions := fixhandler.ExportableHelmSuggestions(helmGuidance)
 
 	if len(resourcesToFix) == 0 && len(helmSuggestions) == 0 {
+		// Manual-only Helm guidance is still worth showing, even though there
+		// is nothing to fix or export.
+		handler.PrintHelmSuggestions(helmGuidance)
 		// An export was asked for but there is nothing to export: say so
 		// rather than leaving the user to discover the missing file.
 		if fixInfo.HelmValuesFile != "" {
@@ -133,7 +140,16 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 				logger.L().Warning(fmt.Sprintf("nothing was written to %s; the files already there are not from this run", fixInfo.OutputDir))
 			}
 		}
-		logger.L().Info(noResourcesToFix)
+		if len(helmGuidance) > 0 {
+			if fixInfo.KustomizeDir != "" && !fixInfo.DryRun {
+				if entries, err := os.ReadDir(fixInfo.KustomizeDir); err == nil && len(entries) > 0 {
+					logger.L().Warning(fmt.Sprintf("nothing was written to %s; the files already there are not from this run", fixInfo.KustomizeDir))
+				}
+			}
+			logger.L().Info(onlyManualHelmFixes)
+		} else {
+			logger.L().Info(noResourcesToFix)
+		}
 		// Without this a report whose resources were all skipped reads as a
 		// clean bill of health rather than a set of findings nothing handled.
 		handler.PrintUnfixedControls(fixhandler.PhasePlanned)
@@ -153,7 +169,7 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 
 	// Helm guidance is print-only — applied to none of the apply/confirm
 	// path below, since we do not auto-edit chart templates or values.yaml.
-	handler.PrintHelmSuggestions(helmSuggestions)
+	handler.PrintHelmSuggestions(helmGuidance)
 
 	// Refuse an unusable patch destination before writing any companion
 	// output: a report can hold both manifests and Helm resources, so the

@@ -1446,7 +1446,7 @@ func (h *FixHandler) PrepareHelmSuggestions(ctx context.Context) []HelmFixSugges
 			continue
 		}
 
-		var fixPaths []armotypes.FixPath
+		var fixPaths, manualFixPaths []armotypes.FixPath
 		for i := range result.AssociatedControls {
 			ac := &result.AssociatedControls[i]
 			if !cautils.ControlStatus(&h.reportObj.SummaryDetails, ac).IsFailed() || !h.controls.selects(ac.GetID()) {
@@ -1461,13 +1461,14 @@ func (h *FixHandler) PrepareHelmSuggestions(ctx context.Context) []HelmFixSugges
 						continue
 					}
 					if needsUserValue(rp.FixPath.Value) && h.fixInfo.SkipUserValues {
+						manualFixPaths = append(manualFixPaths, rp.FixPath)
 						continue
 					}
 					fixPaths = append(fixPaths, rp.FixPath)
 				}
 			}
 		}
-		if len(fixPaths) == 0 {
+		if len(fixPaths) == 0 && len(manualFixPaths) == 0 {
 			continue
 		}
 
@@ -1486,11 +1487,25 @@ func (h *FixHandler) PrepareHelmSuggestions(ctx context.Context) []HelmFixSugges
 			ValuesPaths:      resourceObj.Source.HelmValuesPaths,
 			ValuesScope:      helmValuesScope(resourceObj.Source.HelmPath, resourceObj.Source.RelativePath),
 			FixPaths:         fixPaths,
+			ManualFixPaths:   manualFixPaths,
 			AllowedBasePath:  allowedBasePath,
 			HelmValueOptions: helmOpts,
 		})
 	}
 	return suggestions
+}
+
+// ExportableHelmSuggestions returns the suggestions that hold at least one edit
+// with a known value. Only these may feed --output-helm-values and
+// --output-kustomize; a suggestion with manual edits alone is guidance to print.
+func ExportableHelmSuggestions(suggestions []HelmFixSuggestion) []HelmFixSuggestion {
+	exportable := make([]HelmFixSuggestion, 0, len(suggestions))
+	for _, s := range suggestions {
+		if len(s.FixPaths) > 0 {
+			exportable = append(exportable, s)
+		}
+	}
+	return exportable
 }
 
 // PrintHelmSuggestions renders the Helm fix guidance to the logger. It is
@@ -1529,9 +1544,17 @@ func (h *FixHandler) formatHelmSuggestions(suggestions []HelmFixSuggestion) stri
 		if s.Resource != nil {
 			fmt.Fprintf(&sb, "Resource: %s/%s\n", s.Resource.GetKind(), s.Resource.GetName())
 		}
-		sb.WriteString("Required changes (rendered-YAML paths):\n")
-		for i, fp := range s.FixPaths {
-			fmt.Fprintf(&sb, "\t%d) %s = %s\n", i+1, fp.Path, fp.Value)
+		if len(s.FixPaths) > 0 {
+			sb.WriteString("Required changes (rendered-YAML paths):\n")
+			for i, fp := range s.FixPaths {
+				fmt.Fprintf(&sb, "\t%d) %s = %s\n", i+1, fp.Path, fp.Value)
+			}
+		}
+		if len(s.ManualFixPaths) > 0 {
+			sb.WriteString("Changes that need your own value (rendered-YAML paths, replace each <placeholder>):\n")
+			for i, fp := range s.ManualFixPaths {
+				fmt.Fprintf(&sb, "\t%d) %s = %s\n", i+1, fp.Path, fp.Value)
+			}
 		}
 		correlated := CorrelateFixPathsWithValues(s.FixPaths, s.ValuesPaths)
 		correlatedFixPaths := make(map[string]bool)
@@ -1552,7 +1575,7 @@ func (h *FixHandler) formatHelmSuggestions(suggestions []HelmFixSuggestion) stri
 		}
 
 		if len(s.ValuesPaths) > 0 {
-			hasUncorrelatedFixPaths := len(correlatedFixPaths) < len(s.FixPaths)
+			hasUncorrelatedFixPaths := len(correlatedFixPaths) < len(s.FixPaths) || len(s.ManualFixPaths) > 0
 			if hasUncorrelatedFixPaths {
 				var candidatesToShow []string
 				for _, v := range s.ValuesPaths {
@@ -1570,7 +1593,12 @@ func (h *FixHandler) formatHelmSuggestions(suggestions []HelmFixSuggestion) stri
 				for _, v := range candidatesToShow {
 					fmt.Fprintf(&sb, "\t- .Values.%s\n", v)
 				}
-				sb.WriteString("Edit one of these in values.yaml to satisfy the change above.\n")
+				if len(s.ManualFixPaths) > 0 {
+					// The traced keys may have nothing to do with a field the template does not render yet.
+					sb.WriteString("Edit one of these in values.yaml, or the template itself if none of them sets the field.\n")
+				} else {
+					sb.WriteString("Edit one of these in values.yaml to satisfy the change above.\n")
+				}
 			}
 		} else {
 			sb.WriteString("(No .Values.* references could be statically traced for this template — edit the template directly.)\n")
