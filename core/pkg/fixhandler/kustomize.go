@@ -1252,6 +1252,13 @@ func resolveBaseObject(s HelmFixSuggestion, chartCache map[string]map[string][]w
 		return nil, "unproven report fidelity: scan reports redact container environment variables and remove envFrom without leaving placeholders; provide a verified unredacted rendered base or explicit fidelity provenance"
 	}
 
+	if s.Resource == nil {
+		return nil, "declined: nil resource"
+	}
+	if s.Resource.GetObject() == nil {
+		return nil, "declined: nil resource object"
+	}
+
 	// If the scan report comes from a scan (not an unredacted base or proven fidelity),
 	// container environment configuration cannot be verified without complete render provenance
 	// (Helm value overrides). Scan reports redact container environment variables and remove envFrom
