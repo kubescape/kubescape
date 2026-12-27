@@ -204,10 +204,14 @@ func TestOperatorScanVulnerabilitiesCmd_RejectsUnexpectedArgs(t *testing.T) {
 	assert.Contains(t, err.Error(), `unknown command "unexpected-arg" for "scan vulnerabilities"`)
 }
 
-// TestOperatorScanVulnerabilitiesCmd_NamespaceValidation verifies that explicitly passing empty,
-// whitespace-only, or comma-only --include-namespaces values fails before newOperatorAdapter is called,
-// while omitting the flag keeps the default cluster-wide scan behavior.
+// Invalid namespaces must fail before looking up the context or creating the operator adapter.
 func TestOperatorScanVulnerabilitiesCmd_NamespaceValidation(t *testing.T) {
+	stubContextLookup := func(t *testing.T, lookup func() string) {
+		previous := getContextName
+		getContextName = lookup
+		t.Cleanup(func() { getContextName = previous })
+	}
+
 	tests := []struct {
 		name        string
 		args        []string
@@ -247,6 +251,11 @@ func TestOperatorScanVulnerabilitiesCmd_NamespaceValidation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			stubContextLookup(t, func() string {
+				t.Error("context lookup must not run when namespace validation fails")
+				return ""
+			})
+
 			adapterCalled := false
 			prevAdapter := newOperatorAdapter
 			newOperatorAdapter = func(_ cautils.OperatorScanInfo, _ string, _ ...context.Context) (*core.OperatorAdapter, error) {
@@ -268,9 +277,7 @@ func TestOperatorScanVulnerabilitiesCmd_NamespaceValidation(t *testing.T) {
 	}
 
 	t.Run("omitted include-namespaces proceeds to operator adapter", func(t *testing.T) {
-		previousContext := k8sinterface.GetContextName()
-		k8sinterface.SetClusterContextName("test-cluster")
-		t.Cleanup(func() { k8sinterface.SetClusterContextName(previousContext) })
+		stubContextLookup(t, func() string { return "test-cluster" })
 
 		op := newFakeOperator(t, "")
 		op.install(t)
@@ -288,9 +295,7 @@ func TestOperatorScanVulnerabilitiesCmd_NamespaceValidation(t *testing.T) {
 	})
 
 	t.Run("mixed valid and empty include-namespaces keeps valid namespaces", func(t *testing.T) {
-		previousContext := k8sinterface.GetContextName()
-		k8sinterface.SetClusterContextName("test-cluster")
-		t.Cleanup(func() { k8sinterface.SetClusterContextName(previousContext) })
+		stubContextLookup(t, func() string { return "test-cluster" })
 
 		op := newFakeOperator(t, "")
 		op.install(t)

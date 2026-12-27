@@ -20,6 +20,9 @@ var operatorScanVulnerabilitiesExamples = fmt.Sprintf(`
 
 `, cautils.ExecName())
 
+// Tests can check when the command reads the cluster context without loading kubeconfig.
+var getContextName = k8sinterface.GetContextName
+
 func getOperatorScanVulnerabilitiesCmd(ks meta.IKubescape, operatorInfo *cautils.OperatorInfo) *cobra.Command {
 	if operatorInfo == nil {
 		operatorInfo = &cautils.OperatorInfo{}
@@ -39,7 +42,7 @@ func getOperatorScanVulnerabilitiesCmd(ks meta.IKubescape, operatorInfo *cautils
 			if err := validateVulnerabilitiesScanNamespaceFlags(cmd, vulnerabilitiesScanInfo); err != nil {
 				return err
 			}
-			vulnerabilitiesScanInfo.ClusterName = k8sinterface.GetContextName()
+			vulnerabilitiesScanInfo.ClusterName = getContextName()
 			operatorAdapter, err := newOperatorAdapter(vulnerabilitiesScanInfo, operatorInfo.Namespace, cmd.Context())
 			if err != nil {
 				return err
