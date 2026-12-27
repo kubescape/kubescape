@@ -407,39 +407,41 @@ const (
 // An annotation on the object's own metadata takes precedence over one on its
 // pod template, which is where pod-level annotations are normally placed. It
 // prefers the typed accessor when available, and falls back to a manual map
-// inspection for non-workload implementations of IMetadata.
-func getAnnotation(obj workloadinterface.IMetadata, key string) (string, bool) {
+// inspection for non-workload implementations of IMetadata. The final bool
+// reports whether a present value is a string; a present non-string value is
+// still authoritative over the pod template.
+func getAnnotation(obj workloadinterface.IMetadata, key string) (string, bool, bool) {
 	if w, ok := obj.(interface {
 		GetAnnotation(string) (string, bool)
 	}); ok {
 		if value, found := w.GetAnnotation(key); found {
-			return value, true
+			return value, true, true
 		}
 	}
 
-	if value, found := inspectAnnotation(obj.GetObject(), key, []string{"metadata", "annotations"}); found {
-		return value, true
+	if value, found, valid := inspectAnnotation(obj.GetObject(), key, []string{"metadata", "annotations"}); found {
+		return value, found, valid
 	}
 
 	podAnnotationsPath := append(podMetadataPath(obj.GetKind()), "annotations")
 	if !slices.Equal(podAnnotationsPath, []string{"metadata", "annotations"}) {
 		return inspectAnnotation(obj.GetObject(), key, podAnnotationsPath)
 	}
-	return "", false
+	return "", false, false
 }
 
-func inspectAnnotation(object map[string]any, key string, path []string) (string, bool) {
+func inspectAnnotation(object map[string]any, key string, path []string) (string, bool, bool) {
 	val, ok := workloadinterface.InspectMap(object, append(path, key)...)
 	if !ok {
-		return "", false
+		return "", false, false
 	}
 	value, ok := val.(string)
 	if !ok {
 		// The key is present even though its value is invalid; report it as
 		// found so a malformed top-level annotation still takes precedence.
-		return "", true
+		return "", true, false
 	}
-	return value, true
+	return value, true, true
 }
 
 // parseControlList splits a comma-separated control ID list and trims whitespace.
@@ -458,8 +460,8 @@ func parseControlList(value string) []string {
 // inlineExceptionFromResource synthesises a PostureExceptionPolicy from the
 // kubescape.io/skip-* annotations on a single resource.
 func inlineExceptionFromResource(obj workloadinterface.IMetadata, clusterName string) []armotypes.PostureExceptionPolicy {
-	raw, ok := getAnnotation(obj, skipControlsAnnotation)
-	if !ok || strings.TrimSpace(raw) == "" {
+	raw, ok, valid := getAnnotation(obj, skipControlsAnnotation)
+	if !ok || !valid || strings.TrimSpace(raw) == "" {
 		return nil
 	}
 
@@ -468,10 +470,16 @@ func inlineExceptionFromResource(obj workloadinterface.IMetadata, clusterName st
 		return nil
 	}
 
-	reason, _ := getAnnotation(obj, skipReasonAnnotation)
-	expiry, _ := getAnnotation(obj, skipExpiryAnnotation)
+	reason, _, _ := getAnnotation(obj, skipReasonAnnotation)
+	expiry, expiryFound, expiryValid := getAnnotation(obj, skipExpiryAnnotation)
 
 	var expirationDate *time.Time
+	if expiryFound && !expiryValid {
+		logger.L().Warning("ignoring kubescape.io/skip-expiry annotation: malformed timestamp; inline exception will not be created",
+			helpers.String("resourceID", obj.GetID()),
+			helpers.String("expiry", "<non-string>"))
+		return nil
+	}
 	if expiry != "" {
 		t, err := time.Parse(time.RFC3339, expiry)
 		if err != nil {

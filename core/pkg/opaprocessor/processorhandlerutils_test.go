@@ -1643,6 +1643,52 @@ func TestInlineExceptionFromResource_MalformedExpiry(t *testing.T) {
 	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
 }
 
+func TestInlineExceptionFromResource_NonStringExpiryInvalidatesException(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "web",
+			"namespace": "prod",
+			"annotations": {
+				"kubescape.io/skip-controls": "C-0001",
+				"kubescape.io/skip-expiry":   16
+			}
+		},
+		"spec": {
+			"template": {
+				"metadata": {
+					"annotations": {
+						"kubescape.io/skip-controls": "C-0016",
+						"kubescape.io/skip-expiry": "2099-12-31T23:59:59Z"
+					}
+				}
+			}
+		}
+	}`)
+
+	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
+}
+
+func TestInlineExceptionFromResource_EmptyExpiryIsNoExpiry(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "v1",
+		"kind": "Pod",
+		"metadata": {
+			"name": "nginx",
+			"namespace": "default",
+			"annotations": {
+				"kubescape.io/skip-controls": "C-0001",
+				"kubescape.io/skip-expiry":   ""
+			}
+		}
+	}`)
+
+	got := inlineExceptionFromResource(workload, "test-cluster")
+	require.Len(t, got, 1)
+	assert.Nil(t, got[0].ExpirationDate)
+}
+
 func TestGatherInlineExceptions(t *testing.T) {
 	withSkip := makeTestWorkload(t, `{
 		"apiVersion": "v1",
