@@ -1779,6 +1779,19 @@ func TestRedactArg_ShellRedirections(t *testing.T) {
 		{"curl -u >log me:" + fake, "curl -u >log me:XXXXXX"},
 		{"curl -u> log me:" + fake, "curl -u> log me:XXXXXX"},
 		{"mysql>log -p" + fake, "mysql>log -pXXXXXX"},
+		// Only the last of several joined redirections can take the next word.
+		{"curl -u>a> b me:" + fake, "curl -u>a> b me:XXXXXX"},
+		{"curl -u >a> b me:" + fake, "curl -u >a> b me:XXXXXX"},
+		{"curl -u > a> b me:" + fake, "curl -u > a> b me:XXXXXX"},
+		{"curl -u>a>b me:" + fake, "curl -u>a>b me:XXXXXX"},
+		{"curl -u >\\\n log me:" + fake, "curl -u >\\\n log me:XXXXXX"},
+		{"curl -u {fd}>log me:" + fake, "curl -u {fd}>log me:XXXXXX"},
+		// Neither is a heredoc or here-string, but its text can be a secret.
+		{"sshpass <<<x -p " + fake + " ssh host", "sshpass <<<x -p XXXXXX ssh host"},
+		{"sshpass <<< x -p " + fake + " ssh host", "sshpass <<< x -p XXXXXX ssh host"},
+		{"sshpass <<EOF -p " + fake + " ssh host\nx\nEOF", "sshpass <<EOF -p XXXXXX ssh host\nx\nEOF"},
+		{"mysql<<EOF -p" + fake + " app\nx\nEOF", "mysql<<EOF -pXXXXXX app\nx\nEOF"},
+		{"mysql<<<x -p" + fake + " app", "mysql<<<x -pXXXXXX app"},
 		// Text in a heredoc body and a here-string is not a redirection.
 		{"cat <<EOF\n--password >" + fake + "\nEOF", "cat <<EOF\n--password XXXXXX\nEOF"},
 		{"tool --password <<<" + fake, "tool --password XXXXXX"},
@@ -1787,6 +1800,8 @@ func TestRedactArg_ShellRedirections(t *testing.T) {
 		{"(docker login -p " + fake + ")&>log", "(docker login -p XXXXXX)&>log"},
 		{"(docker login -p " + fake + ")>| log", "(docker login -p XXXXXX)>| log"},
 		{"(docker login -p " + fake + ")>log 2>&1", "(docker login -p XXXXXX)>log 2>&1"},
+		{"(docker login -p " + fake + ")<>log", "(docker login -p XXXXXX)<>log"},
+		{"(docker login -p " + fake + ")>> log", "(docker login -p XXXXXX)>> log"},
 		// A real separator still does, so mkdir -p and ssh -p keep their value.
 		{"mysql 2>&1 & mkdir -pv /data", "mysql 2>&1 & mkdir -pv /data"},
 		{"mysql 2>&1 && mkdir -pv /data", "mysql 2>&1 && mkdir -pv /data"},

@@ -1870,12 +1870,12 @@ func redactShellWords(script string, state argState) []lftpEdit {
 	jsonKey := 0
 	// In a heredoc body a ) is text, so none is split off there.
 	bodies := heredocBodies(script)
-	redirectTarget := false
+	redirectTarget, hereTarget := false, false
 	for _, span := range shellWordsIn(script, state.lftpScript) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
-			redirectTarget = false
+			redirectTarget, hereTarget = false, false
 		}
 		source := script[span[0]:span[1]]
 		// The ( and ) of a group are shell syntax, not part of the word, so
@@ -1904,16 +1904,22 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		word := shellUnquote(raw)
 		// A redirection and its target are no argument of the command, so the
 		// client tracking goes on as if they were not there. In a heredoc body
-		// they are text.
-		redirection := redirectTarget
-		redirectTarget = false
-		if !redirection && !inSpans(bodies, span[0]) {
-			if m := redirectionPattern.FindStringSubmatch(source); m != nil {
-				redirection, redirectTarget = true, m[1] == ""
-			} else if i := attachedRedirection(source); i >= 0 {
+		// they are text. The text of a here-string can be a secret, so it is still
+		// masked like an argument.
+		redirection, here := redirectTarget, hereTarget
+		redirectTarget, hereTarget = false, false
+		if !inSpans(bodies, span[0]) {
+			at, open, text := attachedRedirection(source)
+			redirectTarget, hereTarget = open && !text, open && text
+			switch {
+			case redirection, here:
+			case redirectionPattern.MatchString(source):
+				redirection = true
+			case hereTextPattern.MatchString(source):
+				here = true
+			case at >= 0:
 				// The shell reads -u>log as -u and >log.
-				original = shellUnquote(source[:i])
-				redirectTarget = redirectionPattern.FindStringSubmatch(source[i:])[1] == ""
+				original = shellUnquote(source[:at])
 			}
 		}
 		state.groupOpeners = opens
@@ -1971,7 +1977,7 @@ func redactShellWords(script string, state argState) []lftpEdit {
 			}
 		}
 		jsonKey = jsonKeyState(written, jsonKey)
-		if !redirection {
+		if !redirection && !here {
 			state.next(original)
 			// A masked word was a secret, not a keytool option.
 			if masked != word {
@@ -1992,15 +1998,22 @@ func redactShellWords(script string, state argState) []lftpEdit {
 }
 
 // redirectionPattern matches a word that starts with a redirection, as in
-// 2>/dev/null, 2>&1 or &>log. The group is empty when the target is the next
-// word, as in > log. Heredocs, here-strings and process substitutions, as in
+// 2>/dev/null, 2>&1, {fd}>log or &>log. The group is empty when nothing follows
+// the operator. Heredocs, here-strings and process substitutions, as in
 // <(cmd), are not matched, as their text can hold a secret.
-var redirectionPattern = regexp.MustCompile(`^(?:[0-9]*(?:>>|>&|>\||<>|<&|>|<)|&>>?)([^<>(]|$)`)
+var redirectionPattern = regexp.MustCompile(`^(?:(?:[0-9]*|\{\w+\})(?:>>|>&|>\||<>|<&|>|<)|&>>?)([^<>(]|$)`)
+
+// hereTextPattern matches a word that starts with a heredoc or here-string
+// operator, as in <<EOF or <<<text.
+var hereTextPattern = regexp.MustCompile(`^(?:[0-9]*|\{\w+\})<<`)
 
 // attachedRedirection returns the index of the first unquoted redirection in a
-// raw shell word, as in -u>log or -u>&2, or -1. Digits before it are part of
-// the word. Like redirectionPattern, it skips <<, <<< and <(cmd).
-func attachedRedirection(raw string) int {
+// raw shell word, as in -u>log or -u<<EOF, or -1. Digits before it are part of
+// the word. open is true when the target of the last one is the next word, as
+// in -u> log or -u>a> b, and here when that one is a heredoc or here-string.
+// It stops at a process substitution, as in <(cmd).
+func attachedRedirection(raw string) (first int, open, here bool) {
+	first = -1
 	var quote byte
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
@@ -2020,19 +2033,36 @@ func attachedRedirection(raw string) int {
 		case c == '"' || c == '\'':
 			quote = c
 		case c == '<' || c == '>':
-			if redirectionPattern.MatchString(raw[i:]) {
-				return i
+			// size is the length of the operator.
+			size := 0
+			here = strings.HasPrefix(raw[i:], "<<")
+			if m := redirectionPattern.FindStringSubmatchIndex(raw[i:]); m != nil {
+				size = m[2]
+			} else if here {
+				size = 2
+				if i+2 < len(raw) && (raw[i+2] == '<' || raw[i+2] == '-') {
+					size = 3
+				}
+			} else {
+				return first, false, false
 			}
-			return -1
+			if first < 0 {
+				first = i
+			}
+			i += size
+			if strings.ReplaceAll(raw[i:], "\\\n", "") == "" {
+				return first, true, here
+			}
+			i--
 		}
 	}
-	return -1
+	return first, false, false
 }
 
 // groupEndPattern matches what may follow the last word of a group: its
 // closing ) and plain redirections, as in )>/dev/null or )2>&1. A here-string
 // is not one, as its text can be a secret.
-var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>&|>\||>|<&|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>[&|]?)?$`)
+var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>&|>\||<>|>|<&|<)[A-Za-z0-9_./-]+)*(?:[0-9]*(?:>>|>&|>\||<>|>|<&|<))?$`)
 
 // heredocBodies returns the byte span of each heredoc body in script. A <<
 // that is quoted, escaped, commented out, in a substitution or in ((
