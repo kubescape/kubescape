@@ -190,3 +190,23 @@ func TestAbsentResolutionRisk(t *testing.T) {
 		assert.Equal(t, ReasonHeadCoverageDegraded, absentResolutionRisk(report, "C-0001"))
 	})
 }
+
+func TestCompute_ScopeEmptiedBySeverityFilterIsIncomparable(t *testing.T) {
+	failing := makeReport(makeResult("res1", makeControl("C-001", "Control 1", "failed")))
+	failing.SummaryDetails.Controls["C-001"] = controlSummary{Severity: "High"}
+	filtered := makeReport()
+	filtered.SummaryDetails.Frameworks = []frameworkSummary{{Name: "NSA"}}
+
+	for name, reports := range map[string][2]scanReport{
+		"filtered head": {failing, filtered},
+		"filtered base": {filtered, failing},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changes, err := Compute(writeTempReport(t, reports[0]), writeTempReport(t, reports[1]))
+			assert.NoError(t, err)
+			assert.Empty(t, changes.New)
+			assert.Empty(t, changes.Resolved)
+			assert.Len(t, changes.Incomparable, 1)
+		})
+	}
+}
