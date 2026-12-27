@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -466,47 +467,49 @@ func (lp *LoadPolicy) GetExceptions(_ context.Context, _ /* clusterName */ strin
 	return exception, nil
 }
 
-// ParseExceptions decodes an exceptions file and leaves out, with a warning,
-// the entries that would apply more widely than written. A misspelled key is
-// otherwise ignored, and an exception missing "resources", "posturePolicies" or
-// a constraint covers everything on that side.
+// ParseExceptions decodes an exceptions file and rejects it if any entry would
+// apply more widely than written: a misspelled key is otherwise ignored, and a
+// missing constraint covers everything. Skipping only that entry would let a
+// lower-precedence cluster exception take over the findings it matched.
 func ParseExceptions(buf []byte) ([]armotypes.PostureExceptionPolicy, error) {
 	var entries []stdjson.RawMessage
 	if err := unmarshalPolicy(buf, &entries); err != nil {
 		return nil, err
 	}
 
-	kept := make([]armotypes.PostureExceptionPolicy, 0, len(entries))
+	exceptions := make([]armotypes.PostureExceptionPolicy, 0, len(entries))
 	for i, entry := range entries {
-		var exception armotypes.PostureExceptionPolicy
-		if err := json.Unmarshal(entry, &exception); err != nil {
-			return nil, err
+		// The fast decoder does not unescape field names, so it can lose a
+		// restriction: return the value decoded by the one that validates.
+		exception, err := checkException(entry)
+		if err != nil {
+			return nil, fmt.Errorf("invalid exception at index %d (name %q): %w", i, exception.Name, err)
 		}
-		if err := checkException(entry); err != nil {
-			logger.L().Warning("ignoring invalid exception",
-				helpers.Int("index", i), helpers.String("name", exception.Name), helpers.Error(err))
-			continue
-		}
-		kept = append(kept, exception)
+		exceptions = append(exceptions, exception)
 	}
-	return kept, nil
+	return exceptions, nil
 }
 
 // checkException rejects an entry with an unknown field at any depth, or with
-// nothing that limits what it applies to.
-func checkException(entry []byte) error {
+// nothing that limits what it applies to. An empty posturePolicies element
+// matches every control, so it limits nothing.
+func checkException(entry []byte) (armotypes.PostureExceptionPolicy, error) {
 	var exception armotypes.PostureExceptionPolicy
+	if err := stdjson.Unmarshal(entry, &exception); err != nil {
+		return exception, err
+	}
 	decoder := stdjson.NewDecoder(bytes.NewReader(entry))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&exception); err != nil {
-		return err
+	if err := decoder.Decode(new(armotypes.PostureExceptionPolicy)); err != nil {
+		return exception, err
 	}
 	selector := exception.ObjectSelector
-	if len(exception.Resources) == 0 && len(exception.PosturePolicies) == 0 &&
+	if len(exception.Resources) == 0 &&
+		(len(exception.PosturePolicies) == 0 || slices.Contains(exception.PosturePolicies, armotypes.PosturePolicy{})) &&
 		(selector == nil || len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0) {
-		return errors.New("no resources, posturePolicies or objectSelector")
+		return exception, errors.New("no resources, posturePolicies or objectSelector")
 	}
-	return nil
+	return exception, nil
 }
 
 // GetControlsInputs retrieves the map of control configs.
