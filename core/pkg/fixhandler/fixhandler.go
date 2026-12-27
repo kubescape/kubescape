@@ -2330,7 +2330,8 @@ func applyFixToFileContent(ctx context.Context, filePath, content string, fixes 
 }
 
 // applyFixToJSONFileContent is applyFixToFileContent for a JSON manifest
-// without a byte order mark.
+// without a byte order mark. It also re-encodes when the in-place editor cannot
+// read the manifest: JSON has escapes, such as \/, that YAML rejects.
 func applyFixToJSONFileContent(ctx context.Context, content string, fixes []ResourceFixInfo) (string, error) {
 	if patched, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes); err == nil && json.Valid([]byte(patched)) {
 		return patched, nil
@@ -2357,20 +2358,17 @@ func cutUTF8BOM(content string) (bom, rest string) {
 
 // ApplyFixesInPlace patches content, read from filePath, in memory and returns
 // it with the expressions in apply order. The source is edited in place, so
-// untouched text stays byte for byte. A JSON manifest stays JSON: a field an
-// edit adds is written as JSON, and when the edit still isn't JSON the
-// document is re-encoded as JSON instead.
+// untouched text stays byte for byte. A JSON manifest is fixed as kubescape fix
+// fixes it, so it stays JSON.
 func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, []string, error) {
 	if !isJSONSource(filePath) {
 		return (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
 	}
 	bom, content := cutUTF8BOM(content)
-	patched, expressions, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
-	if err == nil && !json.Valid([]byte(patched)) {
-		patched, err = applyFixToJSONContent(ctx, content, strings.Join(expressions, " | "), fixes)
-	}
+	expressions := fileFixExpressions(fixes)
+	patched, err := applyFixToJSONFileContent(ctx, content, fixes)
 	if err != nil {
-		return patched, expressions, err
+		return "", expressions, err
 	}
 	return bom + patched, expressions, nil
 }
