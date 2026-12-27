@@ -26,8 +26,10 @@ const terraformSensitive terraformMark = "sensitive"
 // It is nil for a module without sensitive values; its methods then do nothing.
 type terraformSensitivity struct {
 	vars, locals map[string]cty.Value
-	// contexts holds the context with marked values for each context the
-	// module's expressions are evaluated in.
+	// module is the context of the module that was bound last. contexts holds
+	// the context with marked values for it, and for each context of an element
+	// of the current block.
+	module   *hcl.EvalContext
 	contexts map[*hcl.EvalContext]*hcl.EvalContext
 }
 
@@ -58,7 +60,7 @@ func newTerraformSensitivity(declared map[string]terraformVariable, vars map[str
 	if !found {
 		return nil
 	}
-	return &terraformSensitivity{vars: marked, locals: map[string]cty.Value{}, contexts: map[*hcl.EvalContext]*hcl.EvalContext{}}
+	return &terraformSensitivity{vars: marked, locals: map[string]cty.Value{}}
 }
 
 // terraformWithMarksOf returns val with the marks of marked, the same value
@@ -74,10 +76,32 @@ func terraformWithMarksOf(val, marked cty.Value) cty.Value {
 }
 
 // bind prepares ctx, a context with the module's variables and the locals
-// resolved so far.
+// resolved so far. It takes the place of the one bound before: each holds all
+// locals, and a chain of locals needs a new one for every link.
 func (s *terraformSensitivity) bind(ctx *hcl.EvalContext) {
 	if s != nil {
-		s.contexts[ctx] = newTerraformEvalContext(s.vars, s.locals)
+		s.module = ctx
+		s.contexts = map[*hcl.EvalContext]*hcl.EvalContext{ctx: newTerraformEvalContext(s.vars, s.locals)}
+	}
+}
+
+// startBlock drops the contexts of the elements of the previous block.
+func (s *terraformSensitivity) startBlock() {
+	if s != nil && len(s.contexts) > 1 {
+		s.contexts = map[*hcl.EvalContext]*hcl.EvalContext{s.module: s.contexts[s.module]}
+	}
+}
+
+// bindCount prepares the contexts of the instances of a count. Their index is
+// not sensitive.
+func (s *terraformSensitivity) bindCount(ctx *hcl.EvalContext, instances []*hcl.EvalContext) {
+	if s == nil {
+		return
+	}
+	for _, instance := range instances {
+		marked := s.contexts[ctx].NewChild()
+		marked.Variables = instance.Variables
+		s.contexts[instance] = marked
 	}
 }
 
@@ -91,7 +115,7 @@ func (s *terraformSensitivity) bindElements(forEach hcl.Expression, ctx *hcl.Eva
 	collection, marks := s.value(forEach, ctx, collection).Unmark()
 	for it, i := collection.ElementIterator(), 0; it.Next(); i++ {
 		key, value := it.Element()
-		child := s.context(ctx).NewChild()
+		child := s.contexts[ctx].NewChild()
 		child.Variables = map[string]cty.Value{name: cty.ObjectVal(map[string]cty.Value{
 			"key": key.WithMarks(marks), "value": value.WithMarks(marks),
 		})}
@@ -99,25 +123,14 @@ func (s *terraformSensitivity) bindElements(forEach hcl.Expression, ctx *hcl.Eva
 	}
 }
 
-// context returns the context with marked values for ctx. One that was not
-// prepared, such as that of a count instance, adds no sensitive values to its
-// parent.
-func (s *terraformSensitivity) context(ctx *hcl.EvalContext) *hcl.EvalContext {
-	marked, ok := s.contexts[ctx]
-	if !ok {
-		marked = s.context(ctx.Parent()).NewChild()
-		marked.Variables = ctx.Variables
-		s.contexts[ctx] = marked
-	}
-	return marked
-}
-
 // value returns val, the value of expr in ctx, with its sensitive parts marked.
+// In a context that was not prepared, every value that uses a variable is
+// sensitive, as it can't be evaluated without one.
 func (s *terraformSensitivity) value(expr hcl.Expression, ctx *hcl.EvalContext, val cty.Value) cty.Value {
 	if s == nil {
 		return val
 	}
-	marked, diags := expr.Value(s.context(ctx))
+	marked, diags := expr.Value(s.contexts[ctx])
 	if diags.HasErrors() {
 		marked = cty.NilVal
 	}

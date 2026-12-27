@@ -139,6 +139,7 @@ func collectTerraformModuleCalls(files []*hcl.File, dir string, evalCtx *hcl.Eva
 				forEach = attr.AsHCLAttribute()
 			}
 			sourceSize := references.sourceSize(body, body.SrcRange.End.Byte-body.SrcRange.Start.Byte)
+			references.sensitivity.startBlock()
 			instances, err := terraformResourceInstances(count, forEach, evalCtx, references, name, sourceSize)
 			if err != nil {
 				calls = append(calls, terraformModuleCall{name: name, dir: moduleDir, err: err})

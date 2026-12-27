@@ -359,6 +359,7 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 			sourceSize = reference.sourceSize(synBody, synBody.SrcRange.End.Byte-synBody.SrcRange.Start.Byte)
 		}
 		path := "kubernetes_manifest." + block.Labels[1]
+		reference.sensitivity.startBlock()
 		instances, err := terraformResourceInstances(attrContent.Attributes["count"], attrContent.Attributes["for_each"],
 			evalCtx, reference, path, sourceSize)
 		if err != nil {

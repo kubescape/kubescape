@@ -59,6 +59,7 @@ func terraformCountInstances(count *hcl.Attribute, evalCtx *hcl.EvalContext, ref
 			"index": cty.NumberIntVal(i),
 		}))
 	}
+	references.sensitivity.bindCount(evalCtx, instances)
 	return instances, nil
 }
 

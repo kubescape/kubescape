@@ -1004,6 +1004,7 @@ func extractTypedResourceManifests(body hcl.Body, evalCtx *hcl.EvalContext, refe
 		}
 
 		path := block.Labels[0] + "." + block.Labels[1]
+		reference.sensitivity.startBlock()
 		instances, err := terraformResourceInstances(
 			syntaxAttribute(block.Body, "count"), syntaxAttribute(block.Body, "for_each"),
 			evalCtx, reference, path, reference.sourceSize(block.Body, block.Range().End.Byte-block.Range().Start.Byte))

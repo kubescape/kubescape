@@ -8,10 +8,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclparse"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
 )
 
 // terraformSensitiveFields loads the files and returns the sensitive fields of
@@ -186,6 +190,68 @@ variable "config" {
 			assert.Equal(t, "value", terraformAnnotation(workloads["web"], "config"))
 		})
 	}
+}
+
+// The contexts for the second evaluation hold all locals, so keeping one for
+// every link of a chain of locals, or for the elements of every block, would take
+// far more memory than the module.
+func TestTerraformSensitivity_KeepsNoOldContexts(t *testing.T) {
+	var source strings.Builder
+	source.WriteString("locals {\n  l0 = var.hidden\n")
+	for i := 1; i < 50; i++ {
+		fmt.Fprintf(&source, "  l%d = local.l%d\n", i, i-1)
+	}
+	source.WriteString("}\n")
+	for i := range 3 {
+		fmt.Fprintf(&source, `
+resource "kubernetes_pod_v1" "web%d" {
+  for_each = { a = local.l49, b = "open" }
+  metadata {
+    name        = each.key
+    annotations = { config = each.value }
+  }
+  spec {
+    dynamic "container" {
+      for_each = range(20)
+      content { name = "c${container.value}" }
+    }
+  }
+}
+`, i)
+	}
+	file, diags := hclparse.NewParser().ParseHCL([]byte(source.String()), "main.tf")
+	require.False(t, diags.HasErrors())
+
+	vars := map[string]cty.Value{"hidden": cty.StringVal("value")}
+	sensitivity := newTerraformSensitivity(map[string]terraformVariable{"hidden": {ty: cty.String, sensitive: true}}, vars, nil)
+	locals, _ := resolveLocals([]*hcl.File{file}, vars, sensitivity)
+	require.Len(t, locals, 50)
+	assert.Len(t, sensitivity.contexts, 1, "only the last round of locals")
+
+	evalCtx := newTerraformEvalContext(vars, locals)
+	sensitivity.bind(evalCtx)
+	manifests, errs := extractTypedResourceManifests(file.Body, evalCtx, terraformReferenceChecker{sensitivity: sensitivity})
+	require.Empty(t, errs)
+	require.Len(t, manifests, 6)
+	assert.Len(t, sensitivity.contexts, 1+2+2*20, "the module, and the elements of the last resource")
+	for _, manifest := range manifests {
+		want := [][]any{{"metadata", "annotations", "config"}}
+		if manifest.object["metadata"].(map[string]any)["name"] == "b" {
+			want = nil
+		}
+		assert.Equal(t, want, manifest.sensitiveFields)
+	}
+}
+
+// Without marked values for a context, nothing in it may pass as not sensitive.
+func TestTerraformSensitivity_UnknownContext(t *testing.T) {
+	vars := map[string]cty.Value{"hidden": cty.StringVal("value"), "open": cty.StringVal("open")}
+	sensitivity := newTerraformSensitivity(map[string]terraformVariable{"hidden": {ty: cty.String, sensitive: true}}, vars, nil)
+	sensitivity.bind(newTerraformEvalContext(vars, nil))
+	expr, diags := hclsyntax.ParseExpression([]byte("var.open"), "main.tf", hcl.InitialPos)
+	require.False(t, diags.HasErrors())
+
+	assert.True(t, sensitivity.value(expr, newTerraformEvalContext(vars, nil), cty.StringVal("open")).IsMarked())
 }
 
 // Values keep their classification when they get into a resource through a
