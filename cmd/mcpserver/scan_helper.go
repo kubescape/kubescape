@@ -1,7 +1,6 @@
 package mcpserver
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -19,7 +18,6 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/policyhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
-	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
@@ -239,12 +237,8 @@ func (ksServer *KubescapeMcpserver) loadExceptionsFile(path string) (getter.IExc
 	if err != nil {
 		return nil, fmt.Errorf("failed to read exceptions file %q: %w", path, err)
 	}
-	text, err := textencoding.DecodeUTF16(data)
+	parsed, err := getter.ParseExceptions(data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode exceptions file %q: %w", path, err)
-	}
-	var parsed []armotypes.PostureExceptionPolicy
-	if err := json.Unmarshal(bytes.TrimPrefix(text, []byte("\xef\xbb\xbf")), &parsed); err != nil {
 		return nil, fmt.Errorf("failed to parse exceptions file %q: %w", path, err)
 	}
 	return &staticExceptionsGetter{exceptions: parsed}, nil

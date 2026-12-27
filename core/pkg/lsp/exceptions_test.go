@@ -163,8 +163,8 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 		}, policies[0].Resources[0].Attributes)
 	})
 
-	t.Run("preserves existing entries with unknown fields, BOM, and indentation", func(t *testing.T) {
-		existing := "\ufeff[\n    {\n        \"name\": \"custom-existing\",\n        \"policyType\": \"postureExceptionPolicy\",\n        \"customVendorField\": \"keep-me\",\n        \"actions\": [\n            \"disable\"\n        ],\n        \"resources\": [\n            {\n                \"designatorType\": \"Attributes\",\n                \"attributes\": {\n                    \"kind\": \"Deployment\",\n                    \"name\": \"other\",\n                    \"namespace\": \"prod\"\n                }\n            }\n        ],\n        \"posturePolicies\": [\n            {\n                \"frameworkName\": \"NSA\"\n            }\n        ]\n    }\n]\n"
+	t.Run("preserves existing entries with extra fields, BOM, and indentation", func(t *testing.T) {
+		existing := "\ufeff[\n    {\n        \"name\": \"custom-existing\",\n        \"policyType\": \"postureExceptionPolicy\",\n        \"reason\": \"keep-me\",\n        \"actions\": [\n            \"disable\"\n        ],\n        \"resources\": [\n            {\n                \"designatorType\": \"Attributes\",\n                \"attributes\": {\n                    \"kind\": \"Deployment\",\n                    \"name\": \"other\",\n                    \"namespace\": \"prod\"\n                }\n            }\n        ],\n        \"posturePolicies\": [\n            {\n                \"frameworkName\": \"NSA\"\n            }\n        ]\n    }\n]\n"
 		f := fileFinding{
 			ControlID:         "C-0017",
 			ResourceKind:      "Pod",
@@ -174,7 +174,7 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 		got, added, err := appendExceptionEntry([]byte(existing), f)
 		require.NoError(t, err)
 		require.True(t, added)
-		assert.Contains(t, got, `"customVendorField": "keep-me"`, "existing extra fields must be preserved losslessly")
+		assert.Contains(t, got, `"reason": "keep-me"`, "existing extra fields must be preserved losslessly")
 		assert.Contains(t, got, `"frameworkName": "NSA"`)
 		assert.Contains(t, got, "\n    {", "4-space indentation from existing file should be preserved")
 
@@ -1419,14 +1419,14 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
 		exceptionsPath := filepath.Join(dir, "exceptions.json")
 
-		// Closed UTF-16LE file with encoding BOM followed by a literal U+FEFF and "[{}]".
-		editorText := "\ufeff[{}]"
+		// Closed UTF-16LE file with encoding BOM followed by a literal U+FEFF and one entry.
+		editorText := "\ufeff[{\"resources\":[{}]}]"
 		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM(editorText), 0o600))
 
 		// Verify closed snapshot preserves literal U+FEFF column 4 and BOM+literal size accounting.
 		closedSnap, snapErr := loadExceptionsSnapshot(exceptionsPath, func(string) (document, bool) { return document{}, false }, true, true)
 		require.NoError(t, snapErr)
-		assert.Equal(t, uint32(4), closedSnap.doc.insertRange.Start.Character, "insertion must land after literal U+FEFF + '[{}]' at column 4, not column 3 before '}'")
+		assert.Equal(t, uint32(20), closedSnap.doc.insertRange.Start.Character, "insertion must land after literal U+FEFF + the entry at column 20")
 		closedInsert, closedAdded, insErr := closedSnap.doc.buildInsertion(finding)
 		require.NoError(t, insErr)
 		require.True(t, closedAdded)
@@ -1487,10 +1487,10 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		edits := actions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)[0].(map[string]any)["edits"].([]any)
 		require.Len(t, edits, 1)
 		startChar := edits[0].(map[string]any)["range"].(map[string]any)["start"].(map[string]any)["character"].(float64)
-		assert.Equal(t, float64(4), startChar, "insertion must land after literal U+FEFF + '[{}]' at column 4, not column 3 before '}'")
+		assert.Equal(t, float64(20), startChar, "insertion must land after literal U+FEFF + the entry at column 20")
 
 		patched := applyTestEdits(editorText, edits)
-		assert.True(t, strings.HasPrefix(patched, "\ufeff[{},"), "literal U+FEFF and existing '{}' must remain intact")
+		assert.True(t, strings.HasPrefix(patched, "\ufeff[{\"resources\":[{}]},"), "literal U+FEFF and existing '{}' must remain intact")
 
 		var policies []armotypes.PostureExceptionPolicy
 		require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(patched, "\ufeff")), &policies))
@@ -1517,7 +1517,7 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		exceptionsPath := filepath.Join(dir, "exceptions.json")
 
 		// 3-byte UTF-8 rune '界' takes 3 bytes in UTF-8 vs 2 bytes in UTF-16.
-		cjkBuf := fmt.Sprintf(`[{"name":"cjk","policyType":"postureExceptionPolicy","actions":["disable"],"resources":[],"posturePolicies":[],"reason":"%s"}]`, strings.Repeat("界", 600))
+		cjkBuf := fmt.Sprintf(`[{"name":"cjk","policyType":"postureExceptionPolicy","actions":["disable"],"resources":[{}],"posturePolicies":[],"reason":"%s"}]`, strings.Repeat("界", 600))
 		updatedCJK, added, err := appendExceptionEntry([]byte(cjkBuf), finding)
 		require.NoError(t, err)
 		require.True(t, added)
@@ -1635,8 +1635,8 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		exceptionsPath := filepath.Join(dir, "exceptions.json")
 
 		// Compact array followed by mostly CRLF lines and 5 lone LF lines in trailing JSON whitespace.
-		mixedText := "[{}]\r\n\r\n\r\n\n\n\n\n\n"
-		uniformCRLFText := "[{}]\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
+		mixedText := "[{\"resources\":[{}]}]\r\n\r\n\r\n\n\n\n\n\n"
+		uniformCRLFText := "[{\"resources\":[{}]}]\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
 
 		updatedMixed, added, err := appendExceptionEntry([]byte(mixedText), finding)
 		require.NoError(t, err)
