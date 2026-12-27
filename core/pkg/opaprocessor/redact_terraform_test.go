@@ -53,7 +53,7 @@ resource "kubernetes_deployment_v1" "web" {
           resources { limits = { memory = var.memory } }
           security_context { privileged = var.enabled }
           env {
-            name  = "PLAIN"
+            name  = var.config
             value = "value-of-the-env"
           }
         }
@@ -123,7 +123,7 @@ func TestRedactTerraformValues(t *testing.T) {
 		"ports":           []any{map[string]any{"containerPort": nil}},
 		"resources":       map[string]any{"limits": map[string]any{"memory": nil}},
 		"securityContext": map[string]any{"privileged": nil},
-		"env":             []any{map[string]any{"name": "PLAIN", "value": redactedValue}},
+		"env":             []any{map[string]any{"name": "value-of-the-config", "value": redactedValue}},
 	}, terraformDeploymentContainer(t, res))
 
 	// Printers read the containers as Kubernetes types.

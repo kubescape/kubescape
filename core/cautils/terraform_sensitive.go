@@ -1,11 +1,15 @@
 package cautils
 
 import (
+	"errors"
 	"maps"
 	"slices"
 
 	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/ext/customdecode"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/function"
 )
 
 type terraformMark string
@@ -80,8 +84,10 @@ func terraformWithMarksOf(val, marked cty.Value) cty.Value {
 // locals, and a chain of locals needs a new one for every link.
 func (s *terraformSensitivity) bind(ctx *hcl.EvalContext) {
 	if s != nil {
+		marked := newTerraformEvalContext(s.vars, s.locals)
+		marked.Functions = terraformMarkedFunctions
 		s.module = ctx
-		s.contexts = map[*hcl.EvalContext]*hcl.EvalContext{ctx: newTerraformEvalContext(s.vars, s.locals)}
+		s.contexts = map[*hcl.EvalContext]*hcl.EvalContext{ctx: marked}
 	}
 }
 
@@ -142,6 +148,100 @@ func (s *terraformSensitivity) setLocal(name string, expr hcl.Expression, ctx *h
 	if s != nil {
 		s.locals[name] = s.value(expr, ctx, val)
 	}
+}
+
+// terraformMarkedFunctions are the functions for contexts with marked values. The
+// results of try and can tell whether an expression fails, which can depend on
+// the content of a sensitive value, but HCL's versions don't mark them for it.
+var terraformMarkedFunctions = func() map[string]function.Function {
+	functions := maps.Clone(terraformFunctions)
+	functions["try"] = function.New(&function.Spec{
+		VarParam: &function.Parameter{Name: "expressions", Type: customdecode.ExpressionClosureType},
+		Type:     function.StaticReturnType(cty.DynamicPseudoType),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			var marks []cty.ValueMarks
+			for _, arg := range args {
+				closure := customdecode.ExpressionClosureFromVal(arg)
+				marks = append(marks, terraformClosureMarks(closure))
+				if val, diags := closure.Value(); !diags.HasErrors() {
+					return val.WithMarks(marks...), nil
+				}
+			}
+			return cty.NilVal, errors.New("no expression succeeded")
+		},
+	})
+	functions["can"] = function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "expression", Type: customdecode.ExpressionClosureType}},
+		Type:   function.StaticReturnType(cty.Bool),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			closure := customdecode.ExpressionClosureFromVal(args[0])
+			_, diags := closure.Value()
+			return cty.BoolVal(!diags.HasErrors()).WithMarks(terraformClosureMarks(closure)), nil
+		},
+	})
+	return functions
+}()
+
+// terraformClosureMarks returns the mark of a sensitive value if the expression
+// uses one, other than in a call of nonsensitive.
+func terraformClosureMarks(closure *customdecode.ExpressionClosure) cty.ValueMarks {
+	walker := terraformMarkWalker{ctx: closure.EvalContext}
+	if node, ok := closure.Expression.(hclsyntax.Node); ok {
+		_ = hclsyntax.Walk(node, &walker)
+		if !walker.found {
+			return nil
+		}
+	}
+	return cty.NewValueMarks(terraformSensitive)
+}
+
+type terraformMarkWalker struct {
+	ctx          *hcl.EvalContext
+	nonsensitive int // how many calls of nonsensitive the current node is in
+	found        bool
+}
+
+func (w *terraformMarkWalker) Enter(node hclsyntax.Node) hcl.Diagnostics {
+	switch n := node.(type) {
+	case *hclsyntax.FunctionCallExpr:
+		if n.Name == "nonsensitive" {
+			w.nonsensitive++
+		}
+	case *hclsyntax.ScopeTraversalExpr:
+		w.found = w.found || w.nonsensitive == 0 && terraformRefersToMarked(n.Traversal, w.ctx)
+	}
+	return nil
+}
+
+func (w *terraformMarkWalker) Exit(node hclsyntax.Node) hcl.Diagnostics {
+	if n, ok := node.(*hclsyntax.FunctionCallExpr); ok && n.Name == "nonsensitive" {
+		w.nonsensitive--
+	}
+	return nil
+}
+
+// terraformRefersToMarked reports whether traversal leads to or through a
+// marked value. If it leads nowhere without passing one, that says nothing
+// about a sensitive value.
+func terraformRefersToMarked(traversal hcl.Traversal, ctx *hcl.EvalContext) bool {
+	for ctx != nil && ctx.Variables[traversal.RootName()] == cty.NilVal {
+		ctx = ctx.Parent()
+	}
+	if ctx == nil {
+		return false
+	}
+	val := ctx.Variables[traversal.RootName()]
+	for _, step := range traversal[1:] {
+		if val.IsMarked() {
+			return true
+		}
+		next, diags := step.TraversalStep(val)
+		if diags.HasErrors() {
+			return false
+		}
+		val = next
+	}
+	return val.ContainsMarked()
 }
 
 // terraformSensitiveValue stands for a sensitive value in a manifest that is

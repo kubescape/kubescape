@@ -2,6 +2,7 @@ package cautils
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
@@ -68,11 +69,18 @@ func (loc SourceLocation) SensitiveFields() [][]any {
 	return loc.sensitiveFields
 }
 
+// WithSensitiveFieldsOf returns loc with the sensitive fields of other as well,
+// for a resource that was found twice.
+func (loc SourceLocation) WithSensitiveFieldsOf(other SourceLocation) SourceLocation {
+	loc.sensitiveFields = slices.Concat(loc.sensitiveFields, other.sensitiveFields)
+	return loc
+}
+
 // Positions returns the position of the block and of every field written in it,
-// and the sensitive fields, as a value for json.Marshal. Locations with the same
-// positions resolve every rule path to the same place.
+// as a value for json.Marshal. Locations with the same positions resolve every
+// rule path to the same place.
 func (loc SourceLocation) Positions() any {
-	return []any{loc.Line, loc.Column, loc.tree.positions(), loc.sensitiveFields}
+	return []any{loc.Line, loc.Column, loc.tree.positions()}
 }
 
 func (s *terraformSourceNode) positions() any {

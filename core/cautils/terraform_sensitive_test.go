@@ -3,8 +3,10 @@ package cautils
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -92,6 +94,10 @@ locals {
 		{"coalesce", `{ a = coalesce("", var.hidden), b = coalesce("", var.open) }`, "value", "metadata.annotations.a"},
 		{"coalesce skips it", `{ a = coalesce(var.open, var.hidden), b = "b" }`, "open", ""},
 		{"try", `{ a = try(var.object.missing, var.hidden), b = "b" }`, "value", "metadata.annotations.a"},
+		{"fallback of try", `{ a = try(regex("^x", var.hidden), "none"), b = try(regex("^x", var.open), "none") }`, "none", "metadata.annotations.a"},
+		{"try of a nonsensitive value", `{ a = try(regex("^x", nonsensitive(var.hidden)), "none"), b = "b" }`, "none", ""},
+		{"can that succeeds", `{ a = tostring(can(regex("^v", var.hidden))), b = tostring(can(regex("^o", var.open))) }`, "true", "metadata.annotations.a"},
+		{"can that fails", `{ a = tostring(can(regex("^x", var.hidden))), b = tostring(can(regex("^x", var.open))) }`, "false", "metadata.annotations.a"},
 		{"merge", `merge({ a = var.hidden }, { b = var.open })`, "value", "metadata.annotations.a"},
 		{"for", `{ for k, v in { a = var.hidden, b = var.open } : k => "${v}!" }`, "value!", "metadata.annotations.a"},
 		{"nonsensitive", `{ a = nonsensitive(var.hidden), b = "b" }`, "value", ""},
@@ -240,6 +246,76 @@ resource "kubernetes_pod_v1" "web%d" {
 			want = nil
 		}
 		assert.Equal(t, want, manifest.sensitiveFields)
+	}
+}
+
+// A function that loses the mark of its argument lets a value, or something about
+// it, into the report. Every function needs a case here.
+func TestTerraformSensitivity_EveryFunctionKeepsMarks(t *testing.T) {
+	calls := map[string]string{
+		"abs": `abs(var.number)`, "alltrue": `alltrue([var.flag])`, "anytrue": `anytrue([var.flag])`,
+		"base64decode": `base64decode(var.encoded)`, "base64encode": `base64encode(var.text)`,
+		"base64sha256": `base64sha256(var.text)`, "base64sha512": `base64sha512(var.text)`,
+		"can": `can(tonumber(var.text))`, "ceil": `ceil(var.number)`, "chomp": `chomp(var.text)`,
+		"chunklist": `chunklist(var.list, 1)`, "coalesce": `coalesce("", var.text)`,
+		"coalescelist": `coalescelist([], var.list)`, "compact": `compact(var.list)`,
+		"concat": `concat(["x"], var.list)`, "contains": `contains(var.list, "a")`,
+		"csvdecode": `csvdecode(var.csv)`, "distinct": `distinct(var.list)`, "element": `element(var.list, 0)`,
+		"endswith": `endswith(var.text, "c")`, "flatten": `flatten([var.list])`, "floor": `floor(var.number)`,
+		"format": `format("%s", var.text)`, "formatlist": `formatlist("%s", var.list)`,
+		"indent": `indent(2, var.text)`, "index": `index(var.list, "a")`, "join": `join(",", var.list)`,
+		"jsondecode": `jsondecode(var.json)`, "jsonencode": `jsonencode(var.list)`, "keys": `keys(var.map)`,
+		"length": `length(var.list)`, "log": `log(var.number, 10)`, "lookup": `lookup(var.map, "k", "x")`,
+		"lower": `lower(var.text)`, "max": `max(var.number, 1)`, "md5": `md5(var.text)`,
+		"merge": `merge({}, var.map)`, "min": `min(var.number, 9)`, "nonsensitive": `nonsensitive(var.text)`,
+		"one": `one([var.text])`, "parseint": `parseint("1${var.number}", 10)`, "pow": `pow(var.number, 2)`,
+		"range": `range(var.number)`, "regex": `regex("b", var.text)`, "regexall": `regexall("b", var.text)`,
+		"replace": `replace(var.text, "b", "x")`, "reverse": `reverse(var.list)`,
+		"setintersection": `setintersection(toset(var.list), toset(["a"]))`,
+		"setsubtract":     `setsubtract(toset(var.list), toset(["a"]))`,
+		"setunion":        `setunion(toset(var.list), toset(["a"]))`,
+		"sha1":            `sha1(var.text)`, "sha256": `sha256(var.text)`, "sha512": `sha512(var.text)`,
+		"signum": `signum(var.number)`, "slice": `slice(var.list, 0, 1)`, "sort": `sort(var.list)`,
+		"split": `split(",", var.text)`, "startswith": `startswith(var.text, "a")`,
+		"strcontains": `strcontains(var.text, "b")`, "strrev": `strrev(var.text)`,
+		"substr": `substr(var.text, 0, 1)`, "sum": `sum([var.number, 1])`, "title": `title(var.text)`,
+		"tobool": `tobool(var.flag)`, "tolist": `tolist(var.list)`, "tomap": `tomap(var.map)`,
+		"tonumber": `tonumber(var.number)`, "toset": `toset(var.list)`, "tostring": `tostring(var.number)`,
+		"trim": `trim(var.text, "a")`, "trimprefix": `trimprefix(var.text, "a")`,
+		"trimspace": `trimspace(var.text)`, "trimsuffix": `trimsuffix(var.text, "c")`,
+		"try": `try(tonumber(var.text), 0)`, "upper": `upper(var.text)`, "values": `values(var.map)`,
+		"yamldecode": `yamldecode(var.yaml)`, "yamlencode": `yamlencode(var.list)`,
+		"zipmap": `zipmap(["a", "b"], var.list)`,
+	}
+	vars := map[string]cty.Value{
+		"text": cty.StringVal("abc"), "number": cty.NumberIntVal(5), "flag": cty.True,
+		"list":    cty.ListVal([]cty.Value{cty.StringVal("b"), cty.StringVal("a")}),
+		"map":     cty.MapVal(map[string]cty.Value{"k": cty.StringVal("v")}),
+		"encoded": cty.StringVal("YWJj"), "json": cty.StringVal(`{"a": 1}`), "yaml": cty.StringVal("a: 1"),
+		"csv": cty.StringVal("a,b\n1,2"),
+	}
+	declared := map[string]terraformVariable{}
+	for name, val := range vars {
+		declared[name] = terraformVariable{ty: val.Type(), sensitive: true}
+	}
+	evalCtx := newTerraformEvalContext(vars, nil)
+	sensitivity := newTerraformSensitivity(declared, vars, nil)
+	sensitivity.bind(evalCtx)
+
+	for _, name := range slices.Sorted(maps.Keys(terraformFunctions)) {
+		t.Run(name, func(t *testing.T) {
+			require.Contains(t, calls, name, "add a call of the function with a sensitive argument")
+			expr, diags := hclsyntax.ParseExpression([]byte(calls[name]), "main.tf", hcl.InitialPos)
+			require.False(t, diags.HasErrors())
+			val, diags := expr.Value(evalCtx)
+			require.False(t, diags.HasErrors(), diags)
+
+			marked, diags := expr.Value(sensitivity.contexts[evalCtx])
+			require.False(t, diags.HasErrors(), diags)
+			unmarked, _ := marked.UnmarkDeep()
+			assert.True(t, unmarked.RawEquals(val), "%#v and %#v", unmarked, val)
+			assert.Equal(t, name != "nonsensitive", marked.ContainsMarked())
+		})
 	}
 }
 

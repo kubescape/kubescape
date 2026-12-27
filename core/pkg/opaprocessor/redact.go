@@ -2584,8 +2584,8 @@ func redactAnnotations(workload workloadinterface.IWorkload) {
 // resources, such as exceptions, scores and the image scan, and before the
 // results are written or anonymized.
 //
-// The names of resources and containers are kept: results and the anonymizer
-// refer to them by name.
+// The names of resources, containers and environment variables are kept: results
+// and the anonymizer refer to them by name.
 func RedactTerraformValues(session *cautils.OPASessionObj) {
 	if session == nil || len(session.TerraformSourceLocations) == 0 {
 		return
@@ -2623,7 +2623,7 @@ func redactTerraformResource(res workloadinterface.IMetadata, locations map[stri
 }
 
 // isNameField reports whether field is part of what identifies a resource, or
-// is the name of a container.
+// is the name of a container or of an environment variable.
 func isNameField(field []any) bool {
 	switch n := len(field); {
 	case n == 1:
@@ -2631,7 +2631,7 @@ func isNameField(field []any) bool {
 	case n == 2:
 		return field[0] == "metadata" && (field[1] == "name" || field[1] == "namespace")
 	case field[n-1] == "name":
-		return field[n-3] == "containers" || field[n-3] == "initContainers" || field[n-3] == "ephemeralContainers"
+		return slices.Contains([]any{"containers", "initContainers", "ephemeralContainers", "env"}, field[n-3])
 	}
 	return false
 }
