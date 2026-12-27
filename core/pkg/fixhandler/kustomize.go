@@ -2189,7 +2189,8 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 			}
 		}
 
-		patchBytes, err := yaml.Marshal(ops)
+		cleanObj := stripServerManagedFields(rg.baseObj)
+		patchBytes, err := yaml.Marshal(guardedPatch(cleanObj, ops))
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to marshal patch for %s/%s: %w", rg.key.Kind, rg.key.Name, err)
 		}
@@ -2233,7 +2234,6 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 		}
 		registeredTargets = append(registeredTargets, currentRegistered)
 
-		cleanObj := stripServerManagedFields(rg.baseObj)
 		baseDocBytes, err := yaml.Marshal(cleanObj)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to marshal base document for %s/%s: %w", rg.key.Kind, rg.key.Name, err)

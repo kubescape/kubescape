@@ -60,7 +60,8 @@ func stripServerManagedFields(obj map[string]any) map[string]any {
 		delete(metadataCopy, field)
 	}
 
-	if annotations, ok := metadataCopy["annotations"].(map[string]any); ok {
+	annotations, _ := metadataCopy["annotations"].(map[string]any)
+	if _, applied := annotations[lastAppliedConfigAnnotation]; applied {
 		annotationsCopy := make(map[string]any, len(annotations))
 		for k, v := range annotations {
 			annotationsCopy[k] = v

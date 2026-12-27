@@ -3473,6 +3473,7 @@ func TestReview4034_SliceIndexingCreatesList(t *testing.T) {
 	var ops []kustomizePatchOp
 	err = yaml.Unmarshal(patchContent, &ops)
 	require.NoError(t, err)
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 	assert.Equal(t, "add", ops[0].Op)
 	assert.Equal(t, "/spec/externalIPs", ops[0].Path)
@@ -3758,6 +3759,7 @@ func TestReview4034_NumericZeroAndOnePreservedAsIntegers(t *testing.T) {
 
 	var ops []kustomizePatchOp
 	require.NoError(t, yaml.Unmarshal(patchContent, &ops))
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 
 	assert.Equal(t, "/spec/minAvailable", ops[0].Path)
@@ -4104,6 +4106,7 @@ func TestReview4034_OctalLeadingZeroNumericParsing(t *testing.T) {
 
 	var ops []kustomizePatchOp
 	require.NoError(t, yaml.Unmarshal(patchContent, &ops))
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 
 	assert.Equal(t, "/spec/template/spec/volumes/0/configMap/defaultMode", ops[0].Path)
