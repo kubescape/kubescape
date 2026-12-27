@@ -334,8 +334,8 @@ func findingRanksBefore(a, b ScoredFinding) bool {
 
 // dedupe drops repeated findings (same CVE, package, version, type, PURL and
 // container), which grype reports when one package matches through several
-// sources. A
-// repeat that is loaded or fixable wins, so the strongest evidence is kept.
+// sources. A repeat that is loaded, fixable or more severe wins, so the
+// strongest evidence is kept.
 func dedupe(in []Finding) []Finding {
 	type key struct{ id, pkg, version, pkgType, purl, container string }
 	index := make(map[key]int, len(in))
@@ -354,6 +354,9 @@ func dedupe(in []Finding) []Finding {
 		}
 		if f.Fixable && !out[i].Fixable {
 			out[i].Fixable, out[i].FixedIn = true, f.FixedIn
+		}
+		if vulnexposure.ParseSeverity(f.Severity) > vulnexposure.ParseSeverity(out[i].Severity) {
+			out[i].Severity = f.Severity
 		}
 	}
 	return out
