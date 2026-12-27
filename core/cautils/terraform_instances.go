@@ -90,6 +90,7 @@ func terraformForEachInstances(forEach *hcl.Attribute, evalCtx *hcl.EvalContext,
 			"value": element,
 		}))
 	}
+	references.sensitivity.bindElements(forEach.Expr, evalCtx, value, "each", instances)
 	return instances, nil
 }
 

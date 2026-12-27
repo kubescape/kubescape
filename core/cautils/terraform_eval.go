@@ -33,10 +33,10 @@ import (
 // unboundedTerraformFunctions are the functions available to Terraform expressions
 // before size limits are applied; see terraformFunctions.
 //
-// sensitive is left out on purpose: the evaluator does not keep track of which
-// values are sensitive, so one in a field that reports don't mask, such as an
-// annotation, would be written to them in plain text. A resource that uses it
-// is reported as skipped.
+// sensitive is left out on purpose: only the values of sensitive variables are
+// kept track of (see terraformSensitivity), so any other one in a field that
+// reports don't mask, such as an annotation, would be written to them in plain
+// text. A resource that uses it is reported as skipped.
 var unboundedTerraformFunctions = map[string]function.Function{
 	"abs":             stdlib.AbsoluteFunc,
 	"alltrue":         allTrueFunc,
@@ -150,6 +150,7 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 	}
 	var selectedVal cty.Value
 	var selectedIdx = -1
+	var marks []cty.ValueMarks
 	// Like Terraform, the result type unifies every argument's type, including
 	// the typed nulls and empty strings skipped before and after the selected value.
 	var types []cty.Type
@@ -159,8 +160,10 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 		if moreDiags.HasErrors() {
 			return cty.NilVal, moreDiags
 		}
+		v, argMarks := v.UnmarkDeep()
+		marks = append(marks, argMarks)
 		if !v.IsKnown() {
-			return v, nil
+			return v.WithMarks(marks...), nil
 		}
 		if ty := terraformCoalesceArgumentType(v); ty != cty.NilType {
 			types = append(types, ty)
@@ -203,7 +206,7 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 			if terraformValueSize(converted, maxTerraformFunctionSize) > maxTerraformFunctionSize {
 				return cty.NilVal, fmt.Errorf("coalesce: argument exceeds the size limit of %d bytes", maxTerraformFunctionSize)
 			}
-			return converted, nil
+			return converted.WithMarks(marks...), nil
 		}
 	}
 
@@ -211,7 +214,7 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 		return cty.NilVal, fmt.Errorf("coalesce: argument exceeds the size limit of %d bytes", maxTerraformFunctionSize)
 	}
 
-	return selectedVal, nil
+	return selectedVal.WithMarks(marks...), nil
 }
 
 // terraformCoalesceArgumentType returns the type an argument contributes to
@@ -352,6 +355,8 @@ type terraformVariable struct {
 	// value with the default, and rejects it when there is none
 	// (PrepareFinalInputVariableValue).
 	nonNullable bool
+	// sensitive is set by sensitive = true.
+	sensitive bool
 	// defaultVal is the converted default, cty.NilVal without one.
 	defaultVal cty.Value
 }
@@ -389,6 +394,7 @@ func (v terraformVariable) convert(val cty.Value) (cty.Value, error) {
 }
 
 func terraformValueSize(val cty.Value, budget int) int {
+	val, _ = val.Unmark()
 	if val.IsNull() || !val.IsKnown() {
 		return 1
 	}
@@ -519,7 +525,7 @@ func applyTerraformVarFiles(parser *hclparse.Parser, dir, workspaceDir string, d
 	return outsideFiles, errs
 }
 
-func resolveLocals(files []*hcl.File, vars map[string]cty.Value) (map[string]cty.Value, map[string]hcl.Expression) {
+func resolveLocals(files []*hcl.File, vars map[string]cty.Value, sensitivity *terraformSensitivity) (map[string]cty.Value, map[string]hcl.Expression) {
 	pending := map[string]hcl.Expression{}
 	schema := &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{{Type: "locals"}}}
 	for _, file := range files {
@@ -548,6 +554,7 @@ func resolveLocals(files []*hcl.File, vars map[string]cty.Value) (map[string]cty
 		// Evaluate in a stable order so the locals kept under the budget are deterministic.
 		sort.Strings(ready)
 		evalCtx := newTerraformEvalContext(vars, resolved)
+		sensitivity.bind(evalCtx)
 		for _, name := range ready {
 			if budget <= 0 {
 				logger.L().Warning("Skipping remaining Terraform locals: total size limit reached",
@@ -571,6 +578,7 @@ func resolveLocals(files []*hcl.File, vars map[string]cty.Value) (map[string]cty
 				continue
 			}
 			resolved[name] = val
+			sensitivity.setLocal(name, expr, evalCtx, val)
 		}
 	}
 	return resolved, localExpressions

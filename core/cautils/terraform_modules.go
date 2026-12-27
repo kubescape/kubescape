@@ -51,6 +51,9 @@ var terraformModuleMetaArguments = map[string]bool{
 type terraformModuleInputs struct {
 	values     map[string]cty.Value
 	unresolved map[string]bool
+	// sensitive holds the values with sensitive parts once more, with those
+	// parts marked.
+	sensitive map[string]cty.Value
 }
 
 // terraformModuleCall is one instance of a module block with a local source.
@@ -142,7 +145,7 @@ func collectTerraformModuleCalls(files []*hcl.File, dir string, evalCtx *hcl.Eva
 				continue
 			}
 			for _, instanceCtx := range instances {
-				inputs := terraformModuleInputs{values: map[string]cty.Value{}, unresolved: map[string]bool{}}
+				inputs := terraformModuleInputs{values: map[string]cty.Value{}, unresolved: map[string]bool{}, sensitive: map[string]cty.Value{}}
 				for argName, attr := range body.Attributes {
 					if terraformModuleMetaArguments[argName] {
 						continue
@@ -157,6 +160,9 @@ func collectTerraformModuleCalls(files []*hcl.File, dir string, evalCtx *hcl.Eva
 						continue
 					}
 					inputs.values[argName] = val
+					if marked := references.sensitivity.value(attr.Expr, instanceCtx, val); marked.ContainsMarked() {
+						inputs.sensitive[argName] = marked
+					}
 				}
 				calls = append(calls, terraformModuleCall{name: name, dir: moduleDir, inputs: inputs})
 			}

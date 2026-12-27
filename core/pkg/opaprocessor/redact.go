@@ -2,10 +2,15 @@ package opaprocessor
 
 import (
 	"encoding/json"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -2571,6 +2576,87 @@ func redactAnnotations(workload workloadinterface.IWorkload) {
 			}
 		}
 	}
+}
+
+// RedactTerraformValues masks the fields of the scanned resources whose value
+// comes from a Terraform variable declared sensitive = true, also in the copies
+// that rules attach to a finding. It must run after everything that reads the
+// resources, such as exceptions, scores and the image scan, and before the
+// results are written or anonymized.
+//
+// The names of resources and containers are kept: results and the anonymizer
+// refer to them by name.
+func RedactTerraformValues(session *cautils.OPASessionObj) {
+	if session == nil || len(session.TerraformSourceLocations) == 0 {
+		return
+	}
+	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+		redactTerraformResource(res, session.TerraformSourceLocations)
+		return true
+	})
+}
+
+func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation) {
+	if res == nil {
+		return
+	}
+	object := res.GetObject()
+	if objectsenvelopes.IsTypeRegoResponseVector(object) {
+		_ = cautils.ForEachRelatedObject(object, func(_ string, related map[string]any) error {
+			redactTerraformResource(objectsenvelopes.NewObject(related), locations)
+			return nil
+		})
+		return
+	}
+	fields := locations[res.GetID()].SensitiveFields()
+	if len(fields) == 0 {
+		return
+	}
+	// The containers are Kubernetes types here, see removePodData.
+	normalized := pathparse.NormalizeForPathExtraction(object)
+	for _, field := range fields {
+		if !isNameField(field) {
+			redactField(normalized, field, slices.Contains(field, "resources"))
+		}
+	}
+	maps.Copy(object, normalized)
+}
+
+// isNameField reports whether field is part of what identifies a resource, or
+// is the name of a container.
+func isNameField(field []any) bool {
+	switch n := len(field); {
+	case n == 1:
+		return field[0] == "apiVersion" || field[0] == "kind"
+	case n == 2:
+		return field[0] == "metadata" && (field[1] == "name" || field[1] == "namespace")
+	case field[n-1] == "name":
+		return field[n-3] == "containers" || field[n-3] == "initContainers" || field[n-3] == "ephemeralContainers"
+	}
+	return false
+}
+
+// redactField masks the field at path in value. Only text can hold the mask. A
+// number, a boolean or a resource quantity becomes null, as printers can't
+// decode containers with a value of the wrong type.
+func redactField(value any, path []any, quantity bool) any {
+	if len(path) == 0 {
+		if _, ok := value.(string); ok && !quantity {
+			return redactedValue
+		}
+		return nil
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		if key, ok := path[0].(string); ok && v[key] != nil {
+			v[key] = redactField(v[key], path[1:], quantity)
+		}
+	case []any:
+		if i, ok := path[0].(int); ok && i < len(v) {
+			v[i] = redactField(v[i], path[1:], quantity)
+		}
+	}
+	return value
 }
 
 // redactVolumes masks the inline credentials a pod volume can carry: the

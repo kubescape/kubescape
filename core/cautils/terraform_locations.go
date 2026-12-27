@@ -16,6 +16,8 @@ type SourceLocation struct {
 	Line   int
 	Column int
 	tree   *terraformSourceNode
+	// sensitiveFields are the paths returned by SensitiveFields.
+	sensitiveFields [][]any
 }
 
 // terraformSourceNode holds the resource header and the explicitly written
@@ -59,11 +61,18 @@ func (loc SourceLocation) Field(path string) (SourceLocation, bool) {
 	return s.SourceLocation, true
 }
 
+// SensitiveFields returns the paths of the fields whose value comes from a
+// variable declared sensitive = true. A path consists of the keys of maps
+// (string) and the indexes of lists (int).
+func (loc SourceLocation) SensitiveFields() [][]any {
+	return loc.sensitiveFields
+}
+
 // Positions returns the position of the block and of every field written in it,
-// as a value for json.Marshal. Locations with the same positions resolve every
-// rule path to the same place.
+// and the sensitive fields, as a value for json.Marshal. Locations with the same
+// positions resolve every rule path to the same place.
 func (loc SourceLocation) Positions() any {
-	return []any{loc.Line, loc.Column, loc.tree.positions()}
+	return []any{loc.Line, loc.Column, loc.tree.positions(), loc.sensitiveFields}
 }
 
 func (s *terraformSourceNode) positions() any {
@@ -145,6 +154,8 @@ type terraformManifest struct {
 	// are set by decodeTerraformManifests.
 	workloads []workloadinterface.IMetadata
 	source    *terraformSourceNode
+	// sensitiveFields are the paths in object whose value is sensitive.
+	sensitiveFields [][]any
 	// incomplete is set when an attribute, count or for_each of the resource
 	// could not be resolved, so object is missing what Terraform would set.
 	// Such an object is not scanned: a missing field could hide a
