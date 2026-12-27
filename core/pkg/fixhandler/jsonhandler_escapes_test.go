@@ -2,6 +2,7 @@ package fixhandler
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -12,7 +13,8 @@ import (
 // JSON allows escapes that the YAML editor cannot read. MCP and LSP fix through
 // ApplyFixesInPlace, which has to fix such a manifest as kubescape fix does.
 func TestApplyFixesInPlaceFixesAJSONManifestWithJSONOnlyEscapes(t *testing.T) {
-	for name, escaped := range map[string]string{"solidus": `a\/b`, "surrogate pair": `\ud83d\ude00`} {
+	for name, note := range map[string][2]string{"solidus": {`a\/b`, "a/b"}, "surrogate pair": {`\ud83d\ude00`, "\U0001F600"}} {
+		escaped, decoded := note[0], note[1]
 		content := strings.Replace(podWithALargeInteger, `"name": "first"`, `"name": "first", "annotations": {"note": "`+escaped+`"}`, 1)
 		for fix, expression := range bomFixes {
 			t.Run(name+", "+fix, func(t *testing.T) {
@@ -23,8 +25,45 @@ func TestApplyFixesInPlaceFixesAJSONManifestWithJSONOnlyEscapes(t *testing.T) {
 
 				require.NoError(t, err)
 				assert.Equal(t, want, fixed)
+				var patched struct {
+					Metadata struct {
+						Annotations map[string]string `json:"annotations"`
+					} `json:"metadata"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(fixed), &patched))
+				assert.Equal(t, decoded, patched.Metadata.Annotations["note"])
 				assert.Equal(t, []string{expression}, expressions)
 			})
 		}
 	}
+}
+
+// A canceled edit must not succeed, whether or not the editor can read the file.
+func TestApplyFixesInPlaceStopsOnACanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for name, content := range map[string]string{
+		"readable":   podWithALargeInteger,
+		"unreadable": strings.Replace(podWithALargeInteger, `"name": "first"`, `"name": "first", "annotations": {"note": "a\/b"}`, 1),
+	} {
+		for fix, expression := range bomFixes {
+			t.Run(name+", "+fix, func(t *testing.T) {
+				fixed, _, err := ApplyFixesInPlace(ctx, "/tmp/pod.json", content, bomFix(expression))
+
+				assert.ErrorIs(t, err, context.Canceled)
+				assert.Empty(t, fixed)
+			})
+		}
+	}
+}
+
+// An edit the editor refuses stays refused: only a manifest it cannot read is
+// left to the fallback.
+func TestApplyFixesInPlaceKeepsTheEditorsRefusal(t *testing.T) {
+	expression := `select(di==0) | .spec.containers[3].image |= "nginx:1.25"`
+
+	fixed, _, err := ApplyFixesInPlace(context.Background(), "/tmp/pod.json", podWithALargeInteger, bomFix(expression))
+
+	assert.Error(t, err)
+	assert.Empty(t, fixed)
 }

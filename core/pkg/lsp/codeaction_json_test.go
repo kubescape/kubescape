@@ -69,5 +69,18 @@ func TestPlanFixes_JSONManifestWithAnEscapedSolidus(t *testing.T) {
 	})
 
 	require.NoError(t, err)
-	assert.Contains(t, plan.patchedText, `"readOnlyRootFilesystem": true`)
+	var patched struct {
+		Metadata struct {
+			Annotations map[string]string `json:"annotations"`
+		} `json:"metadata"`
+		Spec struct {
+			Containers []struct {
+				SecurityContext map[string]bool `json:"securityContext"`
+			} `json:"containers"`
+		} `json:"spec"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(plan.patchedText), &patched))
+	assert.Equal(t, "a/b", patched.Metadata.Annotations["note"])
+	require.Len(t, patched.Spec.Containers, 1)
+	assert.True(t, patched.Spec.Containers[0].SecurityContext["readOnlyRootFilesystem"])
 }

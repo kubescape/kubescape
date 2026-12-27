@@ -2330,8 +2330,7 @@ func applyFixToFileContent(ctx context.Context, filePath, content string, fixes 
 }
 
 // applyFixToJSONFileContent is applyFixToFileContent for a JSON manifest
-// without a byte order mark. It also re-encodes when the in-place editor cannot
-// read the manifest: JSON has escapes, such as \/, that YAML rejects.
+// without a byte order mark.
 func applyFixToJSONFileContent(ctx context.Context, content string, fixes []ResourceFixInfo) (string, error) {
 	if patched, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes); err == nil && json.Valid([]byte(patched)) {
 		return patched, nil
@@ -2358,15 +2357,22 @@ func cutUTF8BOM(content string) (bom, rest string) {
 
 // ApplyFixesInPlace patches content, read from filePath, in memory and returns
 // it with the expressions in apply order. The source is edited in place, so
-// untouched text stays byte for byte. A JSON manifest is fixed as kubescape fix
-// fixes it, so it stays JSON.
+// untouched text stays byte for byte. A JSON manifest stays JSON: it is
+// re-encoded when an edit adds a field, which the in-place editor writes as YAML
+// flow syntax, and when the editor cannot read it, as with the \/ escape that
+// YAML rejects. An edit the editor refuses, or a canceled one, is an error.
 func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, []string, error) {
 	if !isJSONSource(filePath) {
 		return (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
 	}
 	bom, content := cutUTF8BOM(content)
-	expressions := fileFixExpressions(fixes)
-	patched, err := applyFixToJSONFileContent(ctx, content, fixes)
+	patched, expressions, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
+	if errors.Is(err, errUnreadableYAML) || (err == nil && !json.Valid([]byte(patched))) {
+		// The JSON evaluator does not watch the context.
+		if err = ctx.Err(); err == nil {
+			patched, err = applyFixToJSONContent(ctx, content, strings.Join(expressions, " | "), fixes)
+		}
+	}
 	if err != nil {
 		return "", expressions, err
 	}
