@@ -566,8 +566,10 @@ type referenceBlockRule struct {
 // every field inside a reference, such as volumes[0].secret.defaultMode, would
 // be redacted as a descendant of a credential.
 //
-// A container's secretKeyRef and secretRef are matched by
-// isEnvSecretReference instead. Other references are not listed, so the names
+// Like safeFieldRules, each block is pinned to its full canonical location on
+// a built-in kind: a custom resource's spec.envFrom[0].secretRef is not a
+// Kubernetes reference, so a credential nested under it stays hidden. Other
+// references are not listed, so the names
 // inside them stay hidden: a CSI volume's nodePublishSecretRef, a
 // PersistentVolume's csi.*SecretRef, and the secretRef of volume sources such
 // as cephfs, rbd or iscsi. That fails closed, at the cost of hiding a
@@ -589,6 +591,23 @@ var referenceBlockRules = map[string][]referenceBlockRule{
 	"secrets": {
 		{safeFieldRule: safeFieldRule{kinds: []string{"ServiceAccount"}}, list: true},
 	},
+	// A container's EnvVarSource.secretKeyRef and EnvFromSource.secretRef.
+	"secretkeyref": containerReferenceRules(
+		parentSegment{key: "env", list: true}, parentSegment{key: "valueFrom"},
+	),
+	"secretref": containerReferenceRules(parentSegment{key: "envFrom", list: true}),
+}
+
+// containerReferenceRules places a reference block at parents inside each
+// container list of a PodSpec: containers, initContainers and
+// ephemeralContainers.
+func containerReferenceRules(parents ...parentSegment) []referenceBlockRule {
+	var rules []referenceBlockRule
+	for _, list := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		podSpecParents := append([]parentSegment{{key: list, list: true}}, parents...)
+		rules = append(rules, referenceBlockRule{safeFieldRule: safeFieldRule{onPodSpec: true, podSpecParents: podSpecParents}})
+	}
+	return rules
 }
 
 // isReferenceBlock reports whether the last of segments is one of
@@ -679,7 +698,7 @@ func matchesSafeFieldRule(rule safeFieldRule, kind string, parents []pathSegment
 // spec.auth.token.value: the leaf name says nothing, but the object it sits in
 // is the credential. A safe field (see safeFieldRules) at its documented
 // location does not make its descendants sensitive, and neither does a block
-// that only references a Secret (referenceBlockRules, isEnvSecretReference).
+// that only references a Secret (referenceBlockRules).
 // Those exceptions apply to ancestors only, so the final field is classified
 // as it always was and this check can only add redaction. The
 // match itself is kind-independent - a hardcoded secret can live in a plain
@@ -699,7 +718,7 @@ func hasSecretShapedFieldName(kind string, segments []pathSegment) bool {
 	}
 	for i := range last {
 		ancestor := segments[:i+1]
-		if isReferenceBlock(kind, ancestor) || isEnvSecretReference(ancestor) {
+		if isReferenceBlock(kind, ancestor) {
 			continue
 		}
 		if isSecretShapedSegment(kind, ancestor) {
@@ -721,24 +740,6 @@ func isSecretShapedSegment(kind string, segments []pathSegment) bool {
 		if strings.Contains(name, pattern) {
 			return true
 		}
-	}
-	return false
-}
-
-// isEnvSecretReference reports whether the last of segments is a container's
-// reference to a Secret: env[N].valueFrom.secretKeyRef (EnvVarSource) or
-// envFrom[N].secretRef (EnvFromSource). They hold the Secret's name and key,
-// not its content. Like isContainerEnvValue, this matches the end of the path,
-// which covers every container list and pod-template nesting.
-func isEnvSecretReference(segments []pathSegment) bool {
-	n := len(segments)
-	switch {
-	case n >= 3 && segments[n-1].Key == "secretKeyRef" && segments[n-1].Index < 0:
-		valueFrom, env := segments[n-2], segments[n-3]
-		return valueFrom.Key == "valueFrom" && valueFrom.Index < 0 && env.Key == "env" && env.Index >= 0
-	case n >= 2 && segments[n-1].Key == "secretRef" && segments[n-1].Index < 0:
-		envFrom := segments[n-2]
-		return envFrom.Key == "envFrom" && envFrom.Index >= 0
 	}
 	return false
 }

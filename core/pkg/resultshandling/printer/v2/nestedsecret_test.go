@@ -27,12 +27,18 @@ func TestIsSensitivePathNestedUnderCredential(t *testing.T) {
 		{name: "secret block off the PodSpec schema", kind: "Deployment", path: "spec.extension.secret.value", want: true},
 		{name: "secret volume not indexed is off-schema", kind: "Pod", path: "spec.volumes.secret.defaultMode", want: true},
 		{name: "secretKeyRef outside env valueFrom", kind: "MyCustomResource", path: "spec.secretKeyRef.value", want: true},
+		{name: "CRD value nested under envFrom secretRef", kind: "MyCustomResource", path: "spec.envFrom[0].secretRef.raw", want: true},
+		{name: "CRD value nested under env secretKeyRef", kind: "MyCustomResource", path: "spec.env[0].valueFrom.secretKeyRef.raw", want: true},
+		{name: "secretKeyRef off a Deployment's PodSpec", kind: "Deployment", path: "spec.containers[0].env[0].valueFrom.secretKeyRef.name", want: true},
+		{name: "secretRef under a custom containers list", kind: "MyCustomResource", path: "spec.template.spec.containers[0].envFrom[0].secretRef.raw", want: true},
 		{name: "ServiceAccount secrets on another kind", kind: "MyCustomResource", path: "secrets[0].name", want: true},
 
 		// Reference blocks name a Secret and are not credentials themselves.
 		{name: "secretKeyRef key", kind: "Deployment", path: "spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.key", want: false},
 		{name: "initContainer secretKeyRef name", kind: "Pod", path: "spec.initContainers[1].env[2].valueFrom.secretKeyRef.name", want: false},
 		{name: "envFrom secretRef name", kind: "Deployment", path: "spec.template.spec.containers[0].envFrom[0].secretRef.name", want: false},
+		{name: "ephemeralContainer secretKeyRef key", kind: "Pod", path: "spec.ephemeralContainers[0].env[0].valueFrom.secretKeyRef.key", want: false},
+		{name: "StatefulSet envFrom secretRef name", kind: "StatefulSet", path: "spec.template.spec.initContainers[0].envFrom[1].secretRef.name", want: false},
 		{name: "secret volume defaultMode", kind: "Deployment", path: "spec.template.spec.volumes[0].secret.defaultMode", want: false},
 		{name: "projected secret items", kind: "Pod", path: "spec.volumes[0].projected.sources[1].secret.items[0].key", want: false},
 		{name: "imagePullSecrets name", kind: "CronJob", path: "spec.jobTemplate.spec.template.spec.imagePullSecrets[0].name", want: false},
