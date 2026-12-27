@@ -112,6 +112,11 @@ func escapedAt(s string, i int) bool {
 // size, and substitution bounds, starting at nesting depth. It scans with an
 // explicit stack so a deep input cannot exhaust the call stack before the
 // redactor itself runs.
+//
+// The <( of a comparison in arithmetic, as in ((i<(n+1))), runs no command, so
+// it doesn't count as a substitution. The redactor still reads it like one, so
+// it counts towards the depth, and one inside another counts as a substitution
+// to keep the work bounded.
 func redactionWithinLimits(s string, depth int) bool {
 	if depth > maxRedactionDepth || len(s) > maxRedactionInputBytes {
 		return false
@@ -120,17 +125,35 @@ func redactionWithinLimits(s string, depth int) bool {
 		kind   byte
 		quote  byte
 		parens int
+		// arithmeticEnd is the index of the last ) of the (( )) being read.
+		arithmeticEnd int
+		comparison    bool
 	}
 	stack := []frame{{}}
 	substitutions := 0
+	arithmetic := arithmeticEnds(s)
 	push := func(f frame) bool {
 		stack = append(stack, f)
 		substitutions++
 		return depth+len(stack)-1 <= maxRedactionDepth && substitutions <= maxRedactionSubstitutions
 	}
+	// pushParens enters the $(, <( or >( at i.
+	pushParens := func(i int) bool {
+		f := frame{kind: '(', parens: 1}
+		if s[i] == '$' {
+			f.arithmeticEnd = arithmetic[i+1]
+		} else if i < stack[len(stack)-1].arithmeticEnd {
+			f.comparison = true
+			substitutions--
+		}
+		return push(f)
+	}
 	for i := 0; i < len(s); i++ {
 		f := &stack[len(stack)-1]
 		c := s[i]
+		if c == '(' && f.quote == 0 && !f.comparison {
+			f.arithmeticEnd = max(f.arithmeticEnd, arithmetic[i])
+		}
 		if f.kind == '`' {
 			if c == '\\' {
 				i++
@@ -155,7 +178,7 @@ func redactionWithinLimits(s string, depth int) bool {
 				continue
 			}
 			if c == '$' && i+1 < len(s) && s[i+1] == '(' || f.quote == 0 && isProcessSubstitutionStart(s, i) {
-				if !push(frame{kind: '(', parens: 1}) {
+				if !pushParens(i) {
 					return false
 				}
 				i++
@@ -188,7 +211,7 @@ func redactionWithinLimits(s string, depth int) bool {
 					return false
 				}
 			case c == '$' && i+1 < len(s) && s[i+1] == '(':
-				if !push(frame{kind: '(', parens: 1}) {
+				if !pushParens(i) {
 					return false
 				}
 				i++
@@ -203,7 +226,7 @@ func redactionWithinLimits(s string, depth int) bool {
 				return false
 			}
 		case c == '$' && i+1 < len(s) && s[i+1] == '(', isProcessSubstitutionStart(s, i):
-			if !push(frame{kind: '(', parens: 1}) {
+			if !pushParens(i) {
 				return false
 			}
 			i++
@@ -2142,6 +2165,54 @@ func arithmeticEnd(s string, i int) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// arithmeticEnds is arithmeticEnd for every (( in s, in one pass. It maps the
+// index of the (( to the index of its last ). A (( with a backslash, a backtick
+// or a parenthesis of a ${ } in it is left out, since counting its parentheses
+// could then take commands after it for arithmetic.
+func arithmeticEnds(s string) map[int]int {
+	if !strings.Contains(s, "((") || !strings.Contains(s, "<(") && !strings.Contains(s, ">(") {
+		return nil
+	}
+	ends := map[int]int{}
+	var open []int
+	// The last ( that was closed, and where.
+	lastOpen, lastClose := -1, -1
+	// The number of ${ being read.
+	braces := 0
+	for i := 0; i < len(s); i++ {
+		if braces > 0 && (s[i] == '(' || s[i] == ')') {
+			open = open[:0]
+			continue
+		}
+		switch s[i] {
+		case '{':
+			if i > 0 && s[i-1] == '$' {
+				braces++
+			}
+		case '}':
+			braces = max(braces-1, 0)
+		case '\\':
+			open = open[:0]
+			i++
+		case '(':
+			open = append(open, i)
+		case ')':
+			if len(open) == 0 {
+				continue
+			}
+			start := open[len(open)-1]
+			open = open[:len(open)-1]
+			if lastOpen == start+1 && lastClose == i-1 {
+				ends[start] = i
+			}
+			lastOpen, lastClose = start, i
+		case '\n', '"', '\'', '`':
+			open = open[:0]
+		}
+	}
+	return ends
 }
 
 func inSpans(spans [][2]int, i int) bool {
