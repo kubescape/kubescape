@@ -403,26 +403,38 @@ const (
 	skipExpiryAnnotation   = "kubescape.io/skip-expiry"
 )
 
-// getAnnotation returns the value of a Kubernetes annotation from a workload
-// metadata object. It prefers the typed accessor when available, and falls back
-// to a manual map inspection for non-workload implementations of IMetadata.
+// getAnnotation returns the value of a Kubernetes annotation from a workload.
+// An annotation on the object's own metadata takes precedence over one on its
+// pod template, which is where pod-level annotations are normally placed. It
+// prefers the typed accessor when available, and falls back to a manual map
+// inspection for non-workload implementations of IMetadata.
 func getAnnotation(obj workloadinterface.IMetadata, key string) (string, bool) {
 	if w, ok := obj.(interface {
 		GetAnnotation(string) (string, bool)
 	}); ok {
-		return w.GetAnnotation(key)
-	}
-
-	if val, ok := workloadinterface.InspectMap(obj.GetObject(), "metadata", "annotations"); ok {
-		if m, ok := val.(map[string]interface{}); ok {
-			if v, ok := m[key]; ok {
-				if s, ok := v.(string); ok {
-					return s, true
-				}
-			}
+		if value, found := w.GetAnnotation(key); found {
+			return value, true
 		}
 	}
+
+	if value, found := inspectAnnotation(obj.GetObject(), key, []string{"metadata", "annotations"}); found {
+		return value, true
+	}
+
+	podAnnotationsPath := append(podMetadataPath(obj.GetKind()), "annotations")
+	if !slices.Equal(podAnnotationsPath, []string{"metadata", "annotations"}) {
+		return inspectAnnotation(obj.GetObject(), key, podAnnotationsPath)
+	}
 	return "", false
+}
+
+func inspectAnnotation(object map[string]any, key string, path []string) (string, bool) {
+	val, ok := workloadinterface.InspectMap(object, append(path, key)...)
+	if !ok {
+		return "", false
+	}
+	value, ok := val.(string)
+	return value, ok
 }
 
 // parseControlList splits a comma-separated control ID list and trims whitespace.
