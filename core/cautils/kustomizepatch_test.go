@@ -607,6 +607,38 @@ func TestTraceKustomizePatch_InvalidDocument(t *testing.T) {
 	require.Empty(t, TraceKustomizePatch(newMockKustomizeWorkload("Deployment", "demo"), []string{"spec.replicas"}, src))
 }
 
+func TestTraceKustomizePatch_DottedKeys(t *testing.T) {
+	patches := map[string]string{
+		"strategic merge": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: demo\n  annotations: {example.com/owner: team}\nspec: {template: {metadata: {labels: {app.kubernetes.io/name: web}}}}\n",
+		"json 6902":       "- {op: add, path: /metadata/annotations/example.com~1owner, value: team}\n- {op: add, path: /spec/template/metadata/labels/app.kubernetes.io~1name, value: web}\n",
+	}
+	tests := []struct {
+		path string
+		want string
+	}{
+		{path: "spec.template.metadata.labels[app.kubernetes.io/name]", want: "patch.yaml"},
+		{path: "spec.template.metadata.labels[app.kubernetes.io/name]=YOUR_VALUE", want: "patch.yaml"},
+		{path: "metadata.annotations['example.com/owner']", want: "patch.yaml"},
+		{path: `metadata.annotations["example.com/owner"]`, want: "patch.yaml"},
+		// Keys the patch does not write.
+		{path: "spec.template.metadata.labels[app.kubernetes.io/version]", want: ""},
+		{path: "metadata.annotations['example.com/other']", want: ""},
+	}
+	for name, patch := range patches {
+		t.Run(name, func(t *testing.T) {
+			root, obj := renderKustomization(t, map[string]string{
+				"kustomization.yaml": "resources: [deployment.yaml]\npatches:\n- path: patch.yaml\n  target: {kind: Deployment, name: demo}\n",
+				"deployment.yaml":    "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: demo, namespace: a, annotations: {tier: backend}}\nspec: {template: {metadata: {labels: {app: demo}}}}\n",
+				"patch.yaml":         patch,
+			}, ".", "a")
+			src := reporthandling.Source{Path: root, RelativePath: "deployment.yaml", FileType: reporthandling.SourceTypeKustomizeDirectory, KustomizeDirectoryName: root}
+			for _, tt := range tests {
+				assert.Equal(t, tt.want, TraceKustomizePatch(localworkload.NewLocalWorkload(obj), []string{tt.path}, src), tt.path)
+			}
+		})
+	}
+}
+
 func TestMatchYamlHeader_PaddedPatchNamespace(t *testing.T) {
 	resource := workloadinterface.NewWorkloadObj(map[string]any{
 		"apiVersion": "apps/v1", "kind": "Deployment",

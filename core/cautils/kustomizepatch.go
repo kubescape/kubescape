@@ -10,6 +10,7 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/labels"
@@ -488,7 +489,8 @@ func patchMatchesPaths(patchData []byte, target *types.Selector, resource worklo
 			}
 			jsonPath := jsonPointerToDotPath(op.Path)
 			for _, cp := range cleanPaths {
-				if pathMatches(jsonPath, cp) {
+				// jsonPath has no brackets around its keys, so drop them here too.
+				if pathMatches(jsonPath, strings.Join(splitDotPath(cp), ".")) {
 					return true, nil
 				}
 			}
@@ -574,14 +576,21 @@ func yamlDefinesField(obj map[string]any, dotPath string, resource workloadinter
 	return false
 }
 
+// splitDotPath splits a finding path into its keys, each with its list index if
+// it has one. A bracketed or quoted key, which may contain dots, stays whole.
+// A malformed path has no tokens.
 func splitDotPath(p string) []string {
-	parts := strings.Split(p, ".")
-	var tokens []string
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			tokens = append(tokens, part)
+	segments, err := pathparse.ParsePath(p)
+	if err != nil {
+		return nil
+	}
+	tokens := make([]string, 0, len(segments))
+	for _, seg := range segments {
+		token := seg.Key
+		if seg.Index >= 0 {
+			token = fmt.Sprintf("%s[%d]", seg.Key, seg.Index)
 		}
+		tokens = append(tokens, token)
 	}
 	return tokens
 }
