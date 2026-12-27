@@ -423,11 +423,11 @@ func getAnnotation(obj workloadinterface.IMetadata, key string) (string, bool, b
 		return value, found, valid
 	}
 
-	podAnnotationsPath := append(podMetadataPath(obj.GetKind()), "annotations")
-	if !slices.Equal(podAnnotationsPath, []string{"metadata", "annotations"}) {
-		return inspectAnnotation(obj.GetObject(), key, podAnnotationsPath)
+	podMetadata, ok := podTemplateMetadataPath(obj.GetApiVersion(), obj.GetKind())
+	if !ok {
+		return "", false, false
 	}
-	return "", false, false
+	return inspectAnnotation(obj.GetObject(), key, append(podMetadata, "annotations"))
 }
 
 func inspectAnnotation(object map[string]any, key string, path []string) (string, bool, bool) {
