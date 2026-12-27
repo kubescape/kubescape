@@ -19,18 +19,21 @@ const defaultJSONIndent = 2
 // applyFixToJSONContent evaluates the expression used by the YAML path and
 // re-encodes the document while preserving untouched numeric literals.
 func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression string, fixes []ResourceFixInfo) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	documents, err := readDocuments(ctx, strings.NewReader(jsonAsString), yqlib.NewJSONDecoder())
 	if err != nil {
 		return "", err
 	}
+	if documents.Len() != 1 {
+		return "", fmt.Errorf("expected one document in the JSON manifest; re-scan and use the new report")
+	}
+	doc := documents.Front().Value.(*yqlib.CandidateNode)
 	integerLiterals := restoreJSONNumberLiterals(jsonAsString, documents)
 
 	if len(fixes) > 0 {
-		if documents.Len() != 1 {
-			return "", fmt.Errorf("expected one document in the JSON manifest; re-scan and use the new report")
-		}
 		var obj map[string]any
-		doc := documents.Front().Value.(*yqlib.CandidateNode)
 		docJSON, err := doc.MarshalJSON()
 		if err != nil {
 			return "", fmt.Errorf("expected a single resource in the JSON manifest; re-scan and use the new report")
@@ -43,12 +46,8 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 		}
 	}
 
-	allDocuments := list.New()
-	allDocuments.PushBackList(documents)
-
-	fixedNodes, err := yqlib.NewAllAtOnceEvaluator().EvaluateCandidateNodes(yamlExpression, allDocuments)
-	if err != nil {
-		return "", fmt.Errorf("error fixing JSON, %w", err)
+	if err := editJSON(ctx, doc, yamlExpression); err != nil {
+		return "", err
 	}
 
 	layout := detectJSONLayout(jsonAsString)
@@ -63,12 +62,16 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 		yqlib.NewJSONEncoder(yqlib.JsonPreferences{Indent: indent}),
 		yqlib.NewSinglePrinterWriter(&fixed),
 	)
-	if err := printer.PrintResults(fixedNodes); err != nil {
+	if err := printer.PrintResults(documents); err != nil {
 		return "", fmt.Errorf("error encoding JSON, %w", err)
 	}
 
-	encoded := preserveJSONIntegerLiterals(fixed.String(), fixedNodes, integerLiterals)
-	return layout.apply(encoded), nil
+	encoded := preserveJSONIntegerLiterals(fixed.String(), documents, integerLiterals)
+	result := layout.apply(encoded)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return result, nil
 }
 
 // jsonLayout is the whitespace a JSON manifest was written with: the indent
