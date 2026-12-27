@@ -24,8 +24,6 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/kubescape/opa-utils/resources"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/client-go/discovery"
 )
 
 const maxFailedResources = 100
@@ -121,21 +119,11 @@ func runControlScan(ctx context.Context, ksServer *KubescapeMcpserver, namespace
 // the scan its full time.
 var controlInputsTimeout = 5 * time.Second
 
-// scanControlInputs reads the control inputs of the cluster for a scan. Like
-// clusterControlInputs, it returns nil when there is no ControlInput resource.
+// scanControlInputs is clusterControlInputs with that limit.
 func scanControlInputs(ctx context.Context, client *k8sinterface.KubernetesApi) (controlInputs, error) {
 	ctx, cancel := context.WithTimeout(ctx, controlInputsTimeout)
 	defer cancel()
-	inputs, err := clusterControlInputs(ctx, client.DynamicClient)
-	// Without the permission, the API server answers "forbidden" even when the
-	// cluster does not have the CRD. Then there is nothing to report.
-	if apierrors.IsForbidden(err) && client.DiscoveryClient != nil {
-		discoveryClient := discovery.ToDiscoveryInterfaceWithContext(client.DiscoveryClient)
-		if _, discoveryErr := discoveryClient.ServerResourcesForGroupVersionWithContext(ctx, "kubescape.io/v1"); apierrors.IsNotFound(discoveryErr) {
-			return nil, nil
-		}
-	}
-	return inputs, err
+	return clusterControlInputs(ctx, client)
 }
 
 // executeScan runs the collect-policies → collect-resources → OPA pipeline and

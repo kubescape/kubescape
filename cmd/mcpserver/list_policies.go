@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/core"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
@@ -17,7 +19,8 @@ import (
 	"github.com/maruel/natural"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/client-go/dynamic"
+	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
 )
 
 const (
@@ -72,19 +75,37 @@ func (c controlInputs) GetControlsInputs(context.Context, string) (map[string][]
 //
 // Listing the inputs and scanning the live cluster both use it, so that they
 // read the same source.
-func clusterControlInputs(ctx context.Context, dynClient dynamic.Interface) (controlInputs, error) {
-	if dynClient == nil {
+func clusterControlInputs(ctx context.Context, client *k8sinterface.KubernetesApi) (controlInputs, error) {
+	if client.DynamicClient == nil {
 		return nil, nil
 	}
-	resource, err := getter.NewCRDControlInputsWithClient(dynClient)
+	resource, err := getter.NewCRDControlInputsWithClient(client.DynamicClient)
 	if err != nil {
 		return nil, err
 	}
 	inputs, err := resource.GetControlsInputs(ctx, "")
-	if isMissingCRDErr(err) {
+	// Without the permission, the API server answers "forbidden" even when the
+	// cluster does not have the CRD.
+	if isMissingCRDErr(err) || (apierrors.IsForbidden(err) && !mayHaveControlInputCRD(ctx, client)) {
 		return nil, nil
 	}
 	return inputs, err
+}
+
+// mayHaveControlInputCRD returns false only when the discovery API shows that
+// the cluster does not have the ControlInput CRD.
+func mayHaveControlInputCRD(ctx context.Context, client *k8sinterface.KubernetesApi) bool {
+	if client.DiscoveryClient == nil {
+		return true
+	}
+	served, err := discovery.ToDiscoveryInterfaceWithContext(client.DiscoveryClient).
+		ServerResourcesForGroupVersionWithContext(ctx, "kubescape.io/v1")
+	if err != nil {
+		return !apierrors.IsNotFound(err)
+	}
+	return slices.ContainsFunc(served.APIResources, func(resource k8smetav1.APIResource) bool {
+		return resource.Name == "controlinputs"
+	})
 }
 
 // ListControlsConfig lists configurable control parameters, their resolved
@@ -101,8 +122,8 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 	}
 
 	var values map[string][]string
-	if dynClient, err := ksServer.getDynamicClient(); err == nil {
-		values, err = clusterControlInputs(ctx, dynClient)
+	if client, err := ksServer.getDynamicK8sClient(); err == nil {
+		values, err = clusterControlInputs(ctx, client)
 		if err != nil {
 			return nil, err
 		}

@@ -232,29 +232,30 @@ func TestScanControls_ControlInputCannotBeRead(t *testing.T) {
 	}
 	tests := []struct {
 		name     string
-		crd      bool
+		served   string // the resource that discovery shows in kubescape.io/v1
 		breakIt  func(*k8sinterface.KubernetesApi)
 		degraded bool
 	}{
-		{"no permission", true, forbid, true},
+		{"no permission", "controlinputs", forbid, true},
 		// The API server answers the same, but there is nothing to read.
-		{"no permission and no CRD", false, forbid, false},
-		{"no permission and no answer about the CRD", false, func(cluster *k8sinterface.KubernetesApi) {
+		{"no permission and no CRD", "", forbid, false},
+		{"no permission and only another CRD", "controlconfigurations", forbid, false},
+		{"no permission and no answer about the CRD", "", func(cluster *k8sinterface.KubernetesApi) {
 			forbid(cluster)
 			cluster.DiscoveryClient = blockedDiscovery{cluster.DiscoveryClient.(*discoveryfake.FakeDiscovery)}
 		}, true},
-		{"no answer", true, func(cluster *k8sinterface.KubernetesApi) {
+		{"no answer", "controlinputs", func(cluster *k8sinterface.KubernetesApi) {
 			cluster.DynamicClient = blockedControlInputs{cluster.DynamicClient}
 		}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cluster := newFakeLiveCluster(t, deploymentWithCapability("setuid", "SETUID"), deploymentWithCapability("net-raw", "NET_RAW"))
-			if tt.crd {
+			if tt.served != "" {
 				discovery := cluster.DiscoveryClient.(*discoveryfake.FakeDiscovery)
 				discovery.Resources = append(discovery.Resources, &metav1.APIResourceList{
 					GroupVersion: "kubescape.io/v1",
-					APIResources: []metav1.APIResource{{Name: "controlinputs", Kind: "ControlInput", Verbs: []string{"get", "list"}}},
+					APIResources: []metav1.APIResource{{Name: tt.served, Verbs: []string{"get", "list"}}},
 				})
 			}
 			tt.breakIt(cluster)
@@ -263,6 +264,9 @@ func TestScanControls_ControlInputCannotBeRead(t *testing.T) {
 			failed, degraded := failedDeployments(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046"})
 			assert.Equal(t, []string{"net-raw"}, failed)
 			assert.Equal(t, tt.degraded, degraded)
+			if !tt.degraded {
+				assert.Equal(t, []string{"NET_RAW"}, listedCapabilities(t, ksServer))
+			}
 		})
 	}
 }
