@@ -221,7 +221,8 @@ func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terr
 		if err == nil {
 			manifests[i].workloads, err = ReadFile(data, JSON_FILE_FORMAT)
 		}
-		if err != nil {
+		// A schema error comes with the workloads, which are still scanned.
+		if err != nil && len(manifests[i].workloads) == 0 {
 			resource := manifests[i].resource
 			invalid[resource] = true
 			errs = append(errs, &terraformResourceError{resource: resource, invalid: true,

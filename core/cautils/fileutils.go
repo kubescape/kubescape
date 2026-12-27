@@ -2530,9 +2530,12 @@ func readJsonFile(jsonFile []byte) (workloads []workloadinterface.IMetadata, err
 func convertFastjsonToWorkloads(v *fastjson.Value, workloads *[]workloadinterface.IMetadata) error {
 	switch v.Type() {
 	case fastjson.TypeObject:
-		objects, err := manifestObjectToWorkloads(convertFastjsonToMap(v))
+		obj := convertFastjsonToMap(v)
+		// As in readYamlFile, an invalid manifest is reported but still loaded.
+		validationErr := validateManifestAgainstScheme(obj)
+		objects, objectErr := manifestObjectToWorkloads(obj)
 		*workloads = append(*workloads, objects...)
-		return err
+		return errors.Join(objectErr, validationErr)
 	case fastjson.TypeArray:
 		var itemErrs []error
 		for i, val := range v.GetArray() {

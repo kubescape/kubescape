@@ -219,3 +219,20 @@ resource "kubernetes_manifest" "both" {
 	assert.Equal(t, []string{"kubernetes_manifest.invalid"}, skips[1].Resources)
 	assert.Contains(t, skips[1].Reason, "1 Terraform resource(s) not scanned because their manifest is not a valid Kubernetes object")
 }
+
+// A schema error does not leave the resource out: its workload is still scanned.
+func TestDecodeTerraformManifests_KeepsWorkloadWithSchemaError(t *testing.T) {
+	manifests, errs := decodeTerraformManifests("main.tf", []terraformManifest{{
+		resource: "kubernetes_manifest.app",
+		object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   map[string]any{"name": "app"},
+			"spec":       map[string]any{"replicas": "3"},
+		},
+	}})
+	assert.Empty(t, errs)
+	require.Len(t, manifests, 1)
+	require.Len(t, manifests[0].workloads, 1)
+	assert.Equal(t, "app", manifests[0].workloads[0].GetName())
+}
