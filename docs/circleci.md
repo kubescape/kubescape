@@ -50,7 +50,7 @@ Add a step to install the Kubescape CLI inside the job. The install script place
 - run:
     name: Install Kubescape
     command: |
-      curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh || exit 1
+      script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
       echo 'export PATH=$PATH:$HOME/.kubescape/bin' >> $BASH_ENV
       source $BASH_ENV
 ```
@@ -137,7 +137,7 @@ jobs:
       - run:
           name: Install Kubescape
           command: |
-            curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh || exit 1
+            script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
             echo 'export PATH=$PATH:$HOME/.kubescape/bin' >> $BASH_ENV
             source $BASH_ENV
       - run:

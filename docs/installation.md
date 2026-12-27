@@ -18,10 +18,10 @@ This guide covers all the ways to install Kubescape on your system.
 ### Linux / macOS (Recommended)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh
+script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
-The command saves the script to a file instead of piping it into a shell, because a shell that receives nothing from an empty or failed download still reports success. In a CI job, add `|| exit 1` at the end so that a failed installation stops the job.
+The command runs the script only after it has arrived. A shell that reads it from a pipe still reports success when the download is empty or fails. In a CI job, add `|| exit 1` at the end so that a failed installation stops the job.
 
 This script:
 - Detects your OS and architecture (x86_64, ARM64/M1/M2)
@@ -45,7 +45,7 @@ Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
 ### Install a Specific Version
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh -v v3.0.0
+script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" install.sh -v v3.0.0
 ```
 
 ---
@@ -187,7 +187,7 @@ Kubescape version: vX.X.X
 Re-run the install script to get the latest version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh
+script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 ### Package Managers

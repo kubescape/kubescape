@@ -22,7 +22,7 @@ scan_with_kubescape:
   image: alpine:latest
   script:
     - apk add --no-cache bash curl gcompat
-    - curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh || exit 1
+    - script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     - export PATH=$PATH:$HOME/.kubescape/bin
     - kubescape scan . --format junit --output results.xml --exclude-namespaces kube-system,kube-public
   artifacts:
@@ -50,7 +50,7 @@ scan_with_kubescape:
   image: alpine:latest
   script:
     - apk add --no-cache bash curl gcompat
-    - curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh || exit 1
+    - script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     - export PATH=$PATH:$HOME/.kubescape/bin
     - kubescape scan framework nsa . --format junit --output results.xml --compliance-threshold 80
   artifacts:
@@ -77,7 +77,7 @@ scan_nsa_framework:
   image: alpine:latest
   script:
     - apk add --no-cache bash curl gcompat
-    - curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh || exit 1
+    - script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     - export PATH=$PATH:$HOME/.kubescape/bin
     - kubescape scan framework nsa . --format junit --output results.xml
   artifacts:
@@ -99,7 +99,7 @@ scan_code_quality:
   image: alpine:latest
   script:
     - apk add --no-cache bash curl gcompat
-    - curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh || exit 1
+    - script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     - export PATH=$PATH:$HOME/.kubescape/bin
     - kubescape scan framework nsa . --format gitlab-codequality --output gl-code-quality-report.json
   artifacts:
@@ -128,7 +128,7 @@ scan_container:
     KUBESCAPE_REGISTRY_PASSWORD: $CI_REGISTRY_PASSWORD
   script:
     - apk add --no-cache bash curl gcompat
-    - curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh || exit 1
+    - script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     - export PATH=$PATH:$HOME/.kubescape/bin
     - kubescape scan image "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA" --format gitlab-container-scanning --output gl-container-scanning-report.json
   artifacts:
@@ -180,7 +180,7 @@ Troubleshooting
 kubescape: command not found
 This occurs when the install script runs in one shell step and kubescape is invoked in another. The solution is to export the PATH in the same script step:
 script:
-  - curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh || exit 1
+  - script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
   - export PATH=$PATH:$HOME/.kubescape/bin
   - kubescape scan . --format junit --output results.xml
     

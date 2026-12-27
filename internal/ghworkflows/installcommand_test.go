@@ -23,10 +23,15 @@ const installScriptURL = "https://raw.githubusercontent.com/kubescape/kubescape/
 var (
 	// pipedInstallRe matches install.sh piped into a shell, in any spelling.
 	pipedInstallRe = regexp.MustCompile(`install\.sh[^|]*\|\s*(sudo\s+)?(/\S*/)?(env\s+)?(ba|da|z|k)?sh\b`)
-	// installCommandRe matches the documented command up to the end of the line,
-	// or up to the quote that closes the hint in install.sh.
-	installCommandRe = regexp.MustCompile(`curl [^"]*` + regexp.QuoteMeta(installScriptURL) + `[^"]*`)
-	versionArgRe     = regexp.MustCompile(`-v \S+`)
+	// downloadRe matches any command that downloads install.sh.
+	downloadRe = regexp.MustCompile(`\b(curl|wget)\b.*` + regexp.QuoteMeta(installScriptURL))
+	// installCommandRe matches the documented command. Only text of exactly this
+	// form is run, so a document cannot bring other commands into the test.
+	installCommandRe = regexp.MustCompile(`script=\$\(curl -fsSL ` + regexp.QuoteMeta(installScriptURL) + `\)` +
+		` && test -n "\$script" && bash -c "\$script"( install\.sh -v (v[0-9.]+|<version>))?( \|\| exit 1)?`)
+	versionArgRe = regexp.MustCompile(`-v \S+`)
+	// hintUnescaper undoes the escapes inside the quoted hint in install.sh.
+	hintUnescaper = strings.NewReplacer(`\$`, `$`, `\"`, `"`)
 )
 
 // installCommand is one place that tells a user how to run install.sh.
@@ -42,7 +47,7 @@ type installCommand struct {
 
 // documentedInstallCommands reads the commands from every Markdown file of the
 // repository and from the hint in install.sh. It reports each line that pipes
-// install.sh into a shell.
+// install.sh into a shell or downloads it with a different command.
 func documentedInstallCommands(t *testing.T) []installCommand {
 	t.Helper()
 
@@ -76,8 +81,17 @@ func documentedInstallCommands(t *testing.T) []installCommand {
 			if pipedInstallRe.MatchString(line) {
 				t.Errorf("%s:%d pipes install.sh into a shell, which exits 0 when the download is empty or fails", rel, i+1)
 			}
-			text := installCommandRe.FindString(line)
-			if text == "" {
+			if !downloadRe.MatchString(line) {
+				continue
+			}
+			shown := strings.TrimSpace(line)
+			if !isDoc {
+				shown = hintUnescaper.Replace(shown)
+			}
+			text := installCommandRe.FindString(shown)
+			// In a document nothing may follow the command on its line.
+			if text == "" || (isDoc && !strings.HasSuffix(shown, text)) {
+				t.Errorf("%s:%d downloads install.sh with a command that this test does not know", rel, i+1)
 				continue
 			}
 			var next string
@@ -87,7 +101,7 @@ func documentedInstallCommands(t *testing.T) []installCommand {
 			commands = append(commands, installCommand{
 				file:     rel,
 				line:     i + 1,
-				text:     strings.ReplaceAll(strings.TrimSpace(text), "<version>", "v1.2.3"),
+				text:     strings.ReplaceAll(text, "<version>", "v1.2.3"),
 				followed: next != "" && !strings.HasPrefix(next, "```"),
 			})
 		}
@@ -163,17 +177,20 @@ func TestDocumentedInstallCommand(t *testing.T) {
 				}
 
 				dir := t.TempDir()
+				// The command runs in a checkout, so it must not write there.
+				workDir := filepath.Join(dir, "checkout")
+				require.NoError(t, os.Mkdir(workDir, 0o700))
 				calls := filepath.Join(dir, "calls")
-				// A script left by an earlier installation must not run in place
-				// of the one that did not arrive.
-				require.NoError(t, os.WriteFile(filepath.Join(dir, "kubescape-install.sh"),
-					[]byte(`echo "old script" >> "$INSTALL_TEST_CALLS"`+"\n"), 0o600))
 
 				//nolint:gosec // G204: the command comes from the documentation in this checkout.
 				cmd := exec.CommandContext(t.Context(), "bash", "-c", text)
-				cmd.Dir = dir
+				cmd.Dir = workDir
 				cmd.Env = append(os.Environ(), "HOME="+dir, "NO_PROXY=*", "no_proxy=*", "INSTALL_TEST_CALLS="+calls)
 				output, runErr := cmd.CombinedOutput()
+
+				left, err := os.ReadDir(workDir)
+				require.NoError(t, err)
+				assert.Emptyf(t, left, "wrote into the working directory: %s", command.text)
 
 				called, err := os.ReadFile(calls)
 				if err != nil && !os.IsNotExist(err) {

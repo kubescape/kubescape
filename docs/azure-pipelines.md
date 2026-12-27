@@ -42,7 +42,7 @@ Add a step to install the Kubescape CLI:
 
 ```yaml
 - script: |
-    curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh || exit 1
+    script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     echo "##vso[task.prependpath]$HOME/.kubescape/bin"
   displayName: Install Kubescape
 ```
@@ -126,7 +126,7 @@ pool:
 
 steps:
   - script: |
-      curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh -o kubescape-install.sh && test -s kubescape-install.sh && bash kubescape-install.sh || exit 1
+      script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
       echo "##vso[task.prependpath]$HOME/.kubescape/bin"
     displayName: Install Kubescape
 
