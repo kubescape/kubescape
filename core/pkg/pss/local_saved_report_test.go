@@ -42,7 +42,7 @@ func utf16LEWithMark(text string) string {
 }
 
 // A report saved next to the manifests must not fail the next scan of the
-// directory, in either JSON format and however the shell encoded it.
+// directory, in any JSON format and however the shell encoded it.
 func TestDirectoryScanSkipsEverySavedReportFormat(t *testing.T) {
 	reports := map[string]string{
 		"json with a UTF-8 mark":               "\ufeff" + savedJSONReport,
@@ -115,5 +115,24 @@ func TestLargeArrayIsRejectedAtItsFirstEntry(t *testing.T) {
 			assert.False(t, isReport)
 			assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "bytes allocated")
 		})
+	}
+}
+
+func TestSavedSARIFReport(t *testing.T) {
+	const report = `{"version":"2.1.0","$schema":"https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json",
+		"runs":[{"tool":{"driver":{"name":"kubescape","informationUri":"https://kubescape.io","rules":[{"id":"PSS/test"}]}},"results":[{"ruleId":"PSS/test"}]}]}`
+	assert.True(t, isJSONReport([]byte(utf16LEWithMark(report))))
+	for name, data := range map[string]string{
+		"multiple runs":     strings.TrimSuffix(report, `]}`) + `,{}]}`,
+		"other schema":      strings.Replace(report, "oasis-tcs", "other", 1),
+		"another tool":      strings.Replace(report, "kubescape", "other", 1),
+		"other rules":       strings.Replace(report, "PSS/test", "other", 1),
+		"other results":     strings.Replace(report, `"ruleId":"PSS/test"`, `"ruleId":"other"`, 1),
+		"manifest":          `{"kind":"Pod",` + report[1:],
+		"api version":       `{"apiVersion":"v1",` + report[1:],
+		"trailing document": report + `{"kind":"Pod"}`,
+		"missing results":   strings.Replace(report, `,"results":[{"ruleId":"PSS/test"}]`, "", 1),
+	} {
+		assert.False(t, isJSONReport([]byte(data)), name)
 	}
 }
