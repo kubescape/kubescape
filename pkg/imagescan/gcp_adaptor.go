@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	containeranalysis "cloud.google.com/go/containeranalysis/apiv1"
 	grafeas "cloud.google.com/go/grafeas/apiv1"
@@ -189,6 +190,7 @@ func (a *GCPAdaptor) getImageScanStatus(ctx context.Context, imageID ContainerIm
 	it := a.client.ListOccurrences(ctx, req)
 	const maxScanStatusOccurrences = 1000
 	seen := 0
+	var latest *grafeaspb.Occurrence
 	for {
 		occurrence, err := it.Next()
 		if err == iterator.Done {
@@ -203,6 +205,13 @@ func (a *GCPAdaptor) getImageScanStatus(ctx context.Context, imageID ContainerIm
 		seen++
 
 		mergeSuccessfulGCPScan(&status, occurrence)
+		latest = newerGCPDiscovery(latest, occurrence)
+	}
+
+	// Findings from a successful scan stay available after a failed rescan, so
+	// a failure is reported only when no scan succeeded.
+	if status.Status == "" {
+		status.Status = unsuccessfulGCPScanStatus(latest)
 	}
 
 	return status, nil
@@ -231,6 +240,50 @@ func mergeSuccessfulGCPScan(status *ContainerImageScanStatus, occurrence *grafea
 	completedAt := occurrence.UpdateTime.AsTime()
 	if completedAt.After(status.LastScanDate) {
 		status.LastScanDate = completedAt
+	}
+}
+
+// newerGCPDiscovery returns the more recently updated of two occurrences,
+// ignoring ones without discovery details. A missing or invalid time counts as
+// oldest. On equal times the lower analysis status wins: that puts unfinished
+// scans before finished ones, and keeps the result independent of list order.
+func newerGCPDiscovery(current, candidate *grafeaspb.Occurrence) *grafeaspb.Occurrence {
+	if candidate.GetDiscovery() == nil {
+		return current
+	}
+	if current == nil {
+		return candidate
+	}
+
+	switch gcpUpdateTime(candidate).Compare(gcpUpdateTime(current)) {
+	case 1:
+		return candidate
+	case 0:
+		if candidate.GetDiscovery().GetAnalysisStatus() < current.GetDiscovery().GetAnalysisStatus() {
+			return candidate
+		}
+	}
+	return current
+}
+
+func gcpUpdateTime(occurrence *grafeaspb.Occurrence) time.Time {
+	updated := occurrence.GetUpdateTime()
+	if updated == nil || updated.CheckValid() != nil {
+		return time.Time{}
+	}
+	return updated.AsTime()
+}
+
+// unsuccessfulGCPScanStatus maps a scan that finished without results. Other
+// states, such as a pending scan, stay unset.
+func unsuccessfulGCPScanStatus(occurrence *grafeaspb.Occurrence) ScanStatus {
+	switch occurrence.GetDiscovery().GetAnalysisStatus() {
+	case grafeaspb.DiscoveryOccurrence_FINISHED_FAILED:
+		return ScanStatusFailed
+	case grafeaspb.DiscoveryOccurrence_FINISHED_UNSUPPORTED:
+		return ScanStatusUnsupported
+	default:
+		return ""
 	}
 }
 
@@ -266,9 +319,7 @@ func (a *GCPAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs []Co
 				return report, errors.Join(discoveryErr, ctx.Err())
 			}
 
-			if scanStatus.Status == ScanStatusScanned {
-				report.Status = ScanStatusScanned
-			}
+			report.Status = scanStatus.Status
 
 			req := &grafeaspb.ListOccurrencesRequest{
 				Parent:   fmt.Sprintf("projects/%s", a.projectID),
