@@ -957,6 +957,18 @@ resources and with the create-only built-in `authorization.k8s.io/v1`
 `LocalSubjectAccessReview`. To get a `PolicyReport` for that resource, set
 `metadata.namespace` explicitly, even if the intended namespace is `default`.
 
+In a cluster scan, findings for an RBAC subject go to the `PolicyReport` of
+the subject's namespace. A binding can name a ServiceAccount in a namespace
+that was deleted, and the API server rejects a `PolicyReport` there. If the
+scan listed all namespaces and the subject's is not among them, Kubescape
+reports the subject where its binding is: in the `ClusterPolicyReport` for a
+`ClusterRoleBinding`, or in the binding's namespace for a `RoleBinding`.
+
+A scan does not know all namespaces if its controls do not read Namespaces
+(for example `scan control C-0035`), if its account cannot list them, or if
+`--label-selector` or a kind filter leaves some out. The findings then stay in
+the subject's namespace, as they do with `--hide` and `--encrypt`.
+
 ### OpenTelemetry export
 
 `--otel-endpoint` sends the scan's traces and metrics to any OTLP collector.
