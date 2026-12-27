@@ -410,7 +410,7 @@ func TestSetPkgNameToScoreMap(t *testing.T) {
 					Score:   0,
 					Version: "1.2.3",
 					MapSeverityToCVEsNumber: map[string]int{
-						"": 1,
+						"Unknown": 1,
 					},
 				},
 			},
@@ -1862,6 +1862,29 @@ func BenchmarkEnrichResultWithSeverity_TypedContainers(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		_ = enrichResultWithSeverity(result, summary, resource)
 	}
+}
+
+func TestSetPkgNameToScoreMap_EmptySeverityMatchesSummaryBucket(t *testing.T) {
+	cves := []imageprinter.CVE{
+		{ID: "CVE-2026-0001", Package: "openssl", Version: "3.0.1", Severity: ""},
+		{ID: "CVE-2026-0002", Package: "openssl", Version: "3.0.1", Severity: "   "},
+		{ID: "CVE-2026-0003", Package: "openssl", Version: "3.0.1", Severity: "unknown"},
+		{ID: "CVE-2026-0004", Package: "openssl", Version: "3.0.1", Severity: "High"},
+	}
+
+	severitySummary := map[string]*imageprinter.SeveritySummary{}
+	setSeverityToSummaryMap(cves, severitySummary)
+	pkgScores := map[string]*imageprinter.PackageScore{}
+	setPkgNameToScoreMap(cves, pkgScores)
+
+	got := pkgScores[pkgScoreKey("openssl", "3.0.1")]
+	require.NotNil(t, got)
+	assert.Equal(t, map[string]int{"Unknown": 3, "High": 1}, got.MapSeverityToCVEsNumber)
+	assert.NotContains(t, got.MapSeverityToCVEsNumber, "")
+	for sev, summary := range severitySummary {
+		assert.Equal(t, summary.NumberOfCVEs, got.MapSeverityToCVEsNumber[sev], "severity %q", sev)
+	}
+	assert.Equal(t, utils.ImageSeverityToInt("High")+3*utils.ImageSeverityToInt("Unknown"), got.Score)
 }
 
 func TestSetPkgNameToScoreMap_CanonicalizesSeverityKeys(t *testing.T) {

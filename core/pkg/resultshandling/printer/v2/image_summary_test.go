@@ -37,7 +37,7 @@ func TestBuildImageScanSummaryScoresAcrossImages(t *testing.T) {
 	score := summary.PackageScores["zlib@1.2.11"]
 	require.NotNil(t, score)
 	assert.Equal(t, 8, score.Score)
-	assert.Equal(t, map[string]int{"High": 2, "": 1}, score.MapSeverityToCVEsNumber)
+	assert.Equal(t, map[string]int{"High": 2, "Unknown": 1}, score.MapSeverityToCVEsNumber)
 }
 
 func BenchmarkImageReportSummary(b *testing.B) {

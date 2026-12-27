@@ -572,10 +572,9 @@ func setPkgNameToScoreMap(cves []imageprinter.CVE, pkgScores map[string]*imagepr
 			}
 		}
 
-		severity := strings.TrimSpace(cve.Severity)
-		if severity != "" {
-			severity = canonicalSeverity(severity)
-		}
+		// Use the same bucket as setSeverityToSummaryMap, so a CVE with an
+		// empty or whitespace-only severity is counted under "Unknown".
+		severity := canonicalSeverity(cve.Severity)
 
 		pkgScores[key].MapSeverityToCVEsNumber[severity]++
 
