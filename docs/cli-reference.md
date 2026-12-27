@@ -1538,6 +1538,22 @@ a config omits, so the live `envFrom` survives.
 | `--skip-controls` | Leave these control IDs untouched (comma-separated, case-insensitive). Takes precedence over `--include-controls`, and disables `--container-profile` drift remediation | - |
 | `--base-path <path>` | Restrict fixes to this directory: the report's recorded scan location must resolve inside it. Use it when the report file comes from a source you don't fully trust, such as a shared CI artifact; without it, the recorded location is trusted as-is | - |
 
+### Recovering from a stale Helm post-renderer patch
+
+If a patch test fails, render the current chart without the rejected renderer
+using the same release name, namespace and values as the deployment. Rescan the
+rendered manifests with the original controls and rerun `kubescape fix`.
+
+Use a replacement only when the run reports both `Kustomize patches written`
+and `Helm post-renderer script written`. A no-output run can leave earlier
+files in place. Their presence and the message `No issues to fix.` do not
+prove that the chart passes.
+
+Check that the scan evaluated every previously patched resource and that each
+affected control now passes without the renderer. If so, remove the obsolete
+`--post-renderer` argument from the Helm command or deployment automation
+before retrying. If checks failed or were skipped, resolve them before deploying.
+
 ### Selecting controls to fix
 
 By default `kubescape fix` remediates every failed control it can. In a pipeline
