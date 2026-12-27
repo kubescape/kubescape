@@ -260,8 +260,8 @@ func buildExposurePathSummaries(paths []exposure.ExposurePath) []map[string]any 
 	out := make([]map[string]any, 0, len(paths))
 	for _, p := range paths {
 		out = append(out, map[string]any{
-			"kind":   p.Kind.String(),
-			"source": p.Source,
+			"kind":     p.Kind.String(),
+			"source":   p.Source,
 			"host":     p.Host,
 			"possible": p.Possible,
 		})
