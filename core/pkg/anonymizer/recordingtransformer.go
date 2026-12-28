@@ -10,9 +10,8 @@ import (
 )
 
 type recordingTransformer struct {
-	delegate        Transformer
-	byPrefix        map[string]map[string]string
-	labelPseudonyms map[string]struct{}
+	delegate Transformer
+	byPrefix map[string]map[string]string
 }
 
 func newRecordingTransformer(delegate Transformer) *recordingTransformer {
@@ -23,7 +22,6 @@ func newRecordingTransformer(delegate Transformer) *recordingTransformer {
 			"ns":  {},
 			"lbl": {},
 		},
-		labelPseudonyms: map[string]struct{}{},
 	}
 }
 
@@ -50,12 +48,6 @@ func (t *recordingTransformer) Transform(prefix, value string) (string, error) {
 		if _, exists := replacements[value]; !exists {
 			replacements[value] = transformed
 		}
-	}
-	if prefix == "lbl" && value != "" {
-		if t.labelPseudonyms == nil {
-			t.labelPseudonyms = make(map[string]struct{})
-		}
-		t.labelPseudonyms[transformed] = struct{}{}
 	}
 
 	return transformed, nil
@@ -105,6 +97,21 @@ func (t *recordingTransformer) replaceKnownIdentities(value string) string {
 	return result.String()
 }
 
+// replaceKnownIdentitiesPreservingLabelSelector rewrites known resource and
+// namespace identities in a pull diagnostic while keeping the already-masked
+// labelSelector value span untouched. This ensures generated label pseudonyms
+// are not overwritten even when a real resource/namespace has the same name,
+// without exempting that real identity from masking in reason text.
+func (t *recordingTransformer) replaceKnownIdentitiesPreservingLabelSelector(value string) string {
+	seg, ok := findDiagnosticSegment(value, "labelSelector: ", ", fieldSelector: ")
+	if !ok {
+		return t.replaceKnownIdentities(value)
+	}
+	return t.replaceKnownIdentities(value[:seg.valueStart]) +
+		value[seg.valueStart:seg.valueEnd] +
+		t.replaceKnownIdentities(value[seg.valueEnd:])
+}
+
 func (t *recordingTransformer) replaceKnownIdentitiesInPlaintext(value string) string {
 	if value == "" {
 		return value
@@ -113,11 +120,6 @@ func (t *recordingTransformer) replaceKnownIdentitiesInPlaintext(value string) s
 	replacements := make(map[string]string)
 	for _, prefix := range []string{"res", "ns"} {
 		for original, transformed := range t.byPrefix[prefix] {
-			// A generated label pseudonym keeps label semantics even when a
-			// resource elsewhere in the report has the same spelling.
-			if _, generatedLabel := t.labelPseudonyms[original]; generatedLabel {
-				continue
-			}
 			if _, exists := replacements[original]; !exists {
 				replacements[original] = transformed
 			}
@@ -554,15 +556,16 @@ func transformScanCoverage(
 		coverage.PartialGVRPulls[i].Error = diagnostic
 	}
 
-	// Finally rewrite diagnostics using the complete mapping.
+	// Finally rewrite diagnostics using the complete mapping while keeping the
+	// already-transformed labelSelector span intact.
 	for i := range coverage.FailedGVRPulls {
 		coverage.FailedGVRPulls[i].Error =
-			transformer.replaceKnownIdentities(coverage.FailedGVRPulls[i].Error)
+			transformer.replaceKnownIdentitiesPreservingLabelSelector(coverage.FailedGVRPulls[i].Error)
 	}
 
 	for i := range coverage.PartialGVRPulls {
 		coverage.PartialGVRPulls[i].Error =
-			transformer.replaceKnownIdentities(coverage.PartialGVRPulls[i].Error)
+			transformer.replaceKnownIdentitiesPreservingLabelSelector(coverage.PartialGVRPulls[i].Error)
 	}
 
 	for i := range coverage.NotEvaluatedControls {

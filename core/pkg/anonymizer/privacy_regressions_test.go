@@ -298,8 +298,9 @@ func TestNumericLabelMappingPrecedence(t *testing.T) {
 }
 
 // A generated label pseudonym can itself be the name of a resource elsewhere
-// in the report. The final identity pass must not rewrite it as a resource
-// identity in either failed or partial pull diagnostics.
+// in the report. The final identity pass must preserve the generated label
+// pseudonym inside labelSelector while still masking real resource references
+// with the same spelling in reason fields.
 func TestNumericLabelPseudonymSurvivesFinalIdentityPass(t *testing.T) {
 	transformer := newRecordingTransformer(NewMappingTransformer())
 
@@ -309,18 +310,28 @@ func TestNumericLabelPseudonymSurvivesFinalIdentityPass(t *testing.T) {
 	_, err = transformer.Transform("res", "2")
 	require.NoError(t, err)
 	// A resource named exactly like the generated label pseudonym must not
-	// capture the pseudonym during the final identity pass.
-	_, err = transformer.Transform("res", labelPseudonym)
+	// overwrite the labelSelector pseudonym, but its real occurrence in reason
+	// text and other coverage reason fields must still be masked.
+	resourcePseudonym, err := transformer.Transform("res", labelPseudonym)
 	require.NoError(t, err)
+	require.NotEqual(t, labelPseudonym, resourcePseudonym)
 
-	const diagnostic = "labelSelector: size > 2, fieldSelector: , reason: retry"
+	diagnostic := `labelSelector: size > 2, fieldSelector: , reason: resource "` + labelPseudonym + `" forbidden`
+	reason := `resource "` + labelPseudonym + `" forbidden`
 	coverage := &cautils.ScanCoverage{
-		FailedGVRPulls:  []cautils.FailedGVRPull{{Error: diagnostic}},
-		PartialGVRPulls: []cautils.PartialGVRPull{{Error: diagnostic}},
+		FailedGVRPulls:       []cautils.FailedGVRPull{{Error: diagnostic}},
+		PartialGVRPulls:      []cautils.PartialGVRPull{{Error: diagnostic}},
+		NotEvaluatedControls: []cautils.NotEvaluatedControl{{Reason: reason}},
+		PolicyDegradations:   []cautils.PolicyDegradation{{Reason: reason}},
+		SkippedManifests:     []cautils.SkippedManifest{{Reason: reason}},
 	}
 	require.NoError(t, transformScanCoverage(coverage, transformer))
 
-	want := "labelSelector: size > " + labelPseudonym + ", fieldSelector: , reason: retry"
-	require.Equal(t, want, coverage.FailedGVRPulls[0].Error)
-	require.Equal(t, want, coverage.PartialGVRPulls[0].Error)
+	wantDiag := `labelSelector: size > ` + labelPseudonym + `, fieldSelector: , reason: resource "` + resourcePseudonym + `" forbidden`
+	wantReason := `resource "` + resourcePseudonym + `" forbidden`
+	require.Equal(t, wantDiag, coverage.FailedGVRPulls[0].Error)
+	require.Equal(t, wantDiag, coverage.PartialGVRPulls[0].Error)
+	require.Equal(t, wantReason, coverage.NotEvaluatedControls[0].Reason)
+	require.Equal(t, wantReason, coverage.PolicyDegradations[0].Reason)
+	require.Equal(t, wantReason, coverage.SkippedManifests[0].Reason)
 }
