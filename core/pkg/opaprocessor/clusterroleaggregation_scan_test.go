@@ -2,6 +2,7 @@ package opaprocessor
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -351,4 +352,55 @@ deny contains msga if {
 		contributingRoleManifest, aggregatedBindingManifest, aggregatedServiceAccountManifest), control.ControlID)
 	require.NoError(t, err)
 	assert.Len(t, responses, 1)
+}
+
+// An enumerator that selects by an inherited permission must select the same
+// objects in a scan and in EvaluateRule, and the rule must see all of them.
+func TestAggregatedClusterRole_EnumeratorSeesTheSameInScanAndEvaluateRule(t *testing.T) {
+	const enumerator = `package armo_builtins
+import rego.v1
+
+deny contains msga if {
+	account := input[_]
+	account.kind == "ServiceAccount"
+	role := input[_]
+	role.kind == "ClusterRole"
+	"secrets" in role.rules[_].resources
+	binding := input[_]
+	endswith(binding.kind, "Binding")
+	binding.roleRef.name == role.metadata.name
+	binding.subjects[_].name == account.metadata.name
+	msga := {"alertMessage": "", "packagename": "armo_builtins", "alertScore": 0,
+		"failedPaths": [], "fixPaths": [], "alertObject": {"k8sApiObjects": [%s]}}
+}
+`
+	manifests := []string{aggregatedRoleManifest, contributingRoleManifest, aggregatedBindingManifest, aggregatedServiceAccountManifest}
+	for name, tt := range map[string]struct {
+		selected  string
+		manifests []string
+		findings  int
+	}{
+		"selects the account":          {selected: "account", manifests: manifests, findings: 1},
+		"selects the role":             {selected: "role", manifests: manifests, findings: 0},
+		"selects the account and role": {selected: "account, role", manifests: manifests, findings: 1},
+		"no contributing role":         {selected: "account", manifests: append([]string{manifests[0]}, manifests[2:]...), findings: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			control := rbacControl(joiningRule, nil)
+			control.Rules[0].ResourceEnumerator = fmt.Sprintf(enumerator, tt.selected)
+
+			scan := scanRBAC(t, control, rbacObjects(t, tt.manifests...), false)
+			var want []string
+			if tt.findings > 0 {
+				want = []string{aggregatedAccountID}
+			}
+			assert.Equal(t, want, failedRBACResults(scan))
+			assert.Empty(t, scan.AllResources[aggregatedRoleID].GetObject()["rules"], "the report keeps the manifest")
+
+			opap := NewOPAProcessor(cautils.NewOPASessionObjMock(), resources.NewRegoDependenciesDataMock(), "", "", "", false, nil)
+			responses, err := opap.EvaluateRule(context.Background(), &control.Rules[0], rbacObjects(t, tt.manifests...), control.ControlID)
+			require.NoError(t, err)
+			assert.Len(t, responses, tt.findings)
+		})
+	}
 }

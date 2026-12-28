@@ -216,10 +216,12 @@ func TestEvaluationInput_CELRuleGetsTheManifest(t *testing.T) {
 		clusterRole(t, "a", `x: "1"`, "", "pods"),
 		anyBinding(),
 	}
-	cel := evaluationInput(&reporthandling.PolicyRule{RuleLanguage: reporthandling.CELLanguage}, objects, true)
+	cel, originals := evaluationInput(&reporthandling.PolicyRule{RuleLanguage: reporthandling.CELLanguage}, objects, true)
 	assert.Empty(t, cel[0]["rules"])
-	rego := evaluationInput(&reporthandling.PolicyRule{RuleLanguage: reporthandling.RegoLanguage}, objects, true)
+	assert.Empty(t, originals)
+	rego, originals := evaluationInput(&reporthandling.PolicyRule{RuleLanguage: reporthandling.RegoLanguage}, objects, true)
 	assert.Equal(t, []string{"pods"}, ruleResources(rego[0]))
+	assert.Equal(t, objects[:1], originals)
 	assert.Empty(t, objects[0]["rules"])
 }
 

@@ -50,20 +50,40 @@ func aggregateRuleInput(rule *reporthandling.PolicyRule, resources []workloadint
 // manifests, a Rego rule that joins roles and bindings by itself, instead of
 // through a resource aggregator, gets the aggregated ClusterRoles with their
 // rules filled in. A CEL rule gets the objects as they are, like the API server
-// does when it admits them.
-func evaluationInput(rule *reporthandling.PolicyRule, objects []map[string]any, manifests bool) []map[string]any {
+// does when it admits them. originals holds the manifests of the ClusterRoles
+// that were filled in.
+func evaluationInput(rule *reporthandling.PolicyRule, objects []map[string]any, manifests bool) (input, originals []map[string]any) {
 	if !manifests || rule.RuleLanguage == reporthandling.CELLanguage {
-		return objects
+		return objects, nil
 	}
 	resolved := aggregatedClusterRoles(objects)
 	if len(resolved) == 0 {
-		return objects
+		return objects, nil
 	}
-	input := slices.Clone(objects)
+	input = slices.Clone(objects)
 	for i, object := range resolved {
+		originals = append(originals, objects[i])
 		input[i] = object
 	}
-	return input
+	return input, originals
+}
+
+// withManifests puts the manifests back in place of the ClusterRoles that were
+// filled in for the evaluation, so that these do not get into the report.
+func withManifests(resources, manifests []workloadinterface.IMetadata) []workloadinterface.IMetadata {
+	if len(manifests) == 0 {
+		return resources
+	}
+	byID := make(map[string]workloadinterface.IMetadata, len(manifests))
+	for _, manifest := range manifests {
+		byID[manifest.GetID()] = manifest
+	}
+	for i, resource := range resources {
+		if manifest, ok := byID[resource.GetID()]; ok {
+			resources[i] = manifest
+		}
+	}
+	return resources
 }
 
 // aggregatedClusterRole is a scanned ClusterRole with its rules filled in. It

@@ -1974,50 +1974,23 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		astEvalBufferPool.Put(bufPtr)
 	}()
 
+	// The enumerator and the rule evaluate the same objects.
+	evaluatedObjects, resolvedRoles := evaluationInput(rule, inputRawResources, opap.scansManifests())
+
 	// the failed resources are a subgroup of the enumeratedData, so we store the enumeratedData like it was the input data
-	enumeratedData, err := opap.enumerateData(ctx, rule, inputRawResources, controlID)
+	enumeratedData, err := opap.enumerateData(ctx, rule, evaluatedObjects, controlID)
 	if err != nil {
 		opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, inputResources, err)
 		return resources, attribution, fmt.Errorf("enumerator failed for namespace %q: %w", scope.name, err)
 	}
 
-	inputResources = opap.policyResources(enumeratedData)
+	inputResources = withManifests(opap.policyResources(enumeratedData), opap.policyResources(resolvedRoles))
 
 	// enumeratedIDs scopes which failed resources get reported, without
 	// scoping what the rule evaluates against below (that stays
-	// inputRawResources, the full aggregated input, so a rule that joins
-	// across kinds still sees every kind it matched). It only applies to
-	// rules that actually declare a ResourceEnumerator: for every other rule,
-	// enumerateData returns inputRawResources unchanged, which is not a
-	// selection to scope reporting by, and a rule that reports through its
-	// own synthesized ExternalObjects (e.g. audit-policy-content) has an
-	// identity that was never going to appear in that unchanged set anyway.
-	//
-	// When a rule does declare one, enumeratedIDs is built only from its
-	// real, stable-ID objects (K8sApiObjects), never from a
-	// RegoResponseVectorObject: a vector's GetID is a composite of its own
-	// fields, not the underlying resource's ID, so it can never match the ID
-	// a k8sApiObjects-reporting rule fails with, and an enumerator that
-	// reports purely through ExternalObjects (e.g. C-0042, C-0053) is meant
-	// to leave reporting unrestricted, not restricted to nothing.
-	// An enumerator that matched nothing at all yields an empty, non-nil set
-	// so nothing gets reported.
-	var enumeratedIDs map[string]struct{}
-	if ruleEnumeratorData(rule) != "" {
-		if len(enumeratedData) == 0 {
-			enumeratedIDs = map[string]struct{}{}
-		} else {
-			for _, r := range inputResources {
-				if objectsenvelopes.GetObjectType(r.GetObject()) == objectsenvelopes.TypeRegoResponseVectorObject {
-					continue
-				}
-				if enumeratedIDs == nil {
-					enumeratedIDs = make(map[string]struct{}, len(inputResources))
-				}
-				enumeratedIDs[r.GetID()] = struct{}{}
-			}
-		}
-	}
+	// evaluatedObjects, the full aggregated input, so a rule that joins
+	// across kinds still sees every kind it matched).
+	enumeratedIDs := enumeratedScope(rule, inputResources)
 
 	var addedResources []workloadinterface.IMetadata
 	for _, inputResource := range inputResources {
@@ -2038,7 +2011,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		}
 	}
 
-	ruleResponses, celOut, err := opap.runOPAOnSingleRule(ctx, rule, evaluationInput(rule, inputRawResources, opap.scansManifests()), ruleData, ruleRegoDependenciesData, controlID)
+	ruleResponses, celOut, err := opap.runOPAOnSingleRule(ctx, rule, evaluatedObjects, ruleData, ruleRegoDependenciesData, controlID)
 	if err != nil {
 		opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, inputResources, err)
 		return resources, attribution, fmt.Errorf("%s eval failed for namespace %q: %w", ruleEvalLanguage(rule), scope.name, err)
@@ -2396,6 +2369,42 @@ func (opap *OPAProcessor) missingNamespaceControlIDs() []string {
 	opap.mu.Lock()
 	defer opap.mu.Unlock()
 	return slices.Sorted(maps.Keys(opap.missingNamespaceControls))
+}
+
+// enumeratedScope returns the IDs a rule may report a failure for, or nil when
+// reporting is not restricted. resources is what the enumerator returned. The
+// scope only applies to rules that actually declare a ResourceEnumerator: for
+// every other rule, enumerateData returns its input unchanged, which is not a
+// selection to scope reporting by, and a rule that reports through its own
+// synthesized ExternalObjects (e.g. audit-policy-content) has an identity that
+// was never going to appear in that unchanged set anyway.
+//
+// When a rule does declare one, the scope is built only from its real,
+// stable-ID objects (K8sApiObjects), never from a RegoResponseVectorObject: a
+// vector's GetID is a composite of its own fields, not the underlying
+// resource's ID, so it can never match the ID a k8sApiObjects-reporting rule
+// fails with, and an enumerator that reports purely through ExternalObjects
+// (e.g. C-0042, C-0053) is meant to leave reporting unrestricted, not
+// restricted to nothing. An enumerator that matched nothing at all yields an
+// empty, non-nil set so nothing gets reported.
+func enumeratedScope(rule *reporthandling.PolicyRule, resources []workloadinterface.IMetadata) map[string]struct{} {
+	if ruleEnumeratorData(rule) == "" {
+		return nil
+	}
+	if len(resources) == 0 {
+		return map[string]struct{}{}
+	}
+	var ids map[string]struct{}
+	for _, r := range resources {
+		if objectsenvelopes.GetObjectType(r.GetObject()) == objectsenvelopes.TypeRegoResponseVectorObject {
+			continue
+		}
+		if ids == nil {
+			ids = make(map[string]struct{}, len(resources))
+		}
+		ids[r.GetID()] = struct{}{}
+	}
+	return ids
 }
 
 // policyResources restores the selected workload's manifest identity when
