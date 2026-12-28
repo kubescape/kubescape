@@ -50,9 +50,6 @@ var (
 	// A lone user info in an http(s) URL, as in https://TOKEN@github.com, is
 	// almost always a token.
 	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@"]+@`)
-	// Query parameters whose name looks like a secret carry their value in the
-	// URL and must not be disclosed in reports.
-	urlQueryParamPattern = regexp.MustCompile(`([?&])([^=&]+)=([^&#]*)`)
 
 	// Names that hold a password itself. Their value is the password even when
 	// it reads true or false, unlike a switch such as --enable-token-auth.
