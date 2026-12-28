@@ -293,6 +293,46 @@ resource "kubernetes_pod" "web" {
 	}
 }
 
+// A value can be sensitive in one of the inputs that render a resource. That
+// changes neither how often the resource is reported nor whether it is masked.
+func TestGetResources_TerraformResourceSensitiveInOneInput(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"infra/main.tf": `
+variable "config" {
+  default   = "value"
+  sensitive = true
+}
+module "web" {
+  source = "./web"
+  config = var.config
+}
+`,
+		"infra/web/main.tf": `
+variable "config" { default = "value" }
+
+resource "kubernetes_manifest" "web" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "Pod"
+    metadata   = { name = "web", annotations = { config = var.config } }
+    spec       = { containers = [{ name = "web", image = "web" }] }
+  }
+}
+`,
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+	}
+	for _, inputs := range [][]string{{"infra", "infra/web"}, {"infra/web", "infra"}} {
+		session := loadTerraformPods(t, dir, inputs...)
+		require.Len(t, session.AllResources, 1, "%v", inputs)
+		for id := range session.AllResources {
+			assert.Equal(t, [][]any{{"metadata", "annotations", "config"}}, session.TerraformSourceLocations[id].SensitiveFields(), "%v", inputs)
+		}
+	}
+}
+
 func TestSeparateTerraformRenders(t *testing.T) {
 	type pod struct{ name, path, image string }
 	for _, tt := range []struct {

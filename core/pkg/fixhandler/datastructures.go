@@ -87,6 +87,10 @@ type HelmFixSuggestion struct {
 	TemplateFile string              // chart-relative, e.g. "templates/deployment.yaml"
 	ValuesPaths  []string            // candidate dotted .Values.* keys referenced by the template; may be empty
 	FixPaths     []armotypes.FixPath // rule-suggested rendered-YAML edits, for the user to translate into values.yaml
+	// ManualFixPaths are the edits whose value the user has to supply, held
+	// back by --skip-user-values. They are printed only: nothing that writes a
+	// file may read them, so that a placeholder is never exported.
+	ManualFixPaths []armotypes.FixPath
 	// ValuesScope is the chart-relative scope a correlated values key belongs
 	// to: "" for the chart named by ChartPath, or a dependency path such as
 	// "charts/worker" when the template came from a subchart of it. A values

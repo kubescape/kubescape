@@ -193,9 +193,8 @@ func TestBuildPatchKeepsWhatTheFixDoesNotTouchInAJSONManifest(t *testing.T) {
 	assert.Equal(t, []string{`  "spec": {"containers": [{"name": "c", "image": "nginx:1.25"}]}`}, added)
 }
 
-// A field a fix adds can't be written into JSON in place, so the file is
-// re-encoded then, and stays JSON.
-func TestApplyFixToFileContentReEncodesAJSONManifestWhenAFixAddsAField(t *testing.T) {
+// A field a fix adds is written as JSON, so the file stays JSON.
+func TestApplyFixToFileContentKeepsAJSONManifestJSONWhenAFixAddsAField(t *testing.T) {
 	const expression = `select(di==0) | .spec.containers[0].securityContext.privileged |= false`
 	fixes := []ResourceFixInfo{{
 		Resource:        podResource("first"),

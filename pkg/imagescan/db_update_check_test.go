@@ -268,7 +268,7 @@ func TestNewVulnerabilityDBWithContext_FailedDownloadDoesNotShowTheURL(t *testin
 	}{
 		{"connection is closed", "db.tar.zst", "", "unable to download db: EOF"},
 		{"archive is missing", "db.tar.zst", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "bad response code: 404"},
-		{"path is not an archive", "db", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "bad response code: 404"},
+		{"path is not an archive", "db", "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "non-archive sources are not supported"},
 		{"length is not valid", "db.tar.zst", "HTTP/1.1 200 OK\r\nContent-Length: length-token\r\n\r\n", "malformed HTTP response"},
 		{"trailer is not valid", "db.tar.zst", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: trailer-token\x00\r\n\r\n", "malformed HTTP response"},
 	}

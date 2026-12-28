@@ -555,6 +555,7 @@ func separateTerraformRenders(inputs []loadedInput) {
 	}
 	taken := map[string]bool{}                       // IDs
 	earlierPaths := map[[sha256.Size]byte][]string{} // by digest
+	earlierLocations := map[string]cautils.SourceLocation{}
 	// By taken ID, a higher number of the same object below which none is free.
 	// The searches of many copies of a resource would otherwise try the same
 	// taken numbers over and over.
@@ -593,7 +594,10 @@ func separateTerraformRenders(inputs []loadedInput) {
 			taken[id] = true
 			sources[id] = input.sources[render.id]
 			if hasLocation {
-				locations[id] = location
+				// The location of the last input is used. A value can be
+				// sensitive in one input only, such as in a module that is
+				// also scanned through a call.
+				locations[id] = location.WithSensitiveFieldsOf(earlierLocations[id])
 			}
 		}
 		for _, render := range renders {
@@ -602,6 +606,7 @@ func separateTerraformRenders(inputs []loadedInput) {
 		}
 		maps.Copy(input.sources, sources)
 		maps.Copy(input.terraformLocations, locations)
+		maps.Copy(earlierLocations, locations)
 		for digest, paths := range newPaths {
 			earlierPaths[digest] = append(earlierPaths[digest], paths...)
 		}

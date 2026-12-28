@@ -1435,14 +1435,16 @@ func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	return resultsHandling, outcomeStage, resultsFinalized, nil
 }
 
-// protectResults applies the scan's requested privacy transform to results
-// before they are exposed, including a partial result returned after an
-// evaluation error. A failed transform returns no handler so unprotected data
-// cannot be published as a partial outcome.
+// protectResults masks sensitive Terraform values in results and applies the
+// scan's requested privacy transform to them before they are exposed, including
+// a partial result returned after an evaluation error. A failed transform
+// returns no handler so unprotected data cannot be published as a partial
+// outcome.
 func protectResults(scanInfo *cautils.ScanInfo, resultsHandling *resultshandling.ResultsHandler) (*resultshandling.ResultsHandler, error) {
 	if scanInfo == nil || resultsHandling == nil {
 		return resultsHandling, nil
 	}
+	opaprocessor.RedactTerraformValues(resultsHandling.GetData())
 	if scanInfo.EncryptionEnabled {
 		masterKey, err := reportcrypto.GetMasterKeyFromEnv("encryption")
 		if err != nil {

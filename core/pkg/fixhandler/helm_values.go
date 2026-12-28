@@ -996,11 +996,15 @@ func warnUnverifiedHelmValues(correlated []pendingHelmValue, ambiguous map[*repo
 // (two with generateName and no name, for example) is left out with a warning,
 // and the file is refused only when no other resource is left. An existing
 // destination is replaced only when overwrite
-// (--no-confirm) is set.
+// (--no-confirm) is set. Suggestions that hold only manual edits are ignored.
 func WriteHelmValuesFile(suggestions []HelmFixSuggestion, path string, overwrite bool) error {
 	if strings.TrimSpace(path) == "" {
 		return fmt.Errorf("helm values file path is empty")
 	}
+
+	// A suggestion with nothing to export must not count towards the checks
+	// below, for example as a second chart.
+	suggestions = ExportableHelmSuggestions(suggestions)
 
 	// One values file cannot serve keys from two chart roots, or keys from the
 	// chart root and a dependency: the parent release reads root keys, and a

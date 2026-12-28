@@ -652,7 +652,11 @@ func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanI
 	case printer.SPDXFormat:
 		return printerv2.NewSPDXPrinter()
 	case printer.PolicyReportFormat:
-		return printerv2.NewPolicyReportPrinter()
+		pp := printerv2.NewPolicyReportPrinter()
+		if scanInfo != nil {
+			pp.SetLabelFiltered(scanInfo.LabelSelector != "")
+		}
+		return pp
 	case printer.ExceptionsFormat:
 		return printerv2.NewExceptionsPrinter()
 	default:

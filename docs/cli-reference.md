@@ -47,6 +47,32 @@ reported resource (`resources[].source.relativePath` in JSON v2) and any
 skipped modules. Switching from a directory to a file can remove a workload
 from the report while its finding remains unresolved.
 
+#### Sensitive Terraform variables
+
+Controls see the real value of a variable declared `sensitive = true`, but scan
+results do not carry it. Every field whose value comes from such a variable is
+overwritten, also when the value passes through locals, expressions, `for_each`,
+`dynamic` blocks or the inputs of a local module. Text becomes `XXXXXX`; a
+number, a boolean or a value under `resources` becomes `null`. As in Terraform,
+`nonsensitive()` declares that a value may be shown, and a value computed from a
+sensitive one, such as its hash, is sensitive too.
+
+What this does not cover:
+
+- The `apiVersion`, `kind`, name and namespace of a resource and the names of its
+  containers and environment variables, which the results use to say what a
+  finding is about, and the keys of maps.
+- The names of the scanned images in the results of `--scan-images`.
+- What a finding says by itself. A failed control for privileged containers tells
+  that `privileged` is `true`.
+- Evidence shown with `--show-secrets`.
+- Warnings in the scan log, which can quote a value if an expression fails.
+
+A manifest decoded from text that contains a sensitive value, for example with
+`yamldecode()`, is sensitive as a whole. In a `List`, a field that is sensitive in
+one item is overwritten in all of them. A resource that uses the `sensitive()`
+function is not scanned, and is listed among the skipped manifests.
+
 ### Flags
 
 | Flag | Description | Default |
@@ -64,7 +90,7 @@ from the report while its finding remains unresolved.
 | `-e, --exclude-namespaces <ns>` | Namespaces to exclude (comma-separated). Cannot be combined with `--include-namespaces` | - |
 | `--encrypt` | Encrypt sensitive report metadata using the master key provided through the `KUBESCAPE_MASTER_KEY` environment variable. Requires `--format json` for reports that will later be decrypted with `kubescape decrypt`. If both `--encrypt` and `--hide` are specified, `--encrypt` takes precedence. | `false` |
 | `--exceptions <path>` | Path to exceptions file | - |
-| `--honor-inline-exceptions` | Honor `kubescape.io/skip-*` annotations as inline exception policies | on for local manifest files, off for live-cluster scans |
+| `--honor-inline-exceptions` | Honor `kubescape.io/skip-*` annotations as inline exception policies. For supported Kubernetes workload kinds in their built-in API group (`Deployment`, `DaemonSet`, `StatefulSet`, `ReplicaSet`, `ReplicationController`, `Job`, `CronJob`, and `PodTemplate`), pod-template annotations (`spec.template.metadata.annotations`, `spec.jobTemplate.spec.template.metadata.annotations`, and `template.metadata.annotations` for `PodTemplate`) are honored too; an annotation on the workload's own metadata takes precedence if both set the same key. Top-level annotations are honored on all resources, including custom resources, but a custom resource's `spec.template` is not treated as a pod template | on for local manifest files, off for live-cluster scans |
 | `--audit-exceptions` | Include exception usage details in supported scan outputs | `false` |
 | `--baseline <path>` | Path to a saved JSON scan report to diff the fresh scan against. With `scan image`, a report from `scan image --format json` — see [failing only on new vulnerabilities](image-scanning.md#failing-only-on-new-vulnerabilities). Not supported with `--encrypt` | - |
 | `--baseline-fail-on-new` | With `--baseline`, exit with code `1` when new or incomparable failures are found compared with the baseline. A failure is incomparable when a change in scan scope or coverage means it cannot be classified safely | `false` |
@@ -931,6 +957,18 @@ resources and with the create-only built-in `authorization.k8s.io/v1`
 `LocalSubjectAccessReview`. To get a `PolicyReport` for that resource, set
 `metadata.namespace` explicitly, even if the intended namespace is `default`.
 
+In a cluster scan, findings for an RBAC subject go to the `PolicyReport` of
+the subject's namespace. A binding can name a ServiceAccount in a namespace
+that was deleted, and the API server rejects a `PolicyReport` there. If the
+scan listed all namespaces and the subject's is not among them, Kubescape
+reports the subject where its binding is: in the `ClusterPolicyReport` for a
+`ClusterRoleBinding`, or in the binding's namespace for a `RoleBinding`.
+
+A scan does not know all namespaces if its controls do not read Namespaces
+(for example `scan control C-0035`), if its account cannot list them, or if
+`--label-selector` or a kind filter leaves some out. The findings then stay in
+the subject's namespace, as they do with `--hide` and `--encrypt`.
+
 ### OpenTelemetry export
 
 `--otel-endpoint` sends the scan's traces and metrics to any OTLP collector.
@@ -1271,9 +1309,11 @@ kubescape fix <report-file> [flags]
 ### Supported manifest formats
 
 YAML and JSON manifests are both fixed in place, in the format they were written
-in. A YAML file keeps its comments and layout, since only the changed lines are
-rewritten; a JSON file is re-encoded at the indentation it already used, JSON
-having no comments to preserve.
+in. Only the changed lines are rewritten, so a YAML file keeps its comments and
+layout and a JSON file keeps its layout; a field a fix adds is written in the
+file's own syntax. A JSON manifest that the editor cannot edit in place, such
+as one containing `\/`, is re-encoded instead, at the indentation it already
+used, so the formatting of lines no fix touches can change.
 
 A manifest that wraps several resources in one document, `kind: List` being the
 usual case, is left alone in either format: the fix paths would resolve against
@@ -1464,14 +1504,14 @@ a config omits, so the live `envFrom` survives.
 | `--dry-run` | Preview changes without applying | `false` |
 | `--no-confirm` | Apply without confirmation | `false` |
 | `-i`, `--interactive` | Show each resource's changes and ask before fixing it, instead of one prompt for the whole run. Only manifest files fixed in place are asked about: with `--dry-run`, `--no-confirm`, `--output-dir`, `--output-patch` or a cluster scan, the changes are shown without asking | `false` |
-| `--skip-user-values` | Skip changes requiring user values | `true` |
+| `--skip-user-values` | Skip changes requiring user values. Helm-rendered resources still list them as manual changes, which are never exported | `true` |
 | `--output-dir` | Write the fixes into this directory instead of their default destination. Manifest files: fixed copies that mirror the scanned tree, originals untouched. Cluster scans: one patched manifest per resource. A non-empty directory is refused unless `--no-confirm` is passed | *(fix in place / print to stdout)* |
 | `--output-patch` | Write the fixes for manifest files to this file as one unified diff instead of changing the manifests. Apply it from the scanned directory with `git apply` or `patch -p1`. The manifests are never modified, and an existing file is replaced only with `--no-confirm`. Not for cluster scans; cannot be combined with `--output-dir`, `--dry-run` or `--verify` | - |
 | `--verify` | After the fixes are applied in place, rescan the scanned directories and report, for each fixed control, whether the finding is `resolved`, `still failing` or `unverified`. Exits with an error unless every fix is resolved. Cannot be combined with `--dry-run`, `--output-dir` or `--output-patch`; not for cluster scans | `false` |
 | `--controls-config` | With `--verify`, the controls-config file the rescan uses instead of the one the report records. `--verify` refuses to run, before anything is changed or written, if the file it would use cannot be read or holds no control inputs. Only applies to `--verify` | - |
 | `--output-helm-values` | Write the suggested `values.yaml` edits for Helm-rendered resources into this file. The file can be partial even when the command succeeds, so check the warnings (see [Helm values export](#helm-values-export)). An existing file is replaced only with `--no-confirm`. Cannot be combined with `--dry-run` | - |
 | `--output-kustomize` | Write a `kustomization.yaml` and JSON 6902 patch files for Helm-rendered resources into this directory. A non-empty directory is refused unless `--no-confirm` is passed | - |
-| `--output-post-renderer <dir>` | Write an executable Helm `--post-renderer` script into this directory. Requires `--output-kustomize` to also be set. `renderer.sh` is written only when Kustomize patches are emitted: if both fixable resources and Helm suggestions are empty, the command logs `No issues to fix.` and returns without writing the script (with `--output-helm-values` also set, it instead fails with `no correlated Helm values to write to "<path>": the report holds no fixes to export`); if Kustomize patch emission is attempted but no patches are emitted (for example, every resource is declined or skipped), it skips the script with a warning. With `--dry-run`, patch emission is bypassed; declining the Kustomize overwrite prompt logs cancellation instead. Neither case produces the post-renderer warning. Apply with: `helm install <release> <chart> --post-renderer <dir>/renderer.sh` | - |
+| `--output-post-renderer <dir>` | Write an executable Helm `--post-renderer` script into this directory. Requires `--output-kustomize` to also be set. `renderer.sh` is written only when Kustomize patches are emitted: if both fixable resources and Helm suggestions are empty, the command logs `No issues to fix.` and returns without writing the script (with `--output-helm-values` also set, it instead fails with `no correlated Helm values to write to "<path>": the report holds no fixes to export`); if Kustomize patch emission is attempted but no patches are emitted (for example, every resource is declined or skipped), it skips the script with a warning. With `--dry-run`, patch emission is bypassed; declining the Kustomize overwrite prompt logs cancellation instead. Neither case produces the post-renderer warning. The patches `test` the values they were generated from, so applying them fails, instead of overwriting, when the chart later renders one of those fields differently: scan again and rerun `fix`. Apply with: `helm install <release> <chart> --post-renderer <dir>/renderer.sh` | - |
 | `-f`, `--values` | Specify Helm values in a YAML file (can specify multiple) | - |
 | `--set` | Set Helm values on the command line (e.g. `key1=val1,key2=val2`) | - |
 | `--set-string` | Set Helm STRING values on the command line | - |
@@ -1651,10 +1691,10 @@ written, since a patch that left a file out would read as complete.
 **Limitations.**
 
 - A change inside a line replaces the whole line in the patch.
-- YAML is edited in place, so comments, key order and the formatting of the
-  lines that are not fixed are kept. A JSON manifest is re-encoded with standard
-  indentation, as it is when fixed in place, so a manifest formatted another way
-  appears as changed throughout.
+- Manifests are edited in place, so comments, key order and the formatting of
+  the lines that are not fixed are kept, in YAML and JSON alike. A JSON manifest
+  that the editor cannot edit in place, such as one containing `\/`, is
+  re-encoded instead, so its formatting can change throughout the patch.
 - It is for manifest files. A cluster scan has no manifests to patch; use
   `--output-dir` to write one patched manifest per resource.
 - It cannot be combined with `--output-dir`, which also leaves the manifests

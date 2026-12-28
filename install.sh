@@ -1,6 +1,12 @@
 #!/bin/bash
 set -e
 
+{
+# The rest of this script is one group in braces. bash reads a group up to its
+# closing brace before it runs any of it. Piped in from curl, a download that
+# stops early is then a syntax error and nothing runs. Read line by line, bash
+# would run the part that arrived and exit 0 with the installation unfinished.
+
 reset_colors() {
     printf '\033[0m'
     if [ -t 2 ]; then
@@ -236,3 +242,4 @@ echo -e "\033[0;37;40m"
 echo -e "\033[0;37;32mFinished Installation.\n"
 $KUBESCAPE_EXEC version
 echo -e "\033[0;37;35m\nUsage: $ kubescape scan"
+}

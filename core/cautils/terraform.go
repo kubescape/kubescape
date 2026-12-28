@@ -158,9 +158,11 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 		td.outsideFiles = append(td.outsideFiles, outsideFiles...)
 		errs = append(errs, varFileErrs...)
 	}
-	locals, localExpressions := resolveLocals(files, varDefaults)
+	sensitivity := newTerraformSensitivity(declared, varDefaults, td.moduleInputs)
+	locals, localExpressions := resolveLocals(files, varDefaults, sensitivity)
 	evalCtx := newTerraformEvalContext(varDefaults, locals)
-	references := terraformReferenceChecker{localExpressions: localExpressions, moduleCtx: evalCtx, declaredVariables: declared, sourceSizes: merged.sourceSizes}
+	sensitivity.bind(evalCtx)
+	references := terraformReferenceChecker{localExpressions: localExpressions, moduleCtx: evalCtx, declaredVariables: declared, sourceSizes: merged.sourceSizes, sensitivity: sensitivity}
 	td.moduleCalls = collectTerraformModuleCalls(files, path, evalCtx, references)
 
 	workloads := map[string][]workloadinterface.IMetadata{}
@@ -192,6 +194,7 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 			if _, list, _ := listEnvelopeKind(manifest.object); !list {
 				location.tree = manifest.source
 			}
+			location.sensitiveFields = terraformWorkloadFields(manifest.object, manifest.sensitiveFields)
 			td.sourceLocations[workloadPath] = location
 			for _, w := range manifest.workloads {
 				if td.workspaceDir != "" && !pathcontainment.IsPathContained(td.workspaceDir, src) {
@@ -258,7 +261,7 @@ func collectVariableDefaults(body hcl.Body, defaults map[string]cty.Value, decla
 		}
 		name := block.Labels[0]
 		attrSchema := &hcl.BodySchema{
-			Attributes: []hcl.AttributeSchema{{Name: "default"}, {Name: "type"}, {Name: "nullable"}},
+			Attributes: []hcl.AttributeSchema{{Name: "default"}, {Name: "type"}, {Name: "nullable"}, {Name: "sensitive"}},
 		}
 		attrContent, _, _ := block.Body.PartialContent(attrSchema)
 		variable := newTerraformVariable(attrContent.Attributes["type"])
@@ -266,6 +269,9 @@ func collectVariableDefaults(body hcl.Body, defaults map[string]cty.Value, decla
 			if nonNullable, ok := terraformVariableNonNullable(attr); ok {
 				variable.nonNullable = nonNullable
 			}
+		}
+		if attr, ok := attrContent.Attributes["sensitive"]; ok {
+			variable.sensitive = terraformVariableSensitive(attr)
 		}
 		if attr, ok := attrContent.Attributes["default"]; ok {
 			if val, diags := attr.Expr.Value(nil); !diags.HasErrors() {
@@ -284,6 +290,19 @@ func collectVariableDefaults(body hcl.Body, defaults map[string]cty.Value, decla
 // such as "false", is accepted; ok is false when the value isn't a known bool
 // after conversion.
 func terraformVariableNonNullable(attr *hcl.Attribute) (nonNullable, ok bool) {
+	nullable, ok := terraformVariableBool(attr)
+	return ok && !nullable, ok
+}
+
+// terraformVariableSensitive reads a variable's sensitive argument. Terraform
+// rejects a value that isn't a known bool; the variable is then taken to be
+// sensitive.
+func terraformVariableSensitive(attr *hcl.Attribute) bool {
+	sensitive, ok := terraformVariableBool(attr)
+	return sensitive || !ok
+}
+
+func terraformVariableBool(attr *hcl.Attribute) (value, ok bool) {
 	val, diags := attr.Expr.Value(nil)
 	if diags.HasErrors() || !val.IsWhollyKnown() || val.IsNull() {
 		return false, false
@@ -292,7 +311,7 @@ func terraformVariableNonNullable(attr *hcl.Attribute) (nonNullable, ok bool) {
 	if err != nil || !val.IsKnown() || val.IsNull() {
 		return false, false
 	}
-	return val.False(), true
+	return val.True(), true
 }
 
 // extractKubernetesManifests finds resource "kubernetes_manifest" "x" { manifest = {...} }
@@ -340,6 +359,7 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 			sourceSize = reference.sourceSize(synBody, synBody.SrcRange.End.Byte-synBody.SrcRange.Start.Byte)
 		}
 		path := "kubernetes_manifest." + block.Labels[1]
+		reference.sensitivity.startBlock()
 		instances, err := terraformResourceInstances(attrContent.Attributes["count"], attrContent.Attributes["for_each"],
 			evalCtx, reference, path, sourceSize)
 		if err != nil {
@@ -371,7 +391,8 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 			}
 			source := newTerraformLocation(block.DefRange)
 			source.expression(attr.Expr, instanceCtx)
-			converted = append(converted, terraformManifest{resource: path, object: m, source: source})
+			reference.sensitivity.markFields(m, attr.Expr, instanceCtx, val)
+			converted = append(converted, terraformManifest{resource: path, object: m, source: source, sensitiveFields: reference.sensitivity.takeFields(m)})
 		}
 		if !leftOut {
 			manifests = append(manifests, converted...)

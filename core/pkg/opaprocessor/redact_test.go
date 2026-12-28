@@ -1375,6 +1375,55 @@ func TestRedactCommandLine_ShellCommandSubstitutions(t *testing.T) {
 	}
 }
 
+func TestRedactArg_ProcessSubstitutions(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		// The command inside is masked like any other, and the ) stays.
+		{"bash <(curl -s -u me:" + fake + " https://x)", "bash <(curl -s -u me:XXXXXX https://x)"},
+		{"bash <(PASSWORD=" + fake + " tool)", "bash <(PASSWORD=XXXXXX tool)"},
+		{"bash <(tool --password " + fake + ") arg", "bash <(tool --password XXXXXX) arg"},
+		{"while read l; do echo $l; done < <(mysql -p" + fake + " app)", "while read l; do echo $l; done < <(mysql -pXXXXXX app)"},
+		{"tool > >(mysql -p" + fake + ")", "tool > >(mysql -pXXXXXX)"},
+		{"tool | tee >(sshpass -p " + fake + " ssh host) >/dev/null", "tool | tee >(sshpass -p XXXXXX ssh host) >/dev/null"},
+		{"diff <(ls | wc -l; ls) <(redis-cli -a " + fake + " ping)", "diff <(ls | wc -l; ls) <(redis-cli -a XXXXXX ping)"},
+		{"(cat <((docker login -p " + fake + " reg)))", "(cat <((docker login -p XXXXXX reg)))"},
+		{"cat <(sshpass -p " + fake + " ssh host | grep ')')", "cat <(sshpass -p XXXXXX ssh host | grep ')')"},
+		{"cat <(sshpass -p " + fake + " ssh host", "cat <(sshpass -p XXXXXX ssh host"},
+		{"cat <(mysql -p" + fake + " app) <<EOF\nhi\nEOF", "cat <(mysql -pXXXXXX app) <<EOF\nhi\nEOF"},
+		// It can be nested in, or hold, other substitutions.
+		{"cat <(cat <(mysql -p" + fake + "))", "cat <(cat <(mysql -pXXXXXX))"},
+		{"echo \"$(cat <(mysql -p" + fake + "))\"", "echo \"$(cat <(mysql -pXXXXXX))\""},
+		{"echo `cat <(mysql -p" + fake + ")`", "echo `cat <(mysql -pXXXXXX)`"},
+		{"cat <(echo \"$(mysql -p" + fake + ")\")", "cat <(echo \"$(mysql -pXXXXXX)\")"},
+		{"bash -c 'cat <(mysql -p" + fake + ")'", "bash -c 'cat <(mysql -pXXXXXX)'"},
+		// As the value of a secret option it can print the secret.
+		{"app --password <(echo " + fake + ") --port 80", "app --password XXXXXX --port 80"},
+		{"keytool -list -storepass:file <(echo " + fake + ") -v", "keytool -list -storepass:file XXXXXX -v"},
+		{"keytool -list -storepass:file >(mysql --password=" + fake + ") -v", "keytool -list -storepass:file XXXXXX -v"},
+		{"curl -u <(printf user:" + fake + ") https://x", "curl -u <(printf user:XXXXXX) https://x"},
+		// lftp has no process substitution, so its commands still end at a ;.
+		{"lftp -c 'echo <( ; open -u me," + fake + " host'", "lftp -c 'echo <( ; open -u me,XXXXXX host'"},
+		{"echo 'echo <( ; open -u me," + fake + " host' | lftp", "echo 'echo <( ; open -u me,XXXXXX host' | lftp"},
+		// Nothing here is a secret.
+		{"keytool -list -storepass:file /run/pw -v", "keytool -list -storepass:file /run/pw -v"},
+		{"diff <(mkdir -p a) <(ssh -p2222 host)", "diff <(mkdir -p a) <(ssh -p2222 host)"},
+		{"exec > >(tee -a log) 2>&1; mkdir -p /data", "exec > >(tee -a log) 2>&1; mkdir -p /data"},
+		{"((i<(n+1))) && mkdir -p /data", "((i<(n+1))) && mkdir -p /data"},
+		// A quoted or escaped <( is text.
+		{"echo '<(' ; sshpass -p " + fake + " ssh host", "echo '<(' ; sshpass -p XXXXXX ssh host"},
+		{"echo \"a <(b\" ; sshpass -p " + fake + " ssh host", "echo \"a <(b\" ; sshpass -p XXXXXX ssh host"},
+		{"echo \\<\\( ; sshpass -p " + fake + " ssh host", "echo \\<\\( ; sshpass -p XXXXXX ssh host"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+
+	t.Run("too deep", func(t *testing.T) {
+		script := strings.Repeat("cat <(", maxRedactionDepth+1) + "mysql -p" + fake + strings.Repeat(")", maxRedactionDepth+1)
+		assert.Equal(t, redactedValue, redactArg(script))
+	})
+}
+
 func TestRedactCommandLine_NestedScriptSubstitutionsBoundedWork(t *testing.T) {
 	wrap := func(inner string, depth int) string {
 		s := inner
