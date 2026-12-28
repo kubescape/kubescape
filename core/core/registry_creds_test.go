@@ -1021,15 +1021,16 @@ func TestPullSecretCacheRetriesFailedReads(t *testing.T) {
 }
 
 // acceptingImageScanService stands in for a registry that accepts a single
-// username and records the credentials each scan attempt used.
+// login and records the credentials each scan attempt used.
 type acceptingImageScanService struct {
 	username string
+	password string
 	attempts []string
 }
 
 func (s *acceptingImageScanService) Scan(_ context.Context, image string, credentials imagescan.RegistryCredentials, _, _ []string) (*cautils.ImageScanData, error) {
 	s.attempts = append(s.attempts, credentials.Username)
-	if credentials.Username != s.username {
+	if credentials.Username != s.username || credentials.Password != s.password {
 		return nil, errors.New("UNAUTHORIZED: authentication required")
 	}
 	return &cautils.ImageScanData{Image: image}, nil
@@ -1081,7 +1082,7 @@ func TestImageScanTriesEveryPullSecretCredential(t *testing.T) {
 			jobs := buildWorkloadImageScanJobs(targets, credentials, imagescan.RegistryCredentials{}, nil)
 			require.Len(t, jobs, 1)
 
-			svc := &acceptingImageScanService{username: tt.registryUser}
+			svc := &acceptingImageScanService{username: tt.registryUser, password: containerTypesPlaceholderPassword}
 			scanResult, err := scanWithRegistryMapping(context.Background(), svc, jobs[0].Image, jobs[0].RegistryCredentials, nil, nil, nil, "")
 
 			require.NoError(t, err)
@@ -1130,6 +1131,10 @@ func TestImageScanTriesCLICredentialsAfterServiceAccount(t *testing.T) {
 			require.Len(t, jobs, 1)
 
 			svc := &acceptingImageScanService{username: tt.registryUser}
+			// The keychain is offered as an empty login.
+			if tt.registryUser != "" {
+				svc.password = containerTypesPlaceholderPassword
+			}
 			_, err := scanWithRegistryMapping(context.Background(), svc, jobs[0].Image, jobs[0].RegistryCredentials, nil, nil, nil, "")
 
 			assert.Equal(t, tt.wantErr, err != nil)

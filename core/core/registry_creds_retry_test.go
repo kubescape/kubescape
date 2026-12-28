@@ -397,3 +397,33 @@ func TestImageScanOrchestratorMutableTagChangeBetweenRetries(t *testing.T) {
 		})
 	}
 }
+
+// Once a login has read the mirror and the platform is missing there, the
+// explicit login cannot help and must not use up the time left for the scan.
+func TestExplicitCredentialsAreNotTriedWhenMirrorLacksPlatform(t *testing.T) {
+	const (
+		host   = "registry.example.com"
+		mirror = "mirror.example.com"
+	)
+	unreachable := &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	mismatch := &stereoscopeimage.ErrPlatformMismatch{ExpectedPlatform: "linux/arm64", Err: errors.New("mismatch")}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc := cancellingImageScanService{
+		refusingImageScanService: refusingImageScanService{
+			pullSecretTestImage + " encoded":   unreachable,
+			mirror + "/team-a/app:1.0 encoded": mismatch,
+		},
+		cancelOn: mirror + "/team-a/app:1.0 explicit",
+		cancel:   cancel,
+	}
+	credentials := []imagescan.RegistryCredentials{
+		{Authority: host, Username: "encoded", Password: containerTypesPlaceholderPassword},
+		{Authority: mirror, Username: "encoded", Password: containerTypesPlaceholderPassword},
+		{Authority: mirror, Username: "explicit", Password: conflictingExplicitPassword, Fallback: true},
+	}
+
+	_, err := scanWithRegistryMapping(ctx, svc, pullSecretTestImage, credentials, map[string]string{host: mirror}, nil, nil, "")
+
+	assert.True(t, isUnavailablePlatformError(err), "got: %v", err)
+}

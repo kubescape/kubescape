@@ -21,6 +21,10 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 )
 
+// conflictingExplicitPassword differs from the password in auth, so a mix-up of
+// the two logins is refused.
+const conflictingExplicitPassword = containerTypesPlaceholderPassword + "-explicit"
+
 // conflictingAuthSecret is a pull secret whose entry for key holds one login in
 // auth and another in the username and password fields.
 func conflictingAuthSecret(t *testing.T, name, key, encodedUser, explicitUser, explicitPassword string) runtime.Object {
@@ -39,7 +43,13 @@ func conflictingAuthSecret(t *testing.T, name, key, encodedUser, explicitUser, e
 // has been refused.
 func TestImageScanFallsBackToConflictingExplicitCredentials(t *testing.T) {
 	const host = "registry.example.com"
-	conflicting := conflictingAuthSecret(t, "conflicting", host, "encoded", "explicit", containerTypesPlaceholderPassword)
+	conflicting := conflictingAuthSecret(t, "conflicting", host, "encoded", "explicit", conflictingExplicitPassword)
+	passwords := map[string]string{
+		"encoded":        containerTypesPlaceholderPassword,
+		"explicit":       conflictingExplicitPassword,
+		"other-explicit": conflictingExplicitPassword,
+		"cli-user":       containerTypesPlaceholderPassword,
+	}
 	pod := func(pullSecrets ...string) workloadinterface.IMetadata {
 		return podPullingImage("app", "default", pullSecretTestImage, pullSecrets...)
 	}
@@ -76,7 +86,7 @@ func TestImageScanFallsBackToConflictingExplicitCredentials(t *testing.T) {
 		{
 			name: "a less specific key comes before the explicit login",
 			secrets: []runtime.Object{
-				conflictingAuthSecret(t, "team", host+"/team-a", "encoded", "explicit", containerTypesPlaceholderPassword),
+				conflictingAuthSecret(t, "team", host+"/team-a", "encoded", "explicit", conflictingExplicitPassword),
 				dockerConfigSecret(t, "org", registryAuth{host, "org"}),
 			},
 			workload:     pod("team", "org"),
@@ -85,7 +95,7 @@ func TestImageScanFallsBackToConflictingExplicitCredentials(t *testing.T) {
 		},
 		{
 			name:         "an explicit login that another pull secret also holds is tried once",
-			secrets:      []runtime.Object{conflicting, dockerConfigSecret(t, "later", registryAuth{host, "explicit"})},
+			secrets:      []runtime.Object{conflictingAuthSecret(t, "conflicting", host, "encoded", "explicit", containerTypesPlaceholderPassword), dockerConfigSecret(t, "later", registryAuth{host, "explicit"})},
 			workload:     pod("conflicting", "later"),
 			registryUser: "nobody",
 			wantAttempts: []string{"encoded", "explicit"},
@@ -109,7 +119,7 @@ func TestImageScanFallsBackToConflictingExplicitCredentials(t *testing.T) {
 		},
 		{
 			name:         "an entry for another registry is not offered",
-			secrets:      []runtime.Object{conflicting, conflictingAuthSecret(t, "other", "other.example.com", "other-encoded", "other-explicit", containerTypesPlaceholderPassword)},
+			secrets:      []runtime.Object{conflicting, conflictingAuthSecret(t, "other", "other.example.com", "other-encoded", "other-explicit", conflictingExplicitPassword)},
 			workload:     pod("conflicting", "other"),
 			registryUser: "other-explicit",
 			wantAttempts: []string{"encoded", "explicit"},
@@ -160,7 +170,7 @@ func TestImageScanFallsBackToConflictingExplicitCredentials(t *testing.T) {
 			jobs := buildWorkloadImageScanJobs(targets, credentials, cliCreds, nil)
 			require.Len(t, jobs, 1)
 
-			svc := &acceptingImageScanService{username: tt.registryUser}
+			svc := &acceptingImageScanService{username: tt.registryUser, password: passwords[tt.registryUser]}
 			_, err := scanWithRegistryMapping(context.Background(), svc, jobs[0].Image, jobs[0].RegistryCredentials, nil, nil, nil, "")
 
 			assert.Equal(t, tt.wantErr, err != nil)
@@ -232,7 +242,7 @@ func TestFailedExplicitCredentialsKeepScanResult(t *testing.T) {
 					ObjectMeta:       metav1.ObjectMeta{Name: "builder", Namespace: "default"},
 					ImagePullSecrets: []corev1.LocalObjectReference{{Name: "conflicting"}},
 				},
-				conflictingAuthSecret(t, "conflicting", host, "encoded", "explicit", containerTypesPlaceholderPassword),
+				conflictingAuthSecret(t, "conflicting", host, "encoded", "explicit", conflictingExplicitPassword),
 			)}
 			scanData := cautils.NewOPASessionObjMock()
 			scanData.AllResources[tt.workload.GetID()] = tt.workload

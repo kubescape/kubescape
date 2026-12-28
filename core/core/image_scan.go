@@ -2571,6 +2571,12 @@ func scanMappedImage(
 		default:
 		}
 
+		// The errors are joined, so this mirror is already reported as lacking the
+		// platform. A fallback could only run into the deadline and hide that.
+		if creds.Fallback && isUnavailablePlatformError(errors.Join(fallbackErrs...)) {
+			break
+		}
+
 		scanData, fallbackErr := scanImageForPlatform(ctx, svc, mappedImage, creds, vulnExceptions, sevExceptions, platform)
 		if fallbackErr == nil {
 			return scanData, nil
