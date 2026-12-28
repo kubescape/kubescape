@@ -112,10 +112,30 @@ func (t *recordingTransformer) replaceKnownIdentitiesPreservingLabelSelector(val
 		t.replaceKnownIdentities(value[seg.valueEnd:])
 }
 
+func (t *recordingTransformer) isGeneratedLabelValue(value string) bool {
+	if strings.HasPrefix(value, "ENC[AES256_GCM,") {
+		return true
+	}
+	for _, transformed := range t.byPrefix["lbl"] {
+		if transformed == value {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *recordingTransformer) replaceKnownIdentitiesInLabelSelector(selector string) string {
 	parts := splitLabelSelectorRequirements(selector)
 	for i, part := range parts {
 		if opStart := findLabelSelectorOperatorStart(part); opStart >= 0 {
+			if part[opStart] == '<' || part[opStart] == '>' {
+				rawVal := part[opStart+1:]
+				trimmed := strings.TrimSpace(rawVal)
+				if trimmed != "" && !t.isGeneratedLabelValue(trimmed) {
+					parts[i] = t.replaceKnownIdentities(part[:opStart]) + part[opStart:opStart+1] + t.replaceKnownIdentities(rawVal)
+					continue
+				}
+			}
 			parts[i] = t.replaceKnownIdentities(part[:opStart]) + part[opStart:]
 		} else {
 			parts[i] = t.replaceKnownIdentities(part)

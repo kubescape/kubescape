@@ -448,3 +448,28 @@ func TestLabelSelectorEncryptedEnvelopeNotSplitOnCommas(t *testing.T) {
 	want := "labelSelector: " + appPseudonym + "=" + envelope + ", size > " + envelope + ", fieldSelector: , reason: " + nonceClashPseudonym
 	require.Equal(t, want, got)
 }
+
+func TestLabelSelectorNonNumericComparisonOperandMasked(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	appPseudonym, err := transformer.Transform("res", "secret-app")
+	require.NoError(t, err)
+	nsPseudonym, err := transformer.Transform("ns", "secret-ns")
+	require.NoError(t, err)
+	numPseudonym, err := transformer.Transform("lbl", "2")
+	require.NoError(t, err)
+	// A resource matching the numeric label pseudonym must not overwrite the numeric operand.
+	_, err = transformer.Transform("res", numPseudonym)
+	require.NoError(t, err)
+
+	diagnostic := "labelSelector: size > secret-app, tier < secret-ns, count > 2, fieldSelector: , reason: retry"
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls:  []cautils.FailedGVRPull{{Error: diagnostic}},
+		PartialGVRPulls: []cautils.PartialGVRPull{{Error: diagnostic}},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+
+	want := "labelSelector: size > " + appPseudonym + ", tier < " + nsPseudonym + ", count > " + numPseudonym + ", fieldSelector: , reason: retry"
+	require.Equal(t, want, coverage.FailedGVRPulls[0].Error)
+	require.Equal(t, want, coverage.PartialGVRPulls[0].Error)
+}
