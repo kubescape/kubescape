@@ -68,22 +68,27 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	var inputs []loadedInput
 	var inputErrors []error
 	helmRendered := false
-	var helmFlagUsage cautils.HelmFlagUsage
+	var standaloneCharts []string
+	var kustomizeOwnedCharts []string
 	for path := range scanInfo.InputPatterns {
 		var input loadedInput
 		digests := make(cautils.ManifestDigests)
 		var skipped []cautils.SkippedManifest
 		var ignoreFile string
 		var inputRenderedHelm bool
-		var inputFlagUsage cautils.HelmFlagUsage
+		var inputStandaloneCharts []string
+		var inputKustomizeOwnedCharts []string
 
 		cloneDepth := scanInfo.EffectiveGitCloneDepth()
 		helmValueOpts := helmValueOptionsFromScanInfo(scanInfo)
 		err := cautils.CheckInputURL(scanInfo.InputPatterns[path])
 		if err == nil && scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
 			// A chart-and-file input names one workload, leaving nothing to narrow.
-			input.sources, input.workloads, err = getWorkloadFromHelmChartWithFlagUsage(ctx, scanInfo.InputPatterns[path], scanInfo.ChartPath, scanInfo.FilePath, helmValueOpts, cloneDepth, &inputFlagUsage, scanInfo.WorkspaceDir)
+			input.sources, input.workloads, err = getWorkloadFromHelmChart(ctx, scanInfo.InputPatterns[path], scanInfo.ChartPath, scanInfo.FilePath, helmValueOpts, cloneDepth, scanInfo.WorkspaceDir)
 			inputRenderedHelm = err == nil
+			if inputRenderedHelm {
+				inputStandaloneCharts = append(inputStandaloneCharts, scanInfo.ChartPath)
+			}
 		} else if err == nil {
 			pathFilter, filterErr := pathFilterFromScanInfo(ctx, scanInfo.InputPatterns[path], scanInfo)
 			if filterErr != nil {
@@ -97,7 +102,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			} else {
 				input.terraformLocations = map[string]cautils.SourceLocation{}
-				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInputWithFlagUsage(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, &inputFlagUsage, digests, scanInfo.WorkspaceDir)
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInputWithChartAccounting(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, &inputStandaloneCharts, &inputKustomizeOwnedCharts, digests, scanInfo.WorkspaceDir)
 				input.cloneRoot = cautils.GetClonedPath(scanInfo.InputPatterns[path], cloneDepth)
 				if input.cloneRoot != "" {
 					if gitURL, parseErr := giturl.NewGitAPI(scanInfo.InputPatterns[path]); parseErr == nil {
@@ -112,7 +117,8 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		// chart whose values leave the input no resources still counts.
 		if err == nil || errors.Is(err, ErrNoScannableResources) {
 			helmRendered = helmRendered || inputRenderedHelm
-			helmFlagUsage.Merge(inputFlagUsage)
+			standaloneCharts = append(standaloneCharts, inputStandaloneCharts...)
+			kustomizeOwnedCharts = append(kustomizeOwnedCharts, inputKustomizeOwnedCharts...)
 		}
 		if err != nil {
 			if len(scanInfo.InputPatterns) > 1 {
@@ -171,7 +177,10 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		// map all resources: map["/apiVersion/version/kind"][]<k8s workloads>
 		addWorkloadsToResourcesMap(mappedResources, input.workloads)
 	}
-	warnUnusedHelmFlags(ctx, scanInfo, helmRendered, helmFlagUsage)
+	warnKustomizeOwnedHelmFlags(ctx, scanInfo, kustomizeOwnedCharts, standaloneCharts)
+	if !helmRendered {
+		warnHelmFlagsWithoutChart(ctx, scanInfo)
+	}
 
 	sessionObj.SingleResourceScan = nil
 	selected, err := findScanObjectResource(mappedResources, scanInfo.ScanObject)
@@ -903,45 +912,32 @@ func setHelmValueFlags(scanInfo *cautils.ScanInfo) []string {
 	return flags
 }
 
-// unusedHelmValueFlags returns the Helm rendering flags set on scanInfo that did
-// not change any rendered standalone Helm chart, in the order the scan command
-// declares them.
-func unusedHelmValueFlags(scanInfo *cautils.ScanInfo, usage cautils.HelmFlagUsage) []string {
-	if scanInfo == nil {
-		return nil
-	}
-	var flags []string
-	for _, f := range []struct {
-		name string
-		set  bool
-		used bool
-	}{
-		{"--values", len(scanInfo.HelmValueFiles) > 0, usage.Values},
-		{"--set", len(scanInfo.HelmSetValues) > 0, usage.Set},
-		{"--set-string", len(scanInfo.HelmSetStringValues) > 0, usage.SetString},
-		{"--set-file", len(scanInfo.HelmSetFileValues) > 0, usage.SetFile},
-		{"--release-name", scanInfo.HelmReleaseName != "", usage.ReleaseName},
-		{"--release-namespace", scanInfo.HelmReleaseNamespace != "", usage.ReleaseNamespace},
-		{"--kube-version", scanInfo.HelmKubeVersion != "", usage.KubeVersion},
-		{"--api-versions", len(scanInfo.HelmAPIVersions) > 0, usage.APIVersions},
-	} {
-		if f.set && !f.used {
-			flags = append(flags, f.name)
-		}
-	}
-	return flags
-}
-
-// warnUnusedHelmFlags warns about Helm rendering flags that did not affect any
-// standalone Helm chart. Plain manifests, Kustomize builds (including
-// HelmChartInflationGenerator) and Terraform files never read these flags.
-func warnUnusedHelmFlags(ctx context.Context, scanInfo *cautils.ScanInfo, helmRendered bool, usage cautils.HelmFlagUsage) {
-	if !helmRendered {
-		warnHelmFlagsWithoutChart(ctx, scanInfo)
+// warnKustomizeOwnedHelmFlags warns per Kustomize-owned chart when CLI Helm
+// flags are set, because Kustomize's HelmChartInflationGenerator renders those
+// charts independently and ignores standalone Helm flags.
+func warnKustomizeOwnedHelmFlags(ctx context.Context, scanInfo *cautils.ScanInfo, kustomizeOwnedCharts, standaloneCharts []string) {
+	flags := setHelmValueFlags(scanInfo)
+	if len(flags) == 0 || len(kustomizeOwnedCharts) == 0 {
 		return
 	}
-	if flags := unusedHelmValueFlags(scanInfo, usage); len(flags) > 0 {
-		logger.L().Ctx(ctx).Warning("Helm flags have no effect on any rendered standalone Helm chart: " + strings.Join(flags, ", "))
+	owned := slices.Clone(kustomizeOwnedCharts)
+	slices.Sort(owned)
+	owned = slices.Compact(owned)
+
+	standalone := slices.Clone(standaloneCharts)
+	slices.Sort(standalone)
+	standalone = slices.Compact(standalone)
+
+	flagList := strings.Join(flags, ", ")
+	for _, chartDir := range owned {
+		fields := []helpers.IDetails{helpers.String("chart", chartDir)}
+		if len(standalone) > 0 {
+			fields = append(fields, helpers.String("standaloneCharts", strings.Join(standalone, ", ")))
+		}
+		logger.L().Ctx(ctx).Warning(
+			"Helm flags do not apply to Kustomize-owned Helm chart (rendered independently via HelmChartInflationGenerator): "+flagList,
+			fields...,
+		)
 	}
 }
 
@@ -977,16 +973,12 @@ func pathFilterFromScanInfo(ctx context.Context, input string, scanInfo *cautils
 }
 
 func getWorkloadFromHelmChart(ctx context.Context, path, helmPath, workloadPath string, helmValueOpts cautils.HelmValueOptions, cloneDepth int, workspaceOpt ...string) (map[string]reporthandling.Source, []workloadinterface.IMetadata, error) {
-	return getWorkloadFromHelmChartWithFlagUsage(ctx, path, helmPath, workloadPath, helmValueOpts, cloneDepth, nil, workspaceOpt...)
-}
-
-func getWorkloadFromHelmChartWithFlagUsage(ctx context.Context, path, helmPath, workloadPath string, helmValueOpts cautils.HelmValueOptions, cloneDepth int, flagUsage *cautils.HelmFlagUsage, workspaceOpt ...string) (map[string]reporthandling.Source, []workloadinterface.IMetadata, error) {
 	clonedRepo := cautils.GetClonedPath(path, cloneDepth)
 	if clonedRepo != "" {
 		workloadPath = filepath.Join(clonedRepo, workloadPath)
 	}
 
-	helmSourceToWorkloads, helmSourceToChart, _, _, err := cautils.LoadResourcesFromHelmChartsInCloneWithFlagUsage(ctx, helmPath, clonedRepo, helmValueOpts, nil, nil, flagUsage, workspaceOpt...)
+	helmSourceToWorkloads, helmSourceToChart, _, err := cautils.LoadResourcesFromHelmChartsInClone(ctx, helmPath, clonedRepo, helmValueOpts, nil, nil, workspaceOpt...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1143,17 +1135,18 @@ func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautil
 }
 
 func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
-	return getResourcesFromInputWithFlagUsage(ctx, path, helmValueOpts, pathFilter, cloneDepth, terraformLocations, helmRendered, nil, digests, workspaceOpt...)
+	return getResourcesFromInputWithChartAccounting(ctx, path, helmValueOpts, pathFilter, cloneDepth, terraformLocations, helmRendered, nil, nil, digests, workspaceOpt...)
 }
 
-// getResourcesFromInputWithFlagUsage loads one scan input. It also returns the local root the
+// getResourcesFromInputWithChartAccounting loads one scan input. It also returns the local root the
 // input's paths are reported against, or "" for a cloned remote repository, whose
 // temporary checkout must not leak into resource IDs. When terraformLocations
 // is not nil, it is filled with the Terraform resource block of each resource
 // converted from a .tf file, by resource ID. When helmRendered is not nil, it
-// is set to true if a Helm chart was rendered. When helmFlagUsage is not nil,
-// it records which HelmValueOptions flags affected at least one standalone chart.
-func getResourcesFromInputWithFlagUsage(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, helmFlagUsage *cautils.HelmFlagUsage, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
+// is set to true if a Helm chart was rendered. When standaloneCharts or
+// kustomizeOwnedCharts are not nil, they record the chart directories rendered
+// by standalone Helm vs. owned by Kustomize.
+func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, standaloneCharts, kustomizeOwnedCharts *[]string, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
@@ -1220,7 +1213,7 @@ func getResourcesFromInputWithFlagUsage(ctx context.Context, path string, helmVa
 	// A chart of a cloned repository must stay in the clone, like its other
 	// files. The values files are the user's, so the clone is not passed as
 	// the workspace, which would hold them to it too.
-	helmSourceToWorkloads, helmSourceToChart, renderedCharts, helmSkips, err := cautils.LoadResourcesFromHelmChartsInCloneWithFlagUsage(ctx, path, clonedRepo, helmValueOpts, ownedHelmCharts, pathFilter, helmFlagUsage, workspaceDir)
+	helmSourceToWorkloads, helmSourceToChart, renderedCharts, helmSkips, err := cautils.LoadResourcesFromHelmChartsInCloneWithSkips(ctx, path, clonedRepo, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
@@ -1228,6 +1221,12 @@ func getResourcesFromInputWithFlagUsage(ctx context.Context, path string, helmVa
 	// A rendered chart counts even when its values leave it no resources.
 	if helmRendered != nil && len(renderedCharts) > 0 {
 		*helmRendered = true
+	}
+	if standaloneCharts != nil && len(renderedCharts) > 0 {
+		*standaloneCharts = append(*standaloneCharts, renderedCharts...)
+	}
+	if kustomizeOwnedCharts != nil && len(ownedHelmCharts) > 0 {
+		*kustomizeOwnedCharts = append(*kustomizeOwnedCharts, ownedHelmCharts...)
 	}
 
 	// load resource from local file system
