@@ -519,9 +519,9 @@ func extractFailingResourcesWithMatcher(report *reporthandlingv2.PostureReport, 
 						// here.
 						entry.FilePath = filepath.ToSlash(strings.ReplaceAll(src.RelativePath, `\`, "/"))
 					} else if sourcePathFile != "" {
-						entry.FilePath = sourcePathFile
+						entry.FilePath = filepath.ToSlash(strings.ReplaceAll(sourcePathFile, `\`, "/"))
 					} else if src != nil && src.Path != "" {
-						entry.FilePath = src.Path
+						entry.FilePath = filepath.ToSlash(strings.ReplaceAll(src.Path, `\`, "/"))
 					}
 				}
 
@@ -540,7 +540,7 @@ func extractFailingResourcesWithMatcher(report *reporthandlingv2.PostureReport, 
 						} else {
 							var root string
 							if src != nil && src.Path != "" && src.Path != entry.FilePath {
-								root = src.Path
+								root = filepath.ToSlash(strings.ReplaceAll(src.Path, `\`, "/"))
 							} else if scanRoot := reportScanRoot(report); scanRoot != "" {
 								root = scanRoot
 							}
