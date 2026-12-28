@@ -558,11 +558,13 @@ func jsonPatchCanSet(entry map[string]interface{}, pointer, value, overlayDir st
 	return false
 }
 
-// containersChangeAfterRemediation reports whether a patch changes the
-// containers of the target after the remediation patch has run.
+// containersChangeAfterRemediation reports whether anything may change the
+// containers of the target after the remediation patch has run. Transformers
+// count, because their configuration can hold any change.
 func containersChangeAfterRemediation(meta kustomizationMeta, targetKind, targetName, selfPatchName, overlayDir string, sourceRoot *os.Root) bool {
 	targetName = selectableName(meta, targetKind, targetName, overlayDir, sourceRoot)
-	return hasPrecedingContainerPatches(patchesAfterSelf(meta, selfPatchName), targetKind, targetName, selfPatchName, overlayDir, sourceRoot) ||
+	return len(meta.Transformers) > 0 ||
+		hasPrecedingContainerPatches(patchesAfterSelf(meta, selfPatchName), targetKind, targetName, selfPatchName, overlayDir, sourceRoot) ||
 		hasSubsequentJson6902ContainerPatches(meta, targetKind, targetName, overlayDir, sourceRoot)
 }
 
@@ -583,26 +585,41 @@ func changesAfterRemediation(meta kustomizationMeta, targetKind, targetName, sel
 	return false
 }
 
-// createsRenderedParent reports whether a fix would create a parent field that the origin
-// manifest does not have but the rendered resource does. An add operation for it would
-// replace everything the field already holds.
-func createsRenderedParent(renderedObj, originObj map[string]interface{}, renderedPath, originPath string) bool {
+// renderedOnlyParent returns the path of the outermost parent of a fix that the rendered
+// resource has but the origin manifest does not, or an empty string. Something in the
+// Kustomize build creates that field, before the remediation or after it.
+func renderedOnlyParent(renderedObj, originObj map[string]interface{}, renderedPath, originPath string) string {
 	renderedParts, err := parseYAMLPath(renderedPath)
 	if err != nil {
-		return false
+		return ""
 	}
 	originParts, err := parseYAMLPath(originPath)
 	if err != nil {
-		return false
+		return ""
 	}
 	var rendered, origin interface{} = renderedObj, originObj
 	for i := 0; i < len(renderedParts)-1 && i < len(originParts)-1; i++ {
 		rendered, origin = childAt(rendered, renderedParts[i]), childAt(origin, originParts[i])
 		if origin == nil {
-			return rendered != nil
+			if rendered == nil {
+				return ""
+			}
+			return formatYAMLPath(renderedParts[:i+1])
 		}
 	}
-	return false
+	return ""
+}
+
+// writtenAfterPatches reports whether Kustomize may write the field at path, or a field
+// inside it, in a step behind patches: with a replacement, or with the labels and
+// annotations of the overlay.
+func writtenAfterPatches(meta kustomizationMeta, replacements []interface{}, resource *replacementTarget, targetKind, targetName, path string) bool {
+	if replacementOverwrites(replacements, resource, path) {
+		return true
+	}
+	parts, err := parseYAMLPath(path)
+	return err == nil && (meta.CommonLabels != nil || meta.CommonAnnotations != nil || meta.Labels != nil) &&
+		slices.ContainsFunc(parts, func(p yamlPathPart) bool { return p.key == "metadata" })
 }
 
 func childAt(parent interface{}, part yamlPathPart) interface{} {
@@ -737,6 +754,7 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 	// sees the rendered resource unless something changes the resource later. The
 	// origin manifest shows none of those patches.
 	originObj, _ := tryResolveOriginObject(fix, meta, sourceRoot)
+	knownOrigin := originObj
 	if originObj != nil &&
 		(!changesAfterRemediation(meta, selectKind, selectName, selfPatchName) ||
 			hasPrecedingContainerPatches(meta, selectKind, selectName, selfPatchName, overlayDir, sourceRoot)) {
@@ -783,7 +801,18 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		if err != nil {
 			return nil, err
 		}
-		if originObj != nil && createsRenderedParent(workingObj, originObj, efp.Path, remapped.Path) {
+		if knownOrigin != nil && originObj == nil {
+			// The patch relies on the parents of the rendered field. One that is
+			// written after the patches may not be there yet.
+			inOrigin, err := remapContainerFixPath(workingObj, knownOrigin, efp, meta, selfPatchName, overlayDir, sourceRoot)
+			if err != nil {
+				inOrigin = efp
+			}
+			if parent := renderedOnlyParent(workingObj, knownOrigin, efp.Path, inOrigin.Path); parent != "" && writtenAfterPatches(meta, replacements, resource, selectKind, selectName, parent) {
+				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), parent)
+			}
+		}
+		if originObj != nil && renderedOnlyParent(workingObj, originObj, efp.Path, remapped.Path) != "" {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the origin manifest does not have the parent field, and the overlay modifies the resource after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
 		concreteFixPaths = append(concreteFixPaths, remapped)
@@ -1160,6 +1189,9 @@ type kustomizationMeta struct {
 	PatchesJson6902       []interface{} `yaml:"patchesJson6902"`
 	Replacements          []interface{} `yaml:"replacements"`
 	Transformers          []interface{} `yaml:"transformers"`
+	CommonLabels          interface{}   `yaml:"commonLabels"`
+	CommonAnnotations     interface{}   `yaml:"commonAnnotations"`
+	Labels                interface{}   `yaml:"labels"`
 }
 
 // tryResolveOriginObject attempts to find and decode the origin resource object on disk

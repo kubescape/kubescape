@@ -931,3 +931,59 @@ func TestApplyKustomizeOverlay_KnownOriginWithPatchBehindRemediationKeepsSecurit
 		return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
 	})
 }
+
+// The rendered object shows a parent field that Kustomize only creates after
+// the patches, so an add operation inside it would not find it.
+func TestApplyKustomizeOverlay_KnownOriginWithParentCreatedAfterPatches(t *testing.T) {
+	const securityContext = "spec.template.spec.containers[0].securityContext"
+	replace := func(field string) string {
+		return "replacements:\n  - source: {kind: Deployment, name: my-app, fieldPath: spec.replicas}\n    targets:\n      - select: {kind: Deployment, name: my-app}\n        fieldPaths: [" + field + "]\n        options: {create: true}\n"
+	}
+	limits := "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/containers/0/imagePullPolicy, value: Always}\n"
+	for _, tt := range []struct {
+		name, baseFields, overlayFields, path string
+		refused                               bool
+	}{
+		{name: "replacement creates the parent", overlayFields: replace("spec.template.spec.containers.[name=app].securityContext.runAsUser"), path: securityContext + ".readOnlyRootFilesystem", refused: true},
+		{name: "replacement creates an outer parent", overlayFields: replace("spec.template.spec.containers.[name=app].securityContext.runAsUser"), path: securityContext + ".seccompProfile.enabled", refused: true},
+		{name: "replacement creates the parent behind a container patch", overlayFields: limits + replace("spec.template.spec.containers.[name=app].securityContext.runAsUser"), path: securityContext + ".readOnlyRootFilesystem", refused: true},
+		{name: "replacement writes another field", baseFields: "patches:\n  - path: harden.yaml\n", overlayFields: replace("spec.minReadySeconds"), path: securityContext + ".readOnlyRootFilesystem"},
+		{name: "annotations of the overlay", overlayFields: "commonAnnotations: {owner: team}\n", path: "spec.template.metadata.annotations.custom", refused: true},
+		{name: "labels of the overlay", overlayFields: "commonLabels: {owner: team}\n", path: "metadata.labels.custom", refused: true},
+		{name: "labels field of the overlay", overlayFields: "labels:\n  - pairs: {owner: team}\n", path: "metadata.labels.custom", refused: true},
+		{name: "annotations and a fix of the container", baseFields: "patches:\n  - path: harden.yaml\n", overlayFields: "commonAnnotations: {owner: team}\n", path: securityContext + ".readOnlyRootFilesystem"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, overlayDir := writeHardenedOverlay(t, tt.baseFields, tt.overlayFields)
+			deployment := filepath.Join(root, "base", "deployment.yaml")
+			content, err := os.ReadFile(deployment)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(deployment, []byte(strings.Replace(string(content), "spec:\n", "spec:\n  replicas: 2\n", 1)), 0600))
+			fix := func() (int, []error) {
+				return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", tt.path)
+			}
+			if tt.refused {
+				requireRefused(t, overlayDir, fix)
+				return
+			}
+			_, errs := fix()
+			require.Empty(t, errs)
+			assert.Equal(t, map[string]interface{}{
+				"capabilities":           map[string]interface{}{"drop": []interface{}{"ALL"}},
+				"readOnlyRootFilesystem": true,
+			}, overlayContainersByName(t, renderOverlay(t, overlayDir))["app"]["securityContext"])
+		})
+	}
+}
+
+// A transformer runs after the remediation and can move the containers, so the
+// rendered index may be the one of another container.
+func TestApplyKustomizeOverlay_TransformerMayMoveContainers(t *testing.T) {
+	for _, relativePath := range []string{"base/deployment.yaml", "overlays/prod"} {
+		root, overlayDir := writeHardenedOverlay(t, "", "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/containers/0/imagePullPolicy, value: Always}\n"+
+			"transformers:\n  - |-\n    apiVersion: builtin\n    kind: PatchJson6902Transformer\n    metadata: {name: sidecar}\n    target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    jsonOp: '[{\"op\": \"add\", \"path\": \"/spec/template/spec/containers/0\", \"value\": {\"name\": \"first\", \"image\": \"busybox\"}}]'\n")
+		requireRefused(t, overlayDir, func() (int, []error) {
+			return fixOverlayPathFrom(t, root, overlayDir, relativePath, "spec.template.spec.containers[1].securityContext.readOnlyRootFilesystem")
+		})
+	}
+}
