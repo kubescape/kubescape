@@ -1102,6 +1102,20 @@ func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		resultsHandling        *resultshandling.ResultsHandler
 	)
 
+	// A scan that fails before returning a handler never reaches HandleResults,
+	// so record its missing coverage here. Reporting and threshold failures
+	// happen after a successful scanContext return and are not marked incomplete.
+	defer func() {
+		if scanErr == nil || scanInfo.DryRun {
+			return
+		}
+		var imageScanData []cautils.ImageScanData
+		if resultsHandling != nil {
+			imageScanData = resultsHandling.ImageScanData
+		}
+		resultshandling.RecordIncompleteScan(ctx, scanInfo, imageScanData)
+	}()
+
 	// Output printers open their writers during interface setup. Scan owns
 	// those writers until a successful return hands them to ResultsHandler.
 	printersOwnedByScan := true

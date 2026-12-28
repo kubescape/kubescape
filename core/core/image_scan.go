@@ -41,7 +41,6 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
-	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 )
@@ -2774,14 +2773,14 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 		return false, errors.New("uninitialized scan parameters")
 	}
 
+	scanInfo.SetScanType(cautils.ScanTypeImage)
+
 	ctx = withImageClassifyCache(ctx)
 	images := imgScanInfo.Images
 	if len(images) == 0 {
 		recordIncompleteImageScan(ctx, scanInfo)
 		return false, fmt.Errorf("no image provided to scan")
 	}
-
-	scanInfo.SetScanType(cautils.ScanTypeImage)
 
 	// Ensure scanInfo knows about every image target and underlying local file for output safety checks,
 	// while preserving any existing input patterns.
@@ -2957,17 +2956,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 }
 
 func recordIncompleteImageScan(ctx context.Context, scanInfo *cautils.ScanInfo) {
-	if !telemetry.Active() {
-		return
-	}
-	target := ""
-	if scanInfo != nil {
-		target = string(scanInfo.ScanType)
-	}
-	telemetry.RecordScan(ctx, telemetry.ScanOutcome{
-		Target:     target,
-		Incomplete: true,
-	})
+	resultshandling.RecordIncompleteScan(ctx, scanInfo, nil)
 }
 
 // publishImageScanResults prints and saves the results, sends notifications and
@@ -3002,9 +2991,7 @@ func publishImageScanResultsWithError(ctx context.Context, resultsHandler *resul
 	// once at least one image has produced results.
 	outputPrinters, err := GetOutputPrinters(scanInfo, ctx, "")
 	if err != nil {
-		if !allImagesScanned || incompleteListing != nil {
-			recordIncompleteImageScan(ctx, scanInfo)
-		}
+		resultshandling.RecordImageScanOutcome(ctx, scanInfo, resultsHandler.ImageScanData, !allImagesScanned || incompleteListing != nil)
 		return false, errors.Join(err, incompleteListing)
 	}
 	resultsHandler.PrinterObjs = outputPrinters

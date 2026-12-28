@@ -10,6 +10,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/meta"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
 	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
 	"github.com/kubescape/kubescape/v4/core/pkg/telemetry/telemetrytest"
 	"github.com/spf13/cobra"
@@ -206,6 +207,35 @@ func TestWrapWithTelemetryFlushesAfterFailedScan(t *testing.T) {
 	// an operator wants a trace for.
 	assert.ErrorIs(t, err, wantErr)
 	assert.False(t, telemetry.Active())
+}
+
+func TestWrapWithTelemetryThresholdFailureAfterCompletedScanIsNotIncomplete(t *testing.T) {
+	clearTelemetryEnvironment(t)
+
+	collector, err := telemetrytest.Start()
+	require.NoError(t, err)
+	t.Cleanup(collector.Close)
+
+	thresholdErr := errors.New("threshold exceeded")
+	ks := &contextKubescape{ctx: context.Background()}
+	scanInfo := &cautils.ScanInfo{OtelEndpoint: collector.Endpoint()}
+	run := wrapWithTelemetry(func(cmd *cobra.Command, _ []string) error {
+		scanInfo.SetScanType(cautils.ScanTypeCluster)
+		handler := resultshandling.NewResultsHandler(nil, nil, explicitThresholdPrinter{})
+		handler.SetData(cautils.NewOPASessionObjMock())
+		require.NoError(t, handler.HandleResults(ks.Context(), scanInfo))
+		return thresholdErr
+	}, ks, scanInfo)
+
+	err = run(newTestCommand("scan", nil), nil)
+	require.ErrorIs(t, err, thresholdErr)
+	assert.False(t, collector.HasMetric("kubescape_scan_incomplete_total"),
+		"a threshold failure after the scan completed must not mark coverage incomplete")
+	count, _ := collector.HistogramSum("kubescape_scan_duration_seconds", map[string]string{
+		"kubescape.scan.target":     string(cautils.ScanTypeCluster),
+		"kubescape.scan.incomplete": "false",
+	})
+	assert.Equal(t, uint64(1), count)
 }
 
 func TestWrapWithTelemetryShutsDownOnPanic(t *testing.T) {
