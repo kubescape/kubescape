@@ -221,14 +221,15 @@ func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terr
 		if err == nil {
 			manifests[i].workloads, err = ReadFile(data, JSON_FILE_FORMAT)
 		}
-		if err != nil && len(manifests[i].workloads) > 0 {
-			// A schema error comes with the workloads, which are still scanned.
-			logger.L().Warning("Terraform manifest does not match the Kubernetes schema", helpers.String("resource", manifests[i].resource), helpers.Error(err))
-		} else if err != nil {
+		if err != nil && !onlySchemaErrors(err) {
 			resource := manifests[i].resource
 			invalid[resource] = true
 			errs = append(errs, &terraformResourceError{resource: resource, invalid: true,
 				err: fmt.Errorf("%s: %s is not a valid Kubernetes object: %w", src, resource, err)})
+		} else if err != nil {
+			// A schema error leaves nothing out of the scan, even when the
+			// manifest is an empty list and so has no workloads.
+			logger.L().Warning("Terraform manifest does not match the Kubernetes schema", helpers.String("resource", manifests[i].resource), helpers.Error(err))
 		}
 	}
 	return slices.DeleteFunc(manifests, func(manifest terraformManifest) bool { return invalid[manifest.resource] }), errs
