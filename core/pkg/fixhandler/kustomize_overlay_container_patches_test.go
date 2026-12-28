@@ -983,3 +983,12 @@ func TestApplyKustomizeOverlay_TransformerMayMoveContainers(t *testing.T) {
 		})
 	}
 }
+
+// When the origin manifest shows the containers as the remediation finds them,
+// a transformer is no reason to refuse the fix.
+func TestApplyKustomizeOverlay_KnownOriginWithTransformerIsFixed(t *testing.T) {
+	root, overlayDir := writeHardenedOverlay(t, "", "transformers:\n  - |-\n    apiVersion: builtin\n    kind: PatchJson6902Transformer\n    metadata: {name: replicas}\n    target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    jsonOp: '[{\"op\": \"add\", \"path\": \"/spec/replicas\", \"value\": 3}]'\n")
+	_, errs := fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+	require.Empty(t, errs)
+	assert.Equal(t, map[string]interface{}{"readOnlyRootFilesystem": true}, overlayContainersByName(t, renderOverlay(t, overlayDir))["app"]["securityContext"])
+}
