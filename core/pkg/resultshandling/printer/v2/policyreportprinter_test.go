@@ -412,6 +412,21 @@ func TestPolicyReport_RBACSubjectInMissingNamespace(t *testing.T) {
 			session.PartialGVRFailures = []cautils.PartialGVRPull{{GVR: namespacesGVR, Error: "timeout"}}
 		}},
 		{name: "label selector", binding: clusterRoleBinding, namespaces: []string{"team-a"}, labelFiltered: true, wantNamespace: "team-b"},
+		{name: "namespaces listed for the report only", binding: clusterRoleBinding, wantNamespace: "", change: func(session *cautils.OPASessionObj) {
+			session.ListedGVRs = map[string]bool{"rbac.authorization.k8s.io/v1/clusterrolebindings": true}
+			session.ClusterNamespaces = map[string]struct{}{"team-a": {}}
+		}},
+		{name: "namespaces listed for the report only, existing namespace", binding: clusterRoleBinding, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.ListedGVRs = map[string]bool{"rbac.authorization.k8s.io/v1/clusterrolebindings": true}
+			session.ClusterNamespaces = map[string]struct{}{"team-a": {}, "team-b": {}}
+		}},
+		{name: "label selector, namespaces listed for the report", binding: roleBinding, labelFiltered: true, wantNamespace: "team-a", change: func(session *cautils.OPASessionObj) {
+			session.ClusterNamespaces = map[string]struct{}{"team-a": {}}
+		}},
+		{name: "hidden or encrypted names, namespaces listed for the report", binding: clusterRoleBinding, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.SourcePathsAnonymized = true
+			session.ClusterNamespaces = map[string]struct{}{"team-a": {}}
+		}},
 		{name: "single workload scan", binding: clusterRoleBinding, namespaces: []string{"team-a"}, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
 			session.SingleResourceScan = workloadinterface.NewWorkloadObj(object("v1", "Pod", "team-a", "web"))
 		}},
