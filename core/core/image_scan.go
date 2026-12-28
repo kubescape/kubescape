@@ -2406,7 +2406,10 @@ func credentialsMatchRegistry(creds imagescan.RegistryCredentials, host string) 
 // credentialsForImage returns the deduplicated subset of credsList that applies
 // to image's registry host, ordered with host-scoped entries before wildcard
 // (empty-authority) entries. An empty credential, which leaves the login to the
-// keychain, comes last if none match or all of them are from a service account.
+// keychain, follows if none match or all of them are from a service account.
+// Fallback credentials come after all of these: a resolution error ends the
+// attempts and moves on to the mapped mirror, so an earlier fallback could keep
+// one of the others from being tried.
 func credentialsForImage(image string, credsList []imagescan.RegistryCredentials) []imagescan.RegistryCredentials {
 	return credentialsForImageWithCtx(context.Background(), image, credsList)
 }
@@ -2420,7 +2423,7 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 		return credsList
 	}
 
-	var specific, wildcard []imagescan.RegistryCredentials
+	var specific, wildcard, fallbacks []imagescan.RegistryCredentials
 	explicit := false
 	seen := make(map[imagescan.RegistryCredentials]struct{}, len(credsList))
 	for _, creds := range credsList {
@@ -2434,6 +2437,10 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 		// Before the duplicates are dropped: a login that is also passed explicitly
 		// is explicit, even when the copy of the service account comes first.
 		explicit = explicit || !creds.FromServiceAccount
+		if creds.Fallback {
+			fallbacks = append(fallbacks, creds)
+			continue
+		}
 		if trimmed.Authority == "" {
 			if _, dup := seen[trimmed]; !dup {
 				seen[trimmed] = struct{}{}
@@ -2454,6 +2461,13 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 	// account must not keep it from being tried, as nobody chose them for the scan.
 	if !explicit {
 		matched = append(matched, imagescan.RegistryCredentials{})
+	}
+	for _, creds := range fallbacks {
+		trimmed := creds.Trimmed()
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			matched = append(matched, creds)
+		}
 	}
 	return matched
 }
@@ -2486,6 +2500,12 @@ func scanWithRegistryMapping(
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
+		}
+
+		// An earlier login could read the image, which lacks the platform. A
+		// refused fallback must not replace that result with a failed pull.
+		if creds.Fallback && (platformErr != nil || isUnavailablePlatformError(lastErr)) {
+			break
 		}
 
 		scanData, lastErr = scanImageForPlatform(ctx, svc, img, creds, vulnExceptions, sevExceptions, platform)

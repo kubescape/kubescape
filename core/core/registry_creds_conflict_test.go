@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"net"
 	"testing"
 
+	stereoscopeimage "github.com/anchore/stereoscope/pkg/image"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -32,8 +35,8 @@ func conflictingAuthSecret(t *testing.T, name, key, encodedUser, explicitUser, e
 }
 
 // The kubelet only uses auth when an entry also has a username and password. The
-// scan tries that login first, and the explicit one only after every login the
-// kubelet would use has been refused.
+// scan tries that login first, and the explicit one only after every other login
+// has been refused.
 func TestImageScanFallsBackToConflictingExplicitCredentials(t *testing.T) {
 	const host = "registry.example.com"
 	conflicting := conflictingAuthSecret(t, "conflicting", host, "encoded", "explicit", containerTypesPlaceholderPassword)
@@ -122,19 +125,19 @@ func TestImageScanFallsBackToConflictingExplicitCredentials(t *testing.T) {
 			wantErr:      true,
 		},
 		{
-			name:         "the CLI login still follows a service account's pull secret",
+			name:         "the CLI login comes before a service account's explicit login",
 			secrets:      []runtime.Object{conflicting},
 			workload:     deploymentPullingImage("builder", pullSecretTestImage),
 			cliAuthority: host,
 			registryUser: "cli-user",
-			wantAttempts: []string{"encoded", "explicit", "cli-user"},
+			wantAttempts: []string{"encoded", "cli-user"},
 		},
 		{
-			name:         "the keychain still follows a service account's pull secret",
+			name:         "the keychain comes before a service account's explicit login",
 			secrets:      []runtime.Object{conflicting},
 			workload:     deploymentPullingImage("builder", pullSecretTestImage),
 			registryUser: "",
-			wantAttempts: []string{"encoded", "explicit", ""},
+			wantAttempts: []string{"encoded", ""},
 		},
 	}
 
@@ -162,6 +165,91 @@ func TestImageScanFallsBackToConflictingExplicitCredentials(t *testing.T) {
 
 			assert.Equal(t, tt.wantErr, err != nil)
 			assert.Equal(t, tt.wantAttempts, svc.attempts)
+		})
+	}
+}
+
+// The explicit login is an extra attempt, so its failure must not change the
+// result the scan has without it: neither keep a later login from being tried,
+// nor report an image that lacks the platform as a failed pull.
+func TestFailedExplicitCredentialsKeepScanResult(t *testing.T) {
+	const (
+		host        = "registry.example.com"
+		mirrorImage = "mirror.example.com/team-a/app:1.0"
+	)
+	refused := errors.New("UNAUTHORIZED: authentication required")
+	unreachable := &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	mismatch := &stereoscopeimage.ErrPlatformMismatch{ExpectedPlatform: "linux/arm64", Err: errors.New("mismatch")}
+	mapping := map[string]string{host: "mirror.example.com"}
+	serviceAccountWorkload := deploymentPullingImage("builder", pullSecretTestImage)
+	podWorkload := podPullingImage("app", "default", pullSecretTestImage, "conflicting")
+
+	tests := []struct {
+		name     string
+		workload workloadinterface.IMetadata
+		cliCreds imagescan.RegistryCredentials
+		mapping  map[string]string
+		// svc maps "image user" to the error of that attempt. Others succeed.
+		svc      refusingImageScanService
+		wantSkip bool
+	}{
+		{
+			name:     "the CLI login is tried when the explicit login cannot reach the registry and the mirror fails",
+			workload: serviceAccountWorkload,
+			cliCreds: imagescan.RegistryCredentials{Authority: host, Username: "cli-user", Password: containerTypesPlaceholderPassword},
+			mapping:  mapping,
+			svc: refusingImageScanService{
+				pullSecretTestImage + " encoded":  refused,
+				pullSecretTestImage + " explicit": unreachable,
+				mirrorImage + " ":                 refused,
+			},
+		},
+		{
+			name:     "the keychain is tried when the explicit login cannot reach the registry and the mirror fails",
+			workload: serviceAccountWorkload,
+			mapping:  mapping,
+			svc: refusingImageScanService{
+				pullSecretTestImage + " encoded":  refused,
+				pullSecretTestImage + " explicit": unreachable,
+				mirrorImage + " ":                 refused,
+			},
+		},
+		{
+			name:     "a missing platform is still skipped when the explicit login is refused",
+			workload: podWorkload,
+			svc: refusingImageScanService{
+				pullSecretTestImage + " encoded":  mismatch,
+				pullSecretTestImage + " explicit": refused,
+			},
+			wantSkip: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+				&corev1.ServiceAccount{
+					ObjectMeta:       metav1.ObjectMeta{Name: "builder", Namespace: "default"},
+					ImagePullSecrets: []corev1.LocalObjectReference{{Name: "conflicting"}},
+				},
+				conflictingAuthSecret(t, "conflicting", host, "encoded", "explicit", containerTypesPlaceholderPassword),
+			)}
+			scanData := cautils.NewOPASessionObjMock()
+			scanData.AllResources[tt.workload.GetID()] = tt.workload
+			targets, credentials, containerErrors := collectImageScanTargets(
+				cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "")
+			require.Empty(t, containerErrors)
+			jobs := buildWorkloadImageScanJobs(targets, credentials, tt.cliCreds, tt.mapping)
+			require.Len(t, jobs, 1)
+			jobs[0].Platform = "linux/arm64"
+			jobs[0].SkipUnavailablePlatform = true
+
+			results := NewImageScanOrchestrator(tt.svc, 1).ScanImages(context.Background(), jobs)
+
+			require.Len(t, results, 1)
+			assert.NoError(t, results[0].Error)
+			assert.Equal(t, tt.wantSkip, results[0].SkipReason != nil, "skipped")
+			assert.Equal(t, !tt.wantSkip, results[0].ScanData != nil, "scanned")
 		})
 	}
 }
