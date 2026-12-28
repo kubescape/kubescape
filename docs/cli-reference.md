@@ -706,6 +706,29 @@ CRD remains effective for resources outside the primary match. For example, a
 core-only primary with `AlertOnly` keeps a core Pod finding failed while an
 unscoped CRD with `Disable` can still suppress findings in named API groups.
 
+### Inline vs CRD exception precedence
+
+When `--honor-inline-exceptions` and cluster `SecurityException` /
+`ClusterSecurityException` CRDs are both enabled, an inline
+`kubescape.io/skip-controls` exception (top-level or pod-template) is created
+without the `kubescape.io/secondary-exception-source` attribute.
+`FilterMatchedExceptions` therefore treats the inline exception as **primary**
+and removes overlapping secondary CRD matches for the covered control scope
+before computing control status, exception audit entries, and match events.
+
+Consequences of the current behavior:
+
+- **Finding status:** An inline `Disable` shadows an overlapping CRD `AlertOnly`,
+  suppressing the finding on that resource.
+- **Audit entries:** Only the inline exception remains on the matched rule's
+  `Exception` list.
+- **CRD match events:** No `ExceptionMatched` event is emitted for the shadowed
+  CRD; the event is attached to the scanned resource instead.
+
+Non-overlapping controls, frameworks, rules, or resources matched by the CRD
+are unaffected. This documents the current behavior; changing inline-versus-CRD
+authority is tracked separately as a policy decision in `#7616`.
+
 ### Label selectors in SecurityExceptions
 
 `spec.match.objectSelector`, and `spec.match.namespaceSelector` in a
