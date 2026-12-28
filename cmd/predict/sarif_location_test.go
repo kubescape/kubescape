@@ -202,6 +202,58 @@ func TestRunPSSOutputColumnUnits(t *testing.T) {
 	}
 }
 
+// TestRunPSSSARIFListItemColumnUnits checks List items that share a line with
+// non-ASCII text before them: each is reported on its own line, at its own
+// column, which SARIF counts in UTF-16 code units and GitHub Actions in bytes.
+func TestRunPSSSARIFListItemColumnUnits(t *testing.T) {
+	pod := func(name, label string) string {
+		return `{apiVersion: v1, kind: Pod, metadata: {name: ` + name + `, annotations: {label: "` + label + `"}}, ` +
+			`spec: {containers: [{name: app, image: nginx, securityContext: {privileged: true}}]}}`
+	}
+	t.Setenv("GITHUB_STEP_SUMMARY", "")
+	t.Chdir(t.TempDir())
+	// é, 中 and 😀 are 2, 3 and 4 bytes, and 1, 1 and 2 UTF-16 code units.
+	first := "  " + pod("a", "é中😀") + ", " + pod("b", "😀") + ", " + pod("c", "") + ","
+	second := "  " + pod("d", "")
+	manifest := "# 😀\napiVersion: v1\nkind: List\nitems: [\n" + first + "\n" + second + "\n]\n"
+	require.NoError(t, os.WriteFile("list.yaml", []byte(manifest), 0o600))
+
+	byteColumn := func(line, name string) int {
+		return strings.Index(line, "{apiVersion: v1, kind: Pod, metadata: {name: "+name+",") + 1
+	}
+	want := map[string]struct{ line, sarifColumn, actionsColumn int }{
+		"a": {5, 3, 3},
+		"b": {5, byteColumn(first, "b") - 5, byteColumn(first, "b")},
+		"c": {5, byteColumn(first, "c") - 7, byteColumn(first, "c")},
+		"d": {6, 3, 3},
+	}
+
+	var sarif bytes.Buffer
+	err := runPSS(t.Context(), &pssFlags{level: "Baseline", format: "sarif", stdout: &sarif}, []string{"list.yaml"})
+	require.ErrorContains(t, err, "PSS compliance check failed")
+	var report sarifReport
+	require.NoError(t, json.Unmarshal(sarif.Bytes(), &report))
+	require.Len(t, report.Runs, 1)
+	assert.Equal(t, "utf16CodeUnits", report.Runs[0].ColumnKind)
+	require.Len(t, report.Runs[0].Results, len(want))
+
+	var actions bytes.Buffer
+	err = runPSS(t.Context(), &pssFlags{level: "Baseline", format: "github-actions", stdout: &actions}, []string{"list.yaml"})
+	require.ErrorContains(t, err, "PSS compliance check failed")
+
+	got := map[string]sarifRegion{}
+	for _, result := range report.Runs[0].Results {
+		location := result.Locations[0]
+		require.NotNil(t, location.PhysicalLocation)
+		got[location.LogicalLocations[0].Name] = location.PhysicalLocation.Region
+	}
+	for name, w := range want {
+		assert.Equal(t, sarifRegion{StartLine: w.line, StartColumn: w.sarifColumn}, got[name], name)
+		assert.Contains(t, actions.String(),
+			fmt.Sprintf("line=%d,col=%d,title=PSS Baseline%%3A Privileged::Pod/%s ", w.line, w.actionsColumn, name))
+	}
+}
+
 // TestRunPSSSARIFFromRepositorySubdirectory runs the command from a
 // subdirectory of a git worktree and checks that the findings still point at
 // the manifest's path from the worktree's root.
