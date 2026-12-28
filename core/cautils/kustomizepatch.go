@@ -533,6 +533,8 @@ func splitJSONPointer(ptr string) []string {
 // pointerMatchesPath reports whether a decoded JSON pointer and a finding path
 // are equal, or one ends with the other. An indexed path segment stands for two
 // pointer segments, its key and its index, and is never split by a suffix. A
+// pointer to a list the path indexes into, or to anything between that list and
+// the finding, also matches, since writing it writes the finding too. A
 // malformed path matches nothing.
 func pointerMatchesPath(pointer []string, path string) bool {
 	segments, err := pathparse.ParsePath(path)
@@ -550,28 +552,54 @@ func pointerMatchesPath(pointer []string, path string) bool {
 			return true
 		}
 	}
-	return len(pointer) > len(suffix) && slices.Equal(pointer[len(pointer)-len(suffix):], suffix)
+	if hasSuffix(pointer, suffix) {
+		return true
+	}
+	// Enclosing values are compared from the start of the path: a shorter
+	// suffix such as metadata.labels could belong to another object.
+	var prefix []string
+	inList := false
+	for _, seg := range segments {
+		prefix = append(prefix, seg.Key)
+		inList = inList || seg.Index >= 0
+		if inList && hasSuffix(pointer, prefix) {
+			return true
+		}
+		if seg.Index >= 0 {
+			prefix = append(prefix, strconv.Itoa(seg.Index))
+			if hasSuffix(pointer, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasSuffix(s, suffix []string) bool {
+	return len(s) >= len(suffix) && slices.Equal(s[len(s)-len(suffix):], suffix)
 }
 
 func yamlDefinesField(obj map[string]any, dotPath string, resource workloadinterface.IMetadata) bool {
-	if len(obj) == 0 || dotPath == "" {
+	if len(obj) == 0 {
 		return false
 	}
-	tokens := splitDotPath(dotPath)
-	if len(tokens) == 0 {
+	segments, err := pathparse.ParsePath(dotPath)
+	if err != nil || len(segments) == 0 {
 		return false
 	}
-	if walkObject(obj, tokens, resource, nil) {
+	if walkObject(obj, segments, resource, nil) {
 		return true
 	}
-	if len(tokens) >= 3 && tokens[0] == "spec" && tokens[1] == "template" && tokens[2] == "spec" {
-		shorter := append([]string{"spec"}, tokens[3:]...)
-		if walkObject(obj, shorter, resource, []string{"spec", "template"}) {
+	spec := pathparse.Segment{Key: "spec", Index: -1}
+	template := pathparse.Segment{Key: "template", Index: -1}
+	if len(segments) >= 3 && segments[0] == spec && segments[1] == template && segments[2] == spec {
+		shorter := append([]pathparse.Segment{spec}, segments[3:]...)
+		if walkObject(obj, shorter, resource, []pathparse.Segment{spec, template}) {
 			return true
 		}
 	}
-	if len(tokens) >= 2 && tokens[0] == "spec" && tokens[1] != "template" {
-		longer := append([]string{"spec", "template", "spec"}, tokens[1:]...)
+	if len(segments) >= 2 && segments[0] == spec && segments[1] != template {
+		longer := append([]pathparse.Segment{spec, template, spec}, segments[1:]...)
 		if walkObject(obj, longer, resource, nil) {
 			return true
 		}
@@ -579,56 +607,25 @@ func yamlDefinesField(obj map[string]any, dotPath string, resource workloadinter
 	return false
 }
 
-// splitDotPath splits a finding path into its keys, each with its list index if
-// it has one. A bracketed or quoted key, which may contain dots, stays whole.
-// A malformed path has no tokens.
-func splitDotPath(p string) []string {
-	segments, err := pathparse.ParsePath(p)
-	if err != nil {
-		return nil
-	}
-	tokens := make([]string, 0, len(segments))
-	for _, seg := range segments {
-		token := seg.Key
-		if seg.Index >= 0 {
-			token = fmt.Sprintf("%s[%d]", seg.Key, seg.Index)
-		}
-		tokens = append(tokens, token)
-	}
-	return tokens
-}
-
-func getRenderedElementName(resource workloadinterface.IMetadata, prefixTokens []string) string {
+// getRenderedElementName returns the name of the rendered object at prefix, or
+// "" if there is none.
+func getRenderedElementName(resource workloadinterface.IMetadata, prefix []pathparse.Segment) string {
 	if resource == nil {
 		return ""
 	}
 	var curr any = resource.GetObject()
-	for _, tok := range prefixTokens {
-		if curr == nil {
+	for _, seg := range prefix {
+		m, ok := curr.(map[string]any)
+		if !ok {
 			return ""
 		}
-		if idx := strings.Index(tok, "["); idx >= 0 && strings.HasSuffix(tok, "]") {
-			fieldName := tok[:idx]
-			m, ok := curr.(map[string]any)
-			if !ok {
+		curr = m[seg.Key]
+		if seg.Index >= 0 {
+			arr, ok := curr.([]any)
+			if !ok || seg.Index >= len(arr) {
 				return ""
 			}
-			arr, ok := m[fieldName].([]any)
-			if !ok {
-				return ""
-			}
-			indexStr := tok[idx+1 : len(tok)-1]
-			i, err := strconv.Atoi(indexStr)
-			if err != nil || i < 0 || i >= len(arr) {
-				return ""
-			}
-			curr = arr[i]
-		} else {
-			m, ok := curr.(map[string]any)
-			if !ok {
-				return ""
-			}
-			curr = m[tok]
+			curr = arr[seg.Index]
 		}
 	}
 	if elemMap, ok := curr.(map[string]any); ok {
@@ -639,78 +636,45 @@ func getRenderedElementName(resource workloadinterface.IMetadata, prefixTokens [
 	return ""
 }
 
-func walkObject(curr any, tokens []string, resource workloadinterface.IMetadata, traversed []string) bool {
-	if len(tokens) == 0 {
+// walkObject reports whether a merge patch value defines the field at segments.
+// Only a segment with an index selects a list element; a key that merely looks
+// indexed, such as 'foo[1]', is looked up as written.
+func walkObject(curr any, segments []pathparse.Segment, resource workloadinterface.IMetadata, traversed []pathparse.Segment) bool {
+	if len(segments) == 0 {
 		return curr != nil
 	}
-	token := tokens[0]
+	seg := segments[0]
 	switch val := curr.(type) {
 	case map[string]any:
-		if idx := strings.Index(token, "["); idx >= 0 && strings.HasSuffix(token, "]") {
-			fieldName := token[:idx]
-			subVal, ok := val[fieldName]
-			if !ok {
-				return false
-			}
-			indexStr := token[idx+1 : len(token)-1]
-			arrIndex, err := strconv.Atoi(indexStr)
-			if err != nil {
-				return false
-			}
-			prefix := append(traversed, token)
-			targetName := getRenderedElementName(resource, prefix)
-			if subSlice, ok := subVal.([]any); ok {
-				if targetName != "" {
-					for _, item := range subSlice {
-						if itemMap, ok := item.(map[string]any); ok {
-							if n, ok := itemMap["name"].(string); ok && n == targetName {
-								return walkObject(item, tokens[1:], resource, prefix)
-							}
-						}
-					}
-					return false
-				}
-				if arrIndex >= 0 && arrIndex < len(subSlice) {
-					return walkObject(subSlice[arrIndex], tokens[1:], resource, prefix)
-				}
-				return false
-			}
-			return false
-		}
-		subVal, ok := val[token]
+		subVal, ok := val[seg.Key]
 		if !ok {
 			return false
 		}
-		return walkObject(subVal, tokens[1:], resource, append(traversed, token))
-	case []any:
-		if strings.HasPrefix(token, "[") && strings.HasSuffix(token, "]") {
-			indexStr := token[1 : len(token)-1]
-			arrIndex, err := strconv.Atoi(indexStr)
-			if err != nil {
-				return false
-			}
-			targetName := getRenderedElementName(resource, traversed)
-			if targetName != "" {
-				for _, item := range val {
-					if itemMap, ok := item.(map[string]any); ok {
-						if n, ok := itemMap["name"].(string); ok && n == targetName {
-							return walkObject(item, tokens[1:], resource, traversed)
-						}
+		prefix := append(traversed, seg)
+		if seg.Index < 0 {
+			return walkObject(subVal, segments[1:], resource, prefix)
+		}
+		subSlice, ok := subVal.([]any)
+		if !ok {
+			return false
+		}
+		if targetName := getRenderedElementName(resource, prefix); targetName != "" {
+			for _, item := range subSlice {
+				if itemMap, ok := item.(map[string]any); ok {
+					if n, ok := itemMap["name"].(string); ok && n == targetName {
+						return walkObject(item, segments[1:], resource, prefix)
 					}
 				}
-				return false
-			}
-			if arrIndex >= 0 && arrIndex < len(val) {
-				return walkObject(val[arrIndex], tokens[1:], resource, traversed)
 			}
 			return false
 		}
+		return seg.Index < len(subSlice) && walkObject(subSlice[seg.Index], segments[1:], resource, prefix)
+	case []any:
 		for _, item := range val {
-			if walkObject(item, tokens, resource, traversed) {
+			if walkObject(item, segments, resource, traversed) {
 				return true
 			}
 		}
-		return false
 	}
 	return false
 }

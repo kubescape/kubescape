@@ -671,12 +671,66 @@ func TestPatchMatchesPaths_Json6902ListIndexOrKey(t *testing.T) {
 		// A suffix never starts between a key and its index.
 		{pointer: "/0/image", path: "spec.containers[0].image", want: false},
 		{pointer: "/containers/0/image", path: "spec.containers[0].image", want: true},
+		// Writing a list, or a value inside it, writes the findings below.
+		{pointer: "/spec/containers", path: "spec.containers[0]", want: true},
+		{pointer: "/spec/containers", path: "spec.containers[0].image", want: true},
+		{pointer: "/spec/template/spec/containers", path: "spec.containers[0].image", want: true},
+		{pointer: "/spec/containers/0", path: "spec.containers[0].image", want: true},
+		{pointer: "/spec/containers/0/securityContext", path: "spec.containers[0].securityContext.privileged", want: true},
+		{pointer: "/spec/containers/1", path: "spec.containers[0].image", want: false},
+		{pointer: "/spec/initContainers", path: "spec.containers[0].image", want: false},
+		{pointer: "/spec/settings/foo", path: "spec.settings['foo[1]']", want: false},
+		// The labels of the resource are not those of a list element.
+		{pointer: "/metadata/labels", path: "spec.volumeClaimTemplates[0].metadata.labels.app", want: false},
 	}
 	for _, tt := range tests {
 		patch := []byte("- {op: replace, path: '" + tt.pointer + "', value: x}\n")
 		got, err := patchMatchesPaths(patch, nil, nil, "", []string{tt.path})
 		require.NoError(t, err)
 		assert.Equal(t, tt.want, got, "%s against %s", tt.path, tt.pointer)
+	}
+}
+
+func TestTraceKustomizePatch_Json6902WholeListReplacement(t *testing.T) {
+	const element = "- {op: replace, path: /spec/containers/0, value: {name: app, image: 'app:1'}}\n"
+	const list = "- {op: replace, path: /spec/containers, value: [{name: app, image: 'app:2'}]}\n"
+	for _, tt := range []struct{ name, early, late string }{
+		{"list after element", element, list},
+		{"element after list", list, element},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, obj := renderKustomization(t, map[string]string{
+				"kustomization.yaml": "resources: [pod.yaml]\npatches:\n- path: early.yaml\n  target: {kind: Pod, name: demo}\n- path: late.yaml\n  target: {kind: Pod, name: demo}\n",
+				"pod.yaml":           "apiVersion: v1\nkind: Pod\nmetadata: {name: demo, namespace: a}\nspec: {containers: [{name: app, image: 'app:0'}]}\n",
+				"early.yaml":         tt.early,
+				"late.yaml":          tt.late,
+			}, ".", "a")
+			src := reporthandling.Source{Path: root, RelativePath: "pod.yaml", FileType: reporthandling.SourceTypeKustomizeDirectory, KustomizeDirectoryName: root}
+			for _, path := range []string{"spec.containers[0]", "spec.containers[0].image"} {
+				assert.Equal(t, "late.yaml", TraceKustomizePatch(localworkload.NewLocalWorkload(obj), []string{path}, src), path)
+			}
+		})
+	}
+}
+
+func TestPatchMatchesPaths_StrategicMergeIndexOrKey(t *testing.T) {
+	tests := []struct {
+		patch string
+		path  string
+		want  bool
+	}{
+		// A quoted key that looks like an index is still a key.
+		{patch: "spec: {settings: {foo: [a, b]}}", path: "spec.settings['foo[1]']", want: false},
+		{patch: "spec: {settings: {'foo[1]': b}}", path: "spec.settings['foo[1]']", want: true},
+		{patch: "spec: {settings: {foo: [a, b]}}", path: "spec.settings.foo[1]", want: true},
+		{patch: "spec: {settings: {'foo[1]': b}}", path: "spec.settings.foo[1]", want: false},
+		{patch: "spec: {settings: {foo: [a]}}", path: "spec.settings.foo[1]", want: false},
+		{patch: "spec: {settings: [a, b]}", path: "spec.settings['[1]']", want: false},
+	}
+	for _, tt := range tests {
+		got, err := patchMatchesPaths([]byte(tt.patch), nil, nil, "", []string{tt.path})
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, got, "%s against %s", tt.path, tt.patch)
 	}
 }
 
