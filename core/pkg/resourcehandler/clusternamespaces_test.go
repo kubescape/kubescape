@@ -58,6 +58,7 @@ func TestPolicyReportOfDeletedNamespace(t *testing.T) {
 		match    []reporthandling.RuleMatchObjects
 		page1    error // error of the first page of the namespace list
 		page2    error // error of the second page
+		later    error // error of every list after the first one
 		empty    bool  // the namespace list has no items
 		moved    bool  // the finding of the deleted namespace is in the report of the binding
 		requests int   // requests for namespaces without a label selector
@@ -73,6 +74,7 @@ func TestPolicyReportOfDeletedNamespace(t *testing.T) {
 		{name: "forbidden", match: []reporthandling.RuleMatchObjects{clusterRoleBindings}, page1: forbidden, requests: 1, warning: true},
 		{name: "incomplete list", match: []reporthandling.RuleMatchObjects{clusterRoleBindings}, page2: timeout, requests: 2, warning: true},
 		{name: "empty list", match: []reporthandling.RuleMatchObjects{clusterRoleBindings}, empty: true, requests: 1, warning: true},
+		{name: "kind filter drops the listed namespaces and the second list fails", scanInfo: cautils.ScanInfo{ExcludeKinds: "Namespace"}, match: []reporthandling.RuleMatchObjects{clusterRoleBindings, namespaces}, later: timeout, requests: 3, warning: true},
 		{name: "hide", scanInfo: cautils.ScanInfo{Hide: true}, match: []reporthandling.RuleMatchObjects{clusterRoleBindings}},
 		{name: "encrypt", scanInfo: cautils.ScanInfo{EncryptionEnabled: true}, match: []reporthandling.RuleMatchObjects{clusterRoleBindings}},
 		{name: "other format", scanInfo: cautils.ScanInfo{Format: "json"}, match: []reporthandling.RuleMatchObjects{clusterRoleBindings}},
@@ -103,6 +105,8 @@ func TestPolicyReportOfDeletedNamespace(t *testing.T) {
 						// The fake client does not pass on the continue token, and it
 						// ignores an error that comes with a list.
 						switch {
+						case requests > 2 && tt.later != nil:
+							return true, nil, tt.later
 						case tt.empty:
 							return true, list("", "v1", "Namespace"), nil
 						case requests%2 == 1 && tt.page1 != nil:

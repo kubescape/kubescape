@@ -412,6 +412,7 @@ func TestPolicyReport_RBACSubjectInMissingNamespace(t *testing.T) {
 			session.PartialGVRFailures = []cautils.PartialGVRPull{{GVR: namespacesGVR, Error: "timeout"}}
 		}},
 		{name: "label selector", binding: clusterRoleBinding, namespaces: []string{"team-a"}, labelFiltered: true, wantNamespace: "team-b"},
+		{name: "scan of the missing namespace only", binding: clusterRoleBinding, wantNamespace: ""},
 		{name: "namespaces listed for the report only", binding: clusterRoleBinding, wantNamespace: "", change: func(session *cautils.OPASessionObj) {
 			session.ListedGVRs = map[string]bool{"rbac.authorization.k8s.io/v1/clusterrolebindings": true}
 			session.ClusterNamespaces = map[string]struct{}{"team-a": {}}

@@ -427,8 +427,11 @@ func clusterNamespaces(opaSessionObj *cautils.OPASessionObj, labelFiltered bool)
 	if opaSessionObj.SourcePathsAnonymized {
 		return nil
 	}
-	if opaSessionObj.ClusterNamespaces != nil {
-		return opaSessionObj.ClusterNamespaces
+	if names := opaSessionObj.ClusterNamespaces; names != nil {
+		if len(names) == 0 { // the list failed, and the catalog cannot have all of them
+			return nil
+		}
+		return names
 	}
 	if labelFiltered || !opaSessionObj.ListedGVRs[namespacesGVR] {
 		return nil

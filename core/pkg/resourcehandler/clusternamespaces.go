@@ -33,7 +33,7 @@ func needsClusterNamespaces(scanInfo *cautils.ScanInfo, session *cautils.OPASess
 }
 
 // collectClusterNamespaces returns the names of all namespaces in the cluster, or
-// nil if the list failed, is incomplete or is empty: every cluster has namespaces.
+// no names if the list failed or is incomplete: every cluster has namespaces.
 // It ignores the filters of the scan: a namespace they leave out still exists. The
 // names are no scan targets.
 func (k8sHandler *K8sResourceHandler) collectClusterNamespaces(ctx context.Context) map[string]struct{} {
@@ -51,7 +51,7 @@ func (k8sHandler *K8sResourceHandler) collectClusterNamespaces(ctx context.Conte
 	}
 	if err != nil {
 		logger.L().Ctx(ctx).Warning("could not list all namespaces, a PolicyReport can name a namespace that does not exist", helpers.Error(err))
-		return nil
+		return map[string]struct{}{}
 	}
 	return names
 }
