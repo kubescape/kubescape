@@ -57,7 +57,7 @@ mkdir -p ~/.kubescape
 chmod 755 ~/.kubescape
 
 # Re-run the installation
-script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 ### Installation fails on Windows
@@ -174,7 +174,7 @@ script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master
 3. Update Kubescape to get latest controls:
    ```bash
    # Re-run installation to get latest version
-   script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
+   script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
    ```
 
 4. Download latest artifacts:
