@@ -96,6 +96,9 @@ func TestPrintersPreserveExistingOutputWhenNoData(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
+			if pp, ok := p.(*PrometheusPrinter); ok {
+				pp.Score(75)
+			}
 			require.NoError(t, p.CloseWriter())
 
 			got, readErr := os.ReadFile(path)
@@ -108,6 +111,5 @@ func TestPrintersPreserveExistingOutputWhenNoData(t *testing.T) {
 func TestCsvPrinterNilWriterReturnsSpecificError(t *testing.T) {
 	p := NewCsvPrinter(false)
 	err := p.ActionPrint(context.Background(), &cautils.OPASessionObj{}, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "output writer is nil")
+	assert.EqualError(t, err, "failed to write CSV results: output writer is nil")
 }
