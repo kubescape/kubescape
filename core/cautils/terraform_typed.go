@@ -328,8 +328,16 @@ func attributeKeyFor(path, name string) string {
 // integralNumericString reports whether s is a valid numeric string whose value
 // is an integral number, and returns that value. It accepts decimal and
 // exponent forms such as "80.0" and "8e1", which Terraform treats as numbers.
+var terraformNumberPattern = regexp.MustCompile(`^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
+
 func integralNumericString(s string) (int64, bool) {
-	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	s = strings.TrimSpace(s)
+	// Terraform's cty number parser accepts only base-10 numeric syntax, so
+	// reject forms such as hexadecimal floats or underscores that Go accepts.
+	if !terraformNumberPattern.MatchString(s) {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return 0, false
 	}
