@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -1146,6 +1147,52 @@ func (s *yamlSource) entryIndent(n *yaml.Node) (string, bool) {
 	return prefix, strings.Trim(prefix, " \t") == ""
 }
 
+// entryBefore returns the entry whose text ends right before the entry of
+// parent at index, and the block collection that holds it. The first entry of a
+// nested sequence item follows an entry of the sequence around it.
+func (s *yamlSource) entryBefore(parent *yaml.Node, index int) (*yaml.Node, *yaml.Node) {
+	for index == 0 {
+		owner := s.parents[parent]
+		if owner == nil || owner.Kind != yaml.SequenceNode {
+			return nil, nil
+		}
+		index = slices.Index(owner.Content, parent)
+		parent = owner
+	}
+	return parent, parent.Content[index-1]
+}
+
+// detach returns where a removal that ends at the line at end has to stop, and
+// the edits to the comments after it, so that a block scalar before the removed
+// entry does not take in the lines after it.
+func (s *yamlSource) detach(parent *yaml.Node, index, end int) (int, []yamlSourceEdit) {
+	holder, before := s.entryBefore(parent, index)
+	if before == nil || !endsInBlockScalar(before) {
+		return end, nil
+	}
+	// The blank lines after a "|+" or ">+" scalar are part of its value, up to
+	// the first comment. A comment has to be indented less than the scalar.
+	var edits []yamlSourceEdit
+	kept := s.endsInKeptScalar(before)
+	column := s.blockColumn(holder)
+	for at := end; at < len(s.text); at = s.lineEnd(at) {
+		line := s.text[at:s.lineEnd(at)]
+		text := strings.TrimLeft(line, " \t")
+		if strings.TrimSpace(text) == "" {
+			if kept && len(edits) == 0 {
+				end = s.lineEnd(at)
+			}
+			continue
+		}
+		if text[0] != '#' {
+			break
+		}
+		width := len(line) - len(text)
+		edits = append(edits, yamlSourceEdit{at, at + width, strings.Repeat(" ", min(width, column))})
+	}
+	return end, edits
+}
+
 func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, error) {
 	n := parent.Content[index]
 	last := n
@@ -1163,6 +1210,15 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 		return nil, err
 	}
 	if parent.Style&yaml.FlowStyle != 0 {
+		if at := s.offset(parent); parent.Kind == yaml.MappingNode && !strings.HasPrefix(s.text[s.tokenStart(at):], "{") {
+			// The pair in "[a: b, c]" is a mapping without braces. The comma
+			// after it belongs to the sequence, which keeps an empty mapping. An
+			// empty value is reported in front of its colon.
+			if colon := s.skipBlank(end); strings.HasPrefix(s.text[colon:], ":") {
+				end = len(s.text) - len(strings.TrimLeft(s.text[colon+1:], " \t"))
+			}
+			return []yamlSourceEdit{{at, end, "{}"}}, nil
+		}
 		if index+stride < len(parent.Content) {
 			end = s.offset(parent.Content[index+stride])
 		} else if index > 0 {
@@ -1190,10 +1246,11 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 				if parent.Kind == yaml.SequenceNode {
 					next = s.dash(parent, parent.Content[stride])
 				}
-				return []yamlSourceEdit{
-					{lineStart, s.afterLine(end), ""},
-					{s.lineStart(next), next, prefix},
-				}, nil
+				end, comments := s.detach(parent, index, s.afterLine(end))
+				return append(comments,
+					yamlSourceEdit{lineStart, end, ""},
+					yamlSourceEdit{s.lineStart(next), next, prefix},
+				), nil
 			}
 		}
 		if len(parent.Content) == stride {
@@ -1222,17 +1279,14 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 			return []yamlSourceEdit{{start, end, empty}}, nil
 		}
 		start = lineStart
-		end = s.afterLine(end)
-		// A "|+" or ">+" scalar takes in the blank lines that follow it, so the
-		// ones after the removed entry would become part of its value.
-		for index > 0 && s.endsInKeptScalar(parent.Content[index-1]) && end < len(s.text) && strings.TrimSpace(s.text[end:s.lineEnd(end)]) == "" {
-			end = s.lineEnd(end)
-		}
+		var comments []yamlSourceEdit
+		end, comments = s.detach(parent, index, s.afterLine(end))
 		// Keep the file's final-newline convention when removing its last item.
 		// The line break of a block scalar before it is part of that value.
 		if end == len(s.text) && !endsInLineBreak(s.text[:end]) && start > 0 && (index == 0 || !endsInBlockScalar(parent.Content[index-1])) {
 			start = len(trimLineBreak(s.text[:start]))
 		}
+		return append(comments, yamlSourceEdit{start, end, ""}), nil
 	}
 	return []yamlSourceEdit{{start, end, ""}}, nil
 }
