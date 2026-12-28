@@ -477,7 +477,9 @@ func (pp *PrettyPrinter) printGroupedResource(indent string, title string, rsc [
 	resources := []string{}
 	for r := range rsc {
 		relatedObjectsStr := generateRelatedObjectsStr(rsc[r])
-		line := fmt.Sprintf("%s%s - %s %s", indent, rsc[r].resource.GetKind(), sanitizeText(resourceDisplayName(rsc[r].resource)), relatedObjectsStr)
+		// singleLine keeps manifest-controlled text on one line without
+		// trimming printable whitespace, which is part of the name.
+		line := fmt.Sprintf("%s%s - %s %s", indent, rsc[r].resource.GetKind(), singleLine(resourceDisplayName(rsc[r].resource)), relatedObjectsStr)
 		if rsc[r].assistedRemediation != "" {
 			line = strings.TrimRight(line, " ") + " " + rsc[r].assistedRemediation
 		}
