@@ -24,7 +24,9 @@ type usedControlInputs struct {
 	// Fallbacks lists the sources the scan could not use, in the order it tried
 	// them.
 	Fallbacks []controlInputsFallback `json:"fallbacks,omitempty"`
-	// Values holds the inputs that the scanned controls read. An input that the
+	// Values holds the inputs that the selected controls declare, as this scan
+	// had them for its rules. That a value is here does not mean that a rule read
+	// it: a control can time out or find no resource to check. An input that the
 	// source does not set is left out; one it sets to an empty list is kept.
 	Values map[string][]string `json:"values"`
 }
@@ -72,7 +74,8 @@ func (u *usedControlInputs) policiesCollected(degradations []cautils.PolicyDegra
 }
 
 // scanned takes the values from the finished scan, selected as the rules get
-// them. An input that a control fixes itself does not come from the source.
+// them, for every selected control, also one that did not run. An input that a
+// control fixes itself does not come from the source.
 func (u *usedControlInputs) scanned(scanData *cautils.OPASessionObj) {
 	u.Values = map[string][]string{}
 	inputs := resources.RegoDependenciesData{PostureControlInputs: scanData.RegoInputData.PostureControlInputs}

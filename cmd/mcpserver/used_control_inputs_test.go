@@ -176,6 +176,38 @@ func TestScanControls_ReportsTheBundledDefaults(t *testing.T) {
 	}
 }
 
+// idleRulePolicy is a policy source whose controls have a second rule. It reads
+// sensitiveKeyNames, and matches ConfigMaps only.
+type idleRulePolicy struct {
+	policySource
+}
+
+func (p idleRulePolicy) GetControl(id string) (*reporthandling.Control, error) {
+	control, err := p.policySource.GetControl(id)
+	if err == nil {
+		idle := control.Rules[0]
+		idle.Name = "idle-rule"
+		idle.Match = []reporthandling.RuleMatchObjects{{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"ConfigMap"}}}
+		idle.ControlConfigInputs = []reporthandling.ControlConfigInputs{{Path: "settings.postureControlInputs.sensitiveKeyNames"}}
+		control.Rules = append(control.Rules, idle)
+	}
+	return control, err
+}
+
+// The values are those of the selected controls, not only of the rules that
+// ran: here the second rule has nothing to check.
+func TestScanControls_ReportsTheInputsOfARuleThatDidNotRun(t *testing.T) {
+	policy := newPolicySource("NET_RAW")
+	policy.inputs["sensitiveKeyNames"] = []string{"password"}
+	ksServer := &KubescapeMcpserver{
+		policyGetter: idleRulePolicy{policy},
+		k8sClient:    newFakeLiveCluster(t, deploymentWithCapability("net-raw", "NET_RAW")),
+	}
+	text, ok := callToolText(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046"})
+	require.True(t, ok, text)
+	require.JSONEq(t, `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"],"sensitiveKeyNames":["password"]}}`, reportedControlInputs(t, text))
+}
+
 // The listing reads the cluster again, so it can show other inputs than the
 // ones a scan used. The scan result keeps its own, on every page.
 func TestScanControls_KeepsItsInputsWhenTheListingChanges(t *testing.T) {

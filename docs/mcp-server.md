@@ -1123,7 +1123,7 @@ Every scan of the live cluster returns a `control_inputs` object, which tells wh
 | --- | --- |
 | `source` | `control_input` (the `ControlInput` resource named `default`), `policy_source` or `bundled_defaults` |
 | `fallbacks` | The sources the scan could not use, in the order it tried them, each with `source`, `reason` and `message`. Left out when there was no fallback |
-| `values` | The values from that source, limited to the inputs that the scanned controls read. An input the source does not set is left out; one it sets to an empty list is kept. An input whose value a control fixes itself is left out for that control |
+| `values` | The values from that source, limited to the inputs that the selected controls declare. A control that did not run, for example after a timeout, or that found no resource to check, is included, so a value here does not mean that a rule read it. An input the source does not set is left out; one it sets to an empty list is kept. An input whose value a control fixes itself is left out for that control |
 
 | `reason` | Meaning |
 | --- | --- |
