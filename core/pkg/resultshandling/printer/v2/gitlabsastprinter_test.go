@@ -548,6 +548,46 @@ func TestGitLabImageScan_MergesPackageFoundAtSeveralLocations(t *testing.T) {
 	})
 }
 
+// Image references and Go package names contain "/", the separator of the id's
+// parts, so two findings can have the same id. They must not be merged.
+func TestGitLabImageScan_KeepsFindingsThatShareAnID(t *testing.T) {
+	scan := func(image, pkg, severity, fixVersion string) cautils.ImageScanData {
+		return cautils.ImageScanData{Image: image, Matches: match.NewMatches(match.Match{
+			Package: grypepkg.Package{ID: grypepkg.ID(pkg), Name: pkg, Version: "v1.0.0"},
+			Vulnerability: vulnerability.Vulnerability{
+				Reference: vulnerability.Reference{ID: "CVE-2026-0001", Namespace: "namespace"},
+				Metadata:  &vulnerability.Metadata{ID: "CVE-2026-0001", Severity: severity},
+				Fix:       vulnerability.Fix{Versions: []string{fixVersion}, State: vulnerability.FixStateFixed},
+			},
+		})}
+	}
+	first := scan("example.com/a", "b/c", "High", "v1.1.0")
+	second := scan("example.com/a/b", "c", "Low", "v1.2.0")
+
+	for name, data := range map[string][]cautils.ImageScanData{
+		"first image first":  {first, second},
+		"second image first": {second, first},
+	} {
+		t.Run(name, func(t *testing.T) {
+			report := gitLabImageReportFor(t, data)
+			require.Len(t, report.Vulnerabilities, 2)
+			byImage := map[string]gitLabVulnerability{}
+			for _, v := range report.Vulnerabilities {
+				byImage[v.Location.File] = v
+			}
+			a, b := byImage["example.com/a"], byImage["example.com/a/b"]
+			assert.Equal(t, a.ID, b.ID, "the published ids stay as they were")
+
+			assert.Equal(t, "b/c", a.Location.Dependency.Package.Name)
+			assert.Equal(t, "High", a.Severity)
+			assert.Contains(t, a.Description, "Fix available in version(s): v1.1.0.")
+			assert.Equal(t, "c", b.Location.Dependency.Package.Name)
+			assert.Equal(t, "Low", b.Severity)
+			assert.Contains(t, b.Description, "Fix available in version(s): v1.2.0.")
+		})
+	}
+}
+
 // TestGitLabImageScan_LocationHasFile guards against #2782's schema violation: the
 // dependency_scanning schema requires location.file, but a container image has no
 // source file path — the image reference itself is used instead.
