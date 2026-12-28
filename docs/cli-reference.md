@@ -981,8 +981,9 @@ destination, applying its YAML leaves the old `PolicyReport` or
 `ClusterPolicyReport` stale and can show duplicate findings; if a partial scan
 does emit other results for that same destination, applying it can replace and
 discard findings from controls outside the partial scan's scope. Until
-automated report reconciliation is implemented (tracked in `#7607`), run a full
-scan and prune obsolete reports explicitly after namespace or binding changes.
+automated report reconciliation is implemented (tracked in `#7607`), generate
+and apply the full scan's `--format policyreport` YAML, then prune obsolete
+reports explicitly after namespace or binding changes.
 
 ### OpenTelemetry export
 
