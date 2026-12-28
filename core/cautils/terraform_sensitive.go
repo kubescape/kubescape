@@ -39,6 +39,7 @@ type terraformSensitivity struct {
 	// refersToMarked caches terraformMarkWalker.refersToMarked for the references
 	// to variables and locals of the module.
 	refersToMarked map[*hclsyntax.ScopeTraversalExpr]bool
+	stepsKeepMarks map[*hclsyntax.ScopeTraversalExpr]bool // the same for terraformStepsKeepMarks
 }
 
 // newTerraformSensitivity marks the values in vars of the variables that are
@@ -93,6 +94,7 @@ func (s *terraformSensitivity) bind(ctx *hcl.EvalContext) {
 		marked := newTerraformEvalContext(s.vars, s.locals)
 		marked.Functions = s.functions
 		s.refersToMarked = map[*hclsyntax.ScopeTraversalExpr]bool{}
+		s.stepsKeepMarks = map[*hclsyntax.ScopeTraversalExpr]bool{}
 		s.module = ctx
 		s.contexts = map[*hcl.EvalContext]*hcl.EvalContext{ctx: marked}
 	}
@@ -216,14 +218,17 @@ func (s *terraformSensitivity) partsKeepMarks(expr hcl.Expression, ctx *hcl.Eval
 		if !s.usesMarked(e, ctx) {
 			return true
 		}
-		val, _ := terraformScopeValue(ctx, e.Traversal.RootName())
-		for _, step := range e.Traversal[1:] {
-			if val.IsMarked() {
-				return false
-			}
-			val, _ = step.TraversalStep(val)
+		val, scope := terraformScopeValue(ctx, e.Traversal.RootName())
+		if scope != s.contexts[s.module] {
+			return terraformStepsKeepMarks(val, e.Traversal[1:])
 		}
-		return !terraformHasSensitiveNull(val)
+		// As in refersToMarked, look at a large value only once.
+		keep, ok := s.stepsKeepMarks[e]
+		if !ok {
+			keep = terraformStepsKeepMarks(val, e.Traversal[1:])
+			s.stepsKeepMarks[e] = keep
+		}
+		return keep
 	case *hclsyntax.FunctionCallExpr:
 		// A sensitive list of no arguments leaves no mark.
 		if e.Name == "merge" && !e.ExpandFinal {
@@ -231,6 +236,18 @@ func (s *terraformSensitivity) partsKeepMarks(expr hcl.Expression, ctx *hcl.Eval
 		}
 	}
 	return !s.usesMarked(expr, ctx)
+}
+
+// terraformStepsKeepMarks reports whether steps lead from val to a value without
+// going through a marked one, and the marks in that value can't get lost.
+func terraformStepsKeepMarks(val cty.Value, steps hcl.Traversal) bool {
+	for _, step := range steps {
+		if val.IsMarked() {
+			return false
+		}
+		val, _ = step.TraversalStep(val)
+	}
+	return !terraformHasSensitiveNull(val)
 }
 
 // terraformHasSensitiveNull reports whether val is or contains a null that is marked

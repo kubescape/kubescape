@@ -127,6 +127,7 @@ locals {
 		{"fallback of an object with a sensitive index", `try({ a = ["x"][var.index], b = "b" }, { a = "none", b = "b" })`, "none", all},
 		{"try of merged objects", `try(merge({ b = "b" }, { a = var.hidden }), {})`, "value", "metadata.annotations.a"},
 		{"try of an object merged with a sensitive null", `try(merge({ a = "a", b = "b" }, var.nothing), {})`, "a", all},
+		{"try in a loop of an object merged with a sensitive null", `[for v in [{ a = var.hidden }, var.nothing] : try(merge({ a = "a", b = "b" }, v), {})][1]`, "a", all},
 		{"try of an object merged with no sensitive ones", `try(merge({ a = "a", b = "b" }, var.none...), {})`, "a", all},
 		{"try of merged objects without the value", `try(merge({ a = var.hidden }, { a = "a", b = "b" }), {})`, "a", ""},
 		{"try of a list", `{ for i, v in try([var.hidden, "b"], []) : ["a", "b"][i] => v }`, "value", "metadata.annotations.a"},
@@ -392,21 +393,29 @@ func TestTerraformSensitivity_Performance(t *testing.T) {
 	for i := range 10_000 {
 		big[fmt.Sprintf("k%d", i)] = cty.ObjectVal(map[string]cty.Value{"x": cty.StringVal("a"), "y": cty.StringVal("b")})
 	}
-	vars := map[string]cty.Value{"hidden": cty.StringVal("a"), "big": cty.ObjectVal(big)}
-	sensitivity := newTerraformSensitivity(map[string]terraformVariable{"hidden": {ty: cty.String, sensitive: true}}, vars, nil)
+	vars := map[string]cty.Value{"open": cty.ObjectVal(big), "hidden": cty.ObjectVal(big)}
+	sensitivity := newTerraformSensitivity(map[string]terraformVariable{"hidden": {ty: cty.DynamicPseudoType, sensitive: true}}, vars, nil)
 	ctx := newTerraformEvalContext(vars, nil)
 	sensitivity.bind(ctx)
-	expr, diags := hclsyntax.ParseExpression([]byte("[for k in keys(var.big) : try(var.big[k].x, null)]"), "main.tf", hcl.InitialPos)
-	require.False(t, diags.HasErrors())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		sensitivity.value(expr, ctx, cty.DynamicVal)
-	}()
-	select {
-	case <-done:
-	case <-time.After(20 * time.Second):
-		t.Fatal("too slow")
+	for _, source := range []string{
+		`[for k in keys(var.open) : try(var.open[k].x, null)]`,
+		`[for k in keys(var.open) : try(var.hidden, {})[k].x]`,
+	} {
+		t.Run(source, func(t *testing.T) {
+			expr, diags := hclsyntax.ParseExpression([]byte(source), "main.tf", hcl.InitialPos)
+			require.False(t, diags.HasErrors())
+			done := make(chan hcl.Diagnostics, 1)
+			go func() {
+				_, diags := expr.Value(sensitivity.contexts[ctx])
+				done <- diags
+			}()
+			select {
+			case diags := <-done:
+				require.False(t, diags.HasErrors(), diags)
+			case <-time.After(20 * time.Second):
+				t.Fatal("too slow")
+			}
+		})
 	}
 }
 
