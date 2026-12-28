@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	grafeaspb "google.golang.org/genproto/googleapis/grafeas/v1"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestGCPAdaptor_ReportsUnsuccessfulScanOutcome(t *testing.T) {
@@ -22,6 +23,8 @@ func TestGCPAdaptor_ReportsUnsuccessfulScanOutcome(t *testing.T) {
 	)
 	older := time.Date(2025, time.March, 1, 8, 0, 0, 0, time.UTC)
 	newer := older.Add(time.Hour)
+	invalidFailure := discoveryOccurrence(failed, time.Time{})
+	invalidFailure.UpdateTime = &timestamppb.Timestamp{Seconds: 253402300800} // Year 10000, beyond the protobuf range.
 
 	tests := []struct {
 		name        string
@@ -30,6 +33,7 @@ func TestGCPAdaptor_ReportsUnsuccessfulScanOutcome(t *testing.T) {
 	}{
 		{"failed", []*grafeaspb.Occurrence{discoveryOccurrence(failed, older)}, ScanStatusFailed},
 		{"failed without timestamp", []*grafeaspb.Occurrence{discoveryOccurrence(failed, time.Time{})}, ScanStatusFailed},
+		{"scanning supersedes failure with invalid timestamp", []*grafeaspb.Occurrence{invalidFailure, discoveryOccurrence(scanning, newer)}, ""},
 		{"unsupported", []*grafeaspb.Occurrence{discoveryOccurrence(unsupported, older)}, ScanStatusUnsupported},
 		{"newer unsupported replaces failed", []*grafeaspb.Occurrence{discoveryOccurrence(failed, older), discoveryOccurrence(unsupported, newer)}, ScanStatusUnsupported},
 		{"failed rescan after pending", []*grafeaspb.Occurrence{discoveryOccurrence(pending, older), discoveryOccurrence(failed, newer)}, ScanStatusFailed},
