@@ -427,8 +427,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	for _, p := range rh.PrinterObjs {
 		if err := p.ActionPrint(ctx, rh.ScanData, filteredImageData); err != nil {
 			printErr = errors.Join(printErr, fmt.Errorf("output printer %T: %w", p, err))
-		}
-		if rh.ScanData != nil {
+		} else if rh.ScanData != nil {
 			p.Score(rh.GetComplianceScore())
 		}
 		if err := ClosePrinter(p); err != nil {

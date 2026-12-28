@@ -413,9 +413,11 @@ func TestResultsHandlerImageOutputResolvesSeverityFromProvider(t *testing.T) {
 func TestResultsHandlerHandleResultsReturnsPrinterErrors(t *testing.T) {
 	uiErr := errors.New("ui print failed")
 	outputErr := errors.New("output print failed")
+	closeErr := errors.New("output close failed")
 	uiPrinter := &SpyPrinter{ActionPrintErr: uiErr}
-	outputPrinter := &SpyPrinter{ActionPrintErr: outputErr}
-	rh := NewResultsHandler(nil, []printer.IPrinter{outputPrinter}, uiPrinter)
+	failedPrinter := &SpyPrinter{ActionPrintErr: outputErr, CloseErr: closeErr}
+	successfulPrinter := &SpyPrinter{}
+	rh := NewResultsHandler(nil, []printer.IPrinter{failedPrinter, successfulPrinter}, uiPrinter)
 	rh.SetData(cautils.NewOPASessionObjMock())
 
 	err := rh.HandleResults(context.Background(), &cautils.ScanInfo{})
@@ -423,8 +425,14 @@ func TestResultsHandlerHandleResultsReturnsPrinterErrors(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, uiErr)
 	assert.ErrorIs(t, err, outputErr)
+	assert.ErrorIs(t, err, closeErr)
 	assert.Equal(t, 1, uiPrinter.ActionPrintCalls)
-	assert.Equal(t, 1, outputPrinter.ActionPrintCalls)
+	assert.Equal(t, 1, failedPrinter.ActionPrintCalls)
+	assert.Zero(t, failedPrinter.ScoreCalls, "a failed printer must not emit a score")
+	assert.Equal(t, 1, failedPrinter.CloseCalls)
+	assert.Equal(t, 1, successfulPrinter.ActionPrintCalls)
+	assert.Equal(t, 1, successfulPrinter.ScoreCalls)
+	assert.Equal(t, 1, successfulPrinter.CloseCalls)
 }
 
 func TestResultsHandlerHandleResultsPrintsBeforeReturningScanError(t *testing.T) {
