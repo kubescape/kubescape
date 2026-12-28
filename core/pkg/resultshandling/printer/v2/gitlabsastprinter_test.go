@@ -541,6 +541,23 @@ func TestGitLabImageScan_MergesPackageFoundAtSeveralLocations(t *testing.T) {
 		})
 	}
 
+	for name, withSignals := range map[string]string{"KEV and EPSS on the first": app, "KEV and EPSS on the second": helper} {
+		t.Run(name, func(t *testing.T) {
+			first, second := at(app, "go1.22.0", "High", "1.22.5"), at(helper, "go1.22.0", "High", "1.22.5")
+			signals := first.Vulnerability.Metadata
+			if withSignals == helper {
+				signals = second.Vulnerability.Metadata
+			}
+			signals.KnownExploited = []vulnerability.KnownExploited{{CVE: "CVE-2026-0001"}}
+			signals.EPSS = []vulnerability.EPSS{{CVE: "CVE-2026-0001", EPSS: 0.639, Percentile: 0.99}}
+			report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: match.NewMatches(first, second)}})
+			require.Len(t, report.Vulnerabilities, 1)
+			details := report.Vulnerabilities[0].Details
+			assert.Equal(t, true, details["kev"].Value)
+			assert.Equal(t, "63.9% (99th)", details["epss"].Value)
+		})
+	}
+
 	t.Run("different versions stay apart", func(t *testing.T) {
 		matches := match.NewMatches(at(app, "go1.22.0", "High"), at(helper, "go1.21.0", "High"))
 		report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})
