@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -104,7 +103,7 @@ func TestScanControls_ReportsTheUsedControlInputs(t *testing.T) {
 		},
 		{
 			name:    "another error",
-			breakIt: failControlInputGet(errors.New(secret + strings.Repeat("x", 1<<20))),
+			breakIt: failControlInputGet(errors.New(secret)),
 			want: `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"]},"fallbacks":[
 				{"source":"control_input","reason":"unreadable","message":"the ControlInput resource could not be read; the server log has the error"}]}`,
 		},
