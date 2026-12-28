@@ -51,8 +51,12 @@ func documentedInstallCommands(t *testing.T) []installCommand {
 	t.Helper()
 
 	root := repoRoot(t)
+	checkout, err := os.OpenRoot(root)
+	require.NoError(t, err)
+	defer checkout.Close()
+
 	var commands []installCommand
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -71,7 +75,7 @@ func documentedInstallCommands(t *testing.T) []installCommand {
 		if !entry.Type().IsRegular() || (!isDoc && rel != "install.sh") {
 			return nil
 		}
-		content, err := os.ReadFile(path)
+		content, err := checkout.ReadFile(rel)
 		if err != nil {
 			return err
 		}
@@ -182,7 +186,6 @@ func TestDocumentedInstallCommand(t *testing.T) {
 				require.NoError(t, os.Mkdir(workDir, 0o700))
 				calls := filepath.Join(dir, "calls")
 
-				//nolint:gosec // G204: the command comes from the documentation in this checkout.
 				cmd := exec.CommandContext(t.Context(), "bash", "-c", text)
 				cmd.Dir = workDir
 				cmd.Env = append(os.Environ(), "HOME="+dir, "NO_PROXY=*", "no_proxy=*", "INSTALL_TEST_CALLS="+calls)
