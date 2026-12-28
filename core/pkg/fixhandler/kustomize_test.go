@@ -3473,6 +3473,7 @@ func TestReview4034_SliceIndexingCreatesList(t *testing.T) {
 	var ops []kustomizePatchOp
 	err = yaml.Unmarshal(patchContent, &ops)
 	require.NoError(t, err)
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 	assert.Equal(t, "add", ops[0].Op)
 	assert.Equal(t, "/spec/externalIPs", ops[0].Path)
@@ -3758,6 +3759,7 @@ func TestReview4034_NumericZeroAndOnePreservedAsIntegers(t *testing.T) {
 
 	var ops []kustomizePatchOp
 	require.NoError(t, yaml.Unmarshal(patchContent, &ops))
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 
 	assert.Equal(t, "/spec/minAvailable", ops[0].Path)
@@ -4104,6 +4106,7 @@ func TestReview4034_OctalLeadingZeroNumericParsing(t *testing.T) {
 
 	var ops []kustomizePatchOp
 	require.NoError(t, yaml.Unmarshal(patchContent, &ops))
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 
 	assert.Equal(t, "/spec/template/spec/volumes/0/configMap/defaultMode", ops[0].Path)
@@ -6410,4 +6413,84 @@ func TestEnvFromRedactionMarkerWithVerifiedBase(t *testing.T) {
 	resolved, reason = resolveBaseObject(HelmFixSuggestion{Resource: res}, nil)
 	assert.Nil(t, resolved, "an unverified render is not accepted")
 	assert.Contains(t, reason, "unproven report fidelity")
+}
+
+func TestResolveBaseObjectNilResource(t *testing.T) {
+	base := map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]interface{}{"name": "example"},
+	}
+	namespaced := map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]interface{}{"name": "example", "namespace": "prod"},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		suggestion HelmFixSuggestion
+		want       map[string]interface{}
+		reason     string
+	}{
+		{
+			name:       "candidate without resource",
+			suggestion: HelmFixSuggestion{UnredactedBase: base},
+			reason:     "declined: nil resource",
+		},
+		{
+			name: "candidate with release namespace but without resource",
+			suggestion: HelmFixSuggestion{
+				UnredactedBase:   base,
+				HelmValueOptions: cautils.HelmValueOptions{ReleaseNamespace: "prod"},
+			},
+			reason: "declined: nil resource",
+		},
+		{
+			name: "candidate with missing scanned object",
+			suggestion: HelmFixSuggestion{
+				Resource:       &reporthandling.Resource{},
+				UnredactedBase: base,
+			},
+			reason: "declined: nil resource object",
+		},
+		{
+			name: "matching resource",
+			suggestion: HelmFixSuggestion{
+				Resource:       &reporthandling.Resource{Object: base},
+				UnredactedBase: base,
+			},
+			want: base,
+		},
+		{
+			name:   "no candidate",
+			reason: "unproven report fidelity",
+		},
+		{
+			name: "normalize candidate namespace",
+			suggestion: HelmFixSuggestion{
+				Resource:         &reporthandling.Resource{Object: namespaced},
+				UnredactedBase:   base,
+				HelmValueOptions: cautils.HelmValueOptions{ReleaseNamespace: "prod"},
+			},
+			want: namespaced,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resolved map[string]interface{}
+			var reason string
+			if !assert.NotPanics(t, func() {
+				resolved, reason = resolveBaseObject(tc.suggestion, nil)
+			}) {
+				return
+			}
+			assert.Equal(t, tc.want, resolved)
+			if tc.name == "no candidate" {
+				assert.Contains(t, reason, tc.reason)
+			} else {
+				assert.Equal(t, tc.reason, reason)
+			}
+			assert.NotContains(t, base["metadata"], "namespace")
+		})
+	}
 }

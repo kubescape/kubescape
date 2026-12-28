@@ -133,7 +133,7 @@ The machine-readable outputs carry the same data:
 - **SARIF:** each image result has a `kev` property (`true` or `false`) and,
   when the vulnerability has a score, `epss` and `epssPercentile`, both from 0
   to 1.
-- **JUnit:** each vulnerability's failure text has a `KEV: yes|no` line and an
+- **JUnit:** each vulnerability's failure or skipped text has a `KEV: yes|no` line and an
   `EPSS:` line in the table's format.
 - **Prometheus:** `kubescape_image_count_cve_kev` counts the KEV vulnerabilities
   per image and severity, alongside `kubescape_image_count_cve`.

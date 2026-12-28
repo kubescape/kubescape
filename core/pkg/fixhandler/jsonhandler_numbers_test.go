@@ -44,7 +44,7 @@ const podWithNumbers = `{
 }
 `
 
-// A fix that adds a field re-encodes the manifest. Every number the fix
+// A JSON manifest the in-place edit can't fix is re-encoded. Every number the fix
 // doesn't touch must keep the text it was written with: an integer above 2^53
 // must not be rounded, and 1e3 or 1.0 must not be respelled.
 func TestApplyFixToJSONContentKeepsNumbersAsWritten(t *testing.T) {
@@ -81,7 +81,7 @@ func TestApplyFixToJSONContentStillWritesTheFixedNumber(t *testing.T) {
 	assert.Contains(t, fixed, `"generation": 9007199254740993`)
 }
 
-// The file path #5063 left open: a fix that adds a field falls back to
+// The file path #5063 left open: a fix that adds a field fell back to
 // re-encoding, which rounded the integer the in-place edit keeps.
 func TestApplyFixToFileContentKeepsALargeIntegerWhenAFixAddsAField(t *testing.T) {
 	const expression = `select(di==0) | .spec.containers[0].securityContext.privileged |= false`
@@ -97,7 +97,7 @@ func TestApplyFixToFileContentKeepsALargeIntegerWhenAFixAddsAField(t *testing.T)
 	assert.Contains(t, fixed, `"privileged": false`)
 }
 
-// Adding the field forces re-encoding and exercises target verification.
+// Adding the field exercises target verification.
 func TestApplyFixToFileContentKeepsOrReplacesJSONNumberLiterals(t *testing.T) {
 	for _, tc := range []struct {
 		name, edit, zero, below, above string

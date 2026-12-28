@@ -480,9 +480,12 @@ func TestImageTestCasesIncludesVEXDetails(t *testing.T) {
 	}, "")
 
 	require.Len(t, cases, 1)
-	require.NotNil(t, cases[0].Failure)
-	assert.Contains(t, cases[0].Failure.Contents, "VEX Status: not_affected")
-	assert.Contains(t, cases[0].Failure.Contents, "VEX Justification: component_not_present")
+	assert.Nil(t, cases[0].Failure)
+	require.NotNil(t, cases[0].SkipMessage)
+	assert.Equal(t, "VEX status not_affected: component_not_present", cases[0].SkipMessage.Message)
+	assert.Contains(t, cases[0].SkipMessage.Contents, "Severity: High")
+	assert.Contains(t, cases[0].SkipMessage.Contents, "VEX Status: not_affected")
+	assert.Contains(t, cases[0].SkipMessage.Contents, "VEX Justification: component_not_present")
 }
 
 func TestImageTestCasesIncludesKEVAndEPSS(t *testing.T) {

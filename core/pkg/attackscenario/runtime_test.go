@@ -1350,6 +1350,70 @@ func TestConfirmedExposureEvidenceSurvivesPublicEvaluation(t *testing.T) {
 	}
 }
 
+func TestGatewayExposurePathUncertainty(t *testing.T) {
+	const valid = "app.example.com"
+	const unresolved = "app.${CLUSTER_DOMAIN}"
+	for _, tc := range []struct {
+		name       string
+		hosts      []any
+		verdict    Value
+		incomplete bool
+	}{
+		{"mixed", []any{valid, unresolved}, True, true},
+		{"confirmed only", []any{valid}, True, false},
+		{"uncertain only", []any{unresolved}, Unknown, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := testResource(map[string]any{
+				"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "app"},
+				"spec": map[string]any{"type": "ClusterIP", "clusterIP": "10.96.0.10", "ports": []any{map[string]any{"port": int64(80)}}},
+			})
+			namespace := testResource(map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "team"}})
+			gateway := testResource(map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1", "kind": "Gateway", "metadata": map[string]any{"namespace": "team", "name": "public"},
+				"spec": map[string]any{"listeners": []any{map[string]any{"name": "http", "protocol": "HTTP", "port": int64(80)}}},
+			})
+			route := testResource(map[string]any{
+				"apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute", "metadata": map[string]any{"namespace": "team", "name": "web"},
+				"spec": map[string]any{
+					"hostnames":  tc.hosts,
+					"parentRefs": []any{map[string]any{"name": "public"}},
+					"rules":      []any{map[string]any{"backendRefs": []any{map[string]any{"name": "app", "port": int64(80)}}}},
+				},
+			})
+			session := testSession(service, namespace, route, gateway)
+			markListed(session, serviceRequirement, ingressRequirement, namespaceRequirement, httpRouteRequirement, grpcRouteRequirement)
+			runtime := newFullRuntime(session)
+			report := Evaluate([]Definition{{
+				Name: "gateway-exposure", Impact: "exposure", Ceiling: True,
+				Bind: map[string]Binding{"service": {Values: []any{resourceValue(service)}}},
+				Steps: []Step{{ID: "exposed", Require: map[string]any{
+					"fact": "exposure.service", "service": "$bindings.service",
+				}}},
+			}}, runtime, runtime, Options{}, "fixture", "fixture")
+			if len(report.Results) != 1 || report.Results[0].Verdict != tc.verdict.String() || len(report.Results[0].Steps) != 1 {
+				t.Fatalf("exposure results = %+v, want one step with verdict %s", report.Results, tc.verdict.String())
+			}
+			step := report.Results[0].Steps[0]
+			if tc.verdict == Unknown {
+				if step.Reason != "service_exposure_uncertain" || len(step.Evidence) != 0 {
+					t.Fatalf("uncertain exposure = %+v", step)
+				}
+				return
+			}
+			if step.Reason != "service_exposed" || len(step.Evidence) != 1 {
+				t.Fatalf("expected one confirmed path, got %+v", step)
+			}
+			if path, ok := step.Evidence[0].(map[string]any); !ok || path["host"] != valid {
+				t.Fatalf("expected confirmed host %q, got %v", valid, step.Evidence)
+			}
+			if flag, present := step.Details["exposurePathsIncomplete"]; present != tc.incomplete || (present && flag != true) {
+				t.Fatalf("details = %v, want exposurePathsIncomplete=true only for mixed hostnames", step.Details)
+			}
+		})
+	}
+}
+
 func TestExposureNegativeRequiresGatewayRouteCoverage(t *testing.T) {
 	service := testResource(map[string]any{
 		"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"namespace": "team", "name": "internal"},

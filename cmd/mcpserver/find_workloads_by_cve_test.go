@@ -22,6 +22,7 @@ type findByCVEOutput struct {
 	Loaded     int                `json:"loaded"`
 	Returned   int                `json:"returned"`
 	Truncated  bool               `json:"truncated"`
+	NextOffset *int               `json:"next_offset"`
 	NarrowWith map[string]any     `json:"narrow_with"`
 	Items      []cveWorkloadMatch `json:"items"`
 	Warnings   []string           `json:"warnings"`
@@ -73,6 +74,8 @@ func TestFindWorkloadsByCVEInvalidArgs(t *testing.T) {
 		{"missing cve_id", map[string]any{}, "cve_id"},
 		{"empty cve_id", map[string]any{"cve_id": "   "}, "cve_id"},
 		{"limit below min", map[string]any{"cve_id": "CVE-2024-0001", "limit": 0}, "limit"},
+		{"negative offset", map[string]any{"cve_id": "CVE-2024-0001", "offset": -1}, "offset"},
+		{"fractional offset", map[string]any{"cve_id": "CVE-2024-0001", "offset": 1.5}, "offset"},
 		{"limit negative", map[string]any{"cve_id": "CVE-2024-0001", "limit": -5}, "limit"},
 		{"limit above max", map[string]any{"cve_id": "CVE-2024-0001", "limit": findWorkloadsByCVEMaxLimit + 1}, "limit"},
 	} {
@@ -183,6 +186,45 @@ func TestFindWorkloadsByCVENotFound(t *testing.T) {
 	require.Equal(t, 0, out.Returned)
 	require.False(t, out.Truncated)
 	require.Empty(t, out.Items)
+}
+
+func TestFindWorkloadsByCVEPaging(t *testing.T) {
+	const id = "CVE-2024-4444"
+	match := wtffMatch(id, "High", "openssl", "3.0.1")
+	reports := []*storagev1.VulnerabilityManifest{
+		imageReport("sha-page", match),
+		workloadReport("dev", "other", "sha-page", true, "complete", match),
+	}
+	// A namespace filter alone cannot reach every match in prod.
+	const total = findWorkloadsByCVEMaxLimit + 2
+	for i := total - 1; i >= 0; i-- {
+		reports = append(reports, workloadReport("prod", fmt.Sprintf("app-%02d", i), "sha-page", true, "complete", match))
+	}
+	args := map[string]any{"cve_id": id, "namespace": "prod", "limit": findWorkloadsByCVEMaxLimit}
+	page := func() findByCVEOutput {
+		out := callFindWorkloadsByCVE(t, reports, &storagev1.VulnerabilityManifestSummaryList{}, args)
+		require.Equal(t, total, out.Total)
+		require.Equal(t, total, out.Loaded)
+		require.Len(t, out.Items, out.Returned)
+		return out
+	}
+	first := page()
+	require.True(t, first.Truncated)
+	require.NotNil(t, first.NextOffset)
+	require.Equal(t, findWorkloadsByCVEMaxLimit, *first.NextOffset)
+	args["offset"] = *first.NextOffset
+	last := page()
+	require.Equal(t, 2, last.Returned)
+	require.False(t, last.Truncated)
+	require.Nil(t, last.NextOffset)
+	for i, item := range append(first.Items, last.Items...) {
+		require.Equal(t, fmt.Sprintf("app-%02d", i), item.Workload.Name)
+	}
+	args["offset"] = total
+	empty := page()
+	require.Equal(t, []cveWorkloadMatch{}, empty.Items)
+	require.False(t, empty.Truncated)
+	require.Nil(t, empty.NextOffset)
 }
 
 func TestFindWorkloadsByCVELimitBounds(t *testing.T) {

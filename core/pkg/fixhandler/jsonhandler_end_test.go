@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A fix that adds a field re-encodes a JSON manifest. What follows the
+// A JSON manifest the in-place edit can't fix is re-encoded. What follows the
 // document must stay as it was written: json.dump in Python and
 // JSON.stringify in JavaScript write no final line break, and adding one
 // changes the file's last line though no fix touched it.

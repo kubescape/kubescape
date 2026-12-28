@@ -34,6 +34,7 @@ type findWorkloadsOutput struct {
 	Total      int                 `json:"total"`
 	Returned   int                 `json:"returned"`
 	Truncated  bool                `json:"truncated"`
+	NextOffset *int                `json:"next_offset"`
 	NarrowWith map[string]any      `json:"narrow_with"`
 	Items      []findWorkloadsItem `json:"items"`
 	Warnings   []string            `json:"warnings"`
@@ -341,6 +342,26 @@ func TestFindWorkloadsByPackageLimit(t *testing.T) {
 	require.Equal(t, findWorkloadsMaxLimit+5, out.Total)
 	require.Equal(t, findWorkloadsMaxLimit, out.Returned)
 	require.True(t, out.Truncated)
+	require.NotNil(t, out.NextOffset)
+	require.Equal(t, findWorkloadsMaxLimit, *out.NextOffset)
+
+	args := map[string]any{"package": "openssl", "limit": findWorkloadsMaxLimit, "offset": *out.NextOffset}
+	last := callFindWorkloads(t, many, args)
+	require.Equal(t, out.Counts, last.Counts)
+	require.Equal(t, out.Total, last.Total)
+	require.Equal(t, 5, last.Returned)
+	require.False(t, last.Truncated)
+	require.Nil(t, last.NextOffset)
+	for i, item := range last.Items {
+		require.Equal(t, fmt.Sprintf("w%03d", findWorkloadsMaxLimit+i), item.Name)
+	}
+
+	args["offset"] = out.Total + 1
+	empty := callFindWorkloads(t, many, args)
+	require.Equal(t, out.Counts, empty.Counts)
+	require.Equal(t, []findWorkloadsItem{}, empty.Items)
+	require.False(t, empty.Truncated)
+	require.Nil(t, empty.NextOffset)
 }
 
 func TestFindWorkloadsByPackageRejectsArgumentsOutOfRange(t *testing.T) {
@@ -352,6 +373,8 @@ func TestFindWorkloadsByPackageRejectsArgumentsOutOfRange(t *testing.T) {
 		{"package": "openssl", "limit": 0},
 		{"package": "openssl", "limit": findWorkloadsMaxLimit + 1},
 		{"package": "openssl", "limit": 2.5},
+		{"package": "openssl", "offset": -1},
+		{"package": "openssl", "offset": "2"},
 		{"package": "openssl", "version": 3},
 		{"package": "openssl", "namespace": 3},
 	} {

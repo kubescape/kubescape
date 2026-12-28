@@ -55,6 +55,38 @@ func testOptions() LoadOptions {
 	}
 }
 
+func TestLoadRejectsNullNamedContracts(t *testing.T) {
+	const prefix = `apiVersion: config.kubescape.io/v1alpha1
+kind: ScanContract
+metadata: {name: demo}
+spec:
+  minimumKubescapeVersion: v4.0.0
+  defaultContract: ci
+  contracts:
+    `
+	for _, tc := range []struct{ name, input string }{
+		{"null", prefix + "ci: null"},
+		{"blank", prefix + "ci:"},
+		{"tilde", prefix + "ci: ~"},
+		{"unselected", strings.Replace(prefix, "defaultContract: ci", "defaultContract: other", 1) + "ci: null\n    other: {}"},
+		{"alias", prefix + "defaults: {policy: &empty null}\n    ci: *empty"},
+		{"merged", prefix + "<<: {ci: null}"},
+		{"JSON", `{"apiVersion":"config.kubescape.io/v1alpha1","kind":"ScanContract","metadata":{"name":"demo"},
+			"spec":{"minimumKubescapeVersion":"v4.0.0","defaultContract":"ci","contracts":{"ci":null}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load([]byte(tc.input), testOptions())
+			require.ErrorContains(t, err, "spec.contracts.ci cannot be null")
+		})
+	}
+
+	for _, entries := range []string{"ci: {}", "ci: {policy: null}", "ci: &base {}\n    other: *base", "<<: {ci: null}\n    ci: {}"} {
+		selected, err := Load([]byte(prefix+entries), testOptions())
+		require.NoError(t, err, entries)
+		assert.Equal(t, Contract{}, selected.Contract)
+	}
+}
+
 func TestLoadRejectsNullStringListEntries(t *testing.T) {
 	for _, field := range []struct {
 		name string

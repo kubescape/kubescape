@@ -106,8 +106,14 @@ func getFrameworkCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Comm
 				}
 				if slices.ContainsFunc(frameworks, getter.IsAllFrameworks) {
 					scanInfo.ScanAll = true
-					frameworks = getter.NativeFrameworks
-
+					// Keep the other names, so that a misspelled one is reported
+					// as not found instead of being dropped.
+					others := slices.DeleteFunc(frameworks, func(name string) bool {
+						return getter.IsAllFrameworks(name) || slices.ContainsFunc(getter.NativeFrameworks, func(native string) bool {
+							return strings.EqualFold(native, name)
+						})
+					})
+					frameworks = append(slices.Clone(getter.NativeFrameworks), others...)
 				}
 				cleanup, err := prepareScanLocalInput(cmd.InOrStdin(), args, scanInfo, scanLocalInputOptions{
 					FirstInputArg:    1,

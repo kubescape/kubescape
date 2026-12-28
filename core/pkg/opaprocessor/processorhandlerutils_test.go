@@ -1469,6 +1469,238 @@ func TestInlineExceptionFromResource_NoSkipAnnotation(t *testing.T) {
 	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
 }
 
+func TestInlineExceptionFromResource_PodTemplateAnnotations(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "Deployment pod template",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {
+								"kubescape.io/skip-controls": "C-0016, C-0017",
+								"kubescape.io/skip-reason":   "accepted by security team",
+								"kubescape.io/skip-expiry":   "2099-12-31T23:59:59Z"
+							}
+						},
+						"spec": {"containers": [{"name": "c", "image": "nginx"}]}
+					}
+				}
+			}`,
+		},
+		{
+			name: "DaemonSet pod template",
+			raw:  `{"apiVersion":"apps/v1","kind":"DaemonSet","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016, C-0017","kubescape.io/skip-reason":"accepted by security team","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`,
+		},
+		{
+			name: "StatefulSet pod template",
+			raw:  `{"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016, C-0017","kubescape.io/skip-reason":"accepted by security team","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`,
+		},
+		{
+			name: "ReplicaSet pod template",
+			raw:  `{"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016, C-0017","kubescape.io/skip-reason":"accepted by security team","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`,
+		},
+		{
+			name: "ReplicationController pod template",
+			raw:  `{"apiVersion":"v1","kind":"ReplicationController","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016, C-0017","kubescape.io/skip-reason":"accepted by security team","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`,
+		},
+		{
+			name: "Job pod template",
+			raw:  `{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016, C-0017","kubescape.io/skip-reason":"accepted by security team","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`,
+		},
+		{
+			name: "CronJob pod template",
+			raw: `{
+				"apiVersion": "batch/v1",
+				"kind": "CronJob",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"spec": {
+					"jobTemplate": {
+						"spec": {
+							"template": {
+								"metadata": {
+									"annotations": {
+										"kubescape.io/skip-controls": "C-0016, C-0017",
+										"kubescape.io/skip-reason":   "accepted by security team",
+										"kubescape.io/skip-expiry":   "2099-12-31T23:59:59Z"
+									}
+								},
+								"spec": {"containers": [{"name": "c", "image": "nginx"}]}
+							}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "PodTemplate pod template",
+			raw: `{
+				"apiVersion": "v1",
+				"kind": "PodTemplate",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"template": {
+					"metadata": {
+						"annotations": {
+							"kubescape.io/skip-controls": "C-0016, C-0017",
+							"kubescape.io/skip-reason":   "accepted by security team",
+							"kubescape.io/skip-expiry":   "2099-12-31T23:59:59Z"
+						}
+					},
+					"spec": {"containers": [{"name": "c", "image": "nginx"}]}
+				}
+			}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := inlineExceptionFromResource(makeTestWorkload(t, tt.raw), "test-cluster")
+			require.Len(t, got, 1)
+
+			assert.Equal(t, "C-0016", got[0].PosturePolicies[0].ControlID)
+			assert.Equal(t, "C-0017", got[0].PosturePolicies[1].ControlID)
+			require.NotNil(t, got[0].Reason)
+			assert.Equal(t, "accepted by security team", *got[0].Reason)
+			require.NotNil(t, got[0].ExpirationDate)
+			assert.Equal(t, "web", got[0].Resources[0].Attributes["name"])
+		})
+	}
+}
+
+func TestInlineExceptionFromResource_CustomResourceTemplateAnnotationsIgnored(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "unrelated custom resource",
+			raw:  `{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016","kubescape.io/skip-reason":"not a pod","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}}}}}`,
+		},
+		{
+			name: "custom resource reusing Deployment kind",
+			raw:  `{"apiVersion":"example.com/v1","kind":"Deployment","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016"}}}}}`,
+		},
+		{
+			name: "custom resource reusing Job kind in another group",
+			raw:  `{"apiVersion":"batch.volcano.sh/v1alpha1","kind":"Job","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016"}}}}}`,
+		},
+		{
+			name: "custom resource reusing PodTemplate kind",
+			raw:  `{"apiVersion":"example.com/v1","kind":"PodTemplate","metadata":{"name":"web","namespace":"prod"},"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016"}}}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Empty(t, inlineExceptionFromResource(makeTestWorkload(t, tt.raw), "test-cluster"))
+		})
+	}
+}
+
+func TestInlineExceptionFromResource_TopLevelAnnotationOnCustomResource(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "unrelated custom resource",
+			raw:  `{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"web","namespace":"prod","annotations":{"kubescape.io/skip-controls":"C-0016"}},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0017"}}}}}`,
+		},
+		{
+			name: "custom resource reusing Deployment kind",
+			raw:  `{"apiVersion":"example.com/v1","kind":"Deployment","metadata":{"name":"web","namespace":"prod","annotations":{"kubescape.io/skip-controls":"C-0016"}}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := inlineExceptionFromResource(makeTestWorkload(t, tt.raw), "test-cluster")
+			require.Len(t, got, 1)
+			require.Len(t, got[0].PosturePolicies, 1)
+			assert.Equal(t, "C-0016", got[0].PosturePolicies[0].ControlID)
+		})
+	}
+}
+
+func TestInlineExceptionFromResource_TopLevelAnnotationTakesPrecedence(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "web",
+			"namespace": "prod",
+			"annotations": {"kubescape.io/skip-controls": "C-0017"}
+		},
+		"spec": {
+			"template": {
+				"metadata": {
+					"annotations": {"kubescape.io/skip-controls": "C-0016"}
+				}
+			}
+		}
+	}`)
+
+	got := inlineExceptionFromResource(workload, "test-cluster")
+	require.Len(t, got, 1)
+	require.Len(t, got[0].PosturePolicies, 1)
+	assert.Equal(t, "C-0017", got[0].PosturePolicies[0].ControlID)
+}
+
+func TestInlineExceptionFromResource_NonStringTopLevelAnnotationTakesPrecedence(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "web",
+			"namespace": "prod",
+			"annotations": {"kubescape.io/skip-controls": 16}
+		},
+		"spec": {
+			"template": {
+				"metadata": {
+					"annotations": {"kubescape.io/skip-controls": "C-0016"}
+				}
+			}
+		}
+	}`)
+
+	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
+}
+
+func TestInlineExceptionFromResource_PodTemplateReasonAndExpiry(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "web",
+			"namespace": "prod",
+			"annotations": {"kubescape.io/skip-controls": "C-0016"}
+		},
+		"spec": {
+			"template": {
+				"metadata": {
+					"annotations": {
+						"kubescape.io/skip-reason": "accepted by security team",
+						"kubescape.io/skip-expiry": "2099-12-31T23:59:59Z"
+					}
+				}
+			}
+		}
+	}`)
+
+	got := inlineExceptionFromResource(workload, "test-cluster")
+	require.Len(t, got, 1)
+	require.NotNil(t, got[0].Reason)
+	assert.Equal(t, "accepted by security team", *got[0].Reason)
+	require.NotNil(t, got[0].ExpirationDate)
+}
+
 func TestInlineExceptionFromResource_MalformedExpiry(t *testing.T) {
 	workload := makeTestWorkload(t, `{
 		"apiVersion": "v1",
@@ -1484,6 +1716,140 @@ func TestInlineExceptionFromResource_MalformedExpiry(t *testing.T) {
 	}`)
 
 	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
+}
+
+func TestInlineExceptionFromResource_NonStringExpiryInvalidatesException(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "web",
+			"namespace": "prod",
+			"annotations": {
+				"kubescape.io/skip-controls": "C-0001",
+				"kubescape.io/skip-expiry":   16
+			}
+		},
+		"spec": {
+			"template": {
+				"metadata": {
+					"annotations": {
+						"kubescape.io/skip-controls": "C-0016",
+						"kubescape.io/skip-expiry": "2099-12-31T23:59:59Z"
+					}
+				}
+			}
+		}
+	}`)
+
+	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
+}
+
+func TestInlineExceptionFromResource_NullAnnotations(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "top-level skip-controls null overrides template controls",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {
+					"name": "web",
+					"namespace": "prod",
+					"annotations": {"kubescape.io/skip-controls": null}
+				},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {"kubescape.io/skip-controls": "C-0016"}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "top-level skip-expiry null invalidates template controls",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {
+					"name": "web",
+					"namespace": "prod",
+					"annotations": {"kubescape.io/skip-expiry": null}
+				},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {
+								"kubescape.io/skip-controls": "C-0016",
+								"kubescape.io/skip-expiry": "2099-12-31T23:59:59Z"
+							}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "template skip-controls null creates no exception",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {"kubescape.io/skip-controls": null}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "template skip-expiry null invalidates template controls",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {
+								"kubescape.io/skip-controls": "C-0016",
+								"kubescape.io/skip-expiry": null
+							}
+						}
+					}
+				}
+			}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Empty(t, inlineExceptionFromResource(makeTestWorkload(t, tt.raw), "test-cluster"))
+		})
+	}
+}
+
+func TestInlineExceptionFromResource_EmptyExpiryIsNoExpiry(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "v1",
+		"kind": "Pod",
+		"metadata": {
+			"name": "nginx",
+			"namespace": "default",
+			"annotations": {
+				"kubescape.io/skip-controls": "C-0001",
+				"kubescape.io/skip-expiry":   ""
+			}
+		}
+	}`)
+
+	got := inlineExceptionFromResource(workload, "test-cluster")
+	require.Len(t, got, 1)
+	assert.Nil(t, got[0].ExpirationDate)
 }
 
 func TestGatherInlineExceptions(t *testing.T) {
@@ -1515,6 +1881,129 @@ func TestGatherInlineExceptions(t *testing.T) {
 	got := opap.gatherInlineExceptions()
 	require.Len(t, got, 1)
 	assert.Equal(t, "C-0001", got[0].PosturePolicies[0].ControlID)
+}
+
+func TestUpdateResults_PodTemplateInlineExceptionSkipsFailedControls(t *testing.T) {
+	workload := localworkload.NewLocalWorkload(map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "web", "namespace": "prod"},
+		"spec": map[string]any{
+			"selector": map[string]any{"matchLabels": map[string]any{"a": "b"}},
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"labels": map[string]any{"a": "b"},
+					"annotations": map[string]any{
+						"kubescape.io/skip-controls": "C-0016,C-0017",
+					},
+				},
+				"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "image": "nginx"}}},
+			},
+		},
+		"sourcePath": "/repo/deploy.yaml",
+	})
+
+	session := cautils.NewOPASessionObjMock()
+	session.AllResources[workload.GetID()] = workload
+	session.ResourcesResult[workload.GetID()] = resourcesresults.Result{
+		ResourceID: workload.GetID(),
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			{
+				ControlID: "C-0016",
+				Name:      "control-16",
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+					{Name: "rule-16", Status: apis.StatusFailed},
+				},
+			},
+			{
+				ControlID: "C-0017",
+				Name:      "control-17",
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+					{Name: "rule-17", Status: apis.StatusFailed},
+				},
+			},
+		},
+	}
+	session.AllPolicies = &cautils.Policies{
+		Controls: map[string]reporthandling.Control{
+			"C-0016": {ControlID: "C-0016"},
+			"C-0017": {ControlID: "C-0017"},
+		},
+	}
+	session.Report.SummaryDetails.Controls = reportsummary.ControlSummaries{
+		"C-0016": {ControlID: "C-0016"},
+		"C-0017": {ControlID: "C-0017"},
+	}
+
+	opap := &OPAProcessor{
+		OPASessionObj: session,
+		clusterName:   "test-cluster",
+	}
+	opap.HonorInlineExceptions = true
+	opap.updateResults(context.Background())
+
+	result := opap.ResourcesResult[workload.GetID()]
+	require.Len(t, result.AssociatedControls, 2)
+	for _, ctrl := range result.AssociatedControls {
+		assert.True(t, ctrl.GetStatus(nil).IsPassed(), "%s must be skipped by the pod template annotation", ctrl.ControlID)
+		assert.Equal(t, apis.SubStatusException, ctrl.GetStatus(nil).GetSubStatus())
+	}
+}
+
+func TestUpdateResults_CustomResourceTemplateDoesNotSuppressFailedControls(t *testing.T) {
+	workload := localworkload.NewLocalWorkload(map[string]any{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata":   map[string]any{"name": "web", "namespace": "prod"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]any{
+						"kubescape.io/skip-controls": "C-0016",
+					},
+				},
+			},
+		},
+		"sourcePath": "/repo/widget.yaml",
+	})
+
+	session := cautils.NewOPASessionObjMock()
+	session.AllResources[workload.GetID()] = workload
+	session.ResourcesResult[workload.GetID()] = resourcesresults.Result{
+		ResourceID: workload.GetID(),
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			{
+				ControlID: "C-0016",
+				Name:      "control-16",
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+					{Name: "rule-16", Status: apis.StatusFailed},
+				},
+			},
+		},
+	}
+	session.AllPolicies = &cautils.Policies{
+		Controls: map[string]reporthandling.Control{
+			"C-0016": {ControlID: "C-0016"},
+		},
+	}
+	session.Report.SummaryDetails.Controls = reportsummary.ControlSummaries{
+		"C-0016": {ControlID: "C-0016"},
+	}
+
+	opap := &OPAProcessor{
+		OPASessionObj: session,
+		clusterName:   "test-cluster",
+	}
+	opap.HonorInlineExceptions = true
+	opap.updateResults(context.Background())
+
+	result := opap.ResourcesResult[workload.GetID()]
+	require.Len(t, result.AssociatedControls, 1)
+	assert.True(t, result.AssociatedControls[0].GetStatus(nil).IsFailed(),
+		"a custom resource's spec.template must not create an inline exception")
 }
 
 // End-to-end regression for issue-3368: runs the real updateResults path against
