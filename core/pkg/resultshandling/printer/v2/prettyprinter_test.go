@@ -851,7 +851,7 @@ func TestPrintScanCoverage_DegradationStatesTheActualFallback(t *testing.T) {
 		out := read()
 		assert.Contains(t, out, "could not be loaded")
 		assert.Contains(t, out, `unknown field "resource"`, "the parse error must stay visible")
-		assert.Contains(t, out, "no exceptions applied")
+		assert.Contains(t, out, "no exceptions were applied")
 		assert.NotContains(t, out, "bundled defaults")
 	})
 
@@ -867,4 +867,26 @@ func TestPrintScanCoverage_DegradationStatesTheActualFallback(t *testing.T) {
 		assert.Contains(t, out, "bundled default configuration")
 		assert.Contains(t, out, "forbidden")
 	})
+}
+
+// TestPrintScanCoverage_DegradationUsesTheRecordedFallback pins that the
+// warning reports the fallback the source recorded. An exceptions degradation
+// can mean cached exceptions stayed active, so it must not always claim that
+// none were applied.
+func TestPrintScanCoverage_DegradationUsesTheRecordedFallback(t *testing.T) {
+	pp, read := newTestPrettyPrinterFile(t)
+	pp.printScanCoverage(cautils.ScanCoverage{
+		PolicyDegradations: []cautils.PolicyDegradation{
+			{
+				Component: "exceptions",
+				Reason:    "failed to fetch from GitHub, loaded from local cache",
+				Fallback:  "loaded from local cache",
+			},
+		},
+	})
+
+	out := read()
+	assert.Contains(t, out, "loaded from local cache")
+	assert.NotContains(t, out, "no exceptions were applied")
+	assert.NotContains(t, out, "bundled defaults")
 }

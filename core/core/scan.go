@@ -1211,10 +1211,10 @@ func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 			return err
 		}
 		if controlInputsFromCache {
-			scanData.PolicyDegradations = append(scanData.PolicyDegradations, cautils.PolicyDegradation{Component: "controlInputs", Reason: "failed to fetch from GitHub, loaded from local cache"})
+			scanData.PolicyDegradations = append(scanData.PolicyDegradations, cautils.PolicyDegradation{Component: "controlInputs", Reason: "failed to fetch from GitHub, loaded from local cache", Fallback: "loaded from local cache"})
 		}
 		if exceptionsFromCache {
-			scanData.PolicyDegradations = append(scanData.PolicyDegradations, cautils.PolicyDegradation{Component: "exceptions", Reason: "failed to fetch from GitHub, loaded from local cache"})
+			scanData.PolicyDegradations = append(scanData.PolicyDegradations, cautils.PolicyDegradation{Component: "exceptions", Reason: "failed to fetch from GitHub, loaded from local cache", Fallback: "loaded from local cache"})
 		}
 		return nil
 	}()

@@ -528,16 +528,20 @@ func isPrintSeparatorType(scanType cautils.ScanTypes) bool {
 // failures caused controls to be skipped or partial data was collected.
 // Nothing is printed on a clean scan.
 // policyDegradationFallback states what the scan used in place of an input it
-// could not load. Exceptions that fail to load are dropped, not replaced, so
-// the warning must not claim bundled defaults were applied to them.
-func policyDegradationFallback(component string) string {
-	switch component {
+// could not load. The degradation records it at the source, because the same
+// component can fall back differently: exceptions may be dropped, or they may
+// come from the local cache. The component default covers older reports.
+func policyDegradationFallback(d cautils.PolicyDegradation) string {
+	if d.Fallback != "" {
+		return d.Fallback
+	}
+	switch d.Component {
 	case "exceptions":
-		return "the scan ran with no exceptions applied"
+		return "no exceptions were applied"
 	case "controlInputs":
-		return "evaluated against bundled default configuration"
+		return "bundled default configuration"
 	default:
-		return "evaluated without this input"
+		return "the scan ran without this input"
 	}
 }
 
@@ -588,7 +592,7 @@ func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
 	if len(coverage.PolicyDegradations) > 0 {
 		fmt.Fprintf(pp.writer, "\nThe following policy inputs could not be loaded:\n")
 		for _, d := range coverage.PolicyDegradations {
-			fmt.Fprintf(pp.writer, "  • %s: %s (%s)\n", d.Component, d.Reason, policyDegradationFallback(d.Component))
+			fmt.Fprintf(pp.writer, "  • %s: %s (%s)\n", d.Component, d.Reason, policyDegradationFallback(d))
 		}
 		fmt.Fprintf(pp.writer, "\nControls depending on these inputs were evaluated without them, which may not reflect your environment.\n")
 	}

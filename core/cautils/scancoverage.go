@@ -140,6 +140,10 @@ type PolicyDegradation struct {
 	Component string `json:"component"`
 	// Reason is the error returned by the configured source.
 	Reason string `json:"reason"`
+	// Fallback states what the scan used in place of the input, for example
+	// "loaded from local cache" or "no exceptions were applied". It is empty
+	// when the source did not record one.
+	Fallback string `json:"fallback,omitempty"`
 }
 
 // FailedGVRPull records a single GVR whose resources could not be collected.
