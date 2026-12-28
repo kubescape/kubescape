@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"math"
 	"strconv"
 	"strings"
 
@@ -324,6 +325,23 @@ func attributeKeyFor(path, name string) string {
 	return attributeNameFor(name)
 }
 
+// integralNumericString reports whether s is a valid numeric string whose value
+// is an integral number, and returns that value. It accepts decimal and
+// exponent forms such as "80.0" and "8e1", which Terraform treats as numbers.
+func integralNumericString(s string) (int64, bool) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil {
+		return 0, false
+	}
+	if f != math.Trunc(f) {
+		return 0, false
+	}
+	if f < math.MinInt64 || f > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(f), true
+}
+
 func isDigitOnly(s string) bool {
 	if len(s) == 0 {
 		return false
@@ -426,7 +444,7 @@ func isPodContainerPortField(path, name string) bool {
 	if name != "container_port" && name != "host_port" {
 		return false
 	}
-	return strings.HasSuffix(path, ".container.port") || strings.HasSuffix(path, ".containers.port")
+	return strings.HasSuffix(path, ".container.port") || strings.HasSuffix(path, ".containers.port") || strings.HasSuffix(path, ".init_container.port")
 }
 
 // isSecretResource reports whether path is the top level of a Secret
@@ -808,8 +826,15 @@ func attributeValueFor(path, name string, val interface{}) interface{} {
 			return val
 		}
 	}
-	if s, ok := val.(string); ok && (isConvertiblePortField(path, name) || isStringTypedNumberField(path, name) || isPDBIntOrStringField(path, name) || isEndpointSlicePortField(path, name)) && isDigitOnly(s) {
-		return json.Number(canonicalizeNumericString(s))
+	if s, ok := val.(string); ok && (isConvertiblePortField(path, name) || isStringTypedNumberField(path, name) || isPDBIntOrStringField(path, name) || isEndpointSlicePortField(path, name)) {
+		if isDigitOnly(s) {
+			return json.Number(canonicalizeNumericString(s))
+		}
+		if isPodContainerPortField(path, name) {
+			if n, ok := integralNumericString(s); ok {
+				return json.Number(strconv.FormatInt(n, 10))
+			}
+		}
 	}
 	if s, ok := val.(string); ok && providerBoolFields[name] {
 		if b, ok := terraformBoolString(s); ok {
