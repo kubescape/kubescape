@@ -461,3 +461,22 @@ func testPSSDirectoryRerun(t *testing.T, format, filename string) {
 		})
 	}
 }
+
+func TestPSSDoesNotOverwriteAmbiguousSARIF(t *testing.T) {
+	dir := t.TempDir()
+	output := filepath.Join(dir, "pss.sarif.json")
+	pod := strings.ReplaceAll(outputSafetyManifest, "privileged: true", "privileged: false")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte(pod), 0o600))
+	var report bytes.Buffer
+	flags := &pssFlags{level: "Baseline", format: "sarif", stdout: &report}
+	require.NoError(t, runPSS(context.Background(), flags, []string{dir}))
+	ambiguous := bytes.Replace(report.Bytes(), []byte(`"runs":`), []byte(`"runs":[],"Runs":`), 1)
+	require.NotEqual(t, report.Bytes(), ambiguous)
+	require.NoError(t, os.WriteFile(output, ambiguous, 0o600))
+
+	flags.output = output
+	require.ErrorContains(t, runPSS(context.Background(), flags, []string{dir}), "would overwrite input manifest")
+	got, err := os.ReadFile(output)
+	require.NoError(t, err)
+	require.Equal(t, ambiguous, got)
+}
