@@ -1438,10 +1438,16 @@ func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	}
 
 	scanStagesCompleted = true
-	resultsHandling, err = protectResults(scanInfo, resultsHandling)
-	if err != nil {
-		return nil, outcomeStage, false, err
+	storedScanError := resultsHandling.GetScanError()
+	protected, protectErr := protectResults(scanInfo, resultsHandling)
+	if protectErr != nil {
+		if storedScanError != nil {
+			scanStagesCompleted = false
+			return nil, outcomeStage, false, errors.Join(storedScanError, protectErr)
+		}
+		return nil, outcomeStage, false, protectErr
 	}
+	resultsHandling = protected
 
 	resultsFinalized = true
 	printersOwnedByScan = false

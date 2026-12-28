@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -14,6 +15,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
 	"github.com/kubescape/kubescape/v4/core/pkg/telemetry/telemetrytest"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -200,24 +203,77 @@ func TestCompletedScanProtectionFailureIsNotIncomplete(t *testing.T) {
 	assert.False(t, collector.HasMetric("kubescape_scan_incomplete_total"))
 }
 
-func TestRecordIncompleteScanDoesNotDuplicateHandledImageMetrics(t *testing.T) {
+func TestImageScanFailureBeforeProtectionFailureRecordsIncompleteCoverage(t *testing.T) {
 	collector, shutdown, ctx := startScanTelemetryCollector(t)
+	t.Setenv("KUBESCAPE_MASTER_KEY", "")
+	t.Setenv("KUBESCAPE_MASTER_KEY_HEX", "")
 
-	scanInfo := &cautils.ScanInfo{ScanType: cautils.ScanTypeImage}
-	handler := resultshandling.NewResultsHandler(nil, nil, nil)
-	handler.SetData(cautils.NewOPASessionObjMock())
-	handler.ImageScanData = telemetryImageFindings()
-	handler.MarkPartial(errors.New("partial scan"))
-	resultshandling.RecordIncompleteScan(ctx, scanInfo, handler)
-	require.Error(t, handler.HandleResults(ctx, scanInfo))
+	scanInfo, policyIdentifiers, _ := buildBrokenRuleScanInfo(t)
+	require.NoError(t, os.WriteFile(scanInfo.InputPatterns[0], []byte(`apiVersion: v1
+kind: Pod
+metadata:
+  name: partial-result-probe
+  namespace: default
+spec:
+  containers:
+    - name: app
+      image: example/app:latest
+`), 0o600))
+	scanInfo.ScanImages = true
+	scanInfo.ImagePlatform = "linux/amd64/variant/extra"
+	scanInfo.EncryptionEnabled = true
+
+	_, err := NewKubescape(context.Background()).ScanContext(ctx, scanInfo, policyIdentifiers)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "invalid image platform override")
+	assert.ErrorContains(t, err, "KUBESCAPE_MASTER_KEY")
+	assert.True(t, telemetry.ScanIncomplete(ctx))
 
 	require.NoError(t, shutdown(context.Background()))
 	assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_incomplete_total", map[string]string{
-		"kubescape.scan.target": "image",
+		"kubescape.scan.target": string(cautils.ScanTypeFramework),
 	}))
-	assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_image_vulnerabilities_total", map[string]string{
-		"kubescape.image":           "nginx:1.25",
-		"kubescape.severity":        "critical",
-		"kubescape.scan.incomplete": "true",
-	}))
+}
+
+func TestRecordIncompleteScanDoesNotDuplicateHandledMetrics(t *testing.T) {
+	for _, withTracker := range []bool{true, false} {
+		name := "without tracker"
+		if withTracker {
+			name = "with tracker"
+		}
+		t.Run(name, func(t *testing.T) {
+			collector, shutdown, trackedCtx := startScanTelemetryCollector(t)
+			ctx := trackedCtx
+			if !withTracker {
+				ctx = context.Background()
+			}
+
+			scanInfo := &cautils.ScanInfo{ScanType: cautils.ScanTypeImage}
+			handler := resultshandling.NewResultsHandler(nil, nil, nil)
+			session := cautils.NewOPASessionObjMock()
+			failed := reportsummary.ControlSummary{ControlID: "C-0001", ScoreFactor: 7}
+			failed.StatusInfo = apis.StatusInfo{InnerStatus: apis.StatusFailed}
+			session.Report.SummaryDetails.Controls = map[string]reportsummary.ControlSummary{"C-0001": failed}
+			handler.SetData(session)
+			handler.ImageScanData = telemetryImageFindings()
+			handler.MarkPartial(errors.New("partial scan"))
+			resultshandling.RecordIncompleteScan(ctx, scanInfo, handler)
+			require.Error(t, handler.HandleResults(ctx, scanInfo))
+
+			require.NoError(t, shutdown(context.Background()))
+			assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_incomplete_total", map[string]string{
+				"kubescape.scan.target": "image",
+			}))
+			assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_image_vulnerabilities_total", map[string]string{
+				"kubescape.image":           "nginx:1.25",
+				"kubescape.severity":        "critical",
+				"kubescape.scan.incomplete": "true",
+			}))
+			assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_controls_total", map[string]string{
+				"kubescape.control.status":  string(apis.StatusFailed),
+				"kubescape.severity":        "high",
+				"kubescape.scan.incomplete": "true",
+			}))
+		})
+	}
 }
