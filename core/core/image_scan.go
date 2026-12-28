@@ -2494,18 +2494,19 @@ func scanWithRegistryMapping(
 	var scanData *cautils.ImageScanData
 
 	for _, creds := range origCreds {
+		// An earlier login could read the image, which lacks the platform. A
+		// refused fallback must not replace that result with a failed pull,
+		// nor may a cancellation that is only noticed because one is queued.
+		if creds.Fallback && (platformErr != nil || isUnavailablePlatformError(lastErr)) {
+			break
+		}
+
 		// Respect context cancellation between credential retries so that a
 		// cancelled scan does not continue launching new attempts.
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-		}
-
-		// An earlier login could read the image, which lacks the platform. A
-		// refused fallback must not replace that result with a failed pull.
-		if creds.Fallback && (platformErr != nil || isUnavailablePlatformError(lastErr)) {
-			break
 		}
 
 		scanData, lastErr = scanImageForPlatform(ctx, svc, img, creds, vulnExceptions, sevExceptions, platform)
@@ -2565,16 +2566,16 @@ func scanMappedImage(
 	mappedCreds := credentialsForImage(mappedImage, credsList)
 	var fallbackErrs []error
 	for _, creds := range mappedCreds {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-
 		// The errors are joined, so this mirror is already reported as lacking the
 		// platform. A fallback could only run into the deadline and hide that.
 		if creds.Fallback && isUnavailablePlatformError(errors.Join(fallbackErrs...)) {
 			break
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
 		}
 
 		scanData, fallbackErr := scanImageForPlatform(ctx, svc, mappedImage, creds, vulnExceptions, sevExceptions, platform)
