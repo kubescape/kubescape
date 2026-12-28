@@ -1595,7 +1595,7 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 			continue
 		}
 		var location locationresolver.Location
-		precise := true
+		var precise bool
 		message := path
 		artifactPath := source.RelativePath
 		if tf, ok := opaSessionObj.TerraformSourceLocations[object.GetID()]; ok {
