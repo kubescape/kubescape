@@ -886,7 +886,7 @@ func TestPrintScanCoverage_DegradationUsesTheRecordedFallback(t *testing.T) {
 	})
 
 	out := read()
-	assert.Contains(t, out, "loaded from local cache")
+	assert.Contains(t, out, "exceptions: failed to fetch from GitHub, loaded from local cache (loaded from local cache)")
 	assert.NotContains(t, out, "no exceptions were applied")
 	assert.NotContains(t, out, "bundled defaults")
 }

@@ -1210,10 +1210,13 @@ func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		if err != nil {
 			return err
 		}
-		if controlInputsFromCache {
+		// The flags say that initialization chose a cache getter, not that the
+		// getter loaded its data. When loading failed, the policy handler has
+		// already recorded what the scan actually used, so do not contradict it.
+		if controlInputsFromCache && !hasDegradation(scanData.PolicyDegradations, "controlInputs") {
 			scanData.PolicyDegradations = append(scanData.PolicyDegradations, cautils.PolicyDegradation{Component: "controlInputs", Reason: "failed to fetch from GitHub, loaded from local cache", Fallback: "loaded from local cache"})
 		}
-		if exceptionsFromCache {
+		if exceptionsFromCache && !hasDegradation(scanData.PolicyDegradations, "exceptions") {
 			scanData.PolicyDegradations = append(scanData.PolicyDegradations, cautils.PolicyDegradation{Component: "exceptions", Reason: "failed to fetch from GitHub, loaded from local cache", Fallback: "loaded from local cache"})
 		}
 		return nil
@@ -2100,4 +2103,15 @@ func printPreflightResult(result *resourcehandler.PreflightResult) {
 
 	allowed := len(result.Checks) - len(denied) - len(errored)
 	fmt.Printf("\n%d/%d required resource type(s) can be listed. %d denied, %d could not be checked.\n", allowed, len(result.Checks), len(denied), len(errored))
+}
+
+// hasDegradation reports whether a fallback was already recorded for the
+// component, so a later stage does not add a conflicting one.
+func hasDegradation(degradations []cautils.PolicyDegradation, component string) bool {
+	for _, d := range degradations {
+		if d.Component == component {
+			return true
+		}
+	}
+	return false
 }
