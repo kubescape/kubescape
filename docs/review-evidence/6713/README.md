@@ -15,9 +15,11 @@ bash docs/review-evidence/6713/reproduce.sh <checkout>
 What the script checks, in order:
 
 1. `git grep -n 'VerifyCommand' -- core/pkg/opaprocessor`. This is the
-   failing-then-passing step: on master the type is still there, so the step
-   fails (`exit=0` from grep, step RESULT: FAIL). On the head there is no match,
-   so grep exits 1 and the step passes.
+   failing-then-passing step: on master the type is still there, so grep
+   reports matches (`exit=0`, step RESULT: FAIL). On the head there is no
+   match, so grep exits 1 and the step passes. Any other grep status (for
+   example 128 from a non-repository path or invalid option) is a search
+   failure and fails the step rather than counting as proof of absence.
 2. `go build ./core/pkg/opaprocessor/` succeeds on both revisions.
 3. `go vet ./core/pkg/opaprocessor/` succeeds on both revisions.
 4. `go test ./core/pkg/opaprocessor/` succeeds on both revisions.
@@ -26,6 +28,8 @@ Step 4 sets `DOCKER_CONFIG` to an empty directory. The cosign tests ask the
 local Docker credential helper for registry credentials; on a machine with a
 desktop helper configured but not installed (`docker-credential-desktop`), those
 tests fail on master and on the head for that reason alone. The empty
-`DOCKER_CONFIG` removes that dependency so the package itself is measured.
+`DOCKER_CONFIG` removes that dependency so the package itself is measured. If
+the temporary directory cannot be created, the script stops with exit 2 instead
+of falling back to the developer's `~/.docker` configuration.
 
 The script exits 1 on master (step 1 fails) and 0 on the head.

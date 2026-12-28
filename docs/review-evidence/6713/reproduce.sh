@@ -22,8 +22,11 @@ echo "exit=$grep_rc"
 if [ "$grep_rc" -eq 0 ]; then
 	echo "RESULT: FAIL - VerifyCommand is still defined/referenced"
 	fail=1
-else
+elif [ "$grep_rc" -eq 1 ]; then
 	echo "RESULT: PASS - no definition or reference to VerifyCommand remains"
+else
+	echo "RESULT: FAIL - git grep failed with exit $grep_rc"
+	fail=1
 fi
 echo
 
@@ -49,7 +52,10 @@ echo "=== 4. Package tests pass without it ==="
 # installed fails those tests on master and on the head alike. Pointing
 # DOCKER_CONFIG at an empty directory drops the helper, so the tests exercise
 # the package instead of the developer's Docker setup.
-docker_config=$(mktemp -d)
+docker_config=$(mktemp -d) || {
+	echo "RESULT: FAIL - could not create a temporary DOCKER_CONFIG directory" >&2
+	exit 2
+}
 trap 'rm -rf -- "$docker_config"' EXIT
 echo '$ DOCKER_CONFIG=<empty dir> go test ./core/pkg/opaprocessor/'
 DOCKER_CONFIG="$docker_config" go test ./core/pkg/opaprocessor/
