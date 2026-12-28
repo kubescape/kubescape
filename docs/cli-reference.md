@@ -1540,38 +1540,39 @@ a config omits, so the live `envFrom` survives.
 
 ### Recovering from a stale Helm post-renderer patch
 
-**Verify the deployment without the old renderer.** If a patch test fails,
-render the current chart with the deployment's release name, namespace, values
-and overrides. Match upgrade and cluster capabilities where applicable.
-Scan the rendered YAML with the original controls (here, `C-0016`).
+**Verify without the old renderer.** After a patch test fails, render the current chart
+matching the release, namespace, values, overrides, upgrade mode and cluster capabilities.
+For every scan below, reuse the original controls or frameworks, pinned policy version,
+control inputs and exceptions. Adapt the flags and run from the parent of `my-chart/`.
 
 ```bash
+scan=(kubescape scan control C-0016 --use-from policy.json --controls-config controls.json \
+      --exceptions exceptions.json --format json)
 helm template my-release ./my-chart --namespace production --values prod.yaml > rendered.yaml
-kubescape scan control C-0016 rendered.yaml --view control --verbose
+"${scan[@]}" rendered.yaml --output verification.json
 ```
 
-Remove `--post-renderer` from the deployment only if every previously patched
-resource was evaluated and all affected controls pass. Resolve skipped checks
-before deploying. Do not run `fix` on the rendered YAML report to regenerate
-a renderer. It can edit the YAML but lacks Helm chart source information.
+Before removing `--post-renderer`, find each affected `resourceID` in `results[]` and
+each original `controlID` in its `controls[]`. Require every check to run and pass.
+Local scans honor inline exceptions by default. If `status.subStatus` is `w/exceptions`,
+rescan without that exception. Missing resources and skipped checks cannot prove a fix.
 
-**Generate a replacement if findings remain.** From the directory containing
-`my-chart/` and `prod.yaml`, scan the chart itself and run `fix` on that JSON
-report from the same directory. Repeat the release settings, values and
-overrides on both commands. Choose a fresh output directory.
+**If findings remain, scan the chart.** Running `fix` on rendered YAML can edit it but
+cannot generate Helm patches. In the same Bash session and directory, repeat deployment
+values and overrides on both commands and use a fresh output directory.
 
 ```bash
-kubescape scan control C-0016 ./my-chart --release-name my-release --release-namespace production \
-  --values prod.yaml --format json --output chart-report.json
+"${scan[@]}" ./my-chart --release-name my-release --release-namespace production \
+  --values prod.yaml --output chart-report.json
 kubescape fix chart-report.json --release-name my-release --release-namespace production \
   --values prod.yaml --output-kustomize ./replacement --output-post-renderer ./replacement
 ```
 
-Look for both `Kustomize patches written` and `Helm post-renderer script written`.
-If either message is missing, review warnings and resolve outstanding findings
-before retrying. A no-output run can leave old files in place. Neither their presence nor
-`No issues to fix.` proves the chart passes. Render again with
-`--post-renderer ./replacement/renderer.sh` and rescan before deploying.
+A no-output run can leave stale files. Review skipped-resource warnings even if both
+`Kustomize patches written` and `Helm post-renderer script written` appear.
+After both messages, repeat the render with `--post-renderer ./replacement/renderer.sh`
+and rescan the result with the same settings. Deploy only after the JSON checks above
+confirm every affected resource was evaluated and every affected control passed.
 
 ### Selecting controls to fix
 
