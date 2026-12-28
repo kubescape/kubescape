@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,6 +20,11 @@ func TestScanRejectsNullBody(t *testing.T) {
 	require.Nil(t, params)
 
 	h := NewHTTPHandler(false)
+	// The handler starts a worker goroutine that blocks until its queues
+	// close, so a test that builds one must shut it down.
+	t.Cleanup(func() {
+		require.NoError(t, h.Shutdown(context.Background(), 0))
+	})
 	recorder := httptest.NewRecorder()
 	h.Scan(recorder, httptest.NewRequest(http.MethodPost, "/v1/scan", strings.NewReader("null")))
 
