@@ -398,7 +398,7 @@ kubescape vap deploy-library | kubectl apply -f -
 # Create a policy binding
 kubescape vap create-policy-binding \
   --name my-policy-binding \
-  --policy c-0016 \
+  --control C-0016 \
   --namespace my-namespace | kubectl apply -f -
 ```
 

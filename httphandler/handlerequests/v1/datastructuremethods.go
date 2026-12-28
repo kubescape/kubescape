@@ -103,13 +103,41 @@ func ToScanInfo(scanRequest *utilsmetav1.PostScanRequest) (*cautils.ScanInfo, []
 	return scanInfo, policyIdentifiers, nil
 }
 
+// selectsAllFrameworks reports whether a framework name in a scan request
+// selects all frameworks: an empty name or the "all" keyword.
+func selectsAllFrameworks(name string) bool {
+	return name == "" || getter.IsAllFrameworks(name)
+}
+
+// namesFrameworksToScan reports whether targetNames sent without a targetType
+// name the frameworks to scan. They do not when they select all frameworks,
+// with the "all" keyword or an empty name, or when all of them are blank: such
+// a request keeps scanning all frameworks, without looking up the other names.
+func namesFrameworksToScan(targetNames []string) bool {
+	hasName := false
+	for _, name := range targetNames {
+		if selectsAllFrameworks(name) {
+			return false
+		}
+		if strings.TrimSpace(name) != "" {
+			hasName = true
+		}
+	}
+	return hasName
+}
+
 func setTargetInScanInfo(scanRequest *utilsmetav1.PostScanRequest, scanInfo *cautils.ScanInfo) []cautils.PolicyIdentifier {
+	// targetType defaults to "framework", as the API documents, so that
+	// targetNames sent without a targetType are scanned and not ignored.
+	if scanRequest.TargetType == "" && namesFrameworksToScan(scanRequest.TargetNames) {
+		scanRequest.TargetType = apisv1.KindFramework
+	}
 	if scanRequest.TargetType != "" && len(scanRequest.TargetNames) > 0 {
 		if strings.EqualFold(string(scanRequest.TargetType), string(apisv1.KindFramework)) {
 			scanRequest.TargetType = apisv1.KindFramework
 			scanInfo.FrameworkScan = true
-			scanInfo.ScanAll = slices.Contains(scanRequest.TargetNames, "") || slices.ContainsFunc(scanRequest.TargetNames, getter.IsAllFrameworks)
-			scanRequest.TargetNames = slices.DeleteFunc(slices.Clone(scanRequest.TargetNames), func(e string) bool { return e == "" || getter.IsAllFrameworks(e) })
+			scanInfo.ScanAll = slices.ContainsFunc(scanRequest.TargetNames, selectsAllFrameworks)
+			scanRequest.TargetNames = slices.DeleteFunc(slices.Clone(scanRequest.TargetNames), selectsAllFrameworks)
 		} else if strings.EqualFold(string(scanRequest.TargetType), string(apisv1.KindControl)) {
 			scanRequest.TargetType = apisv1.KindControl
 			scanInfo.ScanAll = false

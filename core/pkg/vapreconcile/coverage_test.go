@@ -867,6 +867,36 @@ func TestBuildCoverage_DeterministicMultiPolicyReason(t *testing.T) {
 	}
 }
 
+func TestBuildCoverage_DeterministicMultiBindingReason(t *testing.T) {
+	policy := makeVAP("policy-a", "C-0001")
+	bindingA := makeVAPBScoped("binding-a", "policy-a", matchLabels("env", "prod"), nil)
+	bindingB := makeVAPBScoped("binding-b", "policy-a", nil, matchLabels("tier", "critical"))
+
+	failing := map[string][]ResourceInfo{
+		"C-0001": {{
+			ResourceID: "res-1",
+			Namespace:  "dev",
+			Labels:     map[string]string{"tier": "internal"},
+		}},
+	}
+	nsLabels := map[string]map[string]string{"dev": {"env": "dev"}}
+
+	baseline := BuildCoverage([]unstructured.Unstructured{policy}, []unstructured.Unstructured{bindingA, bindingB}, failing, nsLabels)["C-0001"]
+	require.NotNil(t, baseline)
+	require.Len(t, baseline.Resources, 1)
+	require.False(t, baseline.Resources[0].Covered)
+	wantReason := baseline.Resources[0].Reason
+	// binding-b follows binding-a in sorted order and fails on binding objectSelector.
+	assert.Contains(t, wantReason, "objectSelector")
+
+	for i := 0; i < 50; i++ {
+		got := BuildCoverage([]unstructured.Unstructured{policy}, []unstructured.Unstructured{bindingB, bindingA}, failing, nsLabels)["C-0001"]
+		require.NotNil(t, got)
+		require.Len(t, got.Resources, 1)
+		assert.Equal(t, wantReason, got.Resources[0].Reason, "uncovered reason must be deterministic across invocations and binding order (iter %d)", i)
+	}
+}
+
 func TestCollectFailingResourcesByControl_DeterministicOrder(t *testing.T) {
 	w1 := workloadinterface.NewWorkloadObj(map[string]any{
 		"apiVersion": "apps/v1",

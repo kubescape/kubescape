@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
@@ -16,6 +17,7 @@ import (
 	contractv1alpha1 "github.com/kubescape/kubescape/v4/core/pkg/scancontract/v1alpha1"
 	reporthandlingapis "github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -51,6 +53,10 @@ func getValidateContractCmd(scanInfo *cautils.ScanInfo) *cobra.Command {
 		Short: "Validate and select a repository scan contract without running a scan",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if (commandFlagChanged(cmd, "output") || scanInfo.Output != "") && strings.TrimSpace(scanInfo.Output) == "" {
+				return errors.New("output file path cannot be empty")
+			}
+
 			normalizedFormat, err := validateContractFormat(outputFormat)
 			if err != nil {
 				return err
@@ -389,6 +395,22 @@ func validateContractSARIFRules() []validateContractSARIFRule {
 	}
 }
 
+func validateContractSARIFLine(err error) int {
+	// yaml.v3 exposes the line only in the diagnostic prefix. Match the
+	// first diagnostic, never a filename or value in the wrapped error.
+	var typeErr *yaml.TypeError
+	if !errors.As(err, &typeErr) || len(typeErr.Errors) == 0 {
+		return 1
+	}
+	prefix, _, hasColon := strings.Cut(typeErr.Errors[0], ":")
+	number, hasLine := strings.CutPrefix(prefix, "line ")
+	line, parseErr := strconv.Atoi(number)
+	if !hasColon || !hasLine || parseErr != nil || line < 1 {
+		return 1
+	}
+	return line
+}
+
 func validateContractSARIFResults(path string, validationErr error) []validateContractSARIFResult {
 	if validationErr != nil {
 		return []validateContractSARIFResult{
@@ -400,7 +422,7 @@ func validateContractSARIFResults(path string, validationErr error) []validateCo
 					{
 						PhysicalLocation: validateContractSARIFPhysicalLocation{
 							ArtifactLocation: validateContractSARIFArtifactLocation{URI: validateContractArtifactURI(path)},
-							Region:           validateContractSARIFRegion{StartLine: 1},
+							Region:           validateContractSARIFRegion{StartLine: validateContractSARIFLine(validationErr)},
 						},
 					},
 				},

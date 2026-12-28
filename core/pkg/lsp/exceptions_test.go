@@ -163,8 +163,8 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 		}, policies[0].Resources[0].Attributes)
 	})
 
-	t.Run("preserves existing entries with unknown fields, BOM, and indentation", func(t *testing.T) {
-		existing := "\ufeff[\n    {\n        \"name\": \"custom-existing\",\n        \"policyType\": \"postureExceptionPolicy\",\n        \"customVendorField\": \"keep-me\",\n        \"actions\": [\n            \"disable\"\n        ],\n        \"resources\": [\n            {\n                \"designatorType\": \"Attributes\",\n                \"attributes\": {\n                    \"kind\": \"Deployment\",\n                    \"name\": \"other\",\n                    \"namespace\": \"prod\"\n                }\n            }\n        ],\n        \"posturePolicies\": [\n            {\n                \"frameworkName\": \"NSA\"\n            }\n        ]\n    }\n]\n"
+	t.Run("preserves existing entries with extra fields, BOM, and indentation", func(t *testing.T) {
+		existing := "\ufeff[\n    {\n        \"name\": \"custom-existing\",\n        \"policyType\": \"postureExceptionPolicy\",\n        \"reason\": \"keep-me\",\n        \"actions\": [\n            \"disable\"\n        ],\n        \"resources\": [\n            {\n                \"designatorType\": \"Attributes\",\n                \"attributes\": {\n                    \"kind\": \"Deployment\",\n                    \"name\": \"other\",\n                    \"namespace\": \"prod\"\n                }\n            }\n        ],\n        \"posturePolicies\": [\n            {\n                \"frameworkName\": \"NSA\"\n            }\n        ]\n    }\n]\n"
 		f := fileFinding{
 			ControlID:         "C-0017",
 			ResourceKind:      "Pod",
@@ -174,7 +174,7 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 		got, added, err := appendExceptionEntry([]byte(existing), f)
 		require.NoError(t, err)
 		require.True(t, added)
-		assert.Contains(t, got, `"customVendorField": "keep-me"`, "existing extra fields must be preserved losslessly")
+		assert.Contains(t, got, `"reason": "keep-me"`, "existing extra fields must be preserved losslessly")
 		assert.Contains(t, got, `"frameworkName": "NSA"`)
 		assert.Contains(t, got, "\n    {", "4-space indentation from existing file should be preserved")
 
@@ -427,6 +427,42 @@ func TestAppendExceptionEntry_StructureEscapingAndPreservation(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, addedAgain, "framework-agnostic generated entry must still deduplicate")
 	})
+}
+
+// The exception the action writes selects an RBAC subject, not the binding its
+// finding is shown in, so the title says that it covers all of them.
+func TestExcludeActionTitle(t *testing.T) {
+	tests := []struct {
+		name    string
+		finding fileFinding
+		want    string
+	}{
+		{
+			name:    "namespaced workload",
+			finding: fileFinding{ControlID: "C-0017", ResourceKind: "Pod", ResourceName: "redis", ResourceNamespace: "default"},
+			want:    "Kubescape: Exclude C-0017 for Pod/redis (default)",
+		},
+		{
+			name:    "workload without a namespace",
+			finding: fileFinding{ControlID: "C-0017", ResourceKind: "Pod", ResourceName: "redis"},
+			want:    "Kubescape: Exclude C-0017 for Pod/redis",
+		},
+		{
+			name:    "service account in a binding",
+			finding: fileFinding{ControlID: "C-0035", ResourceKind: "ServiceAccount", ResourceName: "robot", ResourceNamespace: "prod", RBACSubject: true},
+			want:    "Kubescape: Exclude C-0035 for ServiceAccount/robot (prod) in every binding",
+		},
+		{
+			name:    "user in a binding",
+			finding: fileFinding{ControlID: "C-0035", ResourceKind: "User", ResourceName: "alice", RBACSubject: true},
+			want:    "Kubescape: Exclude C-0035 for User/alice in every binding",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, excludeActionTitle(tt.finding))
+		})
+	}
 }
 
 func TestCodeAction_ExcludeAction_CapabilitiesAndFilters(t *testing.T) {
@@ -1333,28 +1369,45 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 			},
 		})
 
-		// Delete the UTF-16 file on disk while the editor keeps the buffer open.
-		require.NoError(t, os.Remove(exceptionsPath))
-
-		// Limit allows UTF-8 size but is 1 byte below the UTF-16 size: must withhold.
-		maxExceptionsFileBytes = exactUTF16Size - 1
-		overResp := s.call("textDocument/codeAction", map[string]any{
+		params := map[string]any{
 			"textDocument": map[string]any{"uri": manifestURI},
 			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
 			"context":      map[string]any{"diagnostics": []any{diag}},
-		})
+		}
+		requireOpenBufferEdit := func() {
+			t.Helper()
+			resp := s.call("textDocument/codeAction", params)
+			require.Nil(t, resp["error"])
+			require.Len(t, resp["result"], 1)
+			action := resp["result"].([]any)[0].(map[string]any)
+			changes := action["edit"].(map[string]any)["documentChanges"].([]any)
+			require.Len(t, changes, 1)
+			change := changes[0].(map[string]any)
+			doc := change["textDocument"].(map[string]any)
+			require.Equal(t, exceptionsURI, doc["uri"])
+			require.Equal(t, float64(3), doc["version"])
+			require.Equal(t, expectedUpdated, applyTestEdits(unsavedBuffer, change["edits"].([]any)))
+		}
+
+		// The server handles messages in order. Wait for a versioned edit to
+		// confirm didOpen registered the unsaved buffer before removing the file.
+		requireOpenBufferEdit()
+
+		// Delete the UTF-16 file on disk while the editor keeps the buffer open.
+		// Windows refuses while the server is still reading it, so retry.
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.NoError(c, os.Remove(exceptionsPath))
+		}, 5*time.Second, 10*time.Millisecond)
+
+		// Limit allows UTF-8 size but is 1 byte below the UTF-16 size: must withhold.
+		maxExceptionsFileBytes = exactUTF16Size - 1
+		overResp := s.call("textDocument/codeAction", params)
 		require.Nil(t, overResp["error"])
 		assert.Empty(t, overResp["result"], "deleted open buffer exceeding UTF-16 limit must withhold Exclude action")
 
 		// At exact UTF-16 size: action is offered with versioned open buffer edit.
 		maxExceptionsFileBytes = exactUTF16Size
-		fitResp := s.call("textDocument/codeAction", map[string]any{
-			"textDocument": map[string]any{"uri": manifestURI},
-			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
-			"context":      map[string]any{"diagnostics": []any{diag}},
-		})
-		require.Nil(t, fitResp["error"])
-		require.Len(t, fitResp["result"].([]any), 1)
+		requireOpenBufferEdit()
 	})
 
 	t.Run("preserves literal U+FEFF coordinates and size in closed UTF-16LE file", func(t *testing.T) {
@@ -1366,14 +1419,14 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
 		exceptionsPath := filepath.Join(dir, "exceptions.json")
 
-		// Closed UTF-16LE file with encoding BOM followed by a literal U+FEFF and "[{}]".
-		editorText := "\ufeff[{}]"
+		// Closed UTF-16LE file with encoding BOM followed by a literal U+FEFF and one entry.
+		editorText := "\ufeff[{\"resources\":[{}]}]"
 		require.NoError(t, os.WriteFile(exceptionsPath, encodeUTF16LEWithBOM(editorText), 0o600))
 
 		// Verify closed snapshot preserves literal U+FEFF column 4 and BOM+literal size accounting.
 		closedSnap, snapErr := loadExceptionsSnapshot(exceptionsPath, func(string) (document, bool) { return document{}, false }, true, true)
 		require.NoError(t, snapErr)
-		assert.Equal(t, uint32(4), closedSnap.doc.insertRange.Start.Character, "insertion must land after literal U+FEFF + '[{}]' at column 4, not column 3 before '}'")
+		assert.Equal(t, uint32(20), closedSnap.doc.insertRange.Start.Character, "insertion must land after literal U+FEFF + the entry at column 20")
 		closedInsert, closedAdded, insErr := closedSnap.doc.buildInsertion(finding)
 		require.NoError(t, insErr)
 		require.True(t, closedAdded)
@@ -1434,10 +1487,10 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		edits := actions[0].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)[0].(map[string]any)["edits"].([]any)
 		require.Len(t, edits, 1)
 		startChar := edits[0].(map[string]any)["range"].(map[string]any)["start"].(map[string]any)["character"].(float64)
-		assert.Equal(t, float64(4), startChar, "insertion must land after literal U+FEFF + '[{}]' at column 4, not column 3 before '}'")
+		assert.Equal(t, float64(20), startChar, "insertion must land after literal U+FEFF + the entry at column 20")
 
 		patched := applyTestEdits(editorText, edits)
-		assert.True(t, strings.HasPrefix(patched, "\ufeff[{},"), "literal U+FEFF and existing '{}' must remain intact")
+		assert.True(t, strings.HasPrefix(patched, "\ufeff[{\"resources\":[{}]},"), "literal U+FEFF and existing '{}' must remain intact")
 
 		var policies []armotypes.PostureExceptionPolicy
 		require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(patched, "\ufeff")), &policies))
@@ -1464,7 +1517,7 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		exceptionsPath := filepath.Join(dir, "exceptions.json")
 
 		// 3-byte UTF-8 rune '界' takes 3 bytes in UTF-8 vs 2 bytes in UTF-16.
-		cjkBuf := fmt.Sprintf(`[{"name":"cjk","policyType":"postureExceptionPolicy","actions":["disable"],"resources":[],"posturePolicies":[],"reason":"%s"}]`, strings.Repeat("界", 600))
+		cjkBuf := fmt.Sprintf(`[{"name":"cjk","policyType":"postureExceptionPolicy","actions":["disable"],"resources":[{}],"posturePolicies":[],"reason":"%s"}]`, strings.Repeat("界", 600))
 		updatedCJK, added, err := appendExceptionEntry([]byte(cjkBuf), finding)
 		require.NoError(t, err)
 		require.True(t, added)
@@ -1582,8 +1635,8 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		exceptionsPath := filepath.Join(dir, "exceptions.json")
 
 		// Compact array followed by mostly CRLF lines and 5 lone LF lines in trailing JSON whitespace.
-		mixedText := "[{}]\r\n\r\n\r\n\n\n\n\n\n"
-		uniformCRLFText := "[{}]\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
+		mixedText := "[{\"resources\":[{}]}]\r\n\r\n\r\n\n\n\n\n\n"
+		uniformCRLFText := "[{\"resources\":[{}]}]\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n"
 
 		updatedMixed, added, err := appendExceptionEntry([]byte(mixedText), finding)
 		require.NoError(t, err)
@@ -1746,30 +1799,6 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		assert.Empty(t, afterDidSaveResp["result"], "mismatched didSave must preserve conservative encoding bound for dirty open buffer")
 	})
 
-	t.Run("regular policy file created between ReadPolicyFile and Lstat is not reported as dangling symlink", func(t *testing.T) {
-		origRead := readExceptionsFileForSnapshot
-		t.Cleanup(func() { readExceptionsFileForSnapshot = origRead })
-		dir := t.TempDir()
-		excPath := filepath.Join(dir, "exceptions.json")
-		calls := 0
-		readExceptionsFileForSnapshot = func(path string) ([]byte, error) {
-			calls++
-			if calls == 1 {
-				require.NoError(t, os.WriteFile(path, []byte("[]\n"), 0o600))
-				return nil, os.ErrNotExist
-			}
-			return os.ReadFile(path)
-		}
-		snap, err := loadExceptionsSnapshot(excPath, func(string) (document, bool) { return document{}, false }, true, true)
-		require.NoError(t, err)
-		assert.True(t, snap.exists)
-		require.NotNil(t, snap.doc)
-		insert, added, err := snap.doc.buildInsertion(fileFinding{ControlID:"C-0017",ResourceKind:"Pod",ResourceName:"redis",ResourceNamespace:"default"})
-		require.NoError(t, err)
-		assert.True(t, added)
-		assert.Contains(t, insert, "C-0017")
-	})
-
 	t.Run("resolve preserves codeAction data", func(t *testing.T) {
 		dir := t.TempDir()
 		manifestPath := filepath.Join(dir, "pod.yaml")
@@ -1788,9 +1817,17 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 			"processId": nil,
 			"rootUri":   uriFromPath(dir),
 			"capabilities": map[string]any{
+				"textDocument": map[string]any{
+					"codeAction": map[string]any{
+						"dataSupport": true,
+						"resolveSupport": map[string]any{
+							"properties": []any{"edit"},
+						},
+					},
+				},
 				"workspace": map[string]any{
 					"workspaceEdit": map[string]any{
-						"documentChanges":   true,
+						"documentChanges":    true,
 						"resourceOperations": []any{"create"},
 					},
 				},
@@ -3425,7 +3462,11 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 
 		resolveResp := sData.call("codeAction/resolve", dataAction)
 		require.Nil(t, resolveResp["error"])
-		resolvedDocChanges := resolveResp["result"].(map[string]any)["edit"].(map[string]any)["documentChanges"].([]any)
+		resolved := resolveResp["result"].(map[string]any)
+		for _, property := range []string{"title", "kind", "diagnostics", "isPreferred", "data"} {
+			assert.Equal(t, dataAction[property], resolved[property], "codeAction/resolve must keep the action's %q", property)
+		}
+		resolvedDocChanges := resolved["edit"].(map[string]any)["documentChanges"].([]any)
 		require.NoError(t, applyWorkspaceDocumentChanges(t, rootData, uriFromPath(exceptionsDataPath), resolvedDocChanges))
 
 		finalBytes, err := os.ReadFile(exceptionsDataPath)
@@ -3466,4 +3507,40 @@ func TestCodeAction_ExcludeAction_ConcurrentClosedPolicyChanges(t *testing.T) {
 		textDoc := docChanges[0].(map[string]any)["textDocument"].(map[string]any)
 		assert.EqualValues(t, 7, textDoc["version"], "open document must retain direct version guard")
 	})
+}
+
+func TestLoadExceptionsSnapshot_FileCreatedAfterReadFoundItMissing(t *testing.T) {
+	exceptionsPath := filepath.Join(t.TempDir(), "exceptions.json")
+	noOpenDocs := func(string) (document, bool) { return document{}, false }
+
+	origRead := readPolicyFile
+	t.Cleanup(func() { readPolicyFile = origRead })
+	readPolicyFile = func(path string) ([]byte, error) {
+		data, err := origRead(path)
+		// Another writer creates a regular policy file right after the read.
+		require.NoError(t, os.WriteFile(path, []byte("[]\n"), 0o600))
+		return data, err
+	}
+
+	_, err := loadExceptionsSnapshot(exceptionsPath, noOpenDocs, true, true)
+	require.ErrorIs(t, err, errExceptionsFileAppeared)
+	assert.NotContains(t, err.Error(), "symlink", "a regular file is not a dangling symlink")
+}
+
+func TestCheckExceptionsPathMissing(t *testing.T) {
+	dir := t.TempDir()
+
+	assert.NoError(t, checkExceptionsPathMissing(filepath.Join(dir, "missing.json")))
+
+	regular := filepath.Join(dir, "regular.json")
+	require.NoError(t, os.WriteFile(regular, []byte("[]\n"), 0o600))
+	assert.ErrorIs(t, checkExceptionsPathMissing(regular), errExceptionsFileAppeared)
+
+	dangling := filepath.Join(dir, "dangling.json")
+	if err := os.Symlink(filepath.Join(dir, "target.json"), dangling); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	err := checkExceptionsPathMissing(dangling)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dangling symlink")
 }

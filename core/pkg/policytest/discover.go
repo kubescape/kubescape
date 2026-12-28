@@ -53,7 +53,7 @@ func Discover(root string) ([]RuleUnderTest, error) {
 	}
 	var rules []RuleUnderTest
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !ruledir.EntryIsDir(root, entry) {
 			continue
 		}
 		rule, ok, err := loadRule(filepath.Join(root, entry.Name()))
@@ -176,7 +176,7 @@ func discoverCases(testDir string) ([]Case, error) {
 
 	var cases []Case
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !ruledir.EntryIsDir(testDir, e) {
 			continue
 		}
 		cases = append(cases, Case{Name: e.Name(), Dir: filepath.Join(testDir, e.Name())})

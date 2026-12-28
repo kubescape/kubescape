@@ -112,6 +112,26 @@ func (c *Collector) SpanNames() []string {
 	return names
 }
 
+// SpanErrors returns the status message of every span received that failed, and
+// the attribute values of its events, such as a recorded error.
+func (c *Collector) SpanErrors() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	var texts []string
+	for _, span := range c.spans {
+		if message := span.GetStatus().GetMessage(); message != "" {
+			texts = append(texts, message)
+		}
+		for _, event := range span.GetEvents() {
+			for _, attribute := range event.GetAttributes() {
+				texts = append(texts, attribute.GetValue().GetStringValue())
+			}
+		}
+	}
+	return texts
+}
+
 // RootSpanCount counts spans whose parent was never itself exported, which is
 // how a trace with a single root is distinguished from several stray ones.
 func (c *Collector) RootSpanCount() int {

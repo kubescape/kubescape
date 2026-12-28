@@ -24,6 +24,16 @@ func awaitScan(t *testing.T, ch <-chan []string) []string {
 	}
 }
 
+// pathKeys compares scan roots the way the server does. A root decoded from a
+// client URI has a lower-case drive letter on Windows.
+func pathKeys(paths ...string) []string {
+	keys := make([]string, len(paths))
+	for i, p := range paths {
+		keys[i] = pathKey(p)
+	}
+	return keys
+}
+
 func TestIDECompat_WorkspaceFoldersChangeUpdatesScanRoots(t *testing.T) {
 	rootA := t.TempDir()
 	rootB := t.TempDir()
@@ -68,7 +78,7 @@ func TestIDECompat_WorkspaceFoldersChangeUpdatesScanRoots(t *testing.T) {
 		},
 	})
 	got := awaitScan(t, s.scanned)
-	assert.ElementsMatch(t, []string{filepath.Clean(rootA), filepath.Clean(rootB)}, got)
+	assert.ElementsMatch(t, pathKeys(rootA, rootB), pathKeys(got...))
 
 	// Remove rootA dynamically and verify only rootB is scanned.
 	s.notify("workspace/didChangeWorkspaceFolders", map[string]any{
@@ -78,7 +88,7 @@ func TestIDECompat_WorkspaceFoldersChangeUpdatesScanRoots(t *testing.T) {
 		},
 	})
 	got = awaitScan(t, s.scanned)
-	assert.Equal(t, []string{filepath.Clean(rootB)}, got)
+	assert.Equal(t, pathKeys(rootB), pathKeys(got...))
 }
 
 func TestIDECompat_WorkspaceFoldersNestedChildSurvivesParentRemoval(t *testing.T) {
@@ -124,7 +134,7 @@ func TestIDECompat_WorkspaceFoldersNestedChildSurvivesParentRemoval(t *testing.T
 		},
 	})
 	got := awaitScan(t, s.scanned)
-	assert.ElementsMatch(t, []string{filepath.Clean(otherQ), filepath.Clean(childSub)}, got)
+	assert.ElementsMatch(t, pathKeys(otherQ, childSub), pathKeys(got...))
 }
 
 func TestIDECompat_RemovingWorkspaceFolderClearsOutOfScopeDiagnosticsAndCache(t *testing.T) {

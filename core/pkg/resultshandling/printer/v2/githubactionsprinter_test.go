@@ -257,6 +257,23 @@ func TestGitHubActionsPrinter_SkipsResourcesWithoutFilePath(t *testing.T) {
 	assert.Contains(t, output, "0 of 0 High/Critical finding(s) annotated")
 }
 
+func TestGitHubActionsPrinter_ReportsPrivateCheckoutFindingsWithoutFile(t *testing.T) {
+	session := ghSessionFixture(t, "C-0057", 9.0)
+	resourceID := "apps/v1/Deployment/default/demo"
+	source := session.ResourceSource[resourceID]
+	session.CloneRoots = map[string]string{resourceID: source.Path}
+	source.Path = ""
+	session.ResourceSource[resourceID] = source
+	session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Repo
+	session.Metadata.ContextMetadata = reporthandlingv2.ContextMetadata{RepoContextMetadata: &reporthandlingv2.RepoContextMetadata{}}
+
+	output := ghOutputFor(t, session)
+
+	assert.NotContains(t, output, "::error file=")
+	assert.Contains(t, output, "::error title=C-0057")
+	assert.Contains(t, output, "1 of 1 High/Critical finding(s) annotated")
+}
+
 func TestGitHubActionsPrinter_RejectsCombinedScan(t *testing.T) {
 	tmpFile, err := os.CreateTemp(t.TempDir(), "gha-*.txt")
 	require.NoError(t, err)

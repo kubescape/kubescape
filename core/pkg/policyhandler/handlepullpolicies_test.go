@@ -628,7 +628,7 @@ func TestPolicyCacheKeysBySource(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 		return path
 	}
-	exceptionsFile := writeFile("exceptions.json", `[{"name":"from-file"}]`)
+	exceptionsFile := writeFile("exceptions.json", `[{"name":"from-file","posturePolicies":[{"controlID":"C-0001"}]}]`)
 	inputsFile := writeFile("controls-inputs.json", `{"from-file":["value"]}`)
 	missing := filepath.Join(dir, "missing.json")
 
@@ -702,9 +702,9 @@ func TestPolicyCacheKeysBySource(t *testing.T) {
 	t.Run("same contents at different paths", func(t *testing.T) {
 		handler := NewRequestScopedPolicyHandler("test-cluster")
 		defer handler.Close()
-		first := getter.NewLoadPolicy([]string{writeFile("body-1.json", `[{"name":"same-body"}]`)})
-		second := getter.NewLoadPolicy([]string{writeFile("body-2.json", `[{"name":"same-body"}]`)})
-		different := getter.NewLoadPolicy([]string{writeFile("body-3.json", `[{"name":"other-body"}]`)})
+		first := getter.NewLoadPolicy([]string{writeFile("body-1.json", `[{"name":"same-body","posturePolicies":[{"controlID":"C-0001"}]}]`)})
+		second := getter.NewLoadPolicy([]string{writeFile("body-2.json", `[{"name":"same-body","posturePolicies":[{"controlID":"C-0001"}]}]`)})
+		different := getter.NewLoadPolicy([]string{writeFile("body-3.json", `[{"name":"other-body","posturePolicies":[{"controlID":"C-0001"}]}]`)})
 
 		_, err := handler.getExceptions(context.Background(), nil, &cautils.Getters{ExceptionsGetter: first})
 		require.NoError(t, err)
@@ -743,8 +743,8 @@ func TestPolicyCacheKeysBySource(t *testing.T) {
 	t.Run("file changed between hashing and loading", func(t *testing.T) {
 		handler := NewRequestScopedPolicyHandler("test-cluster")
 		defer handler.Close()
-		path := writeFile("flipping.json", `[{"name":"a"}]`)
-		other := writeFile("other.json", `[{"name":"other"}]`)
+		path := writeFile("flipping.json", `[{"name":"a","posturePolicies":[{"controlID":"C-0001"}]}]`)
+		other := writeFile("other.json", `[{"name":"other","posturePolicies":[{"controlID":"C-0001"}]}]`)
 		getExceptions := func(g getter.IExceptionsGetter) []armotypes.PostureExceptionPolicy {
 			exceptions, err := handler.getExceptions(context.Background(), nil, &cautils.Getters{ExceptionsGetter: g})
 			require.NoError(t, err)
@@ -755,12 +755,12 @@ func TestPolicyCacheKeysBySource(t *testing.T) {
 		// An entry for another file makes the next scan hash its own file (A).
 		getExceptions(getter.NewLoadPolicy([]string{other}))
 		// The file then holds B while it is loaded, and A again afterwards.
-		flipping := &rewritingLoadPolicy{LoadPolicy: getter.NewLoadPolicy([]string{path}), path: path, during: `[{"name":"b"}]`, after: `[{"name":"a"}]`}
+		flipping := &rewritingLoadPolicy{LoadPolicy: getter.NewLoadPolicy([]string{path}), path: path, during: `[{"name":"b","posturePolicies":[{"controlID":"C-0001"}]}]`, after: `[{"name":"a","posturePolicies":[{"controlID":"C-0001"}]}]`}
 		assert.Equal(t, "b", getExceptions(flipping)[0].Name)
 
 		// B was cached as B: a scan of B is served from the cache, and a scan
 		// of A is not served B.
-		withB := getter.NewLoadPolicy([]string{writeFile("holds-b.json", `[{"name":"b"}]`)})
+		withB := getter.NewLoadPolicy([]string{writeFile("holds-b.json", `[{"name":"b","posturePolicies":[{"controlID":"C-0001"}]}]`)})
 		assert.Equal(t, "b", getExceptions(withB)[0].Name)
 		_, _, read := withB.ConsumedFileDigest()
 		assert.False(t, read, "a scan of B should be served what was cached for B")
@@ -892,8 +892,8 @@ func TestPolicyCacheProvenanceNamesTheCurrentFile(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 		return path
 	}
-	exceptionsA := write("exceptions-a.json", `[{"name":"shared"}]`)
-	exceptionsB := write("exceptions-b.json", `[{"name":"shared"}]`)
+	exceptionsA := write("exceptions-a.json", `[{"name":"shared","posturePolicies":[{"controlID":"C-0001"}]}]`)
+	exceptionsB := write("exceptions-b.json", `[{"name":"shared","posturePolicies":[{"controlID":"C-0001"}]}]`)
 	inputsA := write("controls-inputs-a.json", `{"k":["shared"]}`)
 	inputsB := write("controls-inputs-b.json", `{"k":["shared"]}`)
 	newScanInfo := func() *cautils.ScanInfo {
@@ -1182,4 +1182,137 @@ func TestPolicyCache_ClonesExceptionsAndControlInputs(t *testing.T) {
 	finalInputs, err := handler.getControlInputs(context.Background(), nil, getters)
 	require.NoError(t, err)
 	assert.Equal(t, map[string][]string{"k": {"v"}}, finalInputs)
+}
+
+func TestCollectPolicies_ExcludeCustomControlBeforePackageValidation(t *testing.T) {
+	const denyBody = `deny[{"alertMessage": msg}] { msg := "finding" }`
+
+	writeCustomCollection := func(t *testing.T) (dir string, wrongFile string, wrongDirRego string) {
+		t.Helper()
+		dir = t.TempDir()
+
+		wrongFile = filepath.Join(dir, "wrong-pkg.rego")
+		require.NoError(t, os.WriteFile(wrongFile, []byte("package mycompany.rules\n\n"+denyBody), 0o600))
+
+		validFile := filepath.Join(dir, "valid-pkg.rego")
+		require.NoError(t, os.WriteFile(validFile, []byte("package armo_builtins\n\n"+denyBody), 0o600))
+
+		ruleDir := filepath.Join(dir, "wrong-dir")
+		require.NoError(t, os.MkdirAll(ruleDir, 0o755))
+		wrongDirRego = filepath.Join(ruleDir, "raw.rego")
+		require.NoError(t, os.WriteFile(wrongDirRego, []byte("package other\n\n"+denyBody), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(ruleDir, "rule.metadata.json"), []byte(`{
+			"name": "wrong-dir",
+			"ruleLanguage": "Rego",
+			"match": [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"]}]
+		}`), 0o600))
+
+		return dir, wrongFile, wrongDirRego
+	}
+
+	newGetters := func() *cautils.Getters {
+		return &cautils.Getters{
+			PolicyGetter:         &PolicyGetterMock{},
+			ExceptionsGetter:     &ExceptionsGetterMock{},
+			ControlsInputsGetter: &ControlsInputsGetterMock{},
+		}
+	}
+	policyIdent := []cautils.PolicyIdentifier{{Identifier: FrameworkName, Kind: apisv1.KindFramework}}
+
+	t.Run("excluded wrong-package custom controls do not block valid controls", func(t *testing.T) {
+		dir, _, _ := writeCustomCollection(t)
+		handler := NewRequestScopedPolicyHandler("test-cluster-exclude-custom")
+		defer handler.Close()
+
+		session, err := handler.CollectPolicies(
+			context.Background(),
+			policyIdent,
+			&cautils.ScanInfo{
+				CustomRules:     dir,
+				ExcludeControls: []string{"custom-wrong-pkg", "CUSTOM-WRONG-DIR"},
+			},
+			newGetters(),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, session)
+
+		var customFramework *reporthandling.Framework
+		for i := range session.Policies {
+			if session.Policies[i].Name == "custom-rules" {
+				customFramework = &session.Policies[i]
+				break
+			}
+		}
+		require.NotNil(t, customFramework, "custom-rules framework should remain in collected policies")
+
+		gotIDs := make([]string, 0, len(customFramework.Controls))
+		for _, c := range customFramework.Controls {
+			gotIDs = append(gotIDs, c.ControlID)
+		}
+		assert.Equal(t, []string{"custom-valid-pkg"}, gotIDs,
+			"only the non-excluded valid custom control should remain for evaluation")
+	})
+
+	t.Run("excluding one wrong-package control still rejects remaining wrong-package control", func(t *testing.T) {
+		dir, _, wrongDirRego := writeCustomCollection(t)
+		handler := NewRequestScopedPolicyHandler("test-cluster-partial-exclude-custom")
+		defer handler.Close()
+
+		_, err := handler.CollectPolicies(
+			context.Background(),
+			policyIdent,
+			&cautils.ScanInfo{
+				CustomRules:     dir,
+				ExcludeControls: []string{"custom-wrong-pkg"},
+			},
+			newGetters(),
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("%q", wrongDirRego))
+		assert.Contains(t, err.Error(), `package "other" is never evaluated`)
+	})
+
+	t.Run("non-excluded wrong-package bare file is still rejected with file path", func(t *testing.T) {
+		dir, wrongFile, _ := writeCustomCollection(t)
+		handler := NewRequestScopedPolicyHandler("test-cluster-unexcluded-custom")
+		defer handler.Close()
+
+		_, err := handler.CollectPolicies(
+			context.Background(),
+			policyIdent,
+			&cautils.ScanInfo{
+				CustomRules:     dir,
+				ExcludeControls: []string{"custom-wrong-dir"},
+			},
+			newGetters(),
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("%q", wrongFile))
+		assert.Contains(t, err.Error(), `package "mycompany.rules" is never evaluated`)
+	})
+
+	t.Run("excluding every custom control works when built-in controls remain", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "wrong-only.rego"), []byte("package other\n\n"+denyBody), 0o600))
+		handler := NewRequestScopedPolicyHandler("test-cluster-exclude-all-custom")
+		defer handler.Close()
+
+		session, err := handler.CollectPolicies(
+			context.Background(),
+			policyIdent,
+			&cautils.ScanInfo{
+				CustomRules:     dir,
+				ExcludeControls: []string{"custom-wrong-only"},
+			},
+			newGetters(),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, session)
+
+		for _, fw := range session.Policies {
+			for _, c := range fw.Controls {
+				assert.NotEqual(t, "custom-wrong-only", c.ControlID, "excluded control must never survive into session policies")
+			}
+		}
+	})
 }

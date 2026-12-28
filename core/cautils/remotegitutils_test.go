@@ -538,6 +538,113 @@ func TestCloneRepoTagURL(t *testing.T) {
 	})
 }
 
+// An Azure DevOps ?version=GT<tag> URL says that its ref is a tag.
+func TestCloneRepoAzureTagURL(t *testing.T) {
+	originDir := t.TempDir()
+	origin, err := git.PlainInit(originDir, false)
+	require.NoError(t, err)
+	worktree, err := origin.Worktree()
+	require.NoError(t, err)
+	signature := &object.Signature{Name: "test", Email: "test@example.com", When: time.Unix(1, 0)}
+	commit := func(name string) plumbing.Hash {
+		require.NoError(t, os.WriteFile(filepath.Join(originDir, name), []byte("kind: Pod\n"), 0o600))
+		_, err := worktree.Add(name)
+		require.NoError(t, err)
+		hash, err := worktree.Commit("add "+name, &git.CommitOptions{Author: signature, Committer: signature})
+		require.NoError(t, err)
+		return hash
+	}
+
+	released := commit("released.yaml")
+	_, err = origin.CreateTag("v1.0.0", released, nil)
+	require.NoError(t, err)
+	_, err = origin.CreateTag("both", released, nil)
+	require.NoError(t, err)
+	tip := commit("tip.yaml")
+	require.NoError(t, origin.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("both"), tip)))
+
+	const repoURL = "https://dev.azure.com/kubescape/kubescape/_git/kubescape"
+	tests := []struct {
+		name  string
+		query string
+		want  plumbing.Hash
+	}{
+		{name: "tag", query: "?version=GTv1.0.0", want: released},
+		{name: "tag with the name of a branch", query: "?version=GTboth", want: released},
+		{name: "branch with the name of a tag", query: "?version=GBboth", want: tip},
+		{name: "default branch", query: "", want: tip},
+	}
+	for _, tt := range tests {
+		for _, depth := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, depth %d", tt.name, depth), func(t *testing.T) {
+				resetRepoWorkspaceState(t)
+				useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+					local := *options
+					local.URL, local.Auth = originDir, nil
+					return git.PlainClone(path, isBare, &local)
+				})
+
+				u := repoURL + tt.query
+				clonedDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, u), depth)
+				require.NoError(t, err)
+
+				localRepo, err := NewLocalGitRepository(clonedDir)
+				require.NoError(t, err)
+				lastCommit, err := localRepo.GetLastCommit()
+				require.NoError(t, err)
+				assert.Equal(t, tt.want.String(), lastCommit.SHA)
+				if tt.want == released {
+					assert.NoFileExists(t, filepath.Join(clonedDir, "tip.yaml"))
+				}
+
+				require.NoError(t, ReleaseClonedRepo(u, depth))
+				assert.NoDirExists(t, clonedDir)
+			})
+		}
+	}
+
+	t.Run("tag and default branch in separate workspaces", func(t *testing.T) {
+		resetRepoWorkspaceState(t)
+		useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+			local := *options
+			local.URL, local.Auth = originDir, nil
+			return git.PlainClone(path, isBare, &local)
+		})
+
+		defaultDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, repoURL))
+		require.NoError(t, err)
+		tagURL := repoURL + "?version=GTv1.0.0"
+		tagDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, tagURL))
+		require.NoError(t, err)
+
+		assert.NotEqual(t, defaultDir, tagDir)
+		assert.FileExists(t, filepath.Join(defaultDir, "tip.yaml"))
+		assert.NoFileExists(t, filepath.Join(tagDir, "tip.yaml"))
+		assert.Equal(t, tagDir, GetClonedPath(tagURL))
+
+		require.NoError(t, ReleaseClonedRepo(repoURL))
+		require.NoError(t, ReleaseClonedRepo(tagURL))
+	})
+}
+
+func TestRepoBaseKeyKeepsTagsApartFromBranches(t *testing.T) {
+	const repoURL = "https://dev.azure.com/kubescape/kubescape/_git/kubescape"
+	key := func(query string) string {
+		return repoBaseKey(authenticatedGitURL(t, repoURL+query))
+	}
+
+	tag := key("?version=GTv1.0.0")
+	assert.NotEqual(t, key("?version=GBrefs/tags/v1.0.0"), tag, "branch named after the tag's full ref")
+	assert.NotEqual(t, key("?version=GBv1.0.0"), tag, "branch with the tag's name")
+	assert.NotEqual(t, key(""), tag, "default branch")
+	assert.NotEqual(t, key("?version=GTv1.0.1"), tag, "another tag")
+
+	// The keys of branches and the default branch are unchanged.
+	cloneURL := authenticatedGitURL(t, repoURL).GetHttpCloneURL()
+	assert.Equal(t, hashRepoURL(cloneURL+"\x00refs/tags/v1.0.0"), key("?version=GBrefs/tags/v1.0.0"))
+	assert.Equal(t, hashRepoURL(cloneURL), key(""))
+}
+
 func TestRepoWorkspaceKeyIsolatesCommitSHAs(t *testing.T) {
 	shaA := authenticatedGitURL(t, "https://github.com/kubescape/kubescape/commit/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	shaB := authenticatedGitURL(t, "https://github.com/kubescape/kubescape/commit/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")

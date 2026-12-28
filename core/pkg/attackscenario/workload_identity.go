@@ -214,18 +214,19 @@ func (r *KubescapeRuntime) evaluateWorkloadTemplateServiceAccountWithRuleBudget(
 				evaluation.allows = true
 				break
 			}
-			if baseMatch && workloadQuery.resourceName == "" && len(scoped.Rule.ResourceNames) > 0 {
+			if ruleNameLimited(baseMatch, scoped.Rule.ResourceNames, workloadQuery.resourceName) {
 				evaluation.nameLimitedSeen = true
 				if len(evaluation.nameLimited) >= maxWorkloadIdentityNameLimitedEvidence {
 					nameLimitedTruncated = true
 					continue
 				}
-				nameLimit := min(len(scoped.Rule.ResourceNames), maxWorkloadIdentityResourceNamesPerEvidenceItem)
+				objectNames := objectResourceNames(scoped.Rule.ResourceNames)
+				nameLimit := min(len(objectNames), maxWorkloadIdentityResourceNamesPerEvidenceItem)
 				resourceNames := make([]any, nameLimit)
 				for i := 0; i < nameLimit; i++ {
-					resourceNames[i] = scoped.Rule.ResourceNames[i]
+					resourceNames[i] = objectNames[i]
 				}
-				if nameLimit < len(scoped.Rule.ResourceNames) {
+				if nameLimit < len(objectNames) {
 					nameLimitedTruncated = true
 				}
 				evaluation.nameLimited = append(evaluation.nameLimited, resourceNames)

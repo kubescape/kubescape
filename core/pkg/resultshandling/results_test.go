@@ -23,6 +23,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/notification"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
@@ -31,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/yaml"
 )
 
 type DummyReporter struct{}
@@ -58,11 +60,13 @@ func (dr *DummyReporter) DisplayMessage()                         {}
 func (dr *DummyReporter) GetURL() string                          { return "" }
 
 type capturingReporter struct {
-	cves   []reportsummary.CVESummary
-	images []string
+	cves      []reportsummary.CVESummary
+	images    []string
+	submitted bool
 }
 
 func (r *capturingReporter) Submit(_ context.Context, data *cautils.OPASessionObj) error {
+	r.submitted = true
 	r.cves = append([]reportsummary.CVESummary(nil), data.Report.SummaryDetails.Vulnerabilities.CVESummary...)
 	r.images = append([]string(nil), data.Report.SummaryDetails.Vulnerabilities.Images...)
 	return nil
@@ -161,6 +165,51 @@ func TestResultsHandlerHandleResultsImageScanNilScanData(t *testing.T) {
 	assert.Equal(t, 1, outputPrinter.ActionPrintCalls)
 	// ...but the compliance score is skipped, as it requires ScanData.
 	assert.Equal(t, 0, outputPrinter.ScoreCalls)
+}
+
+// Partial results have no agreed artifact representation. HandleResults must
+// not publish them through printers (which would write an ordinary report and
+// scores with no completion marker), notify or submit as if the scan completed.
+func TestResultsHandlerPartialResultsAreNotPublished(t *testing.T) {
+	notifications := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		notifications++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	reporter := &capturingReporter{}
+	uiPrinter := &SpyPrinter{}
+	outputPrinter := &SpyPrinter{}
+	jsonOut := filepath.Join(t.TempDir(), "report.json")
+	jsonPrinter := printerv2.NewJsonPrinter()
+	require.NoError(t, jsonPrinter.SetWriter(context.Background(), jsonOut))
+	handler := NewResultsHandler(reporter, []printer.IPrinter{outputPrinter, jsonPrinter}, uiPrinter)
+	handler.SetData(cautils.NewOPASessionObjMock())
+	partialErr := errors.New("evaluation interrupted")
+	handler.MarkPartial(partialErr)
+	require.True(t, handler.IsPartial())
+	require.ErrorIs(t, handler.GetScanError(), partialErr)
+
+	scanInfo := &cautils.ScanInfo{NotifyURLs: []string{server.URL}}
+	scanInfo.Submit.SetBool(true)
+	err := handler.HandleResults(context.Background(), scanInfo)
+
+	require.ErrorIs(t, err, partialErr)
+	assert.Contains(t, err.Error(), "scan results are partial; output was not written")
+	assert.Equal(t, 0, uiPrinter.ActionPrintCalls, "partial results must not be rendered")
+	assert.Equal(t, 0, outputPrinter.ActionPrintCalls, "partial results must not be rendered")
+	assert.Equal(t, 0, outputPrinter.ScoreCalls)
+	contents, readErr := os.ReadFile(jsonOut)
+	if readErr == nil {
+		assert.Empty(t, contents, "the rendered JSON artifact must not contain a complete-looking report")
+		assert.NotContains(t, string(contents), "complianceScore")
+		assert.NotContains(t, string(contents), "summaryDetails")
+	} else {
+		require.ErrorIs(t, readErr, os.ErrNotExist, "a partial scan must not leave a rendered JSON artifact")
+	}
+	assert.Equal(t, 0, notifications, "a partial summary must not be delivered as complete")
+	assert.False(t, reporter.submitted, "partial results must not be submitted as a complete report")
 }
 
 func TestResultsHandlerNotifyIsBestEffortAndDeliversOnlySummary(t *testing.T) {
@@ -764,6 +813,53 @@ func TestNewPrinter_MarkdownFormat(t *testing.T) {
 	require.NotNil(t, p)
 	_, ok := p.(*printerv2.MarkdownPrinter)
 	assert.True(t, ok, "NewPrinter(MarkdownFormat) must return a *MarkdownPrinter")
+}
+
+// TestNewPrinter_PolicyReportFormat asserts that the printer learns about --label-selector. The
+// selector also filters Namespaces, so a missing one does not prove that it was deleted.
+func TestNewPrinter_PolicyReportFormat(t *testing.T) {
+	tests := []struct {
+		name          string
+		labelSelector string
+		wantKind      string
+	}{
+		{name: "no label selector", wantKind: "ClusterPolicyReport"},
+		{name: "label selector", labelSelector: "app=web", wantKind: "PolicyReport"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			session := cautils.NewOPASessionObjMock()
+			session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+			session.ListedGVRs = map[string]bool{"/v1/namespaces": true}
+			session.AllResources["subject"] = objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
+				"kind": "ServiceAccount", "name": "deployer", "namespace": "team-b",
+				"relatedObjects": []any{map[string]any{
+					"apiVersion": "rbac.authorization.k8s.io/v1",
+					"kind":       "ClusterRoleBinding",
+					"metadata":   map[string]any{"name": "deployer"},
+				}},
+			})
+			session.ResourcesResult["subject"] = resourcesresults.Result{
+				ResourceID: "subject",
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{ControlID: "C-0035", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+				},
+			}
+
+			output := filepath.Join(t.TempDir(), "report.yaml")
+			p := NewPrinter(context.TODO(), printer.PolicyReportFormat, &cautils.ScanInfo{LabelSelector: tt.labelSelector}, "")
+			require.NoError(t, p.SetWriter(context.TODO(), output))
+			require.NoError(t, p.ActionPrint(context.TODO(), session, nil))
+			require.NoError(t, ClosePrinter(p))
+			content, err := os.ReadFile(output)
+			require.NoError(t, err)
+			var report struct {
+				Kind string `json:"kind"`
+			}
+			require.NoError(t, yaml.Unmarshal(content, &report))
+			assert.Equal(t, tt.wantKind, report.Kind)
+		})
+	}
 }
 
 func TestNewPrinter_GitLabCodeQualityFormat(t *testing.T) {

@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
@@ -1177,6 +1179,29 @@ func TestDiff_OutputSafety(t *testing.T) {
 		assert.Equal(t, imageReportHead, string(gotHead))
 	})
 
+	t.Run("output whose path reads like a loop error is written", func(t *testing.T) {
+		for name, rel := range map[string]string{
+			"file name":   "too many links.json",
+			"folder name": filepath.Join("too many links", "diff.json"),
+		} {
+			t.Run(name, func(t *testing.T) {
+				tempDir := t.TempDir()
+				require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "too many links"), 0o700))
+				outputPath := filepath.Join(tempDir, rel)
+
+				_, err := ks.Diff(&metav1.DiffInfo{
+					BaseFile: writeReport(t, baseContent),
+					HeadFile: writeReport(t, headContent),
+					Format:   "json",
+					Output:   outputPath,
+				})
+				require.NoError(t, err)
+				_, statErr := os.Stat(outputPath)
+				assert.NoError(t, statErr, "the diff is written")
+			})
+		}
+	})
+
 	t.Run("direct symlink loop output is rejected safely", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("symlinks require admin privileges on windows")
@@ -1204,6 +1229,25 @@ func TestDiff_OutputSafety(t *testing.T) {
 		assert.Equal(t, 0, count)
 		assert.Contains(t, err.Error(), "cannot be resolved safely")
 	})
+}
+
+func TestIsDiffSymlinkLoopError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "resolver loop", err: errDiffOutputSymlinkLoop, want: true},
+		{name: "wrapped resolver loop", err: fmt.Errorf("resolve: %w", errDiffOutputSymlinkLoop), want: true},
+		{name: "missing file whose path reads like a loop", err: &os.PathError{Op: "stat", Path: "out/too many links.json", Err: syscall.ENOENT}, want: false},
+		{name: "other error whose text reads like a loop", err: errors.New("too many links"), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isDiffSymlinkLoopError(tt.err))
+		})
+	}
 }
 
 func TestDiff_NilDiffInfoReturnsError(t *testing.T) {

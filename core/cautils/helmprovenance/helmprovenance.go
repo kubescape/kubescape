@@ -34,11 +34,10 @@ type Provenance struct {
 	// Relative paths inside a simple {{ with .Values.foo }} block are
 	// reported under foo.
 	//
-	// Caveat: segments are joined with ".", so an `index .Values` access with
-	// a key that itself contains a literal dot (e.g. {{ index .Values "foo.bar"
-	// "baz" }}) flattens to "foo.bar.baz" — indistinguishable from a nested
-	// path foo→bar→baz. Treat these strings as advisory pointers into
-	// values.yaml, not as a machine-parseable key path.
+	// Segments are joined with ".". A segment of an `index .Values` access
+	// that itself contains a literal dot (e.g. {{ index .Values "foo.bar" "baz" }})
+	// is quoted in the display path (`"foo.bar".baz`) so it stays visible to a
+	// reader without being mistaken for the nested path foo→bar→baz.
 	ValuesPaths []string
 	// TemplateLine is the 1-based line of the first apiVersion: occurrence
 	// in the source template; 0 when not found. Useful as a stable anchor
@@ -265,13 +264,9 @@ func valuePathsIn(data []byte) []string {
 		}
 	}
 	for _, m := range indexValuesRe.FindAllSubmatch(data, -1) {
-		quoted := quotedRe.FindAllSubmatch(m[1], -1)
-		if len(quoted) == 0 {
+		segs, ok := dottedIndexSegments(quotedRe.FindAllSubmatch(m[1], -1))
+		if !ok {
 			continue
-		}
-		segs := make([]string, 0, len(quoted))
-		for _, q := range quoted {
-			segs = append(segs, string(q[1]))
 		}
 		seen[strings.Join(segs, ".")] = struct{}{}
 	}
@@ -282,6 +277,26 @@ func valuePathsIn(data []byte) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// dottedIndexSegments turns the quoted segments of an (index .Values ...)
+// access into displayable dotted-path segments. A segment that is empty or
+// contains a literal dot is quoted, because joining it as a bare segment would
+// read as extra nesting. Consumers that serialize keys into YAML reject quoted
+// segments (see fixhandler); the candidate stays visible in printed guidance.
+func dottedIndexSegments(quoted [][][]byte) ([]string, bool) {
+	if len(quoted) == 0 {
+		return nil, false
+	}
+	segs := make([]string, 0, len(quoted))
+	for _, q := range quoted {
+		seg := string(q[1])
+		if seg == "" || strings.Contains(seg, ".") {
+			seg = `"` + strings.ReplaceAll(seg, `"`, `\"`) + `"`
+		}
+		segs = append(segs, seg)
+	}
+	return segs, true
 }
 
 func addWithBlockPaths(data []byte, seen map[string]struct{}) {

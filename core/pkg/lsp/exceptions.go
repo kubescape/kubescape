@@ -44,13 +44,19 @@ const (
 var (
 	errCannotCreateExceptionsFile    = errors.New("client does not support creating exceptions file")
 	errClosedExistingRequiresVersion = errors.New("existing exceptions file requires an open document with documentChanges support")
+	errExceptionsFileAppeared        = errors.New("exceptions file was created while it was being read")
 )
 
 type excludeCapabilities struct {
 	useDocChanges   bool
 	supportsCreate  bool
 	supportsResolve bool
+	// onRejected is told why no Exclude action is offered on a rejected file.
+	onRejected func(error)
 }
+
+// errExceptionsRejected marks a file that a scan would not load at all.
+var errExceptionsRejected = errors.New("the scan rejects this exceptions file")
 
 type excludeActionFinding struct {
 	ControlID         string `json:"controlID"`
@@ -117,10 +123,16 @@ type excludeTargetKey struct {
 }
 
 func excludeActionTitle(f fileFinding) string {
+	title := fmt.Sprintf("Kubescape: Exclude %s for %s/%s", f.ControlID, f.ResourceKind, f.ResourceName)
 	if f.ResourceNamespace != "" {
-		return fmt.Sprintf("Kubescape: Exclude %s for %s/%s (%s)", f.ControlID, f.ResourceKind, f.ResourceName, f.ResourceNamespace)
+		title += fmt.Sprintf(" (%s)", f.ResourceNamespace)
 	}
-	return fmt.Sprintf("Kubescape: Exclude %s for %s/%s", f.ControlID, f.ResourceKind, f.ResourceName)
+	if f.RBACSubject {
+		// The exception selects only the subject, so it hides the control's
+		// findings for that subject from all of its bindings.
+		title += " in every binding"
+	}
+	return title
 }
 
 func namespaceAttribute(kind, namespace, name string) string {
@@ -190,6 +202,9 @@ func buildExcludeCodeActions(
 
 	snap, err := loadExceptionsSnapshot(exceptionsPath, openDoc, caps.useDocChanges, caps.supportsCreate)
 	if err != nil {
+		if errors.Is(err, errExceptionsRejected) && caps.onRejected != nil {
+			caps.onRejected(err)
+		}
 		return nil
 	}
 	if snap.exists && (snap.version == nil || !caps.useDocChanges) {
@@ -253,8 +268,6 @@ func buildExcludeCodeActions(
 	return actions
 }
 
-var readExceptionsFileForSnapshot = getter.ReadPolicyFile
-
 func loadExceptionsSnapshot(
 	exceptionsPath string,
 	openDoc func(string) (document, bool),
@@ -294,7 +307,7 @@ func loadExceptionsSnapshot(
 			hasUTF8BOM = diskBOM || open.exceptionsUTF8BOM
 		}
 	} else {
-		data, err := readExceptionsFileForSnapshot(exceptionsPath)
+		data, err := readPolicyFile(exceptionsPath)
 		if err == nil {
 			isUTF16 := hasUTF16BOM(data)
 			var decoded []byte
@@ -317,41 +330,8 @@ func loadExceptionsSnapshot(
 			targetURI = uriFromPath(exceptionsPath)
 			exists = true
 		} else if errors.Is(err, os.ErrNotExist) {
-			if info, lstatErr := os.Lstat(exceptionsPath); lstatErr == nil {
-				// A regular file may have been created between ReadPolicyFile and
-				// Lstat. Retry the read once before treating a symlink as dangling.
-				if info.Mode()&os.ModeSymlink == 0 {
-					data, readErr := readExceptionsFileForSnapshot(exceptionsPath)
-					if readErr == nil {
-						isUTF16 := hasUTF16BOM(data)
-						var decoded []byte
-						var decErr error
-						if isUTF16 {
-							encoding = encodingUTF16
-							decoded, decErr = textencoding.DecodeUTF16(data)
-						} else {
-							encoding = encodingUTF8
-							hasUTF8BOM = hasUTF8BOMPrefix(data)
-							decoded, decErr = textencoding.DecodeBOM(data)
-						}
-						if decErr != nil {
-							return exceptionsSnapshot{}, decErr
-						}
-						origText = string(decoded)
-						targetURI = uriFromPath(exceptionsPath)
-						exists = true
-						goto parsed
-					}
-					if !errors.Is(readErr, os.ErrNotExist) {
-						return exceptionsSnapshot{}, readErr
-					}
-					// Removed again before retry; fall through to create-if-supported.
-				} else {
-					// Broken symlink: do not offer CreateFile over an existing link.
-					return exceptionsSnapshot{}, errors.New("exceptions path is an existing dangling symlink")
-				}
-			} else if !errors.Is(lstatErr, os.ErrNotExist) {
-				return exceptionsSnapshot{}, lstatErr
+			if err := checkExceptionsPathMissing(exceptionsPath); err != nil {
+				return exceptionsSnapshot{}, err
 			}
 			if !useDocChanges || !supportsCreate {
 				return exceptionsSnapshot{}, errCannotCreateExceptionsFile
@@ -364,10 +344,12 @@ func loadExceptionsSnapshot(
 		}
 	}
 
-parsed:
 	doc, err := prepareExceptionsDocument(origText, encoding, hasUTF8BOM)
 	if err != nil {
 		return exceptionsSnapshot{}, err
+	}
+	if doc.rejected != nil {
+		return exceptionsSnapshot{}, fmt.Errorf("%w: %w", errExceptionsRejected, doc.rejected)
 	}
 	return exceptionsSnapshot{
 		doc:       doc,
@@ -375,6 +357,28 @@ parsed:
 		version:   version,
 		exists:    exists,
 	}, nil
+}
+
+// readPolicyFile is a variable so that tests can create the exceptions file
+// right after it was found missing.
+var readPolicyFile = getter.ReadPolicyFile
+
+// checkExceptionsPathMissing confirms that nothing exists at a path that the
+// exceptions file could not be read from, so that CreateFile can be offered.
+func checkExceptionsPathMissing(exceptionsPath string) error {
+	info, err := os.Lstat(exceptionsPath)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case info.Mode()&os.ModeSymlink != 0:
+		// Broken symlink: do not offer CreateFile over an existing link.
+		return errors.New("exceptions path is an existing dangling symlink")
+	default:
+		// Another writer created the file after the read found it missing.
+		return errExceptionsFileAppeared
+	}
 }
 
 func computeFreshExcludeEdit(
@@ -453,6 +457,8 @@ func (s *server) CodeActionResolve(_ context.Context, params *protocol.CodeActio
 	if !added {
 		return nil, jsonrpc2.NewError(jsonrpc2.InvalidRequest, "finding is already excluded")
 	}
+	// Resolution only fills in the edit; the client's other properties, data
+	// included, stay as they were.
 	resolved := *params
 	resolved.Edit = edit
 	return &resolved, nil
@@ -487,8 +493,11 @@ const (
 )
 
 func probeExceptionsEncoding(exceptionsPath string) (encoding exceptionsEncoding, hasUTF8BOM bool, err error) {
-	prefix, err := getter.ReadPolicyFilePrefix(exceptionsPath, 3)
+	prefix, err := getter.ReadPolicyFilePrefix(exceptionsPath, 4)
 	if err == nil {
+		if hasUTF32LEBOM(prefix) {
+			return encodingUnknown, false, nil
+		}
 		if hasUTF16BOM(prefix) {
 			return encodingUTF16, false, nil
 		}
@@ -505,6 +514,7 @@ func probeExceptionsEncoding(exceptionsPath string) (encoding exceptionsEncoding
 // actions can each emit a small O(1) TextEdit without re-parsing, re-encoding,
 // or diffing the existing file body.
 type exceptionsDocument struct {
+	rejected             error // why a scan would not load the file
 	policies             []armotypes.PostureExceptionPolicy
 	usedNames            map[string]struct{}
 	emptyFile            bool
@@ -584,7 +594,9 @@ func prepareExceptionsDocument(origText string, encoding exceptionsEncoding, has
 			if err != nil {
 				return nil, err
 			}
-			doc.policies = parsed
+			// One invalid entry makes a scan drop the whole file, so an edit
+			// appended to it would exclude nothing: no action is offered.
+			doc.policies, doc.rejected = getter.ParseExceptions([]byte(trimmed))
 			doc.usedNames = make(map[string]struct{}, len(parsed))
 			for _, p := range parsed {
 				if p.Name != "" {
@@ -1367,8 +1379,12 @@ func watchExceptionsFileWithHooks(
 	}
 }
 
+func hasUTF32LEBOM(data []byte) bool {
+	return len(data) >= 4 && data[0] == 0xff && data[1] == 0xfe && data[2] == 0x00 && data[3] == 0x00
+}
+
 func hasUTF16BOM(data []byte) bool {
-	if len(data) < 2 {
+	if len(data) < 2 || hasUTF32LEBOM(data) {
 		return false
 	}
 	return (data[0] == 0xff && data[1] == 0xfe) || (data[0] == 0xfe && data[1] == 0xff)

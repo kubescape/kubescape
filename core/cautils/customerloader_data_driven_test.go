@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	v1 "github.com/kubescape/backend/pkg/client/v1"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/stretchr/testify/assert"
@@ -503,4 +504,49 @@ func Test_GetTenantConfig(t *testing.T) {
 		_, ok := config.(*LocalConfig)
 		assert.True(t, ok, "expected *LocalConfig when k8s client is nil")
 	})
+}
+
+// When service discovery cannot save its URLs because the cached config is
+// unreadable, the discovered report URL must still win over the cluster
+// ConfigMap, and the unreadable file must be left as it is.
+func Test_NewClusterConfig_DiscoveredURLsSurviveAnUnreadableCache(t *testing.T) {
+	useTemporaryConfigStore(t)
+	getter.SetKSCloudAPIConnector(nil)
+	t.Cleanup(func() {
+		getter.SetKSCloudAPIConnector(nil)
+		SetDiscoveredCloudURLs("", "")
+	})
+	t.Setenv(accountIdEnvVar, "")
+	t.Setenv(accessKeyEnvVar, "")
+	t.Setenv(cloudApiUrlEnvVar, "")
+	t.Setenv(cloudReportUrlEnvVar, "")
+	t.Setenv(defaultConfigMapNamespaceEnvVar, "security")
+
+	path := ConfigFileFullPath()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	broken := []byte(`{"accountID":"keep-me",}`)
+	require.NoError(t, os.WriteFile(path, broken, 0o600))
+
+	ksCloud, err := v1.NewKSCloudAPI("https://api.discovered.example", "https://report.discovered.example", "", "")
+	require.NoError(t, err)
+	getter.SetKSCloudAPIConnector(ksCloud)
+	SetDiscoveredCloudURLs("https://api.discovered.example", "https://report.discovered.example")
+
+	k8s := k8sinterface.NewKubernetesApiMock()
+	k8s.KubernetesClient = fake.NewClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "cloud", Namespace: "security", Labels: map[string]string{"kubescape.io/infra": "config"}},
+		Data: map[string]string{
+			"clusterData": `{"cloudAPIURL":"https://api.other.example","cloudReportURL":"https://report.other.example"}`,
+		},
+	})
+
+	config := NewClusterConfig(context.Background(), k8s, "", "", "my-cluster", "")
+
+	assert.Equal(t, "https://report.discovered.example", config.GetCloudReportURL())
+	assert.Equal(t, "https://api.discovered.example", config.GetCloudAPIURL())
+	assert.Equal(t, "https://report.discovered.example", ksCloud.GetCloudReportURL())
+	assert.ErrorIs(t, config.UpdateCachedConfig(), ErrCachedConfigUnreadable)
+	got, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Equal(t, broken, got)
 }

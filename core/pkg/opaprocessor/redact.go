@@ -1,14 +1,30 @@
 package opaprocessor
 
 import (
+	"encoding/json"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	corev1 "k8s.io/api/core/v1"
 )
 
-const redactedValue = "XXXXXX"
+const (
+	redactedValue = "XXXXXX"
+
+	// Redaction is recursive over workload-controlled command lines, so cap
+	// the nesting depth, input size, and substitution count. Inputs over a
+	// limit are masked whole instead of being returned unredacted.
+	maxRedactionDepth         = 128
+	maxRedactionInputBytes    = 64 << 10
+	maxRedactionSubstitutions = 256
+	maxRedactionCommandBytes  = 256 << 10
+)
 
 var (
 	// Short names like pass, pwd, auth, bearer and dsn count only as the last
@@ -48,6 +64,15 @@ var (
 	// What a flag looks like: --debug, --port=80, -v, - or --.
 	flagPattern = regexp.MustCompile(`^(--?|-[A-Za-z]|--[A-Za-z][A-Za-z0-9._-]*(=.*)?)$`)
 
+	// modifierFlagPattern is a flag with an :env or :file modifier. It holds
+	// no secret itself, and headerPattern would read it as a header.
+	modifierFlagPattern = regexp.MustCompile(`^-{1,2}[A-Za-z0-9_.-]+:(env|file)$`)
+	// keytoolReferencePattern is a keytool or jarsigner password option that
+	// takes a variable name (:env) or a file name (:file) instead of the
+	// password, as in -storepass:env STOREPASS.
+	keytoolReferencePattern = regexp.MustCompile(`^-(storepass|keypass|new|srcstorepass|deststorepass|srckeypass|destkeypass):(env|file)$`)
+	envNamePattern          = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 	secretHeaders = map[string]struct{}{
 		"authorization":       {},
 		"proxy-authorization": {},
@@ -56,8 +81,142 @@ var (
 	}
 )
 
+// isReferenceValue reports whether word is a plain variable name after an
+// :env option or a plain file name after a :file option. Any other word is
+// masked as the password.
+func isReferenceValue(kind, word string) bool {
+	switch kind {
+	case "env":
+		return envNamePattern.MatchString(word)
+	case "file":
+		// With $, `, <( or >( the word may run a command.
+		return isFlagValue(word) && !strings.ContainsAny(word, "$`") &&
+			!strings.Contains(word, "<(") && !strings.Contains(word, ">(")
+	}
+	return false
+}
+
 func isBool(value string) bool {
 	return value == "true" || value == "false"
+}
+
+func escapedAt(s string, i int) bool {
+	escaped := false
+	for j := i - 1; j >= 0 && s[j] == '\\'; j-- {
+		escaped = !escaped
+	}
+	return escaped
+}
+
+// redactionWithinLimits reports whether s can be redacted within the depth,
+// size, and substitution bounds, starting at nesting depth. It scans with an
+// explicit stack so a deep input cannot exhaust the call stack before the
+// redactor itself runs.
+func redactionWithinLimits(s string, depth int) bool {
+	if depth > maxRedactionDepth || len(s) > maxRedactionInputBytes {
+		return false
+	}
+	type frame struct {
+		kind   byte
+		quote  byte
+		parens int
+	}
+	stack := []frame{{}}
+	substitutions := 0
+	push := func(f frame) bool {
+		stack = append(stack, f)
+		substitutions++
+		return depth+len(stack)-1 <= maxRedactionDepth && substitutions <= maxRedactionSubstitutions
+	}
+	for i := 0; i < len(s); i++ {
+		f := &stack[len(stack)-1]
+		c := s[i]
+		if f.kind == '`' {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '`' {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			if c == '"' && f.quote != '\'' {
+				f.quote ^= '"'
+				continue
+			}
+			if f.quote == '\'' {
+				if c == '\'' {
+					f.quote = 0
+				}
+				continue
+			}
+			if c == '\'' && f.quote == 0 {
+				f.quote = c
+				continue
+			}
+			if c == '$' && i+1 < len(s) && s[i+1] == '(' || f.quote == 0 && isProcessSubstitutionStart(s, i) {
+				if !push(frame{kind: '(', parens: 1}) {
+					return false
+				}
+				i++
+			}
+			continue
+		}
+		if c == '`' && !escapedAt(s, i) {
+			for _, ancestor := range stack {
+				if ancestor.kind == '`' {
+					return false
+				}
+			}
+		}
+		if f.quote == '\'' {
+			if c == '\'' {
+				f.quote = 0
+			}
+			continue
+		}
+		if c == '\\' {
+			i++
+			continue
+		}
+		if f.quote == '"' {
+			switch {
+			case c == '"':
+				f.quote = 0
+			case c == '`':
+				if !push(frame{kind: '`'}) {
+					return false
+				}
+			case c == '$' && i+1 < len(s) && s[i+1] == '(':
+				if !push(frame{kind: '(', parens: 1}) {
+					return false
+				}
+				i++
+			}
+			continue
+		}
+		switch {
+		case c == '\'' || c == '"':
+			f.quote = c
+		case c == '`':
+			if !push(frame{kind: '`'}) {
+				return false
+			}
+		case c == '$' && i+1 < len(s) && s[i+1] == '(', isProcessSubstitutionStart(s, i):
+			if !push(frame{kind: '(', parens: 1}) {
+				return false
+			}
+			i++
+		case f.kind == '(' && c == '(':
+			f.parens++
+		case f.kind == '(' && c == ')':
+			f.parens--
+			if f.parens == 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	return true
 }
 
 // isPasswordName reports whether name, such as --password or DB_PASS, holds a
@@ -113,6 +272,16 @@ func isFlagValue(word string) bool {
 // secret NAME=value or --name=value, the value of an "Authorization: ..."
 // style header, and the password of a URL.
 func redactWord(word string) string {
+	return redactWordAt(word, 0)
+}
+
+func redactWordAt(word string, depth int) string {
+	if !redactionWithinLimits(word, depth) {
+		return redactedValue
+	}
+	if modifierFlagPattern.MatchString(word) {
+		return word
+	}
 	if m := headerPattern.FindStringSubmatch(word); m != nil && isSecretHeader(m[1]) {
 		return m[1] + ": " + redactedValue
 	}
@@ -121,10 +290,10 @@ func redactWord(word string) string {
 			return name + "=" + redactedValue
 		}
 		if value != "" {
-			return name + "=" + redactArg(value)
+			return name + "=" + redactArgAt(value, depth+1)
 		}
 	}
-	return redactSubstitutions(redactURLPasswords(word))
+	return redactSubstitutionsAt(redactURLPasswords(word), depth)
 }
 
 // redactURLPasswords masks URL passwords before any shell splitting, since a
@@ -135,6 +304,117 @@ func redactURLPasswords(s string) string {
 	}
 	s = urlPasswordPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
 	return urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+}
+
+// redactJSONSecrets masks the string value of each inline JSON pair whose key
+// names a secret, keeping the rest of the JSON readable. It reads the strings
+// in order, so a closing quote is never taken for an opening one, as in
+// {"items":[":"],"password":"x"}. A quoted "true" is a string and may be a
+// password; an unquoted JSON true is not a string and stays.
+func redactJSONSecrets(s string) string {
+	if !strings.Contains(s, `"`) {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(s); {
+		if s[i] != '"' {
+			i++
+			continue
+		}
+		keyEnd := jsonStringEnd(s, i)
+		if keyEnd < 0 {
+			break
+		}
+		v := jsonValueStart(s, keyEnd+1)
+		if v < 0 {
+			i = keyEnd + 1
+			continue
+		}
+		valueEnd := jsonStringEnd(s, v)
+		if valueEnd < 0 {
+			break
+		}
+		// The key is judged by its decoded name, so "pass\u0077ord" counts.
+		name := s[i+1 : keyEnd]
+		_ = json.Unmarshal([]byte(s[i:keyEnd+1]), &name)
+		if valueEnd > v+1 && isSecretName(name) {
+			b.WriteString(s[last : v+1])
+			b.WriteString(redactedValue)
+			last = valueEnd
+		}
+		i = valueEnd + 1
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// jsonStringEnd returns the index of the quote that closes the JSON string
+// opened at s[start], or -1 if it is never closed.
+func jsonStringEnd(s string, start int) int {
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '"':
+			return i
+		}
+	}
+	return -1
+}
+
+// jsonValueStart returns the index of the quote that opens a string value
+// after a key that ends just before s[i], or -1 if no ':' and string follow.
+func jsonValueStart(s string, i int) int {
+	i = skipJSONSpace(s, i)
+	if i >= len(s) || s[i] != ':' {
+		return -1
+	}
+	i = skipJSONSpace(s, i+1)
+	if i >= len(s) || s[i] != '"' {
+		return -1
+	}
+	return i
+}
+
+// jsonKeyPattern matches a JSON key at the end of a shell word, with or
+// without its ':', as in {"password": or "password".
+var jsonKeyPattern = regexp.MustCompile(`"((?:[^"\\]|\\.)*)"(:?)$`)
+
+// jsonKeyState reads one shell word of a script for a secret JSON key whose
+// value is in a later word, as in a heredoc body {"password": "x"}. It
+// returns 2 when the next word is that value, after "password": or after a
+// lone ':' that follows "password", 1 after "password" alone, and 0 otherwise.
+func jsonKeyState(raw string, prev int) int {
+	if raw == ":" {
+		if prev == 1 {
+			return 2
+		}
+		return 0
+	}
+	m := jsonKeyPattern.FindStringSubmatch(raw)
+	if m == nil {
+		return 0
+	}
+	name := m[1]
+	_ = json.Unmarshal([]byte(`"`+m[1]+`"`), &name)
+	if !isSecretName(name) {
+		return 0
+	}
+	if m[2] == "" {
+		return 1
+	}
+	return 2
+}
+
+func skipJSONSpace(s string, i int) int {
+	for i < len(s) && strings.IndexByte(" \t\n\r", s[i]) >= 0 {
+		i++
+	}
+	return i
 }
 
 // Clients that take the password in an attached short flag, as in
@@ -237,9 +517,11 @@ type userPasswordFlags struct {
 
 // Clients that take the password together with the user, as in
 // curl -u user:SECRET, smbclient -U user%SECRET or lftp -u user,SECRET.
+// curl takes a client certificate and its passphrase the same way, as in
+// -E cert.pem:SECRET.
 // sep lists the characters that may end the user.
 var userPasswordClients = map[string]userPasswordFlags{
-	"curl": {[]string{"-u", "--user"}, ":"},
+	"curl": {[]string{"-u", "--user", "-U", "--proxy-user", "-E", "--cert", "--proxy-cert"}, ":"},
 	// The Samba clients take [DOMAIN\]user[%password].
 	"smbclient":  {[]string{"-U", "--user"}, "%"},
 	"smbget":     {[]string{"-U", "--user"}, "%"},
@@ -266,17 +548,67 @@ var userPasswordClients = map[string]userPasswordFlags{
 // counts, so an option value can't hide the client that really runs. A client
 // right after the wrapper name, as in sudo mysql, is the command itself.
 type argState struct {
-	mysql, lftp                         bool
+	mysql, curl, lftp                   bool
 	sshpassOptions, sshpassValue        bool
 	started, mysqlFirst, afterWrapper   bool
 	pendingSecret, pendingScript        bool
 	pendingClientValue, pendingPassword bool
+	pendingCookie                       bool
+	// pendingProxy is set when the next word is the value of a curl proxy
+	// flag.
+	pendingProxy bool
+	// curlFirst is set when curl is the command itself, not a word that only
+	// names it, so its flags are read as curl reads them.
+	curlFirst bool
+	// uncertain is set once a word of the command may stand for other words, as
+	// $OPTS or {x,-d} do, or belongs to a redirection. declared is set once the
+	// script may have declared a function or an alias, which can give curl
+	// another meaning, also in code it evaluates or sources and in the scripts
+	// inside it. otherClient is set once the command names a client besides curl.
+	// After any of them curl's flags are not told apart, which masks more.
+	uncertain, declared, otherClient bool
+	// evaluates is set when the command starts with a word such as ! or then,
+	// so a later expansion can be the command that is run.
+	evaluates bool
+	// atFlag is set when the next word can be a flag of curl: it is not the
+	// value of the flag before it.
+	atFlag bool
+	// pendingFile is set when the next word names the file curl writes its
+	// output to, and pendingCurlUser when it is curl's user.
+	pendingFile, pendingCurlUser bool
+	// kubectl is how much of kubectl exec POD -- has been read, and
+	// kubectlValue is set when the next word is the value of an option there.
+	kubectl      kubectlStage
+	kubectlValue bool
+	// keytool is set only when keytool or jarsigner is the command being
+	// run. Elsewhere the name is just an argument.
+	keytool bool
+	// noCommand marks args with no command: the image's entrypoint runs
+	// them, so no word of theirs is known to be the program.
+	noCommand bool
+	// pendingRef is "env" or "file" after a keytool option like -storepass:env.
+	pendingRef string
 	// passwordFlags maps the password flags of the clients seen so far to
 	// whether a password attached to the flag is read too.
 	passwordFlags map[string]bool
 	// groupedFlags are those password flags of the clients seen so far
 	// that their getopt also reads within a group of options.
 	groupedFlags []passwordFlag
+	// git is set when the command names git outside a known wrapper's opaque
+	// option or positional operand, and stays set conservatively through
+	// ambiguous/unknown wrappers and shell-named Git aliases so Git -c headers
+	// are never left unmasked. named is set when a command name was seen rather
+	// than args starting with an option (an image entrypoint).
+	git, named bool
+	// Wrapper option/positional-operand tracking so required operands of known
+	// wrappers (e.g. "env -u git", "sudo -u git", "timeout 30 ...",
+	// "chroot /git ...") stay opaque and preserve wrapper provenance into the
+	// wrapped command, while env -S / --split-string expands its command string.
+	activeWrapper  string
+	wrapperValue   bool
+	wrapperOptsEnd bool
+	wrapperPosArgs int
+	envSplitNext   bool
 	// lftpScript is set while reading the commands given to lftp -c or -e,
 	// where open -u takes user,password like lftp -u does. It lasts across
 	// the commands of the script.
@@ -284,12 +616,126 @@ type argState struct {
 	// lftpUser is set when the next word is the user of lftp's user
 	// command, whose next word is then its password.
 	lftpUser bool
+	// registry is set when the command names a registry client, whose login
+	// takes -p as the password. registryOther is set once another subcommand
+	// comes first, as run in docker run --name login, and registryValue when
+	// the word before was a global option that takes a value, as --context.
+	registry, registryOther, registryValue bool
+	// runValue is set when the word before was an option of a container
+	// run that takes a value, as -e, and valueClient when the registry
+	// client was named by such a value.
+	runValue, valueClient bool
+	// entrypointValue is set before the value of --entrypoint, and
+	// entrypoint when that value names a registry client.
+	entrypointValue, entrypoint bool
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
+	// groupDepth counts the ( groups opened by the words so far and not yet
+	// closed, so a ) ending a masked value is kept.
+	groupDepth int
+	// groupOpeners counts the ( opening shell groups at the start of the
+	// word. A quoted or escaped (, or one in an argument of no shell, is text.
+	groupOpeners int
+	// depth is the current shell/substitution nesting depth.
+	depth int
+}
+
+// registryClients log in to a registry with -p as the password, but only in
+// their login command: docker run -p is a port.
+var registryClients = map[string]struct{}{
+	"docker":  {},
+	"podman":  {},
+	"buildah": {},
+	"helm":    {},
+	"oras":    {},
+	"crane":   {},
+}
+
+// registryValueOptions are the global options of those clients, and a few run
+// options, that take the next word as their value, as in docker --context
+// login run, so that word is not their subcommand. Any other option, such as
+// --debug, takes none.
+var registryValueOptions = map[string]struct{}{
+	// docker
+	"-c": {}, "--context": {}, "-H": {}, "--host": {}, "--config": {},
+	"-l": {}, "--log-level": {}, "--tlscacert": {}, "--tlscert": {}, "--tlskey": {},
+	// podman and buildah
+	"--connection": {}, "--url": {}, "--identity": {}, "--root": {}, "--runroot": {},
+	"--storage-driver": {}, "--storage-opt": {}, "--registries-conf": {},
+	"--registries-conf-dir": {}, "--cgroup-manager": {}, "--events-backend": {},
+	"--runtime": {}, "--runtime-flag": {}, "--tmpdir": {}, "--conmon": {},
+	"--hooks-dir": {}, "--module": {}, "--network-config-dir": {}, "--imagestore": {},
+	"--volumepath": {}, "--cdi-spec-dir": {}, "--out": {}, "--ssh": {},
+	"--tls-ca": {}, "--tls-cert": {}, "--tls-key": {}, "--tls-details": {},
+	"--userns-uid-map": {}, "--userns-gid-map": {}, "--short-name-alias-conf": {},
+	"--max-workers": {}, "--db-backend": {}, "--network-cmd-path": {},
+	"--network-backend": {}, "--default-mounts-file": {}, "--cpu-profile": {},
+	"--memory-profile": {},
+	// helm
+	"-n": {}, "--namespace": {}, "--kube-context": {}, "--kubeconfig": {},
+	"--kube-apiserver": {}, "--kube-as-user": {}, "--kube-as-group": {},
+	"--kube-token": {}, "--kube-ca-file": {}, "--kube-tls-server-name": {},
+	"--burst-limit": {}, "--qps": {}, "--registry-config": {},
+	"--repository-config": {}, "--repository-cache": {}, "--content-cache": {},
+	"--color": {}, "--colour": {},
+	// crane
+	"--platform": {},
+	// docker run and podman run, whose name or label may be login or docker
+	"--name": {}, "--label": {},
+}
+
+// runValueOptions are options of a container run that take the next word as
+// their value. They are kept apart from registryValueOptions because the same
+// letters are boolean flags of other programs, as in xargs -p.
+var runValueOptions = map[string]struct{}{
+	"-e": {}, "--env": {}, "-v": {}, "--volume": {}, "-p": {}, "--publish": {},
+	"-u": {}, "--user": {}, "-w": {}, "--workdir": {}, "-h": {}, "--hostname": {},
+	"--env-file": {}, "--entrypoint": {}, "--network": {}, "--net": {},
+	"--mount": {}, "--add-host": {}, "--dns": {}, "--device": {}, "--expose": {},
+	"--cap-add": {}, "--cap-drop": {}, "--label-file": {}, "--annotation": {},
+	"--tmpfs": {}, "--restart": {}, "--pull": {}, "--memory": {}, "-m": {}, "--cpus": {},
+}
+
+// takesRunValue reports whether word is a run option that takes the next
+// word as its value, alone or ending a group of short options, such as -ite.
+func takesRunValue(word string) bool {
+	if _, ok := runValueOptions[word]; ok {
+		return true
+	}
+	if len(word) < 3 || word[0] != '-' || word[1] == '-' || strings.Contains(word, "=") {
+		return false
+	}
+	for i := 1; i < len(word); i++ {
+		if _, ok := runValueOptions["-"+word[i:i+1]]; ok {
+			return i == len(word)-1
+		}
+		// Only a boolean run option can come before it: in -cstage the rest
+		// is the value of -c.
+		if !strings.Contains("ditPq", word[i:i+1]) {
+			break
+		}
+	}
+	return false
+}
+
+// takesNextValue reports whether a group of short options, such as -Dc,
+// takes the next word as a value. It reads the group left to right and stops
+// at the first option that takes a value: in -cproduction the rest is -c's
+// value, so the next word is not.
+func takesNextValue(word string) bool {
+	if len(word) < 3 || word[0] != '-' || word[1] == '-' {
+		return false
+	}
+	for i := 1; i < len(word); i++ {
+		if _, ok := registryValueOptions["-"+word[i:i+1]]; ok {
+			return i == len(word)-1
+		}
+	}
+	return false
 }
 
 // Commands that run the command given after them.
@@ -302,17 +748,449 @@ var wrapperCommands = map[string]struct{}{
 	"xargs": {},
 }
 
+// wrapperOptionSpec describes the short/long options and required positional
+// operands of a known command wrapper. shortValueOpts and longValueOpts list
+// options that always consume the next separate word as an opaque operand.
+// shortOptValueOpts lists short options whose optional operand is attached to
+// the same flag token (such as xargs -e[eof], -i[replace], -l[lines]), so
+// scanning must stop once one is seen rather than misreading the attached
+// operand characters as further flags. positionalArgs is the number of
+// required positional operands consumed before the wrapped command (such as
+// timeout's DURATION or chroot's NEWROOT). Optional attached-only long flags
+// (env --ignore-signal, xargs --replace) and env -S/--split-string are omitted
+// from longValueOpts/shortValueOpts.
+type wrapperOptionSpec struct {
+	shortValueOpts     string
+	shortOptValueOpts  string
+	longValueOpts      map[string]struct{}
+	acceptsAssignments bool
+	positionalArgs     int
+}
+
+var knownWrapperValueOpts = map[string]wrapperOptionSpec{
+	"env": {
+		shortValueOpts: "uCa",
+		longValueOpts: map[string]struct{}{
+			"--unset": {}, "--chdir": {}, "--argv0": {},
+		},
+		acceptsAssignments: true,
+	},
+	"sudo": {
+		shortValueOpts: "CDRTUacghprtu",
+		longValueOpts: map[string]struct{}{
+			"--user": {}, "--group": {}, "--host": {}, "--prompt": {},
+			"--chdir": {}, "--chroot": {}, "--close-from": {}, "--command-timeout": {},
+			"--login-class": {}, "--other-user": {}, "--role": {}, "--type": {},
+		},
+		acceptsAssignments: true,
+	},
+	"exec": {
+		shortValueOpts: "a",
+	},
+	"nice": {
+		shortValueOpts: "n",
+		longValueOpts:  map[string]struct{}{"--adjustment": {}},
+	},
+	"nohup": {},
+	"xargs": {
+		shortValueOpts:    "EILPRSadns",
+		shortOptValueOpts: "eil",
+		longValueOpts: map[string]struct{}{
+			"--arg-file": {}, "--delimiter": {}, "--max-args": {},
+			"--max-procs": {}, "--max-chars": {}, "--process-slot-var": {},
+		},
+	},
+	"sshpass": {
+		shortValueOpts: "fdpP",
+	},
+	"timeout": {
+		shortValueOpts: "ks",
+		longValueOpts:  map[string]struct{}{"--kill-after": {}, "--signal": {}},
+		positionalArgs: 1,
+	},
+	"time": {
+		shortValueOpts: "of",
+		longValueOpts:  map[string]struct{}{"--output": {}, "--format": {}},
+	},
+	"stdbuf": {
+		shortValueOpts: "ioe",
+		longValueOpts:  map[string]struct{}{"--input": {}, "--output": {}, "--error": {}},
+	},
+	"chroot": {
+		longValueOpts:  map[string]struct{}{"--userspec": {}, "--groups": {}},
+		positionalArgs: 1,
+	},
+}
+
+func wrapperTakesNextValue(spec wrapperOptionSpec, word string) bool {
+	if !strings.HasPrefix(word, "-") || word == "-" || word == "--" {
+		return false
+	}
+	if strings.HasPrefix(word, "--") {
+		if strings.Contains(word, "=") {
+			return false
+		}
+		_, ok := spec.longValueOpts[word]
+		return ok
+	}
+	for i := 1; i < len(word); i++ {
+		if strings.IndexByte(spec.shortOptValueOpts, word[i]) >= 0 {
+			return false
+		}
+		if strings.IndexByte(spec.shortValueOpts, word[i]) >= 0 {
+			return i == len(word)-1
+		}
+	}
+	return false
+}
+
+// envSplitWords splits an env -S / --split-string payload on unquoted
+// whitespace and unquoted GNU env \_ argument separators (GNU env -S does not
+// treat ;, & or | as command separators). It also honors GNU env's unquoted \c
+// terminator and unquoted word-start # comments, treats \' and \\ as escape
+// pairs inside single quotes, and keeps double-quoted \_ within the same word.
+func envSplitWords(payload string) [][2]int {
+	var spans [][2]int
+	start := -1
+	var quote byte
+	for i := 0; i < len(payload); i++ {
+		c := payload[i]
+		switch {
+		case quote == '\'':
+			if c == '\\' && i+1 < len(payload) && (payload[i+1] == '\'' || payload[i+1] == '\\') {
+				i++
+				continue
+			}
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
+			if quote == 0 && i+1 < len(payload) {
+				switch payload[i+1] {
+				case '_':
+					if start >= 0 {
+						spans = append(spans, [2]int{start, i})
+						start = -1
+					}
+					i++
+					continue
+				case 'c':
+					if start >= 0 {
+						spans = append(spans, [2]int{start, i})
+					}
+					return spans
+				}
+			}
+			if start < 0 {
+				start = i
+			}
+			i++
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '#' && start < 0:
+			return spans
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			if start >= 0 {
+				spans = append(spans, [2]int{start, i})
+				start = -1
+			}
+		default:
+			if start < 0 {
+				start = i
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+			}
+		}
+	}
+	if start >= 0 {
+		spans = append(spans, [2]int{start, len(payload)})
+	}
+	return spans
+}
+
+// envSplitUnquote unquotes a single word from an env -S / --split-string
+// payload, matching GNU env's single-quoted \' / \\ escapes, double-quoted \_
+// space escape, and control-character escapes (\f, \n, \r, \t, \v) outside
+// single quotes.
+func envSplitUnquote(word string) string {
+	var b strings.Builder
+	var quote byte
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		switch {
+		case quote == '\'':
+			if c == '\\' && i+1 < len(word) && (word[i+1] == '\'' || word[i+1] == '\\') {
+				i++
+				b.WriteByte(word[i])
+				continue
+			}
+			if c == '\'' {
+				quote = 0
+				continue
+			}
+		case c == '\\' && i+1 < len(word):
+			i++
+			c = word[i]
+			switch c {
+			case '_':
+				if quote == '"' {
+					c = ' '
+				}
+			case 'f':
+				c = '\f'
+			case 'n':
+				c = '\n'
+			case 'r':
+				c = '\r'
+			case 't':
+				c = '\t'
+			case 'v':
+				c = '\v'
+			}
+		case c == '"' || c == '\'':
+			switch quote {
+			case c:
+				quote = 0
+				continue
+			case 0:
+				quote = c
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// redactEnvSplitPayload redacts the words of an env -S / --split-string payload
+// using env's whitespace-only splitting rules so characters such as ';' inside
+// an escaped header value stay part of one argument and are masked completely.
+// declared is set when a script around it may have given curl another meaning.
+func redactEnvSplitPayload(payload string, depth int, declared bool) string {
+	if !redactionWithinLimits(payload, depth) {
+		return redactedValue
+	}
+	payload = redactURLPasswords(payload)
+	var b strings.Builder
+	last := 0
+	// The outer env word already named the command, so the payload starts
+	// inside env's wrapper state.
+	state := argState{activeWrapper: "env", named: true, started: true, declared: declared, depth: depth}
+	for _, span := range envSplitWords(payload) {
+		original := envSplitUnquote(payload[span[0]:span[1]])
+		raw := redactJSONSecrets(payload[span[0]:span[1]])
+		word := envSplitUnquote(raw)
+		redacted := raw
+		var masked string
+		switch {
+		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
+			masked = redactedValue
+		case state.pendingScript:
+			masked = state.redactScriptArg(word)
+		case state.pendingUser != "":
+			masked = state.redactUserValue(word)
+		case state.pendingCookie:
+			masked = state.redactCookie(word)
+		case state.pendingProxy:
+			masked = redactProxy(state.redactToolArg(word))
+		default:
+			if split, ok := state.redactEnvSplitArg(word); ok {
+				masked = split
+			} else {
+				masked = state.redactToolArg(word)
+			}
+		}
+		if masked != word {
+			redacted = masked
+			if masked != redactedValue && isQuoted(raw) {
+				redacted = raw[:1] + masked + raw[:1]
+			}
+		}
+		state.next(original)
+		b.WriteString(payload[last:span[0]])
+		b.WriteString(redacted)
+		last = span[1]
+	}
+	b.WriteString(payload[last:])
+	return b.String()
+}
+
+// redactEnvSplitArg redacts word when it carries an env -S / --split-string
+// payload (either as the separate next word or attached to -S / --split-string=).
+func (s *argState) redactEnvSplitArg(word string) (string, bool) {
+	if s.envSplitNext {
+		return redactEnvSplitPayload(word, s.depth+1, s.declared || s.uncertain), true
+	}
+	if s.activeWrapper == "env" && !s.wrapperValue && !s.wrapperOptsEnd {
+		if attached, nextWord, ok := envSplitArg(word); ok && !nextWord {
+			prefix := word[:len(word)-len(attached)]
+			return prefix + redactEnvSplitPayload(attached, s.depth+1, s.declared || s.uncertain), true
+		}
+	}
+	return "", false
+}
+
+// envSplitArg reports whether word is env's -S / --split-string option,
+// returning any attached payload or nextWord=true when the payload is in the
+// next argv element.
+func envSplitArg(word string) (attached string, nextWord bool, ok bool) {
+	switch {
+	case word == "-S" || word == "--split-string":
+		return "", true, true
+	case strings.HasPrefix(word, "--split-string="):
+		return word[len("--split-string="):], false, true
+	case len(word) >= 2 && word[0] == '-' && word[1] != '-':
+		for i := 1; i < len(word); i++ {
+			c := word[i]
+			if c == 'S' {
+				if i == len(word)-1 {
+					return "", true, true
+				}
+				return word[i+1:], false, true
+			}
+			if strings.IndexByte(knownWrapperValueOpts["env"].shortValueOpts, c) >= 0 {
+				return "", false, false
+			}
+		}
+	}
+	return "", false, false
+}
+
+func (s *argState) advanceCommand(word, name string, assignment bool) {
+	if s.wrapperValue {
+		s.wrapperValue = false
+		return
+	}
+	fromWrapper := false
+	if s.activeWrapper != "" {
+		spec := knownWrapperValueOpts[s.activeWrapper]
+		if !s.wrapperOptsEnd {
+			if word == "--" {
+				s.wrapperOptsEnd = true
+				return
+			}
+			if strings.HasPrefix(word, "-") {
+				if wrapperTakesNextValue(spec, word) {
+					s.wrapperValue = true
+				}
+				return
+			}
+		}
+		if assignment && spec.acceptsAssignments {
+			s.wrapperOptsEnd = true
+			return
+		}
+		if s.wrapperPosArgs > 0 {
+			s.wrapperPosArgs--
+			s.wrapperOptsEnd = true
+			return
+		}
+		fromWrapper = true
+		s.activeWrapper = ""
+		s.wrapperOptsEnd = false
+	}
+
+	if assignment {
+		return
+	}
+	if !s.started {
+		s.named = !strings.HasPrefix(word, "-")
+	}
+	if strings.HasPrefix(word, "-") {
+		return
+	}
+
+	cmdName := name
+	if !s.started {
+		cmdName = strings.TrimLeft(name, "({")
+	}
+	switch {
+	case cmdName == "git":
+		s.git = true
+	case !s.git && (!s.started || fromWrapper):
+		if spec, ok := knownWrapperValueOpts[cmdName]; ok {
+			s.activeWrapper = cmdName
+			s.wrapperPosArgs = spec.positionalArgs
+		}
+	}
+}
+
 func (s *argState) next(word string) {
+	s.nextWithSplit(word, s.depth)
+}
+
+func (s *argState) nextWithSplit(word string, splitDepth int) {
+	if s.envSplitNext {
+		s.envSplitNext = false
+		if splitDepth < maxRedactionDepth {
+			for _, span := range envSplitWords(word) {
+				s.nextWithSplit(envSplitUnquote(word[span[0]:span[1]]), splitDepth+1)
+			}
+			return
+		}
+	}
+	if splitDepth < maxRedactionDepth && s.activeWrapper == "env" && !s.wrapperValue && !s.wrapperOptsEnd {
+		if attached, nextWord, ok := envSplitArg(word); ok {
+			if nextWord {
+				s.envSplitNext = true
+				return
+			}
+			for _, span := range envSplitWords(attached) {
+				s.nextWithSplit(envSplitUnquote(attached[span[0]:span[1]]), splitDepth+1)
+			}
+			return
+		}
+	}
+
+	s.uncertain = s.uncertain || strings.ContainsAny(word, "$`(){}<>*?[")
+	s.declared = s.declared || s.mayDeclare(word)
+	// What follows the -- of kubectl exec is a command of its own, so nothing
+	// named before it, as the container in kubectl exec -c curl, applies there.
+	// Behind a wrapper the command is not known yet, so everything still does.
+	// A git named before it stays too, so a header after -c is masked whole.
+	_, wrapped := wrapperCommands[word[strings.LastIndex(word, "/")+1:]]
+	if s.kubectl == kubectlCommand && !strings.HasPrefix(word, "-") && !wrapped && !s.uncertain && !s.declared {
+		git := s.git
+		s.newCommand()
+		s.git = git
+	} else if s.kubectl != kubectlNone {
+		s.nextKubectl(word)
+	}
 	assignment := isAssignment(word)
 	afterWrapper := s.afterWrapper
 	s.afterWrapper = false
 	// This word is the user of lftp's user command, so the next is its password.
 	userOfLftpLogin := s.lftpUser
 	s.lftpUser = false
+	// This word is the value of a registry client's global option, also
+	// when it holds '=' as in --storage-opt a=b, so it is not an option or
+	// a subcommand itself.
+	registryValue := s.registryValue
+	_, valueOption := registryValueOptions[word]
+	valueOption = valueOption || takesNextValue(word)
+	s.registryValue = valueOption && !registryValue
+	runValue := s.runValue
+	s.runValue = s.registry && !runValue && takesRunValue(word)
+	entrypointValue := s.entrypointValue
+	s.entrypointValue = s.runValue && word == "--entrypoint"
+	// A lone ( or { opens a shell or lftp command group, as in ( git -c ... )
+	// or { git -c ...; }, so the word after it still names the command.
+	shellGroup := !s.started && (word == "(" || word == "{" || (s.lftpScript && word != "" && strings.Trim(word, "(") == ""))
+	if !shellGroup {
+		s.advanceCommand(word, word[strings.LastIndex(word, "/")+1:], assignment)
+	}
 	// The value of an sshpass option, as the password in sshpass -p mysql,
 	// names no client.
+	fileName := s.pendingFile
+	atFlag := s.atFlag
 	if !assignment && !s.sshpassValue {
-		name := word[strings.LastIndex(word, "/")+1:]
+		// A command that opens a group, as (docker login ...), is still named.
+		// The openers go first, so a quoted ( after a path stays in the name.
+		name := trimOpeners(word, s.groupOpeners)
+		name = name[strings.LastIndex(name, "/")+1:]
 		lftpCommandName := false
 		if s.lftpScript && !s.started {
 			// An lftp script groups commands in (), as in (open -u ...),
@@ -334,6 +1212,12 @@ func (s *argState) next(word string) {
 			// then the password: user deploy SECRET.
 			s.lftpUser = lftpCommandName
 		default:
+			s.curl = s.curl || name == "curl"
+			first := !s.started || afterWrapper
+			s.curlFirst = s.curlFirst || name == "curl" && first
+			if name == "kubectl" && first {
+				s.kubectl = kubectlSubcommand
+			}
 			s.lftp = s.lftp || name == "lftp"
 			if client, ok := userPasswordClients[name]; ok {
 				s.addUserFlags(client)
@@ -352,9 +1236,40 @@ func (s *argState) next(word string) {
 				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
 			}
 		}
+		s.otherClient = s.otherClient || isOtherClient(name)
+		// Another run option value, as in -e podman, does not replace a
+		// client chosen as the entrypoint.
+		otherValue := runValue && s.entrypoint && !entrypointValue
+		switch _, client := registryClients[name]; {
+		case client && !registryValue && !otherValue:
+			s.registry, s.registryOther = true, false
+			// A client chosen as the entrypoint takes the words after the
+			// image, so it stays armed past them.
+			s.valueClient, s.entrypoint = runValue, entrypointValue
+		case !s.registry || s.registryOther || registryValue || strings.HasPrefix(word, "-"):
+		case name == "login" && runValue && s.valueClient:
+		case name == "login":
+			if s.passwordFlags == nil {
+				s.passwordFlags = map[string]bool{}
+			}
+			s.passwordFlags["-p"] = true
+		case name == "registry" || name == "auth":
+			// The group of helm registry login and crane auth login.
+		default:
+			s.registryOther = !s.entrypoint
+		}
+		if (name == "keytool" || name == "jarsigner") && !s.noCommand && (!s.started || afterWrapper) {
+			s.keytool = true
+		}
 		// Only a wrapper at the command position runs the next word.
 		_, wrapper := wrapperCommands[name]
 		s.afterWrapper = wrapper && (!s.started || afterWrapper)
+	}
+	// --entrypoint=docker is an assignment, so it is read apart from names.
+	if value, ok := strings.CutPrefix(word, "--entrypoint="); ok && s.registry {
+		if _, client := registryClients[value[strings.LastIndex(value, "/")+1:]]; client {
+			s.registryOther, s.valueClient, s.entrypoint = false, true, true
+		}
 	}
 	// A word that is the value of an sshpass option, as the prompt in
 	// sshpass -P -vf, is only that value: it is not read as options too.
@@ -366,13 +1281,12 @@ func (s *argState) next(word string) {
 	}
 	sshpassOpt, sshpassAttached, sshpassValue := sshpassOption(word)
 	s.sshpassValue = s.sshpassOptions && !wasSSHPassValue && sshpassValue && sshpassAttached == ""
-	if !assignment && word[strings.LastIndex(word, "/")+1:] == "sshpass" {
+	base := trimOpeners(word, s.groupOpeners)
+	base = base[strings.LastIndex(base, "/")+1:]
+	if !assignment && base == "sshpass" {
 		s.sshpassOptions = true
 	}
-	// A lone ( opens a group of lftp commands, as in ( open -u ... ), so
-	// the word after it still names the command.
-	lftpGroup := s.lftpScript && !s.started && word != "" && strings.Trim(word, "(") == ""
-	s.started = !lftpGroup && (s.started || strings.HasPrefix(word, "-") || !assignment)
+	s.started = !shellGroup && (s.started || strings.HasPrefix(word, "-") || !assignment)
 	_, clientPassword := s.passwordFlags[word]
 	for _, pf := range s.groupedFlags {
 		if attached, ok := getoptValue(word, pf.options, pf.flag[1]); ok && attached == "" {
@@ -384,6 +1298,14 @@ func (s *argState) next(word string) {
 	// -password is an attached password only when the command itself is mysql.
 	// Behind a wrapper it may be the flag of another program.
 	s.pendingSecret = isSecretFlag(word) && (!s.mysqlFirst || !s.isAttachedPassword(word)) || clientPassword
+	// After --, a word is an argument, not a keytool option.
+	s.keytool = s.keytool && word != "--"
+	s.pendingRef = ""
+	if m := keytoolReferencePattern.FindStringSubmatch(word); m != nil && s.keytool && !s.pendingScript {
+		s.pendingRef = m[2]
+		// A value that is not a plain name is masked as the password.
+		s.pendingSecret = true
+	}
 	// An lftp option group ending in c, e or u, such as -du, takes the next
 	// word as its value.
 	var lftpOpt byte
@@ -396,6 +1318,18 @@ func (s *argState) next(word string) {
 	if lftpOpt == 'u' {
 		s.pendingUser = userPasswordClients["lftp"].sep
 	}
+	s.pendingCookie = s.curl && word == "--cookie"
+	_, proxyFlag := curlProxyFlags[word]
+	s.pendingProxy = s.curl && proxyFlag
+	// A curl option group ending in b, E, u, U or x, such as -su, takes the
+	// next word as its value.
+	if option, attached, ok := curlOption(word); s.curl && ok && attached == "" {
+		s.pendingCookie = option == 'b'
+		s.pendingProxy = option == 'x'
+		if seps := s.userSeps["-"+string(option)]; seps != "" {
+			s.pendingUser = seps
+		}
+	}
 	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired
 	// After --password, true or false is the password. A word starting with
 	// '-' may still be the next flag, as in --password --port 80.
@@ -407,9 +1341,171 @@ func (s *argState) next(word string) {
 	// The value of an sshpass option is not a flag of its own, so it gives the
 	// next word no meaning: in sshpass -P -c -pSECRET, -c is the prompt.
 	if wasSSHPassValue {
-		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword = false, false, false, false, false
+		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
+		s.pendingUser, s.pendingRef = "", ""
+	}
+	// A file name is not read as flags, as -sEreport:v2 in curl -o
+	// -sEreport:v2, so it gives the next word no meaning either.
+	if fileName {
+		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
 		s.pendingUser = ""
 	}
+	// When another client is named too, as in curl -h mysql -E -pSECRET with
+	// curl a function that runs mysql, that client's password still counts.
+	curlOnly := s.curlFirst && !s.uncertain && !s.declared && !s.otherClient
+	s.pendingFile = curlOnly && atFlag && isCurlFileFlag(word)
+	s.pendingCurlUser = curlOnly && atFlag && s.pendingUser != ""
+	// Only a word that is no flag, a group of flags without a value or an
+	// output file name is surely not followed by its own value.
+	s.atFlag = fileName || !strings.HasPrefix(word, "-") || isCurlFlagGroup(word)
+}
+
+// declaringCommands can change what a later curl runs, themselves or through
+// the code they load. That includes the bash options naming a startup file.
+var declaringCommands = map[string]struct{}{
+	"function": {}, "alias": {}, "eval": {}, "source": {}, ".": {},
+	"trap": {}, "enable": {}, "hash": {}, "--rcfile": {}, "--init-file": {},
+}
+
+// commandPrefixes are the shell words that can have a command after them.
+var commandPrefixes = map[string]struct{}{
+	"if": {}, "then": {}, "elif": {}, "else": {}, "while": {}, "until": {},
+	"do": {}, "case": {}, "time": {}, "command": {}, "builtin": {},
+}
+
+// plainCommandPattern matches the first word of a command that is surely its
+// name, or the [ of a test.
+var plainCommandPattern = regexp.MustCompile(`^(?:[A-Za-z0-9_./-]+|\[\[?)$`)
+
+// mayDeclare reports whether word can declare a function or an alias in the
+// script, so that curl may not be curl after it.
+func (s *argState) mayDeclare(word string) bool {
+	if !s.started && !isAssignment(word) {
+		_, prefix := commandPrefixes[word]
+		s.evaluates = prefix || !plainCommandPattern.MatchString(word)
+	}
+	// The file name in curl -o source is no command.
+	if s.pendingFile || s.pendingCurlUser {
+		return false
+	}
+	// The command can follow the ( of a group or the ) of a case pattern.
+	name := word[strings.LastIndexAny(word, "()")+1:]
+	name, _, _ = strings.Cut(name, "=")
+	if _, ok := declaringCommands[name]; ok {
+		return true
+	}
+	// Bash and sh read these files before the script.
+	if isAssignment(word) && (name == "BASH_ENV" || name == "ENV") {
+		return true
+	}
+	// A command such as $INIT can be a declaring one too.
+	if s.evaluates && strings.ContainsAny(word, "$`") {
+		return true
+	}
+	return s.started && strings.Contains(word, "(") || strings.Contains(strings.TrimLeft(word, "("), "(")
+}
+
+// isOtherClient reports whether name is a command besides curl whose passwords
+// or scripts are masked by its own flags.
+func isOtherClient(name string) bool {
+	if name == "git" || name == "sshpass" {
+		return true
+	}
+	_, user := userPasswordClients[name]
+	_, password := clientPasswordFlags[name]
+	_, attached := attachedPasswordTools[name]
+	_, registry := registryClients[name]
+	return user && name != "curl" || password || attached || registry
+}
+
+// kubectlStage is the part of kubectl exec POD -- COMMAND that comes next.
+type kubectlStage int
+
+const (
+	// kubectlNone means the command is not kubectl exec, or that its words
+	// don't show for sure where the command run in the container starts.
+	kubectlNone kubectlStage = iota
+	kubectlSubcommand
+	kubectlPod
+	kubectlSeparator
+	kubectlCommand
+)
+
+// kubectlValueOptions are options of kubectl exec that take the next word as
+// their value, and kubectlFlags are those that take none.
+var (
+	kubectlValueOptions = map[string]struct{}{
+		"-n": {}, "--namespace": {}, "-c": {}, "--container": {},
+		"--context": {}, "--cluster": {}, "--user": {}, "--kubeconfig": {},
+		"-s": {}, "--server": {}, "--token": {}, "--as": {}, "--as-group": {},
+		"--request-timeout": {}, "--pod-running-timeout": {},
+	}
+	kubectlFlags = map[string]struct{}{
+		"-i": {}, "-t": {}, "-it": {}, "-ti": {}, "--stdin": {}, "--tty": {},
+		"-q": {}, "--quiet": {},
+	}
+)
+
+// nextKubectl reads word as the next one of kubectl exec POD --. Any word that
+// does not fit, such as an option it does not know, ends the reading, and then
+// every client named in the command still counts.
+func (s *argState) nextKubectl(word string) {
+	if s.kubectlValue {
+		s.kubectlValue = false
+		return
+	}
+	if s.kubectl != kubectlCommand && strings.HasPrefix(word, "-") && word != "--" {
+		name, _, attached := strings.Cut(word, "=")
+		_, takesValue := kubectlValueOptions[name]
+		if _, flag := kubectlFlags[name]; !flag && !takesValue {
+			s.kubectl = kubectlNone
+			return
+		}
+		s.kubectlValue = takesValue && !attached
+		return
+	}
+	switch {
+	case s.kubectl == kubectlSubcommand && word == "exec":
+		s.kubectl = kubectlPod
+	case s.kubectl == kubectlPod && word != "--":
+		s.kubectl = kubectlSeparator
+	case s.kubectl == kubectlSeparator && word == "--":
+		s.kubectl = kubectlCommand
+	default:
+		s.kubectl = kubectlNone
+	}
+}
+
+// curlLongFlags are common long options of curl that take no value.
+var curlLongFlags = map[string]struct{}{
+	"--compressed": {}, "--create-dirs": {}, "--fail": {},
+	"--fail-with-body": {}, "--globoff": {}, "--head": {}, "--http1.1": {},
+	"--http2": {}, "--include": {}, "--insecure": {}, "--location": {},
+	"--no-progress-meter": {}, "--progress-bar": {}, "--remote-time": {},
+	"--show-error": {}, "--silent": {}, "--verbose": {},
+}
+
+// isCurlFlagGroup reports whether word is a curl option that takes no value,
+// such as --silent, or a group of short ones, such as -s or -sSL.
+func isCurlFlagGroup(word string) bool {
+	if _, ok := curlLongFlags[word]; ok {
+		return true
+	}
+	return len(word) > 1 && word[0] == '-' && strings.Trim(word[1:], curlFlags) == ""
+}
+
+// isCurlFileFlag reports whether the word after word is the name of the file
+// that curl writes its output to, as after -o, -so or --output.
+func isCurlFileFlag(word string) bool {
+	option, attached, ok := curlOption(word)
+	return word == "--output" || ok && attached == "" && option == 'o'
+}
+
+// curlProxyFlags are the long options of curl that name a proxy as
+// [protocol://][user:password@]host[:port]. The short one is -x.
+var curlProxyFlags = map[string]struct{}{
+	"--proxy": {}, "--proxy1.0": {}, "--preproxy": {},
+	"--socks4": {}, "--socks4a": {}, "--socks5": {}, "--socks5-hostname": {},
 }
 
 // lftpCommands are the commands of lftp 4.8, in the order of its command table.
@@ -470,13 +1566,33 @@ const (
 // such as -du or -eCMDS. It returns the option that takes a value and the
 // value attached to it, if any.
 func lftpOption(word string) (option byte, attached string, ok bool) {
+	return groupedOption(word, lftpFlags, lftpOptions)
+}
+
+// curlOptions are the short options of curl that take a value; curlFlags are
+// those that take none.
+const (
+	curlOptions = "AbcCdDeEFhHKmoPQrtTuUwxXyYz"
+	curlFlags   = "012346#:aBfgGiIjJklLMnNOpqRsSvVZ"
+)
+
+// curlOption reads word as a group of curl short options, such as -su or
+// -sbNAME=SECRET, the way lftpOption does for lftp.
+func curlOption(word string) (option byte, attached string, ok bool) {
+	return groupedOption(word, curlFlags, curlOptions)
+}
+
+// groupedOption reads word as a group of short options, left to right, and
+// stops at the first one in options, whose value is the rest of the word. A
+// word with a letter in neither flags nor options is not such a group.
+func groupedOption(word, flags, options string) (option byte, attached string, ok bool) {
 	if len(word) < 2 || word[0] != '-' || word[1] == '-' {
 		return 0, "", false
 	}
 	for i := 1; i < len(word); i++ {
 		switch c := word[i]; {
-		case strings.IndexByte(lftpFlags, c) >= 0:
-		case strings.IndexByte(lftpOptions, c) >= 0:
+		case strings.IndexByte(flags, c) >= 0:
+		case strings.IndexByte(options, c) >= 0:
 			return c, word[i+1:], true
 		default:
 			return 0, "", false
@@ -489,7 +1605,7 @@ func lftpOption(word string) (option byte, attached string, ok bool) {
 // its end has no value, so it must not mask the first word of the next one.
 // The next command of an lftp script is still an lftp command.
 func (s *argState) newCommand() {
-	*s = argState{lftpScript: s.lftpScript}
+	*s = argState{lftpScript: s.lftpScript, groupDepth: s.groupDepth, declared: s.declared, depth: s.depth}
 }
 
 // isAttachedPassword reports whether word is a password attached to its flag,
@@ -498,29 +1614,53 @@ func (s *argState) isAttachedPassword(word string) bool {
 	return s.mysql && len(word) > 2 && strings.HasPrefix(word, "-p")
 }
 
+// gitConfigKeyPattern matches a git config key, section.key or
+// section.subsection.key, as in http.https://host/a b/.extraheader. The
+// section and key are letters, digits and '-'; the subsection, often a URL,
+// may hold spaces and ';' as git's own subsections may.
+var gitConfigKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]*\.([^\n]*\.)?[A-Za-z][A-Za-z0-9-]*$`)
+
 // redactScriptArg redacts the word after a -c flag. For lftp -c and -e that is
 // a list of lftp commands. Otherwise it is a script for sh -c, but a client's
 // own -c, as in ldapsearch -c or mysql -c, takes no script, so a client
 // password flag such as -wSECRET after it is masked first.
 func (s *argState) redactScriptArg(word string) string {
+	if !redactionWithinLimits(word, s.depth+1) {
+		return redactedValue
+	}
 	if s.pendingLftpScript {
-		return redactShellState(word, argState{lftpScript: true})
+		return redactShellStateAt(word, argState{lftpScript: true, depth: s.depth + 1}, s.depth+1)
 	}
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
 	}
-	return redactShell(word)
+	// git -c takes section.key=value, not a script, and a header in the value
+	// is one value even with spaces: http.extraheader=Authorization: Bearer
+	// SECRET. That holds after git, and with no command named, as when the
+	// image's entrypoint is git; after any other command, such as sh, the
+	// word is a script. URL passwords are masked first, so an '=' inside one
+	// is not read as the end of a key. The key is still masked as a script,
+	// so a script that only looks like a key, as x. --token SECRET a.b, keeps
+	// its secrets masked; a real key has nothing to mask.
+	if name, value, ok := strings.Cut(redactURLPasswords(word), "="); ok && (s.git || !s.named) && gitConfigKeyPattern.MatchString(name) {
+		if m := headerPattern.FindStringSubmatch(value); m != nil && isSecretHeader(m[1]) {
+			return redactShellAt(name, s.depth+1) + "=" + redactWordAt(value, s.depth+1)
+		}
+	}
+	// A child shell can inherit the functions of the script around it.
+	return redactShellStateAt(word, argState{declared: s.declared || s.uncertain}, s.depth+1)
 }
 
-// redactToolArg masks the password flags of a few common clients, mysql or
-// sshpass -pSECRET, ldapsearch -wSECRET, sqlcmd -PSECRET and the password in
-// a user flag such as curl -uuser:SECRET, --user=user:SECRET or smbclient
-// -Uuser%SECRET, and otherwise redacts word like any other argument.
+// redactToolArg masks the password and cookie flags of a few common clients,
+// mysql or sshpass -pSECRET, ldapsearch -wSECRET, sqlcmd -PSECRET, curl -b or
+// --cookie=name=SECRET, and the password in a user flag such as curl
+// -uuser:SECRET, --user=user:SECRET or smbclient -Uuser%SECRET, and otherwise
+// redacts word like any other argument.
 func (s *argState) redactToolArg(word string) string {
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
 	}
-	return redactArg(word)
+	return redactArgAt(word, s.depth)
 }
 
 func (s *argState) redactClientFlag(word string) (string, bool) {
@@ -544,40 +1684,124 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 	}
 	if s.lftp {
 		if value, ok := strings.CutPrefix(word, "--execute="); ok {
-			return "--execute=" + redactShellState(value, argState{lftpScript: true}), true
+			return "--execute=" + redactShellStateAt(value, argState{lftpScript: true, depth: s.depth + 1}, s.depth+1), true
 		}
 		if option, value, ok := lftpOption(word); ok && value != "" {
 			prefix := word[:len(word)-len(value)]
 			switch option {
 			case 'u':
-				return prefix + redactUserPassword(value, userPasswordClients["lftp"].sep), true
+				return prefix + redactUserPasswordAt(value, userPasswordClients["lftp"].sep, s.depth), true
 			case 'c', 'e':
-				return prefix + redactShellState(value, argState{lftpScript: true}), true
+				return prefix + redactShellStateAt(value, argState{lftpScript: true, depth: s.depth + 1}, s.depth+1), true
+			}
+		}
+	}
+	if s.curl {
+		if option, value, ok := curlOption(word); ok && value != "" {
+			prefix := word[:len(word)-len(value)]
+			switch option {
+			case 'b':
+				return prefix + redactCookieValueAt(value, s.depth), true
+			case 'H':
+				return prefix + redactArgAt(value, s.depth), true
+			case 'x':
+				return prefix + redactProxy(redactArgAt(value, s.depth)), true
+			}
+			if seps := s.userSeps["-"+string(option)]; seps != "" {
+				return prefix + redactUserPasswordAt(value, seps, s.depth), true
 			}
 		}
 	}
 	for flag, seps := range s.userSeps {
 		if strings.HasPrefix(flag, "--") {
 			if value, ok := strings.CutPrefix(word, flag+"="); ok {
-				return flag + "=" + redactUserPassword(value, seps), true
+				return flag + "=" + redactUserPasswordAt(value, seps, s.depth), true
 			}
 		} else if len(word) > len(flag) && strings.HasPrefix(word, flag) {
-			return flag + redactUserPassword(word[len(flag):], seps), true
+			return flag + redactUserPasswordAt(word[len(flag):], seps, s.depth), true
+		}
+	}
+	if s.curl {
+		if value, ok := strings.CutPrefix(word, "--cookie="); ok {
+			return "--cookie=" + redactCookieValueAt(value, s.depth), true
+		}
+		if flag, value, ok := strings.Cut(word, "="); ok {
+			if _, proxy := curlProxyFlags[flag]; proxy {
+				return flag + "=" + redactProxy(redactArgAt(value, s.depth)), true
+			}
 		}
 	}
 	return "", false
+}
+
+// redactCookie masks a curl -b or --cookie value when it sets a cookie
+// (name=value). Client-specific flags such as sqlcmd -PSECRET are checked
+// first when another client was also seen, then passed through
+// redactCookieValue so nonempty cookie assignments are masked in full while
+// values without '=' keep the client-masked text or fall back to redactArg.
+func (s *argState) redactCookie(value string) string {
+	if masked, ok := s.redactClientFlag(value); ok && masked != value {
+		return redactCookieValueAt(masked, s.depth)
+	}
+	return redactCookieValueAt(value, s.depth)
+}
+
+func redactCookieValueAt(value string, depth int) string {
+	if _, cookieVal, ok := strings.Cut(value, "="); ok && cookieVal != "" {
+		return redactedValue
+	}
+	return redactArgAt(value, depth)
+}
+
+// redactProxy masks the password of a proxy given without a scheme, as in
+// user:password@host, which has no "://" for redactURLPasswords to find.
+func redactProxy(value string) string {
+	at := strings.LastIndexByte(value, '@')
+	if at < 0 || strings.Contains(value, "://") {
+		return value
+	}
+	user, password, ok := strings.Cut(value[:at], ":")
+	if !ok || password == "" {
+		return value
+	}
+	return user + ":" + redactedValue + value[at:]
+}
+
+// redactUserValue masks the word after a user flag. That flag can be another
+// program's, as mysql -E in a command that also names curl, so a client
+// password flag such as -pSECRET after it is still masked as one.
+func (s *argState) redactUserValue(value string) string {
+	if !redactionWithinLimits(value, s.depth) {
+		return redactedValue
+	}
+	// curl's user is the user even if it looks like another flag, as in
+	// curl -u -busername=team.
+	if strings.HasPrefix(value, "-") && !s.pendingCurlUser {
+		if masked, ok := s.redactClientFlag(value); ok {
+			value = masked
+		}
+	}
+	return redactUserPasswordAt(value, s.pendingUser, s.depth)
 }
 
 // redactUserPassword masks the password of a user and password pair, such as
 // user:password, that the first of seps splits. The value of another
 // program's -u can hold other secrets, such as TOKEN=SECRET, so the rest is
 // redacted like any other argument.
-func redactUserPassword(value, seps string) string {
+func redactUserPasswordAt(value, seps string, depth int) string {
+	if !redactionWithinLimits(value, depth) {
+		return redactedValue
+	}
 	i := strings.IndexAny(value, seps)
 	if i < 0 || i == len(value)-1 {
-		return redactArg(value)
+		return redactArgAt(value, depth)
 	}
-	return redactArg(value[:i]) + value[i:i+1] + redactedValue
+	masked := redactArgAt(value[:i], depth) + value[i:i+1] + redactedValue
+	// The ) of a process substitution, as in <(printf user:password), stays.
+	if isProcessSubstitutionStart(value, 0) && i > 1 && scanCommandSubstitution(value, 0) == len(value)-1 {
+		masked += ")"
+	}
+	return masked
 }
 
 // isQuoted reports whether a raw shell word starts with a quote, which makes
@@ -590,14 +1814,25 @@ func isQuoted(raw string) bool {
 // NAME=value assignment is a single value even when it contains spaces;
 // any other element with whitespace is treated as a shell script.
 func redactArg(arg string) string {
+	return redactArgAt(arg, 0)
+}
+
+func redactArgAt(arg string, depth int) string {
+	if !redactionWithinLimits(arg, depth) {
+		return redactedValue
+	}
 	arg = redactURLPasswords(arg)
+	// A JSON arg, as in {"api_key": "x"}, is data, not a script, even with spaces.
+	if trimmed := strings.TrimLeft(arg, " \t\n"); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		arg = redactJSONSecrets(arg)
+	}
 	if strings.HasPrefix(arg, "-") || headerPattern.MatchString(arg) || isAssignment(arg) || !strings.ContainsAny(arg, shellSeparators) {
-		return redactWord(arg)
+		return redactWordAt(redactJSONSecrets(arg), depth)
 	}
 	if spans := shellWords(arg); len(spans) == 1 && spans[0][0] == 0 && spans[0][1] == len(arg) && shellUnquote(arg) == arg {
-		return redactWord(arg)
+		return redactWordAt(arg, depth)
 	}
-	return redactShell(arg)
+	return redactShellAt(arg, depth+1)
 }
 
 func isAssignment(arg string) bool {
@@ -608,33 +1843,92 @@ func isAssignment(arg string) bool {
 // redactShell masks secrets in a shell script, word by word, so that quoted
 // values with spaces or escaped quotes are masked whole. The script passed to
 // a -c flag, as in sh -c 'TOKEN=x && ./run', is redacted as a script itself.
-func redactShell(script string) string {
-	return redactShellState(script, argState{})
+//
+// A script inside another, as in $(...), runs with what the outer one declared.
+func redactShellAt(script string, depth int) string {
+	return redactShellStateAt(script, argState{declared: depth > 0}, depth)
 }
 
-// redactShellState is redactShell starting from state.
-func redactShellState(script string, state argState) string {
+func redactShellStateAt(script string, state argState, depth int) string {
+	if !redactionWithinLimits(script, depth) {
+		return redactedValue
+	}
+	state.depth = depth
+	if !state.lftpScript {
+		script = mapLftpInput(script, func(input string) []lftpEdit {
+			return lftpScriptEdits(input, depth)
+		})
+	}
 	script = redactURLPasswords(script)
-	var b strings.Builder
+	return applyLftpEdits(script, redactShellWords(script, state))
+}
+
+// redactShellWords records changes against the original token positions.
+func redactShellWords(script string, state argState) []lftpEdit {
+	var edits []lftpEdit
 	last := 0
-	for _, span := range shellWords(script) {
+	jsonKey := 0
+	// In a heredoc body a ) is text, so none is split off there.
+	bodies := heredocBodies(script)
+	for _, span := range shellWordsIn(script, state.lftpScript) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
+			// The & of >& and the | of >| belong to a redirection, so the word
+			// after them is a file and not a command.
+			state.uncertain = last > 0 && strings.IndexByte("<>", script[last-1]) >= 0
 		}
-		raw := script[span[0]:span[1]]
+		source := script[span[0]:span[1]]
+		// The ( and ) of a group are shell syntax, not part of the word, so
+		// they are read from the source word, where quotes still show.
+		opens, end := groupParens(source)
+		state.groupDepth += opens
+		// The ) closing a group, and a redirection after it, stay as written,
+		// whatever the rest of the word becomes.
+		closing := ""
+		if state.groupDepth > 0 && !inSpans(bodies, span[0]) && groupEndPattern.MatchString(source[end:]) {
+			state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
+			source, closing = source[:end], source[end:]
+		}
+		// A ) on its own, as in (docker login -p ), is no flag's value.
+		if source == "" {
+			state.newCommand()
+			jsonKey = jsonKeyState(closing, jsonKey)
+			last = span[1]
+			continue
+		}
+		// JSON in one word, as in '{"token":"x y"}', is masked as written,
+		// before unquoting drops the quotes that mark it. The client tracking
+		// below still sees the word as written.
+		original := shellUnquote(source)
+		raw := redactJSONSecrets(source)
 		word := shellUnquote(raw)
+		state.groupOpeners = opens
 		redacted := raw
 		var masked string
 		switch {
-		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
+		case isReferenceValue(state.pendingRef, word):
+			// A file name may look like NAME=value, so only URL passwords go.
+			masked = redactURLPasswords(word)
+		// A value such as --abc is told from a flag with the ) after it.
+		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
+		case state.pendingFile:
+			masked = redactArgAt(word, state.depth)
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
 		case state.pendingUser != "":
-			masked = redactUserPassword(word, state.pendingUser)
+			masked = state.redactUserValue(word)
+		case state.pendingCookie:
+			masked = state.redactCookie(word)
+		case state.pendingProxy:
+			masked = redactProxy(state.redactToolArg(word))
 		default:
-			masked = state.redactToolArg(word)
+			if split, ok := state.redactEnvSplitArg(word); ok {
+				masked = split
+			} else {
+				masked = state.redactToolArg(word)
+			}
 		}
 		if masked != word {
 			redacted = masked
@@ -642,13 +1936,286 @@ func redactShellState(script string, state argState) string {
 				redacted = raw[:1] + masked + raw[:1]
 			}
 		}
-		state.next(word)
-		b.WriteString(script[last:span[0]])
-		b.WriteString(redacted)
+		// A JSON key and its string value can be separate words, as in a
+		// heredoc body {"password": "x"} or {"password" :"x"}. Only the
+		// output changes, so the client tracking never depends on where a
+		// heredoc starts or ends.
+		written := script[span[0]:span[1]]
+		value := -1
+		switch {
+		case jsonKey == 2:
+			value = 0
+		case jsonKey == 1 && strings.HasPrefix(written, ":"):
+			value = 1
+		}
+		// The value is masked in redacted, so masking done above, as a later
+		// pair in the same word, is kept.
+		if value >= 0 && len(redacted) > value && strings.HasPrefix(redacted[value:], `"`) {
+			if end := jsonStringEnd(redacted, value); end > value+1 {
+				redacted = redacted[:value+1] + redactedValue + redacted[end:]
+			}
+		}
+		jsonKey = jsonKeyState(written, jsonKey)
+		state.next(original)
+		// A masked word was a secret, not a keytool option.
+		if masked != word {
+			state.pendingRef = ""
+		}
+		// Leave the group terminator and any redirection outside the edit.
+		if source != redacted {
+			edits = append(edits, lftpEdit{span[0], span[1] - len(closing), redacted})
+		}
 		last = span[1]
+		// The group's command has ended, so nothing is pending after it.
+		if closing != "" {
+			state.newCommand()
+		}
 	}
-	b.WriteString(script[last:])
-	return b.String()
+	return edits
+}
+
+// groupEndPattern matches what may follow the last word of a group: its
+// closing ) and plain redirections, as in )>/dev/null or )2> of )2>&1. A
+// here-string is not one, as its text can be a secret.
+var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
+
+// heredocBodies returns the byte span of each heredoc body in script. A <<
+// that is quoted, escaped, commented out, in a substitution or in ((
+// arithmetic )) starts none, and neither does the <<< of a here-string.
+func heredocBodies(script string) [][2]int {
+	var bodies [][2]int
+	var pending []heredoc
+	var quote byte
+	wordStart := true
+	for i := 0; i < len(script); i++ {
+		c := script[i]
+		atStart := wordStart
+		wordStart = false
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case isShellContinuation(script, i):
+			i++
+			wordStart = atStart
+		case c == '\\':
+			i++
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			} else if end, ok := scanSubstitution(script, i); ok {
+				i = end
+			}
+		case isProcessSubstitutionStart(script, i):
+			i = scanCommandSubstitution(script, i)
+		case isSubstitutionStart(script, i):
+			i, _ = scanSubstitution(script, i)
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '#' && atStart:
+			for i+1 < len(script) && script[i+1] != '\n' {
+				i++
+			}
+		case atStart && strings.HasPrefix(script[i:], "(("):
+			if end, ok := arithmeticEnd(script, i); ok {
+				i = end
+			} else {
+				wordStart = true
+			}
+		case strings.HasPrefix(script[i:], "<<<"):
+			i += 2
+			wordStart = true
+		case c == '<':
+			if doc, end, ok := heredocStart(script, i); ok {
+				pending = append(pending, doc)
+				i = end - 1
+			} else {
+				wordStart = true
+			}
+		case c == '\n':
+			// The bodies follow the line, in the order they were opened.
+			for _, doc := range pending {
+				end := doc.bodyEnd(script, i+1)
+				bodies = append(bodies, [2]int{i + 1, end})
+				i = end - 1
+			}
+			pending = nil
+			wordStart = true
+		default:
+			wordStart = strings.IndexByte(" \t;&|()>", c) >= 0
+		}
+	}
+	return bodies
+}
+
+type heredoc struct {
+	delimiter string
+	// stripTabs is set by <<-, which allows tabs before the delimiter line.
+	stripTabs bool
+}
+
+// heredocStart reads a << and its delimiter at i, and returns the index after
+// the delimiter.
+func heredocStart(s string, i int) (heredoc, int, bool) {
+	var doc heredoc
+	i++
+	for i < len(s) && isShellContinuation(s, i) {
+		i += 2
+	}
+	if i >= len(s) || s[i] != '<' {
+		return doc, 0, false
+	}
+	i++
+	if i < len(s) && s[i] == '-' {
+		doc.stripTabs = true
+		i++
+	}
+	for i < len(s) {
+		if isShellContinuation(s, i) {
+			i += 2
+		} else if s[i] == ' ' || s[i] == '\t' {
+			i++
+		} else {
+			break
+		}
+	}
+	start := i
+	var quote byte
+	for ; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+		} else if c == '"' || c == '\'' {
+			quote = c
+		} else if c == '\\' {
+			i++
+		} else if strings.IndexByte(shellSeparators+"()<>", c) >= 0 {
+			break
+		}
+	}
+	i = min(i, len(s))
+	doc.delimiter = shellUnquote(s[start:i])
+	return doc, i, i > start
+}
+
+// bodyEnd returns where the body starting at i ends: the start of the
+// delimiter line, or the end of s.
+func (h heredoc) bodyEnd(s string, i int) int {
+	for i < len(s) {
+		line, _, _ := strings.Cut(s[i:], "\n")
+		if h.stripTabs {
+			line = strings.TrimLeft(line, "\t")
+		}
+		if line == h.delimiter {
+			return i
+		}
+		next := strings.IndexByte(s[i:], '\n')
+		if next < 0 {
+			break
+		}
+		i += next + 1
+	}
+	return len(s)
+}
+
+// arithmeticEnd returns the index of the last ) of the (( )) starting at i. It
+// reports false for two groups, as in ((a) ).
+func arithmeticEnd(s string, i int) (int, bool) {
+	depth := 0
+	for j := i; j < len(s); j++ {
+		switch s[j] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 1 {
+				if j+1 < len(s) && s[j+1] == ')' {
+					return j + 1, true
+				}
+				return 0, false
+			}
+		case '\n', '"', '\'':
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func inSpans(spans [][2]int, i int) bool {
+	for _, span := range spans {
+		if i >= span[0] && i < span[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// groupParens reads a raw shell word for the parentheses of groups. opens
+// counts the ( opening a group at its start, and end is the index of the
+// first ) that closes a group opened before it, or len(raw). A quoted or
+// escaped one is text, and so is one in a substitution, as in $(date).
+func groupParens(raw string) (opens, end int) {
+	leading := 0
+	for leading < len(raw) {
+		if isShellContinuation(raw, leading) {
+			leading += 2
+		} else if raw[leading] == '(' {
+			leading++
+		} else {
+			break
+		}
+	}
+	var open []int
+	var quote byte
+	end = len(raw)
+scan:
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		case quote == 0 && isProcessSubstitutionStart(raw, i):
+			i = scanCommandSubstitution(raw, i)
+		case isSubstitutionStart(raw, i):
+			i, _ = scanSubstitution(raw, i)
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '(':
+			open = append(open, i)
+		case c == ')':
+			if len(open) == 0 {
+				end = i
+				break scan
+			}
+			open = open[:len(open)-1]
+		}
+	}
+	for _, i := range open {
+		if i < leading {
+			opens++
+		}
+	}
+	return opens, end
+}
+
+// trimOpeners drops at most n group openers from the start of a word, so a
+// quoted ( after them stays part of the name.
+func trimOpeners(name string, n int) string {
+	for ; n > 0 && strings.HasPrefix(name, "("); n-- {
+		name = name[1:]
+	}
+	return name
 }
 
 // shellSeparators end an unquoted shell word: whitespace and the ;, & and |
@@ -678,6 +2245,12 @@ func shellCommandBoundary(gap string) bool {
 // of each word. Quotes, backslash escapes, and command substitutions are kept
 // inside the word.
 func shellWords(script string) [][2]int {
+	return shellWordsIn(script, false)
+}
+
+// shellWordsIn is shellWords for a shell script or, with lftp set, for lftp
+// commands, which have no process substitutions.
+func shellWordsIn(script string, lftp bool) [][2]int {
 	var spans [][2]int
 	start := -1
 	var quote byte
@@ -702,6 +2275,12 @@ func shellWords(script string) [][2]int {
 			} else if end, ok := scanSubstitution(script, i); ok {
 				i = end
 			}
+		case !lftp && isProcessSubstitutionStart(script, i):
+			// Kept inside the word like $(cmd).
+			if start < 0 {
+				start = i
+			}
+			i = scanCommandSubstitution(script, i)
 		case isSubstitutionStart(script, i):
 			if start < 0 {
 				start = i
@@ -731,6 +2310,12 @@ func isSubstitutionStart(s string, i int) bool {
 	return s[i] == '`' || (s[i] == '$' && i+1 < len(s) && s[i+1] == '(')
 }
 
+// isProcessSubstitutionStart reports whether s[i] starts a <( or >(. The shell
+// reads neither in double quotes, so callers check that i is not quoted.
+func isProcessSubstitutionStart(s string, i int) bool {
+	return (s[i] == '<' || s[i] == '>') && i+1 < len(s) && s[i+1] == '('
+}
+
 func scanSubstitution(s string, i int) (int, bool) {
 	if s[i] == '$' && i+1 < len(s) && s[i+1] == '(' {
 		return scanCommandSubstitution(s, i), true
@@ -741,9 +2326,10 @@ func scanSubstitution(s string, i int) (int, bool) {
 	return i, false
 }
 
-// scanCommandSubstitution starts at the '$' of "$(" and returns the index of
-// the matching ')' (or len(s) if unclosed). Quotes and nested substitutions
-// inside "$(...)" have their own quoting scope, matching POSIX sh rules.
+// scanCommandSubstitution starts at the first byte of "$(", "<(" or ">(" and
+// returns the index of the matching ')' (or len(s) if unclosed). Quotes and
+// nested substitutions inside it have their own quoting scope, matching POSIX
+// sh rules.
 func scanCommandSubstitution(s string, i int) int {
 	depth := 1
 	var quote byte
@@ -764,6 +2350,8 @@ func scanCommandSubstitution(s string, i int) int {
 			}
 		case c == '\'' || c == '"':
 			quote = c
+		case isProcessSubstitutionStart(s, i):
+			i = scanCommandSubstitution(s, i)
 		case isSubstitutionStart(s, i):
 			i, _ = scanSubstitution(s, i)
 		case c == '(':
@@ -793,11 +2381,15 @@ func scanBacktickSubstitution(s string, i int) int {
 	return len(s)
 }
 
-// redactSubstitutions masks secrets inside any $(...) or `...` command
+// redactSubstitutions masks secrets inside any $(...), `...`, <(...) or >(...)
 // substitutions embedded in a single word.
-func redactSubstitutions(word string) string {
-	if !strings.Contains(word, "$(") && !strings.ContainsRune(word, '`') {
+func redactSubstitutionsAt(word string, depth int) string {
+	if !strings.Contains(word, "$(") && !strings.ContainsRune(word, '`') &&
+		!strings.Contains(word, "<(") && !strings.Contains(word, ">(") {
 		return word
+	}
+	if !redactionWithinLimits(word, depth) {
+		return redactedValue
 	}
 	var b strings.Builder
 	var quote byte
@@ -812,17 +2404,25 @@ func redactSubstitutions(word string) string {
 		case c == '\\' && i+1 < len(word):
 			b.WriteString(word[i : i+2])
 			i++
+		case quote == 0 && isProcessSubstitutionStart(word, i):
+			end := scanCommandSubstitution(word, i)
+			b.WriteString(word[i : i+2])
+			b.WriteString(redactShellAt(word[i+2:end], depth+1))
+			if end < len(word) {
+				b.WriteByte(')')
+			}
+			i = end
 		case isSubstitutionStart(word, i):
 			end, _ := scanSubstitution(word, i)
 			if word[i] == '$' {
 				b.WriteString("$(")
-				b.WriteString(redactShell(word[i+2 : end]))
+				b.WriteString(redactShellAt(word[i+2:end], depth+1))
 				if end < len(word) {
 					b.WriteByte(')')
 				}
 			} else {
 				b.WriteByte('`')
-				b.WriteString(redactShell(word[i+1 : end]))
+				b.WriteString(redactShellAt(word[i+1:end], depth+1))
 				if end < len(word) {
 					b.WriteByte('`')
 				}
@@ -862,8 +2462,13 @@ func shellUnquote(word string) string {
 		case c == '\\' && i+1 < len(word):
 			i++
 			c = word[i]
-		case isSubstitutionStart(word, i):
-			end, _ := scanSubstitution(word, i)
+		case isSubstitutionStart(word, i), quote == 0 && isProcessSubstitutionStart(word, i):
+			var end int
+			if word[i] == '`' {
+				end = scanBacktickSubstitution(word, i)
+			} else {
+				end = scanCommandSubstitution(word, i)
+			}
 			if end < len(word) {
 				b.WriteString(word[i : end+1])
 			} else {
@@ -890,19 +2495,49 @@ func shellUnquote(word string) string {
 // end of command still applies to the value that starts args.
 func redactCommandLine(parts ...[]string) {
 	var state argState
+	totalBytes := 0
+	overBudget := false
+	state.noCommand = len(parts) > 1 && len(parts[0]) == 0
 	for _, argv := range parts {
 		for i, arg := range argv {
+			if overBudget || len(arg) > maxRedactionCommandBytes-totalBytes {
+				overBudget = true
+				argv[i] = redactedValue
+				continue
+			}
+			totalBytes += len(arg)
+			if !redactionWithinLimits(arg, state.depth) {
+				argv[i] = redactedValue
+				state.next(arg)
+				continue
+			}
 			switch {
+			case isReferenceValue(state.pendingRef, arg):
+				argv[i] = redactURLPasswords(arg)
 			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg) || state.pendingPassword && isBool(arg)):
 				argv[i] = redactedValue
+			case state.pendingFile:
+				argv[i] = redactArgAt(arg, state.depth)
 			case state.pendingScript:
 				argv[i] = state.redactScriptArg(arg)
 			case state.pendingUser != "":
-				argv[i] = redactUserPassword(arg, state.pendingUser)
+				argv[i] = state.redactUserValue(arg)
+			case state.pendingCookie:
+				argv[i] = state.redactCookie(arg)
+			case state.pendingProxy:
+				argv[i] = redactProxy(state.redactToolArg(arg))
 			default:
-				argv[i] = state.redactToolArg(arg)
+				if split, ok := state.redactEnvSplitArg(arg); ok {
+					argv[i] = split
+				} else {
+					argv[i] = state.redactToolArg(arg)
+				}
 			}
 			state.next(arg)
+			// A masked word was a secret, not a keytool option.
+			if argv[i] != arg {
+				state.pendingRef = ""
+			}
 		}
 	}
 }
@@ -986,6 +2621,87 @@ func redactAnnotations(workload workloadinterface.IWorkload) {
 			}
 		}
 	}
+}
+
+// RedactTerraformValues masks the fields of the scanned resources whose value
+// comes from a Terraform variable declared sensitive = true, also in the copies
+// that rules attach to a finding. It must run after everything that reads the
+// resources, such as exceptions, scores and the image scan, and before the
+// results are written or anonymized.
+//
+// The names of resources, containers and environment variables are kept: results
+// and the anonymizer refer to them by name.
+func RedactTerraformValues(session *cautils.OPASessionObj) {
+	if session == nil || len(session.TerraformSourceLocations) == 0 {
+		return
+	}
+	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+		redactTerraformResource(res, session.TerraformSourceLocations)
+		return true
+	})
+}
+
+func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation) {
+	if res == nil {
+		return
+	}
+	object := res.GetObject()
+	if objectsenvelopes.IsTypeRegoResponseVector(object) {
+		_ = cautils.ForEachRelatedObject(object, func(_ string, related map[string]any) error {
+			redactTerraformResource(objectsenvelopes.NewObject(related), locations)
+			return nil
+		})
+		return
+	}
+	fields := locations[res.GetID()].SensitiveFields()
+	if len(fields) == 0 {
+		return
+	}
+	// The containers are Kubernetes types here, see removePodData.
+	normalized := pathparse.NormalizeForPathExtraction(object)
+	for _, field := range fields {
+		if !isNameField(field) {
+			redactField(normalized, field, slices.Contains(field, "resources"))
+		}
+	}
+	maps.Copy(object, normalized)
+}
+
+// isNameField reports whether field is part of what identifies a resource, or
+// is the name of a container or of an environment variable.
+func isNameField(field []any) bool {
+	switch n := len(field); {
+	case n == 1:
+		return field[0] == "apiVersion" || field[0] == "kind"
+	case n == 2:
+		return field[0] == "metadata" && (field[1] == "name" || field[1] == "namespace")
+	case field[n-1] == "name":
+		return slices.Contains([]any{"containers", "initContainers", "ephemeralContainers", "env"}, field[n-3])
+	}
+	return false
+}
+
+// redactField masks the field at path in value. Only text can hold the mask. A
+// number, a boolean or a resource quantity becomes null, as printers can't
+// decode containers with a value of the wrong type.
+func redactField(value any, path []any, quantity bool) any {
+	if len(path) == 0 {
+		if _, ok := value.(string); ok && !quantity {
+			return redactedValue
+		}
+		return nil
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		if key, ok := path[0].(string); ok && v[key] != nil {
+			v[key] = redactField(v[key], path[1:], quantity)
+		}
+	case []any:
+		if i, ok := path[0].(int); ok && i < len(v) {
+			v[i] = redactField(v[i], path[1:], quantity)
+		}
+	}
+	return value
 }
 
 // redactVolumes masks the inline credentials a pod volume can carry: the

@@ -185,7 +185,7 @@ resource "kubernetes_manifest" "web" {
 }
 
 resource "kubernetes_manifest" "decoded" {
-  manifest = yamldecode("{apiVersion: v1, kind: Pod, metadata: {name: decoded}}")
+  manifest = yamldecode(file("${path.module}/pod.yaml"))
 }
 
 resource "kubernetes_manifest" "custom_image" {
@@ -465,4 +465,52 @@ variable "privileged" {}
 		"kubernetes_pod_v1.unresolved-can",
 		"kubernetes_pod_v1.from-module",
 	}, resources)
+}
+
+// Hash functions don't hide that their argument has no value, and a value that
+// is marked with sensitive is not known to the evaluator at all.
+func TestLoadResourcesFromTerraform_HashOfUnresolvedValueIsReported(t *testing.T) {
+	dir := resolvedTempDir(t)
+	writeTerraformFiles(t, dir, map[string]string{"main.tf": `
+variable "config" {
+  type = string
+}
+
+resource "kubernetes_pod_v1" "plain" {
+  metadata {
+    name        = "plain"
+    annotations = { checksum = sha256("config") }
+  }
+}
+
+resource "kubernetes_pod_v1" "hash" {
+  metadata {
+    name        = "hash"
+    annotations = { checksum = sha256(var.config) }
+  }
+}
+
+resource "kubernetes_pod_v1" "sensitive" {
+  metadata {
+    name        = "sensitive"
+    annotations = { config = sensitive("config") }
+  }
+}
+
+resource "kubernetes_manifest" "fallback" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "Pod"
+    metadata   = { name = "fallback", annotations = { config = try(sha256(var.config), "none") } }
+  }
+}
+`})
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"plain"}, sortedNames(workloadsByName(t, workloads)))
+	require.Len(t, skips, 1)
+	assert.ElementsMatch(t, []string{
+		"kubernetes_pod_v1.hash", "kubernetes_pod_v1.sensitive", "kubernetes_manifest.fallback",
+	}, skips[0].Resources)
 }

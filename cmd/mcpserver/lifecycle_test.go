@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -439,6 +440,11 @@ func TestWorkLifecycle_SharedWorkIsCancelledOnlyByShutdown(t *testing.T) {
 // An execution that outlives every caller is still part of shutdown: it is
 // joined, and shutdown reports it if it does not return.
 func TestWorkLifecycle_JoinsSharedWorkAfterCallersLeave(t *testing.T) {
+	synctest.Test(t, checkJoinsSharedWorkAfterCallersLeave)
+}
+
+func checkJoinsSharedWorkAfterCallersLeave(t *testing.T) {
+	t.Helper()
 	ksServer := &KubescapeMcpserver{}
 	work := &ksServer.work
 	started := make(chan struct{})
@@ -533,6 +539,11 @@ func TestSSEShutdown_Signals(t *testing.T) {
 // cancelled, and the execution is held until released, so the only ready case
 // in the caller's select is cancellation.
 func TestWorkLifecycle_SharedWorkIsTrackedBeforeItStarts(t *testing.T) {
+	synctest.Test(t, checkSharedWorkIsTrackedBeforeItStarts)
+}
+
+func checkSharedWorkIsTrackedBeforeItStarts(t *testing.T) {
+	t.Helper()
 	ksServer := &KubescapeMcpserver{}
 	work := &ksServer.work
 	require.True(t, work.begin())
@@ -622,6 +633,11 @@ func TestWorkLifecycle_GenerationHasOneTrackedExecution(t *testing.T) {
 // execution for the key. Shutdown must wait for it even after its only caller
 // has cancelled, and must not be satisfied by the earlier, finished execution.
 func TestWorkLifecycle_ShutdownWaitsForExecutionStartedAfterEarlierOneFinished(t *testing.T) {
+	synctest.Test(t, checkShutdownWaitsForLaterExecution)
+}
+
+func checkShutdownWaitsForLaterExecution(t *testing.T) {
+	t.Helper()
 	ksServer := &KubescapeMcpserver{}
 	work := &ksServer.work
 

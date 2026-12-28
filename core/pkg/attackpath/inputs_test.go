@@ -171,8 +171,9 @@ func TestCollectInputsGatewayHostnameDefensiveHandling(t *testing.T) {
 				t.Fatalf("expected valid ExposureIndex without warnings, got warnings=%v index=%v", inputs.Warnings, inputs.ExposureIndex)
 			}
 			paths, unclear := inputs.ExposureIndex.ServiceExposure(exposurepkg.ServiceRef{Namespace: "apps", Name: "app"})
-			if unclear {
-				t.Fatal("same-namespace exposure should be determinable")
+			// A rejected hostname yields no path but is not a clear no.
+			if unclear != (tc.wantHost == "") {
+				t.Fatalf("unclear=%v for paths %+v", unclear, paths)
 			}
 			if tc.wantHost == "" {
 				if len(paths) != 0 {

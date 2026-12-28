@@ -68,6 +68,20 @@ func TestCreateKsObjectConnectionSuccess(t *testing.T) {
 	require.NotNil(t, got)
 }
 
+// TestCreateKsObjectConnectionHasNoClientSideRateLimit: a scan stores its
+// results one request at a time, so client-go's default of 5 requests per
+// second would make a large report take minutes to store.
+func TestCreateKsObjectConnectionHasNoClientSideRateLimit(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(configPath, []byte(kubeconfigForServer("https://127.0.0.1:6443")), 0600))
+	t.Setenv("KUBECONFIG", configPath)
+
+	got, err := CreateKsObjectConnection("default", time.Second, "")
+
+	require.NoError(t, err)
+	require.Nil(t, got.RESTClient().GetRateLimiter())
+}
+
 // TestCreateKsObjectConnectionUsesHomeKubeconfig covers the default lookup:
 // with no KUBECONFIG set, the kubeconfig under the home directory is used.
 func TestCreateKsObjectConnectionUsesHomeKubeconfig(t *testing.T) {

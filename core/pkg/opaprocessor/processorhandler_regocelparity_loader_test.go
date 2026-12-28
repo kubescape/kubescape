@@ -24,10 +24,20 @@ func TestParityCasesReportUnreadLayouts(t *testing.T) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(pod, name)), 0o600))
 	}
+	writeJSON := func(rel, name string) {
+		t.Helper()
+		path := filepath.Join(testDir, rel)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":%q}}`, name)), 0o600))
+	}
 
 	// Read: the two layouts regolibrary uses.
 	write("in-dir/input/pod.yaml", "in-dir")
 	write("single-file/input.yaml", "single-file")
+	writeJSON("single-json/input.json", "single-json")
+	// Read from input.yaml; input.json beside it is ignored and reported.
+	write("both-files/input.yaml", "both-files")
+	writeJSON("both-files/input.json", "both-files-ignored")
 	// Not read: the manifest sits directly in the case directory, the layout
 	// regolibrary used for the workload_passed cases.
 	write("root-only/deployment1.yaml", "root-only")
@@ -51,14 +61,17 @@ func TestParityCasesReportUnreadLayouts(t *testing.T) {
 	assert.ElementsMatch(t, []string{
 		"some-rule/beside-input",
 		"some-rule/both",
+		"some-rule/both-files",
 		"some-rule/in-dir",
 		"some-rule/single-file",
+		"some-rule/single-json",
 		"some-rule/with-expected",
 	}, names)
 
 	assert.ElementsMatch(t, []string{
 		filepath.Join(testDir, "beside-input", "deployment1.yaml"),
 		filepath.Join(testDir, "both", "input.yaml"),
+		filepath.Join(testDir, "both-files", "input.json"),
 		filepath.Join(testDir, "root-only", "deployment1.yaml"),
 		filepath.Join(testDir, "root-only"),
 	}, unread)

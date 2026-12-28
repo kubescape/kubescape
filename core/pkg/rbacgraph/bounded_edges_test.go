@@ -303,7 +303,7 @@ func TestRewriteBindingCreateAccessPreservesScopeSemantics(t *testing.T) {
 		{Namespace: "tenant-b", Rule: rule([]string{"rbac.authorization.k8s.io"}, []string{"rolebindings"}, []string{"get"}, nil)},
 	}
 
-	access := newRewriteBindingCreateAccess(rules)
+	access := (&Index{}).newRewriteBindingCreateAccess(rules)
 	if !access.clusterRoleBindings {
 		t.Fatal("cluster-wide ClusterRoleBinding create was not cached")
 	}
@@ -314,7 +314,7 @@ func TestRewriteBindingCreateAccessPreservesScopeSemantics(t *testing.T) {
 		t.Fatal("read-only namespace was cached as RoleBinding create")
 	}
 
-	access = newRewriteBindingCreateAccess([]ScopedRule{{Rule: rule(
+	access = (&Index{}).newRewriteBindingCreateAccess([]ScopedRule{{Rule: rule(
 		[]string{"rbac.authorization.k8s.io"}, []string{"rolebindings"}, []string{"create"}, nil,
 	)}})
 	if !access.canCreateRoleBinding("tenant-a") || !access.canCreateRoleBinding("tenant-b") {

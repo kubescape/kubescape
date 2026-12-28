@@ -2336,7 +2336,7 @@ func TestCollectAndProcessResourcesWithStreaming_InitializesProviderScope(t *tes
 		ContextName: "arn:aws:eks:us-east-1:123456789012:cluster/production",
 	}
 
-	err := collectAndProcessResourcesWithStreaming(context.Background(), mockHandler, sessionObj, &cautils.ScanInfo{}, "cluster", "", "", false, time.Second, 3000)
+	_, err := collectAndProcessResourcesWithStreaming(context.Background(), mockHandler, sessionObj, &cautils.ScanInfo{}, "cluster", "", "", false, time.Second, 3000)
 
 	require.NoError(t, err)
 	assert.Same(t, apiServerInfo, sessionObj.Report.ClusterAPIServerInfo)
@@ -2357,7 +2357,8 @@ func TestCollectAndProcessResourcesWithStreaming_RequestedControlsScope(t *testi
 		sessionObj := cautils.NewOPASessionObjMock()
 		sessionObj.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{}
 		sessionObj.Policies = []reporthandling.Framework{{Controls: controls}}
-		return mockHandler, collectAndProcessResourcesWithStreaming(context.Background(), mockHandler, sessionObj, &cautils.ScanInfo{}, "cluster", "", "", false, time.Second, 10)
+		_, err := collectAndProcessResourcesWithStreaming(context.Background(), mockHandler, sessionObj, &cautils.ScanInfo{}, "cluster", "", "", false, time.Second, 10)
+		return mockHandler, err
 	}
 
 	mockHandler, err := run(eksControl)
@@ -2383,7 +2384,7 @@ func TestCollectAndProcessResourcesWithStreaming_CancelsProducerContext(t *testi
 
 	parentCtx := context.Background()
 
-	_ = collectAndProcessResourcesWithStreaming(parentCtx, mockHandler, sessionObj, scanInfo, "cluster", "", "", false, time.Second, 10)
+	_, _ = collectAndProcessResourcesWithStreaming(parentCtx, mockHandler, sessionObj, scanInfo, "cluster", "", "", false, time.Second, 10)
 
 	require.NotNil(t, mockHandler.passedCtx)
 	assert.NoError(t, parentCtx.Err(), "parent context must remain uncanceled")

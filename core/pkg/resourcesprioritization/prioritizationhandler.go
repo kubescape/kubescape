@@ -159,7 +159,12 @@ func (handler *ResourcesPrioritizationHandler) PrioritizeResources(sessionObj *c
 			}
 			controlsIds := cautils.ControlIDsByStatus(summary, &result)
 			if controlsIds.Failed() > 0 {
+				// GetItems ranges over a map, so its order changes from run to
+				// run. The attack track lookup lists each step's controls in
+				// this order, and every vector is built from those lists, so
+				// sort it to give identical scans an identical priorityVector.
 				failedControls := controlsIds.GetItems(apis.StatusFailed)
+				slices.Sort(failedControls)
 				controlsLookup := v1alpha1.NewAttackTrackControlsLookup(handler.attackTracks, failedControls, allControls)
 				replicaCount := workload.GetReplicas()
 

@@ -104,6 +104,17 @@ func (idx *Index) mirrorParentForwardState(mirror backendRef, route *gatewayRout
 	return referencePermitted
 }
 
+// mirrorParentGrantUndetermined reports whether the backend that mirror hangs
+// off is in another namespace and no ReferenceGrants were collected to tell
+// whether route may use it.
+func (idx *Index) mirrorParentGrantUndetermined(mirror backendRef, route *gatewayRoute) bool {
+	parent := mirror.Parent
+	if parent == nil || !isServiceBackendRef(*parent) {
+		return false
+	}
+	return idx.authorizeServiceReference(route, routeBackendService(route, *parent)) == referenceUndetermined
+}
+
 // redirectsRequest recognizes a configured HTTP RequestRedirect, rather than
 // treating an incomplete filter or an unrelated filter payload as a redirect.
 func redirectsRequest(filters []gatewayFilterWire) bool {

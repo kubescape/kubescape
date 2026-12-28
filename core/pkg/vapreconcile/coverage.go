@@ -29,14 +29,14 @@ type ResourceInfo struct {
 	Name       string // object name; Namespace objects use it for the immutable namespace-name label
 	Namespace  string
 	Labels     map[string]string
-	// Object is the scanned resource itself, when the caller has it. A
-	// binding's resourceRules and excludeResourceRules are matched against
-	// it; without it they are matched against an object rebuilt from the
-	// identity fields above.
+	// Object is the scanned resource itself, when the caller has it. The
+	// resourceRules and excludeResourceRules of a policy or binding are
+	// matched against it; without it they are matched against an object
+	// rebuilt from the identity fields above.
 	Object map[string]any
 }
 
-// ruleObject returns the object a binding's resource rules are matched
+// ruleObject returns the object resource rules are matched
 // against: the scanned resource when it was collected, otherwise one rebuilt
 // from the identity fields, which is all the rule matcher reads.
 func (r ResourceInfo) ruleObject() map[string]any {
@@ -223,21 +223,23 @@ func (c *ControlCoverage) PartiallyCovered() bool {
 	return covered > 0 && covered < len(c.Resources)
 }
 
-// bindingScope is the parsed matchResources.namespaceSelector/objectSelector
-// of one binding, compiled once per BuildCoverage call rather than once per
+// bindingScope is the parsed matchResources of one binding, or the parsed
+// matchConstraints of one policy (the API gives both the same type), compiled once per BuildCoverage call rather than once per
 // resource it is checked against.
 type bindingScope struct {
 	namespaceSelector labels.Selector
 	objectSelector    labels.Selector
-	// rules holds a binding's resourceRules, excludeResourceRules and
-	// matchPolicy, matched by the CEL engine's binding matcher so coverage
-	// and the scan agree on which objects a binding binds. Nil when the
-	// binding narrows no resources (and always for a policy's
-	// matchConstraints, whose rules are not evaluated here).
+	// rules holds the resourceRules, excludeResourceRules and matchPolicy,
+	// matched by the CEL engine's binding matcher so coverage and the scan
+	// agree on which objects a binding binds. Nil when there are no rules to
+	// narrow by.
 	rules *cel.BindingScope
+	// rulesOwner prefixes the reasons that come from rules: "binding " for a
+	// binding, empty for a policy, whose reasons BuildCoverage prefixes.
+	rulesOwner string
 }
 
-// matches reports whether a resource falls within this binding's scope. It
+// matches reports whether a resource falls within this scope. It
 // takes the whole ResourceInfo because the two selectors read different parts
 // of it, and the apiserver's own namespace matcher also branches on what the
 // resource is, not just on where it lives.
@@ -258,10 +260,10 @@ func (s *bindingScope) matches(res ResourceInfo, namespaceLabels map[string]stri
 		// is needed: selectorsMatch has already decided them.
 		covered, err := s.rules.Covers(res.ruleObject(), nil)
 		if err != nil {
-			return false, "binding resource rules could not be evaluated: " + err.Error()
+			return false, s.rulesOwner + "resource rules could not be evaluated: " + err.Error()
 		}
 		if !covered {
-			return false, "binding resourceRules/excludeResourceRules do not match the resource"
+			return false, s.rulesOwner + "resourceRules/excludeResourceRules do not match the resource"
 		}
 	}
 	return true, ""
@@ -346,29 +348,45 @@ func resolveBindingScope(binding unstructured.Unstructured) (*bindingScope, erro
 	if err != nil {
 		return nil, err
 	}
-	scope.rules, err = resolveBindingRules(binding)
+	scope.rulesOwner = "binding "
+	scope.rules, err = resolveRules(binding, "matchResources", cel.ParseBindingScope)
 	if err != nil {
 		return nil, fmt.Errorf("matchResources %q: %w", binding.GetName(), err)
 	}
 	return scope, nil
 }
 
-// resolveBindingRules parses the resource-narrowing part of a binding's
-// matchResources with the CEL engine's binding matcher, so coverage uses the
-// same rule matching as the scan does when it applies the binding. The
-// selectors are left out: resolveSelectorScope already handles them, and
-// keeping them in one place keeps their existing behavior unchanged. It
-// returns nil when the binding narrows no resources, because an empty
-// resourceRules covers everything the policy matches and matchPolicy only
-// affects how rules are compared.
-func resolveBindingRules(binding unstructured.Unstructured) (*cel.BindingScope, error) {
-	matchResources, _, err := unstructured.NestedMap(binding.Object, "spec", "matchResources")
-	if err != nil || matchResources == nil {
+// resolvePolicyScope does the same for a policy's matchConstraints. The
+// apiserver checks them before it looks at any binding, so a resource they
+// leave out is never handed to the policy, however wide its bindings are.
+func resolvePolicyScope(policy unstructured.Unstructured) (*bindingScope, error) {
+	scope, err := resolveSelectorScope(policy, "matchConstraints")
+	if err != nil {
+		return nil, err
+	}
+	scope.rules, err = resolveRules(policy, "matchConstraints", cel.ParsePolicyScope)
+	if err != nil {
+		return nil, fmt.Errorf("matchConstraints %q: %w", policy.GetName(), err)
+	}
+	return scope, nil
+}
+
+// resolveRules parses the resource-narrowing part of spec[field] with the CEL
+// engine's matcher, so coverage uses the same rule matching as the scan does
+// when it applies a binding. The selectors are left out: resolveSelectorScope
+// already handles them, and keeping them in one place keeps their existing
+// behavior unchanged. It returns nil when there are no rules: a binding
+// without them covers everything its policy matches, matchPolicy only affects
+// how rules are compared, and a policy without them is one the apiserver
+// would have rejected, which the scan evaluates for every object too.
+func resolveRules(obj unstructured.Unstructured, field string, parse func(map[string]any) (*cel.BindingScope, error)) (*cel.BindingScope, error) {
+	constraints, _, err := unstructured.NestedMap(obj.Object, "spec", field)
+	if err != nil || constraints == nil {
 		return nil, err
 	}
 	rulesOnly := map[string]any{}
-	for _, field := range []string{"resourceRules", "excludeResourceRules"} {
-		rules, present := matchResources[field]
+	for _, key := range []string{"resourceRules", "excludeResourceRules"} {
+		rules, present := constraints[key]
 		if !present || rules == nil {
 			continue
 		}
@@ -377,15 +395,18 @@ func resolveBindingRules(binding unstructured.Unstructured) (*cel.BindingScope, 
 		}
 		// Anything else, a malformed value included, goes to the parser,
 		// which rejects what it cannot decode rather than dropping it.
-		rulesOnly[field] = rules
+		rulesOnly[key] = rules
 	}
 	if len(rulesOnly) == 0 {
 		return nil, nil
 	}
-	if matchPolicy, ok := matchResources["matchPolicy"]; ok {
+	if matchPolicy, ok := constraints["matchPolicy"]; ok {
 		rulesOnly["matchPolicy"] = matchPolicy
 	}
-	return cel.ParseBindingScope(map[string]any{"spec": map[string]any{"matchResources": rulesOnly}})
+	scope, err := parse(map[string]any{"spec": map[string]any{field: rulesOnly}})
+	// Coverage claims enforcement, so a guessed resource name proves nothing.
+	scope.RequireKnownResourceNames()
+	return scope, err
 }
 
 // resolveSelectorScope shares selector parsing between policies and bindings.
@@ -456,19 +477,19 @@ func indexBindingsByPolicy(bindings []unstructured.Unstructured, controlByPolicy
 // resources actually falls within the scope of a live, bound VAPBinding --
 // refining BuildIndex's coarser "is any binding present" signal with the
 // namespaceSelector/objectSelector scoping the Kubernetes API server itself
-// applies at admission time, intersected with the selectors in each policy's
+// applies at admission time, intersected with each policy's own
 // matchConstraints. A control absent from the returned map has no
 // VAP at all (BuildIndex would not have indexed it either); a control
 // present with Bound=false has a policy but no binding names it -- both
 // match BuildIndex's own reporting for the same inputs.
 //
-// A binding's resourceRules, excludeResourceRules and matchPolicy are
+// The resourceRules, excludeResourceRules and matchPolicy of both are
 // matched with the CEL engine's binding matcher (cel.BindingScope.Covers).
 // When that match depends on something the scan cannot establish -- the
 // resource's scope, or which API versions the cluster treats as equivalent
 // under matchPolicy Equivalent -- the resource is reported uncovered with
-// the reason, never optimistically covered. The resourceRules of a policy's
-// own matchConstraints are not evaluated.
+// the reason, never optimistically covered. A policy's matchConditions are
+// CEL expressions and are not evaluated.
 func BuildCoverage(
 	policies, bindings []unstructured.Unstructured,
 	failingByControl map[string][]ResourceInfo,
@@ -486,8 +507,8 @@ func BuildCoverage(
 			continue
 		}
 		// Preserve Bound for malformed policies, but never credit coverage
-		// when their selectors cannot be evaluated.
-		scope, _ := resolveSelectorScope(policy, "matchConstraints")
+		// when their matchConstraints cannot be evaluated.
+		scope, _ := resolvePolicyScope(policy)
 		policyScopes[name] = scope
 	}
 
@@ -542,7 +563,7 @@ func BuildCoverage(
 					}
 					policyScope := policyScopes[name]
 					if policyScope == nil {
-						reason = "policy selectors could not be evaluated"
+						reason = "policy matchConstraints could not be evaluated"
 						continue
 					}
 					if ok, whyNot := policyScope.matches(res, nsLabels, known); !ok {

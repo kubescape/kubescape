@@ -16,6 +16,7 @@ import (
 	"github.com/jedib0t/go-pretty/v6/text"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/utils"
@@ -75,7 +76,7 @@ func failedResourcesInPrintOrder(opaSessionObj *cautils.OPASessionObj) []scanned
 
 		var absPath string
 		if relPath != "" {
-			absPath = filepath.Join(effectiveBasePath(resourceSource, basePath), relPath)
+			absPath = filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath)
 		}
 
 		failed = append(failed, scannedResource{
@@ -97,7 +98,7 @@ func (prettyPrinter *PrettyPrinter) resourceTable(opaSessionObj *cautils.OPASess
 		summary = &opaSessionObj.Report.SummaryDetails
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, scanned := range failedResourcesInPrintOrder(opaSessionObj) {
 		resourceID := scanned.resourceID
 		result := opaSessionObj.ResourcesResult[resourceID]
@@ -194,7 +195,7 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 	}
 	docIndex, ok := getDocIndex(opaSessionObj, scanned.resourceID)
 	if ok {
-		resolver := caches.get(scanned.absPath).locationResolver(scanned.absPath, "evidence")
+		resolver := caches.forSource(scanned.absPath, reportedSource(opaSessionObj, scanned.resourceID)).locationResolver(scanned.absPath, "evidence")
 		if resolver == nil {
 			return nil
 		}
@@ -230,17 +231,42 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 		return nil
 	}
 
-	resolver := caches.get(scanned.absPath).locationResolver(scanned.absPath, "evidence")
+	resolver := caches.forSource(scanned.absPath, reportedSource(opaSessionObj, scanned.resourceID)).locationResolver(scanned.absPath, "evidence")
 	if resolver == nil {
 		return nil
 	}
 
-	resource, ok := opaSessionObj.GetResource(scanned.resourceID)
+	locate := originFileLocator(opaSessionObj, resolver, scanned.resourceID)
+	if locate == nil {
+		return nil
+	}
+	return func(path string) (int, bool) {
+		location, ok := locate(path)
+		return location.Line, ok
+	}
+}
+
+// originFileLocator resolves the paths of a Kustomize- or Helm-rendered
+// resource in the manifest file it came from, which resolver reads. It returns
+// nil when the resource isn't one, or its document in that file can't be found
+// unambiguously. A path resolves only when its field comes straight from that
+// file; for a field an overlay or a template action composed, it reports false
+// rather than give the line of something else.
+func originFileLocator(opaSessionObj *cautils.OPASessionObj, resolver *locationresolver.PathLocationResolver, resourceID string) func(path string) (locationresolver.Location, bool) {
+	if opaSessionObj == nil || resolver == nil {
+		return nil
+	}
+	resourceSource := opaSessionObj.ResourceSource[resourceID]
+	if resourceSource.FileType != reporthandling.SourceTypeKustomizeDirectory && resourceSource.FileType != reporthandling.SourceTypeHelmChart {
+		return nil
+	}
+
+	resource, ok := opaSessionObj.GetResource(resourceID)
 	if !ok || resource == nil {
 		return nil
 	}
 
-	docIndex, ok = resolver.FindDocumentIndex(resource.GetKind(), resource.GetName(), resource.GetNamespace())
+	docIndex, ok := resolver.FindDocumentIndex(resource.GetKind(), resource.GetName(), resource.GetNamespace())
 	if !ok {
 		return nil
 	}
@@ -256,15 +282,15 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 	rawObj = normalizeForPathExtraction(rawObj)
 	renderedObj := normalizeForPathExtraction(resource.GetObject())
 
-	return func(path string) (int, bool) {
+	return func(path string) (locationresolver.Location, bool) {
 		if !isFieldUncomposed(rawObj, renderedObj, path) {
-			return 0, false
+			return locationresolver.Location{}, false
 		}
 		location, err := resolver.ResolveDocumentLocation(path, docIndex)
 		if err != nil || location.Line == 0 {
-			return 0, false
+			return locationresolver.Location{}, false
 		}
-		return location.Line, true
+		return location, true
 	}
 }
 
@@ -465,6 +491,9 @@ func generateResourceRowsWithPreserved(controls []resourcesresults.ResourceAssoc
 		}
 
 		row[resourceColumnURL] = cautils.GetControlLink(controls[i].GetID())
+		// Only --show-evidence fills the assisted remediation column. Without
+		// it the cell is empty: a nil cell is rendered as "<nil>".
+		row[resourceColumnPath] = ""
 		if showEvidence {
 			displayed := cautils.EvidenceControl(summaryDetails, controls[i])
 			paths := evidencePathsWithCurrentValues(&displayed, resource, showSecrets, preserved)

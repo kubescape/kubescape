@@ -131,9 +131,19 @@ type OPASessionObj struct {
 	ControllerCandidates map[string]string                  `json:"-"`
 	ResourcesResult      map[string]resourcesresults.Result // resources scan results, map[<resource ID>]<resource result>
 	ResourceSource       map[string]reporthandling.Source   // resources sources, map[<resource ID>]<resource result>
-	// TerraformSourceLocations maps each resource ID to its Terraform block
-	// and the source positions of fields written in that file. It is
-	// per scan, so scans in one process don't share or overwrite locations.
+	CloneRoots           map[string]string                  `json:"-"` // private checkout roots by final resource ID
+	CloneIdentities      map[string]string                  `json:"-"` // stable logical repository and ref by private checkout root
+	ManifestDigests      ManifestDigests                    `json:"-"`
+	// LegacyAzureResourceIDs records the pre-qualification ID of rekeyed manifests.
+	LegacyAzureResourceIDs map[string]string `json:"-"`
+	// AzureManifestIDs identifies a workload by project and file across document index changes.
+	AzureManifestIDs           map[string]string `json:"-"`
+	AzureRefManifestIDs        map[string]string `json:"-"`
+	AzureManifestIDsAnonymized bool              `json:"-"` // Both manifest maps use pseudonyms for keys and values.
+	// TerraformSourceLocations maps each resource ID to its Terraform block,
+	// the source positions of fields written in that file and the fields with
+	// sensitive values. It is per scan, so scans in one process don't share or
+	// overwrite locations.
 	TerraformSourceLocations map[string]SourceLocation
 	ResourcesPrioritized     map[string]prioritization.PrioritizedResource // resources prioritization information, map[<resource ID>]<prioritized resource>
 	ResourceAttackTracks     map[string][]v1alpha1.IAttackTrack            // resources attack tracks, map[<resource ID>][]<attack track> -- a resource can be implicated by more than one attack track at once, each contributing to its score
