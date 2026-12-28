@@ -2176,12 +2176,31 @@ rejected: signing a file that carries no scan result proves nothing.
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--key` | Path to a PEM private key (Ed25519, ECDSA or RSA) | - |
+| `--key` | Path to a PEM private key (Ed25519, ECDSA or RSA; regular file, max 1 MiB) | - |
 | `-o, --out` | Write the attestation here instead of `<report>.att.json` | - |
 | `--cluster` | Cluster name the report describes | - |
 | `--policy-version` | Policy release the report was evaluated against | - |
-| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `--max-report-size` | Maximum report size to read, in bytes (regular file) | 104857600 |
 | `-h, --help` | Help for attest | - |
+
+### Input file restrictions
+
+Keys, reports, and attestations must be regular files. Directories, FIFOs (named
+pipes), device nodes, and shell process substitutions such as `<(...)` are
+rejected before the file is opened and again after opening. Keys passed to
+`--key` are limited to **1 MiB** (`1048576` bytes); there is no flag to raise
+this limit.
+
+If a workflow previously passed a key, report, or attestation via a FIFO or
+process substitution, write it to a private temporary regular file first:
+
+```bash
+key_file=$(mktemp)
+trap 'rm -f "$key_file"' EXIT
+chmod 600 "$key_file"
+get-signing-key > "$key_file"
+kubescape attest report.json --key "$key_file"
+```
 
 ### Examples
 
@@ -2219,10 +2238,15 @@ The default attestation path is `<report>.att.json`.
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--key` | Path to a PEM public key or certificate | - |
-| `--attestation` | Path to the attestation | `<report>.att.json` |
-| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `--key` | Path to a PEM public key or certificate (regular file, max 1 MiB) | - |
+| `--attestation` | Path to the attestation (regular file) | `<report>.att.json` |
+| `--max-report-size` | Maximum report size to read, in bytes (regular file) | 104857600 |
+| `--max-attestation-size` | Maximum attestation size to read, in bytes (regular file) | 16777216 |
 | `-h, --help` | Help for verify | - |
+
+See [Input file restrictions](#input-file-restrictions) under `kubescape attest`
+for the regular-file requirement, the 1 MiB key limit, and how to migrate FIFO
+or process-substitution workflows.
 
 ### Examples
 
