@@ -1595,6 +1595,9 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 			continue
 		}
 		var location locationresolver.Location
+		precise := true
+		message := path
+		artifactPath := source.RelativePath
 		if tf, ok := opaSessionObj.TerraformSourceLocations[object.GetID()]; ok {
 			location = locationresolver.Location{Line: tf.Line, Column: tf.Column}
 			if field, ok := tf.Field(rest); ok {
@@ -1613,16 +1616,35 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 			if resolver == nil {
 				continue
 			}
-			if location, err = resolver.ResolveLocation(rest, docIndex); err != nil || location.Line == 0 {
+			location, precise, err = resolver.ResolveLocationWithPrecision(rest, docIndex)
+			if isAggregatedClusterRole(object) && (err != nil || location.Line == 0 || !precise) {
+				if inheritedLocation, inheritedPath, contributor, ok := inheritedClusterRoleLocation(opaSessionObj, cache, basePath, object, rest); ok {
+					location = inheritedLocation
+					artifactPath = inheritedPath
+					message = fmt.Sprintf("%s (inherited from ClusterRole %s)", path, contributor)
+				} else {
+					if err != nil || location.Line == 0 {
+						if fallback, fallbackErr := resolver.ResolveLocation("rules", docIndex); fallbackErr == nil && fallback.Line != 0 {
+							location = fallback
+						} else if fallback, fallbackErr := resolver.ResolveLocation("kind", docIndex); fallbackErr == nil && fallback.Line != 0 {
+							location = fallback
+						}
+					}
+					if location.Line == 0 {
+						continue
+					}
+					message = path + " (approximate fallback: rule may be inherited through ClusterRole aggregation)"
+				}
+			} else if err != nil || location.Line == 0 {
 				continue
 			}
 		}
 		result.AddRelatedLocation(
 			sarif.NewLocation().
-				WithMessage(sarif.NewTextMessage(path)).
+				WithMessage(sarif.NewTextMessage(message)).
 				WithPhysicalLocation(
 					sarif.NewPhysicalLocation().
-						WithArtifactLocation(sarif.NewSimpleArtifactLocation(sarifFileURI(source.RelativePath))).
+						WithArtifactLocation(sarif.NewSimpleArtifactLocation(sarifFileURI(artifactPath))).
 						WithRegion(sarif.NewRegion().WithStartLine(location.Line).WithStartColumn(location.Column)),
 				),
 		)
