@@ -610,6 +610,21 @@ func renderedOnlyParent(renderedObj, originObj map[string]interface{}, renderedP
 	return ""
 }
 
+// containerFieldParent returns the path of the container field that a fix is inside of, such
+// as securityContext, or an empty string if the fix sets the field itself.
+func containerFieldParent(path string) string {
+	parts, err := parseYAMLPath(path)
+	if err != nil {
+		return ""
+	}
+	for i := 1; i+2 < len(parts); i++ {
+		if key := parts[i-1].key; parts[i].sequence && (key == "containers" || key == "initContainers" || key == "ephemeralContainers") {
+			return formatYAMLPath(parts[:i+2])
+		}
+	}
+	return ""
+}
+
 // writtenAfterPatches reports whether Kustomize may write the field at path, or a field
 // inside it, in a step behind patches: with a replacement, or with the labels and
 // annotations of the overlay.
@@ -804,11 +819,11 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		if knownOrigin != nil && originObj == nil {
 			// The patch relies on the parents of the rendered field. One that is
 			// written after the patches may not be there yet.
-			inOrigin, err := remapContainerFixPath(workingObj, knownOrigin, efp, meta, selfPatchName, overlayDir, sourceRoot)
-			if err != nil {
-				inOrigin = efp
+			parent := containerFieldParent(efp.Path)
+			if inOrigin, err := remapContainerFixPath(workingObj, knownOrigin, efp, meta, selfPatchName, overlayDir, sourceRoot); err == nil {
+				parent = renderedOnlyParent(workingObj, knownOrigin, efp.Path, inOrigin.Path)
 			}
-			if parent := renderedOnlyParent(workingObj, knownOrigin, efp.Path, inOrigin.Path); parent != "" && writtenAfterPatches(meta, replacements, resource, selectKind, selectName, parent) {
+			if parent != "" && writtenAfterPatches(meta, replacements, resource, selectKind, selectName, parent) {
 				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), parent)
 			}
 		}

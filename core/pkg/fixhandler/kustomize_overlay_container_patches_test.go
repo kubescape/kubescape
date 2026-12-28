@@ -992,3 +992,23 @@ func TestApplyKustomizeOverlay_KnownOriginWithTransformerIsFixed(t *testing.T) {
 	require.Empty(t, errs)
 	assert.Equal(t, map[string]interface{}{"readOnlyRootFilesystem": true}, overlayContainersByName(t, renderOverlay(t, overlayDir))["app"]["securityContext"])
 }
+
+// The origin manifest does not have the injected container. The container it
+// has at the same index says nothing about the parent of the fix.
+func TestApplyKustomizeOverlay_InjectedContainerWithParentCreatedAfterPatches(t *testing.T) {
+	inject := "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/containers/0, value: {name: sidecar, image: busybox}}\n"
+	replace := func(field string) string {
+		return "replacements:\n  - source: {kind: Deployment, name: my-app, fieldPath: metadata.name}\n    targets:\n      - select: {kind: Deployment, name: my-app}\n        fieldPaths: [\"" + field + "\"]\n        options: {create: true}\n"
+	}
+	fix := func(root, overlayDir string) (int, []error) {
+		return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+	}
+
+	root, overlayDir := writeOverlay(t, inject+replace("spec.template.spec.containers.[name=sidecar].securityContext.runAsUser"), nil)
+	requireRefused(t, overlayDir, func() (int, []error) { return fix(root, overlayDir) })
+
+	root, overlayDir = writeOverlay(t, inject+replace("spec.minReadySeconds"), nil)
+	_, errs := fix(root, overlayDir)
+	require.Empty(t, errs)
+	assert.Equal(t, map[string]interface{}{"readOnlyRootFilesystem": true}, overlayContainersByName(t, renderOverlay(t, overlayDir))["sidecar"]["securityContext"])
+}
