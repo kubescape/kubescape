@@ -610,6 +610,26 @@ func renderedOnlyParent(renderedObj, originObj map[string]interface{}, renderedP
 	return ""
 }
 
+// remediationAddsParent reports whether the remediation patch of an earlier run already adds
+// a parent field of the fix. The fix then joins that patch, behind the field it needs.
+func remediationAddsParent(fixPath, selfPatchName, overlayDir string, sourceRoot *os.Root) bool {
+	pointer, err := fixPathToJSONPointer(fixPath)
+	if err != nil {
+		return false
+	}
+	data, err := readOverlayFile(path.Join("patches", selfPatchName), overlayDir, sourceRoot)
+	if err != nil {
+		return false
+	}
+	var ops []kustomizePatchOp
+	if err := yaml.Unmarshal(data, &ops); err != nil {
+		return false
+	}
+	return slices.ContainsFunc(ops, func(op kustomizePatchOp) bool {
+		return op.Op == "add" && strings.HasPrefix(pointer, op.Path+"/")
+	})
+}
+
 // containerFieldParent returns the path of the container field that a fix is inside of, such
 // as securityContext, or an empty string if the fix sets the field itself.
 func containerFieldParent(path string) string {
@@ -827,7 +847,8 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), parent)
 			}
 		}
-		if originObj != nil && renderedOnlyParent(workingObj, originObj, efp.Path, remapped.Path) != "" {
+		if originObj != nil && renderedOnlyParent(workingObj, originObj, efp.Path, remapped.Path) != "" &&
+			!remediationAddsParent(remapped.Path, selfPatchName, overlayDir, sourceRoot) {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the origin manifest does not have the parent field, and the overlay modifies the resource after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
 		concreteFixPaths = append(concreteFixPaths, remapped)

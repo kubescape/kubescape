@@ -1012,3 +1012,23 @@ func TestApplyKustomizeOverlay_InjectedContainerWithParentCreatedAfterPatches(t 
 	require.Empty(t, errs)
 	assert.Equal(t, map[string]interface{}{"readOnlyRootFilesystem": true}, overlayContainersByName(t, renderOverlay(t, overlayDir))["sidecar"]["securityContext"])
 }
+
+// The first fix adds the security context, so a second one can rely on it. A
+// patch in the base may still have set one, and that is refused as before.
+func TestApplyKustomizeOverlay_KnownOriginWithEarlierFixAndTransformer(t *testing.T) {
+	const transformer = "transformers:\n  - |-\n    apiVersion: builtin\n    kind: PatchJson6902Transformer\n    metadata: {name: replicas}\n    target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    jsonOp: '[{\"op\": \"add\", \"path\": \"/spec/replicas\", \"value\": 3}]'\n"
+	fix := func(root, overlayDir, field string) (int, []error) {
+		return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", "spec.template.spec."+field)
+	}
+	root, overlayDir := writeHardenedOverlay(t, "", transformer)
+	for _, field := range []string{"runAsNonRoot", "readOnlyRootFilesystem"} {
+		_, errs := fix(root, overlayDir, "containers[0].securityContext."+field)
+		require.Empty(t, errs, field)
+	}
+	assert.Equal(t, map[string]interface{}{"runAsNonRoot": true, "readOnlyRootFilesystem": true}, overlayContainersByName(t, renderOverlay(t, overlayDir))["app"]["securityContext"])
+
+	root, overlayDir = writeHardenedOverlay(t, "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/securityContext, value: {fsGroup: 2000}}\n", transformer)
+	_, errs := fix(root, overlayDir, "containers[0].securityContext.runAsNonRoot")
+	require.Empty(t, errs)
+	requireRefused(t, overlayDir, func() (int, []error) { return fix(root, overlayDir, "securityContext.runAsNonRoot") })
+}
