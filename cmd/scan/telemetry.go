@@ -87,6 +87,7 @@ func wrapWithTelemetry(run func(*cobra.Command, []string) error, ks meta.IKubesc
 		ctx, span := otel.Tracer(telemetry.TracerName).Start(previousCtx, rootSpanName,
 			trace.WithAttributes(attribute.String(commandAttribute, cmd.CommandPath())),
 		)
+		ctx = telemetry.WithScanCompleteness(ctx)
 		// The pipeline reads its context from ks, so the root span has to be
 		// published there for the phase spans to attach to it.
 		ks.SetContext(ctx)
@@ -106,8 +107,9 @@ func wrapWithTelemetry(run func(*cobra.Command, []string) error, ks meta.IKubesc
 			span.End()
 
 			telemetry.RecordScan(ctx, telemetry.ScanOutcome{
-				Target:   string(scanInfo.ScanType),
-				Duration: elapsed,
+				Target:     string(scanInfo.ScanType),
+				Duration:   elapsed,
+				Incomplete: telemetry.ScanIncomplete(ctx),
 			})
 
 			ks.SetContext(previousCtx)
