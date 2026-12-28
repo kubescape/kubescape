@@ -35,6 +35,8 @@ func TestAttributeValueForIntOrStringPorts(t *testing.T) {
 		{"named probe port", "kubernetes_pod_v1.web.spec.container.liveness_probe.http_get", "port", "health", "health"},
 		{"http_get path stays a string", "kubernetes_pod_v1.web.spec.container.liveness_probe.http_get", "path", "200", "200"},
 		{"container port name stays a string", "kubernetes_pod_v1.web.spec.container.port", "name", "8080", "8080"},
+		{"pod container_port quoted", "kubernetes_pod_v1.web.spec.container.port", "container_port", "80", json.Number("80")},
+		{"pod host_port quoted", "kubernetes_pod_v1.web.spec.container.port", "host_port", "8080", json.Number("8080")},
 		{"relative http_get path", "http_get", "port", "8080", json.Number("8080")},
 		{"relative service port path", "port", "target_port", "8080", json.Number("8080")},
 	}

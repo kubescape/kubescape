@@ -417,7 +417,16 @@ func isEndpointSlicePortField(path, name string) bool {
 }
 
 func isConvertiblePortField(path, name string) bool {
-	return isNetworkPolicyPortField(path, name) || isLegacyIngressBackendPortField(path, name) || isIngressBackendServicePortNumberField(path, name)
+	return isNetworkPolicyPortField(path, name) || isLegacyIngressBackendPortField(path, name) || isIngressBackendServicePortNumberField(path, name) || isPodContainerPortField(path, name)
+}
+
+// isPodContainerPortField covers the Kubernetes provider's container and host
+// ports, which are numeric even when the configuration quotes them.
+func isPodContainerPortField(path, name string) bool {
+	if name != "container_port" && name != "host_port" {
+		return false
+	}
+	return strings.HasSuffix(path, ".container.port") || strings.HasSuffix(path, ".containers.port")
 }
 
 // isSecretResource reports whether path is the top level of a Secret
