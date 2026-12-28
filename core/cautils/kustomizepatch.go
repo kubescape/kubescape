@@ -151,7 +151,7 @@ func TraceKustomizePatch(resource workloadinterface.IMetadata, paths []string, s
 		if err != nil {
 			return ""
 		}
-		matched, maybe := false, false
+		matched, shifted, maybe := false, false, false
 		for _, doc := range docs {
 			if len(docs) > 1 {
 				// Kustomize reads JSON operations from the first document only.
@@ -165,22 +165,23 @@ func TraceKustomizePatch(resource workloadinterface.IMetadata, paths []string, s
 				identityKnown = false
 				metadataKnown = false
 			}
-			match, err := patchMatchesPaths(doc, patch.Target, resource, originalName, cleanPaths)
+			match, shift, err := patchMatchesPaths(doc, patch.Target, resource, originalName, cleanPaths)
 			if err != nil {
 				return ""
 			}
 			if !match && patch.Target == nil && orgName != originalName {
 				// Merge patches select by any name the resource has had.
-				match, _ = patchMatchesPaths(doc, nil, resource, orgName, cleanPaths)
+				match, _, _ = patchMatchesPaths(doc, nil, resource, orgName, cleanPaths)
 			}
 			if !match && hiddenOrigin && patch.Target == nil {
 				// It may name an original identity we cannot see.
-				anyName, _ := patchMatchesPaths(doc, nil, resource, "", cleanPaths)
+				anyName, _, _ := patchMatchesPaths(doc, nil, resource, "", cleanPaths)
 				maybe = maybe || anyName
 			}
 			matched = matched || match
+			shifted = shifted || shift
 		}
-		if !matched {
+		if !matched && !shifted {
 			if maybe {
 				return ""
 			}
@@ -221,6 +222,11 @@ func TraceKustomizePatch(resource workloadinterface.IMetadata, paths []string, s
 		if matchKustomizeTarget(target, selection, originalName) ||
 			(target != nil && orgName != originalName && matchKustomizeTarget(target, selection, orgName)) ||
 			(i >= beforeTransformers && matchKustomizeTarget(target, selection, resource.GetName())) {
+			if !matched {
+				// The patch moved the element to this index, so neither it nor
+				// an earlier patch to the same index is known to have written it.
+				return ""
+			}
 			return formatRelativePatchPath(source.Path, path)
 		}
 		if hiddenOrigin && target != nil {
@@ -480,39 +486,101 @@ func matchYamlHeader(yamlObj map[string]any, resource workloadinterface.IMetadat
 	return true
 }
 
-func patchMatchesPaths(patchData []byte, target *types.Selector, resource workloadinterface.IMetadata, name string, cleanPaths []string) (bool, error) {
-	var ops []struct {
-		Op   string `json:"op" yaml:"op"`
-		Path string `json:"path" yaml:"path"`
-	}
+// jsonPatchOp is the part of a JSON 6902 operation that says where it applies.
+type jsonPatchOp struct {
+	Op   string `json:"op" yaml:"op"`
+	Path string `json:"path" yaml:"path"`
+	From string `json:"from" yaml:"from"`
+}
+
+// patchMatchesPaths reports whether a patch document writes any of the finding
+// paths. If it writes none of them, shifted reports whether it instead moved a
+// different list element to an index one of them goes through.
+func patchMatchesPaths(patchData []byte, target *types.Selector, resource workloadinterface.IMetadata, name string, cleanPaths []string) (matched, shifted bool, err error) {
+	var ops []jsonPatchOp
 	if err := yaml.Unmarshal(patchData, &ops); err == nil && len(ops) > 0 && ops[0].Path != "" {
-		for _, op := range ops {
-			if strings.EqualFold(op.Op, "test") {
-				continue
-			}
-			pointer := splitJSONPointer(op.Path)
-			for _, cp := range cleanPaths {
-				if pointerMatchesPath(pointer, cp) {
-					return true, nil
+		for _, cp := range cleanPaths {
+			// The last operation to affect a path decides it.
+			for _, op := range slices.Backward(ops) {
+				writes, shifts := op.effectOn(cp)
+				if writes {
+					return true, false, nil
+				}
+				if shifts {
+					shifted = true
+					break
 				}
 			}
 		}
-		return false, nil
+		return false, shifted, nil
 	}
 
 	var obj map[string]any
 	if err := yaml.Unmarshal(patchData, &obj); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if target == nil && !matchYamlHeader(obj, resource, name) {
-		return false, nil
+		return false, false, nil
 	}
 	for _, cp := range cleanPaths {
 		if yamlDefinesField(obj, cp, resource) {
-			return true, nil
+			return true, false, nil
 		}
 	}
-	return false, nil
+	return false, false, nil
+}
+
+// effectOn reports whether the operation writes the value at a finding path, or
+// shifts a different list element to an index the path goes through.
+func (op jsonPatchOp) effectOn(path string) (writes, shifts bool) {
+	pointer := splitJSONPointer(op.Path)
+	switch strings.ToLower(op.Op) {
+	case "test":
+		return false, false
+	case "remove":
+		shifts = shiftsPathIndex(pointer, path, true)
+	case "add", "copy", "move":
+		shifts = shiftsPathIndex(pointer, path, false)
+	}
+	if shifts {
+		return false, true
+	}
+	if pointerMatchesPath(pointer, path) {
+		return true, false
+	}
+	// A move also removes its source.
+	return false, strings.EqualFold(op.Op, "move") && shiftsPathIndex(splitJSONPointer(op.From), path, true)
+}
+
+// shiftsPathIndex reports whether removing or inserting the list element at
+// pointer changes which element a list index in path refers to. Removing an
+// element shifts its own index and those after it. An inserted element is itself
+// at its index, so only those after it shift.
+func shiftsPathIndex(pointer []string, path string, remove bool) bool {
+	segments, err := pathparse.ParsePath(path)
+	if err != nil || len(pointer) == 0 {
+		return false
+	}
+	list := pointer[:len(pointer)-1]
+	// Not a number: a map key, or "-", which appends and shifts nothing.
+	index, err := strconv.Atoi(pointer[len(pointer)-1])
+	if err != nil {
+		return false
+	}
+	var prefix []string
+	for _, seg := range segments {
+		prefix = append(prefix, seg.Key)
+		if seg.Index < 0 {
+			continue
+		}
+		if hasSuffix(list, prefix) {
+			// Kustomize counts negative indexes from the end: -1 is the last
+			// element, and any other may be before this one.
+			return index != -1 && (index < seg.Index || (remove && index == seg.Index))
+		}
+		prefix = append(prefix, strconv.Itoa(seg.Index))
+	}
+	return false
 }
 
 // splitJSONPointer splits a JSON pointer into its decoded segments. A numeric

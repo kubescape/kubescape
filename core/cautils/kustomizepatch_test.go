@@ -648,7 +648,7 @@ func TestTraceKustomizePatch_DottedKeys(t *testing.T) {
 func TestPatchMatchesPaths_Json6902ListIndex(t *testing.T) {
 	patch := []byte("- {op: replace, path: /spec/template/spec/containers/0/image, value: nginx}\n")
 	for path, want := range map[string]bool{"spec.containers[0].image": true, "spec.containers[1].image": false} {
-		got, err := patchMatchesPaths(patch, nil, nil, "", []string{path})
+		got, _, err := patchMatchesPaths(patch, nil, nil, "", []string{path})
 		require.NoError(t, err)
 		assert.Equal(t, want, got, path)
 	}
@@ -685,7 +685,7 @@ func TestPatchMatchesPaths_Json6902ListIndexOrKey(t *testing.T) {
 	}
 	for _, tt := range tests {
 		patch := []byte("- {op: replace, path: '" + tt.pointer + "', value: x}\n")
-		got, err := patchMatchesPaths(patch, nil, nil, "", []string{tt.path})
+		got, _, err := patchMatchesPaths(patch, nil, nil, "", []string{tt.path})
 		require.NoError(t, err)
 		assert.Equal(t, tt.want, got, "%s against %s", tt.path, tt.pointer)
 	}
@@ -713,6 +713,78 @@ func TestTraceKustomizePatch_Json6902WholeListReplacement(t *testing.T) {
 	}
 }
 
+func TestTraceKustomizePatch_Json6902IndexShift(t *testing.T) {
+	const image0 = "- {op: replace, path: /spec/containers/0/image, value: 'app:patched'}\n"
+	const image1 = "- {op: replace, path: /spec/containers/1/image, value: 'app:patched'}\n"
+	for _, tt := range []struct {
+		name, early, late string
+		lateTarget        string
+		image             string // rendered spec.containers[0].image
+		want              string
+	}{
+		{"removing an earlier element", image1, "- {op: remove, path: /spec/containers/0}\n", "demo", "app:patched", ""},
+		{"earlier write to the removed element", image0, "- {op: remove, path: /spec/containers/0}\n", "demo", "app:0", ""},
+		{"moving an earlier element", image1, "- {op: move, from: /spec/containers/0, path: /spec/containers/1}\n", "demo", "app:patched", ""},
+		{"removing a later element", image0, "- {op: remove, path: /spec/containers/1}\n", "demo", "app:patched", "early.yaml"},
+		{"inserting at the element", image0, "- {op: add, path: /spec/containers/0, value: {name: new, image: 'new:1'}}\n", "demo", "new:1", "late.yaml"},
+		{"inserting after the element", image0, "- {op: add, path: /spec/containers/1, value: {name: new, image: 'new:1'}}\n", "demo", "app:patched", "early.yaml"},
+		{"removing then writing", image1, "- {op: remove, path: /spec/containers/0}\n- {op: replace, path: /spec/containers/0/image, value: 'app:late'}\n", "demo", "app:late", "late.yaml"},
+		{"writing then removing", image1, "- {op: replace, path: /spec/containers/0/image, value: 'app:late'}\n- {op: remove, path: /spec/containers/0}\n", "demo", "app:patched", ""},
+		{"removing from another resource", image0, "- {op: remove, path: /spec/containers/0}\n", "other", "app:patched", "early.yaml"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, obj := renderKustomization(t, map[string]string{
+				"kustomization.yaml": "resources: [pod.yaml, other.yaml]\npatches:\n- path: early.yaml\n  target: {kind: Pod, name: demo}\n- path: late.yaml\n  target: {kind: Pod, name: " + tt.lateTarget + "}\n",
+				"pod.yaml":           "apiVersion: v1\nkind: Pod\nmetadata: {name: demo, namespace: a}\nspec: {containers: [{name: first, image: 'first:0'}, {name: app, image: 'app:0'}]}\n",
+				"other.yaml":         "apiVersion: v1\nkind: Pod\nmetadata: {name: other, namespace: b}\nspec: {containers: [{name: first, image: 'first:0'}, {name: app, image: 'app:0'}]}\n",
+				"early.yaml":         tt.early,
+				"late.yaml":          tt.late,
+			}, ".", "a")
+			container := obj["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+			require.Equal(t, tt.image, container["image"])
+			src := reporthandling.Source{Path: root, RelativePath: "pod.yaml", FileType: reporthandling.SourceTypeKustomizeDirectory, KustomizeDirectoryName: root}
+			assert.Equal(t, tt.want, TraceKustomizePatch(localworkload.NewLocalWorkload(obj), []string{"spec.containers[0].image"}, src))
+		})
+	}
+}
+
+func TestPatchMatchesPaths_Json6902IndexShift(t *testing.T) {
+	tests := []struct {
+		op      string
+		path    string
+		matched bool
+		shifted bool
+	}{
+		{op: "{op: remove, path: /spec/containers/0}", path: "spec.containers[0]", shifted: true},
+		{op: "{op: remove, path: /spec/containers/0}", path: "spec.containers[1].image", shifted: true},
+		{op: "{op: remove, path: /spec/containers/2}", path: "spec.containers[1].image"},
+		{op: "{op: remove, path: /spec/template/spec/containers/0}", path: "spec.containers[0].image", shifted: true},
+		{op: "{op: remove, path: /spec/initContainers/0}", path: "spec.containers[0].image"},
+		{op: "{op: add, path: /spec/containers/0, value: x}", path: "spec.containers[1].image", shifted: true},
+		{op: "{op: copy, from: /spec/containers/2, path: /spec/containers/0}", path: "spec.containers[1].image", shifted: true},
+		{op: "{op: copy, from: /spec/containers/0, path: /spec/containers/2}", path: "spec.containers[1].image"},
+		{op: "{op: move, from: /spec/containers/2, path: /spec/containers/0}", path: "spec.containers[0].image", matched: true},
+		{op: "{op: replace, path: /spec/containers/0, value: x}", path: "spec.containers[1].image"},
+		// Lists inside a list element shift too, but only below that element.
+		{op: "{op: remove, path: /spec/containers/0/ports/0}", path: "spec.containers[0].ports[1].hostPort", shifted: true},
+		{op: "{op: remove, path: /spec/containers/1/ports/0}", path: "spec.containers[0].ports[1].hostPort"},
+		{op: "{op: remove, path: /spec/containers/0/ports/0}", path: "spec.containers[0].image"},
+		// Appending or removing the last element shifts nothing.
+		{op: "{op: add, path: /spec/containers/-, value: x}", path: "spec.containers[0].image"},
+		{op: "{op: remove, path: /spec/containers/-1}", path: "spec.containers[0].image"},
+		{op: "{op: remove, path: /spec/containers/-2}", path: "spec.containers[0].image", shifted: true},
+		// Removing a field, or a numeric map key, is still a definite write.
+		{op: "{op: remove, path: /spec/containers/0/securityContext}", path: "spec.containers[0].securityContext.privileged", matched: true},
+		{op: "{op: remove, path: /data/0}", path: "data['0']", matched: true},
+	}
+	for _, tt := range tests {
+		matched, shifted, err := patchMatchesPaths([]byte("- "+tt.op+"\n"), nil, nil, "", []string{tt.path})
+		require.NoError(t, err)
+		assert.Equal(t, tt.matched, matched, "matched: %s against %s", tt.path, tt.op)
+		assert.Equal(t, tt.shifted, shifted, "shifted: %s against %s", tt.path, tt.op)
+	}
+}
+
 func TestPatchMatchesPaths_StrategicMergeIndexOrKey(t *testing.T) {
 	tests := []struct {
 		patch string
@@ -728,7 +800,7 @@ func TestPatchMatchesPaths_StrategicMergeIndexOrKey(t *testing.T) {
 		{patch: "spec: {settings: [a, b]}", path: "spec.settings['[1]']", want: false},
 	}
 	for _, tt := range tests {
-		got, err := patchMatchesPaths([]byte(tt.patch), nil, nil, "", []string{tt.path})
+		got, _, err := patchMatchesPaths([]byte(tt.patch), nil, nil, "", []string{tt.path})
 		require.NoError(t, err)
 		assert.Equal(t, tt.want, got, "%s against %s", tt.path, tt.patch)
 	}
