@@ -378,9 +378,11 @@ func isPSSSARIFReport(data []byte) bool {
 		!decodeSARIF(raw, &run) || run.Tool == nil || run.Tool.Driver == nil {
 		return false
 	}
+	if run.ColumnKind != nil && string(run.ColumnKind) != `"utf16CodeUnits"` {
+		return false
+	}
 	driver := run.Tool.Driver
-	return (run.ColumnKind == nil || string(run.ColumnKind) == `"utf16CodeUnits"`) &&
-		driver.Name == "kubescape" && driver.InformationURI == "https://kubescape.io" &&
+	return driver.Name == "kubescape" && driver.InformationURI == "https://kubescape.io" &&
 		pssSARIFEntries(driver.Rules, "id") && pssSARIFEntries(run.Results, "ruleId")
 }
 
