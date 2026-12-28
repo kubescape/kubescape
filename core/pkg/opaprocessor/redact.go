@@ -2172,7 +2172,8 @@ func arithmeticEnd(s string, i int) (int, bool) {
 // backtick in it is left out, since counting its parentheses could then take
 // commands after it for arithmetic. A ${ } with a quote, a backtick or a
 // parenthesis in it can hold a } that does not end it, so no (( is read from
-// there on.
+// there on. The same goes for =~ and for a pattern such as @( outside any
+// parentheses, where (( groups a regex or a pattern and <( in it still runs.
 func arithmeticEnds(s string) map[int]int {
 	if !strings.Contains(s, "((") || !strings.Contains(s, "<(") && !strings.Contains(s, ">(") {
 		return nil
@@ -2185,6 +2186,9 @@ func arithmeticEnds(s string) map[int]int {
 	braces := 0
 	for i := 0; i < len(s); i++ {
 		if braces > 0 && strings.IndexByte("()\"'`", s[i]) >= 0 {
+			return ends
+		}
+		if strings.HasPrefix(s[i:], "=~") || len(open) == 0 && strings.IndexByte("@?*+!", s[i]) >= 0 && strings.HasPrefix(s[i+1:], "(") {
 			return ends
 		}
 		switch s[i] {
