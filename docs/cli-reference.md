@@ -1552,14 +1552,15 @@ helm template my-release ./my-chart --namespace production --values prod.yaml > 
 "${scan[@]}" rendered.yaml --output verification.json
 ```
 
-Before removing `--post-renderer`, find each affected `resourceID` in `results[]` and
-each original `controlID` in its `controls[]`. Require every check to run and pass.
-Local scans honor inline exceptions by default. If `status.subStatus` is `w/exceptions`,
-rescan without that exception. Missing resources and skipped checks cannot prove a fix.
+Source paths affect `resourceID`. Use it to link `resources[]` and `results[]` within each report.
+Across reports, match each affected `resources[].object` by `apiVersion`, `kind`,
+`metadata.namespace` and `metadata.name`. Stop on missing or ambiguous matches.
+Then check each original `controlID` in the matched result's `controls[]`. Local scans honor
+inline exceptions. For `status.subStatus` of `w/exceptions`, rescan without that exception.
+Remove `--post-renderer` only if every affected control ran and passed on each resource.
 
-**If findings remain, scan the chart.** Running `fix` on rendered YAML can edit it but
-cannot generate Helm patches. In the same Bash session and directory, repeat deployment
-values and overrides on both commands and use a fresh output directory.
+**If findings remain, scan the chart.** `fix` needs a chart report to generate Helm patches.
+Use the same shell, directory, values and overrides. Choose a fresh output directory.
 
 ```bash
 "${scan[@]}" ./my-chart --release-name my-release --release-namespace production \
@@ -1570,9 +1571,8 @@ kubescape fix chart-report.json --release-name my-release --release-namespace pr
 
 A no-output run can leave stale files. Review skipped-resource warnings even if both
 `Kustomize patches written` and `Helm post-renderer script written` appear.
-After both messages, repeat the render with `--post-renderer ./replacement/renderer.sh`
-and rescan the result with the same settings. Deploy only after the JSON checks above
-confirm every affected resource was evaluated and every affected control passed.
+After both messages, render with `--post-renderer ./replacement/renderer.sh` and rescan.
+Deploy only if every affected resource and control passes the JSON checks above.
 
 ### Selecting controls to fix
 
