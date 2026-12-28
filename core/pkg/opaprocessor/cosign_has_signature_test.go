@@ -1,10 +1,12 @@
 package opaprocessor
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -15,6 +17,11 @@ import (
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/reporthandling"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
+	"github.com/kubescape/opa-utils/resources"
 	"github.com/sigstore/cosign/v3/pkg/types"
 	protodsse "github.com/sigstore/protobuf-specs/gen/pb-go/dsse"
 	"github.com/stretchr/testify/assert"
@@ -162,4 +169,202 @@ func Test_has_signature_CancelledDuringBundleLookup(t *testing.T) {
 	start := time.Now()
 	assert.False(t, has_signature(ctx, img.String()))
 	assert.Less(t, time.Since(start), 5*time.Second)
+}
+
+const hasSignatureRule = `package armo_builtins
+
+import rego.v1
+
+deny contains msga if {
+	pod := input[_]
+	image := pod.spec.containers[_].image
+	not cosign.has_signature(image)
+	msga := {
+		"alertMessage": image,
+		"packagename": "armo_builtins",
+		"alertScore": 7,
+		"alertObject": {"k8sApiObjects": [pod]},
+	}
+}
+`
+
+func Test_has_signature_InvalidReferrerEntry(t *testing.T) {
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name, old, new string
+		want           bool
+	}{
+		{name: "none", want: true},
+		{name: "before the bundle", old: `"manifests":[{`, new: `"manifests":[{},{`},
+		{name: "after the bundle", old: `}]`, new: `},{}]`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)), registry.WithReferrersSupport(true))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.Contains(r.URL.Path, "/referrers/") {
+					handler.ServeHTTP(w, r)
+					return
+				}
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, r)
+				index := recorder.Body.String()
+				if tt.old != "" {
+					assert.Equal(t, 1, strings.Count(index, tt.old), index)
+					index = strings.Replace(index, tt.old, tt.new, 1)
+				}
+				w.Header().Set("Content-Type", recorder.Header().Get("Content-Type"))
+				_, _ = io.WriteString(w, index)
+			}))
+			t.Cleanup(server.Close)
+			img := pushRandomImage(t, strings.TrimPrefix(server.URL, "http://")+"/test/signed")
+			attachBundle(t, img, img, signer, nil, types.CosignSignPredicateType)
+
+			assert.Equal(t, tt.want, has_signature(context.Background(), img.String()))
+		})
+	}
+}
+
+func TestProcess_SharesSignatureLookupsAcrossNamespaces(t *testing.T) {
+	t.Setenv("LARGE_CLUSTER_SIZE", "1") // force one scope per namespace
+
+	var manifestRequests atomic.Int32
+	handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/manifests/") {
+			manifestRequests.Add(1)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	repo := strings.TrimPrefix(server.URL, "http://") + "/test/"
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	unsigned := pushRandomImage(t, repo+"unsigned")
+	legacy := pushRandomImage(t, repo+"legacy")
+	attachSignature(t, legacy, signImageDigestWithoutBundle(t, signer, legacy))
+	bundled := pushRandomImage(t, repo+"bundled")
+	attachBundle(t, bundled, bundled, signer, nil, types.CosignSignPredicateType)
+
+	rule := testMakeRule("has-image-signature", hasSignatureRule)
+	rule.Match = []reporthandling.RuleMatchObjects{{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}}}
+	policies := &cautils.Policies{Controls: map[string]reporthandling.Control{
+		"C-0237": {ControlID: "C-0237", Rules: []reporthandling.PolicyRule{*rule}},
+	}}
+
+	// scan runs a new scan of the same images in each namespace and returns its
+	// manifest requests.
+	scan := func(namespaces ...string) int32 {
+		opap := newParityProcessor(policies)
+		opap.AllResources = map[string]workloadinterface.IMetadata{}
+		opap.K8SResources = cautils.K8SResources{}
+		want := map[string]apis.ScanningStatus{}
+		for _, namespace := range namespaces {
+			for img, status := range map[string]apis.ScanningStatus{
+				unsigned.String(): apis.StatusFailed,
+				legacy.String():   apis.StatusPassed,
+				bundled.String():  apis.StatusPassed,
+			} {
+				pod := signaturePod(fmt.Sprintf("pod-%d", len(want)), namespace, img)
+				opap.AllResources[pod.GetID()] = pod
+				opap.K8SResources["/v1/pods"] = append(opap.K8SResources["/v1/pods"], pod.GetID())
+				want[pod.GetID()] = status
+			}
+		}
+		opap.SetInitialResourceCount(len(want))
+
+		manifestRequests.Store(0)
+		require.NoError(t, opap.Process(context.Background(), policies, nil))
+		got := map[string]apis.ScanningStatus{}
+		for id, result := range opap.ResourcesResult {
+			got[id] = result.GetStatus(nil).Status()
+		}
+		assert.Equal(t, want, got)
+		return manifestRequests.Load()
+	}
+
+	one := scan("ns-a")
+	assert.Positive(t, one)
+	assert.Equal(t, one, scan("ns-a", "ns-b"), "a second namespace must not repeat the lookups, and a new scan must not reuse them")
+}
+
+func TestRunRegoOnK8s_InconclusiveSignatureLookupIsRetried(t *testing.T) {
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name string
+		// breaks reports whether the request, the nth manifest or referrers
+		// request of the first lookup, is the one that goes wrong.
+		breaks func(path string, n int32) bool
+		status int // answer of the broken request, 403 by default
+		legacy bool
+		cancel bool
+	}{
+		{name: "image manifest denied", breaks: func(_ string, n int32) bool { return n == 1 }},
+		{name: "image manifest not found", breaks: func(_ string, n int32) bool { return n == 1 }, status: http.StatusNotFound},
+		{name: "signature manifest denied", breaks: func(path string, _ int32) bool { return strings.HasSuffix(path, ".sig") }, legacy: true},
+		{name: "referrers denied", breaks: func(path string, _ int32) bool { return strings.Contains(path, "/referrers/") }},
+		{name: "bundle manifest denied", breaks: func(_ string, n int32) bool { return n == 4 }},
+		{name: "context cancelled", breaks: func(path string, _ int32) bool { return strings.Contains(path, "/referrers/") }, cancel: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var armed, broke atomic.Bool
+			var requests atomic.Int32
+			handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)), registry.WithReferrersSupport(true))
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				lookup := strings.Contains(r.URL.Path, "/manifests/") || strings.Contains(r.URL.Path, "/referrers/")
+				if armed.Load() && lookup && tt.breaks(r.URL.Path, requests.Add(1)) {
+					broke.Store(true)
+					if tt.cancel {
+						cancel()
+						<-r.Context().Done()
+						return
+					}
+					w.WriteHeader(cmp.Or(tt.status, http.StatusForbidden))
+					return
+				}
+				handler.ServeHTTP(w, r)
+			}))
+			t.Cleanup(server.Close)
+			img := pushRandomImage(t, strings.TrimPrefix(server.URL, "http://")+"/test/signed")
+			if tt.legacy {
+				attachSignature(t, img, signImageDigestWithoutBundle(t, signer, img))
+			} else {
+				attachBundle(t, img, img, signer, nil, types.CosignSignPredicateType)
+			}
+
+			opap := NewOPAProcessor(nil, nil, "test", "", "", false, nil)
+			rule := testMakeRule("has-image-signature", hasSignatureRule)
+			eval := func(ctx context.Context) ([]reporthandling.RuleResponse, error) {
+				input := []map[string]any{signaturePod("pod", "default", img.String()).GetObject()}
+				return opap.runRegoOnK8s(ctx, rule, input, func(r *reporthandling.PolicyRule) string { return r.Rule }, resources.RegoDependenciesData{}, "C-0237")
+			}
+
+			armed.Store(true)
+			responses, err := eval(ctx)
+			require.True(t, broke.Load())
+			if !tt.cancel {
+				require.NoError(t, err)
+				assert.Len(t, responses, 1)
+			}
+
+			armed.Store(false)
+			responses, err = eval(context.Background())
+			require.NoError(t, err)
+			assert.Empty(t, responses, "the image is signed, the first answer must not be reused")
+		})
+	}
+}
+
+func signaturePod(podName, namespace, img string) workloadinterface.IMetadata {
+	return workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"name": podName, "namespace": namespace},
+		"spec":       map[string]any{"containers": []any{map[string]any{"name": "app", "image": img}}},
+	})
 }
