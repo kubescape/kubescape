@@ -969,6 +969,16 @@ A scan does not know all namespaces if its controls do not read Namespaces
 `--label-selector` or a kind filter leaves some out. The findings then stay in
 the subject's namespace, as they do with `--hide` and `--encrypt`.
 
+**Stale reports after scope changes (limitation):** When a missing
+ServiceAccount namespace is recreated (or a binding is removed), a later scan
+can move the finding back to its new destination. A full scan replaces the
+previous report; a partial scan (such as `scan control C-0035,C-0209`) does
+not emit a report for the old destination, so applying its YAML alone leaves
+the old `PolicyReport` or `ClusterPolicyReport` stale and can show duplicate
+findings. Until automated report reconciliation is implemented (tracked in
+`#7607`), run a full scan or prune obsolete reports explicitly after namespace
+or binding changes.
+
 ### OpenTelemetry export
 
 `--otel-endpoint` sends the scan's traces and metrics to any OTLP collector.
