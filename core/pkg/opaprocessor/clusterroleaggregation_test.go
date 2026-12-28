@@ -243,6 +243,44 @@ func TestAggregatedClusterRoles_StopWhenTheControlTimesOut(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+type cancelAfterChecksContext struct {
+	context.Context
+	checks      int
+	cancelAfter int
+}
+
+func (c *cancelAfterChecksContext) Err() error {
+	c.checks++
+	if c.checks > c.cancelAfter {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestClusterRoleAggregation_StopsDuringConstructionAndExpansion(t *testing.T) {
+	roles := []map[string]any{
+		clusterRole(t, "ops", "", selectLabel(`x: "1"`)),
+		clusterRole(t, "a", `x: "1"`, "", "pods"),
+		anyBinding(),
+	}
+
+	t.Run("graph construction", func(t *testing.T) {
+		ctx := &cancelAfterChecksContext{Context: context.Background(), cancelAfter: 2}
+		graph, err := newClusterRoleGraph(ctx, roles)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, graph)
+	})
+
+	t.Run("selector traversal", func(t *testing.T) {
+		graph, err := newClusterRoleGraph(context.Background(), roles)
+		require.NoError(t, err)
+		ctx := &cancelAfterChecksContext{Context: context.Background(), cancelAfter: 2}
+		rules, err := graph.effectiveRules(ctx, 0)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, rules, "cancellation must not return partial rules")
+	})
+}
+
 // The API server evaluates an admission policy on the object it is given, and
 // never on the rules the controller adds later.
 func TestEvaluationInput_CELRuleGetsTheManifest(t *testing.T) {
