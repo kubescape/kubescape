@@ -1540,19 +1540,38 @@ a config omits, so the live `envFrom` survives.
 
 ### Recovering from a stale Helm post-renderer patch
 
-If a patch test fails, render the current chart without the rejected renderer
-using the same release name, namespace and values as the deployment. Rescan the
-rendered manifests with the original controls and rerun `kubescape fix`.
+**Verify the deployment without the old renderer.** If a patch test fails,
+render the current chart with the deployment's release name, namespace, values
+and overrides. Match upgrade and cluster capabilities where applicable.
+Scan the rendered YAML with the original controls (here, `C-0016`).
 
-Use a replacement only when the run reports both `Kustomize patches written`
-and `Helm post-renderer script written`. A no-output run can leave earlier
-files in place. Their presence and the message `No issues to fix.` do not
-prove that the chart passes.
+```bash
+helm template my-release ./my-chart --namespace production --values prod.yaml > rendered.yaml
+kubescape scan control C-0016 rendered.yaml --view control --verbose
+```
 
-Check that the scan evaluated every previously patched resource and that each
-affected control now passes without the renderer. If so, remove the obsolete
-`--post-renderer` argument from the Helm command or deployment automation
-before retrying. If checks failed or were skipped, resolve them before deploying.
+Remove `--post-renderer` from the deployment only if every previously patched
+resource was evaluated and all affected controls pass. Resolve skipped checks
+before deploying. Do not run `fix` on the rendered YAML report to regenerate
+a renderer. It can edit the YAML but lacks Helm chart source information.
+
+**Generate a replacement if findings remain.** From the directory containing
+`my-chart/` and `prod.yaml`, scan the chart itself and run `fix` on that JSON
+report from the same directory. Repeat the release settings, values and
+overrides on both commands. Choose a fresh output directory.
+
+```bash
+kubescape scan control C-0016 ./my-chart --release-name my-release --release-namespace production \
+  --values prod.yaml --format json --output chart-report.json
+kubescape fix chart-report.json --release-name my-release --release-namespace production \
+  --values prod.yaml --output-kustomize ./replacement --output-post-renderer ./replacement
+```
+
+Look for both `Kustomize patches written` and `Helm post-renderer script written`.
+If either message is missing, review warnings and resolve outstanding findings
+before retrying. A no-output run can leave old files in place. Neither their presence nor
+`No issues to fix.` proves the chart passes. Render again with
+`--post-renderer ./replacement/renderer.sh` and rescan before deploying.
 
 ### Selecting controls to fix
 
