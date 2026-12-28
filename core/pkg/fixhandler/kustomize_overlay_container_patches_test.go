@@ -937,7 +937,7 @@ func TestApplyKustomizeOverlay_KnownOriginWithPatchBehindRemediationKeepsSecurit
 func TestApplyKustomizeOverlay_KnownOriginWithParentCreatedAfterPatches(t *testing.T) {
 	const securityContext = "spec.template.spec.containers[0].securityContext"
 	replace := func(field string) string {
-		return "replacements:\n  - source: {kind: Deployment, name: my-app, fieldPath: spec.replicas}\n    targets:\n      - select: {kind: Deployment, name: my-app}\n        fieldPaths: [" + field + "]\n        options: {create: true}\n"
+		return "replacements:\n  - source: {kind: Deployment, name: my-app, fieldPath: metadata.name}\n    targets:\n      - select: {kind: Deployment, name: my-app}\n        fieldPaths: [\"" + field + "\"]\n        options: {create: true}\n"
 	}
 	limits := "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/containers/0/imagePullPolicy, value: Always}\n"
 	for _, tt := range []struct {
@@ -955,10 +955,6 @@ func TestApplyKustomizeOverlay_KnownOriginWithParentCreatedAfterPatches(t *testi
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			root, overlayDir := writeHardenedOverlay(t, tt.baseFields, tt.overlayFields)
-			deployment := filepath.Join(root, "base", "deployment.yaml")
-			content, err := os.ReadFile(deployment)
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(deployment, []byte(strings.Replace(string(content), "spec:\n", "spec:\n  replicas: 2\n", 1)), 0600))
 			fix := func() (int, []error) {
 				return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", tt.path)
 			}
