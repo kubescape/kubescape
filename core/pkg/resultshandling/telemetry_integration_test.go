@@ -84,8 +84,9 @@ func TestHandleResultsExportsToCollector(t *testing.T) {
 	assert.Contains(t, collector.SpanNames(), "reporting")
 
 	assert.Equal(t, int64(2), collector.SumPoints("kubescape_scan_image_vulnerabilities_total", map[string]string{
-		"kubescape.image":    "nginx:1.25",
-		"kubescape.severity": "critical",
+		"kubescape.image":           "nginx:1.25",
+		"kubescape.severity":        "critical",
+		"kubescape.scan.incomplete": "false",
 	}))
 	assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_controls_total", map[string]string{
 		"kubescape.control.status": string(apis.StatusFailed),
