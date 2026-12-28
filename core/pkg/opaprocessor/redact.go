@@ -49,6 +49,9 @@ var (
 	// A lone user info in an http(s) URL, as in https://TOKEN@github.com, is
 	// almost always a token.
 	urlTokenPattern = regexp.MustCompile(`(?i)(https?://)[^/?#\s:@"]+@`)
+	// Query parameters whose name looks like a secret carry their value in the
+	// URL and must not be disclosed in reports.
+	urlQueryParamPattern = regexp.MustCompile(`([?&])([^=&]+)=([^&#]*)`)
 
 	// Names that hold a password itself. Their value is the password even when
 	// it reads true or false, unlike a switch such as --enable-token-auth.
@@ -303,7 +306,19 @@ func redactURLPasswords(s string) string {
 		return s
 	}
 	s = urlPasswordPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
-	return urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+	s = urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+	// Mask the values of query parameters whose name looks like a secret.
+	s = urlQueryParamPattern.ReplaceAllStringFunc(s, func(match string) string {
+		sub := urlQueryParamPattern.FindStringSubmatch(match)
+		if len(sub) != 4 {
+			return match
+		}
+		if !isSecretName(sub[2]) {
+			return match
+		}
+		return sub[1] + sub[2] + "=" + redactedValue
+	})
+	return s
 }
 
 // redactJSONSecrets masks the string value of each inline JSON pair whose key
