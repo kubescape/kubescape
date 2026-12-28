@@ -1460,6 +1460,53 @@ func TestHandleResults_RestoresReportAfterSeverityFilter(t *testing.T) {
 	assert.Len(t, rh.ScanData.ResourcesResult["resource-1"].AssociatedControls, 2, "AssociatedControls must be unfiltered after HandleResults")
 }
 
+func TestHandleResults_PdfNoControlsAfterSeverityFilter(t *testing.T) {
+	ctx := context.Background()
+	session := &cautils.OPASessionObj{
+		Report: &reporthandlingv2.PostureReport{
+			SummaryDetails: reportsummary.SummaryDetails{
+				Controls: reportsummary.ControlSummaries{
+					"C-LOW": {ControlID: "C-LOW", ScoreFactor: 1, StatusInfo: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+				},
+			},
+		},
+		ScanCoverage: cautils.ScanCoverage{
+			Degraded:          true,
+			EvaluatedControls: 1,
+			TotalControls:     2,
+			CoverageScore:     50,
+			NotEvaluatedControls: []cautils.NotEvaluatedControl{
+				{ControlID: "C-SKIPPED", Reason: "cronjobs API unavailable"},
+			},
+		},
+	}
+	outputPath := filepath.Join(t.TempDir(), "filtered.pdf")
+	p := printerv2.NewPdfPrinter()
+	require.NoError(t, p.SetWriter(ctx, outputPath))
+	t.Cleanup(func() { _ = p.CloseWriter() })
+	rh := &ResultsHandler{
+		ScanData:    session,
+		UiPrinter:   &SpyPrinter{},
+		PrinterObjs: []printer.IPrinter{p},
+		ImageScanData: []cautils.ImageScanData{
+			{Image: "combined:latest", Matches: match.NewMatches()},
+		},
+	}
+	require.NoError(t, rh.HandleResults(ctx, &cautils.ScanInfo{MinSeverity: "high"}))
+
+	raw, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	content := string(raw)
+	assert.Contains(t, content, "No matching posture controls")
+	assert.NotContains(t, content, "C-LOW")
+	assert.Contains(t, content, "Scan coverage")
+	assert.Contains(t, content, "Skipped controls")
+	assert.Contains(t, content, "C-SKIPPED")
+	assert.Contains(t, content, "cronjobs API unavailable")
+	assert.Contains(t, content, "Image scan: combined:latest")
+	assert.Contains(t, content, "No vulnerabilities found")
+}
+
 // TestHandleResults_ComputesVAPCoverage verifies the vapreconcile.BuildCoverage
 // wiring added alongside the existing BuildIndex/EnrichSummary call: a
 // control bound to a policy whose only binding is scoped to a namespace the

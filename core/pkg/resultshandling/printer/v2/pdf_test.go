@@ -270,6 +270,27 @@ func TestActionPrint_PdfCombinedWritesBothSections(t *testing.T) {
 	assert.Contains(t, string(raw), "C-COMBINED")
 }
 
+func TestActionPrint_PdfNoPostureControls(t *testing.T) {
+	ctx := context.Background()
+	pp := NewPdfPrinter()
+	outputPath := filepath.Join(t.TempDir(), "empty-posture.pdf")
+	require.NoError(t, pp.SetWriter(ctx, outputPath))
+	t.Cleanup(func() { _ = pp.CloseWriter() })
+
+	session := &cautils.OPASessionObj{Report: &reporthandlingv2.PostureReport{}}
+	require.NoError(t, pp.ActionPrint(ctx, session, nil))
+	require.NoError(t, pp.CloseWriter())
+
+	raw, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	content := string(raw)
+	assert.True(t, strings.HasPrefix(content, "%PDF-"))
+	assert.True(t, strings.HasSuffix(strings.TrimSpace(content), "%%EOF"))
+	assert.Contains(t, content, "Report date:")
+	assert.Contains(t, content, "No matching posture controls")
+	assert.Contains(t, content, "Resource summary")
+}
+
 // TestActionPrint_PdfMissingData checks that ActionPrint returns an error when neither posture nor image data is present.
 func TestActionPrint_PdfMissingData(t *testing.T) {
 	tmpFile, err := os.CreateTemp(t.TempDir(), "pdf-*.pdf")
