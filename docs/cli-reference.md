@@ -62,6 +62,7 @@ What this does not cover:
 - The `apiVersion`, `kind`, name and namespace of a resource and the names of its
   containers and environment variables, which the results use to say what a
   finding is about, and the keys of maps.
+- What a sensitive key selects from an object, such as `local.names[var.tier]`.
 - The names of the scanned images in the results of `--scan-images`.
 - What a finding says by itself. A failed control for privileged containers tells
   that `privileged` is `true`.

@@ -33,8 +33,12 @@ type terraformSensitivity struct {
 	// module is the context of the module that was bound last. contexts holds
 	// the context with marked values for it, and for each context of an element
 	// of the current block.
-	module   *hcl.EvalContext
-	contexts map[*hcl.EvalContext]*hcl.EvalContext
+	module    *hcl.EvalContext
+	contexts  map[*hcl.EvalContext]*hcl.EvalContext
+	functions map[string]function.Function // of the marked contexts
+	// refersToMarked caches terraformMarkWalker.refersToMarked for the references
+	// to variables and locals of the module.
+	refersToMarked map[*hclsyntax.ScopeTraversalExpr]bool
 }
 
 // newTerraformSensitivity marks the values in vars of the variables that are
@@ -64,7 +68,9 @@ func newTerraformSensitivity(declared map[string]terraformVariable, vars map[str
 	if !found {
 		return nil
 	}
-	return &terraformSensitivity{vars: marked, locals: map[string]cty.Value{}}
+	s := &terraformSensitivity{vars: marked, locals: map[string]cty.Value{}}
+	s.functions = s.newFunctions()
+	return s
 }
 
 // terraformWithMarksOf returns val with the marks of marked, the same value
@@ -85,7 +91,8 @@ func terraformWithMarksOf(val, marked cty.Value) cty.Value {
 func (s *terraformSensitivity) bind(ctx *hcl.EvalContext) {
 	if s != nil {
 		marked := newTerraformEvalContext(s.vars, s.locals)
-		marked.Functions = terraformMarkedFunctions
+		marked.Functions = s.functions
+		s.refersToMarked = map[*hclsyntax.ScopeTraversalExpr]bool{}
 		s.module = ctx
 		s.contexts = map[*hcl.EvalContext]*hcl.EvalContext{ctx: marked}
 	}
@@ -150,10 +157,10 @@ func (s *terraformSensitivity) setLocal(name string, expr hcl.Expression, ctx *h
 	}
 }
 
-// terraformMarkedFunctions are the functions for contexts with marked values. The
+// newFunctions returns the functions for contexts with marked values. The
 // results of try and can tell whether an expression fails, which can depend on
 // the content of a sensitive value, but HCL's versions don't mark them for it.
-var terraformMarkedFunctions = func() map[string]function.Function {
+func (s *terraformSensitivity) newFunctions() map[string]function.Function {
 	functions := maps.Clone(terraformFunctions)
 	functions["try"] = function.New(&function.Spec{
 		VarParam: &function.Parameter{Name: "expressions", Type: customdecode.ExpressionClosureType},
@@ -162,8 +169,11 @@ var terraformMarkedFunctions = func() map[string]function.Function {
 			var marks []cty.ValueMarks
 			for _, arg := range args {
 				closure := customdecode.ExpressionClosureFromVal(arg)
-				marks = append(marks, terraformClosureMarks(closure))
-				if val, diags := closure.Value(); !diags.HasErrors() {
+				val, diags := closure.Value()
+				if diags.HasErrors() || !s.partsKeepMarks(closure.Expression, closure.EvalContext) {
+					marks = append(marks, s.closureMarks(closure))
+				}
+				if !diags.HasErrors() {
 					return val.WithMarks(marks...), nil
 				}
 			}
@@ -176,26 +186,96 @@ var terraformMarkedFunctions = func() map[string]function.Function {
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 			closure := customdecode.ExpressionClosureFromVal(args[0])
 			_, diags := closure.Value()
-			return cty.BoolVal(!diags.HasErrors()).WithMarks(terraformClosureMarks(closure)), nil
+			return cty.BoolVal(!diags.HasErrors()).WithMarks(s.closureMarks(closure)), nil
 		},
 	})
 	return functions
-}()
+}
 
-// terraformClosureMarks returns the mark of a sensitive value if the expression
-// uses one, other than in a call of nonsensitive.
-func terraformClosureMarks(closure *customdecode.ExpressionClosure) cty.ValueMarks {
-	walker := terraformMarkWalker{ctx: closure.EvalContext}
-	if node, ok := closure.Expression.(hclsyntax.Node); ok {
-		_ = hclsyntax.Walk(node, &walker)
-		if !walker.found {
-			return nil
+// partsKeepMarks reports whether the marks in the result of expr say everything
+// about its sensitive parts. They do if a sensitive value can only become a part of
+// the result, or text in one. As an index, a condition or a function argument, it can
+// decide whether expr fails or what it selects, and HCL doesn't mark the other parts
+// for that.
+func (s *terraformSensitivity) partsKeepMarks(expr hcl.Expression, ctx *hcl.EvalContext) bool {
+	keepMarks := func(expr hclsyntax.Expression) bool { return s.partsKeepMarks(expr, ctx) }
+	switch e := expr.(type) {
+	case *hclsyntax.ObjectConsExpr:
+		return !slices.ContainsFunc(e.Items, func(item hclsyntax.ObjectConsItem) bool {
+			return s.usesMarked(item.KeyExpr, ctx) || !keepMarks(item.ValueExpr)
+		})
+	case *hclsyntax.TupleConsExpr:
+		return !slices.ContainsFunc(e.Exprs, func(expr hclsyntax.Expression) bool { return !keepMarks(expr) })
+	case *hclsyntax.TemplateExpr:
+		return !slices.ContainsFunc(e.Parts, func(expr hclsyntax.Expression) bool { return !keepMarks(expr) })
+	case *hclsyntax.TemplateWrapExpr:
+		return keepMarks(e.Wrapped)
+	case *hclsyntax.ParenthesesExpr:
+		return keepMarks(e.Expression)
+	case *hclsyntax.ScopeTraversalExpr:
+		if !s.usesMarked(e, ctx) {
+			return true
 		}
+		val, _ := terraformScopeValue(ctx, e.Traversal.RootName())
+		for _, step := range e.Traversal[1:] {
+			if val.IsMarked() {
+				return false
+			}
+			val, _ = step.TraversalStep(val)
+		}
+		return !terraformHasSensitiveNull(val)
+	case *hclsyntax.FunctionCallExpr:
+		// A sensitive list of no arguments leaves no mark.
+		if e.Name == "merge" && !e.ExpandFinal {
+			return !slices.ContainsFunc(e.Args, func(expr hclsyntax.Expression) bool { return !keepMarks(expr) })
+		}
+	}
+	return !s.usesMarked(expr, ctx)
+}
+
+// terraformHasSensitiveNull reports whether val is or contains a null that is marked
+// itself. Its mark can get lost: merge skips a null argument, and the default of a
+// module variable replaces a null attribute.
+func terraformHasSensitiveNull(val cty.Value) bool {
+	found := false
+	_ = cty.Walk(val, func(_ cty.Path, part cty.Value) (bool, error) {
+		found = found || part.IsMarked() && part.IsNull()
+		return !found, nil
+	})
+	return found
+}
+
+// closureMarks returns the mark of a sensitive value if the expression uses one,
+// other than in a call of nonsensitive.
+func (s *terraformSensitivity) closureMarks(closure *customdecode.ExpressionClosure) cty.ValueMarks {
+	if !s.usesMarked(closure.Expression, closure.EvalContext) {
+		return nil
 	}
 	return cty.NewValueMarks(terraformSensitive)
 }
 
+func (s *terraformSensitivity) usesMarked(expr hcl.Expression, ctx *hcl.EvalContext) bool {
+	node, ok := expr.(hclsyntax.Node)
+	if !ok {
+		return true
+	}
+	walker := terraformMarkWalker{sensitivity: s, ctx: ctx}
+	_ = hclsyntax.Walk(node, &walker)
+	return walker.found
+}
+
+// terraformScopeValue returns the variable name and the context that defines it.
+func terraformScopeValue(ctx *hcl.EvalContext, name string) (cty.Value, *hcl.EvalContext) {
+	for ; ctx != nil; ctx = ctx.Parent() {
+		if val := ctx.Variables[name]; val != cty.NilVal {
+			return val, ctx
+		}
+	}
+	return cty.NilVal, nil
+}
+
 type terraformMarkWalker struct {
+	sensitivity  *terraformSensitivity
 	ctx          *hcl.EvalContext
 	nonsensitive int // how many calls of nonsensitive the current node is in
 	found        bool
@@ -208,7 +288,7 @@ func (w *terraformMarkWalker) Enter(node hclsyntax.Node) hcl.Diagnostics {
 			w.nonsensitive++
 		}
 	case *hclsyntax.ScopeTraversalExpr:
-		w.found = w.found || w.nonsensitive == 0 && terraformRefersToMarked(n.Traversal, w.ctx)
+		w.found = w.found || w.nonsensitive == 0 && w.refersToMarked(n)
 	}
 	return nil
 }
@@ -220,18 +300,29 @@ func (w *terraformMarkWalker) Exit(node hclsyntax.Node) hcl.Diagnostics {
 	return nil
 }
 
-// terraformRefersToMarked reports whether traversal leads to or through a
-// marked value. If it leads nowhere without passing one, that says nothing
-// about a sensitive value.
-func terraformRefersToMarked(traversal hcl.Traversal, ctx *hcl.EvalContext) bool {
-	for ctx != nil && ctx.Variables[traversal.RootName()] == cty.NilVal {
-		ctx = ctx.Parent()
-	}
+// refersToMarked reports whether expr leads to or through a marked value.
+func (w *terraformMarkWalker) refersToMarked(expr *hclsyntax.ScopeTraversalExpr) bool {
+	val, ctx := terraformScopeValue(w.ctx, expr.Traversal.RootName())
 	if ctx == nil {
 		return false
 	}
-	val := ctx.Variables[traversal.RootName()]
-	for _, step := range traversal[1:] {
+	if ctx != w.sensitivity.contexts[w.sensitivity.module] {
+		return terraformLeadsToMarked(val, expr.Traversal[1:])
+	}
+	// The value can be large, and a for expression can ask for each of its elements.
+	marked, ok := w.sensitivity.refersToMarked[expr]
+	if !ok {
+		marked = terraformLeadsToMarked(val, expr.Traversal[1:])
+		w.sensitivity.refersToMarked[expr] = marked
+	}
+	return marked
+}
+
+// terraformLeadsToMarked reports whether steps lead from val to or through a
+// marked value. If they lead nowhere without passing one, that says nothing
+// about a sensitive value.
+func terraformLeadsToMarked(val cty.Value, steps hcl.Traversal) bool {
+	for _, step := range steps {
 		if val.IsMarked() {
 			return true
 		}
