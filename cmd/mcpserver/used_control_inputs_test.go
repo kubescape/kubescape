@@ -1,6 +1,7 @@
 package mcpserver
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -206,6 +207,49 @@ func TestScanControls_ReportsTheInputsOfARuleThatDidNotRun(t *testing.T) {
 	text, ok := callToolText(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046"})
 	require.True(t, ok, text)
 	require.JSONEq(t, `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"],"sensitiveKeyNames":["password"]}}`, reportedControlInputs(t, text))
+}
+
+// endlessRulePolicy is an idleRulePolicy whose first rule does not finish, so
+// that a scan with a deadline never starts the second one.
+type endlessRulePolicy struct {
+	idleRulePolicy
+}
+
+func (p endlessRulePolicy) GetControl(id string) (*reporthandling.Control, error) {
+	control, err := p.idleRulePolicy.GetControl(id)
+	if err == nil {
+		control.Rules[1].Match = control.Rules[0].Match
+		control.Rules[0].Rule = `package armo_builtins
+
+deny[msga] {
+	numbers.range(1, 100000)[a]
+	numbers.range(1, 100000)[b]
+	a + b < 0
+	msga := {}
+}`
+	}
+	return control, err
+}
+
+// The deadline passes during the first rule. The input of the second one is
+// still listed, and the scan is marked as degraded.
+func TestScanControls_ReportsTheInputsOfARuleAfterATimeout(t *testing.T) {
+	policy := newPolicySource("NET_RAW")
+	policy.inputs["sensitiveKeyNames"] = []string{"password"}
+	ksServer := &KubescapeMcpserver{
+		policyGetter: endlessRulePolicy{idleRulePolicy{policy}},
+		k8sClient:    newFakeLiveCluster(t, deploymentWithCapability("net-raw", "NET_RAW")),
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	// Without the tool handler, which gives up when this deadline passes. The
+	// time limit of the scan itself leaves partial results in the same way.
+	result, err := ksServer.ScanControls(ctx, "", []string{"C-0046"})
+	require.NoError(t, err)
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded, "the first rule must run until the deadline")
+	assert.Contains(t, string(result), `"degraded":true`)
+	require.JSONEq(t, `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"],"sensitiveKeyNames":["password"]}}`, reportedControlInputs(t, string(result)))
 }
 
 // The listing reads the cluster again, so it can show other inputs than the
