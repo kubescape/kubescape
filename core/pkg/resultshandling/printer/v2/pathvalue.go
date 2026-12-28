@@ -745,10 +745,52 @@ func reviewPathsWithCurrentValues(control *resourcesresults.ResourceAssociatedCo
 // redactedValue is substituted for sensitive field values when --show-secrets is not set.
 const redactedValue = "[redacted]"
 
-// fixPathsToStringFiltered emits fix paths as "path=value", redacting the value to
-// [redacted] for Secret.data and Secret.stringData paths when showSecrets is false.
-// This prevents FixPath.Value leaking secret material through the evidence column.
+// Index proposed flags by list name and argument position. Compare the
+// parsed parent paths so different containers never share flag context.
+type credentialFlags map[pathSegment][][]pathSegment
+
+func (flags credentialFlags) contains(key pathSegment, parent []pathSegment) bool {
+	for _, candidate := range flags[key] {
+		if slices.Equal(parent, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+// Collect possible credential flags across all rules before formatting any
+// value. A conflicting proposal must never undo another rule's redaction.
+func credentialFixPaths(control *resourcesresults.ResourceAssociatedControl) credentialFlags {
+	var flags credentialFlags
+	for _, rule := range control.ResourceAssociatedRules {
+		for _, path := range rule.Paths {
+			fix := path.FixPath
+			if fix.Path == "" {
+				continue
+			}
+			segments, err := pathparse.ParsePath(fix.Path)
+			if err != nil || len(segments) == 0 {
+				continue
+			}
+			last := segments[len(segments)-1]
+			// A whole-list replacement leaves the preceding flag unknown.
+			if !isCommandLineSegment(last) || (last.Index >= 0 && !isBareCredentialFlag(fix.Value)) {
+				continue
+			}
+			if flags == nil {
+				flags = make(credentialFlags)
+			}
+			flags[last] = append(flags[last], segments[:len(segments)-1])
+		}
+	}
+	return flags
+}
+
 func fixPathsToStringFiltered(control *resourcesresults.ResourceAssociatedControl, kind string, resource workloadinterface.IMetadata, showSecrets bool) []string {
+	var flags credentialFlags
+	if !showSecrets {
+		flags = credentialFixPaths(control)
+	}
 	var paths []string
 	var obj map[string]any
 	var normalized bool
@@ -769,7 +811,7 @@ func fixPathsToStringFiltered(control *resourcesresults.ResourceAssociatedContro
 			}
 			v := control.ResourceAssociatedRules[j].Paths[k].FixPath.Value
 			if !showSecrets {
-				v = redactFixValue(kind, objectFor, p, v)
+				v = redactFixValue(kind, objectFor, flags, p, v)
 			}
 			paths = append(paths, fmt.Sprintf("%s=%s", p, v))
 		}
@@ -777,44 +819,32 @@ func fixPathsToStringFiltered(control *resourcesresults.ResourceAssociatedContro
 	return paths
 }
 
-// redactFixValue returns the fix value v for path p as it may be shown
-// without --show-secrets. A sensitive path hides the whole value. A value
-// written into one element of args or command is redacted the way the
-// current value there is (see extractRedactedValueAtPath): in the context of
-// its list, with v in place of the element, because "--password" in the
-// element before makes v a credential. When the list cannot be read from the
-// resource, v is redacted on its own.
-func redactFixValue(kind string, objectFor func() map[string]any, p, v string) string {
-	if isSensitivePath(kind, p) {
-		return redactedValue
-	}
+func redactFixValue(kind string, objectFor func() map[string]any, flags credentialFlags, p, v string) string {
 	segments, err := pathparse.ParsePath(p)
-	if err != nil || len(segments) == 0 {
+	if err != nil || len(segments) == 0 || isSensitiveSegments(kind, segments) {
 		return redactedValue
 	}
 	last := segments[len(segments)-1]
-	if last.Index < 0 || !isCommandLineSegment(last) {
+	if !isCommandLineSegment(last) {
 		return v
 	}
-	args := []any{v}
-	at := 0
-	parent := slices.Clone(segments)
-	parent[len(parent)-1].Index = -1
-	if list, found := resolveSegments(objectFor(), parent); found {
-		if existing, isList := list.([]any); isList && last.Index <= len(existing) {
-			args = slices.Clone(existing)
-			if last.Index == len(existing) {
-				args = append(args, v)
-			} else {
-				args[last.Index] = v
-			}
-			at = last.Index
+	if last.Index < 0 {
+		return redactedValue
+	}
+	if last.Index > 0 {
+		parent := segments[:len(segments)-1]
+		previous := pathSegment{Key: last.Key, Index: last.Index - 1}
+		if flags.contains(previous, parent) || flags.contains(pathSegment{Key: last.Key, Index: -1}, parent) {
+			return redactedValue
+		}
+		// Retain the original context too, even if a fix replaces the flag.
+		segments[len(segments)-1] = previous
+		raw, _ := resolveSegments(objectFor(), segments)
+		if flag, ok := raw.(string); !ok || isBareCredentialFlag(flag) {
+			return redactedValue
 		}
 	}
-	if s, ok := redactCommandLine(args)[at].(string); ok {
-		return s
-	}
-	return redactedValue
+	return redactArgument(v)
 }
 
 func firstPreserved(preserved ...map[string]string) map[string]string {
