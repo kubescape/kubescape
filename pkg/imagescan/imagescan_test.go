@@ -688,6 +688,27 @@ func TestMatchSeverity(t *testing.T) {
 	})
 }
 
+// TestMatchSeverity_TrimsEmbeddedMetadata pins that an embedded severity with
+// surrounding whitespace matches the package's trimming ParseSeverity wrapper,
+// including in the severity-exception filter.
+func TestMatchSeverity_TrimsEmbeddedMetadata(t *testing.T) {
+	const paddedSeverity = " Critical "
+	m := makeThresholdTestMatchWithMetadata("CVE-padded", paddedSeverity)
+
+	wrapperSeverity := ParseSeverity(paddedSeverity)
+	sev, unknown := MatchSeverity(m, nil)
+	filtered := filterMatchesBasedOnSeverity([]string{"Critical"}, match.NewMatches(m), nil)
+	kept := filtered.Sorted()
+	t.Logf("ParseSeverity(%q) -> %s", paddedSeverity, wrapperSeverity)
+	t.Logf("MatchSeverity(metadata.Severity=%q) -> severity=%s unknown=%t", paddedSeverity, sev, unknown)
+	t.Logf("filterMatchesBasedOnSeverity([\"Critical\"]) -> kept=%d", len(kept))
+
+	assert.Equal(t, vulnerability.CriticalSeverity, wrapperSeverity)
+	assert.Equal(t, wrapperSeverity, sev)
+	assert.False(t, unknown)
+	assert.Empty(t, kept, "a Critical severity exception must exclude a padded Critical match")
+}
+
 func TestValidateDBLoad(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -1514,10 +1514,11 @@ func applyDBFreshness(pb *cautils.ImageScanData, status *vulnerability.ProviderS
 // nil, errored, or also reports Unknown. Callers implementing a severity
 // threshold must treat unknown as exceeding (fail closed): an indeterminate
 // CVE must not silently pass. Negligible is a determinate severity and is
-// never reported as unknown.
+// never reported as unknown. Surrounding whitespace in metadata is trimmed via
+// ParseSeverity to match shared.ValidateSeverity.
 func MatchSeverity(m match.Match, vp vulnerability.Provider) (vulnerability.Severity, bool) {
 	metadata := m.Vulnerability.Metadata
-	if metadata == nil || vulnerability.ParseSeverity(metadata.Severity) == vulnerability.UnknownSeverity {
+	if metadata == nil || ParseSeverity(metadata.Severity) == vulnerability.UnknownSeverity {
 		if vp == nil {
 			return vulnerability.UnknownSeverity, true
 		}
@@ -1531,7 +1532,7 @@ func MatchSeverity(m match.Match, vp vulnerability.Provider) (vulnerability.Seve
 	if metadata == nil {
 		return vulnerability.UnknownSeverity, true
 	}
-	severity := vulnerability.ParseSeverity(metadata.Severity)
+	severity := ParseSeverity(metadata.Severity)
 	return severity, severity == vulnerability.UnknownSeverity
 }
 
