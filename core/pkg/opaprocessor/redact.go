@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"encoding/json"
 	"maps"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
@@ -307,16 +308,47 @@ func redactURLPasswords(s string) string {
 	}
 	s = urlPasswordPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
 	s = urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
-	// Mask the values of query parameters whose name looks like a secret.
-	s = urlQueryParamPattern.ReplaceAllStringFunc(s, func(match string) string {
-		sub := urlQueryParamPattern.FindStringSubmatch(match)
-		if len(sub) != 4 {
-			return match
+
+	// Mask the values of query parameters whose names look like secrets. Only
+	// the query component of each URL is touched, so path and fragment text
+	// (including an "&" that is part of a path) is preserved. The URL span
+	// stops at whitespace or quotes, which keeps the surrounding shell intact.
+	urlPattern := regexp.MustCompile(`https?://[^\s"']+`)
+	s = urlPattern.ReplaceAllStringFunc(s, func(rawURL string) string {
+		q := strings.Index(rawURL, "?")
+		if q < 0 {
+			return rawURL
 		}
-		if !isSecretName(sub[2]) {
-			return match
+		rest := rawURL[q+1:]
+		frag := ""
+		if i := strings.Index(rest, "#"); i >= 0 {
+			frag = rest[i:]
+			rest = rest[:i]
 		}
-		return sub[1] + sub[2] + "=" + redactedValue
+		// rest now holds the query string without its leading "?" or fragment.
+		queryParamPattern := regexp.MustCompile(`(^|&)([^=&]+)=([^&]*)`)
+		newQuery := queryParamPattern.ReplaceAllStringFunc(rest, func(match string) string {
+			sub := queryParamPattern.FindStringSubmatch(match)
+			if len(sub) != 4 {
+				return match
+			}
+			name := sub[2]
+			decoded := name
+			if d, err := url.QueryUnescape(name); err == nil {
+				decoded = d
+			}
+			if !isSecretName(decoded) {
+				return match
+			}
+			// Preserve the original (possibly encoded) name and the leading
+			// separator, except for the implicit first parameter where the
+			// leading "?" is already part of the URL prefix.
+			if sub[1] == "" {
+				return name + "=" + redactedValue
+			}
+			return sub[1] + name + "=" + redactedValue
+		})
+		return rawURL[:q+1] + newQuery + frag
 	})
 	return s
 }
