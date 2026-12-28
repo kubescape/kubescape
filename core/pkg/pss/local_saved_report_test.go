@@ -125,6 +125,7 @@ func TestSavedSARIFReport(t *testing.T) {
 	withColumnKind := strings.Replace(report, `"results":`, `"columnKind":"utf16CodeUnits","results":`, 1)
 	assert.True(t, isJSONReport([]byte(withColumnKind)))
 	assert.True(t, isJSONReport([]byte(utf16LEWithMark(withColumnKind))))
+	assert.True(t, isJSONReport([]byte(strings.Replace(withColumnKind, "utf16CodeUnits", `\u0075tf16CodeUnits`, 1))))
 	for name, data := range map[string]string{
 		"multiple runs":     strings.TrimSuffix(report, `]}`) + `,{}]}`,
 		"other schema":      strings.Replace(report, "oasis-tcs", "other", 1),
@@ -137,6 +138,7 @@ func TestSavedSARIFReport(t *testing.T) {
 		"missing results":   strings.Replace(report, `,"results":[{"ruleId":"PSS/test"}]`, "", 1),
 		"other column kind": strings.Replace(withColumnKind, "utf16CodeUnits", "unicodeCodePoints", 1),
 		"empty column kind": strings.Replace(withColumnKind, `"utf16CodeUnits"`, `""`, 1),
+		"null column kind":  strings.Replace(withColumnKind, `"utf16CodeUnits"`, `null`, 1),
 	} {
 		assert.False(t, isJSONReport([]byte(data)), name)
 	}
