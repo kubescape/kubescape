@@ -1,0 +1,334 @@
+package mcpserver
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/opa-utils/reporthandling"
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	discoveryfake "k8s.io/client-go/discovery/fake"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+// reportedControlInputs returns the control_inputs field of a tool result, or
+// "" when there is none.
+func reportedControlInputs(t *testing.T, text string) string {
+	t.Helper()
+	var response struct {
+		ControlInputs json.RawMessage `json:"control_inputs"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(text), &response), text)
+	return string(response.ControlInputs)
+}
+
+func shortControlInputsTimeout(t *testing.T) {
+	t.Helper()
+	defaultTimeout := controlInputsTimeout
+	controlInputsTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { controlInputsTimeout = defaultTimeout })
+}
+
+func failControlInputGet(err error) func(*k8sinterface.KubernetesApi) {
+	return func(cluster *k8sinterface.KubernetesApi) {
+		cluster.DynamicClient.(*dynamicfake.FakeDynamicClient).PrependReactor("get", "controlinputs", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, err
+		})
+	}
+}
+
+func blockControlInputGet(cluster *k8sinterface.KubernetesApi) {
+	cluster.DynamicClient = blockedControlInputs{cluster.DynamicClient}
+}
+
+// C-0046 reads insecureCapabilities only, so a scan of it must not report the
+// other inputs that the sources set.
+func TestScanControls_ReportsTheUsedControlInputs(t *testing.T) {
+	shortControlInputsTimeout(t)
+	const secret = "token=s3cr3t"
+	resource := func(controls map[string]any) runtime.Object {
+		controls["sensitiveKeyNames"] = []any{"password"}
+		return controlInput(controls)
+	}
+
+	tests := []struct {
+		name     string
+		resource runtime.Object
+		breakIt  func(*k8sinterface.KubernetesApi)
+		want     string
+	}{
+		{
+			name:     "the resource",
+			resource: resource(map[string]any{"insecureCapabilities": []any{"SETUID"}}),
+			want:     `{"source":"control_input","values":{"insecureCapabilities":["SETUID"]}}`,
+		},
+		{
+			name:     "the resource sets an empty list",
+			resource: resource(map[string]any{"insecureCapabilities": []any{}}),
+			want:     `{"source":"control_input","values":{"insecureCapabilities":[]}}`,
+		},
+		{
+			name:     "the resource does not set the input",
+			resource: resource(map[string]any{}),
+			want:     `{"source":"control_input","values":{}}`,
+		},
+		{
+			name: "no resource",
+			want: `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"]}}`,
+		},
+		{
+			name:    "timeout",
+			breakIt: blockControlInputGet,
+			want: `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"]},"fallbacks":[
+				{"source":"control_input","reason":"timeout","message":"the ControlInput resource could not be read in time"}]}`,
+		},
+		{
+			name:    "no permission",
+			breakIt: failControlInputGet(apierrors.NewForbidden(schema.GroupResource{Group: "kubescape.io", Resource: "controlinputs"}, "default", errors.New(secret))),
+			want: `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"]},"fallbacks":[
+				{"source":"control_input","reason":"forbidden","message":"no permission to read the ControlInput resource"}]}`,
+		},
+		{
+			name:    "another error",
+			breakIt: failControlInputGet(errors.New(secret + strings.Repeat("x", 1<<20))),
+			want: `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"]},"fallbacks":[
+				{"source":"control_input","reason":"unreadable","message":"the ControlInput resource could not be read; the server log has the error"}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			objects := []runtime.Object{deploymentWithCapability("setuid", "SETUID"), deploymentWithCapability("net-raw", "NET_RAW")}
+			if tt.resource != nil {
+				objects = append(objects, tt.resource)
+			}
+			cluster := newFakeLiveCluster(t, objects...)
+			if tt.breakIt != nil {
+				// The cluster has the CRD, so "forbidden" is not the answer for
+				// a missing one.
+				discovery := cluster.DiscoveryClient.(*discoveryfake.FakeDiscovery)
+				discovery.Resources = append(discovery.Resources, &metav1.APIResourceList{
+					GroupVersion: "kubescape.io/v1",
+					APIResources: []metav1.APIResource{{Name: "controlinputs", Verbs: []string{"get", "list"}}},
+				})
+				tt.breakIt(cluster)
+			}
+			policy := newPolicySource("NET_RAW")
+			policy.inputs["sensitiveKeyNames"] = []string{"password"}
+			ksServer := &KubescapeMcpserver{policyGetter: policy, k8sClient: cluster}
+
+			text, ok := callToolText(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046"})
+			require.True(t, ok, text)
+			require.JSONEq(t, tt.want, reportedControlInputs(t, text))
+			assert.NotContains(t, text, secret)
+		})
+	}
+}
+
+// Both sources can be unusable. The scan then used the bundled defaults, and
+// says why for each source.
+func TestScanControls_ReportsTheBundledDefaults(t *testing.T) {
+	shortControlInputsTimeout(t)
+	defaults, err := getter.DefaultControlInputs()
+	require.NoError(t, err)
+	values, err := json.Marshal(map[string][]string{"insecureCapabilities": defaults["insecureCapabilities"]})
+	require.NoError(t, err)
+
+	emptyPolicy := newPolicySource()
+	emptyPolicy.inputs = nil
+	workload := deploymentWithCapability("net-raw", "NET_RAW")
+	blocked := newFakeLiveCluster(t, workload)
+	blockControlInputGet(blocked)
+
+	tests := []struct {
+		name      string
+		policy    policySource
+		cluster   *k8sinterface.KubernetesApi
+		fallbacks string
+	}{
+		{"the resource is empty", newPolicySource("NET_RAW"), newFakeLiveCluster(t, workload, controlInput(map[string]any{})),
+			`{"source":"control_input","reason":"empty","message":"the ControlInput resource sets no control input"}`},
+		{"no resource and no policy inputs", emptyPolicy, newFakeLiveCluster(t, workload),
+			`{"source":"policy_source","reason":"unavailable","message":"the policy source has no usable control inputs; the server log has the error"}`},
+		{"timeout and no policy inputs", emptyPolicy, blocked,
+			`{"source":"control_input","reason":"timeout","message":"the ControlInput resource could not be read in time"},
+			{"source":"policy_source","reason":"unavailable","message":"the policy source has no usable control inputs; the server log has the error"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ksServer := &KubescapeMcpserver{policyGetter: tt.policy, k8sClient: tt.cluster}
+			text, ok := callToolText(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046"})
+			require.True(t, ok, text)
+			require.JSONEq(t, `{"source":"bundled_defaults","values":`+string(values)+`,"fallbacks":[`+tt.fallbacks+`]}`, reportedControlInputs(t, text))
+		})
+	}
+}
+
+// The listing reads the cluster again, so it can show other inputs than the
+// ones a scan used. The scan result keeps its own, on every page.
+func TestScanControls_KeepsItsInputsWhenTheListingChanges(t *testing.T) {
+	shortControlInputsTimeout(t)
+	resources := schema.GroupVersionResource{Group: "kubescape.io", Version: "v1", Resource: "controlinputs"}
+	cluster := newFakeLiveCluster(t,
+		deploymentWithCapability("setuid-1", "SETUID"), deploymentWithCapability("setuid-2", "SETUID"),
+		controlInput(map[string]any{"insecureCapabilities": []any{"SETUID"}}))
+	client := cluster.DynamicClient.(*dynamicfake.FakeDynamicClient)
+	ksServer := &KubescapeMcpserver{policyGetter: newPolicySource("NET_RAW"), k8sClient: cluster}
+
+	call := func(tool string, arguments map[string]any) string {
+		request := mcp.CallToolRequest{}
+		request.Params.Arguments = arguments
+		result, err := ksServer.toolHandler(tool)(resultTestContext("alice"), request)
+		require.NoError(t, err)
+		text := result.Content[0].(mcp.TextContent).Text
+		require.False(t, result.IsError, text)
+		return text
+	}
+
+	first := call("scan_controls", map[string]any{"control_ids": "C-0046", "limit": 1})
+	reads := 0
+	for _, action := range client.Actions() {
+		if action.Matches("get", "controlinputs") {
+			reads++
+		}
+	}
+	assert.Equal(t, 1, reads, "the scan reads the resource once")
+
+	_, err := client.Resource(resources).Update(t.Context(), controlInput(map[string]any{"insecureCapabilities": []any{"SYS_TIME"}}), metav1.UpdateOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"SYS_TIME"}, listedCapabilities(t, ksServer))
+
+	var page struct {
+		ScanID string `json:"scan_id"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(first), &page))
+	require.NotEmpty(t, page.ScanID)
+	second := call("get_scan_results", map[string]any{"scan_id": page.ScanID, "offset": 1})
+	for _, text := range []string{first, second} {
+		require.JSONEq(t, `{"source":"control_input","values":{"insecureCapabilities":["SETUID"]}}`, reportedControlInputs(t, text))
+	}
+
+	// A scan that times out uses the policy source, although a later listing
+	// can read the resource.
+	blockControlInputGet(cluster)
+	text, ok := callToolText(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046", "namespace": "default"})
+	require.True(t, ok, text)
+	cluster.DynamicClient = client
+	assert.Equal(t, []string{"SYS_TIME"}, listedCapabilities(t, ksServer))
+	require.JSONEq(t, `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"]},"fallbacks":[
+		{"source":"control_input","reason":"timeout","message":"the ControlInput resource could not be read in time"}]}`, reportedControlInputs(t, text))
+}
+
+func TestScanTools_ReportControlInputsForTheClusterOnly(t *testing.T) {
+	manifest, err := json.Marshal(deploymentWithCapability("setuid", "SETUID").Object)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "setuid.json")
+	require.NoError(t, os.WriteFile(path, manifest, 0o600))
+	ksServer := &KubescapeMcpserver{
+		policyGetter: newPolicySource("SETUID"),
+		k8sClient:    newFakeLiveCluster(t, deploymentWithCapability("setuid", "SETUID")),
+	}
+
+	tests := []struct {
+		tool      string
+		arguments map[string]any
+		values    string // "" for a scan of files
+	}{
+		{"scan_controls", map[string]any{"control_ids": "C-0046"}, `{"insecureCapabilities":["SETUID"]}`},
+		{"run_framework_security_scan", map[string]any{"framework_name": "NSA"}, `{"insecureCapabilities":["SETUID"]}`},
+		{"scan_workload", map[string]any{"workload": "Deployment/setuid", "framework": "NSA"}, `{"insecureCapabilities":["SETUID"]}`},
+		{"run_network_security_scan", nil, `{}`},
+		{webhookCoverageToolName, nil, `{}`},
+		{"scan_local_iac_controls", map[string]any{"path": path, "control_ids": "C-0046"}, ""},
+		{"scan_workload", map[string]any{"workload": "Deployment/setuid", "framework": "NSA", "path": path}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.tool, func(t *testing.T) {
+			text, ok := callToolText(t, ksServer, tt.tool, tt.arguments)
+			require.True(t, ok, text)
+			if tt.values == "" {
+				assert.Empty(t, reportedControlInputs(t, text))
+				return
+			}
+			require.JSONEq(t, `{"source":"policy_source","values":`+tt.values+`}`, reportedControlInputs(t, text))
+		})
+	}
+}
+
+// fixedInputPolicy is a policy source whose controls fix insecureCapabilities.
+type fixedInputPolicy struct {
+	policySource
+}
+
+func (p fixedInputPolicy) GetControl(id string) (*reporthandling.Control, error) {
+	control, err := p.policySource.GetControl(id)
+	if err == nil {
+		control.FixedInput = map[string][]string{"insecureCapabilities": {"SETUID"}}
+	}
+	return control, err
+}
+
+// An input that the control fixes overrides the source, so the value of the
+// source was not used.
+func TestScanControls_LeavesOutInputsThatTheControlFixes(t *testing.T) {
+	ksServer := &KubescapeMcpserver{
+		policyGetter: fixedInputPolicy{newPolicySource("NET_RAW")},
+		k8sClient:    newFakeLiveCluster(t, deploymentWithCapability("setuid", "SETUID"), deploymentWithCapability("net-raw", "NET_RAW")),
+	}
+	text, ok := callToolText(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046"})
+	require.True(t, ok, text)
+	require.Contains(t, text, "Deployment/setuid")
+	require.JSONEq(t, `{"source":"policy_source","values":{}}`, reportedControlInputs(t, text))
+}
+
+func TestListControlsConfig_TellsAbsentFromEmpty(t *testing.T) {
+	defaults, err := getter.DefaultControlInputs()
+	require.NoError(t, err)
+
+	tests := []struct {
+		name   string
+		inputs map[string][]string
+		values []string
+		set    bool
+	}{
+		{"absent", map[string][]string{"sensitiveKeyNames": {"password"}}, []string{}, false},
+		{"null", map[string][]string{"sensitiveKeyNames": {"password"}, "insecureCapabilities": nil}, []string{}, false},
+		{"empty", map[string][]string{"insecureCapabilities": {}}, []string{}, true},
+		{"set", map[string][]string{"insecureCapabilities": {"SETUID"}}, []string{"SETUID"}, true},
+		// The values are the bundled defaults, not those of the source.
+		{"the source sets no input", nil, defaults["insecureCapabilities"], false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := newPolicySource()
+			policy.inputs = tt.inputs
+			ksServer := &KubescapeMcpserver{policyGetter: policy, k8sClient: newFakeLiveCluster(t)}
+
+			text, ok := callToolText(t, ksServer, "list_controls_config", map[string]any{"control_id": "C-0046"})
+			require.True(t, ok, text)
+			var entries []struct {
+				Name        string   `json:"name"`
+				Values      []string `json:"values"`
+				SetBySource *bool    `json:"set_by_source"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(text), &entries))
+			require.Len(t, entries, 1)
+			assert.Equal(t, "insecureCapabilities", entries[0].Name)
+			assert.Equal(t, tt.values, entries[0].Values)
+			require.NotNil(t, entries[0].SetBySource, "set_by_source is always there")
+			assert.Equal(t, tt.set, *entries[0].SetBySource)
+		})
+	}
+}

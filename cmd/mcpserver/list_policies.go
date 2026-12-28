@@ -108,6 +108,14 @@ func mayHaveControlInputCRD(ctx context.Context, client *k8sinterface.Kubernetes
 	})
 }
 
+// controlsConfigEntry adds to a listed parameter whether its source sets it. A
+// parameter that is not set and one that is set to an empty list both have no
+// values, but a rule can treat them differently.
+type controlsConfigEntry struct {
+	metav1.ControlConfigEntry
+	SetBySource bool `json:"set_by_source"`
+}
+
 // ListControlsConfig lists configurable control parameters, their resolved
 // values, descriptions, and the security controls that consume them. The values
 // come from the source that scans of the live cluster use.
@@ -137,6 +145,7 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 			values = v
 		}
 	}
+	source := values
 	if len(values) == 0 {
 		// A scan that reads this source treats it as unavailable when it has no
 		// input at all, and evaluates the controls with the bundled defaults (see
@@ -169,7 +178,12 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 		entries = filterControlsConfigBySearch(entries, search)
 	}
 
-	return json.Marshal(entries)
+	listed := make([]controlsConfigEntry, 0, len(entries))
+	for _, entry := range entries {
+		// As in a scan, a parameter set to null is not set.
+		listed = append(listed, controlsConfigEntry{ControlConfigEntry: entry, SetBySource: source[entry.Name] != nil})
+	}
+	return json.Marshal(listed)
 }
 
 func isMissingCRDErr(err error) bool {
