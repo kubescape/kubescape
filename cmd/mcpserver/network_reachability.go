@@ -70,9 +70,9 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		srcNS, toolErr := mcpRequiredStringArg(args, "source_namespace")

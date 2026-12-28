@@ -96,9 +96,9 @@ func createDiffReportsTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(tool, func(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		baseReport, toolErr := mcpRequiredStringArg(args, "base_report")

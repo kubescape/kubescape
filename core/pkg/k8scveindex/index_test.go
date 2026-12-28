@@ -79,6 +79,9 @@ func TestLookup(t *testing.T) {
 		{"CVE-2023-3676", "kubelet", "1.27.3", "", Unattributed},
 		{"CVE-2023-3676", "kubelet", "1.27.3", "darwin", Unattributed},
 		{"CVE-2024-3177", "kube-apiserver", "1.28.4", "Linux", Applicable},
+		{"CVE-2024-3177", "Kube-APIServer", "1.28.4", "linux", Applicable},
+		{"CVE-2024-3177", "  kube-apiserver  ", "1.28.4", "linux", Applicable},
+		{"CVE-2023-3676", "KUBELET", "1.27.3", "windows", Applicable},
 	}
 
 	for _, tt := range tests {
@@ -86,6 +89,27 @@ func TestLookup(t *testing.T) {
 			assert.Equal(t, tt.want, ix.Lookup(tt.cve, tt.component, tt.version, tt.os))
 		})
 	}
+}
+
+func TestLookupOpenEndedAcrossMajorVersions(t *testing.T) {
+	const feedJSON = `{
+	  "_kubernetes_io": {"updated_at": "2026-10-01T00:00:00Z"},
+	  "items": [
+	    {
+	      "id": "CVE-2026-9999",
+	      "summary": "Cross-major fix test",
+	      "content_text": "#### Affected Versions\n\n- kube-apiserver >= v0.1.0\n\n#### Fixed Versions\n\n- kube-apiserver v1.28.5\n"
+	    }
+	  ]
+	}`
+	ix, err := Parse(strings.NewReader(feedJSON))
+	require.NoError(t, err)
+
+	assert.Equal(t, Applicable, ix.Lookup("CVE-2026-9999", "kube-apiserver", "0.5.0", "linux"))
+	assert.Equal(t, Applicable, ix.Lookup("CVE-2026-9999", "Kube-APIServer", "1.28.4", "linux"))
+	assert.Equal(t, NotApplicable, ix.Lookup("CVE-2026-9999", "Kube-APIServer", "1.28.5", "linux"))
+	assert.Equal(t, Unattributed, ix.Lookup("CVE-2026-9999", "kube-apiserver", "1.29.0", "linux"))
+	assert.Equal(t, Unattributed, ix.Lookup("CVE-2026-9999", "kube-apiserver", "2.0.0", "linux"))
 }
 
 func TestParseRejectsInvalidFeeds(t *testing.T) {

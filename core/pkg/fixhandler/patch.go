@@ -257,17 +257,90 @@ func readManifest(source string) (string, error) {
 // exists when overwrite is false, a scanned manifest, or the report being
 // fixed. The last two would destroy an input, which exporting exists to avoid.
 func (h *FixHandler) CheckPatchDestination(destination string, resourcesToFix []ResourceFixInfo, overwrite bool) error {
+	return h.checkExportDestination(destination, resourcesToFix, overwrite, true, "patch")
+}
+
+// CheckHelmValuesDestination applies the same input protection to the
+// --output-helm-values file: it must not alias the report or a scanned
+// manifest (by path, symlink or hard link), or writing it would destroy the
+// very inputs the fix is derived from. An existing values file is refused
+// unless overwrite (--no-confirm) is set, the same way a patch file is.
+// OutputPathsCollide reports whether two output destinations name the same
+// file: equal after cleaning and making absolute, or the same existing file
+// through a symlink or hard link. Callers use it to refuse a run whose two
+// exports would overwrite each other.
+func OutputPathsCollide(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if resolvedA, resolvedB := resolvedDestPath(a), resolvedDestPath(b); resolvedA != "" && resolvedA == resolvedB {
+		return true
+	}
+	if absA, errA := filepath.Abs(a); errA == nil {
+		if absB, errB := filepath.Abs(b); errB == nil && absA == absB {
+			return true
+		}
+	}
+	infoA, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	infoB, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(infoA, infoB)
+}
+
+// resolvedDestPath resolves a path that may not exist yet: it evaluates the
+// symlinks of the nearest existing ancestor and keeps the components below it.
+// Two destinations reached through an aliased directory then compare equal
+// before either file is written.
+func resolvedDestPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return ""
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	var below []string
+	dir := abs
+	for {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return abs
+		}
+		below = append([]string{filepath.Base(dir)}, below...)
+		dir = parent
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(append([]string{resolved}, below...)...)
+		}
+	}
+}
+
+func (h *FixHandler) CheckHelmValuesDestination(destination string, resourcesToFix []ResourceFixInfo, overwrite bool) error {
+	// The values writer creates a missing parent directory, so a path below one
+	// is accepted here.
+	return h.checkExportDestination(destination, resourcesToFix, overwrite, false, "Helm values")
+}
+
+func (h *FixHandler) checkExportDestination(destination string, resourcesToFix []ResourceFixInfo, overwrite, requireParent bool, what string) error {
 	if h == nil {
 		return errors.New("uninitialized fix handler")
 	}
 	if strings.TrimSpace(destination) == "" {
-		return errors.New("patch destination path cannot be empty")
+		return fmt.Errorf("%s destination path cannot be empty", what)
 	}
 	destination = filepath.Clean(destination)
 	if parent, err := os.Stat(filepath.Dir(destination)); err != nil {
-		return fmt.Errorf("cannot write the patch: %w", err)
+		// A missing directory is only fatal for a writer that cannot create it.
+		if requireParent || !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("cannot write the %s: %w", what, err)
+		}
 	} else if !parent.IsDir() {
-		return fmt.Errorf("cannot write the patch: %q is not a directory", filepath.Dir(destination))
+		return fmt.Errorf("cannot write the %s: %q is not a directory", what, filepath.Dir(destination))
 	}
 
 	sources := make([]string, 0, len(resourcesToFix))
@@ -277,12 +350,12 @@ func (h *FixHandler) CheckPatchDestination(destination string, resourcesToFix []
 		}
 	}
 	if overwritten, ok := h.scannedFiles(sources...).overwritesScannedManifest(destination); ok {
-		return fmt.Errorf("refusing to write the patch to %q: it is the scanned manifest %q", destination, sanitizeForLog(overwritten))
+		return fmt.Errorf("refusing to write the %s to %q: it is the scanned manifest %q", what, destination, sanitizeForLog(overwritten))
 	}
 	if h.fixInfo != nil && h.fixInfo.ReportFile != "" {
 		if report, err := os.Stat(h.fixInfo.ReportFile); err == nil {
 			if existing, err := os.Stat(destination); err == nil && os.SameFile(report, existing) {
-				return fmt.Errorf("refusing to write the patch to %q: it is the report being fixed", destination)
+				return fmt.Errorf("refusing to write the %s to %q: it is the report being fixed", what, destination)
 			}
 		}
 	}
@@ -292,9 +365,9 @@ func (h *FixHandler) CheckPatchDestination(destination string, resourcesToFix []
 	case errors.Is(err, os.ErrNotExist):
 		return nil
 	case err != nil:
-		return fmt.Errorf("cannot write the patch: %w", err)
+		return fmt.Errorf("cannot write the %s: %w", what, err)
 	case existing.IsDir():
-		return fmt.Errorf("cannot write the patch: %q is a directory", destination)
+		return fmt.Errorf("cannot write the %s: %q is a directory", what, destination)
 	case !overwrite:
 		return fmt.Errorf("%q already exists; pass --no-confirm to replace it", destination)
 	}

@@ -457,6 +457,14 @@ func TestNewTLSReloader(t *testing.T) {
 	})
 }
 
+// backdateTLSFixture makes a subsequent write observable even on filesystems
+// with coarse timestamp resolution.
+func backdateTLSFixture(t *testing.T, path string) {
+	t.Helper()
+	stamp := time.Unix(946684800, 0) // 2000-01-01 UTC
+	require.NoError(t, os.Chtimes(path, stamp, stamp))
+}
+
 func TestTLSReloader_DynamicReload(t *testing.T) {
 	dir := t.TempDir()
 	certFile := filepath.Join(dir, "tls.crt")
@@ -466,6 +474,7 @@ func TestTLSReloader_DynamicReload(t *testing.T) {
 	require.NoError(t, os.WriteFile(certFile, certPEM1, 0o600))
 	require.NoError(t, os.WriteFile(keyFile, keyPEM1, 0o600))
 
+	backdateTLSFixture(t, certFile)
 	reloader, err := newTLSReloader(certFile, keyFile)
 	require.NoError(t, err)
 	require.NotNil(t, reloader)
@@ -476,9 +485,6 @@ func TestTLSReloader_DynamicReload(t *testing.T) {
 	parsed1, err := x509.ParseCertificate(cert1.Certificate[0])
 	require.NoError(t, err)
 	require.Equal(t, "initial.example.com", parsed1.Subject.CommonName)
-
-	// Sleep briefly to ensure filesystem mtime difference
-	time.Sleep(10 * time.Millisecond)
 
 	// Update files with new certificate
 	certPEM2, keyPEM2 := generateTestCertAndKey(t, "rotated.example.com")
@@ -502,6 +508,7 @@ func TestTLSReloader_FallbackOnInvalidRotatedFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(certFile, certPEM, 0o600))
 	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
 
+	backdateTLSFixture(t, certFile)
 	reloader, err := newTLSReloader(certFile, keyFile)
 	require.NoError(t, err)
 
@@ -510,8 +517,6 @@ func TestTLSReloader_FallbackOnInvalidRotatedFile(t *testing.T) {
 	parsed1, err := x509.ParseCertificate(cert1.Certificate[0])
 	require.NoError(t, err)
 	require.Equal(t, "stable.example.com", parsed1.Subject.CommonName)
-
-	time.Sleep(10 * time.Millisecond)
 
 	// Corrupt the cert file to simulate an in-progress or broken write
 	require.NoError(t, os.WriteFile(certFile, []byte("invalid-cert-bytes"), 0o600))
@@ -559,8 +564,6 @@ func TestTLSReloader_SymlinkRotation(t *testing.T) {
 	parsed1, err := x509.ParseCertificate(cert1.Certificate[0])
 	require.NoError(t, err)
 	require.Equal(t, "k8s-cert-1.example.com", parsed1.Subject.CommonName)
-
-	time.Sleep(10 * time.Millisecond)
 
 	// Atomically swap ..data symlink
 	tmpDataSymlink := filepath.Join(rootDir, "..data_tmp")
@@ -710,13 +713,13 @@ func TestLoadTLSKey_RejectsDirectory(t *testing.T) {
 
 func TestTLSReloader_FallbackOnOversizedRotatedFile(t *testing.T) {
 	certFile, keyFile := writeTestTLSFiles(t)
+	backdateTLSFixture(t, certFile)
 	reloader, err := newTLSReloader(certFile, keyFile)
 	require.NoError(t, err)
 
 	cert1, err := reloader.GetCertificate(&tls.ClientHelloInfo{})
 	require.NoError(t, err)
 
-	time.Sleep(10 * time.Millisecond)
 	t.Setenv(filesizelimit.MaxFileSizeEnvVar, "64")
 	certPEM2, keyPEM2 := generateTestCertAndKey(t, "oversized.example.com")
 	require.NoError(t, os.WriteFile(certFile, certPEM2, 0o600))

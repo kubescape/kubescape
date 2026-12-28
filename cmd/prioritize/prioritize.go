@@ -1,0 +1,185 @@
+// Package prioritize implements the "kubescape prioritize" command, which ranks
+// the vulnerabilities Kubescape has already stored by what makes them urgent.
+package prioritize
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/kubescape/kubescape/v4/cmd/lsp"
+	"github.com/kubescape/kubescape/v4/cmd/mcpserver"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/spf13/cobra"
+)
+
+const (
+	formatTable = "table"
+	formatJSON  = "json"
+)
+
+var prioritizeExample = fmt.Sprintf(`
+  # Rank the workloads of the cluster by their most urgent vulnerability
+  %[1]s prioritize
+
+  # Narrow the question rather than raising --limit
+  %[1]s prioritize --namespace shop --min-severity Critical
+
+  # Only findings whose package is loaded at runtime and that have a fix
+  %[1]s prioritize --loaded-only --fixable-only
+
+  # Only workloads reachable from outside the cluster, as JSON
+  %[1]s prioritize --exposure external --format json
+`, cautils.ExecName())
+
+// options are the command's flags.
+type options struct {
+	namespace   string
+	minSeverity string
+	exposure    []string
+	loadedOnly  bool
+	fixableOnly bool
+	limit       int
+	topFindings int
+	format      string
+	// limitSet and topFindingsSet say whether the flag was given, so that an
+	// unset flag leaves the tool's default and a value of 0 is still passed.
+	limitSet, topFindingsSet bool
+}
+
+// ranker produces the JSON answer for the given what_to_fix_first arguments.
+// It is a variable so tests can run the command without a cluster.
+var ranker = mcpserver.WhatToFixFirst
+
+// GetPrioritizeCmd returns the prioritize command.
+func GetPrioritizeCmd() *cobra.Command {
+	var opts options
+	cmd := &cobra.Command{
+		Use:   "prioritize",
+		Short: "Rank the stored vulnerabilities by what makes them urgent",
+		Long: `Rank the workloads of the cluster by their most urgent vulnerability, using the vulnerability reports Kubescape has already stored. It is read-only and never starts a scan.
+
+Each finding is scored on severity, whether its package is loaded at runtime, how exposed the workload is, how much its ServiceAccount can do, and whether a fix exists. A signal that cannot be determined is reported as unknown, never as safe. The ranking is a prioritisation aid, not proof that a vulnerability is exploitable.
+
+It gives the same answer as the what_to_fix_first tool of the Kubescape MCP server.`,
+		Example: prioritizeExample,
+		Args:    usageOnError(cobra.NoArgs),
+		// Usage is for a mistake in the command line. Anything that fails
+		// later, including the root command's own setup, is not one.
+		SilenceUsage: true,
+		// Standard output carries the answer, so the root command keeps its
+		// startup logging off it, as it does for the MCP server.
+		Annotations: map[string]string{lsp.StdoutAnnotation: "true"},
+		PreRunE: func(cmd *cobra.Command, _ []string) error {
+			opts.format = strings.ToLower(strings.TrimSpace(opts.format))
+			if opts.format != formatTable && opts.format != formatJSON {
+				err := fmt.Errorf("unsupported format %q: use %s or %s", opts.format, formatTable, formatJSON)
+				return cmd.FlagErrorFunc()(cmd, err)
+			}
+			opts.limitSet = cmd.Flags().Changed("limit")
+			opts.topFindingsSet = cmd.Flags().Changed("top-findings")
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			out := cmd.OutOrStdout()
+			if out == os.Stdout {
+				// The root command pointed os.Stdout at standard error; the
+				// answer goes to the real standard output.
+				out = lsp.ProtocolOut()
+			}
+			return run(ctx, out, cmd.ErrOrStderr(), opts)
+		},
+	}
+	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
+		c.Println(c.UsageString())
+		return err
+	})
+	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "", "Only rank workloads in this namespace (default: the whole cluster)")
+	cmd.Flags().StringVar(&opts.minSeverity, "min-severity", "", "Lowest vulnerability severity to consider: Critical, High, Medium, Low, Negligible (default High)")
+	cmd.Flags().StringSliceVar(&opts.exposure, "exposure", nil, "Only rank workloads with these exposure values: external, open, unknown, isolated (comma-separated)")
+	cmd.Flags().BoolVar(&opts.loadedOnly, "loaded-only", false, "Only count findings whose package is loaded at runtime (a package whose state is unknown is kept)")
+	cmd.Flags().BoolVar(&opts.fixableOnly, "fixable-only", false, "Only count findings with a fixed version")
+	cmd.Flags().IntVar(&opts.limit, "limit", 0, "How many workloads to show, 1 to 50 (default 10)")
+	cmd.Flags().IntVar(&opts.topFindings, "top-findings", 0, "How many findings to list per workload, 0 to 20 (default 3)")
+	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table or json")
+	return cmd
+}
+
+// arguments are the what_to_fix_first arguments for the flags that were set;
+// the tool applies its own defaults and bounds to the rest.
+func (o options) arguments() map[string]any {
+	args := map[string]any{}
+	if o.namespace != "" {
+		args["namespace"] = o.namespace
+	}
+	if o.minSeverity != "" {
+		args["min_severity"] = o.minSeverity
+	}
+	if len(o.exposure) > 0 {
+		args["exposure"] = strings.Join(o.exposure, ",")
+	}
+	if o.loadedOnly {
+		args["loaded_only"] = true
+	}
+	if o.fixableOnly {
+		args["fixable_only"] = true
+	}
+	if o.limitSet {
+		args["limit"] = o.limit
+	}
+	if o.topFindingsSet {
+		args["top_findings"] = o.topFindings
+	}
+	return args
+}
+
+func run(ctx context.Context, out, errOut io.Writer, opts options) error {
+	answer, err := ranker(ctx, opts.arguments())
+	if err != nil {
+		return err
+	}
+	if opts.format == formatJSON {
+		var indented json.RawMessage
+		if err := json.Unmarshal(answer, &indented); err != nil {
+			return fmt.Errorf("could not read the ranking: %w", err)
+		}
+		pretty, err := json.MarshalIndent(indented, "", "  ")
+		if err != nil {
+			return err
+		}
+		// The warnings stay in the JSON, which matches the tool's answer, and
+		// are also written to errOut as the table format does.
+		var warned struct {
+			Warnings []string `json:"warnings"`
+		}
+		if err := json.Unmarshal(answer, &warned); err == nil {
+			writeWarnings(errOut, warned.Warnings)
+		}
+		_, err = fmt.Fprintln(out, string(pretty))
+		return err
+	}
+	var result ranking
+	if err := json.Unmarshal(answer, &result); err != nil {
+		return fmt.Errorf("could not read the ranking: %w", err)
+	}
+	return result.writeTable(out, errOut)
+}
+
+// usageOnError prints the usage when the arguments are refused, which
+// SilenceUsage would otherwise hide.
+func usageOnError(validate cobra.PositionalArgs) cobra.PositionalArgs {
+	return func(cmd *cobra.Command, args []string) error {
+		err := validate(cmd, args)
+		if err != nil {
+			cmd.Println(cmd.UsageString())
+		}
+		return err
+	}
+}

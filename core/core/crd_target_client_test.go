@@ -306,7 +306,7 @@ func TestDownloadExceptionsLeavesClusterSecurityExceptionsOut(t *testing.T) {
 	withGlobalClusterAPI(t, "global", &crdReads)
 	withTenantConfig(t, &fakeTenantConfig{})
 
-	want := []armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: "from-source"}}}
+	want := []armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: "from-source"}, PosturePolicies: []armotypes.PosturePolicy{{ControlID: "C-0001"}}}}
 	sourcePath := filepath.Join(t.TempDir(), "source.json")
 	require.NoError(t, getter.SaveInFile(want, sourcePath))
 

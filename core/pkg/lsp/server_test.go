@@ -323,7 +323,7 @@ func TestACompleteSession(t *testing.T) {
 	assert.EqualValues(t, 2, d["severity"])
 	assert.Equal(t, "Immutable container filesystem", d["message"])
 	assert.Equal(t, map[string]any{"line": 3.0, "character": 2.0}, d["range"].(map[string]any)["start"])
-	assert.Equal(t, []string{s.dir}, <-s.scanned)
+	assert.Equal(t, pathKeys(s.dir), pathKeys(<-s.scanned...))
 
 	s.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uri}})
 	p = s.diagnostics()

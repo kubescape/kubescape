@@ -931,9 +931,11 @@ func parityCasesIn(t *testing.T, rulesDir string, ruleNames []string) (cases []p
 
 // strayCaseManifests lists the manifests in a case directory that
 // readCaseObjects does not read: any .yaml, .yml or .json file there other
-// than input.yaml and input.json, and those two as well when input/ exists,
-// since input/ is read instead. regolibrary's expected.json and data.json are
-// not manifests; the refresh deletes them (see the README).
+// than the selected input.yaml or input.json, and those two as well when
+// input/ exists, since input/ is read instead. input.yaml takes precedence
+// over input.json when both are present, so input.json is reported then.
+// regolibrary's expected.json and data.json are not manifests; the refresh
+// deletes them (see the README).
 func strayCaseManifests(t *testing.T, caseDir string) []string {
 	t.Helper()
 
@@ -941,9 +943,13 @@ func strayCaseManifests(t *testing.T, caseDir string) []string {
 	require.NoError(t, err)
 
 	hasInputDir := false
+	hasInputYAML := false
 	for _, entry := range entries {
 		if entry.IsDir() && entry.Name() == "input" {
 			hasInputDir = true
+		}
+		if !entry.IsDir() && entry.Name() == "input.yaml" {
+			hasInputYAML = true
 		}
 	}
 
@@ -953,7 +959,9 @@ func strayCaseManifests(t *testing.T, caseDir string) []string {
 		switch {
 		case entry.IsDir(), name == "expected.json", name == "data.json":
 			continue
-		case (name == "input.yaml" || name == "input.json") && !hasInputDir:
+		case name == "input.yaml" && !hasInputDir:
+			continue
+		case name == "input.json" && !hasInputDir && !hasInputYAML:
 			continue
 		}
 		switch filepath.Ext(name) {

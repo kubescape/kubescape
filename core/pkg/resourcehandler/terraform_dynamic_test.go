@@ -79,7 +79,7 @@ func TestGetResourcesFromInputRecordsTerraformLocations(t *testing.T) {
 }
 `), 0o600))
 		locations := map[string]cautils.SourceLocation{}
-		_, _, workloads, _, err := getResourcesFromInput(context.Background(), dir, cautils.HelmValueOptions{}, nil, cautils.DefaultGitCloneDepth, locations)
+		_, _, workloads, _, err := getResourcesFromInput(context.Background(), dir, cautils.HelmValueOptions{}, nil, cautils.DefaultGitCloneDepth, locations, nil, nil)
 		require.NoError(t, err)
 		require.Len(t, workloads, 1)
 		require.Contains(t, locations, workloads[0].GetID())

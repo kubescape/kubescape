@@ -1,6 +1,7 @@
 package jsonstream
 
 import (
+	"io"
 	"strings"
 	"testing"
 
@@ -140,6 +141,21 @@ func TestObjectsFailsOnTextAfterTheStream(t *testing.T) {
 	require.ErrorContains(t, err, "after object 2")
 	require.ErrorContains(t, err, "not a JSON object")
 	require.Len(t, objects, 2)
+}
+
+func TestObjectsReturnsCompleteObjectsBeforeTruncatedJSON(t *testing.T) {
+	input := []byte(`{"a":1}
+{"b":2}
+{"c":3}
+{"d":`)
+	objects, err := Objects(input)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.ErrorContains(t, err, "after object 3")
+	require.Equal(t, []Object{
+		{Data: []byte(`{"a":1}`), Line: 1, Column: 1},
+		{Data: []byte(`{"b":2}`), Line: 2, Column: 1},
+		{Data: []byte(`{"c":3}`), Line: 3, Column: 1},
+	}, objects)
 }
 
 func positionsOf(objects []Object) [][2]int {

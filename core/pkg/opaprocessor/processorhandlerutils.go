@@ -403,26 +403,53 @@ const (
 	skipExpiryAnnotation   = "kubescape.io/skip-expiry"
 )
 
-// getAnnotation returns the value of a Kubernetes annotation from a workload
-// metadata object. It prefers the typed accessor when available, and falls back
-// to a manual map inspection for non-workload implementations of IMetadata.
-func getAnnotation(obj workloadinterface.IMetadata, key string) (string, bool) {
+// getAnnotation returns the value of a Kubernetes annotation from a workload.
+// An annotation on the object's own metadata takes precedence over one on its
+// pod template, which is where pod-level annotations are normally placed. It
+// prefers the typed accessor when available, and falls back to a manual map
+// inspection for non-workload implementations of IMetadata. The final bool
+// reports whether a present value is a string; a present non-string value is
+// still authoritative over the pod template.
+func getAnnotation(obj workloadinterface.IMetadata, key string) (string, bool, bool) {
 	if w, ok := obj.(interface {
 		GetAnnotation(string) (string, bool)
 	}); ok {
-		return w.GetAnnotation(key)
-	}
-
-	if val, ok := workloadinterface.InspectMap(obj.GetObject(), "metadata", "annotations"); ok {
-		if m, ok := val.(map[string]interface{}); ok {
-			if v, ok := m[key]; ok {
-				if s, ok := v.(string); ok {
-					return s, true
-				}
-			}
+		if value, found := w.GetAnnotation(key); found {
+			return value, true, true
 		}
 	}
-	return "", false
+
+	if value, found, valid := inspectAnnotation(obj.GetObject(), key, []string{"metadata", "annotations"}); found {
+		return value, found, valid
+	}
+
+	podMetadata, ok := podTemplateMetadataPath(obj.GetApiVersion(), obj.GetKind())
+	if !ok {
+		return "", false, false
+	}
+	return inspectAnnotation(obj.GetObject(), key, append(podMetadata, "annotations"))
+}
+
+func inspectAnnotation(object map[string]any, key string, path []string) (string, bool, bool) {
+	node := object
+	for _, segment := range path {
+		next, ok := node[segment].(map[string]any)
+		if !ok {
+			return "", false, false
+		}
+		node = next
+	}
+	raw, present := node[key]
+	if !present {
+		return "", false, false
+	}
+	value, ok := raw.(string)
+	if !ok {
+		// The key is present even though its value is invalid; report it as
+		// found so a malformed top-level annotation still takes precedence.
+		return "", true, false
+	}
+	return value, true, true
 }
 
 // parseControlList splits a comma-separated control ID list and trims whitespace.
@@ -441,8 +468,8 @@ func parseControlList(value string) []string {
 // inlineExceptionFromResource synthesises a PostureExceptionPolicy from the
 // kubescape.io/skip-* annotations on a single resource.
 func inlineExceptionFromResource(obj workloadinterface.IMetadata, clusterName string) []armotypes.PostureExceptionPolicy {
-	raw, ok := getAnnotation(obj, skipControlsAnnotation)
-	if !ok || strings.TrimSpace(raw) == "" {
+	raw, ok, valid := getAnnotation(obj, skipControlsAnnotation)
+	if !ok || !valid || strings.TrimSpace(raw) == "" {
 		return nil
 	}
 
@@ -451,10 +478,16 @@ func inlineExceptionFromResource(obj workloadinterface.IMetadata, clusterName st
 		return nil
 	}
 
-	reason, _ := getAnnotation(obj, skipReasonAnnotation)
-	expiry, _ := getAnnotation(obj, skipExpiryAnnotation)
+	reason, _, _ := getAnnotation(obj, skipReasonAnnotation)
+	expiry, expiryFound, expiryValid := getAnnotation(obj, skipExpiryAnnotation)
 
 	var expirationDate *time.Time
+	if expiryFound && !expiryValid {
+		logger.L().Warning("ignoring kubescape.io/skip-expiry annotation: malformed timestamp; inline exception will not be created",
+			helpers.String("resourceID", obj.GetID()),
+			helpers.String("expiry", "<non-string>"))
+		return nil
+	}
 	if expiry != "" {
 		t, err := time.Parse(time.RFC3339, expiry)
 		if err != nil {
@@ -1027,6 +1060,19 @@ func removeData(obj workloadinterface.IMetadata) map[string]map[string]struct{} 
 	}
 }
 
+// RedactForReport cleans obj in place as a scanned resource is cleaned before
+// it is written to the report: secret values and references are masked, and
+// pod containers are rewritten through their Kubernetes types, which adds
+// fields such as an empty "resources" and canonicalizes quantities. Code that
+// compares a freshly built object with a report resource must clean it the
+// same way first, or every such difference reads as a mismatch.
+func RedactForReport(obj map[string]any) {
+	if obj == nil {
+		return
+	}
+	removeData(workloadinterface.NewWorkloadObj(obj))
+}
+
 // removeRelatedObjectsData cleans the objects a RegoResponseVectorObject
 // carries under relatedObjects, such as the Service that exposes a workload or
 // the roles and bindings of an RBAC subject. They are copies made by the rule,
@@ -1138,33 +1184,25 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 	return refsByContainer
 }
 
+// redactEnvFrom drops the Secret and ConfigMap references of an envFrom list and
+// leaves one reference-free entry marked with the redaction placeholder, so a
+// container that had envFrom is still recognisable as redacted in the report.
+// Without it a container using only envFrom ends up with no envFrom and no env,
+// and kubescape fix cannot tell its manifest is incomplete.
+func redactEnvFrom(envFrom []corev1.EnvFromSource) []corev1.EnvFromSource {
+	if len(envFrom) == 0 {
+		return nil
+	}
+	return []corev1.EnvFromSource{{Prefix: redactedValue}}
+}
+
 // removeContainersData clears each env var's value and reference, returning, per
 // container name, the names of that container's env vars that had a reference
 // before it was cleared.
 func removeContainersData(containers []corev1.Container) map[string]map[string]struct{} {
 	var refsByContainer map[string]map[string]struct{}
 	for i := range containers {
-		container := &containers[i]
-		var refs map[string]struct{}
-		for j := range container.Env {
-			if container.Env[j].ValueFrom != nil {
-				if refs == nil {
-					refs = make(map[string]struct{})
-				}
-				refs[container.Env[j].Name] = struct{}{}
-			}
-			container.Env[j].Value = "XXXXXX"
-			container.Env[j].ValueFrom = nil
-		}
-		container.EnvFrom = nil
-		redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
-			container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
-		if len(refs) > 0 {
-			if refsByContainer == nil {
-				refsByContainer = make(map[string]map[string]struct{})
-			}
-			refsByContainer[container.Name] = refs
-		}
+		refsByContainer = removeContainerData(&containers[i], refsByContainer)
 	}
 	return refsByContainer
 }
@@ -1173,27 +1211,33 @@ func removeContainersData(containers []corev1.Container) map[string]map[string]s
 func removeEphemeralContainersData(containers []corev1.EphemeralContainer) map[string]map[string]struct{} {
 	var refsByContainer map[string]map[string]struct{}
 	for i := range containers {
-		container := &containers[i]
-		var refs map[string]struct{}
-		for j := range container.Env {
-			if container.Env[j].ValueFrom != nil {
-				if refs == nil {
-					refs = make(map[string]struct{})
-				}
-				refs[container.Env[j].Name] = struct{}{}
+		refsByContainer = removeContainerData((*corev1.Container)(&containers[i].EphemeralContainerCommon), refsByContainer)
+	}
+	return refsByContainer
+}
+
+// removeContainerData clears one container's data in place and adds the names of
+// its env vars that had a reference to refsByContainer, which may be nil.
+func removeContainerData(container *corev1.Container, refsByContainer map[string]map[string]struct{}) map[string]map[string]struct{} {
+	var refs map[string]struct{}
+	for j := range container.Env {
+		if container.Env[j].ValueFrom != nil {
+			if refs == nil {
+				refs = make(map[string]struct{})
 			}
-			container.Env[j].Value = "XXXXXX"
-			container.Env[j].ValueFrom = nil
+			refs[container.Env[j].Name] = struct{}{}
 		}
-		container.EnvFrom = nil
-		redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
-			container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
-		if len(refs) > 0 {
-			if refsByContainer == nil {
-				refsByContainer = make(map[string]map[string]struct{})
-			}
-			refsByContainer[container.Name] = refs
+		container.Env[j].Value = "XXXXXX"
+		container.Env[j].ValueFrom = nil
+	}
+	container.EnvFrom = redactEnvFrom(container.EnvFrom)
+	redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
+		container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
+	if len(refs) > 0 {
+		if refsByContainer == nil {
+			refsByContainer = make(map[string]map[string]struct{})
 		}
+		refsByContainer[container.Name] = refs
 	}
 	return refsByContainer
 }

@@ -3,6 +3,7 @@ package cautils
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
@@ -17,7 +18,8 @@ func newStalledHandler(t *testing.T) stalledHandler {
 	t.Cleanup(func() {
 		close(h.release)
 		// The worker holds the in-flight guard until it returns; let it go before the next test.
-		assert.Eventually(t, func() bool { return !versionCheckRunning.Load() }, 2*time.Second, time.Millisecond)
+		synctest.Wait()
+		assert.False(t, versionCheckRunning.Load())
 	})
 	return h
 }
@@ -46,33 +48,44 @@ func (h doneHandler) CheckLatestVersion(_ context.Context, _ *versioncheck.Versi
 func noRequest() *versioncheck.VersionCheckRequest { return &versioncheck.VersionCheckRequest{} }
 
 func TestCheckLatestVersion_StopsWaitingAtTimeout(t *testing.T) {
-	h := newStalledHandler(t)
+	synctest.Test(t, func(t *testing.T) {
+		h := newStalledHandler(t)
 
-	start := time.Now()
-	CheckLatestVersion(context.Background(), 50*time.Millisecond, h, noRequest)
-	assert.Less(t, time.Since(start), 2*time.Second)
-	h.assertStarted(t)
+		start := time.Now()
+		CheckLatestVersion(context.Background(), 50*time.Millisecond, h, noRequest)
+		assert.Less(t, time.Since(start), 2*time.Second)
+		h.assertStarted(t)
+	})
 }
 
 func TestCheckLatestVersion_StopsWaitingOnCancel(t *testing.T) {
-	h := newStalledHandler(t)
+	synctest.Test(t, func(t *testing.T) {
+		h := newStalledHandler(t)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(50*time.Millisecond, cancel)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-h.started
+			synctest.Wait()
+			cancel()
+		}()
 
-	start := time.Now()
-	CheckLatestVersion(ctx, time.Hour, h, noRequest)
-	assert.Less(t, time.Since(start), 2*time.Second)
-	h.assertStarted(t)
+		start := time.Now()
+		CheckLatestVersion(ctx, time.Hour, h, noRequest)
+		assert.Less(t, time.Since(start), 2*time.Second)
+		h.assertStarted(t)
+	})
 }
 
 func TestCheckLatestVersion_SkipsWhileAnotherCheckRuns(t *testing.T) {
-	// The first check gives up waiting but keeps running in the background.
-	CheckLatestVersion(context.Background(), 10*time.Millisecond, newStalledHandler(t), noRequest)
+	synctest.Test(t, func(t *testing.T) {
+		// The first check gives up waiting but keeps running in the background.
+		CheckLatestVersion(context.Background(), 10*time.Millisecond, newStalledHandler(t), noRequest)
 
-	called := false
-	CheckLatestVersion(context.Background(), time.Hour, doneHandler{called: &called}, noRequest)
-	assert.False(t, called)
+		called := false
+		CheckLatestVersion(context.Background(), time.Hour, doneHandler{called: &called}, noRequest)
+		assert.False(t, called)
+	})
 }
 
 func TestCheckLatestVersion_SkipsWhenAlreadyCancelled(t *testing.T) {

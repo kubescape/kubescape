@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -196,32 +197,34 @@ func TestFleetScan_DoesNotRetryACancelledScan(t *testing.T) {
 
 // TestFleetScan_StopsWaitingAsSoonAsTheRunIsStopped pins that Ctrl-C during the wait takes effect at once and skips later contexts.
 func TestFleetScan_StopsWaitingAsSoonAsTheRunIsStopped(t *testing.T) {
-	running, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	original := fleetRetryDelay
-	fleetRetryDelay = func(int) time.Duration {
-		// The attempt is already classified when a wait is chosen, so stopping now lands inside the wait.
-		time.AfterFunc(50*time.Millisecond, cancel)
-		return time.Hour
-	}
-	t.Cleanup(func() { fleetRetryDelay = original })
+	synctest.Test(t, func(t *testing.T) {
+		running, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		original := fleetRetryDelay
+		fleetRetryDelay = func(int) time.Duration {
+			// The attempt is already classified when a wait is chosen, so stopping now lands inside the wait.
+			time.AfterFunc(50*time.Millisecond, cancel)
+			return time.Hour
+		}
+		t.Cleanup(func() { fleetRetryDelay = original })
 
-	scanInfo := retryScanInfo(t, 2, true)
-	scanInfo.KubeContexts = []string{"prod", "staging"}
-	runner := newRetryRunner(map[string][]attemptOutcome{"prod": {refused}, "staging": {scannedCleanly}})
+		scanInfo := retryScanInfo(t, 2, true)
+		scanInfo.KubeContexts = []string{"prod", "staging"}
+		runner := newRetryRunner(map[string][]attemptOutcome{"prod": {refused}, "staging": {scannedCleanly}})
 
-	started := time.Now()
-	require.Error(t, fleetScan(scanInfo, &lifecycleContextKubescape{ctx: running}, nil, runner.run))
+		started := time.Now()
+		require.Error(t, fleetScan(scanInfo, &lifecycleContextKubescape{ctx: running}, nil, runner.run))
 
-	assert.Less(t, time.Since(started), 10*time.Second, "an hour-long wait has to end when the run is stopped")
-	assert.Equal(t, 1, runner.calls("prod"))
-	assert.Zero(t, runner.calls("staging"), "a context after the stop never starts its scan")
-	report := fleetReportFromFile(t, scanInfo.FleetReport)
-	require.Len(t, report.Clusters, 2)
-	assert.Equal(t, fleet.ClusterUnreachable, report.Clusters[0].Status, "the attempt that ran found the cluster unreachable, and that is what it keeps")
-	assert.Equal(t, 1, report.Clusters[0].Attempts)
-	assert.Equal(t, fleet.ClusterCancelled, report.Clusters[1].Status)
-	assert.Zero(t, report.Clusters[1].Attempts, "a context skipped after the stop was never attempted")
+		assert.Less(t, time.Since(started), 10*time.Second, "an hour-long wait has to end when the run is stopped")
+		assert.Equal(t, 1, runner.calls("prod"))
+		assert.Zero(t, runner.calls("staging"), "a context after the stop never starts its scan")
+		report := fleetReportFromFile(t, scanInfo.FleetReport)
+		require.Len(t, report.Clusters, 2)
+		assert.Equal(t, fleet.ClusterUnreachable, report.Clusters[0].Status, "the attempt that ran found the cluster unreachable, and that is what it keeps")
+		assert.Equal(t, 1, report.Clusters[0].Attempts)
+		assert.Equal(t, fleet.ClusterCancelled, report.Clusters[1].Status)
+		assert.Zero(t, report.Clusters[1].Attempts, "a context skipped after the stop was never attempted")
+	})
 }
 
 // TestWaitForRetry_StoppedRunNeverRetries pins that a stop wins even when it lands as the wait ends.

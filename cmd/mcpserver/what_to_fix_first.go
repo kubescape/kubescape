@@ -73,54 +73,61 @@ func createWhatToFixFirstTool(ksServer *KubescapeMcpserver) {
 		if args == nil {
 			args = map[string]any{}
 		}
-		namespace, toolErr := mcpStringArg(args, "namespace")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		minSeverity := vulnexposure.SeverityHigh
-		rawSeverity, toolErr := mcpStringArg(args, "min_severity")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		if rawSeverity != "" {
-			minSeverity = vulnexposure.ParseSeverity(rawSeverity)
-			if minSeverity == vulnexposure.SeverityUnknown {
-				return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("min_severity must be one of Critical, High, Medium, Low, Negligible (got %q)", rawSeverity), map[string]any{"argument": "min_severity", "supported_values": []string{"Critical", "High", "Medium", "Low", "Negligible"}}), nil
-			}
-		}
-		limit, toolErr := boundedIntArg(args, "limit", whatToFixFirstDefaultLimit, 1, whatToFixFirstMaxLimit)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		topFindings, toolErr := boundedIntArg(args, "top_findings", whatToFixFirstDefaultTopFindings, 0, whatToFixFirstMaxTopFindings)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		exposureFilter, toolErr := exposureFilterArg(args)
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		loadedOnly, toolErr := mcpBoolArg(args, "loaded_only")
-		if toolErr != nil {
-			return toolErr, nil
-		}
-		fixableOnly, toolErr := mcpBoolArg(args, "fixable_only")
-		if toolErr != nil {
-			return toolErr, nil
-		}
+		return ksServer.callWhatToFixFirst(ctx, args), nil
+	})
+}
 
-		params := url.Values{
-			"namespace":    {namespace},
-			"min_severity": {fmt.Sprint(minSeverity)},
-			"exposure":     {strings.Join(exposureFilter, ",")},
-			"loaded_only":  {strconv.FormatBool(loadedOnly)},
-			"fixable_only": {strconv.FormatBool(fixableOnly)},
-			"limit":        {strconv.Itoa(limit)},
-			"top_findings": {strconv.Itoa(topFindings)},
+// callWhatToFixFirst validates the what_to_fix_first arguments and answers.
+// The MCP tool and the CLI's prioritize command both go through it, so they
+// accept the same arguments and give the same answer.
+func (ksServer *KubescapeMcpserver) callWhatToFixFirst(ctx context.Context, args map[string]any) *mcp.CallToolResult {
+	namespace, toolErr := mcpStringArg(args, "namespace")
+	if toolErr != nil {
+		return toolErr
+	}
+	minSeverity := vulnexposure.SeverityHigh
+	rawSeverity, toolErr := mcpStringArg(args, "min_severity")
+	if toolErr != nil {
+		return toolErr
+	}
+	if rawSeverity != "" {
+		minSeverity = vulnexposure.ParseSeverity(rawSeverity)
+		if minSeverity == vulnexposure.SeverityUnknown {
+			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("min_severity must be one of Critical, High, Medium, Low, Negligible (got %q)", rawSeverity), map[string]any{"argument": "min_severity", "supported_values": []string{"Critical", "High", "Medium", "Low", "Negligible"}})
 		}
-		return ksServer.doAnalysis(ctx, "what_to_fix_first", params, func(ctx context.Context) *mcp.CallToolResult {
-			return ksServer.whatToFixFirst(ctx, namespace, minSeverity, rankingFilters{exposure: exposureFilter, loadedOnly: loadedOnly, fixableOnly: fixableOnly}, limit, topFindings)
-		}), nil
+	}
+	limit, toolErr := boundedIntArg(args, "limit", whatToFixFirstDefaultLimit, 1, whatToFixFirstMaxLimit)
+	if toolErr != nil {
+		return toolErr
+	}
+	topFindings, toolErr := boundedIntArg(args, "top_findings", whatToFixFirstDefaultTopFindings, 0, whatToFixFirstMaxTopFindings)
+	if toolErr != nil {
+		return toolErr
+	}
+	exposureFilter, toolErr := exposureFilterArg(args)
+	if toolErr != nil {
+		return toolErr
+	}
+	loadedOnly, toolErr := mcpBoolArg(args, "loaded_only")
+	if toolErr != nil {
+		return toolErr
+	}
+	fixableOnly, toolErr := mcpBoolArg(args, "fixable_only")
+	if toolErr != nil {
+		return toolErr
+	}
+
+	params := url.Values{
+		"namespace":    {namespace},
+		"min_severity": {fmt.Sprint(minSeverity)},
+		"exposure":     {strings.Join(exposureFilter, ",")},
+		"loaded_only":  {strconv.FormatBool(loadedOnly)},
+		"fixable_only": {strconv.FormatBool(fixableOnly)},
+		"limit":        {strconv.Itoa(limit)},
+		"top_findings": {strconv.Itoa(topFindings)},
+	}
+	return ksServer.doAnalysis(ctx, "what_to_fix_first", params, func(ctx context.Context) *mcp.CallToolResult {
+		return ksServer.whatToFixFirst(ctx, namespace, minSeverity, rankingFilters{exposure: exposureFilter, loadedOnly: loadedOnly, fixableOnly: fixableOnly}, limit, topFindings)
 	})
 }
 
@@ -323,8 +330,8 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 		switch {
 		case c.externalIncomplete:
 			return "Services, Ingresses or Gateway API routes could not all be listed, so an external path may exist that was not seen"
-		case c.externalUnclear[w]:
-			return "a Gateway API route in another namespace points at one of its Services, and whether a ReferenceGrant allows it could not be checked"
+		case c.externalUnclear[w].Any():
+			return unclearExposureReason(c.externalUnclear[w])
 		}
 		return ""
 	}
@@ -475,6 +482,10 @@ func rankingPreamble(namespace string, minSeverity vulnexposure.Severity, filter
 // workload container with a summary and no report of its own is ranked from
 // its image's report, with "unknown" for every finding.
 func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
+	return findingsWithFullReportIndexer(items, summaries, namespace, minSeverity, indexFullReport)
+}
+
+func findingsWithFullReportIndexer(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity, buildIndex func(*storagev1beta1.VulnerabilityManifest) fullReportIndex) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
 	fullByImage := map[string]*storagev1beta1.VulnerabilityManifest{}
 	filteredByImage := map[string]int{}
 	for i := range items {
@@ -531,7 +542,7 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 		}
 		fullIndex, indexed := sharedFullIndexes[full]
 		if !indexed {
-			fullIndex = indexFullReport(full.Spec.Payload.Matches)
+			fullIndex = buildIndex(full)
 			if filteredByImage[m.Annotations[manifestImageIDAnnotation]] > 1 {
 				sharedFullIndexes[full] = fullIndex
 			}
@@ -539,8 +550,10 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 		pair := newReportPair(m.Spec.Payload.Matches, fullIndex)
 
 		filteredUpstreams := map[[5]string][]string{}
+		filteredByKey := make(map[[5]string]storagev1beta1.Match, len(m.Spec.Payload.Matches))
 		for _, match := range m.Spec.Payload.Matches {
 			key := findingKey(match)
+			filteredByKey[key] = match
 			for _, upstream := range match.Artifact.Upstreams {
 				filteredUpstreams[key] = append(filteredUpstreams[key], upstream.Name)
 			}
@@ -558,11 +571,25 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summari
 			m.Annotations[manifestProfileStatusAnnot] == profileStatusCompleted {
 			notLoaded = prioritize.LoadedNo
 		}
+		// A full report and a filtered report can classify the same match with
+		// different severities. Combine them before applying minSeverity so the
+		// stronger severity is neither filtered out nor skipped by the
+		// filtered-only loop below.
 		for _, match := range full.Spec.Payload.Matches {
+			key := findingKey(match)
+			combined := match
+			if fm, ok := filteredByKey[key]; ok {
+				if vulnexposure.ParseSeverity(fm.Vulnerability.Severity) > vulnexposure.ParseSeverity(combined.Vulnerability.Severity) {
+					combined.Vulnerability.Severity = fm.Vulnerability.Severity
+				}
+				if vulnexposure.FixAvailable(fm.Vulnerability) && !vulnexposure.FixAvailable(combined.Vulnerability) {
+					combined.Vulnerability.Fix = fm.Vulnerability.Fix
+				}
+			}
 			state, reason := pair.loadedState(match, notLoaded, versionsDiffer)
-			if f, ok := findingFromMatch(match, minSeverity, container, state); ok {
+			if f, ok := findingFromMatch(combined, minSeverity, container, state); ok {
 				f.LoadedReason = reason
-				for _, upstream := range filteredUpstreams[findingKey(match)] {
+				for _, upstream := range filteredUpstreams[key] {
 					if !slices.Contains(f.Upstreams, upstream) {
 						f.Upstreams = append(f.Upstreams, upstream)
 					}
@@ -655,7 +682,8 @@ func newReportPair(filtered []storagev1beta1.Match, full fullReportIndex) report
 	return p
 }
 
-func indexFullReport(full []storagev1beta1.Match) fullReportIndex {
+func indexFullReport(report *storagev1beta1.VulnerabilityManifest) fullReportIndex {
+	full := report.Spec.Payload.Matches
 	p := fullReportIndex{
 		inFull:   make(map[[5]string]bool, len(full)),
 		fullPURL: make(map[[3]string]map[string]bool),
@@ -769,4 +797,20 @@ func marshalToolResult(v any) *mcp.CallToolResult {
 		return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal result: %v", err), nil)
 	}
 	return mcp.NewToolResultText(string(b))
+}
+
+// unclearExposureReason says why a route to one of the workload's Services
+// could not be settled.
+func unclearExposureReason(why exposure.Uncertainty) string {
+	var causes []string
+	if why.ReferenceGrant {
+		causes = append(causes, "a Gateway API route in another namespace points at one of its Services, and whether a ReferenceGrant allows it could not be checked")
+	}
+	if why.MirrorBackendGrant {
+		causes = append(causes, "a Gateway API route mirrors requests to one of its Services from a backend in another namespace, and whether a ReferenceGrant allows the route to use that backend could not be checked")
+	}
+	if why.Hostname {
+		causes = append(causes, "a Gateway API route to one of its Services has a route or listener hostname that is not valid as written, so it may expose the Service once filled in")
+	}
+	return strings.Join(causes, "; also, ")
 }

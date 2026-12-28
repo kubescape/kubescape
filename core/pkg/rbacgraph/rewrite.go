@@ -19,17 +19,17 @@ type roleRewrite struct {
 
 // rewriteEdges separates authority to edit a role from authority obtained
 // through a binding. Rewriting an unbound role is a risk finding, not a grant.
-func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string) []escalationCandidate {
-	return idx.rewriteEdgesInScope(subject, rules, rewrites, additionalNamespaces, bindingNamespaceRestriction{})
+func (idx *Index) rewriteEdges(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string, held []acquiredBinding) []escalationCandidate {
+	return idx.rewriteEdgesInScope(subject, rules, rewrites, additionalNamespaces, bindingNamespaceRestriction{}, held)
 }
 
-func (idx *Index) rewriteEdgesInScope(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string, scope bindingNamespaceRestriction) []escalationCandidate {
+func (idx *Index) rewriteEdgesInScope(subject Subject, rules []ScopedRule, rewrites []roleRewrite, additionalNamespaces []string, scope bindingNamespaceRestriction, held []acquiredBinding) []escalationCandidate {
 	if len(rewrites) == 0 {
 		return nil
 	}
 	var candidates []escalationCandidate
 	namespaces := idx.bindingNamespacesInScope(subject, rules, additionalNamespaces, scope)
-	createAccess := newRewriteBindingCreateAccess(rules)
+	createAccess := idx.newRewriteBindingCreateAccess(rules)
 	for _, rewrite := range rewrites {
 		e := rewrite.edge
 		if e.Target != nil && e.Target.Kind == "Role" && e.Target.Namespace != "" && !scope.allows(e.Target.Namespace) {
@@ -41,7 +41,7 @@ func (idx *Index) rewriteEdgesInScope(subject Subject, rules []ScopedRule, rewri
 		}
 		acquired := false
 		add := func(target RoleTarget) {
-			for _, bindingScope := range idx.rewriteBindingScopesInNamespaces(subject, rules, target, namespaces, createAccess, scope) {
+			for _, bindingScope := range idx.rewriteBindingScopesInNamespaces(subject, rules, target, namespaces, createAccess, scope, held) {
 				acquired = true
 				candidates = append(candidates, escalationCandidate{
 					edge: EscalationEdge{
@@ -50,6 +50,7 @@ func (idx *Index) rewriteEdgesInScope(subject Subject, rules []ScopedRule, rewri
 						Unbounded: true,
 						Scope:     bindingScope.namespace,
 						Target:    &target,
+						claim:     bindingScope.claim,
 					},
 					ownerProvenance: ownerProv,
 				})
@@ -108,41 +109,91 @@ func (idx *Index) rewriteEdgesInScope(subject Subject, rules []ScopedRule, rewri
 type bindingScope struct {
 	namespace string
 	via       string
+	claim     *bindingClaim // nil when some way in needs no particular name
 }
 
+// rewriteBindingCreateAccess answers bindingCreation for many namespaces
+// without rescanning every rule for each one. The rules that bear on creating a
+// RoleBinding are grouped by namespace, and each answer is kept.
 type rewriteBindingCreateAccess struct {
+	idx                 *Index
 	clusterRoleBindings bool
-	roleBindingsAll     bool
-	roleBindingScopes   map[string]bool
+	clusterRoleNames    []string // set when only named creates are possible
+	roleBindingRules    map[string][]ScopedRule
+	roleBindingCreates  map[string]bool // namespaces holding any create rule
+	roleBindings        map[string]roleBindingCreation
 }
 
-func newRewriteBindingCreateAccess(rules []ScopedRule) rewriteBindingCreateAccess {
-	access := rewriteBindingCreateAccess{roleBindingScopes: map[string]bool{}}
+type roleBindingCreation struct {
+	ok    bool
+	names []string
+}
+
+func (idx *Index) newRewriteBindingCreateAccess(rules []ScopedRule) rewriteBindingCreateAccess {
+	access := rewriteBindingCreateAccess{
+		idx:                idx,
+		roleBindingRules:   map[string][]ScopedRule{},
+		roleBindingCreates: map[string]bool{},
+		roleBindings:       map[string]roleBindingCreation{},
+	}
+	access.clusterRoleBindings, access.clusterRoleNames = idx.bindingCreation(rules, "clusterrolebindings", "")
 	for _, scoped := range rules {
-		if scoped.Namespace == "" && ruleGrantsUnnamedCreate(scoped.Rule, rbacv1.GroupName, "clusterrolebindings") {
-			access.clusterRoleBindings = true
-		}
-		if !ruleGrantsUnnamedCreate(scoped.Rule, rbacv1.GroupName, "rolebindings") {
-			continue
-		}
-		if scoped.Namespace == "" {
-			access.roleBindingsAll = true
-		} else {
-			access.roleBindingScopes[scoped.Namespace] = true
+		if ruleGrants(scoped.Rule, rbacv1.GroupName, "rolebindings", "create") || ruleGrants(scoped.Rule, rbacv1.GroupName, "rolebindings", "patch") {
+			access.roleBindingRules[scoped.Namespace] = append(access.roleBindingRules[scoped.Namespace], scoped)
+			if ruleGrants(scoped.Rule, rbacv1.GroupName, "rolebindings", "create") {
+				access.roleBindingCreates[scoped.Namespace] = true
+			}
 		}
 	}
 	return access
 }
 
 func (a rewriteBindingCreateAccess) canCreateRoleBinding(namespace string) bool {
-	return a.roleBindingsAll || a.roleBindingScopes[namespace]
+	return a.roleBindingCreation(namespace).ok
 }
 
-func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []ScopedRule, target RoleTarget, namespaces []string, createAccess rewriteBindingCreateAccess, scope bindingNamespaceRestriction) []bindingScope {
+func (a rewriteBindingCreateAccess) roleBindingCreation(namespace string) roleBindingCreation {
+	creation, known := a.roleBindings[namespace]
+	if !known {
+		if a.roleBindingCreates[""] || a.roleBindingCreates[namespace] {
+			creation.ok, creation.names = a.idx.bindingCreation(slices.Concat(a.roleBindingRules[""], a.roleBindingRules[namespace]), "rolebindings", namespace)
+		}
+		a.roleBindings[namespace] = creation
+	}
+	return creation
+}
+
+func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []ScopedRule, target RoleTarget, namespaces []string, createAccess rewriteBindingCreateAccess, scope bindingNamespaceRestriction, held []acquiredBinding) []bindingScope {
 	scopes := map[string]string{}
-	record := func(namespace, via string) {
+	claims := map[string]*bindingClaim{}
+	unclaimed := map[string]bool{}
+	note := func(namespace, via string) {
 		if previous, ok := scopes[namespace]; !ok || via < previous {
 			scopes[namespace] = via
+		}
+	}
+	record := func(namespace, via string) {
+		unclaimed[namespace] = true
+		note(namespace, via)
+	}
+	recordNew := func(namespace, via, resource string, names []string) {
+		if names == nil {
+			record(namespace, via)
+			return
+		}
+		claims[namespace] = &bindingClaim{resource: resource, namespace: namespace, names: names}
+		note(namespace, via)
+	}
+	claimFor := func(namespace string) *bindingClaim {
+		if unclaimed[namespace] {
+			return nil
+		}
+		return claims[namespace]
+	}
+	// A binding an earlier step acquired is as good as one in the Index.
+	for _, binding := range held {
+		if binding.target == target && scope.allows(binding.namespace) {
+			record(binding.namespace, "a binding acquired earlier")
 		}
 	}
 	if target.Kind == "ClusterRole" {
@@ -157,7 +208,7 @@ func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []Scop
 			}
 		}
 		if createAccess.clusterRoleBindings {
-			record("", "a new ClusterRoleBinding after clearing the role")
+			recordNew("", "a new ClusterRoleBinding after clearing the role", "clusterrolebindings", createAccess.clusterRoleNames)
 		}
 	}
 	for _, binding := range idx.roleBindingsByRole[target] {
@@ -175,17 +226,18 @@ func (idx *Index) rewriteBindingScopesInNamespaces(subject Subject, rules []Scop
 		if target.Kind == "Role" && namespace != target.Namespace {
 			continue
 		}
-		if createAccess.canCreateRoleBinding(namespace) {
-			record(namespace, "a new RoleBinding in "+namespace+" after clearing the role")
+		if creation := createAccess.roleBindingCreation(namespace); creation.ok {
+			recordNew(namespace, "a new RoleBinding in "+namespace+" after clearing the role", "rolebindings", creation.names)
 		}
 	}
-	// Cluster-wide acquisition subsumes the namespaced grants for this target.
-	if via, ok := scopes[""]; ok {
+	// Cluster-wide acquisition subsumes the namespaced grants for this target,
+	// unless it depends on a name that may turn out to be needed elsewhere.
+	if via, ok := scopes[""]; ok && claimFor("") == nil {
 		return []bindingScope{{via: via}}
 	}
 	var out []bindingScope
 	for _, namespace := range slices.Sorted(maps.Keys(scopes)) {
-		out = append(out, bindingScope{namespace: namespace, via: scopes[namespace]})
+		out = append(out, bindingScope{namespace: namespace, via: scopes[namespace], claim: claimFor(namespace)})
 	}
 	return out
 }

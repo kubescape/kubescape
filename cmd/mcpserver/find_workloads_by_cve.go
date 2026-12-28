@@ -39,12 +39,13 @@ func createFindWorkloadsByCVETool(ksServer *KubescapeMcpserver) {
 		mcp.WithString("cve_id", mcp.Required(), mcp.Description("CVE identifier to search for (case-insensitive, e.g. CVE-2023-24531)")),
 		mcp.WithString("namespace", mcp.Description("Only return workloads in this namespace (optional; omit for the whole cluster)")),
 		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("How many workloads to return, 1 to %d (default %d)", findWorkloadsByCVEMaxLimit, findWorkloadsByCVEDefaultLimit))),
+		mcp.WithNumber("offset", mcp.Description("Number of matching workloads to skip (default 0). Pass next_offset from the previous response with the same filters to continue.")),
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 		cveID, toolErr := mcpRequiredStringArg(args, "cve_id")
 		if toolErr != nil {
@@ -58,20 +59,25 @@ func createFindWorkloadsByCVETool(ksServer *KubescapeMcpserver) {
 		if toolErr != nil {
 			return toolErr, nil
 		}
+		offset, toolErr := findingOffset(args)
+		if toolErr != nil {
+			return toolErr, nil
+		}
 
 		normalizedCVE := strings.ToUpper(cveID)
 		params := url.Values{
 			"cve_id":    {normalizedCVE},
 			"namespace": {namespace},
 			"limit":     {strconv.Itoa(limit)},
+			"offset":    {strconv.Itoa(offset)},
 		}
 		return ksServer.doAnalysis(ctx, "find_workloads_by_cve", params, func(ctx context.Context) *mcp.CallToolResult {
-			return ksServer.findWorkloadsByCVE(ctx, normalizedCVE, namespace, limit)
+			return ksServer.findWorkloadsByCVE(ctx, normalizedCVE, namespace, limit, offset)
 		}), nil
 	})
 }
 
-func (ksServer *KubescapeMcpserver) findWorkloadsByCVE(ctx context.Context, cveID, namespace string, limit int) *mcp.CallToolResult {
+func (ksServer *KubescapeMcpserver) findWorkloadsByCVE(ctx context.Context, cveID, namespace string, limit, offset int) *mcp.CallToolResult {
 	ksClient, err := ksServer.getKsClient()
 	if err != nil {
 		return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubescape storage: %v", err), nil)
@@ -128,7 +134,7 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByCVE(ctx context.Context, cveI
 	})
 
 	total := len(items)
-	truncated := total > limit
+	page, truncated, nextOffset := pageFindings(items, limit, offset)
 	var narrowWith map[string]any
 	if truncated && namespace == "" {
 		nsCounts := map[string]int{}
@@ -136,9 +142,6 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByCVE(ctx context.Context, cveI
 			nsCounts[item.Workload.Namespace]++
 		}
 		narrowWith = map[string]any{"namespace": nsCounts}
-	}
-	if truncated {
-		items = items[:limit]
 	}
 
 	result := map[string]any{
@@ -148,9 +151,12 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByCVE(ctx context.Context, cveI
 		},
 		"total":     total,
 		"loaded":    loadedCount,
-		"returned":  len(items),
+		"returned":  len(page),
 		"truncated": truncated,
-		"items":     items,
+		"items":     page,
+	}
+	if truncated {
+		result["next_offset"] = nextOffset
 	}
 	if narrowWith != nil {
 		result["narrow_with"] = narrowWith

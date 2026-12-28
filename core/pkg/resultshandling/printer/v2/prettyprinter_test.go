@@ -76,9 +76,10 @@ func newTestPrettyPrinterFile(t *testing.T) (*PrettyPrinter, func() string) {
 	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "pp-test-*.txt")
 	require.NoError(t, err)
+	// Some tests never call the reader. Close before TempDir cleanup on Windows.
+	t.Cleanup(func() { _ = f.Close() })
 	pp := &PrettyPrinter{writer: f}
 	return pp, func() string {
-		f.Close()
 		data, err := os.ReadFile(f.Name())
 		require.NoError(t, err)
 		return string(data)

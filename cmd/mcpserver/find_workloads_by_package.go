@@ -43,12 +43,13 @@ func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
 		mcp.WithString("version", mcp.Description("Only match this version or versions in the same release line, e.g. 3.0 matches 3.0.7 but 3.1 does not match 3.10.2; a prefix that ends at a separator, like 3.0., also matches, and a Debian epoch (1:) or a leading v or go is ignored, so 3.0 matches 1:3.0.11 and 0.17 matches v0.17.0 (optional)")),
 		mcp.WithString("namespace", mcp.Description("Only search workloads in this namespace (optional; omit for the whole cluster)")),
 		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("How many workload rows to return, 1 to %d (default %d)", findWorkloadsMaxLimit, findWorkloadsDefaultLimit))),
+		mcp.WithNumber("offset", mcp.Description("Number of matching rows to skip (default 0). Pass next_offset from the previous response with the same filters to continue.")),
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 		packageName, toolErr := mcpRequiredStringArg(args, "package")
 		if toolErr != nil {
@@ -66,15 +67,20 @@ func createFindWorkloadsByPackageTool(ksServer *KubescapeMcpserver) {
 		if toolErr != nil {
 			return toolErr, nil
 		}
+		offset, toolErr := findingOffset(args)
+		if toolErr != nil {
+			return toolErr, nil
+		}
 
 		params := url.Values{
 			"package":   {packageName},
 			"version":   {versionPrefix},
 			"namespace": {namespace},
 			"limit":     {strconv.Itoa(limit)},
+			"offset":    {strconv.Itoa(offset)},
 		}
 		return ksServer.doAnalysis(ctx, "find_workloads_by_package", params, func(ctx context.Context) *mcp.CallToolResult {
-			return ksServer.findWorkloadsByPackage(ctx, packageName, versionPrefix, namespace, limit)
+			return ksServer.findWorkloadsByPackage(ctx, packageName, versionPrefix, namespace, limit, offset)
 		}), nil
 	})
 }
@@ -280,7 +286,7 @@ func allDigits(s string) bool {
 	return true
 }
 
-func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, packageName, versionPrefix, namespace string, limit int) *mcp.CallToolResult {
+func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, packageName, versionPrefix, namespace string, limit, offset int) *mcp.CallToolResult {
 	ksClient, err := ksServer.getKsClient()
 	if err != nil {
 		return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to connect to Kubescape storage: %v", err), nil)
@@ -438,9 +444,9 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 		workloads[vulnexposure.Workload{Namespace: key.namespace, Kind: key.kind, Name: key.name}] = struct{}{}
 	}
 
-	shown := keys
-	if len(shown) > limit {
-		shown = shown[:limit]
+	shown, truncated, nextOffset := pageFindings(keys, limit, offset)
+	if truncated {
+		result["next_offset"] = nextOffset
 		if namespace == "" && len(byNamespace) > 1 {
 			result["narrow_with"] = map[string]any{"namespace": byNamespace}
 		}
@@ -468,7 +474,7 @@ func (ksServer *KubescapeMcpserver) findWorkloadsByPackage(ctx context.Context, 
 	result["counts"] = map[string]any{"workloads": len(workloads), "rows": len(keys), "by_loaded": byLoaded}
 	result["total"] = len(keys)
 	result["returned"] = len(items)
-	result["truncated"] = len(items) < len(keys)
+	result["truncated"] = truncated
 	result["items"] = items
 	if len(notes) > 0 {
 		result["warnings"] = notes

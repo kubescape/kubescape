@@ -103,6 +103,7 @@ type OPAProcessor struct {
 	preparedQueries        map[string]rego.PreparedEvalQuery
 	preparedMu             sync.RWMutex
 	mu                     sync.Mutex
+	evaluated              bool // set once evaluation/finalization begins
 	// ControlTimeout, when non-zero, bounds the evaluation time of a single
 	// control. If exceeded, the control is recorded as not evaluated instead
 	// of stalling or aborting the whole scan.
@@ -114,6 +115,10 @@ type OPAProcessor struct {
 	// evaluation. Like a timed-out control, such a control is reported as not
 	// evaluated instead of failing the whole scan.
 	ErroredControls map[string]string
+	// missingNamespaceControls records controls with at least one applicable
+	// validation left unresolved by missing Namespace data. It does not
+	// suppress later scopes or overwrite the control's known verdicts.
+	missingNamespaceControls map[string]struct{}
 	// celEvaluator is the CEL engine shared across the whole scan, built once
 	// via celEvaluatorOnce. One evaluator (and its compiled-program cache) is
 	// reused for every control and object because building the CEL env is far
@@ -278,6 +283,12 @@ func (opap *OPAProcessor) effectivePolicies() ([]reporthandling.Framework, error
 	return filterFrameworkControls(opap.Policies, split(opap.SkipControls), split(opap.IncludeControls))
 }
 
+// HasEvaluated reports whether evaluation/finalization has run. A
+// policy-selection failure (effectivePolicies) returns before it is set,
+// which lets callers tell "evaluated nothing" apart from "evaluated, then
+// failed" without inspecting report internals.
+func (opap *OPAProcessor) HasEvaluated() bool { return opap.evaluated }
+
 func (opap *OPAProcessor) ProcessRulesListener(ctx context.Context, progressListener IJobProgressNotificationClient) error {
 	scanningScope := cautils.GetScanningScope(opap.Metadata.ContextMetadata)
 
@@ -285,6 +296,7 @@ func (opap *OPAProcessor) ProcessRulesListener(ctx context.Context, progressList
 	if err != nil {
 		return err
 	}
+	opap.evaluated = true
 	opap.AllPolicies = convertFrameworksToPolicies(frameworks, opap.ExcludedRules, scanningScope)
 
 	ConvertFrameworksToSummaryDetails(&opap.Report.SummaryDetails, frameworks, opap.AllPolicies)
@@ -300,6 +312,7 @@ func (opap *OPAProcessor) ProcessRulesListener(ctx context.Context, progressList
 	// reflected in NotEvaluatedControls alongside any collection-phase failures
 	opap.ScanCoverage = cautils.BuildScanCoverage(opap.InfoMap, opap.ResourceToControlsMap, opap.notEvaluatedReasons(), opap.PartialGVRFailures, opap.PolicyDegradations, opap.SkippedManifests, opap.inScopeControlIDs())
 	opap.appendSkippedWholeClusterControlsToCoverage()
+	opap.ScanCoverage.MissingNamespaceControls = opap.missingNamespaceControlIDs()
 	opap.ScanCoverage.ComputeCoverageScore(len(opap.Report.SummaryDetails.Controls))
 
 	// edit results
@@ -352,6 +365,27 @@ func countScanTargets(batch *cautils.ResourceBatch) int {
 // namespace batch at a time), not total memory: the producer holds the whole
 // cluster while collecting, and this method retains every resource in
 // AllResources for downstream stages.
+// ResourceStreamError marks an error sent by the asynchronous resource
+// producer, so callers can tell a collection failure from an evaluation
+// failure after streaming has started.
+type ResourceStreamError struct {
+	Err error
+}
+
+func (e *ResourceStreamError) Error() string {
+	if e == nil || e.Err == nil {
+		return "resource streaming failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *ResourceStreamError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 func (opap *OPAProcessor) ProcessWithStreaming(ctx context.Context, batchChan <-chan *cautils.ResourceBatch, errChan <-chan error, progressListener IJobProgressNotificationClient, expectedNamespaceBatches int) error {
 	ctx, span := otel.Tracer("").Start(ctx, "OPAProcessor.ProcessWithStreaming")
 	defer span.End()
@@ -388,7 +422,7 @@ func (opap *OPAProcessor) ProcessWithStreaming(ctx context.Context, batchChan <-
 				select {
 				case err, ok := <-errChan:
 					if ok && err != nil {
-						return fmt.Errorf("batch channel closed without resident batch: %w", err)
+						return fmt.Errorf("batch channel closed without resident batch: %w", &ResourceStreamError{Err: err})
 					}
 					// errChan closed without error — no resident batch was ever sent.
 					return fmt.Errorf("batch channel closed without resident batch")
@@ -408,9 +442,11 @@ func (opap *OPAProcessor) ProcessWithStreaming(ctx context.Context, batchChan <-
 				errChan = nil
 				continue
 			}
-			return err
+			return &ResourceStreamError{Err: err}
 		case <-ctx.Done():
-			return ctx.Err()
+			// No batch arrived yet, so cancellation happened during collection:
+			// mark it a resource-stream failure rather than a processing one.
+			return &ResourceStreamError{Err: ctx.Err()}
 		}
 	}
 haveResident:
@@ -515,7 +551,7 @@ haveResident:
 				errChan = nil
 				continue
 			}
-			return err
+			return &ResourceStreamError{Err: err}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -526,7 +562,7 @@ done:
 	select {
 	case err, ok := <-errChan:
 		if ok && err != nil {
-			return err
+			return &ResourceStreamError{Err: err}
 		}
 	default:
 	}
@@ -568,6 +604,7 @@ done:
 	// Rebuild scan coverage
 	opap.ScanCoverage = cautils.BuildScanCoverage(opap.InfoMap, opap.ResourceToControlsMap, opap.notEvaluatedReasons(), opap.PartialGVRFailures, opap.PolicyDegradations, opap.SkippedManifests, opap.inScopeControlIDs())
 	opap.appendSkippedWholeClusterControlsToCoverage()
+	opap.ScanCoverage.MissingNamespaceControls = opap.missingNamespaceControlIDs()
 	opap.ScanCoverage.ComputeCoverageScore(len(opap.Report.SummaryDetails.Controls))
 
 	// Update results
@@ -2006,6 +2043,15 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		return resources, attribution, fmt.Errorf("%s eval failed for namespace %q: %w", ruleEvalLanguage(rule), scope.name, err)
 	}
 
+	if celOut.missingNamespace {
+		opap.mu.Lock()
+		if opap.missingNamespaceControls == nil {
+			opap.missingNamespaceControls = make(map[string]struct{})
+		}
+		opap.missingNamespaceControls[controlID] = struct{}{}
+		opap.mu.Unlock()
+	}
+
 	// Record CEL resources with unknown verdicts as skipped before pass-inference.
 	opap.seedCELSkips(resources, rule, ruleRegoDependenciesData, celOut.skipped)
 
@@ -2258,41 +2304,33 @@ func (opap *OPAProcessor) reweightComplianceScores() {
 	for ctrlID := range notEvaluated {
 		opap.ZeroScoredControls[ctrlID] = struct{}{}
 	}
-	var sum float32
-	var count int
-	for ctrlID := range opap.Report.SummaryDetails.Controls {
-		if _, ok := notEvaluated[ctrlID]; !ok {
-			if ctrl := opap.Report.SummaryDetails.Controls.GetControl(reportsummary.EControlCriteriaID, ctrlID); ctrl != nil {
+	// Controls that were not evaluated count as 0, and so does any control
+	// without a positive score.
+	scored := func(controls reportsummary.ControlSummaries) func(string) float32 {
+		return func(ctrlID string) float32 {
+			if _, ok := notEvaluated[ctrlID]; ok {
+				return 0
+			}
+			if ctrl := controls.GetControl(reportsummary.EControlCriteriaID, ctrlID); ctrl != nil {
 				if score := ctrl.GetComplianceScore(); score > 0 {
-					sum += score
+					return score
 				}
 			}
+			return 0
 		}
-		count++
 	}
-	if count > 0 {
-		opap.Report.SummaryDetails.ComplianceScore = sum / float32(count)
-	} else {
-		opap.Report.SummaryDetails.ComplianceScore = 0
+	controlIDs := func(controls reportsummary.ControlSummaries) []string {
+		ids := make([]string, 0, len(controls))
+		for ctrlID := range controls {
+			ids = append(ids, ctrlID)
+		}
+		return ids
 	}
+	opap.Report.SummaryDetails.ComplianceScore = cautils.MeanScore(
+		controlIDs(opap.Report.SummaryDetails.Controls), scored(opap.Report.SummaryDetails.Controls))
 	for i := range opap.Report.SummaryDetails.Frameworks {
-		var fsum float32
-		var fcount int
-		for ctrlID := range opap.Report.SummaryDetails.Frameworks[i].Controls {
-			if _, ok := notEvaluated[ctrlID]; !ok {
-				if ctrl := opap.Report.SummaryDetails.Frameworks[i].Controls.GetControl(reportsummary.EControlCriteriaID, ctrlID); ctrl != nil {
-					if score := ctrl.GetComplianceScore(); score > 0 {
-						fsum += score
-					}
-				}
-			}
-			fcount++
-		}
-		if fcount > 0 {
-			opap.Report.SummaryDetails.Frameworks[i].ComplianceScore = fsum / float32(fcount)
-		} else {
-			opap.Report.SummaryDetails.Frameworks[i].ComplianceScore = 0
-		}
+		controls := opap.Report.SummaryDetails.Frameworks[i].Controls
+		opap.Report.SummaryDetails.Frameworks[i].ComplianceScore = cautils.MeanScore(controlIDs(controls), scored(controls))
 	}
 }
 
@@ -2351,6 +2389,12 @@ func (opap *OPAProcessor) notEvaluatedReasons() map[string]string {
 		merged[id] = reason
 	}
 	return merged
+}
+
+func (opap *OPAProcessor) missingNamespaceControlIDs() []string {
+	opap.mu.Lock()
+	defer opap.mu.Unlock()
+	return slices.Sorted(maps.Keys(opap.missingNamespaceControls))
 }
 
 // policyResources restores the selected workload's manifest identity when
@@ -2441,6 +2485,9 @@ type celOutcome struct {
 	// admission would never match them, so they must not appear in the rule's
 	// results at all.
 	excluded map[string]struct{}
+	// missingNamespace tracks incomplete validation even if a different
+	// validation established a failure and the resource is not skipped.
+	missingNamespace bool
 }
 
 type skippedCELResource struct {
@@ -2530,6 +2577,7 @@ func (opap *OPAProcessor) runCELOnK8s(ctx context.Context, rule *reporthandling.
 	}
 	findParam := opap.celParamObjectFinder()
 	readsNamespaceObject := evaluator.ReadsNamespaceObjectInValidations(vap)
+	var withoutNamespace *cel.VAP
 
 	var responses []reporthandling.RuleResponse
 	outcome := celOutcome{excluded: make(map[string]struct{})}
@@ -2591,13 +2639,21 @@ func (opap *OPAProcessor) runCELOnK8s(ctx context.Context, rule *reporthandling.
 			outcome.excluded[celResourceID(obj)] = struct{}{}
 			continue
 		}
+		var namespaceErr error
 		if len(eval.Results) == 0 {
 			namespaceObject := opap.celNamespaceObjectFor(obj)
-			if missingNamespaceObject(readsNamespaceObject, celResourceNamespace(obj), namespaceObject) {
-				outcome.skipped = append(outcome.skipped, skippedCELResource{obj: obj, err: fmt.Errorf("namespace %q was not collected; cannot evaluate namespaceObject", celResourceNamespace(obj))})
-				continue
+			validationPolicy := vap
+			namespaceErr = namespaceObjectError(readsNamespaceObject, obj, namespaceObject)
+			if namespaceErr != nil {
+				if withoutNamespace == nil {
+					withoutNamespace = evaluator.WithoutNamespaceValidations(vap)
+				}
+				validationPolicy = withoutNamespace
+				if meta := objectsenvelopes.NewObject(obj); meta != nil && !opap.skipObject(meta) {
+					outcome.missingNamespace = true
+				}
 			}
-			eval, err = evaluator.EvaluateVAPValidations(ctx, vap, obj, namespaceObject, params)
+			eval, err = evaluator.EvaluateVAPValidations(ctx, validationPolicy, obj, namespaceObject, params)
 			if err != nil {
 				return nil, celOutcome{}, fmt.Errorf("rule: '%s', %w", rule.Name, err)
 			}
@@ -2638,6 +2694,12 @@ func (opap *OPAProcessor) runCELOnK8s(ctx context.Context, rule *reporthandling.
 				helpers.Error(errors.Join(objErrs...)))
 		}
 
+		// Missing offline input is not an admission expression error and
+		// cannot become a denial via failurePolicy. A known failure still wins.
+		if namespaceErr != nil {
+			objErrs = append(objErrs, namespaceErr)
+		}
+
 		switch {
 		case violated:
 			responses = append(responses, celRuleResponse(rule, obj, messages, hints))
@@ -2654,10 +2716,19 @@ func (opap *OPAProcessor) runCELOnK8s(ctx context.Context, rule *reporthandling.
 	return responses, outcome, nil
 }
 
-// missingNamespaceObject distinguishes incomplete offline collection from the
+// namespaceObjectError distinguishes missing Namespace context from the
 // legitimate null binding for a cluster-scoped object.
-func missingNamespaceObject(policyReadsNamespace bool, resourceNamespace string, namespaceObject map[string]any) bool {
-	return policyReadsNamespace && resourceNamespace != "" && namespaceObject == nil
+func namespaceObjectError(policyReadsNamespace bool, obj, namespaceObject map[string]any) error {
+	if !policyReadsNamespace || namespaceObject != nil {
+		return nil
+	}
+	if ns := celResourceNamespace(obj); ns != "" {
+		return fmt.Errorf("namespace %q was not collected; cannot evaluate namespaceObject", ns)
+	}
+	if cel.IsKnownNamespaced(obj) {
+		return errors.New("destination namespace is unknown; cannot evaluate namespaceObject")
+	}
+	return nil
 }
 
 // seedCELSkips records the CEL rule's unknown-verdict resources as StatusSkipped
@@ -2704,13 +2775,8 @@ func (opap *OPAProcessor) getCELEvaluator() (*cel.Evaluator, error) {
 	return opap.celEvaluator, opap.celEvaluatorErr
 }
 
-// celNamespaceObjectFor resolves the Namespace object a scanned resource lives
-// in, for the evaluator's namespaceObject binding. It returns nil for a
-// cluster-scoped resource (no namespace to resolve) and for a namespace the
-// scan did not collect; the evaluator binds null in both cases, exactly as the
-// apiserver binds null for cluster-scoped resources. The namespaced test is
-// the same one stub.go's isNamespaced applies to the same object a moment
-// later: a non-empty metadata.namespace.
+// celNamespaceObjectFor returns the collected Namespace, if any.
+// namespaceObjectError decides whether a validation can proceed without it.
 func (opap *OPAProcessor) celNamespaceObjectFor(obj map[string]any) map[string]any {
 	meta := objectsenvelopes.NewObject(obj)
 	if meta == nil || meta.GetNamespace() == "" {
@@ -3058,39 +3124,10 @@ func (opap *OPAProcessor) makeRegoDeps(configInputs []reporthandling.ControlConf
 	}
 }
 
-// skipObject reports whether the namespace selectors leave obj out of the scan.
-// A namespaced object is judged by its namespace. A Namespace object has none in
-// its metadata, so it is judged by its own name, as the cluster collector does
-// with a metadata.name field selector. Any other cluster-scoped object is never
-// filtered.
+// skipObject reports whether the namespace selectors leave obj out of the scan;
+// see cautils.NamespaceFilterSkips.
 func (opap *OPAProcessor) skipObject(obj workloadinterface.IMetadata) bool {
-	if ns := obj.GetNamespace(); ns != "" {
-		return opap.skipNamespace(ns)
-	}
-	if obj.GetKind() == "Namespace" && obj.GetApiVersion() == "v1" {
-		return opap.skipNamespace(obj.GetName())
-	}
-	return false
-}
-
-func (opap *OPAProcessor) skipNamespace(ns string) bool {
-	if ns == "" {
-		// Cluster-scoped resources are never filtered by namespace selectors.
-		return false
-	}
-
-	if includeNamespaces := opap.includeNamespaces; len(includeNamespaces) > 0 {
-		if !slices.Contains(includeNamespaces, ns) {
-			// skip ns not in IncludeNamespaces
-			return true
-		}
-	} else if excludeNamespaces := opap.excludeNamespaces; len(excludeNamespaces) > 0 {
-		if slices.Contains(excludeNamespaces, ns) {
-			// skip ns in ExcludeNamespaces
-			return true
-		}
-	}
-	return false
+	return cautils.NamespaceFilterSkips(obj, opap.includeNamespaces, opap.excludeNamespaces)
 }
 
 func split(namespaces string) []string {

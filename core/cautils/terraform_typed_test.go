@@ -3,6 +3,7 @@ package cautils
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -240,6 +241,13 @@ func TestAttributeValueFor(t *testing.T) {
 			attrName: "port",
 			in:       "",
 			want:     "",
+		},
+		{
+			name:     "nested replicas in a ReplicationController pod spec stays a string",
+			path:     "kubernetes_replication_controller.web.spec.template.spec",
+			attrName: "replicas",
+			in:       "2",
+			want:     "2",
 		},
 		{
 			name:     "quoted numeric min_available in PDB converts to json.Number",
@@ -710,6 +718,123 @@ resource "kubernetes_daemon_set_v1" "agent" {
 
 	daemonSetRollingUpdate := byKind["DaemonSet"]["updateStrategy"].(map[string]interface{})["rollingUpdate"].(map[string]interface{})
 	assert.Equal(t, json.Number("2"), daemonSetRollingUpdate["maxUnavailable"])
+}
+
+func TestExtractTypedResourcesReplicationController(t *testing.T) {
+	for _, resourceType := range []string{"kubernetes_replication_controller", "kubernetes_replication_controller_v1"} {
+		t.Run(resourceType, func(t *testing.T) {
+			byName := typedManifestsByName(t, `
+resource "`+resourceType+`" "web" {
+  metadata {
+    name   = "web"
+    labels = { app = "web" }
+  }
+  spec {
+    replicas          = 2
+    min_ready_seconds = 5
+    selector          = { app = "web" }
+    template {
+      metadata {
+        labels = { app = "web" }
+      }
+      spec {
+        container {
+          name  = "web"
+          image = "nginx:1.27.2"
+          port {
+            container_port = 80
+          }
+        }
+      }
+    }
+  }
+  timeouts {
+    create = "5m"
+  }
+}
+`)
+
+			require.Contains(t, byName, "ReplicationController/web")
+			assert.Equal(t, map[string]interface{}{
+				"apiVersion": "v1",
+				"kind":       "ReplicationController",
+				"metadata": map[string]interface{}{
+					"name":      "web",
+					"namespace": "default",
+					"labels":    map[string]interface{}{"app": "web"},
+				},
+				"spec": map[string]interface{}{
+					"replicas":        json.Number("2"),
+					"minReadySeconds": json.Number("5"),
+					"selector":        map[string]interface{}{"app": "web"},
+					"template": map[string]interface{}{
+						"metadata": map[string]interface{}{
+							"labels": map[string]interface{}{"app": "web"},
+						},
+						"spec": map[string]interface{}{
+							"automountServiceAccountToken": true,
+							"containers": []interface{}{
+								map[string]interface{}{
+									"name":  "web",
+									"image": "nginx:1.27.2",
+									"ports": []interface{}{
+										map[string]interface{}{"containerPort": json.Number("80")},
+									},
+								},
+							},
+						},
+					},
+				},
+			}, byName["ReplicationController/web"])
+		})
+	}
+}
+
+func TestTerraformDirectory_ReplicationControllerReplicas(t *testing.T) {
+	almostTwo := "2." + strings.Repeat("0", 160) + "1"
+	for _, resourceType := range []string{"kubernetes_replication_controller", "kubernetes_replication_controller_v1"} {
+		for _, tc := range []struct {
+			name string
+			expr string
+			want any
+		}{
+			{"literal", "2", json.Number("2")},
+			{"quoted", `"2"`, json.Number("2")},
+			{"resolved", "local.replicas", json.Number("3")},
+			{"zero", `"0"`, json.Number("0")},
+			{"whole decimal", `"2.0"`, json.Number("2")},
+			{"whole exponent", `"20e-1"`, json.Number("2")},
+			{"large exponent", `"1e100000000"`, "1e100000000"},
+			{"precise fraction", `"` + almostTwo + `"`, almostTwo},
+			{"empty", `""`, ""},
+			{"invalid", `"many"`, "many"},
+			{"fraction", `"1.5"`, "1.5"},
+			{"maximum int32", `"2147483647"`, json.Number("2147483647")},
+			{"minimum int32", `"-2147483648"`, json.Number("-2147483648")},
+			{"overflow", `"2147483648"`, "2147483648"},
+			{"underflow", `"-2147483649"`, "-2147483649"},
+			{"unresolved", "var.missing", nil},
+		} {
+			t.Run(resourceType+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				writeTerraformFiles(t, dir, map[string]string{"main.tf": `
+locals { replicas = "003" }
+resource "` + resourceType + `" "web" {
+  metadata { name = "web" }
+  spec { replicas = ` + tc.expr + ` }
+}
+`})
+				obj, errs := terraformObject(t, dir)
+				if tc.want == nil {
+					require.NotEmpty(t, errs)
+					require.Nil(t, obj)
+					return
+				}
+				require.Empty(t, errs)
+				assert.Equal(t, tc.want, obj["spec"].(map[string]interface{})["replicas"])
+			})
+		}
+	}
 }
 
 func TestExtractTypedResourcesVersionedRBAC(t *testing.T) {

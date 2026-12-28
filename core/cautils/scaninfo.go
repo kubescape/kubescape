@@ -943,7 +943,7 @@ func (scanInfo *ScanInfo) getScanningContext(input string) ScanningContext {
 
 	// If it looks like a URL but wasn't recognized as a git URL, still don't treat it as a local path
 	if isURL {
-		logger.L().Error("URL provided but not recognized as a valid git repository. Ensure the URL is correct and accessible", helpers.String("url", input))
+		logger.L().Error("URL provided but not recognized as a valid git repository. Ensure the URL is correct and accessible", helpers.String("url", DisplayInput(input)))
 		return ContextDir
 	}
 
@@ -988,12 +988,12 @@ func (scanInfo *ScanInfo) MaterializeRemoteInputs(ctx context.Context) error {
 		clonedDir, err := CloneGitRepoContext(ctx, &candidate, depth)
 		if err != nil {
 			scanInfo.Cleanup()
-			return fmt.Errorf("failed to clone remote git repository %q: %w", originalInput, err)
+			return fmt.Errorf("failed to clone remote git repository %q: %w", DisplayInput(originalInput), err)
 		}
 
 		scanInfo.AddCleanup(func() {
 			if err := ReleaseClonedRepo(originalInput, depth); err != nil {
-				logger.L().Warning("failed to clean up cloned repository", helpers.String("url", originalInput), helpers.Error(err))
+				logger.L().Warning("failed to clean up cloned repository", helpers.String("url", DisplayInput(originalInput)), helpers.Error(err))
 			}
 		})
 
@@ -1004,7 +1004,7 @@ func (scanInfo *ScanInfo) MaterializeRemoteInputs(ctx context.Context) error {
 
 		if _, err := NewLocalGitRepository(clonedDir); err != nil {
 			scanInfo.Cleanup()
-			return fmt.Errorf("cloned repository %q is not a valid git repository: %w", originalInput, err)
+			return fmt.Errorf("cloned repository %q is not a valid git repository: %w", DisplayInput(originalInput), err)
 		}
 
 		if err := ctx.Err(); err != nil {
@@ -1017,6 +1017,11 @@ func (scanInfo *ScanInfo) MaterializeRemoteInputs(ctx context.Context) error {
 
 func (scanInfo *ScanInfo) setContextMetadata(ctx context.Context, contextMetadata *reporthandlingv2.ContextMetadata) {
 	input := scanInfo.GetInputFiles()
+	if CheckInputURL(input) != nil {
+		// Nothing is loaded from this input, so no resource is relative to it.
+		// The report must not have its credentials.
+		input = DisplayInput(input)
+	}
 	switch scanInfo.GetScanningContext() {
 	case ContextCluster:
 		contextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{

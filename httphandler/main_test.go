@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
@@ -212,13 +213,12 @@ func TestInitializeSaaSEnv_explicitServiceDiscoveryFileMissing(t *testing.T) {
 	}
 }
 
-// slowGetter implements schema.IServiceDiscoveryServiceGetter but blocks
-// longer than any reasonable test timeout, forcing the timeout branch of
-// getServicesWithTimeout.
-type slowGetter struct{ delay time.Duration }
+// slowGetter implements schema.IServiceDiscoveryServiceGetter and blocks
+// until the test releases it after the timeout.
+type slowGetter struct{ release <-chan struct{} }
 
 func (s slowGetter) Get() (io.Reader, error) {
-	time.Sleep(s.delay)
+	<-s.release
 	return strings.NewReader(validServicesV3JSON), nil
 }
 
@@ -227,13 +227,17 @@ func (s slowGetter) ParseResponse(json.RawMessage) (schema.IBackendServices, err
 }
 
 func TestGetServicesWithTimeout_timesOut(t *testing.T) {
-	_, err := getServicesWithTimeout(slowGetter{delay: 200 * time.Millisecond}, 20*time.Millisecond)
-	if err == nil {
-		t.Fatal("expected a timeout error, got nil")
-	}
-	if !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("expected timeout error, got: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		_, err := getServicesWithTimeout(slowGetter{release: release}, 20*time.Millisecond)
+		if err == nil {
+			t.Fatal("expected a timeout error, got nil")
+		}
+		if !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("expected timeout error, got: %v", err)
+		}
+	})
 }
 
 // TestInitializeSaaSEnv_clientCreationError forces servicediscoveryv3.NewServiceDiscoveryClientV3

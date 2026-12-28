@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -19,6 +21,11 @@ import (
 // coordinator is then blocked writing diagnostics, and cancellation cannot
 // interrupt that write.
 func TestCancellingTheContextEndsTheSessionWhenTheClientStopsReading(t *testing.T) {
+	synctest.Test(t, checkBlockedDiagnosticsShutdown)
+}
+
+func checkBlockedDiagnosticsShutdown(t *testing.T) {
+	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "pod.yaml")
 	require.NoError(t, os.WriteFile(path, []byte("kind: Pod\n"), 0o600))
@@ -34,10 +41,20 @@ func TestCancellingTheContextEndsTheSessionWhenTheClientStopsReading(t *testing.
 
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
+	diagnosticsWrite := make(chan struct{})
+	signalWrite := sync.OnceFunc(func() { close(diagnosticsWrite) })
+	out := shutdownTestWriter(func(p []byte) (int, error) {
+		select {
+		case <-release:
+			signalWrite()
+		default:
+		}
+		return outW.Write(p)
+	})
 	ctx, cancel := context.WithCancel(context.Background())
 	ended := make(chan struct{})
 	go func() {
-		_, _ = serve(ctx, inR, outW, scan, 5*time.Millisecond)
+		_, _ = serve(ctx, inR, out, scan, 5*time.Millisecond)
 		close(ended)
 	}()
 	t.Cleanup(func() {
@@ -72,7 +89,12 @@ func TestCancellingTheContextEndsTheSessionWhenTheClientStopsReading(t *testing.
 		t.Fatal("no scan started")
 	}
 	close(release)
-	time.Sleep(50 * time.Millisecond) // let the coordinator reach the write
+	select {
+	case <-diagnosticsWrite:
+	case <-time.After(waitLimit):
+		t.Fatal("the diagnostics write did not start")
+	}
+	synctest.Wait() // the writer is blocked because the client stopped reading
 	cancel()
 
 	select {
@@ -81,3 +103,7 @@ func TestCancellingTheContextEndsTheSessionWhenTheClientStopsReading(t *testing.
 		t.Fatal("Serve did not end after its context was cancelled")
 	}
 }
+
+type shutdownTestWriter func([]byte) (int, error)
+
+func (w shutdownTestWriter) Write(p []byte) (int, error) { return w(p) }

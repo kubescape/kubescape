@@ -115,6 +115,37 @@ func TestJUnitReport_NoResults(t *testing.T) {
 	assert.Empty(t, got.Suites)
 }
 
+func TestJUnitReport_SanitizesIllegalXMLChars(t *testing.T) {
+	results := []CaseResult{
+		{
+			RuleName: "rule\x00name",
+			CaseName: "case\x0bname",
+			Diff:     "diff\x1b[31mred\x1b[0m\uffff",
+		},
+		{
+			RuleName: "rule\x00name",
+			CaseName: "err\x01case",
+			Err:      errors.New("bad\x07error"),
+		},
+	}
+
+	report, err := JUnitReport(results)
+	require.NoError(t, err)
+	got := decodeJUnit(t, report)
+
+	require.Len(t, got.Suites, 1)
+	assert.Equal(t, "rulename", got.Suites[0].Name)
+	require.Len(t, got.Suites[0].Cases, 2)
+	assert.Equal(t, "casename", got.Suites[0].Cases[0].Name)
+	assert.Equal(t, "rulename", got.Suites[0].Cases[0].ClassName)
+	require.NotNil(t, got.Suites[0].Cases[0].Failure)
+	assert.Equal(t, "diff[31mred[0m", got.Suites[0].Cases[0].Failure.Text)
+	assert.Equal(t, "errcase", got.Suites[0].Cases[1].Name)
+	require.NotNil(t, got.Suites[0].Cases[1].Error)
+	assert.Equal(t, "baderror", got.Suites[0].Cases[1].Error.Message)
+	assert.Equal(t, "baderror", got.Suites[0].Cases[1].Error.Text)
+}
+
 func TestRunRule_RecordsCaseDuration(t *testing.T) {
 	rules, err := DiscoverPath(filepath.Join(rulesRoot(t), "modify-node-status-v1"))
 	require.NoError(t, err)

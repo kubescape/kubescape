@@ -2,6 +2,7 @@ package cautils
 
 import (
 	"math"
+	"sort"
 	"strconv"
 )
 
@@ -63,4 +64,24 @@ func RiskScoreToInt(x float32) int {
 		return 1
 	}
 	return i
+}
+
+// MeanScore returns the mean of score(id) over ids, or 0 when ids is empty.
+//
+// Scores are kept per control in a map, and float32 addition is not
+// associative, so adding them in map iteration order lets the same input score
+// a few ULPs differently from one run to the next. MeanScore adds the terms in
+// sorted ID order, in float64, and narrows only the final mean, so the same
+// scores always give the same result.
+func MeanScore(ids []string, score func(id string) float32) float32 {
+	if len(ids) == 0 {
+		return 0
+	}
+	sorted := append([]string(nil), ids...)
+	sort.Strings(sorted)
+	var sum float64
+	for _, id := range sorted {
+		sum += float64(score(id))
+	}
+	return float32(sum / float64(len(sorted)))
 }

@@ -2,6 +2,7 @@ package printer
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -602,6 +603,112 @@ func TestAssistedRemediationPathsWithCurrentValues(t *testing.T) {
 	})
 }
 
+func TestAssistedRemediationPathsWithCurrentValuesRedacts(t *testing.T) {
+	pod := &mockResource{kind: "Pod", name: "app", obj: map[string]any{
+		"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "app"},
+		"spec": map[string]any{"containers": []any{map[string]any{
+			"name": "app", "args": []any{"--password=super-secret-cli-pass"},
+		}}},
+	}}
+	secret := &mockResource{kind: "Secret", name: "db-creds", obj: map[string]any{
+		"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"name": "db-creds"},
+		"data": map[string]any{"password": "test-secret-data-value"},
+	}}
+
+	t.Run("credential in a command-line argument", func(t *testing.T) {
+		ctrl := makeControlWithPaths(nil, []string{"spec.containers[0].args[0]"})
+		got := AssistedRemediationPathsWithCurrentValues(ctrl, pod)
+		require.NotEmpty(t, got)
+		assert.Equal(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, pod, false), got)
+		assert.Equal(t, []string{"spec.containers[0].args[0] (current: --password=" + redactedValue + ")"}, got)
+	})
+
+	t.Run("fix value on a Secret's data", func(t *testing.T) {
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Paths: []armotypes.PosturePaths{
+					{FixPath: armotypes.FixPath{Path: "data.password", Value: "new-plaintext-password"}},
+					{ReviewPath: "data.password"},
+				},
+			}},
+		}
+		got := AssistedRemediationPathsWithCurrentValues(ctrl, secret)
+		require.NotEmpty(t, got)
+		assert.Equal(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, secret, false), got)
+		assert.Contains(t, got, "data.password="+redactedValue)
+		joined := strings.Join(got, "\n")
+		assert.NotContains(t, joined, "new-plaintext-password")
+		assert.NotContains(t, joined, "test-secret-data-value")
+	})
+
+	t.Run("nil control or resource", func(t *testing.T) {
+		ctrl := makeControlWithPaths(nil, []string{"spec.hostPID"})
+		assert.Nil(t, AssistedRemediationPathsWithCurrentValues(nil, pod))
+		assert.NotPanics(t, func() {
+			assert.Equal(t, []string{"spec.hostPID"}, AssistedRemediationPathsWithCurrentValues(ctrl, nil))
+		})
+	})
+
+	t.Run("nil resource hides every fix value", func(t *testing.T) {
+		// Without the resource its kind is unknown, so data.password cannot be
+		// told apart from a Secret's data.
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Paths: []armotypes.PosturePaths{
+					{FixPath: armotypes.FixPath{Path: "data.password", Value: "new-plaintext-password"}},
+					{FixPath: armotypes.FixPath{Path: "spec.hostPID", Value: "false"}},
+					{ReviewPath: "spec.hostNetwork"},
+				},
+			}},
+		}
+		assert.Equal(t, []string{
+			"data.password=" + redactedValue,
+			"spec.hostPID=" + redactedValue,
+			"spec.hostNetwork",
+		}, AssistedRemediationPathsWithCurrentValues(ctrl, nil))
+		assert.Contains(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, nil, true),
+			"data.password=new-plaintext-password", "--show-secrets still shows the value")
+	})
+
+	t.Run("credential in a command-line fix value", func(t *testing.T) {
+		withArgs := &mockResource{kind: "Pod", name: "app", obj: map[string]any{
+			"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "app"},
+			"spec": map[string]any{"containers": []any{map[string]any{
+				"name": "app", "args": []any{"--password", "old-value", "--verbose"},
+			}}},
+		}}
+		fix := func(path, value string) *resourcesresults.ResourceAssociatedControl {
+			return &resourcesresults.ResourceAssociatedControl{
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+					Paths: []armotypes.PosturePaths{{FixPath: armotypes.FixPath{Path: path, Value: value}}},
+				}},
+			}
+		}
+		cases := []struct {
+			name, path, value, want string
+		}{
+			{"flag and value in one element", "spec.containers[0].args[2]", "--password=new-secret-value",
+				"spec.containers[0].args[2]=--password=" + redactedValue},
+			{"value after a bare credential flag", "spec.containers[0].args[1]", "new-secret-value",
+				"spec.containers[0].args[1]=" + redactedValue},
+			{"value appended after the list", "spec.containers[0].args[3]", "--token=new-secret-value",
+				"spec.containers[0].args[3]=--token=" + redactedValue},
+			{"list not in the resource", "spec.initContainers[0].args[0]", "--api-key=new-secret-value",
+				"spec.initContainers[0].args[0]=--api-key=" + redactedValue},
+			{"ordinary argument is kept", "spec.containers[0].args[2]", "--log-level=debug",
+				"spec.containers[0].args[2]=--log-level=debug"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := AssistedRemediationPathsWithCurrentValues(fix(tc.path, tc.value), withArgs)
+				assert.Equal(t, []string{tc.want}, got)
+				shown := AssistedRemediationPathsWithCurrentValuesFiltered(fix(tc.path, tc.value), withArgs, true)
+				assert.Equal(t, []string{tc.path + "=" + tc.value}, shown, "--show-secrets still shows the value")
+			})
+		}
+	})
+}
+
 func TestAssistedRemediationPathsWithCurrentValuesFiltered(t *testing.T) {
 	secretObj := map[string]any{
 		"apiVersion": "v1",
@@ -894,4 +1001,122 @@ func TestFailedPathValuesRedactsSensitiveDescendants(t *testing.T) {
 		require.Len(t, got, 1)
 		assert.Equal(t, `{"automountServiceAccountToken":true,"hostPID":true}`, got[0].Value)
 	})
+}
+
+func TestAssistedRemediationPathsWithCurrentValuesFiltered_LazyNormalization(t *testing.T) {
+	t.Run("skips normalization when there are no ReviewPaths", func(t *testing.T) {
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0041",
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name: "test-rule",
+				Paths: []armotypes.PosturePaths{
+					{
+						FixPath:    armotypes.FixPath{Path: "spec.template.spec.hostNetwork", Value: "false"},
+						DeletePath: "spec.template.spec.hostPID",
+					},
+				},
+			}},
+		}
+
+		for _, showSecrets := range []bool{false, true} {
+			counted := &countingWorkload{IMetadata: deleteValuesDeployment()}
+			got := AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, counted, showSecrets)
+			assert.Equal(t, 0, counted.getObjectCalls, "showSecrets=%v", showSecrets)
+			assert.Equal(t, []string{
+				"spec.template.spec.hostNetwork=false",
+				"spec.template.spec.hostPID",
+			}, got)
+		}
+	})
+
+	t.Run("normalizes once across multiple ReviewPaths", func(t *testing.T) {
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0041",
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name: "test-rule",
+				Paths: []armotypes.PosturePaths{
+					{ReviewPath: "spec.template.spec.hostNetwork"},
+					{ReviewPath: "spec.template.spec.containers[0].image"},
+					{ReviewPath: "spec.template.spec.nonExistent"},
+				},
+			}},
+		}
+
+		counted := &countingWorkload{IMetadata: deleteValuesDeployment()}
+		got := AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, counted, false)
+		assert.Equal(t, 1, counted.getObjectCalls)
+		assert.Equal(t, []string{
+			"spec.template.spec.hostNetwork (current: true)",
+			"spec.template.spec.containers[0].image (current: nginx:1)",
+			"spec.template.spec.nonExistent",
+		}, got)
+	})
+
+	t.Run("preserves showSecrets and preserved values", func(t *testing.T) {
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0012",
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name: "test-rule",
+				Paths: []armotypes.PosturePaths{
+					{ReviewPath: "spec.template.spec.hostNetwork"},
+					{ReviewPath: "spec.template.spec.containers[0].env[0].value"},
+				},
+			}},
+		}
+		preserved := map[string]string{
+			"spec.template.spec.containers[0].env[0].value": "secret-val",
+		}
+
+		counted := &countingWorkload{IMetadata: deleteValuesDeployment()}
+		got := AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, counted, true, preserved)
+		assert.Equal(t, 1, counted.getObjectCalls)
+		assert.Equal(t, []string{
+			"spec.template.spec.hostNetwork (current: true)",
+			"spec.template.spec.containers[0].env[0].value (current: secret-val)",
+		}, got)
+	})
+
+	t.Run("enrichedPathsForField skips normalization when there are no non-sensitive ReviewPaths", func(t *testing.T) {
+		ctrlNoReview := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0041",
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:  "test-rule",
+				Paths: []armotypes.PosturePaths{{DeletePath: "spec.template.spec.hostPID"}},
+			}},
+		}
+		counted := &countingWorkload{IMetadata: deleteValuesDeployment()}
+		assert.Nil(t, reviewPathsWithCurrentValues(ctrlNoReview, counted))
+		assert.Equal(t, 0, counted.getObjectCalls)
+
+		ctrlSensitive := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0012",
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:  "test-rule",
+				Paths: []armotypes.PosturePaths{{ReviewPath: "spec.template.spec.containers[0].env[0].value"}},
+			}},
+		}
+		countedSensitive := &countingWorkload{IMetadata: deleteValuesDeployment()}
+		assert.Equal(t, []string{"spec.template.spec.containers[0].env[0].value"}, reviewPathsWithCurrentValues(ctrlSensitive, countedSensitive))
+		assert.Equal(t, 0, countedSensitive.getObjectCalls)
+	})
+}
+
+func BenchmarkAssistedRemediationPathsFiltered_NoReviewPaths(b *testing.B) {
+	resource := deleteValuesDeployment()
+	ctrl := &resourcesresults.ResourceAssociatedControl{
+		ControlID: "C-0041",
+		ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+			Name: "test-rule",
+			Paths: []armotypes.PosturePaths{
+				{
+					FixPath:    armotypes.FixPath{Path: "spec.template.spec.hostNetwork", Value: "false"},
+					DeletePath: "spec.template.spec.hostPID",
+				},
+			},
+		}},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, resource, false)
+	}
 }

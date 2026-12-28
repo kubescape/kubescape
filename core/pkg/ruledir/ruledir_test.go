@@ -3,6 +3,7 @@ package ruledir
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
@@ -10,6 +11,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/text/encoding/unicode"
 )
+
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		require.NoError(t, err)
+	}
+}
 
 const sampleMetadata = `{
   "name": "approve-csr-v1",
@@ -113,6 +124,39 @@ func TestDiscoverReturnsChildrenInNameOrder(t *testing.T) {
 func TestDiscoverMissingRoot(t *testing.T) {
 	_, err := Discover(filepath.Join(t.TempDir(), "missing"))
 	assert.Error(t, err)
+}
+
+func TestDiscoverFollowsSymlinkedRuleDirectories(t *testing.T) {
+	root := t.TempDir()
+	completeRule(t, root, "local-rule")
+	target := completeRule(t, t.TempDir(), "linked-rule")
+	symlinkOrSkip(t, target, filepath.Join(root, "linked-rule"))
+
+	emptyTarget := filepath.Join(t.TempDir(), "empty")
+	require.NoError(t, os.Mkdir(emptyTarget, 0o750))
+	symlinkOrSkip(t, emptyTarget, filepath.Join(root, "linked-empty"))
+	symlinkOrSkip(t, filepath.Join(t.TempDir(), "missing"), filepath.Join(root, "dangling"))
+
+	rules, err := Discover(root)
+
+	require.NoError(t, err)
+	require.Len(t, rules, 2)
+	assert.Equal(t, "linked-rule", rules[0].Name)
+	assert.Equal(t, filepath.Join(root, "linked-rule"), rules[0].Dir)
+	assert.Equal(t, "local-rule", rules[1].Name)
+}
+
+func TestDiscoverRealRuleDirectoryWinsOverSymlinkToSameRule(t *testing.T) {
+	root := t.TempDir()
+	target := completeRule(t, root, "no-latest")
+	symlinkOrSkip(t, target, filepath.Join(root, "current"))
+
+	rules, err := Discover(root)
+
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	assert.Equal(t, "no-latest", rules[0].Name)
+	assert.Equal(t, target, rules[0].Dir)
 }
 
 func TestDiscoverPathAcceptsARuleDirectoryOrItsParent(t *testing.T) {

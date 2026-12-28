@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -542,26 +543,33 @@ func TestGHCRAdaptor_RetryAfterBehavior(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		adaptor := NewGHCRAdaptor(
-			WithGHCRAPIBaseURL(srv.URL),
-			WithGHCRInsecureHTTPCredentials(),
-			WithGHCRMaxRetries(1),
-			WithGHCRRetryBackoff(3*time.Second),
-		)
-		require.NoError(t, adaptor.Login(context.Background(), "ghcr.io", RegistryCredentials{
-			Authority: "ghcr.io",
-			Token:     "test-auth-" + t.Name(),
-		}))
+		transport := srv.Client().Transport.(*http.Transport).Clone()
+		transport.DisableKeepAlives = true
+		defer transport.CloseIdleConnections()
 
-		start := time.Now()
-		pkgs, err := adaptor.ListOrgPackages(context.Background(), "retry-after-org")
-		elapsed := time.Since(start)
+		synctest.Test(t, func(t *testing.T) {
+			adaptor := NewGHCRAdaptor(
+				WithGHCRHTTPClient(&http.Client{Transport: transport}),
+				WithGHCRAPIBaseURL(srv.URL),
+				WithGHCRInsecureHTTPCredentials(),
+				WithGHCRMaxRetries(1),
+				WithGHCRRetryBackoff(3*time.Second),
+			)
+			require.NoError(t, adaptor.Login(context.Background(), "ghcr.io", RegistryCredentials{
+				Authority: "ghcr.io",
+				Token:     "test-auth-" + t.Name(),
+			}))
 
-		require.NoError(t, err)
-		assert.Empty(t, pkgs)
-		assert.Equal(t, int32(2), attempts.Load())
-		assert.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
-		assert.Less(t, elapsed, 2500*time.Millisecond)
+			start := time.Now()
+			pkgs, err := adaptor.ListOrgPackages(context.Background(), "retry-after-org")
+			elapsed := time.Since(start)
+
+			require.NoError(t, err)
+			assert.Empty(t, pkgs)
+			assert.Equal(t, int32(2), attempts.Load())
+			assert.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
+			assert.Less(t, elapsed, 2500*time.Millisecond)
+		})
 	})
 
 	t.Run("caps ordinary and overflow Retry-After values through GHCR path", func(t *testing.T) {
@@ -577,25 +585,32 @@ func TestGHCRAdaptor_RetryAfterBehavior(t *testing.T) {
 				}))
 				defer srv.Close()
 
-				adaptor := NewGHCRAdaptor(
-					WithGHCRAPIBaseURL(srv.URL),
-					WithGHCRInsecureHTTPCredentials(),
-					WithGHCRMaxRetries(1),
-					WithGHCRRetryBackoff(time.Millisecond),
-				)
-				require.NoError(t, adaptor.Login(context.Background(), "ghcr.io", RegistryCredentials{
-					Authority: "ghcr.io",
-					Token:     "test-auth-" + t.Name(),
-				}))
+				transport := srv.Client().Transport.(*http.Transport).Clone()
+				transport.DisableKeepAlives = true
+				defer transport.CloseIdleConnections()
 
-				// 400ms exceeds the ~290ms wrapped duration of 18446744074*time.Second,
-				// so only a properly capped 60s wait hits context.DeadlineExceeded before attempt 2.
-				ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
-				defer cancel()
+				synctest.Test(t, func(t *testing.T) {
+					adaptor := NewGHCRAdaptor(
+						WithGHCRHTTPClient(&http.Client{Transport: transport}),
+						WithGHCRAPIBaseURL(srv.URL),
+						WithGHCRInsecureHTTPCredentials(),
+						WithGHCRMaxRetries(1),
+						WithGHCRRetryBackoff(time.Millisecond),
+					)
+					require.NoError(t, adaptor.Login(context.Background(), "ghcr.io", RegistryCredentials{
+						Authority: "ghcr.io",
+						Token:     "test-auth-" + t.Name(),
+					}))
 
-				_, err := adaptor.ListOrgPackages(ctx, "overflow-org")
-				require.ErrorIs(t, err, context.DeadlineExceeded)
-				assert.Equal(t, int32(1), attempts.Load())
+					// 400ms exceeds the ~290ms wrapped duration of 18446744074*time.Second,
+					// so only a properly capped 60s wait hits context.DeadlineExceeded before attempt 2.
+					ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+					defer cancel()
+
+					_, err := adaptor.ListOrgPackages(ctx, "overflow-org")
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					assert.Equal(t, int32(1), attempts.Load())
+				})
 			})
 		}
 	})

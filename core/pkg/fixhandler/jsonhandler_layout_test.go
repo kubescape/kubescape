@@ -27,7 +27,7 @@ func changedLines(original, fixed string) []string {
 	return changed
 }
 
-// A fix that adds a field re-encodes a JSON manifest. The file must keep the
+// A JSON manifest the in-place edit can't fix is re-encoded. The file must keep the
 // line breaks and the tab indentation it was written with, as it keeps a space
 // indentation, so that only the lines the fix writes differ: otherwise every
 // line of a Windows (CRLF) or tab-indented manifest changes.
