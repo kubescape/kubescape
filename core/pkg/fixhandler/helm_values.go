@@ -699,7 +699,11 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 	if err != nil {
 		return err
 	}
-	if err := compareReportResource(reportObj, cleaned, obj, "resource"); err != nil {
+	err = compareReportResource(reportObj, cleaned, obj, "resource")
+	if errors.Is(err, errMaskedInput) {
+		return fmt.Errorf("cannot verify that the chart matches the scan report (%w)", err)
+	}
+	if err != nil {
 		return fmt.Errorf("the chart rendered with the Helm options supplied to fix does not match the scan report (%w); pass the scan's Helm values flags (--values, --set, --set-string, --set-file, --release-name, --release-namespace) so the override is verified against the same render", err)
 	}
 	return nil
@@ -746,9 +750,17 @@ func asReportedResource(obj map[string]interface{}) (map[string]interface{}, err
 	return reported, nil
 }
 
+// maskedInput matches a here-string whose whole text is masked, also with line
+// continuations in it, and a redirection masked in a heredoc body.
+var maskedInput = regexp.MustCompile(`<(?:\\\n)*<(?:\\\n)*<(?:\\\n|\s)*XXXXXX|XXXXXX[<>]XXXXXX`)
+
+// errMaskedInput is returned when the report does not show what a command reads.
+var errMaskedInput = errors.New("the input or a redirection of a command is masked in the report, so a change in it can't be seen")
+
 // compareReportResource checks the fields recorded by the scan. A fully
 // masked value is unknown. For partially masked commands the surrounding
-// text must still match. Never include either side's values in errors.
+// text must still match, and one whose input is masked is rejected, since it
+// may have changed. Never include either side's values in errors.
 func compareReportResource(reportVal, renderedVal, rawVal interface{}, path string) error {
 	switch rv := reportVal.(type) {
 	case map[string]interface{}:
@@ -789,6 +801,9 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, path stri
 		}
 		return nil
 	case string:
+		if maskedInput.MatchString(rv) {
+			return fmt.Errorf("%s: %w", path, errMaskedInput)
+		}
 		if rv == "XXXXXX" || renderedValuesEqual(rv, renderedVal) {
 			return nil
 		}

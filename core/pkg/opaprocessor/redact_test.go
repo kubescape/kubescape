@@ -1,6 +1,7 @@
 package opaprocessor
 
 import (
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -1716,7 +1717,7 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 		{`(docker login -p "$(printf "(")")`, `(docker login -p XXXXXX)`},
 		{"(docker login -p " + fake + ")>/dev/null", "(docker login -p XXXXXX)>/dev/null"},
 		{"(docker login -p " + fake + ")2>&1", "(docker login -p XXXXXX)2>&1"},
-		{"(docker login -p " + fake + ")<<<x", "(docker login -p XXXXXX"},
+		{"(docker login -p " + fake + ")<<<x", "(docker login -p XXXXXX<<<XXXXXX"},
 		{"(docker login -p )", "(docker login -p )"},
 		{"(docker login -p ) && echo ok", "(docker login -p ) && echo ok"},
 		{"(\\\n(docker login -p " + fake + "))", "(\\\n(docker login -p XXXXXX))"},
@@ -1724,7 +1725,7 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 		{"(tool --password --" + fake + ")", "(tool --password XXXXXX)"},
 		{"(docker login -p) ; echo ok", "(docker login -p) ; echo ok"},
 		// In a heredoc body a ) is text, so it stays part of the password.
-		{"(cat <<EOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF\n--password XXXXXX\nEOF\n)"},
+		{"(cat <<EOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF\n--password XXXXXX>XXXXXX\nEOF\n)"},
 		{"(cat <<-EOF\n--password )" + fake + "\nEOF\n)", "(cat <<-EOF\n--password XXXXXX\nEOF\n)"},
 		{"(docker login -p " + fake + "); cat <<EOF\nx\nEOF", "(docker login -p XXXXXX); cat <<EOF\nx\nEOF"},
 		// Only a real heredoc keeps the ) on a word, and only in its body.
@@ -1794,8 +1795,8 @@ func TestRedactArg_ShellRedirections(t *testing.T) {
 		{"mysql<<EOF -p" + fake + " app\nx\nEOF", "mysql<<EOF -pXXXXXX app\nx\nEOF"},
 		{"mysql<<<x -p" + fake + " app", "mysql<<<x -pXXXXXX app"},
 		// Text in a heredoc body and a here-string is not a redirection.
-		{"cat <<EOF\n--password >" + fake + "\nEOF", "cat <<EOF\n--password XXXXXX\nEOF"},
-		{"tool --password <<<" + fake, "tool --password XXXXXX"},
+		{"cat <<EOF\n--password >" + fake + "\nEOF", "cat <<EOF\n--password XXXXXX>XXXXXX\nEOF"},
+		{"tool --password <<<" + fake, "tool --password <<<XXXXXX"},
 		{"curl -u me:" + fake + "&>log", "curl -u me:XXXXXX&>log"},
 		{"(docker login -p " + fake + ")>&2", "(docker login -p XXXXXX)>&2"},
 		{"(docker login -p " + fake + ")&>log", "(docker login -p XXXXXX)&>log"},
@@ -1826,10 +1827,29 @@ func TestRedactArg_ShellRedirections(t *testing.T) {
 		{"curl -u me:" + fake + ">&2 https://x", "curl -u me:XXXXXX>&2 https://x"},
 		{"(docker login -p " + fake + ")2>&1", "(docker login -p XXXXXX)2>&1"},
 		{"(docker login -p " + fake + ">&2)", "(docker login -p XXXXXX>&2)"},
-		// Heredoc and here-string text is still masked with it.
-		{"cat <<EOF\nmysql -pa>&2" + fake + "\nEOF", "cat <<EOF\nmysql -pXXXXXX\nEOF"},
-		{"mysql -pa<<<" + fake, "mysql -pXXXXXX"},
-		{"mysql -pa>log<<<" + fake, "mysql -pXXXXXX>logXXXXXX"},
+		// Heredoc and here-string text is still masked with it, and the report
+		// shows that there was a here-string.
+		{"cat <<EOF\nmysql -pa>&2" + fake + "\nEOF", "cat <<EOF\nmysql -pXXXXXX>XXXXXX\nEOF"},
+		{"cat <<EOF\nmysql -pXXXXXX>XXXXXX\nEOF", "cat <<EOF\nmysql -pXXXXXX>XXXXXX\nEOF"},
+		{"cat <<EOF\nmysql -pa>&2<<<" + fake + "\nEOF", "cat <<EOF\nmysql -pXXXXXX<<<XXXXXX\nEOF"},
+		{"cat <<EOF\nmysql -pa<" + fake + "\nEOF", "cat <<EOF\nmysql -pXXXXXX<XXXXXX\nEOF"},
+		{"mysql -pa<<<" + fake, "mysql -pXXXXXX<<<XXXXXX"},
+		{"mysql -pa>log<<<" + fake, "mysql -pXXXXXX>log<<<XXXXXX"},
+		{"mysql -pa>&2<<<" + fake + " app", "mysql -pXXXXXX>&2<<<XXXXXX app"},
+		{"mysql -pa<<<'" + fake + " x'>log app", "mysql -pXXXXXX<<<XXXXXX>log app"},
+		{"mysql -pa<<\\\n<" + fake, "mysql -pXXXXXX<<<XXXXXX"},
+		{"mysql -pXXXXXX>&2<<<XXXXXX", "mysql -pXXXXXX>&2<<<XXXXXX"},
+		{"mysql -pXXXXXX<<<XXXXXX", "mysql -pXXXXXX<<<XXXXXX"},
+		{"tool --password a<<<" + fake, "tool --password XXXXXX<<<XXXXXX"},
+		{"curl -u<<<me:" + fake, "curl -u<<<me:XXXXXX"},
+		{"mysql -pa<<< one app", "mysql -pXXXXXX<<< one app"},
+		{"mysql -pa>&2<<< one app", "mysql -pXXXXXX>&2<<< one app"},
+		{"tool --password <<< " + fake, "tool --password <<< XXXXXX"},
+		{"curl -u\"$(cat<<<me):pw\"<<<" + fake, "curl -u$(cat<<<me):XXXXXX<<<XXXXXX"},
+		// \' does not end $'...'.
+		{"mysql -p$'a\\'>" + fake + "' app", "mysql -pXXXXXX"},
+		{"mysql -pa<<EOF\nx\nEOF", "mysql -pXXXXXX\nx\nEOF"},
+		{"(mysql -pa<<<" + fake + ")", "(mysql -pXXXXXX<<<XXXXXX)"},
 		// A line continuation can split an operator.
 		{"curl -u>\\\n& 2 me:" + fake, "curl -u>\\\n& 2 me:XXXXXX"},
 		{"curl -u <\\\n> log me:" + fake, "curl -u <\\\n> log me:XXXXXX"},
@@ -1851,13 +1871,28 @@ func TestRedactArg_ShellRedirections(t *testing.T) {
 
 	t.Run("many joined redirections", func(t *testing.T) {
 		script := "true " + strings.Repeat(">x\\\n", (maxRedactionInputBytes-64)/4) + " ; mysql -p" + fake
-		var before, after runtime.MemStats
-		runtime.ReadMemStats(&before)
-		got := redactArg(script)
-		runtime.ReadMemStats(&after)
-		assert.Equal(t, strings.Replace(script, fake, "XXXXXX", 1), got)
-		// Copying the rest of the word for each one takes over 250 MB.
-		assert.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(100<<20))
+		assert.Equal(t, strings.Replace(script, fake, "XXXXXX", 1), redactArg(script))
+		// Copying the rest of the word for each one takes over 250 MB. TotalAlloc
+		// is that of the whole process, so the lowest of a few runs counts, and
+		// only the splitting is measured.
+		bodies := heredocBodies(script)
+		lowest := uint64(math.MaxUint64)
+		for range 5 {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			shellPieces(script, bodies, false)
+			runtime.ReadMemStats(&after)
+			lowest = min(lowest, after.TotalAlloc-before.TotalAlloc)
+		}
+		assert.Less(t, lowest, uint64(20<<20))
+	})
+
+	t.Run("many digits before joined heredocs", func(t *testing.T) {
+		word := strings.Repeat("1", maxRedactionInputBytes/2)
+		word += strings.Repeat("<<a", (maxRedactionInputBytes-len(word)-64)/3)
+		start := time.Now()
+		redactArg("true " + word)
+		assert.Less(t, time.Since(start), 5*time.Second)
 	})
 }
 

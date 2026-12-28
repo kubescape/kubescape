@@ -251,11 +251,23 @@ func TestWriteHelmValuesFile_RedirectionAfterAPassword(t *testing.T) {
 	useScanReportRedactor(t)
 	for _, tt := range []struct {
 		name, scanned, rendered string
-		changed                 bool
+		// refused is part of the error when no values file may be written.
+		refused string
 	}{
-		{"same descriptor", "mysql -pfake>&1 app", "mysql -pfake>&1 app", false},
-		{"another descriptor", "mysql -pfake>&1 app", "mysql -pfake>&2 app", true},
-		{"another file", "mysql -pfake>a app", "mysql -pfake>b app", true},
+		{"same descriptor", "mysql -pfake>&1 app", "mysql -pfake>&1 app", ""},
+		{"another descriptor", "mysql -pfake>&1 app", "mysql -pfake>&2 app", "value differs"},
+		{"another file", "mysql -pfake>a app", "mysql -pfake>b app", "value differs"},
+		{"another here-string", "mysql -pfake>&2<<<one", "mysql -pfake>&2<<<two", "is masked in the report"},
+		{"another here-string after the password", "mysql -pfake<<<one", "mysql -pfake<<<two", "is masked in the report"},
+		{"another here-string as the password", "tool --password <<< one", "tool --password <<< two", "is masked in the report"},
+		{"another here-string in a heredoc", "bash <<EOF\\nmysql -pfake>&2<<<one\\nEOF", "bash <<EOF\\nmysql -pfake>&2<<<two\\nEOF", "is masked in the report"},
+		{"another descriptor in a heredoc", "bash <<EOF\\nmysql -pfake>&1\\nEOF", "bash <<EOF\\nmysql -pfake>&2\\nEOF", "is masked in the report"},
+		{"here-string removed", "mysql -pfake<<<one", "mysql -pfake", "is masked in the report"},
+		{"here-string added", "mysql -pfake", "mysql -pfake<<<one", "value differs"},
+		// The report can't tell whether a masked here-string is the same.
+		{"same here-string", "mysql -pfake>&2<<<one", "mysql -pfake>&2<<<one", "is masked in the report"},
+		{"another here-string that is not masked", "mysql -pfake app <<<one", "mysql -pfake app <<<two", "value differs"},
+		{"same here-string that is not masked", "mysql -pfake app <<<one", "mysql -pfake app <<<one", ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			// The report holds what the scan writes for the scanned chart.
@@ -274,8 +286,9 @@ func TestWriteHelmValuesFile_RedirectionAfterAPassword(t *testing.T) {
 `)
 			out := filepath.Join(t.TempDir(), "values.yaml")
 			err = WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chartDir, resource)}, out, false)
-			if tt.changed {
-				require.ErrorContains(t, err, "containers[0].args[0]")
+			if tt.refused != "" {
+				require.ErrorContains(t, err, "containers[0].args[0]: ")
+				require.ErrorContains(t, err, tt.refused)
 				assert.NoFileExists(t, out)
 				return
 			}

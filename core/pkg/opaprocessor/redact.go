@@ -1923,6 +1923,9 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		switch {
 		case redirection:
 			masked = redactArgAt(word, state.depth)
+		case piece.kind == redirectText && piece.next == redirectText:
+			// The <<< or << on its own. Its text is the next word.
+			masked = word
 		case here && maskedWord:
 			// Joined to a password, as in -pX>log<<<text, so it is masked with it.
 			masked = redactedValue
@@ -1982,6 +1985,9 @@ func redactShellWords(script string, state argState) []lftpEdit {
 				state.pendingRef = ""
 			}
 		}
+		if masked != word {
+			redacted = markHiddenInput(source, redacted, piece, inSpans(bodies, span[0]))
+		}
 		// Leave the group terminator and any redirection outside the edit.
 		if source != redacted {
 			edits = append(edits, lftpEdit{span[0], span[1] - len(closing), redacted})
@@ -2002,6 +2008,8 @@ const (
 	redirectFile = '>'
 	redirectText = '<'
 )
+
+const hereStringOperator = "<<<"
 
 // shellPiece is a shell word, or a redirection and the target joined to it.
 type shellPiece struct {
@@ -2031,6 +2039,31 @@ func shellPieces(script string, bodies [][2]int, lftp bool) []shellPiece {
 	return pieces
 }
 
+// markHiddenInput adds the operator of a here-string to redacted when masking
+// source took it away, as in -pXXXXXX<<<XXXXXX. The text stays masked, but the
+// report shows that there is input that can change unseen. In a heredoc body,
+// where the text after a < or > can be part of a password, it does the same for
+// a redirection.
+func markHiddenInput(source, redacted string, piece shellPiece, inBody bool) string {
+	plain := strings.ReplaceAll(source, "\\\n", "")
+	hidden := func(operator string) bool {
+		return strings.Count(plain, operator) > strings.Count(redacted, operator)
+	}
+	switch {
+	case hidden(hereStringOperator) && piece.kind == redirectText && strings.HasPrefix(plain, hereStringOperator):
+		return hereStringOperator + redacted
+	case hidden(hereStringOperator) && piece.next == redirectText:
+		return redacted + hereStringOperator
+	case hidden(hereStringOperator):
+		return redacted + hereStringOperator + redactedValue
+	case inBody && hidden(">"):
+		return redacted + ">" + redactedValue
+	case inBody && hidden("<"):
+		return redacted + "<" + redactedValue
+	}
+	return redacted
+}
+
 // redirectionPrefix matches what may come before the < or > of a redirection:
 // a descriptor, as in 2> or {fd}>, or the & of &>.
 var redirectionPrefix = regexp.MustCompile(`^(?:(?:[0-9]|\\\n)*|(?:\\\n)*\{(?:\w|\\\n)+\}(?:\\\n)*|&(?:\\\n)*)$`)
@@ -2051,11 +2084,13 @@ func appendRedirectionPieces(pieces []shellPiece, script string, span [2]int) []
 	// of the word or after the ) of a group.
 	prefix := span[0]
 	var quote byte
+	// ansi is set in $'...', where a \' does not end the quotes.
+	ansi := false
 scan:
 	for i := span[0]; i < len(raw); i++ {
 		c := raw[i]
 		switch {
-		case quote == '\'':
+		case quote == '\'' && !(ansi && c == '\\'):
 			if c == '\'' {
 				quote = 0
 			}
@@ -2069,6 +2104,7 @@ scan:
 			}
 		case c == '"' || c == '\'':
 			quote = c
+			ansi = c == '\'' && i > span[0] && raw[i-1] == '$' && !escapedAt(raw, i-1)
 		case isProcessSubstitutionStart(raw, i):
 			i = scanCommandSubstitution(raw, i)
 		case c == ')':
@@ -2079,6 +2115,8 @@ scan:
 			if prefix >= cur.span[0] && redirectionPrefix.MatchString(raw[prefix:i]) {
 				begin = prefix
 			}
+			// A later descriptor needs a new operator or group before it.
+			prefix = -1
 			switch {
 			case begin == cur.span[0]:
 				cur.kind = kind
