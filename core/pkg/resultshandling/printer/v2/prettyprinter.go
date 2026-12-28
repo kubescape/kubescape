@@ -527,6 +527,20 @@ func isPrintSeparatorType(scanType cautils.ScanTypes) bool {
 // printScanCoverage prints a "Scan Coverage" warning block when GVR pull
 // failures caused controls to be skipped or partial data was collected.
 // Nothing is printed on a clean scan.
+// policyDegradationFallback states what the scan used in place of an input it
+// could not load. Exceptions that fail to load are dropped, not replaced, so
+// the warning must not claim bundled defaults were applied to them.
+func policyDegradationFallback(component string) string {
+	switch component {
+	case "exceptions":
+		return "the scan ran with no exceptions applied"
+	case "controlInputs":
+		return "evaluated against bundled default configuration"
+	default:
+		return "evaluated without this input"
+	}
+}
+
 func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
 	if len(coverage.FailedGVRPulls) == 0 && len(coverage.NotEvaluatedControls) == 0 && len(coverage.PartialGVRPulls) == 0 && len(coverage.PolicyDegradations) == 0 && len(coverage.VacuousFrameworks) == 0 && len(coverage.SkippedManifests) == 0 && len(coverage.MissingNamespaceControls) == 0 {
 		return
@@ -572,11 +586,11 @@ func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
 	}
 
 	if len(coverage.PolicyDegradations) > 0 {
-		fmt.Fprintf(pp.writer, "\nThe following policy inputs could not be loaded and were served from bundled defaults:\n")
+		fmt.Fprintf(pp.writer, "\nThe following policy inputs could not be loaded:\n")
 		for _, d := range coverage.PolicyDegradations {
-			fmt.Fprintf(pp.writer, "  • %s: %s\n", d.Component, d.Reason)
+			fmt.Fprintf(pp.writer, "  • %s: %s (%s)\n", d.Component, d.Reason, policyDegradationFallback(d.Component))
 		}
-		fmt.Fprintf(pp.writer, "\nControls depending on these inputs were evaluated against default configuration, which may not reflect your environment.\n")
+		fmt.Fprintf(pp.writer, "\nControls depending on these inputs were evaluated without them, which may not reflect your environment.\n")
 	}
 
 	if len(coverage.VacuousFrameworks) > 0 {
@@ -598,7 +612,7 @@ func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
 		fmt.Fprintf(pp.writer, "\nTo fix this, ensure the scanning identity has list/get permissions on the missing resource types.\n")
 	}
 	if len(coverage.PolicyDegradations) > 0 {
-		fmt.Fprintf(pp.writer, "\nTo fix this, ensure network access to the policy input source, or use --fail-on-degraded-config to fail the scan instead of using bundled defaults.\n")
+		fmt.Fprintf(pp.writer, "\nTo fix this, ensure network access to the policy input source, or use --fail-on-degraded-config to fail the scan instead.\n")
 	}
 }
 

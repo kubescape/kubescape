@@ -834,3 +834,37 @@ func TestPrettyPrinter_ImageScan_CaseInsensitiveFixedState(t *testing.T) {
 	assert.Contains(t, out, "3.0.1,3.0.2")
 	assert.Contains(t, out, "Wont-Fix")
 }
+
+// TestPrintScanCoverage_DegradationStatesTheActualFallback pins that a failed
+// exception load does not claim bundled defaults were served: the scan applies
+// no exceptions in that path, and an operator must not think a replacement set
+// was used.
+func TestPrintScanCoverage_DegradationStatesTheActualFallback(t *testing.T) {
+	t.Run("exceptions are dropped", func(t *testing.T) {
+		pp, read := newTestPrettyPrinterFile(t)
+		pp.printScanCoverage(cautils.ScanCoverage{
+			PolicyDegradations: []cautils.PolicyDegradation{
+				{Component: "exceptions", Reason: `invalid exception: unknown field "resource"`},
+			},
+		})
+
+		out := read()
+		assert.Contains(t, out, "could not be loaded")
+		assert.Contains(t, out, `unknown field "resource"`, "the parse error must stay visible")
+		assert.Contains(t, out, "no exceptions applied")
+		assert.NotContains(t, out, "bundled defaults")
+	})
+
+	t.Run("control inputs fall back to bundled defaults", func(t *testing.T) {
+		pp, read := newTestPrettyPrinterFile(t)
+		pp.printScanCoverage(cautils.ScanCoverage{
+			PolicyDegradations: []cautils.PolicyDegradation{
+				{Component: "controlInputs", Reason: "forbidden"},
+			},
+		})
+
+		out := read()
+		assert.Contains(t, out, "bundled default configuration")
+		assert.Contains(t, out, "forbidden")
+	})
+}
