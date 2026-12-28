@@ -98,18 +98,94 @@ func (t *recordingTransformer) replaceKnownIdentities(value string) string {
 }
 
 // replaceKnownIdentitiesPreservingLabelSelector rewrites known resource and
-// namespace identities in a pull diagnostic while keeping the already-masked
-// labelSelector value span untouched. This ensures generated label pseudonyms
-// are not overwritten even when a real resource/namespace has the same name,
-// without exempting that real identity from masking in reason text.
+// namespace identities in a pull diagnostic while keeping already-masked
+// labelSelector value pseudonyms untouched. Inside labelSelector, only each
+// requirement's key (or bare existence key) is passed through identity
+// masking; operators, separators, and value pseudonyms are preserved verbatim.
 func (t *recordingTransformer) replaceKnownIdentitiesPreservingLabelSelector(value string) string {
 	seg, ok := findDiagnosticSegment(value, "labelSelector: ", ", fieldSelector: ")
 	if !ok {
 		return t.replaceKnownIdentities(value)
 	}
 	return t.replaceKnownIdentities(value[:seg.valueStart]) +
-		value[seg.valueStart:seg.valueEnd] +
+		t.replaceKnownIdentitiesInLabelSelector(value[seg.valueStart:seg.valueEnd]) +
 		t.replaceKnownIdentities(value[seg.valueEnd:])
+}
+
+func (t *recordingTransformer) replaceKnownIdentitiesInLabelSelector(selector string) string {
+	parts := splitLabelSelectorRequirements(selector)
+	for i, part := range parts {
+		if opStart := findLabelSelectorOperatorStart(part); opStart >= 0 {
+			parts[i] = t.replaceKnownIdentities(part[:opStart]) + part[opStart:]
+		} else {
+			parts[i] = t.replaceKnownIdentities(part)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// findLabelSelectorOperatorStart returns the byte offset where a label
+// selector requirement's operator begins, or -1 for bare existence keys.
+// Set operators ("in"/"notin") are matched only as standalone tokens so keys
+// containing those substrings (e.g. "domain", "plugin") are not truncated.
+func findLabelSelectorOperatorStart(requirement string) int {
+	earliest := -1
+	update := func(idx int) {
+		if idx >= 0 && (earliest < 0 || idx < earliest) {
+			earliest = idx
+		}
+	}
+
+	// Check comparison/equality operators outside parentheses.
+	depth := 0
+	for i := 0; i < len(requirement); i++ {
+		switch requirement[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		case '!':
+			if depth == 0 && i+1 < len(requirement) && requirement[i+1] == '=' {
+				update(i)
+			}
+		case '=', '<', '>':
+			if depth == 0 {
+				update(i)
+			}
+		}
+		if earliest >= 0 {
+			break
+		}
+	}
+
+	// Check standalone set operators ("in", "notin") before an opening '('.
+	if open := strings.IndexByte(requirement, '('); open >= 0 {
+		prefix := requirement[:open]
+		for _, op := range []string{"notin", "in"} {
+			search := prefix
+			offset := 0
+			for {
+				idx := strings.Index(search, op)
+				if idx < 0 {
+					break
+				}
+				abs := offset + idx
+				end := abs + len(op)
+				leftWS := abs > 0 && (requirement[abs-1] == ' ' || requirement[abs-1] == '\t')
+				rightBound := end == open || requirement[end] == ' ' || requirement[end] == '\t'
+				if leftWS && rightBound {
+					update(abs)
+					break
+				}
+				offset = end
+				search = requirement[end:open]
+			}
+		}
+	}
+
+	return earliest
 }
 
 func (t *recordingTransformer) replaceKnownIdentitiesInPlaintext(value string) string {

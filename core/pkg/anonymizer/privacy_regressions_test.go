@@ -338,3 +338,44 @@ func TestNumericLabelPseudonymSurvivesFinalIdentityPass(t *testing.T) {
 	require.Equal(t, wantReason, coverage.PolicyDegradations[0].Reason)
 	require.Equal(t, wantReason, coverage.SkippedManifests[0].Reason)
 }
+
+func TestLabelSelectorKeysStillMaskedWhileValuesPreserved(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	resPseudonym, err := transformer.Transform("res", "secret-app")
+	require.NoError(t, err)
+	nsPseudonym, err := transformer.Transform("ns", "secret-ns")
+	require.NoError(t, err)
+	valPseudonym, err := transformer.Transform("lbl", "2")
+	require.NoError(t, err)
+	// Resource named like the generated label value pseudonym must not overwrite the value.
+	resClashPseudonym, err := transformer.Transform("res", valPseudonym)
+	require.NoError(t, err)
+	require.NotEqual(t, valPseudonym, resClashPseudonym)
+	setValA, err := transformer.Transform("lbl", "alpha")
+	require.NoError(t, err)
+	setValB, err := transformer.Transform("lbl", "beta")
+	require.NoError(t, err)
+	eqVal, err := transformer.Transform("lbl", "prod")
+	require.NoError(t, err)
+	// Resource name containing "in" as substring must not split as set operator.
+	domainPseudonym, err := transformer.Transform("res", "domain")
+	require.NoError(t, err)
+
+	diagnostic := "labelSelector: secret-app, !secret-ns, secret-app=prod, secret-ns in (alpha,beta), domain=prod, size > 2, fieldSelector: , reason: resource \"" + valPseudonym + "\" forbidden"
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls:  []cautils.FailedGVRPull{{Error: diagnostic}},
+		PartialGVRPulls: []cautils.PartialGVRPull{{Error: diagnostic}},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+
+	want := "labelSelector: " + resPseudonym +
+		", !" + nsPseudonym +
+		", " + resPseudonym + "=" + eqVal +
+		", " + nsPseudonym + " in (" + setValA + "," + setValB + ")" +
+		", " + domainPseudonym + "=" + eqVal +
+		", size > " + valPseudonym +
+		", fieldSelector: , reason: resource \"" + resClashPseudonym + "\" forbidden"
+	require.Equal(t, want, coverage.FailedGVRPulls[0].Error)
+	require.Equal(t, want, coverage.PartialGVRPulls[0].Error)
+}
