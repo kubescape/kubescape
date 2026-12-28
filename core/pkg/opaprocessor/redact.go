@@ -2168,9 +2168,11 @@ func arithmeticEnd(s string, i int) (int, bool) {
 }
 
 // arithmeticEnds is arithmeticEnd for every (( in s, in one pass. It maps the
-// index of the (( to the index of its last ). A (( with a backslash, a backtick
-// or a parenthesis of a ${ } in it is left out, since counting its parentheses
-// could then take commands after it for arithmetic.
+// index of the (( to the index of its last ). A (( with a backslash or a
+// backtick in it is left out, since counting its parentheses could then take
+// commands after it for arithmetic. A ${ } with a quote, a backtick or a
+// parenthesis in it can hold a } that does not end it, so no (( is read from
+// there on.
 func arithmeticEnds(s string) map[int]int {
 	if !strings.Contains(s, "((") || !strings.Contains(s, "<(") && !strings.Contains(s, ">(") {
 		return nil
@@ -2182,9 +2184,8 @@ func arithmeticEnds(s string) map[int]int {
 	// The number of ${ being read.
 	braces := 0
 	for i := 0; i < len(s); i++ {
-		if braces > 0 && (s[i] == '(' || s[i] == ')') {
-			open = open[:0]
-			continue
+		if braces > 0 && strings.IndexByte("()\"'`", s[i]) >= 0 {
+			return ends
 		}
 		switch s[i] {
 		case '{':

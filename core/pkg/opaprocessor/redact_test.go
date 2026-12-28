@@ -1488,6 +1488,11 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		{"process substitutions after an escaped parenthesis", `((1\(\()); ` + strings.Repeat("cat <(ls); ", over) + ")); ", true},
 		{"process substitutions after a parenthesis in backticks", "((1+`#((`)); " + strings.Repeat("cat <(ls); ", over) + ")); ", true},
 		{"process substitutions after a parenthesis in braces", "((1+${x#((})); " + strings.Repeat("cat <(ls); ", over) + ")); ", true},
+		// The quoted or substituted } does not end the ${.
+		{"process substitutions after a single quoted brace", "echo ${x#'}'((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
+		{"process substitutions after a double quoted brace", `echo ${x#"}"((}; ` + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
+		{"process substitutions after a brace in a substitution", "echo ${x#$(echo })((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
+		{"process substitutions after a brace in backticks", "echo ${x#`echo }`((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		{"unclosed arithmetic", "((" + strings.Repeat("i<(n)+", over), true},
 		{"comparisons in a comparison", "((1<(0" + strings.Repeat("+(i<(n))", over) + "))); ", true},
 		{"arithmetic in a comparison", strings.Repeat("((1<(((1<(n)))))); ", over), true},
