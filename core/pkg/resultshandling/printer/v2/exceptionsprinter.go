@@ -71,9 +71,6 @@ func (ep *ExceptionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *cau
 	if ep.writer == nil {
 		return fmt.Errorf("failed to write exceptions: output writer is nil")
 	}
-	if err := printer.PrepareOutput(ep.writer); err != nil {
-		return err
-	}
 	if opaSessionObj == nil {
 		return fmt.Errorf("failed to write exceptions: no data provided")
 	}
@@ -93,6 +90,9 @@ func (ep *ExceptionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *cau
 	}
 	encoded = append(encoded, '\n')
 
+	if err := printer.PrepareOutput(ep.writer); err != nil {
+		return err
+	}
 	if _, err := ep.writer.Write(encoded); err != nil {
 		logger.L().Ctx(ctx).Error("failed to write exceptions", helpers.Error(err))
 		return fmt.Errorf("failed to write exceptions: %w", err)

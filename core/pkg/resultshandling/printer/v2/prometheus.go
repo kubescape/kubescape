@@ -104,9 +104,6 @@ func (pp *PrometheusPrinter) ActionPrint(ctx context.Context, opaSessionObj *cau
 	if pp.writer == nil {
 		return fmt.Errorf("failed to write prometheus results: output writer is nil")
 	}
-	if err := printer.PrepareOutput(pp.writer); err != nil {
-		return err
-	}
 	var metrics *Metrics
 
 	hasPosture := opaSessionObj != nil && (opaSessionObj.Report != nil || len(opaSessionObj.ResourcesResult) > 0)
@@ -126,6 +123,9 @@ func (pp *PrometheusPrinter) ActionPrint(ctx context.Context, opaSessionObj *cau
 		return fmt.Errorf("failed to print results, missing data")
 	}
 
+	if err := printer.PrepareOutput(pp.writer); err != nil {
+		return err
+	}
 	if _, err := pp.writer.Write([]byte(metrics.String())); err != nil {
 		logger.L().Ctx(ctx).Error("failed to write results", helpers.Error(err))
 		return fmt.Errorf("failed to write results: %w", err)
