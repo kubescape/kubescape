@@ -2047,7 +2047,7 @@ func shellPieces(script string, bodies [][2]int, lftp bool) []shellPiece {
 func markHiddenInput(source, redacted string, piece shellPiece, inBody bool) string {
 	plain := strings.ReplaceAll(source, "\\\n", "")
 	hidden := func(operator string) bool {
-		return strings.Count(plain, operator) > strings.Count(redacted, operator)
+		return strings.Count(plain, operator) > strings.Count(redacted, operator) && hasShellOperator(plain, operator)
 	}
 	switch {
 	case hidden(hereStringOperator) && piece.kind == redirectText && strings.HasPrefix(plain, hereStringOperator):
@@ -2062,6 +2062,52 @@ func markHiddenInput(source, redacted string, piece shellPiece, inBody bool) str
 		return redacted + "<" + redactedValue
 	}
 	return redacted
+}
+
+// hasShellOperator reports whether word has operator as shell syntax, so not in
+// quotes or escaped, as the <<< in -p'a<<<b' is. A substitution is run, so one
+// inside it counts. A quote that is not closed, as in a heredoc body, is text,
+// and then it counts too.
+func hasShellOperator(word, operator string) bool {
+	var quote byte
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		// In $'...', which has quote $, a \' does not close it.
+		case quote == '$':
+			if c == '\'' {
+				quote = 0
+			}
+		case isSubstitutionStart(word, i):
+			end, _ := scanSubstitution(word, i)
+			start := i + 1
+			if c == '$' {
+				start++
+			}
+			if hasShellOperator(word[start:max(start, min(end, len(word)))], operator) {
+				return true
+			}
+			i = end
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '$' && i+1 < len(word) && word[i+1] == '\'':
+			quote = '$'
+			i++
+		case c == '\'' || c == '"':
+			quote = c
+		case strings.HasPrefix(word[i:], operator):
+			return true
+		}
+	}
+	return quote != 0 && strings.Contains(word, operator)
 }
 
 // redirectionPrefix matches what may come before the < or > of a redirection:

@@ -1846,6 +1846,14 @@ func TestRedactArg_ShellRedirections(t *testing.T) {
 		{"mysql -pa>&2<<< one app", "mysql -pXXXXXX>&2<<< one app"},
 		{"tool --password <<< " + fake, "tool --password <<< XXXXXX"},
 		{"curl -u\"$(cat<<<me):pw\"<<<" + fake, "curl -u$(cat<<<me):XXXXXX<<<XXXXXX"},
+		// A quoted or escaped < or > is part of the password, not an operator.
+		{"mysql -p'a<<<" + fake + "' app", "mysql -pXXXXXX app"},
+		{`mysql -p"a<<<` + fake + `" app`, "mysql -pXXXXXX app"},
+		{`mysql -pa\<\<\<` + fake + " app", "mysql -pXXXXXX app"},
+		{"mysql -p$'a\\'<<<" + fake + "' app", "mysql -pXXXXXX"},
+		{"cat <<EOF\nmysql -p'a>" + fake + "' app\nEOF", "cat <<EOF\nmysql -pXXXXXX app\nEOF"},
+		// A substitution in quotes is still run.
+		{`mysql -p"$(cat<<<` + fake + `)" app`, "mysql -pXXXXXX<<<XXXXXX app"},
 		// \' does not end $'...'.
 		{"mysql -p$'a\\'>" + fake + "' app", "mysql -pXXXXXX"},
 		{"mysql -pa<<EOF\nx\nEOF", "mysql -pXXXXXX\nx\nEOF"},

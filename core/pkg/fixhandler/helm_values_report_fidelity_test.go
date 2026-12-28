@@ -264,6 +264,7 @@ func TestWriteHelmValuesFile_RedirectionAfterAPassword(t *testing.T) {
 		{"another descriptor in a heredoc", "bash <<EOF\\nmysql -pfake>&1\\nEOF", "bash <<EOF\\nmysql -pfake>&2\\nEOF", "is masked in the report"},
 		{"here-string removed", "mysql -pfake<<<one", "mysql -pfake", "is masked in the report"},
 		{"here-string added", "mysql -pfake", "mysql -pfake<<<one", "value differs"},
+		{"same quoted password with <<<", "mysql -p'a<<<fake' app", "mysql -p'a<<<fake' app", ""},
 		// The report can't tell whether a masked here-string is the same.
 		{"same here-string", "mysql -pfake>&2<<<one", "mysql -pfake>&2<<<one", "is masked in the report"},
 		{"another here-string that is not masked", "mysql -pfake app <<<one", "mysql -pfake app <<<two", "value differs"},
