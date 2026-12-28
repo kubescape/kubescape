@@ -130,6 +130,7 @@ func (s *overlaySources) readDir(dir string) bool {
 	var fields map[string]interface{}
 	var meta kustomizationMeta
 	if !ok || yaml.Unmarshal(content, &fields) != nil || yaml.Unmarshal(content, &meta) != nil {
+		s.renames = true // it can rename the resource, or hold its old name
 		return false
 	}
 	replacements, err := loadReplacements(meta, dir, s.root)
@@ -161,7 +162,7 @@ func (s *overlaySources) readDir(dir string) bool {
 				s.addComments(inline)
 				if path, _ := patch["path"].(string); inline == "" {
 					if _, isFile := s.readFile(dir, path); !isFile {
-						ok = false
+						ok, s.renames = false, true
 					}
 				}
 			}

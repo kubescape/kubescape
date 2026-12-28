@@ -289,6 +289,10 @@ func TestApplyKustomizeOverlay_ReplacementSelectsOldIdentity(t *testing.T) {
 	patches := func(target, patch string) string {
 		return "patches:\n  - target: {kind: " + target + "}\n    patch: '" + patch + "'\n"
 	}
+	old := func(manifest string) string {
+		const previous = "    internal.config.kubernetes.io/previous"
+		return strings.Replace(manifest, "    owner: me\n", previous+"Names: legacy\n"+previous+"Kinds: Deployment\n"+previous+"Namespaces: prod\n", 1)
+	}
 	runReplacementCases(t, []replacementCase{
 		{name: "renamed by a base", overlay: sel("name: legacy"), base: legacy, hit: true, refused: true, files: base(patches("Deployment", setName))},
 		{name: "renamed by a merge patch of a base", overlay: sel("name: legacy"), base: legacy, hit: true, refused: true,
@@ -301,6 +305,12 @@ func TestApplyKustomizeOverlay_ReplacementSelectsOldIdentity(t *testing.T) {
 			files: map[string]string{"rename/kustomization.yaml": "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\n" + patches("Deployment", setName)}},
 		{name: "renamed by a base that is not fully known", overlay: sel("name: legacy"), base: legacy, hit: true, refused: true,
 			files: base("buildMetadata: [managedByLabel]\nsortOptions: {order: fifo}\n" + patches("Deployment", setName))},
+		{name: "renamed by a base that is not read to the end", overlay: sel("name: legacy"), base: legacy, hit: true, refused: true,
+			files: base("# internal.config.kubernetes.io\n" + patches("Deployment", setName))},
+		{name: "renamed before, says the manifest", overlay: sel("name: legacy"), hit: true, refused: true,
+			base: old(replacementBase)},
+		{name: "renamed before, says a patch file", overlay: sel("name: legacy"), hit: true, refused: true,
+			files: map[string]string{baseKust: "resources: [deployment.yaml]\npatches: [{path: old.yaml, target: {kind: Deployment}}]\n", "../../base/old.yaml": strings.Split(old(replacementBase), "spec:")[0]}},
 		{name: "renamed by a later replacement", base: legacy, hit: true, refused: true,
 			overlay: sel("name: legacy") + replaceField("to", "select: {kind: Deployment}", "metadata.name"),
 			files:   map[string]string{"source.yaml": source("to", "my-app")}},
