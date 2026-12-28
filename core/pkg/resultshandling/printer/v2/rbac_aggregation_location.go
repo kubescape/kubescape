@@ -39,36 +39,39 @@ type clusterRoleRuleCandidate struct {
 }
 
 // inheritedClusterRoleLocation resolves a rule of an aggregated ClusterRole in
-// the manifest of the ClusterRole that declares it. It returns false when no
-// matching contributor or usable source can be located, in which case the
-// caller points at the aggregate as an approximate fallback. precise is false
-// when the contributor field resolved through a YAML alias.
-func inheritedClusterRoleLocation(session *cautils.OPASessionObj, cache *fixReportCache, basePath string, aggregate workloadinterface.IMetadata, rest string) (locationresolver.Location, string, string, bool, bool) {
+// the manifest of the ClusterRole that declares it. inherited reports whether
+// rest names a rule the aggregate inherits rather than one it declares itself,
+// even when no contributor location can be resolved. ok reports whether a
+// usable location was found; when it is false the caller points at the
+// aggregate as an approximate fallback. precise is false when the resolved
+// contributor field went through a YAML alias.
+func inheritedClusterRoleLocation(session *cautils.OPASessionObj, cache *fixReportCache, basePath string, aggregate workloadinterface.IMetadata, rest string) (locationresolver.Location, string, string, bool, bool, bool) {
 	if session == nil || cache == nil || aggregate == nil {
-		return locationresolver.Location{}, "", "", false, false
+		return locationresolver.Location{}, "", "", false, false, false
 	}
 	ruleIndex, suffix, ok := parseClusterRoleRulePath(rest)
 	if !ok {
-		return locationresolver.Location{}, "", "", false, false
+		return locationresolver.Location{}, "", "", false, false, false
 	}
 	if manifest, found := session.GetResource(aggregate.GetID()); found && manifest != nil {
 		own, _ := manifest.GetObject()["rules"].([]any)
 		if ruleIndex < len(own) {
-			return locationresolver.Location{}, "", "", false, false
+			return locationresolver.Location{}, "", "", false, false, false
 		}
 	}
+	inherited := true
 	aggregateRules, _ := aggregate.GetObject()["rules"].([]any)
 	if ruleIndex >= len(aggregateRules) {
-		return locationresolver.Location{}, "", "", false, false
+		return locationresolver.Location{}, "", "", false, inherited, false
 	}
 	targetRule, err := json.Marshal(aggregateRules[ruleIndex])
 	if err != nil {
-		return locationresolver.Location{}, "", "", false, false
+		return locationresolver.Location{}, "", "", false, inherited, false
 	}
 
 	root, ok := newClusterRoleProvenanceNode(aggregate.GetID(), aggregate)
 	if !ok || len(root.selectors) == 0 {
-		return locationresolver.Location{}, "", "", false, false
+		return locationresolver.Location{}, "", "", false, inherited, false
 	}
 	var nodes []*clusterRoleProvenanceNode
 	for _, id := range session.GetCatalog().ListIDs() {
@@ -140,9 +143,9 @@ func inheritedClusterRoleLocation(session *cautils.OPASessionObj, cache *fixRepo
 		if err != nil || location.Line == 0 {
 			continue
 		}
-		return location, source.RelativePath, contributor.name, precise, true
+		return location, source.RelativePath, contributor.name, precise, inherited, true
 	}
-	return locationresolver.Location{}, "", "", false, false
+	return locationresolver.Location{}, "", "", false, inherited, false
 }
 
 func parseClusterRoleRulePath(path string) (int, string, bool) {

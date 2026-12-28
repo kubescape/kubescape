@@ -1618,14 +1618,16 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 			}
 			location, precise, err = resolver.ResolveLocationWithPrecision(rest, docIndex)
 			if isAggregatedClusterRole(object) && (err != nil || location.Line == 0 || !precise) {
-				if inheritedLocation, inheritedPath, contributor, inheritedPrecise, ok := inheritedClusterRoleLocation(opaSessionObj, cache, basePath, object, rest); ok {
+				inheritedLocation, inheritedPath, contributor, inheritedPrecise, inheritedRule, ok := inheritedClusterRoleLocation(opaSessionObj, cache, basePath, object, rest)
+				switch {
+				case inheritedRule && ok:
 					location = inheritedLocation
 					artifactPath = inheritedPath
 					message = fmt.Sprintf("%s (inherited from ClusterRole %s)", path, contributor)
 					if !inheritedPrecise {
 						message += " (approximate location)"
 					}
-				} else {
+				case inheritedRule:
 					if err != nil || location.Line == 0 {
 						if fallback, fallbackErr := resolver.ResolveLocation("rules", docIndex); fallbackErr == nil && fallback.Line != 0 {
 							location = fallback
@@ -1637,6 +1639,13 @@ func addRBACSubjectRelatedLocations(result *sarif.Result, opaSessionObj *cautils
 						continue
 					}
 					message = path + " (approximate fallback: rule may be inherited through ClusterRole aggregation)"
+				default:
+					if err != nil || location.Line == 0 {
+						continue
+					}
+					if !precise {
+						message = path + " (approximate location)"
+					}
 				}
 			} else if err != nil || location.Line == 0 {
 				continue

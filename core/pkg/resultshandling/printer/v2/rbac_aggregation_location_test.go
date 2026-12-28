@@ -93,9 +93,11 @@ func rbacAggregatedSubjectSessionWithFiles(t *testing.T, files map[string]string
 
 	binding := workloads["binding.yaml"]
 	aggregateInput := localWorkloadFromYAML(t, files["aggregate.yaml"], "aggregate.yaml:0")
-	aggregateInput.GetObject()["rules"] = []any{map[string]any{
-		"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"list"},
-	}}
+	if own, _ := aggregateInput.GetObject()["rules"].([]any); len(own) == 0 {
+		aggregateInput.GetObject()["rules"] = []any{map[string]any{
+			"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"list"},
+		}}
+	}
 
 	subjects, err := reporthandling.AggregateResourcesBySubjects([]workloadinterface.IMetadata{aggregateInput, binding})
 	require.NoError(t, err)
@@ -227,6 +229,39 @@ func TestSARIFPrinter_AggregatedClusterRoleRelatedLocation(t *testing.T) {
 		related := results[0].RelatedLocations[0]
 		require.Equal(t, "contributor.yaml", *related.PhysicalLocation.ArtifactLocation.URI)
 		assert.Contains(t, *related.Message.Text, "inherited from ClusterRole platform-ops-secrets")
+	})
+
+	t.Run("keeps an aliased own rule out of the inherited fallback", func(t *testing.T) {
+		ownAliasFile := `apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: platform-ops
+  annotations:
+    seed: &verbs ["list"]
+aggregationRule:
+  clusterRoleSelectors:
+    - matchLabels:
+        example.com/aggregate-to-platform-ops: "true"
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: *verbs
+`
+		raw := renderSARIF(t, NewSARIFPrinter(false), rbacAggregatedSubjectSessionWithFiles(t, map[string]string{
+			"aggregate.yaml":   ownAliasFile,
+			"binding.yaml":     rbacAggregatedBindingFile,
+			"contributor.yaml": rbacContributingRoleFile,
+		}))
+		requireValidSARIF(t, raw)
+		results := parseSARIFResults(t, raw)
+		require.Len(t, results, 1)
+		require.Len(t, results[0].RelatedLocations, 1)
+
+		related := results[0].RelatedLocations[0]
+		require.Equal(t, "aggregate.yaml", *related.PhysicalLocation.ArtifactLocation.URI)
+		assert.NotContains(t, *related.Message.Text, "inherited from ClusterRole")
+		assert.NotContains(t, *related.Message.Text, "approximate fallback")
+		assert.Contains(t, *related.Message.Text, "approximate location")
 	})
 
 	t.Run("marks an aliased contributor location as approximate", func(t *testing.T) {
