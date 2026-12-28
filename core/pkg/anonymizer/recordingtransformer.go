@@ -126,9 +126,14 @@ func (t *recordingTransformer) replaceKnownIdentitiesInLabelSelector(selector st
 
 // findLabelSelectorOperatorStart returns the byte offset where a label
 // selector requirement's operator begins, or -1 for bare existence keys.
-// Set operators ("in"/"notin") are matched only as standalone tokens so keys
-// containing those substrings (e.g. "domain", "plugin") are not truncated.
+// Set operators ("in"/"notin") are matched only as standalone tokens after the
+// key token so keys named "in"/"notin" or containing them (e.g. "domain") are
+// not mistaken for the operator.
 func findLabelSelectorOperatorStart(requirement string) int {
+	isSelectorWhitespace := func(c byte) bool {
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+	}
+
 	earliest := -1
 	update := func(idx int) {
 		if idx >= 0 && (earliest < 0 || idx < earliest) {
@@ -136,9 +141,24 @@ func findLabelSelectorOperatorStart(requirement string) int {
 		}
 	}
 
+	// Skip leading whitespace and the key token so set-operator matching never
+	// inspects the key itself (e.g. " in in (2)" or " notin in (2)").
+	keyStart := 0
+	for keyStart < len(requirement) && isSelectorWhitespace(requirement[keyStart]) {
+		keyStart++
+	}
+	keyEnd := keyStart
+	for keyEnd < len(requirement) && !isSelectorWhitespace(requirement[keyEnd]) {
+		c := requirement[keyEnd]
+		if c == '=' || c == '<' || c == '>' || c == '(' || (c == '!' && keyEnd+1 < len(requirement) && requirement[keyEnd+1] == '=') {
+			break
+		}
+		keyEnd++
+	}
+
 	// Check comparison/equality operators outside parentheses.
 	depth := 0
-	for i := 0; i < len(requirement); i++ {
+	for i := keyStart; i < len(requirement); i++ {
 		switch requirement[i] {
 		case '(':
 			depth++
@@ -160,12 +180,11 @@ func findLabelSelectorOperatorStart(requirement string) int {
 		}
 	}
 
-	// Check standalone set operators ("in", "notin") before an opening '('.
-	if open := strings.IndexByte(requirement, '('); open >= 0 {
-		prefix := requirement[:open]
+	// Check standalone set operators ("in", "notin") after the key token and before '('.
+	if open := strings.IndexByte(requirement, '('); open > keyEnd {
 		for _, op := range []string{"notin", "in"} {
-			search := prefix
-			offset := 0
+			search := requirement[keyEnd:open]
+			offset := keyEnd
 			for {
 				idx := strings.Index(search, op)
 				if idx < 0 {
@@ -173,8 +192,8 @@ func findLabelSelectorOperatorStart(requirement string) int {
 				}
 				abs := offset + idx
 				end := abs + len(op)
-				leftWS := abs > 0 && (requirement[abs-1] == ' ' || requirement[abs-1] == '\t')
-				rightBound := end == open || requirement[end] == ' ' || requirement[end] == '\t'
+				leftWS := abs > 0 && isSelectorWhitespace(requirement[abs-1])
+				rightBound := end == open || isSelectorWhitespace(requirement[end])
 				if leftWS && rightBound {
 					update(abs)
 					break
@@ -489,12 +508,25 @@ func (t *recordingTransformer) replaceLabelSelectorValues(selector string) (stri
 }
 
 // splitLabelSelectorRequirements splits on commas that are not inside a set
-// value's parentheses, so `env in (prod,staging)` stays one requirement.
+// value's parentheses or an ENC[AES256_GCM,...] envelope, so
+// `env in (prod,staging)` and encrypted selector values stay intact.
 func splitLabelSelectorRequirements(selector string) []string {
+	const envelopePrefix = "ENC[AES256_GCM,"
+	const envelopeSuffix = "]"
+
 	var parts []string
 	depth := 0
 	start := 0
 	for i := 0; i < len(selector); i++ {
+		if strings.HasPrefix(selector[i:], envelopePrefix) {
+			endOffset := strings.Index(selector[i+len(envelopePrefix):], envelopeSuffix)
+			if endOffset < 0 {
+				// Unclosed envelope: leave the remainder intact as one part.
+				break
+			}
+			i += len(envelopePrefix) + endOffset
+			continue
+		}
 		switch selector[i] {
 		case '(':
 			depth++

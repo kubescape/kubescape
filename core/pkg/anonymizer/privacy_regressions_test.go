@@ -379,3 +379,72 @@ func TestLabelSelectorKeysStillMaskedWhileValuesPreserved(t *testing.T) {
 	require.Equal(t, want, coverage.FailedGVRPulls[0].Error)
 	require.Equal(t, want, coverage.PartialGVRPulls[0].Error)
 }
+
+func TestLabelSelectorSetOperatorKeysAndWhitespace(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	inPseudonym, err := transformer.Transform("res", "in")
+	require.NoError(t, err)
+	notinPseudonym, err := transformer.Transform("ns", "notin")
+	require.NoError(t, err)
+	appPseudonym, err := transformer.Transform("res", "secret-app")
+	require.NoError(t, err)
+	valPseudonym, err := transformer.Transform("lbl", "2")
+	require.NoError(t, err)
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "leading-space in key",
+			in:   "labelSelector:  in in (2), fieldSelector: , reason: retry",
+			want: "labelSelector:  " + inPseudonym + " in (" + valPseudonym + "), fieldSelector: , reason: retry",
+		},
+		{
+			name: "leading-space notin key",
+			in:   "labelSelector:  notin in (2), fieldSelector: , reason: retry",
+			want: "labelSelector:  " + notinPseudonym + " in (" + valPseudonym + "), fieldSelector: , reason: retry",
+		},
+		{
+			name: "LF before set operator",
+			in:   "labelSelector: secret-app\nin (2), fieldSelector: , reason: retry",
+			want: "labelSelector: " + appPseudonym + "\nin (" + valPseudonym + "), fieldSelector: , reason: retry",
+		},
+		{
+			name: "CR before set operator",
+			in:   "labelSelector: secret-app\rin (2), fieldSelector: , reason: retry",
+			want: "labelSelector: " + appPseudonym + "\rin (" + valPseudonym + "), fieldSelector: , reason: retry",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			coverage := &cautils.ScanCoverage{
+				FailedGVRPulls:  []cautils.FailedGVRPull{{Error: tc.in}},
+				PartialGVRPulls: []cautils.PartialGVRPull{{Error: tc.in}},
+			}
+			require.NoError(t, transformScanCoverage(coverage, transformer))
+			require.Equal(t, tc.want, coverage.FailedGVRPulls[0].Error)
+			require.Equal(t, tc.want, coverage.PartialGVRPulls[0].Error)
+		})
+	}
+}
+
+func TestLabelSelectorEncryptedEnvelopeNotSplitOnCommas(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	// Register a resource whose name appears inside the encrypted envelope's
+	// comma-separated segments to prove the envelope is never split or rewritten.
+	nonceClashPseudonym, err := transformer.Transform("res", "noncefrag")
+	require.NoError(t, err)
+	appPseudonym, err := transformer.Transform("res", "secret-app")
+	require.NoError(t, err)
+
+	envelope := "ENC[AES256_GCM,noncefrag,ciphertext==]"
+	diagnostic := "labelSelector: secret-app=" + envelope + ", size > " + envelope + ", fieldSelector: , reason: noncefrag"
+	got := transformer.replaceKnownIdentitiesPreservingLabelSelector(diagnostic)
+
+	want := "labelSelector: " + appPseudonym + "=" + envelope + ", size > " + envelope + ", fieldSelector: , reason: " + nonceClashPseudonym
+	require.Equal(t, want, got)
+}
