@@ -603,9 +603,12 @@ func (handler *HTTPHandler) DeleteResults(w http.ResponseWriter, r *http.Request
 	if id, err := uuid.Parse(lookupID); err == nil {
 		lookupID = id.String()
 	}
-	_ = handler.state.clearBlockedResult(lookupID, func() error {
+	if err := handler.state.clearBlockedResult(lookupID, func() error {
 		return removeResultsFileFn(resultsQueryParams.ScanID)
-	})
+	}); err != nil {
+		handler.writeErrorWithStatus(w, errors.New("failed to delete scan results"), lookupID, http.StatusInternalServerError)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 

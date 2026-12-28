@@ -11,7 +11,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -570,6 +572,337 @@ func TestLoadResourcesFromHelmCharts_WorkspaceContainment(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
 	})
+}
+
+// The charts of a cloned repository are held to the clone and the user's
+// values files are not, with or without a workspace.
+func TestLoadResourcesFromHelmChartsInClone(t *testing.T) {
+	workspace := t.TempDir()
+	clone := filepath.Join(workspace, "clone")
+	newChart := func(t *testing.T, name string) string {
+		t.Helper()
+		chartDir := filepath.Join(clone, name)
+		require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: "+name+"\nversion: 0.1.0\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "configmap.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Values.name }}\n"), 0o600))
+		return chartDir
+	}
+	insideValues := filepath.Join(workspace, "values.yaml")
+	require.NoError(t, os.WriteFile(insideValues, []byte("name: inside\n"), 0o600))
+	outsideValues := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, os.WriteFile(outsideValues, []byte("name: outside\n"), 0o600))
+	configMapName := func(t *testing.T, workloads map[string][]workloadinterface.IMetadata) string {
+		t.Helper()
+		require.Len(t, workloads, 1)
+		for _, rendered := range workloads {
+			require.Len(t, rendered, 1)
+			return rendered[0].GetName()
+		}
+		return ""
+	}
+
+	t.Run("values file outside the clone is read", func(t *testing.T) {
+		chartDir := newChart(t, "values")
+		valOpts := HelmValueOptions{ValueFiles: []string{outsideValues}}
+		workloads, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "outside", configMapName(t, workloads))
+	})
+
+	t.Run("values file outside the workspace is rejected", func(t *testing.T) {
+		chartDir := newChart(t, "workspace-values")
+		valOpts := HelmValueOptions{ValueFiles: []string{outsideValues}}
+		_, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil, workspace)
+		assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace)
+
+		valOpts = HelmValueOptions{ValueFiles: []string{insideValues}}
+		workloads, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil, workspace)
+		require.NoError(t, err)
+		assert.Equal(t, "inside", configMapName(t, workloads))
+	})
+
+	t.Run("chart with a symlink out of the clone is rejected", func(t *testing.T) {
+		valOpts := HelmValueOptions{ValueFiles: []string{insideValues}}
+		for name, link := range map[string]string{
+			"template":   filepath.Join("templates", "leak.yaml"),
+			"file":       "leak.txt",
+			"helmignore": ".helmignore",
+		} {
+			chartDir := newChart(t, name)
+			// The target is in the workspace, but not in the clone.
+			if err := os.Symlink(insideValues, filepath.Join(chartDir, link)); err != nil {
+				t.Skipf("skipping symlink test: %v", err)
+			}
+			for _, workspaceOpt := range [][]string{nil, {workspace}} {
+				_, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil, workspaceOpt...)
+				assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace, "%s, workspace %v", name, workspaceOpt)
+			}
+			// Without a clone, the workspace alone decides, as before.
+			_, _, _, err := LoadResourcesFromHelmChartsFiltered(context.TODO(), chartDir, valOpts, nil, nil, workspace)
+			assert.NoError(t, err, name)
+		}
+	})
+
+	t.Run("chart with a symlink in the clone is rendered", func(t *testing.T) {
+		chartDir := newChart(t, "shared")
+		shared := filepath.Join(clone, "shared.yaml")
+		require.NoError(t, os.WriteFile(shared, []byte("apiVersion: v1\nkind: Secret\nmetadata:\n  name: shared\n"), 0o600))
+		if err := os.Symlink(shared, filepath.Join(chartDir, "templates", "shared.yaml")); err != nil {
+			t.Skipf("skipping symlink test: %v", err)
+		}
+		valOpts := HelmValueOptions{ValueFiles: []string{outsideValues}}
+		workloads, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil)
+		require.NoError(t, err)
+		assert.Len(t, workloads, 2)
+		assert.Contains(t, workloads, filepath.Join(chartDir, "templates", "shared.yaml"))
+	})
+
+	t.Run("chart whose Chart.yaml leads out of the clone is rejected unread", func(t *testing.T) {
+		// Both targets are in the workspace, but not in the clone. Only one
+		// is the Chart.yaml of a chart: unread, they cannot be told apart.
+		chartFile := filepath.Join(workspace, "Chart.yaml")
+		require.NoError(t, os.WriteFile(chartFile, []byte("apiVersion: v2\nname: outside\nversion: 0.1.0\n"), 0o600))
+		otherFile := filepath.Join(workspace, "pod.yaml")
+		require.NoError(t, os.WriteFile(otherFile, []byte("apiVersion: v1\nkind: Pod\n"), 0o600))
+		for name, target := range map[string]string{"chart-file": chartFile, "other-file": otherFile} {
+			chartDir := newChart(t, filepath.Join("linked", name))
+			require.NoError(t, os.Remove(filepath.Join(chartDir, "Chart.yaml")))
+			if err := os.Symlink(target, filepath.Join(chartDir, "Chart.yaml")); err != nil {
+				t.Skipf("skipping symlink test: %v", err)
+			}
+			for _, workspaceOpt := range [][]string{nil, {workspace}} {
+				_, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, HelmValueOptions{}, nil, nil, workspaceOpt...)
+				assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace, "%s, workspace %v", name, workspaceOpt)
+			}
+			template := filepath.Join(chartDir, "templates", "configmap.yaml")
+			assert.True(t, isUnrenderedHelmTemplate(template, clone), name)
+			// In the workspace, the Chart.yaml is read.
+			assert.Equal(t, name == "chart-file", isUnrenderedHelmTemplate(template, workspace), name)
+		}
+
+		// Found in a broader scan, the charts are skipped.
+		for _, workspaceOpt := range [][]string{nil, {workspace}} {
+			workloads, _, rendered, err := LoadResourcesFromHelmChartsInClone(context.TODO(), filepath.Join(clone, "linked"), clone, HelmValueOptions{}, nil, nil, workspaceOpt...)
+			require.NoError(t, err)
+			assert.Empty(t, workloads)
+			assert.Empty(t, rendered)
+		}
+	})
+
+	t.Run("Chart.yaml that leads to no file", func(t *testing.T) {
+		// A file that is not there cannot be read, but where the link leads
+		// still decides: out of the clone, the chart is rejected like one
+		// whose Chart.yaml leads to a file there. In the clone, the directory
+		// has no Chart.yaml, and is not a chart.
+		for name, tt := range map[string]struct {
+			target  string
+			escapes bool
+		}{
+			"outside": {target: filepath.Join(workspace, "missing", "Chart.yaml"), escapes: true},
+			"inside":  {target: filepath.Join(clone, "missing", "Chart.yaml")},
+		} {
+			chartDir := newChart(t, filepath.Join("dangling", name))
+			chartFile := filepath.Join(chartDir, "Chart.yaml")
+			require.NoError(t, os.Remove(chartFile))
+			if err := os.Symlink(tt.target, chartFile); err != nil {
+				t.Skipf("skipping symlink test: %v", err)
+			}
+			assert.False(t, pathcontainment.IsPathContained(clone, chartFile), "%s: a link to no file resolves to no path", name)
+
+			_, _, rendered, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, HelmValueOptions{}, nil, nil)
+			if tt.escapes {
+				assert.ErrorIs(t, err, pathcontainment.ErrPathEscapesWorkspace, name)
+			} else {
+				assert.NoError(t, err, name)
+			}
+			assert.Empty(t, rendered, name)
+			assert.Equal(t, tt.escapes, isUnrenderedHelmTemplate(filepath.Join(chartDir, "templates", "configmap.yaml"), clone), name)
+		}
+
+		// Found in a broader scan, neither is rendered.
+		workloads, _, rendered, err := LoadResourcesFromHelmChartsInClone(context.TODO(), filepath.Join(clone, "dangling"), clone, HelmValueOptions{}, nil, nil)
+		require.NoError(t, err)
+		assert.Empty(t, workloads)
+		assert.Empty(t, rendered)
+	})
+
+	t.Run("link to no file", func(t *testing.T) {
+		// Nothing can be read through it. Out of the clone, it still rejects
+		// the chart. In the clone, it is left to Helm, which does not look
+		// into a directory the .helmignore names and fails on other links.
+		for name, tt := range map[string]struct {
+			target  string
+			ignored bool
+			wantErr error
+		}{
+			"inside ignored":       {target: filepath.Join("..", "missing.txt"), ignored: true},
+			"inside below a file":  {target: filepath.Join("..", "Chart.yaml", "missing.txt"), ignored: true},
+			"itself ignored":       {target: "alias", ignored: true},
+			"inside not ignored":   {target: filepath.Join("..", "missing.txt"), wantErr: ErrHelmLoadFailed},
+			"in the workspace":     {target: filepath.Join(workspace, "missing.txt"), ignored: true, wantErr: pathcontainment.ErrPathEscapesWorkspace},
+			"out of the workspace": {target: filepath.Join(filepath.Dir(workspace), "missing.txt"), ignored: true, wantErr: pathcontainment.ErrPathEscapesWorkspace},
+		} {
+			chartDir := newChart(t, filepath.Join("broken", strings.ReplaceAll(name, " ", "-")))
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: broken\nversion: 0.1.0\n"), 0o600))
+			require.NoError(t, os.Mkdir(filepath.Join(chartDir, "fixtures"), 0o750))
+			if tt.ignored {
+				require.NoError(t, os.WriteFile(filepath.Join(chartDir, ".helmignore"), []byte("fixtures/\n"), 0o600))
+			}
+			if err := os.Symlink(tt.target, filepath.Join(chartDir, "fixtures", "alias")); err != nil {
+				t.Skipf("skipping symlink test: %v", err)
+			}
+			valOpts := HelmValueOptions{ValueFiles: []string{insideValues}}
+			for _, workspaceOpt := range [][]string{nil, {workspace}} {
+				workloads, _, _, err := LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil, workspaceOpt...)
+				if tt.wantErr != nil {
+					assert.ErrorIs(t, err, tt.wantErr, "%s, workspace %v", name, workspaceOpt)
+					continue
+				}
+				if assert.NoError(t, err, "%s, workspace %v", name, workspaceOpt) {
+					assert.Equal(t, "inside", configMapName(t, workloads), name)
+				}
+			}
+		}
+	})
+
+	t.Run("packaged dependency is rendered", func(t *testing.T) {
+		chartDir := newChart(t, "parent")
+		require.NoError(t, os.Mkdir(filepath.Join(chartDir, "charts"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(chartDir, "charts", "child-0.1.0.tgz"), buildTestHelmArchiveBytes(t, map[string][]byte{
+			"child/Chart.yaml":            []byte("apiVersion: v2\nname: child\nversion: 0.1.0\n"),
+			"child/templates/secret.yaml": []byte("apiVersion: v1\nkind: Secret\nmetadata:\n  name: packaged\n"),
+		}), 0o600))
+		// Helm names the template of the archive as a file that is not on disk.
+		packaged := filepath.Join(chartDir, "charts", "child", "templates", "secret.yaml")
+		require.NoFileExists(t, packaged)
+		valOpts := HelmValueOptions{ValueFiles: []string{insideValues}}
+
+		for name, load := range map[string]func() (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error){
+			"clone": func() (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
+				return LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil)
+			},
+			"workspace": func() (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
+				return LoadResourcesFromHelmChartsFiltered(context.TODO(), chartDir, valOpts, nil, nil, workspace)
+			},
+			"clone and workspace": func() (map[string][]workloadinterface.IMetadata, map[string]Chart, []string, error) {
+				return LoadResourcesFromHelmChartsInClone(context.TODO(), chartDir, clone, valOpts, nil, nil, workspace)
+			},
+		} {
+			assertRendered := func(name string) {
+				workloads, charts, _, err := load()
+				require.NoError(t, err, name)
+				assert.Len(t, workloads, 2, name)
+				require.Contains(t, workloads, packaged, name)
+				assert.Equal(t, "packaged", workloads[packaged][0].GetName(), name)
+				assert.Equal(t, chartDir, charts[packaged].Path, name)
+			}
+			assertRendered(name)
+
+			// A file Helm ignores may be where the directory of the dependency
+			// would be: the template is then below a file, and still not on disk.
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, ".helmignore"), []byte("charts/child\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, "charts", "child"), []byte("ignored\n"), 0o600))
+			_, err := os.Stat(packaged)
+			require.Error(t, err)
+			if runtime.GOOS != "windows" {
+				require.ErrorIs(t, err, syscall.ENOTDIR)
+			}
+			assertRendered(name + ", ignored file at dependency directory")
+			require.NoError(t, os.Remove(filepath.Join(chartDir, ".helmignore")))
+			require.NoError(t, os.Remove(filepath.Join(chartDir, "charts", "child")))
+		}
+	})
+}
+
+// Where the Chart.yaml of a directory leads decides whether it leads out of
+// the roots. The links are followed as the file system follows them, links
+// first and ".." after them, to the file they lead to or, where there is none,
+// to the path they name.
+func TestHelmChartFileEscapes(t *testing.T) {
+	tests := []struct {
+		name    string
+		links   map[string]string // links in the chart directory and where they point
+		escapes bool
+	}{
+		{name: "no Chart.yaml"},
+		{name: "file", links: map[string]string{"Chart.yaml": ""}},
+		{name: "link to a file inside", links: map[string]string{"Chart.yaml": "../inside.yaml"}},
+		{name: "link to a file outside", links: map[string]string{"Chart.yaml": "../../outside/chart.yaml"}, escapes: true},
+		{name: "link to no file inside", links: map[string]string{"Chart.yaml": "missing.yaml"}},
+		{name: "links to no file inside", links: map[string]string{"Chart.yaml": "alias", "alias": "missing.yaml"}},
+		{name: "link to no file outside", links: map[string]string{"Chart.yaml": "../../outside/missing.yaml"}, escapes: true},
+		{name: "links to no file outside", links: map[string]string{"Chart.yaml": "alias", "alias": "../../outside/missing.yaml"}, escapes: true},
+		{name: "link to no file outside, by a directory outside", links: map[string]string{"Chart.yaml": "sub/../missing.yaml", "sub": "../../outside/dir"}, escapes: true},
+		{name: "link to no file outside, by a missing directory outside", links: map[string]string{"Chart.yaml": "sub/../missing.yaml", "sub": "../../outside/missing/dir"}, escapes: true},
+		{name: "link to no file inside, by a directory inside", links: map[string]string{"Chart.yaml": "dir/../missing.yaml"}},
+		{name: "link to no file inside, by a missing directory", links: map[string]string{"Chart.yaml": "missing/../missing.yaml"}},
+		{name: "link to no file inside, below a file", links: map[string]string{"Chart.yaml": "../inside.yaml/missing.yaml"}},
+		{name: "link to no file outside, above a missing directory", links: map[string]string{"Chart.yaml": "missing/../../../outside/missing.yaml"}, escapes: true},
+		// Links that never end lead to no path, and nothing is read through them.
+		{name: "links that never end", links: map[string]string{"Chart.yaml": "loop", "loop": "Chart.yaml"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			base := t.TempDir()
+			root := filepath.Join(base, "root")
+			chartDir := filepath.Join(root, "chart")
+			require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "dir"), 0o750))
+			require.NoError(t, os.MkdirAll(filepath.Join(base, "outside", "dir"), 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "inside.yaml"), []byte("name: inside\n"), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(base, "outside", "chart.yaml"), []byte("name: outside\n"), 0o600))
+			for name, target := range tt.links {
+				if target == "" {
+					require.NoError(t, os.WriteFile(filepath.Join(chartDir, name), []byte("name: chart\n"), 0o600))
+				} else if err := os.Symlink(filepath.FromSlash(target), filepath.Join(chartDir, name)); err != nil {
+					t.Skipf("skipping symlink test: %v", err)
+				}
+			}
+
+			assert.Equal(t, tt.escapes, helmChartFileEscapes([]string{root}, chartDir))
+			// The second root holds both, so the first one decides.
+			assert.Equal(t, tt.escapes, helmChartFileEscapes([]string{base, root}, chartDir), "in every root")
+			assert.False(t, helmChartFileEscapes(nil, chartDir), "no roots")
+		})
+	}
+}
+
+// The source path of a rendered template need not be on disk, but the part of
+// it that is must stay in the roots.
+func TestIsHelmSourceContainedInAll(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	charts := filepath.Join(root, "chart", "charts")
+	require.NoError(t, os.MkdirAll(charts, 0o750))
+	onDisk := filepath.Join(root, "chart", "Chart.yaml")
+	require.NoError(t, os.WriteFile(onDisk, []byte("name: chart\n"), 0o600))
+	outsideFile := filepath.Join(outside, "pod.yaml")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("kind: Pod\n"), 0o600))
+	if err := os.Symlink(outside, filepath.Join(charts, "linked")); err != nil {
+		t.Skipf("skipping symlink test: %v", err)
+	}
+	require.NoError(t, os.Symlink(filepath.Join(outside, "missing"), filepath.Join(charts, "dangling.yaml")))
+
+	tests := []struct {
+		name   string
+		source string
+		want   bool
+	}{
+		{"file on disk", onDisk, true},
+		{"template of a packaged dependency", filepath.Join(charts, "dep", "templates", "pod.yaml"), true},
+		{"template of a packaged dependency below a file", filepath.Join(onDisk, "templates", "pod.yaml"), true},
+		{"file outside", outsideFile, false},
+		{"missing file outside", filepath.Join(outside, "dep", "templates", "pod.yaml"), false},
+		{"file below a symlink out", filepath.Join(charts, "linked", "pod.yaml"), false},
+		{"missing file below a symlink out", filepath.Join(charts, "linked", "templates", "pod.yaml"), false},
+		{"symlink to a missing file outside", filepath.Join(charts, "dangling.yaml"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isHelmSourceContainedInAll([]string{root}, tt.source))
+			assert.Equal(t, tt.want, isHelmSourceContainedInAll([]string{filepath.Dir(root), root}, tt.source), "in every root")
+			assert.True(t, isHelmSourceContainedInAll(nil, tt.source), "no roots")
+		})
+	}
 }
 
 func TestReadHelmTemplateFile_OversizedFileRejected(t *testing.T) {

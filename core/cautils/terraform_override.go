@@ -170,7 +170,7 @@ func applyTerraformOverrides(primary, overrides []*hcl.File) (terraformOverrideR
 //     default is first converted to it, as Terraform does when decoding it;
 //   - a type replaces the type constraint, but the optional attribute defaults
 //     stay those of the primary declaration: Terraform's merge keeps them;
-//   - nullable replaces nullable;
+//   - nullable replaces nullable, and sensitive replaces sensitive;
 //   - the default in effect is then converted to the type constraint in effect.
 //
 // Other variable arguments and blocks, such as validation, are not merged by
@@ -221,6 +221,9 @@ func applyTerraformVariableOverrides(overrides []*hclsyntax.Block, defaults map[
 			if nonNullable, ok := terraformVariableNonNullable(attr.AsHCLAttribute()); ok {
 				variable.nonNullable = nonNullable
 			}
+		}
+		if attr, ok := attrs["sensitive"]; ok {
+			variable.sensitive = terraformVariableSensitive(attr.AsHCLAttribute())
 		}
 		if attr, ok := attrs["default"]; ok {
 			var diags hcl.Diagnostics

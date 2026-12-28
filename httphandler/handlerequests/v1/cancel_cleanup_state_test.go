@@ -210,7 +210,10 @@ func TestRetireBlockedResultOnExplicitDeleteAndDeleteAll(t *testing.T) {
 		setRemoveResultsHook(t, func(string) error { return errors.New("permission denied") })
 		wDelFail := httptest.NewRecorder()
 		h.DeleteResults(wDelFail, httptest.NewRequest(http.MethodDelete, "/v1/results?id="+strings.ToUpper(id), nil))
-		require.Equal(t, http.StatusOK, wDelFail.Code)
+		require.Equal(t, http.StatusInternalServerError, wDelFail.Code)
+		resp := decodeResultsResponse(t, wDelFail)
+		assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
+		assert.Equal(t, "failed to delete scan results", resp.Response)
 		require.FileExists(t, reportPath)
 		assert.True(t, h.state.blocksResults(id), "failed DELETE must not retire suppression")
 
@@ -300,7 +303,11 @@ func TestConcurrentGetResultsDuringSuppressedCleanup(t *testing.T) {
 				w := httptest.NewRecorder()
 				if tc.trigger == "delete" {
 					h.DeleteResults(w, httptest.NewRequest(http.MethodDelete, "/v1/results?id="+id, nil))
-					assert.Equal(t, http.StatusOK, w.Code)
+					want := http.StatusOK
+					if tc.failCleanup {
+						want = http.StatusInternalServerError
+					}
+					assert.Equal(t, want, w.Code)
 				} else {
 					h.GetResults(w, httptest.NewRequest(http.MethodGet, "/v1/results?id="+id, nil))
 					assert.Equal(t, http.StatusNoContent, w.Code)

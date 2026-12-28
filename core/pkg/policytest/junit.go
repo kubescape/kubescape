@@ -5,6 +5,8 @@ import (
 	"encoding/xml"
 	"fmt"
 	"time"
+
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/xmlsafe"
 )
 
 // junitReportName is the name of the <testsuites> root element. CI systems
@@ -67,22 +69,23 @@ func JUnitReport(results []CaseResult) ([]byte, error) {
 		if !ok {
 			i = len(report.Suites)
 			suiteIndex[result.RuleName] = i
-			report.Suites = append(report.Suites, junitTestSuite{Name: result.RuleName})
+			report.Suites = append(report.Suites, junitTestSuite{Name: xmlsafe.Sanitize(result.RuleName)})
 			suiteDurations = append(suiteDurations, 0)
 		}
 		suite := &report.Suites[i]
 
 		testCase := junitTestCase{
-			Name:      result.CaseName,
-			ClassName: result.RuleName,
+			Name:      xmlsafe.Sanitize(result.CaseName),
+			ClassName: xmlsafe.Sanitize(result.RuleName),
 			Time:      junitSeconds(result.Duration),
 		}
 		switch {
 		case result.Err != nil:
+			errMsg := xmlsafe.Sanitize(result.Err.Error())
 			testCase.Error = &junitProblem{
-				Message: result.Err.Error(),
+				Message: errMsg,
 				Type:    "error",
-				Text:    result.Err.Error(),
+				Text:    errMsg,
 			}
 			suite.Errors++
 			report.Errors++
@@ -90,7 +93,7 @@ func JUnitReport(results []CaseResult) ([]byte, error) {
 			testCase.Failure = &junitProblem{
 				Message: "rule output does not match " + expectedFileName,
 				Type:    "mismatch",
-				Text:    result.Diff,
+				Text:    xmlsafe.Sanitize(result.Diff),
 			}
 			suite.Failures++
 			report.Failures++

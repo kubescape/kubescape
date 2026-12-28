@@ -85,6 +85,14 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 					os.Stdout = os.Stderr
 				}
 			}
+			// list writes its result to stdout, where the structured logger writes too.
+			// The logger is chosen by the real stdout first, and then made with stderr.
+			if cmd.Name() == "list" && cmd.Parent() == cmd.Root() {
+				resolveLoggerName()
+				originalStdout := os.Stdout
+				defer func() { os.Stdout = originalStdout }()
+				os.Stdout = os.Stderr
+			}
 			lsp.ClaimStdout(cmd)
 			k8sinterface.SetClusterContextName(rootInfo.KubeContext)
 			initLogger()

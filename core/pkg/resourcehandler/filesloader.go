@@ -1,7 +1,10 @@
 package resourcehandler
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -9,10 +12,12 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
 	giturl "github.com/kubescape/go-git-url"
+	azure "github.com/kubescape/go-git-url/azureparser/v1"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -51,11 +56,21 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 
 	// load resources from all input paths
 	mappedResources := map[string][]workloadinterface.IMetadata{}
+	sessionObj.CloneRoots = make(map[string]string)
+	sessionObj.CloneIdentities = make(map[string]string)
+	sessionObj.ManifestDigests = make(cautils.ManifestDigests)
+	sessionObj.LegacyAzureResourceIDs = nil
+	sessionObj.AzureManifestIDsAnonymized = false
+	// A non-nil empty map records that this file scan found no Azure
+	// manifests. Older reports without the field carry no such evidence.
+	sessionObj.AzureManifestIDs = make(map[string]string)
+	sessionObj.AzureRefManifestIDs = make(map[string]string)
 	var inputs []loadedInput
 	var inputErrors []error
 	helmRendered := false
 	for path := range scanInfo.InputPatterns {
 		var input loadedInput
+		digests := make(cautils.ManifestDigests)
 		var skipped []cautils.SkippedManifest
 		var ignoreFile string
 		var inputRenderedHelm bool
@@ -80,8 +95,14 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				}
 			} else {
 				input.terraformLocations = map[string]cautils.SourceLocation{}
-				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, scanInfo.WorkspaceDir)
-				input.remote = remoteName(scanInfo.InputPatterns[path], cloneDepth)
+				input.root, input.sources, input.workloads, skipped, err = getResourcesFromInput(ctx, scanInfo.InputPatterns[path], helmValueOpts, pathFilter, cloneDepth, input.terraformLocations, &inputRenderedHelm, digests, scanInfo.WorkspaceDir)
+				input.cloneRoot = cautils.GetClonedPath(scanInfo.InputPatterns[path], cloneDepth)
+				if input.cloneRoot != "" {
+					if gitURL, parseErr := giturl.NewGitAPI(scanInfo.InputPatterns[path]); parseErr == nil {
+						input.remote = gitRemoteName(gitURL)
+						sessionObj.CloneIdentities[input.cloneRoot] = logicalRemoteName(gitURL)
+					}
+				}
 			}
 		}
 		sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, skipped...)
@@ -109,6 +130,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		if len(input.workloads) == 0 {
 			continue
 		}
+		sessionObj.ManifestDigests.Merge(digests)
 		inputs = append(inputs, input)
 	}
 
@@ -117,8 +139,25 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	}
 
 	anchorInputs(ctx, inputs)
+	separateTerraformRenders(inputs)
 	for _, input := range inputs {
 		maps.Copy(sessionObj.ResourceSource, input.sources)
+		// Anchor first so two checkouts containing the same path stay distinct.
+		if input.cloneRoot != "" {
+			for id, source := range input.sources {
+				if isPlainManifest(source) {
+					sessionObj.CloneRoots[id] = input.cloneRoot
+				}
+			}
+		}
+		maps.Copy(sessionObj.AzureManifestIDs, input.azureManifestIDs)
+		maps.Copy(sessionObj.AzureRefManifestIDs, input.azureRefManifestIDs)
+		if len(input.legacyAzureIDs) != 0 {
+			if sessionObj.LegacyAzureResourceIDs == nil {
+				sessionObj.LegacyAzureResourceIDs = make(map[string]string)
+			}
+			maps.Copy(sessionObj.LegacyAzureResourceIDs, input.legacyAzureIDs)
+		}
 		if len(input.terraformLocations) > 0 {
 			if sessionObj.TerraformSourceLocations == nil {
 				sessionObj.TerraformSourceLocations = map[string]cautils.SourceLocation{}
@@ -275,13 +314,21 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	return k8sResources, allResources, externalResources, excludedRulesMap, nil
 }
 
+// terraformFileType is the FileType of the sources of resources converted from
+// .tf files.
+const terraformFileType = "Terraform"
+
 // loadedInput is one scan input's resources before they are merged with those
 // of the other inputs.
 type loadedInput struct {
-	root      string // local root its paths are reported against; "" when it has none
-	remote    string // stable name of a cloned remote repository; "" for a local input
-	sources   map[string]reporthandling.Source
-	workloads []workloadinterface.IMetadata
+	cloneRoot           string
+	root                string       // local root its paths are reported against; "" when it has none
+	remote              remoteAnchor // zero for a local input
+	legacyAzureIDs      map[string]string
+	azureManifestIDs    map[string]string
+	azureRefManifestIDs map[string]string
+	sources             map[string]reporthandling.Source
+	workloads           []workloadinterface.IMetadata
 	// terraformLocations is the Terraform resource block of each resource
 	// converted from a .tf file, by resource ID.
 	terraformLocations map[string]cautils.SourceLocation
@@ -306,29 +353,41 @@ type loadedInput struct {
 // merge.
 func anchorInputs(ctx context.Context, inputs []loadedInput) {
 	anchors := make(map[[2]string]struct{}, len(inputs))
+	legacyAnchors := make(map[[2]string]struct{}, len(inputs))
 	for _, input := range inputs {
-		if input.root != "" || input.remote != "" {
-			anchors[[2]string{input.root, input.remote}] = struct{}{}
+		if input.root != "" || input.remote.qualified != "" {
+			anchors[[2]string{input.root, input.remote.qualified}] = struct{}{}
+			legacyAnchors[[2]string{input.root, input.remote.legacy}] = struct{}{}
 		}
 	}
 	if len(anchors) < 2 {
+		for i := range inputs {
+			if inputs[i].remote.azure {
+				rekeyPlainManifests(&inputs[i], "", nil, unchangedSource)
+			}
+		}
 		return
 	}
 
+	// The old loader left paths untouched when all projects shared a
+	// single anchor. Start with exactly those IDs, including local rebasing.
+	single := len(legacyAnchors) < 2
 	shared := sharedRoot(ctx, inputs)
 	for i := range inputs {
 		input := &inputs[i]
 		switch {
-		case input.remote != "":
-			// The sources stay relative to their own repository.
-			rekeyPlainManifests(input, input.remote, func(source reporthandling.Source) reporthandling.Source { return source })
+		case input.remote.azure:
+			// Reserve all other inputs' final IDs before choosing Azure paths.
+			continue
+		case input.remote.qualified != "":
+			rekeyPlainManifests(input, input.remote.legacy, nil, unchangedSource)
 		case shared != "" && input.root != "" && input.root != shared:
 			prefix, err := filepath.Rel(shared, input.root)
 			if err != nil {
 				continue
 			}
 			root := input.root
-			rekeyPlainManifests(input, prefix, func(source reporthandling.Source) reporthandling.Source {
+			rekeyPlainManifests(input, prefix, nil, func(source reporthandling.Source) reporthandling.Source {
 				if source.Path == root && !filepath.IsAbs(source.RelativePath) {
 					source.Path = shared
 					source.RelativePath = filepath.Join(prefix, source.RelativePath)
@@ -337,11 +396,88 @@ func anchorInputs(ctx context.Context, inputs []loadedInput) {
 			})
 		}
 	}
+	prefixes := azureManifestPrefixes(inputs, single)
+	for i := range inputs {
+		input := &inputs[i]
+		if input.remote.azure {
+			rekeyPlainManifests(input, input.remote.legacyPrefix(single), prefixes, unchangedSource)
+		}
+	}
+}
+
+func unchangedSource(source reporthandling.Source) reporthandling.Source { return source }
+
+func (r remoteAnchor) legacyPrefix(single bool) string {
+	if single {
+		return ""
+	}
+	return r.legacy
+}
+
+type remoteManifest struct {
+	remote         remoteAnchor
+	path, identity string
+}
+
+// Reserve every existing ID before qualifying collisions. A local manifest
+// may already occupy even the project-qualified path.
+func azureManifestPrefixes(inputs []loadedInput, single bool) map[remoteManifest]string {
+	if !slices.ContainsFunc(inputs, func(input loadedInput) bool { return input.remote.azure }) {
+		return nil
+	}
+	reserved := map[string]int{}
+	manifests := map[remoteManifest]*localworkload.LocalWorkload{}
+	var collisions []remoteManifest
+	for _, input := range inputs {
+		for _, w := range input.workloads {
+			lw, ok := w.(*localworkload.LocalWorkload)
+			if !input.remote.azure || !ok || !isPlainManifest(input.sources[w.GetID()]) {
+				reserved[w.GetID()]++
+				continue
+			}
+			m := remoteManifest{input.remote, lw.GetPath(), lw.BaseObject.GetID()}
+			if _, seen := manifests[m]; seen {
+				continue
+			}
+			manifests[m] = lw
+			if prefix := input.remote.legacyPrefix(single); prefix != "" {
+				lw.SetPath(filepath.Join(prefix, m.path))
+			}
+			reserved[lw.GetID()]++
+		}
+	}
+	for m, lw := range manifests {
+		if reserved[lw.GetID()] > 1 {
+			collisions = append(collisions, m)
+		}
+		lw.SetPath(m.path)
+	}
+	// Resolve competing candidates in a stable order, independent of input order.
+	slices.SortFunc(collisions, func(a, b remoteManifest) int {
+		return cmp.Or(cmp.Compare(a.remote.qualified, b.remote.qualified), cmp.Compare(a.path, b.path), cmp.Compare(a.identity, b.identity))
+	})
+	prefixes := make(map[remoteManifest]string, len(collisions))
+	for _, m := range collisions {
+		lw := manifests[m]
+		prefix := m.remote.qualified
+		for n := 1; ; n++ {
+			lw.SetPath(filepath.Join(prefix, m.path))
+			id := lw.GetID()
+			if reserved[id] == 0 {
+				reserved[id]++
+				prefixes[m] = prefix
+				break
+			}
+			prefix = filepath.Join(fmt.Sprintf("~azure-%d", n), m.remote.qualified)
+		}
+		lw.SetPath(m.path)
+	}
+	return prefixes
 }
 
 // rekeyPlainManifests records the plain manifests of input below prefix, which
 // changes their IDs, and passes every source through rebase.
-func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reporthandling.Source) reporthandling.Source) {
+func rekeyPlainManifests(input *loadedInput, prefix string, prefixes map[remoteManifest]string, rebase func(reporthandling.Source) reporthandling.Source) {
 	// Re-keyed entries go into a new map, so a new ID can never overwrite an old
 	// one that is still to be visited.
 	rebased := make(map[string]reporthandling.Source, len(input.sources))
@@ -359,46 +495,255 @@ func rekeyPlainManifests(input *loadedInput, prefix string, rebase func(reportha
 		if !ok || !isPlainManifest(source) {
 			continue
 		}
-		lw.SetPath(filepath.Join(prefix, lw.GetPath()))
-		rebased[lw.GetID()] = rebase(source)
+		originalPath := lw.GetPath()
+		if prefix != "" {
+			lw.SetPath(filepath.Join(prefix, originalPath))
+		}
+		if final, ok := prefixes[remoteManifest{input.remote, originalPath, lw.BaseObject.GetID()}]; ok && final != prefix {
+			legacyID := lw.GetID()
+			lw.SetPath(filepath.Join(final, originalPath))
+			if input.legacyAzureIDs == nil {
+				input.legacyAzureIDs = make(map[string]string)
+			}
+			input.legacyAzureIDs[lw.GetID()] = legacyID
+		}
+		id := lw.GetID()
+		if input.remote.azure {
+			// Keep project identity even when this scan needs no qualification.
+			// Use the normal workload ID format without the document index.
+			file := source.RelativePath
+			if file == "" {
+				file = originalPath
+			}
+			final := lw.GetPath()
+			// The selected ref can change between baseline and head. Keep
+			// it in the scan path, but compare the file within its repository.
+			lw.SetPath(filepath.ToSlash(filepath.Join(input.remote.repository, file)))
+			if input.azureManifestIDs == nil {
+				input.azureManifestIDs = make(map[string]string)
+			}
+			input.azureManifestIDs[id] = lw.GetID()
+			lw.SetPath(filepath.ToSlash(filepath.Join(input.remote.qualified, file)))
+			if input.azureRefManifestIDs == nil {
+				input.azureRefManifestIDs = make(map[string]string)
+			}
+			input.azureRefManifestIDs[id] = lw.GetID()
+			lw.SetPath(final)
+		}
+		rebased[id] = rebase(source)
 	}
 	input.sources = rebased
 }
 
-// remoteName names a cloned remote repository by host, owner, repository and
-// branch or tag. It returns "" for a local input.
-func remoteName(input string, depthOpt ...int) string {
-	if cautils.GetClonedPath(input, depthOpt...) == "" {
-		return ""
-	}
-	gitURL, err := giturl.NewGitAPI(input)
-	if err != nil {
-		return ""
-	}
-	return gitRemoteName(gitURL)
-}
-
-// gitRemoteName names the repository and the branch or tag that gitURL
-// selects. Inputs with different names keep different resource IDs, so a tag
-// must not get the name of another tag or of a branch:
-//   - No ref name holds a "~", so "@tag~v1" is never a branch, not even one
-//     named refs/tags/v1.
-//   - Azure DevOps repository names are unique within a project only, so the
-//     project is part of the name.
+// separateTerraformRenders keeps the resources apart that several inputs render
+// from the same Terraform file with different values.
 //
-// Names without a tag leave the project out, which keeps their IDs the same
-// from one release to the next.
-func gitRemoteName(gitURL giturl.IGitAPI) string {
-	owner, ref := gitURL.GetOwnerName(), ""
-	if branch := gitURL.GetBranchName(); branch != "" {
-		ref = "@" + branch
-	} else if tag := cautils.GitURLTag(gitURL); tag != "" {
-		ref = "@tag~" + tag
-		if inProject, ok := gitURL.(interface{ GetProjectName() string }); ok {
-			owner += "~" + inProject.GetProjectName()
+// The ID of such a resource is derived from its file and its number among the
+// resources rendered from that file. A scan of one directory goes on counting
+// when a module is called again, but every input starts at 0. A configuration
+// and the local module it calls, both named as inputs, gave the Pod with the
+// values of the call and the Pod with the module's defaults the same ID, and
+// the later input silently replaced the other.
+//
+// A resource whose ID an earlier input uses for something else gets the next
+// free number. One that an earlier input has from the same block, with the same
+// values on the same lines, gets the ID it has there, so it is still reported
+// once.
+func separateTerraformRenders(inputs []loadedInput) {
+	if len(inputs) < 2 {
+		return
+	}
+	taken := map[string]bool{}                       // IDs
+	earlierPaths := map[[sha256.Size]byte][]string{} // by digest
+	earlierLocations := map[string]cautils.SourceLocation{}
+	// By taken ID, a higher number of the same object below which none is free.
+	// The searches of many copies of a resource would otherwise try the same
+	// taken numbers over and over.
+	nextNumber := map[string]int{}
+	for i := range inputs {
+		input := &inputs[i]
+		reused := map[[sha256.Size]byte]int{} // how many of earlierPaths are taken
+		newPaths := map[[sha256.Size]byte][]string{}
+		sources := map[string]reporthandling.Source{}
+		locations := map[string]cautils.SourceLocation{}
+		renders := terraformRenders(input)
+		for _, render := range renders {
+			location, hasLocation := input.terraformLocations[render.id]
+			digest, err := render.digest(location)
+			if err != nil {
+				continue // unreachable, the objects were made from JSON
+			}
+			if n := reused[digest]; n < len(earlierPaths[digest]) {
+				render.setPath(earlierPaths[digest][n])
+				reused[digest]++
+			} else {
+				lw, number := render.workloads[0], render.number
+				var tried []string
+				for id := lw.GetID(); taken[id]; id = lw.GetID() {
+					tried = append(tried, id)
+					number = max(number+1, nextNumber[id])
+					lw.SetPath(fmt.Sprintf("%s:%d", render.file, number))
+				}
+				for _, id := range tried {
+					nextNumber[id] = number
+				}
+				render.setPath(lw.GetPath())
+				newPaths[digest] = append(newPaths[digest], render.workloads[0].GetPath())
+			}
+			id := render.workloads[0].GetID()
+			taken[id] = true
+			sources[id] = input.sources[render.id]
+			if hasLocation {
+				// The location of the last input is used. A value can be
+				// sensitive in one input only, such as in a module that is
+				// also scanned through a call.
+				locations[id] = location.WithSensitiveFieldsOf(earlierLocations[id])
+			}
+		}
+		for _, render := range renders {
+			delete(input.sources, render.id)
+			delete(input.terraformLocations, render.id)
+		}
+		maps.Copy(input.sources, sources)
+		maps.Copy(input.terraformLocations, locations)
+		maps.Copy(earlierLocations, locations)
+		for digest, paths := range newPaths {
+			earlierPaths[digest] = append(earlierPaths[digest], paths...)
 		}
 	}
-	return path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName()) + ref
+}
+
+// terraformRender is what an input has for one ID of a Terraform file. It is
+// more than one object if they share the ID, like two items of a List with the
+// same name.
+type terraformRender struct {
+	id        string // the ID the input was loaded with
+	file      string
+	number    int
+	workloads []*localworkload.LocalWorkload
+}
+
+// terraformRenders returns the resources of input that were rendered from
+// Terraform files, in the order they were loaded in.
+func terraformRenders(input *loadedInput) []*terraformRender {
+	var renders []*terraformRender
+	byID := map[string]*terraformRender{}
+	for _, w := range input.workloads {
+		lw, ok := w.(*localworkload.LocalWorkload)
+		if !ok {
+			continue
+		}
+		id := lw.GetID()
+		if input.sources[id].FileType != terraformFileType {
+			continue
+		}
+		file, number, ok := splitTerraformWorkloadPath(lw.GetPath())
+		if !ok {
+			continue
+		}
+		if byID[id] == nil {
+			byID[id] = &terraformRender{id: id, file: file, number: number}
+			renders = append(renders, byID[id])
+		}
+		byID[id].workloads = append(byID[id].workloads, lw)
+	}
+	return renders
+}
+
+// setPath gives every object of the render the same path, and so the same ID.
+func (r *terraformRender) setPath(path string) {
+	for _, lw := range r.workloads {
+		lw.SetPath(path)
+	}
+}
+
+// digest returns the digest of the file, the positions of the block and its
+// fields, and the objects without the path that their ID is derived from. Two
+// blocks of a file can render the same object, and so can one block that writes
+// a field on another line when its keys are computed. Each has to be reported.
+func (r *terraformRender) digest(location cautils.SourceLocation) ([sha256.Size]byte, error) {
+	// JSON sorts the keys of maps. It would also replace the bytes of a file
+	// name that are not UTF-8, so the name is quoted.
+	content := []any{strconv.Quote(r.file), location.Positions()}
+	for _, lw := range r.workloads {
+		object := maps.Clone(lw.GetObject())
+		delete(object, localworkload.PathKey)
+		content = append(content, object)
+	}
+	encoded, err := json.Marshal(content)
+	return sha256.Sum256(encoded), err
+}
+
+// splitTerraformWorkloadPath splits the path of a resource from a Terraform
+// file, "<file>:<number>".
+func splitTerraformWorkloadPath(workloadPath string) (string, int, bool) {
+	colon := strings.LastIndex(workloadPath, ":")
+	if colon < 0 {
+		return "", 0, false
+	}
+	number, err := strconv.Atoi(workloadPath[colon+1:])
+	return workloadPath[:colon], number, err == nil
+}
+
+// logicalRemoteName keeps the catalog's existing anchor format except where
+// it omits the project or the requested commit. Keep catalog IDs unchanged.
+func logicalRemoteName(gitURL giturl.IGitAPI) string {
+	sha := cautils.GitURLCommit(gitURL)
+	if sha == "" && (gitURL.GetProvider() != "azure" || cautils.GitURLTag(gitURL) != "") {
+		return gitRemoteName(gitURL).legacy
+	}
+	owner := gitURL.GetOwnerName()
+	if project, ok := gitURL.(interface{ GetProjectName() string }); ok && gitURL.GetProvider() == "azure" {
+		owner = path.Join(owner, project.GetProjectName(), "_git")
+	}
+	name := path.Join(gitURL.GetHostName(), owner, gitURL.GetRepoName())
+	if sha != "" {
+		return name + "@commit~" + strings.ToLower(sha)
+	}
+	if branch := gitURL.GetBranchName(); branch != "" {
+		return name + "@" + branch
+	}
+	return name
+}
+
+type remoteAnchor struct {
+	azure             bool
+	legacy, qualified string
+	repository        string
+}
+
+// Escape percent so a literal escape sequence stays distinct from its decoding.
+var azureAnchorComponent = strings.NewReplacer("%", "%25", "/", "%2F", "\\", "%5C", "@", "%40")
+var azureAnchorOwner = strings.NewReplacer("%", "%25", "/", "%2F", "\\", "%5C", "~", "%7E")
+
+func gitRemoteName(gitURL giturl.IGitAPI) remoteAnchor {
+	host, owner, repo := gitURL.GetHostName(), gitURL.GetOwnerName(), gitURL.GetRepoName()
+	refMarker, ref := "", ""
+	if branch := gitURL.GetBranchName(); branch != "" {
+		refMarker, ref = "@", branch
+	} else if tag := cautils.GitURLTag(gitURL); tag != "" {
+		refMarker, ref = "@tag~", tag
+	}
+	legacyOwner := owner
+	if azureURL, ok := gitURL.(*azure.AzureURL); ok {
+		project := azureURL.GetProjectName()
+		owner = azureAnchorOwner.Replace(owner)
+		if project != "" {
+			owner += "~" + azureAnchorOwner.Replace(project)
+		}
+		if refMarker == "@tag~" {
+			legacyOwner += "~" + project
+		}
+		repository := path.Join(host, owner, azureAnchorComponent.Replace(repo))
+		return remoteAnchor{
+			repository: repository,
+			azure:      true,
+			legacy:     path.Join(host, legacyOwner, repo) + refMarker + ref,
+			qualified:  repository + refMarker + azureAnchorComponent.Replace(ref),
+		}
+	}
+	name := path.Join(host, owner, repo) + refMarker + ref
+	return remoteAnchor{legacy: name, qualified: name}
 }
 
 // isPlainManifest reports whether source is a YAML or JSON file read as is,
@@ -599,7 +944,7 @@ func getWorkloadFromHelmChart(ctx context.Context, path, helmPath, workloadPath 
 		workloadPath = filepath.Join(clonedRepo, workloadPath)
 	}
 
-	helmSourceToWorkloads, helmSourceToChart, _, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, helmPath, helmValueOpts, nil, nil, workspaceOpt...)
+	helmSourceToWorkloads, helmSourceToChart, _, err := cautils.LoadResourcesFromHelmChartsInClone(ctx, helmPath, clonedRepo, helmValueOpts, nil, nil, workspaceOpt...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -751,7 +1096,7 @@ func excludeFilesUnderDirectories(sourceToWorkloads map[string][]workloadinterfa
 // source file it came from. When workspace containment is configured via workspaceOpt,
 // external references and symlinks outside the workspace are contained or skipped.
 func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, workspaceOpt ...string) (map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
-	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, nil, workspaceOpt...)
+	_, workloadIDToSource, workloads, skips, err := getResourcesFromInput(ctx, path, helmValueOpts, pathFilter, cautils.DefaultGitCloneDepth, nil, nil, nil, workspaceOpt...)
 	return workloadIDToSource, workloads, skips, err
 }
 
@@ -761,7 +1106,7 @@ func getResourcesFromPath(ctx context.Context, path string, helmValueOpts cautil
 // is not nil, it is filled with the Terraform resource block of each resource
 // converted from a .tf file, by resource ID. When helmRendered is not nil, it
 // is set to true if a Helm chart was rendered.
-func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
+func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
 		workspaceDir = workspaceOpt[0]
@@ -783,9 +1128,11 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	}
 
 	// The files of a cloned repository are untrusted. A manifest or Terraform
-	// file that is a symlink out of the clone is skipped.
+	// file that is a symlink out of the clone is skipped, also when it leads
+	// to a file in the workspace. A clone that is not in the workspace is held
+	// to the workspace, which leaves out all its files.
 	filesDir := workspaceDir
-	if filesDir == "" {
+	if clonedRepo != "" && (workspaceDir == "" || pathcontainment.IsPathContained(workspaceDir, clonedRepo)) {
 		filesDir = clonedRepo
 	}
 
@@ -805,7 +1152,7 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// A broad directory input may contain Kustomize configurations below its root.
 	// Render them first so the generic Helm and plain-manifest passes can respect
 	// only the configurations whose builds actually succeeded.
-	kustomizeResult, err := cautils.LoadResourcesFromKustomizeDirectoriesFiltered(ctx, path, pathFilter, workspaceDir)
+	kustomizeResult, err := cautils.LoadResourcesFromKustomizeDirectoriesFiltered(ctx, path, pathFilter, filesDir)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
@@ -814,19 +1161,23 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// Charts owned by a successful Kustomize build must not also be rendered as
 	// standalone Helm releases. Unreferenced charts remain in generic discovery.
 	var ownedHelmCharts []string
-	if workspaceDir != "" {
+	if filesDir != "" {
 		for _, d := range kustomizeResult.OwnedHelmChartDirectories {
-			if pathcontainment.IsPathContained(workspaceDir, d) {
+			if pathcontainment.IsPathContained(filesDir, d) {
 				ownedHelmCharts = append(ownedHelmCharts, d)
 			}
 		}
 	} else {
 		ownedHelmCharts = kustomizeResult.OwnedHelmChartDirectories
 	}
-	helmSourceToWorkloads, helmSourceToChart, renderedCharts, err := cautils.LoadResourcesFromHelmChartsFiltered(ctx, path, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
+	// A chart of a cloned repository must stay in the clone, like its other
+	// files. The values files are the user's, so the clone is not passed as
+	// the workspace, which would hold them to it too.
+	helmSourceToWorkloads, helmSourceToChart, renderedCharts, helmSkips, err := cautils.LoadResourcesFromHelmChartsInCloneWithSkips(ctx, path, clonedRepo, helmValueOpts, ownedHelmCharts, pathFilter, workspaceDir)
 	if err != nil {
 		return "", nil, nil, nil, err
 	}
+	allSkips = append(allSkips, helmSkips...)
 	// A rendered chart counts even when its values leave it no resources.
 	if helmRendered != nil && len(renderedCharts) > 0 {
 		*helmRendered = true
@@ -837,7 +1188,13 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	// generic Helm renderer left them alone. CRDs are filtered separately according
 	// to includeCRDs, so an omitted CRD remains available to the raw-file pass.
 	coveredChartDirectories := append(append([]string{}, renderedCharts...), ownedHelmCharts...)
-	sourceToWorkloads, fileSkips, filesErr := cautils.LoadResourcesFromFilesFiltered(ctx, path, repoRoot, coveredChartDirectories, pathFilter, filesDir)
+	// Use the same spelling as CloneRoots for digest keys and relative paths.
+	// Git can resolve a symlink or expand a Windows short name in the temp path.
+	manifestRoot := repoRoot
+	if clonedRepo != "" {
+		manifestRoot = clonedRepo
+	}
+	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, manifestRoot, coveredChartDirectories, pathFilter, filesDir)
 	allSkips = append(allSkips, fileSkips...)
 	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
@@ -892,14 +1249,14 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 			workloadSource = reporthandling.Source{
 				Path:         "",
 				RelativePath: source,
-				FileType:     "Terraform",
+				FileType:     terraformFileType,
 				LastCommit:   lastCommit,
 			}
 		} else {
 			workloadSource = reporthandling.Source{
 				Path:         repoRoot,
 				RelativePath: source,
-				FileType:     "Terraform",
+				FileType:     terraformFileType,
 				LastCommit:   lastCommit,
 			}
 		}
@@ -924,11 +1281,16 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 		// reliably remove the corresponding raw input. Exclude only paths covered by
 		// successful builds; broken nested configurations retain their raw fallback.
 		if kustomizeResult.OwnsPlainFile(source) {
+			rel, err := cautils.RelativeToRoot(manifestRoot, source)
+			if err != nil {
+				rel = source
+			}
+			digests.Forget(filepath.Join(manifestRoot, rel))
 			continue
 		}
 		workloads = append(workloads, ws...)
 
-		relSource, err := cautils.RelativeToRoot(repoRoot, source)
+		relSource, err := cautils.RelativeToRoot(manifestRoot, source)
 
 		if err == nil {
 			source = relSource

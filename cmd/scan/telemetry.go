@@ -3,6 +3,7 @@ package scan
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
@@ -11,6 +12,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/meta"
 	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
+	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 	"github.com/spf13/cobra"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -96,8 +98,9 @@ func wrapWithTelemetry(run func(*cobra.Command, []string) error, ks meta.IKubesc
 			elapsed := time.Since(start)
 
 			if runErr != nil {
-				span.RecordError(runErr)
-				span.SetStatus(codes.Error, runErr.Error())
+				traceErr := telemetry.TraceError(runErr)
+				span.RecordError(traceErr)
+				span.SetStatus(codes.Error, traceErr.Error())
 			}
 			span.SetAttributes(attribute.String(scanTargetAttribute, string(scanInfo.ScanType)))
 			span.End()
@@ -113,6 +116,26 @@ func wrapWithTelemetry(run func(*cobra.Command, []string) error, ks meta.IKubesc
 
 		return run(cmd, args)
 	}
+}
+
+// registryListingError marks a failed or incomplete listing of a registry. Its
+// text can name the owner and packages, including ones that are never scanned.
+type registryListingError struct {
+	err error
+}
+
+func (e *registryListingError) Error() string { return e.err.Error() }
+
+func (e *registryListingError) Unwrap() error { return e.err }
+
+// TraceText describes the error without anything the registry returned. See
+// telemetry.TraceError.
+func (e *registryListingError) TraceText() string {
+	var incomplete *imagescan.GHCRIncompleteListingError
+	if errors.As(e.err, &incomplete) {
+		return fmt.Sprintf("registry image listing incomplete for %d package(s): %v", len(incomplete.Packages), incomplete.Unwrap())
+	}
+	return "registry image listing failed"
 }
 
 // flushTelemetry always runs, including on the failure paths, so the spans and

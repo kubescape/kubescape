@@ -36,7 +36,7 @@ In real-world environments, not all controls can always be evaluated. For exampl
 - A control may be irrelevant to the scanned workload type or deployment model.
 - An execution policy may explicitly configure specific controls to be skipped.
 
-**Scan coverage** quantifies how completely the requested controls were evaluated, surfaces the exact reasons for any unevaluated or skipped controls, and indicates whether scan findings represent a complete assessment.
+**Scan coverage** quantifies how completely the requested controls were evaluated, surfaces the exact reasons for any unevaluated or skipped controls, and accounts for recorded coverage gaps. Even a 100% coverage score does not guarantee that every input was discovered or successfully rendered. For example, unsupported typed Kubernetes Terraform resources can be omitted without a recorded skipped-manifest entry or coverage penalty. See [How Coverage is Calculated](#how-coverage-is-calculated).
 
 ---
 
@@ -70,7 +70,11 @@ Where penalties reflect data-quality degradations:
 - **Policy Input Degradations** ($P_{\text{policy}} = 5\%$ per degraded policy input): A configured policy input (exceptions, control inputs) failed to load from its source and fell back to defaults.
 - **Skipped Manifests** ($P_{\text{manifest}} = 5\%$ per skipped manifest): Manifest files that failed parsing or schema validation.
 
-Because penalties are applied for partial data collection and degraded policy inputs, evaluating every control in scope does not necessarily result in a 100% score if data collection was incomplete or degraded. A 100% Coverage Score requires that all applicable controls were evaluated with complete resource discovery, successful GVR pulls, intact policy inputs, and valid manifests.
+Because penalties are applied for recorded coverage gaps, evaluating every control in scope does not necessarily result in a 100% score.
+
+A 100% Coverage Score reflects the computed coverage of controls in scope and the absence of applied coverage penalties. It does not guarantee complete resource discovery or successful rendering of every input.
+
+For example, unsupported typed Kubernetes Terraform resources may be omitted without a recorded skipped-manifest entry or a corresponding coverage penalty.
 
 ---
 
@@ -329,11 +333,55 @@ PDF reports (`--format pdf --output report.pdf`) include a clean, publication-re
 Kubescape provides the following guarantees across all scanning modes and output formats:
 
 1. **Reason Preservation**: Whenever a control is skipped or not evaluated, the underlying diagnostic reason (missing GVR, configuration rule, exception, manual-review necessity) is never discarded. It is preserved and propagated to human-readable summaries and machine-readable outputs. For SARIF, individual skipped-control notifications in `toolExecutionNotifications` are emitted when the scan is degraded (`degraded == true`).
-2. **Transparent Compliance**: An incomplete or degraded scan will never present a false 100% coverage score.
+2. **Transparent Coverage**: The coverage score accounts for unevaluated controls and recorded coverage penalties. A 100% score does not guarantee that every input was discovered or successfully rendered.
 3. **Cross-Format Consistency**: Document-style reports (Markdown, HTML, PDF) consistently surface incomplete evaluations. PDF and terminal output also explicitly report unexamined resource kinds.
 4. **Structured CI/CD Gating vs. Tabular Exports**: Machine-readable formats with aggregate metadata structures (JSON, JUnit XML, SARIF) provide explicit `coverageScore` and `degraded` indicators to support automated CI/CD gating and threshold enforcement. Tabular exports (CSV) provide row-level visibility into skipped controls and remediation reasons, but intentionally omit aggregate score and degradation flags and should not be used for aggregate coverage gating.
 
 ---
+
+## Migrating CI pipelines for partial Terraform scans
+
+Since the change in #7300, Terraform resources whose manifests are
+not valid Kubernetes objects can be skipped while valid sibling
+resources continue to be scanned.
+
+CI pipelines that previously relied on these resource-loading errors
+to fail a build should explicitly configure a coverage threshold:
+
+    kubescape scan ./terraform --fail-coverage-below 100 --format json --output results.json
+
+The coverage gate is disabled by default (`0`). A threshold of `100`
+fails the scan when the computed coverage score is below 100%.
+
+Each recorded skipped-manifest entry reduces the coverage score by
+five percentage points. Multiple skipped resources within a module
+call may be grouped into one entry. Separate module calls can produce
+separate entries, even when they skip the same resource.
+
+Assuming full control evaluation and no other coverage penalties:
+
+| Skipped-manifest entries | Coverage score |
+|---|---:|
+| 0 | 100% |
+| 1 | 95% |
+| 2 | 90% |
+
+Coverage is an aggregate measure of scan completeness, not the
+percentage of Terraform resources successfully scanned. A lower
+threshold may therefore allow scans with skipped resources.
+
+This migration applies to both Terraform file and directory scans.
+The coverage gate evaluates recorded coverage limitations; it does
+not guarantee that every Terraform resource was discovered or
+successfully rendered.
+
+Inspect the skipped-manifest entries in the scan coverage report
+for diagnostic reasons. The coverage gate complements, rather than
+replaces, compliance and severity thresholds.
+
+See [score thresholds](cli-reference.md#score-thresholds) for
+additional CI failure conditions.
+
 
 ## Troubleshooting Incomplete Scans
 

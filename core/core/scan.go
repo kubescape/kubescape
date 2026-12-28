@@ -1435,14 +1435,16 @@ func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	return resultsHandling, outcomeStage, resultsFinalized, nil
 }
 
-// protectResults applies the scan's requested privacy transform to results
-// before they are exposed, including a partial result returned after an
-// evaluation error. A failed transform returns no handler so unprotected data
-// cannot be published as a partial outcome.
+// protectResults masks sensitive Terraform values in results and applies the
+// scan's requested privacy transform to them before they are exposed, including
+// a partial result returned after an evaluation error. A failed transform
+// returns no handler so unprotected data cannot be published as a partial
+// outcome.
 func protectResults(scanInfo *cautils.ScanInfo, resultsHandling *resultshandling.ResultsHandler) (*resultshandling.ResultsHandler, error) {
 	if scanInfo == nil || resultsHandling == nil {
 		return resultsHandling, nil
 	}
+	opaprocessor.RedactTerraformValues(resultsHandling.GetData())
 	if scanInfo.EncryptionEnabled {
 		masterKey, err := reportcrypto.GetMasterKeyFromEnv("encryption")
 		if err != nil {
@@ -1558,7 +1560,8 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 // imagePullSecrets win per registry host, in the order collectImageScanTargets
 // put them in, which is the order the scan tries them; the CLI registry
 // credentials are evaluated independently for the original and mapped mirror
-// hosts and added when no workload credential resolved for that host.
+// hosts and added last when no pull secret that a workload names itself resolved
+// for that host. A credential from a service account does not displace them.
 func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageToCreds map[string][]imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, registryMapping map[string]string) []ImageScanJob {
 	jobs := make([]ImageScanJob, 0, imagesToScan.Cardinality())
 	for target := range imagesToScan.Iter() {
@@ -1593,6 +1596,9 @@ func shouldAppendDefaultCreds(credsList []imagescan.RegistryCredentials, default
 	if defaultCreds.Token == "" && defaultCreds.Username == "" && defaultCreds.Password == "" {
 		return false
 	}
+	credsList = slices.DeleteFunc(slices.Clone(credsList), func(creds imagescan.RegistryCredentials) bool {
+		return creds.FromServiceAccount
+	})
 	if len(credsList) == 0 {
 		return true
 	}

@@ -49,8 +49,10 @@ var rbacGVRs = []string{
 //   - its object namespace was in the scan scope;
 //   - the scan listed the record's kind in full: at least one LIST of its
 //     resource had no rule field selector, and no LIST of it failed or was
-//     partial. A ServiceAccount, Role and binding record needs each RBAC
-//     resource in rbacGVRs that the scan listed to be listed in full.
+//     partial. A ServiceAccount, Role and binding record needs every
+//     rbac.authorization.k8s.io resource in rbacGVRs to be listed in full,
+//     and /v1/serviceaccounts to be listed in full when listed or marked
+//     incomplete.
 //
 // The caller opts in with KS_SWEEP_ORPHANED_POSTURE_RESULTS and runs the
 // sweep inside its serialized scan. Delete preconditions protect each object
@@ -191,20 +193,21 @@ func (c collectedKinds) covers(labels map[string]string) bool {
 		if _, incompleteDiscovery := c.groups["rbac.authorization.k8s.io"]; incompleteDiscovery {
 			return false
 		}
-		anyListed := false
 		for _, gvr := range rbacGVRs {
 			key := groupResource(gvr)
 			if _, ok := c.incomplete[key]; ok {
 				return false
 			}
-			if _, listed := c.listed[key]; listed {
-				if !c.listedInFull(key) {
-					return false
-				}
-				anyListed = true
+			_, listed := c.listed[key]
+			// All rbac.authorization.k8s.io kinds must be listed in full.
+			// /v1/serviceaccounts is checked when listed (preserving RBAC-only
+			// scans), and incomplete entries are rejected above.
+			required := strings.HasPrefix(key, "rbac.authorization.k8s.io/")
+			if (required || listed) && !c.listedInFull(key) {
+				return false
 			}
 		}
-		return anyListed
+		return true
 	}
 	gvr, err := k8sinterface.GetGroupVersionResource(labels[helpersv1.RelatedKindMetadataKey])
 	if err != nil {

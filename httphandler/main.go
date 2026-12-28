@@ -79,7 +79,7 @@ func run(ctx context.Context) error {
 
 	clusterName := getClusterName(cfg)
 
-	// to enable otel, set OTEL_COLLECTOR_SVC=otel-collector:4317
+	// OTEL_COLLECTOR_SVC expects an OTLP/HTTP receiver, for example 127.0.0.1:4318.
 	if otelHost, present := os.LookupEnv("OTEL_COLLECTOR_SVC"); present {
 		logger.InitOtel("kubescape",
 			version,

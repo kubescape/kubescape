@@ -3,9 +3,13 @@ package core
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/core/pkg/policyhandler"
 
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -180,6 +184,13 @@ func (s *stubPolicyGetter) GetFrameworks() ([]reporthandling.Framework, error) {
 	return s.frameworks, s.err
 }
 
+func (s *stubPolicyGetter) GetFramework(string) (*reporthandling.Framework, error) {
+	return &s.frameworks[0], s.err
+}
+
+// ShouldPersistPolicyArtifacts keeps the fixture out of the policy cache.
+func (s *stubPolicyGetter) ShouldPersistPolicyArtifacts() bool { return false }
+
 func TestControlsConfigEntriesJoinsBothLookups(t *testing.T) {
 	config := &stubConfigGetter{values: map[string][]string{"insecureCapabilities": {"SETUID"}}}
 	policies := &stubPolicyGetter{frameworks: frameworkWithControls(
@@ -215,4 +226,69 @@ func TestControlsConfigEntriesSurfacesAPolicyError(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "frameworks unavailable")
+}
+
+// TestControlsConfigEntriesShowsTheInputsAScanUses runs the same source through
+// the list command and through the policy loading of a scan. A scan treats an
+// empty configuration as unavailable and evaluates the controls with the bundled
+// defaults, so the list has to show those instead of unset inputs.
+func TestControlsConfigEntriesShowsTheInputsAScanUses(t *testing.T) {
+	const key = "insecureCapabilities"
+	defaults, err := getter.DefaultControlInputs()
+	require.NoError(t, err)
+	require.NotEmpty(t, defaults[key])
+
+	tests := []struct {
+		name    string
+		file    string
+		scanned map[string][]string
+	}{
+		{name: "empty map", file: `{}`, scanned: defaults},
+		{name: "null", file: `null`, scanned: defaults},
+		{name: "the input is set", file: `{"insecureCapabilities":["SETUID"]}`, scanned: map[string][]string{key: {"SETUID"}}},
+		{name: "the input is set to nothing", file: `{"insecureCapabilities":[]}`, scanned: map[string][]string{key: {}}},
+		{name: "only another input is set", file: `{"cpu_limit_max":["2"]}`, scanned: map[string][]string{"cpu_limit_max": {"2"}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "controls-inputs.json")
+			require.NoError(t, os.WriteFile(path, []byte(tt.file), 0o600))
+
+			framework := reporthandling.Framework{Controls: []reporthandling.Control{
+				controlWithInputs("C-0046", configInput("settings.postureControlInputs."+key, "Insecure capabilities", "")),
+			}}
+			framework.Name = "test"
+			policies := &stubPolicyGetter{frameworks: []reporthandling.Framework{framework}}
+
+			entries, err := controlsConfigEntries(t.Context(), getter.NewLoadPolicy([]string{path}), policies, "")
+			require.NoError(t, err)
+
+			listed := map[string][]string{}
+			for _, entry := range entries {
+				listed[entry.Name] = entry.Values
+			}
+			// Declared by the control, so listed even when the source does not set it.
+			assert.Contains(t, listed, key)
+
+			handler, release := policyhandler.NewPolicyHandlerWithRelease("")
+			defer release()
+			session, err := handler.CollectPolicies(t.Context(),
+				[]cautils.PolicyIdentifier{{Identifier: "test", Kind: "Framework"}},
+				&cautils.ScanInfo{},
+				&cautils.Getters{
+					PolicyGetter:         policies,
+					ExceptionsGetter:     emptyExceptionsGetter{},
+					ControlsInputsGetter: getter.NewLoadPolicy([]string{path}),
+				})
+			require.NoError(t, err)
+			require.Equal(t, tt.scanned, session.RegoInputData.PostureControlInputs)
+			for name, values := range listed {
+				assert.ElementsMatch(t, tt.scanned[name], values, "list and scan differ on %s", name)
+			}
+			for name := range tt.scanned {
+				assert.Contains(t, listed, name)
+			}
+		})
+	}
 }
