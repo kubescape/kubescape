@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -512,6 +513,31 @@ func chartTemplateHelpers(chartPath string, values map[string]any) (map[string]s
 	if err != nil {
 		return nil, err
 	}
+	definitions, err := helperDefinitions(templates)
+	if err != nil {
+		return nil, err
+	}
+	helpers := make(map[string]string, len(definitions))
+	for name, all := range definitions {
+		for i, definition := range all {
+			if i == 0 || !definition.empty {
+				helpers[name] = definition.body
+			}
+		}
+	}
+	return helpers, nil
+}
+
+// helperDefinition is one definition of a named template.
+type helperDefinition struct {
+	path  string // of the file, as in the engine
+	body  string
+	empty bool
+}
+
+// helperDefinitions returns every definition of each named template in
+// templates, in the order in which Helm's engine parses them.
+func helperDefinitions(templates map[string]string) (map[string][]helperDefinition, error) {
 	paths := make([]string, 0, len(templates))
 	for p := range templates {
 		paths = append(paths, p)
@@ -524,7 +550,7 @@ func chartTemplateHelpers(chartPath string, values map[string]any) (map[string]s
 		return paths[i] > paths[j]
 	})
 
-	helpers := make(map[string]string)
+	definitions := make(map[string][]helperDefinition)
 	for _, p := range paths {
 		// Parse the file as the engine does, so a body ends at the end of its
 		// define and not at the end of an if inside it. The functions a
@@ -539,13 +565,131 @@ func chartTemplateHelpers(chartPath string, values map[string]any) (map[string]s
 			if name == p {
 				continue
 			}
-			if _, exists := helpers[name]; exists && parse.IsEmptyTree(definition.Root) {
-				continue
-			}
-			helpers[name] = definition.Root.String()
+			definitions[name] = append(definitions[name], helperDefinition{
+				path: p, body: definition.Root.String(), empty: parse.IsEmptyTree(definition.Root),
+			})
 		}
 	}
-	return helpers, nil
+	return definitions, nil
+}
+
+// verifyHelperSelection refuses a template that calls a helper whose
+// definition depends on a dependency that the scan may have enabled or
+// disabled differently: several charts can define the same name, and Helm uses
+// the last one among the enabled charts (see chartTemplateHelpers).
+func (st *templateCheckState) verifyHelperSelection(label string, chart *cautils.HelmChart, values map[string]any) error {
+	templates, err := chart.AllTemplates(values)
+	if err != nil {
+		return err
+	}
+	sources := make(map[string]string, len(templates))
+	for p, template := range templates {
+		sources[p] = template.Source
+	}
+	definitions, err := helperDefinitions(sources)
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(st.visited))
+	for name := range st.visited {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		// The definitions Helm may use: the last one of a chart that is
+		// certainly enabled, and those after it of charts that may be.
+		candidates := make(map[string]bool)
+		unknown := make(map[string]bool)
+		for _, definition := range slices.Backward(definitions[name]) {
+			if definition.empty {
+				continue
+			}
+			enabled, undecided := st.enabled(templates[definition.path].Switches, values)
+			if !enabled {
+				continue
+			}
+			candidates[definition.body] = true
+			if len(undecided) == 0 {
+				break
+			}
+			for _, key := range undecided {
+				unknown[".Values."+key] = true
+			}
+		}
+		// Without a certain one, an empty definition is used, or none.
+		if len(unknown) > 0 && slices.ContainsFunc(definitions[name], func(d helperDefinition) bool { return d.empty }) {
+			candidates[""] = true
+		}
+		if len(candidates) > 1 {
+			return fmt.Errorf("template %q includes helper %q, which several charts define; which definition Helm uses depends on %s, whose scan-time value cannot be established from the Helm options supplied to fix; re-run fix with the scan's Helm values flags (--values, --set, --set-string, --set-file) so the override is verified against the same render", label, name, strings.Join(slices.Sorted(maps.Keys(unknown)), ", "))
+		}
+	}
+	return nil
+}
+
+// enabled reports whether values enable every dependency in switches. If that
+// depends on a value the scan may have set differently, enabled is true and
+// undecided holds the keys. The dependencies that contain the checked template
+// are enabled, because it is rendered.
+func (st *templateCheckState) enabled(switches []cautils.HelmDependencySwitch, values map[string]any) (enabled bool, undecided []string) {
+	// known returns the value of a boolean key and whether the options or the
+	// override set it.
+	known := func(key string) (value, isBool, set bool) {
+		v, set := valuesAt(values, key)
+		if _, overridden := st.overridden[key]; !set && overridden {
+			v, _ = valuesAt(st.effective, key)
+			set = true
+		}
+		value, isBool = v.(bool)
+		return value, isBool, set
+	}
+	for _, dependency := range switches {
+		if scope := st.suggestion.ValuesScope; scope == dependency.Scope || strings.HasPrefix(scope, dependency.Scope+"/") {
+			continue
+		}
+		state, keys := dependencySwitchState(dependency, known)
+		if !state {
+			return false, nil
+		}
+		undecided = append(undecided, keys...)
+	}
+	return true, undecided
+}
+
+// dependencySwitchState evaluates a condition and tags like Helm: the first
+// condition that is a boolean decides, else the tags do, of which one that is
+// true is enough. keys are the ones that may decide but are not set.
+func dependencySwitchState(dependency cautils.HelmDependencySwitch, known func(string) (value, isBool, set bool)) (enabled bool, keys []string) {
+	parent := path.Dir(path.Dir(dependency.Scope))
+	if parent == "." {
+		parent = ""
+	}
+	for _, condition := range strings.Split(strings.TrimSpace(dependency.Condition), ",") {
+		if condition == "" {
+			continue
+		}
+		key := readValuesPath(parent, condition)
+		value, isBool, set := known(key)
+		if !set {
+			return true, []string{key}
+		}
+		if isBool {
+			return value, nil
+		}
+	}
+	anyFalse := false
+	for _, tag := range dependency.Tags {
+		value, isBool, set := known("tags." + tag)
+		switch {
+		case !set:
+			keys = append(keys, "tags."+tag)
+		case isBool && value:
+			return true, nil
+		case isBool:
+			anyFalse = true
+		}
+	}
+	return len(keys) > 0 || !anyFalse, keys
 }
 
 // established reports whether the override or the fix options set path, the key
@@ -554,14 +698,15 @@ func (st *templateCheckState) established(path string) bool {
 	if _, overridden := st.overridden[path]; !overridden && !suppliedValuesHasPath(st.supplied, path) {
 		return false
 	}
-	// Helm does not copy a global over a dependency's own when only one of the
-	// two is a map, so the parent's key then decides nothing.
+	// Helm merges a global that is a map with the dependency's own, and does
+	// not copy it when only one of the two is a map. The parent's key then does
+	// not say what the dependency reads.
 	if scope := st.suggestion.ValuesScope; scope != "" && isGlobalValuesPath(path) {
 		parent, _ := valuesAt(st.effective, path)
 		read, ok := valuesAt(st.effective, scopeValuesPath(scope, path))
 		_, parentIsMap := parent.(map[string]any)
 		_, readIsMap := read.(map[string]any)
-		return ok && parentIsMap == readIsMap
+		return ok && !parentIsMap && !readIsMap
 	}
 	return true
 }
@@ -778,6 +923,9 @@ func verifyTemplateInputsEstablished(s HelmFixSuggestion, overridden map[string]
 			seenPaths:  make(map[string]bool),
 		}
 		if err := st.check(label, string(raw)); err != nil {
+			return err
+		}
+		if err := st.verifyHelperSelection(label, chart, values); err != nil {
 			return err
 		}
 	}
@@ -1160,11 +1308,17 @@ func warnUnverifiedHelmValues(correlated []pendingHelmValue, ambiguous map[*repo
 	}
 }
 
-var setFileStdinPattern = regexp.MustCompile(`=\s*-\s*(,|$)`)
-
 func readsStdin(o cautils.HelmValueOptions) bool {
-	return slices.ContainsFunc(o.ValueFiles, func(f string) bool { return strings.TrimSpace(f) == "-" }) ||
-		slices.ContainsFunc(o.FileValues, setFileStdinPattern.MatchString)
+	isStdin := func(source string) bool { return strings.TrimSpace(source) == "-" }
+	return slices.ContainsFunc(o.ValueFiles, isStdin) || slices.ContainsFunc(o.FileValues, func(value string) bool {
+		found := false
+		// Helm reports a value that does not parse when it reads it.
+		_ = cautils.ParseHelmFileValuePaths(value, func(source string) error {
+			found = found || isStdin(source)
+			return nil
+		})
+		return found
+	})
 }
 
 // verifyPendingTemplates checks each template that rendered a pending

@@ -273,15 +273,96 @@ func (hc *HelmChart) ParsedTemplates(values map[string]any) (map[string]string, 
 }
 
 func collectParsedTemplates(chart *helmchart.Chart, out map[string]string) {
-	library := chart.Metadata != nil && strings.EqualFold(chart.Metadata.Type, "library")
-	for _, template := range chart.Templates {
-		if template == nil || library && !strings.HasPrefix(posixpath.Base(template.Name), "_") {
-			continue
-		}
+	for _, template := range parsedTemplates(chart) {
 		out[posixpath.Join(chart.ChartFullPath(), template.Name)] = string(template.Data)
 	}
 	for _, dependency := range chart.Dependencies() {
 		collectParsedTemplates(dependency, out)
+	}
+}
+
+// parsedTemplates returns the chart's own templates that Helm parses.
+func parsedTemplates(chart *helmchart.Chart) []*helmchart.File {
+	library := chart.Metadata != nil && strings.EqualFold(chart.Metadata.Type, "library")
+	var templates []*helmchart.File
+	for _, template := range chart.Templates {
+		if template == nil || library && !strings.HasPrefix(posixpath.Base(template.Name), "_") {
+			continue
+		}
+		templates = append(templates, template)
+	}
+	return templates
+}
+
+// HelmTemplate is a template of a chart or of one of its dependencies.
+type HelmTemplate struct {
+	Source string
+	// Switches are the dependencies on the way to the template that values can
+	// enable or disable, from the chart down.
+	Switches []HelmDependencySwitch
+}
+
+// HelmDependencySwitch says which values enable or disable a dependency.
+type HelmDependencySwitch struct {
+	// Scope is the dependency's path in the chart, such as "charts/api".
+	Scope string
+	// Condition is a comma-separated list of keys in the values of the chart
+	// that declares the dependency.
+	Condition string
+	// Tags are keys under "tags" in the values of the root chart.
+	Tags []string
+}
+
+// AllTemplates is like ParsedTemplates, but keeps the templates of the
+// dependencies that values disable.
+func (hc *HelmChart) AllTemplates(values map[string]any) (map[string]HelmTemplate, error) {
+	chart := copyChartTree(hc.chart)
+	declared := make(map[*helmchart.Dependency]helmchart.Dependency)
+	removeSwitches(chart, declared)
+	if err := helmchartutil.ProcessDependenciesWithMerge(chart, values); err != nil {
+		return nil, err
+	}
+	templates := make(map[string]HelmTemplate)
+	collectAllTemplates(chart, "", nil, declared, templates)
+	return templates, nil
+}
+
+// removeSwitches removes the conditions and tags of all dependencies of chart,
+// which enables them, and keeps the original entries in declared.
+func removeSwitches(chart *helmchart.Chart, declared map[*helmchart.Dependency]helmchart.Dependency) {
+	if chart.Metadata != nil {
+		for _, dependency := range chart.Metadata.Dependencies {
+			if dependency != nil {
+				declared[dependency] = *dependency
+				dependency.Condition, dependency.Tags = "", nil
+			}
+		}
+	}
+	for _, dependency := range chart.Dependencies() {
+		removeSwitches(dependency, declared)
+	}
+}
+
+func collectAllTemplates(chart *helmchart.Chart, scope string, switches []HelmDependencySwitch, declared map[*helmchart.Dependency]helmchart.Dependency, out map[string]HelmTemplate) {
+	for _, template := range parsedTemplates(chart) {
+		out[posixpath.Join(chart.ChartFullPath(), template.Name)] = HelmTemplate{Source: string(template.Data), Switches: switches}
+	}
+	for _, dependency := range chart.Dependencies() {
+		dependencyScope := posixpath.Join(scope, "charts", dependency.Name())
+		dependencySwitches := switches
+		if chart.Metadata != nil {
+			for _, entry := range chart.Metadata.Dependencies {
+				original := declared[entry]
+				// Helm has set the name of an aliased entry to its alias.
+				if entry == nil || entry.Name != dependency.Name() || strings.TrimSpace(original.Condition) == "" && len(original.Tags) == 0 {
+					continue
+				}
+				dependencySwitches = append(slices.Clone(dependencySwitches), HelmDependencySwitch{
+					Scope: dependencyScope, Condition: original.Condition, Tags: original.Tags,
+				})
+			}
+		}
+		collectAllTemplates(dependency, dependencyScope, dependencySwitches, declared, out)
 	}
 }
 

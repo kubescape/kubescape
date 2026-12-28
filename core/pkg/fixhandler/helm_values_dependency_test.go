@@ -362,8 +362,12 @@ func TestWriteHelmValuesFile_IgnoresHelpersOfADisabledDependency(t *testing.T) {
 		requireHelmFixRefused(t, []HelmFixSuggestion{workerWithHelperBranch(t, "shared.flag", files(constant, branching))}, "indirect lookup or helper call")
 	})
 	t.Run("only the disabled helper branches", func(t *testing.T) {
-		out := filepath.Join(t.TempDir(), "values.yaml")
-		require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{workerWithHelperBranch(t, "shared.flag", files(branching, constant))}, out, false))
+		worker := workerWithHelperBranch(t, "shared.flag", files(branching, constant))
+		// The scan may have enabled api.
+		requireHelmFixRefused(t, []HelmFixSuggestion{worker}, ".Values.api.enabled")
+
+		worker.HelmValueOptions.Values = []string{"api.enabled=false"}
+		require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker}, filepath.Join(t.TempDir(), "values.yaml"), false))
 	})
 }
 
@@ -523,8 +527,105 @@ func TestWriteHelmValuesFile_RefusesValuesFromStdin(t *testing.T) {
 	web := privilegedSuggestion(umbrellaChart(t), "", "templates/web.yaml", "web")
 	web.HelmValueOptions.ValueFiles = []string{"-"}
 	requireHelmFixRefused(t, []HelmFixSuggestion{web}, "standard input")
-	web.HelmValueOptions.ValueFiles, web.HelmValueOptions.FileValues = nil, []string{"a=x.txt,debug=-"}
-	requireHelmFixRefused(t, []HelmFixSuggestion{web}, "standard input")
+	for _, value := range []string{"a=x.txt,debug=-", "debug={x.txt,-}"} {
+		web.HelmValueOptions.ValueFiles, web.HelmValueOptions.FileValues = nil, []string{value}
+		requireHelmFixRefused(t, []HelmFixSuggestion{web}, "standard input")
+	}
+}
+
+// Only the file source counts, not a file name that ends in "=-".
+func TestWriteHelmValuesFile_SetFileNameThatEndsLikeStdin(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.WriteFile("values=-", []byte("text"), 0600))
+	web := privilegedSuggestion(umbrellaChart(t), "", "templates/web.yaml", "web")
+	web.HelmValueOptions.FileValues = []string{"debug=./values=-"}
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{web}, filepath.Join(t.TempDir(), "values.yaml"), false))
+}
+
+// Helm merges a global that is a map with the dependency's own, so the parent's
+// key does not say what the worker read during the scan.
+func TestWriteHelmValuesFile_RefusesABranchOnAGlobalMapInADependency(t *testing.T) {
+	chart := umbrellaChart(t)
+	writeChartFiles(t, chart, map[string]string{
+		"charts/worker/templates/worker.yaml": strings.Replace(privilegedDeployment("worker", ""), "{{ .Values.securityContext.privileged }}",
+			"{{ if or .Values.securityContext.privileged (not .Values.global.flags) }}{{ .Values.securityContext.privileged }}{{ else }}true{{ end }}", 1),
+	})
+	values := filepath.Join(t.TempDir(), "globals.yaml")
+	require.NoError(t, os.WriteFile(values, []byte("global:\n  flags: {}\n"), 0600))
+	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
+	worker.HelmValueOptions.ValueFiles = []string{values}
+	requireHelmFixRefused(t, []HelmFixSuggestion{worker}, ".Values.global.flags")
+}
+
+// Which definition of a helper Helm uses depends on the enabled dependencies.
+// With the wrong one, the file would be written although the scanned release
+// stays privileged.
+func TestWriteHelmValuesFile_HelperOfADependencyThatMayBeDisabled(t *testing.T) {
+	const (
+		flag   = `{{- define "shared.flag" -}}true{{- end -}}`
+		noFlag = `{{- define "shared.flag" -}}{{- end -}}`
+	)
+	chartWith := func(t *testing.T, dependency string, files map[string]string) HelmFixSuggestion {
+		chart := t.TempDir()
+		writeChartFiles(t, chart, map[string]string{
+			"Chart.yaml":  "apiVersion: v2\nname: shop\nversion: 0.1.0\ndependencies:\n  - name: api\n    version: 0.1.0\n" + dependency + "  - name: worker\n    version: 0.1.0\n",
+			"values.yaml": "securityContext:\n  privileged: true\n",
+			"templates/web.yaml": strings.Replace(privilegedDeployment("web", ""), "{{ .Values.securityContext.privileged }}",
+				`{{ if or .Values.securityContext.privileged (include "shared.flag" .) }}{{ .Values.securityContext.privileged }}{{ else }}true{{ end }}`, 1),
+			"charts/api/Chart.yaml":               "apiVersion: v2\nname: api\nversion: 0.1.0\n",
+			"charts/api/templates/_shared.tpl":    flag,
+			"charts/worker/Chart.yaml":            workerChartYAML,
+			"charts/worker/templates/_shared.tpl": noFlag,
+		})
+		writeChartFiles(t, chart, files)
+		return privilegedSuggestion(chart, "", "templates/web.yaml", "web")
+	}
+	written := func(t *testing.T, s HelmFixSuggestion) {
+		t.Helper()
+		require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{s}, filepath.Join(t.TempDir(), "values.yaml"), false))
+	}
+
+	t.Run("condition", func(t *testing.T) {
+		web := chartWith(t, "    condition: api.enabled\n", nil)
+		requireHelmFixRefused(t, []HelmFixSuggestion{web}, ".Values.api.enabled")
+		web.HelmValueOptions.Values = []string{"api.enabled=true"}
+		written(t, web)
+	})
+	t.Run("tag", func(t *testing.T) {
+		web := chartWith(t, "    tags: [backend, extra]\n", nil)
+		web.HelmValueOptions.Values = []string{"tags.extra=false"}
+		requireHelmFixRefused(t, []HelmFixSuggestion{web}, ".Values.tags.backend")
+		web.HelmValueOptions.Values = []string{"tags.backend=true"}
+		written(t, web)
+	})
+	t.Run("condition before tag", func(t *testing.T) {
+		web := chartWith(t, "    condition: api.enabled\n    tags: [backend]\n", nil)
+		web.HelmValueOptions.Values = []string{"tags.backend=true"}
+		requireHelmFixRefused(t, []HelmFixSuggestion{web}, ".Values.api.enabled")
+	})
+	t.Run("alias", func(t *testing.T) {
+		web := chartWith(t, "    alias: backend\n    condition: backend.enabled\n", nil)
+		requireHelmFixRefused(t, []HelmFixSuggestion{web}, ".Values.backend.enabled")
+	})
+	t.Run("dependency of a dependency", func(t *testing.T) {
+		web := chartWith(t, "", map[string]string{
+			"charts/api/Chart.yaml":                         "apiVersion: v2\nname: api\nversion: 0.1.0\ndependencies:\n  - name: common\n    version: 0.1.0\n    condition: common.enabled\n",
+			"charts/api/templates/_shared.tpl":              "",
+			"charts/api/charts/common/Chart.yaml":           "apiVersion: v2\nname: common\nversion: 0.1.0\n",
+			"charts/api/charts/common/templates/_flags.tpl": flag,
+		})
+		requireHelmFixRefused(t, []HelmFixSuggestion{web}, ".Values.api.common.enabled")
+	})
+	t.Run("the same definition everywhere", func(t *testing.T) {
+		written(t, chartWith(t, "    condition: api.enabled\n", map[string]string{"charts/worker/templates/_shared.tpl": flag}))
+	})
+	t.Run("the parent's definition wins", func(t *testing.T) {
+		written(t, chartWith(t, "    condition: api.enabled\n", map[string]string{"templates/_shared.tpl": `{{- define "shared.flag" -}}yes{{- end -}}`}))
+	})
+	t.Run("no other definition", func(t *testing.T) {
+		written(t, chartWith(t, "    condition: api.enabled\n", map[string]string{"charts/worker/templates/_shared.tpl": ""}))
+	})
 }
 
 // The worker's own key disables the worker, so it is dropped. That must not
