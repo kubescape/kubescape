@@ -1886,14 +1886,38 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		// The ) closing a group, and a redirection after it, stay as written,
 		// whatever the rest of the word becomes.
 		closing := ""
-		if state.groupDepth > 0 && !inSpans(bodies, span[0]) && groupEndPattern.MatchString(source[end:]) {
-			state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
-			source, closing = source[:end], source[end:]
+		hereString := ""
+		afterHereString := ""
+		if state.groupDepth > 0 && !inSpans(bodies, span[0]) {
+			if tail, rawHereString, ok := splitGroupHereString(source[end:]); ok {
+				content, groupClosing, rest := splitGroupHereStringClosers(rawHereString)
+				state.groupDepth -= min(strings.Count(tail, ")")+strings.Count(groupClosing, ")"), state.groupDepth)
+				source = source[:end]
+				closing = tail
+				hereString = content
+				afterHereString = groupClosing
+				if rest != "" {
+					redactedRest, restClosers := redactAfterGroupHereString(rest, state.depth+1)
+					afterHereString += redactedRest
+					state.groupDepth -= min(restClosers, state.groupDepth)
+				}
+			} else if groupEndPattern.MatchString(source[end:]) {
+				state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
+				source, closing = source[:end], source[end:]
+			}
+		}
+		redactedHereString := ""
+		if hereString != "" {
+			redactedHereString = redactHereStringAt(hereString, state.depth+1)
 		}
 		// A ) on its own, as in (docker login -p ), is no flag's value.
 		if source == "" {
 			state.newCommand()
-			jsonKey = jsonKeyState(closing, jsonKey)
+			jsonKey = jsonKeyState(closing+afterHereString, jsonKey)
+			replacement := closing + redactedHereString + afterHereString
+			if replacement != script[span[0]:span[1]] {
+				edits = append(edits, lftpEdit{span[0], span[1], replacement})
+			}
 			last = span[1]
 			continue
 		}
@@ -1961,9 +1985,9 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		if masked != word {
 			state.pendingRef = ""
 		}
-		// Leave the group terminator and any redirection outside the edit.
-		if source != redacted {
-			edits = append(edits, lftpEdit{span[0], span[1] - len(closing), redacted})
+		replacement := redacted + closing + redactedHereString + afterHereString
+		if replacement != written {
+			edits = append(edits, lftpEdit{span[0], span[1], replacement})
 		}
 		last = span[1]
 		// The group's command has ended, so nothing is pending after it.
@@ -1976,8 +2000,369 @@ func redactShellWords(script string, state argState) []lftpEdit {
 
 // groupEndPattern matches what may follow the last word of a group: its
 // closing ) and plain redirections, as in )>/dev/null or )2> of )2>&1. A
-// here-string is not one, as its text can be a secret.
+// here-string is split from its content instead, so the content is redacted.
 var groupEndPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?$`)
+
+// groupHereStringPattern matches a group's closing ), any plain redirections
+// before it, an optional file-descriptor prefix, and the <<< operator. The
+// here-string word that follows is then redacted independently.
+var groupHereStringPattern = regexp.MustCompile(`^\)+(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)*(?:[0-9]*>)?[0-9]*<<<`)
+
+// groupHereStringClosingPattern matches unquoted group-closing syntax that can
+// follow the here-string word: closing parentheses and plain redirections.
+var groupHereStringClosingPattern = regexp.MustCompile(`^\)+(?:(?:[0-9]*(?:>>|>|<)[A-Za-z0-9_./-]+)|\)+)*`)
+
+// splitGroupHereString splits the closing syntax of a group followed by a
+// here-string from the here-string content.
+func splitGroupHereString(raw string) (tail, content string, ok bool) {
+	tail = groupHereStringPattern.FindString(raw)
+	if tail == "" {
+		return "", "", false
+	}
+	return tail, raw[len(tail):], true
+}
+
+// splitGroupHereStringClosers separates a here-string word from unquoted,
+// unescaped group-closing syntax that follows it in the same shell word, as in
+// the outer ) of ((cat <<<'x')). The returned content is the here-string word;
+// groupClosing is the preserved closing syntax and rest is anything after it,
+// which the caller redacts separately instead of appending it unredacted.
+func splitGroupHereStringClosers(raw string) (content, groupClosing, rest string) {
+	var quote byte
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		case isSubstitutionStart(raw, i):
+			i, _ = scanSubstitution(raw, i)
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == ')':
+			content = raw[:i]
+			suffix := raw[i:]
+			groupClosing = groupHereStringClosingPattern.FindString(suffix)
+			rest = suffix[len(groupClosing):]
+			return content, groupClosing, rest
+		}
+	}
+	return raw, "", ""
+}
+
+// redactHereStringAt masks secrets in the value of a here-string. The shell
+// passes a quoted here-string word as one literal string, so decoding quoted
+// fragments first lets the scanner see space-separated flags and their values
+// as separate words without treating literal separators as shell syntax.
+func redactHereStringAt(word string, depth int) string {
+	if !redactionWithinLimits(word, depth) {
+		return redactedValue
+	}
+	parsed, ok := parseQuotedShellWord(word)
+	if !ok {
+		return redactShellAt(word, depth)
+	}
+	edits := redactQuotedHereStringTokens(parsed.decoded, depth+1)
+	if len(edits) == 0 {
+		return word
+	}
+	if parsed.segments == 1 {
+		return applyHereStringEdits(word, parsed, edits, parsed.firstQuote)
+	}
+	var b strings.Builder
+	last := 0
+	for _, edit := range edits {
+		b.WriteString(parsed.decoded[last:edit.start])
+		b.WriteString(edit.replacement)
+		last = edit.end
+	}
+	b.WriteString(parsed.decoded[last:])
+	redacted := b.String()
+	if parsed.firstQuote == '\'' {
+		return "'" + quoteSingleQuotedContent(redacted) + "'"
+	}
+	return quoteDoubleQuoted(redacted)
+}
+
+type quotedShellWord struct {
+	decoded    string
+	rawStart   []int
+	rawEnd     []int
+	segments   int
+	firstQuote byte
+}
+
+// parseQuotedShellWord decodes a shell word made only of quoted fragments,
+// keeping the raw byte span of each decoded byte. Escapes are decoded but
+// remain mapped to their raw bytes, so unchanged text keeps its original
+// escapes when edits are applied.
+func parseQuotedShellWord(word string) (quotedShellWord, bool) {
+	var parsed quotedShellWord
+	var b strings.Builder
+	var quote byte
+	outside := false
+	appendBytes := func(s string, start, end int) {
+		b.WriteString(s)
+		for i := 0; i < len(s); i++ {
+			parsed.rawStart = append(parsed.rawStart, start)
+			parsed.rawEnd = append(parsed.rawEnd, end)
+		}
+	}
+	for i := 0; i < len(word); {
+		c := word[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+				i++
+				continue
+			}
+			appendBytes(word[i:i+1], i, i+1)
+			i++
+		case isShellContinuation(word, i):
+			i += 2
+		case c == '\\' && i+1 < len(word):
+			if quote == 0 {
+				outside = true
+			}
+			appendBytes(word[i+1:i+2], i, i+2)
+			i += 2
+		case isSubstitutionStart(word, i):
+			end, _ := scanSubstitution(word, i)
+			if end < len(word) {
+				end++
+			} else {
+				end = len(word)
+			}
+			if quote == 0 {
+				outside = true
+			}
+			appendBytes(word[i:end], i, end)
+			i = end
+		case c == '"' || c == '\'':
+			if quote == c {
+				quote = 0
+				i++
+				continue
+			}
+			if quote == 0 {
+				quote = c
+				parsed.segments++
+				if parsed.segments == 1 {
+					parsed.firstQuote = c
+				}
+				i++
+				continue
+			}
+			appendBytes(word[i:i+1], i, i+1)
+			i++
+		default:
+			if quote == 0 {
+				outside = true
+			}
+			appendBytes(word[i:i+1], i, i+1)
+			i++
+		}
+	}
+	if quote != 0 || parsed.segments == 0 || outside {
+		return quotedShellWord{}, false
+	}
+	parsed.decoded = b.String()
+	return parsed, true
+}
+
+type hereStringTokenEdit struct {
+	start, end  int
+	replacement string
+}
+
+// hereStringWordTokens splits decoded here-string text on whitespace only.
+// Literal ;, & and | characters belong to the quote value, not to command
+// separators, so they stay inside the token being redacted.
+func hereStringWordTokens(s string) [][2]int {
+	var spans [][2]int
+	start := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case isSubstitutionStart(s, i):
+			if start < 0 {
+				start = i
+			}
+			i, _ = scanSubstitution(s, i)
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			if start >= 0 {
+				spans = append(spans, [2]int{start, i})
+				start = -1
+			}
+		default:
+			if start < 0 {
+				start = i
+			}
+		}
+	}
+	if start >= 0 {
+		spans = append(spans, [2]int{start, len(s)})
+	}
+	return spans
+}
+
+// redactQuotedHereStringTokens scans the decoded words of a quoted here-string
+// with the same client and flag tracking as a normal shell command line, but
+// without interpreting separators inside the quoted value as shell syntax.
+func redactQuotedHereStringTokens(decoded string, depth int) []hereStringTokenEdit {
+	spans := hereStringWordTokens(decoded)
+	if len(spans) == 0 {
+		return nil
+	}
+	state := argState{declared: depth > 0, depth: depth}
+	jsonKey := 0
+	var edits []hereStringTokenEdit
+	for _, span := range spans {
+		token := decoded[span[0]:span[1]]
+		original := shellUnquote(token)
+		raw := redactJSONSecrets(token)
+		word := shellUnquote(raw)
+		redacted := raw
+		var masked string
+		switch {
+		case isReferenceValue(state.pendingRef, word):
+			masked = redactURLPasswords(word)
+		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
+			masked = redactedValue
+		case state.pendingFile:
+			masked = redactArgAt(word, state.depth)
+		case state.pendingScript:
+			masked = state.redactScriptArg(word)
+		case state.pendingUser != "":
+			masked = state.redactUserValue(word)
+		case state.pendingCookie:
+			masked = state.redactCookie(word)
+		case state.pendingProxy:
+			masked = redactProxy(state.redactToolArg(word))
+		default:
+			if split, ok := state.redactEnvSplitArg(word); ok {
+				masked = split
+			} else {
+				masked = state.redactToolArg(word)
+			}
+		}
+		if masked != word {
+			redacted = masked
+			if masked != redactedValue && isQuoted(raw) {
+				redacted = raw[:1] + masked + raw[:1]
+			}
+		}
+		value := -1
+		switch {
+		case jsonKey == 2:
+			value = 0
+		case jsonKey == 1 && strings.HasPrefix(token, ":"):
+			value = 1
+		}
+		if value >= 0 && len(redacted) > value && strings.HasPrefix(redacted[value:], `"`) {
+			if end := jsonStringEnd(redacted, value); end > value+1 {
+				redacted = redacted[:value+1] + redactedValue + redacted[end:]
+			}
+		}
+		jsonKey = jsonKeyState(token, jsonKey)
+		if redacted != token {
+			edits = append(edits, hereStringTokenEdit{start: span[0], end: span[1], replacement: redacted})
+		}
+		state.next(original)
+		if masked != word {
+			state.pendingRef = ""
+		}
+	}
+	return edits
+}
+
+func applyHereStringEdits(word string, parsed quotedShellWord, edits []hereStringTokenEdit, quote byte) string {
+	var b strings.Builder
+	b.WriteByte(quote)
+	cursor := 1
+	for _, edit := range edits {
+		rawStart := parsed.rawStart[edit.start]
+		rawEnd := parsed.rawEnd[edit.end-1]
+		b.WriteString(word[cursor:rawStart])
+		if quote == '\'' {
+			b.WriteString(quoteSingleQuotedContent(edit.replacement))
+		} else {
+			b.WriteString(quoteDoubleQuotedContent(edit.replacement))
+		}
+		cursor = rawEnd
+	}
+	b.WriteString(word[cursor : len(word)-1])
+	b.WriteByte(quote)
+	return b.String()
+}
+
+func quoteSingleQuotedContent(content string) string {
+	return strings.ReplaceAll(content, "'", `'\''`)
+}
+
+// redactAfterGroupHereString redacts subsequent here-strings and redirections
+// that follow a grouped here-string word. It returns the preserved syntax and
+// redacted values together with how many unescaped group closers it consumed.
+func redactAfterGroupHereString(rest string, depth int) (string, int) {
+	var b strings.Builder
+	closers := 0
+	for rest != "" {
+		if op := groupHereStringOperatorPattern.FindString(rest); op != "" {
+			content, groupClosing, remainder := splitGroupHereStringClosers(rest[len(op):])
+			b.WriteString(op)
+			b.WriteString(redactHereStringAt(content, depth+1))
+			b.WriteString(groupClosing)
+			closers += strings.Count(groupClosing, ")")
+			rest = remainder
+			continue
+		}
+		if closing := groupHereStringClosingPattern.FindString(rest); closing != "" {
+			b.WriteString(closing)
+			closers += strings.Count(closing, ")")
+			rest = rest[len(closing):]
+			continue
+		}
+		b.WriteString(redactShellAt(rest, depth+1))
+		break
+	}
+	return b.String(), closers
+}
+
+var groupHereStringOperatorPattern = regexp.MustCompile(`^[0-9]*<<<`)
+
+// quoteDoubleQuoted wraps content in double quotes, escaping literal quotes and
+// backslashes while leaving substitutions intact.
+func quoteDoubleQuoted(content string) string {
+	return `"` + quoteDoubleQuotedContent(content) + `"`
+}
+
+func quoteDoubleQuotedContent(content string) string {
+	var b strings.Builder
+	for i := 0; i < len(content); i++ {
+		if isSubstitutionStart(content, i) {
+			end, _ := scanSubstitution(content, i)
+			if end < len(content) {
+				b.WriteString(content[i : end+1])
+				i = end
+				continue
+			}
+		}
+		c := content[i]
+		if c == '"' || c == '\\' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
 
 // heredocBodies returns the byte span of each heredoc body in script. A <<
 // that is quoted, escaped, commented out, in a substitution or in ((
@@ -2035,10 +2420,21 @@ func heredocBodies(script string) [][2]int {
 			}
 		case c == '\n':
 			// The bodies follow the line, in the order they were opened.
+			bodyStart := i + 1
 			for _, doc := range pending {
-				end := doc.bodyEnd(script, i+1)
-				bodies = append(bodies, [2]int{i + 1, end})
-				i = end - 1
+				end := doc.bodyEnd(script, bodyStart)
+				bodies = append(bodies, [2]int{bodyStart, end})
+				if end >= len(script) {
+					i = len(script) - 1
+					break
+				}
+				next := strings.IndexByte(script[end:], '\n')
+				if next < 0 {
+					i = len(script) - 1
+					break
+				}
+				i = end + next
+				bodyStart = i + 1
 			}
 			pending = nil
 			wordStart = true
