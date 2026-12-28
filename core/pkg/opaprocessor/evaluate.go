@@ -16,7 +16,7 @@ import (
 // validate a rule's behavior in isolation. The resources are treated as
 // manifests.
 func (opap *OPAProcessor) EvaluateRule(ctx context.Context, rule *reporthandling.PolicyRule, resourcesToScan []workloadinterface.IMetadata, controlID string) ([]reporthandling.RuleResponse, error) {
-	inputResources, err := aggregateRuleInput(rule, resourcesToScan, true)
+	inputResources, err := aggregateRuleInput(ctx, rule, resourcesToScan, true)
 	if err != nil {
 		return nil, fmt.Errorf("aggregator failed: %w", err)
 	}
@@ -26,7 +26,10 @@ func (opap *OPAProcessor) EvaluateRule(ctx context.Context, rule *reporthandling
 
 	// Like in a scan, the enumerator and the rule evaluate the same objects, and
 	// what the enumerator returns only limits what the rule can report.
-	evaluatedObjects, _ := evaluationInput(rule, workloadinterface.ListMetaToMap(inputResources), true)
+	evaluatedObjects, _, err := evaluationInput(ctx, rule, workloadinterface.ListMetaToMap(inputResources), true)
+	if err != nil {
+		return nil, fmt.Errorf("aggregator failed: %w", err)
+	}
 
 	enumeratedData, err := opap.enumerateData(ctx, rule, evaluatedObjects, controlID)
 	if err != nil {

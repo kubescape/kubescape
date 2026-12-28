@@ -1,6 +1,7 @@
 package opaprocessor
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -39,18 +40,21 @@ func (opap *OPAProcessor) scansManifests() bool {
 // aggregateRuleInput runs the rule's resource aggregator. If the resources come
 // from manifests and the aggregator joins roles, their aggregated ClusterRoles
 // have their rules filled in first.
-func aggregateRuleInput(rule *reporthandling.PolicyRule, resources []workloadinterface.IMetadata, manifests bool) ([]workloadinterface.IMetadata, error) {
+func aggregateRuleInput(ctx context.Context, rule *reporthandling.PolicyRule, resources []workloadinterface.IMetadata, manifests bool) ([]workloadinterface.IMetadata, error) {
 	if manifests && rule.RuleLanguage != reporthandling.CELLanguage && rule.Attributes["resourcesAggregator"] == subjectAggregator {
-		resources = withAggregatedClusterRoles(resources)
+		var err error
+		if resources, err = withAggregatedClusterRoles(ctx, resources); err != nil {
+			return nil, err
+		}
 	}
 	return reporthandling.RegoResourcesAggregator(rule, resources)
 }
 
 // collectsRules reports whether a rule would see a ClusterRole in resources with
 // the rules of other ones. Its verdict then depends on those too.
-func (opap *OPAProcessor) collectsRules(rule *reporthandling.PolicyRule, resources []workloadinterface.IMetadata) bool {
-	_, originals := evaluationInput(rule, workloadinterface.ListMetaToMap(resources), opap.scansManifests())
-	return len(originals) > 0
+func (opap *OPAProcessor) collectsRules(ctx context.Context, rule *reporthandling.PolicyRule, resources []workloadinterface.IMetadata) (bool, error) {
+	_, originals, err := evaluationInput(ctx, rule, workloadinterface.ListMetaToMap(resources), opap.scansManifests())
+	return len(originals) > 0, err
 }
 
 // evaluationInput returns the objects to evaluate a rule on. If they come from
@@ -59,20 +63,20 @@ func (opap *OPAProcessor) collectsRules(rule *reporthandling.PolicyRule, resourc
 // rules filled in. A CEL rule gets the objects as they are, like the API server
 // does when it admits them. originals holds the manifests of the ClusterRoles
 // that were filled in.
-func evaluationInput(rule *reporthandling.PolicyRule, objects []map[string]any, manifests bool) (input, originals []map[string]any) {
+func evaluationInput(ctx context.Context, rule *reporthandling.PolicyRule, objects []map[string]any, manifests bool) (input, originals []map[string]any, err error) {
 	if !manifests || rule.RuleLanguage == reporthandling.CELLanguage {
-		return objects, nil
+		return objects, nil, nil
 	}
-	resolved := aggregatedClusterRoles(objects)
-	if len(resolved) == 0 {
-		return objects, nil
+	resolved, err := aggregatedClusterRoles(ctx, objects)
+	if err != nil || len(resolved) == 0 {
+		return objects, nil, err
 	}
 	input = slices.Clone(objects)
 	for i, object := range resolved {
 		originals = append(originals, objects[i])
 		input[i] = object
 	}
-	return input, originals
+	return input, originals, nil
 }
 
 // withManifests puts the manifests back in place of the ClusterRoles that were
@@ -102,29 +106,30 @@ type aggregatedClusterRole struct {
 
 func (r aggregatedClusterRole) GetObject() map[string]any { return r.object }
 
-func withAggregatedClusterRoles(resources []workloadinterface.IMetadata) []workloadinterface.IMetadata {
+func withAggregatedClusterRoles(ctx context.Context, resources []workloadinterface.IMetadata) ([]workloadinterface.IMetadata, error) {
 	objects := make([]map[string]any, len(resources))
 	for i, resource := range resources {
 		if resource != nil {
 			objects[i] = resource.GetObject()
 		}
 	}
-	resolved := aggregatedClusterRoles(objects)
-	if len(resolved) == 0 {
-		return resources
+	resolved, err := aggregatedClusterRoles(ctx, objects)
+	if err != nil || len(resolved) == 0 {
+		return resources, err
 	}
 	out := slices.Clone(resources)
 	for i, object := range resolved {
 		out[i] = aggregatedClusterRole{IMetadata: resources[i], object: object}
 	}
-	return out
+	return out, nil
 }
 
 // aggregatedClusterRoles returns a copy of every ClusterRole in objects that
 // gains rules by aggregation, by its index in objects. It returns nothing when
 // objects has no binding: without one, a role grants nothing to anyone, and
-// each ClusterRole is judged by its own rules.
-func aggregatedClusterRoles(objects []map[string]any) map[int]map[string]any {
+// each ClusterRole is judged by its own rules. It stops when ctx is done, such
+// as at the control timeout.
+func aggregatedClusterRoles(ctx context.Context, objects []map[string]any) (map[int]map[string]any, error) {
 	var aggregated []int
 	hasBinding := false
 	for i, object := range objects {
@@ -138,14 +143,17 @@ func aggregatedClusterRoles(objects []map[string]any) map[int]map[string]any {
 		}
 	}
 	if !hasBinding || len(aggregated) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	graph := newClusterRoleGraph(objects)
 	resolved := make(map[int]map[string]any, len(aggregated))
 	for _, i := range aggregated {
 		own, _ := objects[i]["rules"].([]any)
-		rules := graph.effectiveRules(i)
+		rules := graph.effectiveRules(ctx, i)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(rules) == len(own) {
 			continue
 		}
@@ -153,10 +161,31 @@ func aggregatedClusterRoles(objects []map[string]any) map[int]map[string]any {
 		for key, value := range objects[i] {
 			object[key] = value
 		}
-		object["rules"] = rules
+		// The report masks sensitive values in place, by the role that declares
+		// them, so a finding must not share its rules with the scanned roles.
+		object["rules"] = copyJSON(rules)
 		resolved[i] = object
 	}
-	return resolved
+	return resolved, nil
+}
+
+// copyJSON returns a deep copy of a decoded JSON value.
+func copyJSON(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = copyJSON(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = copyJSON(item)
+		}
+		return out
+	}
+	return value
 }
 
 // rbacKind returns the kind of an object in the RBAC API group, or "".
@@ -250,13 +279,18 @@ func aggregationSelectors(aggregationRule any) []labels.Selector {
 // here and come first: the ClusterRoles that supply them, such as the built-in
 // ones, may not be among the scanned files, and a finding on them keeps its
 // path.
-func (graph clusterRoleGraph) effectiveRules(index int) []any {
+//
+// The result is incomplete if ctx is done.
+func (graph clusterRoleGraph) effectiveRules(ctx context.Context, index int) []any {
 	var rules []any
 	seen := map[string]struct{}{}
 	visited := map[*clusterRoleNode]struct{}{}
 
 	var visit func(node, root *clusterRoleNode)
 	visit = func(node, root *clusterRoleNode) {
+		if ctx.Err() != nil {
+			return
+		}
 		visited[node] = struct{}{}
 		for _, rule := range node.rules {
 			key, err := json.Marshal(rule)

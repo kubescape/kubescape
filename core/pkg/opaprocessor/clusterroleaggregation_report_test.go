@@ -203,11 +203,14 @@ deny contains msga if {
 }
 `,
 	} {
-		t.Run(name, func(t *testing.T) { testRedactCollectedRules(t, aggregated+contributor, enumerator) })
+		t.Run(name, func(t *testing.T) { testRedactCollectedRules(t, aggregated+contributor, enumerator, false) })
+		// --include-kinds drops the role that declares the rule before the
+		// values are masked.
+		t.Run(name+", role filtered out", func(t *testing.T) { testRedactCollectedRules(t, aggregated+contributor, enumerator, true) })
 	}
 }
 
-func testRedactCollectedRules(t *testing.T, mainTF, enumerator string) {
+func testRedactCollectedRules(t *testing.T, mainTF, enumerator string, filtered bool) {
 	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.tf"), []byte(mainTF), 0o600))
@@ -227,6 +230,16 @@ func testRedactCollectedRules(t *testing.T, mainTF, enumerator string) {
 	control.Rules[0].ResourceEnumerator = enumerator
 	opap := scanRBAC(t, control, objects, false)
 	opap.TerraformSourceLocations = sources
+	if filtered {
+		opap.KindFilterContext = map[string]struct{}{}
+		for _, res := range objects {
+			if res.GetName() == "platform-ops-secrets" {
+				opap.KindFilterContext[res.GetID()] = struct{}{}
+			}
+		}
+		require.Len(t, opap.KindFilterContext, 1)
+		opap.dropKindFilterContext()
+	}
 	failed := failedRBACResults(opap)
 	require.Len(t, failed, 1)
 	RedactTerraformValues(opap.OPASessionObj)

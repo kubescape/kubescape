@@ -2635,9 +2635,32 @@ func RedactTerraformValues(session *cautils.OPASessionObj) {
 	if session == nil || len(session.TerraformSourceLocations) == 0 {
 		return
 	}
-	collected := sensitiveClusterRoleRules(session)
+	redactRulesInFindings(session)
 	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
-		redactTerraformResource(res, session.TerraformSourceLocations, collected)
+		redactTerraformResource(res, session.TerraformSourceLocations)
+		return true
+	})
+}
+
+// redactRulesInFindings masks the sensitive values in the rules that findings
+// on aggregated ClusterRoles have copies of. The ClusterRoles that declare the
+// rules must still be in the catalog, with their values.
+func redactRulesInFindings(session *cautils.OPASessionObj) {
+	if session == nil || len(session.TerraformSourceLocations) == 0 {
+		return
+	}
+	collected := sensitiveClusterRoleRules(session)
+	if len(collected) == 0 {
+		return
+	}
+	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+		if res == nil || !objectsenvelopes.IsTypeRegoResponseVector(res.GetObject()) {
+			return true
+		}
+		_ = cautils.ForEachRelatedObject(res.GetObject(), func(_ string, related map[string]any) error {
+			redactCollectedRules(related, collected)
+			return nil
+		})
 		return true
 	})
 }
@@ -2674,7 +2697,7 @@ func sensitiveClusterRoleRules(session *cautils.OPASessionObj) map[string][][]an
 // redactCollectedRules masks the rules that an aggregated ClusterRole has from
 // the ones in collected.
 func redactCollectedRules(object map[string]any, collected map[string][][]any) {
-	if len(collected) == 0 || rbacKind(object) != "ClusterRole" || object["aggregationRule"] == nil {
+	if rbacKind(object) != "ClusterRole" || object["aggregationRule"] == nil {
 		return
 	}
 	rules, _ := object["rules"].([]any)
@@ -2689,15 +2712,14 @@ func redactCollectedRules(object map[string]any, collected map[string][][]any) {
 	}
 }
 
-func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation, collected map[string][][]any) {
+func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation) {
 	if res == nil {
 		return
 	}
 	object := res.GetObject()
 	if objectsenvelopes.IsTypeRegoResponseVector(object) {
 		_ = cautils.ForEachRelatedObject(object, func(_ string, related map[string]any) error {
-			redactCollectedRules(related, collected)
-			redactTerraformResource(objectsenvelopes.NewObject(related), locations, collected)
+			redactTerraformResource(objectsenvelopes.NewObject(related), locations)
 			return nil
 		})
 		return

@@ -1901,10 +1901,17 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	ruleRegoDependenciesData := opap.makeRegoDeps(rule.ControlConfigInputs, fixedControlInputs)
 
 	resourceToScan := scope.matchedObjects(rule)
-	if useCache && opap.collectsRules(rule, resourceToScan) {
-		// The cache knows an object by its own content only.
-		useCache = false
-		scope.cacheWrite.markUnsafe()
+	if useCache {
+		collects, err := opap.collectsRules(ctx, rule, resourceToScan)
+		if err != nil {
+			opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, resourceToScan, err)
+			return resources, attribution, fmt.Errorf("aggregator failed for namespace %q: %w", scope.name, err)
+		}
+		if collects {
+			// The cache knows an object by its own content only.
+			useCache = false
+			scope.cacheWrite.markUnsafe()
+		}
 	}
 
 	var cacheHitIDs map[string]struct{}
@@ -1953,6 +1960,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		}
 	}
 	inputResources, err := aggregateRuleInput(
+		ctx,
 		rule,
 		resourceToScan, // NOTE: this uses the initial snapshot of AllResources
 		opap.scansManifests(),
@@ -1980,7 +1988,11 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	}()
 
 	// The enumerator and the rule evaluate the same objects.
-	evaluatedObjects, resolvedRoles := evaluationInput(rule, inputRawResources, opap.scansManifests())
+	evaluatedObjects, resolvedRoles, err := evaluationInput(ctx, rule, inputRawResources, opap.scansManifests())
+	if err != nil {
+		opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, inputResources, err)
+		return resources, attribution, fmt.Errorf("aggregator failed for namespace %q: %w", scope.name, err)
+	}
 
 	// the failed resources are a subgroup of the enumeratedData, so we store the enumeratedData like it was the input data
 	enumeratedData, err := opap.enumerateData(ctx, rule, evaluatedObjects, controlID)

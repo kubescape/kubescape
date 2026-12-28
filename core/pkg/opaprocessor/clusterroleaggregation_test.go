@@ -1,9 +1,11 @@
 package opaprocessor
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -172,7 +174,7 @@ func TestAggregatedClusterRoles(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := map[int][]string{}
-			for i, object := range aggregatedClusterRoles(append(tt.roles, anyBinding())) {
+			for i, object := range resolveRoles(t, append(tt.roles, anyBinding())) {
 				got[i] = ruleResources(object)
 				assert.Equal(t, tt.roles[i]["metadata"], object["metadata"])
 			}
@@ -180,7 +182,7 @@ func TestAggregatedClusterRoles(t *testing.T) {
 				tt.want = map[int][]string{}
 			}
 			assert.Equal(t, tt.want, got)
-			assert.Empty(t, aggregatedClusterRoles(tt.roles), "without a binding nothing is resolved")
+			assert.Empty(t, resolveRoles(t, tt.roles), "without a binding nothing is resolved")
 		})
 	}
 }
@@ -191,7 +193,7 @@ func TestAggregatedClusterRoles_OnlyClusterRolesOfTheRBACGroup(t *testing.T) {
 	custom["apiVersion"] = "example.com/v1"
 	role := clusterRole(t, "b", `x: "1"`, "", "nodes")
 	role["kind"] = "Role"
-	assert.Empty(t, aggregatedClusterRoles([]map[string]any{aggregated, custom, role, nil, {"kind": 1}, anyBinding()}))
+	assert.Empty(t, resolveRoles(t, []map[string]any{aggregated, custom, role, nil, {"kind": 1}, anyBinding()}))
 }
 
 func TestAggregatedClusterRoles_DoNotShareRules(t *testing.T) {
@@ -200,12 +202,45 @@ func TestAggregatedClusterRoles_DoNotShareRules(t *testing.T) {
 		clusterRole(t, "a", `x: "1"`, "", "pods"),
 		anyBinding(),
 	}
-	resolved := aggregatedClusterRoles(roles)
+	resolved := resolveRoles(t, roles)
 	require.Contains(t, resolved, 0)
 	assert.Equal(t, []string{"services"}, ruleResources(roles[0]))
 	assert.Equal(t, []string{"pods"}, ruleResources(roles[1]))
 	resolved[0]["extra"] = true
 	assert.NotContains(t, roles[0], "extra")
+	for _, rule := range resolved[0]["rules"].([]any) {
+		rule.(map[string]any)["resources"].([]any)[0] = "changed"
+	}
+	assert.Equal(t, []string{"services"}, ruleResources(roles[0]))
+	assert.Equal(t, []string{"pods"}, ruleResources(roles[1]))
+}
+
+func resolveRoles(t testing.TB, objects []map[string]any) map[int]map[string]any {
+	t.Helper()
+	resolved, err := aggregatedClusterRoles(context.Background(), objects)
+	require.NoError(t, err)
+	return resolved
+}
+
+// A control that has timed out must not evaluate a role with part of its rules.
+func TestAggregatedClusterRoles_StopWhenTheControlTimesOut(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	roles := []map[string]any{
+		clusterRole(t, "ops", "", selectLabel(`x: "1"`)),
+		clusterRole(t, "a", `x: "1"`, "", "pods"),
+		anyBinding(),
+	}
+	resolved, err := aggregatedClusterRoles(ctx, roles)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, resolved)
+
+	_, _, err = evaluationInput(ctx, &reporthandling.PolicyRule{RuleLanguage: reporthandling.RegoLanguage}, roles, true)
+	require.ErrorIs(t, err, context.Canceled)
+	subjects := &reporthandling.PolicyRule{RuleLanguage: reporthandling.RegoLanguage}
+	subjects.Attributes = map[string]any{"resourcesAggregator": subjectAggregator}
+	_, err = aggregateRuleInput(ctx, subjects, objectsenvelopes.ListMapToMeta(roles), true)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // The API server evaluates an admission policy on the object it is given, and
@@ -216,10 +251,12 @@ func TestEvaluationInput_CELRuleGetsTheManifest(t *testing.T) {
 		clusterRole(t, "a", `x: "1"`, "", "pods"),
 		anyBinding(),
 	}
-	cel, originals := evaluationInput(&reporthandling.PolicyRule{RuleLanguage: reporthandling.CELLanguage}, objects, true)
+	cel, originals, err := evaluationInput(context.Background(), &reporthandling.PolicyRule{RuleLanguage: reporthandling.CELLanguage}, objects, true)
+	require.NoError(t, err)
 	assert.Empty(t, cel[0]["rules"])
 	assert.Empty(t, originals)
-	rego, originals := evaluationInput(&reporthandling.PolicyRule{RuleLanguage: reporthandling.RegoLanguage}, objects, true)
+	rego, originals, err := evaluationInput(context.Background(), &reporthandling.PolicyRule{RuleLanguage: reporthandling.RegoLanguage}, objects, true)
+	require.NoError(t, err)
 	assert.Equal(t, []string{"pods"}, ruleResources(rego[0]))
 	assert.Equal(t, objects[:1], originals)
 	assert.Empty(t, objects[0]["rules"])
@@ -243,7 +280,7 @@ func BenchmarkAggregatedClusterRoles(b *testing.B) {
 		objects = append(objects, clusterRole(b, name, "", selectLabel(`x: "1"`), all...))
 	}
 	for b.Loop() {
-		if len(aggregatedClusterRoles(objects)) != 0 {
+		if len(resolveRoles(b, objects)) != 0 {
 			b.Fatal("every rule is already there")
 		}
 	}
