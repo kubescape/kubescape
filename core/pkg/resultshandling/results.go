@@ -36,11 +36,12 @@ type ResultsHandler struct {
 	// attackScenarioReport is evaluated once from the complete scan session
 	// before anonymization mutates ScanData. HandleResults only distributes
 	// this immutable report to renderers.
-	attackScenarioReport *attackscenario.Report
-	vapPrepared          bool
-	webhookPrepared      bool
-	scanError            error
-	partial              bool
+	attackScenarioReport  *attackscenario.Report
+	vapPrepared           bool
+	webhookPrepared       bool
+	scanError             error
+	partial               bool
+	imageOutcomesRecorded bool
 }
 
 type attackScenarioReportReceiver interface {
@@ -373,7 +374,11 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		if !telemetry.Active() {
 			return
 		}
-		telemetry.RecordScan(ctx, buildScanOutcome(rh.ScanData, rh.ImageScanData, scanInfo, rh.partial || rh.scanError != nil))
+		imageScanData := rh.ImageScanData
+		if rh.imageOutcomesRecorded {
+			imageScanData = nil
+		}
+		telemetry.RecordScan(ctx, buildScanOutcome(rh.ScanData, imageScanData, scanInfo, rh.partial || rh.scanError != nil))
 	}()
 
 	rh.PrepareVAPReport()

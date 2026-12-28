@@ -13,6 +13,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
 	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
 	"github.com/kubescape/kubescape/v4/core/pkg/telemetry/telemetrytest"
+	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,8 +25,13 @@ func startScanTelemetryCollector(t *testing.T) (*telemetrytest.Collector, teleme
 	require.NoError(t, err)
 	t.Cleanup(collector.Close)
 
-	cfg, err := telemetry.ResolveConfig(collector.Endpoint(), "v3.1.0")
-	require.NoError(t, err)
+	cfg := telemetry.Config{
+		Endpoint:    collector.Endpoint(),
+		Protocol:    telemetry.ProtocolGRPC,
+		ServiceName: telemetry.DefaultServiceName,
+		Version:     "v3.1.0",
+		Insecure:    true,
+	}
 	shutdown, err := telemetry.Setup(context.Background(), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = shutdown(context.Background()) })
@@ -158,5 +164,60 @@ func TestClusterScanFailureBeforeResultsRecordsIncompleteCoverage(t *testing.T) 
 	require.NoError(t, shutdown(context.Background()))
 	assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_incomplete_total", map[string]string{
 		"kubescape.scan.target": "cluster",
+	}))
+}
+
+func TestScanContextWorkloadAuthorityFailureRecordsIncompleteCoverage(t *testing.T) {
+	collector, shutdown, ctx := startScanTelemetryCollector(t)
+
+	_, err := NewKubescape(context.Background()).ScanContext(ctx, &cautils.ScanInfo{
+		ScanType:      cautils.ScanTypeCluster,
+		ScanImages:    true,
+		RegistryToken: "token",
+	}, nil)
+	require.ErrorIs(t, err, imagescan.ErrRegistryAuthorityMissing)
+	assert.True(t, telemetry.ScanIncomplete(ctx))
+
+	require.NoError(t, shutdown(context.Background()))
+	assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_incomplete_total", map[string]string{
+		"kubescape.scan.target": "cluster",
+	}))
+}
+
+func TestCompletedScanProtectionFailureIsNotIncomplete(t *testing.T) {
+	collector, shutdown, ctx := startScanTelemetryCollector(t)
+	t.Setenv("KUBESCAPE_MASTER_KEY", "")
+	t.Setenv("KUBESCAPE_MASTER_KEY_HEX", "")
+
+	scanInfo, policyIdentifiers, _ := buildBrokenRuleScanInfo(t)
+	scanInfo.EncryptionEnabled = true
+	_, err := NewKubescape(context.Background()).ScanContext(ctx, scanInfo, policyIdentifiers)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "KUBESCAPE_MASTER_KEY")
+	assert.False(t, telemetry.ScanIncomplete(ctx))
+
+	require.NoError(t, shutdown(context.Background()))
+	assert.False(t, collector.HasMetric("kubescape_scan_incomplete_total"))
+}
+
+func TestRecordIncompleteScanDoesNotDuplicateHandledImageMetrics(t *testing.T) {
+	collector, shutdown, ctx := startScanTelemetryCollector(t)
+
+	scanInfo := &cautils.ScanInfo{ScanType: cautils.ScanTypeImage}
+	handler := resultshandling.NewResultsHandler(nil, nil, nil)
+	handler.SetData(cautils.NewOPASessionObjMock())
+	handler.ImageScanData = telemetryImageFindings()
+	handler.MarkPartial(errors.New("partial scan"))
+	resultshandling.RecordIncompleteScan(ctx, scanInfo, handler)
+	require.Error(t, handler.HandleResults(ctx, scanInfo))
+
+	require.NoError(t, shutdown(context.Background()))
+	assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_incomplete_total", map[string]string{
+		"kubescape.scan.target": "image",
+	}))
+	assert.Equal(t, int64(1), collector.SumPoints("kubescape_scan_image_vulnerabilities_total", map[string]string{
+		"kubescape.image":           "nginx:1.25",
+		"kubescape.severity":        "critical",
+		"kubescape.scan.incomplete": "true",
 	}))
 }

@@ -13,8 +13,18 @@ import (
 )
 
 // RecordIncompleteScan exports an incomplete scan outcome before result
-// handling runs, including any image results that were already collected.
-func RecordIncompleteScan(ctx context.Context, scanInfo *cautils.ScanInfo, imageScanData []cautils.ImageScanData) {
+// handling runs, including any image results that were already collected on
+// handler. When handler is non-nil those results are marked as recorded so a
+// later HandleResults call does not export them a second time.
+func RecordIncompleteScan(ctx context.Context, scanInfo *cautils.ScanInfo, handler *ResultsHandler) {
+	if !telemetry.Active() {
+		return
+	}
+	var imageScanData []cautils.ImageScanData
+	if handler != nil {
+		imageScanData = handler.ImageScanData
+		handler.imageOutcomesRecorded = true
+	}
 	recordImageScanOutcome(ctx, scanInfo, imageScanData, true)
 }
 
