@@ -197,6 +197,8 @@ If findings are missing the prefix, the scanned path is not inside a git worktre
 Findings reappear as new after upgrading
 A finding's identity is derived in part from the file path it was reported at. Releases that correct those paths therefore change the identity of the affected findings, and GitLab reports them as new once. Previously dismissed findings from affected scans have to be dismissed again on that first pipeline run; identities are stable across subsequent scans.
 
+For image scans, the `id` of a finding whose package name or version contains `/` or `%`, such as a Go module or a scoped npm package, changed once so that different findings no longer share an `id`. GitLab matches findings by their identifiers and location rather than by this field, so dismissals should carry over. Tools that read the report and key on `id` see those findings as new once.
+
 Some resources are missing from the report
 The GitLab SAST format can only anchor a finding to a file inside the repository, so resources with no file path, or with a path outside the repository root, are excluded. Kubescape logs a warning with the count when this happens. Cluster scans have no file paths at all, so Kubescape rejects this format for them. `--format sarif` and `--format json` both work for a cluster scan, but SARIF locations there are virtual resource identifiers, not repository files; scan the manifests to get findings on real file locations.
 

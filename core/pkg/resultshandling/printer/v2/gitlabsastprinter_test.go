@@ -425,6 +425,26 @@ func TestGitLabImageVulnerabilityID_UnspecifiedPlatformIsUnchanged(t *testing.T)
 		gitLabImageVulnerabilityID("docker.io/library/nginx:1.25", "zlib1g", "1.2.13", "CVE-2023-45853", ""))
 }
 
+// Images, packages and versions can all contain the "/" that joins the parts of an id.
+func TestGitLabImageVulnerabilityID_SlashInAPartDoesNotCollide(t *testing.T) {
+	type finding struct{ image, pkg, version string }
+
+	for name, pair := range map[string][2]finding{
+		"image and package":       {{"example.com/a", "b/c", "1.0"}, {"example.com/a/b", "c", "1.0"}},
+		"package and version":     {{"example.com/a", "b/c", "1.0"}, {"example.com/a", "b", "c/1.0"}},
+		"package already escaped": {{"example.com/a", "b/c", "1.0"}, {"example.com/a", "b%2Fc", "1.0"}},
+		"version already escaped": {{"example.com/a", "b", "c/1.0"}, {"example.com/a", "b", "c%2F1.0"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, platform := range []string{"", "linux/amd64"} {
+				first := gitLabImageVulnerabilityID(pair[0].image, pair[0].pkg, pair[0].version, "CVE-2026-0001", platform)
+				second := gitLabImageVulnerabilityID(pair[1].image, pair[1].pkg, pair[1].version, "CVE-2026-0001", platform)
+				assert.NotEqual(t, first, second, "platform %q", platform)
+			}
+		})
+	}
+}
+
 // TestGitLabImageVulnerability_PlatformIsPartOfIdentity checks the mapper passes the platform
 // through to the id. It reports the platform in the description, so without this the same CVE
 // on the same package and version across two platform scans of a multi-arch image produced one
@@ -566,8 +586,8 @@ func TestGitLabImageScan_MergesPackageFoundAtSeveralLocations(t *testing.T) {
 }
 
 // Image references and Go package names contain "/", the separator of the id's
-// parts, so two findings can have the same id. They must not be merged.
-func TestGitLabImageScan_KeepsFindingsThatShareAnID(t *testing.T) {
+// parts. Findings that differ only in where it falls must not be merged or share an id.
+func TestGitLabImageScan_KeepsFindingsWithSlashesInTheirNamesApart(t *testing.T) {
 	scan := func(image, pkg, severity, fixVersion string) cautils.ImageScanData {
 		return cautils.ImageScanData{Image: image, Matches: match.NewMatches(match.Match{
 			Package: grypepkg.Package{ID: grypepkg.ID(pkg), Name: pkg, Version: "v1.0.0"},
@@ -593,7 +613,7 @@ func TestGitLabImageScan_KeepsFindingsThatShareAnID(t *testing.T) {
 				byImage[v.Location.File] = v
 			}
 			a, b := byImage["example.com/a"], byImage["example.com/a/b"]
-			assert.Equal(t, a.ID, b.ID, "the published ids stay as they were")
+			assert.NotEqual(t, a.ID, b.ID, "different findings must not share a published id")
 
 			assert.Equal(t, "b/c", a.Location.Dependency.Package.Name)
 			assert.Equal(t, "High", a.Severity)
