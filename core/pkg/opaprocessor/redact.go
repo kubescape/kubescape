@@ -310,17 +310,21 @@ func redactURLPasswords(s string) string {
 	// the query component of each URL is touched, so path and fragment text
 	// (including an "&" that is part of a path) is preserved. The URL span
 	// stops at whitespace or quotes, which keeps the surrounding shell intact.
-	urlPattern := regexp.MustCompile(`https?://[^\s"']+`)
+	urlPattern := regexp.MustCompile(`(?i)https?://[^\s"']+`)
 	s = urlPattern.ReplaceAllStringFunc(s, func(rawURL string) string {
-		q := strings.Index(rawURL, "?")
+		// Find the query separator only in the part before any fragment.
+		fragStart := len(rawURL)
+		if i := strings.Index(rawURL, "#"); i >= 0 {
+			fragStart = i
+		}
+		q := strings.Index(rawURL[:fragStart], "?")
 		if q < 0 {
 			return rawURL
 		}
-		rest := rawURL[q+1:]
+		rest := rawURL[q+1 : fragStart]
 		frag := ""
-		if i := strings.Index(rest, "#"); i >= 0 {
-			frag = rest[i:]
-			rest = rest[:i]
+		if fragStart < len(rawURL) {
+			frag = rawURL[fragStart:]
 		}
 		// rest now holds the query string without its leading "?" or fragment.
 		queryParamPattern := regexp.MustCompile(`(^|&)([^=&]+)=([^&]*)`)
@@ -335,7 +339,9 @@ func redactURLPasswords(s string) string {
 				decoded = d
 			}
 			if !isSecretName(decoded) {
-				return match
+				// The value may itself contain a URL carrying credentials, so
+				// redact it recursively. Values without "://" are unchanged.
+				return sub[1] + name + "=" + redactURLPasswords(sub[3])
 			}
 			// Preserve the original (possibly encoded) name and the leading
 			// separator, except for the implicit first parameter where the
