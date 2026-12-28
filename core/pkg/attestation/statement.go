@@ -57,7 +57,9 @@ type Predicate struct {
 	AttestedAt    string  `json:"attested_at"`
 	// ScanCoverage is the report's own scanCoverage block, recorded verbatim so
 	// the statement states what the scan covered, and null when the report has
-	// none. The report digest still covers the original bytes.
+	// none. Statements written before this field was added omit it; a missing
+	// field means the same unknown coverage as null. The report digest still
+	// covers the original bytes.
 	ScanCoverage json.RawMessage `json:"scan_coverage"`
 }
 
@@ -324,20 +326,6 @@ func ParseStatement(payload []byte) (*Statement, error) {
 	}
 	if len(st.Subject) == 0 {
 		return nil, errors.New("attestation statement has no subject")
-	}
-	// The predicate must state what the scan covered, even when it has no
-	// coverage to report: an absent field would let a statement say nothing
-	// about coverage while looking complete. Check the decoded predicate, so a
-	// field name that only appears elsewhere, or an escaped spelling of it that
-	// a text search misses, is judged by what the document actually says.
-	var probe struct {
-		Predicate map[string]json.RawMessage `json:"predicate"`
-	}
-	if err := json.Unmarshal(payload, &probe); err != nil {
-		return nil, fmt.Errorf("decode attestation statement: %w", err)
-	}
-	if _, ok := probe.Predicate["scan_coverage"]; !ok {
-		return nil, errors.New("attestation statement has no scan_coverage field")
 	}
 	return &st, nil
 }

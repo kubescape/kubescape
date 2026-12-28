@@ -1,6 +1,9 @@
 package attestation
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -175,31 +178,77 @@ func TestNewStatementStatesMissingScanCoverage(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestParseStatementJudgesTheDecodedCoverageField(t *testing.T) {
-	// An escaped spelling of the field name is the same field, so the decoded
-	// document must be judged rather than its bytes.
+func TestParseStatementAcceptsExplicitNullScanCoverage(t *testing.T) {
 	escaped := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"report.json","digest":{"sha256":"abc"}}],` +
 		`"predicateType":"https://kubescape.io/attestation/posture/v1","predicate":{"report_digest":"sha256:abc","report_size":1,` +
 		`"report_kind":"posture","scan\u005fcoverage":null,"scanner":{"name":"kubescape","version":"v4.0.0"},"attested_at":"2026-12-14T10:00:00Z"}}`
-	_, err := ParseStatement([]byte(escaped))
-	require.NoError(t, err, "an explicit null coverage is a stated field")
-
-	// The same name in the subject is not the predicate field.
-	elsewhere := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"scan_coverage","digest":{"sha256":"abc"}}],` +
-		`"predicateType":"https://kubescape.io/attestation/posture/v1","predicate":{"report_digest":"sha256:abc","report_size":1,` +
-		`"report_kind":"posture","scanner":{"name":"kubescape","version":"v4.0.0"},"attested_at":"2026-12-14T10:00:00Z"}}`
-	_, err = ParseStatement([]byte(elsewhere))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no scan_coverage field")
+	st, err := ParseStatement([]byte(escaped))
+	require.NoError(t, err)
+	assert.Equal(t, "null", string(st.Predicate.ScanCoverage))
 }
 
-func TestParseStatementRequiresScanCoverage(t *testing.T) {
-	payload := `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"report.json","digest":{"sha256":"abc"}}],` +
-		`"predicateType":"https://kubescape.io/attestation/posture/v1","predicate":{"report_digest":"sha256:abc","report_size":1,"report_kind":"posture","scanner":{"name":"kubescape","version":"v4.0.0"},"attested_at":"2026-12-14T10:00:00Z"}}`
+// Statements written by the merged v1 implementation (master before
+// scan_coverage was added) omit the field. Verification must keep accepting
+// them and treat the missing coverage as unknown.
+func TestParseStatementAcceptsAttestationWithoutScanCoverage(t *testing.T) {
+	type v1Predicate struct {
+		ReportDigest  string  `json:"report_digest"`
+		ReportSize    int64   `json:"report_size"`
+		ReportKind    string  `json:"report_kind"`
+		Scanner       Scanner `json:"scanner"`
+		PolicyVersion string  `json:"policy_version,omitempty"`
+		Cluster       string  `json:"cluster,omitempty"`
+		AttestedAt    string  `json:"attested_at"`
+	}
+	type v1Statement struct {
+		Type          string      `json:"_type"`
+		Subject       []Subject   `json:"subject"`
+		PredicateType string      `json:"predicateType"`
+		Predicate     v1Predicate `json:"predicate"`
+	}
 
-	_, err := ParseStatement([]byte(payload))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no scan_coverage field")
+	report := []byte(postureReport)
+	fixed := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	st, err := NewStatement("report.json", report, StatementOptions{
+		ScannerVersion: "v4.0.0",
+		PolicyVersion:  "v2.0.301",
+		Cluster:        "prod",
+		Now:            func() time.Time { return fixed },
+	})
+	require.NoError(t, err)
+	legacyPayload, err := json.Marshal(v1Statement{
+		Type:          StatementType,
+		Subject:       st.Subject,
+		PredicateType: PredicateType,
+		Predicate: v1Predicate{
+			ReportDigest:  st.Predicate.ReportDigest,
+			ReportSize:    st.Predicate.ReportSize,
+			ReportKind:    st.Predicate.ReportKind,
+			Scanner:       st.Predicate.Scanner,
+			PolicyVersion: st.Predicate.PolicyVersion,
+			Cluster:       st.Predicate.Cluster,
+			AttestedAt:    st.Predicate.AttestedAt,
+		},
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, string(legacyPayload), "scan_coverage")
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	privPEM, pubPEM := pemKeyPair(t, priv)
+	signer, err := NewSignerFromPEM(privPEM)
+	require.NoError(t, err)
+	verifier, err := NewVerifierFromPEM(pubPEM)
+	require.NoError(t, err)
+	envelope, err := signer.Sign(legacyPayload)
+	require.NoError(t, err)
+
+	verified, err := verifier.Verify(envelope)
+	require.NoError(t, err)
+	parsed, err := ParseStatement(verified)
+	require.NoError(t, err)
+	assert.Nil(t, parsed.Predicate.ScanCoverage)
+	require.NoError(t, parsed.VerifyReport(report))
 }
 
 func TestReportKindOfAttackScenarioReport(t *testing.T) {
