@@ -450,7 +450,7 @@ func mdUnknownSeverityCount(counts map[string]int) int {
 }
 
 func mdFixedIn(cve imageprinter.CVE) string {
-	switch cve.FixedState {
+	switch normalizedFixedState(cve.FixedState) {
 	case string(v5.FixedState):
 		if len(cve.FixVersions) == 0 {
 			return "fixed"

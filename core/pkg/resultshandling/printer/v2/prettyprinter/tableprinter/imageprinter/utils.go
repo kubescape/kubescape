@@ -58,10 +58,10 @@ func generateRow(cve CVE) table.Row {
 	row[imageColumnImage] = cve.Image
 
 	// if the CVE is fixed, show all the versions that fix it
-	if cve.FixedState == string(v5.FixedState) {
+	if normalizedFixedState(cve.FixedState) == string(v5.FixedState) {
 		row[imageColumnFixedIn] = strings.Join(cve.FixVersions, ",")
 		// if the CVE is not fixed, show the state
-	} else if cve.FixedState == string(v5.WontFixState) {
+	} else if normalizedFixedState(cve.FixedState) == string(v5.WontFixState) {
 		row[imageColumnFixedIn] = cve.FixedState
 	} else {
 		row[imageColumnFixedIn] = ""
@@ -124,4 +124,17 @@ func getImageScanningColumnsAlignmentsWithVEX(hasVEX bool) []table.ColumnConfig 
 		)
 	}
 	return columns
+}
+
+
+// normalizedFixedState trims and canonicalizes a CVE's fixed state.
+func normalizedFixedState(state string) string {
+	state = strings.TrimSpace(state)
+	if strings.EqualFold(state, string(v5.FixedState)) {
+		return string(v5.FixedState)
+	}
+	if strings.EqualFold(state, string(v5.WontFixState)) {
+		return string(v5.WontFixState)
+	}
+	return state
 }

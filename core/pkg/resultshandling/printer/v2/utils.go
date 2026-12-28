@@ -531,7 +531,7 @@ func setSeverityToSummaryMap(cves []imageprinter.CVE, mapSeverityToSummary map[s
 
 		mapSeverityToSummary[sev].NumberOfCVEs += 1
 
-		if cve.FixedState == string(v5.FixedState) {
+		if normalizedFixedState(cve.FixedState) == string(v5.FixedState) {
 			mapSeverityToSummary[sev].NumberOfFixableCVEs = mapSeverityToSummary[sev].NumberOfFixableCVEs + 1
 		}
 	}
@@ -687,4 +687,18 @@ func BestSourcePath(src reporthandling.Source) string {
 		return src.RelativePath
 	}
 	return src.Path
+}
+
+
+// normalizedFixedState trims and canonicalizes a CVE's fixed state so a
+// noncanonical value such as " FIXED " still matches the canonical state.
+func normalizedFixedState(state string) string {
+	state = strings.TrimSpace(state)
+	if strings.EqualFold(state, string(v5.FixedState)) {
+		return string(v5.FixedState)
+	}
+	if strings.EqualFold(state, string(v5.WontFixState)) {
+		return string(v5.WontFixState)
+	}
+	return state
 }
