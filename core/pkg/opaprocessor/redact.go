@@ -2059,9 +2059,10 @@ func splitGroupHereStringClosers(raw string) (content, groupClosing, rest string
 		c := raw[i]
 		switch {
 		case ansiC:
-			if c == '\\' {
+			switch c {
+			case '\\':
 				i++
-			} else if c == '\'' {
+			case '\'':
 				ansiC = false
 			}
 		case quote == '\'':
@@ -2314,6 +2315,18 @@ func parseQuotedShellWord(word string) (quotedShellWord, bool) {
 	return parsed, true
 }
 
+func hexDigit(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
 func decodeANSICByte(s string) (string, int, bool) {
 	if len(s) < 2 || s[0] != '\\' {
 		return "", 0, false
@@ -2328,17 +2341,8 @@ func decodeANSICByte(s string) (string, int, bool) {
 		var value uint32
 		n := 0
 		for n < max && 2+n < len(s) {
-			c := s[2+n]
-			digit := -1
-			switch {
-			case c >= '0' && c <= '9':
-				digit = int(c - '0')
-			case c >= 'a' && c <= 'f':
-				digit = int(c-'a') + 10
-			case c >= 'A' && c <= 'F':
-				digit = int(c-'A') + 10
-			}
-			if digit < 0 {
+			digit, ok := hexDigit(s[2+n])
+			if !ok {
 				break
 			}
 			value = value<<4 | uint32(digit)
@@ -2348,11 +2352,20 @@ func decodeANSICByte(s string) (string, int, bool) {
 	}
 	switch s[1] {
 	case 'x':
-		value, n := hexDigits(2)
+		var value byte
+		n := 0
+		for n < 2 && 2+n < len(s) {
+			digit, ok := hexDigit(s[2+n])
+			if !ok {
+				break
+			}
+			value = value<<4 | digit
+			n++
+		}
 		if n == 0 {
 			return "", 0, false
 		}
-		return string([]byte{byte(value)}), 2 + n, true
+		return string([]byte{value}), 2 + n, true
 	case 'u', 'U':
 		max := 4
 		if s[1] == 'U' {
