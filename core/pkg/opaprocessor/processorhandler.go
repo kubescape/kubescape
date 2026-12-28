@@ -1901,6 +1901,11 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	ruleRegoDependenciesData := opap.makeRegoDeps(rule.ControlConfigInputs, fixedControlInputs)
 
 	resourceToScan := scope.matchedObjects(rule)
+	if useCache && opap.collectsRules(rule, resourceToScan) {
+		// The cache knows an object by its own content only.
+		useCache = false
+		scope.cacheWrite.markUnsafe()
+	}
 
 	var cacheHitIDs map[string]struct{}
 	if useCache {

@@ -2635,20 +2635,69 @@ func RedactTerraformValues(session *cautils.OPASessionObj) {
 	if session == nil || len(session.TerraformSourceLocations) == 0 {
 		return
 	}
+	collected := sensitiveClusterRoleRules(session)
 	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
-		redactTerraformResource(res, session.TerraformSourceLocations)
+		redactTerraformResource(res, session.TerraformSourceLocations, collected)
 		return true
 	})
 }
 
-func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation) {
+// sensitiveClusterRoleRules returns the sensitive fields in the rules of the
+// scanned ClusterRoles, by the JSON of the rule. A finding on an aggregated
+// ClusterRole has a copy of the rules it collects, and the source location of
+// that role does not know their fields.
+func sensitiveClusterRoleRules(session *cautils.OPASessionObj) map[string][][]any {
+	collected := map[string][][]any{}
+	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+		if res == nil || rbacKind(res.GetObject()) != "ClusterRole" {
+			return true
+		}
+		rules, _ := res.GetObject()["rules"].([]any)
+		for _, field := range session.TerraformSourceLocations[res.GetID()].SensitiveFields() {
+			if len(field) == 0 || field[0] != "rules" {
+				continue
+			}
+			for i, rule := range rules {
+				if len(field) > 1 && field[1] != i {
+					continue
+				}
+				if key, err := json.Marshal(rule); err == nil {
+					collected[string(key)] = append(collected[string(key)], field[min(2, len(field)):])
+				}
+			}
+		}
+		return true
+	})
+	return collected
+}
+
+// redactCollectedRules masks the rules that an aggregated ClusterRole has from
+// the ones in collected.
+func redactCollectedRules(object map[string]any, collected map[string][][]any) {
+	if len(collected) == 0 || rbacKind(object) != "ClusterRole" || object["aggregationRule"] == nil {
+		return
+	}
+	rules, _ := object["rules"].([]any)
+	for i, rule := range rules {
+		key, err := json.Marshal(rule)
+		if err != nil {
+			continue
+		}
+		for _, field := range collected[string(key)] {
+			rules[i] = redactField(rules[i], field, false)
+		}
+	}
+}
+
+func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation, collected map[string][][]any) {
 	if res == nil {
 		return
 	}
 	object := res.GetObject()
 	if objectsenvelopes.IsTypeRegoResponseVector(object) {
 		_ = cautils.ForEachRelatedObject(object, func(_ string, related map[string]any) error {
-			redactTerraformResource(objectsenvelopes.NewObject(related), locations)
+			redactCollectedRules(related, collected)
+			redactTerraformResource(objectsenvelopes.NewObject(related), locations, collected)
 			return nil
 		})
 		return

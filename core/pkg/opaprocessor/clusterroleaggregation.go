@@ -46,6 +46,13 @@ func aggregateRuleInput(rule *reporthandling.PolicyRule, resources []workloadint
 	return reporthandling.RegoResourcesAggregator(rule, resources)
 }
 
+// collectsRules reports whether a rule would see a ClusterRole in resources with
+// the rules of other ones. Its verdict then depends on those too.
+func (opap *OPAProcessor) collectsRules(rule *reporthandling.PolicyRule, resources []workloadinterface.IMetadata) bool {
+	_, originals := evaluationInput(rule, workloadinterface.ListMetaToMap(resources), opap.scansManifests())
+	return len(originals) > 0
+}
+
 // evaluationInput returns the objects to evaluate a rule on. If they come from
 // manifests, a Rego rule that joins roles and bindings by itself, instead of
 // through a resource aggregator, gets the aggregated ClusterRoles with their

@@ -36,9 +36,7 @@ func (opap *OPAProcessor) EvaluateRule(ctx context.Context, rule *reporthandling
 	ruleRegoDependenciesData := opap.makeRegoDeps(rule.ControlConfigInputs, nil)
 	ruleResponses, outcome, err := opap.runOPAOnSingleRule(ctx, rule, evaluatedObjects, ruleData, ruleRegoDependenciesData, controlID)
 	if enumeratedIDs := enumeratedScope(rule, opap.policyResources(enumeratedData)); enumeratedIDs != nil {
-		ruleResponses = slices.DeleteFunc(ruleResponses, func(response reporthandling.RuleResponse) bool {
-			return len(opap.attributedFailedResources(response, enumeratedIDs)) == 0
-		})
+		ruleResponses = opap.limitResponses(ruleResponses, enumeratedIDs)
 	}
 	if err != nil {
 		return ruleResponses, err
@@ -48,4 +46,23 @@ func (opap *OPAProcessor) EvaluateRule(ctx context.Context, rule *reporthandling
 		return ruleResponses, fmt.Errorf("CEL evaluation skipped %d resource(s); first: %s: %w", len(outcome.skipped), celResourceID(first.obj), first.err)
 	}
 	return ruleResponses, nil
+}
+
+// limitResponses removes the failed objects that a scan does not attribute a
+// failure to, and the responses that have no other. Related objects are kept.
+func (opap *OPAProcessor) limitResponses(responses []reporthandling.RuleResponse, enumeratedIDs map[string]struct{}) []reporthandling.RuleResponse {
+	outOfScope := func(object map[string]any) bool {
+		return len(opap.attributedResources([]map[string]any{object}, enumeratedIDs)) == 0
+	}
+	var limited []reporthandling.RuleResponse
+	for _, response := range responses {
+		response.AlertObject.K8SApiObjects = slices.DeleteFunc(slices.Clone(response.AlertObject.K8SApiObjects), outOfScope)
+		if external := response.AlertObject.ExternalObjects; external != nil && outOfScope(external) {
+			response.AlertObject.ExternalObjects = nil
+		}
+		if len(response.AlertObject.K8SApiObjects) > 0 || response.AlertObject.ExternalObjects != nil {
+			limited = append(limited, response)
+		}
+	}
+	return limited
 }
