@@ -281,7 +281,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 				if err != nil {
 					var incomplete *imagescan.GHCRIncompleteListingError
 					if !errors.As(err, &incomplete) {
-						if telemetry.Active() {
+						if !listOnly && telemetry.Active() {
 							telemetry.RecordScan(ctx, telemetry.ScanOutcome{
 								Target:     string(cautils.ScanTypeImage),
 								Incomplete: true,
@@ -294,7 +294,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 				}
 				images = mergeEnumeratedImages(images, enumerated)
 				if len(images) == 0 && listingErr != nil {
-					if telemetry.Active() {
+					if !listOnly && telemetry.Active() {
 						telemetry.RecordScan(ctx, telemetry.ScanOutcome{
 							Target:     string(cautils.ScanTypeImage),
 							Incomplete: true,
