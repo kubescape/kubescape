@@ -984,6 +984,22 @@ A scan does not know all namespaces if its controls do not read Namespaces
 `--label-selector` or a kind filter leaves some out. The findings then stay in
 the subject's namespace, as they do with `--hide` and `--encrypt`.
 
+**Stale reports after scope changes (limitation):** When a missing
+ServiceAccount namespace is recreated (or a binding is removed), a later scan
+can move the finding back to its new destination. Because the printer emits
+reports only for destinations present in the current scan's results, even a
+full scan replaces an old report only when it emits results for that
+destination — if a removed binding leaves a namespace with no remaining
+results, the old report stays in place until pruned. Likewise, when a partial
+scan (such as `scan control C-0035,C-0209`) emits no report for the old
+destination, applying its YAML leaves the old `PolicyReport` or
+`ClusterPolicyReport` stale and can show duplicate findings; if a partial scan
+does emit other results for that same destination, applying it can replace and
+discard findings from controls outside the partial scan's scope. Until
+automated report reconciliation is implemented (tracked in `#7607`), generate
+and apply the full scan's `--format policyreport` YAML, then prune obsolete
+reports explicitly after namespace or binding changes.
+
 ### OpenTelemetry export
 
 `--otel-endpoint` sends the scan's traces and metrics to any OTLP collector.

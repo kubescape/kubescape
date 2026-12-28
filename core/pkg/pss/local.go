@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sjson "k8s.io/apimachinery/pkg/util/json"
+	strictjson "sigs.k8s.io/json"
 )
 
 // supportedKinds maps each Kubernetes resource kind whose PodSpec can be
@@ -335,39 +336,46 @@ func isJSONReport(data []byte) bool {
 		report.Summary.Passing != nil && report.Summary.Failing != nil && report.FailingWorkloads != nil
 }
 
+// The overwrite decision must not depend on case folding or the order of
+// duplicate keys. Apply the same strict checks at each RawMessage boundary.
+func decodeSARIF(data []byte, dst any) bool {
+	strictErrors, err := strictjson.UnmarshalStrict(data, dst)
+	return err == nil && len(strictErrors) == 0
+}
+
 // isPSSSARIFReport also authorizes replacing the file. Match writeSARIF's
 // schema and driver even for a passing scan, where both arrays are empty.
 func isPSSSARIFReport(data []byte) bool {
 	const schemaURL = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json"
 	var report struct {
-		Schema  string `json:"$schema"`
-		Version string
-		Runs    json.RawMessage
+		Schema  string          `json:"$schema"`
+		Version string          `json:"version"`
+		Runs    json.RawMessage `json:"runs"`
 	}
-	doc := json.NewDecoder(bytes.NewReader(data))
-	doc.DisallowUnknownFields() // In particular, never skip a manifest with kind or apiVersion.
-	if doc.Decode(&report) != nil || doc.Decode(new(json.RawMessage)) != io.EOF ||
-		report.Schema != schemaURL || report.Version != "2.1.0" {
+	if !decodeSARIF(data, &report) || report.Schema != schemaURL || report.Version != "2.1.0" {
 		return false
 	}
 	var run struct {
-		Tool struct {
-			Driver struct {
-				Name           string
-				Version        string
-				InformationURI string
-				Rules          json.RawMessage
-			}
-		}
-		Results json.RawMessage
+		Tool *struct {
+			Driver *struct {
+				Name           string          `json:"name"`
+				Version        string          `json:"version"`
+				InformationURI string          `json:"informationUri"`
+				Rules          json.RawMessage `json:"rules"`
+			} `json:"driver"`
+		} `json:"tool"`
+		Results    json.RawMessage `json:"results"`
+		ColumnKind json.RawMessage `json:"columnKind"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(report.Runs))
-	dec.DisallowUnknownFields()
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') || dec.Decode(&run) != nil || dec.More() {
+	var raw json.RawMessage
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') || dec.Decode(&raw) != nil || dec.More() ||
+		!decodeSARIF(raw, &run) || run.Tool == nil || run.Tool.Driver == nil {
 		return false
 	}
 	driver := run.Tool.Driver
-	return driver.Name == "kubescape" && driver.InformationURI == "https://kubescape.io" &&
+	return (run.ColumnKind == nil || string(run.ColumnKind) == `"utf16CodeUnits"`) &&
+		driver.Name == "kubescape" && driver.InformationURI == "https://kubescape.io" &&
 		pssSARIFEntries(driver.Rules, "id") && pssSARIFEntries(run.Results, "ruleId")
 }
 
@@ -379,9 +387,18 @@ func pssSARIFEntries(data []byte, field string) bool {
 		return false
 	}
 	for dec.More() {
-		var entry map[string]json.RawMessage
-		var id string
-		if dec.Decode(&entry) != nil || json.Unmarshal(entry[field], &id) != nil || !strings.HasPrefix(id, "PSS/") {
+		var raw json.RawMessage
+		var entry map[string]any
+		if dec.Decode(&raw) != nil || !decodeSARIF(raw, &entry) {
+			return false
+		}
+		for key := range entry {
+			if key != field && strings.EqualFold(key, field) {
+				return false
+			}
+		}
+		id, _ := entry[field].(string)
+		if !strings.HasPrefix(id, "PSS/") {
 			return false
 		}
 	}

@@ -2376,17 +2376,70 @@ func TestFix_ClusterOutputDirThroughSymlinkParent(t *testing.T) {
 // The printed command is meant to be copied, so the shell must read the
 // directory as one word.
 func TestFix_ClusterOutputDirApplyHintIsQuoted(t *testing.T) {
-	dir := t.TempDir()
-	reportPath := buildClusterReportFrom(t, dir, "v4.0.24")
-	outputDir := filepath.Join(dir, "my fixes")
+	const fallback = "then apply that directory with kubectl"
 
-	logs := captureLoggerOutput(t)
-	ks := NewKubescape(context.Background())
-	require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir, NoConfirm: true}))
-
-	quote := "'"
-	if runtime.GOOS == "windows" {
-		quote = `"`
+	tests := []struct {
+		name        string
+		outputDir   string
+		wantUnix    string
+		wantWindows string
+	}{
+		{
+			name:        "spaces",
+			outputDir:   "my fixes",
+			wantUnix:    "then apply with: kubectl apply -f 'my fixes'",
+			wantWindows: `then apply with: kubectl apply -f "my fixes"`,
+		},
+		{
+			name:        "apostrophe",
+			outputDir:   "my team's fixes",
+			wantUnix:    `then apply with: kubectl apply -f 'my team'\''s fixes'`,
+			wantWindows: `then apply with: kubectl apply -f "my team's fixes"`,
+		},
+		{
+			name:        "comma",
+			outputDir:   "my, fixes",
+			wantUnix:    fallback,
+			wantWindows: fallback,
+		},
+		{
+			name:        "dollar",
+			outputDir:   "my $fixes",
+			wantUnix:    "then apply with: kubectl apply -f 'my $fixes'",
+			wantWindows: fallback,
+		},
 	}
-	assert.Contains(t, logs(), "then apply with: kubectl apply -f "+quote+outputDir+quote)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			reportPath := buildClusterReportFrom(t, dir, "v4.0.24")
+
+			// Use a controlled relative output path so the expected hint
+			// does not depend on characters in the system temporary root.
+			t.Chdir(dir)
+
+			logs := captureLoggerOutput(t)
+			ks := NewKubescape(context.Background())
+			require.NoError(t, ks.Fix(&metav1.FixInfo{
+				ReportFile: reportPath,
+				OutputDir:  tt.outputDir,
+				NoConfirm:  true,
+			}))
+
+			want := tt.wantUnix
+			if runtime.GOOS == "windows" {
+				want = tt.wantWindows
+			}
+
+			out := logs()
+			assert.Contains(t, out, want)
+
+			if want == fallback {
+				assert.NotContains(t, out, "then apply with: kubectl apply")
+			} else {
+				assert.NotContains(t, out, fallback)
+			}
+		})
+	}
 }
