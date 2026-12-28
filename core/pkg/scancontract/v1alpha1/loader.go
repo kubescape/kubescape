@@ -107,8 +107,9 @@ func Load(contents []byte, options LoadOptions) (*SelectedContract, error) {
 		APIVersion string `yaml:"apiVersion"`
 		Kind       string `yaml:"kind"`
 		Spec       struct {
-			MinimumKubescapeVersion string    `yaml:"minimumKubescapeVersion"`
-			Contracts               yaml.Node `yaml:"contracts"`
+			MinimumKubescapeVersion string `yaml:"minimumKubescapeVersion"`
+			// Leave duplicate field checks to strict decoding after version validation.
+			Fields map[string]yaml.Node `yaml:",inline"`
 		} `yaml:"spec"`
 	}
 	if err := yaml.Unmarshal(contents, &envelope); err != nil {
@@ -132,6 +133,10 @@ func Load(contents []byte, options LoadOptions) (*SelectedContract, error) {
 		return nil, fmt.Errorf("decode trailing YAML document: %w", err)
 	}
 
+	contracts := envelope.Spec.Fields["contracts"]
+	if err := checkContractKeys(&contracts, make(map[*yaml.Node]bool)); err != nil {
+		return nil, err
+	}
 	if err := validateDocument(&document, options); err != nil {
 		return nil, err
 	}
@@ -139,7 +144,7 @@ func Load(contents []byte, options LoadOptions) (*SelectedContract, error) {
 	// Decoding into map[string]Contract turns both null and {} into Contract{}.
 	// Read the effective entries as nodes so YAML merges still honor overrides.
 	var entries map[string]yaml.Node
-	if err := envelope.Spec.Contracts.Decode(&entries); err != nil {
+	if err := contracts.Decode(&entries); err != nil {
 		return nil, fmt.Errorf("decode spec.contracts: %w", err)
 	}
 	for name, entry := range entries {
@@ -175,4 +180,52 @@ func Load(contents []byte, options LoadOptions) (*SelectedContract, error) {
 	}
 	selected.ContractDigest = digest
 	return selected, nil
+}
+
+// yaml.v3 compares keys before resolving aliases. By the time we validate the
+// decoded map, a repeated name has already overwritten the earlier contract.
+func checkContractKeys(contracts *yaml.Node, visited map[*yaml.Node]bool) error {
+	if contracts.Kind == yaml.AliasNode {
+		contracts = contracts.Alias
+	}
+	if visited[contracts] {
+		return nil
+	}
+	visited[contracts] = true
+	if contracts.Kind == yaml.SequenceNode {
+		for _, source := range contracts.Content {
+			if err := checkContractKeys(source, visited); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if contracts.Kind != yaml.MappingNode {
+		return nil
+	}
+	seen := make(map[string]int, len(contracts.Content)/2)
+	for i := 0; i < len(contracts.Content); i += 2 {
+		key := contracts.Content[i]
+		// Each merge source has its own keys. Local overrides are valid.
+		if key.Kind == yaml.ScalarNode && key.Value == "<<" &&
+			(key.Tag == "" || key.Tag == "!" || key.ShortTag() == "!!merge") {
+			if err := checkContractKeys(contracts.Content[i+1], visited); err != nil {
+				return err
+			}
+			continue
+		}
+		var decoded *string
+		if err := key.Decode(&decoded); err != nil {
+			return fmt.Errorf("decode contract name at line %d: %w", key.Line, err)
+		}
+		if decoded == nil {
+			continue // yaml.v3 skips null keys when decoding a map keyed by strings.
+		}
+		name := *decoded
+		if line, ok := seen[name]; ok {
+			return fmt.Errorf("line %d: mapping key %q already defined at line %d", key.Line, name, line)
+		}
+		seen[name] = key.Line
+	}
+	return nil
 }

@@ -722,6 +722,14 @@ func getSharedLiveClusterPolicyGetter(t *testing.T) getter.IPolicyGetter {
 
 func newLiveClusterWorkloadScanTestServer(t *testing.T, objects ...runtime.Object) *KubescapeMcpserver {
 	t.Helper()
+	return &KubescapeMcpserver{
+		policyGetter: getSharedLiveClusterPolicyGetter(t),
+		k8sClient:    newFakeLiveCluster(t, objects...),
+	}
+}
+
+func newFakeLiveCluster(t *testing.T, objects ...runtime.Object) *k8sinterface.KubernetesApi {
+	t.Helper()
 	initMockResources()
 
 	listKinds := map[schema.GroupVersionResource]string{
@@ -831,15 +839,11 @@ func newLiveClusterWorkloadScanTestServer(t *testing.T, objects ...runtime.Objec
 		},
 	}
 
-	ksServer := &KubescapeMcpserver{
-		policyGetter: getSharedLiveClusterPolicyGetter(t),
-		k8sClient: &k8sinterface.KubernetesApi{
-			DynamicClient:    dyn,
-			KubernetesClient: k8sClient,
-			DiscoveryClient:  discovery,
-		},
+	return &k8sinterface.KubernetesApi{
+		DynamicClient:    dyn,
+		KubernetesClient: k8sClient,
+		DiscoveryClient:  discovery,
 	}
-	return ksServer
 }
 
 func TestRunWorkloadScan_LiveClusterPath(t *testing.T) {
