@@ -2169,6 +2169,9 @@ still make decryption fail.
 
 Only fields encrypted by `kubescape scan --encrypt` are restored.
 Metadata pseudonymized with `--hide` cannot be recovered by `kubescape decrypt`.
+Use the Kubescape version that wrote the report, or a newer one. An older version
+cannot restore fields that `--encrypt` covers only since a later version, and
+reports an error.
 Older encrypted reports may contain `ref-<hash>` resource IDs that were written
 with a one-way mapping. Those IDs cannot be recovered, so the command reports
 an error rather than silently treating the report as fully decrypted.
