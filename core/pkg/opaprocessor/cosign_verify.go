@@ -16,7 +16,6 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	"github.com/sigstore/cosign/v3/cmd/cosign/cli/fulcio"
-	"github.com/sigstore/cosign/v3/cmd/cosign/cli/options"
 	"github.com/sigstore/cosign/v3/cmd/cosign/cli/rekor"
 	"github.com/sigstore/cosign/v3/cmd/cosign/cli/sign"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
@@ -27,34 +26,6 @@ import (
 	"github.com/sigstore/cosign/v3/pkg/types"
 	"github.com/sigstore/sigstore-go/pkg/root"
 )
-
-// VerifyCommand verifies a signature on a supplied container image
-type VerifyCommand struct {
-	options.RegistryOptions
-	Annotations                  sigs.AnnotationsMap
-	CertChain                    string
-	CertEmail                    string
-	CertOidcProvider             string
-	CertIdentity                 string
-	CertOidcIssuer               string
-	CertGithubWorkflowTrigger    string
-	CertGithubWorkflowSha        string
-	CertGithubWorkflowName       string
-	KeyRef                       string
-	CertGithubWorkflowRef        string
-	SignatureRef                 string
-	CertRef                      string
-	CertGithubWorkflowRepository string
-	Attachment                   string
-	Slot                         string
-	Output                       string
-	RekorURL                     string
-	HashAlgorithm                crypto.Hash
-	Sk                           bool
-	CheckClaims                  bool
-	LocalImage                   bool
-	EnforceSCT                   bool
-}
 
 // cosignRequireTransparencyLogInput is the posture control input that decides
 // whether cosign.verify requires a transparency log (Rekor) entry. Setting it

@@ -120,9 +120,9 @@ func TestTerraformDirectory_GetWorkloads(t *testing.T) {
 	td := NewTerraformDirectory("testdata/terraform")
 	workloads, errs := td.GetWorkloads("testdata/terraform")
 	require.Empty(t, errs)
-	require.Contains(t, workloads, "testdata/terraform/main.tf")
+	require.Contains(t, workloads, filepath.FromSlash("testdata/terraform/main.tf"))
 
-	wls := workloads["testdata/terraform/main.tf"]
+	wls := workloads[filepath.FromSlash("testdata/terraform/main.tf")]
 	require.Len(t, wls, 1)
 	assert.Equal(t, "Deployment", wls[0].GetKind())
 	assert.Equal(t, "nginx", wls[0].GetName())
@@ -134,7 +134,7 @@ func TestTerraformDirectory_GetWorkloads_TypedResource_MetaArgsAndNestedArrays(t
 	workloads, errs := td.GetWorkloads("testdata/terraform_typed_meta")
 	require.Empty(t, errs)
 
-	wls := workloads["testdata/terraform_typed_meta/main.tf"]
+	wls := workloads[filepath.FromSlash("testdata/terraform_typed_meta/main.tf")]
 	var sts workloadinterface.IMetadata
 	for _, w := range wls {
 		if w.GetKind() == "StatefulSet" {
@@ -183,9 +183,9 @@ func TestTerraformDirectory_GetWorkloads_TypedResource(t *testing.T) {
 	td := NewTerraformDirectory("testdata/terraform_typed")
 	workloads, errs := td.GetWorkloads("testdata/terraform_typed")
 	require.Empty(t, errs)
-	require.Contains(t, workloads, "testdata/terraform_typed/main.tf")
+	require.Contains(t, workloads, filepath.FromSlash("testdata/terraform_typed/main.tf"))
 
-	wls := workloads["testdata/terraform_typed/main.tf"]
+	wls := workloads[filepath.FromSlash("testdata/terraform_typed/main.tf")]
 	require.Len(t, wls, 1)
 	assert.Equal(t, "Deployment", wls[0].GetKind())
 	assert.Equal(t, "nginx-typed", wls[0].GetName())
