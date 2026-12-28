@@ -115,7 +115,9 @@ locals {
 		{"can that succeeds", `{ a = tostring(can(regex("^v", var.hidden))), b = tostring(can(regex("^o", var.open))) }`, "true", "metadata.annotations.a"},
 		{"can that fails", `{ a = tostring(can(regex("^x", var.hidden))), b = tostring(can(regex("^x", var.open))) }`, "false", "metadata.annotations.a"},
 		{"try of an object", `try({ a = var.hidden, b = nonsensitive(var.hidden) }, {})`, "value", "metadata.annotations.a"},
-		{"try of an object with text", `try({ a = "x-${var.hidden}", b = "b" }, {})`, "x-value", "metadata.annotations.a"},
+		{"try of an object with text", `try({ a = "x-${var.hidden}", b = "b" }, {})`, "x-value", all},
+		{"try of an object with only the value as text", `try({ a = "${var.hidden}", b = "b" }, {})`, "value", "metadata.annotations.a"},
+		{"try of an object in parentheses", `try(({ a = (var.hidden), b = "b" }), {})`, "value", "metadata.annotations.a"},
 		{"try of an object of locals", `try({ a = local.second.hidden, b = local.second.open }, {})`, "a-value", "metadata.annotations.a"},
 		{"try of an object with a sensitive index", `try({ a = ["x", "y"][var.index], b = var.hidden }, {})`, "y", all},
 		{"try of an object with a sensitive key", `try({ a = { "1" = "y" }[tostring(var.index)], b = var.hidden }, {})`, "y", all},
@@ -129,6 +131,8 @@ locals {
 		{"try of an object merged with a sensitive null", `try(merge({ a = "a", b = "b" }, var.nothing), {})`, "a", all},
 		{"try in a loop of an object merged with a sensitive null", `[for v in [{ a = var.hidden }, var.nothing] : try(merge({ a = "a", b = "b" }, v), {})][1]`, "a", all},
 		{"try of an object merged with no sensitive ones", `try(merge({ a = "a", b = "b" }, var.none...), {})`, "a", all},
+		{"try of merged objects with a sensitive argument", `try(merge({ a = regex("^v", var.hidden) }, { b = "b" }), {})`, "v", all},
+		{"try of a merged list with a sensitive null", `try(merge([{ a = "a", b = "b" }, var.nothing]...), {})`, "a", all},
 		{"try of merged objects without the value", `try(merge({ a = var.hidden }, { a = "a", b = "b" }), {})`, "a", ""},
 		{"try of a list", `{ for i, v in try([var.hidden, "b"], []) : ["a", "b"][i] => v }`, "value", "metadata.annotations.a"},
 		{"try of a list with a sensitive argument", `{ for i, v in try([regex("^v", var.hidden), "b"], []) : ["a", "b"][i] => v }`, "v", all},
@@ -387,7 +391,7 @@ func TestTerraformSensitivity_ReferenceToNewLocal(t *testing.T) {
 }
 
 // Looking for marked values must not go through a whole variable for each of its
-// elements that a for expression asks for.
+// elements that a for expression asks for, and not evaluate nested calls again.
 func TestTerraformSensitivity_Performance(t *testing.T) {
 	big := map[string]cty.Value{}
 	for i := range 10_000 {
@@ -397,11 +401,12 @@ func TestTerraformSensitivity_Performance(t *testing.T) {
 	sensitivity := newTerraformSensitivity(map[string]terraformVariable{"hidden": {ty: cty.DynamicPseudoType, sensitive: true}}, vars, nil)
 	ctx := newTerraformEvalContext(vars, nil)
 	sensitivity.bind(ctx)
-	for _, source := range []string{
-		`[for k in keys(var.open) : try(var.open[k].x, null)]`,
-		`[for k in keys(var.open) : try(var.hidden, {})[k].x]`,
+	for name, source := range map[string]string{
+		"open variable":      `[for k in keys(var.open) : try(var.open[k].x, null)]`,
+		"sensitive variable": `[for k in keys(var.open) : try(var.hidden, {})[k].x]`,
+		"nested calls":       strings.Repeat(`try(merge({}, `, 40) + `{}` + strings.Repeat(`), {})`, 40),
 	} {
-		t.Run(source, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			expr, diags := hclsyntax.ParseExpression([]byte(source), "main.tf", hcl.InitialPos)
 			require.False(t, diags.HasErrors())
 			done := make(chan hcl.Diagnostics, 1)
@@ -416,6 +421,81 @@ func TestTerraformSensitivity_Performance(t *testing.T) {
 				t.Fatal("too slow")
 			}
 		})
+	}
+}
+
+// Which fields are sensitive must not tell whether a sensitive value is null.
+func TestTerraformSensitiveFields_NullOrNot(t *testing.T) {
+	const all = "metadata.annotations.a metadata.annotations.b"
+	tests := []struct{ name, annotations, want string }{
+		{"text", `try({ a = "x-${var.hidden}", b = "visible" }, { a = "fallback", b = "fallback" })`, all},
+		{"part of an object", `{ b = try({ a = var.hidden, b = "b" }, {}).b }`, ""},
+		{"part of a local", `{ b = local.object.b }`, ""},
+		{"part of a list", `{ b = try([var.hidden, "b"], [])[1] }`, ""},
+		{"part of merged objects", `{ b = try(merge({ a = var.hidden }, { b = "b" }), {}).b }`, ""},
+		{"merged with a sensitive map", `try(merge({ a = "a", b = "b" }, var.labels), {})`, all},
+		{"merged with a sensitive map in an object", `try(merge({ a = "a", b = "b" }, local.object.labels), {})`, all},
+		{"module default in an object", `module.object`, "metadata.annotations.a"},
+		{"module default in a map", `module.map`, "metadata.annotations.a"},
+		{"module default in a list", `module.list`, "metadata.annotations.a"},
+		{"module default in a tuple", `module.tuple`, "metadata.annotations.a"},
+		{"module default in a set", `module.set`, all},
+		{"module set without the sensitive part", `module.dropped`, ""},
+	}
+	inputs := map[string][3]string{
+		"module.object":  {`object({ a = optional(string, "default"), b = string, c = optional(string, "c") })`, `try({ a = var.hidden, b = "b" }, {})`, `var.input`},
+		"module.map":     {`map(object({ v = optional(string, "default") }))`, `try({ a = { v = var.hidden }, b = { v = "b" } }, {})`, `{ a = var.input.a.v, b = var.input.b.v }`},
+		"module.list":    {`list(object({ v = optional(string, "default") }))`, `try([{ v = var.hidden }, { v = "b" }], [])`, `{ a = var.input[0].v, b = var.input[1].v }`},
+		"module.tuple":   {`tuple([object({ v = optional(string, "default") }), object({ v = string })])`, `try([{ v = var.hidden }, { v = "b" }], [])`, `{ a = var.input[0].v, b = var.input[1].v }`},
+		"module.dropped": {`set(object({ v = optional(string, "default") }))`, `[{ v = "a", w = var.hidden }]`, `{ a = tolist(var.input)[0].v }`},
+		"module.set":     {`set(object({ v = optional(string, "default") }))`, `try([{ v = var.hidden }, { v = "b" }], [])`, `{ a = tolist(var.input)[0].v, b = tolist(var.input)[1].v }`},
+	}
+	pod := func(annotations string) string {
+		return `
+resource "kubernetes_pod_v1" "web" {
+  metadata {
+    name        = "web"
+    annotations = ` + annotations + `
+  }
+  spec {
+    container { name = "c" }
+  }
+}
+`
+	}
+	for _, tt := range tests {
+		for _, value := range []struct{ name, hidden, labels string }{
+			{"value", `"value"`, `{ c = "value" }`},
+			{"null", "null", "null"},
+		} {
+			t.Run(tt.name+"/"+value.name, func(t *testing.T) {
+				files := map[string]string{"main.tf": `
+variable "hidden" {
+  type      = string
+  default   = ` + value.hidden + `
+  sensitive = true
+}
+variable "labels" {
+  type      = map(string)
+  default   = ` + value.labels + `
+  sensitive = true
+}
+locals {
+  object = try({ a = var.hidden, b = "b", labels = var.labels }, {})
+}
+`}
+				if input, ok := inputs[tt.annotations]; ok {
+					files["main.tf"] += "module \"m\" {\n  source = \"./m\"\n  input = " + input[1] + "\n}\n"
+					files["m/main.tf"] = "variable \"input\" { type = " + input[0] + " }\n" + pod(input[2])
+				} else {
+					files["main.tf"] += pod(tt.annotations)
+				}
+				fields, workloads := terraformSensitiveFields(t, files)
+				require.Contains(t, workloads, "web")
+				got := slices.DeleteFunc(fields["web"], func(field string) bool { return field == "metadata.annotations.c" })
+				assert.Equal(t, tt.want, strings.Join(got, " "))
+			})
+		}
 	}
 }
 
@@ -459,28 +539,6 @@ resource "kubernetes_pod_v1" "web" {
 			"one": {"metadata.annotations.config", "spec.containers.0.args.1", "spec.volumes.0.hostPath.path"},
 			"two": {"spec.volumes.0.hostPath.path"},
 		}},
-		{"module default for a sensitive null", map[string]string{"main.tf": `
-variable "nothing" {
-  type      = string
-  default   = null
-  sensitive = true
-}
-module "m" {
-  source = "./m"
-  config = try({ a = var.nothing, b = "b" }, {})
-}
-`, "m/main.tf": `
-variable "config" { type = object({ a = optional(string, "default"), b = string }) }
-resource "kubernetes_pod_v1" "web" {
-  metadata {
-    name        = "web"
-    annotations = { a = var.config.a, b = var.config.b }
-  }
-  spec {
-    container { name = "c" }
-  }
-}
-`}, map[string][]string{"web": {"metadata.annotations.a", "metadata.annotations.b"}}},
 		{"count", map[string]string{"main.tf": hidden + `
 resource "kubernetes_pod_v1" "web" {
   count = 1

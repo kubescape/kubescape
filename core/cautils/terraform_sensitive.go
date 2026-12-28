@@ -39,7 +39,6 @@ type terraformSensitivity struct {
 	// refersToMarked caches terraformMarkWalker.refersToMarked for the references
 	// to variables and locals of the module.
 	refersToMarked map[*hclsyntax.ScopeTraversalExpr]bool
-	stepsKeepMarks map[*hclsyntax.ScopeTraversalExpr]bool // the same for terraformStepsKeepMarks
 }
 
 // newTerraformSensitivity marks the values in vars of the variables that are
@@ -59,10 +58,11 @@ func newTerraformSensitivity(declared map[string]terraformVariable, vars map[str
 		}
 		if input, ok := inputs.sensitive[name]; ok {
 			converted, err := variable.convert(input)
-			if err != nil {
+			unknown, errUnknown := variable.convert(terraformSensitiveAsUnknown(input))
+			if err != nil || errUnknown != nil {
 				converted = cty.NilVal
 			}
-			marked[name] = terraformWithMarksOf(val, converted)
+			marked[name] = terraformMarkDefaults(terraformWithMarksOf(val, converted), unknown)
 			found = true
 		}
 	}
@@ -86,6 +86,51 @@ func terraformWithMarksOf(val, marked cty.Value) cty.Value {
 	return val.Mark(terraformSensitive)
 }
 
+// terraformSensitiveAsUnknown returns val with an unknown value in the place of every
+// sensitive one. A conversion keeps the marks of these, and no default takes their place.
+func terraformSensitiveAsUnknown(val cty.Value) cty.Value {
+	val, _ = cty.Transform(val, func(_ cty.Path, part cty.Value) (cty.Value, error) {
+		if part.IsMarked() {
+			return cty.UnknownVal(part.Type()).WithSameMarks(part), nil
+		}
+		return part, nil
+	})
+	return val
+}
+
+// terraformMarkDefaults marks the parts of val that are marked in unknown, the same value
+// converted with terraformSensitiveAsUnknown. The ones without a mark yet are defaults in
+// the type of a variable that took the place of a sensitive null, and would tell that it
+// is null.
+func terraformMarkDefaults(val, unknown cty.Value) cty.Value {
+	if val.IsMarked() || !unknown.ContainsMarked() {
+		return val
+	}
+	switch ty := val.Type(); {
+	case unknown.IsMarked():
+		return val.Mark(terraformSensitive)
+	case ty.IsObjectType() || ty.IsMapType():
+		elems, others := val.AsValueMap(), unknown.AsValueMap()
+		for key, elem := range elems {
+			elems[key] = terraformMarkDefaults(elem, others[key])
+		}
+		if ty.IsMapType() {
+			return cty.MapVal(elems)
+		}
+		return cty.ObjectVal(elems)
+	case ty.IsTupleType() || ty.IsListType():
+		elems, others := val.AsValueSlice(), unknown.AsValueSlice()
+		for i, elem := range elems {
+			elems[i] = terraformMarkDefaults(elem, others[i])
+		}
+		if ty.IsListType() {
+			return cty.ListVal(elems)
+		}
+		return cty.TupleVal(elems)
+	}
+	return val
+}
+
 // bind prepares ctx, a context with the module's variables and the locals
 // resolved so far. It takes the place of the one bound before: each holds all
 // locals, and a chain of locals needs a new one for every link.
@@ -94,7 +139,6 @@ func (s *terraformSensitivity) bind(ctx *hcl.EvalContext) {
 		marked := newTerraformEvalContext(s.vars, s.locals)
 		marked.Functions = s.functions
 		s.refersToMarked = map[*hclsyntax.ScopeTraversalExpr]bool{}
-		s.stepsKeepMarks = map[*hclsyntax.ScopeTraversalExpr]bool{}
 		s.module = ctx
 		s.contexts = map[*hcl.EvalContext]*hcl.EvalContext{ctx: marked}
 	}
@@ -196,9 +240,10 @@ func (s *terraformSensitivity) newFunctions() map[string]function.Function {
 
 // partsKeepMarks reports whether the marks in the result of expr say everything
 // about its sensitive parts. They do if a sensitive value can only become a part of
-// the result, or text in one. As an index, a condition or a function argument, it can
-// decide whether expr fails or what it selects, and HCL doesn't mark the other parts
-// for that.
+// the result. As an index, a condition, a function argument or in text, which fails
+// for a null, it can decide whether expr fails or what it selects, and HCL doesn't
+// mark the other parts for that. The answer must not depend on the content of a
+// sensitive value, not even on whether it is null, as reports show the answer.
 func (s *terraformSensitivity) partsKeepMarks(expr hcl.Expression, ctx *hcl.EvalContext) bool {
 	keepMarks := func(expr hclsyntax.Expression) bool { return s.partsKeepMarks(expr, ctx) }
 	switch e := expr.(type) {
@@ -208,58 +253,37 @@ func (s *terraformSensitivity) partsKeepMarks(expr hcl.Expression, ctx *hcl.Eval
 		})
 	case *hclsyntax.TupleConsExpr:
 		return !slices.ContainsFunc(e.Exprs, func(expr hclsyntax.Expression) bool { return !keepMarks(expr) })
-	case *hclsyntax.TemplateExpr:
-		return !slices.ContainsFunc(e.Parts, func(expr hclsyntax.Expression) bool { return !keepMarks(expr) })
 	case *hclsyntax.TemplateWrapExpr:
 		return keepMarks(e.Wrapped)
 	case *hclsyntax.ParenthesesExpr:
 		return keepMarks(e.Expression)
 	case *hclsyntax.ScopeTraversalExpr:
-		if !s.usesMarked(e, ctx) {
-			return true
+		// The way to the value must not lead through a sensitive one.
+		val, _ := terraformScopeValue(ctx, e.Traversal.RootName())
+		for _, step := range e.Traversal[1:] {
+			if val.IsMarked() {
+				return false
+			}
+			val, _ = step.TraversalStep(val)
 		}
-		val, scope := terraformScopeValue(ctx, e.Traversal.RootName())
-		if scope != s.contexts[s.module] {
-			return terraformStepsKeepMarks(val, e.Traversal[1:])
-		}
-		// As in refersToMarked, look at a large value only once.
-		keep, ok := s.stepsKeepMarks[e]
-		if !ok {
-			keep = terraformStepsKeepMarks(val, e.Traversal[1:])
-			s.stepsKeepMarks[e] = keep
-		}
-		return keep
+		return true
 	case *hclsyntax.FunctionCallExpr:
-		// A sensitive list of no arguments leaves no mark.
+		// merge skips a null argument and its mark, so no argument may be sensitive
+		// itself. In a list of arguments, that isn't checked.
 		if e.Name == "merge" && !e.ExpandFinal {
-			return !slices.ContainsFunc(e.Args, func(expr hclsyntax.Expression) bool { return !keepMarks(expr) })
+			return !slices.ContainsFunc(e.Args, func(expr hclsyntax.Expression) bool {
+				if !s.usesMarked(expr, ctx) {
+					return false
+				}
+				if !keepMarks(expr) {
+					return true
+				}
+				val, _ := expr.Value(ctx)
+				return val.IsMarked()
+			})
 		}
 	}
 	return !s.usesMarked(expr, ctx)
-}
-
-// terraformStepsKeepMarks reports whether steps lead from val to a value without
-// going through a marked one, and the marks in that value can't get lost.
-func terraformStepsKeepMarks(val cty.Value, steps hcl.Traversal) bool {
-	for _, step := range steps {
-		if val.IsMarked() {
-			return false
-		}
-		val, _ = step.TraversalStep(val)
-	}
-	return !terraformHasSensitiveNull(val)
-}
-
-// terraformHasSensitiveNull reports whether val is or contains a null that is marked
-// itself. Its mark can get lost: merge skips a null argument, and the default of a
-// module variable replaces a null attribute.
-func terraformHasSensitiveNull(val cty.Value) bool {
-	found := false
-	_ = cty.Walk(val, func(_ cty.Path, part cty.Value) (bool, error) {
-		found = found || part.IsMarked() && part.IsNull()
-		return !found, nil
-	})
-	return found
 }
 
 // closureMarks returns the mark of a sensitive value if the expression uses one,
