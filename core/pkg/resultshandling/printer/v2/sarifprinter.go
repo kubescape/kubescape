@@ -907,8 +907,10 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 			delete(r.PartialFingerprints, sarifFingerprintName)
 		}
 	}
-	// The line is part of this version too, so a fallback line leaves it out.
-	if !snapshot || precise {
+	// The line is part of this version too, so a fallback line leaves it out. A
+	// Terraform resource keeps it with the line of its block, but an RBAC subject
+	// has no block.
+	if _, _, subject := rbacSubjectBinding(rsrc); precise || !snapshot && !subject {
 		if fingerprint, ok := terraformFingerprints.add(opaSessionObj, ctl.GetID(), resource.resourceID, resource.relPath, location, &ac); ok {
 			r.PartialFingerprints[sarifFingerprintNameV2] = fingerprint
 		}

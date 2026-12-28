@@ -266,6 +266,62 @@ func TestTerraformFingerprintOfRBACSubject(t *testing.T) {
 	assert.False(t, ok, "only Terraform findings have the second version")
 }
 
+// A Terraform RBAC subject is reported on line 1 wherever its binding is, so it
+// has no second version.
+func TestSARIFPrinter_TerraformRBACSubjectOnFallbackLine(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.tf"), []byte(`
+resource "kubernetes_manifest" "role" {
+  manifest = { apiVersion = "rbac.authorization.k8s.io/v1", kind = "ClusterRole", metadata = { name = "reader" } }
+}
+resource "kubernetes_manifest" "binding" {
+  manifest = { apiVersion = "rbac.authorization.k8s.io/v1", kind = "ClusterRoleBinding", metadata = { name = "reader" } }
+}
+`), 0o600))
+	sources, _, locations, err := cautils.LoadResourcesFromTerraformWithLocations(context.Background(), dir, nil, dir)
+	require.NoError(t, err)
+
+	session := sarifExceptionSession(t)
+	session.AllResources = map[string]workloadinterface.IMetadata{}
+	session.TerraformSourceLocations = map[string]cautils.SourceLocation{}
+	var related []any
+	var relatedIDs []string
+	for file, workloads := range sources {
+		relPath, err := filepath.Rel(dir, file)
+		require.NoError(t, err)
+		for _, workload := range workloads {
+			id := workload.GetID()
+			session.AllResources[id] = workload
+			session.ResourceSource[id] = reporthandling.Source{Path: dir, RelativePath: relPath, FileType: "Terraform"}
+			session.TerraformSourceLocations[id] = locations[workload.GetObject()["sourcePath"].(string)]
+			related = append(related, workload.GetObject())
+			relatedIDs = append(relatedIDs, id)
+		}
+	}
+	require.Len(t, related, 2)
+	subject := objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
+		"name": "jane", "namespace": "", "kind": "User", "apiVersion": "rbac.authorization.k8s.io",
+		"relatedObjects": related,
+	})
+	control := sarifExceptionControl(failingRule("rbac", ""))
+	control.ResourceAssociatedRules[0].Paths = nil
+	control.ResourceAssociatedRules[0].RelatedResourcesIDs = relatedIDs
+	session.AllResources[subject.GetID()] = subject
+	session.ResourcesResult = map[string]resourcesresults.Result{
+		subject.GetID(): {ResourceID: subject.GetID(), AssociatedControls: []resourcesresults.ResourceAssociatedControl{control}},
+	}
+
+	raw := renderSARIF(t, NewSARIFPrinter(false), session)
+	requireValidSARIF(t, raw)
+	results := parseSARIFResults(t, raw)
+	require.Len(t, results, 1)
+	location := results[0].Locations[0].PhysicalLocation
+	require.Equal(t, "main.tf", *location.ArtifactLocation.URI)
+	require.Equal(t, 1, *location.Region.StartLine)
+	assert.Contains(t, results[0].PartialFingerprints, sarifFingerprintName)
+	assert.NotContains(t, results[0].PartialFingerprints, sarifFingerprintNameV2)
+}
+
 func localObject(kind, sourcePath string) map[string]any {
 	return map[string]any{
 		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind, "sourcePath": sourcePath,
