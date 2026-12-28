@@ -249,6 +249,67 @@ func TestLoadRejectsDuplicateKeys(t *testing.T) {
 	assert.Contains(t, err.Error(), "already defined")
 }
 
+func TestLoadDecodedContractNames(t *testing.T) {
+	input := strings.Replace(validContract, "defaultContract: developer", "defaultContract: &key b3du", 1)
+	input = strings.Replace(input, "    developer:", "    *key : {}\n    !!binary b3du:", 1)
+	_, err := Load([]byte(input), testOptions()) // !!binary b3du decodes to "own".
+	require.NoError(t, err)
+	_, err = Load([]byte(strings.Replace(input, "&key b3du", "&key own", 1)), testOptions())
+	require.ErrorContains(t, err, `mapping key "own" already defined`)
+}
+
+func TestLoadVersionBeforeAliasedContractsField(t *testing.T) {
+	input := strings.Replace(validContract, "defaultContract: developer", "defaultContract: &key contracts\n  *key : {}", 1)
+	opts := testOptions()
+	opts.RunningVersion = "v3.0.0"
+	_, err := Load([]byte(input), opts)
+	require.ErrorContains(t, err, "contract requires Kubescape v4.0.0")
+}
+
+func TestLoadContractKeyAliases(t *testing.T) {
+	input := strings.Replace(validContract, "defaultContract: developer", "defaultContract: &key developer", 1)
+	for _, tc := range []struct {
+		name, entries string
+	}{
+		{"alias last", "developer: {}\n    *key :"},
+		{"alias first", "*key : {}\n    developer:"},
+		{"merge source", "<<: [{developer: {}, *key : {}}]\n    developer:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			duplicate := strings.Replace(input, "    developer:", "    "+tc.entries, 1)
+			opts := testOptions()
+			opts.ContractName = "ci" // Duplicate names invalidate even unselected contracts.
+			_, err := Load([]byte(duplicate), opts)
+			require.ErrorContains(t, err, `mapping key "developer" already defined`)
+		})
+	}
+
+	unique := strings.Replace(input, "    developer:", "    *key :", 1)
+	selected, err := Load([]byte(unique), testOptions())
+	require.NoError(t, err)
+	assert.Equal(t, "developer", selected.ContractName)
+
+	// Explicit entries may override names inherited from a YAML merge.
+	merged := strings.Replace(unique, "  contracts:", "  contracts:\n    <<: {developer: {}}", 1)
+	overridden, err := Load([]byte(merged), testOptions())
+	require.NoError(t, err)
+	assert.Equal(t, selected.Contract, overridden.Contract)
+}
+
+func TestLoadRejectsDuplicateMergeTaggedAlias(t *testing.T) {
+	input := strings.Replace(validContract, "defaultContract: developer", "defaultContract: &key !!merge developer", 1)
+	input = strings.Replace(input, "    developer:", "    developer: {}\n    *key :", 1)
+	_, err := Load([]byte(input), testOptions())
+	require.ErrorContains(t, err, `mapping key "developer" already defined`)
+}
+
+func TestLoadIgnoresNullContractKeys(t *testing.T) {
+	input := strings.Replace(validContract, "  contracts:", "  contracts:\n    null: {}\n    ~: {}", 1)
+	selected, err := Load([]byte(input), testOptions())
+	require.NoError(t, err)
+	assert.Equal(t, "developer", selected.ContractName)
+}
+
 func TestLoadRejectsMultipleDocuments(t *testing.T) {
 	_, err := Load([]byte(validContract+"\n---\n{}\n"), testOptions())
 	require.Error(t, err)
