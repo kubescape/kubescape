@@ -1631,153 +1631,170 @@ spec:
 		"all findings must not collapse to line 1 for absolute-path file scans")
 }
 
-// TestPrintConfigurationScan_FixSuggestionRedactsSecretValueUnlessShowSecrets
-// is a regression test: collectFixes builds SARIF's "fixes" suggestions
-// (result.fixes[].artifactChanges[].replacements[].insertedContent) from
-// the same FixPath.Value that addResult's Message.Text already redacts --
-// but it is a second, independent place that value gets serialized into the
-// report, so it needs its own isSensitivePath check rather than relying on
-// the Message.Text filtering having already happened. This drives a full
-// serialized-SARIF report through printConfigurationScan and unmarshals it
-// back, the same way TestPrintConfigurationScan_FileScanResolvesLineNumbers
-// does, so it catches the fixes array specifically, not just the message.
-func TestPrintConfigurationScan_FixSuggestionRedactsSecretValueUnlessShowSecrets(t *testing.T) {
-	manifestDir := t.TempDir()
-	manifestPath := filepath.Join(manifestDir, "secret.yaml")
-	manifest := `apiVersion: v1
+// TestPrintConfigurationScan_FixSuggestionWithheldUnlessShowSecrets is a
+// regression test for the fixes array: collectFixes builds SARIF's "fixes"
+// suggestions (result.fixes[].artifactChanges[].replacements[].insertedContent)
+// from the same FixPath.Value that addResult's Message.Text already redacts,
+// but a fix is an edit a viewer can apply. Without --show-secrets a sensitive
+// value is withheld, so there is no correct edit to offer: writing the
+// redaction placeholder into the manifest would leave it noncompliant or
+// broken. The fix must be left out entirely, while --show-secrets still
+// offers the rule's value. This drives a full serialized-SARIF report through
+// printConfigurationScan and unmarshals it back, the same way
+// TestPrintConfigurationScan_FileScanResolvesLineNumbers does, so it checks
+// the fixes array specifically, not just the message.
+func TestPrintConfigurationScan_FixSuggestionWithheldUnlessShowSecrets(t *testing.T) {
+	const secretValue = "s3cr3t-plaintext-password"
+	cases := []struct {
+		name, kind, fileName, manifest, fixPath string
+		obj                                     map[string]interface{}
+	}{
+		{
+			name:     "Secret data",
+			kind:     "Secret",
+			fileName: "secret.yaml",
+			manifest: `apiVersion: v1
 kind: Secret
 metadata: {name: demo, namespace: default}
 data:
   password: "0000000000000000"
-`
-	require.NoError(t, os.WriteFile(manifestPath, []byte(manifest), 0600))
-
-	resourceID := "v1/Secret/default/demo"
-	obj := map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Secret",
-		"metadata": map[string]interface{}{
-			"name":      "demo",
-			"namespace": "default",
-		},
-		"data": map[string]interface{}{},
-	}
-	lw := localworkload.NewLocalWorkload(obj)
-	lw.SetPath("secret.yaml:0")
-
-	const secretValue = "s3cr3t-plaintext-password"
-	controlID := "C-0012"
-	ac := resourcesresults.ResourceAssociatedControl{
-		ControlID: controlID,
-		Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
-		ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
-			{
-				Name:   "credentials-in-env-var",
-				Status: apis.StatusFailed,
-				Paths: []armotypes.PosturePaths{
-					{
-						FixPath: armotypes.FixPath{
-							Path:  "data.password",
-							Value: secretValue,
-						},
-					},
-				},
+`,
+			fixPath: "data.password",
+			obj: map[string]interface{}{
+				"apiVersion": "v1", "kind": "Secret",
+				"metadata": map[string]interface{}{"name": "demo", "namespace": "default"},
+				"data":     map[string]interface{}{},
 			},
 		},
-	}
-
-	buildSession := func() *cautils.OPASessionObj {
-		session := cautils.NewOPASessionObjMock()
-		session.Metadata = &reporthandlingv2.Metadata{
-			ScanMetadata: reporthandlingv2.ScanMetadata{
-				ScanningTarget: reporthandlingv2.File,
+		{
+			// Sensitive only because a field above it is credential-shaped.
+			name:     "value nested under a credential-shaped key",
+			kind:     "DatabaseConfig",
+			fileName: "db.yaml",
+			manifest: `apiVersion: example.com/v1
+kind: DatabaseConfig
+metadata: {name: demo, namespace: default}
+spec:
+  credentials:
+    raw: "0000000000000000"
+`,
+			fixPath: "spec.credentials.raw",
+			obj: map[string]interface{}{
+				"apiVersion": "example.com/v1", "kind": "DatabaseConfig",
+				"metadata": map[string]interface{}{"name": "demo", "namespace": "default"},
+				"spec":     map[string]interface{}{"credentials": map[string]interface{}{}},
 			},
-			ContextMetadata: reporthandlingv2.ContextMetadata{
-				FileContextMetadata: &reporthandlingv2.FileContextMetadata{
-					FilePath: manifestPath,
-				},
-			},
-		}
-		session.ResourcesResult[resourceID] = resourcesresults.Result{
-			ResourceID:         resourceID,
-			AssociatedControls: []resourcesresults.ResourceAssociatedControl{ac},
-		}
-		session.ResourceSource = map[string]reporthandling.Source{
-			resourceID: {
-				Path:         manifestDir,
-				RelativePath: "secret.yaml",
-				FileType:     reporthandling.SourceTypeYaml,
-			},
-		}
-		session.AllResources[resourceID] = lw
-		session.Report = &reporthandlingv2.PostureReport{
-			SummaryDetails: reportsummary.SummaryDetails{
-				Controls: reportsummary.ControlSummaries{
-					controlID: reportsummary.ControlSummary{
-						ControlID:   controlID,
-						Name:        "Credentials in env var",
-						Description: "test",
-						Remediation: "redact the credential",
-						ScoreFactor: 8.0,
-					},
-				},
-			},
-		}
-		return session
-	}
-
-	insertedTexts := func(t *testing.T, sp *SARIFPrinter, session *cautils.OPASessionObj) []string {
-		t.Helper()
-		tmp, err := os.CreateTemp("", "sarif-fix-redaction-*.sarif")
-		require.NoError(t, err)
-		defer func() {
-			assert.NoError(t, tmp.Close())
-			assert.NoError(t, os.Remove(tmp.Name()))
-		}()
-		sp.writer = tmp
-		require.NoError(t, sp.printConfigurationScan(context.Background(), session))
-
-		raw, err := os.ReadFile(tmp.Name())
-		require.NoError(t, err)
-		var report sarif.Report
-		require.NoError(t, json.Unmarshal(raw, &report))
-		require.Len(t, report.Runs, 1)
-		require.NotEmpty(t, report.Runs[0].Results)
-
-		var texts []string
-		for _, result := range report.Runs[0].Results {
-			for _, fix := range result.Fixes {
-				for _, change := range fix.ArtifactChanges {
-					for _, replacement := range change.Replacements {
-						if replacement.InsertedContent != nil && replacement.InsertedContent.Text != nil {
-							texts = append(texts, *replacement.InsertedContent.Text)
-						}
-					}
-				}
-			}
-		}
-		return texts
+		},
 	}
 
 	origWD, err := os.Getwd()
 	require.NoError(t, err)
 	defer func() { _ = os.Chdir(origWD) }()
-	otherWD := t.TempDir()
-	require.NoError(t, os.Chdir(otherWD))
+	require.NoError(t, os.Chdir(t.TempDir()))
 
-	t.Run("redacted by default", func(t *testing.T) {
-		texts := insertedTexts(t, NewSARIFPrinter(false), buildSession())
-		require.NotEmpty(t, texts, "collectFixes must still produce a fix suggestion")
-		joined := strings.Join(texts, " ")
-		assert.NotContains(t, joined, secretValue)
-		assert.Contains(t, joined, redactedValue)
-	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manifestDir := t.TempDir()
+			manifestPath := filepath.Join(manifestDir, tc.fileName)
+			require.NoError(t, os.WriteFile(manifestPath, []byte(tc.manifest), 0600))
 
-	t.Run("revealed with showSecrets", func(t *testing.T) {
-		texts := insertedTexts(t, NewSARIFPrinter(true), buildSession())
-		require.NotEmpty(t, texts)
-		assert.Contains(t, strings.Join(texts, " "), secretValue)
-	})
+			resourceID := tc.obj["apiVersion"].(string) + "/" + tc.kind + "/default/demo"
+			lw := localworkload.NewLocalWorkload(tc.obj)
+			lw.SetPath(tc.fileName + ":0")
+
+			controlID := "C-0012"
+			ac := resourcesresults.ResourceAssociatedControl{
+				ControlID: controlID,
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+					Name:   "credentials-in-env-var",
+					Status: apis.StatusFailed,
+					Paths: []armotypes.PosturePaths{{
+						FixPath: armotypes.FixPath{Path: tc.fixPath, Value: secretValue},
+					}},
+				}},
+			}
+
+			buildSession := func() *cautils.OPASessionObj {
+				session := cautils.NewOPASessionObjMock()
+				session.Metadata = &reporthandlingv2.Metadata{
+					ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.File},
+					ContextMetadata: reporthandlingv2.ContextMetadata{
+						FileContextMetadata: &reporthandlingv2.FileContextMetadata{FilePath: manifestPath},
+					},
+				}
+				session.ResourcesResult[resourceID] = resourcesresults.Result{
+					ResourceID:         resourceID,
+					AssociatedControls: []resourcesresults.ResourceAssociatedControl{ac},
+				}
+				session.ResourceSource = map[string]reporthandling.Source{
+					resourceID: {Path: manifestDir, RelativePath: tc.fileName, FileType: reporthandling.SourceTypeYaml},
+				}
+				session.AllResources[resourceID] = lw
+				session.Report = &reporthandlingv2.PostureReport{
+					SummaryDetails: reportsummary.SummaryDetails{
+						Controls: reportsummary.ControlSummaries{
+							controlID: reportsummary.ControlSummary{
+								ControlID: controlID, Name: "Credentials in env var", Description: "test",
+								Remediation: "redact the credential", ScoreFactor: 8.0,
+							},
+						},
+					},
+				}
+				return session
+			}
+
+			// printReport returns the raw SARIF report and the text of every fix
+			// replacement in it.
+			printReport := func(t *testing.T, showSecrets bool) (string, []string) {
+				t.Helper()
+				tmp, err := os.CreateTemp("", "sarif-fix-redaction-*.sarif")
+				require.NoError(t, err)
+				defer func() {
+					assert.NoError(t, tmp.Close())
+					assert.NoError(t, os.Remove(tmp.Name()))
+				}()
+				sp := NewSARIFPrinter(showSecrets)
+				sp.writer = tmp
+				require.NoError(t, sp.printConfigurationScan(context.Background(), buildSession()))
+
+				raw, err := os.ReadFile(tmp.Name())
+				require.NoError(t, err)
+				var report sarif.Report
+				require.NoError(t, json.Unmarshal(raw, &report))
+				require.Len(t, report.Runs, 1)
+				require.NotEmpty(t, report.Runs[0].Results)
+
+				var texts []string
+				for _, result := range report.Runs[0].Results {
+					for _, fix := range result.Fixes {
+						for _, change := range fix.ArtifactChanges {
+							for _, replacement := range change.Replacements {
+								if replacement.InsertedContent != nil && replacement.InsertedContent.Text != nil {
+									texts = append(texts, *replacement.InsertedContent.Text)
+								}
+							}
+						}
+					}
+				}
+				return string(raw), texts
+			}
+
+			t.Run("withheld by default", func(t *testing.T) {
+				raw, texts := printReport(t, false)
+				assert.Empty(t, texts, "a fix whose value is withheld must not be offered as an edit")
+				assert.NotContains(t, raw, secretValue)
+				assert.Contains(t, raw, tc.fixPath+"="+redactedValue, "the affected fields still name the redacted fix")
+			})
+
+			t.Run("offered with showSecrets", func(t *testing.T) {
+				_, texts := printReport(t, true)
+				require.NotEmpty(t, texts, "with --show-secrets the rule's fix must still be offered")
+				assert.Contains(t, strings.Join(texts, " "), secretValue)
+				assert.NotContains(t, strings.Join(texts, " "), redactedValue)
+			})
+		})
+	}
 }
 
 // TestPrintConfigurationScan_ReviewPathGetsRelatedLocation is a regression test for evidence
