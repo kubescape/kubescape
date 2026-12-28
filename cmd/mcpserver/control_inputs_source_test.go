@@ -177,7 +177,7 @@ func TestScanControls_UsesTheListedInputs(t *testing.T) {
 }
 
 // Files are not part of the cluster: their scan keeps the inputs of the policy
-// source, as in the CLI.
+// source, as in the CLI. The bundled defaults would fail net-raw instead.
 func TestIaCScanControls_IgnoresTheControlInputResource(t *testing.T) {
 	dir := t.TempDir()
 	for name, capability := range map[string]string{"setuid": "SETUID", "net-raw": "NET_RAW"} {
@@ -186,10 +186,10 @@ func TestIaCScanControls_IgnoresTheControlInputResource(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name+".json"), manifest, 0o600))
 	}
 	ksServer := &KubescapeMcpserver{
-		policyGetter: newPolicySource("NET_RAW"),
-		k8sClient:    newFakeLiveCluster(t, controlInput(map[string]any{"insecureCapabilities": []any{"SETUID"}})),
+		policyGetter: newPolicySource("SETUID"),
+		k8sClient:    newFakeLiveCluster(t, controlInput(map[string]any{"insecureCapabilities": []any{"NET_RAW"}})),
 	}
 
 	failed, _ := failedDeployments(t, ksServer, "scan_local_iac_controls", map[string]any{"path": dir, "control_ids": "C-0046"})
-	assert.Equal(t, []string{"net-raw"}, failed)
+	assert.Equal(t, []string{"setuid"}, failed)
 }

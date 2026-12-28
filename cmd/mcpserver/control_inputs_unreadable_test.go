@@ -53,7 +53,8 @@ func (blockedDiscovery) ServerResourcesForGroupVersionWithContext(ctx context.Co
 }
 
 // A resource that cannot be read does not stop a scan, as in the CLI, but the
-// response says that the scan is degraded.
+// response says that the scan is degraded. It uses the inputs of the policy
+// source, not the bundled defaults, which would fail net-raw instead.
 func TestScanControls_ControlInputCannotBeRead(t *testing.T) {
 	defaultTimeout := controlInputsTimeout
 	controlInputsTimeout = 20 * time.Millisecond
@@ -93,13 +94,13 @@ func TestScanControls_ControlInputCannotBeRead(t *testing.T) {
 				})
 			}
 			tt.breakIt(cluster)
-			ksServer := &KubescapeMcpserver{policyGetter: newPolicySource("NET_RAW"), k8sClient: cluster}
+			ksServer := &KubescapeMcpserver{policyGetter: newPolicySource("SETUID"), k8sClient: cluster}
 
 			failed, degraded := failedDeployments(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046"})
-			assert.Equal(t, []string{"net-raw"}, failed)
+			assert.Equal(t, []string{"setuid"}, failed)
 			assert.Equal(t, tt.degraded, degraded)
 			if !tt.degraded {
-				assert.Equal(t, []string{"NET_RAW"}, listedCapabilities(t, ksServer))
+				assert.Equal(t, []string{"SETUID"}, listedCapabilities(t, ksServer))
 			}
 		})
 	}
