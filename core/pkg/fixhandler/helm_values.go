@@ -431,6 +431,11 @@ func renderChartWithOverrides(s HelmFixSuggestion, overrides map[string]string) 
 // checkFixPathOnRendered checks that the rendered suggestion resource has the
 // expected value at the correlated fix path.
 func checkFixPathOnRendered(s HelmFixSuggestion, rendered map[string][]workloadinterface.IMetadata, c CorrelatedValueFix) error {
+	// The override can add a second resource with this identity. The key then
+	// does not fix what is deployed under the name.
+	if _, err := findRenderedResource(rendered, s); errors.Is(err, errAmbiguousRenderedResource) {
+		return err
+	}
 	// Look only at what the suggestion's own template rendered. An override can
 	// disable it and enable another one that renders a resource with the same
 	// name, which the key does not fix.
@@ -578,13 +583,16 @@ func helperDefinitions(templates map[string]string) (map[string][]helperDefiniti
 // disabled differently: several charts can define the same name, and Helm uses
 // the last one among the enabled charts (see chartTemplateHelpers).
 func (st *templateCheckState) verifyHelperSelection(label string, chart *cautils.HelmChart, values map[string]any) error {
-	templates, err := chart.AllTemplates(values)
-	if err != nil {
-		return err
+	if len(st.visited) == 0 {
+		return nil
 	}
+	templates := chart.AllTemplates()
 	sources := make(map[string]string, len(templates))
 	for p, template := range templates {
-		sources[p] = template.Source
+		// Helm does not parse the templates of a disabled dependency.
+		if enabled, _ := st.enabled(template.Switches, values); enabled {
+			sources[p] = template.Source
+		}
 	}
 	definitions, err := helperDefinitions(sources)
 	if err != nil {
@@ -600,16 +608,14 @@ func (st *templateCheckState) verifyHelperSelection(label string, chart *cautils
 		// certainly enabled, and those after it of charts that may be.
 		candidates := make(map[string]bool)
 		unknown := make(map[string]bool)
+		certain := false
 		for _, definition := range slices.Backward(definitions[name]) {
 			if definition.empty {
 				continue
 			}
-			enabled, undecided := st.enabled(templates[definition.path].Switches, values)
-			if !enabled {
-				continue
-			}
+			_, undecided := st.enabled(templates[definition.path].Switches, values)
 			candidates[definition.body] = true
-			if len(undecided) == 0 {
+			if certain = len(undecided) == 0; certain {
 				break
 			}
 			for _, key := range undecided {
@@ -617,7 +623,7 @@ func (st *templateCheckState) verifyHelperSelection(label string, chart *cautils
 			}
 		}
 		// Without a certain one, an empty definition is used, or none.
-		if len(unknown) > 0 && slices.ContainsFunc(definitions[name], func(d helperDefinition) bool { return d.empty }) {
+		if !certain && len(unknown) > 0 && slices.ContainsFunc(definitions[name], func(d helperDefinition) bool { return d.empty }) {
 			candidates[""] = true
 		}
 		if len(candidates) > 1 {

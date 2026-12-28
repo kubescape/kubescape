@@ -623,6 +623,38 @@ func TestWriteHelmValuesFile_HelperOfADependencyThatMayBeDisabled(t *testing.T) 
 	t.Run("the parent's definition wins", func(t *testing.T) {
 		written(t, chartWith(t, "    condition: api.enabled\n", map[string]string{"templates/_shared.tpl": `{{- define "shared.flag" -}}yes{{- end -}}`}))
 	})
+	t.Run("an empty definition that never wins", func(t *testing.T) {
+		web := chartWith(t, "    condition: api.enabled\n", map[string]string{
+			"charts/worker/templates/_shared.tpl": flag,
+			"charts/z/Chart.yaml":                 "apiVersion: v2\nname: z\nversion: 0.1.0\n",
+			"charts/z/templates/_shared.tpl":      noFlag,
+		})
+		written(t, web)
+	})
+	t.Run("a disabled dependency that does not parse", func(t *testing.T) {
+		web := chartWith(t, "    condition: api.enabled\n", map[string]string{
+			"charts/worker/templates/_shared.tpl": flag,
+			"charts/api/templates/broken.yaml":    "{{ if }}",
+		})
+		web.HelmValueOptions.Values = []string{"api.enabled=false"}
+		written(t, web)
+	})
+	t.Run("no helper and a dependency that does not parse", func(t *testing.T) {
+		written(t, chartWith(t, "    condition: api.enabled\n", map[string]string{
+			"values.yaml":                      "securityContext:\n  privileged: true\napi:\n  enabled: false\n",
+			"templates/web.yaml":               privilegedDeployment("web", ""),
+			"charts/api/templates/broken.yaml": "{{ if }}",
+		}))
+	})
+	t.Run("a disabled dependency whose values do not merge", func(t *testing.T) {
+		web := chartWith(t, "    condition: api.enabled\n", map[string]string{
+			"charts/worker/templates/_shared.tpl": flag,
+			"charts/api/values.yaml":              "sub: none\n",
+			"charts/api/charts/sub/Chart.yaml":    "apiVersion: v2\nname: sub\nversion: 0.1.0\n",
+		})
+		web.HelmValueOptions.Values = []string{"api.enabled=false", "api.sub.x=1"}
+		written(t, web)
+	})
 	t.Run("no other definition", func(t *testing.T) {
 		written(t, chartWith(t, "    condition: api.enabled\n", map[string]string{"charts/worker/templates/_shared.tpl": ""}))
 	})
@@ -645,4 +677,16 @@ func TestWriteHelmValuesFile_KeyThatDisablesItsDependency(t *testing.T) {
 	assert.Equal(t, map[string]interface{}{
 		"securityContext": map[string]interface{}{"privileged": false},
 	}, readValuesFile(t, out))
+}
+
+// A key can enable a template that renders the same resource again. Which of
+// the two is deployed is not known, so the key is not verified.
+func TestWriteHelmValuesFile_KeyThatAddsAResourceWithTheSameIdentity(t *testing.T) {
+	chart := umbrellaChart(t)
+	writeChartFiles(t, chart, map[string]string{
+		"templates/other.yaml": "{{ if not .Values.securityContext.privileged }}\n" +
+			strings.Replace(privilegedDeployment("web", ""), "{{ .Values.securityContext.privileged }}", "true", 1) + "\n{{ end }}\n",
+	})
+	web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
+	requireHelmFixRefused(t, []HelmFixSuggestion{web}, "no correlated Helm values to write")
 }
