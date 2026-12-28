@@ -514,7 +514,10 @@ func extractFailingResourcesWithMatcher(report *reporthandlingv2.PostureReport, 
 
 					src := rawRes.GetSource()
 					if src != nil && src.RelativePath != "" {
-						entry.FilePath = src.RelativePath
+						// A report written on another OS can store separators
+						// native to that OS; normalize them so the path is usable
+						// here.
+						entry.FilePath = filepath.ToSlash(strings.ReplaceAll(src.RelativePath, `\`, "/"))
 					} else if sourcePathFile != "" {
 						entry.FilePath = sourcePathFile
 					} else if src != nil && src.Path != "" {
