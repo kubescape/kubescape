@@ -116,6 +116,10 @@ vim.api.nvim_create_autocmd('FileType', {
 })
 ```
 
+#### Using `--exceptions` with Neovim
+
+The YAML-only examples above do not attach `kubescape` to JSON buffers, so opening an existing exceptions file alone will not send `textDocument/didOpen` to the same server instance. When using `--exceptions <path>`, include `'json'` in `filetypes` (0.11+) / `pattern` (0.10) — or attach only that buffer with `vim.lsp.buf_attach_client(bufnr, client_id)` using the same `kubescape` client and `root_dir` as your manifests — and pass `'--exceptions', '<path>'` in `cmd`.
+
 #### Useful Neovim keymaps
 
 - **Hover card:** `K` (`vim.lsp.buf.hover()`, built-in default in Neovim 0.10+)
