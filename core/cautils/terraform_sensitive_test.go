@@ -397,14 +397,18 @@ func TestTerraformSensitivity_Performance(t *testing.T) {
 	for i := range 10_000 {
 		big[fmt.Sprintf("k%d", i)] = cty.ObjectVal(map[string]cty.Value{"x": cty.StringVal("a"), "y": cty.StringVal("b")})
 	}
-	vars := map[string]cty.Value{"open": cty.ObjectVal(big), "hidden": cty.ObjectVal(big)}
-	sensitivity := newTerraformSensitivity(map[string]terraformVariable{"hidden": {ty: cty.DynamicPseudoType, sensitive: true}}, vars, nil)
+	vars := map[string]cty.Value{"open": cty.ObjectVal(big), "hidden": cty.ObjectVal(big), "secret": cty.StringVal("value")}
+	sensitivity := newTerraformSensitivity(map[string]terraformVariable{
+		"hidden": {ty: cty.DynamicPseudoType, sensitive: true},
+		"secret": {ty: cty.String, sensitive: true},
+	}, vars, nil)
 	ctx := newTerraformEvalContext(vars, nil)
 	sensitivity.bind(ctx)
 	for name, source := range map[string]string{
 		"open variable":      `[for k in keys(var.open) : try(var.open[k].x, null)]`,
 		"sensitive variable": `[for k in keys(var.open) : try(var.hidden, {})[k].x]`,
 		"nested calls":       strings.Repeat(`try(merge({}, `, 40) + `{}` + strings.Repeat(`), {})`, 40),
+		"nested sensitive":   strings.Repeat(`try(merge({ a = var.secret, b = nonsensitive(`, 40) + `{}` + strings.Repeat(`) }), {})`, 40),
 	} {
 		t.Run(name, func(t *testing.T) {
 			expr, diags := hclsyntax.ParseExpression([]byte(source), "main.tf", hcl.InitialPos)
@@ -434,6 +438,8 @@ func TestTerraformSensitiveFields_NullOrNot(t *testing.T) {
 		{"part of a list", `{ b = try([var.hidden, "b"], [])[1] }`, ""},
 		{"part of merged objects", `{ b = try(merge({ a = var.hidden }, { b = "b" }), {}).b }`, ""},
 		{"merged with a sensitive map", `try(merge({ a = "a", b = "b" }, var.labels), {})`, all},
+		{"merged with a sensitive map in parentheses", `try(merge({ a = "a", b = "b" }, (var.labels)), {})`, all},
+		{"merged with a sensitive map as only text", `try(merge({ a = "a", b = "b" }, "${var.labels}"), {})`, all},
 		{"merged with a sensitive map in an object", `try(merge({ a = "a", b = "b" }, local.object.labels), {})`, all},
 		{"module default in an object", `module.object`, "metadata.annotations.a"},
 		{"module default in a map", `module.map`, "metadata.annotations.a"},

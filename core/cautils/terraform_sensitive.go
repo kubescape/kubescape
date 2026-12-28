@@ -272,18 +272,27 @@ func (s *terraformSensitivity) partsKeepMarks(expr hcl.Expression, ctx *hcl.Eval
 		// itself. In a list of arguments, that isn't checked.
 		if e.Name == "merge" && !e.ExpandFinal {
 			return !slices.ContainsFunc(e.Args, func(expr hclsyntax.Expression) bool {
-				if !s.usesMarked(expr, ctx) {
-					return false
-				}
-				if !keepMarks(expr) {
-					return true
-				}
-				val, _ := expr.Value(ctx)
-				return val.IsMarked()
+				return !keepMarks(expr) || terraformRefersToSensitive(expr, ctx)
 			})
 		}
 	}
 	return !s.usesMarked(expr, ctx)
+}
+
+// terraformRefersToSensitive reports whether expr is a reference to a value that is
+// marked itself. Of the expressions that keep their marks, no other one can be. It
+// evaluates nothing else, as that would take twice as long for each level of nested calls.
+func terraformRefersToSensitive(expr hclsyntax.Expression, ctx *hcl.EvalContext) bool {
+	switch e := expr.(type) {
+	case *hclsyntax.TemplateWrapExpr:
+		return terraformRefersToSensitive(e.Wrapped, ctx)
+	case *hclsyntax.ParenthesesExpr:
+		return terraformRefersToSensitive(e.Expression, ctx)
+	case *hclsyntax.ScopeTraversalExpr:
+		val, _ := e.Value(ctx)
+		return val.IsMarked()
+	}
+	return false
 }
 
 // closureMarks returns the mark of a sensitive value if the expression uses one,
