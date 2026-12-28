@@ -422,6 +422,15 @@ func TestPSSOutputRejectsAliasThroughMissingParent(t *testing.T) {
 // Scanning a directory again must work when its last gitlab-codequality report
 // is still in it, with and without issues in that report.
 func TestPSSDirectoryWithPreviousGitLabReport(t *testing.T) {
+	testPSSDirectoryRerun(t, "gitlab-codequality", "gl-code-quality-report.json")
+}
+
+func TestPSSDirectoryWithPreviousSARIFReport(t *testing.T) {
+	testPSSDirectoryRerun(t, "sarif", "pss.sarif.json")
+}
+
+func testPSSDirectoryRerun(t *testing.T, format, filename string) {
+	t.Helper()
 	for name, tc := range map[string]struct {
 		manifest string
 		fails    bool
@@ -432,9 +441,9 @@ func TestPSSDirectoryWithPreviousGitLabReport(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Chdir(dir) // the report holds paths relative to the working directory
-			output := filepath.Join(dir, "gl-code-quality-report.json")
+			output := filepath.Join(dir, filename)
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte(tc.manifest), 0o600))
-			flags := &pssFlags{level: "Baseline", format: "gitlab-codequality", output: output}
+			flags := &pssFlags{level: "Baseline", format: format, output: output}
 
 			var reports [][]byte
 			for range 2 {
@@ -451,4 +460,23 @@ func TestPSSDirectoryWithPreviousGitLabReport(t *testing.T) {
 			require.Equal(t, string(reports[0]), string(reports[1]))
 		})
 	}
+}
+
+func TestPSSDoesNotOverwriteAmbiguousSARIF(t *testing.T) {
+	dir := t.TempDir()
+	output := filepath.Join(dir, "pss.sarif.json")
+	pod := strings.ReplaceAll(outputSafetyManifest, "privileged: true", "privileged: false")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte(pod), 0o600))
+	var report bytes.Buffer
+	flags := &pssFlags{level: "Baseline", format: "sarif", stdout: &report}
+	require.NoError(t, runPSS(context.Background(), flags, []string{dir}))
+	ambiguous := bytes.Replace(report.Bytes(), []byte(`"runs":`), []byte(`"runs":[],"Runs":`), 1)
+	require.NotEqual(t, report.Bytes(), ambiguous)
+	require.NoError(t, os.WriteFile(output, ambiguous, 0o600))
+
+	flags.output = output
+	require.ErrorContains(t, runPSS(context.Background(), flags, []string{dir}), "would overwrite input manifest")
+	got, err := os.ReadFile(output)
+	require.NoError(t, err)
+	require.Equal(t, ambiguous, got)
 }

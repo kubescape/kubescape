@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sjson "k8s.io/apimachinery/pkg/util/json"
+	strictjson "sigs.k8s.io/json"
 )
 
 // supportedKinds maps each Kubernetes resource kind whose PodSpec can be
@@ -285,7 +286,7 @@ const (
 )
 
 // IsJSONReportFile reports whether a file contains only a report that predict
-// pss wrote as JSON: its json or its gitlab-codequality format.
+// pss wrote as JSON: its json, sarif or gitlab-codequality format.
 func IsJSONReportFile(path string) bool {
 	data, err := readWorkloadFile(path)
 	return err == nil && isJSONReport(data)
@@ -303,7 +304,13 @@ func isJSONReport(data []byte) bool {
 	if bytes.HasPrefix(data, []byte("[")) {
 		return isGitLabReport(data)
 	}
-	if !bytes.HasPrefix(data, []byte("{")) || !bytes.Contains(data, []byte(`"failing_workloads"`)) {
+	if !bytes.HasPrefix(data, []byte("{")) {
+		return false
+	}
+	if bytes.Contains(data, []byte(`"runs"`)) && bytes.Contains(data, []byte(`"$schema"`)) {
+		return isPSSSARIFReport(data)
+	}
+	if !bytes.Contains(data, []byte(`"failing_workloads"`)) {
 		return false
 	}
 	var report struct {
@@ -327,6 +334,75 @@ func isJSONReport(data []byte) bool {
 	return report.Kind == nil && report.APIVersion == nil && report.Namespace != nil &&
 		validLevel && report.Summary != nil && report.Summary.TotalWorkloads != nil &&
 		report.Summary.Passing != nil && report.Summary.Failing != nil && report.FailingWorkloads != nil
+}
+
+// The overwrite decision must not depend on case folding or the order of
+// duplicate keys. Apply the same strict checks at each RawMessage boundary.
+func decodeSARIF(data []byte, dst any) bool {
+	strictErrors, err := strictjson.UnmarshalStrict(data, dst)
+	return err == nil && len(strictErrors) == 0
+}
+
+// isPSSSARIFReport also authorizes replacing the file. Match writeSARIF's
+// schema and driver even for a passing scan, where both arrays are empty.
+func isPSSSARIFReport(data []byte) bool {
+	const schemaURL = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json"
+	var report struct {
+		Schema  string          `json:"$schema"`
+		Version string          `json:"version"`
+		Runs    json.RawMessage `json:"runs"`
+	}
+	if !decodeSARIF(data, &report) || report.Schema != schemaURL || report.Version != "2.1.0" {
+		return false
+	}
+	var run struct {
+		Tool *struct {
+			Driver *struct {
+				Name           string          `json:"name"`
+				Version        string          `json:"version"`
+				InformationURI string          `json:"informationUri"`
+				Rules          json.RawMessage `json:"rules"`
+			} `json:"driver"`
+		} `json:"tool"`
+		Results    json.RawMessage `json:"results"`
+		ColumnKind json.RawMessage `json:"columnKind"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(report.Runs))
+	var raw json.RawMessage
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') || dec.Decode(&raw) != nil || dec.More() ||
+		!decodeSARIF(raw, &run) || run.Tool == nil || run.Tool.Driver == nil {
+		return false
+	}
+	driver := run.Tool.Driver
+	return (run.ColumnKind == nil || string(run.ColumnKind) == `"utf16CodeUnits"`) &&
+		driver.Name == "kubescape" && driver.InformationURI == "https://kubescape.io" &&
+		pssSARIFEntries(driver.Rules, "id") && pssSARIFEntries(run.Results, "ruleId")
+}
+
+// Check one entry at a time, as for GitLab reports. The enclosing document
+// has already been decoded in full, including the closing array delimiter.
+func pssSARIFEntries(data []byte, field string) bool {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return false
+	}
+	for dec.More() {
+		var raw json.RawMessage
+		var entry map[string]any
+		if dec.Decode(&raw) != nil || !decodeSARIF(raw, &entry) {
+			return false
+		}
+		for key := range entry {
+			if key != field && strings.EqualFold(key, field) {
+				return false
+			}
+		}
+		id, _ := entry[field].(string)
+		if !strings.HasPrefix(id, "PSS/") {
+			return false
+		}
+	}
+	return true
 }
 
 // isGitLabReport reports whether data is a gitlab-codequality report of predict

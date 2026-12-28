@@ -1,6 +1,7 @@
 package exposure
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -136,6 +137,54 @@ func TestServiceExposure_IngressRuleExposesServiceWithHost(t *testing.T) {
 	paths, _ := idx.ServiceExposure(ref("ns", "app"))
 	if len(paths) != 1 || paths[0].Kind != ExposureIngress || paths[0].Host != "app.example.com" {
 		t.Errorf("paths = %+v, want one ExposureIngress with host app.example.com", paths)
+	}
+}
+
+func TestServiceExposure_IngressReportsEachHostOnce(t *testing.T) {
+	rule := func(host string, services ...string) networkingv1.IngressRule {
+		http := &networkingv1.HTTPIngressRuleValue{}
+		for i, name := range services {
+			http.Paths = append(http.Paths, networkingv1.HTTPIngressPath{Path: fmt.Sprintf("/p%d", i), Backend: ingressBackend(name)})
+		}
+		return networkingv1.IngressRule{Host: host, IngressRuleValue: networkingv1.IngressRuleValue{HTTP: http}}
+	}
+	path := func(host string) ExposurePath {
+		return ExposurePath{Kind: ExposureIngress, Source: "ns/web", Host: host}
+	}
+	tests := []struct {
+		name string
+		spec networkingv1.IngressSpec
+		want []ExposurePath
+	}{
+		{
+			name: "several paths of one rule",
+			spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{rule("a.example.com", "app", "other", "app")}},
+			want: []ExposurePath{path("a.example.com")},
+		},
+		{
+			name: "several rules for one host",
+			spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{rule("a.example.com", "app"), rule("a.example.com", "app")}},
+			want: []ExposurePath{path("a.example.com")},
+		},
+		{
+			name: "default backend and a rule without a host",
+			spec: networkingv1.IngressSpec{DefaultBackend: ptrBackend(ingressBackend("app")), Rules: []networkingv1.IngressRule{rule("", "app")}},
+			want: []ExposurePath{path("")},
+		},
+		{
+			name: "different hosts stay separate, in rule order",
+			spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{rule("b.example.com", "app", "app"), rule("a.example.com", "app")}},
+			want: []ExposurePath{path("b.example.com"), path("a.example.com")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ing := networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "web"}, Spec: tt.spec}
+			idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, []networkingv1.Ingress{ing}, nil, nil, nil)
+			if paths, _ := idx.ServiceExposure(ref("ns", "app")); !slices.Equal(paths, tt.want) {
+				t.Errorf("paths = %+v, want %+v", paths, tt.want)
+			}
+		})
 	}
 }
 

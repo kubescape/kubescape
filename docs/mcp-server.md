@@ -246,6 +246,8 @@ Results come in pages and carry `total`, `returned`, `truncated`, and `findings`
 
 Each new analysis recomputes findings from workloads, vulnerability reports, and exposure resources such as Services and NetworkPolicies. Pages do not share a snapshot. Changes between pages can cause a finding to appear twice or be skipped. Identical concurrent requests share one analysis. Because the server matches requests by `offset` as well as the other arguments, even a later page can reuse data read before a change.
 
+The response does not include an inventory version or snapshot identifier. Inventory changes may cause findings to be skipped or repeated even when `total` remains unchanged and no warnings are reported. Clients that require a consistent and complete traversal must establish inventory stability independently of the tool responses. Without such verification, the collected pages should be treated as best-effort results rather than a complete snapshot.
+
 Check warnings on every page for incomplete reads, such as unresolved workloads or missing reports. If reads are incomplete, resolve the failures before retrying. If resources changed or reads were incomplete, wait for the resources to stabilize. At every offset you may request, wait for all matching requests that started before stabilization to finish. Then restart at `offset: 0`. Keep the resources stable and use the same filters throughout.
 
 **Parameters:**
@@ -506,6 +508,9 @@ Find every workload whose stored vulnerability reports contain a given CVE, and 
 | `cve_id` | string | Yes | CVE identifier to search for (case-insensitive, e.g. `CVE-2023-24531`) |
 | `namespace` | string | No | Only return workloads in this namespace (default: cluster-wide) |
 | `limit` | number | No | Workloads to return, 1 to 50 (default 10) |
+| `offset` | number | No | Non-negative number of matching workloads to skip (default 0) |
+
+When `truncated` is true, pass `next_offset` as `offset` with the same filters. For example, if 52 workloads match in one namespace, `limit: 50` returns the first 50 and `next_offset: 50`. Adding `offset: 50` returns the last two. `total` and `loaded` count all matches. Each request reads current reports, so changes between calls can cause repeated or missing workloads.
 
 **Example response:**
 ```json
@@ -617,8 +622,11 @@ A finding whose PURL has no namespace (`pkg:maven/common@1`) cannot always be ti
 | `version` | string | No | Only this version or versions in the same release line, e.g. `3.0` matches `3.0.7` but `3.1` does not match `3.10.2`. A prefix that ends at a separator, like `3.0.`, also matches; a Debian epoch (`1:`) and a leading `v` or `go` are ignored, so `3.0` matches `1:3.0.11` and `0.17` matches `v0.17.0` |
 | `namespace` | string | No | Only search workloads in this namespace (default: cluster-wide) |
 | `limit` | number | No | Workload rows to return, 1 to 100 (default 20) |
+| `offset` | number | No | Non-negative number of matching rows to skip (default 0) |
 
-When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives the number of rows per namespace, so a client can ask about one namespace instead of raising `limit`. `narrow_with` is absent when a namespace was given or every row is in one namespace, because then there is nothing to narrow to.
+When `truncated` is true, pass `next_offset` as `offset` with the same filters to read the next page. Offsets count rows, so one workload can span pages. `counts` and `total` cover all matches. Each request reads current reports, so changes between calls can cause repeated or missing rows.
+
+On truncated pages, `narrow_with` gives the number of rows per namespace, so a client can ask about one namespace instead of raising `limit`. `narrow_with` is absent when a namespace was given or every row is in one namespace, because then there is nothing to narrow to.
 
 **Example response (shortened):**
 ```json
