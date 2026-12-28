@@ -60,3 +60,17 @@ func TestCodeQualityDescriptionUsesGenerateName(t *testing.T) {
 
 	assert.Contains(t, issue.Description, "(Job/migrate-*)")
 }
+
+// TestResourceDisplayNameKeepsTheLabelOnOneLine pins that a generateName with
+// control characters cannot fabricate report lines.
+func TestResourceDisplayNameKeepsTheLabelOnOneLine(t *testing.T) {
+	resource := &mockResource{kind: "Job", obj: map[string]any{
+		"metadata": map[string]any{"generateName": "migrate-\nName: fake\x1b[31m"},
+	}}
+
+	got := resourceDisplayName(resource)
+
+	assert.NotContains(t, got, "\n")
+	assert.NotContains(t, got, "\x1b")
+	assert.Contains(t, got, "migrate-")
+}

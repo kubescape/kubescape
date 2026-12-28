@@ -2,6 +2,8 @@ package printer
 
 import (
 	"fmt"
+	"strings"
+	"unicode"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 )
@@ -27,5 +29,16 @@ func resourceDisplayName(resource workloadinterface.IMetadata) string {
 	if generateName == "" {
 		return ""
 	}
-	return fmt.Sprintf("%s*", generateName)
+	return fmt.Sprintf("%s*", singleLine(generateName))
+}
+
+// singleLine keeps a manifest-controlled label on one line and free of terminal
+// control characters, so it cannot fabricate report lines.
+func singleLine(name string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, name)
 }

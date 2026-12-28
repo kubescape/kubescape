@@ -477,7 +477,7 @@ func (pp *PrettyPrinter) printGroupedResource(indent string, title string, rsc [
 	resources := []string{}
 	for r := range rsc {
 		relatedObjectsStr := generateRelatedObjectsStr(rsc[r])
-		line := fmt.Sprintf("%s%s - %s %s", indent, rsc[r].resource.GetKind(), resourceDisplayName(rsc[r].resource), relatedObjectsStr)
+		line := fmt.Sprintf("%s%s - %s %s", indent, rsc[r].resource.GetKind(), sanitizeText(resourceDisplayName(rsc[r].resource)), relatedObjectsStr)
 		if rsc[r].assistedRemediation != "" {
 			line = strings.TrimRight(line, " ") + " " + rsc[r].assistedRemediation
 		}
