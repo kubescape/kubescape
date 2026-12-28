@@ -512,14 +512,12 @@ func sanitizeText(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// mdCellReplacer encodes every character that can start inline Markdown or
-// HTML as a character reference, so that names from scanned files are shown
-// as text: no code span, emphasis, strikethrough, link, image, autolink or
-// HTML tag can form, and a pipe cannot end a table cell. A character
-// reference is always shown as the character it stands for, so a backslash
-// in the text cannot cancel it the way it would cancel a "\" escape. The
-// replacer makes a single pass, so the "&" it writes is not encoded again.
+// mdCellReplacer encodes inline Markdown, HTML and table delimiters in one
+// pass. Break bare URL prefixes too: GFM otherwise includes character
+// references like &#95; in the link text before decoding them.
 var mdCellReplacer = strings.NewReplacer(
+	"://", "&#58;//",
+	"www.", "www&#46;",
 	`\`, "&#92;",
 	"`", "&#96;",
 	"*", "&#42;",

@@ -333,7 +333,7 @@ func workerWithHelperBranch(t *testing.T, name string, files map[string]string) 
 	return privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
 }
 
-func requireRefused(t *testing.T, suggestions []HelmFixSuggestion, want string) {
+func requireHelmFixRefused(t *testing.T, suggestions []HelmFixSuggestion, want string) {
 	t.Helper()
 	out := filepath.Join(t.TempDir(), "values.yaml")
 	require.ErrorContains(t, WriteHelmValuesFile(suggestions, out, false), want)
@@ -359,7 +359,7 @@ func TestWriteHelmValuesFile_IgnoresHelpersOfADisabledDependency(t *testing.T) {
 		}
 	}
 	t.Run("the enabled helper branches", func(t *testing.T) {
-		requireRefused(t, []HelmFixSuggestion{workerWithHelperBranch(t, "shared.flag", files(constant, branching))}, "indirect lookup or helper call")
+		requireHelmFixRefused(t, []HelmFixSuggestion{workerWithHelperBranch(t, "shared.flag", files(constant, branching))}, "indirect lookup or helper call")
 	})
 	t.Run("only the disabled helper branches", func(t *testing.T) {
 		out := filepath.Join(t.TempDir(), "values.yaml")
@@ -373,7 +373,7 @@ func TestWriteHelmValuesFile_InspectsAHelperPastANestedEnd(t *testing.T) {
 		"charts/worker/templates/_helpers.tpl": `{{- define "worker.hostPID" -}}{{- if .Values.enabled }}true{{- end }}{{- if .Values.debug }}true{{- end }}{{- end -}}`,
 	})
 	worker.HelmValueOptions.Values = []string{"worker.enabled=false"}
-	requireRefused(t, []HelmFixSuggestion{worker}, "indirect lookup or helper call")
+	requireHelmFixRefused(t, []HelmFixSuggestion{worker}, "indirect lookup or helper call")
 
 	worker.HelmValueOptions.Values = []string{"worker.enabled=false", "worker.debug=false"}
 	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker}, filepath.Join(t.TempDir(), "values.yaml"), false))
@@ -388,7 +388,7 @@ func TestWriteHelmValuesFile_RecursiveHelper(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			worker := workerWithHelperBranch(t, "worker.h", map[string]string{"charts/worker/templates/_helpers.tpl": helper})
-			requireRefused(t, []HelmFixSuggestion{worker}, "indirect lookup or helper call")
+			requireHelmFixRefused(t, []HelmFixSuggestion{worker}, "indirect lookup or helper call")
 
 			worker.HelmValueOptions.Values = []string{"worker.debug=false"}
 			require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker}, filepath.Join(t.TempDir(), "values.yaml"), false))
@@ -418,7 +418,7 @@ spec:
 	})
 	web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
 	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
-	requireRefused(t, []HelmFixSuggestion{web, worker}, ".Values.worker.securityContext.privileged")
+	requireHelmFixRefused(t, []HelmFixSuggestion{web, worker}, ".Values.worker.securityContext.privileged")
 
 	// The option states the scan's value, so the branch is established.
 	web.HelmValueOptions.Values = []string{"worker.securityContext.privileged=true"}
@@ -442,7 +442,7 @@ func TestWriteHelmValuesFile_DependencyGlobalIsSetByTheParent(t *testing.T) {
 	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
 
 	worker.HelmValueOptions.Values = []string{"worker.global.useA=true"}
-	requireRefused(t, []HelmFixSuggestion{worker}, ".Values.global.useA")
+	requireHelmFixRefused(t, []HelmFixSuggestion{worker}, ".Values.global.useA")
 
 	worker.HelmValueOptions.Values = []string{"global.useA=true"}
 	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{worker}, filepath.Join(t.TempDir(), "values.yaml"), false))
@@ -463,7 +463,7 @@ func TestWriteHelmValuesFile_InspectsTheHelperTheOverrideSelects(t *testing.T) {
 		"charts/worker/templates/_shared.tpl": `{{- define "shared.flag" -}}{{- if not .Values.debug -}}true{{- end -}}{{- end -}}`,
 	})
 	web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
-	requireRefused(t, []HelmFixSuggestion{web}, "indirect lookup or helper call")
+	requireHelmFixRefused(t, []HelmFixSuggestion{web}, "indirect lookup or helper call")
 
 	web.HelmValueOptions.Values = []string{"debug=false"}
 	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{web}, filepath.Join(t.TempDir(), "values.yaml"), false))
@@ -486,7 +486,7 @@ func TestWriteHelmValuesFile_RefusesABranchOnASubchartContext(t *testing.T) {
 			})
 			web := privilegedSuggestion(chart, "", "templates/web.yaml", "web")
 			web.HelmValueOptions.Values = []string{"debug=false", "worker.other=true"}
-			requireRefused(t, []HelmFixSuggestion{web}, "indirect lookup or helper call")
+			requireHelmFixRefused(t, []HelmFixSuggestion{web}, "indirect lookup or helper call")
 		})
 	}
 }
@@ -501,7 +501,7 @@ func TestWriteHelmValuesFile_DependencyGlobalOfAnotherType(t *testing.T) {
 	})
 	worker := privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")
 	worker.HelmValueOptions.Values = []string{"global.useA=false"}
-	requireRefused(t, []HelmFixSuggestion{worker}, ".Values.global.useA")
+	requireHelmFixRefused(t, []HelmFixSuggestion{worker}, ".Values.global.useA")
 }
 
 // The override disables the worker, and the parent renders a workload with the
@@ -515,16 +515,16 @@ func TestWriteHelmValuesFile_IgnoresAReplacementFromAnotherTemplate(t *testing.T
 		"charts/worker/Chart.yaml":            workerChartYAML,
 		"charts/worker/templates/worker.yaml": privilegedDeployment("worker", ""),
 	})
-	requireRefused(t, []HelmFixSuggestion{privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")}, "no correlated Helm values to write")
+	requireHelmFixRefused(t, []HelmFixSuggestion{privilegedSuggestion(chart, "charts/worker", "templates/worker.yaml", "worker")}, "no correlated Helm values to write")
 }
 
 // The chart is rendered several times, and stdin can be read only once.
 func TestWriteHelmValuesFile_RefusesValuesFromStdin(t *testing.T) {
 	web := privilegedSuggestion(umbrellaChart(t), "", "templates/web.yaml", "web")
 	web.HelmValueOptions.ValueFiles = []string{"-"}
-	requireRefused(t, []HelmFixSuggestion{web}, "standard input")
+	requireHelmFixRefused(t, []HelmFixSuggestion{web}, "standard input")
 	web.HelmValueOptions.ValueFiles, web.HelmValueOptions.FileValues = nil, []string{"a=x.txt,debug=-"}
-	requireRefused(t, []HelmFixSuggestion{web}, "standard input")
+	requireHelmFixRefused(t, []HelmFixSuggestion{web}, "standard input")
 }
 
 // The worker's own key disables the worker, so it is dropped. That must not

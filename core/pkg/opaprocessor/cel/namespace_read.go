@@ -6,6 +6,23 @@ import (
 	"github.com/google/cel-go/common/types"
 )
 
+// WithoutNamespaceValidations returns a copy of the policy containing just
+// the validations that can run without Namespace data. The declarations and
+// validation order are preserved so the ordinary evaluator can still share a
+// single activation and cost budget across the remaining validations.
+func (e *Evaluator) WithoutNamespaceValidations(v *VAP) *VAP {
+	filtered := *v
+	filtered.Validations = make([]Validation, 0, len(v.Validations))
+	probe := *v
+	for i, validation := range v.Validations {
+		probe.Validations = v.Validations[i : i+1]
+		if !e.ReadsNamespaceObjectInValidations(&probe) {
+			filtered.Validations = append(filtered.Validations, validation)
+		}
+	}
+	return &filtered
+}
+
 // ReadsNamespaceObjectInValidations reports whether a validation can evaluate
 // the Namespace object binding. Message expressions are intentionally absent:
 // they only format an already-reached violation. Match conditions are also

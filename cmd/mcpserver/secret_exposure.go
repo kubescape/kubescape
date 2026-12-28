@@ -495,11 +495,13 @@ func executeSecretExposureScan(
 		}
 	}
 
+	var rawWorkloads []unstructured.Unstructured
 	var analyzedWorkloads []unstructured.Unstructured
 	var workloadFindings []SecretFinding
 
 	if len(workloadTargets) > 0 {
-		rawWorkloads, toolErr := listPSSWorkloads(ctx, dynClient, namespace, workloadTargets)
+		var toolErr *mcp.CallToolResult
+		rawWorkloads, toolErr = listPSSWorkloads(ctx, dynClient, namespace, workloadTargets)
 		if toolErr != nil {
 			return toolErr, nil
 		}
@@ -517,6 +519,18 @@ func executeSecretExposureScan(
 		workloadFindings = deduplicateWorkloadFindings(workloadFindings, rawWorkloads)
 	}
 
+	var nsWarning string
+	if len(rawWorkloads) == 0 && (cmList == nil || len(cmList.Items) == 0) && namespace != "" {
+		var nsToolErr *mcp.CallToolResult
+		nsWarning, nsToolErr = verifyPSSNamespace(ctx, dynClient, namespace)
+		if nsToolErr != nil {
+			return nsToolErr, nil
+		}
+		if nsWarning != "" {
+			warnings = append(warnings, nsWarning)
+		}
+	}
+
 	// Check if a specific resource was requested but not found
 	if resourceName != "" {
 		found := len(analyzedWorkloads) > 0 || len(analyzedConfigMaps) > 0
@@ -524,6 +538,9 @@ func executeSecretExposureScan(
 			details := map[string]any{"argument": "resource_name", "namespace": namespace, "resource_name": resourceName}
 			if filterKind != "" {
 				details["resource_kind"] = filterKind
+			}
+			if nsWarning != "" {
+				details["warning"] = nsWarning
 			}
 			return mcpToolError(ErrCodeResourceNotFound,
 				fmt.Sprintf("resource %q not found in namespace %q", resourceName, namespace),

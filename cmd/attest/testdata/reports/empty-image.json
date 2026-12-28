@@ -1,0 +1,16 @@
+{
+  "matches": [],
+  "source": {
+    "type": "directory",
+    "target": "image-a"
+  },
+  "distro": {
+    "name": "",
+    "version": "",
+    "idLike": null
+  },
+  "descriptor": {
+    "name": "",
+    "version": ""
+  }
+}

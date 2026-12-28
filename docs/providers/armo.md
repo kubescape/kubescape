@@ -10,7 +10,7 @@ Using ARMO Platform, you will save valuable time and make spot-on hardening deci
     ```
     curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
     ```
-    > Alternatively, you can [install Kubescape using package managers](../installation.md#installation)
+    > Alternatively, you can [install Kubescape using package managers](../installation.md#package-managers)
 
 2. Scan Kubescape with the `--server` flag
     ```

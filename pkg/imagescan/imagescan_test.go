@@ -1485,7 +1485,7 @@ func TestHTTPOnlyCredentialGuard(t *testing.T) {
 	defer bearerSrv.Close()
 
 	bearerHost := strings.TrimPrefix(bearerSrv.URL, "http://")
-	_, _, _, err = provideFromRegistryWithGuard(context.Background(), bearerHost+"/ns/img:v1", RegistryCredentials{}, ScanOptions{}, staticIdentityTokenKeychain{})
+	_, _, _, err = new(registryScan).provideFromRegistryWithGuard(context.Background(), bearerHost+"/ns/img:v1", RegistryCredentials{}, ScanOptions{}, staticIdentityTokenKeychain{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "plain http")
 	assert.False(t, sawRefreshToken.Load(), "plaintext HTTP bearer realm must never receive keychain IdentityToken refresh_token")
@@ -1674,7 +1674,7 @@ func TestProvideFromRegistryWithGuard_LayeredImageAndPlatformMismatch(t *testing
 	require.NoError(t, remote.Write(parsedRef, img, remote.WithTransport(srv.Client().Transport)))
 
 	// 1. Scanning the layered image with matching platform succeeds and catalogs musl from the layer.
-	pkgs, _, sbomDoc, err := provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil)
+	pkgs, _, sbomDoc, err := new(registryScan).provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, sbomDoc)
 	require.NotEmpty(t, pkgs)
@@ -1688,7 +1688,7 @@ func TestProvideFromRegistryWithGuard_LayeredImageAndPlatformMismatch(t *testing
 	assert.True(t, foundMusl, "expected musl package to be cataloged from layered image")
 
 	// 2. Requesting linux/arm64 against a single linux/amd64 manifest must return ErrPlatformMismatch.
-	_, _, _, err = provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/arm64"}, nil)
+	_, _, _, err = new(registryScan).provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/arm64"}, nil)
 	var mismatchErr *image.ErrPlatformMismatch
 	require.ErrorAs(t, err, &mismatchErr)
 }
@@ -1962,10 +1962,9 @@ func TestScanWithOptions_MixedCaseImageHostUsesExplicitCredentials(t *testing.T)
 
 				kc := &recordingFallbackKeychain{}
 				svc := &Service{
-					vp:        stubVulnerabilityProvider{},
-					vexClient: NewVexClient(),
-					sources:   []string{"registry"},
-					keychain:  kc,
+					vp:       stubVulnerabilityProvider{},
+					sources:  []string{"registry"},
+					keychain: kc,
 				}
 				res, scanErr := svc.ScanWithOptions(
 					context.Background(),
@@ -2008,10 +2007,9 @@ func TestScanWithOptions_MixedCaseImageHostUsesExplicitCredentials(t *testing.T)
 
 			kc := &recordingFallbackKeychain{}
 			svc := &Service{
-				vp:        stubVulnerabilityProvider{},
-				vexClient: NewVexClient(),
-				sources:   nil,
-				keychain:  kc,
+				vp:       stubVulnerabilityProvider{},
+				sources:  nil,
+				keychain: kc,
 			}
 			res, scanErr := svc.ScanWithOptions(
 				context.Background(),
@@ -2063,10 +2061,9 @@ func TestScanWithOptions_MixedCaseImageHostUsesExplicitCredentials(t *testing.T)
 
 				kc := &recordingFallbackKeychain{}
 				svc := &Service{
-					vp:        stubVulnerabilityProvider{},
-					vexClient: NewVexClient(),
-					sources:   nil, // triggers pkg.Provide + getProviderConfigForTarget (stereoscope provider path)
-					keychain:  kc,
+					vp:       stubVulnerabilityProvider{},
+					sources:  nil, // triggers pkg.Provide + getProviderConfigForTarget (stereoscope provider path)
+					keychain: kc,
 				}
 				res, scanErr := svc.ScanWithOptions(
 					context.Background(),
@@ -2107,9 +2104,8 @@ func TestScanWithOptions_MixedCaseImageHostUsesExplicitCredentials(t *testing.T)
 		require.NoError(t, os.WriteFile(filepath.Join(trapDir, "installed"), []byte("P:local-dir-trap-pkg\nV:9.9.9\nA:x86_64\n\n"), 0o600))
 
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
+			vp:      stubVulnerabilityProvider{},
+			sources: nil,
 		}
 		_, bareErr := svc.ScanWithOptions(context.Background(), "Mirror.Invalid/team/app", RegistryCredentials{}, nil, nil, ScanOptions{})
 		require.Error(t, bareErr, "mixed-case host reference must not scan lowercase local directory mirror.invalid/team/app")
@@ -2139,10 +2135,9 @@ func TestScanWithOptions_MixedCaseImageHostUsesExplicitCredentials(t *testing.T)
 
 			kc := &recordingFallbackKeychain{}
 			authSvc := &Service{
-				vp:        stubVulnerabilityProvider{},
-				vexClient: NewVexClient(),
-				sources:   nil,
-				keychain:  kc,
+				vp:       stubVulnerabilityProvider{},
+				sources:  nil,
+				keychain: kc,
 			}
 			mixedRef := fmt.Sprintf("LocalHost:%s/team/app:V1-Beta", port)
 			res, scanErr := authSvc.ScanWithOptions(
@@ -2255,10 +2250,9 @@ func TestScanWithOptions_ProviderPathEnforcesHTTPOnlyCredentialGuard(t *testing.
 
 				kc := &recordingFallbackKeychain{}
 				svc := &Service{
-					vp:        stubVulnerabilityProvider{},
-					vexClient: NewVexClient(),
-					sources:   nil, // default provider path (Scan / CLI / cluster scans)
-					keychain:  kc,
+					vp:       stubVulnerabilityProvider{},
+					sources:  nil, // default provider path (Scan / CLI / cluster scans)
+					keychain: kc,
 				}
 				_, scanErr := svc.ScanWithOptions(
 					context.Background(),
@@ -2299,10 +2293,9 @@ func TestScanWithOptions_ProviderPathEnforcesHTTPOnlyCredentialGuard(t *testing.
 		host := strings.TrimPrefix(bearerSrv.URL, "http://")
 
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
-			keychain:  staticIdentityTokenKeychain{},
+			vp:       stubVulnerabilityProvider{},
+			sources:  nil,
+			keychain: staticIdentityTokenKeychain{},
 		}
 
 		// Explicit Username/Password credentials with https:///v2/ authority
@@ -2355,10 +2348,9 @@ func TestScanWithOptions_ProviderPathEnforcesHTTPOnlyCredentialGuard(t *testing.
 		t.Cleanup(func() { providerRegistryOptionsHook = prevHook })
 
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
-			keychain:  &recordingFallbackKeychain{},
+			vp:       stubVulnerabilityProvider{},
+			sources:  nil,
+			keychain: &recordingFallbackKeychain{},
 		}
 		_, err = svc.ScanWithOptions(
 			context.Background(),
@@ -2422,9 +2414,8 @@ func TestScanWithOptions_ProviderPathEnforcesHTTPOnlyCredentialGuard(t *testing.
 		require.NoError(t, os.WriteFile(filepath.Join(dbDir, "installed"), []byte("P:musl\nV:1.2.4-r2\nA:x86_64\n\n"), 0o600))
 
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
+			vp:      stubVulnerabilityProvider{},
+			sources: nil,
 		}
 
 		dirRes, err := svc.ScanWithOptions(context.Background(), "dir:"+tmpDir, RegistryCredentials{}, nil, nil, ScanOptions{})
@@ -2543,10 +2534,9 @@ func TestScanWithOptions_OCIModelGuardedTransport(t *testing.T) {
 
 		kc := &recordingFallbackKeychain{}
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
-			keychain:  kc,
+			vp:       stubVulnerabilityProvider{},
+			sources:  nil,
+			keychain: kc,
 		}
 
 		ref := fmt.Sprintf("oci-model:LocalHost:%s/org/model:v1", port)
@@ -2612,10 +2602,9 @@ func TestScanWithOptions_OCIModelGuardedTransport(t *testing.T) {
 		t.Cleanup(func() { registryBaseTransport = prevBase })
 
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
-			keychain:  &recordingFallbackKeychain{},
+			vp:       stubVulnerabilityProvider{},
+			sources:  nil,
+			keychain: &recordingFallbackKeychain{},
 		}
 		_, err := svc.ScanWithOptions(
 			context.Background(),
@@ -2702,12 +2691,14 @@ func TestProvideFromRegistry_DefaultPlatformAndNonStandardManifest(t *testing.T)
 	host := strings.TrimPrefix(srv.URL, "https://")
 
 	// 1. Restricted path (provideFromRegistryWithGuard) preserves existing provider default (linux/amd64 index child works even on non-amd64 hosts).
-	pkgs, _, _, err := provideFromRegistryWithGuard(context.Background(), host+"/ns/index-amd64:v1", RegistryCredentials{}, ScanOptions{}, nil)
+	var target registryScan
+	pkgs, _, _, err := target.provideFromRegistryWithGuard(context.Background(), host+"/ns/index-amd64:v1", RegistryCredentials{}, ScanOptions{}, nil)
 	require.NoError(t, err)
+	require.Equal(t, host+"/ns/index-amd64@"+manifestDigest, target.digest, "VEX must describe the selected platform, not the index")
 	require.NotEmpty(t, pkgs)
 
 	// 2. Unrestricted provider path does not reject single-image manifests served with application/octet-stream when Platform == "".
-	pkgs, _, _, err = provideWithGuard(context.Background(), host+"/ns/octet-single:v1", RegistryCredentials{}, ScanOptions{}, nil)
+	pkgs, _, _, err = new(registryScan).provideWithGuard(context.Background(), host+"/ns/octet-single:v1", RegistryCredentials{}, ScanOptions{}, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, pkgs)
 }
@@ -2768,10 +2759,9 @@ func TestNormalizeRegistryReferenceForRemote_PreservesHostPortColons(t *testing.
 
 	kc := &recordingFallbackKeychain{}
 	svc := &Service{
-		vp:        stubVulnerabilityProvider{},
-		vexClient: NewVexClient(),
-		sources:   nil,
-		keychain:  kc,
+		vp:       stubVulnerabilityProvider{},
+		sources:  nil,
+		keychain: kc,
 	}
 
 	mixedSelectorRef := fmt.Sprintf("registry:Docker:%s/team/app:v1", localPort)
@@ -2859,10 +2849,9 @@ func TestScanWithOptions_BareAndRegistryOCIModelFallback(t *testing.T) {
 
 	kc := &recordingFallbackKeychain{}
 	svc := &Service{
-		vp:        stubVulnerabilityProvider{},
-		vexClient: NewVexClient(),
-		sources:   nil,
-		keychain:  kc,
+		vp:       stubVulnerabilityProvider{},
+		sources:  nil,
+		keychain: kc,
 	}
 	creds := RegistryCredentials{
 		Authority: fmt.Sprintf("https://LOCALHOST:%s/v2/", port),
@@ -3100,10 +3089,9 @@ func TestProvideWithGuard_ImageSelectorFallsBackPastNonImageFile(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
 	svc := &Service{
-		vp:        stubVulnerabilityProvider{},
-		vexClient: NewVexClient(),
-		sources:   nil,
-		keychain:  &recordingFallbackKeychain{},
+		vp:       stubVulnerabilityProvider{},
+		sources:  nil,
+		keychain: &recordingFallbackKeychain{},
 	}
 
 	mu.Lock()
@@ -3201,27 +3189,27 @@ func TestProvideRegistryImageWithGuard_Schema1IndependentPlatform(t *testing.T) 
 	host := strings.TrimPrefix(srv.URL, "https://")
 
 	// 1. Schema-1 without independent metadata succeeds when no platform is requested.
-	pkgs, _, _, err := provideRegistryImageWithGuard(context.Background(), host+"/schema1/no-meta:v1", RegistryCredentials{}, ScanOptions{}, nil, false, false)
+	pkgs, _, _, err := new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/no-meta:v1", RegistryCredentials{}, ScanOptions{}, nil, false, false)
 	require.NoError(t, err)
 	require.NotEmpty(t, pkgs)
 
 	// 2. Schema-1 without independent metadata does NOT certify a requested platform.
-	_, _, _, err = provideRegistryImageWithGuard(context.Background(), host+"/schema1/no-meta:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
+	_, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/no-meta:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
 	var platformErr *image.ErrPlatformMismatch
 	require.ErrorAs(t, err, &platformErr)
 
 	// 3. Schema-1 with independent linux/amd64 metadata succeeds for linux/amd64 and rejects linux/arm64 and linux/arm/v7.
-	pkgs, _, _, err = provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
+	pkgs, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
 	require.NoError(t, err)
 	require.NotEmpty(t, pkgs)
 
-	_, _, _, err = provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/arm64"}, nil, false, false)
+	_, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/arm64"}, nil, false, false)
 	require.ErrorAs(t, err, &platformErr)
 
-	_, _, _, err = provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/arm/v7"}, nil, false, false)
+	_, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/arm/v7"}, nil, false, false)
 	require.ErrorAs(t, err, &platformErr)
 
 	// 4. Schema-1 with conflicting top-level architecture vs v1Compatibility does not falsely match.
-	_, _, _, err = provideRegistryImageWithGuard(context.Background(), host+"/schema1/conflict:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
+	_, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/conflict:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
 	require.ErrorAs(t, err, &platformErr)
 }

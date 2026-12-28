@@ -356,11 +356,15 @@ allowed. Memory for this context therefore scales with selected workload
 namespaces rather than every Namespace in the scope; a broad scan can still retain
 many. These objects stay outside both scan targets and the report resource
 catalog, so they do not change resource counts. If RBAC
-prevents collection, or an offline input lacks the Namespace manifest, a policy
-reading `namespaceObject` marks the namespaced resource skipped with an unknown
-verdict. It does not treat missing input as an admission denial under
-`failurePolicy: Fail`. Cluster-scoped resources still receive the apiserver's
-normal null binding.
+prevents collection, or an offline input lacks the Namespace manifest,
+validations that read `namespaceObject` stay unknown. The same applies when a
+manifest for a known namespaced resource, such as a Deployment, omits
+`metadata.namespace`: the scanner cannot tell which Namespace to use, even if
+the input includes a Namespace manifest. Independent validations still run.
+A known failure remains a failure; otherwise the resource is skipped. In both
+cases the affected control does not count as fully evaluated for scan coverage.
+Missing context does not trigger an admission denial under `failurePolicy: Fail`.
+Cluster-scoped resources still receive the apiserver's normal null binding.
 
 **Only CREATE is modelled.** A policy whose resource rules exclude CREATE is never
 matched offline.

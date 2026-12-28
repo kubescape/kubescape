@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"runtime"
 	"strings"
@@ -325,6 +326,38 @@ func TestAnalysisCoalescing_IdenticalRequestsShareOneExecution(t *testing.T) {
 			require.Len(t, seen, callers, "every caller must get its own result object")
 			require.Equal(t, perCall, h.counter.total(), "%d callers must cost one execution's API calls", callers)
 			eventually(t, "shared state to be released", func() bool { return len(analysisFlights(h.server)) == 0 })
+		})
+	}
+}
+
+func TestFindWorkloadsPageRequestKeys(t *testing.T) {
+	for tool, args := range map[string]map[string]any{
+		"find_workloads_by_cve":     {"cve_id": "CVE-2024-4444"},
+		"find_workloads_by_package": {"package": "openssl"},
+	} {
+		t.Run(tool, func(t *testing.T) {
+			h := &analysisHarness{gate: &apiGate{}}
+			h.server = newHTTPStorageServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if err := h.gate.hook(r.Context()); err != nil {
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"items":[]}`))
+			})
+			createFindWorkloadsByCVETool(h.server)
+			createFindWorkloadsByPackageTool(h.server)
+			h.gate.arm()
+			t.Cleanup(h.gate.open)
+			ctx := t.Context()
+			first := startCall(ctx, h.server, tool, args)
+			zero := startCall(ctx, h.server, tool, with(args, "offset", 0))
+			waitForCallers(t, h, 1, 2)
+			next := startCall(ctx, h.server, tool, with(args, "offset", 1))
+			waitForCallers(t, h, 2, 3)
+			h.gate.open()
+			for _, call := range []<-chan callOutcome{first, zero, next} {
+				require.False(t, awaitCall(t, call).IsError)
+			}
 		})
 	}
 }

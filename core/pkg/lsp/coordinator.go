@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -81,8 +82,11 @@ type coordinator struct {
 }
 
 type cachedFileFindings struct {
-	target      docTarget
-	findings    []fileFinding
+	target   docTarget
+	findings []fileFinding
+	// Retain unresolved diagnostics for display only. They do not belong to
+	// the current report and must not be used for hover or automatic fixes.
+	unresolved  []fileFinding
 	reportBytes []byte
 }
 
@@ -474,19 +478,69 @@ func (c *coordinator) scanOnce(ctx context.Context) {
 	}
 }
 
+// A missing namespace leaves prior findings for that control unresolved.
+// A fresh result for the same resource and control always takes precedence.
+func (previous cachedFileFindings) unresolvedFor(target docTarget, scan scanFindings, current []fileFinding) []fileFinding {
+	if len(scan.namespaceUnknown) == 0 || previous.target != target {
+		return nil
+	}
+	confirmed := make(map[resourceControl]bool, len(current))
+	for _, f := range current {
+		confirmed[resourceControl{f.ResourceID, f.ControlID, f.localPath}] = true
+	}
+	var keep []fileFinding
+	for _, list := range [][]fileFinding{previous.findings, previous.unresolved} {
+		for _, f := range list {
+			key := resourceControl{f.ResourceID, f.ControlID, f.localPath}
+			if scan.namespaceUnknown[key] && !confirmed[key] {
+				keep = append(keep, f)
+			}
+		}
+	}
+	return keep
+}
+
+// sameManifestFile avoids applying a case-folded refusal to a distinct file.
+func sameManifestFile(a, b string) bool {
+	if canonical(a) == canonical(b) {
+		return true
+	}
+	first, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	second, err := os.Stat(b)
+	return err == nil && os.SameFile(first, second)
+}
+
 // apply publishes the findings for the open documents in scope.
 func (c *coordinator) apply(ctx context.Context, generation uint64, findings scanFindings, expected map[string]docTarget) {
-	byFile := make(map[string][]protocol.Diagnostic, len(findings.byFile))
-	for path, ds := range findings.byFile {
-		byFile[canonicalKey(path)] = ds
+	type diagnosticEntry struct {
+		path        string
+		diagnostics []protocol.Diagnostic
 	}
-	richByFile := make(map[string][]fileFinding, len(findings.findings))
+	type findingEntry struct {
+		path     string
+		findings []fileFinding
+	}
+	byFile := make(map[string][]diagnosticEntry, len(findings.byFile))
+	for path, ds := range findings.byFile {
+		key := canonicalKey(path)
+		byFile[key] = append(byFile[key], diagnosticEntry{path, ds})
+	}
+	richByFile := make(map[string][]findingEntry, len(findings.findings))
 	for path, fs := range findings.findings {
-		richByFile[canonicalKey(path)] = fs
+		key := canonicalKey(path)
+		richByFile[key] = append(richByFile[key], findingEntry{path, fs})
 	}
 	unreliable := make(map[string]struct{}, len(findings.unreliable))
 	for path := range findings.unreliable {
 		unreliable[canonicalKey(path)] = struct{}{}
+	}
+	refused := make(map[string][]string, len(findings.refused))
+	for path := range findings.refused {
+		key := canonicalKey(path)
+		refused[key] = append(refused[key], path)
 	}
 
 	c.pubMu.Lock()
@@ -497,7 +551,14 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 			continue
 		}
 		canonical := canonicalKey(d.path)
-		if _, skip := unreliable[canonical]; skip || insideAny(findings.unreliable, d.path) {
+		snapshotRefused := false
+		for _, path := range refused[canonical] {
+			if sameManifestFile(path, d.path) {
+				snapshotRefused = true
+				break
+			}
+		}
+		if _, skip := unreliable[canonical]; !snapshotRefused && (skip || insideAny(findings.unreliable, d.path)) {
 			continue
 		}
 		// Re-checked for each document, under the publishing lock: a save, or the
@@ -511,7 +572,31 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 		if now, open := c.docs.get(d.path); !open || now.openID != exp.openID || now.version != exp.version {
 			continue
 		}
-		diagnostics := byFile[canonical]
+		var diagnostics []protocol.Diagnostic
+		var richFindings []fileFinding
+		for _, entry := range byFile[canonical] {
+			if sameManifestFile(entry.path, d.path) {
+				diagnostics = append(diagnostics, entry.diagnostics...)
+			}
+		}
+		for _, entry := range richByFile[canonical] {
+			if sameManifestFile(entry.path, d.path) {
+				richFindings = append(richFindings, entry.findings...)
+			}
+		}
+
+		var unresolved []fileFinding
+		// A refused snapshot invalidates the old locations, even if a
+		// control also lacks namespace context.
+		if !snapshotRefused {
+			unresolved = c.cachedFindings[pathKey(d.path)].unresolvedFor(exp, findings, richFindings)
+		}
+		if len(unresolved) > 0 {
+			for _, f := range unresolved {
+				diagnostics = append(diagnostics, f.Diagnostic)
+			}
+			sortDiagnostics(diagnostics)
+		}
 		_, had := c.published[pathKey(d.path)]
 		if len(diagnostics) == 0 && !had {
 			continue
@@ -526,7 +611,8 @@ func (c *coordinator) apply(ctx context.Context, generation uint64, findings sca
 			c.published[pathKey(d.path)] = struct{}{}
 			c.cachedFindings[pathKey(d.path)] = cachedFileFindings{
 				target:      exp,
-				findings:    richByFile[canonical],
+				findings:    richFindings,
+				unresolved:  unresolved,
 				reportBytes: findings.reportBytes,
 			}
 		}

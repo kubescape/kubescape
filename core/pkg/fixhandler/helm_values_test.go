@@ -966,3 +966,31 @@ func TestVerifyTemplateInputsEstablished_RejectsTraversalAndSymlink(t *testing.T
 		assert.NotContains(t, err.Error(), "secretFlag")
 	})
 }
+
+func TestWriteHelmValuesFile_IgnoresManualOnlySuggestions(t *testing.T) {
+	chartDir, resource := writeHelmValuesTestChart(t)
+	path := filepath.Join(t.TempDir(), "proposed-values.yaml")
+
+	suggestions := []HelmFixSuggestion{
+		{
+			ChartName:      "other",
+			ChartPath:      filepath.Join(chartDir, "other"),
+			ManualFixPaths: []armotypes.FixPath{{Path: "spec.externalName", Value: "<your-name>"}},
+		},
+		{
+			ChartName:    "mychart",
+			ChartPath:    chartDir,
+			Resource:     resource,
+			TemplateFile: "templates/deployment.yaml",
+			ValuesPaths:  []string{"securityContext.readOnlyRootFilesystem"},
+			FixPaths:     []armotypes.FixPath{{Path: "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", Value: "true"}},
+		},
+	}
+
+	require.NoError(t, WriteHelmValuesFile(suggestions, path, false))
+
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), "readOnlyRootFilesystem: true")
+	assert.NotContains(t, string(raw), "externalName")
+}

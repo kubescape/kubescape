@@ -107,7 +107,8 @@ func Load(contents []byte, options LoadOptions) (*SelectedContract, error) {
 		APIVersion string `yaml:"apiVersion"`
 		Kind       string `yaml:"kind"`
 		Spec       struct {
-			MinimumKubescapeVersion string `yaml:"minimumKubescapeVersion"`
+			MinimumKubescapeVersion string    `yaml:"minimumKubescapeVersion"`
+			Contracts               yaml.Node `yaml:"contracts"`
 		} `yaml:"spec"`
 	}
 	if err := yaml.Unmarshal(contents, &envelope); err != nil {
@@ -133,6 +134,18 @@ func Load(contents []byte, options LoadOptions) (*SelectedContract, error) {
 
 	if err := validateDocument(&document, options); err != nil {
 		return nil, err
+	}
+
+	// Decoding into map[string]Contract turns both null and {} into Contract{}.
+	// Read the effective entries as nodes so YAML merges still honor overrides.
+	var entries map[string]yaml.Node
+	if err := envelope.Spec.Contracts.Decode(&entries); err != nil {
+		return nil, fmt.Errorf("decode spec.contracts: %w", err)
+	}
+	for name, entry := range entries {
+		if entry.ShortTag() == "!!null" {
+			return nil, fmt.Errorf("spec.contracts.%s cannot be null", name)
+		}
 	}
 
 	contractName := options.ContractName

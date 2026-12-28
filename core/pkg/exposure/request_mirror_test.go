@@ -154,7 +154,7 @@ func TestBackendMirrorNamesBothCauses(t *testing.T) {
 		name, parentNamespace string
 		want                  Uncertainty
 	}{
-		{"parent in another namespace", "other", Uncertainty{Hostname: true, ReferenceGrant: true}},
+		{"parent in another namespace", "other", Uncertainty{Hostname: true, MirrorBackendGrant: true}},
 		{"parent in the same namespace", "edge", Uncertainty{Hostname: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -167,6 +167,33 @@ func TestBackendMirrorNamesBothCauses(t *testing.T) {
 			idx := NewIndex([]corev1.Service{shadow}, nil, []gatewayRoute{route}, []gateway{edgeGateway}, nil)
 
 			paths, why := idx.ServiceExposureWithCause(ref("edge", "shadow"))
+			require.Empty(t, paths)
+			require.Equal(t, tc.want, why)
+		})
+	}
+}
+
+// The grant in question belongs to the Service that is in another namespace:
+// the backend that carries the mirror, the mirror target, or both.
+func TestUncertaintyNamesTheServiceThatNeedsTheGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name, mirrorNamespace string
+		service               ServiceRef
+		want                  Uncertainty
+	}{
+		{"mirror target next to the route", "edge", ref("edge", "shadow"), Uncertainty{Hostname: true, MirrorBackendGrant: true}},
+		{"the backend that carries the mirror", "edge", ref("other", "primary"), Uncertainty{Hostname: true, ReferenceGrant: true}},
+		{"mirror target in a third namespace", "third", ref("third", "shadow"), Uncertainty{Hostname: true, ReferenceGrant: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := crossNSRoute(t, "HTTPRoute", func(backend, _ map[string]any) {
+				backend["name"], backend["namespace"], backend["port"] = "primary", "other", 80
+				backend["filters"] = []any{mirrorFilter(map[string]any{"name": "shadow", "namespace": tc.mirrorNamespace, "port": 80}, nil)}
+			})
+			route.Hostnames = []string{"app.${DOMAIN}"}
+			idx := NewIndex([]corev1.Service{svc(tc.service.Namespace, tc.service.Name, corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{route}, []gateway{edgeGateway}, nil)
+
+			paths, why := idx.ServiceExposureWithCause(tc.service)
 			require.Empty(t, paths)
 			require.Equal(t, tc.want, why)
 		})

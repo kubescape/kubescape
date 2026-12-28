@@ -345,6 +345,7 @@ func TestGitLabContainerScanning_NilReceiverSafety(t *testing.T) {
 	assert.NotPanics(t, func() {
 		cp.Score(100)
 		cp.PrintNextSteps()
+		cp.SetAnonymized(true)
 	})
 }
 
@@ -396,4 +397,73 @@ func TestGitLabContainerScanningPrinter_DuplicateMergePreservesHighestSeverityAn
 		"kev":  {Name: "Known exploited (CISA KEV)", Type: "value", Value: true},
 		"epss": {Name: "EPSS exploit probability", Type: "text", Value: "80.0% (95th)"},
 	}, v.Details)
+}
+
+func TestGitLabContainerScanningPrinter_AnonymizedRedactsDistroAndKeepsTag(t *testing.T) {
+	pseudo := "img-0123456789abcdef0123456789abcdef"
+	encrypted := "ENC[AES256_GCM,AAECAwQFBgcICQoLDA==,dGVzdC9jaXBoZXI=]"
+	m := containerScanningMatch("CVE-2026-9999", "High", "openssl", "3.0.0", "3.0.1")
+
+	t.Run("normalizeImageRef appends :latest to tagless inputs including protected refs", func(t *testing.T) {
+		assert.Equal(t, pseudo+":latest", normalizeImageRef(pseudo))
+		assert.Equal(t, pseudo+":latest", normalizeImageRef("  "+pseudo+"  "))
+		assert.Equal(t, encrypted+":latest", normalizeImageRef(encrypted))
+		assert.Equal(t, encrypted+":latest", normalizeImageRef("  "+encrypted+"  "))
+		assert.Equal(t, "nginx:latest", normalizeImageRef("nginx"))
+	})
+
+	t.Run("ActionPrint with SetAnonymized(true) redacts distro and retains :latest tag", func(t *testing.T) {
+		output := filepath.Join(t.TempDir(), "gl-container-scanning-report.json")
+		cp := NewGitLabContainerScanningPrinter()
+		cp.SetAnonymized(true)
+		require.NoError(t, cp.SetWriter(context.Background(), output))
+		require.NoError(t, cp.ActionPrint(context.Background(), nil, []cautils.ImageScanData{
+			{
+				Image:    pseudo,
+				Platform: "linux/amd64",
+				Context:  grypepkg.Context{Distro: distro.New(distro.Alpine, "3.20.1", "")},
+				Matches:  match.NewMatches(m),
+			},
+			{
+				Image:    encrypted,
+				Platform: "",
+				Context:  grypepkg.Context{Distro: distro.New(distro.Ubuntu, "22.04", "")},
+				Matches:  match.NewMatches(m),
+			},
+		}))
+		require.NoError(t, cp.CloseWriter())
+
+		raw, err := os.ReadFile(output)
+		require.NoError(t, err)
+		var report gitLabContainerScanningReport
+		require.NoError(t, json.Unmarshal(raw, &report))
+
+		require.Len(t, report.Vulnerabilities, 2)
+
+		hideVuln := report.Vulnerabilities[0]
+		assert.Equal(t, pseudo+":latest", hideVuln.Location.Image)
+		assert.Equal(t, "Unknown (linux/amd64)", hideVuln.Location.OperatingSystem)
+		assert.NotContains(t, hideVuln.Location.OperatingSystem, "alpine")
+		assert.NotContains(t, hideVuln.Location.OperatingSystem, "3.20")
+
+		encVuln := report.Vulnerabilities[1]
+		assert.Equal(t, encrypted+":latest", encVuln.Location.Image)
+		assert.Equal(t, "Unknown", encVuln.Location.OperatingSystem)
+		assert.NotContains(t, encVuln.Location.OperatingSystem, "ubuntu")
+		assert.NotContains(t, encVuln.Location.OperatingSystem, "22.04")
+	})
+
+	t.Run("unprotected image named like pseudonym preserves :latest and detected distro", func(t *testing.T) {
+		report := printContainerScanning(t, []cautils.ImageScanData{{
+			Image:    pseudo,
+			Platform: "linux/amd64",
+			Context:  grypepkg.Context{Distro: distro.New(distro.Alpine, "3.20.1", "")},
+			Matches:  match.NewMatches(m),
+		}})
+
+		require.Len(t, report.Vulnerabilities, 1)
+		v := report.Vulnerabilities[0]
+		assert.Equal(t, pseudo+":latest", v.Location.Image)
+		assert.Equal(t, "alpine 3.20.1 (linux/amd64)", v.Location.OperatingSystem)
+	})
 }

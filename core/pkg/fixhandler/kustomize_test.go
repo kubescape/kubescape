@@ -242,6 +242,60 @@ func TestEmitKustomizePatch_CombinesMultipleSuggestionsForSameResource(t *testin
 	assert.Contains(t, patchStr, "/spec/template/spec/containers/0/securityContext/privileged")
 }
 
+func TestEmitKustomizePatch_KeepsStrictestPodSecurityLevel(t *testing.T) {
+	const (
+		path   = "metadata.labels[pod-security.kubernetes.io/enforce]"
+		quoted = `metadata."labels"."pod-security.kubernetes.io/enforce"`
+	)
+	for name, fixPaths := range map[string][]armotypes.FixPath{
+		"same spelling":     {{Path: path, Value: "restricted"}, {Path: path, Value: "baseline"}},
+		"restricted quoted": {{Path: quoted, Value: "restricted"}, {Path: path, Value: "baseline"}},
+		"baseline quoted":   {{Path: path, Value: "restricted"}, {Path: quoted, Value: "baseline"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			res := makeResource("Namespace", "prod")
+			res.GetObject()["apiVersion"] = "v1"
+			_, err := EmitKustomizePatch([]HelmFixSuggestion{{
+				Resource:           res,
+				ChartName:          "my-chart",
+				FidelityProvenance: true,
+				FixPaths:           fixPaths,
+			}}, dir)
+			require.NoError(t, err)
+
+			files, err := filepath.Glob(filepath.Join(dir, "*Namespace*.yaml"))
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			patch, err := os.ReadFile(files[0])
+			require.NoError(t, err)
+			assert.Contains(t, string(patch), "restricted")
+			assert.NotContains(t, string(patch), "baseline")
+		})
+	}
+}
+
+// Only a Namespace's label sets a Pod Security level. On another kind the fixes
+// apply in order, as they do for any label.
+func TestEmitKustomizePatch_PodSecurityLabelOfAnotherKind(t *testing.T) {
+	const quoted = `metadata."labels"."pod-security.kubernetes.io/enforce"`
+	dir := t.TempDir()
+	_, err := EmitKustomizePatch([]HelmFixSuggestion{{
+		Resource:           makeResource("Deployment", "my-app"),
+		ChartName:          "my-chart",
+		FidelityProvenance: true,
+		FixPaths:           []armotypes.FixPath{{Path: quoted, Value: "restricted"}, {Path: quoted, Value: "baseline"}},
+	}}, dir)
+	require.NoError(t, err)
+
+	files, err := filepath.Glob(filepath.Join(dir, "*Deployment*.yaml"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	patch, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+	assert.Contains(t, string(patch), "value: baseline")
+}
+
 // TestEmitKustomizePatch_EmptyValueIsAssignment verifies that an empty Value
 // produces an explicit empty string assignment with op: "add".
 func TestEmitKustomizePatch_EmptyValueIsAssignment(t *testing.T) {
@@ -3419,6 +3473,7 @@ func TestReview4034_SliceIndexingCreatesList(t *testing.T) {
 	var ops []kustomizePatchOp
 	err = yaml.Unmarshal(patchContent, &ops)
 	require.NoError(t, err)
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 	assert.Equal(t, "add", ops[0].Op)
 	assert.Equal(t, "/spec/externalIPs", ops[0].Path)
@@ -3704,6 +3759,7 @@ func TestReview4034_NumericZeroAndOnePreservedAsIntegers(t *testing.T) {
 
 	var ops []kustomizePatchOp
 	require.NoError(t, yaml.Unmarshal(patchContent, &ops))
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 
 	assert.Equal(t, "/spec/minAvailable", ops[0].Path)
@@ -4050,6 +4106,7 @@ func TestReview4034_OctalLeadingZeroNumericParsing(t *testing.T) {
 
 	var ops []kustomizePatchOp
 	require.NoError(t, yaml.Unmarshal(patchContent, &ops))
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 
 	assert.Equal(t, "/spec/template/spec/volumes/0/configMap/defaultMode", ops[0].Path)
@@ -6356,4 +6413,84 @@ func TestEnvFromRedactionMarkerWithVerifiedBase(t *testing.T) {
 	resolved, reason = resolveBaseObject(HelmFixSuggestion{Resource: res}, nil)
 	assert.Nil(t, resolved, "an unverified render is not accepted")
 	assert.Contains(t, reason, "unproven report fidelity")
+}
+
+func TestResolveBaseObjectNilResource(t *testing.T) {
+	base := map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]interface{}{"name": "example"},
+	}
+	namespaced := map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]interface{}{"name": "example", "namespace": "prod"},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		suggestion HelmFixSuggestion
+		want       map[string]interface{}
+		reason     string
+	}{
+		{
+			name:       "candidate without resource",
+			suggestion: HelmFixSuggestion{UnredactedBase: base},
+			reason:     "declined: nil resource",
+		},
+		{
+			name: "candidate with release namespace but without resource",
+			suggestion: HelmFixSuggestion{
+				UnredactedBase:   base,
+				HelmValueOptions: cautils.HelmValueOptions{ReleaseNamespace: "prod"},
+			},
+			reason: "declined: nil resource",
+		},
+		{
+			name: "candidate with missing scanned object",
+			suggestion: HelmFixSuggestion{
+				Resource:       &reporthandling.Resource{},
+				UnredactedBase: base,
+			},
+			reason: "declined: nil resource object",
+		},
+		{
+			name: "matching resource",
+			suggestion: HelmFixSuggestion{
+				Resource:       &reporthandling.Resource{Object: base},
+				UnredactedBase: base,
+			},
+			want: base,
+		},
+		{
+			name:   "no candidate",
+			reason: "unproven report fidelity",
+		},
+		{
+			name: "normalize candidate namespace",
+			suggestion: HelmFixSuggestion{
+				Resource:         &reporthandling.Resource{Object: namespaced},
+				UnredactedBase:   base,
+				HelmValueOptions: cautils.HelmValueOptions{ReleaseNamespace: "prod"},
+			},
+			want: namespaced,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resolved map[string]interface{}
+			var reason string
+			if !assert.NotPanics(t, func() {
+				resolved, reason = resolveBaseObject(tc.suggestion, nil)
+			}) {
+				return
+			}
+			assert.Equal(t, tc.want, resolved)
+			if tc.name == "no candidate" {
+				assert.Contains(t, reason, tc.reason)
+			} else {
+				assert.Equal(t, tc.reason, reason)
+			}
+			assert.NotContains(t, base["metadata"], "namespace")
+		})
+	}
 }

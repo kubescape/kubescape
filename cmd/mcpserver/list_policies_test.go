@@ -11,8 +11,10 @@ import (
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	"github.com/kubescape/kubescape/v4/core/pkg/policyhandler"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -776,7 +778,32 @@ func TestListControlsConfig_CRDValuesUsed(t *testing.T) {
 	assert.Equal(t, []string{"8"}, entries[0].Values)
 }
 
-func TestListControlsConfig_CRDEmptyValuesUsed(t *testing.T) {
+// scanPolicyGetter serves the framework of a fakeControlsConfigGetter to the
+// policy loading of a scan as well.
+type scanPolicyGetter struct {
+	fakeControlsConfigGetter
+}
+
+func (f *scanPolicyGetter) GetFramework(string) (*reporthandling.Framework, error) {
+	return &f.frameworks[0], nil
+}
+
+// ShouldPersistPolicyArtifacts keeps the fixture out of the policy cache.
+func (f *scanPolicyGetter) ShouldPersistPolicyArtifacts() bool { return false }
+
+type noExceptionsGetter struct{}
+
+func (noExceptionsGetter) GetExceptions(context.Context, string) ([]armotypes.PostureExceptionPolicy, error) {
+	return nil, nil
+}
+
+// TestListControlsConfig_ShowsTheInputsAScanUses reads the same ControlInput
+// resource through the tool and through the policy loading of a scan that is
+// given this resource as its source. Such a scan treats a resource without any
+// input as unavailable and evaluates the controls with the bundled defaults, so
+// the tool has to list those instead of unset inputs. An input the resource
+// sets, also to nothing, is listed as it is.
+func TestListControlsConfig_ShowsTheInputsAScanUses(t *testing.T) {
 	origLoadK8sConfig := loadK8sConfig
 	origSetConnectedToCluster := setConnectedToCluster
 	t.Cleanup(func() {
@@ -786,67 +813,117 @@ func TestListControlsConfig_CRDEmptyValuesUsed(t *testing.T) {
 	loadK8sConfig = func() error { return errors.New("no kubeconfig in test") }
 	setConnectedToCluster = func(bool) {}
 
+	const key = "insecureCapabilities"
+	defaults, err := getter.DefaultControlInputs()
+	require.NoError(t, err)
+	require.NotEmpty(t, defaults[key])
+
+	tests := []struct {
+		name     string
+		resource map[string]any
+		scanned  map[string][]string
+	}{
+		{name: "empty controls", resource: map[string]any{"spec": map[string]any{"controls": map[string]any{}}}, scanned: defaults},
+		{name: "no controls", resource: map[string]any{"spec": map[string]any{}}, scanned: defaults},
+		{name: "no spec", resource: map[string]any{}, scanned: defaults},
+		{
+			name:     "the input is set",
+			resource: map[string]any{"spec": map[string]any{"controls": map[string]any{key: []any{"SETUID"}}}},
+			scanned:  map[string][]string{key: {"SETUID"}},
+		},
+		{
+			name:     "the input is set to nothing",
+			resource: map[string]any{"spec": map[string]any{"controls": map[string]any{key: []any{}}}},
+			scanned:  map[string][]string{key: {}},
+		},
+		{
+			name:     "only another input is set",
+			resource: map[string]any{"spec": map[string]any{"controls": map[string]any{"cpu_limit_max": []any{"2"}}}},
+			scanned:  map[string][]string{"cpu_limit_max": {"2"}},
+		},
+	}
+
 	controlInputGVR := schema.GroupVersionResource{
 		Group:    "kubescape.io",
 		Version:  "v1",
 		Resource: "controlinputs",
 	}
-	controlInputObj := &unstructured.Unstructured{
-		Object: map[string]any{
-			"apiVersion": "kubescape.io/v1",
-			"kind":       "ControlInput",
-			"metadata": map[string]any{
-				"name": "default",
-			},
-			"spec": map[string]any{
-				"controls": map[string]any{},
-			},
-		},
-	}
 
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
-		runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{controlInputGVR: "ControlInputList"},
-		controlInputObj,
-	)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			object := map[string]any{
+				"apiVersion": "kubescape.io/v1",
+				"kind":       "ControlInput",
+				"metadata":   map[string]any{"name": "default"},
+			}
+			for field, value := range tt.resource {
+				object[field] = value
+			}
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+				runtime.NewScheme(),
+				map[schema.GroupVersionResource]string{controlInputGVR: "ControlInputList"},
+				&unstructured.Unstructured{Object: object},
+			)
 
-	ks := &KubescapeMcpserver{
-		s:         server.NewMCPServer("test", "test"),
-		k8sClient: &k8sinterface.KubernetesApi{DynamicClient: dyn},
-	}
-	cfg := &fakeControlsConfigGetter{
-		frameworks: []reporthandling.Framework{
-			{
-				Controls: []reporthandling.Control{
-					{
-						ControlID: "C-0050",
-						Rules: []reporthandling.PolicyRule{
-							{
-								ControlConfigInputs: []reporthandling.ControlConfigInputs{
-									{
-										Path: "settings.postureControlInputs.cpu_limit_max",
-										Name: "cpu_limit_max",
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-		controlInputs: map[string][]string{
-			"cpu_limit_max": {"2"}, // Should NOT be used when cluster CRD exists with empty controls
-		},
-	}
-	ks.startPolicyLoad(func() getter.IPolicyGetter { return cfg })
+			framework := reporthandling.Framework{Controls: []reporthandling.Control{{
+				ControlID: "C-0046",
+				Rules: []reporthandling.PolicyRule{{
+					ControlConfigInputs: []reporthandling.ControlConfigInputs{{
+						Path: "settings.postureControlInputs." + key,
+						Name: "Insecure capabilities",
+					}},
+				}},
+			}}}
+			framework.Name = "test"
+			policies := &scanPolicyGetter{fakeControlsConfigGetter{
+				frameworks: []reporthandling.Framework{framework},
+				// The resource exists, so the inputs of the policy source are not read.
+				controlInputs: map[string][]string{key: {"FROM_THE_POLICY_SOURCE"}},
+			}}
 
-	data, err := ks.ListControlsConfig(context.Background(), "", "")
-	require.NoError(t, err)
-	var entries []metav1.ControlConfigEntry
-	require.NoError(t, json.Unmarshal(data, &entries))
-	require.Len(t, entries, 1)
-	assert.Equal(t, "cpu_limit_max", entries[0].Name)
-	assert.Empty(t, entries[0].Values)
+			ks := &KubescapeMcpserver{
+				s:         server.NewMCPServer("test", "test"),
+				k8sClient: &k8sinterface.KubernetesApi{DynamicClient: dyn},
+			}
+			ks.startPolicyLoad(func() getter.IPolicyGetter { return policies })
+
+			data, err := ks.ListControlsConfig(context.Background(), "", "")
+			require.NoError(t, err)
+			t.Logf("list_controls_config: %s", data)
+			var entries []metav1.ControlConfigEntry
+			require.NoError(t, json.Unmarshal(data, &entries))
+
+			listed := map[string][]string{}
+			for _, entry := range entries {
+				listed[entry.Name] = entry.Values
+			}
+			// Declared by the control, so listed even when the resource does not set it.
+			assert.Contains(t, listed, key)
+
+			inputs, err := getter.NewCRDControlInputsWithClient(dyn)
+			require.NoError(t, err)
+			// A handler of its own: the shared one keeps the inputs of an earlier
+			// subtest when POLICIES_CACHE_TTL is set.
+			handler := policyhandler.NewRequestScopedPolicyHandler("")
+			defer handler.Close()
+			session, err := handler.CollectPolicies(context.Background(),
+				[]cautils.PolicyIdentifier{{Identifier: "test", Kind: "Framework"}},
+				&cautils.ScanInfo{},
+				&cautils.Getters{
+					PolicyGetter:         policies,
+					ExceptionsGetter:     noExceptionsGetter{},
+					ControlsInputsGetter: inputs,
+				})
+			require.NoError(t, err)
+			require.Equal(t, tt.scanned, session.RegoInputData.PostureControlInputs)
+			for name, values := range listed {
+				assert.ElementsMatch(t, tt.scanned[name], values, "the tool and a scan differ on %s", name)
+			}
+			for name := range tt.scanned {
+				assert.Contains(t, listed, name)
+			}
+		})
+	}
 }
 
 func TestListControlsConfig_CatalogControlIDResolution(t *testing.T) {

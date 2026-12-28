@@ -312,6 +312,19 @@ func TestWatchListsEachKindUnderItsHeadingWithHowManyMore(t *testing.T) {
 	assert.Contains(t, text[renamed:], "  ... and 2 more\n")
 }
 
+func TestWatchReportsConfirmedFailuresBeforeFirstCompleteScan(t *testing.T) {
+	var out bytes.Buffer
+	session := watchSession{out: &out}
+	session.report(&watchScan{FailedControls: 1, FailedResources: 2}, &watch.Observation{
+		Gaps: []string{"namespace-dependent checks were skipped for: C-TEST"},
+	})
+
+	assert.Contains(t, out.String(), "Scan incomplete")
+	assert.Contains(t, out.String(), "Confirmed findings: 1 failing control(s) on 2 resource(s)")
+	assert.NotContains(t, out.String(), "Initial scan complete")
+	assert.NotContains(t, out.String(), "Scan complete")
+}
+
 // A scan that could not read a manifest is not a baseline, and what it did not
 // see is not called fixed: a manifest that stops parsing takes its resource out of
 // the scan, which is not the resource being fixed. The next scan that reads

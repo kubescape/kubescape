@@ -550,8 +550,10 @@ func findingsWithFullReportIndexer(items []storagev1beta1.VulnerabilityManifest,
 		pair := newReportPair(m.Spec.Payload.Matches, fullIndex)
 
 		filteredUpstreams := map[[5]string][]string{}
+		filteredByKey := make(map[[5]string]storagev1beta1.Match, len(m.Spec.Payload.Matches))
 		for _, match := range m.Spec.Payload.Matches {
 			key := findingKey(match)
+			filteredByKey[key] = match
 			for _, upstream := range match.Artifact.Upstreams {
 				filteredUpstreams[key] = append(filteredUpstreams[key], upstream.Name)
 			}
@@ -569,11 +571,25 @@ func findingsWithFullReportIndexer(items []storagev1beta1.VulnerabilityManifest,
 			m.Annotations[manifestProfileStatusAnnot] == profileStatusCompleted {
 			notLoaded = prioritize.LoadedNo
 		}
+		// A full report and a filtered report can classify the same match with
+		// different severities. Combine them before applying minSeverity so the
+		// stronger severity is neither filtered out nor skipped by the
+		// filtered-only loop below.
 		for _, match := range full.Spec.Payload.Matches {
+			key := findingKey(match)
+			combined := match
+			if fm, ok := filteredByKey[key]; ok {
+				if vulnexposure.ParseSeverity(fm.Vulnerability.Severity) > vulnexposure.ParseSeverity(combined.Vulnerability.Severity) {
+					combined.Vulnerability.Severity = fm.Vulnerability.Severity
+				}
+				if vulnexposure.FixAvailable(fm.Vulnerability) && !vulnexposure.FixAvailable(combined.Vulnerability) {
+					combined.Vulnerability.Fix = fm.Vulnerability.Fix
+				}
+			}
 			state, reason := pair.loadedState(match, notLoaded, versionsDiffer)
-			if f, ok := findingFromMatch(match, minSeverity, container, state); ok {
+			if f, ok := findingFromMatch(combined, minSeverity, container, state); ok {
 				f.LoadedReason = reason
-				for _, upstream := range filteredUpstreams[findingKey(match)] {
+				for _, upstream := range filteredUpstreams[key] {
 					if !slices.Contains(f.Upstreams, upstream) {
 						f.Upstreams = append(f.Upstreams, upstream)
 					}
@@ -789,6 +805,9 @@ func unclearExposureReason(why exposure.Uncertainty) string {
 	var causes []string
 	if why.ReferenceGrant {
 		causes = append(causes, "a Gateway API route in another namespace points at one of its Services, and whether a ReferenceGrant allows it could not be checked")
+	}
+	if why.MirrorBackendGrant {
+		causes = append(causes, "a Gateway API route mirrors requests to one of its Services from a backend in another namespace, and whether a ReferenceGrant allows the route to use that backend could not be checked")
 	}
 	if why.Hostname {
 		causes = append(causes, "a Gateway API route to one of its Services has a route or listener hostname that is not valid as written, so it may expose the Service once filled in")
