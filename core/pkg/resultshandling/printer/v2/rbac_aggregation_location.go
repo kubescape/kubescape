@@ -16,45 +16,59 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-func isAggregatedClusterRole(object workloadinterface.IMetadata) bool {
+func isRBACClusterRole(object workloadinterface.IMetadata) bool {
 	if object == nil {
 		return false
 	}
 	value := object.GetObject()
+	apiVersion, _ := value["apiVersion"].(string)
+	if group, _, ok := strings.Cut(apiVersion, "/"); !ok || group != rbacv1.GroupName {
+		return false
+	}
 	kind, _ := value["kind"].(string)
-	return kind == "ClusterRole" && value["aggregationRule"] != nil
+	return kind == "ClusterRole"
+}
+
+func isAggregatedClusterRole(object workloadinterface.IMetadata) bool {
+	return isRBACClusterRole(object) && object.GetObject()["aggregationRule"] != nil
+}
+
+type clusterRoleRuleCandidate struct {
+	node  *clusterRoleProvenanceNode
+	index int
 }
 
 // inheritedClusterRoleLocation resolves a rule of an aggregated ClusterRole in
-// the manifest of the ClusterRole that declares it. It returns false when the
-// contributor or its source cannot be located, in which case the caller points
-// at the aggregate as an approximate fallback.
-func inheritedClusterRoleLocation(session *cautils.OPASessionObj, cache *fixReportCache, basePath string, aggregate workloadinterface.IMetadata, rest string) (locationresolver.Location, string, string, bool) {
+// the manifest of the ClusterRole that declares it. It returns false when no
+// matching contributor or usable source can be located, in which case the
+// caller points at the aggregate as an approximate fallback. precise is false
+// when the contributor field resolved through a YAML alias.
+func inheritedClusterRoleLocation(session *cautils.OPASessionObj, cache *fixReportCache, basePath string, aggregate workloadinterface.IMetadata, rest string) (locationresolver.Location, string, string, bool, bool) {
 	if session == nil || cache == nil || aggregate == nil {
-		return locationresolver.Location{}, "", "", false
+		return locationresolver.Location{}, "", "", false, false
 	}
 	ruleIndex, suffix, ok := parseClusterRoleRulePath(rest)
 	if !ok {
-		return locationresolver.Location{}, "", "", false
+		return locationresolver.Location{}, "", "", false, false
 	}
 	if manifest, found := session.GetResource(aggregate.GetID()); found && manifest != nil {
 		own, _ := manifest.GetObject()["rules"].([]any)
 		if ruleIndex < len(own) {
-			return locationresolver.Location{}, "", "", false
+			return locationresolver.Location{}, "", "", false, false
 		}
 	}
 	aggregateRules, _ := aggregate.GetObject()["rules"].([]any)
 	if ruleIndex >= len(aggregateRules) {
-		return locationresolver.Location{}, "", "", false
+		return locationresolver.Location{}, "", "", false, false
 	}
 	targetRule, err := json.Marshal(aggregateRules[ruleIndex])
 	if err != nil {
-		return locationresolver.Location{}, "", "", false
+		return locationresolver.Location{}, "", "", false, false
 	}
 
 	root, ok := newClusterRoleProvenanceNode(aggregate.GetID(), aggregate)
 	if !ok || len(root.selectors) == 0 {
-		return locationresolver.Location{}, "", "", false
+		return locationresolver.Location{}, "", "", false, false
 	}
 	var nodes []*clusterRoleProvenanceNode
 	for _, id := range session.GetCatalog().ListIDs() {
@@ -77,8 +91,9 @@ func inheritedClusterRoleLocation(session *cautils.OPASessionObj, cache *fixRepo
 	})
 
 	visited := map[string]struct{}{}
-	var search func([]labels.Selector, string) (string, int, bool)
-	search = func(selectors []labels.Selector, currentName string) (string, int, bool) {
+	var candidates []clusterRoleRuleCandidate
+	var walk func([]labels.Selector, string)
+	walk = func(selectors []labels.Selector, currentName string) {
 		for _, selector := range selectors {
 			for _, node := range nodes {
 				if node.name == currentName || node.name == root.name || !selector.Matches(node.labels) {
@@ -91,55 +106,43 @@ func inheritedClusterRoleLocation(session *cautils.OPASessionObj, cache *fixRepo
 				for index, rule := range node.rules {
 					data, err := json.Marshal(rule)
 					if err == nil && string(data) == string(targetRule) {
-						return node.id, index, true
+						candidates = append(candidates, clusterRoleRuleCandidate{node: node, index: index})
 					}
 				}
 				if len(node.selectors) > 0 {
-					if id, index, found := search(node.selectors, node.name); found {
-						return id, index, true
-					}
+					walk(node.selectors, node.name)
 				}
 			}
 		}
-		return "", 0, false
 	}
+	walk(root.selectors, root.name)
 
-	contributorID, contributorRuleIndex, found := search(root.selectors, root.name)
-	if !found {
-		return locationresolver.Location{}, "", "", false
-	}
-	var contributor *clusterRoleProvenanceNode
-	for _, node := range nodes {
-		if node.id == contributorID {
-			contributor = node
-			break
+	for _, candidate := range candidates {
+		contributor := candidate.node
+		source := session.ResourceSource[contributor.id]
+		if source.RelativePath == "" {
+			continue
 		}
+		docIndex, found := getDocIndex(session, contributor.id)
+		if !found {
+			continue
+		}
+		rootPath := manifestRoot(session, contributor.id, source, basePath)
+		if privateManifestRoot(session, contributor.id, source) != "" {
+			continue
+		}
+		resolver := cache.resolverFor(filepath.Join(rootPath, source.RelativePath), "SARIF", cautils.IsPlainManifestSource(source))
+		if resolver == nil {
+			continue
+		}
+		candidatePath := fmt.Sprintf("rules[%d]%s", candidate.index, suffix)
+		location, precise, err := resolver.ResolveLocationWithPrecision(candidatePath, docIndex)
+		if err != nil || location.Line == 0 {
+			continue
+		}
+		return location, source.RelativePath, contributor.name, precise, true
 	}
-	if contributor == nil {
-		return locationresolver.Location{}, "", "", false
-	}
-	source := session.ResourceSource[contributorID]
-	if source.RelativePath == "" {
-		return locationresolver.Location{}, "", "", false
-	}
-	docIndex, found := getDocIndex(session, contributorID)
-	if !found {
-		return locationresolver.Location{}, "", "", false
-	}
-	rootPath := manifestRoot(session, contributorID, source, basePath)
-	if privateManifestRoot(session, contributorID, source) != "" {
-		return locationresolver.Location{}, "", "", false
-	}
-	resolver := cache.resolverFor(filepath.Join(rootPath, source.RelativePath), "SARIF", cautils.IsPlainManifestSource(source))
-	if resolver == nil {
-		return locationresolver.Location{}, "", "", false
-	}
-	candidatePath := fmt.Sprintf("rules[%d]%s", contributorRuleIndex, suffix)
-	location, _, err := resolver.ResolveLocationWithPrecision(candidatePath, docIndex)
-	if err != nil || location.Line == 0 {
-		return locationresolver.Location{}, "", "", false
-	}
-	return location, source.RelativePath, contributor.name, true
+	return locationresolver.Location{}, "", "", false, false
 }
 
 func parseClusterRoleRulePath(path string) (int, string, bool) {
@@ -171,14 +174,10 @@ type clusterRoleProvenanceNode struct {
 }
 
 func newClusterRoleProvenanceNode(id string, resource workloadinterface.IMetadata) (*clusterRoleProvenanceNode, bool) {
-	if resource == nil {
+	if !isRBACClusterRole(resource) {
 		return nil, false
 	}
 	value := resource.GetObject()
-	kind, _ := value["kind"].(string)
-	if kind != "ClusterRole" {
-		return nil, false
-	}
 	metadata, _ := value["metadata"].(map[string]any)
 	name, _ := metadata["name"].(string)
 	rules, _ := value["rules"].([]any)

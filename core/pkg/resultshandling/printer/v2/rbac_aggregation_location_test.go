@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -68,9 +69,6 @@ func localWorkloadFromYAML(t *testing.T, manifest, path string) *localworkload.L
 
 func rbacAggregatedSubjectSession(t *testing.T, includeContributor bool) *cautils.OPASessionObj {
 	t.Helper()
-	t.Setenv("GITHUB_STEP_SUMMARY", "")
-
-	dir := t.TempDir()
 	files := map[string]string{
 		"aggregate.yaml":   rbacAggregatedRoleFile,
 		"binding.yaml":     rbacAggregatedBindingFile,
@@ -79,14 +77,22 @@ func rbacAggregatedSubjectSession(t *testing.T, includeContributor bool) *cautil
 	if !includeContributor {
 		delete(files, "contributor.yaml")
 	}
+	return rbacAggregatedSubjectSessionWithFiles(t, files)
+}
+
+func rbacAggregatedSubjectSessionWithFiles(t *testing.T, files map[string]string) *cautils.OPASessionObj {
+	t.Helper()
+	t.Setenv("GITHUB_STEP_SUMMARY", "")
+
+	dir := t.TempDir()
+	workloads := make(map[string]*localworkload.LocalWorkload, len(files))
 	for name, content := range files {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0600))
+		workloads[name] = localWorkloadFromYAML(t, content, name+":0")
 	}
 
-	aggregate := localWorkloadFromYAML(t, rbacAggregatedRoleFile, "aggregate.yaml:0")
-	contributor := localWorkloadFromYAML(t, rbacContributingRoleFile, "contributor.yaml:0")
-	binding := localWorkloadFromYAML(t, rbacAggregatedBindingFile, "binding.yaml:0")
-	aggregateInput := localWorkloadFromYAML(t, rbacAggregatedRoleFile, "aggregate.yaml:0")
+	binding := workloads["binding.yaml"]
+	aggregateInput := localWorkloadFromYAML(t, files["aggregate.yaml"], "aggregate.yaml:0")
 	aggregateInput.GetObject()["rules"] = []any{map[string]any{
 		"apiGroups": []any{""}, "resources": []any{"secrets"}, "verbs": []any{"list"},
 	}}
@@ -102,15 +108,10 @@ func rbacAggregatedSubjectSession(t *testing.T, includeContributor bool) *cautil
 			DirectoryContextMetadata: &reporthandlingv2.DirectoryContextMetadata{BasePath: dir},
 		},
 	}
-	session.ResourceSource = map[string]reporthandling.Source{
-		aggregate.GetID():   {Path: dir, RelativePath: "aggregate.yaml", FileType: reporthandling.SourceTypeYaml},
-		contributor.GetID(): {Path: dir, RelativePath: "contributor.yaml", FileType: reporthandling.SourceTypeYaml},
-		binding.GetID():     {Path: dir, RelativePath: "binding.yaml", FileType: reporthandling.SourceTypeYaml},
-	}
-	session.AllResources[aggregate.GetID()] = aggregate
-	session.AllResources[binding.GetID()] = binding
-	if includeContributor {
-		session.AllResources[contributor.GetID()] = contributor
+	session.ResourceSource = make(map[string]reporthandling.Source, len(workloads))
+	for name, workload := range workloads {
+		session.ResourceSource[workload.GetID()] = reporthandling.Source{Path: dir, RelativePath: name, FileType: reporthandling.SourceTypeYaml}
+		session.AllResources[workload.GetID()] = workload
 	}
 
 	subject := subjects[0]
@@ -146,6 +147,20 @@ func rbacAggregatedSubjectSession(t *testing.T, includeContributor bool) *cautil
 	return session
 }
 
+func rbacContributingRoleFileWithName(name string) string {
+	return fmt.Sprintf(`apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: %s
+  labels:
+    example.com/aggregate-to-platform-ops: "true"
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["list"]
+`, name)
+}
+
 func TestSARIFPrinter_AggregatedClusterRoleRelatedLocation(t *testing.T) {
 	t.Run("resolves an inherited rule in the contributing manifest", func(t *testing.T) {
 		raw := renderSARIF(t, NewSARIFPrinter(false), rbacAggregatedSubjectSession(t, true))
@@ -172,5 +187,74 @@ func TestSARIFPrinter_AggregatedClusterRoleRelatedLocation(t *testing.T) {
 		assert.Contains(t, *related.Message.Text, "approximate fallback")
 		assert.Contains(t, *related.Message.Text, "ClusterRole aggregation")
 		assert.True(t, *related.PhysicalLocation.Region.StartLine > 0, fmt.Sprintf("line %d", *related.PhysicalLocation.Region.StartLine))
+	})
+
+	t.Run("resolves a later readable contributor when the first matching one has no source", func(t *testing.T) {
+		session := rbacAggregatedSubjectSessionWithFiles(t, map[string]string{
+			"aggregate.yaml":     rbacAggregatedRoleFile,
+			"binding.yaml":       rbacAggregatedBindingFile,
+			"a-unavailable.yaml": rbacContributingRoleFileWithName("a-unavailable"),
+			"z-readable.yaml":    rbacContributingRoleFileWithName("z-readable"),
+		})
+		for id, source := range session.ResourceSource {
+			if source.RelativePath == "a-unavailable.yaml" {
+				delete(session.ResourceSource, id)
+			}
+		}
+		raw := renderSARIF(t, NewSARIFPrinter(false), session)
+		requireValidSARIF(t, raw)
+		results := parseSARIFResults(t, raw)
+		require.Len(t, results, 1)
+		require.Len(t, results[0].RelatedLocations, 1)
+
+		related := results[0].RelatedLocations[0]
+		require.Equal(t, "z-readable.yaml", *related.PhysicalLocation.ArtifactLocation.URI)
+		assert.Contains(t, *related.Message.Text, "inherited from ClusterRole z-readable")
+	})
+
+	t.Run("ignores contributors outside the RBAC API group", func(t *testing.T) {
+		raw := renderSARIF(t, NewSARIFPrinter(false), rbacAggregatedSubjectSessionWithFiles(t, map[string]string{
+			"aggregate.yaml":   rbacAggregatedRoleFile,
+			"binding.yaml":     rbacAggregatedBindingFile,
+			"aaa.yaml":         strings.Replace(rbacContributingRoleFileWithName("aaa"), "rbac.authorization.k8s.io/v1", "example.org/v1", 1),
+			"contributor.yaml": rbacContributingRoleFile,
+		}))
+		requireValidSARIF(t, raw)
+		results := parseSARIFResults(t, raw)
+		require.Len(t, results, 1)
+		require.Len(t, results[0].RelatedLocations, 1)
+
+		related := results[0].RelatedLocations[0]
+		require.Equal(t, "contributor.yaml", *related.PhysicalLocation.ArtifactLocation.URI)
+		assert.Contains(t, *related.Message.Text, "inherited from ClusterRole platform-ops-secrets")
+	})
+
+	t.Run("marks an aliased contributor location as approximate", func(t *testing.T) {
+		raw := renderSARIF(t, NewSARIFPrinter(false), rbacAggregatedSubjectSessionWithFiles(t, map[string]string{
+			"aggregate.yaml": rbacAggregatedRoleFile,
+			"binding.yaml":   rbacAggregatedBindingFile,
+			"contributor.yaml": `apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: platform-ops-secrets
+  labels:
+    example.com/aggregate-to-platform-ops: "true"
+  annotations:
+    seed: &verbs ["list"]
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: *verbs
+`,
+		}))
+		requireValidSARIF(t, raw)
+		results := parseSARIFResults(t, raw)
+		require.Len(t, results, 1)
+		require.Len(t, results[0].RelatedLocations, 1)
+
+		related := results[0].RelatedLocations[0]
+		require.Equal(t, "contributor.yaml", *related.PhysicalLocation.ArtifactLocation.URI)
+		assert.Contains(t, *related.Message.Text, "inherited from ClusterRole platform-ops-secrets")
+		assert.Contains(t, *related.Message.Text, "approximate location")
 	})
 }
