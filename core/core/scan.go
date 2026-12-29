@@ -1621,16 +1621,16 @@ func shouldAppendDefaultCredsWithSelectorMode(credsList []imagescan.RegistryCred
 }
 
 func cliCredsFillRegistryGapWithSelectorMode(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, allowSourceSelectors bool) bool {
-	host, ok := imageRegistryHostWithSelectorMode(image, allowSourceSelectors)
+	host, repository, ok := imageRegistryTarget(context.Background(), image, allowSourceSelectors)
 	if !ok {
 		return false
 	}
-	return credentialsMatchRegistry(defaultCreds, host) && !hasCredentialsForRegistry(credsList, host)
+	return credentialsMatchRegistry(defaultCreds, host) && !hasCredentialsForRegistry(credsList, host, repository)
 }
 
-func hasCredentialsForRegistry(credsList []imagescan.RegistryCredentials, host string) bool {
+func hasCredentialsForRegistry(credsList []imagescan.RegistryCredentials, host, repository string) bool {
 	for _, creds := range credsList {
-		if credentialsMatchRegistry(creds, host) {
+		if credentialsMatchRegistry(creds, host) && matchesRepository(creds.RepositoryPath, repository) {
 			return true
 		}
 	}
@@ -1780,7 +1780,7 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 	imageToCreds := make(map[string][]imagescan.RegistryCredentials, len(resolvedCreds))
 	for image, resolved := range resolvedCreds {
 		if len(resolved) > 0 {
-			imageToCreds[image] = orderRegistryCredentials(resolved)
+			imageToCreds[image] = orderRegistryCredentials(resolved, len(registryMapping) > 0)
 		}
 	}
 

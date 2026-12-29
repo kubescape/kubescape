@@ -1233,9 +1233,10 @@ func TestCollectImageScanTargetsWithMappingResolvesMappedPullSecrets(t *testing.
 		)
 		require.Empty(t, errs)
 		assert.Equal(t, []imagescan.RegistryCredentials{{
-			Authority: "mirror.example.com",
-			Username:  "mirror-lib",
-			Password:  containerTypesPlaceholderPassword,
+			Authority:      "mirror.example.com",
+			RepositoryPath: "/library",
+			Username:       "mirror-lib",
+			Password:       containerTypesPlaceholderPassword,
 		}}, creds["nginx:1.25"])
 	})
 
@@ -1376,4 +1377,83 @@ func TestCredentialsMatchRegistry_CaseAndSchemeNormalization(t *testing.T) {
 			}, mirrorHost), "authority=%q must not match %q", rejected, mirrorHost)
 		}
 	})
+}
+
+func TestRepositoryScopePreservesCLIFallback(t *testing.T) {
+	const host = "registry.example.com"
+	cli := imagescan.RegistryCredentials{Authority: host, Username: "cli", Password: "test"}
+	mirror := imagescan.RegistryCredentials{Authority: host, RepositoryPath: "/mirror/team", Username: "mirror", Password: "test"}
+	creds := []imagescan.RegistryCredentials{mirror}
+	assert.True(t, cliCredsFillRegistryGap(creds, cli, host+"/team/app:1"))
+	assert.False(t, cliCredsFillRegistryGap(creds, cli, host+"/mirror/team/app:1"))
+	assert.Equal(t, []string{""}, registryUsers(credentialsForImage("invalid reference", creds)))
+
+	// The same login can match at both repository and host scope.
+	shared := mirror
+	shared.RepositoryPath = ""
+	creds = append(creds, shared)
+	for _, image := range []string{host + "/team/app:1", host + "/mirror/team/app:1"} {
+		assert.Equal(t, []string{"mirror"}, registryUsers(credentialsForImage(image, creds)))
+	}
+}
+
+func TestPullSecretRepositoryScopeWithMapping(t *testing.T) {
+	const host = "registry.example.com"
+	const original = host + "/team/app:1"
+	const mirror = host + "/mirror/team/app:1"
+	mapping := map[string]string{host: host + "/mirror"}
+	login := func(label string) dockerAuthConfig {
+		return dockerAuthConfig{Auth: base64.StdEncoding.EncodeToString([]byte(label + ":test")), Username: label + "-alternate", Password: "test"}
+	}
+	data, err := json.Marshal(dockerConfig{Auths: map[string]dockerAuthConfig{
+		host + "/team":        login("original"),
+		host + "/mirror/team": login("mirror"),
+		host:                  {Username: "shared", Password: "test"},
+	}})
+	require.NoError(t, err)
+	secret := pullSecretObject("pull", "default", corev1.SecretTypeDockerConfigJson, map[string][]byte{corev1.DockerConfigJsonKey: data})
+	api := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(secret)}
+	session := cautils.NewOPASessionObjMock()
+	pod := podPullingImage("app", "default", original, "pull")
+	session.AllResources[pod.GetID()] = pod
+	targets, creds, errs := collectImageScanTargetsWithMapping(cautils.ScanTypeCluster, session, context.Background(), cautils.ContextCluster, api, "", mapping)
+	require.Empty(t, errs)
+	jobs := buildWorkloadImageScanJobs(targets, creds, imagescan.RegistryCredentials{}, mapping)
+	require.Len(t, jobs, 1)
+	for _, tc := range []struct {
+		image string
+		want  []string
+	}{
+		{original, []string{"original", "shared", "original-alternate"}},
+		{mirror, []string{"mirror", "shared", "mirror-alternate"}},
+		{host + "/team-other/app:1", []string{"shared"}},
+		{"other.example.com/team/app:1", []string{""}},
+	} {
+		got := registryUsers(credentialsForImage(tc.image, jobs[0].RegistryCredentials))
+		t.Logf("%s -> %q", tc.image, got)
+		assert.Equal(t, tc.want, got)
+	}
+
+	// Simulate a resolution error on the final original attempt to exercise
+	// both retry loops without contacting a registry.
+	var attempts []string
+	svc := &mappingRecordingImageScanService{
+		scanFn: func(_ context.Context, image string, c imagescan.RegistryCredentials) (*cautils.ImageScanData, error) {
+			attempts = append(attempts, image+"="+c.Username)
+			if image == original && c.Username == "original-alternate" {
+				return nil, &net.DNSError{Err: "no such host", Name: host}
+			}
+			if image == mirror && c.Username == "mirror-alternate" {
+				return &cautils.ImageScanData{Image: image}, nil
+			}
+			return nil, errors.New("unauthorized")
+		},
+	}
+	_, err = scanWithRegistryMapping(context.Background(), svc, original, jobs[0].RegistryCredentials, mapping, nil, nil, "")
+	require.NoError(t, err)
+	t.Logf("attempts: %q", attempts)
+	assert.Equal(t, []string{
+		original + "=original", original + "=shared", original + "=original-alternate",
+		mirror + "=mirror", mirror + "=shared", mirror + "=mirror-alternate",
+	}, attempts)
 }

@@ -2255,30 +2255,31 @@ func extractImageReferenceAndSelectorWithCtx(ctx context.Context, imgName string
 }
 
 func imageRegistryHost(imgName string) (string, bool) {
-	return imageRegistryHostWithCtxAndSelectorMode(context.Background(), imgName, true)
+	return imageRegistryHostWithSelectorMode(imgName, true)
 }
 
 func imageRegistryHostWithSelectorMode(imgName string, allowSourceSelectors bool) (string, bool) {
-	return imageRegistryHostWithCtxAndSelectorMode(context.Background(), imgName, allowSourceSelectors)
+	host, _, ok := imageRegistryTarget(context.Background(), imgName, allowSourceSelectors)
+	return host, ok
 }
 
-func imageRegistryHostWithCtxAndSelectorMode(ctx context.Context, imgName string, allowSourceSelectors bool) (string, bool) {
+func imageRegistryTarget(ctx context.Context, imgName string, allowSourceSelectors bool) (string, string, bool) {
 	imageReference := strings.TrimSpace(imgName)
 	if allowSourceSelectors {
 		var nonRegistry bool
 		imageReference, _, nonRegistry = extractImageReferenceAndSelectorWithCtx(ctx, imgName)
 		if nonRegistry {
-			return "", false
+			return "", "", false
 		}
 	}
 	if imageReference == "" {
-		return "", false
+		return "", "", false
 	}
 	ref, err := reference.ParseNormalizedNamed(imageReference)
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
-	return reference.Domain(ref), true
+	return reference.Domain(ref), reference.Path(ref), true
 }
 
 // imageHasImmutableDigest reports whether imgName resolves to a registry
@@ -2449,7 +2450,7 @@ func credentialsMatchRegistry(creds imagescan.RegistryCredentials, host string) 
 }
 
 // credentialsForImage returns the deduplicated subset of credsList that applies
-// to image's registry host, ordered with host-scoped entries before wildcard
+// to image's registry and repository, ordered with host-scoped entries before wildcard
 // (empty-authority) entries. An empty credential, which leaves the login to the
 // keychain, follows if none match or all of them are from a service account.
 // Fallback credentials come after all of these: a resolution error ends the
@@ -2467,14 +2468,15 @@ func credentialsForImageWithCtxAndSelectorMode(ctx context.Context, image string
 	if len(credsList) == 0 {
 		return []imagescan.RegistryCredentials{{}}
 	}
-	host, ok := imageRegistryHostWithCtxAndSelectorMode(ctx, image, allowSourceSelectors)
+	host, repository, ok := imageRegistryTarget(ctx, image, allowSourceSelectors)
 	if !ok {
-		return credsList
+		// An unparseable target cannot establish a repository match.
+		unscoped := slices.DeleteFunc(slices.Clone(credsList), func(c imagescan.RegistryCredentials) bool { return c.RepositoryPath != "" })
+		if len(unscoped) == 0 {
+			return []imagescan.RegistryCredentials{{}}
+		}
+		return unscoped
 	}
-	return credentialsForRegistryHost(host, credsList)
-}
-
-func credentialsForRegistryHost(host string, credsList []imagescan.RegistryCredentials) []imagescan.RegistryCredentials {
 	var specific, wildcard, fallbacks []imagescan.RegistryCredentials
 	explicit := false
 	seen := make(map[imagescan.RegistryCredentials]struct{}, len(credsList))
@@ -2483,7 +2485,7 @@ func credentialsForRegistryHost(host string, credsList []imagescan.RegistryCrede
 		if trimmed == (imagescan.RegistryCredentials{}) {
 			continue
 		}
-		if !credentialsMatchRegistry(trimmed, host) {
+		if !credentialsMatchRegistry(trimmed, host) || !matchesRepository(creds.RepositoryPath, repository) {
 			continue
 		}
 		// Before the duplicates are dropped: a login that is also passed explicitly
