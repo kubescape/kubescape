@@ -194,12 +194,16 @@ func TestAbsentResolutionRisk(t *testing.T) {
 func TestCompute_ScopeEmptiedBySeverityFilterIsIncomparable(t *testing.T) {
 	failing := makeReport(makeResult("res1", makeControl("C-001", "Control 1", "failed")))
 	failing.SummaryDetails.Controls["C-001"] = controlSummary{Severity: "High"}
-	filtered := makeReport()
-	filtered.SummaryDetails.Frameworks = []frameworkSummary{{Name: "NSA"}}
+	framework := makeReport()
+	framework.SummaryDetails.Frameworks = []frameworkSummary{{Name: "NSA"}}
+	// A scan of single controls names no framework; its results stay, emptied.
+	control := makeReport(makeResult("res1"))
 
 	for name, reports := range map[string][2]scanReport{
-		"filtered head": {failing, filtered},
-		"filtered base": {filtered, failing},
+		"filtered framework head": {failing, framework},
+		"filtered framework base": {framework, failing},
+		"filtered control head":   {failing, control},
+		"filtered control base":   {control, failing},
 	} {
 		t.Run(name, func(t *testing.T) {
 			changes, err := Compute(writeTempReport(t, reports[0]), writeTempReport(t, reports[1]))
