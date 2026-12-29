@@ -127,6 +127,7 @@ func newHTMLReportTemplate() *template.Template {
 		"lower":                   strings.ToLower,
 		"sortByNamespace":         sortHTMLResourceTableView,
 		"controlSeverityToString": apis.ControlSeverityToString,
+		"resourceName":            resourceDisplayName,
 		"sortBySeverityName":      sortHTMLControlsBySeverityName,
 		"sortCVEsByRisk":          imageprinter.SortedCVEs,
 		"formatKEV":               imageprinter.FormatKEV,

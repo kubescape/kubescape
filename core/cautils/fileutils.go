@@ -1763,6 +1763,12 @@ func (digests ManifestDigests) loadFiles(rootPath string, filePaths []string) (m
 			}
 		}
 
+		if onlySchemaErrors(e) {
+			// Every object of the file was loaded, so it is not a skipped
+			// manifest and its document indices are complete.
+			logger.L().Warning("manifest does not match the Kubernetes schema", helpers.String("path", filePaths[i]), helpers.Error(e))
+			e = nil
+		}
 		if e != nil {
 			errs = append(errs, fmt.Errorf("failed to parse %q: %w", filePaths[i], e))
 			skips = append(skips, SkippedManifest{Path: filePaths[i], Reason: "parse error: " + e.Error()})
@@ -2531,9 +2537,15 @@ func readJsonFile(jsonFile []byte) (workloads []workloadinterface.IMetadata, err
 func convertFastjsonToWorkloads(v *fastjson.Value, workloads *[]workloadinterface.IMetadata) error {
 	switch v.Type() {
 	case fastjson.TypeObject:
-		objects, err := manifestObjectToWorkloads(convertFastjsonToMap(v))
+		obj := convertFastjsonToMap(v)
+		// As in readYamlFile, an invalid manifest is reported but still loaded.
+		var validationErr error
+		if err := validateManifestAgainstScheme(obj); err != nil {
+			validationErr = &manifestSchemaError{err: err}
+		}
+		objects, objectErr := manifestObjectToWorkloads(obj)
 		*workloads = append(*workloads, objects...)
-		return err
+		return errors.Join(objectErr, validationErr)
 	case fastjson.TypeArray:
 		var itemErrs []error
 		for i, val := range v.GetArray() {
@@ -2910,6 +2922,27 @@ func validateManifestAgainstScheme(obj map[string]any) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// manifestSchemaError is what validateManifestAgainstScheme found in a JSON
+// manifest. It leaves nothing out of the scan, unlike a conversion error.
+type manifestSchemaError struct{ err error }
+
+func (e *manifestSchemaError) Error() string { return e.err.Error() }
+func (e *manifestSchemaError) Unwrap() error { return e.err }
+
+// onlySchemaErrors reports whether err holds manifestSchemaErrors and nothing
+// else. errors.As would also accept one joined with a conversion error.
+func onlySchemaErrors(err error) bool {
+	switch e := err.(type) {
+	case *manifestSchemaError:
+		return true
+	case interface{ Unwrap() []error }:
+		return !slices.ContainsFunc(e.Unwrap(), func(err error) bool { return !onlySchemaErrors(err) })
+	case interface{ Unwrap() error }:
+		return onlySchemaErrors(e.Unwrap())
+	}
+	return false
 }
 
 // validateSingleManifest validates one document's own type metadata and

@@ -70,6 +70,9 @@ type TerraformDirectory struct {
 	// directory. They take the place of its tfvars files, which Terraform
 	// reads for the root module only.
 	moduleInputs *terraformModuleInputs
+	// moduleInstance names the module call that renders this directory, see
+	// SourceLocation.Instance. It is empty for a root module.
+	moduleInstance string
 	// moduleCalls are the module blocks with a local source found by the
 	// last GetWorkloads call.
 	moduleCalls []terraformModuleCall
@@ -191,6 +194,7 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 			workloadPath := terraformWorkloadPath(src, offset+j)
 			// List items share the enclosing manifest's workload path.
 			location := manifest.source.SourceLocation
+			location.Instance = td.moduleInstance + location.Instance
 			if _, list, _ := listEnvelopeKind(manifest.object); !list {
 				location.tree = manifest.source
 			}
@@ -221,11 +225,15 @@ func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terr
 		if err == nil {
 			manifests[i].workloads, err = ReadFile(data, JSON_FILE_FORMAT)
 		}
-		if err != nil {
+		if err != nil && !onlySchemaErrors(err) {
 			resource := manifests[i].resource
 			invalid[resource] = true
 			errs = append(errs, &terraformResourceError{resource: resource, invalid: true,
 				err: fmt.Errorf("%s: %s is not a valid Kubernetes object: %w", src, resource, err)})
+		} else if err != nil {
+			// A schema error leaves nothing out of the scan, even when the
+			// manifest is an empty list and so has no workloads.
+			logger.L().Warning("Terraform manifest does not match the Kubernetes schema", helpers.String("resource", manifests[i].resource), helpers.Error(err))
 		}
 	}
 	return slices.DeleteFunc(manifests, func(manifest terraformManifest) bool { return invalid[manifest.resource] }), errs
@@ -390,6 +398,7 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 				continue
 			}
 			source := newTerraformLocation(block.DefRange)
+			source.Instance = terraformInstanceKey(instanceCtx)
 			source.expression(attr.Expr, instanceCtx)
 			reference.sensitivity.markFields(m, attr.Expr, instanceCtx, val)
 			converted = append(converted, terraformManifest{resource: path, object: m, source: source, sensitiveFields: reference.sensitivity.takeFields(m)})
