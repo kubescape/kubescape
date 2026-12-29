@@ -180,6 +180,54 @@ func TestJUnitReport_PreservesDistinctFixtureIdentities(t *testing.T) {
 	assert.Equal(t, "ru%01le", got.Suites[1].Cases[0].ClassName)
 }
 
+func TestJUnitReport_KeepsInvalidUTF8DistinctFromReplacementCharacter(t *testing.T) {
+	results := []CaseResult{
+		{RuleName: "rule", CaseName: "a\xff", Passed: true},
+		{RuleName: "rule", CaseName: "a\xfe", Passed: true},
+		{RuleName: "rule", CaseName: "a\uFFFD", Passed: true},
+	}
+
+	report, err := JUnitReport(results)
+	require.NoError(t, err)
+	got := decodeJUnit(t, report)
+
+	require.Len(t, got.Suites, 1)
+	require.Len(t, got.Suites[0].Cases, 3)
+	names := []string{
+		got.Suites[0].Cases[0].Name,
+		got.Suites[0].Cases[1].Name,
+		got.Suites[0].Cases[2].Name,
+	}
+	assert.Equal(t, "a%FF", names[0])
+	assert.Equal(t, "a%FE", names[1])
+	assert.Equal(t, "a\uFFFD", names[2])
+	assert.Len(t, map[string]struct{}{names[0]: {}, names[1]: {}, names[2]: {}}, 3, "parsed names must stay distinct: %q", names)
+}
+
+func TestJUnitReport_PreservesWhitespaceVariantsInAttributes(t *testing.T) {
+	results := []CaseResult{
+		{RuleName: "rule", CaseName: "a b", Passed: true},
+		{RuleName: "rule", CaseName: "a\tb", Passed: true},
+		{RuleName: "rule", CaseName: "a\nb", Passed: true},
+		{RuleName: "rule", CaseName: "a\rb", Passed: true},
+	}
+
+	report, err := JUnitReport(results)
+	require.NoError(t, err)
+	got := decodeJUnit(t, report)
+
+	require.Len(t, got.Suites, 1)
+	require.Len(t, got.Suites[0].Cases, 4)
+	names := []string{
+		got.Suites[0].Cases[0].Name,
+		got.Suites[0].Cases[1].Name,
+		got.Suites[0].Cases[2].Name,
+		got.Suites[0].Cases[3].Name,
+	}
+	assert.Equal(t, []string{"a b", "a\tb", "a\nb", "a\rb"}, names)
+	assert.Len(t, map[string]struct{}{names[0]: {}, names[1]: {}, names[2]: {}, names[3]: {}}, 4, "parsed names must stay distinct: %q", names)
+}
+
 func TestRunRule_RecordsCaseDuration(t *testing.T) {
 	rules, err := DiscoverPath(filepath.Join(rulesRoot(t), "modify-node-status-v1"))
 	require.NoError(t, err)
