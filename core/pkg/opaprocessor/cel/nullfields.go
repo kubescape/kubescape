@@ -286,7 +286,20 @@ func decodesItsOwnJSON(t reflect.Type) bool {
 	return reflect.PointerTo(t).Implements(jsonUnmarshaler)
 }
 
-var builtinTypes sync.Map // schema.GroupVersionKind -> reflect.Type, or nil when unknown
+var builtinTypes sync.Map // schema.GroupVersionKind -> reflect.Type for registered kinds
+
+// Scheme.New also accepts unversioned kinds under arbitrary API groups.
+// Index those by kind once so misses do not allocate a registration error.
+var unversionedTypes = sync.OnceValue(func() map[string]reflect.Type {
+	types := make(map[string]reflect.Type)
+	for _, t := range scheme.Scheme.AllKnownTypes() {
+		obj := reflect.New(t).Interface().(runtime.Object)
+		if unversioned, _ := scheme.Scheme.IsUnversioned(obj); unversioned {
+			types[t.Name()] = reflect.TypeOf(obj)
+		}
+	}
+	return types
+})
 
 // builtinType returns the Go struct the apiserver decodes obj into, for a kind
 // the client-go scheme registers.
@@ -299,15 +312,16 @@ func builtinType(obj map[string]any) (reflect.Type, bool) {
 	}
 	gvk := gv.WithKind(kind)
 	if cached, ok := builtinTypes.Load(gvk); ok {
-		t, _ := cached.(reflect.Type)
-		return t, t != nil
+		return cached.(reflect.Type), true
 	}
-	var t reflect.Type
-	if typed, err := scheme.Scheme.New(gvk); err == nil {
-		t = reflect.TypeOf(typed)
+	t, ok := scheme.Scheme.AllKnownTypes()[gvk]
+	if !ok {
+		t, ok = unversionedTypes()[kind]
+		return t, ok
 	}
+	t = reflect.PointerTo(t)
 	builtinTypes.Store(gvk, t)
-	return t, t != nil
+	return t, true
 }
 
 var fieldsByType sync.Map // reflect.Type -> map[string]jsonField
