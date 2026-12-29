@@ -433,8 +433,8 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 		}
 	}
 	// A summary without a usable scan time cannot be compared with the live
-	// workload: a failing control is kept and ranked, and the warning says
-	// its freshness could not be verified. A workload whose live read failed
+	// workload: a failing control is kept, and the warning says its freshness
+	// could not be verified. A workload whose live read failed
 	// is already reported as unresolved and none of its controls are ranked,
 	// so only the unresolved warning covers it.
 	for w := range r.controls.findings {
@@ -495,7 +495,7 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 	}
 	if len(unverifiedFindings) > 0 {
 		sort.Strings(unverifiedFindings)
-		r.notes = append(r.notes, "could not verify configuration scan freshness for these workloads; their failing controls are ranked as the summaries report them: "+strings.Join(unverifiedFindings, ", "))
+		r.notes = append(r.notes, "could not verify configuration scan freshness for these workloads; their failing controls are retained as the summaries report them, subject to the other filters: "+strings.Join(unverifiedFindings, ", "))
 	}
 	if len(stale) > 0 {
 		sort.Strings(stale)
