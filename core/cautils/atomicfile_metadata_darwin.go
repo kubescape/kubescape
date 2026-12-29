@@ -27,6 +27,7 @@ const (
 
 type existingAccessMetadata struct {
 	filesec []byte
+	gid     int
 }
 
 func darwinFgetattrlist(fd int, al *unix.Attrlist, buf []byte) error {
@@ -150,14 +151,15 @@ func clearDarwinFilesec(fd int) error {
 }
 
 func readAccessMetadataFromFile(f *os.File, rawPath string) (*existingAccessMetadata, error) {
+	gid, err := existingFileGroup(f)
+	if err != nil {
+		return nil, fmt.Errorf("read ownership metadata for %q: %w", rawPath, err)
+	}
 	filesec, err := readDarwinFilesec(int(f.Fd()))
 	if err != nil {
 		return nil, fmt.Errorf("read access metadata for %q: %w", rawPath, err)
 	}
-	if len(filesec) == 0 {
-		return nil, nil
-	}
-	return &existingAccessMetadata{filesec: filesec}, nil
+	return &existingAccessMetadata{filesec: filesec, gid: gid}, nil
 }
 
 func prepareTempForModeAndMetadata(temp *os.File, rawPath string, mode fs.FileMode, existingRegular bool, meta *existingAccessMetadata) error {
@@ -167,7 +169,12 @@ func prepareTempForModeAndMetadata(temp *os.File, rawPath string, mode fs.FileMo
 		}
 	}
 	fd := int(temp.Fd())
-	if existingRegular && meta == nil {
+	if existingRegular && meta != nil {
+		if err := preserveTempGroup(temp, meta.gid); err != nil {
+			return fmt.Errorf("preserve group ownership on %q: %w", rawPath, err)
+		}
+	}
+	if existingRegular && (meta == nil || len(meta.filesec) == 0) {
 		inherited, err := readDarwinFilesec(fd)
 		if err != nil {
 			return fmt.Errorf("inspect inherited access metadata on %q: %w", rawPath, err)

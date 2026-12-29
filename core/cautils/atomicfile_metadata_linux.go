@@ -23,9 +23,14 @@ type xattrEntry struct {
 
 type existingAccessMetadata struct {
 	xattrs []xattrEntry
+	gid    int
 }
 
 func readAccessMetadataFromFile(f *os.File, rawPath string) (*existingAccessMetadata, error) {
+	gid, err := existingFileGroup(f)
+	if err != nil {
+		return nil, fmt.Errorf("read ownership metadata for %q: %w", rawPath, err)
+	}
 	fd := int(f.Fd())
 	var entries []xattrEntry
 	for _, attr := range linuxACLAttrs {
@@ -37,10 +42,7 @@ func readAccessMetadataFromFile(f *os.File, rawPath string) (*existingAccessMeta
 			entries = append(entries, xattrEntry{name: attr, value: val})
 		}
 	}
-	if len(entries) == 0 {
-		return nil, nil
-	}
-	return &existingAccessMetadata{xattrs: entries}, nil
+	return &existingAccessMetadata{xattrs: entries, gid: gid}, nil
 }
 
 func readFDXattr(fd int, attr string) ([]byte, bool, error) {
@@ -84,10 +86,15 @@ func prepareTempForModeAndMetadata(temp *os.File, rawPath string, mode fs.FileMo
 		}
 	}
 	fd := int(temp.Fd())
+	if existingRegular && meta != nil {
+		if err := preserveTempGroup(temp, meta.gid); err != nil {
+			return fmt.Errorf("preserve group ownership on %q: %w", rawPath, err)
+		}
+	}
 	// When replacing an existing regular file that had no ACL entries, remove any
 	// ACL inherited from the parent directory's default ACL before setting the
 	// file's mode bits so Chmod does not activate an inherited named reader.
-	if existingRegular && meta == nil {
+	if existingRegular && meta != nil && len(meta.xattrs) == 0 {
 		for _, attr := range linuxACLAttrs {
 			if err := unix.Fremovexattr(fd, attr); err != nil && !isMissingOrUnsupportedXattrErr(err) {
 				return fmt.Errorf("clear inherited access metadata (%s) on %q: %w", attr, rawPath, err)

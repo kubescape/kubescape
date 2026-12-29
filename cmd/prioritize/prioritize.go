@@ -154,14 +154,15 @@ func writeOutputFile(path string, data []byte) error {
 		if info.IsDir() {
 			return &os.PathError{Op: "open", Path: path, Err: errors.New("is a directory")}
 		}
-		if info.Mode().IsRegular() {
-			file, err := os.OpenFile(target, os.O_WRONLY, 0)
-			if err != nil {
-				return outputPathError(path, err)
-			}
-			if err := file.Close(); err != nil {
-				return outputPathError(path, err)
-			}
+		if !info.Mode().IsRegular() {
+			return &os.PathError{Op: "open", Path: path, Err: errors.New("not a regular file")}
+		}
+		file, err := os.OpenFile(target, os.O_WRONLY, 0)
+		if err != nil {
+			return outputPathError(path, err)
+		}
+		if err := file.Close(); err != nil {
+			return outputPathError(path, err)
 		}
 	case !errors.Is(err, os.ErrNotExist):
 		return outputPathError(path, err)
