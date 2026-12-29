@@ -38,6 +38,7 @@ spec: {jobTargetRef: {template: {spec: {containers: [{name: app, image: "nginx:1
 		scan     cautils.ScanInfo
 		loaded   bool
 		skipped  int
+		wantErr  error
 	}{
 		"a Pod rule checks it":     {manifest: rollout, policies: framework(pods, deployments), loaded: true},
 		"selected with a Pod rule": {manifest: rollout, policies: framework(pods, deployments), scan: cautils.ScanInfo{ScanObject: scanObject("argoproj.io/v1alpha1", "Rollout", "prod", "web")}, loaded: true},
@@ -53,6 +54,11 @@ spec: {jobTargetRef: {template: {spec: {containers: [{name: app, image: "nginx:1
 			session := cautils.NewOPASessionObj(context.Background(), tc.policies, nil, &scanInfo, nil)
 			k8sResources, allResources, _, excludedRules, err := NewFileResourceHandler().GetResources(context.Background(), session, &scanInfo)
 			if !tc.loaded {
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+				} else {
+					require.NoError(t, err)
+				}
 				assert.Empty(t, allResources)
 				assert.Len(t, session.SkippedManifests, tc.skipped)
 				return
@@ -73,6 +79,53 @@ spec: {jobTargetRef: {template: {spec: {containers: [{name: app, image: "nginx:1
 			}
 		})
 	}
+}
+
+func TestManifestGetResources_WorkloadWithAPodTemplate(t *testing.T) {
+	const rollout = `apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata: {name: web, namespace: prod}
+spec: {template: {spec: {containers: [{name: app, image: "nginx:1.27"}]}}}
+`
+	policies := []reporthandling.Framework{*mockFramework("test", []reporthandling.Control{
+		mockControl("test", []reporthandling.PolicyRule{mockRule("test", []reporthandling.RuleMatchObjects{
+			{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}},
+			{APIGroups: []string{"apps"}, APIVersions: []string{"v1"}, Resources: []string{"Deployment"}},
+		}, "")}),
+	})}
+	scanInfo := &cautils.ScanInfo{}
+	session := cautils.NewOPASessionObj(context.Background(), policies, nil, scanInfo, nil)
+	k8sResources, allResources, _, _, err := NewManifestResourceHandler([]byte(rollout)).GetResources(context.Background(), session, scanInfo)
+	require.NoError(t, err)
+	require.Len(t, allResources, 1)
+	var ids []string
+	for _, group := range k8sResources {
+		ids = append(ids, group...)
+	}
+	require.Len(t, ids, 1, "the rules must get the workload, once")
+	assert.Contains(t, allResources, ids[0])
+}
+
+func TestChecksPodTemplates_OnlyRulesThatRun(t *testing.T) {
+	rule := mockRule("test", []reporthandling.RuleMatchObjects{
+		{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}},
+		{APIGroups: []string{"apps"}, APIVersions: []string{"v1"}, Resources: []string{"Deployment"}},
+	}, "")
+	check := func(rule reporthandling.PolicyRule, scope reporthandling.ScanningScopeType, excluded map[string]bool) bool {
+		control := mockControl("test", []reporthandling.PolicyRule{rule})
+		if scope != "" {
+			control.ScanningScope = &reporthandling.ScanningScope{Matches: []reporthandling.ScanningScopeType{scope}}
+		}
+		return checksPodTemplates([]reporthandling.Framework{*mockFramework("test", []reporthandling.Control{control})}, excluded, reporthandling.ScopeFile)
+	}
+	assert.True(t, check(rule, "", nil))
+	assert.True(t, check(rule, reporthandling.ScopeFile, nil))
+	assert.False(t, check(rule, reporthandling.ScopeCluster, nil), "a control for clusters alone")
+	assert.False(t, check(rule, "", map[string]bool{"test": false}), "an excluded rule")
+
+	old := rule
+	old.Attributes = map[string]any{"useUntilKubescapeVersion": "v1.0.0"}
+	assert.False(t, check(old, "", nil), "a rule for older versions of Kubescape")
 }
 
 func TestKindForRule(t *testing.T) {

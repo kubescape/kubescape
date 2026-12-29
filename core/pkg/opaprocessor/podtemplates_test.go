@@ -235,27 +235,111 @@ func TestPodTemplate_PathsAreTheManifestsPaths(t *testing.T) {
 
 func TestPodTemplate_SyntheticFindingNamesTheRealKind(t *testing.T) {
 	rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout")
-	reported := func(objects ...workloadinterface.IMetadata) []string {
-		opap := scanPodTemplates(t, podTemplateControl(vectorRule, ""), reporthandlingv2.Directory, objects...)
-		report, err := json.Marshal(opap.AllResources)
-		require.NoError(t, err)
-		assert.NotContains(t, string(report), templateTypeKey)
-		var ids []string
-		for id := range opap.ResourcesResult {
-			if strings.HasPrefix(id, "/prod/") {
-				ids = append(ids, id)
-			}
-		}
-		return ids
-	}
-	ids := reported(rollout)
-	require.Len(t, ids, 1)
-	assert.True(t, strings.HasPrefix(ids[0], "/prod/Rollout/web/"), ids[0])
+	deployment := workloadManifest(t, "apps/v1", "Deployment")
+	controller := workloadManifest(t, "v1", "ReplicationController")
+	// As in the library, where the finding holds a Service and not the workload.
+	withoutWorkload := strings.Replace(vectorRule, `"relatedObjects": [wl]`, `"relatedObjects": []`, 1)
 
-	// The finding names only a Deployment called web, and there is one.
-	for _, id := range reported(rollout, workloadManifest(t, "apps/v1", "Deployment")) {
-		assert.True(t, strings.HasPrefix(id, "/prod/Deployment/web/"), id)
+	for name, rule := range map[string]string{"holds the workload": vectorRule, "only names it": withoutWorkload} {
+		for _, objects := range [][]workloadinterface.IMetadata{
+			{rollout},
+			{rollout, deployment},
+			{deployment, rollout},
+			{rollout, controller},
+			{rollout, controller, deployment},
+		} {
+			var kinds []string
+			for _, object := range objects {
+				kinds = append(kinds, object.GetKind())
+			}
+			t.Run(name+"/"+strings.Join(kinds, "+"), func(t *testing.T) {
+				opap := scanPodTemplates(t, podTemplateControl(rule, ""), reporthandlingv2.Directory, objects...)
+				report, err := json.Marshal([]any{opap.AllResources, opap.ResourcesResult})
+				require.NoError(t, err)
+				assert.NotContains(t, string(report), templateTypeKey)
+				assert.NotContains(t, string(report), "/template-")
+
+				var want, reported []string
+				for _, object := range objects {
+					id := "/prod/" + object.GetKind() + "/web"
+					if name == "holds the workload" {
+						id += "/" + object.GetID()
+					}
+					want = append(want, id)
+				}
+				for id, result := range opap.ResourcesResult {
+					if strings.HasPrefix(id, "/prod/") {
+						assert.Equal(t, apis.StatusFailed, result.GetStatus(nil).Status())
+						reported = append(reported, id)
+					}
+				}
+				assert.ElementsMatch(t, want, reported, "every workload gets its own finding")
+			})
+		}
 	}
+}
+
+func TestPodTemplate_WorkloadsWithOneNameKeepTheirFindings(t *testing.T) {
+	rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout")
+	deployment := workloadManifest(t, "apps/v1", "Deployment")
+	opap := scanPodTemplates(t, podTemplateControl(privilegedRule, ""), reporthandlingv2.Directory, rollout, deployment)
+	require.Len(t, opap.ResourcesResult, 2)
+	for _, workload := range []workloadinterface.IMetadata{rollout, deployment} {
+		assert.Equal(t, apis.StatusFailed, podTemplateStatus(opap, workload.GetID()), workload.GetKind())
+		assert.Equal(t, "web", opap.AllResources[workload.GetID()].GetName())
+	}
+}
+
+func TestAsDeployments_RestoresTheNameEverywhere(t *testing.T) {
+	rule := &podTemplateControl(privilegedRule, "").Rules[0]
+	rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout").GetObject()
+	deployment := workloadManifest(t, "apps/v1", "Deployment").GetObject()
+	input, restore := asDeployments(rule, []map[string]any{deployment, rollout})
+	assert.Equal(t, "web", nameOf(input[0]).name)
+	assert.Equal(t, "web", nameOf(rollout).name, "the manifest is not changed")
+	unique := nameOf(input[1]).name
+	require.NotEqual(t, "web", unique)
+	assert.True(t, strings.HasPrefix(unique, "web"), "rules look for a part of the name")
+
+	remediation := func() reporthandling.AssistedRemediation {
+		return reporthandling.AssistedRemediation{
+			FailedPaths: []string{"a[" + unique + "]"},
+			ReviewPaths: []string{"b[" + unique + "]"},
+			DeletePaths: []string{"c[" + unique + "]"},
+			FixPaths:    []armotypes.FixPath{{Path: "d", Value: unique}},
+			FixCommand:  "kubectl edit " + unique,
+		}
+	}
+	responses := []reporthandling.RuleResponse{{
+		AlertMessage:        "Deployment " + unique,
+		AssistedRemediation: remediation(),
+		AlertObject:         reporthandling.AlertObject{ExternalObjects: map[string]any{"names": []any{unique}}},
+		RelatedObjects: []reporthandling.RelatedObject{{Object: map[string]any{
+			"kind": "Deployment", "apiVersion": "apps/v1", "namespace": "prod", "name": unique, "relatedObjects": []any{},
+		}, AssistedRemediation: remediation()}},
+	}}
+	restore(responses)
+	text, err := json.Marshal(responses)
+	require.NoError(t, err)
+	assert.NotContains(t, string(text), "/template-")
+	assert.Equal(t, "Deployment web", responses[0].AlertMessage)
+	assert.Equal(t, "Rollout", responses[0].RelatedObjects[0].Object["kind"])
+	assert.Equal(t, "argoproj.io/v1alpha1", responses[0].RelatedObjects[0].Object["apiVersion"])
+}
+
+func TestRuleNamesObject_IrregularPlural(t *testing.T) {
+	policy := workloadManifest(t, "example.com/v1", "Policy").GetObject()
+	named := podTemplateControl(privilegedRule, "",
+		reporthandling.RuleMatchObjects{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}},
+		reporthandling.RuleMatchObjects{APIGroups: []string{"apps"}, APIVersions: []string{"v1"}, Resources: []string{"deployments"}},
+		reporthandling.RuleMatchObjects{APIGroups: []string{"example.com"}, APIVersions: []string{"v1"}, Resources: []string{"policies"}},
+	)
+	input, _ := asDeployments(&named.Rules[0], []map[string]any{policy})
+	assert.Equal(t, "Policy", input[0]["kind"], "the rule names the kind")
+
+	other := podTemplateControl(privilegedRule, "")
+	input, _ = asDeployments(&other.Rules[0], []map[string]any{policy})
+	assert.Equal(t, "Deployment", input[0]["kind"])
 }
 
 func TestPodTemplate_LeftAlone(t *testing.T) {

@@ -42,26 +42,9 @@ func offlineManifestResourceTriplets(group, version, kind string) []string {
 	return triplets
 }
 
-// offlineManifestResourceAliases returns comparison keys for file indexing.
-// They are never used to construct live API requests, so retaining all common
-// candidates is safer than guessing one plural without CRD discovery data.
+// offlineManifestResourceAliases returns the resource names by which files are indexed.
 func offlineManifestResourceAliases(kind string) []string {
-	singular := strings.ToLower(kind)
-	aliases := []string{singular}
-	if strings.HasSuffix(singular, "s") {
-		return append(aliases, singular+"es")
-	}
-
-	aliases = append(aliases, singular+"s")
-	if strings.HasSuffix(singular, "x") || strings.HasSuffix(singular, "z") ||
-		strings.HasSuffix(singular, "ch") || strings.HasSuffix(singular, "sh") {
-		aliases = append(aliases, singular+"es")
-	}
-	if n := len(singular); n >= 2 && singular[n-1] == 'y' &&
-		!strings.ContainsRune("aeiou", rune(singular[n-2])) {
-		aliases = append(aliases, singular[:n-1]+"ies")
-	}
-	return aliases
+	return cautils.ManifestResourceAliases(kind)
 }
 
 /* unused for now

@@ -204,7 +204,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 			k8sResources[i] = append(k8sResources[i], ids...)
 		}
 	}
-	addPodTemplateWorkloads(sessionObj.Policies, excludedRulesMap, mappedResources, k8sResources, allResources)
+	addPodTemplateWorkloads(sessionObj.Policies, excludedRulesMap, scanningScope, mappedResources, k8sResources, allResources)
 
 	logger.L().StopSuccess("Done accessing local objects")
 	skipControls, includeControls := sessionObj.SkipControls, sessionObj.IncludeControls
@@ -228,7 +228,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		effectiveK8sResources = effectiveResourceToQuery.ToK8sResourceMap()
 	}
 
-	podTemplatesChecked := checksPodTemplates(effectivePolicies, excludedRulesMap)
+	podTemplatesChecked := checksPodTemplates(effectivePolicies, excludedRulesMap, scanningScope)
 
 	// Determine policy applicability for the selected target from the effective control set
 	// before addSingleResourceToResourceMaps inserts its resolved key into k8sResources.

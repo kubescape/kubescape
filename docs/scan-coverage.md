@@ -82,7 +82,7 @@ When you scan files, controls that check Pods also check every workload with a P
 
 Three groups are not checked this way:
 
-- Workloads with their Pod template in another place, such as a KEDA `ScaledJob` or a `JobSet`. If no control names the kind, the file is listed as a skipped manifest.
+- Workloads with their Pod template in another place, such as a KEDA `ScaledJob` or a `JobSet`. A workload with its Pod at `spec.jobTemplate` or `spec.jobTargetRef`, such as a `ScaledJob`, is listed as a skipped manifest if no control names its kind. A `JobSet` is not listed.
 - Controls for Deployments alone, for example on the update strategy, and CEL controls. They check only the kinds they name.
 - An Argo `Rollout` with a `workloadRef`. It has no Pod template of its own, but the Deployment it refers to is checked.
 
