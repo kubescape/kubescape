@@ -214,6 +214,16 @@ func TestJUnitReport_PreservesWhitespaceVariantsInAttributes(t *testing.T) {
 
 	report, err := JUnitReport(results)
 	require.NoError(t, err)
+	for _, tc := range []struct {
+		literal, escaped string
+	}{
+		{"name=\"a\tb\"", "name=\"a&#x9;b\""},
+		{"name=\"a\nb\"", "name=\"a&#xA;b\""},
+		{"name=\"a\rb\"", "name=\"a&#xD;b\""},
+	} {
+		assert.Contains(t, string(report), tc.escaped, "whitespace in XML attributes must be emitted as character references")
+		assert.NotContains(t, string(report), tc.literal, "literal attribute whitespace would be normalized by conforming XML parsers")
+	}
 	got := decodeJUnit(t, report)
 
 	require.Len(t, got.Suites, 1)
