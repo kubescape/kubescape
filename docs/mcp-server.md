@@ -463,6 +463,8 @@ When the ranking has more workloads than `limit`, `truncated` is `true` and `nar
 ```sh
 kubescape prioritize --namespace shop --min-severity Critical --loaded-only --fixable-only
 kubescape prioritize --exposure external,open --format json
+kubescape prioritize --format json -o report.json
+kubescape prioritize --output report.txt
 ```
 
 | Flag | Tool parameter |
@@ -476,7 +478,7 @@ kubescape prioritize --exposure external,open --format json
 | `--top-findings` | `top_findings` |
 | `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
 
-The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Warnings go to standard error, so the table or JSON on standard output can be piped.
+The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Both formats go to standard output by default. Use `--output <path>` (`-o`) to save the report to a file. Warnings go to standard error, and JSON also includes them in its `warnings` field.
 
 **Example response (shortened):**
 ```json
