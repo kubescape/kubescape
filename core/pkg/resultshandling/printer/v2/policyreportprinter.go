@@ -113,7 +113,7 @@ func NewPolicyReportPrinter() *PolicyReportPrinter {
 }
 
 // SetLabelFiltered records that --label-selector narrowed the scan. The selector
-// also applies to Namespaces, so the scan does not know all of them.
+// also applies to the Namespaces that the scan collects as resources.
 func (pp *PolicyReportPrinter) SetLabelFiltered(labelFiltered bool) {
 	pp.labelFiltered = labelFiltered
 }
@@ -157,11 +157,7 @@ func (pp *PolicyReportPrinter) ActionPrint(ctx context.Context, opaSessionObj *c
 	var clusterName string
 	timestamp := time.Now().UTC()
 	if hasPosture {
-		var existing map[string]struct{}
-		if !pp.labelFiltered {
-			existing = clusterNamespaces(opaSessionObj)
-		}
-		reports = buildPolicyReports(opaSessionObj, existing)
+		reports = buildPolicyReports(opaSessionObj, clusterNamespaces(opaSessionObj, pp.labelFiltered))
 		clusterName = scanContextName(opaSessionObj)
 		if generated := opaSessionObj.Report.ReportGenerationTime; !generated.IsZero() {
 			timestamp = generated
@@ -419,15 +415,25 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj, existing map[strin
 
 // clusterNamespaces returns the names of all namespaces in the scanned cluster, or nil when the
 // scan cannot tell. A scan lists only the kinds its controls read, and a list can fail, so a
-// namespace that is not in the catalog can still exist. --exclude-namespaces and
+// namespace that is not in the catalog can still exist. The collector lists the names
+// separately if the catalog cannot have all of them. --exclude-namespaces and
 // --include-namespaces need no check: they leave out the subjects of the same namespaces.
-func clusterNamespaces(opaSessionObj *cautils.OPASessionObj) map[string]struct{} {
+func clusterNamespaces(opaSessionObj *cautils.OPASessionObj, labelFiltered bool) map[string]struct{} {
 	if opaSessionObj.Metadata == nil || opaSessionObj.Metadata.ScanMetadata.ScanningTarget != reporthandlingv2.Cluster ||
-		opaSessionObj.SingleResourceScan != nil || !opaSessionObj.ListedGVRs[namespacesGVR] {
+		opaSessionObj.SingleResourceScan != nil {
 		return nil
 	}
 	// --hide and --encrypt give a Namespace and the objects in it different names.
 	if opaSessionObj.SourcePathsAnonymized {
+		return nil
+	}
+	if names := opaSessionObj.ClusterNamespaces; names != nil {
+		if len(names) == 0 { // the list failed, and the catalog cannot have all of them
+			return nil
+		}
+		return names
+	}
+	if labelFiltered || !opaSessionObj.ListedGVRs[namespacesGVR] {
 		return nil
 	}
 	if _, failed := opaSessionObj.InfoMap[namespacesGVR]; failed {

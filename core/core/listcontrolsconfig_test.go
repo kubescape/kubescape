@@ -241,8 +241,15 @@ func TestControlsConfigEntriesShowsTheInputsAScanUses(t *testing.T) {
 	tests := []struct {
 		name    string
 		file    string
+		policy  string
 		scanned map[string][]string
 	}{
+		{
+			name:    "operator owns all signature inputs",
+			file:    `{"insecureCapabilities":["SETUID"],"trustedCosignPublicKeys":["cluster"],"trustedCosignIdentities":["cluster signer"],"cosignRequireTransparencyLog":["false"],"cosignRekorURL":["https://cluster.invalid"]}`,
+			policy:  `{"trustedCosignIdentities":["issuer signer"],"cosignRekorURL":["https://rekor.internal"]}`,
+			scanned: map[string][]string{key: {"SETUID"}, "trustedCosignIdentities": {"issuer signer"}, "cosignRekorURL": {"https://rekor.internal"}},
+		},
 		{name: "empty map", file: `{}`, scanned: defaults},
 		{name: "null", file: `null`, scanned: defaults},
 		{name: "the input is set", file: `{"insecureCapabilities":["SETUID"]}`, scanned: map[string][]string{key: {"SETUID"}}},
@@ -252,6 +259,11 @@ func TestControlsConfigEntriesShowsTheInputsAScanUses(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.policy != "" {
+				policy := filepath.Join(t.TempDir(), "policy.json")
+				require.NoError(t, os.WriteFile(policy, []byte(tt.policy), 0o600))
+				t.Setenv("KUBESCAPE_COSIGN_POLICY_FILE", policy)
+			}
 			path := filepath.Join(t.TempDir(), "controls-inputs.json")
 			require.NoError(t, os.WriteFile(path, []byte(tt.file), 0o600))
 

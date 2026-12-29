@@ -14,6 +14,16 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 )
 
+// coverageScoreToInt keeps the float32 tolerance of flooring while reserving
+// a displayed 100 for scores that reach 100.
+func coverageScoreToInt(score float32) int {
+	display := cautils.Float32ToIntFloor(score)
+	if display == 100 && score < 100 {
+		return 99
+	}
+	return display
+}
+
 type skippedControlInfo struct {
 	controlID   string
 	name        string

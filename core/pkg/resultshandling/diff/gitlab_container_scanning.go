@@ -46,7 +46,9 @@ func PrintVulnerabilityGitLabContainerScanning(w io.Writer, cs *VulnerabilityCha
 	sortVulnerabilityChanges(vulns)
 
 	fallbackImage := "unknown:latest"
-	if cs != nil && len(cs.HeadImages) > 0 && strings.TrimSpace(cs.HeadImages[0]) != "" {
+	// Computed diffs always have a findingImages map. A missing entry means
+	// the owner is unknown, even if HeadImages lists only one named image.
+	if cs != nil && cs.findingImages == nil && len(cs.HeadImages) > 0 && strings.TrimSpace(cs.HeadImages[0]) != "" {
 		fallbackImage = strings.TrimSpace(cs.HeadImages[0])
 	}
 

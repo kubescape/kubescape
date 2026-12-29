@@ -81,6 +81,25 @@ func TestIncludeNamespacesSelectors(t *testing.T) {
 	assert.Equal(t, "metadata.namespace==ns3", malformedSelectors[1])
 }
 
+func TestNamespaceSelectorsDeduplicate(t *testing.T) {
+	k8sinterface.InitializeMapResourcesMock()
+	pods := &schema.GroupVersionResource{Resource: "pods"}
+	namespaces := &schema.GroupVersionResource{Resource: "namespaces"}
+	input := "ingress, default, , ingress,default"
+
+	t.Run("include", func(t *testing.T) {
+		selector := NewIncludeSelector(input)
+		assert.Equal(t, []string{"metadata.namespace==ingress", "metadata.namespace==default"}, selector.GetNamespacesSelectors(pods, nil))
+		assert.Equal(t, []string{"metadata.name==ingress", "metadata.name==default"}, selector.GetNamespacesSelectors(namespaces, nil))
+	})
+
+	t.Run("exclude", func(t *testing.T) {
+		selector := NewExcludeSelector(input)
+		assert.Equal(t, []string{"metadata.namespace!=ingress,metadata.namespace!=default"}, selector.GetNamespacesSelectors(pods, nil))
+		assert.Equal(t, []string{"metadata.name!=ingress,metadata.name!=default"}, selector.GetNamespacesSelectors(namespaces, nil))
+	})
+}
+
 func TestAllowsNamespace(t *testing.T) {
 	k8sinterface.InitializeMapResourcesMock()
 	podGVR := &schema.GroupVersionResource{Resource: "pods"}
