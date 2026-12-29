@@ -423,10 +423,24 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 // dropStaleControls checks accepted counts even when there is nothing to rank.
 // Do not add these workloads to the exposure or identity analyses.
 func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.Interface, findingsByWorkload map[vulnexposure.Workload][]prioritize.Finding) {
-	var stale, unverified []string
+	var stale, unverified, unverifiedFindings []string
+	describe := func(w vulnexposure.Workload) string {
+		return fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind)
+	}
 	for w := range r.controls.accepted {
 		if _, ok := r.controls.scannedAt[w]; !ok {
-			unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+			unverified = append(unverified, describe(w))
+		}
+	}
+	// A summary without a usable scan time cannot be compared with the live
+	// workload: a failing control is kept and ranked, and the warning says
+	// its freshness could not be verified.
+	for w := range r.controls.findings {
+		if r.controls.accepted[w] > 0 {
+			continue
+		}
+		if _, ok := r.controls.scannedAt[w]; !ok {
+			unverifiedFindings = append(unverifiedFindings, describe(w))
 		}
 	}
 	for w, scanned := range r.controls.scannedAt {
@@ -443,8 +457,13 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 		}
 		created, err := time.Parse(time.RFC3339, stringAt(obj, "metadata", "creationTimestamp"))
 		if err != nil {
-			if r.controls.accepted[w] > 0 {
-				unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+			switch {
+			case r.controls.accepted[w] > 0:
+				unverified = append(unverified, describe(w))
+			case obj != nil && len(r.controls.findings[w]) > 0:
+				// A failed live read is already reported as an unresolved
+				// workload, so only an unread creation time warns here.
+				unverifiedFindings = append(unverifiedFindings, describe(w))
 			}
 			continue
 		}
@@ -465,11 +484,15 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 		delete(r.controls.accepted, w)
 		why := fmt.Sprintf("its configuration scan summary was written at %s, before the workload was created at %s, so it describes an earlier workload of the same name; a new configuration scan will update it", scanned.UTC().Format(time.RFC3339), created.UTC().Format(time.RFC3339))
 		r.staleControls[w] = why
-		stale = append(stale, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+		stale = append(stale, describe(w))
 	}
 	if len(unverified) > 0 {
 		sort.Strings(unverified)
 		r.notes = append(r.notes, "could not verify configuration scan freshness for these workloads; accepted_controls includes their unverified counts: "+strings.Join(unverified, ", "))
+	}
+	if len(unverifiedFindings) > 0 {
+		sort.Strings(unverifiedFindings)
+		r.notes = append(r.notes, "could not verify configuration scan freshness for these workloads; their failing controls are ranked as the summaries report them: "+strings.Join(unverifiedFindings, ", "))
 	}
 	if len(stale) > 0 {
 		sort.Strings(stale)
