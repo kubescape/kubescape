@@ -910,7 +910,7 @@ to an operator-managed JSON file. This applies to live and local posture
 scans and `list_controls_config`. A missing configured file stops the request.
 See [Who controls signature policy?](cli-reference.md#who-controls-signature-policy).
 
-A source that sets no input at all, for example a `ControlInput` resource with empty `spec.controls`, is listed with the bundled defaults, because a scan that reads this source falls back to them. An input the source sets is listed as it is, also when it is set to an empty list. `set_by_source` tells the two apart: it is `false` for a parameter the source does not set, also when `values` shows a bundled default.
+A source that sets no input at all, for example a `ControlInput` resource with empty `spec.controls`, is listed with the bundled defaults, because a scan that reads this source falls back to them. An input the source sets is listed as it is, also when it is set to an empty list. `set_by_source` tells the two apart: it is `false` for a parameter the source does not set, also when `values` shows a bundled default. For the signature settings of a configured `KUBESCAPE_COSIGN_POLICY_FILE` it tells whether that file sets them.
 
 The listing shows the inputs at the time of the call. The source can change, or fail to answer, between a scan and the listing, so the listing is not evidence of what a scan used. The [`control_inputs`](#control-inputs-of-a-scan) field of the scan result is.
 
@@ -1134,7 +1134,8 @@ Every scan of the live cluster returns a `control_inputs` object, which tells wh
 | --- | --- |
 | `source` | `control_input` (the `ControlInput` resource named `default`), `policy_source` or `bundled_defaults` |
 | `fallbacks` | The sources the scan could not use, in the order it tried them, each with `source`, `reason` and `message`. Left out when there was no fallback |
-| `values` | The values from that source, limited to the inputs that the selected controls declare. A control that did not run, for example after a timeout, or that found no resource to check, is included, so a value here does not mean that a rule read it. An input the source does not set is left out; one it sets to an empty list is kept. An input whose value a control fixes itself is left out for that control |
+| `cosign_policy_file` | The inputs that the selected controls declare and that come from the file in `KUBESCAPE_COSIGN_POLICY_FILE`, not from `source`. An input that this file does not set is listed here and has no value. Left out when there is no such input |
+| `values` | The values from that source, or from the `KUBESCAPE_COSIGN_POLICY_FILE` for the inputs in `cosign_policy_file`, limited to the inputs that the selected controls declare. A control that did not run, for example after a timeout, or that found no resource to check, is included, so a value here does not mean that a rule read it. An input that is not set is left out; one set to an empty list is kept. An input whose value a control fixes itself is left out for that control |
 
 | `reason` | Meaning |
 | --- | --- |

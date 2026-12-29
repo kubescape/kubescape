@@ -2512,8 +2512,8 @@ If present, the log setting must contain one `"true"` or `"false"` string,
 and the Rekor setting must contain one HTTPS URL without user information,
 query or fragment. An unreadable file or invalid configuration stops the
 scan or listing. The verifier still interprets keys and identity expressions
-as described below. Only include public material because listings show the
-configured values.
+as described below. Only include public material because listings and the
+results of MCP scans show the configured values.
 
 This setting governs inputs to trusted rules. It does not enable C-0236,
 replace fixed inputs embedded in a policy, or filter outbound connections.

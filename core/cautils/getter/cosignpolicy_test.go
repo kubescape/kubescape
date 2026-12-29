@@ -21,6 +21,7 @@ func TestApplyCosignPolicy(t *testing.T) {
 	got, err := ApplyCosignPolicy(inputs)
 	require.NoError(t, err)
 	require.Equal(t, inputs, got)
+	assert.Empty(t, CosignPolicyInputs())
 
 	path := filepath.Join(t.TempDir(), "operator.json")
 	t.Setenv(cosignPolicyFile, path)
@@ -36,6 +37,8 @@ func TestApplyCosignPolicy(t *testing.T) {
 	}, got)
 	assert.Equal(t, []string{"https://cluster.invalid"}, inputs["cosignRekorURL"])
 	assert.NotContains(t, inputs, "trustedCosignPublicKeys")
+	// The policy owns all four, also the two it does not set.
+	assert.ElementsMatch(t, []string{"trustedCosignPublicKeys", "trustedCosignIdentities", "cosignRequireTransparencyLog", "cosignRekorURL"}, CosignPolicyInputs())
 
 	// A later scan must read the new policy even if the input source was cached.
 	write(`{"trustedCosignIdentities":["issuer subject"],"cosignRekorURL":["https://rekor.internal:8443/log"]}`)

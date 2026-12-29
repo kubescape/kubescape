@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -366,6 +367,105 @@ func TestScanControls_LeavesOutInputsThatTheControlFixes(t *testing.T) {
 	require.True(t, ok, text)
 	require.Contains(t, text, "Deployment/setuid")
 	require.JSONEq(t, `{"source":"policy_source","values":{}}`, reportedControlInputs(t, text))
+}
+
+// signaturePolicy is a policy source whose controls also declare two of the
+// signature settings, and can fix inputs.
+type signaturePolicy struct {
+	policySource
+	fixed map[string][]string
+}
+
+func (p signaturePolicy) declare(control *reporthandling.Control) {
+	control.FixedInput = p.fixed
+	control.Rules[0].ControlConfigInputs = append(control.Rules[0].ControlConfigInputs,
+		reporthandling.ControlConfigInputs{Path: "settings.postureControlInputs.trustedCosignIdentities"},
+		reporthandling.ControlConfigInputs{Path: "settings.postureControlInputs.cosignRequireTransparencyLog"})
+}
+
+func (p signaturePolicy) GetControl(id string) (*reporthandling.Control, error) {
+	control, err := p.policySource.GetControl(id)
+	if err == nil {
+		p.declare(control)
+	}
+	return control, err
+}
+
+func (p signaturePolicy) GetFrameworks() ([]reporthandling.Framework, error) {
+	control, err := p.GetControl("C-0046")
+	if err != nil {
+		return nil, err
+	}
+	return []reporthandling.Framework{{Controls: []reporthandling.Control{*control}}}, nil
+}
+
+func setCosignPolicyFile(t *testing.T, contents string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "signatures.json")
+	require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
+	t.Setenv("KUBESCAPE_COSIGN_POLICY_FILE", path)
+}
+
+// The operator's file replaces the signature settings of the source, so the
+// source is not where these came from. That holds also for a setting that the
+// file leaves out: the resource sets it, but the scan did not have it.
+func TestScanControls_ReportsTheCosignPolicyFile(t *testing.T) {
+	const file = `{"trustedCosignIdentities":["issuer signer"],"cosignRekorURL":["https://rekor.internal"]}`
+	policy := newPolicySource("NET_RAW")
+
+	tests := []struct {
+		name   string
+		policy getter.IPolicyGetter
+		file   string
+		want   string
+	}{
+		{"no file", signaturePolicy{policySource: policy}, "",
+			`{"source":"control_input","values":{"insecureCapabilities":["SETUID"],"cosignRequireTransparencyLog":["false"]}}`},
+		{"a file", signaturePolicy{policySource: policy}, file,
+			`{"source":"control_input","cosign_policy_file":["cosignRequireTransparencyLog","trustedCosignIdentities"],
+			"values":{"insecureCapabilities":["SETUID"],"trustedCosignIdentities":["issuer signer"]}}`},
+		{"the control fixes a setting", signaturePolicy{policy, map[string][]string{"trustedCosignIdentities": {"fixed"}}}, file,
+			`{"source":"control_input","cosign_policy_file":["cosignRequireTransparencyLog"],"values":{"insecureCapabilities":["SETUID"]}}`},
+		{"the control declares no setting", policy, file,
+			`{"source":"control_input","values":{"insecureCapabilities":["SETUID"]}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.file != "" {
+				setCosignPolicyFile(t, tt.file)
+			}
+			ksServer := &KubescapeMcpserver{policyGetter: tt.policy, k8sClient: newFakeLiveCluster(t, deploymentWithCapability("setuid", "SETUID"),
+				controlInput(map[string]any{"insecureCapabilities": []any{"SETUID"}, "cosignRequireTransparencyLog": []any{"false"}}))}
+			text, ok := callToolText(t, ksServer, "scan_controls", map[string]any{"control_ids": "C-0046"})
+			require.True(t, ok, text)
+			require.JSONEq(t, tt.want, reportedControlInputs(t, text))
+		})
+	}
+}
+
+// For the signature settings, set_by_source is about the operator's file.
+func TestListControlsConfig_TellsWhatTheCosignPolicyFileSets(t *testing.T) {
+	setCosignPolicyFile(t, `{"trustedCosignIdentities":["issuer signer"]}`)
+	ksServer := &KubescapeMcpserver{policyGetter: signaturePolicy{policySource: newPolicySource("NET_RAW")}, k8sClient: newFakeLiveCluster(t,
+		controlInput(map[string]any{"insecureCapabilities": []any{"SETUID"}, "cosignRequireTransparencyLog": []any{"false"}}))}
+
+	text, ok := callToolText(t, ksServer, "list_controls_config", nil)
+	require.True(t, ok, text)
+	var entries []struct {
+		Name        string   `json:"name"`
+		Values      []string `json:"values"`
+		SetBySource bool     `json:"set_by_source"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(text), &entries))
+	listed := map[string]string{}
+	for _, entry := range entries {
+		listed[entry.Name] = fmt.Sprint(entry.Values, entry.SetBySource)
+	}
+	assert.Equal(t, map[string]string{
+		"insecureCapabilities":         "[SETUID] true",
+		"trustedCosignIdentities":      "[issuer signer] true",
+		"cosignRequireTransparencyLog": "[] false",
+	}, listed)
 }
 
 func TestListControlsConfig_TellsAbsentFromEmpty(t *testing.T) {

@@ -1,9 +1,11 @@
 package mcpserver
 
 import (
+	"maps"
 	"slices"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/opa-utils/resources"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	utilnet "k8s.io/apimachinery/pkg/util/net"
@@ -24,10 +26,14 @@ type usedControlInputs struct {
 	// Fallbacks lists the sources the scan could not use, in the order it tried
 	// them.
 	Fallbacks []controlInputsFallback `json:"fallbacks,omitempty"`
+	// CosignPolicyFile names the declared inputs that come from the file in
+	// KUBESCAPE_COSIGN_POLICY_FILE, not from Source. One that the file does not
+	// set has no value.
+	CosignPolicyFile []string `json:"cosign_policy_file,omitempty"`
 	// Values holds the inputs that the selected controls declare, as this scan
 	// had them for its rules. That a value is here does not mean that a rule read
-	// it: a control can time out or find no resource to check. An input that the
-	// source does not set is left out; one it sets to an empty list is kept.
+	// it: a control can time out or find no resource to check. An input that is not
+	// set is left out; one set to an empty list is kept.
 	Values map[string][]string `json:"values"`
 }
 
@@ -75,10 +81,17 @@ func (u *usedControlInputs) policiesCollected(degradations []cautils.PolicyDegra
 
 // scanned takes the values from the finished scan, selected as the rules get
 // them, for every selected control, also one that did not run. An input that a
-// control fixes itself does not come from the source.
+// control fixes itself does not come from the source, nor from the signature
+// policy file.
 func (u *usedControlInputs) scanned(scanData *cautils.OPASessionObj) {
 	u.Values = map[string][]string{}
 	inputs := resources.RegoDependenciesData{PostureControlInputs: scanData.RegoInputData.PostureControlInputs}
+	// Selected in the same way, to find the declared inputs that the file owns.
+	owned := resources.RegoDependenciesData{PostureControlInputs: map[string][]string{}}
+	for _, name := range getter.CosignPolicyInputs() {
+		owned.PostureControlInputs[name] = []string{}
+	}
+	fromFile := map[string]struct{}{}
 	for _, control := range scanData.AllPolicies.Controls {
 		for i := range control.Rules {
 			for name, values := range inputs.GetFilteredPostureControlConfigInputs(control.Rules[i].ControlConfigInputs) {
@@ -86,6 +99,12 @@ func (u *usedControlInputs) scanned(scanData *cautils.OPASessionObj) {
 					u.Values[name] = values
 				}
 			}
+			for name := range owned.GetFilteredPostureControlConfigInputs(control.Rules[i].ControlConfigInputs) {
+				if _, fixed := control.FixedInput[name]; !fixed {
+					fromFile[name] = struct{}{}
+				}
+			}
 		}
 	}
+	u.CosignPolicyFile = slices.Sorted(maps.Keys(fromFile))
 }

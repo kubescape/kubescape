@@ -7,10 +7,29 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 const cosignPolicyFile = "KUBESCAPE_COSIGN_POLICY_FILE"
+
+// cosignPolicyInputs are the inputs that a configured policy owns.
+var cosignPolicyInputs = []string{
+	"cosignRekorURL",
+	"cosignRequireTransparencyLog",
+	"trustedCosignIdentities",
+	"trustedCosignPublicKeys",
+}
+
+// CosignPolicyInputs returns the names of the inputs that ApplyCosignPolicy
+// takes from the configured policy, also those the policy does not set. There
+// are none when no policy is configured.
+func CosignPolicyInputs() []string {
+	if _, set := os.LookupEnv(cosignPolicyFile); !set {
+		return nil
+	}
+	return slices.Clone(cosignPolicyInputs)
+}
 
 // ApplyCosignPolicy runs after source selection and fallback, before rules
 // filter their declared inputs. A configured policy owns the entire group:
@@ -36,10 +55,9 @@ func ApplyCosignPolicy(inputs map[string][]string) (map[string][]string, error) 
 	if effective == nil {
 		return policy, nil
 	}
-	delete(effective, "trustedCosignPublicKeys")
-	delete(effective, "trustedCosignIdentities")
-	delete(effective, "cosignRequireTransparencyLog")
-	delete(effective, "cosignRekorURL")
+	for _, name := range cosignPolicyInputs {
+		delete(effective, name)
+	}
 	maps.Copy(effective, policy)
 	return effective, nil
 }

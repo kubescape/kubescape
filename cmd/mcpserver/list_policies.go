@@ -183,10 +183,15 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 		entries = filterControlsConfigBySearch(entries, search)
 	}
 
+	cosignPolicy := getter.CosignPolicyInputs()
 	listed := make([]controlsConfigEntry, 0, len(entries))
 	for _, entry := range entries {
 		// As in a scan, a parameter set to null is not set.
-		listed = append(listed, controlsConfigEntry{ControlConfigEntry: entry, SetBySource: source[entry.Name] != nil})
+		set := source[entry.Name] != nil
+		if slices.Contains(cosignPolicy, entry.Name) {
+			set = values[entry.Name] != nil // the operator's file is the source of this one
+		}
+		listed = append(listed, controlsConfigEntry{ControlConfigEntry: entry, SetBySource: set})
 	}
 	return json.Marshal(listed)
 }
