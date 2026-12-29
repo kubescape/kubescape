@@ -2424,6 +2424,76 @@ rule declares the inputs it should read; this confirms the scan's rule inputs
 only when the scan uses that same released policy source (if the scan uses a
 local policy or a pinned release, inspect the policy actually used by the scan).
 
+##### Who controls signature policy?
+
+By default, when a posture scan reads the cluster-scoped `ControlInput` named `default`,
+anyone who can change that object can change the signature settings the
+loaded rule consumes. A writer can change the accepted signers, whether
+verification requires a transparency log entry, and where the scanner
+sends Rekor lookups for signatures without a bundle. Selecting a private
+Rekor endpoint does not by itself establish trust in its log key.
+
+**Cluster-managed policy.** Reserve creation, updates, patches and deletion
+of `controlinputs.kubescape.io` for trusted policy administrators. Review
+automation accounts and broader grants too. For the input lookup alone,
+the scanner needs only this [ClusterRole rule](https://kubernetes.io/docs/reference/access-authn-authz/rbac/).
+
+```yaml
+rules:
+  - apiGroups: ["kubescape.io"]
+    resources: ["controlinputs"]
+    resourceNames: ["default"]
+    verbs: ["get"]
+```
+
+**Independent policy administration.** To keep other inputs cluster-managed,
+set `KUBESCAPE_COSIGN_POLICY_FILE` to an absolute path in the CLI or MCP
+server environment. Mount the file read-only and protect the process
+environment, policy file and rule source from cluster configuration writers.
+For example, to trust one keyless signer and require a transparency log,
+save the following JSON as `/etc/kubescape/signatures.json`.
+
+```json
+{
+  "trustedCosignIdentities": ["^https://issuer[.]example[.]org$ ^release@example[.]org$"],
+  "cosignRequireTransparencyLog": ["true"]
+}
+```
+
+```sh
+export KUBESCAPE_COSIGN_POLICY_FILE=/etc/kubescape/signatures.json
+kubescape list controls-config --format json
+```
+
+Each posture scan and control input listing reads the file after normal
+source selection and fallback, including when using `--controls-config`.
+It replaces all four signature inputs above. Omitted entries are removed,
+so a cluster cannot supply extra signers, select a different Rekor service
+or disable the default transparency requirement. Other inputs are unchanged.
+
+Use only the four keys above and supply at least one public key or identity.
+If present, the log setting must contain one `"true"` or `"false"` string,
+and the Rekor setting must contain one HTTPS URL without user information,
+query or fragment. An unreadable file or invalid configuration stops the
+scan or listing. The verifier still interprets keys and identity expressions
+as described below. Only include public material because listings show the
+configured values.
+
+This setting governs inputs to trusted rules. It does not enable C-0236,
+replace fixed inputs embedded in a policy, or filter outbound connections.
+Unset the variable to restore normal input selection.
+
+**Network access.** Restrict outbound connections where the scanner runs.
+Allow the registries and trust services the deployment requires, including
+the approved private Rekor endpoint if applicable. For in-cluster scanners,
+use an enforced [egress policy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+or gateway. For scanners outside the cluster, apply restrictions on the
+host or network. Manage these controls independently of cluster writers
+when duties are separated. Restricting network access alone cannot require
+a transparency log entry or limit which signers a rule accepts.
+
+##### Signature policy examples
+
 Key-signed image with no transparency-log entry:
 
 ```json
