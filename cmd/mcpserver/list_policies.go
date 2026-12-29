@@ -157,7 +157,7 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 		values = defaults
 	}
 
-	values, err = getter.ApplyCosignPolicy(values)
+	values, _, err = getter.ApplyCosignPolicy(values)
 	if err != nil {
 		return nil, err
 	}

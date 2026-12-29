@@ -117,6 +117,24 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 	if err != nil {
 		return cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier), err
 	}
+	// An operator policy error must stop the scan, not trigger the normal
+	// control-input fallback to bundled defaults. The consumed policy bytes
+	// are recorded before the session object derives the effective-run
+	// digest, so two scans with different operator policies cannot report
+	// the same identifier.
+	controlInputs, policyDigest, err := getter.ApplyCosignPolicy(controlInputs)
+	if err != nil {
+		return cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier), err
+	}
+	if policyDigest != "" {
+		// The policy path is operator-managed and absolute; provenance must
+		// not expose it.
+		cautils.RecordCachedScanContractRunnerInput(scanInfo, reporthandlingv2.ScanContractRunnerInput{
+			Role:   "cosignPolicy",
+			Source: "external",
+			Digest: policyDigest,
+		})
+	}
 	opaSessionObj := cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier)
 
 	// load user-authored custom rules, if any; defer Rego package validation
@@ -158,12 +176,6 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 	opaSessionObj.Exceptions = exceptions
 	if controlInputs == nil {
 		controlInputs = map[string][]string{}
-	}
-	// An operator policy error must stop the scan, not trigger the normal
-	// control-input fallback to bundled defaults.
-	controlInputs, err = getter.ApplyCosignPolicy(controlInputs)
-	if err != nil {
-		return opaSessionObj, err
 	}
 	opaSessionObj.RegoInputData.PostureControlInputs = controlInputs
 	opaSessionObj.PolicyDegradations = degradations

@@ -596,7 +596,7 @@ func controlsConfigEntries(ctx context.Context, configGetter getter.IControlsInp
 		}
 	}
 
-	values, err = getter.ApplyCosignPolicy(values)
+	values, _, err = getter.ApplyCosignPolicy(values)
 	if err != nil {
 		return nil, err
 	}

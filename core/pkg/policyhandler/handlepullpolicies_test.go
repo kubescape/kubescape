@@ -2,6 +2,7 @@ package policyhandler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -458,6 +459,75 @@ func TestCollectPolicies_ReplaysRunnerInputProvenanceFromCache(t *testing.T) {
 	assert.False(t, consumed, "the second scan should receive exceptions from PolicyHandler's cache")
 	_, _, consumed = secondGetters.ControlsInputsGetter.(getter.ConsumedFileDigester).ConsumedFileDigest()
 	assert.False(t, consumed, "the second scan should receive control inputs from PolicyHandler's cache")
+}
+
+// TestCollectPolicies_RecordsOperatorPolicyProvenance pins that the exact
+// operator policy bytes a scan consumed are recorded as a runner input before
+// the effective-run digest is derived: two scans with identical other inputs
+// but different operator policies report different identifiers, and a scan
+// whose ordinary control inputs come from the cache still records the policy
+// it consumed.
+func TestCollectPolicies_RecordsOperatorPolicyProvenance(t *testing.T) {
+	policyPath := filepath.Join(t.TempDir(), "operator-policy.json")
+	write := func(contents string) string {
+		t.Helper()
+		require.NoError(t, os.WriteFile(policyPath, []byte(contents), 0o600))
+		return contents
+	}
+	policyDigest := func(contents string) string {
+		return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(contents)))
+	}
+	t.Setenv("KUBESCAPE_COSIGN_POLICY_FILE", policyPath)
+	t.Setenv(PoliciesCacheTtlEnvVar, "1m")
+	handler := NewRequestScopedPolicyHandler("test-cluster")
+	defer handler.Close()
+
+	testdata := filepath.Join("..", "..", "cautils", "getter", "testdata")
+	newScanInfo := func() *cautils.ScanInfo {
+		return &cautils.ScanInfo{ScanContract: &reporthandlingv2.ScanContractMetadata{
+			APIVersion:     "config.kubescape.io/v1alpha1",
+			Contract:       "ci",
+			DigestSchema:   "kubescape-scan-contract:v1",
+			ContractDigest: "sha256:contract",
+		}}
+	}
+	newGetters := func() *cautils.Getters {
+		return &cautils.Getters{
+			PolicyGetter:         &nonPersistentPolicyGetterMock{},
+			ExceptionsGetter:     getter.NewLoadPolicy([]string{filepath.Join(testdata, "exceptions.json")}),
+			ControlsInputsGetter: getter.NewLoadPolicy([]string{filepath.Join(testdata, "controls-inputs.json")}),
+		}
+	}
+	identifiers := []cautils.PolicyIdentifier{{Identifier: FrameworkName, Kind: apisv1.KindFramework}}
+	inputsByRole := func(session *cautils.OPASessionObj) map[string]reporthandlingv2.ScanContractRunnerInput {
+		out := map[string]reporthandlingv2.ScanContractRunnerInput{}
+		for _, input := range session.Metadata.ScanMetadata.ScanContract.RunnerInputs {
+			out[input.Role] = input
+		}
+		return out
+	}
+
+	first := write(`{"trustedCosignPublicKeys":["operator-a"]}`)
+	firstSession, err := handler.CollectPolicies(context.Background(), identifiers, newScanInfo(), newGetters())
+	require.NoError(t, err)
+	firstInputs := inputsByRole(firstSession)
+	require.Contains(t, firstInputs, "cosignPolicy")
+	assert.Equal(t, policyDigest(first), firstInputs["cosignPolicy"].Digest)
+	assert.Equal(t, "external", firstInputs["cosignPolicy"].Source, "the operator policy path is not exposed")
+	firstDigest := firstSession.Metadata.ScanMetadata.ScanContract.EffectiveRunDigest
+	require.NotEmpty(t, firstDigest)
+
+	// The ordinary control inputs are cached now; a different operator policy
+	// must still change the effective-run identifier.
+	second := write(`{"trustedCosignPublicKeys":["operator-b"]}`)
+	secondSession, err := handler.CollectPolicies(context.Background(), identifiers, newScanInfo(), newGetters())
+	require.NoError(t, err)
+	secondInputs := inputsByRole(secondSession)
+	assert.Equal(t, policyDigest(second), secondInputs["cosignPolicy"].Digest)
+	assert.NotEqual(t, firstDigest, secondSession.Metadata.ScanMetadata.ScanContract.EffectiveRunDigest,
+		"different consumed policies give different identifiers")
+	assert.Equal(t, firstInputs["controlsConfig"], secondInputs["controlsConfig"],
+		"the cached control inputs still replay their provenance")
 }
 
 func TestDownloadScanPolicies_LocalCacheBypass(t *testing.T) {
