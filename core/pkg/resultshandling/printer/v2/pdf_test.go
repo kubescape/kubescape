@@ -212,19 +212,46 @@ func TestGetImageTableObjects_PreservesFixedState(t *testing.T) {
 	require.Len(t, *rows, 4)
 	assert.Equal(t, 1, fixableCVEs)
 
-	rendered := make([]string, 0, len(*rows))
+	byCVE := make(map[string]string, len(*rows))
 	for _, r := range *rows {
-		rendered = append(rendered, fmt.Sprintf("%+v", r))
+		rendered := fmt.Sprintf("%+v", r)
+		for _, cveID := range []string{"CVE-2026-0001", "CVE-2026-0002", "CVE-2026-0003", "CVE-2026-0004"} {
+			if strings.Contains(rendered, cveID) {
+				require.Empty(t, byCVE[cveID], "duplicate row for %s: %s", cveID, rendered)
+				byCVE[cveID] = rendered
+			}
+		}
 	}
-	joined := strings.Join(rendered, "\n")
-	assert.Contains(t, joined, "CVE-2026-0001")
-	assert.Contains(t, joined, "wont-fix")
-	assert.Contains(t, joined, "CVE-2026-0002")
-	assert.Contains(t, joined, "fixed")
-	assert.Contains(t, joined, "CVE-2026-0003")
-	assert.Contains(t, joined, "1.2.12")
-	assert.Contains(t, joined, "CVE-2026-0004")
-	assert.Contains(t, joined, "no fix available")
+
+	assert.Contains(t, byCVE["CVE-2026-0001"], "wont-fix")
+	assert.NotContains(t, byCVE["CVE-2026-0001"], "no fix available")
+	assert.Contains(t, byCVE["CVE-2026-0002"], "fixed")
+	assert.NotContains(t, byCVE["CVE-2026-0002"], "wont-fix")
+	assert.NotContains(t, byCVE["CVE-2026-0002"], "no fix available")
+	assert.Contains(t, byCVE["CVE-2026-0003"], "1.2.12")
+	assert.NotContains(t, byCVE["CVE-2026-0003"], "no fix available")
+	assert.Contains(t, byCVE["CVE-2026-0004"], "no fix available")
+	assert.NotContains(t, byCVE["CVE-2026-0004"], "1.2.12")
+}
+
+func TestGetImageTableObjects_WhitespaceOnlyFixVersionsFallBackToFixedState(t *testing.T) {
+	pp := NewPdfPrinter()
+	rows, fixableCVEs := pp.getImageTableObjects([]imageprinter.CVE{{
+		ID:          "CVE-2026-0005",
+		Severity:    "Medium",
+		Package:     "openssl",
+		Version:     "3.0.0",
+		FixedState:  "wont-fix",
+		FixVersions: []string{" ", "\t\n"},
+	}})
+
+	require.NotNil(t, rows)
+	require.Len(t, *rows, 1)
+	assert.Equal(t, 0, fixableCVEs)
+	rendered := fmt.Sprintf("%+v", (*rows)[0])
+	assert.Contains(t, rendered, "CVE-2026-0005")
+	assert.Contains(t, rendered, "wont-fix")
+	assert.NotContains(t, rendered, "no fix available")
 }
 
 func TestGenerateImagePdf_NoVulnerabilities(t *testing.T) {
