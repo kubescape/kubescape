@@ -500,7 +500,13 @@ func TestEvaluateCelRule_ValidationAndEvaluation(t *testing.T) {
 	})
 
 	t.Run("answers as a scan does", func(t *testing.T) {
-		list := `"` + strings.Join(strings.Fields(strings.Repeat("x ", 400)), `","`) + `"`
+		// Distinct values keep the nested loop from stopping at its first element.
+		distinct := make([]int, 400)
+		for i := range distinct {
+			distinct[i] = i
+		}
+		list, err := json.Marshal(distinct)
+		require.NoError(t, err)
 		for _, tt := range []struct{ expr, resource string }{
 			{`object.spec.replicas % 2 == 1`, `{"spec":{"replicas":3}}`},
 			{`type(object.spec.replicas) == int`, `{"spec":{"replicas":3}}`},
@@ -509,7 +515,7 @@ func TestEvaluateCelRule_ValidationAndEvaluation(t *testing.T) {
 			{`object.?metadata.orValue({}).size() == 0`, `{}`},
 			{`!has(object.metadata.annotations)`, `{"apiVersion":"v1","kind":"Pod","metadata":{"annotations":null}}`},
 			{`object.spec.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'X'))`, `{"apiVersion":"v1","kind":"Pod","spec":{"containers":[{"name":"a","env":null}]}}`},
-			{`object.l.all(a, object.l.exists(b, a == b))`, `{"l":[` + list + `]}`},
+			{`object.l.all(a, object.l.exists(b, a == b))`, `{"l":` + string(list) + `}`},
 			{`request.operation == 'CREATE'`, `{}`},
 		} {
 			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "evaluate_cel_rule", map[string]any{
