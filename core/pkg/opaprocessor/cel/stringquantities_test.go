@@ -149,3 +149,13 @@ func TestStringQuantitiesThatAreNotPlausibleStayAsWritten(t *testing.T) {
 		}
 	}
 }
+
+func TestStringQuantitiesPaddedWithUnicodeSpacesMatchTypedDecoding(t *testing.T) {
+	manifest := podWithMemoryLimit("PAD1000mPAD")
+	for _, pad := range []string{" ", "\u00a0", "\u3000"} {
+		padded := strings.ReplaceAll(manifest, "PAD", pad)
+		want := memoryLimit(t, typedDecode(t, padded))
+		require.Equal(t, "1", want)
+		assert.Equalf(t, want, memoryLimit(t, normalizeNullFields(rawManifest(t, padded))), "padded with %q", pad)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -230,7 +231,7 @@ func canonicalQuantity(v any) (any, bool) {
 	case string:
 		// Quantity trims the JSON text, where a tab or newline is still an
 		// escape sequence. It accepts spaces around a value and rejects those.
-		text = strings.Trim(n, " ")
+		text = strings.TrimFunc(n, func(r rune) bool { return unicode.IsSpace(r) && r >= ' ' })
 	case json.Number:
 		text = n.String()
 	case int, int8, int16, int32, int64:
