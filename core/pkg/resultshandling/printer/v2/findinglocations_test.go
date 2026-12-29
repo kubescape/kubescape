@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -75,7 +76,7 @@ func newLocationsFixture(t *testing.T) *locationsFixture {
 
 	add := func(kind, name, rel string, index int) string {
 		lw := localworkload.NewLocalWorkload(map[string]any{"apiVersion": "v1", "kind": kind, "metadata": map[string]any{"name": name}})
-		lw.SetPath(rel + ":" + string(rune('0'+index)))
+		lw.SetPath(rel + ":" + strconv.Itoa(index))
 		id := lw.GetID()
 		f.session.AllResources[id] = lw
 		f.session.ResourceSource[id] = reporthandling.Source{Path: dir, RelativePath: rel, FileType: reporthandling.SourceTypeYaml}
