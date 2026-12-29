@@ -136,6 +136,10 @@ type RegistryCredentials struct {
 	// FromServiceAccount marks a pull secret that the workload does not name
 	// itself. Such a credential does not replace the ones the user passed.
 	FromServiceAccount bool
+
+	// Fallback marks a login that the kubelet would not use. It is only tried
+	// after every other login, including the keychain, has failed.
+	Fallback bool
 }
 
 func (c RegistryCredentials) hasAuthenticator() bool {

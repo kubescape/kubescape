@@ -176,10 +176,10 @@
     {{ $sortedResourceTableView := sortByNamespace .ResourceTableView }}
     {{ range $sortedResourceTableView }}
     {{ if .Resource }}
-    <h3>Name: {{ .Resource.GetName }}</h3>
+    <h3>Name: {{ resourceName .Resource }}</h3>
       <p>ApiVersion: {{ .Resource.GetApiVersion }}</p>
       <p>Kind: {{ .Resource.GetKind }}</p>
-      <p>Name: {{ .Resource.GetName }}</p>
+      <p>Name: {{ resourceName .Resource }}</p>
       <p>Namespace: {{ .Resource.GetNamespace }}</p>
     {{ else }}
     <h3>Name: Unknown Resource</h3>
