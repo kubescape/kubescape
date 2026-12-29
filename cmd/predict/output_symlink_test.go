@@ -26,7 +26,65 @@ func TestWriteOutput_RejectsSymlinkThroughMissingParentBeforeCreatingDirectory(t
 
 	err := writeOutput(sampleResult(), "json", output, false)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "symlink")
+	assert.Contains(t, err.Error(), "refusing to write output to symlink")
+
+	data, readErr := os.ReadFile(target)
+	require.NoError(t, readErr)
+	assert.Equal(t, "keep me", string(data))
+	_, statErr := os.Stat(missing)
+	assert.True(t, os.IsNotExist(statErr), "rejected output must not create directories")
+}
+
+func TestWriteOutput_AllowsAliasThroughMissingDirectoryThatWillBeCreated(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	require.NoError(t, os.Mkdir(realDir, 0o750))
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(rawJoinPath("new", "..", "real"), alias); err != nil {
+		if isPredictSymlinkPrivilegeError(err) {
+			t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+		}
+		require.NoError(t, err)
+	}
+	missing := filepath.Join(dir, "new")
+	output := rawJoinPath(missing, "..", "alias", "report.json")
+
+	err := writeOutput(sampleResult(), "json", output, false)
+	require.NoError(t, err)
+
+	data, readErr := os.ReadFile(filepath.Join(realDir, "report.json"))
+	require.NoError(t, readErr)
+	assert.NotEmpty(t, data)
+	_, statErr := os.Stat(missing)
+	require.NoError(t, statErr, "successful write should leave the directory MkdirAll created")
+}
+
+func TestWriteOutput_RejectsFinalSymlinkBehindFutureDirectoryBeforeCreatingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real")
+	require.NoError(t, os.Mkdir(realDir, 0o750))
+	target := filepath.Join(dir, "victim.txt")
+	require.NoError(t, os.WriteFile(target, []byte("keep me"), 0o600))
+	finalLink := filepath.Join(realDir, "report.json")
+	if err := os.Symlink(target, finalLink); err != nil {
+		if isPredictSymlinkPrivilegeError(err) {
+			t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+		}
+		require.NoError(t, err)
+	}
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(rawJoinPath("new", "..", "real"), alias); err != nil {
+		if isPredictSymlinkPrivilegeError(err) {
+			t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+		}
+		require.NoError(t, err)
+	}
+	missing := filepath.Join(dir, "new")
+	output := rawJoinPath(missing, "..", "alias", "report.json")
+
+	err := writeOutput(sampleResult(), "json", output, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "refusing to write output to symlink")
 
 	data, readErr := os.ReadFile(target)
 	require.NoError(t, readErr)
