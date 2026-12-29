@@ -67,15 +67,33 @@ func findingLocations(session *cautils.OPASessionObj) map[string]findinglocation
 	var table findinglocations.Table
 	var file string
 	var resolver *locationresolver.PathLocationResolver
+	// Controls of one resource often name the same path, and a lookup walks
+	// the document, so each path of a document is resolved once. The lines
+	// are kept for the current file only.
+	type lookup struct {
+		path  string
+		index int
+	}
+	var lines map[lookup]int
+	lineOf := func(path string, index int) int {
+		key := lookup{path: path, index: index}
+		line, ok := lines[key]
+		if !ok {
+			line = documentLine(resolver, path, index)
+			lines[key] = line
+		}
+		return line
+	}
 	for _, id := range ids {
 		doc := documents[id]
 		if doc.file != file {
 			file, resolver = doc.file, verifiedResolver(session.ManifestDigests, doc.file)
+			lines = map[lookup]int{}
 		}
 		if resolver == nil {
 			continue
 		}
-		table.SetLine(id, documentLine(resolver, "", doc.index))
+		table.SetLine(id, lineOf("", doc.index))
 		for _, control := range session.ResourcesResult[id].AssociatedControls {
 			for _, rule := range control.ResourceAssociatedRules {
 				for _, entry := range rule.Paths {
@@ -92,7 +110,7 @@ func findingLocations(session *cautils.OPASessionObj) map[string]findinglocation
 					}
 					for _, path := range []string{entry.FailedPath, entry.ReviewPath, entry.DeletePath, entry.FixPath.Path} {
 						if path = findinglocations.NormalizePath(path); path != "" {
-							table.AddEvidence(id, findinglocations.Evidence{ControlID: control.ControlID, Path: path, EvidenceResourceID: evidenceID, Line: documentLine(resolver, path, index)})
+							table.AddEvidence(id, findinglocations.Evidence{ControlID: control.ControlID, Path: path, EvidenceResourceID: evidenceID, Line: lineOf(path, index)})
 						}
 					}
 				}
