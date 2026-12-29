@@ -114,6 +114,17 @@ func TestParseLocalWorkloadSources_Positions(t *testing.T) {
 			content: sourcePod("a") + "# " + sortedPod("a") + "\n",
 			want:    [][2]int{{1, 1}},
 		},
+		{
+			// Repeated comment copies of the document's own JSON must not
+			// make the record search alternate forever; the workload is
+			// placed at the content the copies describe.
+			name: "repeated comment copies of the document's JSON",
+			file: "repeated-comments.yaml",
+			content: "# {\"apiVersion\":\"v1\",\"kind\":\"Pod\"}\n" +
+				"# {\"apiVersion\":\"v1\",\"kind\":\"Pod\"}\n" +
+				"apiVersion: v1\nkind: Pod\n",
+			want: [][2]int{{3, 1}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), tc.file)
@@ -145,6 +156,14 @@ func TestCommentOffset(t *testing.T) {
 		{`key: "a#b"`, -1},
 		{"a#b", -1},
 		{"", -1},
+		// An apostrophe inside a plain scalar does not open a quoted scalar,
+		// so the comment after it is still found.
+		{"note: it's # comment", 11},
+		// A line closing a multiline quoted scalar does not open one either.
+		{`def" # comment`, 5},
+		// Quotes open scalars after flow separators too.
+		{`["a#b", "c"] # comment`, 13},
+		{"key:'a#b' # comment", 10},
 	} {
 		assert.Equal(t, tc.want, commentOffset([]byte(tc.line)), tc.line)
 	}
@@ -157,7 +176,8 @@ func TestRecordOffset_SkipsMatchesInsideComments(t *testing.T) {
 	inComment := bytes.Index(doc, record)
 	require.GreaterOrEqual(t, inComment, 0)
 
-	offset, _ := recordOffset(doc, record, 0)
+	var comments commentIndex
+	offset, _ := recordOffset(doc, record, 0, &comments)
 	assert.Equal(t, contentOffset(doc), offset, "the comment match is rejected for the YAML placement")
 	assert.NotEqual(t, inComment, offset)
 }
@@ -166,9 +186,69 @@ func TestRecordOffset_FindsRecordsOutsideComments(t *testing.T) {
 	record := []byte(`{"apiVersion":"v1","kind":"Pod"}`)
 	doc := []byte("# note\n" + string(record) + "\n")
 
-	offset, next := recordOffset(doc, record, 0)
+	var comments commentIndex
+	offset, next := recordOffset(doc, record, 0, &comments)
 	assert.Equal(t, bytes.Index(doc, record), offset)
 	assert.Equal(t, offset+len(record), next)
+}
+
+// Rejected matches inside comments must advance the search past them: with a
+// relative index added to the unchanged search start, repeated comment copies
+// of the same record make the search alternate between the same offsets and
+// never terminate.
+func TestRecordOffset_RejectedCommentCopiesAdvance(t *testing.T) {
+	record := []byte(`{"apiVersion":"v1","kind":"Pod"}`)
+	doc := []byte("# " + string(record) + "\n# " + string(record) + "\napiVersion: v1\nkind: Pod\n")
+
+	var comments commentIndex
+	offset, next := recordOffset(doc, record, 0, &comments)
+	assert.Equal(t, contentOffset(doc), offset, "every match is a comment copy: the record is placed at the content")
+	assert.Equal(t, 0, next, "the fallback keeps the original search start")
+}
+
+// An apostrophe inside a plain scalar does not open a quoted scalar, so the
+// comment holding the record's JSON copy is still seen and the copy is not
+// accepted as the record.
+func TestRecordOffset_ApostropheInPlainScalarDoesNotHideComment(t *testing.T) {
+	record := []byte(`{"apiVersion":"v1","kind":"Pod"}`)
+	doc := []byte("note: it's # " + string(record) + "\n")
+
+	var comments commentIndex
+	offset, _ := recordOffset(doc, record, 0, &comments)
+	assert.Equal(t, contentOffset(doc), offset, "the only match is the comment copy")
+	assert.NotEqual(t, bytes.Index(doc, record), offset, "the match inside the comment is rejected")
+}
+
+// A line closing a multiline quoted scalar does not open a new quoted scalar,
+// so the comment after the closing quote is still seen.
+func TestRecordOffset_ClosingQuoteOfMultilineScalarDoesNotHideComment(t *testing.T) {
+	record := []byte(`{"apiVersion":"v1","kind":"Pod"}`)
+	doc := []byte("note: \"abc\ndef\" # " + string(record) + "\n")
+
+	var comments commentIndex
+	offset, _ := recordOffset(doc, record, 0, &comments)
+	assert.Equal(t, contentOffset(doc), offset, "the only match is the comment copy")
+	assert.NotEqual(t, bytes.Index(doc, record), offset, "the match inside the comment is rejected")
+}
+
+func TestCommentIndexContains(t *testing.T) {
+	doc := []byte("a: 1 # c1\nb: 'x#y'\nc: 2 # c2\n")
+	var ix commentIndex
+	for _, tc := range []struct {
+		offset int
+		want   bool
+	}{
+		{5, true},   // "# c1" starts here
+		{8, true},   // inside "# c1"
+		{4, false},  // before the comment
+		{9, false},  // the line's newline
+		{15, false}, // "#" inside a single-quoted scalar
+		{24, true},  // "# c2" starts here
+		{27, true},  // inside "# c2"
+		{19, false}, // the next content line
+	} {
+		assert.Equal(t, tc.want, ix.contains(doc, tc.offset), "offset %d", tc.offset)
+	}
 }
 
 func TestParseLocalWorkloadSources_Directory(t *testing.T) {

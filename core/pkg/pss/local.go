@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"unicode/utf16"
@@ -513,6 +514,7 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 		// A YAML reader segment can contain a stream of JSON values. Decode
 		// through EOF so neither later workloads nor trailing errors disappear.
 		searchFrom := 0
+		var comments commentIndex
 		start := Source{File: file, Line: docLine, Column: 1, UTF16Column: 1}
 		location, previousOffset := start, 0
 		for recordIndex := 0; ; recordIndex++ {
@@ -528,7 +530,7 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 			var src *Source
 			if file != "" {
 				var offset int
-				offset, searchFrom = recordOffset(doc, raw, searchFrom)
+				offset, searchFrom = recordOffset(doc, raw, searchFrom, &comments)
 				// A fallback to the document's first content may move backwards.
 				if offset < previousOffset {
 					location, previousOffset = start, 0
@@ -581,34 +583,77 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 // converted to JSON first and decodes to a single record, which is placed at
 // the document's first line of content. A match inside a YAML comment is not
 // the record: a comment can hold a copy of the document's own JSON, and the
-// position must not point into the comment.
-func recordOffset(doc, raw []byte, searchFrom int) (offset, next int) {
-	for i := bytes.Index(doc[searchFrom:], raw); i >= 0; i = bytes.Index(doc[searchFrom+i+len(raw):], raw) {
-		offset = searchFrom + i
-		if !insideComment(doc, offset) {
+// position must not point into the comment. The search cursor is absolute and
+// advances past every rejected match, so repeated comment copies cannot make
+// the search alternate between the same offsets.
+func recordOffset(doc, raw []byte, searchFrom int, comments *commentIndex) (offset, next int) {
+	cursor := searchFrom
+	for i := bytes.Index(doc[cursor:], raw); i >= 0; i = bytes.Index(doc[cursor:], raw) {
+		offset = cursor + i
+		if !comments.contains(doc, offset) {
 			return offset, offset + len(raw)
 		}
+		cursor = offset + len(raw)
 	}
 	return contentOffset(doc), searchFrom
 }
 
-// insideComment reports whether offset in doc falls inside a YAML comment.
-func insideComment(doc []byte, offset int) bool {
-	lineStart := bytes.LastIndexByte(doc[:offset], '\n') + 1
-	lineEnd := len(doc)
-	if i := bytes.IndexByte(doc[offset:], '\n'); i >= 0 {
-		lineEnd = offset + i
+// commentIndex holds the spans of the YAML comments of one document, built in
+// a single lexical pass the first time it is asked, so locating records in a
+// long stream answers each candidate from the index instead of rescanning the
+// document per record.
+type commentIndex struct {
+	spans []commentSpan
+	built bool
+}
+
+type commentSpan struct{ start, end int }
+
+func (ix *commentIndex) build(doc []byte) {
+	ix.spans = ix.spans[:0]
+	for offset := 0; offset < len(doc); {
+		lineEnd := len(doc)
+		if i := bytes.IndexByte(doc[offset:], '\n'); i >= 0 {
+			lineEnd = offset + i
+		}
+		if c := commentOffset(doc[offset:lineEnd]); c >= 0 {
+			ix.spans = append(ix.spans, commentSpan{offset + c, lineEnd})
+		}
+		offset = lineEnd + 1
 	}
-	line := doc[lineStart:lineEnd]
-	comment := commentOffset(line)
-	return comment >= 0 && offset-lineStart >= comment
+	ix.built = true
+}
+
+// contains reports whether offset falls inside a comment of doc.
+func (ix *commentIndex) contains(doc []byte, offset int) bool {
+	if !ix.built {
+		ix.build(doc)
+	}
+	// The spans ascend with the lines, so the candidate is inside a comment
+	// when the last span starting at or before it has not ended yet.
+	i := sort.Search(len(ix.spans), func(i int) bool { return ix.spans[i].start > offset }) - 1
+	return i >= 0 && offset < ix.spans[i].end
 }
 
 // commentOffset returns the offset within line where its comment starts, or -1
 // when the line holds none. A '#' begins a comment where YAML does: at the
-// start of the line or after whitespace, and not inside a quoted scalar.
+// start of the line or after whitespace, and not inside a quoted scalar. A
+// quote only opens a scalar where one may start — after whitespace, a YAML
+// separator, or at the start of the line — so an apostrophe inside a plain
+// scalar ("it's") does not hide the comment after it, and a line closing a
+// multiline quoted scalar is not read as opening a new one.
 func commentOffset(line []byte) int {
 	inSingle, inDouble := false, false
+	opensScalar := func(i int) bool {
+		if i == 0 {
+			return true
+		}
+		switch line[i-1] {
+		case ' ', '\t', ':', ',', '[', '{':
+			return true
+		}
+		return false
+	}
 	for i := 0; i < len(line); i++ {
 		switch c := line[i]; {
 		case inSingle:
@@ -622,10 +667,12 @@ func commentOffset(line []byte) int {
 			case '"':
 				inDouble = false
 			}
-		case c == '\'':
-			inSingle = true
-		case c == '"':
-			inDouble = true
+		case (c == '\'' || c == '"') && opensScalar(i):
+			if c == '\'' {
+				inSingle = true
+			} else {
+				inDouble = true
+			}
 		case c == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t'):
 			return i
 		}
