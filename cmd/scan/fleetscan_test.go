@@ -1193,7 +1193,7 @@ func (m *fleetFileWritingKubescape) ScanContext(_ context.Context, scanInfo *cau
 	return resultsWithControl(apis.StatusPassed, 100), nil
 }
 
-func TestFleetScan_RejectsFleetReportSymlinkedToExistingPerContextReport(t *testing.T) {
+func TestFleetScan_ReplacesFleetReportSymlinkWithoutOverwritingPerContextReport(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation needs elevated rights on windows")
 	}
@@ -1213,22 +1213,25 @@ func TestFleetScan_RejectsFleetReportSymlinkedToExistingPerContextReport(t *test
 
 	err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
 
-	require.ErrorContains(t, err, "resolves to the per-context report")
-	assert.Empty(t, ks.callsOutputs, "a report from a previous run already resolves, so this is caught before any cluster is scanned")
+	require.NoError(t, err)
+	assert.Equal(t, []string{perContext}, ks.callsOutputs, "the replaceable final symlink must not block scanning")
 	got, readErr := os.ReadFile(filepath.Clean(perContext))
 	require.NoError(t, readErr)
-	assert.JSONEq(t, `{"from":"previous run"}`, string(got), "the per-context report must be untouched")
+	assert.JSONEq(t, `{"clusterName":"prod"}`, string(got), "the per-context report must be untouched")
+	info, lstatErr := os.Lstat(link)
+	require.NoError(t, lstatErr)
+	assert.Zero(t, info.Mode()&os.ModeSymlink, "the fleet report replaces the symlink entry")
+	report := fleetReportFromFile(t, link)
+	assert.Equal(t, []string{"prod"}, report.Metadata.Contexts)
 }
 
-func TestFleetScan_RejectsDanglingSymlinkBeforeScanning(t *testing.T) {
+func TestFleetScan_ReplacesDanglingFleetReportSymlink(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation needs elevated rights on windows")
 	}
 	dir := t.TempDir()
 	perContext := filepath.Join(dir, "report.prod.json")
 	link := filepath.Join(dir, "fleet.json")
-	// Nothing at the target yet. The link is read lexically, so it is still
-	// caught before any cluster is touched.
 	require.NoError(t, os.Symlink(perContext, link))
 
 	ks := &fleetFileWritingKubescape{}
@@ -1241,12 +1244,19 @@ func TestFleetScan_RejectsDanglingSymlinkBeforeScanning(t *testing.T) {
 
 	err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
 
-	require.ErrorContains(t, err, "resolves to the per-context report")
-	assert.Empty(t, ks.callsOutputs, "a dangling link to a per-context path is a configuration error, caught before scanning")
-	assert.NoFileExists(t, perContext, "nothing may be created at the per-context path")
+	require.NoError(t, err)
+	assert.Equal(t, []string{perContext}, ks.callsOutputs)
+	got, readErr := os.ReadFile(perContext)
+	require.NoError(t, readErr)
+	assert.JSONEq(t, `{"clusterName":"prod"}`, string(got))
+	info, lstatErr := os.Lstat(link)
+	require.NoError(t, lstatErr)
+	assert.Zero(t, info.Mode()&os.ModeSymlink, "the fleet report replaces the dangling symlink entry")
+	report := fleetReportFromFile(t, link)
+	assert.Equal(t, []string{"prod"}, report.Metadata.Contexts)
 }
 
-func TestFleetScan_DanglingSymlinkWithFailedContextWritesNothingAtPerContextPath(t *testing.T) {
+func TestFleetScan_DanglingFleetReportSymlinkWithFailedContextDoesNotCreatePerContextPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation needs elevated rights on windows")
 	}
@@ -1255,9 +1265,6 @@ func TestFleetScan_DanglingSymlinkWithFailedContextWritesNothingAtPerContextPath
 	link := filepath.Join(dir, "fleet.json")
 	require.NoError(t, os.Symlink(perContext, link))
 
-	// prod fails, so its report is never written and the link stays dangling
-	// all the way to the fleet report write. Following it there would leave
-	// fleet JSON sitting at prod's report path, looking like prod's report.
 	ks := &fleetOutcomeKubescape{outcomes: map[string]func() (*resultshandling.ResultsHandler, error){
 		"prod": func() (*resultshandling.ResultsHandler, error) { return nil, errors.New("no route to host") },
 	}}
@@ -1270,8 +1277,98 @@ func TestFleetScan_DanglingSymlinkWithFailedContextWritesNothingAtPerContextPath
 
 	err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
 
-	require.ErrorContains(t, err, "resolves to the per-context report")
+	require.ErrorContains(t, err, "1 of 1 context(s) failed")
+	assert.NotContains(t, err.Error(), "resolves to the per-context report")
 	assert.NoFileExists(t, perContext, "fleet JSON must not be written through the link to the per-context path")
+	info, lstatErr := os.Lstat(link)
+	require.NoError(t, lstatErr)
+	assert.Zero(t, info.Mode()&os.ModeSymlink, "the fleet report replaces the dangling symlink entry")
+	report := fleetReportFromFile(t, link)
+	assert.Equal(t, []string{"prod"}, report.Metadata.Contexts)
+}
+
+func TestValidateFleetReportPath_MatchesAtomicReplacementOfFinalEntry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs elevated rights on windows")
+	}
+	for _, tc := range []struct {
+		name      string
+		linkEntry func(t *testing.T, perContext, fleetPath string)
+	}{
+		{
+			name: "final symlink",
+			linkEntry: func(t *testing.T, perContext, fleetPath string) {
+				require.NoError(t, os.Symlink(perContext, fleetPath))
+			},
+		},
+		{
+			name: "final hard link",
+			linkEntry: func(t *testing.T, perContext, fleetPath string) {
+				require.NoError(t, os.Link(perContext, fleetPath))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			perContext := filepath.Join(dir, "report.prod.json")
+			fleetPath := filepath.Join(dir, "fleet.json")
+			require.NoError(t, os.WriteFile(perContext, []byte(`{"from":"per-context"}`), 0o600))
+			tc.linkEntry(t, perContext, fleetPath)
+
+			outputPaths, err := perContextOutputPaths(filepath.Join(dir, "report.json"), []string{"prod"}, []string{"json"}, false)
+			require.NoError(t, err)
+			require.NoError(t, validateFleetReportPath(fleetPath, outputPaths, []string{"json"}, false))
+
+			require.NoError(t, writeFleetReport(fleetPath, &fleet.FleetReport{
+				Metadata: fleet.FleetMetadata{Contexts: []string{"prod"}},
+			}))
+
+			got, err := os.ReadFile(perContext)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"from":"per-context"}`, string(got), "the per-context report must remain intact")
+			info, err := os.Lstat(fleetPath)
+			require.NoError(t, err)
+			assert.Zero(t, info.Mode()&os.ModeSymlink)
+			assert.Equal(t, []string{"prod"}, fleetReportFromFile(t, fleetPath).Metadata.Contexts)
+		})
+	}
+}
+
+func TestValidateFleetReportPath_RejectsPerContextDestinationSymlinkOntoFleetEntry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs elevated rights on windows")
+	}
+	for _, tc := range []struct {
+		name       string
+		fleetPath  func(dir string) string
+		linkTarget func(dir string) string
+	}{
+		{
+			name:       "destination symlink writes through to fleet entry",
+			fleetPath:  func(dir string) string { return filepath.Join(dir, "fleet.json") },
+			linkTarget: func(dir string) string { return filepath.Join(dir, "fleet.json") },
+		},
+		{
+			name:       "fleet report names the per-context destination entry itself",
+			fleetPath:  func(dir string) string { return filepath.Join(dir, "report.prod.json") },
+			linkTarget: func(dir string) string { return filepath.Join(dir, "victim.json") },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fleetPath := tc.fleetPath(dir)
+			perContext := filepath.Join(dir, "report.prod.json")
+			target := tc.linkTarget(dir)
+			require.NoError(t, os.WriteFile(target, []byte(`{"from":"previous run"}`), 0o600))
+			require.NoError(t, os.Symlink(target, perContext))
+
+			outputPaths, err := perContextOutputPaths(filepath.Join(dir, "report.json"), []string{"prod"}, []string{"json"}, false)
+			require.NoError(t, err)
+			err = validateFleetReportPath(fleetPath, outputPaths, []string{"json"}, false)
+
+			require.ErrorContains(t, err, `per-context report for "prod"`)
+		})
+	}
 }
 
 func TestFleetScan_RejectsSymlinkedParentDirectoryWithFailedContext(t *testing.T) {

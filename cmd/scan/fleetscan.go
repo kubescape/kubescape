@@ -307,37 +307,35 @@ func validateFleetReportPath(fleetReport string, outputPaths map[string]string, 
 }
 
 // fleetReportAliasesPerContextReport catches aliases that string comparison
-// cannot. Atomic publication replaces a symlink in the final path component,
-// but a symlinked parent directory can still route the write onto a
-// per-context report. Existing files may also alias through hard links.
+// cannot. Atomic publication renames a temporary file over the final path
+// component, replacing a symlink or hard link entry there instead of writing
+// through it, so the fleet destination is resolved only through its parent
+// directory. Per-context printers write through a final symlink and truncate
+// an existing file, so their destinations are resolved in full. A collision
+// still exists when either the requested per-context entry or the file its
+// final symlink writes through is the entry the fleet report would replace.
 //
-// Both sides are reduced to the same canonical form before comparing, see
-// resolvePath, so it does not matter whether the link is the final component,
-// a parent directory, dangling, or on the --output side rather than the
-// --fleet-report side. File identity via os.SameFile is kept as a second check
-// for what a path walk cannot see, such as a hard link; it only applies when
-// both files exist.
+// The comparison therefore rejects the same directory entry reached through
+// aliased parent directories, case variants, or a per-context destination that
+// resolves onto the fleet entry itself.
 func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[string]string, formats []string, scanImages bool) error {
-	target, err := resolvePath(fleetReport)
+	target, err := resolvePathReplacingFinal(fleetReport)
 	if err != nil {
 		return fmt.Errorf("--fleet-report %q: %w", fleetReport, err)
 	}
 	targetKey := outputCollisionKey(target)
-	fleetInfo, fleetExists := existingFileTarget(fleetReport)
 
 	for kubeContext, path := range outputPaths {
 		for _, destination := range printerDestinations(path, formats, scanImages) {
+			destinationEntry, err := resolvePathReplacingFinal(destination)
+			if err != nil {
+				return fmt.Errorf("--output for %q: %w", kubeContext, err)
+			}
 			resolved, err := resolvePath(destination)
 			if err != nil {
 				return fmt.Errorf("--output for %q: %w", kubeContext, err)
 			}
-			if outputCollisionKey(resolved) == targetKey {
-				return fmt.Errorf("--fleet-report %q resolves to the per-context report for %q; the fleet report would overwrite it", fleetReport, kubeContext)
-			}
-			if !fleetExists {
-				continue
-			}
-			if info, ok := existingFileTarget(destination); ok && os.SameFile(fleetInfo, info) {
+			if outputCollisionKey(destinationEntry) == targetKey || outputCollisionKey(resolved) == targetKey {
 				return fmt.Errorf("--fleet-report %q resolves to the per-context report for %q; the fleet report would overwrite it", fleetReport, kubeContext)
 			}
 		}
@@ -353,8 +351,8 @@ var (
 	}
 )
 
-// resolvePath returns the file a create at path would actually land on,
-// whether or not anything exists there yet.
+// resolvePath returns the file a create or truncate at path would actually land
+// on, whether or not anything exists there yet.
 //
 // It walks the components left to right and resolves each one as the kernel
 // does when it opens the path, because the order matters and no amount of
@@ -370,6 +368,18 @@ var (
 // that will exist by then, and a missing final component is the file about to
 // be created.
 func resolvePath(path string) (string, error) {
+	return resolvePathWalk(path, true)
+}
+
+// resolvePathReplacingFinal returns the directory entry an atomic rename at
+// path would replace. Parent components are resolved like resolvePath, but a
+// symlink in the final component is left in place because the rename replaces
+// that entry rather than following it.
+func resolvePathReplacingFinal(path string) (string, error) {
+	return resolvePathWalk(path, false)
+}
+
+func resolvePathWalk(path string, followFinal bool) (string, error) {
 	const maxHops = 64
 
 	anchor := path
@@ -414,6 +424,10 @@ func resolvePath(path string) (string, error) {
 		}
 
 		next := filepath.Join(resolved, component)
+		if !followFinal && isTerminalPathComponent(remaining) {
+			resolved = next
+			continue
+		}
 		info, err := lstatPath(next)
 		if err != nil || info.Mode()&os.ModeSymlink == 0 {
 			resolved = next
@@ -442,6 +456,17 @@ func resolvePath(path string) (string, error) {
 	}
 
 	return resolved, nil
+}
+
+// isTerminalPathComponent reports whether only no-op "." or empty components
+// follow, making the component just consumed the final path entry.
+func isTerminalPathComponent(remaining []string) bool {
+	for _, component := range remaining {
+		if component != "." && component != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // relativeBaseAndComponents resolves the base anchor and leading path
@@ -513,32 +538,6 @@ func rootOf(path string) string {
 		return volume + string(os.PathSeparator)
 	}
 	return string(os.PathSeparator)
-}
-
-// existingFileTarget follows path through any symlinks to the file it names
-// and reports whether such a file exists. Every failure, a missing file, a
-// dangling link, a parent that is not a directory, means the same thing to the
-// identity check: there is no existing file here to compare against.
-func existingFileTarget(path string) (os.FileInfo, bool) {
-	var (
-		resolved string
-		err      error
-	)
-	if runtime.GOOS == "windows" {
-		resolved, err = resolvePath(path)
-	} else {
-		// Keep filepath.EvalSymlinks on POSIX so relative lookups continue to
-		// work if an ancestor directory loses search (+x) permission.
-		resolved, err = filepath.EvalSymlinks(path)
-	}
-	if err != nil {
-		return nil, false
-	}
-	info, err := os.Stat(resolved)
-	if err != nil {
-		return nil, false
-	}
-	return info, true
 }
 
 // fleetScan runs run once for every context in baseScanInfo.KubeContexts,
@@ -650,8 +649,8 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 			ControlMatrix: fleet.BuildControlMatrix(clusters),
 		}
 		report.Divergence = fleet.BuildDivergence(report.ControlMatrix, baseScanInfo.ReferenceCluster)
-		// Re-check after the per-context files exist so os.SameFile can detect
-		// hard-link aliases that were not observable before the scans ran.
+		// Re-check after the per-context files exist so aliases created or
+		// exposed during the scans are caught before publishing the fleet report.
 		fleetReportErr = fleetReportAliasesPerContextReport(baseScanInfo.FleetReport, outputPaths, baseScanInfo.Formats(), baseScanInfo.ScanImages)
 		if fleetReportErr == nil {
 			fleetReportErr = writeFleetReport(baseScanInfo.FleetReport, &report)

@@ -397,10 +397,10 @@ func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *te
 		require.NoError(t, os.WriteFile(prodReport, sentinel, 0o600))
 
 		viaLink := link + `\..\` + windowsFleetReportName
-		viaInfo, ok := existingFileTarget(viaLink)
-		require.True(t, ok)
-		prodInfo, prodOK := existingFileTarget(prodReport)
-		require.True(t, prodOK)
+		viaInfo, err := os.Stat(viaLink)
+		require.NoError(t, err)
+		prodInfo, err := os.Stat(prodReport)
+		require.NoError(t, err)
 		assert.True(t, os.SameFile(viaInfo, prodInfo))
 
 		ks := &fleetFileWritingKubescape{}
@@ -410,7 +410,7 @@ func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *te
 			FleetReport:  viaLink,
 			ScanType:     cautils.ScanTypeCluster,
 		}
-		err := fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
+		err = fleetScan(scanInfo, ks, nil, scanContextOnlyRunner)
 		require.ErrorContains(t, err, "resolves to the per-context report")
 		assert.Empty(t, ks.callsOutputs)
 
@@ -460,9 +460,51 @@ func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *te
 
 		assertDotDotLinkPreservesProdReport(t, workDir, realDir, link)
 	})
+
+	t.Run("end-to-end junction dot-dot replaces final symlink without overwriting per-context report", func(t *testing.T) {
+		root := t.TempDir()
+		workDir := filepath.Join(root, "work")
+		realDir := filepath.Join(root, "target", "sub")
+		require.NoError(t, os.MkdirAll(workDir, 0o750))
+		require.NoError(t, os.MkdirAll(realDir, 0o750))
+		link := filepath.Join(workDir, "link")
+		out, err := exec.Command("cmd", "/c", "mklink", "/J", link, realDir).CombinedOutput()
+		require.NoError(t, err, "mklink /J failed: %s", out)
+
+		prodReport := filepath.Join(workDir, windowsFleetReportName)
+		sentinel := []byte(`{"context":"prod"}`)
+		require.NoError(t, os.WriteFile(prodReport, sentinel, 0o600))
+		fleetPath := filepath.Join(workDir, "fleet.json")
+		if err := os.Symlink(prodReport, fleetPath); err != nil {
+			t.Skipf("symlink creation not permitted in this environment: %v", err)
+		}
+		viaLink := link + `\..\fleet.json`
+
+		err = validateFleetReportPath(
+			viaLink,
+			map[string]string{"prod": filepath.Join(workDir, "report")},
+			[]string{"json"},
+			false,
+		)
+		require.NoError(t, err, "the writer replaces work\\fleet.json rather than following it")
+
+		fleetData := []byte(`{"fleet":true}`)
+		require.NoError(t, cautils.WriteFileAtomically(viaLink, fleetData, 0o600))
+
+		gotProd, err := os.ReadFile(prodReport)
+		require.NoError(t, err)
+		assert.Equal(t, string(sentinel), string(gotProd), "the per-context report must remain intact")
+		gotFleet, err := os.ReadFile(fleetPath)
+		require.NoError(t, err)
+		assert.Equal(t, string(fleetData), string(gotFleet))
+		info, err := os.Lstat(fleetPath)
+		require.NoError(t, err)
+		assert.Zero(t, info.Mode()&os.ModeSymlink, "the fleet report replaces the symlink entry")
+		assert.NoFileExists(t, filepath.Join(filepath.Dir(realDir), "fleet.json"))
+	})
 }
 
-func TestExistingFileTarget_DotDotAfterRegularFile(t *testing.T) {
+func TestResolvePath_DotDotAfterRegularFile(t *testing.T) {
 	dir := t.TempDir()
 	notADir := filepath.Join(dir, "notadir")
 	target := filepath.Join(dir, windowsFleetReportName)
@@ -477,12 +519,6 @@ func TestExistingFileTarget_DotDotAfterRegularFile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, target, got)
 
-		viaInfo, ok := existingFileTarget(viaFile)
-		assert.True(t, ok)
-		targetInfo, targetOK := existingFileTarget(target)
-		assert.True(t, targetOK)
-		assert.True(t, os.SameFile(viaInfo, targetInfo))
-
 		err = validateFleetReportPath(viaFile, map[string]string{"prod": target}, []string{"json"}, false)
 		require.ErrorContains(t, err, "resolves to the per-context report")
 
@@ -495,11 +531,4 @@ func TestExistingFileTarget_DotDotAfterRegularFile(t *testing.T) {
 
 	_, err := resolvePath(viaFile)
 	require.ErrorContains(t, err, "not a directory")
-
-	_, ok := existingFileTarget(viaFile)
-	assert.False(t, ok)
-
-	info, ok := existingFileTarget(target)
-	assert.True(t, ok)
-	assert.NotNil(t, info)
 }
