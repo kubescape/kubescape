@@ -549,7 +549,14 @@ func (op jsonPatchOp) effectOn(path string) (writes, shifts bool) {
 		return true, false
 	}
 	// A move also removes its source.
-	return false, strings.EqualFold(op.Op, "move") && shiftsPathIndex(splitJSONPointer(op.From), path, true)
+	if strings.EqualFold(op.Op, "move") {
+		from := splitJSONPointer(op.From)
+		if shiftsPathIndex(from, path, true) {
+			return false, true
+		}
+		return pointerMatchesPath(from, path), false
+	}
+	return false, false
 }
 
 // shiftsPathIndex reports whether removing or inserting the list element at
@@ -721,6 +728,10 @@ func walkObject(curr any, segments []pathparse.Segment, resource workloadinterfa
 		}
 		prefix := append(traversed, seg)
 		if seg.Index < 0 {
+			// A present final key also writes the path when null deletes it.
+			if len(segments) == 1 {
+				return true
+			}
 			return walkObject(subVal, segments[1:], resource, prefix)
 		}
 		subSlice, ok := subVal.([]any)

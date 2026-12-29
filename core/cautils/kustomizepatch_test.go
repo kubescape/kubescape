@@ -860,3 +860,31 @@ func TestMatchYamlHeader_PaddedPatchNamespace(t *testing.T) {
 	assert.True(t, matchYamlHeader(header(" prod "), resource, "web"))
 	assert.False(t, matchYamlHeader(header("staging"), resource, "web"))
 }
+
+func TestTraceKustomizePatch_RemovedLabel(t *testing.T) {
+	for _, tt := range []struct{ name, late string }{
+		{"JSON 6902 move source", "- {op: move, from: /spec/template/metadata/labels/app.kubernetes.io~1name, path: /spec/template/metadata/labels/moved}\n"},
+		{"strategic merge null", "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: demo, namespace: a}\nspec: {template: {metadata: {labels: {app.kubernetes.io/name: null}}}}\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, obj := renderKustomization(t, map[string]string{
+				"kustomization.yaml": "resources: [deployment.yaml]\npatches:\n- path: early.yaml\n  target: {kind: Deployment, name: demo}\n- path: late.yaml\n  target: {kind: Deployment, name: demo}\n",
+				"deployment.yaml":    "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: demo, namespace: a}\nspec: {template: {metadata: {labels: {app: demo}}}}\n",
+				"early.yaml":         "- {op: add, path: /spec/template/metadata/labels/app.kubernetes.io~1name, value: demo}\n",
+				"late.yaml":          tt.late,
+			}, ".", "a")
+			template := obj["spec"].(map[string]any)["template"].(map[string]any)
+			require.NotContains(t, template["metadata"].(map[string]any)["labels"], "app.kubernetes.io/name")
+			src := reporthandling.Source{Path: root, RelativePath: "deployment.yaml", FileType: reporthandling.SourceTypeKustomizeDirectory, KustomizeDirectoryName: root}
+			resource := localworkload.NewLocalWorkload(obj)
+			assert.Empty(t, TraceKustomizePatch(resource, []string{"spec.template.metadata.labels[app]"}, src))
+			assert.Equal(t, "late.yaml", TraceKustomizePatch(resource, []string{"spec.template.metadata.labels[app.kubernetes.io/name]"}, src))
+		})
+	}
+}
+
+func TestKustomizeMovePreservesIdentityOnlyWithinSpec(t *testing.T) {
+	assert.True(t, isPatchDocumentProvablySafe([]byte("- {op: move, from: /spec/paused, path: /spec/other}")))
+	assert.False(t, isPatchDocumentProvablySafe([]byte("- {op: move, from: /metadata/name, path: /spec/other}")))
+	assert.False(t, isPatchDocumentProvablySafe([]byte("- {op: move, from: /spec/other, path: /metadata/name}")))
+}
