@@ -276,8 +276,8 @@ func quantityValues(v any) map[string]any {
 }
 
 func TestNormalizeNullFieldsQuantityEdgeCases(t *testing.T) {
-	t.Run("a quantity written as a string is left as written", func(t *testing.T) {
-		in := rawManifest(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"c","image":"i","resources":{"limits":{"cpu":"0.5","memory":"1Gi"}}}]}}`)
+	t.Run("a quantity already in its canonical form is left as written", func(t *testing.T) {
+		in := rawManifest(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"c","image":"i","resources":{"limits":{"cpu":"500m","memory":"1Gi"}}}]}}`)
 		out := normalizeNullFields(in)
 		assert.Equal(t, reflect.ValueOf(in).Pointer(), reflect.ValueOf(out).Pointer(), "nothing to change means no copy")
 	})
@@ -454,9 +454,9 @@ func TestNormalizeNullFieldsQuantityLiteralsMatchTypedDecoding(t *testing.T) {
 	assert.Equal(t, quantityValues(want), quantityValues(got))
 }
 
-func TestNumericQuantityToStringLeavesWhatItCannotParse(t *testing.T) {
-	for _, v := range []any{json.Number("not-a-number"), "1", nil, true, map[string]any{"a": 1}} {
-		out, changed := numericQuantityToString(v)
+func TestCanonicalQuantityLeavesWhatItCannotParse(t *testing.T) {
+	for _, v := range []any{json.Number("not-a-number"), "not-a-quantity", "1", nil, true, map[string]any{"a": 1}} {
+		out, changed := canonicalQuantity(v)
 		assert.False(t, changed, "%v", v)
 		assert.Equal(t, v, out)
 	}

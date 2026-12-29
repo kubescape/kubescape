@@ -37,11 +37,12 @@ import (
 // as written as well, and so is the value of a type that decodes its own JSON
 // (Quantity, IntOrString, Time) unless it is null.
 //
-// A quantity written as a plain number (`cpu: 1`, `cpu: 0.5`, `memory:
-// 536870912`) is valid input, and the apiserver hands a policy its canonical
-// string ("1", "500m", "536870912") because a Quantity serializes that way. Left
-// as a number it reaches CEL as an int or a double, and quantity() has no
-// overload for it. Quantities already written as strings are left as written.
+// A quantity can be written in several ways, as a number (`cpu: 0.5`) or as a
+// string (`cpu: "1000m"`, `memory: 1024Mi`), and the apiserver hands a policy
+// its canonical string ("500m", "1", "1Gi") because a Quantity serializes that
+// way. Left as a number it reaches CEL as an int or a double, and quantity() has
+// no overload for it. Left as another string, a policy that compares the text
+// (`limits.cpu == '1'`) gives a different verdict than admission.
 //
 // The input is never mutated. An object with nothing to change is returned as
 // is, and only the maps and lists on the way to a change are copied.
@@ -62,7 +63,7 @@ func normalizeNulls(v any, t reflect.Type) (any, bool) {
 		t = t.Elem()
 	}
 	if t == quantityType {
-		return numericQuantityToString(v)
+		return canonicalQuantity(v)
 	}
 	if decodesItsOwnJSON(t) {
 		return v, false
@@ -205,8 +206,8 @@ var jsonUnmarshaler = reflect.TypeFor[json.Unmarshaler]()
 
 var quantityType = reflect.TypeFor[resource.Quantity]()
 
-// A number that is not plausibly a quantity is left as written, so quantity()
-// reports an error instead of the scanner spending time on it:
+// A literal that is not plausibly a quantity is left as written instead of
+// spending time on it here (for a number, quantity() then reports an error):
 // resource.ParseQuantity takes minutes on "1e-1000000000" and wraps the
 // exponent of "1e99999999999" around to a different value.
 const (
@@ -214,18 +215,20 @@ const (
 	maxQuantityExponent      = 100
 )
 
-// numericQuantityToString turns a quantity written as a number into the string
-// the apiserver serializes it to. Any other value, including a string, is
-// returned unchanged.
+// canonicalQuantity turns a quantity written as a number or a string into the
+// string the apiserver serializes it to. Any other value, including a string
+// that is not a quantity, is returned unchanged.
 //
 // Quantity renders a value beyond its largest suffix (1e21 written out in
 // digits) without the exponent, as "1". The apiserver hands a policy that
 // string, but it is a different and much smaller value, so when the canonical
 // form does not parse back to the same quantity the literal is kept: it parses
 // to the right value in quantity().
-func numericQuantityToString(v any) (any, bool) {
+func canonicalQuantity(v any) (any, bool) {
 	var text string
 	switch n := v.(type) {
+	case string:
+		text = strings.TrimSpace(n) // as Quantity does when it decodes JSON
 	case json.Number:
 		text = n.String()
 	case int, int8, int16, int32, int64:
@@ -248,9 +251,9 @@ func numericQuantityToString(v any) (any, bool) {
 	}
 	canonical := q.String()
 	if back, err := resource.ParseQuantity(canonical); err != nil || back.Cmp(q) != 0 {
-		return text, true
+		canonical = text
 	}
-	return canonical, true
+	return canonical, canonical != v
 }
 
 // floatQuantityLiteral writes f the way its JSON form would be read: in plain
@@ -266,10 +269,14 @@ func floatQuantityLiteral(f float64, bitSize int) string {
 }
 
 // plausibleQuantityLiteral reports whether text is short and its exponent
-// small enough to hand to resource.ParseQuantity.
+// small enough to hand to resource.ParseQuantity. The E of the suffixes E and Ei
+// does not start an exponent.
 func plausibleQuantityLiteral(text string) bool {
 	if len(text) > maxQuantityLiteralLength {
 		return false
+	}
+	if strings.HasSuffix(text, "E") || strings.HasSuffix(text, "Ei") {
+		return true
 	}
 	if i := strings.IndexAny(text, "eE"); i >= 0 {
 		exponent, err := strconv.Atoi(strings.TrimPrefix(text[i+1:], "+"))
