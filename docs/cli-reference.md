@@ -1576,6 +1576,42 @@ a config omits, so the live `envFrom` survives.
 | `--skip-controls` | Leave these control IDs untouched (comma-separated, case-insensitive). Takes precedence over `--include-controls`, and disables `--container-profile` drift remediation | - |
 | `--base-path <path>` | Restrict fixes to this directory: the report's recorded scan location must resolve inside it. Use it when the report file comes from a source you don't fully trust, such as a shared CI artifact; without it, the recorded location is trusted as-is | - |
 
+### Recovering from a stale Helm post-renderer patch
+
+**Verify without the old renderer.** After a patch test fails, render the current chart
+matching the release, namespace, values, overrides, upgrade mode and cluster capabilities.
+For every scan below, reuse the original controls or frameworks, pinned policy version,
+control inputs and exceptions. Adapt the flags and run from the parent of `my-chart/`.
+
+```bash
+scan=(kubescape scan control C-0016 --use-from policy.json --controls-config controls.json \
+      --exceptions exceptions.json --format json)
+helm template my-release ./my-chart --namespace production --values prod.yaml > rendered.yaml
+"${scan[@]}" rendered.yaml --output verification.json
+```
+
+Source paths affect `resourceID`. Use it to link `resources[]` and `results[]` within each report.
+Across reports, match each affected `resources[].object` by `apiVersion`, `kind`,
+`metadata.namespace` and `metadata.name`. Stop on missing or ambiguous matches.
+Then check each original `controlID` in the matched result's `controls[]`. Local scans honor
+inline exceptions. For `status.subStatus` of `w/exceptions`, rescan without that exception.
+Remove `--post-renderer` only if every affected control ran and passed on each resource.
+
+**If findings remain, scan the chart.** `fix` needs a chart report to generate Helm patches.
+Use the same shell, directory, values and overrides. Choose a fresh output directory.
+
+```bash
+"${scan[@]}" ./my-chart --release-name my-release --release-namespace production \
+  --values prod.yaml --output chart-report.json
+kubescape fix chart-report.json --release-name my-release --release-namespace production \
+  --values prod.yaml --output-kustomize ./replacement --output-post-renderer ./replacement
+```
+
+A no-output run can leave stale files. Review skipped-resource warnings even if both
+`Kustomize patches written` and `Helm post-renderer script written` appear.
+After both messages, render with `--post-renderer ./replacement/renderer.sh` and rescan.
+Deploy only if every affected resource and control passes the JSON checks above.
+
 ### Selecting controls to fix
 
 By default `kubescape fix` remediates every failed control it can. In a pipeline
