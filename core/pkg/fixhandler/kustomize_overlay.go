@@ -20,7 +20,10 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"gopkg.in/yaml.v3"
+	"sigs.k8s.io/kustomize/api/filters/imagetag"
+	kustomizetypes "sigs.k8s.io/kustomize/api/types"
 	"sigs.k8s.io/kustomize/kyaml/utils"
+	kyaml "sigs.k8s.io/kustomize/kyaml/yaml"
 )
 
 // kustomizationCandidates lists the standard filenames Kustomize looks for.
@@ -523,31 +526,15 @@ func jsonPatchCanRename(entry map[string]interface{}, kind, name, overlayDir str
 // any option, but reverts it for a strategic merge patch. A patch that cannot
 // be read counts as one that sets the field.
 func jsonPatchCanSet(entry map[string]interface{}, pointer, value, overlayDir string, sourceRoot *os.Root) bool {
-	if entry == nil {
-		return false
-	}
-	content, _ := entry["patch"].(string)
-	if content == "" {
-		patchPath, _ := entry["path"].(string)
-		data, err := readOverlayFile(patchPath, overlayDir, sourceRoot)
-		if err != nil {
-			return true
-		}
-		content = string(data)
-	}
-	var ops []struct {
-		Op    string      `yaml:"op"`
-		Path  string      `yaml:"path"`
-		Value interface{} `yaml:"value"`
-	}
-	if err := yaml.Unmarshal([]byte(content), &ops); err != nil {
-		var strategicMerge map[string]interface{}
-		return yaml.Unmarshal([]byte(content), &strategicMerge) != nil
+	ops, ok := jsonPatchOps(entry, overlayDir, sourceRoot)
+	if !ok {
+		return true
 	}
 	for _, op := range ops {
 		switch {
 		case op.Op == "test":
-		case movesListElement(op.Path, pointer):
+		case op.Op != "replace" && shiftsListElement(op.Path, pointer),
+			op.Op == "move" && shiftsListElement(op.From, pointer):
 			return true
 		case op.Op == "remove":
 		case op.Path == pointer:
@@ -562,19 +549,41 @@ func jsonPatchCanSet(entry map[string]interface{}, pointer, value, overlayDir st
 	return false
 }
 
-// movesListElement reports whether an operation at opPath adds or removes an element of
-// a list that pointer goes through. The element of pointer may be the new one, or may
-// have had another index before.
-func movesListElement(opPath, pointer string) bool {
-	list, element := path.Split(opPath)
-	rest, inList := strings.CutPrefix(pointer, list)
-	index, _, _ := strings.Cut(rest, "/")
-	return inList && list != "" && isListIndex(index) && (element == "-" || isListIndex(element))
+// jsonPatchOps returns the operations of a patch entry, or none if it is a strategic merge
+// patch. It returns false if the patch cannot be read.
+func jsonPatchOps(entry map[string]interface{}, overlayDir string, sourceRoot *os.Root) ([]kustomizePatchOp, bool) {
+	if entry == nil {
+		return nil, true
+	}
+	content, _ := entry["patch"].(string)
+	if content == "" {
+		patchPath, _ := entry["path"].(string)
+		data, err := readOverlayFile(patchPath, overlayDir, sourceRoot)
+		if err != nil {
+			return nil, false
+		}
+		content = string(data)
+	}
+	var ops []kustomizePatchOp
+	if err := yaml.Unmarshal([]byte(content), &ops); err != nil {
+		var strategicMerge map[string]interface{}
+		return nil, yaml.Unmarshal([]byte(content), &strategicMerge) == nil
+	}
+	return ops, true
 }
 
-func isListIndex(token string) bool {
-	_, err := strconv.ParseUint(token, 10, 32)
-	return err == nil
+// shiftsListElement reports whether adding or removing the list element at opPath gives an
+// element that pointer goes through another index, or puts a new one in its place.
+func shiftsListElement(opPath, pointer string) bool {
+	list, element := path.Split(opPath)
+	rest, inList := strings.CutPrefix(pointer, list)
+	token, _, _ := strings.Cut(rest, "/")
+	changed, err := strconv.ParseUint(element, 10, 32)
+	if err != nil || !inList {
+		return false
+	}
+	index, err := strconv.ParseUint(token, 10, 32)
+	return err == nil && changed <= index
 }
 
 // containersChangeAfterRemediation reports whether anything may change the
@@ -730,6 +739,34 @@ func overlayFieldWrites(meta kustomizationMeta, targetKind, targetName, rendered
 	return slices.ContainsFunc(overlayMetadata(meta), func(m metadataWrite) bool { return m.writes(parts, targetKind) })
 }
 
+// overlayImagesChange reports whether images of the overlay, which run after patches, turn
+// the image that a fix sets into another one.
+func overlayImagesChange(images []kustomizetypes.Image, fp armotypes.FixPath) bool {
+	parts, err := parseYAMLPath(fp.Path)
+	if err != nil || !isImagePath(parts) {
+		return false
+	}
+	node := kyaml.NewMapRNode(&map[string]string{"image": fp.Value})
+	for _, image := range images {
+		filter := imagetag.Filter{ImageTag: image, FsSlice: kustomizetypes.FsSlice{{Path: "image"}}}
+		if _, err := filter.Filter([]*kyaml.RNode{node}); err != nil {
+			return true
+		}
+	}
+	return kyaml.GetValue(node.Field("image").Value) != fp.Value
+}
+
+// isImagePath reports whether Kustomize applies images to the field: the image of a
+// container or init container, or the reference of an image volume.
+func isImagePath(parts []yamlPathPart) bool {
+	n := len(parts)
+	if n > 3 && parts[n-1].key == "reference" && parts[n-2].key == "image" {
+		return parts[n-3].sequence && parts[n-4].key == "volumes"
+	}
+	return n > 2 && parts[n-1].key == "image" && parts[n-2].sequence &&
+		(parts[n-3].key == "containers" || parts[n-3].key == "initContainers")
+}
+
 // metadataWrite is a set of labels or annotations that Kustomize adds after patches.
 type metadataWrite struct {
 	field     string // labels or annotations
@@ -811,18 +848,55 @@ func (m metadataWrite) writes(parts []yamlPathPart, targetKind string) bool {
 }
 
 // laterPatchCreates reports whether patchesJson6902 or a transformer of the overlay may
-// have created the field at path, which has this value in the rendered resource.
-func laterPatchCreates(meta kustomizationMeta, targetKind, targetName, path string, rendered interface{}, overlayDir string, sourceRoot *os.Root) bool {
-	pointer, err := fixPathToJSONPointer(path)
+// have created the field at path of the rendered resource.
+func laterPatchCreates(meta kustomizationMeta, targetKind, targetName, fieldPath string, renderedObj map[string]interface{}, overlayDir string, sourceRoot *os.Root) bool {
+	pointer, err := fixPathToJSONPointer(fieldPath)
 	if err != nil || len(meta.Transformers) > 0 {
 		return true
 	}
-	return slices.ContainsFunc(meta.PatchesJson6902, func(raw interface{}) bool {
+	rendered := fmt.Sprint(valueAt(renderedObj, fieldPath))
+	added := map[string]int{} // elements by the pointer of their list
+	for _, raw := range meta.PatchesJson6902 {
 		p, _ := raw.(map[string]interface{})
 		target, _ := p["target"].(map[string]interface{})
-		return (target == nil || patchTargetsResource(target, targetKind, targetName)) &&
-			jsonPatchCanSet(p, pointer, fmt.Sprint(rendered), overlayDir, sourceRoot)
-	})
+		if target != nil && !patchTargetsResource(target, targetKind, targetName) {
+			continue
+		}
+		if jsonPatchCanSet(p, pointer, rendered, overlayDir, sourceRoot) {
+			return true
+		}
+		ops, _ := jsonPatchOps(p, overlayDir, sourceRoot)
+		for _, op := range ops {
+			if op.Op == "add" || op.Op == "copy" || op.Op == "move" {
+				added[path.Dir(op.Path)]++
+			}
+		}
+	}
+	return addedToList(renderedObj, fieldPath, added)
+}
+
+// addedToList reports whether fieldPath goes through a list element that may not have been
+// there before this many elements were added to its list. No element at the same or a lower
+// index was added or removed, so an element that was there has kept its index.
+func addedToList(renderedObj map[string]interface{}, fieldPath string, added map[string]int) bool {
+	parts, err := parseYAMLPath(fieldPath)
+	if err != nil {
+		return true
+	}
+	var value interface{} = renderedObj
+	pointer := ""
+	for _, part := range parts {
+		token := escapeJSONPointerToken(part.key)
+		if list, ok := value.([]interface{}); ok && part.sequence {
+			if part.index >= len(list)-added[pointer] {
+				return true
+			}
+			token = strconv.Itoa(part.index)
+		}
+		pointer += "/" + token
+		value = childAt(value, part)
+	}
+	return false
 }
 
 func valueAt(obj map[string]interface{}, path string) interface{} {
@@ -1012,7 +1086,7 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		if replacementOverwrites(replacements, resource, efp.Path) {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: a replacement overwrites it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
-		if overlayFieldWrites(meta, selectKind, selectName, fix.Resource.GetName(), efp.Path) {
+		if overlayFieldWrites(meta, selectKind, selectName, fix.Resource.GetName(), efp.Path) || overlayImagesChange(meta.Images, efp) {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay writes it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
 		remapped, err := remapContainerFixPath(workingObj, originObj, efp, meta, selfPatchName, overlayDir, sourceRoot)
@@ -1029,7 +1103,7 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 				fields = renderedOnlyFields(workingObj, knownOrigin, efp.Path, inOrigin.Path)
 			}
 			for _, field := range fields {
-				if laterPatchCreates(meta, selectKind, selectName, field, valueAt(workingObj, field), overlayDir, sourceRoot) {
+				if laterPatchCreates(meta, selectKind, selectName, field, workingObj, overlayDir, sourceRoot) {
 					return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), field)
 				}
 			}
@@ -1420,6 +1494,8 @@ type kustomizationMeta struct {
 	Labels                interface{}   `yaml:"labels"`
 	Replicas              []interface{} `yaml:"replicas"`
 	BuildMetadata         []string      `yaml:"buildMetadata"`
+
+	Images []kustomizetypes.Image `yaml:"images"`
 }
 
 // tryResolveOriginObject attempts to find and decode the origin resource object on disk

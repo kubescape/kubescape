@@ -117,6 +117,11 @@ func fixOverlayPath(t *testing.T, root, overlayDir, path string) (int, []error) 
 
 func fixOverlayPathFrom(t *testing.T, root, overlayDir, relativePath, path string) (int, []error) {
 	t.Helper()
+	return fixOverlayValueFrom(t, root, overlayDir, relativePath, path, "true")
+}
+
+func fixOverlayValueFrom(t *testing.T, root, overlayDir, relativePath, path, value string) (int, []error) {
+	t.Helper()
 	rendered := renderOverlay(t, overlayDir)
 	handler := &FixHandler{localBasePath: root, reportObj: &reporthandlingv2.PostureReport{}}
 	return handler.ApplyChanges(context.Background(), []ResourceFixInfo{{
@@ -133,7 +138,7 @@ func fixOverlayPathFrom(t *testing.T, root, overlayDir, relativePath, path strin
 		kustomizeOverlayDir: overlayDir,
 		FilePath:            filepath.Join(overlayDir, "kustomization.yaml"),
 		reportedPath:        overlayDir,
-		YamlExpressions:     map[string]armotypes.FixPath{path: {Path: path, Value: "true"}},
+		YamlExpressions:     map[string]armotypes.FixPath{path: {Path: path, Value: value}},
 	}})
 }
 
@@ -669,16 +674,16 @@ func TestMetadataWrite_VolumeClaimTemplates(t *testing.T) {
 	}
 }
 
-func TestMovesListElement(t *testing.T) {
+func TestShiftsListElement(t *testing.T) {
 	const pointer = "/spec/volumes/1/emptyDir"
 	for opPath, want := range map[string]bool{
-		"/spec/volumes/-": true, "/spec/volumes/0": true, "/spec/volumes/1": true,
+		"/spec/volumes/0": true, "/spec/volumes/1": true, "/spec/volumes/2": false, "/spec/volumes/-": false,
 		"/spec/volumes": false, "/spec/volumes/1/name": false, "/spec/volumes/0/items/0": false,
 		"/spec/tolerations/-": false, "/spec/paused": false, "": false,
 	} {
-		assert.Equal(t, want, movesListElement(opPath, pointer), opPath)
+		assert.Equal(t, want, shiftsListElement(opPath, pointer), opPath)
 	}
-	assert.False(t, movesListElement("/metadata/labels/0", "/metadata/labels/app"))
+	assert.False(t, shiftsListElement("/metadata/labels/0", "/metadata/labels/app"))
 }
 
 // Kustomize has no size limit, so it still applies a patch file that is too
@@ -1097,6 +1102,15 @@ func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T)
 		{name: "field of a later patch below a parent from an earlier one", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/strategy", "{rollingUpdate: {maxUnavailable: 1}}") + fmt.Sprintf(laterPatch, "/spec/strategy/rollingUpdate/maxSurge", "2"), path: "spec.strategy.rollingUpdate.maxSurge", refused: true},
 		{name: "list element of a later patch", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {}}]") + fmt.Sprintf(laterPatch, "/spec/template/spec/volumes/-", "{name: b, emptyDir: {sizeLimit: 1Gi}}"), path: "spec.template.spec.volumes[1].emptyDir.medium", refused: true},
 		{name: "list element of an earlier patch", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {sizeLimit: 1Gi}}]") + fmt.Sprintf(laterPatch, "/spec/replicas", "3"), path: "spec.template.spec.volumes[0].emptyDir.medium"},
+		{name: "element in front of one that a later patch appends", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {sizeLimit: 1Gi}}]") + "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/volumes/-, value: {name: b, emptyDir: {sizeLimit: 1Gi}}}\n", path: "spec.template.spec.volumes[0].emptyDir.sizeLimit"},
+		{name: "element in front of one that a later patch inserts", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {sizeLimit: 1Gi}}]") + "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/volumes/1, value: {name: b, emptyDir: {sizeLimit: 1Gi}}}\n", path: "spec.template.spec.volumes[0].emptyDir.sizeLimit"},
+		{name: "element behind one that a later patch inserts", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {sizeLimit: 1Gi}}]") + "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/volumes/0, value: {name: b, emptyDir: {sizeLimit: 1Gi}}}\n", path: "spec.template.spec.volumes[1].emptyDir.sizeLimit", refused: true},
+		{name: "element in front of one that a later patch removes", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {sizeLimit: 1Gi}}, {name: b, emptyDir: {sizeLimit: 1Gi}}]") + "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: remove, path: /spec/template/spec/volumes/1}\n", path: "spec.template.spec.volumes[0].emptyDir.sizeLimit"},
+		{name: "element behind one that a later patch removes", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {sizeLimit: 1Gi}}, {name: b, emptyDir: {sizeLimit: 1Gi}}]") + "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: remove, path: /spec/template/spec/volumes/0}\n", path: "spec.template.spec.volumes[0].emptyDir.sizeLimit", refused: true},
+		{name: "element behind one that a later patch replaces", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {sizeLimit: 1Gi}}, {name: b, emptyDir: {sizeLimit: 1Gi}}]") + "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: replace, path: /spec/template/spec/volumes/0, value: {name: b, emptyDir: {sizeLimit: 1Gi}}}\n", path: "spec.template.spec.volumes[1].emptyDir.sizeLimit"},
+		{name: "elements that a later patch swaps", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {sizeLimit: 1Gi}}, {name: b, emptyDir: {sizeLimit: 1Gi}}]") + "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: move, from: /spec/template/spec/volumes/0, path: /spec/template/spec/volumes/1}\n", path: "spec.template.spec.volumes[0].emptyDir.sizeLimit", refused: true},
+		{name: "all elements from a later patch", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[]") + "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/volumes/-, value: {name: b, emptyDir: {sizeLimit: 1Gi}}}\n      - {op: add, path: /spec/template/spec/volumes/1, value: {name: a, emptyDir: {sizeLimit: 1Gi}}}\n", path: "spec.template.spec.volumes[0].emptyDir.sizeLimit", refused: true},
+		{name: "element that a later patch copies", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {sizeLimit: 1Gi}}]") + "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: copy, from: /spec/template/spec/volumes/0, path: /spec/template/spec/volumes/-}\n", path: "spec.template.spec.volumes[1].emptyDir.sizeLimit", refused: true},
 		{name: "labels with includeVolumeClaimTemplates", overlayFields: "labels:\n  - {pairs: {owner: team}, includeVolumeClaimTemplates: true}\n", path: "spec.template.metadata.labels.owner"},
 		{name: "field of a transformer behind a container patch", overlayFields: patchedContainer + laterTransformer, path: "spec.replicas", refused: true},
 		{name: "another field of a transformer behind a container patch", overlayFields: patchedContainer + laterTransformer, path: "spec.paused"},
@@ -1125,6 +1139,44 @@ func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T)
 }
 
 // The fields of the overlay do not matter for a fix next to them if the base has the parent.
+func TestApplyKustomizeOverlay_ImagesOfTheOverlay(t *testing.T) {
+	const inject = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n" +
+		"      - {op: add, path: /spec/template/spec/initContainers, value: [{name: init-auth, image: busybox}]}\n" +
+		"      - {op: add, path: /spec/template/spec/volumes, value: [{name: a, image: {reference: busybox}}]}\n" +
+		"      - {op: add, path: /spec/custom, value: {image: busybox}}\n"
+	const initImage, digest = "spec.template.spec.initContainers[0].image", "sha256:0123456789012345678901234567890123456789012345678901234567890123"
+	for _, tt := range []struct {
+		name, images, path, value string
+		refused                   bool
+	}{
+		{name: "another tag", images: `{name: busybox, newTag: "1.36"}`, path: initImage, value: "busybox:1.37", refused: true},
+		{name: "the same tag", images: `{name: busybox, newTag: "1.37"}`, path: initImage, value: "busybox:1.37"},
+		{name: "digest", images: "{name: busybox, digest: '" + digest + "'}", path: initImage, value: "busybox:1.37", refused: true},
+		{name: "the same digest", images: "{name: busybox, digest: '" + digest + "'}", path: initImage, value: "busybox@" + digest},
+		{name: "another name", images: "{name: busybox, newName: mirror/busybox}", path: initImage, value: "busybox:1.37", refused: true},
+		{name: "the new name", images: "{name: busybox, newName: mirror/busybox}", path: initImage, value: "mirror/busybox:1.37"},
+		{name: "another image", images: `{name: nginx, newTag: "1.29"}`, path: initImage, value: "busybox:1.37"},
+		{name: "second entry", images: `{name: nginx, newTag: "1.29"}, {name: busybox, newTag: "1.36"}`, path: initImage, value: "busybox:1.37", refused: true},
+		{name: "container of the origin", images: `{name: nginx, newTag: "1.29"}`, path: "spec.template.spec.containers[0].image", value: "nginx:1.30", refused: true},
+		{name: "image volume", images: `{name: busybox, newTag: "1.36"}`, path: "spec.template.spec.volumes[0].image.reference", value: "busybox:1.37", refused: true},
+		{name: "image that Kustomize leaves alone", images: `{name: busybox, newTag: "1.36"}`, path: "spec.custom.image", value: "busybox:1.37"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, overlayDir := writeOverlay(t, inject+"images: ["+tt.images+"]\n", nil)
+			fix := func() (int, []error) {
+				return fixOverlayValueFrom(t, root, overlayDir, "base/deployment.yaml", tt.path, tt.value)
+			}
+			if tt.refused {
+				requireRefused(t, overlayDir, fix)
+				return
+			}
+			_, errs := fix()
+			require.Empty(t, errs)
+			assert.Equal(t, tt.value, valueAt(renderOverlay(t, overlayDir), tt.path))
+		})
+	}
+}
+
 func TestApplyKustomizeOverlay_FieldNextToLabelsOfTheOverlay(t *testing.T) {
 	for path, refused := range map[string]bool{
 		"metadata.labels.custom": false, "metadata.labels.owner": true,
