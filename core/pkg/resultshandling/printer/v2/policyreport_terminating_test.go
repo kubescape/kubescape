@@ -54,6 +54,7 @@ func TestPolicyReport_TerminatingNamespace(t *testing.T) {
 		{name: "deleted namespace, RoleBinding in a terminating namespace", resource: subject("deleted", object(rbac, "RoleBinding", "stuck", "deployer")), wantNamespace: ""},
 		{name: "workload", resource: workload("stuck"), wantNamespace: ""},
 		{name: "subject in an active namespace", resource: subject("active", clusterRoleBinding), wantNamespace: "active"},
+		{name: "subject in an active namespace, RoleBinding in a terminating namespace", resource: subject("active", object(rbac, "RoleBinding", "stuck", "deployer")), wantNamespace: "active"},
 		{name: "workload in an active namespace", resource: workload("active"), wantNamespace: "active"},
 		{name: "workload in a namespace created during the scan", resource: workload("new"), wantNamespace: "new"},
 		{name: "hidden or encrypted names", resource: workload("stuck"), wantNamespace: "stuck", change: func(session *cautils.OPASessionObj) {
@@ -88,8 +89,9 @@ func TestPolicyReport_TerminatingNamespace(t *testing.T) {
 			require.NoError(t, pp.CloseWriter())
 			content, err := os.ReadFile(output)
 			require.NoError(t, err)
+			require.NotContains(t, string(content), "---", "one report only")
 			var report policyReport
-			require.NoError(t, yaml.UnmarshalStrict(content, &report), "one report only")
+			require.NoError(t, yaml.UnmarshalStrict(content, &report))
 
 			wantKind := policyReportKind
 			if tt.wantNamespace == "" {

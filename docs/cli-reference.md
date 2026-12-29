@@ -1005,10 +1005,11 @@ reports the subject where its binding is: in the `ClusterPolicyReport` for a
 The API server also rejects a new `PolicyReport` in a namespace that is
 `Terminating`, which can last as long as a finalizer holds the namespace.
 Kubescape reports an RBAC subject there as if the namespace were already
-deleted. All other findings in that namespace, and those of a `RoleBinding` in
-it, go to the `ClusterPolicyReport`. Each result still names its resource and
-the resource's namespace. Kubernetes deletes the reports that the namespace
-already has together with its other objects.
+deleted, or in the `ClusterPolicyReport` if its `RoleBinding` is in a
+terminating namespace too. All other findings in that namespace go to the
+`ClusterPolicyReport`. Each result still names its resource and the resource's
+namespace. Kubernetes deletes the reports that the namespace already has together
+with its other objects.
 
 If the scan does not read all Namespaces, as in `scan control C-0035`, or with
 `--label-selector` or a kind filter that leaves them out, this format makes
