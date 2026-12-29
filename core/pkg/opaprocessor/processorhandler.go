@@ -6,6 +6,7 @@
 package opaprocessor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2002,8 +2003,32 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		return resources, attribution, fmt.Errorf("enumerator failed for namespace %q: %w", scope.name, err)
 	}
 
-	evaluatedResources := inputResources
+	var candidates map[string][]workloadinterface.IMetadata
+	if len(opap.ResourceSource) > 0 && opap.SingleResourceScan == nil {
+		candidates = generatedManifestCandidates(inputResources, opap.ResourceSource)
+	}
 	inputResources = withManifests(opap.policyResources(enumeratedData), opap.policyResources(resolvedRoles))
+
+	// An enumerator may project away sourcePath just like the rule itself.
+	// Restore identity before building the scope or writing back to the catalog.
+	if len(candidates) > 0 && ruleEnumeratorData(rule) != "" {
+		resolved := inputResources[:0]
+		for _, selected := range inputResources {
+			if group := candidates[selected.GetID()]; len(group) > 1 {
+				matches := matchingGeneratedManifests(selected, group)
+				if len(matches) != 1 {
+					if len(matches) == 0 {
+						matches = group
+					}
+					opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, matches, errors.New("ambiguous generated manifest in enumerator result"))
+					continue
+				}
+				selected = matches[0]
+			}
+			resolved = append(resolved, selected)
+		}
+		inputResources = resolved
+	}
 
 	// enumeratedIDs scopes which failed resources get reported, without
 	// scoping what the rule evaluates against below (that stays
@@ -2060,10 +2085,6 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	// Failed entries are pre-seeded with rule metadata so the loop below can
 	// find them and attach paths/status without losing Name/ControlConfigurations.
 	failedIDs := make(map[string]struct{})
-	var candidates map[string][]workloadinterface.IMetadata
-	if len(ruleResponses) > 0 && len(opap.ResourceSource) > 0 && opap.SingleResourceScan == nil {
-		candidates = generatedManifestCandidates(evaluatedResources, opap.ResourceSource)
-	}
 	failures := make([][]workloadinterface.IMetadata, len(ruleResponses))
 	for i, ruleResponse := range ruleResponses {
 		// Resolve a projected object's identity against all evaluated inputs
@@ -2509,7 +2530,16 @@ func matchesProjectedFields(projected, actual map[string]any) bool {
 				return false
 			}
 		} else if !reflect.DeepEqual(value, field) {
-			return false
+			// Rego returns JSON numbers as float64, including inside arrays.
+			// Compare their JSON forms without rounding YAML integers to float64.
+			left, err := json.Marshal(value)
+			if err != nil {
+				return false
+			}
+			right, err := json.Marshal(field)
+			if err != nil || !bytes.Equal(left, right) {
+				return false
+			}
 		}
 	}
 	return true

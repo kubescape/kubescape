@@ -615,6 +615,8 @@ deny contains alert if {
     job.metadata.generateName == "migrate-"
     alert := {"alertMessage": "selected", "alertObject": {"k8sApiObjects": [job]}}
 }`
+	projected := strings.Replace(selectFirst, "[job]", `[{"apiVersion": job.apiVersion, "kind": job.kind, "metadata": job.metadata}]`, 1)
 	selected := newScan(true, selectFirst)
 	assert.Equal(t, first, selected(job+"---\n"+passingSeed))
+	assert.Equal(t, first, newScan(true, projected)(job+"---\n"+passingSeed))
 }
