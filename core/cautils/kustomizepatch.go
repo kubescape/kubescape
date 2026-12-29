@@ -601,9 +601,8 @@ func splitJSONPointer(ptr string) []string {
 // pointerMatchesPath reports whether a decoded JSON pointer and a finding path
 // are equal, or one ends with the other. An indexed path segment stands for two
 // pointer segments, its key and its index, and is never split by a suffix. A
-// pointer to a list the path indexes into, or to anything between that list and
-// the finding, also matches, since writing it writes the finding too. A
-// malformed path matches nothing.
+// pointer to a map or list that encloses the finding also matches, since writing
+// it writes the finding too. A malformed path matches nothing.
 func pointerMatchesPath(pointer []string, path string) bool {
 	segments, err := pathparse.ParsePath(path)
 	if err != nil || len(segments) == 0 || len(pointer) == 0 {
@@ -624,13 +623,15 @@ func pointerMatchesPath(pointer []string, path string) bool {
 		return true
 	}
 	// Enclosing values are compared from the start of the path: a shorter
-	// suffix such as metadata.labels could belong to another object.
+	// suffix such as metadata.labels could belong to another object. Until the
+	// path enters a list, the pointer must be equal to the prefix, because a key
+	// such as spec also ends pointers to other objects.
 	var prefix []string
 	inList := false
 	for _, seg := range segments {
 		prefix = append(prefix, seg.Key)
 		inList = inList || seg.Index >= 0
-		if inList && hasSuffix(pointer, prefix) {
+		if slices.Equal(pointer, prefix) || (inList && hasSuffix(pointer, prefix)) {
 			return true
 		}
 		if seg.Index >= 0 {

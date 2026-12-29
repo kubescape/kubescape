@@ -680,6 +680,13 @@ func TestPatchMatchesPaths_Json6902ListIndexOrKey(t *testing.T) {
 		{pointer: "/spec/containers/1", path: "spec.containers[0].image", want: false},
 		{pointer: "/spec/initContainers", path: "spec.containers[0].image", want: false},
 		{pointer: "/spec/settings/foo", path: "spec.settings['foo[1]']", want: false},
+		// Writing a map writes the findings below it, but not those of another map.
+		{pointer: "/spec/template/metadata/labels", path: "spec.template.metadata.labels[app.kubernetes.io/name]", want: true},
+		{pointer: "/spec/template", path: "spec.template.metadata.labels[app.kubernetes.io/name]", want: true},
+		{pointer: "/metadata/labels", path: "spec.template.metadata.labels[app.kubernetes.io/name]", want: false},
+		{pointer: "/spec/template/metadata/labels", path: "metadata.labels[app.kubernetes.io/name]", want: false},
+		{pointer: "/spec/template/metadata/annotations", path: "spec.template.metadata.labels[app.kubernetes.io/name]", want: false},
+		{pointer: "/spec/template/spec", path: "spec.replicas", want: false},
 		// The labels of the resource are not those of a list element.
 		{pointer: "/metadata/labels", path: "spec.volumeClaimTemplates[0].metadata.labels.app", want: false},
 	}
@@ -709,6 +716,30 @@ func TestTraceKustomizePatch_Json6902WholeListReplacement(t *testing.T) {
 			for _, path := range []string{"spec.containers[0]", "spec.containers[0].image"} {
 				assert.Equal(t, "late.yaml", TraceKustomizePatch(localworkload.NewLocalWorkload(obj), []string{path}, src), path)
 			}
+		})
+	}
+}
+
+func TestTraceKustomizePatch_Json6902EnclosingMapReplacement(t *testing.T) {
+	const key = "- {op: add, path: /spec/template/metadata/labels/app.kubernetes.io~1name, value: from-key}\n"
+	const labels = "- {op: replace, path: /spec/template/metadata/labels, value: {app.kubernetes.io/name: from-map}}\n"
+	for _, tt := range []struct{ name, early, late, value, want string }{
+		{"map after key", key, labels, "from-map", "late.yaml"},
+		{"key after map", labels, key, "from-key", "late.yaml"},
+		{"resource labels after key", key, "- {op: replace, path: /metadata/labels, value: {app.kubernetes.io/name: other}}\n", "from-key", "early.yaml"},
+		{"template annotations after key", key, "- {op: replace, path: /spec/template/metadata/annotations, value: {app.kubernetes.io/name: other}}\n", "from-key", "early.yaml"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, obj := renderKustomization(t, map[string]string{
+				"kustomization.yaml": "resources: [deployment.yaml]\npatches:\n- path: early.yaml\n  target: {kind: Deployment, name: demo}\n- path: late.yaml\n  target: {kind: Deployment, name: demo}\n",
+				"deployment.yaml":    "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: demo, namespace: a, labels: {app: demo}}\nspec: {template: {metadata: {labels: {app: demo}, annotations: {tier: backend}}}}\n",
+				"early.yaml":         tt.early,
+				"late.yaml":          tt.late,
+			}, ".", "a")
+			template := obj["spec"].(map[string]any)["template"].(map[string]any)
+			require.Equal(t, tt.value, template["metadata"].(map[string]any)["labels"].(map[string]any)["app.kubernetes.io/name"])
+			src := reporthandling.Source{Path: root, RelativePath: "deployment.yaml", FileType: reporthandling.SourceTypeKustomizeDirectory, KustomizeDirectoryName: root}
+			assert.Equal(t, tt.want, TraceKustomizePatch(localworkload.NewLocalWorkload(obj), []string{"spec.template.metadata.labels[app.kubernetes.io/name]"}, src))
 		})
 	}
 }
