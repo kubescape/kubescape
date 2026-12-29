@@ -1002,10 +1002,13 @@ scan listed all namespaces and the subject's is not among them, Kubescape
 reports the subject where its binding is: in the `ClusterPolicyReport` for a
 `ClusterRoleBinding`, or in the binding's namespace for a `RoleBinding`.
 
-A scan does not know all namespaces if its controls do not read Namespaces
-(for example `scan control C-0035`), if its account cannot list them, or if
-`--label-selector` or a kind filter leaves some out. The findings then stay in
-the subject's namespace, as they do with `--hide` and `--encrypt`.
+If the scan reads bindings but not all Namespaces, as in `scan control C-0035`,
+or with `--label-selector` or a kind filter that leaves them out, this format
+makes Kubescape list the namespaces with an extra request. It uses only their
+names: they are not scanned or counted. If the account cannot list all
+namespaces, Kubescape logs a warning and the findings stay in the subject's
+namespace. They also stay there in a single-workload scan and with `--hide` and
+`--encrypt`, which send no extra request.
 
 **Stale reports after scope changes (limitation):** When a missing
 ServiceAccount namespace is recreated (or a binding is removed), a later scan
