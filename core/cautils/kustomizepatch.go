@@ -554,9 +554,33 @@ func (op jsonPatchOp) effectOn(path string) (writes, shifts bool) {
 		if shiftsPathIndex(from, path, true) {
 			return false, true
 		}
-		return pointerMatchesPath(from, path), false
+		if pointerMatchesPath(from, path) {
+			return true, false
+		}
+		return false, strings.Contains(op.From, "/-") && negativeMoveMayAffectPath(from, path)
 	}
 	return false, false
+}
+
+// Later patches can change list lengths. Try the finding's own indexes as
+// possible matches, but never credit a move based on a guessed index.
+func negativeMoveMayAffectPath(from []string, path string) bool {
+	segments, err := pathparse.ParsePath(path)
+	if err != nil {
+		return false
+	}
+	for _, seg := range segments {
+		if seg.Index < 0 {
+			continue
+		}
+		for i := 1; i < len(from); i++ {
+			index, err := strconv.Atoi(from[i])
+			if err == nil && index < 0 && from[i-1] == seg.Key {
+				from[i] = strconv.Itoa(seg.Index)
+			}
+		}
+	}
+	return pointerMatchesPath(from, path) || shiftsPathIndex(from, path, true)
 }
 
 // shiftsPathIndex reports whether removing or inserting the list element at
