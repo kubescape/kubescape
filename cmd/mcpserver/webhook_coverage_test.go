@@ -81,7 +81,7 @@ func webhookTestAnalysis(c *webhookcoverage.Collection, complete bool) *webhookc
 
 func decodeWebhookResponse(t *testing.T, a *webhookcoverage.Analysis, limit int) webhookCoverageResponse {
 	t.Helper()
-	raw, err := buildWebhookCoverageResponse(a, limit)
+	raw, err := buildWebhookCoverageResponse(a, nil, limit)
 	require.NoError(t, err)
 	var resp webhookCoverageResponse
 	require.NoError(t, json.Unmarshal(raw, &resp), string(raw))
@@ -294,17 +294,17 @@ func TestBuildWebhookCoverageResponse_NoWebhooksIsNotAnError(t *testing.T) {
 }
 
 func TestBuildWebhookCoverageResponse_MissingAnalysisIsUnavailable(t *testing.T) {
-	raw, err := buildWebhookCoverageResponse(nil, 100)
+	raw, err := buildWebhookCoverageResponse(nil, nil, 100)
 
 	assert.Nil(t, raw)
 	assert.ErrorIs(t, err, errWebhookAnalysisUnavailable)
 }
 
 func TestBuildWebhookCoverageResponse_Deterministic(t *testing.T) {
-	first, err := buildWebhookCoverageResponse(webhookTestAnalysis(webhookTestCollection(), true), 100)
+	first, err := buildWebhookCoverageResponse(webhookTestAnalysis(webhookTestCollection(), true), nil, 100)
 	require.NoError(t, err)
 	for range 5 {
-		next, err := buildWebhookCoverageResponse(webhookTestAnalysis(webhookTestCollection(), true), 100)
+		next, err := buildWebhookCoverageResponse(webhookTestAnalysis(webhookTestCollection(), true), nil, 100)
 		require.NoError(t, err)
 		assert.Equal(t, string(first), string(next))
 	}
@@ -330,7 +330,7 @@ func TestCallTool_WebhookCoverage(t *testing.T) {
 		var gotLimit int
 		webhookCoverageScanFn = func(_ context.Context, _ *KubescapeMcpserver, limit int) ([]byte, error) {
 			gotLimit = limit
-			return buildWebhookCoverageResponse(webhookTestAnalysis(webhookTestCollection(), false), limit)
+			return buildWebhookCoverageResponse(webhookTestAnalysis(webhookTestCollection(), false), nil, limit)
 		}
 		res, err := (&KubescapeMcpserver{}).CallTool(t.Context(), webhookCoverageToolName, map[string]any{})
 		require.NoError(t, err)
@@ -522,7 +522,7 @@ func TestWebhookCoverageScanRequest_IsClusterWideAndUnfiltered(t *testing.T) {
 func TestWebhookCoverageFromScan_UsesTheScanAnalysis(t *testing.T) {
 	req := webhookCoverageScanRequest()
 
-	raw, err := webhookCoverageFromScan(t.Context(), webhookScanSession(true), req, 100)
+	raw, err := webhookCoverageFromScan(t.Context(), webhookScanSession(true), nil, req, 100)
 	require.NoError(t, err)
 	var resp webhookCoverageResponse
 	require.NoError(t, json.Unmarshal(raw, &resp))
@@ -539,7 +539,7 @@ func TestWebhookCoverageFromScan_UsesTheScanAnalysis(t *testing.T) {
 func TestWebhookCoverageFromScan_ScopedScanIsIncomplete(t *testing.T) {
 	// A scan that did not list every workload kind keeps its analysis and
 	// reports it as incomplete; it is not widened or reported as complete.
-	raw, err := webhookCoverageFromScan(t.Context(), webhookScanSession(false), webhookCoverageScanRequest(), 100)
+	raw, err := webhookCoverageFromScan(t.Context(), webhookScanSession(false), nil, webhookCoverageScanRequest(), 100)
 	require.NoError(t, err)
 	var resp webhookCoverageResponse
 	require.NoError(t, json.Unmarshal(raw, &resp))
@@ -554,12 +554,12 @@ func TestWebhookCoverageFromScan_NoCollectedConfigurationsIsUnavailable(t *testi
 	scan := webhookScanSession(true)
 	scan.WebhookConfigurations = nil
 
-	raw, err := webhookCoverageFromScan(t.Context(), scan, webhookCoverageScanRequest(), 100)
+	raw, err := webhookCoverageFromScan(t.Context(), scan, nil, webhookCoverageScanRequest(), 100)
 
 	assert.Nil(t, raw)
 	assert.ErrorIs(t, err, errWebhookAnalysisUnavailable)
 
-	raw, err = webhookCoverageFromScan(t.Context(), nil, webhookCoverageScanRequest(), 100)
+	raw, err = webhookCoverageFromScan(t.Context(), nil, nil, webhookCoverageScanRequest(), 100)
 	assert.Nil(t, raw)
 	assert.ErrorIs(t, err, errWebhookAnalysisUnavailable)
 }
@@ -568,7 +568,7 @@ func TestWebhookCoverageFromScan_CanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	raw, err := webhookCoverageFromScan(ctx, webhookScanSession(true), webhookCoverageScanRequest(), 100)
+	raw, err := webhookCoverageFromScan(ctx, webhookScanSession(true), nil, webhookCoverageScanRequest(), 100)
 
 	assert.Nil(t, raw)
 	assert.ErrorIs(t, err, context.Canceled)

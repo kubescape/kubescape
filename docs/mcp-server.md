@@ -910,7 +910,9 @@ to an operator-managed JSON file. This applies to live and local posture
 scans and `list_controls_config`. A missing configured file stops the request.
 See [Who controls signature policy?](cli-reference.md#who-controls-signature-policy).
 
-A source that sets no input at all, for example a `ControlInput` resource with empty `spec.controls`, is listed with the bundled defaults, because a scan that reads this source falls back to them. An input the source sets is listed as it is, also when it is set to an empty list.
+A source that sets no input at all, for example a `ControlInput` resource with empty `spec.controls`, is listed with the bundled defaults, because a scan that reads this source falls back to them. An input the source sets is listed as it is, also when it is set to an empty list. `set_by_source` tells the two apart: it is `false` for a parameter the source does not set, also when `values` shows a bundled default. For the signature settings of a configured `KUBESCAPE_COSIGN_POLICY_FILE` it tells whether that file sets them.
+
+The listing shows the inputs at the time of the call. The source can change, or fail to answer, between a scan and the listing, so the listing is not evidence of what a scan used. The [`control_inputs`](#control-inputs-of-a-scan) field of the scan result is.
 
 Scans of the live cluster, such as `scan_controls`, use the same source: the `ControlInput` resource named `default` when the cluster has one, otherwise the policy source. Scans of local files, manifests and charts always use the policy source, so the listed values can differ from theirs when the cluster has a `ControlInput` resource. A scan that falls back to the bundled defaults, because its source sets no input at all, reports `degraded: true`. When the resource exists but cannot be read, for example because of missing RBAC permissions, or does not answer in time, this tool returns an error, while a scan uses the policy source and reports `degraded: true`.
 
@@ -928,6 +930,7 @@ Scans of the live cluster, such as `scan_controls`, use the same source: the `Co
 | `description` | string | Description of the configurable parameter and its effect |
 | `values` | array of strings | Current resolved values for the parameter |
 | `controls` | array of strings | Control IDs that evaluate this configuration parameter |
+| `set_by_source` | boolean | Whether the source sets this parameter. With empty `values`, `true` means an empty list and `false` means that the parameter is absent |
 
 **Example Response** (`control_id: "C-0016"`):
 ```json
@@ -937,7 +940,8 @@ Scans of the live cluster, such as `scan_controls`, use the same source: the `Co
     "title": "Allowed image repositories",
     "description": "Repositories images may come from.",
     "values": ["docker.io", "quay.io"],
-    "controls": ["C-0016", "C-0048"]
+    "controls": ["C-0016", "C-0048"],
+    "set_by_source": true
   }
 ]
 ```
@@ -1121,6 +1125,37 @@ When `async` is `true` (or when a scan exceeds the short synchronous wait window
 The live scanning tools run on-demand scans against the cluster or local files.
 Live scan tools (`run_framework_security_scan`, `scan_controls`, `run_rbac_security_scan`, `run_network_security_scan`) support optional filtering parameters (`min_severity`, `max_severity`, `include_kinds`, `exclude_kinds`, `label_selector`, `exclude_namespaces`, `exclude_controls`), exception parameters (`honor_inline_exceptions`, `exceptions`), and an optional initial page size (`limit`). `scan_workload` supports severity filters (`min_severity`, `max_severity`), `exclude_controls`, exception parameters (`honor_inline_exceptions`, `exceptions`), and `limit` (resource kind, label selector, and namespace exclusion filters are not applicable to single-workload scans). Local scan tools (`scan_local_iac`, `scan_local_iac_controls`, `scan_manifest`) also support `honor_inline_exceptions` and `exceptions` (validated against `--workspace` when configured). Omitting `exclude_controls` or passing `null` leaves all controls eligible for the scan.
 Returned `failed_resources` are prioritized by severity rank descending (`Critical` > `High` > `Medium` > `Low`, with alphabetical resource ID as tie-breaker) before truncation. When more results remain, `truncated` is `true`, and `scan_id` and `next_offset` are returned. Subsequent pages should be fetched using `get_scan_results` with `scan_id` and `offset` set to `next_offset`.
+
+##### Control inputs of a scan
+
+Every scan of the live cluster returns a `control_inputs` object, which tells which control inputs that scan used. It is also on each page of `get_scan_results`. Scans of local files, manifests and charts leave it out.
+
+| Field | Description |
+| --- | --- |
+| `source` | `control_input` (the `ControlInput` resource named `default`), `policy_source` or `bundled_defaults` |
+| `fallbacks` | The sources the scan could not use, in the order it tried them, each with `source`, `reason` and `message`. Left out when there was no fallback |
+| `cosign_policy_file` | The inputs that the selected controls declare and that come from the file in `KUBESCAPE_COSIGN_POLICY_FILE`, not from `source`. An input that this file does not set is listed here and has no value. Left out when there is no such input |
+| `values` | The values from that source, or from the `KUBESCAPE_COSIGN_POLICY_FILE` for the inputs in `cosign_policy_file`, limited to the inputs that the selected controls declare. A control that did not run, for example after a timeout, or that found no resource to check, is included, so a value here does not mean that a rule read it. An input that is not set is left out; one set to an empty list is kept. An input whose value a control fixes itself is left out for that control |
+
+| `reason` | Meaning |
+| --- | --- |
+| `timeout` | The `ControlInput` resource could not be read in time |
+| `forbidden` | There is no permission to read the `ControlInput` resource |
+| `unreadable` | Reading the `ControlInput` resource failed in another way. The server log has the error |
+| `empty` | The `ControlInput` resource sets no input |
+| `unavailable` | The policy source sets no input, or its inputs could not be read. The server log has the error |
+
+A scan with a fallback also reports `degraded: true`, except `analyze_admission_webhook_coverage`, which has no such field.
+
+```json
+"control_inputs": {
+  "source": "policy_source",
+  "fallbacks": [
+    {"source": "control_input", "reason": "timeout", "message": "the ControlInput resource could not be read in time"}
+  ],
+  "values": {"insecureCapabilities": ["NET_RAW"]}
+}
+```
 
 ##### Vulnerability summary
 
