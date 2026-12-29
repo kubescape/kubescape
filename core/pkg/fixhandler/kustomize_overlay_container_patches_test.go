@@ -1037,6 +1037,7 @@ func TestApplyKustomizeOverlay_KnownOriginWithEarlierFixAndTransformer(t *testin
 // operation that needs the field to be there stops the build.
 func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T) {
 	const patchedContainer = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/containers/0/imagePullPolicy, value: Always}\n"
+	const templateMetadataPatch = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/metadata, value: {annotations: {a: b}}}\n"
 	const laterPatch = "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: %s, value: %s}\n"
 	const laterTransformer = "transformers:\n  - |-\n    apiVersion: builtin\n    kind: PatchJson6902Transformer\n    metadata: {name: later}\n    target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    jsonOp: '[{\"op\": \"add\", \"path\": \"/spec/replicas\", \"value\": 3}]'\n"
 	for _, tt := range []struct {
@@ -1052,6 +1053,7 @@ func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T)
 		{name: "labels with includeTemplates", overlayFields: "labels:\n  - {pairs: {owner: team}, includeTemplates: true}\n", path: "spec.template.metadata.labels.custom", refused: true},
 		{name: "labels without selectors", overlayFields: "labels:\n  - pairs: {owner: team}\n", path: "spec.selector.matchLabels.custom"},
 		{name: "labels without templates", overlayFields: "labels:\n  - pairs: {owner: team}\n", path: "spec.template.metadata.labels.owner"},
+		{name: "labels next to template metadata of a patch", overlayFields: templateMetadataPatch + "labels:\n  - pairs: {owner: team}\n", path: "spec.template.metadata.annotations.custom"},
 		{name: "labels in a custom field", overlayFields: "labels:\n  - pairs: {owner: team}\n    fields: [{path: spec/custom, create: true}]\n", path: "spec.custom.other", refused: true},
 		{name: "label of the overlay", overlayFields: "commonLabels: {owner: team}\n", path: "metadata.labels.owner", refused: true},
 		{name: "annotation of the overlay", overlayFields: "commonAnnotations: {owner: team}\n", path: "metadata.annotations.owner", refused: true},
