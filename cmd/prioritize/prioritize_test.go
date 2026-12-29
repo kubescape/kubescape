@@ -7,8 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/cmd/lsp"
@@ -158,14 +158,17 @@ func TestInvalidRankingLeavesOutputFileUntouched(t *testing.T) {
 }
 
 func TestExistingReportIsPreservedWhenReplacementWriteFails(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("directory write permissions do not block temporary file creation on Windows")
-	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "report.json")
 	require.NoError(t, os.WriteFile(path, []byte("previous report"), 0o600))
 	require.NoError(t, os.Chmod(dir, 0o500))
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	probe := filepath.Join(dir, ".probe")
+	if err := os.WriteFile(probe, []byte("probe"), 0o600); err == nil {
+		_ = os.Remove(probe)
+		t.Skip("directory write permissions do not block temporary file creation")
+	}
 
 	_, _, _, err := runCommand(t, sampleAnswer, nil, "-o", path)
 	require.ErrorContains(t, err, "write ranking report")
@@ -176,6 +179,73 @@ func TestExistingReportIsPreservedWhenReplacementWriteFails(t *testing.T) {
 	entries, readErr := os.ReadDir(dir)
 	require.NoError(t, readErr)
 	require.Len(t, entries, 1, "a failed replacement must not leave temporary files behind")
+}
+
+func TestDirectorySymlinkOutputIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	targetDir := filepath.Join(dir, "target-dir")
+	require.NoError(t, os.MkdirAll(targetDir, 0o700))
+	link := filepath.Join(dir, "report.json")
+	if err := os.Symlink(targetDir, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	_, _, _, err := runCommand(t, sampleAnswer, nil, "-o", link)
+	var pathErr *os.PathError
+	require.ErrorAs(t, err, &pathErr)
+	require.Equal(t, link, pathErr.Path)
+	require.ErrorIs(t, err, syscall.EISDIR)
+
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	require.NotZero(t, info.Mode()&os.ModeSymlink, "the directory symlink must remain unchanged")
+}
+
+func TestOutputParentValidationPreservesSymlinkDotDotResolution(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		missing bool
+		wantErr bool
+	}{
+		{name: "existing resolved parent"},
+		{name: "missing resolved parent", missing: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			other := filepath.Join(base, "other")
+			child := filepath.Join(other, "child")
+			require.NoError(t, os.MkdirAll(child, 0o700))
+			require.NoError(t, os.MkdirAll(filepath.Join(base, "missing"), 0o700))
+			if !tc.missing {
+				require.NoError(t, os.MkdirAll(filepath.Join(other, "valid"), 0o700))
+			}
+			link := filepath.Join(base, "link")
+			if err := os.Symlink(child, link); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+
+			component := "valid"
+			if tc.missing {
+				component = "missing"
+			}
+			path := base + string(os.PathSeparator) + "link" +
+				string(os.PathSeparator) + ".." +
+				string(os.PathSeparator) + component +
+				string(os.PathSeparator) + "report.json"
+			_, _, _, err := runCommand(t, sampleAnswer, nil, "-o", path)
+			if !tc.wantErr {
+				require.NoError(t, err)
+				_, statErr := os.Stat(filepath.Join(other, "valid", "report.json"))
+				require.NoError(t, statErr)
+				return
+			}
+			var pathErr *os.PathError
+			require.ErrorAs(t, err, &pathErr)
+			require.Equal(t, path, pathErr.Path)
+			_, statErr := os.Stat(filepath.Join(other, "missing"))
+			require.ErrorIs(t, statErr, os.ErrNotExist)
+		})
+	}
 }
 
 func TestOutputSymlinkIsReplacedWithoutWritingTarget(t *testing.T) {

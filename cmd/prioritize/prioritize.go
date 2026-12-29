@@ -145,14 +145,40 @@ func validateOutputDestination(path string) error {
 	info, err := os.Lstat(path)
 	switch {
 	case err == nil:
-		if info.IsDir() {
+		switch {
+		case info.IsDir():
 			return &os.PathError{Op: "open", Path: path, Err: syscall.EISDIR}
+		case info.Mode()&os.ModeSymlink != 0:
+			targetInfo, statErr := os.Stat(path)
+			switch {
+			case statErr == nil:
+				if targetInfo.IsDir() {
+					return &os.PathError{Op: "open", Path: path, Err: syscall.EISDIR}
+				}
+				if !targetInfo.Mode().IsRegular() {
+					return fmt.Errorf("refusing to write to non-regular file %q", path)
+				}
+			case !errors.Is(statErr, os.ErrNotExist):
+				var pathErr *os.PathError
+				if errors.As(statErr, &pathErr) {
+					return &os.PathError{Op: "open", Path: path, Err: pathErr.Err}
+				}
+				return &os.PathError{Op: "open", Path: path, Err: statErr}
+			}
+		case !info.Mode().IsRegular():
+			return fmt.Errorf("refusing to write to non-regular file %q", path)
 		}
 	case !errors.Is(err, os.ErrNotExist):
 		return err
 	}
 
-	parentInfo, parentErr := os.Stat(filepath.Dir(path))
+	// filepath.Split preserves symlink/.. components, matching the atomic
+	// writer's parent resolution. filepath.Dir would clean them first.
+	parent, _ := filepath.Split(path)
+	if parent == "" {
+		parent = "."
+	}
+	parentInfo, parentErr := os.Stat(parent)
 	if parentErr != nil {
 		var pathErr *os.PathError
 		if errors.As(parentErr, &pathErr) {
