@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"runtime"
 	"slices"
 	"sort"
@@ -2058,8 +2059,29 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	// Failed entries are pre-seeded with rule metadata so the loop below can
 	// find them and attach paths/status without losing Name/ControlConfigurations.
 	failedIDs := make(map[string]struct{})
-	for _, ruleResponse := range ruleResponses {
-		for _, failedResource := range opap.attributedFailedResources(ruleResponse, enumeratedIDs) {
+	var candidates map[string][]workloadinterface.IMetadata
+	if len(ruleResponses) > 0 && len(opap.ResourceSource) > 0 && opap.SingleResourceScan == nil {
+		candidates = generatedManifestCandidates(inputResources, opap.ResourceSource)
+	}
+	failures := make([][]workloadinterface.IMetadata, len(ruleResponses))
+	for i, ruleResponse := range ruleResponses {
+		attributed := opap.attributedFailedResources(ruleResponse, enumeratedIDs)
+		failures[i] = attributed[:0]
+		for _, failedResource := range attributed {
+			if group := candidates[failedResource.GetID()]; len(group) > 1 {
+				matches := matchingGeneratedManifests(failedResource, group)
+				if len(matches) != 1 {
+					// A partial result can lose the source path. Never infer a pass
+					// for any candidate whose verdict is still unknown.
+					if len(matches) == 0 {
+						matches = group
+					}
+					opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, matches, errors.New("ambiguous generated manifest in policy result"))
+					continue
+				}
+				failedResource = matches[0]
+			}
+			failures[i] = append(failures[i], failedResource)
 			id := failedResource.GetID()
 			failedIDs[id] = struct{}{}
 			if _, exists := resources[id]; exists {
@@ -2097,8 +2119,8 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	}
 
 	// ruleResponse to ruleResult
-	for _, ruleResponse := range ruleResponses {
-		for _, failedResource := range opap.attributedFailedResources(ruleResponse, enumeratedIDs) {
+	for i, ruleResponse := range ruleResponses {
+		for _, failedResource := range failures[i] {
 			var ruleResult *resourcesresults.ResourceAssociatedRule
 			if r, found := resources[failedResource.GetID()]; found {
 				ruleResult = r
@@ -2422,6 +2444,53 @@ func enumeratedScope(rule *reporthandling.PolicyRule, resources []workloadinterf
 		ids[r.GetID()] = struct{}{}
 	}
 	return ids
+}
+
+// A bulk manifest scan keeps the last generated object's bare ID and
+// disambiguates earlier ones with source paths. Index both forms together.
+func generatedManifestCandidates(inputs []workloadinterface.IMetadata, sources map[string]reporthandling.Source) map[string][]workloadinterface.IMetadata {
+	var groups map[string][]workloadinterface.IMetadata
+	for _, input := range inputs {
+		if input.GetName() != "" {
+			continue
+		}
+		metadata, _ := input.GetObject()["metadata"].(map[string]any)
+		if prefix, _ := metadata["generateName"].(string); prefix == "" {
+			continue
+		}
+		id := input.GetID()
+		if local, ok := input.(*localworkload.LocalWorkload); ok {
+			id = local.BaseObject.GetID()
+			if _, hasBareID := sources[id]; !hasBareID {
+				continue
+			}
+		}
+		if groups == nil {
+			groups = make(map[string][]workloadinterface.IMetadata)
+		}
+		groups[id] = append(groups[id], input)
+	}
+	return groups
+}
+
+// Compare only fields the policy returned. An omitted spec cannot distinguish
+// two Jobs that have the same metadata.
+func matchingGeneratedManifests(result workloadinterface.IMetadata, group []workloadinterface.IMetadata) []workloadinterface.IMetadata {
+	var matches []workloadinterface.IMetadata
+	for _, candidate := range group {
+		obj := candidate.GetObject()
+		match := true
+		for key, value := range result.GetObject() {
+			if !reflect.DeepEqual(value, obj[key]) {
+				match = false
+				break
+			}
+		}
+		if match {
+			matches = append(matches, candidate)
+		}
+	}
+	return matches
 }
 
 // policyResources restores the selected workload's manifest identity when

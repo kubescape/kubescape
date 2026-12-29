@@ -544,36 +544,44 @@ deny contains alert if {
     alert := {"alertMessage": job.metadata.generateName, "alertObject": {"k8sApiObjects": [job]}}
 }`,
 	}
-	framework := reporthandling.Framework{
-		PortalBase: armotypes.PortalBase{Name: "generated-jobs"},
-		Controls:   []reporthandling.Control{{ControlID: "C-0001", BaseScore: 7, Rules: []reporthandling.PolicyRule{rule}}},
-	}
-	dir := t.TempDir()
-	path := filepath.Join(dir, "framework.json")
-	require.NoError(t, getter.SaveInFile(framework, path))
-	source := policySource{LoadPolicy: getter.NewLoadPolicy([]string{path}), inputs: map[string][]string{"insecureCapabilities": {"SYS_ADMIN"}}}
-	ks := &KubescapeMcpserver{policyGetter: source, workspaceDir: dir}
-	scan := func(manifest string) []string {
+	newScan := func(metadataOnly bool) func(string) []string {
 		t.Helper()
-		result, err := ks.CallTool(context.Background(), "scan_manifest", map[string]any{"manifest": manifest, "framework": framework.Name})
-		require.NoError(t, err)
-		text := toolResultText(t, result)
-		t.Log(text)
-		require.False(t, result.IsError)
-		var response struct {
-			Degraded bool `json:"degraded"`
-			Failed   []struct {
-				ID string `json:"resourceID"`
-			} `json:"failed_resources"`
+		policy := rule
+		if metadataOnly {
+			policy.Rule = strings.Replace(rule.Rule, "[job]", `[{"apiVersion": job.apiVersion, "kind": job.kind, "metadata": job.metadata}]`, 1)
 		}
-		require.NoError(t, json.Unmarshal([]byte(text), &response))
-		require.False(t, response.Degraded)
-		var ids []string
-		for _, failure := range response.Failed {
-			ids = append(ids, failure.ID)
+		framework := reporthandling.Framework{
+			PortalBase: armotypes.PortalBase{Name: "generated-jobs"},
+			Controls:   []reporthandling.Control{{ControlID: "C-0001", BaseScore: 7, Rules: []reporthandling.PolicyRule{policy}}},
 		}
-		return ids
+		dir := t.TempDir()
+		path := filepath.Join(dir, "framework.json")
+		require.NoError(t, getter.SaveInFile(framework, path))
+		source := policySource{LoadPolicy: getter.NewLoadPolicy([]string{path}), inputs: map[string][]string{"insecureCapabilities": {"SYS_ADMIN"}}}
+		ks := &KubescapeMcpserver{policyGetter: source, workspaceDir: dir}
+		return func(manifest string) []string {
+			t.Helper()
+			result, err := ks.CallTool(context.Background(), "scan_manifest", map[string]any{"manifest": manifest, "framework": framework.Name})
+			require.NoError(t, err)
+			text := toolResultText(t, result)
+			t.Log(text)
+			require.False(t, result.IsError)
+			var response struct {
+				Degraded bool `json:"degraded"`
+				Failed   []struct {
+					ID string `json:"resourceID"`
+				} `json:"failed_resources"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(text), &response))
+			require.False(t, response.Degraded)
+			var ids []string
+			for _, failure := range response.Failed {
+				ids = append(ids, failure.ID)
+			}
+			return ids
+		}
 	}
+	scan := newScan(false)
 	const original = "batch/v1/dev/Job/"
 	seed := strings.Replace(job, "migrate-", "seed-", 1)
 	assert.Equal(t, []string{original}, scan(seed))
@@ -582,7 +590,16 @@ deny contains alert if {
 	assert.Contains(t, both, original)
 	// A passing second Job must not hide the first, even with the same prefix.
 	first := scan(job + "---\n" + strings.Replace(job, "privileged: true", "privileged: false", 1))
-	require.Len(t, first, 1)
-	assert.NotEqual(t, original, first[0])
-	assert.Contains(t, both, first[0])
+	if assert.Len(t, first, 1) {
+		assert.NotEqual(t, original, first[0])
+		assert.Contains(t, both, first[0])
+	}
+
+	partial := newScan(true)
+	passingSeed := strings.Replace(seed, "privileged: true", "privileged: false", 1)
+	assert.Equal(t, first, partial(job+"---\n"+passingSeed))
+	assert.ElementsMatch(t, both, partial(job+"---\n"+seed))
+	// Identical metadata cannot identify either Job. Do not guess a failure
+	// or award a pass to the privileged Job.
+	assert.Empty(t, partial(job+"---\n"+strings.Replace(job, "privileged: true", "privileged: false", 1)))
 }
