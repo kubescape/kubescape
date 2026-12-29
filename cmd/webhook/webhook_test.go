@@ -76,15 +76,28 @@ func TestCoverageCmd_ArgsAndFlagValidation(t *testing.T) {
 		require.ErrorContains(t, err, "unsupported format")
 	})
 
-	t.Run("rejects invalid verdict", func(t *testing.T) {
-		dir := t.TempDir()
-		p := filepath.Join(dir, "pod.yaml")
-		require.NoError(t, os.WriteFile(p, []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n"), 0o600))
+	t.Run("rejects invalid verdict before reading local inputs", func(t *testing.T) {
+		cmd := GetWebhookCmd()
+		cmd.SetArgs([]string{"coverage", "--verdict", "bogus", "does-not-exist.yaml"})
+		err := cmd.Execute()
+		require.ErrorContains(t, err, `invalid --verdict "bogus"`)
+		assert.NotContains(t, err.Error(), "does-not-exist.yaml")
+	})
+
+	t.Run("rejects invalid verdict before contacting the cluster", func(t *testing.T) {
+		orig := clusterAnalyzeFn
+		t.Cleanup(func() { clusterAnalyzeFn = orig })
+		called := false
+		clusterAnalyzeFn = func(context.Context, string) (*analysisReport, error) {
+			called = true
+			return nil, errors.New("cluster unreachable")
+		}
 
 		cmd := GetWebhookCmd()
-		cmd.SetArgs([]string{"coverage", "--verdict", "bogus", p})
+		cmd.SetArgs([]string{"coverage", "--cluster", "--verdict", "bogus"})
 		err := cmd.Execute()
-		require.ErrorContains(t, err, "invalid --verdict")
+		require.ErrorContains(t, err, `invalid --verdict "bogus"`)
+		assert.False(t, called, "invalid --verdict must fail before contacting the cluster")
 	})
 
 	t.Run("rejects whitespace --output", func(t *testing.T) {
