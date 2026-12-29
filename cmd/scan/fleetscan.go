@@ -324,8 +324,6 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 	if err != nil {
 		return fmt.Errorf("--fleet-report %q: %w", fleetReport, err)
 	}
-	targetKey := outputCollisionKey(target)
-
 	for kubeContext, path := range outputPaths {
 		for _, destination := range printerDestinations(path, formats, scanImages) {
 			destinationEntry, err := resolvePathReplacingFinal(destination)
@@ -336,21 +334,50 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 			if err != nil {
 				return fmt.Errorf("--output for %q: %w", kubeContext, err)
 			}
-			if outputCollisionKey(destinationEntry) == targetKey || outputCollisionKey(resolved) == targetKey || anyPathKeyMatches(symlinkEntries, targetKey) {
-				return fmt.Errorf("--fleet-report %q resolves to the per-context report for %q; the fleet report would overwrite it", fleetReport, kubeContext)
+			candidates := append([]string{destinationEntry, resolved}, symlinkEntries...)
+			for _, candidate := range candidates {
+				collides, err := pathsNameSameEntry(candidate, target)
+				if err != nil {
+					return fmt.Errorf("--output for %q: %w", kubeContext, err)
+				}
+				if collides {
+					return fmt.Errorf("--fleet-report %q resolves to the per-context report for %q; the fleet report would overwrite it", fleetReport, kubeContext)
+				}
 			}
 		}
 	}
 	return nil
 }
 
-func anyPathKeyMatches(paths []string, targetKey string) bool {
-	for _, path := range paths {
-		if outputCollisionKey(path) == targetKey {
-			return true
-		}
+// pathsNameSameEntry reports whether a and b select the same directory entry.
+// Besides comparing folded path spellings, it compares the parent directory
+// identities so aliases the resolver cannot canonicalize - bind mounts,
+// extended-length Windows paths, or 8.3 short names - still collide when the
+// basename is the same. It deliberately does not compare final-file identity:
+// distinct hard-link or symlink entries at the destination name are replaceable
+// independently by atomic publication.
+func pathsNameSameEntry(a, b string) (bool, error) {
+	if outputCollisionKey(a) == outputCollisionKey(b) {
+		return true, nil
 	}
-	return false
+	if outputCollisionKey(filepath.Base(a)) != outputCollisionKey(filepath.Base(b)) {
+		return false, nil
+	}
+	aParent, err := os.Stat(filepath.Dir(a))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("inspect parent directory of %q: %w", a, err)
+	}
+	bParent, err := os.Stat(filepath.Dir(b))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("inspect parent directory of %q: %w", b, err)
+	}
+	return os.SameFile(aParent, bParent), nil
 }
 
 var (
@@ -434,8 +461,14 @@ func resolvePathWalk(path string, followFinal bool, symlinkEntries *[]string) (s
 			// On Windows, Win32 normalizes "a\.." lexically before opening so the
 			// writer (os.OpenRoot) succeeds even when "a" is a regular file.
 			if runtime.GOOS != "windows" {
-				if info, err := lstatPath(resolved); err == nil && info.Mode().IsRegular() {
-					return "", fmt.Errorf("%q is not a directory", resolved)
+				info, err := lstatPath(resolved)
+				switch {
+				case err == nil:
+					if info.Mode().IsRegular() {
+						return "", fmt.Errorf("%q is not a directory", resolved)
+					}
+				case !errors.Is(err, os.ErrNotExist):
+					return "", fmt.Errorf("inspect %q while resolving %q: %w", resolved, path, err)
 				}
 			}
 			resolved = filepath.Dir(resolved)
@@ -448,7 +481,14 @@ func resolvePathWalk(path string, followFinal bool, symlinkEntries *[]string) (s
 			continue
 		}
 		info, err := lstatPath(next)
-		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				resolved = next
+				continue
+			}
+			return "", fmt.Errorf("inspect %q while resolving %q: %w", next, path, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
 			resolved = next
 			continue
 		}

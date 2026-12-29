@@ -1832,6 +1832,45 @@ func TestResolvePath_RejectsCycles(t *testing.T) {
 	require.ErrorContains(t, err, "symbolic links")
 }
 
+func TestResolvePath_PropagatesLookupErrors(t *testing.T) {
+	orig := lstatPath
+	t.Cleanup(func() { lstatPath = orig })
+	dir, err := resolvePath(t.TempDir())
+	require.NoError(t, err)
+	blocked := filepath.Join(dir, "blocked")
+	lstatPath = func(path string) (os.FileInfo, error) {
+		if path == blocked {
+			return nil, os.ErrPermission
+		}
+		return orig(path)
+	}
+
+	_, err = resolvePath(filepath.Join(blocked, "fleet.json"))
+	require.ErrorIs(t, err, os.ErrPermission)
+
+	for _, tc := range []struct {
+		name        string
+		fleetReport string
+		output      string
+	}{
+		{
+			name:        "fleet report path",
+			fleetReport: filepath.Join(blocked, "fleet.json"),
+			output:      filepath.Join(dir, "report.prod.json"),
+		},
+		{
+			name:        "per-context output path",
+			fleetReport: filepath.Join(dir, "fleet.json"),
+			output:      filepath.Join(blocked, "report.prod.json"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateFleetReportPath(tc.fleetReport, map[string]string{"prod": tc.output}, []string{"json"}, false)
+			require.ErrorIs(t, err, os.ErrPermission)
+		})
+	}
+}
+
 func TestResolvePath_RelativePathResolvesAgainstTheWorkingDirectory(t *testing.T) {
 	abs, err := resolvePath("fleet.json")
 	require.NoError(t, err)

@@ -504,6 +504,47 @@ func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *te
 	})
 }
 
+func TestValidateFleetReportPath_RejectsWindowsExtendedPathParentAlias(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("extended-length paths exist only on Windows")
+	}
+	dir := t.TempDir()
+	extended := `\\?\` + filepath.Join(dir, windowsFleetReportName)
+
+	err := validateFleetReportPath(
+		extended,
+		map[string]string{"prod": filepath.Join(dir, windowsFleetReportName)},
+		[]string{"json"},
+		false,
+	)
+
+	require.ErrorContains(t, err, `per-context report for "prod"`)
+}
+
+func TestValidateFleetReportPath_RejectsWindowsShortNameParentAlias(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("8.3 short paths exist only on Windows")
+	}
+	dir := t.TempDir()
+	out, err := exec.Command("cmd", "/c", `for %I in ("`+dir+`") do @echo %~sI`).Output()
+	if err != nil {
+		t.Skipf("cannot query 8.3 short path: %v", err)
+	}
+	short := strings.TrimSpace(string(out))
+	if short == "" || strings.EqualFold(filepath.Clean(short), filepath.Clean(dir)) {
+		t.Skip("8.3 short names are unavailable on this volume")
+	}
+
+	err = validateFleetReportPath(
+		filepath.Join(short, windowsFleetReportName),
+		map[string]string{"prod": filepath.Join(dir, windowsFleetReportName)},
+		[]string{"json"},
+		false,
+	)
+
+	require.ErrorContains(t, err, `per-context report for "prod"`)
+}
+
 func TestResolvePath_DotDotAfterRegularFile(t *testing.T) {
 	dir := t.TempDir()
 	notADir := filepath.Join(dir, "notadir")
