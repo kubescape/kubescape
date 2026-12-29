@@ -359,3 +359,12 @@ func TestGenerateTableNextSteps_PreservesBuiltInControlGuidance(t *testing.T) {
 	assert.Equal(t, "$ kubescape scan control C-0016 deployment.yaml -v", NewRepoPrinter(input).generateTableNextSteps(&ctrl, input))
 	assert.Equal(t, scanControlPrefix+" C-0016 -v", NewClusterPrinter().generateTableNextSteps(&ctrl))
 }
+
+// Without any evaluated control, a green "All controls passed" would hide that
+// nothing was checked, e.g. when --include-controls names no applicable control.
+func TestRepoPrinter_NoControlsIsNotAPass(t *testing.T) {
+	var buf bytes.Buffer
+	NewRepoPrinter([]string{"pod.yaml"}).PrintCategoriesTables(&buf, &reportsummary.SummaryDetails{}, nil)
+	assert.Contains(t, buf.String(), "No controls were evaluated")
+	assert.NotContains(t, buf.String(), "All controls passed")
+}
