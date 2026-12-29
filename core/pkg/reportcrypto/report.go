@@ -1217,7 +1217,9 @@ func isIrreversibleResourceID(id string) bool {
 // hasUsableWorkloadID guards against degenerate IDs such as "////" produced by
 // malformed or non-Kubernetes JSON objects. A RegoResponseVectorObject (for
 // example an RBAC User or Group) may omit apiVersion while still identifying
-// itself via kind, name, and relatedObjects.
+// itself via kind, name, and relatedObjects. A resource with only
+// metadata.generateName has no name yet, but the plain report still gives it an
+// ID built from its sourcePath, so it counts as usable as well.
 func hasUsableWorkloadID(workload workloadinterface.IMetadata) bool {
 	if workload == nil {
 		return false
@@ -1226,9 +1228,17 @@ func hasUsableWorkloadID(workload workloadinterface.IMetadata) bool {
 		return strings.TrimSpace(workload.GetKind()) != "" &&
 			strings.TrimSpace(workload.GetName()) != ""
 	}
-	return strings.TrimSpace(workload.GetApiVersion()) != "" &&
-		strings.TrimSpace(workload.GetKind()) != "" &&
-		strings.TrimSpace(workload.GetName()) != ""
+	if strings.TrimSpace(workload.GetApiVersion()) == "" || strings.TrimSpace(workload.GetKind()) == "" {
+		return false
+	}
+	if strings.TrimSpace(workload.GetName()) != "" {
+		return true
+	}
+	if metadata, ok := workload.GetObject()["metadata"].(map[string]any); ok {
+		generateName, _ := metadata["generateName"].(string)
+		return strings.TrimSpace(generateName) != ""
+	}
+	return false
 }
 
 // isRBACSubject reports whether workload represents an RBAC User or Group subject

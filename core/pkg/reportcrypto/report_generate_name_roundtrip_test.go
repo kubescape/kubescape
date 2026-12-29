@@ -3,6 +3,7 @@ package reportcrypto_test
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -75,4 +76,31 @@ func TestEncryptedReportRoundTripRestoresGenerateName(t *testing.T) {
 		restored = append(restored, resource.Object.Metadata)
 	}
 	assert.ElementsMatch(t, jobs, restored)
+}
+
+// A resource with only metadata.generateName gets its resource ID back: the
+// decrypted report gives it the same ID the plain report gives it, built from
+// the restored sourcePath with the empty name segment.
+func TestEncryptedReportRoundTripRestoresGenerateNameOnlyResourceID(t *testing.T) {
+	job := localworkload.NewLocalWorkload(map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"sourcePath": "/repo/manifests.yaml:0",
+		"metadata":   map[string]any{"generateName": "confidential-migrate-", "namespace": "dev"},
+	})
+	wantID := job.GetID()
+	require.True(t, strings.HasPrefix(wantID, "path="), wantID)
+	require.True(t, strings.HasSuffix(wantID, "/"), "a generateName-only ID ends with the empty name segment: %s", wantID)
+
+	encrypted := encryptedReport(t, job)
+	assert.NotContains(t, string(encrypted), "confidential-")
+
+	decrypted, err := reportcrypto.DecryptReport(encrypted, []byte(exceptionTestMasterKey))
+	require.NoError(t, err)
+	var report reporthandlingv2.PostureReport
+	require.NoError(t, json.Unmarshal(decrypted, &report))
+	require.Len(t, report.Results, 1)
+	assert.Equal(t, wantID, report.Results[0].ResourceID)
+	require.Len(t, report.Resources, 1)
+	assert.Equal(t, wantID, report.Resources[0].ResourceID)
 }
