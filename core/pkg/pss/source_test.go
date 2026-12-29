@@ -1,6 +1,7 @@
 package pss
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,11 @@ spec:
 func TestParseLocalWorkloadSources_Positions(t *testing.T) {
 	jsonPod := func(name string) string {
 		return `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"` + name + `"},"spec":{"containers":[{"name":"app","image":"nginx"}]}}`
+	}
+	// sortedPod is the compact JSON the decoder turns sourcePod into: keys
+	// sorted, containers' image before name.
+	sortedPod := func(name string) string {
+		return `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"` + name + `"},"spec":{"containers":[{"image":"nginx","name":"app"}]}}`
 	}
 
 	for _, tc := range []struct {
@@ -94,6 +100,20 @@ func TestParseLocalWorkloadSources_Positions(t *testing.T) {
 				"- " + strings.ReplaceAll(strings.TrimSuffix(sourcePod("c"), "\n"), "\n", "\n  ") + "\n",
 			want: [][2]int{{1, 1}, {11, 1}, {11, 1}},
 		},
+		{
+			// A comment holding the document's own JSON is not the record;
+			// the workload is placed where its YAML starts.
+			name:    "comment holding the document's JSON",
+			file:    "commented.yaml",
+			content: "# " + sortedPod("a") + "\n" + sourcePod("a"),
+			want:    [][2]int{{2, 1}},
+		},
+		{
+			name:    "trailing comment holding the document's JSON",
+			file:    "trailing-comment.yaml",
+			content: sourcePod("a") + "# " + sortedPod("a") + "\n",
+			want:    [][2]int{{1, 1}},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), tc.file)
@@ -111,6 +131,44 @@ func TestParseLocalWorkloadSources_Positions(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestCommentOffset(t *testing.T) {
+	for _, tc := range []struct {
+		line string
+		want int
+	}{
+		{"# comment", 0},
+		{"  # comment", 2},
+		{"key: value # comment", 11},
+		{"key: 'a#b' # comment", 11},
+		{`key: "a#b"`, -1},
+		{"a#b", -1},
+		{"", -1},
+	} {
+		assert.Equal(t, tc.want, commentOffset([]byte(tc.line)), tc.line)
+	}
+}
+
+func TestRecordOffset_SkipsMatchesInsideComments(t *testing.T) {
+	record := []byte(`{"apiVersion":"v1","kind":"Pod"}`)
+	doc := []byte("# " + string(record) + "\napiVersion: v1\nkind: Pod\n")
+
+	inComment := bytes.Index(doc, record)
+	require.GreaterOrEqual(t, inComment, 0)
+
+	offset, _ := recordOffset(doc, record, 0)
+	assert.Equal(t, contentOffset(doc), offset, "the comment match is rejected for the YAML placement")
+	assert.NotEqual(t, inComment, offset)
+}
+
+func TestRecordOffset_FindsRecordsOutsideComments(t *testing.T) {
+	record := []byte(`{"apiVersion":"v1","kind":"Pod"}`)
+	doc := []byte("# note\n" + string(record) + "\n")
+
+	offset, next := recordOffset(doc, record, 0)
+	assert.Equal(t, bytes.Index(doc, record), offset)
+	assert.Equal(t, offset+len(record), next)
 }
 
 func TestParseLocalWorkloadSources_Directory(t *testing.T) {

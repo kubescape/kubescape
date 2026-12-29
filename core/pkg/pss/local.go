@@ -579,13 +579,58 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 // raw, and the offset to search for the next record from. A JSON record is
 // decoded verbatim, so it is found where it starts. A YAML document is
 // converted to JSON first and decodes to a single record, which is placed at
-// the document's first line of content.
+// the document's first line of content. A match inside a YAML comment is not
+// the record: a comment can hold a copy of the document's own JSON, and the
+// position must not point into the comment.
 func recordOffset(doc, raw []byte, searchFrom int) (offset, next int) {
-	if i := bytes.Index(doc[searchFrom:], raw); i >= 0 {
+	for i := bytes.Index(doc[searchFrom:], raw); i >= 0; i = bytes.Index(doc[searchFrom+i+len(raw):], raw) {
 		offset = searchFrom + i
-		return offset, offset + len(raw)
+		if !insideComment(doc, offset) {
+			return offset, offset + len(raw)
+		}
 	}
 	return contentOffset(doc), searchFrom
+}
+
+// insideComment reports whether offset in doc falls inside a YAML comment.
+func insideComment(doc []byte, offset int) bool {
+	lineStart := bytes.LastIndexByte(doc[:offset], '\n') + 1
+	lineEnd := len(doc)
+	if i := bytes.IndexByte(doc[offset:], '\n'); i >= 0 {
+		lineEnd = offset + i
+	}
+	line := doc[lineStart:lineEnd]
+	comment := commentOffset(line)
+	return comment >= 0 && offset-lineStart >= comment
+}
+
+// commentOffset returns the offset within line where its comment starts, or -1
+// when the line holds none. A '#' begins a comment where YAML does: at the
+// start of the line or after whitespace, and not inside a quoted scalar.
+func commentOffset(line []byte) int {
+	inSingle, inDouble := false, false
+	for i := 0; i < len(line); i++ {
+		switch c := line[i]; {
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			}
+		case inDouble:
+			switch c {
+			case '\\':
+				i++
+			case '"':
+				inDouble = false
+			}
+		case c == '\'':
+			inSingle = true
+		case c == '"':
+			inDouble = true
+		case c == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t'):
+			return i
+		}
+	}
+	return -1
 }
 
 // contentOffset returns the offset of the first character of doc that is not
