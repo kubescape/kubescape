@@ -417,9 +417,57 @@ func parseIgnoreRule(line string) (ignoreRule, bool, error) {
 
 // escapeLiteralBraces escapes braces that do not form a comma-separated
 // alternation, so patterns such as "{dev}" and "{}" match those names literally
-// while patterns such as "*.{yaml,json}" keep working as alternations.
+// while patterns such as "*.{yaml,json}" keep working as alternations. A group
+// wrapping a nested alternation, such as "{{yaml,json}}", remains a group.
 func escapeLiteralBraces(pattern string) string {
+	type braceFrame struct {
+		open           int
+		hasComma       bool
+		hasActiveChild bool
+	}
+	matchedOpen := make([]bool, len(pattern))
+	matchedClose := make([]bool, len(pattern))
+	activeOpen := make([]bool, len(pattern))
+	activeClose := make([]bool, len(pattern))
+
+	var stack []braceFrame
+	for i := 0; i < len(pattern); {
+		switch pattern[i] {
+		case '\\':
+			i += 2
+		case '[':
+			i = globClassEnd(pattern, i)
+		case '{':
+			stack = append(stack, braceFrame{open: i})
+			i++
+		case ',':
+			if len(stack) > 0 {
+				stack[len(stack)-1].hasComma = true
+			}
+			i++
+		case '}':
+			if len(stack) == 0 {
+				i++
+				continue
+			}
+			frame := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			active := frame.hasComma || frame.hasActiveChild
+			matchedOpen[frame.open] = true
+			matchedClose[i] = true
+			activeOpen[frame.open] = active
+			activeClose[i] = active
+			if active && len(stack) > 0 {
+				stack[len(stack)-1].hasActiveChild = true
+			}
+			i++
+		default:
+			i++
+		}
+	}
+
 	var escaped strings.Builder
+	escaped.Grow(len(pattern))
 	for i := 0; i < len(pattern); {
 		switch pattern[i] {
 		case '\\':
@@ -434,25 +482,18 @@ func escapeLiteralBraces(pattern string) string {
 			escaped.WriteString(pattern[i:end])
 			i = end
 		case '{':
-			end := matchingBraceEnd(pattern, i)
-			if end == -1 {
-				escaped.WriteString(`\{`)
-				i++
-				continue
-			}
-			body := pattern[i+1 : end]
-			if hasAlternationComma(body) {
+			if matchedOpen[i] && activeOpen[i] {
 				escaped.WriteByte('{')
-				escaped.WriteString(escapeLiteralBraces(body))
-				escaped.WriteByte('}')
 			} else {
 				escaped.WriteString(`\{`)
-				escaped.WriteString(escapeLiteralBraces(body))
+			}
+			i++
+		case '}':
+			if matchedClose[i] && activeClose[i] {
+				escaped.WriteByte('}')
+			} else {
 				escaped.WriteString(`\}`)
 			}
-			i = end + 1
-		case '}':
-			escaped.WriteString(`\}`)
 			i++
 		default:
 			escaped.WriteByte(pattern[i])
@@ -480,62 +521,6 @@ func globClassEnd(pattern string, start int) int {
 		i++
 	}
 	return len(pattern)
-}
-
-// matchingBraceEnd returns the index of the closing brace matching the group
-// opened at open, or -1 when the opening brace has no match.
-func matchingBraceEnd(pattern string, open int) int {
-	depth := 1
-	for i := open + 1; i < len(pattern); {
-		switch pattern[i] {
-		case '\\':
-			i += 2
-		case '[':
-			i = globClassEnd(pattern, i)
-		case '{':
-			depth++
-			i++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i
-			}
-			i++
-		default:
-			i++
-		}
-	}
-	return -1
-}
-
-// hasAlternationComma reports whether body contains a comma outside nested
-// braces, escapes, and character classes.
-func hasAlternationComma(body string) bool {
-	depth := 0
-	for i := 0; i < len(body); {
-		switch body[i] {
-		case '\\':
-			i += 2
-		case '[':
-			i = globClassEnd(body, i)
-		case '{':
-			depth++
-			i++
-		case '}':
-			if depth > 0 {
-				depth--
-			}
-			i++
-		case ',':
-			if depth == 0 {
-				return true
-			}
-			i++
-		default:
-			i++
-		}
-	}
-	return false
 }
 
 // descendantPrefix returns what a "dir/**" pattern sits below, so the directory itself can

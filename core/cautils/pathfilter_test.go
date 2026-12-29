@@ -256,6 +256,18 @@ func TestPathFilterExcluded(t *testing.T) {
 			path:     "manifests/pod.{yaml,json}",
 			want:     false,
 		},
+		{
+			name:     "nested wrapper around comma alternation matches each alternative",
+			patterns: []string{"*.{{yaml,json}}"},
+			path:     "manifests/pod.yaml",
+			want:     true,
+		},
+		{
+			name:     "nested alternation wrapper does not match literal braces",
+			patterns: []string{"*.{{yaml,json}}"},
+			path:     "manifests/pod.{yaml,json}",
+			want:     false,
+		},
 	}
 
 	for _, tt := range tests {
