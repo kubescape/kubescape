@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 )
@@ -191,6 +192,11 @@ func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, future
 		}
 		resolved, err := filepath.EvalSymlinks(candidate)
 		if err == nil {
+			if !isLast {
+				if err := requirePSSOutputDir(resolved); err != nil {
+					return "", err
+				}
+			}
 			real = resolved
 			continue
 		}
@@ -210,6 +216,44 @@ func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, future
 		return "", err
 	}
 	return filepath.Join(append([]string{real}, virtual...)...), nil
+}
+
+func requirePSSOutputDir(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("path component %q is not a directory", path)
+	}
+	return nil
+}
+
+// createPSSOutputDir creates dir and its missing parents, like os.MkdirAll, but
+// also accepts a parent that is a symlink to a directory. os.MkdirAll rejects
+// one that follows a directory it has just created (new/../alias/../), after
+// resolvePSSOutputPath has accepted the path, and leaves that directory behind.
+func createPSSOutputDir(dir string) error {
+	if info, err := os.Stat(dir); err == nil {
+		if info.IsDir() {
+			return nil
+		}
+		return &os.PathError{Op: "mkdir", Path: dir, Err: syscall.ENOTDIR}
+	}
+	trimmed := strings.TrimRightFunc(dir, isPathSeparatorRune)
+	if i := strings.LastIndexFunc(trimmed, isPathSeparatorRune); i > len(filepath.VolumeName(dir)) {
+		if err := createPSSOutputDir(trimmed[:i]); err != nil {
+			return err
+		}
+	}
+	err := os.Mkdir(dir, outputDirPerm)
+	if err == nil {
+		return nil
+	}
+	if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+		return nil
+	}
+	return err
 }
 
 // resolveSymlinkWithFutureDirs resolves a symlink whose target depends on
@@ -279,12 +323,8 @@ func resolveExistingOrFuturePath(path string, futureDirs map[string]struct{}, ex
 			}
 			if i != len(segments)-1 {
 				if _, isFuture := futureDirs[resolved]; !isFuture {
-					resolvedInfo, statErr := os.Stat(resolved)
-					if statErr != nil {
-						return "", statErr
-					}
-					if !resolvedInfo.IsDir() {
-						return "", fmt.Errorf("path component %q is not a directory", resolved)
+					if err := requirePSSOutputDir(resolved); err != nil {
+						return "", err
 					}
 				}
 			}
