@@ -1371,6 +1371,25 @@ func TestValidateFleetReportPath_RejectsPerContextDestinationSymlinkOntoFleetEnt
 	}
 }
 
+func TestValidateFleetReportPath_RejectsPerContextSymlinkChainThroughFleetEntry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs elevated rights on windows")
+	}
+	dir := t.TempDir()
+	fleetPath := filepath.Join(dir, "fleet.json")
+	perContext := filepath.Join(dir, "report.prod.json")
+	stored := filepath.Join(dir, "stored.json")
+	require.NoError(t, os.WriteFile(stored, []byte(`{"from":"previous run"}`), 0o600))
+	require.NoError(t, os.Symlink(fleetPath, perContext))
+	require.NoError(t, os.Symlink(stored, fleetPath))
+
+	outputPaths, err := perContextOutputPaths(filepath.Join(dir, "report.json"), []string{"prod"}, []string{"json"}, false)
+	require.NoError(t, err)
+	err = validateFleetReportPath(fleetPath, outputPaths, []string{"json"}, false)
+
+	require.ErrorContains(t, err, `per-context report for "prod"`)
+}
+
 func TestFleetScan_RejectsSymlinkedParentDirectoryWithFailedContext(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation needs elevated rights on windows")

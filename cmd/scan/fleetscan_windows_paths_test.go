@@ -482,7 +482,7 @@ func TestFleetScan_RejectsWindowsDifferentDriveAndRootedSymlinkFleetReport(t *te
 
 		err = validateFleetReportPath(
 			viaLink,
-			map[string]string{"prod": filepath.Join(workDir, "report")},
+			map[string]string{"prod": prodReport},
 			[]string{"json"},
 			false,
 		)

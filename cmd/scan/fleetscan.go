@@ -312,12 +312,13 @@ func validateFleetReportPath(fleetReport string, outputPaths map[string]string, 
 // through it, so the fleet destination is resolved only through its parent
 // directory. Per-context printers write through a final symlink and truncate
 // an existing file, so their destinations are resolved in full. A collision
-// still exists when either the requested per-context entry or the file its
-// final symlink writes through is the entry the fleet report would replace.
+// still exists when either the requested per-context entry, any symlink it
+// passes through, or the file it finally writes through is the entry the fleet
+// report would replace.
 //
 // The comparison therefore rejects the same directory entry reached through
 // aliased parent directories, case variants, or a per-context destination that
-// resolves onto the fleet entry itself.
+// resolves onto the fleet entry itself or through it.
 func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[string]string, formats []string, scanImages bool) error {
 	target, err := resolvePathReplacingFinal(fleetReport)
 	if err != nil {
@@ -331,16 +332,25 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 			if err != nil {
 				return fmt.Errorf("--output for %q: %w", kubeContext, err)
 			}
-			resolved, err := resolvePath(destination)
+			resolved, symlinkEntries, err := resolvePathWithSymlinkEntries(destination)
 			if err != nil {
 				return fmt.Errorf("--output for %q: %w", kubeContext, err)
 			}
-			if outputCollisionKey(destinationEntry) == targetKey || outputCollisionKey(resolved) == targetKey {
+			if outputCollisionKey(destinationEntry) == targetKey || outputCollisionKey(resolved) == targetKey || anyPathKeyMatches(symlinkEntries, targetKey) {
 				return fmt.Errorf("--fleet-report %q resolves to the per-context report for %q; the fleet report would overwrite it", fleetReport, kubeContext)
 			}
 		}
 	}
 	return nil
+}
+
+func anyPathKeyMatches(paths []string, targetKey string) bool {
+	for _, path := range paths {
+		if outputCollisionKey(path) == targetKey {
+			return true
+		}
+	}
+	return false
 }
 
 var (
@@ -368,7 +378,16 @@ var (
 // that will exist by then, and a missing final component is the file about to
 // be created.
 func resolvePath(path string) (string, error) {
-	return resolvePathWalk(path, true)
+	resolved, _, err := resolvePathWithSymlinkEntries(path)
+	return resolved, err
+}
+
+// resolvePathWithSymlinkEntries resolves path like resolvePath and also
+// returns every symlink entry traversed on the way to the final target.
+func resolvePathWithSymlinkEntries(path string) (string, []string, error) {
+	var symlinkEntries []string
+	resolved, err := resolvePathWalk(path, true, &symlinkEntries)
+	return resolved, symlinkEntries, err
 }
 
 // resolvePathReplacingFinal returns the directory entry an atomic rename at
@@ -376,10 +395,10 @@ func resolvePath(path string) (string, error) {
 // symlink in the final component is left in place because the rename replaces
 // that entry rather than following it.
 func resolvePathReplacingFinal(path string) (string, error) {
-	return resolvePathWalk(path, false)
+	return resolvePathWalk(path, false, nil)
 }
 
-func resolvePathWalk(path string, followFinal bool) (string, error) {
+func resolvePathWalk(path string, followFinal bool, symlinkEntries *[]string) (string, error) {
 	const maxHops = 64
 
 	anchor := path
@@ -437,6 +456,9 @@ func resolvePathWalk(path string, followFinal bool) (string, error) {
 		hops++
 		if hops > maxHops {
 			return "", fmt.Errorf("too many levels of symbolic links resolving %q", path)
+		}
+		if symlinkEntries != nil {
+			*symlinkEntries = append(*symlinkEntries, next)
 		}
 		target, err := readlinkPath(next)
 		if err != nil {
