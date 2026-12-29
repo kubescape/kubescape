@@ -171,6 +171,43 @@ resource "kubernetes_pod_v1" "` + name + `" {
 	}
 }
 
+// What a sensitive key selects would tell the key to a reader who knows the choices.
+func TestScanContext_TerraformSensitiveKeyIsMasked(t *testing.T) {
+	for _, tt := range []struct{ tier, plan string }{{"0", "plan-free"}, {"1", "plan-gold"}} {
+		t.Run(tt.tier, func(t *testing.T) {
+			report := scanTerraform(t, terraformSensitiveVariables+`
+variable "tier" {
+  default   = `+tt.tier+`
+  sensitive = true
+}
+locals {
+  names = { "0" = "plan-free", "1" = "plan-gold" }
+  plan  = local.names[tostring(var.tier)]
+}
+resource "kubernetes_pod_v1" "web" {
+  metadata {
+    name        = "web"
+    annotations = { plan = local.plan, config = var.config, team = "payments" }
+    labels      = try({ plan = local.plan, config = var.config, team = "payments" }, {})
+  }
+  spec {
+    container {
+      name  = "c"
+      image = "nginx:1.27"
+    }
+  }
+}
+`, "[]", false)
+
+			assert.Zero(t, strings.Count(report.raw, tt.plan), "%s must not be in the report", tt.plan)
+			require.Len(t, report.Resources, 1)
+			want := map[string]string{"plan": "XXXXXX", "config": "XXXXXX", "team": "payments"}
+			assert.Equal(t, want, report.Resources[0].Object.Metadata.Annotations)
+			assert.Equal(t, want, report.Resources[0].Object.Metadata.Labels)
+		})
+	}
+}
+
 // Exceptions match on labels and scores count replicas after the controls ran.
 // Both must still see the values.
 func TestScanContext_TerraformSensitiveVariableKeepsResults(t *testing.T) {
