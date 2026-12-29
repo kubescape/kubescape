@@ -3,6 +3,7 @@ package patch
 import (
 	"bytes"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +18,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMain(m *testing.M) {
+	// Isolate command tests from credentials in the developer's environment.
+	_ = os.Unsetenv("KUBESCAPE_REGISTRY_USERNAME")
+	_ = os.Unsetenv("KUBESCAPE_REGISTRY_PASSWORD")
+	os.Exit(m.Run())
+}
 
 func TestGetPatchCmd(t *testing.T) {
 	// Create a mock Kubescape interface
