@@ -204,6 +204,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 			k8sResources[i] = append(k8sResources[i], ids...)
 		}
 	}
+	addPodTemplateWorkloads(sessionObj.Policies, excludedRulesMap, mappedResources, k8sResources, allResources)
 
 	logger.L().StopSuccess("Done accessing local objects")
 	skipControls, includeControls := sessionObj.SkipControls, sessionObj.IncludeControls
@@ -227,11 +228,14 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		effectiveK8sResources = effectiveResourceToQuery.ToK8sResourceMap()
 	}
 
+	podTemplatesChecked := checksPodTemplates(effectivePolicies, excludedRulesMap)
+
 	// Determine policy applicability for the selected target from the effective control set
 	// before addSingleResourceToResourceMaps inserts its resolved key into k8sResources.
 	selectedMatched := false
 	if selected != nil {
 		id := selected.GetID()
+		selectedMatched = podTemplatesChecked && cautils.HasPodTemplate(selected.GetObject())
 		for i := range mappedResources {
 			if _, ok := effectiveK8sResources[i]; !ok {
 				continue
@@ -281,7 +285,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				if _, dup := seenSkipped[id]; dup {
 					continue
 				}
-				if !hasEmbeddedPodSpec(wl.GetObject()) {
+				if !hasEmbeddedPodSpec(wl.GetObject()) || podTemplatesChecked && cautils.HasPodTemplate(wl.GetObject()) {
 					continue
 				}
 				if !isKindInScopeForSkip(wl.GetKind(), scanInfo) || !isNamespaceInScopeForSkip(wl.GetNamespace(), scanInfo) {

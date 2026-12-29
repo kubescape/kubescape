@@ -1,0 +1,55 @@
+package resourcehandler
+
+import (
+	"maps"
+	"slices"
+
+	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/reporthandling"
+)
+
+// checksPodTemplates reports whether frameworks have a rule that checks the Pod
+// of a workload of any kind.
+func checksPodTemplates(frameworks []reporthandling.Framework, excludedRules map[string]bool) bool {
+	for f := range frameworks {
+		for c := range frameworks[f].Controls {
+			rules := frameworks[f].Controls[c].Rules
+			for r := range rules {
+				// As in Policies.Set, a rule in the map is excluded whatever its value.
+				if _, excluded := excludedRules[rules[r].Name]; !excluded && cautils.ChecksPodTemplates(&rules[r]) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// addPodTemplateWorkloads adds the loaded workloads whose kind no rule names, but
+// whose Pod template the rules check, to the resources to scan.
+func addPodTemplateWorkloads(frameworks []reporthandling.Framework, excludedRules map[string]bool, loaded map[string][]workloadinterface.IMetadata, k8sResources cautils.K8SResources, allResources map[string]workloadinterface.IMetadata) {
+	if !checksPodTemplates(frameworks, excludedRules) {
+		return
+	}
+	for _, resourceType := range slices.Sorted(maps.Keys(loaded)) {
+		for _, workload := range loaded[resourceType] {
+			id := workload.GetID()
+			if _, added := allResources[id]; added || !cautils.HasPodTemplate(workload.GetObject()) {
+				continue
+			}
+			k8sResources[resourceType] = append(k8sResources[resourceType], id)
+			allResources[id] = workload
+		}
+	}
+}
+
+// kindForRule returns the kind by which rule selects the resource of a scan of a
+// single resource. In files, that is a Deployment for a workload whose Pod
+// template the rule checks without naming its kind.
+func kindForRule(resource workloadinterface.IWorkload, rule *reporthandling.PolicyRule, scanningScope reporthandling.ScanningScopeType) string {
+	if scanningScope == reporthandling.ScopeFile && cautils.ChecksPodTemplates(rule) && cautils.HasPodTemplate(resource.GetObject()) {
+		return "Deployment"
+	}
+	return resource.GetKind()
+}
