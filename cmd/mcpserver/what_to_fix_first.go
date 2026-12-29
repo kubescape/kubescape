@@ -434,14 +434,17 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 	}
 	// A summary without a usable scan time cannot be compared with the live
 	// workload: a failing control is kept and ranked, and the warning says
-	// its freshness could not be verified.
+	// its freshness could not be verified. A workload whose live read failed
+	// is already reported as unresolved and none of its controls are ranked,
+	// so only the unresolved warning covers it.
 	for w := range r.controls.findings {
-		if r.controls.accepted[w] > 0 {
+		if _, ok := r.controls.scannedAt[w]; ok {
 			continue
 		}
-		if _, ok := r.controls.scannedAt[w]; !ok {
-			unverifiedFindings = append(unverifiedFindings, describe(w))
+		if r.liveGetFailed(w) {
+			continue
 		}
+		unverifiedFindings = append(unverifiedFindings, describe(w))
 	}
 	for w, scanned := range r.controls.scannedAt {
 		var obj map[string]any
@@ -457,12 +460,12 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 		}
 		created, err := time.Parse(time.RFC3339, stringAt(obj, "metadata", "creationTimestamp"))
 		if err != nil {
-			switch {
-			case r.controls.accepted[w] > 0:
+			if r.controls.accepted[w] > 0 {
 				unverified = append(unverified, describe(w))
-			case obj != nil && len(r.controls.findings[w]) > 0:
-				// A failed live read is already reported as an unresolved
-				// workload, so only an unread creation time warns here.
+			}
+			// A failed live read is already reported as an unresolved
+			// workload, so only an unread creation time warns here.
+			if obj != nil && len(r.controls.findings[w]) > 0 {
 				unverifiedFindings = append(unverifiedFindings, describe(w))
 			}
 			continue
@@ -498,6 +501,17 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 		sort.Strings(stale)
 		r.notes = append(r.notes, fmt.Sprintf("the configuration scan summaries of %d workload(s) were written before the workload was created, so their controls are not ranked until a new scan: %s", len(stale), strings.Join(stale, ", ")))
 	}
+}
+
+// liveGetFailed reports whether correlation's live read of the workload failed:
+// an unresolved workload is excluded from ranking and already warned about, so
+// its freshness must not be described as verified or unverified.
+func (r *storedRanking) liveGetFailed(w vulnexposure.Workload) bool {
+	if r.c == nil {
+		return false
+	}
+	_, ok := r.c.workloadGetErrors[w]
+	return ok
 }
 
 // stringAt reads a string field of an unstructured object.

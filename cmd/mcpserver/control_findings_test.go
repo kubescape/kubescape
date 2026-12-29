@@ -583,3 +583,70 @@ func TestFailingControlFreshnessUnverified(t *testing.T) {
 		})
 	}
 }
+
+// A workload whose live read failed is reported as unresolved and is not
+// ranked, so its failing controls must not also be described as ranked with
+// unverified freshness.
+func TestFailingControlFreshnessFailedGet(t *testing.T) {
+	f, objects := newControlsFixture()
+	f.reports = nil
+	f.configs[0].Spec.Controls = map[string]storagev1.ScannedControlSummary{
+		"C-0016": control("C-0016", "failed", "High"),
+	}
+	f.configs[0].Annotations[reportCreatedAtAnnotation] = ""
+	var resolvable []runtime.Object
+	for _, o := range objects {
+		if o.(*unstructured.Unstructured).GetName() != "api" {
+			resolvable = append(resolvable, o)
+		}
+	}
+
+	result := f.call(t, "what_to_fix_first", resolvable, map[string]any{"include_controls": true})
+	require.False(t, result.IsError, toolResultText(t, result))
+	var out wtffOutput
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &out))
+	warnings := strings.Join(out.Warnings, "\n")
+	require.Contains(t, warnings, "could not resolve its pod template live, so it is not ranked")
+	require.Contains(t, warnings, "prod/Deployment (api)")
+	require.NotContains(t, warnings, "could not verify configuration scan freshness")
+	require.Empty(t, out.Items, "the unresolved workload is not ranked")
+}
+
+// A workload with accepted and failing controls whose freshness cannot be
+// verified gets both warnings: the accepted counts are unverified, and the
+// failing controls are ranked as the summaries report them.
+func TestFailingControlFreshnessMixedWorkloadUnverified(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		scanned string
+	}{
+		{"missing scan time", ""},
+		{"malformed scan time", "not-a-timestamp"},
+		{"unreadable creation time", "2026-01-01T00:00:00Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, objects := newControlsFixture()
+			f.reports = nil
+			// The default summary holds C-0016 failed and C-0055 excepted.
+			f.configs[0].Annotations[reportCreatedAtAnnotation] = tc.scanned
+
+			result := f.call(t, "what_to_fix_first", objects, map[string]any{"include_controls": true})
+			require.False(t, result.IsError, toolResultText(t, result))
+			var out wtffOutput
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &out))
+			require.Len(t, out.Items, 1, "the failing control is still ranked")
+			require.Equal(t, "api", out.Items[0].Workload.Name)
+			warnings := strings.Join(out.Warnings, "\n")
+			require.Contains(t, warnings, "accepted_controls includes their unverified counts")
+			require.Contains(t, warnings, "their failing controls are ranked as the summaries report them")
+			require.Contains(t, warnings, "prod/api (Deployment)")
+
+			result = f.call(t, "explain_workload_risk", objects, map[string]any{"namespace": "prod", "kind": "Deployment", "name": "api", "include_controls": true})
+			require.False(t, result.IsError, toolResultText(t, result))
+			text := toolResultText(t, result)
+			require.Contains(t, text, "accepted_controls includes their unverified counts")
+			require.Contains(t, text, "their failing controls are ranked as the summaries report them")
+			require.Contains(t, text, "prod/api (Deployment)")
+		})
+	}
+}
