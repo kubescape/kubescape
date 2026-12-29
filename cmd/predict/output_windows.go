@@ -129,7 +129,21 @@ func windowsPredictLongPath(path string) (string, error) {
 
 	resolvedParent, err := filepath.EvalSymlinks(rawParent)
 	if err != nil {
-		return "", err
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		resolvedOutput, resolveErr := resolvePSSOutputPath(path, false)
+		if resolveErr != nil {
+			if errors.Is(resolveErr, errPSSSymlinkLimit) {
+				return "", resolveErr
+			}
+			return "", err
+		}
+		absOutput, absErr := filepath.Abs(resolvedOutput)
+		if absErr != nil {
+			return "", absErr
+		}
+		return toWindowsExtendedLength(absOutput), nil
 	}
 	absParent, err := filepath.Abs(resolvedParent)
 	if err != nil {
