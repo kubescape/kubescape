@@ -27,10 +27,13 @@ var (
 )
 
 type ignoreRule struct {
-	pattern  string
-	negate   bool
-	dirOnly  bool
-	anchored bool
+	pattern string
+	// matchPattern is pattern with literal braces escaped for doublestar, which
+	// otherwise treats any "{...}" group as brace alternation.
+	matchPattern string
+	negate       bool
+	dirOnly      bool
+	anchored     bool
 	// descendantPrefix is set for a "dir/**" pattern, which covers everything below
 	// dir without covering dir itself, so a later "!dir/keep.yaml" can re-include.
 	descendantPrefix string
@@ -345,7 +348,7 @@ func (r ignoreRule) matches(target, segment string, isDir bool) bool {
 	if r.descendantPrefix != "" && globMatch(r.descendantPrefix, subject) {
 		return false
 	}
-	return globMatch(r.pattern, subject)
+	return globMatch(r.matchPattern, subject)
 }
 
 func globMatch(pattern, subject string) bool {
@@ -401,13 +404,138 @@ func parseIgnoreRule(line string) (ignoreRule, bool, error) {
 	if pattern == "" {
 		return ignoreRule{}, false, fmt.Errorf("%w: %q", ErrEmptyIgnorePattern, line)
 	}
-	if !doublestar.ValidatePattern(pattern) {
+	matchPattern := escapeLiteralBraces(pattern)
+	if !doublestar.ValidatePattern(matchPattern) {
 		return ignoreRule{}, false, fmt.Errorf("%w: %q", ErrInvalidIgnorePattern, line)
 	}
 
 	rule.pattern = pattern
+	rule.matchPattern = matchPattern
 	rule.descendantPrefix = descendantPrefix(rule)
 	return rule, true, nil
+}
+
+// escapeLiteralBraces escapes braces that do not form a comma-separated
+// alternation, so patterns such as "{dev}" and "{}" match those names literally
+// while patterns such as "*.{yaml,json}" keep working as alternations.
+func escapeLiteralBraces(pattern string) string {
+	var escaped strings.Builder
+	for i := 0; i < len(pattern); {
+		switch pattern[i] {
+		case '\\':
+			escaped.WriteByte(pattern[i])
+			i++
+			if i < len(pattern) {
+				escaped.WriteByte(pattern[i])
+				i++
+			}
+		case '[':
+			end := globClassEnd(pattern, i)
+			escaped.WriteString(pattern[i:end])
+			i = end
+		case '{':
+			end := matchingBraceEnd(pattern, i)
+			if end == -1 {
+				escaped.WriteString(`\{`)
+				i++
+				continue
+			}
+			body := pattern[i+1 : end]
+			if hasAlternationComma(body) {
+				escaped.WriteByte('{')
+				escaped.WriteString(escapeLiteralBraces(body))
+				escaped.WriteByte('}')
+			} else {
+				escaped.WriteString(`\{`)
+				escaped.WriteString(escapeLiteralBraces(body))
+				escaped.WriteString(`\}`)
+			}
+			i = end + 1
+		case '}':
+			escaped.WriteString(`\}`)
+			i++
+		default:
+			escaped.WriteByte(pattern[i])
+			i++
+		}
+	}
+	return escaped.String()
+}
+
+// globClassEnd returns the index just past the character class starting at
+// start, or len(pattern) when the class is unterminated.
+func globClassEnd(pattern string, start int) int {
+	i := start + 1
+	if i < len(pattern) && (pattern[i] == '^' || pattern[i] == '!') {
+		i++
+	}
+	for i < len(pattern) {
+		if pattern[i] == '\\' {
+			i += 2
+			continue
+		}
+		if pattern[i] == ']' {
+			return i + 1
+		}
+		i++
+	}
+	return len(pattern)
+}
+
+// matchingBraceEnd returns the index of the closing brace matching the group
+// opened at open, or -1 when the opening brace has no match.
+func matchingBraceEnd(pattern string, open int) int {
+	depth := 1
+	for i := open + 1; i < len(pattern); {
+		switch pattern[i] {
+		case '\\':
+			i += 2
+		case '[':
+			i = globClassEnd(pattern, i)
+		case '{':
+			depth++
+			i++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return -1
+}
+
+// hasAlternationComma reports whether body contains a comma outside nested
+// braces, escapes, and character classes.
+func hasAlternationComma(body string) bool {
+	depth := 0
+	for i := 0; i < len(body); {
+		switch body[i] {
+		case '\\':
+			i += 2
+		case '[':
+			i = globClassEnd(body, i)
+		case '{':
+			depth++
+			i++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+			i++
+		case ',':
+			if depth == 0 {
+				return true
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return false
 }
 
 // descendantPrefix returns what a "dir/**" pattern sits below, so the directory itself can
@@ -417,11 +545,11 @@ func descendantPrefix(rule ignoreRule) string {
 	if !rule.anchored {
 		return ""
 	}
-	prefix := rule.pattern
+	prefix := rule.matchPattern
 	for strings.HasSuffix(prefix, "/**") {
 		prefix = strings.TrimSuffix(prefix, "/**")
 	}
-	if prefix == rule.pattern || prefix == "" || prefix == "**" {
+	if prefix == rule.matchPattern || prefix == "" || prefix == "**" {
 		return ""
 	}
 	return prefix

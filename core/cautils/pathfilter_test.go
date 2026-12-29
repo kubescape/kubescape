@@ -202,6 +202,60 @@ func TestPathFilterExcluded(t *testing.T) {
 			path:     "sub/keep.yaml",
 			want:     true,
 		},
+		{
+			name:     "literal empty braces in a directory name match literally",
+			patterns: []string{"manifests/{}/pod.yaml"},
+			path:     "manifests/{}/pod.yaml",
+			want:     true,
+		},
+		{
+			name:     "literal empty braces do not collapse away",
+			patterns: []string{"manifests/{}/pod.yaml"},
+			path:     "manifests/pod.yaml",
+			want:     false,
+		},
+		{
+			name:     "literal braces in a file name match literally",
+			patterns: []string{"config/{dev}.yaml"},
+			path:     "config/{dev}.yaml",
+			want:     true,
+		},
+		{
+			name:     "literal braces do not match the text inside them",
+			patterns: []string{"config/{dev}.yaml"},
+			path:     "config/dev.yaml",
+			want:     false,
+		},
+		{
+			name:     "literal braces in an unanchored name match at any depth",
+			patterns: []string{"{}.yaml"},
+			path:     "deploy/{}.yaml",
+			want:     true,
+		},
+		{
+			name:     "unmatched opening brace matches literally",
+			patterns: []string{"weird{name.yaml"},
+			path:     "deploy/weird{name.yaml",
+			want:     true,
+		},
+		{
+			name:     "unmatched closing brace matches literally",
+			patterns: []string{"weird}name.yaml"},
+			path:     "deploy/weird}name.yaml",
+			want:     true,
+		},
+		{
+			name:     "comma brace alternation still matches each alternative",
+			patterns: []string{"*.{yaml,json}"},
+			path:     "manifests/pod.json",
+			want:     true,
+		},
+		{
+			name:     "comma brace alternation does not match literal braces",
+			patterns: []string{"*.{yaml,json}"},
+			path:     "manifests/pod.{yaml,json}",
+			want:     false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -271,6 +325,24 @@ func TestNewScanPathFilterReadsIgnoreFile(t *testing.T) {
 	assert.True(t, filter.Excluded(filepath.Join(root, "generated", "pod.yaml"), false))
 	assert.True(t, filter.Excluded(filepath.Join(root, "deploy", "pod.tmpl.yaml"), false))
 	assert.False(t, filter.Excluded(filepath.Join(root, "deploy", "pod.yaml"), false))
+}
+
+func TestNewScanPathFilterMatchesLiteralBracesFromIgnoreFile(t *testing.T) {
+	root := t.TempDir()
+	patterns := []string{"manifests/{}/pod.yaml", "config/{dev}.yaml", "weird{name.yaml"}
+	writeIgnoreFile(t, root, strings.Join(patterns, "\n")+"\n")
+
+	filter, err := NewScanPathFilter(root, nil, true)
+	require.NoError(t, err)
+	require.NotNil(t, filter)
+
+	assert.Equal(t, []string{"/manifests/{}/pod.yaml", "/config/{dev}.yaml", "weird{name.yaml"}, filter.Patterns())
+	assert.True(t, filter.Excluded(filepath.Join(root, "manifests", "{}", "pod.yaml"), false))
+	assert.False(t, filter.Excluded(filepath.Join(root, "manifests", "pod.yaml"), false))
+	assert.True(t, filter.Excluded(filepath.Join(root, "config", "{dev}.yaml"), false))
+	assert.False(t, filter.Excluded(filepath.Join(root, "config", "dev.yaml"), false))
+	assert.True(t, filter.Excluded(filepath.Join(root, "deploy", "weird{name.yaml"), false))
+	assert.False(t, filter.Excluded(filepath.Join(root, "deploy", "weirdname.yaml"), false))
 }
 
 func TestNewScanPathFilterCommandLinePatternsWinOverIgnoreFile(t *testing.T) {
