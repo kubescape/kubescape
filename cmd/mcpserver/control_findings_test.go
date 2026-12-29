@@ -472,3 +472,73 @@ func TestWhatToFixFirstIncludeControlsExceptionStatuses(t *testing.T) {
 	require.Contains(t, text, `"C-0059"`, "a control another framework still fails is ranked")
 	require.Contains(t, text, `"accepted_controls":1`, "the fully excepted control is counted")
 }
+
+func TestAcceptedOnlyControlFreshness(t *testing.T) {
+	const before = "2026-01-01T00:00:00Z"
+	const after = "2026-07-01T00:00:00Z"
+	for _, tc := range []struct {
+		name, scanned  string
+		mixed, missing bool
+		accepted       int
+		warning        string
+	}{
+		{"stale alone", before, false, false, 0, "before the workload was created"},
+		{"stale alongside ranked workload", before, true, false, 0, "before the workload was created"},
+		{"fresh alone", after, false, false, 1, ""},
+		{"fresh alongside ranked workload", after, true, false, 1, ""},
+		{"missing workload", before, false, true, 1, "could not verify"},
+		{"missing scan time", "", true, false, 1, "could not verify"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, objects := newControlsFixture()
+			f.configs[0].Spec.Controls = map[string]storagev1.ScannedControlSummary{"C-0055": excepted("C-0055", "Critical")}
+			f.configs[0].Annotations[reportCreatedAtAnnotation] = tc.scanned
+			objects[1].(*unstructured.Unstructured).SetCreationTimestamp(metav1.NewTime(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)))
+			if tc.missing {
+				objects = objects[:1]
+			}
+			if !tc.mixed {
+				f.reports = nil
+			}
+			for _, tool := range []string{"what_to_fix_first", "explain_workload_risk"} {
+				t.Run(tool, func(t *testing.T) {
+					args := map[string]any{"namespace": "prod", "include_controls": true}
+					if tool == "explain_workload_risk" {
+						args["kind"] = "Deployment"
+						args["name"] = "api"
+					}
+					result := f.call(t, tool, objects, args)
+					text := toolResultText(t, result)
+					t.Log(text)
+					require.False(t, result.IsError, text)
+					var out struct {
+						wtffOutput
+						Accepted *int   `json:"accepted_controls"`
+						Reason   string `json:"not_ranked_because"`
+					}
+					require.NoError(t, json.Unmarshal([]byte(text), &out))
+					require.NotNil(t, out.Accepted)
+					require.Equal(t, tc.accepted, *out.Accepted)
+					warnings := strings.Join(out.Warnings, "\n")
+					if tc.warning != "" {
+						require.Contains(t, warnings, tc.warning)
+						require.Contains(t, warnings, "prod/api")
+					} else {
+						require.NotContains(t, warnings, "prod/api")
+					}
+					if tool == "explain_workload_risk" {
+						require.Contains(t, text, `"rank":null`)
+						if tc.accepted == 0 {
+							require.Contains(t, out.Reason, "earlier workload")
+						}
+					} else if tc.mixed {
+						require.Len(t, out.Items, 1)
+						require.Equal(t, "web", out.Items[0].Workload.Name)
+					} else {
+						require.Empty(t, out.Items)
+					}
+				})
+			}
+		})
+	}
+}

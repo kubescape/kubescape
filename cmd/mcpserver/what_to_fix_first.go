@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"net/url"
 	"slices"
 	"sort"
@@ -17,6 +16,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
 	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/mark3labs/mcp-go/mcp"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/dynamic"
 )
 
 const (
@@ -353,6 +354,7 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 		}
 	}
 	if len(findingsByWorkload) == 0 {
+		out.dropStaleControls(ctx, k8sClient.DynamicClient, findingsByWorkload)
 		return out, nil
 	}
 
@@ -369,7 +371,7 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 		return nil, toolErr
 	}
 	out.c = c
-	out.dropStaleControls(findingsByWorkload)
+	out.dropStaleControls(ctx, k8sClient.DynamicClient, findingsByWorkload)
 	externalUnknown := func(w vulnexposure.Workload) string {
 		switch {
 		case c.externalIncomplete:
@@ -418,20 +420,35 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 	return out, nil
 }
 
-// dropStaleControls removes the failing controls of a workload whose
-// configuration scan summary was written before the live object was created:
-// the summary describes an earlier workload of the same name, and pairing it
-// with this one's exposure and permissions would rank a verdict nobody made
-// about it. Its accepted controls are no longer counted either.
-func (r *storedRanking) dropStaleControls(findingsByWorkload map[vulnexposure.Workload][]prioritize.Finding) {
-	var stale []string
+// dropStaleControls checks accepted counts even when there is nothing to rank.
+// Do not add these workloads to the exposure or identity analyses.
+func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.Interface, findingsByWorkload map[vulnexposure.Workload][]prioritize.Finding) {
+	var stale, unverified []string
+	for w := range r.controls.accepted {
+		if _, ok := r.controls.scannedAt[w]; !ok {
+			unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+		}
+	}
 	for w, scanned := range r.controls.scannedAt {
-		obj := r.c.workloadObjects[w]
-		if obj == nil {
+		var obj map[string]any
+		if len(findingsByWorkload[w]) > 0 {
+			// Correlation already attempted this lookup, including failed GETs.
+			obj = r.c.workloadObjects[w]
+		} else if r.controls.accepted[w] > 0 {
+			if live, err := getWorkloadObject(ctx, client, w); err == nil {
+				obj = live.Object
+			}
+		} else {
 			continue
 		}
 		created, err := time.Parse(time.RFC3339, stringAt(obj, "metadata", "creationTimestamp"))
-		if err != nil || !scanned.Before(created) {
+		if err != nil {
+			if r.controls.accepted[w] > 0 {
+				unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+			}
+			continue
+		}
+		if !scanned.Before(created) {
 			continue
 		}
 		kept := findingsByWorkload[w][:0]
@@ -440,11 +457,19 @@ func (r *storedRanking) dropStaleControls(findingsByWorkload map[vulnexposure.Wo
 				kept = append(kept, f)
 			}
 		}
-		findingsByWorkload[w] = kept
+		if len(kept) == 0 {
+			delete(findingsByWorkload, w)
+		} else {
+			findingsByWorkload[w] = kept
+		}
 		delete(r.controls.accepted, w)
 		why := fmt.Sprintf("its configuration scan summary was written at %s, before the workload was created at %s, so it describes an earlier workload of the same name; a new configuration scan will update it", scanned.UTC().Format(time.RFC3339), created.UTC().Format(time.RFC3339))
 		r.staleControls[w] = why
 		stale = append(stale, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+	}
+	if len(unverified) > 0 {
+		sort.Strings(unverified)
+		r.notes = append(r.notes, "could not verify configuration scan freshness for these workloads; accepted_controls includes their unverified counts: "+strings.Join(unverified, ", "))
 	}
 	if len(stale) > 0 {
 		sort.Strings(stale)
