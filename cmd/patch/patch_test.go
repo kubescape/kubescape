@@ -476,7 +476,7 @@ func Test_validateImagePatchInfo_RegistryCredentials(t *testing.T) {
 		{name: "only password", password: "secret", wantErr: "registry username and password must be provided together"},
 		{name: "whitespace only username", username: "   ", password: "secret", wantErr: "registry username and password must be provided together"},
 		{name: "whitespace only password", username: "user", password: "   ", wantErr: "registry username and password must be provided together"},
-		{name: "both whitespace only count as unset", username: " ", password: "\t"},
+		{name: "both whitespace only rejected", username: " ", password: "\t", wantErr: "registry username and password must be provided together"},
 	}
 
 	for _, tt := range tests {
@@ -509,7 +509,9 @@ func TestPatchCmd_IncompleteRegistryCredentialsFailBeforePatch(t *testing.T) {
 	}{
 		{name: "only username", args: []string{"--image", "nginx:1.23", "--username", "test-user"}},
 		{name: "only password", args: []string{"--image", "nginx:1.23", "--password", "test-password"}},
+		{name: "whitespace username", args: []string{"--image", "nginx:1.23", "--username", "   ", "--password", "test-password"}},
 		{name: "whitespace password", args: []string{"--image", "nginx:1.23", "--username", "test-user", "--password", "   "}},
+		{name: "both whitespace only", args: []string{"--image", "nginx:1.23", "--username", " ", "--password", "\t"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ks := &mocks.MockIKubescape{}
@@ -524,6 +526,17 @@ func TestPatchCmd_IncompleteRegistryCredentialsFailBeforePatch(t *testing.T) {
 	}
 }
 
+func TestPatchCmd_AnonymousCredentialsSucceed(t *testing.T) {
+	t.Setenv("KUBESCAPE_REGISTRY_USERNAME", "")
+	t.Setenv("KUBESCAPE_REGISTRY_PASSWORD", "")
+	ks := &mocks.MockIKubescape{}
+	cmd := GetPatchCmd(ks)
+	cmd.SetArgs([]string{"--image", "nginx:1.23"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	require.NoError(t, cmd.Execute())
+}
+
 func TestPatchCmd_UsernameFlagPairsWithPasswordFromEnv(t *testing.T) {
 	t.Setenv("KUBESCAPE_REGISTRY_USERNAME", "")
 	t.Setenv("KUBESCAPE_REGISTRY_PASSWORD", "secret")
@@ -533,9 +546,7 @@ func TestPatchCmd_UsernameFlagPairsWithPasswordFromEnv(t *testing.T) {
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
 	err := cmd.Execute()
-	if err != nil {
-		assert.NotContains(t, err.Error(), "registry username and password must be provided together")
-	}
+	require.NoError(t, err)
 }
 
 func Test_validateImagePatchInfo_DefaultsTagAndPatchedTag(t *testing.T) {

@@ -184,6 +184,10 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 		return errors.New("image tag is required")
 	}
 
+	if (patchInfo.Username != "" || patchInfo.Password != "") &&
+		(strings.TrimSpace(patchInfo.Username) == "" || strings.TrimSpace(patchInfo.Password) == "") {
+		return shared.ErrRegistryUsernamePassword
+	}
 	if err := shared.ValidateRegistryCredentials(patchInfo.Username, patchInfo.Password, "", ""); err != nil {
 		return err
 	}
