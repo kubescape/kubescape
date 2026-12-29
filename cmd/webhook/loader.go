@@ -37,7 +37,7 @@ type localParsedInputs struct {
 	mutDecodeErrs []error
 	nsLabels      map[string]map[string]string
 	subjects      []webhookcoverage.Subject
-	sources       map[string]workloadSource
+	sources       []workloadSource // indexed by Subject.Ref
 	inputFiles    []string
 	hasManifest   bool
 }
@@ -47,7 +47,6 @@ func newLocalParsedInputs() *localParsedInputs {
 		validating: make(map[string]admissionregistrationv1.ValidatingWebhookConfiguration),
 		mutating:   make(map[string]admissionregistrationv1.MutatingWebhookConfiguration),
 		nsLabels:   make(map[string]map[string]string),
-		sources:    make(map[string]workloadSource),
 	}
 }
 
@@ -277,12 +276,14 @@ func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[st
 		Name:        u.GetName(),
 		Labels:      copiedLabels,
 		LabelsKnown: true,
+		Ref:         len(p.sources),
 	}
 	p.subjects = append(p.subjects, subj)
-	key := subjectKey(subj.APIVersion, subj.Kind, subj.Namespace, subj.Name)
-	if _, exists := p.sources[key]; !exists && sourcePath != "<stdin>" {
-		p.sources[key] = workloadSource{File: sourcePath, Line: line}
+	var src workloadSource
+	if sourcePath != "<stdin>" {
+		src = workloadSource{File: sourcePath, Line: line}
 	}
+	p.sources = append(p.sources, src)
 	return nil
 }
 

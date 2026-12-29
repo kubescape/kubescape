@@ -844,7 +844,7 @@ func writeSARIF(w io.Writer, report *analysisReport) error {
 
 	results := make([]sarifResult, 0)
 	for _, wl := range a.Workloads {
-		src, hasSrc := report.Sources[subjectKey(wl.APIVersion, wl.Kind, wl.Namespace, wl.Name)]
+		src := report.source(wl)
 		for _, r := range wl.Results {
 			if r.Verdict == webhookcoverage.Matched {
 				continue
@@ -864,7 +864,7 @@ func writeSARIF(w io.Writer, report *analysisReport) error {
 				Level:   level,
 				Message: sarifMessage{Text: msg},
 			}
-			if hasSrc && src.File != "" {
+			if src.File != "" {
 				line := src.Line
 				if line <= 0 {
 					line = 1
