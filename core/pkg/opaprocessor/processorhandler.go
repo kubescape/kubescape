@@ -2002,6 +2002,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		return resources, attribution, fmt.Errorf("enumerator failed for namespace %q: %w", scope.name, err)
 	}
 
+	evaluatedResources := inputResources
 	inputResources = withManifests(opap.policyResources(enumeratedData), opap.policyResources(resolvedRoles))
 
 	// enumeratedIDs scopes which failed resources get reported, without
@@ -2061,11 +2062,13 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	failedIDs := make(map[string]struct{})
 	var candidates map[string][]workloadinterface.IMetadata
 	if len(ruleResponses) > 0 && len(opap.ResourceSource) > 0 && opap.SingleResourceScan == nil {
-		candidates = generatedManifestCandidates(inputResources, opap.ResourceSource)
+		candidates = generatedManifestCandidates(evaluatedResources, opap.ResourceSource)
 	}
 	failures := make([][]workloadinterface.IMetadata, len(ruleResponses))
 	for i, ruleResponse := range ruleResponses {
-		attributed := opap.attributedFailedResources(ruleResponse, enumeratedIDs)
+		// Resolve a projected object's identity against all evaluated inputs
+		// before filtering by the IDs selected by the enumerator.
+		attributed := opap.attributedFailedResources(ruleResponse, nil)
 		failures[i] = attributed[:0]
 		for _, failedResource := range attributed {
 			if group := candidates[failedResource.GetID()]; len(group) > 1 {
@@ -2076,13 +2079,20 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 					if len(matches) == 0 {
 						matches = group
 					}
-					opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, matches, errors.New("ambiguous generated manifest in policy result"))
+					for _, candidate := range matches {
+						if inEnumeratedScope(enumeratedIDs, candidate, candidate.GetID()) {
+							opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, []workloadinterface.IMetadata{candidate}, errors.New("ambiguous generated manifest in policy result"))
+						}
+					}
 					continue
 				}
 				failedResource = matches[0]
 			}
-			failures[i] = append(failures[i], failedResource)
 			id := failedResource.GetID()
+			if !inEnumeratedScope(enumeratedIDs, failedResource, id) {
+				continue
+			}
+			failures[i] = append(failures[i], failedResource)
 			failedIDs[id] = struct{}{}
 			if _, exists := resources[id]; exists {
 				continue
@@ -2478,19 +2488,31 @@ func generatedManifestCandidates(inputs []workloadinterface.IMetadata, sources m
 func matchingGeneratedManifests(result workloadinterface.IMetadata, group []workloadinterface.IMetadata) []workloadinterface.IMetadata {
 	var matches []workloadinterface.IMetadata
 	for _, candidate := range group {
-		obj := candidate.GetObject()
-		match := true
-		for key, value := range result.GetObject() {
-			if !reflect.DeepEqual(value, obj[key]) {
-				match = false
-				break
-			}
-		}
-		if match {
+		if matchesProjectedFields(result.GetObject(), candidate.GetObject()) {
 			matches = append(matches, candidate)
 		}
 	}
 	return matches
+}
+
+// Policies can project nested maps such as metadata without returning labels.
+// Keep absent keys distinct from explicit nulls and compare arrays as a whole.
+func matchesProjectedFields(projected, actual map[string]any) bool {
+	for key, value := range projected {
+		field, present := actual[key]
+		if !present {
+			return false
+		}
+		if nested, ok := value.(map[string]any); ok {
+			obj, ok := field.(map[string]any)
+			if !ok || !matchesProjectedFields(nested, obj) {
+				return false
+			}
+		} else if !reflect.DeepEqual(value, field) {
+			return false
+		}
+	}
+	return true
 }
 
 // policyResources restores the selected workload's manifest identity when

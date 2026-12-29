@@ -544,11 +544,12 @@ deny contains alert if {
     alert := {"alertMessage": job.metadata.generateName, "alertObject": {"k8sApiObjects": [job]}}
 }`,
 	}
-	newScan := func(metadataOnly bool) func(string) []string {
+	newScan := func(metadataOnly bool, enumerator string) func(string) []string {
 		t.Helper()
 		policy := rule
+		policy.ResourceEnumerator = enumerator
 		if metadataOnly {
-			policy.Rule = strings.Replace(rule.Rule, "[job]", `[{"apiVersion": job.apiVersion, "kind": job.kind, "metadata": job.metadata}]`, 1)
+			policy.Rule = strings.Replace(rule.Rule, "[job]", `[{"apiVersion": job.apiVersion, "kind": job.kind, "metadata": {"namespace": job.metadata.namespace, "generateName": job.metadata.generateName}}]`, 1)
 		}
 		framework := reporthandling.Framework{
 			PortalBase: armotypes.PortalBase{Name: "generated-jobs"},
@@ -581,7 +582,7 @@ deny contains alert if {
 			return ids
 		}
 	}
-	scan := newScan(false)
+	scan := newScan(false, "")
 	const original = "batch/v1/dev/Job/"
 	seed := strings.Replace(job, "migrate-", "seed-", 1)
 	assert.Equal(t, []string{original}, scan(seed))
@@ -589,17 +590,31 @@ deny contains alert if {
 	assert.Len(t, both, 2)
 	assert.Contains(t, both, original)
 	// A passing second Job must not hide the first, even with the same prefix.
-	first := scan(job + "---\n" + strings.Replace(job, "privileged: true", "privileged: false", 1))
+	passing := strings.Replace(job, "privileged: true", "privileged: false", 1)
+	first := scan(job + "---\n" + passing)
 	if assert.Len(t, first, 1) {
 		assert.NotEqual(t, original, first[0])
 		assert.Contains(t, both, first[0])
 	}
 
-	partial := newScan(true)
+	partial := newScan(true, "")
 	passingSeed := strings.Replace(seed, "privileged: true", "privileged: false", 1)
 	assert.Equal(t, first, partial(job+"---\n"+passingSeed))
 	assert.ElementsMatch(t, both, partial(job+"---\n"+seed))
-	// Identical metadata cannot identify either Job. Do not guess a failure
-	// or award a pass to the privileged Job.
-	assert.Empty(t, partial(job+"---\n"+strings.Replace(job, "privileged: true", "privileged: false", 1)))
+	// The MCP failure list must not guess which Job failed. The processor
+	// test checks that both verdicts are skipped.
+	assert.Empty(t, partial(job+"---\n"+passing))
+
+	// A label omitted from the projection does not make the seed Job ambiguous.
+	labeled := strings.Replace(seed, "namespace: dev", "namespace: dev\n  labels: {app: backend}", 1)
+	assert.Equal(t, []string{original}, partial(passing+"---\n"+labeled))
+
+	const selectFirst = `package armo_builtins
+deny contains alert if {
+    job := input[_]
+    job.metadata.generateName == "migrate-"
+    alert := {"alertMessage": "selected", "alertObject": {"k8sApiObjects": [job]}}
+}`
+	selected := newScan(true, selectFirst)
+	assert.Equal(t, first, selected(job+"---\n"+passingSeed))
 }
