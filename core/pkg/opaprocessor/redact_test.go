@@ -1768,6 +1768,7 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 		{"(\\\n(docker login -p " + fake + "))", "(\\\n(docker login -p XXXXXX))"},
 		{"('('docker login -p 8080:80)", "('('docker login -p 8080:80)"},
 		{"(tool --password --" + fake + ")", "(tool --password XXXXXX)"},
+		{"(docker login -p " + fake + ")<<<'(tool --password --second)'", "(docker login -p XXXXXX)<<<'(tool --password XXXXXX)'"},
 		{"(docker login -p) ; echo ok", "(docker login -p) ; echo ok"},
 		// In a heredoc body a ) is text, so it stays part of the password.
 		{"(cat <<EOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF\n--password XXXXXX\nEOF\n)"},

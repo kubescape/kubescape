@@ -2600,14 +2600,14 @@ func redactQuotedHereStringTokens(decoded string, depth int) []hereStringTokenEd
 		var redacted string
 		segments, hasSeparator := hereStringCommandSegments(source)
 		if hasSeparator && len(segments) > 0 {
-			wholeRedacted, _, _, _ := redactHereStringValue(source, state, jsonKey, depth)
+			wholeRedacted, _, _, _ := redactHereStringValue(source, state, jsonKey, depth, closing)
 			var joined strings.Builder
 			last := 0
 			segmentJSON := jsonKey
 			for i, segmentSpan := range segments {
 				joined.WriteString(source[last:segmentSpan[0]])
 				segment := source[segmentSpan[0]:segmentSpan[1]]
-				segmentRedacted, segmentOriginal, _, maskedSegment := redactHereStringValue(segment, state, segmentJSON, depth)
+				segmentRedacted, segmentOriginal, _, maskedSegment := redactHereStringValue(segment, state, segmentJSON, depth, "")
 				joined.WriteString(segmentRedacted)
 				state.groupOpeners = leadingGroupOpeners(segment)
 				state.next(segmentOriginal)
@@ -2630,7 +2630,7 @@ func redactQuotedHereStringTokens(decoded string, depth int) []hereStringTokenEd
 		} else {
 			original := ""
 			var masked bool
-			redacted, original, _, masked = redactHereStringValue(source, state, jsonKey, depth)
+			redacted, original, _, masked = redactHereStringValue(source, state, jsonKey, depth, closing)
 			state.groupOpeners = opens
 			state.next(original)
 			if masked {
@@ -2650,7 +2650,7 @@ func redactQuotedHereStringTokens(decoded string, depth int) []hereStringTokenEd
 	return edits
 }
 
-func redactHereStringValue(token string, state argState, jsonKey, depth int) (redacted, original, word string, masked bool) {
+func redactHereStringValue(token string, state argState, jsonKey, depth int, closing string) (redacted, original, word string, masked bool) {
 	original = shellUnquote(token)
 	raw := redactJSONSecrets(token)
 	word = shellUnquote(raw)
@@ -2659,7 +2659,7 @@ func redactHereStringValue(token string, state argState, jsonKey, depth int) (re
 	switch {
 	case isReferenceValue(state.pendingRef, word):
 		maskedWord = redactURLPasswords(word)
-	case state.pendingSecret && (state.pendingClientValue || isFlagValue(word) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
+	case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 		maskedWord = redactedValue
 	case state.pendingFile:
 		maskedWord = redactArgAt(word, state.depth)
