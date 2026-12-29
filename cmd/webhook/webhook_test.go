@@ -87,6 +87,39 @@ func TestCoverageCmd_ArgsAndFlagValidation(t *testing.T) {
 		require.ErrorContains(t, err, "invalid --verdict")
 	})
 
+	t.Run("rejects invalid verdict before cluster or file access", func(t *testing.T) {
+		orig := clusterAnalyzeFn
+		t.Cleanup(func() { clusterAnalyzeFn = orig })
+
+		clusterCalled := false
+		clusterAnalyzeFn = func(context.Context, string) (*analysisReport, error) {
+			clusterCalled = true
+			return nil, errors.New("cluster should not be contacted")
+		}
+
+		missingPath := filepath.Join(t.TempDir(), "does-not-exist.yaml")
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{name: "missing local path", args: []string{"coverage", "--verdict", "bogus", missingPath}},
+			{name: "cluster mode", args: []string{"coverage", "--cluster", "--verdict", "bogus"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clusterCalled = false
+				var out bytes.Buffer
+				cmd := GetWebhookCmd()
+				cmd.SetOut(&out)
+				cmd.SetArgs(tc.args)
+
+				err := cmd.Execute()
+				require.EqualError(t, err, `invalid --verdict "bogus"; supported: matched, not-matched, indeterminate`)
+				assert.False(t, clusterCalled)
+				assert.Empty(t, out.String())
+			})
+		}
+	})
+
 	t.Run("rejects whitespace --output", func(t *testing.T) {
 		cmd := GetWebhookCmd()
 		cmd.SetArgs([]string{"coverage", "--output", "   ", "pod.yaml"})
