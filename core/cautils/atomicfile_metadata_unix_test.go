@@ -12,31 +12,42 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func alternateTestGroup(t *testing.T) int {
+func inheritedFileGroup(t *testing.T, dir string) int {
 	t.Helper()
-	egid := os.Getegid()
+	probe := filepath.Join(dir, "gid-probe")
+	require.NoError(t, os.WriteFile(probe, nil, 0o600))
+	gid := testFileGID(t, probe)
+	require.NoError(t, os.Remove(probe))
+	return gid
+}
+
+func alternateTestGroup(t *testing.T, dir string) int {
+	t.Helper()
+	inherited := inheritedFileGroup(t, dir)
 	if os.Geteuid() == 0 {
 		gid := 12345
-		if gid == egid {
+		if gid == inherited {
 			gid = 12346
 		}
 		return gid
 	}
+	candidates := []int{os.Getegid()}
 	groups, err := os.Getgroups()
 	if err == nil {
-		for _, gid := range groups {
-			if gid != egid {
-				return gid
-			}
+		candidates = append(candidates, groups...)
+	}
+	for _, gid := range candidates {
+		if gid != inherited {
+			return gid
 		}
 	}
-	t.Skip("no supplementary group available to change file ownership")
+	t.Skip("no group available that differs from the directory's inherited group")
 	return 0
 }
 
-func prepareExistingGroupFile(t *testing.T, gid int, data []byte) string {
+func prepareExistingGroupFile(t *testing.T, dir string, gid int, data []byte) string {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "report.json")
+	path := filepath.Join(dir, "report.json")
 	require.NoError(t, os.WriteFile(path, data, 0o640))
 	if err := os.Chown(path, -1, gid); err != nil {
 		t.Skipf("cannot change test file group to %d: %v", gid, err)
@@ -54,8 +65,9 @@ func testFileGID(t *testing.T, path string) int {
 }
 
 func TestWriteFileAtomically_PreservesGroupOwnership(t *testing.T) {
-	gid := alternateTestGroup(t)
-	path := prepareExistingGroupFile(t, gid, []byte("initial report"))
+	dir := t.TempDir()
+	gid := alternateTestGroup(t, dir)
+	path := prepareExistingGroupFile(t, dir, gid, []byte("initial report"))
 
 	origInfo, err := os.Stat(path)
 	require.NoError(t, err)
@@ -73,8 +85,9 @@ func TestWriteFileAtomically_PreservesGroupOwnership(t *testing.T) {
 }
 
 func TestWriteFileAtomically_GroupPreservationFailureLeavesDestinationIntact(t *testing.T) {
-	gid := alternateTestGroup(t)
-	path := prepareExistingGroupFile(t, gid, []byte("initial report"))
+	dir := t.TempDir()
+	gid := alternateTestGroup(t, dir)
+	path := prepareExistingGroupFile(t, dir, gid, []byte("initial report"))
 
 	origChown := chownTempFile
 	t.Cleanup(func() { chownTempFile = origChown })
