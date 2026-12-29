@@ -380,6 +380,18 @@ func TestIsSensitivePath(t *testing.T) {
 		{name: "custom resource reusing a PersistentVolume CSI reference is redacted", kind: "MyCustomResource", path: "spec.csi.nodePublishSecretRef.name", want: true},
 		{name: "off-schema PersistentVolume CSI reference is redacted", kind: "PersistentVolume", path: "spec.extension.csi.nodePublishSecretRef.name", want: true},
 		{name: "PersistentVolume CSI reference field itself is redacted", kind: "PersistentVolume", path: "spec.csi.nodePublishSecretRef", want: true},
+		{name: "PersistentVolume iSCSI secret reference name is visible", kind: "PersistentVolume", path: "spec.iscsi.secretRef.name", want: false},
+		{name: "PersistentVolume iSCSI secret reference namespace is visible", kind: "PersistentVolume", path: "spec.iscsi.secretRef.namespace", want: false},
+		{name: "PersistentVolume RBD secret reference name is visible", kind: "PersistentVolume", path: "spec.rbd.secretRef.name", want: false},
+		{name: "PersistentVolume CephFS secret reference name is visible", kind: "PersistentVolume", path: "spec.cephfs.secretRef.name", want: false},
+		{name: "PersistentVolume Cinder secret reference name is visible", kind: "PersistentVolume", path: "spec.cinder.secretRef.name", want: false},
+		{name: "PersistentVolume FlexVolume secret reference name is visible", kind: "PersistentVolume", path: "spec.flexVolume.secretRef.name", want: false},
+		{name: "PersistentVolume ScaleIO secret reference name is visible", kind: "PersistentVolume", path: "spec.scaleIO.secretRef.name", want: false},
+		{name: "PersistentVolume StorageOS secret reference name is visible", kind: "PersistentVolume", path: "spec.storageos.secretRef.name", want: false},
+		{name: "custom resource reusing PersistentVolume secretRef is redacted", kind: "MyCustomResource", path: "spec.iscsi.secretRef.name", want: true},
+		{name: "off-schema PersistentVolume secretRef is redacted", kind: "PersistentVolume", path: "spec.extension.iscsi.secretRef.name", want: true},
+		{name: "scalar at PersistentVolume secretRef is redacted", kind: "PersistentVolume", path: "spec.iscsi.secretRef", want: true},
+		{name: "credential child inside PersistentVolume secretRef is redacted", kind: "PersistentVolume", path: "spec.iscsi.secretRef.password", want: true},
 		// A malformed manifest can put a scalar credential where the schema
 		// expects a reference object. These exemptions only excuse reference
 		// paths, never a value stored directly at the field.
@@ -522,6 +534,104 @@ func TestScalarAtSecretReferenceLocationIsRedacted(t *testing.T) {
 	assert.Equal(t, " (current: "+redactedValue+")", currentValueSuffix("Pod", obj, "spec.volumes[0].secret", false, nil))
 	got := failedPathValues(control, resource)
 	assert.Empty(t, got, "a scalar at a reference-object location must not reach evidence")
+}
+
+func TestReferenceObjectAtSecretReferenceLocationIsShown(t *testing.T) {
+	const (
+		secretName      = "fixture-referenced-secret"
+		credentialValue = "fixture-nested-credential-value"
+		registrySecret  = "fixture-registry-secret"
+	)
+	obj := map[string]any{
+		"spec": map[string]any{
+			"volumes": []any{
+				map[string]any{
+					"secret": map[string]any{
+						"secretName": secretName,
+						"password":   credentialValue,
+					},
+				},
+			},
+			"imagePullSecrets": []any{
+				map[string]any{"name": registrySecret},
+			},
+		},
+	}
+
+	t.Run("object shows reference name and redacts credential child", func(t *testing.T) {
+		got := currentValueSuffix("Pod", obj, "spec.volumes[0].secret", false, nil)
+		assert.Contains(t, got, `"secretName":"`+secretName+`"`)
+		assert.Contains(t, got, `"password":"`+redactedValue+`"`)
+		assert.NotContains(t, got, credentialValue)
+	})
+
+	t.Run("failedPathValues reports redacted object", func(t *testing.T) {
+		resource := &mockResource{kind: "Pod", obj: obj}
+		control := &resourcesresults.ResourceAssociatedControl{
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+				{Paths: []armotypes.PosturePaths{{FailedPath: "spec.volumes[0].secret"}}},
+			},
+		}
+		got := failedPathValues(control, resource)
+		require.Len(t, got, 1)
+		assert.Contains(t, got[0].Value, `"secretName":"`+secretName+`"`)
+		assert.Contains(t, got[0].Value, `"password":"`+redactedValue+`"`)
+		assert.NotContains(t, got[0].Value, credentialValue)
+	})
+
+	t.Run("list of reference objects shows names", func(t *testing.T) {
+		got := currentValueSuffix("Pod", obj, "spec.imagePullSecrets", false, nil)
+		assert.Equal(t, ` (current: [{"name":"`+registrySecret+`"}])`, got)
+	})
+}
+
+func TestPersistentVolumeNonCSISecretReferenceVisibility(t *testing.T) {
+	const (
+		secretName = "fixture-pv-secret"
+		namespace  = "fixture-storage"
+	)
+	obj := map[string]any{
+		"spec": map[string]any{
+			"iscsi": map[string]any{
+				"secretRef": map[string]any{
+					"name":      secretName,
+					"namespace": namespace,
+				},
+			},
+		},
+	}
+	resource := &mockResource{kind: "PersistentVolume", obj: obj}
+	controlWith := func(path string) *resourcesresults.ResourceAssociatedControl {
+		return &resourcesresults.ResourceAssociatedControl{
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+				{Paths: []armotypes.PosturePaths{{FailedPath: path}}},
+			},
+		}
+	}
+
+	for _, tc := range []struct{ path, want string }{
+		{"spec.iscsi.secretRef.name", secretName},
+		{"spec.iscsi.secretRef.namespace", namespace},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			assert.Equal(t, " (current: "+tc.want+")", currentValueSuffix("PersistentVolume", obj, tc.path, false, nil))
+			got := failedPathValues(controlWith(tc.path), resource)
+			require.Len(t, got, 1)
+			assert.Equal(t, tc.want, got[0].Value)
+		})
+	}
+
+	t.Run("scalar at PersistentVolume secretRef stays redacted", func(t *testing.T) {
+		scalarValue := "fixture-malformed-scalar"
+		scalarObj := map[string]any{
+			"spec": map[string]any{
+				"iscsi": map[string]any{"secretRef": scalarValue},
+			},
+		}
+		scalarResource := &mockResource{kind: "PersistentVolume", obj: scalarObj}
+		assert.Equal(t, " (current: "+redactedValue+")", currentValueSuffix("PersistentVolume", scalarObj, "spec.iscsi.secretRef", false, nil))
+		assert.Empty(t, failedPathValues(controlWith("spec.iscsi.secretRef"), scalarResource))
+	})
 }
 
 func TestEnrichedPathsForField(t *testing.T) {

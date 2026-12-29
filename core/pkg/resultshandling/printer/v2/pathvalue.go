@@ -84,11 +84,15 @@ func extractRedactedValueAtPath(kind string, obj map[string]any, path string) (s
 	if err != nil || len(segments) == 0 {
 		return "", false
 	}
-	if isSensitiveSegments(kind, segments) {
+	sensitive := isSensitiveSegments(kind, segments)
+	if sensitive && !terminalReferencePath(kind, segments) {
 		return "", false
 	}
 	cur, ok := resolveSegments(obj, segments)
 	if !ok {
+		return "", false
+	}
+	if sensitive && !isReferenceObjectValue(cur) {
 		return "", false
 	}
 	// A path naming one element of args or command reads a single string, but
@@ -362,7 +366,7 @@ func redactSensitiveDescendants(kind string, segments []pathSegment, v any) any 
 		out := make(map[string]any, len(val))
 		for key, child := range val {
 			childPath := append(slices.Clone(segments), pathSegment{Key: key, Index: -1})
-			if isSensitiveSegments(kind, childPath) {
+			if isSensitiveSegments(kind, childPath) && !isRedactableReferenceValue(kind, childPath, child) {
 				out[key] = redactedValue
 				continue
 			}
@@ -383,7 +387,7 @@ func redactSensitiveDescendants(kind string, segments []pathSegment, v any) any 
 				// its elements are classified by the keys below them.
 				childPath = append(childPath, pathSegment{Index: i})
 			}
-			if isSensitiveSegments(kind, childPath) {
+			if isSensitiveSegments(kind, childPath) && !isRedactableReferenceValue(kind, childPath, child) {
 				out[i] = redactedValue
 				continue
 			}
@@ -495,9 +499,9 @@ type safeFieldRule struct {
 	parents []parentSegment
 
 	// ancestorOnly marks a reference object or list whose name excuses paths
-	// below it but not a value stored directly at the field itself. A malformed
-	// manifest can put a scalar credential where the schema expects a reference
-	// object, and a terminal path must stay redacted there.
+	// below it. A value stored directly at the field is excused only when it is
+	// a map or list serialized with sensitive descendants redacted; a malformed
+	// manifest carrying a scalar credential there stays redacted.
 	ancestorOnly bool
 }
 
@@ -540,6 +544,25 @@ func podSpecVolumeSourceRules(sources ...string) []safeFieldRule {
 		}, ancestorOnly: true})
 	}
 	return rules
+}
+
+func persistentVolumeSecretRefRules(sources ...string) []safeFieldRule {
+	rules := make([]safeFieldRule, 0, len(sources))
+	for _, source := range sources {
+		rules = append(rules, safeFieldRule{
+			kinds:        []string{"PersistentVolume"},
+			parents:      []parentSegment{{key: "spec"}, {key: source}},
+			ancestorOnly: true,
+		})
+	}
+	return rules
+}
+
+func secretRefRules() []safeFieldRule {
+	sources := []string{"cephfs", "cinder", "flexVolume", "iscsi", "rbd", "scaleIO", "storageos"}
+	rules := podSpecContainerRules(parentSegment{key: "envFrom", list: true})
+	rules = append(rules, podSpecVolumeSourceRules(sources...)...)
+	return append(rules, persistentVolumeSecretRefRules(sources...)...)
 }
 
 func persistentVolumeCSISecretRefRule() safeFieldRule {
@@ -588,10 +611,7 @@ var safeFieldRules = map[string][]safeFieldRule{
 		parentSegment{key: "env", list: true},
 		parentSegment{key: "valueFrom"},
 	),
-	"secretref": append(
-		podSpecContainerRules(parentSegment{key: "envFrom", list: true}),
-		podSpecVolumeSourceRules("cephfs", "cinder", "flexVolume", "iscsi", "rbd", "scaleIO", "storageos")...,
-	),
+	"secretref": secretRefRules(),
 	"secret": {
 		{onPodSpec: true, podSpecParents: []parentSegment{
 			{key: "volumes", list: true},
@@ -687,6 +707,32 @@ func matchesSafeField(kind, name string, parents []pathSegment, terminal bool) b
 		}
 	}
 	return false
+}
+
+// terminalReferencePath reports whether segments select a reference field at
+// its own terminal position, governed by an ancestorOnly rule. Such a field
+// excuses paths below it, but a scalar stored directly there must stay hidden.
+func terminalReferencePath(kind string, segments []pathSegment) bool {
+	if len(segments) == 0 {
+		return false
+	}
+	last := len(segments) - 1
+	name := normalizeFieldName(segments[last].Key)
+	return matchesSafeField(kind, name, segments[:last], false) &&
+		!matchesSafeField(kind, name, segments[:last], true)
+}
+
+func isReferenceObjectValue(v any) bool {
+	switch v.(type) {
+	case map[string]any, []any:
+		return true
+	default:
+		return false
+	}
+}
+
+func isRedactableReferenceValue(kind string, segments []pathSegment, v any) bool {
+	return terminalReferencePath(kind, segments) && isReferenceObjectValue(v)
 }
 
 // hasSecretShapedFieldName reports whether path's final segment looks like a
@@ -1047,14 +1093,11 @@ func currentValueSuffix(kind string, obj map[string]any, path string, showSecret
 		}
 		return ""
 	}
-	if isSensitivePath(kind, path) {
-		if pathResolves(obj, path) {
-			return " (current: " + redactedValue + ")"
-		}
-		return ""
-	}
 	if val, ok := extractRedactedValueAtPath(kind, obj, path); ok {
 		return " (current: " + val + ")"
+	}
+	if isSensitivePath(kind, path) && pathResolves(obj, path) {
+		return " (current: " + redactedValue + ")"
 	}
 	return ""
 }
