@@ -193,3 +193,35 @@ func TestIaCScanControls_IgnoresTheControlInputResource(t *testing.T) {
 	failed, _ := failedDeployments(t, ksServer, "scan_local_iac_controls", map[string]any{"path": dir, "control_ids": "C-0046"})
 	assert.Equal(t, []string{"setuid"}, failed)
 }
+
+func TestControlInputSignaturePolicy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.json")
+	t.Setenv("KUBESCAPE_COSIGN_POLICY_FILE", path)
+	server := &KubescapeMcpserver{
+		policyGetter: newPolicySource("NET_RAW"),
+		k8sClient: newFakeLiveCluster(t, deploymentWithCapability("setuid", "SETUID"), controlInput(map[string]any{
+			"insecureCapabilities": []any{"SETUID"}, "cosignRekorURL": []any{"https://cluster.invalid"},
+		})),
+	}
+	// Neither path may silently fall back when the operator policy is missing.
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"list_controls_config", map[string]any{"search": "cosignRekorURL"}},
+		{"scan_controls", map[string]any{"control_ids": "C-0046"}},
+	} {
+		text, ok := callToolText(t, server, tc.tool, tc.args)
+		require.False(t, ok, text)
+		assert.Contains(t, text, "KUBESCAPE_COSIGN_POLICY_FILE")
+		assert.NotContains(t, text, path)
+	}
+	require.NoError(t, os.WriteFile(path, []byte(`{"cosignRekorURL":["https://rekor.internal"],"trustedCosignIdentities":["issuer signer"]}`), 0o600))
+	text, ok := callToolText(t, server, "list_controls_config", map[string]any{"search": "cosignRekorURL"})
+	require.True(t, ok, text)
+	assert.Contains(t, text, "https://rekor.internal")
+	assert.NotContains(t, text, "cluster.invalid")
+	failed, degraded := failedDeployments(t, server, "scan_controls", map[string]any{"control_ids": "C-0046"})
+	assert.Equal(t, []string{"setuid"}, failed)
+	assert.False(t, degraded)
+}

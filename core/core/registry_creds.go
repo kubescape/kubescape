@@ -288,7 +288,8 @@ func splitRegistryHost(hostport string) (labels []string, port string) {
 // kubelet, it orders the matching keys in reverse lexical order, so a key
 // scoped to a repository path comes before the bare registry host and a
 // literal host before a wildcard one. The order is deterministic even when
-// several keys match.
+// several keys match. An explicit username and password that auth overrides
+// are marked as a fallback, which credentialsForImage moves to the end.
 func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository string) []registryCredential {
 	keys := make([]registryKey, 0, len(auths))
 	for raw := range auths {
@@ -306,6 +307,7 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 	var matches []registryCredential
 	for _, key := range keys {
 		auth := auths[key.raw]
+		var overridden *imagescan.RegistryCredentials
 		creds := imagescan.RegistryCredentials{
 			// The scanner matches credentials to the registry an image is
 			// pulled from, so a wildcard key must not become the authority.
@@ -322,6 +324,13 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 			username, password, found := strings.Cut(string(decoded), ":")
 			if err == nil && found {
 				if strings.TrimSpace(username) != "" && strings.TrimSpace(password) != "" {
+					// The scanner ignores blank fields, so only a complete
+					// explicit pair is worth a retry.
+					if strings.TrimSpace(auth.Username) != "" && strings.TrimSpace(auth.Password) != "" {
+						explicit := creds
+						explicit.Fallback = true
+						overridden = &explicit
+					}
 					creds.Username = username
 					creds.Password = password
 				}
@@ -333,6 +342,9 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 		}
 		if creds.Token != "" || (creds.Username != "" && creds.Password != "") {
 			matches = append(matches, registryCredential{key: key.host + key.path, credentials: creds})
+		}
+		if overridden != nil {
+			matches = append(matches, registryCredential{key: key.host + key.path, credentials: *overridden})
 		}
 	}
 	return matches

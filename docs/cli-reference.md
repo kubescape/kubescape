@@ -1576,6 +1576,42 @@ a config omits, so the live `envFrom` survives.
 | `--skip-controls` | Leave these control IDs untouched (comma-separated, case-insensitive). Takes precedence over `--include-controls`, and disables `--container-profile` drift remediation | - |
 | `--base-path <path>` | Restrict fixes to this directory: the report's recorded scan location must resolve inside it. Use it when the report file comes from a source you don't fully trust, such as a shared CI artifact; without it, the recorded location is trusted as-is | - |
 
+### Recovering from a stale Helm post-renderer patch
+
+**Verify without the old renderer.** After a patch test fails, render the current chart
+matching the release, namespace, values, overrides, upgrade mode and cluster capabilities.
+For every scan below, reuse the original controls or frameworks, pinned policy version,
+control inputs and exceptions. Adapt the flags and run from the parent of `my-chart/`.
+
+```bash
+scan=(kubescape scan control C-0016 --use-from policy.json --controls-config controls.json \
+      --exceptions exceptions.json --format json)
+helm template my-release ./my-chart --namespace production --values prod.yaml > rendered.yaml
+"${scan[@]}" rendered.yaml --output verification.json
+```
+
+Source paths affect `resourceID`. Use it to link `resources[]` and `results[]` within each report.
+Across reports, match each affected `resources[].object` by `apiVersion`, `kind`,
+`metadata.namespace` and `metadata.name`. Stop on missing or ambiguous matches.
+Then check each original `controlID` in the matched result's `controls[]`. Local scans honor
+inline exceptions. For `status.subStatus` of `w/exceptions`, rescan without that exception.
+Remove `--post-renderer` only if every affected control ran and passed on each resource.
+
+**If findings remain, scan the chart.** `fix` needs a chart report to generate Helm patches.
+Use the same shell, directory, values and overrides. Choose a fresh output directory.
+
+```bash
+"${scan[@]}" ./my-chart --release-name my-release --release-namespace production \
+  --values prod.yaml --output chart-report.json
+kubescape fix chart-report.json --release-name my-release --release-namespace production \
+  --values prod.yaml --output-kustomize ./replacement --output-post-renderer ./replacement
+```
+
+A no-output run can leave stale files. Review skipped-resource warnings even if both
+`Kustomize patches written` and `Helm post-renderer script written` appear.
+After both messages, render with `--post-renderer ./replacement/renderer.sh` and rescan.
+Deploy only if every affected resource and control passes the JSON checks above.
+
 ### Selecting controls to fix
 
 By default `kubescape fix` remediates every failed control it can. In a pipeline
@@ -2423,6 +2459,76 @@ used. Use `kubescape list controls-config` to check that the released C-0236
 rule declares the inputs it should read; this confirms the scan's rule inputs
 only when the scan uses that same released policy source (if the scan uses a
 local policy or a pinned release, inspect the policy actually used by the scan).
+
+##### Who controls signature policy?
+
+By default, when a posture scan reads the cluster-scoped `ControlInput` named `default`,
+anyone who can change that object can change the signature settings the
+loaded rule consumes. A writer can change the accepted signers, whether
+verification requires a transparency log entry, and where the scanner
+sends Rekor lookups for signatures without a bundle. Selecting a private
+Rekor endpoint does not by itself establish trust in its log key.
+
+**Cluster-managed policy.** Reserve creation, updates, patches and deletion
+of `controlinputs.kubescape.io` for trusted policy administrators. Review
+automation accounts and broader grants too. For the input lookup alone,
+the scanner needs only this [ClusterRole rule](https://kubernetes.io/docs/reference/access-authn-authz/rbac/).
+
+```yaml
+rules:
+  - apiGroups: ["kubescape.io"]
+    resources: ["controlinputs"]
+    resourceNames: ["default"]
+    verbs: ["get"]
+```
+
+**Independent policy administration.** To keep other inputs cluster-managed,
+set `KUBESCAPE_COSIGN_POLICY_FILE` to an absolute path in the CLI or MCP
+server environment. Mount the file read-only and protect the process
+environment, policy file and rule source from cluster configuration writers.
+For example, to trust one keyless signer and require a transparency log,
+save the following JSON as `/etc/kubescape/signatures.json`.
+
+```json
+{
+  "trustedCosignIdentities": ["^https://issuer[.]example[.]org$ ^release@example[.]org$"],
+  "cosignRequireTransparencyLog": ["true"]
+}
+```
+
+```sh
+export KUBESCAPE_COSIGN_POLICY_FILE=/etc/kubescape/signatures.json
+kubescape list controls-config --format json
+```
+
+Each posture scan and control input listing reads the file after normal
+source selection and fallback, including when using `--controls-config`.
+It replaces all four signature inputs above. Omitted entries are removed,
+so a cluster cannot supply extra signers, select a different Rekor service
+or disable the default transparency requirement. Other inputs are unchanged.
+
+Use only the four keys above and supply at least one public key or identity.
+If present, the log setting must contain one `"true"` or `"false"` string,
+and the Rekor setting must contain one HTTPS URL without user information,
+query or fragment. An unreadable file or invalid configuration stops the
+scan or listing. The verifier still interprets keys and identity expressions
+as described below. Only include public material because listings show the
+configured values.
+
+This setting governs inputs to trusted rules. It does not enable C-0236,
+replace fixed inputs embedded in a policy, or filter outbound connections.
+Unset the variable to restore normal input selection.
+
+**Network access.** Restrict outbound connections where the scanner runs.
+Allow the registries and trust services the deployment requires, including
+the approved private Rekor endpoint if applicable. For in-cluster scanners,
+use an enforced [egress policy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+or gateway. For scanners outside the cluster, apply restrictions on the
+host or network. Manage these controls independently of cluster writers
+when duties are separated. Restricting network access alone cannot require
+a transparency log entry or limit which signers a rule accepts.
+
+##### Signature policy examples
 
 Key-signed image with no transparency-log entry:
 
