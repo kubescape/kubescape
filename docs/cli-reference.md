@@ -906,7 +906,8 @@ threshold — for example, a single silent failed GVR pull yields a score of 97.
 > if you rely on this flag in CI.
 
 A rule that fails to evaluate (for example a Rego rule that does not compile,
-or a CEL control with no policy in the embedded bundle) does not fail the scan.
+or a CEL control with no policy in the embedded bundle) does not fail the scan,
+unless `--severity-threshold` is set and its control is at or above that severity.
 Its control is reported as not evaluated, with the error as the reason, and
 the coverage score drops. To fail the run whenever any control could not be
 evaluated, pass `--fail-coverage-below 100`: the report is still written. This
