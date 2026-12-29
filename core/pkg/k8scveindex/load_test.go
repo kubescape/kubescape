@@ -3,6 +3,7 @@ package k8scveindex
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -177,17 +178,40 @@ func TestLoad_PropagatesContextErrorOnRefreshFailure(t *testing.T) {
 	})
 
 	t.Run("client timeout still falls back to embedded feed", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			<-r.Context().Done()
-		}))
-		defer srv.Close()
+		var (
+			calls        int
+			hasDeadline  bool
+			transportErr error
+		)
+		// Wait on r.Context().Done() instead of delegating to *http.Transport:
+		// wrapping *http.Transport makes net/http's setRequestCancel also set
+		// req.Cancel, which can race with the deadline and return plain
+		// "net/http: request canceled" rather than a net.Error.
+		client := &http.Client{
+			Timeout: 20 * time.Millisecond,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				_, hasDeadline = r.Context().Deadline()
+				<-r.Context().Done()
+				transportErr = r.Context().Err()
+				return nil, transportErr
+			}),
+		}
 
-		client := srv.Client()
-		client.Timeout = 20 * time.Millisecond
-
-		ix, src, err := Load(context.Background(), Options{URL: srv.URL, Client: client})
+		ix, src, err := Load(context.Background(), Options{URL: "http://example.invalid/feed.json", Client: client})
 		require.NoError(t, err)
+		assert.Equal(t, 1, calls)
+		assert.True(t, hasDeadline, "expected client timeout to set a request deadline")
+		var netErr net.Error
+		require.ErrorAs(t, transportErr, &netErr)
+		assert.True(t, netErr.Timeout(), "expected timeout error, got %v", transportErr)
 		assert.Equal(t, SourceEmbedded, src)
 		assert.NotNil(t, ix)
 	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
