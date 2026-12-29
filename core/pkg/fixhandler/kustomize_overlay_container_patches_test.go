@@ -1051,6 +1051,7 @@ func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T)
 		{name: "labels with includeSelectors", overlayFields: "labels:\n  - {pairs: {owner: team}, includeSelectors: true}\n", path: "spec.selector.matchLabels.custom", refused: true},
 		{name: "labels with includeTemplates", overlayFields: "labels:\n  - {pairs: {owner: team}, includeTemplates: true}\n", path: "spec.template.metadata.labels.custom", refused: true},
 		{name: "labels without selectors", overlayFields: "labels:\n  - pairs: {owner: team}\n", path: "spec.selector.matchLabels.custom"},
+		{name: "labels without templates", overlayFields: "labels:\n  - pairs: {owner: team}\n", path: "spec.template.metadata.labels.owner"},
 		{name: "labels in a custom field", overlayFields: "labels:\n  - pairs: {owner: team}\n    fields: [{path: spec/custom, create: true}]\n", path: "spec.custom.other", refused: true},
 		{name: "label of the overlay", overlayFields: "commonLabels: {owner: team}\n", path: "metadata.labels.owner", refused: true},
 		{name: "annotation of the overlay", overlayFields: "commonAnnotations: {owner: team}\n", path: "metadata.annotations.owner", refused: true},
@@ -1089,17 +1090,21 @@ func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T)
 
 // The fields of the overlay do not matter for a fix next to them if the base has the parent.
 func TestApplyKustomizeOverlay_FieldNextToLabelsOfTheOverlay(t *testing.T) {
-	for path, refused := range map[string]bool{"metadata.labels.custom": false, "metadata.labels.owner": true, "spec.replicas": false} {
+	for path, refused := range map[string]bool{
+		"metadata.labels.custom": false, "metadata.labels.owner": true,
+		"spec.selector.matchLabels.custom": false, "spec.selector.matchLabels.owner": true,
+		"spec.template.metadata.labels.custom": false, "spec.template.metadata.labels.owner": true,
+		"spec.replicas": false,
+	} {
 		t.Run(path, func(t *testing.T) {
 			root, overlayDir := writeHardenedOverlay(t, "", "")
 			require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"),
 				[]byte("resources: [../../base, other.yaml]\ncommonLabels: {owner: team}\nreplicas: [{name: other, count: 2}]\n"), 0600))
 			require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "other.yaml"),
 				[]byte(strings.Replace(overlayContainersBase, "name: my-app", "name: other", 1)), 0600))
-			deployment := filepath.Join(root, "base", "deployment.yaml")
-			content, err := os.ReadFile(deployment)
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(deployment, []byte(strings.Replace(string(content), "  name: my-app\n", "  name: my-app\n  labels: {app: shop}\n", 1)), 0600))
+			base := strings.Replace(overlayContainersBase, "  name: my-app\nspec:\n  template:\n",
+				"  name: my-app\n  labels: {app: shop}\nspec:\n  selector: {matchLabels: {app: shop}}\n  template:\n    metadata: {labels: {app: shop}}\n", 1)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
 
 			fix := func() (int, []error) { return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", path) }
 			if refused {
