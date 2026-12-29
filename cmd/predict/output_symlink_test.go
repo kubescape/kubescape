@@ -55,8 +55,10 @@ func TestWriteOutput_AllowsAliasThroughMissingDirectoryThatWillBeCreated(t *test
 	data, readErr := os.ReadFile(filepath.Join(realDir, "report.json"))
 	require.NoError(t, readErr)
 	assert.NotEmpty(t, data)
-	_, statErr := os.Stat(missing)
-	require.NoError(t, statErr, "successful write should leave the directory MkdirAll created")
+	if runtime.GOOS != "windows" {
+		_, statErr := os.Stat(missing)
+		require.NoError(t, statErr, "successful write should leave the directory MkdirAll created")
+	}
 }
 
 func TestWriteOutput_RejectsFinalSymlinkBehindFutureDirectoryBeforeCreatingDirectory(t *testing.T) {

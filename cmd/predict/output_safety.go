@@ -116,15 +116,21 @@ func rejectPredictOutputSymlinksBeforeCreate(output string) error {
 	return err
 }
 
-const maxPSSSymlinkDepth = 64
+const (
+	maxPSSSymlinkDepth      = 64
+	maxPSSSymlinkExpansions = 64
+)
+
+var errPSSSymlinkLimit = errors.New("pss output symlink resolution limit exceeded")
 
 func resolvePSSOutputPath(output string, followFinalSymlink bool) (string, error) {
-	return resolvePSSOutputPathInternal(output, followFinalSymlink, make(map[string]struct{}), 0)
+	expansions := 0
+	return resolvePSSOutputPathInternal(output, followFinalSymlink, make(map[string]struct{}), &expansions, 0)
 }
 
-func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, futureDirs map[string]struct{}, depth int) (string, error) {
+func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, futureDirs map[string]struct{}, expansions *int, depth int) (string, error) {
 	if depth > maxPSSSymlinkDepth {
-		return "", fmt.Errorf("too many levels of symbolic links while resolving %q", output)
+		return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %q", errPSSSymlinkLimit, output)
 	}
 	real, rest, err := resolvePSSBaseAnchor(output)
 	if err != nil {
@@ -190,9 +196,11 @@ func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, future
 		}
 		if isNotExistError(err) {
 			if isSymlink {
-				if resolved, resolveErr := resolveSymlinkWithFutureDirs(candidate, futureDirs, depth+1); resolveErr == nil {
+				if resolved, resolveErr := resolveSymlinkWithFutureDirs(candidate, futureDirs, expansions, depth+1); resolveErr == nil {
 					real = resolved
 					continue
+				} else if errors.Is(resolveErr, errPSSSymlinkLimit) {
+					return "", resolveErr
 				}
 			}
 			// A dangling symlink cannot be resolved. Do not wrap ENOENT: callers
@@ -206,10 +214,14 @@ func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, future
 
 // resolveSymlinkWithFutureDirs resolves a symlink whose target depends on
 // directories MkdirAll will create before writeOutput opens the output.
-func resolveSymlinkWithFutureDirs(link string, futureDirs map[string]struct{}, depth int) (string, error) {
+func resolveSymlinkWithFutureDirs(link string, futureDirs map[string]struct{}, expansions *int, depth int) (string, error) {
 	if depth > maxPSSSymlinkDepth {
-		return "", fmt.Errorf("too many levels of symbolic links while resolving %q", link)
+		return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %q", errPSSSymlinkLimit, link)
 	}
+	if *expansions >= maxPSSSymlinkExpansions {
+		return "", fmt.Errorf("%w: too many symbolic link expansions while resolving %q", errPSSSymlinkLimit, link)
+	}
+	*expansions++
 	target, err := os.Readlink(link)
 	if err != nil {
 		return "", err
@@ -222,15 +234,15 @@ func resolveSymlinkWithFutureDirs(link string, futureDirs map[string]struct{}, d
 	default:
 		targetPath = filepath.Dir(link) + string(filepath.Separator) + target
 	}
-	return resolveExistingOrFuturePath(targetPath, futureDirs, depth)
+	return resolveExistingOrFuturePath(targetPath, futureDirs, expansions, depth)
 }
 
 // resolveExistingOrFuturePath resolves an absolute path for a symlink target.
 // Missing components are allowed only when they are scheduled to be created by
 // MkdirAll; ordinary missing components cannot be traversed, even through "..".
-func resolveExistingOrFuturePath(path string, futureDirs map[string]struct{}, depth int) (string, error) {
+func resolveExistingOrFuturePath(path string, futureDirs map[string]struct{}, expansions *int, depth int) (string, error) {
 	if depth > maxPSSSymlinkDepth {
-		return "", fmt.Errorf("too many levels of symbolic links while resolving %q", path)
+		return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %q", errPSSSymlinkLimit, path)
 	}
 	real, rest, err := resolvePSSBaseAnchor(path)
 	if err != nil {
@@ -261,7 +273,7 @@ func resolveExistingOrFuturePath(path string, futureDirs map[string]struct{}, de
 			return "", err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			resolved, err := resolveSymlinkWithFutureDirs(candidate, futureDirs, depth+1)
+			resolved, err := resolveSymlinkWithFutureDirs(candidate, futureDirs, expansions, depth+1)
 			if err != nil {
 				return "", err
 			}
