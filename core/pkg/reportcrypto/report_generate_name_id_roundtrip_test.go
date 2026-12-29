@@ -61,6 +61,14 @@ spec:
 // session and those the decrypted report gives its resources and results.
 func encryptDecryptReport(t testing.TB, workloads []workloadinterface.IMetadata) (plain, resources, results []string) {
 	t.Helper()
+	plain, _, resources, results = encryptDecryptReportIDs(t, workloads)
+	return plain, resources, results
+}
+
+// encryptDecryptReportIDs is encryptDecryptReport that also returns the
+// resource IDs of the encrypted report, before it is decrypted.
+func encryptDecryptReportIDs(t testing.TB, workloads []workloadinterface.IMetadata) (plain, encrypted, resources, results []string) {
+	t.Helper()
 	catalog := make(map[string]workloadinterface.IMetadata, len(workloads))
 	resultsByID := make(map[string]resourcesresults.Result, len(workloads))
 	for _, workload := range workloads {
@@ -87,6 +95,7 @@ func encryptDecryptReport(t testing.TB, workloads []workloadinterface.IMetadata)
 	require.NoError(t, anonymizer.ApplyEncrypted(handler, dek, []byte(exceptionTestMasterKey)))
 	encryptedJSON, err := handler.ToJson()
 	require.NoError(t, err)
+	encrypted = reportResourceIDs(t, encryptedJSON)
 
 	decryptedJSON, err := reportcrypto.DecryptReport(encryptedJSON, []byte(exceptionTestMasterKey))
 	require.NoError(t, err)
@@ -105,7 +114,31 @@ func encryptDecryptReport(t testing.TB, workloads []workloadinterface.IMetadata)
 	for _, result := range report.Results {
 		results = append(results, result.ResourceID)
 	}
-	return plain, resources, results
+	return plain, encrypted, resources, results
+}
+
+func reportResourceIDs(t testing.TB, report []byte) []string {
+	t.Helper()
+	var parsed struct {
+		Resources []struct {
+			ResourceID string `json:"resourceID"`
+		} `json:"resources"`
+	}
+	require.NoError(t, json.Unmarshal(report, &parsed))
+	ids := make([]string, 0, len(parsed.Resources))
+	for _, resource := range parsed.Resources {
+		ids = append(ids, resource.ResourceID)
+	}
+	return ids
+}
+
+// pathHash is the path= part of a file-scan resource ID, the hash of the
+// resource's sourcePath, without the API, namespace, kind and name after it.
+func pathHash(t testing.TB, id string) string {
+	t.Helper()
+	hash, _, found := strings.Cut(id, "/api=")
+	require.True(t, found && strings.HasPrefix(hash, "path="), id)
+	return hash
 }
 
 // loadManifests loads the files the way a directory scan does.
@@ -194,7 +227,10 @@ func TestDecryptReportRestoresTheIDOfAGenerateNameResourceOnWindows(t *testing.T
 }
 
 // A resource with neither a name nor a generateName still keeps the ID it had
-// in the encrypted report: there is nothing to rebuild one from.
+// in the encrypted report: there is nothing to rebuild one from. Its path= part
+// stays the hash of the encrypted sourcePath, which differs from the plain one,
+// so an ID rebuilt from the restored sourcePath would fail; the namespace after
+// it may still be decrypted in place.
 func TestDecryptReportKeepsTheIDOfAResourceWithNoName(t *testing.T) {
 	for name, metadata := range map[string]any{
 		"empty generateName": map[string]any{"generateName": "", "namespace": "dev"},
@@ -210,9 +246,15 @@ func TestDecryptReportKeepsTheIDOfAResourceWithNoName(t *testing.T) {
 			if metadata != "absent" {
 				object["metadata"] = metadata
 			}
-			_, resources, results := encryptDecryptReport(t, []workloadinterface.IMetadata{localworkload.NewLocalWorkload(object)})
+			plain, encrypted, resources, results := encryptDecryptReportIDs(t, []workloadinterface.IMetadata{localworkload.NewLocalWorkload(object)})
+			require.Len(t, plain, 1)
+			require.Len(t, encrypted, 1)
 			require.Len(t, resources, 1)
 			require.Len(t, results, 1)
+			encryptedHash := pathHash(t, encrypted[0])
+			require.NotEqual(t, pathHash(t, plain[0]), encryptedHash, "the encrypted sourcePath must hash differently, or a rebuilt ID could not be told apart")
+			assert.Equal(t, encryptedHash, pathHash(t, resources[0]))
+			assert.Equal(t, encryptedHash, pathHash(t, results[0]))
 			assert.Equal(t, resources, results)
 		})
 	}
