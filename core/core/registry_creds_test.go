@@ -1344,7 +1344,9 @@ func TestCredentialsMatchRegistry_CaseAndSchemeNormalization(t *testing.T) {
 			Password:  containerTypesPlaceholderPassword,
 		}
 
-		assert.True(t, shouldAppendDefaultCreds([]imagescan.RegistryCredentials{origCred}, cliMirrorMixed, origImage, mapping))
+		got, ok := defaultCredsForJob([]imagescan.RegistryCredentials{origCred}, cliMirrorMixed, origImage, mapping)
+		require.True(t, ok)
+		assert.Equal(t, cliMirrorMixed, got)
 	})
 
 	t.Run("matches https-prefixed and /v1/ Docker Hub authority aliases without matching unsafe or sub-path values", func(t *testing.T) {
@@ -1456,4 +1458,47 @@ func TestPullSecretRepositoryScopeWithMapping(t *testing.T) {
 		original + "=original", original + "=shared", original + "=original-alternate",
 		mirror + "=mirror", mirror + "=shared", mirror + "=mirror-alternate",
 	}, attempts)
+}
+
+func TestMappedCLIRepositoryPrecedence(t *testing.T) {
+	const host = "registry.example.com"
+	const original = host + "/team/app:1"
+	const mirror = host + "/mirror/team/app:1"
+	mapping := map[string]string{host: host + "/mirror"}
+	cli := imagescan.RegistryCredentials{Authority: host, Username: "cli", Password: "test"}
+	for _, tc := range []struct{ scope, first, second string }{
+		{"/team", "secret", "cli"},
+		{"/mirror/team", "cli", "secret"},
+	} {
+		t.Run(tc.first+"-on-original", func(t *testing.T) {
+			secret := dockerConfigSecret(t, "pull", registryAuth{host + tc.scope, "secret"})
+			api := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(secret)}
+			session := cautils.NewOPASessionObjMock()
+			pod := podPullingImage("app", "default", original, "pull")
+			session.AllResources[pod.GetID()] = pod
+			targets, creds, errs := collectImageScanTargetsWithMapping(cautils.ScanTypeCluster, session, t.Context(), cautils.ContextCluster, api, "", mapping)
+			require.Empty(t, errs)
+			jobs := buildWorkloadImageScanJobs(targets, creds, cli, mapping)
+			require.Len(t, jobs, 1)
+			for _, fallback := range []bool{false, true} {
+				var attempts []string
+				svc := &mappingRecordingImageScanService{scanFn: func(_ context.Context, image string, c imagescan.RegistryCredentials) (*cautils.ImageScanData, error) {
+					attempts = append(attempts, image+"="+c.Username)
+					if fallback && image == original {
+						return nil, &net.DNSError{Err: "no such host", Name: host}
+					}
+					return nil, errors.New("unauthorized")
+				}}
+				job := jobs[0]
+				_, err := scanWithRegistryMapping(t.Context(), svc, job.Image, job.RegistryCredentials, job.RegistryMapping, nil, nil, "")
+				require.Error(t, err)
+				want := []string{original + "=" + tc.first}
+				if fallback {
+					want = append(want, mirror+"="+tc.second)
+				}
+				t.Logf("scope=%s fallback=%t attempts=%q", tc.scope, fallback, attempts)
+				assert.Equal(t, want, attempts)
+			}
+		})
+	}
 }

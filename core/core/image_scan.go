@@ -2471,7 +2471,7 @@ func credentialsForImageWithCtxAndSelectorMode(ctx context.Context, image string
 	host, repository, ok := imageRegistryTarget(ctx, image, allowSourceSelectors)
 	if !ok {
 		// An unparseable target cannot establish a repository match.
-		unscoped := slices.DeleteFunc(slices.Clone(credsList), func(c imagescan.RegistryCredentials) bool { return c.RepositoryPath != "" })
+		unscoped := slices.DeleteFunc(slices.Clone(credsList), func(c imagescan.RegistryCredentials) bool { return c.RepositoryPath != "" || c.TargetImage != "" })
 		if len(unscoped) == 0 {
 			return []imagescan.RegistryCredentials{{}}
 		}
@@ -2481,6 +2481,9 @@ func credentialsForImageWithCtxAndSelectorMode(ctx context.Context, image string
 	explicit := false
 	seen := make(map[imagescan.RegistryCredentials]struct{}, len(credsList))
 	for _, creds := range credsList {
+		if creds.TargetImage != "" && creds.TargetImage != image {
+			continue
+		}
 		trimmed := creds.Trimmed()
 		if trimmed == (imagescan.RegistryCredentials{}) {
 			continue
