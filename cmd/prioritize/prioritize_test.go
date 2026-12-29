@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -154,6 +155,53 @@ func TestInvalidRankingLeavesOutputFileUntouched(t *testing.T) {
 	report, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, "previous report", string(report))
+}
+
+func TestExistingReportIsPreservedWhenReplacementWriteFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory write permissions do not block temporary file creation on Windows")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(path, []byte("previous report"), 0o600))
+	require.NoError(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	_, _, _, err := runCommand(t, sampleAnswer, nil, "-o", path)
+	require.ErrorContains(t, err, "write ranking report")
+
+	report, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	require.Equal(t, "previous report", string(report))
+	entries, readErr := os.ReadDir(dir)
+	require.NoError(t, readErr)
+	require.Len(t, entries, 1, "a failed replacement must not leave temporary files behind")
+}
+
+func TestOutputSymlinkIsReplacedWithoutWritingTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.txt")
+	require.NoError(t, os.WriteFile(target, []byte("keep"), 0o600))
+	link := filepath.Join(dir, "report.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	want, _, _, err := runCommand(t, sampleAnswer, nil, "--format", "json")
+	require.NoError(t, err)
+	_, _, _, err = runCommand(t, sampleAnswer, nil, "--format", "json", "-o", link)
+	require.NoError(t, err)
+
+	targetBytes, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(targetBytes), "output must not follow a symlink into its target")
+
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	require.Zero(t, info.Mode()&os.ModeSymlink, "the output symlink itself must be replaced")
+	report, err := os.ReadFile(link)
+	require.NoError(t, err)
+	require.Equal(t, want, string(report))
 }
 
 func TestUnsupportedFormatIsRefused(t *testing.T) {

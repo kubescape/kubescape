@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/kubescape/kubescape/v4/cmd/lsp"
 	"github.com/kubescape/kubescape/v4/cmd/mcpserver"
@@ -101,7 +103,10 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 				if err := run(ctx, &report, errOut, opts); err != nil {
 					return err
 				}
-				if err := os.WriteFile(opts.output, report.Bytes(), 0o600); err != nil {
+				if err := validateOutputDestination(opts.output); err != nil {
+					return fmt.Errorf("write ranking report %q: %w", opts.output, err)
+				}
+				if err := cautils.WriteFileAtomically(opts.output, report.Bytes(), 0o600); err != nil {
 					return fmt.Errorf("write ranking report %q: %w", opts.output, err)
 				}
 				return nil
@@ -129,6 +134,36 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table or json")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output file (default: stdout)")
 	return cmd
+}
+
+// validateOutputDestination keeps the existing error contract for invalid
+// output paths before the atomic writer runs. WriteFileAtomically creates
+// missing parent directories, while prioritize requires the parent directory
+// to already exist and reports an invalid destination as a PathError on the
+// output path itself.
+func validateOutputDestination(path string) error {
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		if info.IsDir() {
+			return &os.PathError{Op: "open", Path: path, Err: syscall.EISDIR}
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+
+	parentInfo, parentErr := os.Stat(filepath.Dir(path))
+	if parentErr != nil {
+		var pathErr *os.PathError
+		if errors.As(parentErr, &pathErr) {
+			return &os.PathError{Op: "open", Path: path, Err: pathErr.Err}
+		}
+		return &os.PathError{Op: "open", Path: path, Err: parentErr}
+	}
+	if !parentInfo.IsDir() {
+		return &os.PathError{Op: "open", Path: path, Err: syscall.ENOTDIR}
+	}
+	return nil
 }
 
 // arguments are the what_to_fix_first arguments for the flags that were set;
