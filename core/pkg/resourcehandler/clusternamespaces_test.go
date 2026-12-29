@@ -12,6 +12,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
@@ -31,8 +32,9 @@ import (
 
 // A binding can name a ServiceAccount in a deleted namespace. The API server
 // rejects a PolicyReport there, so the finding belongs in the report of the
-// binding, whatever the controls and the filters of the scan collect. A finding
-// in a namespace that exists, or that can exist, must stay there.
+// binding, whatever the controls and the filters of the scan collect. It also
+// rejects a new PolicyReport in a terminating namespace, whatever the finding is
+// about. A finding in a namespace that exists, or that can exist, must stay there.
 func TestPolicyReportOfDeletedNamespace(t *testing.T) {
 	k8sinterface.InitializeMapResourcesMock()
 	match := func(group, resource string) reporthandling.RuleMatchObjects {
@@ -60,7 +62,7 @@ func TestPolicyReportOfDeletedNamespace(t *testing.T) {
 		page2    error // error of the second page
 		later    error // error of every list after the first one
 		empty    bool  // the namespace list has no items
-		moved    bool  // the finding of the deleted namespace is in the report of the binding
+		moved    bool  // the findings of the deleted and the terminating namespace are in a report that can be created
 		requests int   // requests for namespaces without a label selector
 		warning  bool
 	}{
@@ -79,7 +81,7 @@ func TestPolicyReportOfDeletedNamespace(t *testing.T) {
 		{name: "encrypt", scanInfo: cautils.ScanInfo{EncryptionEnabled: true}, match: []reporthandling.RuleMatchObjects{clusterRoleBindings}},
 		{name: "other format", scanInfo: cautils.ScanInfo{Format: "json"}, match: []reporthandling.RuleMatchObjects{clusterRoleBindings}},
 		{name: "single workload", scanInfo: cautils.ScanInfo{ScanObject: workload, IsDeletedScanObject: true}, match: []reporthandling.RuleMatchObjects{match("apps", "Deployment"), clusterRoleBindings}},
-		{name: "controls do not read bindings", match: []reporthandling.RuleMatchObjects{match("apps", "Deployment")}},
+		{name: "controls do not read bindings", match: []reporthandling.RuleMatchObjects{match("apps", "Deployment")}, moved: true, requests: 2},
 	}
 	for _, tt := range tests {
 		for _, streaming := range []bool{false, true} {
@@ -116,7 +118,9 @@ func TestPolicyReportOfDeletedNamespace(t *testing.T) {
 						case tt.page2 != nil:
 							return true, nil, tt.page2
 						}
-						return true, list("", "v1", "Namespace", "team-b"), nil
+						last := list("", "v1", "Namespace", "team-b", "stuck")
+						last.Items[1].Object["metadata"].(map[string]any)["deletionTimestamp"] = "2026-01-02T03:04:05Z"
+						return true, last, nil
 					}
 					return true, list("", "v1", "Pod", "web"), nil
 				})
@@ -180,18 +184,30 @@ func TestPolicyReportOfDeletedNamespace(t *testing.T) {
 
 				// --hide and --encrypt change the names before the report is printed.
 				session.SourcePathsAnonymized = scanInfo.Hide || scanInfo.EncryptionEnabled
-				for _, namespace := range []string{"team-a", "team-b", "deleted"} {
-					session.AllResources[namespace] = objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
-						"kind": "ServiceAccount", "name": "deployer", "namespace": namespace,
-						"relatedObjects": []any{map[string]any{"apiVersion": rbac + "/v1", "kind": "ClusterRoleBinding", "metadata": map[string]any{"name": "deployer"}}},
-					})
-					session.ResourcesResult[namespace] = resourcesresults.Result{ResourceID: namespace, AssociatedControls: []resourcesresults.ResourceAssociatedControl{
-						{ControlID: "C-0035", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
-					}}
+				want := map[string]string{}
+				for _, namespace := range []string{"team-a", "team-b", "stuck", "deleted"} {
+					findings := map[string]workloadinterface.IMetadata{
+						"ServiceAccount": objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
+							"kind": "ServiceAccount", "name": "deployer", "namespace": namespace,
+							"relatedObjects": []any{map[string]any{"apiVersion": rbac + "/v1", "kind": "ClusterRoleBinding", "metadata": map[string]any{"name": "deployer"}}},
+						}),
+						"Deployment": workloadinterface.NewWorkloadObj(map[string]any{
+							"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": "web", "namespace": namespace},
+						}),
+					}
+					for kind, resource := range findings {
+						id := kind + " in " + namespace
+						want[id] = namespace
+						session.AllResources[id] = resource
+						session.ResourcesResult[id] = resourcesresults.Result{ResourceID: id, AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+							{ControlID: "C-0035", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+						}}
+					}
 				}
-				want := map[string]string{"team-a": "team-a", "team-b": "team-b", "deleted": "deleted"}
 				if tt.moved {
-					want["deleted"] = ""
+					want["ServiceAccount in deleted"] = ""
+					want["ServiceAccount in stuck"] = ""
+					want["Deployment in stuck"] = ""
 				}
 				assert.Equal(t, want, policyReportNamespaces(t, session, scanInfo.LabelSelector != ""))
 			})
@@ -200,7 +216,7 @@ func TestPolicyReportOfDeletedNamespace(t *testing.T) {
 }
 
 // policyReportNamespaces prints session as PolicyReports. It returns, for the
-// namespace of each result, the namespace of its report ("" is the
+// kind and namespace of each result, the namespace of its report ("" is the
 // ClusterPolicyReport).
 func policyReportNamespaces(t *testing.T, session *cautils.OPASessionObj, labelFiltered bool) map[string]string {
 	t.Helper()
@@ -221,6 +237,7 @@ func policyReportNamespaces(t *testing.T, session *cautils.OPASessionObj, labelF
 			} `json:"metadata"`
 			Results []struct {
 				Resources []struct {
+					Kind      string `json:"kind"`
 					Namespace string `json:"namespace"`
 				} `json:"resources"`
 			} `json:"results"`
@@ -228,7 +245,7 @@ func policyReportNamespaces(t *testing.T, session *cautils.OPASessionObj, labelF
 		require.NoError(t, yaml.Unmarshal(document, &report))
 		for _, result := range report.Results {
 			for _, resource := range result.Resources {
-				places[resource.Namespace] = report.Metadata.Namespace
+				places[resource.Kind+" in "+resource.Namespace] = report.Metadata.Namespace
 			}
 		}
 	}

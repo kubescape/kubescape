@@ -1002,11 +1002,19 @@ scan listed all namespaces and the subject's is not among them, Kubescape
 reports the subject where its binding is: in the `ClusterPolicyReport` for a
 `ClusterRoleBinding`, or in the binding's namespace for a `RoleBinding`.
 
-If the scan reads bindings but not all Namespaces, as in `scan control C-0035`,
-or with `--label-selector` or a kind filter that leaves them out, this format
-makes Kubescape list the namespaces with an extra request. It uses only their
-names: they are not scanned or counted. If the account cannot list all
-namespaces, Kubescape logs a warning and the findings stay in the subject's
+The API server also rejects a new `PolicyReport` in a namespace that is
+`Terminating`, which can last as long as a finalizer holds the namespace.
+Kubescape reports an RBAC subject there as if the namespace were already
+deleted. All other findings in that namespace, and those of a `RoleBinding` in
+it, go to the `ClusterPolicyReport`. Each result still names its resource and
+the resource's namespace. Kubernetes deletes the reports that the namespace
+already has together with its other objects.
+
+If the scan does not read all Namespaces, as in `scan control C-0035`, or with
+`--label-selector` or a kind filter that leaves them out, this format makes
+Kubescape list the namespaces with an extra request. It uses only their names
+and deletion timestamps: they are not scanned or counted. If the account cannot
+list all namespaces, Kubescape logs a warning and the findings stay in the resource's
 namespace. They also stay there in a single-workload scan and with `--hide` and
 `--encrypt`, which send no extra request.
 
