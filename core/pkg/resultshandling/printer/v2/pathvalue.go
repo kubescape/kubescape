@@ -92,7 +92,7 @@ func extractRedactedValueAtPath(kind string, obj map[string]any, path string) (s
 	if !ok {
 		return "", false
 	}
-	if sensitive && !isReferenceObjectValue(cur) {
+	if sensitive && !isSupportedReferenceValue(kind, segments, cur) {
 		return "", false
 	}
 	// A path naming one element of args or command reads a single string, but
@@ -361,12 +361,19 @@ func redactAssignment(s string) string {
 // entry appends a new segment. Values that are neither maps nor lists are
 // returned as they are.
 func redactSensitiveDescendants(kind string, segments []pathSegment, v any) any {
+	// A reference field's contents are fully governed by its shape: the
+	// sanitizer redacts everything the schema does not cover, and the shape
+	// admits no credential-shaped key, so there is nothing below for the
+	// descendant walk to redact.
+	if shape, ok := referenceShapeFor(kind, segments); ok {
+		return sanitizeReferenceValue(shape, v)
+	}
 	switch val := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(val))
 		for key, child := range val {
 			childPath := append(slices.Clone(segments), pathSegment{Key: key, Index: -1})
-			if isSensitiveSegments(kind, childPath) && !isRedactableReferenceValue(kind, childPath, child) {
+			if isSensitiveSegments(kind, childPath) && !isSupportedReferenceValue(kind, childPath, child) {
 				out[key] = redactedValue
 				continue
 			}
@@ -387,7 +394,7 @@ func redactSensitiveDescendants(kind string, segments []pathSegment, v any) any 
 				// its elements are classified by the keys below them.
 				childPath = append(childPath, pathSegment{Index: i})
 			}
-			if isSensitiveSegments(kind, childPath) && !isRedactableReferenceValue(kind, childPath, child) {
+			if isSensitiveSegments(kind, childPath) && !isSupportedReferenceValue(kind, childPath, child) {
 				out[i] = redactedValue
 				continue
 			}
@@ -499,11 +506,73 @@ type safeFieldRule struct {
 	parents []parentSegment
 
 	// ancestorOnly marks a reference object or list whose name excuses paths
-	// below it. A value stored directly at the field is excused only when it is
-	// a map or list serialized with sensitive descendants redacted; a malformed
-	// manifest carrying a scalar credential there stays redacted.
+	// below it. A value stored directly at the field is excused only when its
+	// contents match the field's shape: supported reference fields print, and
+	// anything else - a scalar, an unexpected field, an off-schema list - stays
+	// redacted.
 	ancestorOnly bool
+
+	// shape constrains what a value at an ancestorOnly field may contain. Only
+	// the listed keys are recognized reference content; anything else - an
+	// unexpected field such as "raw", or a list where the schema defines an
+	// object - is redacted rather than printed, because a manifest the API
+	// schema would reject can still reach the printer after a load error.
+	shape referenceShape
 }
+
+// referenceShape is the Kubernetes API content allowed at a terminal reference
+// field, keyed by normalized field name.
+type referenceShape struct {
+	// objectKeys are the field names a reference object may carry. A nil
+	// objectKeys means the field holds a list, not an object.
+	objectKeys []string
+	// listKeys are the field names each element of a reference list may carry.
+	// A nil listKeys means the field holds an object, not a list.
+	listKeys []string
+	// hasItems marks the "items" field of a projected or volume secret source
+	// as a list of KeyToPath entries (key, path, mode, user).
+	hasItems bool
+}
+
+// keyToPathKeys are the normalized field names of a KeyToPath entry, the
+// items of a SecretProjection or SecretVolumeSource.
+var keyToPathKeys = []string{"key", "path", "mode", "user"}
+
+// localObjectReferenceShape is a LocalObjectReference: the secretRef of the
+// pod and PersistentVolume volume sources, and the entries of imagePullSecrets.
+var localObjectReferenceShape = referenceShape{objectKeys: []string{"name"}}
+
+// secretEnvSourceShape is a SecretEnvSource: the secretRef of an envFrom entry.
+var secretEnvSourceShape = referenceShape{objectKeys: []string{"name", "optional"}}
+
+// secretKeySelectorShape is a SecretKeySelector: the secretKeyRef of a container
+// env valueFrom.
+var secretKeySelectorShape = referenceShape{objectKeys: []string{"name", "key", "optional"}}
+
+// secretReferenceShape is a SecretReference: the secretRef of a CSI volume
+// source.
+var secretReferenceShape = referenceShape{objectKeys: []string{"name", "namespace"}}
+
+// objectReferenceListShape is the entries of ServiceAccount.secrets, an
+// ObjectReference list.
+var objectReferenceListShape = referenceShape{listKeys: []string{"name", "namespace", "kind", "uid", "apiversion", "resourceversion", "fieldpath"}}
+
+// secretVolumeSourceShape is a SecretVolumeSource: a pod volume's secret field.
+var secretVolumeSourceShape = referenceShape{
+	objectKeys: []string{"secretname", "items", "defaultmode", "optional", "defaultuser"},
+	hasItems:   true,
+}
+
+// secretProjectionShape is a SecretProjection: the secret field of a projected
+// volume source.
+var secretProjectionShape = referenceShape{
+	objectKeys: []string{"name", "items", "optional"},
+	hasItems:   true,
+}
+
+// localObjectReferenceListShape is the entries of PodSpec.imagePullSecrets and
+// ServiceAccount.imagePullSecrets, a LocalObjectReference list.
+var localObjectReferenceListShape = referenceShape{listKeys: []string{"name"}}
 
 // safeFieldRules lists Kubernetes API fields whose names match a
 // secretFieldPatterns substring but which do not themselves hold a
@@ -525,34 +594,35 @@ type safeFieldRule struct {
 // two unrelated words. The distinction is semantic - a field naming or
 // describing a credential versus a field holding one - so it is drawn by
 // location, which is where that meaning actually lives.
-func podSpecContainerRules(tail ...parentSegment) []safeFieldRule {
+func podSpecContainerRules(shape referenceShape, tail ...parentSegment) []safeFieldRule {
 	rules := make([]safeFieldRule, 0, 3)
 	for _, containerField := range []string{"containers", "initContainers", "ephemeralContainers"} {
 		parents := make([]parentSegment, 0, 1+len(tail))
 		parents = append(parents, parentSegment{key: containerField, list: true})
 		parents = append(parents, tail...)
-		rules = append(rules, safeFieldRule{onPodSpec: true, podSpecParents: parents, ancestorOnly: true})
+		rules = append(rules, safeFieldRule{onPodSpec: true, podSpecParents: parents, ancestorOnly: true, shape: shape})
 	}
 	return rules
 }
 
-func podSpecVolumeSourceRules(sources ...string) []safeFieldRule {
+func podSpecVolumeSourceRules(shape referenceShape, sources ...string) []safeFieldRule {
 	rules := make([]safeFieldRule, 0, len(sources))
 	for _, source := range sources {
 		rules = append(rules, safeFieldRule{onPodSpec: true, podSpecParents: []parentSegment{
 			{key: "volumes", list: true}, {key: source},
-		}, ancestorOnly: true})
+		}, ancestorOnly: true, shape: shape})
 	}
 	return rules
 }
 
-func persistentVolumeSecretRefRules(sources ...string) []safeFieldRule {
+func persistentVolumeSecretRefRules(shape referenceShape, sources ...string) []safeFieldRule {
 	rules := make([]safeFieldRule, 0, len(sources))
 	for _, source := range sources {
 		rules = append(rules, safeFieldRule{
 			kinds:        []string{"PersistentVolume"},
 			parents:      []parentSegment{{key: "spec"}, {key: source}},
 			ancestorOnly: true,
+			shape:        shape,
 		})
 	}
 	return rules
@@ -560,9 +630,9 @@ func persistentVolumeSecretRefRules(sources ...string) []safeFieldRule {
 
 func secretRefRules() []safeFieldRule {
 	sources := []string{"cephfs", "cinder", "flexVolume", "iscsi", "rbd", "scaleIO", "storageos"}
-	rules := podSpecContainerRules(parentSegment{key: "envFrom", list: true})
-	rules = append(rules, podSpecVolumeSourceRules(sources...)...)
-	return append(rules, persistentVolumeSecretRefRules(sources...)...)
+	rules := podSpecContainerRules(secretEnvSourceShape, parentSegment{key: "envFrom", list: true})
+	rules = append(rules, podSpecVolumeSourceRules(localObjectReferenceShape, sources...)...)
+	return append(rules, persistentVolumeSecretRefRules(localObjectReferenceShape, sources...)...)
 }
 
 func persistentVolumeCSISecretRefRule() safeFieldRule {
@@ -570,6 +640,7 @@ func persistentVolumeCSISecretRefRule() safeFieldRule {
 		kinds:        []string{"PersistentVolume"},
 		parents:      mapPath("spec", "csi"),
 		ancestorOnly: true,
+		shape:        secretReferenceShape,
 	}
 }
 
@@ -608,6 +679,7 @@ var safeFieldRules = map[string][]safeFieldRule{
 	// Secret reference objects name or select a Secret; the Secret content
 	// itself is redacted separately by kind ("Secret").
 	"secretkeyref": podSpecContainerRules(
+		secretKeySelectorShape,
 		parentSegment{key: "env", list: true},
 		parentSegment{key: "valueFrom"},
 	),
@@ -615,27 +687,27 @@ var safeFieldRules = map[string][]safeFieldRule{
 	"secret": {
 		{onPodSpec: true, podSpecParents: []parentSegment{
 			{key: "volumes", list: true},
-		}, ancestorOnly: true},
+		}, ancestorOnly: true, shape: secretVolumeSourceShape},
 		{onPodSpec: true, podSpecParents: []parentSegment{
 			{key: "volumes", list: true}, {key: "projected"}, {key: "sources", list: true},
-		}, ancestorOnly: true},
+		}, ancestorOnly: true, shape: secretProjectionShape},
 	},
 	"controllerpublishsecretref": {persistentVolumeCSISecretRefRule()},
 	"controllerexpandsecretref":  {persistentVolumeCSISecretRefRule()},
 	"nodepublishsecretref": {
 		{onPodSpec: true, podSpecParents: []parentSegment{
 			{key: "volumes", list: true}, {key: "csi"},
-		}, ancestorOnly: true},
+		}, ancestorOnly: true, shape: secretReferenceShape},
 		persistentVolumeCSISecretRefRule(),
 	},
 	"nodestagesecretref":  {persistentVolumeCSISecretRefRule()},
 	"nodeexpandsecretref": {persistentVolumeCSISecretRefRule()},
 	"imagepullsecrets": {
-		{onPodSpec: true, ancestorOnly: true},
-		{kinds: []string{"ServiceAccount"}, ancestorOnly: true},
+		{onPodSpec: true, ancestorOnly: true, shape: localObjectReferenceListShape},
+		{kinds: []string{"ServiceAccount"}, ancestorOnly: true, shape: localObjectReferenceListShape},
 	},
 	"secrets": {
-		{kinds: []string{"ServiceAccount"}, ancestorOnly: true},
+		{kinds: []string{"ServiceAccount"}, ancestorOnly: true, shape: objectReferenceListShape},
 	},
 }
 
@@ -674,6 +746,22 @@ func equalParentPath(parents []pathSegment, want []parentSegment) bool {
 	return true
 }
 
+// ruleMatches reports whether kind and parents place rule at the documented
+// location.
+func ruleMatches(kind string, parents []pathSegment, rule safeFieldRule) bool {
+	if rule.onPodSpec {
+		prefix, ok := podSpecPrefixes[kind]
+		if !ok {
+			return false
+		}
+		canonical := make([]parentSegment, 0, len(prefix)+len(rule.podSpecParents))
+		canonical = append(canonical, prefix...)
+		canonical = append(canonical, rule.podSpecParents...)
+		return equalParentPath(parents, canonical)
+	}
+	return slices.Contains(rule.kinds, kind) && equalParentPath(parents, rule.parents)
+}
+
 // matchesSafeField reports whether kind, and the parents of a field named
 // name, place that field at one of the documented locations in
 // safeFieldRules. A kind absent from podSpecPrefixes never matches an
@@ -686,23 +774,7 @@ func matchesSafeField(kind, name string, parents []pathSegment, terminal bool) b
 		if terminal && rule.ancestorOnly {
 			continue
 		}
-		if rule.onPodSpec {
-			prefix, ok := podSpecPrefixes[kind]
-			if !ok {
-				continue
-			}
-			canonical := make([]parentSegment, 0, len(prefix)+len(rule.podSpecParents))
-			canonical = append(canonical, prefix...)
-			canonical = append(canonical, rule.podSpecParents...)
-			if equalParentPath(parents, canonical) {
-				return true
-			}
-			continue
-		}
-		if !slices.Contains(rule.kinds, kind) {
-			continue
-		}
-		if equalParentPath(parents, rule.parents) {
+		if ruleMatches(kind, parents, rule) {
 			return true
 		}
 	}
@@ -722,17 +794,135 @@ func terminalReferencePath(kind string, segments []pathSegment) bool {
 		!matchesSafeField(kind, name, segments[:last], true)
 }
 
-func isReferenceObjectValue(v any) bool {
+// referenceShapeFor returns the content shape of the reference field at
+// segments' terminal position. It reports false when segments do not select a
+// terminal reference location.
+func referenceShapeFor(kind string, segments []pathSegment) (referenceShape, bool) {
+	if !terminalReferencePath(kind, segments) {
+		return referenceShape{}, false
+	}
+	last := len(segments) - 1
+	name := normalizeFieldName(segments[last].Key)
+	for _, rule := range safeFieldRules[name] {
+		if rule.ancestorOnly && ruleMatches(kind, segments[:last], rule) {
+			return rule.shape, true
+		}
+	}
+	return referenceShape{}, false
+}
+
+// isSupportedReferenceValue reports whether v is a map or list - not a scalar -
+// of the kind the reference field at segments holds. What the map or list
+// contains is checked separately by sanitizeReferenceValue, which redacts
+// whatever the shape does not cover.
+func isSupportedReferenceValue(kind string, segments []pathSegment, v any) bool {
+	shape, ok := referenceShapeFor(kind, segments)
+	if !ok {
+		return false
+	}
 	switch v.(type) {
-	case map[string]any, []any:
-		return true
+	case map[string]any:
+		return shape.listKeys == nil
+	case []any:
+		return shape.objectKeys == nil
 	default:
 		return false
 	}
 }
 
-func isRedactableReferenceValue(kind string, segments []pathSegment, v any) bool {
-	return terminalReferencePath(kind, segments) && isReferenceObjectValue(v)
+// sanitizeReferenceValue returns v with every value that is not supported
+// reference content at segments replaced by redactedValue. The scanner reads
+// manifests without API schema admission, so a document the schema would reject
+// can still reach the printer; an unexpected field - "raw", or a list where
+// the schema defines an object - must not print in plaintext.
+func sanitizeReferenceValue(shape referenceShape, v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		if shape.listKeys != nil {
+			return redactedValue
+		}
+		out := make(map[string]any, len(val))
+		for key, child := range val {
+			name := normalizeFieldName(key)
+			switch {
+			case shape.hasItems && name == "items":
+				out[key] = sanitizeKeyToPathList(child)
+			case slices.Contains(shape.objectKeys, name) && isScalarValue(child):
+				out[key] = child
+			default:
+				out[key] = redactedValue
+			}
+		}
+		return out
+	case []any:
+		if shape.objectKeys != nil {
+			return redactedValue
+		}
+		out := make([]any, len(val))
+		for i, element := range val {
+			out[i] = sanitizeReferenceElement(shape, element)
+		}
+		return out
+	default:
+		return redactedValue
+	}
+}
+
+// sanitizeReferenceElement redacts the fields of one reference-list element
+// that the shape does not cover.
+func sanitizeReferenceElement(shape referenceShape, v any) any {
+	entry, ok := v.(map[string]any)
+	if !ok {
+		return redactedValue
+	}
+	out := make(map[string]any, len(entry))
+	for key, child := range entry {
+		if slices.Contains(shape.listKeys, normalizeFieldName(key)) && isScalarValue(child) {
+			out[key] = child
+		} else {
+			out[key] = redactedValue
+		}
+	}
+	return out
+}
+
+// sanitizeKeyToPathList redacts the entries of a secret source's "items" field
+// that are not KeyToPath maps of scalar fields.
+func sanitizeKeyToPathList(v any) any {
+	list, ok := v.([]any)
+	if !ok {
+		return redactedValue
+	}
+	out := make([]any, len(list))
+	for i, element := range list {
+		entry, ok := element.(map[string]any)
+		if !ok {
+			out[i] = redactedValue
+			continue
+		}
+		item := make(map[string]any, len(entry))
+		for key, child := range entry {
+			if slices.Contains(keyToPathKeys, normalizeFieldName(key)) && isScalarValue(child) {
+				item[key] = child
+			} else {
+				item[key] = redactedValue
+			}
+		}
+		out[i] = item
+	}
+	return out
+}
+
+// isScalarValue reports whether v is a JSON scalar: a string, number, boolean
+// or null. A map or list stored under a reference field's own name is
+// off-schema and is redacted.
+func isScalarValue(v any) bool {
+	switch v.(type) {
+	case nil, bool, string, float64, float32, int, int32, int64, uint, uint32, uint64:
+		return true
+	default:
+		return false
+	}
 }
 
 // hasSecretShapedFieldName reports whether path's final segment looks like a

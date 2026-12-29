@@ -585,6 +585,64 @@ func TestReferenceObjectAtSecretReferenceLocationIsShown(t *testing.T) {
 	})
 }
 
+// TestMalformedReferenceValueIsRedacted covers manifests the API schema would
+// reject at a reference location. The printer still reads them, so the
+// whole-reference exemption must not print what the shape does not cover.
+func TestMalformedReferenceValueIsRedacted(t *testing.T) {
+	const malformed = "fixture-malformed-credential"
+	podWith := func(secret any) *mockResource {
+		return &mockResource{kind: "Pod", obj: map[string]any{
+			"spec": map[string]any{
+				"volumes": []any{map[string]any{"secret": secret}},
+			},
+		}}
+	}
+	control := &resourcesresults.ResourceAssociatedControl{
+		ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+			{Paths: []armotypes.PosturePaths{{FailedPath: "spec.volumes[0].secret"}}},
+		},
+	}
+
+	t.Run("map with an unexpected field redacts its value", func(t *testing.T) {
+		obj := podWith(map[string]any{"raw": malformed}).obj
+		got := currentValueSuffix("Pod", obj, "spec.volumes[0].secret", false, nil)
+		assert.Contains(t, got, `"raw":"`+redactedValue+`"`)
+		assert.NotContains(t, got, malformed)
+		gotValues := failedPathValues(control, podWith(map[string]any{"raw": malformed}))
+		require.Len(t, gotValues, 1)
+		assert.NotContains(t, gotValues[0].Value, malformed)
+	})
+
+	t.Run("off-schema list is redacted", func(t *testing.T) {
+		obj := podWith([]any{malformed}).obj
+		assert.Equal(t, " (current: "+redactedValue+")", currentValueSuffix("Pod", obj, "spec.volumes[0].secret", false, nil))
+		assert.Empty(t, failedPathValues(control, podWith([]any{malformed})))
+	})
+
+	t.Run("reference list element with an unexpected field redacts its value", func(t *testing.T) {
+		obj := map[string]any{
+			"spec": map[string]any{
+				"imagePullSecrets": []any{map[string]any{"name": "fixture-registry-name", "raw": malformed}},
+			},
+		}
+		got := currentValueSuffix("Pod", obj, "spec.imagePullSecrets", false, nil)
+		assert.Contains(t, got, `"name":"fixture-registry-name"`)
+		assert.Contains(t, got, `"raw":"`+redactedValue+`"`)
+		assert.NotContains(t, got, malformed)
+	})
+
+	t.Run("secret volume source items are shown", func(t *testing.T) {
+		obj := podWith(map[string]any{
+			"secretName": "fixture-secret-name",
+			"items":      []any{map[string]any{"key": "fixture-key", "path": "fixtures/fixture-key"}},
+		}).obj
+		got := currentValueSuffix("Pod", obj, "spec.volumes[0].secret", false, nil)
+		assert.Contains(t, got, `"secretName":"fixture-secret-name"`)
+		assert.Contains(t, got, `"key":"fixture-key"`)
+		assert.NotContains(t, got, redactedValue)
+	})
+}
+
 func TestPersistentVolumeNonCSISecretReferenceVisibility(t *testing.T) {
 	const (
 		referencedName = "fixture-pv-name"
