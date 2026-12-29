@@ -523,6 +523,58 @@ func TestImageTestCasesIncludesKEVAndEPSS(t *testing.T) {
 	assert.Contains(t, cases[2].Failure.Contents, "\nKEV: unknown\nEPSS: N/A\n")
 }
 
+func TestImageTestCases_FixedState(t *testing.T) {
+	cases := imageTestCases([]imageprinter.CVE{
+		{
+			ID:          "CVE-2026-0001",
+			Severity:    "High",
+			Package:     "openssl",
+			Version:     "3.0.0",
+			FixedState:  "fixed",
+			FixVersions: []string{"3.0.1", "3.1.0"},
+			Image:       "nginx:1.25",
+		},
+		{
+			ID:         "CVE-2026-0002",
+			Severity:   "Medium",
+			Package:    "curl",
+			Version:    "8.0.0",
+			FixedState: "Fixed",
+			Image:      "nginx:1.25",
+		},
+		{
+			ID:         "CVE-2026-0003",
+			Severity:   "Low",
+			Package:    "zlib",
+			Version:    "1.2.1",
+			FixedState: "wont-fix",
+			Image:      "nginx:1.25",
+		},
+		{
+			ID:         "CVE-2026-0004",
+			Severity:   "Low",
+			Package:    "musl",
+			Version:    "1.2.4",
+			FixedState: "not-fixed",
+			Image:      "nginx:1.25",
+		},
+		{
+			ID:       "CVE-2026-0005",
+			Severity: "Low",
+			Package:  "busybox",
+			Version:  "1.36.0",
+			Image:    "nginx:1.25",
+		},
+	}, "")
+
+	require.Len(t, cases, 5)
+	assert.Equal(t, "CVE: CVE-2026-0001\nPackage: openssl\nVersion: 3.0.0\nSeverity: High\nKEV: unknown\nEPSS: N/A\nfixed in: 3.0.1, 3.1.0", cases[0].Failure.Contents)
+	assert.Equal(t, "CVE: CVE-2026-0002\nPackage: curl\nVersion: 8.0.0\nSeverity: Medium\nKEV: unknown\nEPSS: N/A\nfixed", cases[1].Failure.Contents)
+	assert.Equal(t, "CVE: CVE-2026-0003\nPackage: zlib\nVersion: 1.2.1\nSeverity: Low\nKEV: unknown\nEPSS: N/A\nwont-fix", cases[2].Failure.Contents)
+	assert.Equal(t, "CVE: CVE-2026-0004\nPackage: musl\nVersion: 1.2.4\nSeverity: Low\nKEV: unknown\nEPSS: N/A\nno fix available", cases[3].Failure.Contents)
+	assert.Equal(t, "CVE: CVE-2026-0005\nPackage: busybox\nVersion: 1.36.0\nSeverity: Low\nKEV: unknown\nEPSS: N/A\nno fix available", cases[4].Failure.Contents)
+}
+
 // TestImageTestsSuitesReadsKEVAndEPSSFromMatches pins that the JUnit report
 // takes the exploitability data from the scan's matches.
 func TestImageTestsSuitesReadsKEVAndEPSSFromMatches(t *testing.T) {

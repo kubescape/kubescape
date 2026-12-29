@@ -614,6 +614,31 @@ func extractCVEs(matches match.Matches, image string, vexStatuses map[string]cau
 	return CVEs
 }
 
+// formatImageFixStatus formats a CVE's fix availability for image scan reports.
+// It returns the display status, whether concrete fix versions were listed, and
+// whether the CVE is considered fixable.
+func formatImageFixStatus(cve imageprinter.CVE) (status string, hasVersions bool, fixable bool) {
+	var versions []string
+	for _, v := range cve.FixVersions {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			versions = append(versions, trimmed)
+		}
+	}
+	if len(versions) > 0 {
+		return strings.Join(versions, ", "), true, true
+	}
+
+	trimmedState := strings.TrimSpace(cve.FixedState)
+	switch strings.ToLower(trimmedState) {
+	case strings.ToLower(string(v5.FixedState)):
+		return "fixed", false, true
+	case strings.ToLower(string(v5.WontFixState)):
+		return string(v5.WontFixState), false, false
+	default:
+		return "no fix available", false, false
+	}
+}
+
 func normalizeVEXStatus(status string) string {
 	return strings.ToLower(strings.TrimSpace(status))
 }

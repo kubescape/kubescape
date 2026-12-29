@@ -14,6 +14,7 @@ import (
 	grypepkg "github.com/anchore/grype/grype/pkg"
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -210,6 +211,43 @@ func TestGenerateImagePdf_ShowsKEVAndEPSS(t *testing.T) {
 	require.NotEqual(t, -1, kev)
 	require.NotEqual(t, -1, critical)
 	assert.Less(t, kev, critical, "KEV findings must be listed before higher-severity ones")
+}
+
+func TestGetImageTableObjects_FixedState(t *testing.T) {
+	pp := NewPdfPrinter()
+	rows, fixableCVEs := pp.getImageTableObjects([]imageprinter.CVE{
+		{ID: "CVE-2026-0001", Severity: "High", Package: "openssl", Version: "3.0.0", FixedState: "fixed", FixVersions: []string{"3.0.1", "3.1.0"}},
+		{ID: "CVE-2026-0002", Severity: "Medium", Package: "curl", Version: "8.0.0", FixedState: "Fixed"},
+		{ID: "CVE-2026-0003", Severity: "Low", Package: "zlib", Version: "1.2.1", FixedState: "wont-fix"},
+		{ID: "CVE-2026-0004", Severity: "Low", Package: "musl", Version: "1.2.4", FixedState: "not-fixed"},
+		{ID: "CVE-2026-0005", Severity: "Low", Package: "busybox", Version: "1.36.0"},
+	})
+	require.NotNil(t, rows)
+	require.Len(t, *rows, 5)
+	assert.Equal(t, 2, fixableCVEs)
+
+	data := []cautils.ImageScanData{
+		{
+			Image: "nginx:1.25",
+			Matches: match.NewMatches(
+				mdImageMatch("CVE-2026-0001", "High", "openssl", "3.0.0", vulnerability.FixStateFixed, "3.0.1", "3.1.0"),
+				mdImageMatch("CVE-2026-0002", "Medium", "curl", "8.0.0", vulnerability.FixStateFixed),
+				mdImageMatch("CVE-2026-0003", "Low", "zlib", "1.2.1", vulnerability.FixStateWontFix),
+				mdImageMatch("CVE-2026-0004", "Low", "musl", "1.2.4", vulnerability.FixStateNotFixed),
+				mdImageMatch("CVE-2026-0005", "Low", "busybox", "1.36.0", vulnerability.FixStateUnknown),
+			),
+		},
+	}
+
+	out, err := pp.generateImagePdf(data)
+	require.NoError(t, err)
+	pdfText := string(out)
+	assert.Contains(t, pdfText, "3.0.1, 3.1.0")
+	assert.Contains(t, pdfText, "wont-fix")
+	assert.Contains(t, pdfText, "no fix available")
+	assert.Contains(t, pdfText, "2 fixable")
+	// Check that "fixed" appears for CVE-2026-0002 (and not just "not-fixed" or "wont-fix").
+	assert.Contains(t, pdfText, "(fixed)")
 }
 
 // TestGeneratePdf_CombinedScanIncludesImageFindings checks that a combined PDF contains posture findings, image CVEs, and the clean-image placeholder.

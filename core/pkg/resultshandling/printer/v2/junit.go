@@ -446,9 +446,9 @@ func junitKEV(cve imageprinter.CVE) string {
 func imageTestCases(cves []imageprinter.CVE, platform string) []JUnitTestCase {
 	testCases := make([]JUnitTestCase, 0, len(cves))
 	for _, cve := range cves {
-		fixMsg := "no fix available"
-		if len(cve.FixVersions) > 0 {
-			fixMsg = fmt.Sprintf("fixed in: %s", strings.Join(cve.FixVersions, ", "))
+		fixMsg, hasVersions, _ := formatImageFixStatus(cve)
+		if hasVersions {
+			fixMsg = "fixed in: " + fixMsg
 		}
 
 		contents := fmt.Sprintf("CVE: %s\nPackage: %s\nVersion: %s\nSeverity: %s\nKEV: %s\nEPSS: %s\n%s",
