@@ -538,31 +538,31 @@ func TestScalarAtSecretReferenceLocationIsRedacted(t *testing.T) {
 
 func TestReferenceObjectAtSecretReferenceLocationIsShown(t *testing.T) {
 	const (
-		secretName      = "fixture-referenced-secret"
-		credentialValue = "fixture-nested-credential-value"
-		registrySecret  = "fixture-registry-secret"
+		referencedName = "fixture-referenced-name"
+		nestedValue    = "fixture-nested-value"
+		registryName   = "fixture-registry-name"
 	)
 	obj := map[string]any{
 		"spec": map[string]any{
 			"volumes": []any{
 				map[string]any{
 					"secret": map[string]any{
-						"secretName": secretName,
-						"password":   credentialValue,
+						"secretName": referencedName,
+						"password":   nestedValue,
 					},
 				},
 			},
 			"imagePullSecrets": []any{
-				map[string]any{"name": registrySecret},
+				map[string]any{"name": registryName},
 			},
 		},
 	}
 
 	t.Run("object shows reference name and redacts credential child", func(t *testing.T) {
 		got := currentValueSuffix("Pod", obj, "spec.volumes[0].secret", false, nil)
-		assert.Contains(t, got, `"secretName":"`+secretName+`"`)
+		assert.Contains(t, got, `"secretName":"`+referencedName+`"`)
 		assert.Contains(t, got, `"password":"`+redactedValue+`"`)
-		assert.NotContains(t, got, credentialValue)
+		assert.NotContains(t, got, nestedValue)
 	})
 
 	t.Run("failedPathValues reports redacted object", func(t *testing.T) {
@@ -574,27 +574,27 @@ func TestReferenceObjectAtSecretReferenceLocationIsShown(t *testing.T) {
 		}
 		got := failedPathValues(control, resource)
 		require.Len(t, got, 1)
-		assert.Contains(t, got[0].Value, `"secretName":"`+secretName+`"`)
+		assert.Contains(t, got[0].Value, `"secretName":"`+referencedName+`"`)
 		assert.Contains(t, got[0].Value, `"password":"`+redactedValue+`"`)
-		assert.NotContains(t, got[0].Value, credentialValue)
+		assert.NotContains(t, got[0].Value, nestedValue)
 	})
 
 	t.Run("list of reference objects shows names", func(t *testing.T) {
 		got := currentValueSuffix("Pod", obj, "spec.imagePullSecrets", false, nil)
-		assert.Equal(t, ` (current: [{"name":"`+registrySecret+`"}])`, got)
+		assert.Equal(t, ` (current: [{"name":"`+registryName+`"}])`, got)
 	})
 }
 
 func TestPersistentVolumeNonCSISecretReferenceVisibility(t *testing.T) {
 	const (
-		secretName = "fixture-pv-secret"
-		namespace  = "fixture-storage"
+		referencedName = "fixture-pv-name"
+		namespace      = "fixture-storage"
 	)
 	obj := map[string]any{
 		"spec": map[string]any{
 			"iscsi": map[string]any{
 				"secretRef": map[string]any{
-					"name":      secretName,
+					"name":      referencedName,
 					"namespace": namespace,
 				},
 			},
@@ -610,7 +610,7 @@ func TestPersistentVolumeNonCSISecretReferenceVisibility(t *testing.T) {
 	}
 
 	for _, tc := range []struct{ path, want string }{
-		{"spec.iscsi.secretRef.name", secretName},
+		{"spec.iscsi.secretRef.name", referencedName},
 		{"spec.iscsi.secretRef.namespace", namespace},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
