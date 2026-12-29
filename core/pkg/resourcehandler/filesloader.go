@@ -597,7 +597,16 @@ func separateTerraformRenders(inputs []loadedInput) {
 				// The location of the last input is used. A value can be
 				// sensitive in one input only, such as in a module that is
 				// also scanned through a call.
-				locations[id] = location.WithSensitiveFieldsOf(earlierLocations[id])
+				merged := location.WithSensitiveFieldsOf(earlierLocations[id])
+				// Equal renders have the same file, positions and object, but
+				// can come from different instances: a module scanned alone and
+				// through a call. The least is kept, so that the instance, and
+				// the SARIF fingerprint made from it, does not depend on the
+				// order of the inputs.
+				if earlier, ok := earlierLocations[id]; ok && earlier.Instance < merged.Instance {
+					merged.Instance = earlier.Instance
+				}
+				locations[id] = merged
 			}
 		}
 		for _, render := range renders {
