@@ -153,7 +153,7 @@ func TestScan_SyncOversizedResultRedactsPath(t *testing.T) {
 	var scanID string
 	scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, id string, _ bool) (*reporthandlingv2.PostureReport, error) {
 		scanID = id
-		return nil, os.WriteFile(filepath.Join(OutputDir, id+".json"), bytes.Repeat([]byte("x"), 2048), 0o644)
+		return nil, os.WriteFile(filepath.Join(OutputDir, id+".json"), bytes.Repeat([]byte("x"), 2048), 0o600)
 	}
 
 	h := NewHTTPHandler(false)
