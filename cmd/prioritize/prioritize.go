@@ -136,23 +136,134 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 // an existing ranking report. Invalid destinations are rejected before the
 // atomic writer would create missing parent directories or replace a directory.
 func writeOutputFile(path string, data []byte) error {
-	parent := filepath.Dir(path)
+	if err := validateOutputParent(path, path); err != nil {
+		return err
+	}
+	target, err := resolveOutputDestination(path)
+	if err != nil {
+		return outputPathError(path, err)
+	}
+	if target != path {
+		if err := validateOutputParent(target, path); err != nil {
+			return err
+		}
+	}
+	info, err := os.Stat(target)
+	switch {
+	case err == nil:
+		if info.IsDir() {
+			return &os.PathError{Op: "open", Path: path, Err: errors.New("is a directory")}
+		}
+		if info.Mode().IsRegular() {
+			file, err := os.OpenFile(target, os.O_WRONLY, 0)
+			if err != nil {
+				return outputPathError(path, err)
+			}
+			if err := file.Close(); err != nil {
+				return outputPathError(path, err)
+			}
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return outputPathError(path, err)
+	}
+	return cautils.WriteFileAtomically(target, data, 0o600)
+}
+
+func validateOutputParent(targetPath, displayPath string) error {
+	parent := rawParentDir(targetPath)
 	info, err := os.Stat(parent)
 	if err != nil {
-		if pathErr, ok := err.(*os.PathError); ok {
-			return &os.PathError{Op: pathErr.Op, Path: path, Err: pathErr.Err}
-		}
-		return err
+		return outputPathError(displayPath, err)
 	}
 	if !info.IsDir() {
-		return &os.PathError{Op: "open", Path: path, Err: errors.New("parent path is not a directory")}
+		return &os.PathError{Op: "open", Path: displayPath, Err: errors.New("parent path is not a directory")}
 	}
-	if destInfo, err := os.Lstat(path); err == nil && destInfo.IsDir() {
-		return &os.PathError{Op: "open", Path: path, Err: errors.New("is a directory")}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	return nil
+}
+
+func outputPathError(path string, err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return &os.PathError{Op: pathErr.Op, Path: path, Err: pathErr.Err}
 	}
-	return cautils.WriteFileAtomically(path, data, 0o600)
+	return &os.PathError{Op: "open", Path: path, Err: err}
+}
+
+// rawParentDir removes the final path component without cleaning the parent,
+// so a symlink followed by ".." keeps the filesystem's resolution order.
+func rawParentDir(path string) string {
+	volume := filepath.VolumeName(path)
+	rest := path[len(volume):]
+	index := -1
+	for i := len(rest) - 1; i >= 0; i-- {
+		if os.IsPathSeparator(rest[i]) {
+			index = i
+			break
+		}
+	}
+	switch {
+	case index < 0:
+		if volume != "" {
+			return volume + "."
+		}
+		return "."
+	case index == 0:
+		return volume + rest[:1]
+	default:
+		return volume + rest[:index]
+	}
+}
+
+// resolveOutputDestination follows destination symlinks so the report updates
+// their target, as os.WriteFile did, rather than replacing the link itself.
+func resolveOutputDestination(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return resolved, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	current := path
+	for hops := 0; hops < 64; hops++ {
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			return current, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return current, nil
+		}
+		link, err := os.Readlink(current)
+		if err != nil {
+			return "", err
+		}
+		switch {
+		case filepath.IsAbs(link), filepath.VolumeName(link) != "":
+			current = link
+		case len(link) > 0 && os.IsPathSeparator(link[0]):
+			if volume := filepath.VolumeName(current); volume != "" {
+				current = volume + link
+			} else {
+				current = link
+			}
+		default:
+			current = rawJoinPath(rawParentDir(current), link)
+		}
+	}
+	return "", errors.New("too many levels of symbolic links")
+}
+
+func rawJoinPath(parent, child string) string {
+	if parent == "" || parent == "." {
+		return child
+	}
+	if os.IsPathSeparator(parent[len(parent)-1]) {
+		return parent + child
+	}
+	return parent + string(os.PathSeparator) + child
 }
 
 // arguments are the what_to_fix_first arguments for the flags that were set;

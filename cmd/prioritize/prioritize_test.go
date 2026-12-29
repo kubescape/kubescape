@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/cmd/lsp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -177,6 +178,125 @@ func TestFailedOutputWritePreservesExistingReport(t *testing.T) {
 	report, readErr := os.ReadFile(path)
 	require.NoError(t, readErr)
 	require.Equal(t, "previous report", string(report))
+}
+
+func TestOutputPathFollowsSymlinkedParentTraversal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip(`Windows resolves ".." lexically before following symlinks`)
+	}
+
+	separator := string(os.PathSeparator)
+	targetUnder := func(base string) string {
+		return base + separator + "a" + separator + "link" + separator + ".." +
+			separator + "missing" + separator + "report.json"
+	}
+	setup := func(t *testing.T) (string, string) {
+		t.Helper()
+		base := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(base, "a"), 0o750))
+		require.NoError(t, os.MkdirAll(filepath.Join(base, "b", "sub"), 0o750))
+		require.NoError(t, os.Symlink(filepath.Join(base, "b", "sub"), filepath.Join(base, "a", "link")))
+		return base, targetUnder(base)
+	}
+
+	t.Run("missing actual parent is rejected even when the cleaned parent exists", func(t *testing.T) {
+		base, target := setup(t)
+		require.NoError(t, os.Mkdir(filepath.Join(base, "a", "missing"), 0o750))
+
+		err := writeOutputFile(target, []byte("report"))
+		require.Error(t, err)
+		var pathErr *os.PathError
+		require.ErrorAs(t, err, &pathErr)
+		assert.Equal(t, target, pathErr.Path)
+		_, statErr := os.Stat(filepath.Join(base, "b", "missing", "report.json"))
+		assert.True(t, os.IsNotExist(statErr))
+	})
+
+	t.Run("existing actual parent is used even when the cleaned parent is missing", func(t *testing.T) {
+		base, target := setup(t)
+		actualParent := filepath.Join(base, "b", "missing")
+		require.NoError(t, os.Mkdir(actualParent, 0o750))
+
+		require.NoError(t, writeOutputFile(target, []byte("report")))
+		report, err := os.ReadFile(filepath.Join(actualParent, "report.json"))
+		require.NoError(t, err)
+		assert.Equal(t, "report", string(report))
+	})
+}
+
+func TestOutputFileWritesThroughDestinationSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "actual.json")
+	link := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(target, []byte("old report"), 0o600))
+	if err := os.Symlink(filepath.Base(target), link); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	require.NoError(t, writeOutputFile(link, []byte("new report")))
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&os.ModeSymlink, "the destination symlink must be preserved")
+	report, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, "new report", string(report))
+}
+
+func TestOutputFileWritesDanglingSymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "future.json")
+	link := filepath.Join(dir, "report.json")
+	if err := os.Symlink(filepath.Base(target), link); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	require.NoError(t, writeOutputFile(link, []byte("new report")))
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	assert.NotZero(t, info.Mode()&os.ModeSymlink, "the destination symlink must be preserved")
+	report, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, "new report", string(report))
+}
+
+func TestOutputFileRejectsSymlinkToDirectory(t *testing.T) {
+	dir := t.TempDir()
+	targetDir := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "report.json")
+	require.NoError(t, os.Mkdir(targetDir, 0o750))
+	if err := os.Symlink(targetDir, link); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	err := writeOutputFile(link, []byte("report"))
+	require.Error(t, err)
+	var pathErr *os.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, link, pathErr.Path)
+	assert.Contains(t, err.Error(), "is a directory")
+	info, statErr := os.Lstat(link)
+	require.NoError(t, statErr)
+	assert.NotZero(t, info.Mode()&os.ModeSymlink)
+}
+
+func TestOutputFilePreservesReadOnlyReport(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not enforce POSIX read permissions")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file write permissions")
+	}
+
+	path := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(path, []byte("previous report"), 0o600))
+	require.NoError(t, os.Chmod(path, 0o400))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+	err := writeOutputFile(path, []byte("new report"))
+	require.Error(t, err)
+	report, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Equal(t, "previous report", string(report))
 }
 
 func TestUnsupportedFormatIsRefused(t *testing.T) {
