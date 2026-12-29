@@ -443,7 +443,7 @@ func TestLabelSelectorEncryptedEnvelopeNotSplitOnCommas(t *testing.T) {
 
 	envelope := "ENC[AES256_GCM,noncefrag,ciphertext==]"
 	diagnostic := "labelSelector: secret-app=" + envelope + ", size > " + envelope + ", fieldSelector: , reason: noncefrag"
-	got := transformer.replaceKnownIdentitiesPreservingLabelSelector(diagnostic)
+	got := transformer.replaceKnownIdentitiesWithProtectedSpans(diagnostic, nil)
 
 	want := "labelSelector: " + appPseudonym + "=" + envelope + ", size > " + envelope + ", fieldSelector: , reason: " + nonceClashPseudonym
 	require.Equal(t, want, got)
@@ -470,6 +470,33 @@ func TestLabelSelectorNonNumericComparisonOperandMasked(t *testing.T) {
 	require.NoError(t, transformScanCoverage(coverage, transformer))
 
 	want := "labelSelector: size > " + appPseudonym + ", tier < " + nsPseudonym + ", count > " + numPseudonym + ", fieldSelector: , reason: retry"
+	require.Equal(t, want, coverage.FailedGVRPulls[0].Error)
+	require.Equal(t, want, coverage.PartialGVRPulls[0].Error)
+}
+
+func TestLabelSelectorUntransformedPseudonymAndTrailingTextMasked(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	// Existing label pseudonym `p` for "2", plus a real resource whose name is literally `p`.
+	labelPseudonym, err := transformer.Transform("lbl", "2")
+	require.NoError(t, err)
+	resForLabelPseudonym, err := transformer.Transform("res", labelPseudonym)
+	require.NoError(t, err)
+	require.NotEqual(t, labelPseudonym, resForLabelPseudonym)
+	appPseudonym, err := transformer.Transform("res", "secret-app")
+	require.NoError(t, err)
+
+	// In `size > p`, `p` was never transformed as a numeric operand so it must
+	// be masked as the real resource name. In `app in (2) secret-app`, only
+	// the transformed `(2)` span is protected, so trailing `secret-app` must be masked.
+	diagnostic := "labelSelector: size > " + labelPseudonym + ", app in (2) secret-app, fieldSelector: , reason: retry"
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls:  []cautils.FailedGVRPull{{Error: diagnostic}},
+		PartialGVRPulls: []cautils.PartialGVRPull{{Error: diagnostic}},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+
+	want := "labelSelector: size > " + resForLabelPseudonym + ", app in (" + labelPseudonym + ") " + appPseudonym + ", fieldSelector: , reason: retry"
 	require.Equal(t, want, coverage.FailedGVRPulls[0].Error)
 	require.Equal(t, want, coverage.PartialGVRPulls[0].Error)
 }
