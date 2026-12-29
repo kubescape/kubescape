@@ -245,11 +245,11 @@ var ruleStartProbeSequence atomic.Uint64
 // a test can start the deadline when a rule starts evaluating rather than
 // before the scan's setup.
 type manualDeadlineContext struct {
-	parent   context.Context
-	done     chan struct{}
-	mu       sync.Mutex
-	deadline time.Time
-	err      error
+	parent context.Context
+	done   chan struct{}
+	mu     sync.Mutex
+	armed  bool
+	err    error
 }
 
 func newManualDeadlineContext(parent context.Context) *manualDeadlineContext {
@@ -265,9 +265,7 @@ func newManualDeadlineContext(parent context.Context) *manualDeadlineContext {
 }
 
 func (c *manualDeadlineContext) Deadline() (time.Time, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.deadline, !c.deadline.IsZero()
+	return time.Time{}, false
 }
 
 func (c *manualDeadlineContext) Done() <-chan struct{} { return c.done }
@@ -282,11 +280,11 @@ func (c *manualDeadlineContext) Value(key any) any { return c.parent.Value(key) 
 
 func (c *manualDeadlineContext) arm(after time.Duration) {
 	c.mu.Lock()
-	if c.err != nil || !c.deadline.IsZero() {
+	if c.err != nil || c.armed {
 		c.mu.Unlock()
 		return
 	}
-	c.deadline = time.Now().Add(after)
+	c.armed = true
 	c.mu.Unlock()
 	time.AfterFunc(after, func() { c.finish(context.DeadlineExceeded) })
 }
