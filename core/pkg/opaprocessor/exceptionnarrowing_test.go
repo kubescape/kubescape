@@ -76,7 +76,7 @@ func narrowingProcessor(resource workloadinterface.IMetadata, failedControls int
 	return opap
 }
 
-// TestUpdateResults_MatchesExceptionResourcesOncePerResource checks that an
+// TestUpdateResults_MatchesExceptionResourcesOncePerResource checks that a
 // list of exceptions for other resources is compared with a resource once, not
 // once for every control the resource failed.
 func TestUpdateResults_MatchesExceptionResourcesOncePerResource(t *testing.T) {
@@ -94,9 +94,32 @@ func TestUpdateResults_MatchesExceptionResourcesOncePerResource(t *testing.T) {
 		return pod.count
 	}
 
-	// One policy is still compared for each control, so that SetExceptions
-	// refreshes the control statuses.
-	assert.LessOrEqual(t, reads(20)-reads(1), 19, "19 more failed controls must not compare all 10 exceptions again")
+	// Exactly one policy is still compared for each control: none would mean that
+	// SetExceptions got an empty list and did not refresh the control statuses.
+	assert.Equal(t, 19, reads(20)-reads(1), "19 more failed controls must compare one exception each, not all 10")
+}
+
+// TestUpdateResults_SkipsExceptionsForPassedResources checks that exceptions are
+// not compared with a resource that passed all its controls.
+func TestUpdateResults_SkipsExceptionsForPassedResources(t *testing.T) {
+	reads := func(exceptions []armotypes.PostureExceptionPolicy) int {
+		pod := &namespaceReads{IMetadata: mustWorkload(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"app","namespace":"default"},"spec":{"containers":[{"name":"app","image":"app"}]}}`)}
+		opap := narrowingProcessor(pod, 2, exceptions)
+		controls := opap.ResourcesResult[pod.GetID()].AssociatedControls
+		for i := range controls {
+			controls[i].ResourceAssociatedRules[0].Status = apis.StatusPassed
+			controls[i].SetStatus(opap.AllPolicies.Controls[controls[i].ControlID])
+		}
+		pod.count = 0
+		opap.updateResults(context.Background())
+		return pod.count
+	}
+
+	exceptions := []armotypes.PostureExceptionPolicy{
+		narrowingException("other", map[string]string{"namespace": "kube-system"}),
+		narrowingException("matching", map[string]string{"namespace": "default"}),
+	}
+	assert.Equal(t, reads(nil), reads(exceptions), "a passed resource must not be compared with any exception")
 }
 
 // TestUpdateResults_KeepsEveryMatchingException checks which exceptions reach a
@@ -137,6 +160,13 @@ func TestUpdateResults_KeepsEveryMatchingException(t *testing.T) {
 			name:     "RBAC subject",
 			resource: objectsenvelopes.NewRegoResponseVectorObject(subject),
 			want:     []string{"by-label", "failing-container", "any-resource", "two-designators", "two-designators", "related-object"},
+		},
+		{
+			// The image has the wrong type, so the containers decode with an error,
+			// but the finding's path still resolves to the container's name.
+			name:     "undecodable container",
+			resource: mustWorkload(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"app","namespace":"default","labels":{"tier":"web"}},"spec":{"containers":[{"name":"app","image":123}]}}`),
+			want:     []string{"by-label", "failing-container", "any-resource", "two-designators", "two-designators"},
 		},
 		{
 			name:     "no match",
