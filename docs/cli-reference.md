@@ -1605,6 +1605,9 @@ Remove `--post-renderer` only if every affected control ran and passed on each r
 
 **If findings remain, scan the chart.** `fix` needs a chart report to generate Helm patches.
 Use the same shell, directory, values and overrides. Choose a fresh output directory.
+If the chart's templates branch on `.Capabilities`, pass the target cluster's Kubernetes
+version and API versions to the chart scan (`--kube-version`, `--api-versions`) and to the
+verification `helm template` above, so both renders see the same API surface.
 
 ```bash
 "${scan[@]}" ./my-chart --release-name my-release --release-namespace production \
@@ -1617,6 +1620,25 @@ A no-output run can leave stale files. Review skipped-resource warnings even if 
 `Kustomize patches written` and `Helm post-renderer script written` appear.
 After both messages, render with `--post-renderer ./replacement/renderer.sh` and rescan.
 Deploy only if every affected resource and control passes the JSON checks above.
+
+**Chart rendering limits.** Kubescape renders every chart as an install: `.Release.IsUpgrade`
+is false in chart scans, and `fix` accepts only a release name and namespace, so the render
+behind its patches is an install too. `fix` has no `--kube-version` or `--api-versions`
+flags and re-renders the chart with default capabilities, which can differ from the chart
+report above. A chart gated on `.Release.IsUpgrade` can therefore be missing or altered in
+the generated patches, and a patch `test` can fail when fix's default-capability render
+disagrees with the report. When the deployment's upgrade-mode or capability-gated output
+cannot be represented, remediate the chart's templates or `values.yaml` by hand and verify
+the render Helm deploys:
+
+```bash
+helm template my-release ./my-chart --namespace production --values prod.yaml \
+  --is-upgrade --kube-version 1.31 > rendered-upgrade.yaml
+"${scan[@]}" rendered-upgrade.yaml --output verification.json
+```
+
+Keep the final gate for manual remediation too: remove `--post-renderer` and deploy only
+if every affected resource and control passes the rescan.
 
 ### Selecting controls to fix
 
