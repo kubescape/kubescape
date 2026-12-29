@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -545,7 +546,10 @@ func jsonPatchCanSet(entry map[string]interface{}, pointer, value, overlayDir st
 	}
 	for _, op := range ops {
 		switch {
-		case op.Op == "test" || op.Op == "remove":
+		case op.Op == "test":
+		case movesListElement(op.Path, pointer):
+			return true
+		case op.Op == "remove":
 		case op.Path == pointer:
 			// The value of a move or copy is not in the patch.
 			if set, ok := op.Value.(string); !ok || strings.Contains(value, set) {
@@ -556,6 +560,21 @@ func jsonPatchCanSet(entry map[string]interface{}, pointer, value, overlayDir st
 		}
 	}
 	return false
+}
+
+// movesListElement reports whether an operation at opPath adds or removes an element of
+// a list that pointer goes through. The element of pointer may be the new one, or may
+// have had another index before.
+func movesListElement(opPath, pointer string) bool {
+	list, element := path.Split(opPath)
+	rest, inList := strings.CutPrefix(pointer, list)
+	index, _, _ := strings.Cut(rest, "/")
+	return inList && list != "" && isListIndex(index) && (element == "-" || isListIndex(element))
+}
+
+func isListIndex(token string) bool {
+	_, err := strconv.ParseUint(token, 10, 32)
+	return err == nil
 }
 
 // containersChangeAfterRemediation reports whether anything may change the
@@ -589,30 +608,40 @@ func changesAfterRemediation(meta kustomizationMeta, targetKind, targetName, sel
 // resource has but the origin manifest does not, or an empty string. Something in the
 // Kustomize build creates that field, before the remediation or after it.
 func renderedOnlyParent(renderedObj, originObj map[string]interface{}, renderedPath, originPath string) string {
-	return renderedOnlyField(renderedObj, originObj, renderedPath, originPath, 1)
-}
-
-// renderedOnlyField does the same for the path without its last skip parts.
-func renderedOnlyField(renderedObj, originObj map[string]interface{}, renderedPath, originPath string, skip int) string {
-	renderedParts, err := parseYAMLPath(renderedPath)
+	parts, err := parseYAMLPath(renderedPath)
 	if err != nil {
 		return ""
+	}
+	fields := renderedOnlyFields(renderedObj, originObj, renderedPath, originPath)
+	if len(fields) == 0 || fields[0] == formatYAMLPath(parts) {
+		return ""
+	}
+	return fields[0]
+}
+
+// renderedOnlyFields returns the paths of all such parents, the outermost one first, and
+// of the field itself if the rendered resource has it.
+func renderedOnlyFields(renderedObj, originObj map[string]interface{}, renderedPath, originPath string) []string {
+	renderedParts, err := parseYAMLPath(renderedPath)
+	if err != nil {
+		return nil
 	}
 	originParts, err := parseYAMLPath(originPath)
 	if err != nil {
-		return ""
+		return nil
 	}
+	var fields []string
 	var rendered, origin interface{} = renderedObj, originObj
-	for i := 0; i < len(renderedParts)-skip && i < len(originParts)-skip; i++ {
+	for i := 0; i < len(renderedParts) && i < len(originParts); i++ {
 		rendered, origin = childAt(rendered, renderedParts[i]), childAt(origin, originParts[i])
+		if rendered == nil {
+			break
+		}
 		if origin == nil {
-			if rendered == nil {
-				return ""
-			}
-			return formatYAMLPath(renderedParts[:i+1])
+			fields = append(fields, formatYAMLPath(renderedParts[:i+1]))
 		}
 	}
-	return ""
+	return fields
 }
 
 // remediationAddsParent reports whether the remediation patch of an earlier run already adds
@@ -706,6 +735,7 @@ type metadataWrite struct {
 	field     string // labels or annotations
 	keys      map[string]interface{}
 	templates bool     // also in the metadata of templates
+	claims    bool     // also in the metadata of volumeClaimTemplates
 	selectors bool     // also in selectors
 	fields    []string // more field paths, from labels.fields
 }
@@ -724,8 +754,8 @@ func overlayMetadata(meta kustomizationMeta) []metadataWrite {
 		write.keys, _ = entry["pairs"].(map[string]interface{})
 		write.selectors, _ = entry["includeSelectors"].(bool)
 		inTemplates, _ := entry["includeTemplates"].(bool)
-		inClaims, _ := entry["includeVolumeClaimTemplates"].(bool)
-		write.templates = write.selectors || inTemplates || inClaims
+		write.claims, _ = entry["includeVolumeClaimTemplates"].(bool)
+		write.templates = write.selectors || inTemplates
 		fields, _ := entry["fields"].([]interface{})
 		for _, rawField := range fields {
 			field, _ := rawField.(map[string]interface{})
@@ -757,9 +787,10 @@ func (m metadataWrite) writes(parts []yamlPathPart, targetKind string) bool {
 			}
 		}
 	}
+	inTemplates := m.templates || m.claims && slices.ContainsFunc(parts, func(part yamlPathPart) bool { return part.key == "volumeClaimTemplates" })
 	for i, part := range parts {
 		last := i == len(parts)-1
-		isMap := i > 0 && parts[i-1].key == "metadata" && part.key == m.field && (i == 1 || m.templates)
+		isMap := i > 0 && parts[i-1].key == "metadata" && part.key == m.field && (i == 1 || inTemplates)
 		if m.selectors && !part.sequence {
 			// Only these two kinds have the labels directly in the selector.
 			isMap = isMap || part.key == "matchLabels" ||
@@ -773,7 +804,7 @@ func (m metadataWrite) writes(parts []yamlPathPart, targetKind string) bool {
 			return written
 		}
 		if last {
-			return part.key == "metadata" && (i == 0 || m.templates) || part.key == "selector" && m.selectors
+			return part.key == "metadata" && (i == 0 || inTemplates) || part.key == "selector" && m.selectors
 		}
 	}
 	return false
@@ -989,16 +1020,18 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 			return nil, err
 		}
 		if knownOrigin != nil && originObj == nil {
-			// The patch relies on the parents of the rendered field. One that is
+			// The patch relies on every parent of the rendered field. One that is
 			// written after the patches may not be there yet. The same is true for the
 			// field itself, because the fix replaces one that is there.
-			parent, field := containerFieldParent(efp.Path), ""
+			parent, fields := containerFieldParent(efp.Path), []string(nil)
 			if inOrigin, err := remapContainerFixPath(workingObj, knownOrigin, efp, meta, selfPatchName, overlayDir, sourceRoot); err == nil {
 				parent = renderedOnlyParent(workingObj, knownOrigin, efp.Path, inOrigin.Path)
-				field = renderedOnlyField(workingObj, knownOrigin, efp.Path, inOrigin.Path, 0)
+				fields = renderedOnlyFields(workingObj, knownOrigin, efp.Path, inOrigin.Path)
 			}
-			if field != "" && laterPatchCreates(meta, selectKind, selectName, field, valueAt(workingObj, field), overlayDir, sourceRoot) {
-				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), field)
+			for _, field := range fields {
+				if laterPatchCreates(meta, selectKind, selectName, field, valueAt(workingObj, field), overlayDir, sourceRoot) {
+					return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), field)
+				}
 			}
 			if parent != "" && writtenAfterPatches(meta, replacements, resource, selectKind, selectName, fix.Resource.GetName(), parent) {
 				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), parent)

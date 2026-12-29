@@ -640,6 +640,7 @@ func TestJsonPatchCanSet(t *testing.T) {
 		{name: "replaces the parent", patch: `[{"op": "replace", "path": "/metadata", "value": {"name": "app"}}]`, want: true},
 		{name: "replaces the document", patch: `[{"op": "replace", "path": "", "value": {}}]`, want: true},
 		{name: "tests the value", patch: `[{"op": "test", "path": "/metadata/name", "value": "app"}]`},
+		{name: "adds a list element elsewhere", patch: `[{"op": "add", "path": "/spec/volumes/-", "value": {}}]`},
 		{name: "sets another field", patch: `[{"op": "add", "path": "/metadata/namespace", "value": "app"}]`},
 		{name: "YAML", patch: "- op: replace\n  path: /metadata/name\n  value: app\n", want: true},
 		{name: "strategic merge patch", patch: "kind: Deployment\nmetadata:\n  name: app\n"},
@@ -652,6 +653,32 @@ func TestJsonPatchCanSet(t *testing.T) {
 		})
 	}
 	assert.True(t, jsonPatchCanSet(map[string]interface{}{"path": "missing.yaml"}, "/kind", "Deployment", dir, nil))
+}
+
+func TestMetadataWrite_VolumeClaimTemplates(t *testing.T) {
+	entry := map[string]interface{}{"pairs": map[string]interface{}{"owner": "team"}, "includeVolumeClaimTemplates": true}
+	writes := overlayMetadata(kustomizationMeta{Labels: []interface{}{entry}})
+	require.Len(t, writes, 1)
+	for path, want := range map[string]bool{
+		"spec.volumeClaimTemplates[0].metadata.labels.owner": true, "spec.volumeClaimTemplates[0].metadata": true,
+		"spec.template.metadata.labels.owner": false, "metadata.labels.owner": true,
+	} {
+		parts, err := parseYAMLPath(path)
+		require.NoError(t, err)
+		assert.Equal(t, want, writes[0].writes(parts, "StatefulSet"), path)
+	}
+}
+
+func TestMovesListElement(t *testing.T) {
+	const pointer = "/spec/volumes/1/emptyDir"
+	for opPath, want := range map[string]bool{
+		"/spec/volumes/-": true, "/spec/volumes/0": true, "/spec/volumes/1": true,
+		"/spec/volumes": false, "/spec/volumes/1/name": false, "/spec/volumes/0/items/0": false,
+		"/spec/tolerations/-": false, "/spec/paused": false, "": false,
+	} {
+		assert.Equal(t, want, movesListElement(opPath, pointer), opPath)
+	}
+	assert.False(t, movesListElement("/metadata/labels/0", "/metadata/labels/app"))
 }
 
 // Kustomize has no size limit, so it still applies a patch file that is too
@@ -1039,6 +1066,7 @@ func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T)
 	const patchedContainer = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/containers/0/imagePullPolicy, value: Always}\n"
 	const templateMetadataPatch = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/metadata, value: {annotations: {a: b}}}\n"
 	const laterPatch = "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: %s, value: %s}\n"
+	const patchedContainerAnd = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/containers/0/imagePullPolicy, value: Always}\n      - {op: add, path: %s, value: %s}\n"
 	const laterTransformer = "transformers:\n  - |-\n    apiVersion: builtin\n    kind: PatchJson6902Transformer\n    metadata: {name: later}\n    target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    jsonOp: '[{\"op\": \"add\", \"path\": \"/spec/replicas\", \"value\": 3}]'\n"
 	for _, tt := range []struct {
 		name, overlayFields, path string
@@ -1064,6 +1092,12 @@ func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T)
 		{name: "field of a later patch behind a container patch", overlayFields: patchedContainer + fmt.Sprintf(laterPatch, "/spec/replicas", "3"), path: "spec.replicas", refused: true},
 		{name: "parent from a later patch behind a container patch", overlayFields: patchedContainer + fmt.Sprintf(laterPatch, "/spec/strategy", "{type: Recreate}"), path: "spec.strategy.custom", refused: true},
 		{name: "another field of a later patch behind a container patch", overlayFields: patchedContainer + fmt.Sprintf(laterPatch, "/spec/replicas", "3"), path: "spec.paused"},
+		{name: "inner parent from a later patch", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/strategy", "{type: RollingUpdate}") + fmt.Sprintf(laterPatch, "/spec/strategy/rollingUpdate", "{maxUnavailable: 1}"), path: "spec.strategy.rollingUpdate.maxSurge", refused: true},
+		{name: "inner parent from an earlier patch", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/strategy", "{rollingUpdate: {maxUnavailable: 1}}") + fmt.Sprintf(laterPatch, "/spec/strategy/type", "RollingUpdate"), path: "spec.strategy.rollingUpdate.maxSurge"},
+		{name: "field of a later patch below a parent from an earlier one", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/strategy", "{rollingUpdate: {maxUnavailable: 1}}") + fmt.Sprintf(laterPatch, "/spec/strategy/rollingUpdate/maxSurge", "2"), path: "spec.strategy.rollingUpdate.maxSurge", refused: true},
+		{name: "list element of a later patch", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {}}]") + fmt.Sprintf(laterPatch, "/spec/template/spec/volumes/-", "{name: b, emptyDir: {sizeLimit: 1Gi}}"), path: "spec.template.spec.volumes[1].emptyDir.medium", refused: true},
+		{name: "list element of an earlier patch", overlayFields: fmt.Sprintf(patchedContainerAnd, "/spec/template/spec/volumes", "[{name: a, emptyDir: {sizeLimit: 1Gi}}]") + fmt.Sprintf(laterPatch, "/spec/replicas", "3"), path: "spec.template.spec.volumes[0].emptyDir.medium"},
+		{name: "labels with includeVolumeClaimTemplates", overlayFields: "labels:\n  - {pairs: {owner: team}, includeVolumeClaimTemplates: true}\n", path: "spec.template.metadata.labels.owner"},
 		{name: "field of a transformer behind a container patch", overlayFields: patchedContainer + laterTransformer, path: "spec.replicas", refused: true},
 		{name: "another field of a transformer behind a container patch", overlayFields: patchedContainer + laterTransformer, path: "spec.paused"},
 	} {
