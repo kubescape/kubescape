@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/findinglocations"
@@ -143,6 +147,40 @@ func TestFindingLocationsNeedVerifiedBytes(t *testing.T) {
 			assert.NotContains(t, report.String(), findinglocations.FieldName)
 		})
 	}
+}
+
+// Once a write has failed, the report is lost, so the manifests are not read
+// for its lines. A manifest changed since the scan logs that it has none, which
+// tells whether it was read.
+func TestFindingLocationsAreNotResolvedAfterAFailedWrite(t *testing.T) {
+	f := newLocationsFixture(t)
+	require.NoError(t, os.WriteFile(f.app, []byte("# edited\n"+locationsApp), 0o600))
+	var output bytes.Buffer
+	require.NoError(t, writeConfigurationJSON(&output, f.session, nil))
+	require.True(t, strings.HasSuffix(output.String(), "]}\n"), "the resources come last")
+	log, err := os.Create(filepath.Join(t.TempDir(), "log"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = log.Close() })
+	writer, level := logger.L().GetWriter(), logger.L().GetLevel()
+	t.Cleanup(func() {
+		logger.L().SetWriter(writer)
+		_ = logger.L().SetLevel(level)
+	})
+	logger.L().SetWriter(log)
+	require.NoError(t, logger.L().SetLevel(helpers.DebugLevel.String()))
+	logged := func() string {
+		data, err := os.ReadFile(log.Name())
+		require.NoError(t, err)
+		return string(data)
+	}
+
+	// The write of the "]" that ends the resources fails, the last one before
+	// the field.
+	require.ErrorIs(t, writeConfigurationJSON(&failAfterWriter{remaining: output.Len() - len("]}\n")}, f.session, nil), errOutputTest)
+	assert.NotContains(t, logged(), "no finding locations")
+
+	require.NoError(t, writeConfigurationJSON(io.Discard, f.session, nil))
+	assert.Contains(t, logged(), "no finding locations")
 }
 
 // The regression in the review of #7538: the same Pod, edited after the scan

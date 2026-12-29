@@ -434,8 +434,10 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 			s.raw("}")
 		}
 	}
-	if locations := findingLocations(opaSessionObj); len(locations) > 0 && s.err == nil {
-		s.field(&first, findinglocations.FieldName, locations)
+	if s.err == nil {
+		if locations := findingLocations(opaSessionObj); len(locations) > 0 {
+			s.field(&first, findinglocations.FieldName, locations)
+		}
 	}
 	s.raw("}\n")
 	return s.err
