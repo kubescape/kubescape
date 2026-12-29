@@ -263,6 +263,8 @@ The selected platform is shown next to the image in scan summaries. See [multi-a
 
    For `kubescape scan --scan-images`, also pass `--registry-authority myregistry.io` so the credentials are only used for that registry.
 
+   When scanning a cluster, `--scan-images` also uses the workloads' image pull secrets. If an entry's `auth` holds a different login than its `username` and `password`, Kubescape tries `auth` first, as the kubelet does. The kubelet ignores the other login, but Kubescape tries it for the same registry after every other login has failed, including the ones you pass on the command line and your local Docker login. An image that scans this way may still fail to pull in the cluster, so make the fields agree.
+
    `kubescape patch` reads `KUBESCAPE_REGISTRY_USERNAME` / `KUBESCAPE_REGISTRY_PASSWORD` too (it has no token flag). Prefer them over `--password`, which is visible to other users on the host via `ps` and is written to your shell history:
 
    ```bash
