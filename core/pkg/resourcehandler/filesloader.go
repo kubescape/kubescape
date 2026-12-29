@@ -594,10 +594,14 @@ func separateTerraformRenders(inputs []loadedInput) {
 			taken[id] = true
 			sources[id] = input.sources[render.id]
 			if hasLocation {
-				// The location of the last input is used. A value can be
-				// sensitive in one input only, such as in a module that is
-				// also scanned through a call.
-				locations[id] = location.WithSensitiveFieldsOf(earlierLocations[id])
+				// Coalesced renders share one SARIF identity. Pick the smallest
+				// instance across inputs (the standalone root sorts first), while
+				// retaining sensitive fields from every render.
+				if previous, ok := earlierLocations[id]; ok {
+					location.Instance = min(previous.Instance, location.Instance)
+					location = location.WithSensitiveFieldsOf(previous)
+				}
+				locations[id] = location
 			}
 		}
 		for _, render := range renders {
