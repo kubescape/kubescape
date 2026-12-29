@@ -193,7 +193,7 @@ func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, future
 		resolved, err := filepath.EvalSymlinks(candidate)
 		if err == nil {
 			if !isLast {
-				if err := requirePSSOutputDir(resolved); err != nil {
+				if err := requirePSSOutputDir(resolved, futureDirs); err != nil {
 					return "", err
 				}
 			}
@@ -203,6 +203,11 @@ func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, future
 		if isNotExistError(err) {
 			if isSymlink {
 				if resolved, resolveErr := resolveSymlinkWithFutureDirs(candidate, futureDirs, expansions, depth+1); resolveErr == nil {
+					if !isLast {
+						if err := requirePSSOutputDir(resolved, futureDirs); err != nil {
+							return "", err
+						}
+					}
 					real = resolved
 					continue
 				} else if errors.Is(resolveErr, errPSSSymlinkLimit) {
@@ -218,7 +223,12 @@ func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, future
 	return filepath.Join(append([]string{real}, virtual...)...), nil
 }
 
-func requirePSSOutputDir(path string) error {
+// requirePSSOutputDir rejects a path that is neither a directory nor one that
+// writeOutput will create.
+func requirePSSOutputDir(path string, futureDirs map[string]struct{}) error {
+	if _, ok := futureDirs[path]; ok {
+		return nil
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -322,10 +332,8 @@ func resolveExistingOrFuturePath(path string, futureDirs map[string]struct{}, ex
 				return "", err
 			}
 			if i != len(segments)-1 {
-				if _, isFuture := futureDirs[resolved]; !isFuture {
-					if err := requirePSSOutputDir(resolved); err != nil {
-						return "", err
-					}
+				if err := requirePSSOutputDir(resolved, futureDirs); err != nil {
+					return "", err
 				}
 			}
 			real = resolved

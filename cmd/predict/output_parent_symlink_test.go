@@ -49,13 +49,16 @@ func TestWriteOutput_FollowsParentSymlinkAfterMissingDirectory(t *testing.T) {
 // A path that goes through a file can never be opened, so it is rejected
 // before any directory is created.
 func TestWriteOutput_RejectsFileAsParentBeforeCreatingDirectory(t *testing.T) {
-	for _, component := range []string{"pod.yaml", "alias"} {
+	for _, component := range []string{"pod.yaml", "alias", "viaNew"} {
 		for _, rest := range [][]string{{"..", "out.json"}, {"out.json"}, {"nested", "out.json"}} {
 			t.Run(rawJoinPath(append([]string{component}, rest...)...), func(t *testing.T) {
 				dir := t.TempDir()
 				require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte("keep me"), 0o600))
-				if component == "alias" {
+				switch component {
+				case "alias":
 					symlinkOrSkip(t, "pod.yaml", filepath.Join(dir, "alias"))
+				case "viaNew":
+					symlinkOrSkip(t, rawJoinPath("new", "..", "pod.yaml"), filepath.Join(dir, "viaNew"))
 				}
 
 				output := rawJoinPath(append([]string{dir, "new", "..", component}, rest...)...)
