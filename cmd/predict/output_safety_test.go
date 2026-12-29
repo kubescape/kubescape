@@ -278,6 +278,33 @@ func rawJoinPath(parts ...string) string {
 	return strings.Join(parts, string(filepath.Separator))
 }
 
+func TestPSSOutputRejectsUnresolvedSymlinkBeforeCreatingDirectories(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+	alias := filepath.Join(dir, "alias.yaml")
+	if err := os.Symlink(rawJoinPath("new", "..", "pod.yaml"), alias); err != nil {
+		if isPredictSymlinkPrivilegeError(err) {
+			t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+		}
+		require.NoError(t, err)
+	}
+	missing := filepath.Join(dir, "new")
+	output := rawJoinPath(missing, "..", "alias.yaml")
+
+	err := runPSS(context.Background(), &pssFlags{
+		level: "Privileged", format: "json", output: output,
+	}, []string{input})
+	require.Error(t, err)
+	require.ErrorContains(t, err, "symlink")
+
+	data, err := os.ReadFile(input)
+	require.NoError(t, err)
+	require.Equal(t, outputSafetyManifest, string(data))
+	_, err = os.Stat(missing)
+	require.True(t, os.IsNotExist(err), "rejected output must not create directories")
+}
+
 func TestPSSOutputRejectsAliasThroughMissingParent(t *testing.T) {
 	t.Run("file input", func(t *testing.T) {
 		dir := t.TempDir()

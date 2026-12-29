@@ -10,6 +10,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestWriteOutput_RejectsSymlinkThroughMissingParentBeforeCreatingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(target, []byte("keep me"), 0o600))
+	alias := filepath.Join(dir, "alias.yaml")
+	if err := os.Symlink(rawJoinPath("new", "..", "pod.yaml"), alias); err != nil {
+		if isPredictSymlinkPrivilegeError(err) {
+			t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+		}
+		require.NoError(t, err)
+	}
+	missing := filepath.Join(dir, "new")
+	output := rawJoinPath(missing, "..", "alias.yaml")
+
+	err := writeOutput(sampleResult(), "json", output, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "symlink")
+
+	data, readErr := os.ReadFile(target)
+	require.NoError(t, readErr)
+	assert.Equal(t, "keep me", string(data))
+	_, statErr := os.Stat(missing)
+	assert.True(t, os.IsNotExist(statErr), "rejected output must not create directories")
+}
+
 func TestWriteOutput_RejectsSymlinkAndNonRegularTargets(t *testing.T) {
 	res := sampleResult()
 

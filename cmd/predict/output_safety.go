@@ -105,6 +105,18 @@ func statPSSOutputDestination(output string) (os.FileInfo, error) {
 }
 
 func resolveEffectivePSSOutputPath(output string) (string, error) {
+	return resolvePSSOutputPath(output, true)
+}
+
+// rejectPredictOutputSymlinksBeforeCreate rejects a symlink at the final output
+// path, even when a missing parent hides it until writeOutput creates
+// directories, before any directory is created.
+func rejectPredictOutputSymlinksBeforeCreate(output string) error {
+	_, err := resolvePSSOutputPath(output, false)
+	return err
+}
+
+func resolvePSSOutputPath(output string, followFinalSymlink bool) (string, error) {
 	real, rest, err := resolvePSSBaseAnchor(output)
 	if err != nil {
 		return "", err
@@ -141,12 +153,17 @@ func resolveEffectivePSSOutputPath(output string) (string, error) {
 			continue
 		}
 		candidate := filepath.Join(real, seg)
-		if _, err := os.Lstat(candidate); err != nil {
+		info, err := os.Lstat(candidate)
+		if err != nil {
 			if isNotExistError(err) {
 				virtual = append(virtual, seg)
 				continue
 			}
 			return "", err
+		}
+		isLast := i == len(segments)-1
+		if info.Mode()&os.ModeSymlink != 0 && isLast && !followFinalSymlink {
+			return "", fmt.Errorf("refusing to write output to symlink %q", candidate)
 		}
 		resolved, err := filepath.EvalSymlinks(candidate)
 		if err == nil {
@@ -154,9 +171,9 @@ func resolveEffectivePSSOutputPath(output string) (string, error) {
 			continue
 		}
 		if isNotExistError(err) {
-			// Candidate is a dangling symlink; keep remaining segments uncollapsed so
-			// os.Stat evaluates the unresolved target as the OS will.
-			return filepath.Join(append([]string{candidate}, segments[i+1:]...)...), nil
+			// A dangling symlink cannot be resolved. Do not wrap ENOENT: callers
+			// treat ENOENT as a safe path that does not exist yet.
+			return "", fmt.Errorf("cannot resolve output symlink %q", candidate)
 		}
 		return "", err
 	}
