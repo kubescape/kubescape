@@ -189,11 +189,106 @@ func (s *terraformSensitivity) value(expr hcl.Expression, ctx *hcl.EvalContext, 
 	if s == nil {
 		return val
 	}
+	if native, ok := expr.(hclsyntax.Expression); ok {
+		expr = terraformWithKeyMarks(native)
+	}
 	marked, diags := expr.Value(s.contexts[ctx])
 	if diags.HasErrors() {
 		marked = cty.NilVal
 	}
 	return terraformWithMarksOf(val, marked)
+}
+
+// terraformIndexExpr is an index expression that marks what a marked key selects.
+// HCL's own doesn't if the collection is an object, only for maps and lists.
+type terraformIndexExpr struct{ *hclsyntax.IndexExpr }
+
+func (e terraformIndexExpr) Value(ctx *hcl.EvalContext) (cty.Value, hcl.Diagnostics) {
+	collection, diags := e.Collection.Value(ctx)
+	key, keyDiags := e.Key.Value(ctx)
+	val, indexDiags := hcl.Index(collection, key, &e.BracketRange)
+	return val.WithSameMarks(key), slices.Concat(diags, keyDiags, indexDiags)
+}
+
+// terraformWithKeyMarks returns expr with a terraformIndexExpr in the place of every
+// index expression. It copies the expressions around them, as the ones that the
+// resources are made of must stay as they are.
+func terraformWithKeyMarks(expr hclsyntax.Expression) hclsyntax.Expression {
+	all := func(exprs []hclsyntax.Expression) []hclsyntax.Expression {
+		exprs = slices.Clone(exprs)
+		for i, expr := range exprs {
+			exprs[i] = terraformWithKeyMarks(expr)
+		}
+		return exprs
+	}
+	switch e := expr.(type) {
+	case *hclsyntax.IndexExpr:
+		c := *e
+		c.Collection, c.Key = terraformWithKeyMarks(e.Collection), terraformWithKeyMarks(e.Key)
+		return terraformIndexExpr{&c}
+	case *hclsyntax.RelativeTraversalExpr:
+		c := *e
+		c.Source = terraformWithKeyMarks(e.Source)
+		return &c
+	case *hclsyntax.SplatExpr:
+		c := *e
+		c.Source, c.Each = terraformWithKeyMarks(e.Source), terraformWithKeyMarks(e.Each)
+		return &c
+	case *hclsyntax.ObjectConsExpr:
+		c := *e
+		c.Items = slices.Clone(e.Items)
+		for i, item := range c.Items {
+			c.Items[i].KeyExpr, c.Items[i].ValueExpr = terraformWithKeyMarks(item.KeyExpr), terraformWithKeyMarks(item.ValueExpr)
+		}
+		return &c
+	case *hclsyntax.ObjectConsKeyExpr:
+		c := *e
+		c.Wrapped = terraformWithKeyMarks(e.Wrapped)
+		return &c
+	case *hclsyntax.TupleConsExpr:
+		c := *e
+		c.Exprs = all(e.Exprs)
+		return &c
+	case *hclsyntax.FunctionCallExpr:
+		c := *e
+		c.Args = all(e.Args)
+		return &c
+	case *hclsyntax.ForExpr:
+		c := *e
+		c.CollExpr, c.CondExpr = terraformWithKeyMarks(e.CollExpr), terraformWithKeyMarks(e.CondExpr)
+		c.KeyExpr, c.ValExpr = terraformWithKeyMarks(e.KeyExpr), terraformWithKeyMarks(e.ValExpr)
+		return &c
+	case *hclsyntax.ConditionalExpr:
+		c := *e
+		c.Condition = terraformWithKeyMarks(e.Condition)
+		c.TrueResult, c.FalseResult = terraformWithKeyMarks(e.TrueResult), terraformWithKeyMarks(e.FalseResult)
+		return &c
+	case *hclsyntax.BinaryOpExpr:
+		c := *e
+		c.LHS, c.RHS = terraformWithKeyMarks(e.LHS), terraformWithKeyMarks(e.RHS)
+		return &c
+	case *hclsyntax.UnaryOpExpr:
+		c := *e
+		c.Val = terraformWithKeyMarks(e.Val)
+		return &c
+	case *hclsyntax.ParenthesesExpr:
+		c := *e
+		c.Expression = terraformWithKeyMarks(e.Expression)
+		return &c
+	case *hclsyntax.TemplateExpr:
+		c := *e
+		c.Parts = all(e.Parts)
+		return &c
+	case *hclsyntax.TemplateJoinExpr:
+		c := *e
+		c.Tuple = terraformWithKeyMarks(e.Tuple)
+		return &c
+	case *hclsyntax.TemplateWrapExpr:
+		c := *e
+		c.Wrapped = terraformWithKeyMarks(e.Wrapped)
+		return &c
+	}
+	return expr // without other expressions in it
 }
 
 // setLocal records val, the value of the local name in ctx.

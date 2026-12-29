@@ -89,6 +89,8 @@ variable "open" { default = "open" }
 locals {
   first  = "a-${var.hidden}"
   second = { hidden = local.first, open = var.open }
+  names  = { "0" = "free", "1" = "gold" }
+  plan   = local.names[tostring(var.index)]
 }
 `
 	const all = "metadata.annotations.a metadata.annotations.b"
@@ -145,6 +147,32 @@ locals {
 		{"nonsensitive of a part", `{ a = "${nonsensitive(var.hidden)}-${var.hidden}", b = "b" }`, "value-value", "metadata.annotations.a"},
 		{"sensitive key", `{ (var.hidden == "value" ? "a" : "c") = "x", b = "b" }`, "x", all},
 		{"decoded as a whole", `jsondecode("{\"a\": \"${var.hidden}\", \"b\": \"b\"}")`, "value", all},
+		{"object by a sensitive key", `{ a = local.names[tostring(var.index)], b = local.names["0"] }`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key in a local", `{ a = local.plan, b = "b" }`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key in a local, in try", `try({ a = local.plan, b = "b" }, {})`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key in merge", `merge({ a = local.names[tostring(var.index)] }, { b = "b" })`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key in parentheses", `{ a = (local.names[tostring(var.index)]), b = "b" }`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key as only text", `{ a = "${local.names[tostring(var.index)]}", b = "b" }`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key in text", `{ a = "x-${local.names[tostring(var.index)]}", b = "b" }`, "x-gold", "metadata.annotations.a"},
+		{"object by a sensitive key in a loop in text", `{ a = "%{ for x in ["x"] }${local.names[tostring(var.index)]}%{ endfor }", b = "b" }`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key in a condition", `{ a = local.names[tostring(var.index)] == "gold" ? "yes" : "no", b = "b" }`, "yes", "metadata.annotations.a"},
+		{"object by a sensitive key in a result", `{ a = var.open == "open" ? local.names[tostring(var.index)] : "no", b = "b" }`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key in the other result", `{ a = var.open == "x" ? "no" : local.names[tostring(var.index)], b = "b" }`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key on the right", `{ a = tostring("gold" == local.names[tostring(var.index)]), b = "b" }`, "true", "metadata.annotations.a"},
+		{"object by a sensitive key, negated", `{ a = tostring(!{ "1" = false }[tostring(var.index)]), b = "b" }`, "true", "metadata.annotations.a"},
+		{"object by a sensitive key in a list", `{ a = ["x", local.names[tostring(var.index)]][1], b = ["x", local.names[tostring(var.index)]][0] }`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key, a part", `{ a = { "1" = { n = "y" } }[tostring(var.index)].n, b = "b" }`, "y", "metadata.annotations.a"},
+		{"object by a sensitive key as a key", `{ a = { gold = "y" }[local.names[tostring(var.index)]], b = "b" }`, "y", "metadata.annotations.a"},
+		{"object by a sensitive key, then an open one", `{ a = { "1" = { n = "y" } }[tostring(var.index)][lower("N")], b = "b" }`, "y", "metadata.annotations.a"},
+		{"object by a sensitive key as a new key", `{ (local.names[tostring(var.index)] == "gold" ? "a" : "c") = "x", b = "b" }`, "x", all},
+		{"object by a sensitive key in a splat", `{ a = ([local.names][*][tostring(var.index)])[0], b = "b" }`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key before a splat", `{ a = ({ "1" = [{ n = "y" }] }[tostring(var.index)][*].n)[0], b = "b" }`, "y", "metadata.annotations.a"},
+		{"object by a sensitive key in for", `{ for k, v in { a = tostring(var.index), b = "0" } : k => local.names[v] }`, "gold", "metadata.annotations.a"},
+		{"object by a sensitive key that for goes through", `{ for k, v in { "1" = { a = "y", b = "b" } }[tostring(var.index)] : k => v }`, "y", all},
+		{"object by a sensitive key as a key of for", `{ for k, v in { a = "x", b = "b" } : (k == "a" ? { "1" = "a" }[tostring(var.index)] : k) => v }`, "x", all},
+		{"object by a sensitive key as a condition of for", `{ for k, v in { a = "x", b = "b" } : k => v if local.names[tostring(var.index)] == "gold" }`, "x", all},
+		{"object by a nonsensitive key", `{ a = local.names[nonsensitive(tostring(var.index))], b = "b" }`, "gold", ""},
+		{"nonsensitive part of an object", `{ a = nonsensitive(local.names[tostring(var.index)]), b = "b" }`, "gold", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
