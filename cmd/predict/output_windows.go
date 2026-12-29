@@ -19,6 +19,51 @@ type predictOutputTarget struct {
 	fileID       [16]byte
 }
 
+func samePredictOutputTarget(a, b predictOutputTarget) bool {
+	return a == b
+}
+
+func readPredictFileIDFollowSymlink(path string) (predictOutputTarget, error) {
+	longPath, err := windowsPredictLongPath(path)
+	if err != nil {
+		return predictOutputTarget{}, err
+	}
+	p16, err := windows.UTF16PtrFromString(longPath)
+	if err != nil {
+		return predictOutputTarget{}, err
+	}
+	h, err := windows.CreateFile(
+		p16,
+		windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return predictOutputTarget{}, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	return readPredictHandleIdentity(h, path)
+}
+
+func samePredictOutputInput(target predictOutputTarget, _ os.FileInfo, f *os.File, path string) (bool, error) {
+	if f != nil {
+		id, err := readPredictHandleIdentity(windows.Handle(f.Fd()), "stdin")
+		runtime.KeepAlive(f)
+		if err != nil {
+			return false, err
+		}
+		return id == target, nil
+	}
+	id, err := readPredictFileIDFollowSymlink(path)
+	if err != nil {
+		return false, err
+	}
+	return id == target, nil
+}
+
 type winPredictFileIDInfo struct {
 	VolumeSerialNumber uint64
 	FileID             [16]byte
