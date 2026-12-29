@@ -462,6 +462,82 @@ func Test_applyRegistryCredentialsFromEnv(t *testing.T) {
 	})
 }
 
+func Test_validateImagePatchInfo_RegistryCredentials(t *testing.T) {
+	tests := []struct {
+		name     string
+		username string
+		password string
+		wantErr  string
+	}{
+		{name: "both empty", username: "", password: ""},
+		{name: "both provided", username: "user", password: "secret"},
+		{name: "padded pair", username: " user ", password: " secret "},
+		{name: "only username", username: "user", wantErr: "registry username and password must be provided together"},
+		{name: "only password", password: "secret", wantErr: "registry username and password must be provided together"},
+		{name: "whitespace only username", username: "   ", password: "secret", wantErr: "registry username and password must be provided together"},
+		{name: "whitespace only password", username: "user", password: "   ", wantErr: "registry username and password must be provided together"},
+		{name: "both whitespace only count as unset", username: " ", password: "\t"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			patchInfo := &metav1.PatchInfo{
+				Image:      "nginx:1.23",
+				Timeout:    testPatchTimeout,
+				OutputMode: "docker",
+				Username:   tt.username,
+				Password:   tt.password,
+			}
+			err := validateImagePatchInfo(patchInfo)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Equal(t, tt.wantErr, err.Error())
+		})
+	}
+}
+
+func TestPatchCmd_IncompleteRegistryCredentialsFailBeforePatch(t *testing.T) {
+	t.Setenv("KUBESCAPE_REGISTRY_USERNAME", "")
+	t.Setenv("KUBESCAPE_REGISTRY_PASSWORD", "")
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "only username", args: []string{"--image", "nginx:1.23", "--username", "test-user"}},
+		{name: "only password", args: []string{"--image", "nginx:1.23", "--password", "test-password"}},
+		{name: "whitespace password", args: []string{"--image", "nginx:1.23", "--username", "test-user", "--password", "   "}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ks := &mocks.MockIKubescape{}
+			cmd := GetPatchCmd(ks)
+			cmd.SetArgs(tc.args)
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Equal(t, "registry username and password must be provided together", err.Error())
+		})
+	}
+}
+
+func TestPatchCmd_UsernameFlagPairsWithPasswordFromEnv(t *testing.T) {
+	t.Setenv("KUBESCAPE_REGISTRY_USERNAME", "")
+	t.Setenv("KUBESCAPE_REGISTRY_PASSWORD", "secret")
+	ks := &mocks.MockIKubescape{}
+	cmd := GetPatchCmd(ks)
+	cmd.SetArgs([]string{"--image", "nginx:1.23", "--username", "test-user"})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	err := cmd.Execute()
+	if err != nil {
+		assert.NotContains(t, err.Error(), "registry username and password must be provided together")
+	}
+}
+
 func Test_validateImagePatchInfo_DefaultsTagAndPatchedTag(t *testing.T) {
 	patchInfo := &metav1.PatchInfo{
 		Image:      "nginx",

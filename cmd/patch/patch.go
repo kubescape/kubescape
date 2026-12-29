@@ -184,6 +184,10 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 		return errors.New("image tag is required")
 	}
 
+	if err := shared.ValidateRegistryCredentials(patchInfo.Username, patchInfo.Password, "", ""); err != nil {
+		return err
+	}
+
 	// copaPatch derives its context from this value with context.WithTimeout, so a
 	// zero or negative duration would only fail after the full image scan has run.
 	if patchInfo.Timeout <= 0 {
