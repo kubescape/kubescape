@@ -8,6 +8,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/fleet"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -140,6 +141,85 @@ func TestPrintFleetReportExplainsExclusions(t *testing.T) {
 	assert.Contains(t, out, "eu was not counted: it was scanned but reported no score")
 	assert.Contains(t, out, "prod was not counted: coverage was 12%, below the 60% floor, and it scored 100%",
 		"the uncounted score and the floor it missed both have to be visible for the exclusion to be auditable")
+}
+
+// TestPrintFleetReportPreservesPrecisionInCoverageExclusions pins that an
+// exclusion explanation never contradicts itself: coverage below the floor must
+// not be rounded up to the floor, and a fractional threshold must not be shown
+// as an integer it was never compared against.
+func TestPrintFleetReportPreservesPrecisionInCoverageExclusions(t *testing.T) {
+	tests := []struct {
+		name       string
+		coverage   float32
+		min        float32
+		wantReason string
+	}{
+		{
+			name:       "fractional coverage below fractional floor",
+			coverage:   66.2,
+			min:        66.5,
+			wantReason: "coverage was 66.2%, below the 66.5% floor, and it scored 90%",
+		},
+		{
+			name:       "coverage just below integer floor",
+			coverage:   69.99999,
+			min:        70,
+			wantReason: "coverage was 69.99999%, below the 70% floor, and it scored 90%",
+		},
+		{
+			name:       "whole numbers keep their compact form",
+			coverage:   12,
+			min:        60,
+			wantReason: "coverage was 12%, below the 60% floor, and it scored 90%",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster := fleet.ClusterResult{
+				ClusterID:       "prod",
+				Status:          fleet.ClusterScanned,
+				ComplianceScore: scorePtr(90),
+				Coverage:        &cautils.ScanCoverage{CoverageScore: tt.coverage},
+				Report:          &reporthandlingv2.PostureReport{},
+			}
+			rollup := fleet.BuildComplianceRollup([]fleet.ClusterResult{cluster}, tt.min)
+			require.Len(t, rollup.Excluded, 1, "coverage below the floor must remain excluded")
+			assert.Equal(t, fleet.ExcludedLowCoverage, rollup.Excluded[0].Reason)
+
+			out := renderFleet(&fleet.FleetReport{
+				Clusters:   []fleet.ClusterResult{cluster},
+				Compliance: rollup,
+			})
+			assert.Contains(t, out, "prod was not counted: "+tt.wantReason)
+		})
+	}
+}
+
+// TestPrintFleetReportCoverageAtOrAboveFractionalFloorCounts pins that the
+// comparison itself is unchanged: the precision fix is display-only.
+func TestPrintFleetReportCoverageAtOrAboveFractionalFloorCounts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		coverage float32
+	}{
+		{name: "exactly at fractional floor", coverage: 66.5},
+		{name: "above fractional floor", coverage: 66.6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := fleet.ClusterResult{
+				ClusterID:       "prod",
+				Status:          fleet.ClusterScanned,
+				ComplianceScore: scorePtr(90),
+				Coverage:        &cautils.ScanCoverage{CoverageScore: tc.coverage},
+				Report:          &reporthandlingv2.PostureReport{},
+			}
+			rollup := fleet.BuildComplianceRollup([]fleet.ClusterResult{cluster}, 66.5)
+			assert.Empty(t, rollup.Excluded)
+			require.NotNil(t, rollup.ComplianceScore)
+			assert.Equal(t, float32(90), *rollup.ComplianceScore)
+		})
+	}
 }
 
 // TestPrintFleetReportOmitsTheFloorWhenThereIsNone covers a rollup carrying no

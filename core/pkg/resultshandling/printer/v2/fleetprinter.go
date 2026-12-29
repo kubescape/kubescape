@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/jedib0t/go-pretty/v6/table"
@@ -261,6 +262,15 @@ func divergenceKindText(control *fleet.ControlDivergence) string {
 	}
 }
 
+// exactPercentText keeps the full precision of a float32 percentage while
+// dropping noise such as 70% vs 70.000000. The exclusion explanation compares
+// two values, so rounding them independently could print "70% below the 70%
+// floor"; the shortest representation that round-trips the float32 keeps the
+// comparison readable and true.
+func exactPercentText(score float32) string {
+	return strconv.FormatFloat(float64(score), 'f', -1, 32) + "%"
+}
+
 // exclusionText says why a cluster was held out of the fleet score, and how far
 // short it fell when that reason was coverage.
 //
@@ -277,7 +287,7 @@ func exclusionText(excluded *fleet.ExcludedCluster, minCoverage float32) string 
 	case fleet.ExcludedLowCoverage:
 		coverage := notMeasured
 		if excluded.Coverage != nil {
-			coverage = fmt.Sprintf("%d%%", coverageScoreToInt(*excluded.Coverage))
+			coverage = exactPercentText(*excluded.Coverage)
 		}
 		if minCoverage <= 0 {
 			// Zero means no floor was set, so there is none to name and the
@@ -285,8 +295,8 @@ func exclusionText(excluded *fleet.ExcludedCluster, minCoverage float32) string 
 			return fmt.Sprintf("coverage was %s, and it scored %s",
 				coverage, percentOrDash(excluded.ComplianceScore))
 		}
-		return fmt.Sprintf("coverage was %s, below the %.0f%% floor, and it scored %s",
-			coverage, minCoverage, percentOrDash(excluded.ComplianceScore))
+		return fmt.Sprintf("coverage was %s, below the %s floor, and it scored %s",
+			coverage, exactPercentText(minCoverage), percentOrDash(excluded.ComplianceScore))
 	default:
 		return string(excluded.Reason)
 	}

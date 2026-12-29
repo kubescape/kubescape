@@ -88,7 +88,7 @@ func TestRenderCoverageScore(t *testing.T) {
 				t.Logf("Fleet summary | %s", fleetRow)
 				fleetExclusion := coverageReportLine(fleetReport, "fixture-cluster was not counted")
 				t.Logf("Fleet exclusion | %s", fleetExclusion)
-				assert.Equal(t, "fixture-cluster was not counted: coverage was 66%, below the 70% floor, and it scored 67%", fleetExclusion)
+				assert.Equal(t, "fixture-cluster was not counted: coverage was 66.66667%, below the 70% floor, and it scored 67%", fleetExclusion)
 				junit := renderCoverageReport(t, session, NewJunitPrinter(false), printer.JunitResultFormat)
 				junitLine := coverageReportLine(junit, `name="coverageScore"`)
 				t.Logf("JUnit | %s", junitLine)
