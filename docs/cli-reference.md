@@ -70,7 +70,7 @@ kubescape scan [target] [flags]
 | `--no-ignore-file` | Ignore the `.kubescapeignore` file at the scan root; only `--exclude-path` patterns apply | `false` |
 | `--enable-kustomize-remote-resources` | Allow a Kustomize build during a scan to fetch the remote resources, bases, components and Helm chart repositories the scanned configuration declares. Off by default because scanned input is untrusted; the fetched content is rendered and scanned. A Kustomization's Helm `configHome` is refused even with this flag, since it can make Helm run a plugin from the scanned repository | `false` |
 | `--label-selector <selector>` | Filter collected resources by Kubernetes label selector. Accepts any expression `kubectl -l` supports, e.g. `app=nginx,env!=dev` or `env in (prod,staging)`. Syntax is validated before scanning begins; filtering is applied during live cluster collection and ignored when scanning local files. | - |
-| `--labels-to-copy <labels>` | Workload labels to copy into scan reports for easy identification (comma-separated), e.g. `app,team,environment` | - |
+| `--labels-to-copy <labels>` | Workload labels to copy into scan reports for easy identification (comma-separated), e.g. `app,team,environment`. Written by `json` (format version `v2`), `yaml` and `csv`, but not with `--view attack-scenario`; other outputs log a warning | - |
 | `--keep-local` | Don't report results to backend | `false` |
 | `--notify <url>` | POST the scan summary to a webhook URL. Slack incoming webhooks receive Block Kit, Microsoft Teams webhooks an Adaptive Card, and other destinations generic JSON. Repeat for multiple endpoints. Delivery is best-effort and does not affect scan exit status. | - |
 | `--kubeconfig <path>` | Path to kubeconfig file | - |
