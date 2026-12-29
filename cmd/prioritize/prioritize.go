@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/kubescape/kubescape/v4/cmd/lsp"
@@ -101,7 +102,7 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 				if err := run(ctx, &report, errOut, opts); err != nil {
 					return err
 				}
-				if err := os.WriteFile(opts.output, report.Bytes(), 0o600); err != nil {
+				if err := writeOutputFile(opts.output, report.Bytes()); err != nil {
 					return fmt.Errorf("write ranking report %q: %w", opts.output, err)
 				}
 				return nil
@@ -129,6 +130,29 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table or json")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output file (default: stdout)")
 	return cmd
+}
+
+// writeOutputFile replaces path atomically so a failed write cannot truncate
+// an existing ranking report. Invalid destinations are rejected before the
+// atomic writer would create missing parent directories or replace a directory.
+func writeOutputFile(path string, data []byte) error {
+	parent := filepath.Dir(path)
+	info, err := os.Stat(parent)
+	if err != nil {
+		if pathErr, ok := err.(*os.PathError); ok {
+			return &os.PathError{Op: pathErr.Op, Path: path, Err: pathErr.Err}
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return &os.PathError{Op: "open", Path: path, Err: errors.New("parent path is not a directory")}
+	}
+	if destInfo, err := os.Lstat(path); err == nil && destInfo.IsDir() {
+		return &os.PathError{Op: "open", Path: path, Err: errors.New("is a directory")}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return cautils.WriteFileAtomically(path, data, 0o600)
 }
 
 // arguments are the what_to_fix_first arguments for the flags that were set;

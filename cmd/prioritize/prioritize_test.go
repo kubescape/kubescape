@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -153,6 +154,28 @@ func TestInvalidRankingLeavesOutputFileUntouched(t *testing.T) {
 	require.ErrorContains(t, err, "could not read the ranking")
 	report, err := os.ReadFile(path)
 	require.NoError(t, err)
+	require.Equal(t, "previous report", string(report))
+}
+
+func TestFailedOutputWritePreservesExistingReport(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not enforce directory write permissions for this failure mode")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory write permissions")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(path, []byte("previous report"), 0o600))
+	require.NoError(t, os.Chmod(dir, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	stdout, _, _, err := runCommand(t, sampleAnswer, nil, "--output", path)
+	require.Error(t, err)
+	require.Empty(t, stdout)
+	report, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
 	require.Equal(t, "previous report", string(report))
 }
 
