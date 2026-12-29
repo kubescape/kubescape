@@ -151,8 +151,8 @@ deny[{"alertMessage": msg}] { msg := "root user found" }`), 0o600))
 	control.StatusCounters = reportsummary.StatusCounters{FailedResources: 1}
 	summaryDetails.Controls["custom-no-root"] = control
 
-	assert.NoError(t, enforceSeverityThresholds(summaryDetails, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityCriticalString}))
-	assert.NoError(t, enforceSeverityThresholds(summaryDetails, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityHighString}))
+	assert.NoError(t, enforceSeverityThresholds(summaryDetails, cautils.ScanCoverage{}, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityCriticalString}))
+	assert.NoError(t, enforceSeverityThresholds(summaryDetails, cautils.ScanCoverage{}, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityHighString}))
 
 	// The rule's severity is still enforceable: it lands in the Medium bucket,
 	// not in the unbucketed one the gate fails closed on.
