@@ -589,6 +589,11 @@ func changesAfterRemediation(meta kustomizationMeta, targetKind, targetName, sel
 // resource has but the origin manifest does not, or an empty string. Something in the
 // Kustomize build creates that field, before the remediation or after it.
 func renderedOnlyParent(renderedObj, originObj map[string]interface{}, renderedPath, originPath string) string {
+	return renderedOnlyField(renderedObj, originObj, renderedPath, originPath, 1)
+}
+
+// renderedOnlyField does the same for the path without its last skip parts.
+func renderedOnlyField(renderedObj, originObj map[string]interface{}, renderedPath, originPath string, skip int) string {
 	renderedParts, err := parseYAMLPath(renderedPath)
 	if err != nil {
 		return ""
@@ -598,7 +603,7 @@ func renderedOnlyParent(renderedObj, originObj map[string]interface{}, renderedP
 		return ""
 	}
 	var rendered, origin interface{} = renderedObj, originObj
-	for i := 0; i < len(renderedParts)-1 && i < len(originParts)-1; i++ {
+	for i := 0; i < len(renderedParts)-skip && i < len(originParts)-skip; i++ {
 		rendered, origin = childAt(rendered, renderedParts[i]), childAt(origin, originParts[i])
 		if origin == nil {
 			if rendered == nil {
@@ -611,7 +616,9 @@ func renderedOnlyParent(renderedObj, originObj map[string]interface{}, renderedP
 }
 
 // remediationAddsParent reports whether the remediation patch of an earlier run already adds
-// a parent field of the fix. The fix then joins that patch, behind the field it needs.
+// a parent field of the fix. The fix then joins that patch, behind the field it needs. It
+// adds the parent again as an empty one, so the content of the parent has to be repeated by
+// operations of its own, as a remediation does it for a map.
 func remediationAddsParent(fixPath, selfPatchName, overlayDir string, sourceRoot *os.Root) bool {
 	pointer, err := fixPathToJSONPointer(fixPath)
 	if err != nil {
@@ -625,9 +632,30 @@ func remediationAddsParent(fixPath, selfPatchName, overlayDir string, sourceRoot
 	if err := yaml.Unmarshal(data, &ops); err != nil {
 		return false
 	}
-	return slices.ContainsFunc(ops, func(op kustomizePatchOp) bool {
-		return op.Op == "add" && strings.HasPrefix(pointer, op.Path+"/")
-	})
+	added := false
+	for i, op := range ops {
+		if op.Op != "add" || !strings.HasPrefix(pointer, op.Path+"/") {
+			continue
+		}
+		switch value := op.Value.(type) {
+		case map[string]interface{}:
+			for key := range value {
+				if !slices.ContainsFunc(ops[i+1:], func(child kustomizePatchOp) bool {
+					return child.Path == op.Path+"/"+escapeJSONPointerToken(key)
+				}) {
+					return false
+				}
+			}
+		case []interface{}:
+			if len(value) > 0 {
+				return false
+			}
+		default:
+			return false
+		}
+		added = true
+	}
+	return added
 }
 
 // containerFieldParent returns the path of the container field that a fix is inside of, such
@@ -646,15 +674,136 @@ func containerFieldParent(path string) string {
 }
 
 // writtenAfterPatches reports whether Kustomize may write the field at path, or a field
-// inside it, in a step behind patches: with a replacement, or with the labels and
-// annotations of the overlay.
-func writtenAfterPatches(meta kustomizationMeta, replacements []interface{}, resource *replacementTarget, targetKind, targetName, path string) bool {
-	if replacementOverwrites(replacements, resource, path) {
+// inside it, in a step behind patches: with a replacement or a field of the overlay.
+func writtenAfterPatches(meta kustomizationMeta, replacements []interface{}, resource *replacementTarget, targetKind, targetName, renderedName, path string) bool {
+	return replacementOverwrites(replacements, resource, path) ||
+		overlayFieldWrites(meta, targetKind, targetName, renderedName, path)
+}
+
+// overlayFieldWrites reports whether namespace, replicas, or the labels and annotations of
+// the overlay write the field at path or a field inside it. All of them run after patches.
+func overlayFieldWrites(meta kustomizationMeta, targetKind, targetName, renderedName, path string) bool {
+	parts, err := parseYAMLPath(path)
+	if err != nil {
+		return false
+	}
+	if meta.Namespace != "" && fieldPathCovers("metadata.namespace", parts, &replacementTarget{}) {
 		return true
 	}
+	if fieldPathCovers("spec.replicas", parts, &replacementTarget{}) && slices.ContainsFunc(meta.Replicas, func(raw interface{}) bool {
+		// Kustomize also accepts a name from before a prefix or suffix was added.
+		replica, _ := raw.(map[string]interface{})
+		name, _ := replica["name"].(string)
+		return targetName == "" || strings.Contains(renderedName, name)
+	}) {
+		return true
+	}
+	return slices.ContainsFunc(overlayMetadata(meta), func(m metadataWrite) bool { return m.writes(parts, targetKind) })
+}
+
+// metadataWrite is a set of labels or annotations that Kustomize adds after patches.
+type metadataWrite struct {
+	field     string // labels or annotations
+	keys      map[string]interface{}
+	templates bool     // also in the metadata of templates
+	selectors bool     // also in selectors
+	fields    []string // more field paths, from labels.fields
+}
+
+func overlayMetadata(meta kustomizationMeta) []metadataWrite {
+	labels, _ := meta.CommonLabels.(map[string]interface{})
+	annotations, _ := meta.CommonAnnotations.(map[string]interface{})
+	writes := []metadataWrite{
+		{field: "labels", keys: labels, templates: true, selectors: true},
+		{field: "annotations", keys: annotations, templates: true},
+	}
+	entries, _ := meta.Labels.([]interface{})
+	for _, raw := range entries {
+		entry, _ := raw.(map[string]interface{})
+		write := metadataWrite{field: "labels"}
+		write.keys, _ = entry["pairs"].(map[string]interface{})
+		write.selectors, _ = entry["includeSelectors"].(bool)
+		inTemplates, _ := entry["includeTemplates"].(bool)
+		inClaims, _ := entry["includeVolumeClaimTemplates"].(bool)
+		write.templates = write.selectors || inTemplates || inClaims
+		fields, _ := entry["fields"].([]interface{})
+		for _, rawField := range fields {
+			field, _ := rawField.(map[string]interface{})
+			if fieldPath, _ := field["path"].(string); fieldPath != "" {
+				write.fields = append(write.fields, strings.NewReplacer("[]", ".*", "/", ".").Replace(fieldPath))
+			}
+		}
+		writes = append(writes, write)
+	}
+	for _, option := range meta.BuildMetadata {
+		switch option {
+		case "managedByLabel":
+			writes = append(writes, metadataWrite{field: "labels", keys: map[string]interface{}{"app.kubernetes.io/managed-by": nil}})
+		case "originAnnotations":
+			writes = append(writes, metadataWrite{field: "annotations", keys: map[string]interface{}{"config.kubernetes.io/origin": nil}})
+		case "transformerAnnotations":
+			writes = append(writes, metadataWrite{field: "annotations", keys: map[string]interface{}{"alpha.config.kubernetes.io/transformations": nil}})
+		}
+	}
+	return slices.DeleteFunc(writes, func(m metadataWrite) bool { return len(m.keys) == 0 })
+}
+
+// writes reports whether one of the keys is written at the path in parts or inside it.
+func (m metadataWrite) writes(parts []yamlPathPart, targetKind string) bool {
+	for _, field := range m.fields {
+		for key := range m.keys {
+			if fieldPathCovers(field+"."+strings.ReplaceAll(key, ".", `\.`), parts, &replacementTarget{}) {
+				return true
+			}
+		}
+	}
+	for i, part := range parts {
+		last := i == len(parts)-1
+		isMap := i > 0 && parts[i-1].key == "metadata" && part.key == m.field && (i == 1 || m.templates)
+		if m.selectors && !part.sequence {
+			// Only these two kinds have the labels directly in the selector.
+			isMap = isMap || part.key == "matchLabels" ||
+				part.key == "selector" && slices.Contains([]string{"", "Service", "ReplicationController"}, targetKind)
+		}
+		if isMap {
+			if last {
+				return true
+			}
+			_, written := m.keys[parts[i+1].key]
+			return written
+		}
+		if last {
+			return part.key == "metadata" && (i == 0 || m.templates) || part.key == "selector" && m.selectors
+		}
+	}
+	return false
+}
+
+// laterPatchCreates reports whether patchesJson6902 or a transformer of the overlay may
+// have created the field at path, which has this value in the rendered resource.
+func laterPatchCreates(meta kustomizationMeta, targetKind, targetName, path string, rendered interface{}, overlayDir string, sourceRoot *os.Root) bool {
+	pointer, err := fixPathToJSONPointer(path)
+	if err != nil || len(meta.Transformers) > 0 {
+		return true
+	}
+	return slices.ContainsFunc(meta.PatchesJson6902, func(raw interface{}) bool {
+		p, _ := raw.(map[string]interface{})
+		target, _ := p["target"].(map[string]interface{})
+		return (target == nil || patchTargetsResource(target, targetKind, targetName)) &&
+			jsonPatchCanSet(p, pointer, fmt.Sprint(rendered), overlayDir, sourceRoot)
+	})
+}
+
+func valueAt(obj map[string]interface{}, path string) interface{} {
 	parts, err := parseYAMLPath(path)
-	return err == nil && (meta.CommonLabels != nil || meta.CommonAnnotations != nil || meta.Labels != nil) &&
-		slices.ContainsFunc(parts, func(p yamlPathPart) bool { return p.key == "metadata" })
+	if err != nil {
+		return nil
+	}
+	var value interface{} = obj
+	for _, part := range parts {
+		value = childAt(value, part)
+	}
+	return value
 }
 
 func childAt(parent interface{}, part yamlPathPart) interface{} {
@@ -832,18 +981,26 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		if replacementOverwrites(replacements, resource, efp.Path) {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: a replacement overwrites it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
+		if overlayFieldWrites(meta, selectKind, selectName, fix.Resource.GetName(), efp.Path) {
+			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay writes it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
+		}
 		remapped, err := remapContainerFixPath(workingObj, originObj, efp, meta, selfPatchName, overlayDir, sourceRoot)
 		if err != nil {
 			return nil, err
 		}
 		if knownOrigin != nil && originObj == nil {
 			// The patch relies on the parents of the rendered field. One that is
-			// written after the patches may not be there yet.
-			parent := containerFieldParent(efp.Path)
+			// written after the patches may not be there yet. The same is true for the
+			// field itself, because the fix replaces one that is there.
+			parent, field := containerFieldParent(efp.Path), ""
 			if inOrigin, err := remapContainerFixPath(workingObj, knownOrigin, efp, meta, selfPatchName, overlayDir, sourceRoot); err == nil {
 				parent = renderedOnlyParent(workingObj, knownOrigin, efp.Path, inOrigin.Path)
+				field = renderedOnlyField(workingObj, knownOrigin, efp.Path, inOrigin.Path, 0)
 			}
-			if parent != "" && writtenAfterPatches(meta, replacements, resource, selectKind, selectName, parent) {
+			if field != "" && laterPatchCreates(meta, selectKind, selectName, field, valueAt(workingObj, field), overlayDir, sourceRoot) {
+				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), field)
+			}
+			if parent != "" && writtenAfterPatches(meta, replacements, resource, selectKind, selectName, fix.Resource.GetName(), parent) {
 				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), parent)
 			}
 		}
@@ -1228,6 +1385,8 @@ type kustomizationMeta struct {
 	CommonLabels          interface{}   `yaml:"commonLabels"`
 	CommonAnnotations     interface{}   `yaml:"commonAnnotations"`
 	Labels                interface{}   `yaml:"labels"`
+	Replicas              []interface{} `yaml:"replicas"`
+	BuildMetadata         []string      `yaml:"buildMetadata"`
 }
 
 // tryResolveOriginObject attempts to find and decode the origin resource object on disk

@@ -1032,3 +1032,107 @@ func TestApplyKustomizeOverlay_KnownOriginWithEarlierFixAndTransformer(t *testin
 	require.Empty(t, errs)
 	requireRefused(t, overlayDir, func() (int, []error) { return fix(root, overlayDir, "securityContext.runAsNonRoot") })
 }
+
+// Kustomize writes these fields itself after the patches. A fix of one is lost, and an
+// operation that needs the field to be there stops the build.
+func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T) {
+	const patchedContainer = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: /spec/template/spec/containers/0/imagePullPolicy, value: Always}\n"
+	const laterPatch = "patchesJson6902:\n  - target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    patch: |-\n      - {op: add, path: %s, value: %s}\n"
+	const laterTransformer = "transformers:\n  - |-\n    apiVersion: builtin\n    kind: PatchJson6902Transformer\n    metadata: {name: later}\n    target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    jsonOp: '[{\"op\": \"add\", \"path\": \"/spec/replicas\", \"value\": 3}]'\n"
+	for _, tt := range []struct {
+		name, overlayFields, path string
+		refused                   bool
+	}{
+		{name: "replicas", overlayFields: "replicas: [{name: my-app, count: 2}]\n", path: "spec.replicas", refused: true},
+		{name: "replicas before a prefix", overlayFields: "namePrefix: x-\nreplicas: [{name: my-app, count: 2}]\n", path: "spec.replicas", refused: true},
+		{name: "replicas, another field", overlayFields: "replicas: [{name: my-app, count: 2}]\n", path: "spec.paused"},
+		{name: "commonLabels create the selector", overlayFields: "commonLabels: {owner: team}\n", path: "spec.selector.matchLabels.custom", refused: true},
+		{name: "commonLabels create the parent of matchLabels", overlayFields: "commonLabels: {owner: team}\n", path: "spec.selector.custom", refused: true},
+		{name: "labels with includeSelectors", overlayFields: "labels:\n  - {pairs: {owner: team}, includeSelectors: true}\n", path: "spec.selector.matchLabels.custom", refused: true},
+		{name: "labels with includeTemplates", overlayFields: "labels:\n  - {pairs: {owner: team}, includeTemplates: true}\n", path: "spec.template.metadata.labels.custom", refused: true},
+		{name: "labels without selectors", overlayFields: "labels:\n  - pairs: {owner: team}\n", path: "spec.selector.matchLabels.custom"},
+		{name: "labels in a custom field", overlayFields: "labels:\n  - pairs: {owner: team}\n    fields: [{path: spec/custom, create: true}]\n", path: "spec.custom.other", refused: true},
+		{name: "label of the overlay", overlayFields: "commonLabels: {owner: team}\n", path: "metadata.labels.owner", refused: true},
+		{name: "annotation of the overlay", overlayFields: "commonAnnotations: {owner: team}\n", path: "metadata.annotations.owner", refused: true},
+		{name: "labels and an annotation fix", overlayFields: "commonLabels: {owner: team}\n", path: "metadata.annotations.custom"},
+		{name: "namespace", overlayFields: "namespace: prod\n", path: "metadata.namespace", refused: true},
+		{name: "label of buildMetadata", overlayFields: "buildMetadata: [managedByLabel]\n", path: "metadata.labels.custom", refused: true},
+		{name: "annotation of buildMetadata", overlayFields: "buildMetadata: [originAnnotations]\n", path: "metadata.annotations.custom", refused: true},
+		{name: "field of a later patch behind a container patch", overlayFields: patchedContainer + fmt.Sprintf(laterPatch, "/spec/replicas", "3"), path: "spec.replicas", refused: true},
+		{name: "parent from a later patch behind a container patch", overlayFields: patchedContainer + fmt.Sprintf(laterPatch, "/spec/strategy", "{type: Recreate}"), path: "spec.strategy.custom", refused: true},
+		{name: "another field of a later patch behind a container patch", overlayFields: patchedContainer + fmt.Sprintf(laterPatch, "/spec/replicas", "3"), path: "spec.paused"},
+		{name: "field of a transformer behind a container patch", overlayFields: patchedContainer + laterTransformer, path: "spec.replicas", refused: true},
+		{name: "another field of a transformer behind a container patch", overlayFields: patchedContainer + laterTransformer, path: "spec.paused"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, overlayDir := writeHardenedOverlay(t, "", tt.overlayFields)
+			fix := func() (int, []error) {
+				return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", tt.path)
+			}
+			if tt.refused {
+				requireRefused(t, overlayDir, fix)
+				renderOverlay(t, overlayDir)
+				return
+			}
+			_, errs := fix()
+			require.Empty(t, errs)
+			var value interface{} = renderOverlay(t, overlayDir)
+			parts, err := parseYAMLPath(tt.path)
+			require.NoError(t, err)
+			for _, part := range parts {
+				value = childAt(value, part)
+			}
+			assert.Equal(t, "true", fmt.Sprint(value)) // an annotation is text
+		})
+	}
+}
+
+// The fields of the overlay do not matter for a fix next to them if the base has the parent.
+func TestApplyKustomizeOverlay_FieldNextToLabelsOfTheOverlay(t *testing.T) {
+	for path, refused := range map[string]bool{"metadata.labels.custom": false, "metadata.labels.owner": true, "spec.replicas": false} {
+		t.Run(path, func(t *testing.T) {
+			root, overlayDir := writeHardenedOverlay(t, "", "")
+			require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"),
+				[]byte("resources: [../../base, other.yaml]\ncommonLabels: {owner: team}\nreplicas: [{name: other, count: 2}]\n"), 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "other.yaml"),
+				[]byte(strings.Replace(overlayContainersBase, "name: my-app", "name: other", 1)), 0600))
+			deployment := filepath.Join(root, "base", "deployment.yaml")
+			content, err := os.ReadFile(deployment)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(deployment, []byte(strings.Replace(string(content), "  name: my-app\n", "  name: my-app\n  labels: {app: shop}\n", 1)), 0600))
+
+			fix := func() (int, []error) { return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", path) }
+			if refused {
+				requireRefused(t, overlayDir, fix)
+				return
+			}
+			_, errs := fix()
+			require.Empty(t, errs)
+			renderOverlay(t, overlayDir)
+		})
+	}
+}
+
+// A second fix must not drop what an earlier remediation wrote into the parent.
+func TestApplyKustomizeOverlay_ContentOfEarlierParentIsKept(t *testing.T) {
+	const add = "- {op: add, path: /spec/template/spec/containers/0/securityContext%s, value: %s}\n"
+	for name, tt := range map[string]struct{ patch, field string }{
+		"list": {fmt.Sprintf(add, "", "{}") + fmt.Sprintf(add, "/capabilities", "{}") + fmt.Sprintf(add, "/capabilities/drop", "[ALL, NET_RAW]"), "capabilities.drop[0]"},
+		"map":  {fmt.Sprintf(add, "", "{privileged: false}"), "readOnlyRootFilesystem"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, overlayDir := writeHardenedOverlay(t, "", "transformers:\n  - |-\n    apiVersion: builtin\n    kind: PatchJson6902Transformer\n    metadata: {name: replicas}\n    target: {group: apps, version: v1, kind: Deployment, name: my-app}\n    jsonOp: '[{\"op\": \"add\", \"path\": \"/spec/replicas\", \"value\": 3}]'\n")
+			fix := func(field string) (int, []error) {
+				return fixOverlayPathFrom(t, root, overlayDir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext."+field)
+			}
+			_, errs := fix("runAsNonRoot")
+			require.Empty(t, errs)
+			generated, err := filepath.Glob(filepath.Join(overlayDir, "patches", "*"))
+			require.NoError(t, err)
+			require.Len(t, generated, 1)
+			require.NoError(t, os.WriteFile(generated[0], []byte(tt.patch), 0600))
+
+			requireRefused(t, overlayDir, func() (int, []error) { return fix(tt.field) })
+		})
+	}
+}
