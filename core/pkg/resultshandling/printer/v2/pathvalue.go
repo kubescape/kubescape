@@ -493,6 +493,12 @@ type safeFieldRule struct {
 
 	kinds   []string
 	parents []parentSegment
+
+	// ancestorOnly marks a reference object or list whose name excuses paths
+	// below it but not a value stored directly at the field itself. A malformed
+	// manifest can put a scalar credential where the schema expects a reference
+	// object, and a terminal path must stay redacted there.
+	ancestorOnly bool
 }
 
 // safeFieldRules lists Kubernetes API fields whose names match a
@@ -521,7 +527,7 @@ func podSpecContainerRules(tail ...parentSegment) []safeFieldRule {
 		parents := make([]parentSegment, 0, 1+len(tail))
 		parents = append(parents, parentSegment{key: containerField, list: true})
 		parents = append(parents, tail...)
-		rules = append(rules, safeFieldRule{onPodSpec: true, podSpecParents: parents})
+		rules = append(rules, safeFieldRule{onPodSpec: true, podSpecParents: parents, ancestorOnly: true})
 	}
 	return rules
 }
@@ -531,9 +537,17 @@ func podSpecVolumeSourceRules(sources ...string) []safeFieldRule {
 	for _, source := range sources {
 		rules = append(rules, safeFieldRule{onPodSpec: true, podSpecParents: []parentSegment{
 			{key: "volumes", list: true}, {key: source},
-		}})
+		}, ancestorOnly: true})
 	}
 	return rules
+}
+
+func persistentVolumeCSISecretRefRule() safeFieldRule {
+	return safeFieldRule{
+		kinds:        []string{"PersistentVolume"},
+		parents:      mapPath("spec", "csi"),
+		ancestorOnly: true,
+	}
 }
 
 var safeFieldRules = map[string][]safeFieldRule{
@@ -581,22 +595,27 @@ var safeFieldRules = map[string][]safeFieldRule{
 	"secret": {
 		{onPodSpec: true, podSpecParents: []parentSegment{
 			{key: "volumes", list: true},
-		}},
+		}, ancestorOnly: true},
 		{onPodSpec: true, podSpecParents: []parentSegment{
 			{key: "volumes", list: true}, {key: "projected"}, {key: "sources", list: true},
-		}},
+		}, ancestorOnly: true},
 	},
+	"controllerpublishsecretref": {persistentVolumeCSISecretRefRule()},
+	"controllerexpandsecretref":  {persistentVolumeCSISecretRefRule()},
 	"nodepublishsecretref": {
 		{onPodSpec: true, podSpecParents: []parentSegment{
 			{key: "volumes", list: true}, {key: "csi"},
-		}},
+		}, ancestorOnly: true},
+		persistentVolumeCSISecretRefRule(),
 	},
+	"nodestagesecretref":  {persistentVolumeCSISecretRefRule()},
+	"nodeexpandsecretref": {persistentVolumeCSISecretRefRule()},
 	"imagepullsecrets": {
-		{onPodSpec: true},
-		{kinds: []string{"ServiceAccount"}},
+		{onPodSpec: true, ancestorOnly: true},
+		{kinds: []string{"ServiceAccount"}, ancestorOnly: true},
 	},
 	"secrets": {
-		{kinds: []string{"ServiceAccount"}},
+		{kinds: []string{"ServiceAccount"}, ancestorOnly: true},
 	},
 }
 
@@ -639,9 +658,14 @@ func equalParentPath(parents []pathSegment, want []parentSegment) bool {
 // name, place that field at one of the documented locations in
 // safeFieldRules. A kind absent from podSpecPrefixes never matches an
 // onPodSpec rule, and a built-in kind matches only on its own canonical path,
-// so anything off-schema falls through and is redacted.
-func matchesSafeField(kind, name string, parents []pathSegment) bool {
+// so anything off-schema falls through and is redacted. terminal is true when
+// name is the final path segment; ancestorOnly rules then do not match, so a
+// value stored directly at a reference field stays redacted.
+func matchesSafeField(kind, name string, parents []pathSegment, terminal bool) bool {
 	for _, rule := range safeFieldRules[name] {
+		if terminal && rule.ancestorOnly {
+			continue
+		}
 		if rule.onPodSpec {
 			prefix, ok := podSpecPrefixes[kind]
 			if !ok {
@@ -682,12 +706,12 @@ func hasSecretShapedFieldName(kind string, segments []pathSegment) bool {
 		return false
 	}
 	last := len(segments) - 1
-	if matchesSafeField(kind, normalizeFieldName(segments[last].Key), segments[:last]) {
+	if matchesSafeField(kind, normalizeFieldName(segments[last].Key), segments[:last], true) {
 		return false
 	}
 	for i := range segments {
 		name := normalizeFieldName(segments[i].Key)
-		if matchesSafeField(kind, name, segments[:i]) {
+		if i < last && matchesSafeField(kind, name, segments[:i], false) {
 			continue
 		}
 		for _, pattern := range secretFieldPatterns {

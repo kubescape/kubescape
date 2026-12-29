@@ -371,6 +371,25 @@ func TestIsSensitivePath(t *testing.T) {
 		{name: "imagePullSecrets reference is not sensitive", kind: "Pod", path: "spec.imagePullSecrets[0].name", want: false},
 		{name: "SecretVolumeSource settings are not sensitive", kind: "Pod", path: "spec.volumes[0].secret.defaultMode", want: false},
 		{name: "CSI volume secret reference is not sensitive", kind: "Pod", path: "spec.volumes[0].csi.nodePublishSecretRef.name", want: false},
+		{name: "PersistentVolume CSI controller publish reference is visible", kind: "PersistentVolume", path: "spec.csi.controllerPublishSecretRef.name", want: false},
+		{name: "PersistentVolume CSI node stage reference namespace is visible", kind: "PersistentVolume", path: "spec.csi.nodeStageSecretRef.namespace", want: false},
+		{name: "PersistentVolume CSI node publish reference is visible", kind: "PersistentVolume", path: "spec.csi.nodePublishSecretRef.name", want: false},
+		{name: "PersistentVolume CSI node publish reference namespace is visible", kind: "PersistentVolume", path: "spec.csi.nodePublishSecretRef.namespace", want: false},
+		{name: "PersistentVolume CSI controller expand reference is visible", kind: "PersistentVolume", path: "spec.csi.controllerExpandSecretRef.name", want: false},
+		{name: "PersistentVolume CSI node expand reference namespace is visible", kind: "PersistentVolume", path: "spec.csi.nodeExpandSecretRef.namespace", want: false},
+		{name: "custom resource reusing a PersistentVolume CSI reference is redacted", kind: "MyCustomResource", path: "spec.csi.nodePublishSecretRef.name", want: true},
+		{name: "off-schema PersistentVolume CSI reference is redacted", kind: "PersistentVolume", path: "spec.extension.csi.nodePublishSecretRef.name", want: true},
+		{name: "PersistentVolume CSI reference field itself is redacted", kind: "PersistentVolume", path: "spec.csi.nodePublishSecretRef", want: true},
+		// A malformed manifest can put a scalar credential where the schema
+		// expects a reference object. These exemptions only excuse reference
+		// paths, never a value stored directly at the field.
+		{name: "scalar at SecretVolumeSource reference field is redacted", kind: "Pod", path: "spec.volumes[0].secret", want: true},
+		{name: "credential child inside SecretVolumeSource is redacted", kind: "Pod", path: "spec.volumes[0].secret.password", want: true},
+		{name: "scalar at projected secret source is redacted", kind: "Pod", path: "spec.volumes[0].projected.sources[0].secret", want: true},
+		{name: "scalar at secretKeyRef reference is redacted", kind: "Deployment", path: "spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef", want: true},
+		{name: "scalar at envFrom secretRef is redacted", kind: "Deployment", path: "spec.template.spec.containers[0].envFrom[0].secretRef", want: true},
+		{name: "scalar at CSI volume reference is redacted", kind: "Pod", path: "spec.volumes[0].csi.nodePublishSecretRef", want: true},
+		{name: "scalar at imagePullSecrets list entry is redacted", kind: "Pod", path: "spec.imagePullSecrets[0]", want: true},
 		{name: "ConfigMap field literally named apiKey is caught", kind: "ConfigMap", path: "data.apiKey", want: true},
 		{name: "Deployment field named password is caught regardless of kind", kind: "Deployment", path: "spec.auth.password", want: true},
 		{name: "custom resource token field is caught", kind: "MyCustomResource", path: "spec.auth.token", want: true},
@@ -449,6 +468,60 @@ func TestIsSensitivePath(t *testing.T) {
 			assert.Equal(t, tc.want, isSensitivePath(tc.kind, tc.path))
 		})
 	}
+}
+
+func TestPersistentVolumeCSISecretReferenceVisibility(t *testing.T) {
+	obj := map[string]any{
+		"spec": map[string]any{
+			"csi": map[string]any{
+				"nodePublishSecretRef": map[string]any{
+					"name":      "csi-secret",
+					"namespace": "storage",
+				},
+			},
+		},
+	}
+	resource := &mockResource{kind: "PersistentVolume", obj: obj}
+
+	controlWith := func(path string) *resourcesresults.ResourceAssociatedControl {
+		return &resourcesresults.ResourceAssociatedControl{
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+				{Paths: []armotypes.PosturePaths{{FailedPath: path}}},
+			},
+		}
+	}
+	for _, tc := range []struct{ path, want string }{
+		{"spec.csi.nodePublishSecretRef.name", "csi-secret"},
+		{"spec.csi.nodePublishSecretRef.namespace", "storage"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			assert.Equal(t, " (current: "+tc.want+")", currentValueSuffix("PersistentVolume", obj, tc.path, false, nil))
+			got := failedPathValues(controlWith(tc.path), resource)
+			require.Len(t, got, 1)
+			assert.Equal(t, tc.want, got[0].Value)
+		})
+	}
+}
+
+func TestScalarAtSecretReferenceLocationIsRedacted(t *testing.T) {
+	scalarValue := "malformed-scalar-value"
+	obj := map[string]any{
+		"spec": map[string]any{
+			"volumes": []any{
+				map[string]any{"secret": scalarValue},
+			},
+		},
+	}
+	resource := &mockResource{kind: "Pod", obj: obj}
+	control := &resourcesresults.ResourceAssociatedControl{
+		ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+			{Paths: []armotypes.PosturePaths{{FailedPath: "spec.volumes[0].secret"}}},
+		},
+	}
+
+	assert.Equal(t, " (current: "+redactedValue+")", currentValueSuffix("Pod", obj, "spec.volumes[0].secret", false, nil))
+	got := failedPathValues(control, resource)
+	assert.Empty(t, got, "a scalar at a reference-object location must not reach evidence")
 }
 
 func TestEnrichedPathsForField(t *testing.T) {
