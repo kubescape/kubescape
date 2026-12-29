@@ -48,7 +48,7 @@ jobs:
 
       - name: Install Kubescape
         run: |
-          script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
+          script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
           echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
       - name: Run Kubescape scan
@@ -74,7 +74,7 @@ If your manifests are in a subdirectory, pass the path directly to Kubescape:
 ```yaml
 - name: Install Kubescape
   run: |
-    script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
+    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
 - name: Run Kubescape scan
@@ -90,7 +90,7 @@ You can also scan Helm charts or Kustomize directories by pointing to their root
 ```yaml
 - name: Install Kubescape
   run: |
-    script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
+    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
 - name: Run Kubescape scan
@@ -108,7 +108,7 @@ To limit the scan to a particular compliance framework, use the `framework` subc
 ```yaml
 - name: Install Kubescape
   run: |
-    script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
+    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
 - name: Run Kubescape scan (NSA framework)
@@ -128,7 +128,7 @@ To fail the workflow when the compliance score falls below a threshold, use `--c
 ```yaml
 - name: Install Kubescape
   run: |
-    script=$(curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
+    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
 - name: Run Kubescape scan
