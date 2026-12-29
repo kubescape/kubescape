@@ -474,6 +474,32 @@ func TestScan_WhenScanFails_Returns500WithErrorType(t *testing.T) {
 	}
 }
 
+func TestScan_WhenScanFailsWithPath_RedactsPath(t *testing.T) {
+	defer func(o scanner) { scanImpl = o }(scanImpl)
+	scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+		return nil, fmt.Errorf("open /private/results/secret.json: permission denied")
+	}
+
+	h := NewHTTPHandler(false)
+	w := httptest.NewRecorder()
+	h.Scan(w, httptest.NewRequest(http.MethodPost, "/scan?wait=true", testBody(t)))
+
+	if w.Result().StatusCode != http.StatusInternalServerError {
+		t.Fatalf("Scan failure: HTTP status = %d; want %d", w.Result().StatusCode, http.StatusInternalServerError)
+	}
+	var resp utilsmetav1.Response
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("failed to decode Scan error response: %v", err)
+	}
+	msg, ok := resp.Response.(string)
+	if !ok {
+		t.Fatalf("response.Response = %T; want string", resp.Response)
+	}
+	if msg != "open <path>: permission denied" {
+		t.Errorf("response.Response = %q; want redacted path", msg)
+	}
+}
+
 func TestScan_WhenScanPanics_RecoversAndReturns500(t *testing.T) {
 	defer func(o scanner) { scanImpl = o }(scanImpl)
 	scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {

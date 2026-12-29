@@ -269,6 +269,9 @@ func TestResults_GetOversizedResultReturns500(t *testing.T) {
 	resp := decodeResultsResponse(t, w)
 	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
 	assert.Contains(t, resp.Response, "exceeds maximum allowed size")
+	assert.Contains(t, resp.Response, `"<path>"`)
+	assert.NotContains(t, resp.Response, out)
+	assert.NotContains(t, resp.Response, filepath.Join(out, id))
 	assert.NotContains(t, resp.Response, "not found")
 	_, statErr := os.Stat(filepath.Join(out, id))
 	assert.NoError(t, statErr, "keep=true must retain the result file")
@@ -290,6 +293,9 @@ func TestResults_GetUnreadableResultReturns500(t *testing.T) {
 	resp := decodeResultsResponse(t, w)
 	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
 	assert.Contains(t, resp.Response, "is not a regular file")
+	assert.Contains(t, resp.Response, `"<path>"`)
+	assert.NotContains(t, resp.Response, out)
+	assert.NotContains(t, resp.Response, filepath.Join(out, id))
 	assert.NotContains(t, resp.Response, "not found")
 }
 

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -141,6 +142,43 @@ func TestScan_SyncResponse(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestScan_SyncOversizedResultRedactsPath(t *testing.T) {
+	out := withTempOutputDirs(t)
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", "1024")
+
+	defer func(o scanner) { scanImpl = o }(scanImpl)
+	var scanID string
+	scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, id string, _ bool) (*reporthandlingv2.PostureReport, error) {
+		scanID = id
+		return nil, os.WriteFile(filepath.Join(OutputDir, id+".json"), bytes.Repeat([]byte("x"), 2048), 0o644)
+	}
+
+	h := NewHTTPHandler(false)
+	w := httptest.NewRecorder()
+	h.Scan(w, httptest.NewRequest(http.MethodPost, "/scan?wait=true&keep=true", testBody(t)))
+
+	if w.Result().StatusCode != http.StatusInternalServerError {
+		t.Fatalf("Scan oversized result: HTTP status = %d; want %d", w.Result().StatusCode, http.StatusInternalServerError)
+	}
+	var resp utilsmetav1.Response
+	if err := json.NewDecoder(w.Body).Decode(&resp); err != nil {
+		t.Fatalf("failed to decode Scan error response: %v", err)
+	}
+	msg, ok := resp.Response.(string)
+	if !ok {
+		t.Fatalf("response.Response = %T; want string", resp.Response)
+	}
+	if !strings.Contains(msg, "exceeds maximum allowed size") {
+		t.Errorf("response.Response = %q; want size limit explanation", msg)
+	}
+	if !strings.Contains(msg, `"<path>"`) {
+		t.Errorf("response.Response = %q; want redacted path", msg)
+	}
+	if strings.Contains(msg, out) || strings.Contains(msg, filepath.Join(out, scanID)) {
+		t.Errorf("response.Response = %q; must not expose the results directory", msg)
 	}
 }
 

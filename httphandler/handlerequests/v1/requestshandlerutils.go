@@ -219,7 +219,7 @@ func (handler *HTTPHandler) executeScan(scanReq *scanRequestParams) {
 		logger.L().Ctx(scanReq.ctx).Error("scanning failed", helpers.String("ID", scanReq.scanID), helpers.Error(err))
 		if scanReq.scanQueryParams.ReturnResults {
 			response.Type = utilsapisv1.ErrorScanResponseType
-			response.Response = err.Error()
+			response.Response = redactScanError(err)
 		}
 		feedScanResponse(scanReq, response)
 		deliverScanCallback(scanReq, callbackStatusFailed, "scan failed")

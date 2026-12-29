@@ -339,7 +339,7 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 				if scanFailed, ok := errors.AsType[*ScanFailedError](err); ok {
 					response.Response = scanFailed.Message
 				} else {
-					response.Response = err.Error()
+					response.Response = redactScanError(err)
 				}
 			} else {
 				response.Response = res
@@ -544,7 +544,7 @@ func (handler *HTTPHandler) GetResults(w http.ResponseWriter, r *http.Request) {
 			logger.L().Error("failed to read scan result", helpers.String("ID", resultsQueryParams.ScanID), helpers.Error(resultErr))
 			w.WriteHeader(http.StatusInternalServerError)
 			response.Type = utilsapisv1.ErrorScanResponseType
-			response.Response = resultErr.Error()
+			response.Response = redactScanError(resultErr)
 			if !resultsQueryParams.KeepResults && !isLatestFallback {
 				defer removeResultsFile(resultsQueryParams.ScanID)
 			}
