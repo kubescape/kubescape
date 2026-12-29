@@ -542,3 +542,42 @@ func TestAcceptedOnlyControlFreshness(t *testing.T) {
 		})
 	}
 }
+
+func TestFailingControlFreshnessUnverified(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		scanned string
+	}{
+		{name: "missing scan time", scanned: ""},
+		{name: "malformed scan time", scanned: "not-a-timestamp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, objects := newControlsFixture()
+			f.reports = nil
+			f.configs[0].Spec.Controls = map[string]storagev1.ScannedControlSummary{
+				"C-0055": control("C-0055", "failed", "Critical"),
+			}
+			if tc.scanned == "" {
+				delete(f.configs[0].Annotations, reportCreatedAtAnnotation)
+			} else {
+				f.configs[0].Annotations[reportCreatedAtAnnotation] = tc.scanned
+			}
+
+			for _, tool := range []string{"what_to_fix_first", "explain_workload_risk"} {
+				t.Run(tool, func(t *testing.T) {
+					args := map[string]any{"namespace": "prod", "include_controls": true}
+					if tool == "explain_workload_risk" {
+						args["kind"] = "Deployment"
+						args["name"] = "api"
+					}
+					result := f.call(t, tool, objects, args)
+					text := toolResultText(t, result)
+					require.False(t, result.IsError, text)
+					require.Contains(t, text, `"C-0055"`, "failing control finding must be retained")
+					require.Contains(t, text, "could not verify configuration scan freshness")
+					require.Contains(t, text, "prod/api")
+				})
+			}
+		})
+	}
+}

@@ -420,13 +420,42 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 	return out, nil
 }
 
-// dropStaleControls checks accepted counts even when there is nothing to rank.
+// dropStaleControls checks accepted counts and failing controls even when there is nothing to rank.
 // Do not add these workloads to the exposure or identity analyses.
 func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.Interface, findingsByWorkload map[vulnexposure.Workload][]prioritize.Finding) {
+	hasFailingControl := func(w vulnexposure.Workload) bool {
+		for _, f := range findingsByWorkload[w] {
+			if f.Kind == prioritize.FindingKindControl {
+				return true
+			}
+		}
+		return false
+	}
+
 	var stale, unverified []string
+	unverifiedSeen := make(map[vulnexposure.Workload]bool)
+	hasUnverifiedFailing := false
+	addUnverified := func(w vulnexposure.Workload, failing bool) {
+		if failing {
+			hasUnverifiedFailing = true
+		}
+		if unverifiedSeen[w] {
+			return
+		}
+		unverifiedSeen[w] = true
+		unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+	}
+
 	for w := range r.controls.accepted {
 		if _, ok := r.controls.scannedAt[w]; !ok {
-			unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+			addUnverified(w, hasFailingControl(w))
+		}
+	}
+	for w := range findingsByWorkload {
+		if hasFailingControl(w) {
+			if _, ok := r.controls.scannedAt[w]; !ok {
+				addUnverified(w, true)
+			}
 		}
 	}
 	for w, scanned := range r.controls.scannedAt {
@@ -443,8 +472,9 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 		}
 		created, err := time.Parse(time.RFC3339, stringAt(obj, "metadata", "creationTimestamp"))
 		if err != nil {
-			if r.controls.accepted[w] > 0 {
-				unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+			failing := hasFailingControl(w)
+			if r.controls.accepted[w] > 0 || failing {
+				addUnverified(w, failing)
 			}
 			continue
 		}
@@ -469,7 +499,11 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 	}
 	if len(unverified) > 0 {
 		sort.Strings(unverified)
-		r.notes = append(r.notes, "could not verify configuration scan freshness for these workloads; accepted_controls includes their unverified counts: "+strings.Join(unverified, ", "))
+		if hasUnverifiedFailing {
+			r.notes = append(r.notes, "could not verify configuration scan freshness for these workloads; their control findings are retained as unverified: "+strings.Join(unverified, ", "))
+		} else {
+			r.notes = append(r.notes, "could not verify configuration scan freshness for these workloads; accepted_controls includes their unverified counts: "+strings.Join(unverified, ", "))
+		}
 	}
 	if len(stale) > 0 {
 		sort.Strings(stale)
