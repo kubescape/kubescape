@@ -213,10 +213,6 @@ func (gp *GitLabSASTPrinter) printImageScan(imageScanData []cautils.ImageScanDat
 
 	// Grype matches a package once per location, so a library or Go binary present
 	// twice in an image yields two matches. They are one finding with one id.
-	// The id cannot tell which matches those are: it joins its parts with "/",
-	// which images and Go packages contain too, so two findings can share one.
-	// Those stay separate entries. Their id is not changed, because GitLab
-	// tracks and dismisses findings by it.
 	type finding struct{ image, pkg, version, cveID, platform string }
 	index := make(map[finding]int)
 	cves := make(map[finding]imageprinter.CVE)
@@ -365,12 +361,19 @@ func gitLabAdvisoryIdentifier(id string) gitLabIdentifier {
 	return identifier
 }
 
+// gitLabIDPartEscaper escapes the separator of the parts of an image finding's id, and "%" so that an escaped part
+// differs from one that already looked escaped.
+var gitLabIDPartEscaper = strings.NewReplacer("%", "%25", "/", "%2F")
+
 // gitLabImageVulnerabilityID returns a stable id so GitLab can track a CVE finding across scans for triage and dismissal.
 // The platform is part of that identity: one image reference can be scanned for several platforms, and a finding
 // dismissed on one is not thereby dismissed on another. It is appended only when a platform was requested, so ids
 // for scans that do not pass --platform stay as they were.
+//
+// Images contain "/" too, so it is escaped in the package and version; otherwise image "a" with package "b/c" and
+// image "a/b" with package "c" would share an id. Packages without "/" or "%" keep the id they always had.
 func gitLabImageVulnerabilityID(image, pkg, version, cveID, platform string) string {
-	id := image + "/" + pkg + "/" + version + "/" + cveID
+	id := image + "/" + gitLabIDPartEscaper.Replace(pkg) + "/" + gitLabIDPartEscaper.Replace(version) + "/" + cveID
 	if platform != "" {
 		id += "/" + platform
 	}

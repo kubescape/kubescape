@@ -29,6 +29,9 @@ const (
 	onlyManualHelmFixes  = "Nothing can be fixed automatically. Apply the Helm changes above by hand."
 	confirmationQuestion = "Would you like to apply the changes to the files above? [y|n]: "
 
+	postRendererRecovery = "If a previous patch failed, render the current chart with the same values and without the old renderer. Rescan the rendered manifests. " +
+		"Only remove --post-renderer from the deployment after verifying all previously patched findings are resolved."
+
 	// maxConfirmRetries bounds retries on a read error we don't recognize as
 	// permanent, so any stdin state the isTerminal check doesn't catch still
 	// can't turn into the unbounded hot loop from #2711.
@@ -122,6 +125,10 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 	helmSuggestions := fixhandler.ExportableHelmSuggestions(helmGuidance)
 
 	if len(resourcesToFix) == 0 && len(helmSuggestions) == 0 {
+		if fixInfo.PostRendererDir != "" && fixInfo.KustomizeDir != "" && !fixInfo.DryRun {
+			logger.L().Warning("--output-post-renderer: no new Kustomize patches or Helm post-renderer were written. " +
+				"Any existing patches and renderer are unchanged. " + postRendererRecovery)
+		}
 		// Manual-only Helm guidance is still worth showing, even though there
 		// is nothing to fix or export.
 		handler.PrintHelmSuggestions(helmGuidance)
@@ -326,7 +333,7 @@ func (ks *Kubescape) Fix(fixInfo *metav1.FixInfo) error {
 
 			if fixInfo.PostRendererDir != "" {
 				if emitRes == nil || len(emitRes.EmittedResources) == 0 {
-					logger.L().Warning("--output-post-renderer: no Kustomize patches were emitted; skipping post-renderer script emission")
+					logger.L().Warning("--output-post-renderer: no Kustomize patches were emitted; skipping post-renderer script emission. " + postRendererRecovery)
 				} else {
 					if err := fixhandler.EmitPostRenderer(fixInfo.KustomizeDir, fixInfo.PostRendererDir); err != nil {
 						logger.L().Error("failed to write post-renderer scripts", helpers.Error(err))
