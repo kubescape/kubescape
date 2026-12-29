@@ -376,6 +376,47 @@ func TestPatchCmd_RegistryCredentialFlagsBeatEnv(t *testing.T) {
 	assert.Equal(t, flagCredential, cmd.PersistentFlags().Lookup("password").Value.String())
 }
 
+func TestPatchCmd_RegistryCredentialPairingValidation(t *testing.T) {
+	user := registryFixtureValue("test", "user")
+	cred := registryFixtureValue("test", "credential")
+
+	tests := []struct {
+		name      string
+		envUser   string
+		envPass   string
+		extraArgs []string
+		wantErr   error
+	}{
+		{name: "username flag only", extraArgs: []string{"--username", user}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "password flag only", extraArgs: []string{"--password", cred}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "whitespace password", extraArgs: []string{"--username", user, "--password", "   "}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "env username only", envUser: user, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "env pair with explicit empty password flag", envUser: user, envPass: cred, extraArgs: []string{"--password", ""}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "username flag pairs with env password", envPass: cred, extraArgs: []string{"--username", user}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KUBESCAPE_REGISTRY_USERNAME", tc.envUser)
+			t.Setenv("KUBESCAPE_REGISTRY_PASSWORD", tc.envPass)
+
+			called := false
+			ks := &recordingPatchKubescape{onPatch: func() { called = true }}
+			cmd := GetPatchCmd(ks)
+			cmd.SetArgs(append([]string{"--image", "nginx:1.23"}, tc.extraArgs...))
+
+			err := cmd.Execute()
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.False(t, called, "ks.Patch must not be called with incomplete credentials")
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, called)
+		})
+	}
+}
+
 func Test_applyRegistryCredentialsFromEnv(t *testing.T) {
 	envUser := registryFixtureValue("env", "user")
 	envCredential := registryFixtureValue("env", "credential")
