@@ -521,11 +521,17 @@ func TestEvaluateCelRule_ValidationAndEvaluation(t *testing.T) {
 	})
 
 	t.Run("unrepresentable number is an error", func(t *testing.T) {
-		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "evaluate_cel_rule", map[string]any{
-			"cel_expression": `object == object`,
-			"resource_json":  `{"n":1e309}`,
-		}))
-		require.True(t, result.IsError)
+		for _, expr := range []string{`object == object`, `true`} {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "evaluate_cel_rule", map[string]any{
+				"cel_expression": expr,
+				"resource_json":  `{"n":1e309}`,
+			}))
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			require.Equal(t, ErrCodeInvalidArgument, toolErr.Code)
+			require.Equal(t, "resource_json", toolErr.Details["argument"])
+		}
 	})
 }
 

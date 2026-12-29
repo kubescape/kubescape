@@ -233,6 +233,9 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 		if err == nil {
 			err = decoder.Decode(&resourceObj)
 		}
+		if err == nil {
+			err = vapcel.ValidateNumbers(resourceObj)
+		}
 		if err != nil {
 			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("failed to parse resource_json: %v", err), map[string]any{"argument": "resource_json"}), nil
 		}
