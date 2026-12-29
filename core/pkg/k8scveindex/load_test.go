@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -126,4 +127,67 @@ func TestLoad_PreservesSymlinkSemantics(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, SourceLocal, src)
 	assert.NotNil(t, ix)
+}
+
+func TestLoad_PropagatesContextErrorOnRefreshFailure(t *testing.T) {
+	t.Run("canceled context before fetch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("server should not be contacted with a canceled context")
+		}))
+		defer srv.Close()
+
+		ix, src, err := Load(ctx, Options{URL: srv.URL, Client: srv.Client()})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, ix)
+		assert.Empty(t, src)
+	})
+
+	t.Run("canceled context during fetch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cancel()
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ix, src, err := Load(ctx, Options{URL: srv.URL, Client: srv.Client()})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, ix)
+		assert.Empty(t, src)
+	})
+
+	t.Run("deadline exceeded context", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ix, src, err := Load(ctx, Options{URL: srv.URL, Client: srv.Client()})
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Nil(t, ix)
+		assert.Empty(t, src)
+	})
+
+	t.Run("client timeout still falls back to embedded feed", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		client := srv.Client()
+		client.Timeout = 20 * time.Millisecond
+
+		ix, src, err := Load(context.Background(), Options{URL: srv.URL, Client: client})
+		require.NoError(t, err)
+		assert.Equal(t, SourceEmbedded, src)
+		assert.NotNil(t, ix)
+	})
 }
