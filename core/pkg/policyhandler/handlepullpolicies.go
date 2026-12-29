@@ -159,6 +159,12 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 	if controlInputs == nil {
 		controlInputs = map[string][]string{}
 	}
+	// An operator policy error must stop the scan, not trigger the normal
+	// control-input fallback to bundled defaults.
+	controlInputs, err = getter.ApplyCosignPolicy(controlInputs)
+	if err != nil {
+		return opaSessionObj, err
+	}
 	opaSessionObj.RegoInputData.PostureControlInputs = controlInputs
 	opaSessionObj.PolicyDegradations = degradations
 
