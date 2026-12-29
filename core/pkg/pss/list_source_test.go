@@ -298,6 +298,21 @@ func TestParseLocalWorkloadSources_ListWithAnAliasOrMergeKey(t *testing.T) {
 			want: []listSource{{"a", 4, 3}, {"merged", 12, 3}},
 		},
 		{
+			// "aXRlbXM=" is the Base64 of "items".
+			name: "a binary key that decodes to items, after items",
+			file: "binary-after.yaml",
+			content: "apiVersion: v1\nkind: List\nitems:\n- " + pod("p") +
+				"\n!!binary aXRlbXM=:\n- " + pod("q") + "\n",
+			want: []listSource{{"q", 1, 1}},
+		},
+		{
+			name: "a binary key with the long form of its tag, before items",
+			file: "binary-before.yaml",
+			content: "apiVersion: v1\nkind: List\n!<tag:yaml.org,2002:binary> aXRlbXM=:\n- " + pod("p") +
+				"\nitems:\n- " + pod("q") + "\n",
+			want: []listSource{{"q", 1, 1}},
+		},
+		{
 			name: "a typed PodList with an alias key",
 			file: "podlist.yaml",
 			content: "apiVersion: v1\nkind: PodList\nitems: [" + pod("p1") + "]\n" +
@@ -460,6 +475,75 @@ func TestParseLocalWorkloadSources_RejectedListStillFails(t *testing.T) {
 
 // BenchmarkParseLocalWorkloadSources_List measures locating the items of a
 // List of n Pods, in block YAML and in JSON on one line.
+// A byte order mark at the start of a later document takes no column in the
+// parser's positions, but is part of the line in the file.
+func TestRecordTextLocationsAfterAByteOrderMark(t *testing.T) {
+	const bom = "\uFEFF"
+	flow := bom + "{apiVersion: v1, kind: List, items: [{apiVersion: v1, kind: Pod, metadata: {name: a}}, {apiVersion: v1, kind: Pod, metadata: {name: b}}]}\n"
+	column := func(name string) int {
+		return strings.Index(flow, "{apiVersion: v1, kind: Pod, metadata: {name: "+name+"}}") + 1
+	}
+	first := "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: z}\n---\n"
+	path := filepath.Join(t.TempDir(), "bom.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(first+flow), 0o600))
+	workloads, err := ParseLocalWorkloadSources([]string{path})
+	require.NoError(t, err)
+	require.Len(t, workloads, 2)
+	for i, name := range []string{"a", "b"} {
+		require.NotNil(t, workloads[i].Source)
+		// The mark is three bytes and one UTF-16 code unit.
+		assert.Equal(t, Source{File: path, Line: 5, Column: column(name), UTF16Column: column(name) - 2}, *workloads[i].Source, name)
+	}
+
+	// On a later line, the items are where they would be without the mark.
+	block := bom + "apiVersion: v1\nkind: List\nitems:\n" + listItem("c")
+	assertListSources(t, "block.yaml", first+block, []listSource{{"c", 8, 3}})
+}
+
+// The Lists of a JSON stream share the index of their document: each item is
+// at its own place, whether the Lists are on one line or on their own.
+func TestParseLocalWorkloadSources_ListsInAJSONStream(t *testing.T) {
+	list := func(names ...string) string {
+		items := make([]string, len(names))
+		for i, name := range names {
+			items[i] = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"` + name + `"}}`
+		}
+		return `{"apiVersion":"v1","kind":"List","items":[` + strings.Join(items, ",") + `]}`
+	}
+	at := func(line, name string) int {
+		return strings.Index(line, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"`+name+`"}}`) + 1
+	}
+	first := list("a", "b") + " " + list("c")
+	second := "  " + list("d") + list("a", "e")
+	assertListSources(t, "stream.json", first+"\n\n"+second+"\n", []listSource{
+		{"a", 1, at(first, "a")}, {"b", 1, at(first, "b")}, {"c", 1, at(first, "c")},
+		{"d", 3, at(second, "d")}, {"a", 3, at(second, "a")}, {"e", 3, at(second, "e")},
+	})
+}
+
+// BenchmarkParseLocalWorkloadSources_ListStream reads many small Lists from
+// one JSON stream, on one line each and all on one line.
+func BenchmarkParseLocalWorkloadSources_ListStream(b *testing.B) {
+	for _, n := range []int{1000, 5000} {
+		for _, input := range []struct{ name, separator string }{{"lines", "\n"}, {"one line", " "}} {
+			lists := make([]string, n)
+			for i := range lists {
+				lists[i] = `{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-` + strconv.Itoa(i) + `"},"spec":{"containers":[{"name":"app","image":"nginx"}]}}]}`
+			}
+			path := filepath.Join(b.TempDir(), "stream.json")
+			require.NoError(b, os.WriteFile(path, []byte(strings.Join(lists, input.separator)), 0o600))
+			b.Run(input.name+"/"+strconv.Itoa(n), func(b *testing.B) {
+				for b.Loop() {
+					workloads, err := ParseLocalWorkloadSources([]string{path})
+					if err != nil || len(workloads) != n {
+						b.Fatalf("got %d workloads, err %v", len(workloads), err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func BenchmarkParseLocalWorkloadSources_List(b *testing.B) {
 	for _, n := range []int{1000, 5000} {
 		var yamlList, jsonList strings.Builder
