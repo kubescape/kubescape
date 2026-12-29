@@ -13,6 +13,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/kubescape/opa-utils/resources"
@@ -228,7 +229,11 @@ func TestProcessWithStreaming_MatchesProcess(t *testing.T) {
 func TestProcessWithStreaming_SortsResultsOnce(t *testing.T) {
 	k8sResources, allResources := parityFixture()
 	sessionObj := cautils.NewOPASessionObjMock()
-	sessionObj.Policies = parityFrameworks(true)
+	// The whole-cluster control runs last but sorts first by ID, so its results
+	// are in order only if the final sort runs after it.
+	wholeCluster := wholeClusterAggregatingControl()
+	wholeCluster.ControlID = "C-0000"
+	sessionObj.Policies = append(parityFrameworks(true), reporthandling.Framework{Controls: []reporthandling.Control{wholeCluster}})
 	sessionObj.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{}
 	opap := NewOPAProcessor(sessionObj, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
 
@@ -278,6 +283,7 @@ func TestProcessWithStreaming_SortsResultsOnce(t *testing.T) {
 
 	require.NoError(t, opap.ProcessWithStreaming(context.Background(), batchChan, errChan, cautils.NewProgressHandler(""), len(batches)))
 
+	require.Contains(t, controlIDs("/v1/ns-a/Pod/clean"), "C-0000", "the whole-cluster control must be evaluated")
 	require.NotEmpty(t, watched, "the first namespace must have a resource with several controls")
 	assert.Zero(t, resorted, "results of the first namespace were sorted again after a later namespace")
 	for id := range opap.ResourcesResult {
