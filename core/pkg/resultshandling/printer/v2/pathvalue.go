@@ -515,6 +515,27 @@ type safeFieldRule struct {
 // two unrelated words. The distinction is semantic - a field naming or
 // describing a credential versus a field holding one - so it is drawn by
 // location, which is where that meaning actually lives.
+func podSpecContainerRules(tail ...parentSegment) []safeFieldRule {
+	rules := make([]safeFieldRule, 0, 3)
+	for _, containerField := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		parents := make([]parentSegment, 0, 1+len(tail))
+		parents = append(parents, parentSegment{key: containerField, list: true})
+		parents = append(parents, tail...)
+		rules = append(rules, safeFieldRule{onPodSpec: true, podSpecParents: parents})
+	}
+	return rules
+}
+
+func podSpecVolumeSourceRules(sources ...string) []safeFieldRule {
+	rules := make([]safeFieldRule, 0, len(sources))
+	for _, source := range sources {
+		rules = append(rules, safeFieldRule{onPodSpec: true, podSpecParents: []parentSegment{
+			{key: "volumes", list: true}, {key: source},
+		}})
+	}
+	return rules
+}
+
 var safeFieldRules = map[string][]safeFieldRule{
 	// A boolean toggle on PodSpec, and on ServiceAccount as the default for
 	// pods using it - not token content either way.
@@ -546,6 +567,36 @@ var safeFieldRules = map[string][]safeFieldRule{
 		{kinds: []string{"Ingress"}, parents: []parentSegment{
 			{key: "spec"}, {key: "tls", list: true},
 		}},
+	},
+	// Secret reference objects name or select a Secret; the Secret content
+	// itself is redacted separately by kind ("Secret").
+	"secretkeyref": podSpecContainerRules(
+		parentSegment{key: "env", list: true},
+		parentSegment{key: "valueFrom"},
+	),
+	"secretref": append(
+		podSpecContainerRules(parentSegment{key: "envFrom", list: true}),
+		podSpecVolumeSourceRules("cephfs", "cinder", "flexVolume", "iscsi", "rbd", "scaleIO", "storageos")...,
+	),
+	"secret": {
+		{onPodSpec: true, podSpecParents: []parentSegment{
+			{key: "volumes", list: true},
+		}},
+		{onPodSpec: true, podSpecParents: []parentSegment{
+			{key: "volumes", list: true}, {key: "projected"}, {key: "sources", list: true},
+		}},
+	},
+	"nodepublishsecretref": {
+		{onPodSpec: true, podSpecParents: []parentSegment{
+			{key: "volumes", list: true}, {key: "csi"},
+		}},
+	},
+	"imagepullsecrets": {
+		{onPodSpec: true},
+		{kinds: []string{"ServiceAccount"}},
+	},
+	"secrets": {
+		{kinds: []string{"ServiceAccount"}},
 	},
 }
 
@@ -618,8 +669,11 @@ func matchesSafeField(kind, name string, parents []pathSegment) bool {
 // credential field name (e.g. "apiKey", "db_password", "clientSecret"). The
 // match itself is kind-independent - a hardcoded secret can live in a plain
 // field on any resource - but kind is still consulted, to place a field
-// against safeFieldRules before concluding it is credential-shaped. This only
-// looks at the field name in the path itself: it does not correlate a generic
+// against safeFieldRules before concluding it is credential-shaped. An
+// ancestor that names a credential container (e.g. "credentials" in
+// "spec.credentials.raw") also makes the path sensitive, unless that ancestor
+// itself is a safe field such as a Kubernetes reference object. This only
+// looks at the field names in the path itself: it does not correlate a generic
 // field (e.g. a container env var's "value") with a sibling field that names
 // it (e.g. that same env var's "name"), which is a separate, harder problem
 // left out of scope here.
@@ -627,13 +681,19 @@ func hasSecretShapedFieldName(kind string, segments []pathSegment) bool {
 	if len(segments) == 0 {
 		return false
 	}
-	name := normalizeFieldName(segments[len(segments)-1].Key)
-	if matchesSafeField(kind, name, segments[:len(segments)-1]) {
+	last := len(segments) - 1
+	if matchesSafeField(kind, normalizeFieldName(segments[last].Key), segments[:last]) {
 		return false
 	}
-	for _, pattern := range secretFieldPatterns {
-		if strings.Contains(name, pattern) {
-			return true
+	for i := range segments {
+		name := normalizeFieldName(segments[i].Key)
+		if matchesSafeField(kind, name, segments[:i]) {
+			continue
+		}
+		for _, pattern := range secretFieldPatterns {
+			if strings.Contains(name, pattern) {
+				return true
+			}
 		}
 	}
 	return false
@@ -647,10 +707,11 @@ func hasSecretShapedFieldName(kind string, segments []pathSegment) bool {
 //     existing redaction in updateResults has done.
 //   - Container env[N].value holds the C-0012 plaintext credentials, which
 //     live on the workload rather than on a Secret.
-//   - Beyond those kind- and shape-specific cases, any path whose final
-//     field name looks like a credential is masked regardless of kind, since
+//   - Beyond those kind- and shape-specific cases, any path whose field name
+//     or ancestor looks like a credential is masked regardless of kind, since
 //     a hardcoded secret can live in a plain field on any resource - a
-//     ConfigMap entry named apiKey, a CRD's spec.auth.token, and so on.
+//     ConfigMap entry named apiKey, a CRD's spec.auth.token, or a nested
+//     spec.credentials.raw object, and so on.
 func isSensitivePath(kind, path string) bool {
 	// Sensitivity is decided on the parsed path, the same grammar
 	// extractValueAtPath resolves with. Classifying from the raw string instead

@@ -366,13 +366,20 @@ func TestIsSensitivePath(t *testing.T) {
 		{name: "container env value", kind: "Deployment", path: "spec.template.spec.containers[0].env[1].value", want: true},
 		{name: "initContainer env value", kind: "Pod", path: "spec.initContainers[0].env[0].value", want: true},
 		{name: "container env name is not sensitive", kind: "Deployment", path: "spec.template.spec.containers[0].env[1].name", want: false},
-		{name: "container env valueFrom is not a literal", kind: "Deployment", path: "spec.containers[0].env[0].valueFrom.secretKeyRef.name", want: false},
+		{name: "container env valueFrom is not a literal", kind: "Deployment", path: "spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name", want: false},
+		{name: "container envFrom secretRef is not a literal", kind: "Deployment", path: "spec.template.spec.containers[0].envFrom[0].secretRef.name", want: false},
+		{name: "imagePullSecrets reference is not sensitive", kind: "Pod", path: "spec.imagePullSecrets[0].name", want: false},
+		{name: "SecretVolumeSource settings are not sensitive", kind: "Pod", path: "spec.volumes[0].secret.defaultMode", want: false},
+		{name: "CSI volume secret reference is not sensitive", kind: "Pod", path: "spec.volumes[0].csi.nodePublishSecretRef.name", want: false},
 		{name: "ConfigMap field literally named apiKey is caught", kind: "ConfigMap", path: "data.apiKey", want: true},
 		{name: "Deployment field named password is caught regardless of kind", kind: "Deployment", path: "spec.auth.password", want: true},
 		{name: "custom resource token field is caught", kind: "MyCustomResource", path: "spec.auth.token", want: true},
 		{name: "snake_case db_password is caught after separator normalization", kind: "Deployment", path: "spec.env.db_password", want: true},
 		{name: "uppercase API_KEY is caught case-insensitively", kind: "Deployment", path: "spec.API_KEY", want: true},
 		{name: "clientSecret is caught", kind: "OAuthClient", path: "spec.clientSecret", want: true},
+		{name: "nested credentials object is caught", kind: "DatabaseConfig", path: "spec.credentials.raw", want: true},
+		{name: "nested token value under auth is caught", kind: "MyCustomResource", path: "spec.auth.token.value", want: true},
+		{name: "custom resource reusing secretRef is still redacted", kind: "MyCustomResource", path: "spec.secretRef.name", want: true},
 		{name: "ordinary field name is unaffected", kind: "Deployment", path: "spec.replicas", want: false},
 		{name: "keyword is not a false positive for key/apikey", kind: "Deployment", path: "spec.keyword", want: false},
 		// Regression: automountServiceAccountToken is a boolean toggle, not a
@@ -790,6 +797,22 @@ func TestAssistedRemediationPathsWithCurrentValuesFiltered(t *testing.T) {
 		require.Len(t, got, 1)
 		assert.Equal(t, "spec.template.spec.containers[0].env[1].value (current: "+redactedValue+")", got[0])
 		assert.NotContains(t, got[0], "s3cret")
+	})
+
+	t.Run("nested credential ancestor with showSecrets=false is redacted", func(t *testing.T) {
+		resource := &mockResource{
+			kind: "DatabaseConfig",
+			obj: map[string]any{
+				"spec": map[string]any{
+					"credentials": map[string]any{"raw": "top-secret-db-token-999"},
+				},
+			},
+		}
+		ctrl := makeControlWithPaths([]string{"spec.credentials.raw"}, nil)
+		got := AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, resource, false)
+		require.Len(t, got, 1)
+		assert.Equal(t, "spec.credentials.raw (current: "+redactedValue+")", got[0])
+		assert.NotContains(t, got[0], "top-secret-db-token-999")
 	})
 
 	t.Run("empty paths returns nil", func(t *testing.T) {

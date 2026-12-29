@@ -46,11 +46,12 @@ func TestBracketedKeyIsResolved(t *testing.T) {
 // TestBracketedKeyRedaction documents the redaction change reading the bracket
 // causes, and is the reason this is not a behaviour-neutral refactor.
 //
-// The field name isSensitivePath tests is the path's last segment. While the
-// bracket was dropped that was the container - "labels", "data" - which is
-// never credential-shaped, so a bracketed key holding a credential was printed
-// in full. Reading the bracket makes the key itself the last segment, so the
-// name that gets tested is the one that actually describes the value.
+// The field name isSensitivePath tests is the path's last segment (or a
+// credential-shaped ancestor). While the bracket was dropped that was the
+// container - "labels", "data" - which is never credential-shaped, so a
+// bracketed key holding a credential was printed in full. Reading the bracket
+// makes the key itself the last segment, so the name that gets tested is the
+// one that actually describes the value.
 func TestBracketedKeyRedaction(t *testing.T) {
 	cases := []struct {
 		name string
@@ -184,7 +185,7 @@ func TestBracketedKeyRedaction(t *testing.T) {
 			// valueFrom is a reference; the Secret it names is redacted by kind.
 			name: "env valueFrom is a reference, not a literal",
 			kind: "Deployment",
-			path: "spec.containers[0]['env'][0].valueFrom.secretKeyRef.name",
+			path: "spec.template.spec.containers[0]['env'][0].valueFrom.secretKeyRef.name",
 			want: false,
 		},
 		{
