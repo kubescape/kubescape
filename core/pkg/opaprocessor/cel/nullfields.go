@@ -228,7 +228,9 @@ func canonicalQuantity(v any) (any, bool) {
 	var text string
 	switch n := v.(type) {
 	case string:
-		text = strings.TrimSpace(n) // as Quantity does when it decodes JSON
+		// Quantity trims the JSON text, where a tab or newline is still an
+		// escape sequence. It accepts spaces around a value and rejects those.
+		text = strings.Trim(n, " ")
 	case json.Number:
 		text = n.String()
 	case int, int8, int16, int32, int64:

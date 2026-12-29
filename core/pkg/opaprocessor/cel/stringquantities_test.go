@@ -137,7 +137,7 @@ func TestStringQuantitiesTooLargeForASuffixKeepTheirValue(t *testing.T) {
 // Text the apiserver would reject, or that is too slow to parse, reaches the
 // policy as written.
 func TestStringQuantitiesThatAreNotPlausibleStayAsWritten(t *testing.T) {
-	for _, memory := range []string{"", "lots", "1e", "1Ex", "1 Gi", "1e-1000000000", "1E99999999999", "1e-1000000000E", "1e-1000000000Ei", "1e101", strings.Repeat("9", 65)} {
+	for _, memory := range []string{"", "lots", "1000m\n", "\t1000m", "1e", "1Ex", "1 Gi", "1e-1000000000", "1E99999999999", "1e-1000000000E", "1e-1000000000Ei", "1e101", strings.Repeat("9", 65)} {
 		in := rawManifest(t, podWithMemoryLimit(memory))
 		done := make(chan map[string]any, 1)
 		go func() { done <- normalizeNullFields(in) }()

@@ -373,10 +373,11 @@ Missing context does not trigger an admission denial under `failurePolicy: Fail`
 Cluster-scoped resources still receive the apiserver's normal null binding.
 
 **Very large quantities keep their value.** The apiserver writes a quantity too
-large for any suffix, such as `1000000000000000000000`, as `"1"`, so a policy at
-admission sees a much smaller value. The engine keeps the text in the manifest
-instead, so `quantity()` sees the real size and a policy with an upper limit fails
-the resource. A cluster can still admit it, depending on how it is sent:
+large for any suffix as a much smaller one when it is spelled out in digits:
+`1000000000000000000000` becomes `"1"`. In exponent form, such as `1e+21`, it keeps
+its value. The engine keeps the text in the manifest instead, so `quantity()` sees
+the real size and a policy with an upper limit fails the resource. A cluster can
+still admit it, depending on how it is sent:
 
 | Written in the manifest | Policy sees with `kubectl apply` | Policy sees with a raw API request | Policy sees in a scan |
 | --- | --- | --- | --- |
