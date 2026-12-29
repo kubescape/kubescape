@@ -540,6 +540,14 @@ func (handler *HTTPHandler) GetResults(w http.ResponseWriter, r *http.Request) {
 			if !resultsQueryParams.KeepResults && !isLatestFallback {
 				defer removeResultsFile(resultsQueryParams.ScanID)
 			}
+		} else if resultErr, isResultErr := errors.AsType[*ResultFileError](err); isResultErr {
+			logger.L().Error("failed to read scan result", helpers.String("ID", resultsQueryParams.ScanID), helpers.Error(resultErr))
+			w.WriteHeader(http.StatusInternalServerError)
+			response.Type = utilsapisv1.ErrorScanResponseType
+			response.Response = resultErr.Error()
+			if !resultsQueryParams.KeepResults && !isLatestFallback {
+				defer removeResultsFile(resultsQueryParams.ScanID)
+			}
 		} else {
 			logger.L().Info("scan result not found", helpers.String("ID", resultsQueryParams.ScanID))
 			w.WriteHeader(http.StatusNoContent)

@@ -417,6 +417,22 @@ func (e *ScanFailedError) Error() string {
 	return e.Message
 }
 
+// ResultFileError reports that a saved result artifact exists but could not be
+// read intact (for example because it exceeds the configured size limit or is
+// not a readable regular file). Handlers surface it as a server error rather
+// than treating the result as missing.
+type ResultFileError struct {
+	Err error
+}
+
+func (e *ResultFileError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *ResultFileError) Unwrap() error {
+	return e.Err
+}
+
 var errResultFileTooLarge = errors.New("file exceeds maximum allowed size")
 
 // openBoundedResultFile opens path for reading, verifies it is a regular file, and
@@ -491,6 +507,9 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 			}
 			return nil, &ScanFailedError{Message: msg}
 		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, &ResultFileError{Err: fmt.Errorf("failed to read failed scan result %s: %w", cleanID, err)}
+		}
 	}
 
 	for _, ext := range extensions {
@@ -504,6 +523,9 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 				return nil, err
 			}
 			return json.RawMessage(f), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, &ResultFileError{Err: fmt.Errorf("failed to read scan result %s: %w", cleanID, err)}
 		}
 	}
 

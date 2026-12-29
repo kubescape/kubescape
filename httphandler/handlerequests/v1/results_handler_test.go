@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -251,6 +252,45 @@ func TestReadResultsFileRetainsPostureReportValidation(t *testing.T) {
 
 	_, err := readResultsFile(id)
 	require.ErrorContains(t, err, "cannot unmarshal array")
+}
+
+func TestResults_GetOversizedResultReturns500(t *testing.T) {
+	out := withTempOutputDirs(t)
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", "1024")
+	const id = "123e4567-e89b-12d3-a456-426614174003"
+	require.NoError(t, os.WriteFile(filepath.Join(out, id), bytes.Repeat([]byte("x"), 2048), 0o600))
+
+	h := newResultsHandler(false)
+	rq := httptest.NewRequest(http.MethodGet, "/results?id="+id+"&keep=true", nil)
+	w := httptest.NewRecorder()
+	h.GetResults(w, rq)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Result().StatusCode)
+	resp := decodeResultsResponse(t, w)
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
+	assert.Contains(t, resp.Response, "exceeds maximum allowed size")
+	assert.NotContains(t, resp.Response, "not found")
+	_, statErr := os.Stat(filepath.Join(out, id))
+	assert.NoError(t, statErr, "keep=true must retain the result file")
+}
+
+func TestResults_GetUnreadableResultReturns500(t *testing.T) {
+	out := withTempOutputDirs(t)
+	const id = "123e4567-e89b-12d3-a456-426614174004"
+	// A directory where a regular result file is expected cannot be read as a
+	// result; it must surface as a server error, not a missing result.
+	require.NoError(t, os.Mkdir(filepath.Join(out, id), 0o700))
+
+	h := newResultsHandler(false)
+	rq := httptest.NewRequest(http.MethodGet, "/results?id="+id+"&keep=true", nil)
+	w := httptest.NewRecorder()
+	h.GetResults(w, rq)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Result().StatusCode)
+	resp := decodeResultsResponse(t, w)
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
+	assert.Contains(t, resp.Response, "is not a regular file")
+	assert.NotContains(t, resp.Response, "not found")
 }
 
 // ---------------------------------------------------------------------------
