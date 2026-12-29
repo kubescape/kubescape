@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +16,9 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/open-policy-agent/opa/v1/ast"
+	"github.com/open-policy-agent/opa/v1/rego"
+	"github.com/open-policy-agent/opa/v1/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -210,43 +215,122 @@ func TestScanControls_ReportsTheInputsOfARuleThatDidNotRun(t *testing.T) {
 }
 
 // endlessRulePolicy is an idleRulePolicy whose first rule does not finish, so
-// that a scan with a deadline never starts the second one.
+// that a scan with a deadline never starts the second one. The first rule calls
+// probe as soon as it starts evaluating; probe must return a positive number.
 type endlessRulePolicy struct {
 	idleRulePolicy
+	probe string
 }
 
 func (p endlessRulePolicy) GetControl(id string) (*reporthandling.Control, error) {
 	control, err := p.idleRulePolicy.GetControl(id)
 	if err == nil {
 		control.Rules[1].Match = control.Rules[0].Match
-		control.Rules[0].Rule = `package armo_builtins
+		control.Rules[0].Rule = fmt.Sprintf(`package armo_builtins
 
 deny[msga] {
-	numbers.range(1, 100000)[a]
-	numbers.range(1, 100000)[b]
+	start := %s("first")
+	numbers.range(start, 100000)[a]
+	numbers.range(start, 100000)[b]
 	a + b < 0
 	msga := {}
-}`
+}`, p.probe)
 	}
 	return control, err
 }
 
-// The deadline passes during the first rule. The input of the second one is
-// still listed, and the scan is marked as degraded.
+var ruleStartProbeSequence atomic.Uint64
+
+// manualDeadlineContext has no deadline or cancellation until arm is called, so
+// a test can start the deadline when a rule starts evaluating rather than
+// before the scan's setup.
+type manualDeadlineContext struct {
+	parent   context.Context
+	done     chan struct{}
+	mu       sync.Mutex
+	deadline time.Time
+	err      error
+}
+
+func newManualDeadlineContext(parent context.Context) *manualDeadlineContext {
+	ctx := &manualDeadlineContext{parent: parent, done: make(chan struct{})}
+	go func() {
+		select {
+		case <-parent.Done():
+			ctx.finish(parent.Err())
+		case <-ctx.done:
+		}
+	}()
+	return ctx
+}
+
+func (c *manualDeadlineContext) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline, !c.deadline.IsZero()
+}
+
+func (c *manualDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c *manualDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *manualDeadlineContext) Value(key any) any { return c.parent.Value(key) }
+
+func (c *manualDeadlineContext) arm(after time.Duration) {
+	c.mu.Lock()
+	if c.err != nil || !c.deadline.IsZero() {
+		c.mu.Unlock()
+		return
+	}
+	c.deadline = time.Now().Add(after)
+	c.mu.Unlock()
+	time.AfterFunc(after, func() { c.finish(context.DeadlineExceeded) })
+}
+
+func (c *manualDeadlineContext) finish(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return
+	}
+	c.err = err
+	close(c.done)
+}
+
+// The deadline starts when the first rule starts evaluating, not during scan
+// setup. It passes while the rule runs; the input of the second rule is still
+// listed, and the scan is marked as degraded.
 func TestScanControls_ReportsTheInputsOfARuleAfterATimeout(t *testing.T) {
 	policy := newPolicySource("NET_RAW")
 	policy.inputs["sensitiveKeyNames"] = []string{"password"}
+	ctx := newManualDeadlineContext(t.Context())
+	var ruleStarted atomic.Bool
+	probe := fmt.Sprintf("scan_rule_start_probe_%d", ruleStartProbeSequence.Add(1))
+	rego.RegisterBuiltin1(
+		&rego.Function{Name: probe, Decl: types.NewFunction(types.Args(types.S), types.N)},
+		func(_ rego.BuiltinContext, _ *ast.Term) (*ast.Term, error) {
+			ruleStarted.Store(true)
+			ctx.arm(100 * time.Millisecond)
+			return ast.IntNumberTerm(1), nil
+		},
+	)
 	ksServer := &KubescapeMcpserver{
-		policyGetter: endlessRulePolicy{idleRulePolicy{policy}},
+		policyGetter: endlessRulePolicy{idleRulePolicy{policy}, probe},
 		k8sClient:    newFakeLiveCluster(t, deploymentWithCapability("net-raw", "NET_RAW")),
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
+	// Safety net in case the probe never runs; normally arm sets the deadline.
+	safety := time.AfterFunc(30*time.Second, func() { ctx.finish(context.DeadlineExceeded) })
+	defer safety.Stop()
 
 	// Without the tool handler, which gives up when this deadline passes. The
 	// time limit of the scan itself leaves partial results in the same way.
 	result, err := ksServer.ScanControls(ctx, "", []string{"C-0046"})
 	require.NoError(t, err)
+	require.True(t, ruleStarted.Load(), "the first rule must reach evaluation before cancellation")
 	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded, "the first rule must run until the deadline")
 	assert.Contains(t, string(result), `"degraded":true`)
 	require.JSONEq(t, `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"],"sensitiveKeyNames":["password"]}}`, reportedControlInputs(t, string(result)))
