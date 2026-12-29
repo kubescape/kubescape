@@ -1826,11 +1826,14 @@ func redactArgAt(arg string, depth int) string {
 	if trimmed := strings.TrimLeft(arg, " \t\n"); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		arg = redactJSONSecrets(arg)
 	}
-	if strings.HasPrefix(arg, "-") || headerPattern.MatchString(arg) || isAssignment(arg) || !strings.ContainsAny(arg, shellSeparators) {
+	closedGroupHereString := hasClosedGroupHereString(arg)
+	if strings.HasPrefix(arg, "-") || headerPattern.MatchString(arg) || isAssignment(arg) || !strings.ContainsAny(arg, shellSeparators) && !closedGroupHereString {
 		return redactWordAt(redactJSONSecrets(arg), depth)
 	}
-	if spans := shellWords(arg); len(spans) == 1 && spans[0][0] == 0 && spans[0][1] == len(arg) && shellUnquote(arg) == arg {
-		return redactWordAt(arg, depth)
+	if !closedGroupHereString {
+		if spans := shellWords(arg); len(spans) == 1 && spans[0][0] == 0 && spans[0][1] == len(arg) && shellUnquote(arg) == arg {
+			return redactWordAt(arg, depth)
+		}
 	}
 	return redactShellAt(arg, depth+1)
 }
@@ -1907,6 +1910,12 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		// they are read from the source word, where quotes still show.
 		opens, end := groupParens(source)
 		state.groupDepth += opens
+		closedGroup := -1
+		if state.groupDepth == 0 && !inSpans(bodies, span[0]) {
+			if close, ok := leadingGroupClose(source); ok {
+				closedGroup = close
+			}
+		}
 		// The ) closing a group, and a redirection after it, stay as written,
 		// whatever the rest of the word becomes.
 		closing := ""
@@ -1929,6 +1938,20 @@ func redactShellWords(script string, state argState) []lftpEdit {
 			} else if groupEndPattern.MatchString(source[end:]) {
 				state.groupDepth -= min(strings.Count(source[end:], ")"), state.groupDepth)
 				source, closing = source[:end], source[end:]
+			}
+		} else if closedGroup >= 0 {
+			if tail, rawHereString, ok := splitGroupHereString(source[closedGroup:]); ok {
+				content, groupClosing, rest := splitGroupHereStringClosers(rawHereString)
+				source = source[:closedGroup]
+				closing = tail
+				hereString = content
+				afterHereString = groupClosing
+				pendingHereString = rawHereString == "" && strings.HasSuffix(tail, "<<<")
+				if rest != "" {
+					redactedRest, restClosers := redactAfterGroupHereString(rest, hereStringTailState(state), state.depth+1)
+					afterHereString += redactedRest
+					state.groupDepth -= min(restClosers, state.groupDepth)
+				}
 			}
 		}
 		redactedHereString := ""
@@ -2146,12 +2169,15 @@ func redactHereStringAt(word string, depth int) string {
 		return redactedValue
 	}
 	content, syntax := splitHereStringRedirection(word)
+	if syntax != "" {
+		syntax = redactSubstitutionsAt(syntax, depth)
+	}
 	if content == "" {
-		return word
+		return syntax
 	}
 	redacted := redactHereStringWord(content, depth)
 	if redacted == content {
-		return word
+		return content + syntax
 	}
 	return redacted + syntax
 }
@@ -2171,10 +2197,8 @@ func redactHereStringWord(word string, depth int) string {
 	if parsed.wrapped {
 		return applyHereStringEdits(word, parsed, edits, parsed.firstQuote)
 	}
-	if parsed.rawApplicable() {
-		if result, ok := applyHereStringRawEdits(word, parsed, edits); ok {
-			return result
-		}
+	if result, ok := applyHereStringRawEdits(word, parsed, edits); ok {
+		return result
 	}
 	var b strings.Builder
 	last := 0
@@ -2201,13 +2225,6 @@ type quotedShellWord struct {
 	ansiC      bool
 	outside    bool
 	wrapped    bool
-}
-
-func (p quotedShellWord) rawApplicable() bool {
-	if p.outside {
-		return p.segments == 0
-	}
-	return p.segments == 1 && p.ansiC
 }
 
 // parseQuotedShellWord decodes a shell word, keeping the raw byte span and
@@ -2274,7 +2291,7 @@ func parseQuotedShellWord(word string) (quotedShellWord, bool) {
 			}
 			appendBytes(word[i:end], i, end, quote)
 			i = end
-		case c == '$' && i+1 < len(word) && word[i+1] == '\'':
+		case quote == 0 && c == '$' && i+1 < len(word) && word[i+1] == '\'':
 			ansiC = true
 			parsed.ansiC = true
 			parsed.segments++
@@ -2566,10 +2583,12 @@ func leadingGroupOpeners(word string) int {
 // with the same client and flag tracking as a normal shell command line, but
 // without interpreting separators inside the quoted value as shell syntax.
 func redactQuotedHereStringTokens(decoded string, depth int) []hereStringTokenEdit {
-	if m := headerPattern.FindStringSubmatch(decoded); m != nil && isSecretHeader(m[1]) {
-		redacted := redactWordAt(decoded, depth)
-		if redacted != decoded {
-			return []hereStringTokenEdit{{start: 0, end: len(decoded), replacement: redacted}}
+	trimmed := strings.TrimLeft(decoded, " \t\r\n")
+	offset := len(decoded) - len(trimmed)
+	if m := headerPattern.FindStringSubmatch(trimmed); m != nil && isSecretHeader(m[1]) {
+		redacted := redactWordAt(trimmed, depth)
+		if redacted != trimmed {
+			return []hereStringTokenEdit{{start: offset, end: len(decoded), replacement: redacted}}
 		}
 		return nil
 	}
@@ -2728,6 +2747,10 @@ func applyHereStringRawEdits(word string, parsed quotedShellWord, edits []hereSt
 			if !ok {
 				return "", false
 			}
+		case '"':
+			replacement = quoteDoubleQuotedContent(edit.replacement)
+		case '\'':
+			replacement = quoteSingleQuotedContent(edit.replacement)
 		default:
 			return "", false
 		}
@@ -3063,6 +3086,61 @@ func inSpans(spans [][2]int, i int) bool {
 	return false
 }
 
+func hasClosedGroupHereString(raw string) bool {
+	close, ok := leadingGroupClose(raw)
+	if !ok {
+		return false
+	}
+	_, _, ok = splitGroupHereString(raw[close:])
+	return ok
+}
+
+// leadingGroupClose returns the index of the ) closing a shell group opened at
+// the start of raw, if the group both opens and closes within raw.
+func leadingGroupClose(raw string) (int, bool) {
+	i := 0
+	for i < len(raw) && isShellContinuation(raw, i) {
+		i += 2
+	}
+	if i >= len(raw) || raw[i] != '(' {
+		return 0, false
+	}
+	var quote byte
+	depth := 0
+	for ; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		case c == '\\':
+			i++
+		case quote == 0 && isProcessSubstitutionStart(raw, i):
+			i = scanCommandSubstitution(raw, i)
+		case isSubstitutionStart(raw, i):
+			i, _ = scanSubstitution(raw, i)
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			}
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+			if depth == 0 {
+				return i, true
+			}
+			if depth < 0 {
+				return 0, false
+			}
+		}
+	}
+	return 0, false
+}
+
 // groupParens reads a raw shell word for the parentheses of groups. opens
 // counts the ( opening a group at its start, and end is the index of the
 // first ) that closes a group opened before it, or len(raw). A quoted or
@@ -3164,9 +3242,16 @@ func shellWordsIn(script string, lftp bool) [][2]int {
 	var spans [][2]int
 	start := -1
 	var quote byte
+	ansiC := false
 	for i := 0; i < len(script); i++ {
 		c := script[i]
 		switch {
+		case ansiC:
+			if c == '\\' && i+1 < len(script) {
+				i++
+			} else if c == '\'' {
+				ansiC = false
+			}
 		case quote == '\'':
 			if c == '\'' {
 				quote = 0
@@ -3196,6 +3281,12 @@ func shellWordsIn(script string, lftp bool) [][2]int {
 				start = i
 			}
 			i, _ = scanSubstitution(script, i)
+		case quote == 0 && c == '$' && i+1 < len(script) && script[i+1] == '\'':
+			if start < 0 {
+				start = i
+			}
+			ansiC = true
+			i++
 		case strings.IndexByte(shellSeparators, c) >= 0:
 			if start >= 0 {
 				spans = append(spans, [2]int{start, i})
