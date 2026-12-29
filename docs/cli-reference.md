@@ -1585,8 +1585,12 @@ a config omits, so the live `envFrom` survives.
 ### Recovering from a stale Helm post-renderer patch
 
 **Verify without the old renderer.** After a patch test fails, render the current chart
-matching the release, namespace, values, overrides, upgrade mode and cluster capabilities.
-For every scan below, reuse the original controls or frameworks, pinned policy version,
+matching the release, namespace, values, overrides, upgrade mode and cluster capabilities
+(use `--is-upgrade` when the deployment is an upgrade, plus `--kube-version` and
+`--api-versions` for the target cluster; `helm template --is-upgrade` does not reproduce
+the actual `.Release.Revision`, so scan the final manifests if a template reads it; the
+minimal example below is a new-install render with Helm's default capabilities). For
+every scan below, reuse the original controls or frameworks, pinned policy version,
 control inputs and exceptions. Adapt the flags and run from the parent of `my-chart/`.
 
 ```bash
@@ -1604,19 +1608,38 @@ inline exceptions. For `status.subStatus` of `w/exceptions`, rescan without that
 Remove `--post-renderer` only if every affected control ran and passed on each resource.
 
 **If findings remain, scan the chart.** `fix` needs a chart report to generate Helm patches.
-Use the same shell, directory, values and overrides. Choose a fresh output directory.
+Use the same shell, directory, values and overrides. Chart scans render as a new install:
+they pass only the release name and namespace to Helm, and rendering defaults to install
+mode (`.Release.IsInstall` is `true`, `.Release.IsUpgrade` is `false`,
+`.Release.Revision` is `1`). They have no upgrade-mode flag. To render
+`.Capabilities`-gated templates the way the target cluster does, pass `--kube-version`
+and `--api-versions` matching the verification render. Choose a fresh output directory.
 
 ```bash
 "${scan[@]}" ./my-chart --release-name my-release --release-namespace production \
-  --values prod.yaml --output chart-report.json
+  --values prod.yaml --kube-version 1.32.0 --api-versions monitoring.coreos.com/v1 \
+  --output chart-report.json
 kubescape fix chart-report.json --release-name my-release --release-namespace production \
   --values prod.yaml --output-kustomize ./replacement --output-post-renderer ./replacement
 ```
 
+`fix` itself has no `--kube-version` or `--api-versions` flags and re-renders the chart
+with Helm's default capabilities when checking and exporting suggestions. A chart that
+branches on `.Capabilities` can therefore still render a different resource set during
+`fix` than during the scan or target deployment. Likewise, a template that branches on
+`.Release.IsUpgrade` (or another upgrade-only condition) can exist in the verification
+render but be missing or different in the chart scan and generated patches. In either
+case, chart-based replacement cannot represent the affected output: stop and remediate
+manually instead of relying on `--output-kustomize`/`--output-post-renderer`.
+
 A no-output run can leave stale files. Review skipped-resource warnings even if both
 `Kustomize patches written` and `Helm post-renderer script written` appear.
-After both messages, render with `--post-renderer ./replacement/renderer.sh` and rescan.
-Deploy only if every affected resource and control passes the JSON checks above.
+After both messages, render with `--post-renderer ./replacement/renderer.sh` using the
+deployment's release, namespace, values, overrides, upgrade mode and cluster
+capabilities, then rescan that output with the JSON checks above. Deploy only if every
+affected resource is matched uniquely and every original control passes; do not deploy
+when a resource or control is missing, ambiguous, or the rescan cannot reproduce
+upgrade-mode or capability-gated output.
 
 ### Selecting controls to fix
 
