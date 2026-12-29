@@ -41,6 +41,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
+	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 )
@@ -2405,7 +2406,10 @@ func credentialsMatchRegistry(creds imagescan.RegistryCredentials, host string) 
 // credentialsForImage returns the deduplicated subset of credsList that applies
 // to image's registry host, ordered with host-scoped entries before wildcard
 // (empty-authority) entries. An empty credential, which leaves the login to the
-// keychain, comes last if none match or all of them are from a service account.
+// keychain, follows if none match or all of them are from a service account.
+// Fallback credentials come after all of these: a resolution error ends the
+// attempts and moves on to the mapped mirror, so an earlier fallback could keep
+// one of the others from being tried.
 func credentialsForImage(image string, credsList []imagescan.RegistryCredentials) []imagescan.RegistryCredentials {
 	return credentialsForImageWithCtx(context.Background(), image, credsList)
 }
@@ -2419,7 +2423,7 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 		return credsList
 	}
 
-	var specific, wildcard []imagescan.RegistryCredentials
+	var specific, wildcard, fallbacks []imagescan.RegistryCredentials
 	explicit := false
 	seen := make(map[imagescan.RegistryCredentials]struct{}, len(credsList))
 	for _, creds := range credsList {
@@ -2433,6 +2437,10 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 		// Before the duplicates are dropped: a login that is also passed explicitly
 		// is explicit, even when the copy of the service account comes first.
 		explicit = explicit || !creds.FromServiceAccount
+		if creds.Fallback {
+			fallbacks = append(fallbacks, creds)
+			continue
+		}
 		if trimmed.Authority == "" {
 			if _, dup := seen[trimmed]; !dup {
 				seen[trimmed] = struct{}{}
@@ -2453,6 +2461,13 @@ func credentialsForImageWithCtx(ctx context.Context, image string, credsList []i
 	// account must not keep it from being tried, as nobody chose them for the scan.
 	if !explicit {
 		matched = append(matched, imagescan.RegistryCredentials{})
+	}
+	for _, creds := range fallbacks {
+		trimmed := creds.Trimmed()
+		if _, dup := seen[trimmed]; !dup {
+			seen[trimmed] = struct{}{}
+			matched = append(matched, creds)
+		}
 	}
 	return matched
 }
@@ -2479,6 +2494,13 @@ func scanWithRegistryMapping(
 	var scanData *cautils.ImageScanData
 
 	for _, creds := range origCreds {
+		// An earlier login could read the image, which lacks the platform. A
+		// refused fallback must not replace that result with a failed pull,
+		// nor may a cancellation that is only noticed because one is queued.
+		if creds.Fallback && (platformErr != nil || isUnavailablePlatformError(lastErr)) {
+			break
+		}
+
 		// Respect context cancellation between credential retries so that a
 		// cancelled scan does not continue launching new attempts.
 		select {
@@ -2544,6 +2566,12 @@ func scanMappedImage(
 	mappedCreds := credentialsForImage(mappedImage, credsList)
 	var fallbackErrs []error
 	for _, creds := range mappedCreds {
+		// The errors are joined, so this mirror is already reported as lacking the
+		// platform. A fallback could only run into the deadline and hide that.
+		if creds.Fallback && isUnavailablePlatformError(errors.Join(fallbackErrs...)) {
+			break
+		}
+
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -2776,6 +2804,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	ctx = withImageClassifyCache(ctx)
 	images := imgScanInfo.Images
 	if len(images) == 0 {
+		recordIncompleteImageScan(ctx, scanInfo)
 		return false, fmt.Errorf("no image provided to scan")
 	}
 
@@ -2796,6 +2825,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 
 	// Validate output printer configuration and destination safety upfront before pulls and scans start.
 	if err := ValidateOutputPrinters(scanInfo); err != nil {
+		recordIncompleteImageScan(ctx, scanInfo)
 		return false, err
 	}
 
@@ -2807,6 +2837,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 		exceptionPolicies, err = GetImageExceptionsFromFile(imgScanInfo.Exceptions)
 		if err != nil {
 			logger.L().StopError(fmt.Sprintf("Failed to load exceptions from file: %s", imgScanInfo.Exceptions))
+			recordIncompleteImageScan(ctx, scanInfo)
 			return false, err
 		}
 		now := time.Now()
@@ -2858,6 +2889,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 			}
 			err := errors.Join(errs...)
 			logger.L().StopError(err.Error())
+			recordIncompleteImageScan(ctx, scanInfo)
 			return false, err
 		}
 	}
@@ -2884,6 +2916,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 			}
 			err := errors.Join(errs...)
 			logger.L().StopError(err.Error())
+			recordIncompleteImageScan(ctx, scanInfo)
 			if len(images) == 1 {
 				return false, fmt.Errorf("failed to scan image %s: %w", images[0], firstLocalErr)
 			}
@@ -2895,6 +2928,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, scanInfo.SkipDBUpdate, failOnStale)
 	if err != nil {
 		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", imagescan.RedactDBURLCredentials(scanInfo.ListingURL), err))
+		recordIncompleteImageScan(ctx, scanInfo)
 		return false, err
 	}
 	if onBeforeImageScanServiceInit != nil {
@@ -2903,6 +2937,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, imgScanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {
 		logger.L().StopError(fmt.Sprintf("Failed to initialize image scanner: %s", err))
+		recordIncompleteImageScan(ctx, scanInfo)
 		return false, err
 	}
 	defer svc.Close()
@@ -2921,6 +2956,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	scanErr = unwrapSingleImageError(scanErr)
 	if len(resultsHandler.ImageScanData) == 0 {
 		logger.L().StopError(imageScanFailureMessage(images))
+		recordIncompleteImageScan(ctx, scanInfo)
 		return false, errors.Join(scanErr, imgScanInfo.IncompleteListing)
 	}
 	logger.L().StopSuccess(imageScanSuccessMessage(images, resultsHandler.ImageScanData))
@@ -2939,12 +2975,26 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	riskGates := imagescan.RiskGates{FailOnKEV: scanInfo.FailOnKEV, EPSSThreshold: scanInfo.EPSSThreshold}
 	riskErr := imagescan.CheckRiskGates(riskGates, resultsHandler.ImageScanData, scanInfo.OnlyFixable)
 
-	published, publishErr := publishImageScanResults(ctx, resultsHandler, scanInfo, scanErr == nil, imgScanInfo.IncompleteListing)
+	published, publishErr := publishImageScanResultsWithError(ctx, resultsHandler, scanInfo, scanErr, imgScanInfo.IncompleteListing)
 	if !published {
 		return false, errors.Join(scanErr, publishErr)
 	}
 
-	return exceedsSeverityThreshold, errors.Join(scanErr, staleDBErr, riskErr, publishErr)
+	return exceedsSeverityThreshold, errors.Join(staleDBErr, riskErr, publishErr)
+}
+
+func recordIncompleteImageScan(ctx context.Context, scanInfo *cautils.ScanInfo) {
+	if !telemetry.Active() {
+		return
+	}
+	target := ""
+	if scanInfo != nil {
+		target = string(scanInfo.ScanType)
+	}
+	telemetry.RecordScan(ctx, telemetry.ScanOutcome{
+		Target:     target,
+		Incomplete: true,
+	})
 }
 
 // publishImageScanResults prints and saves the results, sends notifications and
@@ -2955,6 +3005,15 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 // listed, so with incompleteListing the findings are shown on the terminal
 // only and nothing is compared against a baseline.
 func publishImageScanResults(ctx context.Context, resultsHandler *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, allImagesScanned bool, incompleteListing error) (published bool, err error) {
+	var scanErr error
+	if !allImagesScanned {
+		scanErr = errors.New("one or more images failed to scan")
+	}
+	return publishImageScanResultsWithError(ctx, resultsHandler, scanInfo, scanErr, incompleteListing)
+}
+
+func publishImageScanResultsWithError(ctx context.Context, resultsHandler *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, scanErr error, incompleteListing error) (published bool, err error) {
+	allImagesScanned := scanErr == nil
 	if incompleteListing != nil {
 		// A report asked to be discarded stays discarded, not moved to the terminal.
 		if format, output := scanInfo.Format, scanInfo.Output; output != os.DevNull {
@@ -2970,11 +3029,15 @@ func publishImageScanResults(ctx context.Context, resultsHandler *resultshandlin
 	// once at least one image has produced results.
 	outputPrinters, err := GetOutputPrinters(scanInfo, ctx, "")
 	if err != nil {
+		if !allImagesScanned || incompleteListing != nil {
+			recordIncompleteImageScan(ctx, scanInfo)
+		}
 		return false, errors.Join(err, incompleteListing)
 	}
 	resultsHandler.PrinterObjs = outputPrinters
 	resultsHandler.UiPrinter = GetUIPrinter(ctx, scanInfo, "")
 
+	resultsHandler.MarkIncomplete(scanErr)
 	handleErr := resultsHandler.HandleResults(ctx, scanInfo)
 	baselineErr := enforceImageBaseline(resultsHandler, scanInfo, allImagesScanned && incompleteListing == nil, os.Stderr)
 

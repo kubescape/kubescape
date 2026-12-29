@@ -2,8 +2,10 @@ package telemetry
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kubescape/go-logger"
@@ -32,11 +34,13 @@ const (
 	metricComplianceScore   = "kubescape_scan_compliance_score"
 	metricImageVulns        = "kubescape_scan_image_vulnerabilities_total"
 	metricImageVulnDBAge    = "kubescape_scan_image_vulnerability_db_age_seconds"
+	metricIncompleteScans   = "kubescape_scan_incomplete_total"
 )
 
 const (
-	attrTarget   = "kubescape.scan.target"
-	attrKind     = "k8s.resource.kind"
+	attrTarget     = "kubescape.scan.target"
+	attrIncomplete = "kubescape.scan.incomplete"
+	attrKind       = "k8s.resource.kind"
 	attrStatus   = "kubescape.control.status"
 	attrSeverity = "kubescape.severity"
 	attrImage    = "kubescape.image"
@@ -77,6 +81,10 @@ type ScanOutcome struct {
 	// HasComplianceScore separates "scored zero" from "no posture score at
 	// all", which is the case for a pure image scan.
 	HasComplianceScore bool
+
+	// Incomplete reports that the scan failed or covered only part of its
+	// intended targets (for example, partial image scan failures).
+	Incomplete bool
 }
 
 type scanInstruments struct {
@@ -87,6 +95,7 @@ type scanInstruments struct {
 	complianceScore   metric.Float64Gauge
 	imageVulns        metric.Int64Counter
 	imageVulnDBAge    metric.Int64Gauge
+	incompleteScans   metric.Int64Counter
 }
 
 var (
@@ -154,6 +163,13 @@ func initScanInstruments() {
 		logger.L().Debug("failed to register instrument", helpers.String("name", metricImageVulnDBAge), helpers.Error(err))
 	}
 
+	if built.incompleteScans, err = meter.Int64Counter(
+		metricIncompleteScans,
+		metric.WithDescription("Kubescape scans that completed with partial target coverage or a scan error"),
+	); err != nil {
+		logger.L().Debug("failed to register instrument", helpers.String("name", metricIncompleteScans), helpers.Error(err))
+	}
+
 	instrumentsMu.Lock()
 	instruments = built
 	instrumentsMu.Unlock()
@@ -165,6 +181,29 @@ func resetScanInstruments() {
 	instrumentsMu.Lock()
 	instruments = nil
 	instrumentsMu.Unlock()
+}
+
+type scanCompletenessContextKey struct{}
+
+type scanCompleteness struct {
+	incomplete atomic.Bool
+	counted    atomic.Bool
+}
+
+// WithScanCompleteness attaches a per-scan completeness tracker to ctx so
+// deferred duration recording observes whether any RecordScan call during the
+// scan reported Incomplete=true without double-counting incompleteScans.
+func WithScanCompleteness(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scanCompletenessContextKey{}, &scanCompleteness{})
+}
+
+// ScanIncomplete reports whether any RecordScan call on ctx recorded Incomplete=true.
+func ScanIncomplete(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	tracker, _ := ctx.Value(scanCompletenessContextKey{}).(*scanCompleteness)
+	return tracker != nil && tracker.incomplete.Load()
 }
 
 // RecordScan exports one scan's measurements. It is a no-op when telemetry was
@@ -179,13 +218,30 @@ func RecordScan(ctx context.Context, outcome ScanOutcome) {
 
 	target := normalize(outcome.Target)
 	targetAttr := metric.WithAttributes(attribute.String(attrTarget, target))
+	scanAttrs := metric.WithAttributes(
+		attribute.String(attrTarget, target),
+		attribute.String(attrIncomplete, strconv.FormatBool(outcome.Incomplete)),
+	)
+
+	if outcome.Incomplete {
+		shouldCount := true
+		if ctx != nil {
+			if tracker, _ := ctx.Value(scanCompletenessContextKey{}).(*scanCompleteness); tracker != nil {
+				tracker.incomplete.Store(true)
+				shouldCount = !tracker.counted.Swap(true)
+			}
+		}
+		if active.incompleteScans != nil && shouldCount {
+			active.incompleteScans.Add(ctx, 1, targetAttr)
+		}
+	}
 
 	if active.duration != nil && outcome.Duration > 0 {
-		active.duration.Record(ctx, outcome.Duration.Seconds(), targetAttr)
+		active.duration.Record(ctx, outcome.Duration.Seconds(), scanAttrs)
 	}
 
 	if active.complianceScore != nil && outcome.HasComplianceScore {
-		active.complianceScore.Record(ctx, outcome.ComplianceScore, targetAttr)
+		active.complianceScore.Record(ctx, outcome.ComplianceScore, scanAttrs)
 	}
 
 	if active.resources != nil {
@@ -196,13 +252,14 @@ func RecordScan(ctx context.Context, outcome ScanOutcome) {
 			active.resources.Add(ctx, count, metric.WithAttributes(
 				attribute.String(attrTarget, target),
 				attribute.String(attrKind, normalize(kind)),
+				attribute.String(attrIncomplete, strconv.FormatBool(outcome.Incomplete)),
 			))
 		}
 	}
 
 	if len(outcome.Controls) > 0 {
 		if active.controlsEvaluated != nil {
-			active.controlsEvaluated.Add(ctx, int64(len(outcome.Controls)), targetAttr)
+			active.controlsEvaluated.Add(ctx, int64(len(outcome.Controls)), scanAttrs)
 		}
 		if active.controls != nil {
 			for key, count := range aggregateControls(outcome.Controls) {
@@ -210,13 +267,14 @@ func RecordScan(ctx context.Context, outcome ScanOutcome) {
 					attribute.String(attrTarget, target),
 					attribute.String(attrStatus, key.status),
 					attribute.String(attrSeverity, key.severity),
+					attribute.String(attrIncomplete, strconv.FormatBool(outcome.Incomplete)),
 				))
 			}
 		}
 	}
 
 	if active.imageVulns != nil {
-		recordImages(ctx, active.imageVulns, outcome.Images)
+		recordImages(ctx, active.imageVulns, outcome.Images, outcome.Incomplete)
 	}
 	if active.imageVulnDBAge != nil {
 		recordImageDBAge(ctx, active.imageVulnDBAge, outcome.Images, time.Now())
@@ -243,7 +301,7 @@ func aggregateControls(controls []ControlOutcome) map[controlKey]int64 {
 // parts. The two series have to be disjoint: if the fixable=false series
 // carried the total instead, summing over the fixable dimension would count
 // every fixable vulnerability twice.
-func recordImages(ctx context.Context, counter metric.Int64Counter, images []ImageOutcome) {
+func recordImages(ctx context.Context, counter metric.Int64Counter, images []ImageOutcome, incomplete bool) {
 	for _, image := range images {
 		name := normalize(image.Image)
 
@@ -254,8 +312,8 @@ func recordImages(ctx context.Context, counter metric.Int64Counter, images []Ima
 				// rather than emit a negative delta if a caller disagrees.
 				fixable = total
 			}
-			addImageCount(ctx, counter, name, severity, fixable, true)
-			addImageCount(ctx, counter, name, severity, total-fixable, false)
+			addImageCount(ctx, counter, name, severity, fixable, true, incomplete)
+			addImageCount(ctx, counter, name, severity, total-fixable, false, incomplete)
 		}
 
 		// A severity that only ever appeared as fixable would otherwise be
@@ -264,12 +322,12 @@ func recordImages(ctx context.Context, counter metric.Int64Counter, images []Ima
 			if _, counted := image.BySeverity[severity]; counted {
 				continue
 			}
-			addImageCount(ctx, counter, name, severity, fixable, true)
+			addImageCount(ctx, counter, name, severity, fixable, true, incomplete)
 		}
 	}
 }
 
-func addImageCount(ctx context.Context, counter metric.Int64Counter, image, severity string, count int64, fixable bool) {
+func addImageCount(ctx context.Context, counter metric.Int64Counter, image, severity string, count int64, fixable, incomplete bool) {
 	if count <= 0 {
 		return
 	}
@@ -277,6 +335,7 @@ func addImageCount(ctx context.Context, counter metric.Int64Counter, image, seve
 		attribute.String(attrImage, image),
 		attribute.String(attrSeverity, normalize(severity)),
 		attribute.Bool(attrFixable, fixable),
+		attribute.String(attrIncomplete, strconv.FormatBool(incomplete)),
 	))
 }
 

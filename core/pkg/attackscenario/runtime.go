@@ -2007,7 +2007,12 @@ func (r *KubescapeRuntime) evaluateExposure(args map[string]any) FactResult {
 		for _, path := range confirmed {
 			evidence = append(evidence, map[string]any{"kind": int(path.Kind), "source": path.Source, "host": path.Host})
 		}
-		return trueFact("service_exposed", evidence)
+		result := trueFact("service_exposed", evidence)
+		// A confirmed path proves exposure even when other paths remain uncertain.
+		if unclear {
+			result.Details["exposurePathsIncomplete"] = true
+		}
+		return result
 	}
 	if len(paths) > 0 {
 		return unknownFact("service_exposure_unverified_gateway", map[string]any{"service": resource.GetID(), "possible_paths": len(paths)})

@@ -122,6 +122,9 @@ type OPASessionObj struct {
 	// request is made to populate it.
 	ImageScanPlatforms  map[string][]string                    `json:"-"`
 	CELNamespaceContext map[string]workloadinterface.IMetadata // supplemental Namespaces for CEL; not scanned resources
+	// ClusterNamespaces holds the names of all namespaces in the cluster. It is nil
+	// if they are not needed or the scan lists them as resources, empty if the list failed.
+	ClusterNamespaces map[string]struct{} `json:"-"`
 	// KindFilterContext holds the IDs of resources kept only so kind-filtered
 	// scans can still evaluate the objects a control joins on (ServiceAccounts,
 	// roles and bindings). They are never reported or counted.
@@ -140,9 +143,10 @@ type OPASessionObj struct {
 	AzureManifestIDs           map[string]string `json:"-"`
 	AzureRefManifestIDs        map[string]string `json:"-"`
 	AzureManifestIDsAnonymized bool              `json:"-"` // Both manifest maps use pseudonyms for keys and values.
-	// TerraformSourceLocations maps each resource ID to its Terraform block
-	// and the source positions of fields written in that file. It is
-	// per scan, so scans in one process don't share or overwrite locations.
+	// TerraformSourceLocations maps each resource ID to its Terraform block,
+	// the source positions of fields written in that file and the fields with
+	// sensitive values. It is per scan, so scans in one process don't share or
+	// overwrite locations.
 	TerraformSourceLocations map[string]SourceLocation
 	ResourcesPrioritized     map[string]prioritization.PrioritizedResource // resources prioritization information, map[<resource ID>]<prioritized resource>
 	ResourceAttackTracks     map[string][]v1alpha1.IAttackTrack            // resources attack tracks, map[<resource ID>][]<attack track> -- a resource can be implicated by more than one attack track at once, each contributing to its score

@@ -1446,7 +1446,7 @@ func (h *FixHandler) PrepareHelmSuggestions(ctx context.Context) []HelmFixSugges
 			continue
 		}
 
-		var fixPaths []armotypes.FixPath
+		var fixPaths, manualFixPaths []armotypes.FixPath
 		for i := range result.AssociatedControls {
 			ac := &result.AssociatedControls[i]
 			if !cautils.ControlStatus(&h.reportObj.SummaryDetails, ac).IsFailed() || !h.controls.selects(ac.GetID()) {
@@ -1461,13 +1461,14 @@ func (h *FixHandler) PrepareHelmSuggestions(ctx context.Context) []HelmFixSugges
 						continue
 					}
 					if needsUserValue(rp.FixPath.Value) && h.fixInfo.SkipUserValues {
+						manualFixPaths = append(manualFixPaths, rp.FixPath)
 						continue
 					}
 					fixPaths = append(fixPaths, rp.FixPath)
 				}
 			}
 		}
-		if len(fixPaths) == 0 {
+		if len(fixPaths) == 0 && len(manualFixPaths) == 0 {
 			continue
 		}
 
@@ -1486,11 +1487,25 @@ func (h *FixHandler) PrepareHelmSuggestions(ctx context.Context) []HelmFixSugges
 			ValuesPaths:      resourceObj.Source.HelmValuesPaths,
 			ValuesScope:      helmValuesScope(resourceObj.Source.HelmPath, resourceObj.Source.RelativePath),
 			FixPaths:         fixPaths,
+			ManualFixPaths:   manualFixPaths,
 			AllowedBasePath:  allowedBasePath,
 			HelmValueOptions: helmOpts,
 		})
 	}
 	return suggestions
+}
+
+// ExportableHelmSuggestions returns the suggestions that hold at least one edit
+// with a known value. Only these may feed --output-helm-values and
+// --output-kustomize; a suggestion with manual edits alone is guidance to print.
+func ExportableHelmSuggestions(suggestions []HelmFixSuggestion) []HelmFixSuggestion {
+	exportable := make([]HelmFixSuggestion, 0, len(suggestions))
+	for _, s := range suggestions {
+		if len(s.FixPaths) > 0 {
+			exportable = append(exportable, s)
+		}
+	}
+	return exportable
 }
 
 // PrintHelmSuggestions renders the Helm fix guidance to the logger. It is
@@ -1529,9 +1544,17 @@ func (h *FixHandler) formatHelmSuggestions(suggestions []HelmFixSuggestion) stri
 		if s.Resource != nil {
 			fmt.Fprintf(&sb, "Resource: %s/%s\n", s.Resource.GetKind(), s.Resource.GetName())
 		}
-		sb.WriteString("Required changes (rendered-YAML paths):\n")
-		for i, fp := range s.FixPaths {
-			fmt.Fprintf(&sb, "\t%d) %s = %s\n", i+1, fp.Path, fp.Value)
+		if len(s.FixPaths) > 0 {
+			sb.WriteString("Required changes (rendered-YAML paths):\n")
+			for i, fp := range s.FixPaths {
+				fmt.Fprintf(&sb, "\t%d) %s = %s\n", i+1, fp.Path, fp.Value)
+			}
+		}
+		if len(s.ManualFixPaths) > 0 {
+			sb.WriteString("Changes that need your own value (rendered-YAML paths, replace each <placeholder>):\n")
+			for i, fp := range s.ManualFixPaths {
+				fmt.Fprintf(&sb, "\t%d) %s = %s\n", i+1, fp.Path, fp.Value)
+			}
 		}
 		correlated := CorrelateFixPathsWithValues(s.FixPaths, s.ValuesPaths)
 		correlatedFixPaths := make(map[string]bool)
@@ -1552,7 +1575,7 @@ func (h *FixHandler) formatHelmSuggestions(suggestions []HelmFixSuggestion) stri
 		}
 
 		if len(s.ValuesPaths) > 0 {
-			hasUncorrelatedFixPaths := len(correlatedFixPaths) < len(s.FixPaths)
+			hasUncorrelatedFixPaths := len(correlatedFixPaths) < len(s.FixPaths) || len(s.ManualFixPaths) > 0
 			if hasUncorrelatedFixPaths {
 				var candidatesToShow []string
 				for _, v := range s.ValuesPaths {
@@ -1570,7 +1593,12 @@ func (h *FixHandler) formatHelmSuggestions(suggestions []HelmFixSuggestion) stri
 				for _, v := range candidatesToShow {
 					fmt.Fprintf(&sb, "\t- .Values.%s\n", v)
 				}
-				sb.WriteString("Edit one of these in values.yaml to satisfy the change above.\n")
+				if len(s.ManualFixPaths) > 0 {
+					// The traced keys may have nothing to do with a field the template does not render yet.
+					sb.WriteString("Edit one of these in values.yaml, or the template itself if none of them sets the field.\n")
+				} else {
+					sb.WriteString("Edit one of these in values.yaml to satisfy the change above.\n")
+				}
 			}
 		} else {
 			sb.WriteString("(No .Values.* references could be statically traced for this template — edit the template directly.)\n")
@@ -2285,8 +2313,9 @@ func applyFixToManifest(ctx context.Context, filePath string, content []byte, fi
 // written in. Emitting YAML into a .json manifest would break every tool that
 // reads it back. A JSON manifest is edited in place first as well, so what the
 // fixes don't touch stays as it was written: re-encoding it rounds an integer
-// above 2^53. It is re-encoded only when the in-place edit isn't JSON, as when
-// a fix adds a field.
+// above 2^53. A field a fix adds is written as JSON. The file is re-encoded
+// only when the in-place edit fails or isn't JSON, as when the editor can't
+// read the file (a "\/" escape) or a new string needs an escape JSON lacks.
 func applyFixToFileContent(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, error) {
 	if isJSONSource(filePath) {
 		bom, content := cutUTF8BOM(content)
@@ -2328,9 +2357,9 @@ func cutUTF8BOM(content string) (bom, rest string) {
 
 // ApplyFixesInPlace patches content, read from filePath, in memory and returns
 // it with the expressions in apply order. The source is edited in place, so
-// untouched text stays byte for byte. A JSON manifest stays JSON: when an edit
-// adds a field, the in-place editor writes YAML flow syntax (unquoted keys and
-// strings), and the document is then re-encoded as JSON instead.
+// untouched text stays byte for byte. A JSON manifest stays JSON: a field an
+// edit adds is written as JSON, and when the edit still isn't JSON the
+// document is re-encoded as JSON instead.
 func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, []string, error) {
 	if !isJSONSource(filePath) {
 		return (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)

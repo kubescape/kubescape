@@ -1154,3 +1154,35 @@ func TestValidateContractCommand_NewlyAppearingReadOnlyReportIsNotOverwritten(t 
 		})
 	}
 }
+
+func TestValidateContractSARIFDiagnosticLine(t *testing.T) {
+	const contract = `apiVersion: config.kubescape.io/v1alpha1
+kind: ScanContract
+metadata: {name: demo}
+spec:
+  minimumKubescapeVersion: v4.0.0
+  defaultContract: ci
+  contracts:
+    ci: {policy: {frameworks: [nsa]}}
+`
+	for _, tc := range []struct {
+		name, input, diagnostic string
+		line                    int
+	}{
+		{"duplicate key", contract + "    ci: {policy: {frameworks: [mitre]}}\n", "line 9: mapping key", 9},
+		{"unknown fields", contract + "\n  typo: true\n  another: true\n", "line 10: field typo", 10},
+		{"malformed YAML", "apiVersion: config.kubescape.io/v1alpha1\nkind: ScanContract\nmetadata: {name: demo}\nspec:\n  minimumKubescapeVersion: v4.0.0\n  defaultContract: ci\n  contracts:\n    ci:\n      policy:\n        frameworks: [nsa\n", "yaml: line 9:", 9},
+		{"unsupported version", "apiVersion: line 42\nkind: ScanContract\n", "line 42", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "contract.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.input), 0o600))
+			_, err := contractv1alpha1.LoadFile(path, contractv1alpha1.LoadOptions{})
+			require.ErrorContains(t, err, tc.diagnostic)
+			results := validateContractSARIFResults(path, err)
+			require.Len(t, results, 1)
+			require.Len(t, results[0].Locations, 1)
+			assert.Equal(t, tc.line, results[0].Locations[0].PhysicalLocation.Region.StartLine)
+		})
+	}
+}

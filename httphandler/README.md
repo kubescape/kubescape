@@ -122,7 +122,7 @@ Retrieve scan results.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `id` | string | - | Scan ID. If empty, returns latest results |
+| `id` | string | - | Scan ID. Required unless the server runs with `KS_OFFLINE=true`, where an empty ID returns the latest scan's results |
 | `keep` | bool | `false` | Keep results in cache after returning |
 
 **Response (success):**

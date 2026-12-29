@@ -42,21 +42,30 @@ func TestDisplayInput(t *testing.T) {
 		"https://dummyuser:dummypassword@example.com/a/b?token=dummy":  "https://example.com/a/b",
 		"https://example.com/a/b#access_token=dummy":                   "https://example.com/a/b",
 		"https://example.com/a/b?path=/dummy":                          "https://example.com/a/b",
-		"https://dummyuser:dummy#password@github.com/kubescape/repo":   "https://xxxxx@github.com/kubescape/repo",
+		"https://dummyuser:dummy#password@github.com/kubescape/repo":   "https://xxxxx",
 		"https://dummyuser:12/dummy@github.com/kubescape/repo":         "https://xxxxx@github.com/kubescape/repo",
-		"https://dummyuser:12?dummy@github.com/kubescape/repo?t=dummy": "https://xxxxx@github.com/kubescape/repo",
+		"https://dummyuser:12?dummy@github.com/kubescape/repo?t=dummy": "https://xxxxx",
 		"https://example.com/a/b/@scope/c":                             "https://xxxxx@scope/c",
 
 		// The user name "gitlab-ci-token" is taken for a GitLab host.
 		"https://gitlab-ci-token:12/dummy@github.com/kubescape/repo":         "https://xxxxx@github.com/kubescape/repo",
 		"https://gitlab-ci-token:/dummy@github.com/kubescape/repo":           "https://xxxxx@github.com/kubescape/repo",
-		"https://gitlab-ci-token:12/dummy/a?dummy@github.com/kubescape/repo": "https://xxxxx@github.com/kubescape/repo",
-		"https://gitlab-ci-token:12/dummy/a#dummy@github.com/kubescape/repo": "https://xxxxx@github.com/kubescape/repo",
+		"https://gitlab-ci-token:12/dummy/a?dummy@github.com/kubescape/repo": "https://xxxxx",
+		"https://gitlab-ci-token:12/dummy/a#dummy@github.com/kubescape/repo": "https://xxxxx",
 		"https://gitlab-ci-token/dummy@github.com/kubescape/repo":            "https://xxxxx@github.com/kubescape/repo",
 		"https://gitlab-ci-token/dum/my@gitlab.com/kubescape/repo":           "https://xxxxx@gitlab.com/kubescape/repo",
 		"https://gitlab-ci-token/dummy@example.com/a/b":                      "https://xxxxx@example.com/a/b",
 		"https://git.user/dummy@github.com/kubescape/repo":                   "https://xxxxx@github.com/kubescape/repo",
 		"https://git.user:/dummy/@gitlab/a/b":                                "https://xxxxx@gitlab/a/b",
+
+		// A user name with a dot is taken for a host, and the start of the
+		// password for its port. Only a folder after a branch can start with an '@'.
+		"https://gitlab.user:12/dummy/@gitlab/a/b":                                  "https://xxxxx@gitlab/a/b",
+		"https://git.user:12/dummy/dummy/@gitlab/a/b":                               "https://xxxxx@gitlab/a/b",
+		"https://git.user:12/tree/@gitlab/a/b":                                      "https://xxxxx@gitlab/a/b",
+		"https://git.user/dummy/@github.com/a/b":                                    "https://xxxxx@github.com/a/b",
+		"https://git.example.com:8443/kubescape/repo/-/blob/main/@scope/a/web.yaml": "https://git.example.com:8443/kubescape/repo/-/blob/main/@scope/a/web.yaml",
+		"https://git.example.com:8443/kubescape/repo/-/raw/main/@scope/a/web.yaml":  "https://git.example.com:8443/kubescape/repo/-/raw/main/@scope/a/web.yaml",
 
 		// So is the host of an email address.
 		"https://dummy@gitlab.com:12/dummy@example.com/a/b":                     "https://xxxxx@example.com/a/b",
@@ -72,7 +81,11 @@ func TestDisplayInput(t *testing.T) {
 		"https://gitlab.example.com:8443/kubescape/repo?token=dummy@dummy":    "https://xxxxx",
 		"https://gitlab.example.com:8443/kubescape/repo#token=dummy@dummy":    "https://xxxxx",
 		"https://example.com/a/b?user=a@b&token=dummy":                        "https://xxxxx",
-		"https://example.com/a/b?user=a@github.com/a/b&token=dummy":           "https://xxxxx@github.com/a/b",
+		"https://example.com/a/b?user=a@github.com/a/b&token=dummy":           "https://xxxxx",
+		"https://example.com/a/b?token=dummy@github.com/dummy/dummy":          "https://xxxxx",
+		"https://example.com/a/b#token=dummy@github.com/dummy/dummy":          "https://xxxxx",
+		"https://gitlab.example.com:8443/a/b?token=dummy@github.com/dummy/c":  "https://xxxxx",
+		"https://gitlab.example.com:8443/a/b#token=dummy@github.com/dummy/c":  "https://xxxxx",
 		"https://gitlab.example.com:8443/kubescape/repo?user=/@b&token=dummy": "https://xxxxx",
 		"https://dummyuser:12?dummy@example.com/a/b":                          "https://xxxxx",
 
@@ -80,7 +93,7 @@ func TestDisplayInput(t *testing.T) {
 		"https://gitlab.com/kubescape/repo/-":                            "https://gitlab.com/kubescape/repo/-",
 		"https://github.com/kubescape/repo/tree/main/@gitlab.com/a/-":    "https://github.com/kubescape/repo/tree/main/@gitlab.com/a/-",
 		"https://github.com/kubescape/repo/tree/main/web@gitlab.com/a/-": "https://xxxxx@gitlab.com/a/-",
-		"https://example.com/a/b?user=a@gitlab.com/a/-":                  "https://xxxxx@gitlab.com/a/-",
+		"https://example.com/a/b?user=a@gitlab.com/a/-":                  "https://xxxxx",
 	} {
 		t.Run(input, func(t *testing.T) {
 			assert.Equal(t, want, DisplayInput(input))

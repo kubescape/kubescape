@@ -166,10 +166,18 @@ func (pp *PdfPrinter) getImageTableObjects(cves []imageprinter.CVE) (*[]pdf.Imag
 	rows := make([]pdf.ImageTableObject, 0, len(cves))
 	fixableCVEs := 0
 	for _, cve := range imageprinter.SortedCVEs(cves) {
+		var versions []string
+		for _, v := range cve.FixVersions {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				versions = append(versions, trimmed)
+			}
+		}
 		fixVersions := "no fix available"
-		if len(cve.FixVersions) > 0 {
-			fixVersions = strings.Join(cve.FixVersions, ", ")
+		if len(versions) > 0 {
+			fixVersions = strings.Join(versions, ", ")
 			fixableCVEs++
+		} else if fixedIn := formatHTMLFixedIn(cve); fixedIn != "" {
+			fixVersions = fixedIn
 		}
 		rows = append(rows, *pdf.NewImageTableRow(cve.ID, imageprinter.FormatKEV(cve.KEV), imageprinter.FormatEPSSProbability(cve.EPSS), cve.Package, cve.Version, cve.Severity, fixVersions, getSeverityColor))
 	}

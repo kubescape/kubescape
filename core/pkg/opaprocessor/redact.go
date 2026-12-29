@@ -2,10 +2,15 @@ package opaprocessor
 
 import (
 	"encoding/json"
+	"maps"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -84,8 +89,9 @@ func isReferenceValue(kind, word string) bool {
 	case "env":
 		return envNamePattern.MatchString(word)
 	case "file":
-		// With $ or ` the word may run a command.
-		return isFlagValue(word) && !strings.ContainsAny(word, "$`")
+		// With $, `, <( or >( the word may run a command.
+		return isFlagValue(word) && !strings.ContainsAny(word, "$`") &&
+			!strings.Contains(word, "<(") && !strings.Contains(word, ">(")
 	}
 	return false
 }
@@ -148,7 +154,7 @@ func redactionWithinLimits(s string, depth int) bool {
 				f.quote = c
 				continue
 			}
-			if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+			if c == '$' && i+1 < len(s) && s[i+1] == '(' || f.quote == 0 && isProcessSubstitutionStart(s, i) {
 				if !push(frame{kind: '(', parens: 1}) {
 					return false
 				}
@@ -196,7 +202,7 @@ func redactionWithinLimits(s string, depth int) bool {
 			if !push(frame{kind: '`'}) {
 				return false
 			}
-		case c == '$' && i+1 < len(s) && s[i+1] == '(':
+		case c == '$' && i+1 < len(s) && s[i+1] == '(', isProcessSubstitutionStart(s, i):
 			if !push(frame{kind: '(', parens: 1}) {
 				return false
 			}
@@ -1790,7 +1796,12 @@ func redactUserPasswordAt(value, seps string, depth int) string {
 	if i < 0 || i == len(value)-1 {
 		return redactArgAt(value, depth)
 	}
-	return redactArgAt(value[:i], depth) + value[i:i+1] + redactedValue
+	masked := redactArgAt(value[:i], depth) + value[i:i+1] + redactedValue
+	// The ) of a process substitution, as in <(printf user:password), stays.
+	if isProcessSubstitutionStart(value, 0) && i > 1 && scanCommandSubstitution(value, 0) == len(value)-1 {
+		masked += ")"
+	}
+	return masked
 }
 
 // isQuoted reports whether a raw shell word starts with a quote, which makes
@@ -1859,7 +1870,7 @@ func redactShellWords(script string, state argState) []lftpEdit {
 	jsonKey := 0
 	// In a heredoc body a ) is text, so none is split off there.
 	bodies := heredocBodies(script)
-	for _, span := range shellWords(script) {
+	for _, span := range shellWordsIn(script, state.lftpScript) {
 		// A new command in a list or pipeline runs another client.
 		if shellCommandBoundary(script[last:span[0]]) {
 			state.newCommand()
@@ -1996,6 +2007,8 @@ func heredocBodies(script string) [][2]int {
 			} else if end, ok := scanSubstitution(script, i); ok {
 				i = end
 			}
+		case isProcessSubstitutionStart(script, i):
+			i = scanCommandSubstitution(script, i)
 		case isSubstitutionStart(script, i):
 			i, _ = scanSubstitution(script, i)
 		case c == '"' || c == '\'':
@@ -2168,6 +2181,8 @@ scan:
 			}
 		case c == '\\':
 			i++
+		case quote == 0 && isProcessSubstitutionStart(raw, i):
+			i = scanCommandSubstitution(raw, i)
 		case isSubstitutionStart(raw, i):
 			i, _ = scanSubstitution(raw, i)
 		case quote == '"':
@@ -2230,6 +2245,12 @@ func shellCommandBoundary(gap string) bool {
 // of each word. Quotes, backslash escapes, and command substitutions are kept
 // inside the word.
 func shellWords(script string) [][2]int {
+	return shellWordsIn(script, false)
+}
+
+// shellWordsIn is shellWords for a shell script or, with lftp set, for lftp
+// commands, which have no process substitutions.
+func shellWordsIn(script string, lftp bool) [][2]int {
 	var spans [][2]int
 	start := -1
 	var quote byte
@@ -2254,6 +2275,12 @@ func shellWords(script string) [][2]int {
 			} else if end, ok := scanSubstitution(script, i); ok {
 				i = end
 			}
+		case !lftp && isProcessSubstitutionStart(script, i):
+			// Kept inside the word like $(cmd).
+			if start < 0 {
+				start = i
+			}
+			i = scanCommandSubstitution(script, i)
 		case isSubstitutionStart(script, i):
 			if start < 0 {
 				start = i
@@ -2283,6 +2310,12 @@ func isSubstitutionStart(s string, i int) bool {
 	return s[i] == '`' || (s[i] == '$' && i+1 < len(s) && s[i+1] == '(')
 }
 
+// isProcessSubstitutionStart reports whether s[i] starts a <( or >(. The shell
+// reads neither in double quotes, so callers check that i is not quoted.
+func isProcessSubstitutionStart(s string, i int) bool {
+	return (s[i] == '<' || s[i] == '>') && i+1 < len(s) && s[i+1] == '('
+}
+
 func scanSubstitution(s string, i int) (int, bool) {
 	if s[i] == '$' && i+1 < len(s) && s[i+1] == '(' {
 		return scanCommandSubstitution(s, i), true
@@ -2293,9 +2326,10 @@ func scanSubstitution(s string, i int) (int, bool) {
 	return i, false
 }
 
-// scanCommandSubstitution starts at the '$' of "$(" and returns the index of
-// the matching ')' (or len(s) if unclosed). Quotes and nested substitutions
-// inside "$(...)" have their own quoting scope, matching POSIX sh rules.
+// scanCommandSubstitution starts at the first byte of "$(", "<(" or ">(" and
+// returns the index of the matching ')' (or len(s) if unclosed). Quotes and
+// nested substitutions inside it have their own quoting scope, matching POSIX
+// sh rules.
 func scanCommandSubstitution(s string, i int) int {
 	depth := 1
 	var quote byte
@@ -2316,6 +2350,8 @@ func scanCommandSubstitution(s string, i int) int {
 			}
 		case c == '\'' || c == '"':
 			quote = c
+		case isProcessSubstitutionStart(s, i):
+			i = scanCommandSubstitution(s, i)
 		case isSubstitutionStart(s, i):
 			i, _ = scanSubstitution(s, i)
 		case c == '(':
@@ -2345,10 +2381,11 @@ func scanBacktickSubstitution(s string, i int) int {
 	return len(s)
 }
 
-// redactSubstitutions masks secrets inside any $(...) or `...` command
+// redactSubstitutions masks secrets inside any $(...), `...`, <(...) or >(...)
 // substitutions embedded in a single word.
 func redactSubstitutionsAt(word string, depth int) string {
-	if !strings.Contains(word, "$(") && !strings.ContainsRune(word, '`') {
+	if !strings.Contains(word, "$(") && !strings.ContainsRune(word, '`') &&
+		!strings.Contains(word, "<(") && !strings.Contains(word, ">(") {
 		return word
 	}
 	if !redactionWithinLimits(word, depth) {
@@ -2367,6 +2404,14 @@ func redactSubstitutionsAt(word string, depth int) string {
 		case c == '\\' && i+1 < len(word):
 			b.WriteString(word[i : i+2])
 			i++
+		case quote == 0 && isProcessSubstitutionStart(word, i):
+			end := scanCommandSubstitution(word, i)
+			b.WriteString(word[i : i+2])
+			b.WriteString(redactShellAt(word[i+2:end], depth+1))
+			if end < len(word) {
+				b.WriteByte(')')
+			}
+			i = end
 		case isSubstitutionStart(word, i):
 			end, _ := scanSubstitution(word, i)
 			if word[i] == '$' {
@@ -2417,8 +2462,13 @@ func shellUnquote(word string) string {
 		case c == '\\' && i+1 < len(word):
 			i++
 			c = word[i]
-		case isSubstitutionStart(word, i):
-			end, _ := scanSubstitution(word, i)
+		case isSubstitutionStart(word, i), quote == 0 && isProcessSubstitutionStart(word, i):
+			var end int
+			if word[i] == '`' {
+				end = scanBacktickSubstitution(word, i)
+			} else {
+				end = scanCommandSubstitution(word, i)
+			}
 			if end < len(word) {
 				b.WriteString(word[i : end+1])
 			} else {
@@ -2571,6 +2621,158 @@ func redactAnnotations(workload workloadinterface.IWorkload) {
 			}
 		}
 	}
+}
+
+// RedactTerraformValues masks the fields of the scanned resources whose value
+// comes from a Terraform variable declared sensitive = true, also in the copies
+// that rules attach to a finding. It must run after everything that reads the
+// resources, such as exceptions, scores and the image scan, and before the
+// results are written or anonymized.
+//
+// The names of resources, containers and environment variables are kept: results
+// and the anonymizer refer to them by name.
+func RedactTerraformValues(session *cautils.OPASessionObj) {
+	if session == nil || len(session.TerraformSourceLocations) == 0 {
+		return
+	}
+	redactRulesInFindings(session)
+	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+		redactTerraformResource(res, session.TerraformSourceLocations)
+		return true
+	})
+}
+
+// redactRulesInFindings masks the sensitive values in the rules that findings
+// on aggregated ClusterRoles have copies of. The ClusterRoles that declare the
+// rules must still be in the catalog, with their values.
+func redactRulesInFindings(session *cautils.OPASessionObj) {
+	if session == nil || len(session.TerraformSourceLocations) == 0 {
+		return
+	}
+	collected := sensitiveClusterRoleRules(session)
+	if len(collected) == 0 {
+		return
+	}
+	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+		if res == nil || !objectsenvelopes.IsTypeRegoResponseVector(res.GetObject()) {
+			return true
+		}
+		_ = cautils.ForEachRelatedObject(res.GetObject(), func(_ string, related map[string]any) error {
+			redactCollectedRules(related, collected)
+			return nil
+		})
+		return true
+	})
+}
+
+// sensitiveClusterRoleRules returns the sensitive fields in the rules of the
+// scanned ClusterRoles, by the JSON of the rule. A finding on an aggregated
+// ClusterRole has a copy of the rules it collects, and the source location of
+// that role does not know their fields.
+func sensitiveClusterRoleRules(session *cautils.OPASessionObj) map[string][][]any {
+	collected := map[string][][]any{}
+	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+		if res == nil || rbacKind(res.GetObject()) != "ClusterRole" {
+			return true
+		}
+		rules, _ := res.GetObject()["rules"].([]any)
+		for _, field := range session.TerraformSourceLocations[res.GetID()].SensitiveFields() {
+			if len(field) == 0 || field[0] != "rules" {
+				continue
+			}
+			for i, rule := range rules {
+				if len(field) > 1 && field[1] != i {
+					continue
+				}
+				if key, err := json.Marshal(rule); err == nil {
+					collected[string(key)] = append(collected[string(key)], field[min(2, len(field)):])
+				}
+			}
+		}
+		return true
+	})
+	return collected
+}
+
+// redactCollectedRules masks the rules that an aggregated ClusterRole has from
+// the ones in collected.
+func redactCollectedRules(object map[string]any, collected map[string][][]any) {
+	if rbacKind(object) != "ClusterRole" || object["aggregationRule"] == nil {
+		return
+	}
+	rules, _ := object["rules"].([]any)
+	for i, rule := range rules {
+		key, err := json.Marshal(rule)
+		if err != nil {
+			continue
+		}
+		for _, field := range collected[string(key)] {
+			rules[i] = redactField(rules[i], field, false)
+		}
+	}
+}
+
+func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation) {
+	if res == nil {
+		return
+	}
+	object := res.GetObject()
+	if objectsenvelopes.IsTypeRegoResponseVector(object) {
+		_ = cautils.ForEachRelatedObject(object, func(_ string, related map[string]any) error {
+			redactTerraformResource(objectsenvelopes.NewObject(related), locations)
+			return nil
+		})
+		return
+	}
+	fields := locations[res.GetID()].SensitiveFields()
+	if len(fields) == 0 {
+		return
+	}
+	// The containers are Kubernetes types here, see removePodData.
+	normalized := pathparse.NormalizeForPathExtraction(object)
+	for _, field := range fields {
+		if !isNameField(field) {
+			redactField(normalized, field, slices.Contains(field, "resources"))
+		}
+	}
+	maps.Copy(object, normalized)
+}
+
+// isNameField reports whether field is part of what identifies a resource, or
+// is the name of a container or of an environment variable.
+func isNameField(field []any) bool {
+	switch n := len(field); {
+	case n == 1:
+		return field[0] == "apiVersion" || field[0] == "kind"
+	case n == 2:
+		return field[0] == "metadata" && (field[1] == "name" || field[1] == "namespace")
+	case field[n-1] == "name":
+		return slices.Contains([]any{"containers", "initContainers", "ephemeralContainers", "env"}, field[n-3])
+	}
+	return false
+}
+
+// redactField masks the field at path in value. Only text can hold the mask. A
+// number, a boolean or a resource quantity becomes null, as printers can't
+// decode containers with a value of the wrong type.
+func redactField(value any, path []any, quantity bool) any {
+	if len(path) == 0 {
+		if _, ok := value.(string); ok && !quantity {
+			return redactedValue
+		}
+		return nil
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		if key, ok := path[0].(string); ok && v[key] != nil {
+			v[key] = redactField(v[key], path[1:], quantity)
+		}
+	case []any:
+		if i, ok := path[0].(int); ok && i < len(v) {
+			v[i] = redactField(v[i], path[1:], quantity)
+		}
+	}
+	return value
 }
 
 // redactVolumes masks the inline credentials a pod volume can carry: the

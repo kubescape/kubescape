@@ -47,6 +47,47 @@ reported resource (`resources[].source.relativePath` in JSON v2) and any
 skipped modules. Switching from a directory to a file can remove a workload
 from the report while its finding remains unresolved.
 
+#### Aggregated ClusterRoles in files
+
+Kubernetes fills in the rules of a ClusterRole that has an `aggregationRule`
+from the ClusterRoles its selectors match, so its manifest usually says
+`rules: []`. When you scan files, Kubescape collects those rules from the
+scanned ClusterRoles before it runs the controls that follow a binding to its
+role. The manifest is not changed. In a JSON report, a user, group or service
+account that fails such a control lists the role under `relatedObjects` with the
+collected rules. A workload that fails because of its service account refers to
+the role as it is in the manifest.
+
+Only scanned ClusterRoles count. If a selector matches a role that is not in
+the files, such as the built-in `system:aggregate-to-view`, scan the cluster to
+include its rules.
+
+#### Sensitive Terraform variables
+
+Controls see the real value of a variable declared `sensitive = true`, but scan
+results do not carry it. Every field whose value comes from such a variable is
+overwritten, also when the value passes through locals, expressions, `for_each`,
+`dynamic` blocks or the inputs of a local module. Text becomes `XXXXXX`; a
+number, a boolean or a value under `resources` becomes `null`. As in Terraform,
+`nonsensitive()` declares that a value may be shown, and a value computed from a
+sensitive one, such as its hash, is sensitive too.
+
+What this does not cover:
+
+- The `apiVersion`, `kind`, name and namespace of a resource and the names of its
+  containers and environment variables, which the results use to say what a
+  finding is about, and the keys of maps.
+- The names of the scanned images in the results of `--scan-images`.
+- What a finding says by itself. A failed control for privileged containers tells
+  that `privileged` is `true`.
+- Evidence shown with `--show-secrets`.
+- Warnings in the scan log, which can quote a value if an expression fails.
+
+A manifest decoded from text that contains a sensitive value, for example with
+`yamldecode()`, is sensitive as a whole. In a `List`, a field that is sensitive in
+one item is overwritten in all of them. A resource that uses the `sensitive()`
+function is not scanned, and is listed among the skipped manifests.
+
 ### Flags
 
 | Flag | Description | Default |
@@ -64,7 +105,7 @@ from the report while its finding remains unresolved.
 | `-e, --exclude-namespaces <ns>` | Namespaces to exclude (comma-separated). Cannot be combined with `--include-namespaces` | - |
 | `--encrypt` | Encrypt sensitive report metadata using the master key provided through the `KUBESCAPE_MASTER_KEY` environment variable. Requires `--format json` for reports that will later be decrypted with `kubescape decrypt`. If both `--encrypt` and `--hide` are specified, `--encrypt` takes precedence. | `false` |
 | `--exceptions <path>` | Path to exceptions file | - |
-| `--honor-inline-exceptions` | Honor `kubescape.io/skip-*` annotations as inline exception policies | on for local manifest files, off for live-cluster scans |
+| `--honor-inline-exceptions` | Honor `kubescape.io/skip-*` annotations as inline exception policies. For supported Kubernetes workload kinds in their built-in API group (`Deployment`, `DaemonSet`, `StatefulSet`, `ReplicaSet`, `ReplicationController`, `Job`, `CronJob`, and `PodTemplate`), pod-template annotations (`spec.template.metadata.annotations`, `spec.jobTemplate.spec.template.metadata.annotations`, and `template.metadata.annotations` for `PodTemplate`) are honored too; an annotation on the workload's own metadata takes precedence if both set the same key. Top-level annotations are honored on all resources, including custom resources, but a custom resource's `spec.template` is not treated as a pod template | on for local manifest files, off for live-cluster scans |
 | `--audit-exceptions` | Include exception usage details in supported scan outputs | `false` |
 | `--baseline <path>` | Path to a saved JSON scan report to diff the fresh scan against. With `scan image`, a report from `scan image --format json` — see [failing only on new vulnerabilities](image-scanning.md#failing-only-on-new-vulnerabilities). Not supported with `--encrypt` | - |
 | `--baseline-fail-on-new` | With `--baseline`, exit with code `1` when new or incomparable failures are found compared with the baseline. A failure is incomparable when a change in scan scope or coverage means it cannot be classified safely | `false` |
@@ -680,6 +721,29 @@ CRD remains effective for resources outside the primary match. For example, a
 core-only primary with `AlertOnly` keeps a core Pod finding failed while an
 unscoped CRD with `Disable` can still suppress findings in named API groups.
 
+### Inline vs CRD exception precedence
+
+When `--honor-inline-exceptions` and cluster `SecurityException` /
+`ClusterSecurityException` CRDs are both enabled, an inline
+`kubescape.io/skip-controls` exception (top-level or pod-template) is created
+without the `kubescape.io/secondary-exception-source` attribute.
+`FilterMatchedExceptions` therefore treats the inline exception as **primary**
+and removes overlapping secondary CRD matches for the covered control scope
+before computing control status, exception audit entries, and match events.
+
+Consequences of the current behavior:
+
+- **Finding status:** An inline `Disable` shadows an overlapping CRD `AlertOnly`,
+  suppressing the finding on that resource.
+- **Audit entries:** Only the inline exception remains on the matched rule's
+  `Exception` list.
+- **CRD match events:** No `ExceptionMatched` event is emitted for the shadowed
+  CRD; the event is attached to the scanned resource instead.
+
+Non-overlapping controls, frameworks, rules, or resources matched by the CRD
+are unaffected. This documents the current behavior; changing inline-versus-CRD
+authority is tracked separately as a policy decision in `#7616`.
+
 ### Label selectors in SecurityExceptions
 
 `spec.match.objectSelector`, and `spec.match.namespaceSelector` in a
@@ -930,6 +994,37 @@ includes the finding in a `ClusterPolicyReport`. This can happen with custom
 resources and with the create-only built-in `authorization.k8s.io/v1`
 `LocalSubjectAccessReview`. To get a `PolicyReport` for that resource, set
 `metadata.namespace` explicitly, even if the intended namespace is `default`.
+
+In a cluster scan, findings for an RBAC subject go to the `PolicyReport` of
+the subject's namespace. A binding can name a ServiceAccount in a namespace
+that was deleted, and the API server rejects a `PolicyReport` there. If the
+scan listed all namespaces and the subject's is not among them, Kubescape
+reports the subject where its binding is: in the `ClusterPolicyReport` for a
+`ClusterRoleBinding`, or in the binding's namespace for a `RoleBinding`.
+
+If the scan reads bindings but not all Namespaces, as in `scan control C-0035`,
+or with `--label-selector` or a kind filter that leaves them out, this format
+makes Kubescape list the namespaces with an extra request. It uses only their
+names: they are not scanned or counted. If the account cannot list all
+namespaces, Kubescape logs a warning and the findings stay in the subject's
+namespace. They also stay there in a single-workload scan and with `--hide` and
+`--encrypt`, which send no extra request.
+
+**Stale reports after scope changes (limitation):** When a missing
+ServiceAccount namespace is recreated (or a binding is removed), a later scan
+can move the finding back to its new destination. Because the printer emits
+reports only for destinations present in the current scan's results, even a
+full scan replaces an old report only when it emits results for that
+destination — if a removed binding leaves a namespace with no remaining
+results, the old report stays in place until pruned. Likewise, when a partial
+scan (such as `scan control C-0035,C-0209`) emits no report for the old
+destination, applying its YAML leaves the old `PolicyReport` or
+`ClusterPolicyReport` stale and can show duplicate findings; if a partial scan
+does emit other results for that same destination, applying it can replace and
+discard findings from controls outside the partial scan's scope. Until
+automated report reconciliation is implemented (tracked in `#7607`), generate
+and apply the full scan's `--format policyreport` YAML, then prune obsolete
+reports explicitly after namespace or binding changes.
 
 ### OpenTelemetry export
 
@@ -1212,6 +1307,9 @@ Compare two image JSON reports with `kubescape diff base.json head.json --format
 JUnit diff testcase names include the package type when known, for example
 `CVE-1 (requests 2.0) [python]`, to distinguish findings in different package
 ecosystems. When the type is missing, the name remains `CVE-1 (requests 2.0)`.
+If multiple findings would share a name, each with a package URL (PURL)
+also gets its version-independent PURL in brackets. Findings without a
+PURL keep their original names.
 
 `policyreport` writes one `ClusterPolicyReport` per image, with one result per
 vulnerability. Each report is labeled `kubescape.io/report-type:
@@ -1271,9 +1369,11 @@ kubescape fix <report-file> [flags]
 ### Supported manifest formats
 
 YAML and JSON manifests are both fixed in place, in the format they were written
-in. A YAML file keeps its comments and layout, since only the changed lines are
-rewritten; a JSON file is re-encoded at the indentation it already used, JSON
-having no comments to preserve.
+in. Only the changed lines are rewritten, so a YAML file keeps its comments and
+layout and a JSON file keeps its layout; a field a fix adds is written in the
+file's own syntax. A JSON manifest that the editor cannot edit in place, such
+as one containing `\/`, is re-encoded instead, at the indentation it already
+used, so the formatting of lines no fix touches can change.
 
 A manifest that wraps several resources in one document, `kind: List` being the
 usual case, is left alone in either format: the fix paths would resolve against
@@ -1464,14 +1564,14 @@ a config omits, so the live `envFrom` survives.
 | `--dry-run` | Preview changes without applying | `false` |
 | `--no-confirm` | Apply without confirmation | `false` |
 | `-i`, `--interactive` | Show each resource's changes and ask before fixing it, instead of one prompt for the whole run. Only manifest files fixed in place are asked about: with `--dry-run`, `--no-confirm`, `--output-dir`, `--output-patch` or a cluster scan, the changes are shown without asking | `false` |
-| `--skip-user-values` | Skip changes requiring user values | `true` |
+| `--skip-user-values` | Skip changes requiring user values. Helm-rendered resources still list them as manual changes, which are never exported | `true` |
 | `--output-dir` | Write the fixes into this directory instead of their default destination. Manifest files: fixed copies that mirror the scanned tree, originals untouched. Cluster scans: one patched manifest per resource. A non-empty directory is refused unless `--no-confirm` is passed | *(fix in place / print to stdout)* |
 | `--output-patch` | Write the fixes for manifest files to this file as one unified diff instead of changing the manifests. Apply it from the scanned directory with `git apply` or `patch -p1`. The manifests are never modified, and an existing file is replaced only with `--no-confirm`. Not for cluster scans; cannot be combined with `--output-dir`, `--dry-run` or `--verify` | - |
 | `--verify` | After the fixes are applied in place, rescan the scanned directories and report, for each fixed control, whether the finding is `resolved`, `still failing` or `unverified`. Exits with an error unless every fix is resolved. Cannot be combined with `--dry-run`, `--output-dir` or `--output-patch`; not for cluster scans | `false` |
 | `--controls-config` | With `--verify`, the controls-config file the rescan uses instead of the one the report records. `--verify` refuses to run, before anything is changed or written, if the file it would use cannot be read or holds no control inputs. Only applies to `--verify` | - |
 | `--output-helm-values` | Write the suggested `values.yaml` edits for Helm-rendered resources into this file. The file can be partial even when the command succeeds, so check the warnings (see [Helm values export](#helm-values-export)). An existing file is replaced only with `--no-confirm`. Cannot be combined with `--dry-run` | - |
 | `--output-kustomize` | Write a `kustomization.yaml` and JSON 6902 patch files for Helm-rendered resources into this directory. A non-empty directory is refused unless `--no-confirm` is passed | - |
-| `--output-post-renderer <dir>` | Write an executable Helm `--post-renderer` script into this directory. Requires `--output-kustomize` to also be set. `renderer.sh` is written only when Kustomize patches are emitted: if both fixable resources and Helm suggestions are empty, the command logs `No issues to fix.` and returns without writing the script (with `--output-helm-values` also set, it instead fails with `no correlated Helm values to write to "<path>": the report holds no fixes to export`); if Kustomize patch emission is attempted but no patches are emitted (for example, every resource is declined or skipped), it skips the script with a warning. With `--dry-run`, patch emission is bypassed; declining the Kustomize overwrite prompt logs cancellation instead. Neither case produces the post-renderer warning. Apply with: `helm install <release> <chart> --post-renderer <dir>/renderer.sh` | - |
+| `--output-post-renderer <dir>` | Write an executable Helm `--post-renderer` script into this directory. Requires `--output-kustomize` to also be set. `renderer.sh` is written only when Kustomize patches are emitted: if both fixable resources and Helm suggestions are empty, the command logs `No issues to fix.` and returns without writing the script (with `--output-helm-values` also set, it instead fails with `no correlated Helm values to write to "<path>": the report holds no fixes to export`); if Kustomize patch emission is attempted but no patches are emitted (for example, every resource is declined or skipped), it skips the script with a warning. With `--dry-run`, patch emission is bypassed; declining the Kustomize overwrite prompt logs cancellation instead. Neither case produces the post-renderer warning. The patches `test` the values they were generated from, so applying them fails, instead of overwriting, when the chart later renders one of those fields differently: scan again and rerun `fix`. Apply with: `helm install <release> <chart> --post-renderer <dir>/renderer.sh` | - |
 | `-f`, `--values` | Specify Helm values in a YAML file (can specify multiple) | - |
 | `--set` | Set Helm values on the command line (e.g. `key1=val1,key2=val2`) | - |
 | `--set-string` | Set Helm STRING values on the command line | - |
@@ -1481,6 +1581,42 @@ a config omits, so the live `envFrom` survives.
 | `--include-controls` | Remediate only these control IDs (comma-separated, case-insensitive). Disables `--container-profile` drift remediation — see [selecting controls to fix](#selecting-controls-to-fix) | *(all)* |
 | `--skip-controls` | Leave these control IDs untouched (comma-separated, case-insensitive). Takes precedence over `--include-controls`, and disables `--container-profile` drift remediation | - |
 | `--base-path <path>` | Restrict fixes to this directory: the report's recorded scan location must resolve inside it. Use it when the report file comes from a source you don't fully trust, such as a shared CI artifact; without it, the recorded location is trusted as-is | - |
+
+### Recovering from a stale Helm post-renderer patch
+
+**Verify without the old renderer.** After a patch test fails, render the current chart
+matching the release, namespace, values, overrides, upgrade mode and cluster capabilities.
+For every scan below, reuse the original controls or frameworks, pinned policy version,
+control inputs and exceptions. Adapt the flags and run from the parent of `my-chart/`.
+
+```bash
+scan=(kubescape scan control C-0016 --use-from policy.json --controls-config controls.json \
+      --exceptions exceptions.json --format json)
+helm template my-release ./my-chart --namespace production --values prod.yaml > rendered.yaml
+"${scan[@]}" rendered.yaml --output verification.json
+```
+
+Source paths affect `resourceID`. Use it to link `resources[]` and `results[]` within each report.
+Across reports, match each affected `resources[].object` by `apiVersion`, `kind`,
+`metadata.namespace` and `metadata.name`. Stop on missing or ambiguous matches.
+Then check each original `controlID` in the matched result's `controls[]`. Local scans honor
+inline exceptions. For `status.subStatus` of `w/exceptions`, rescan without that exception.
+Remove `--post-renderer` only if every affected control ran and passed on each resource.
+
+**If findings remain, scan the chart.** `fix` needs a chart report to generate Helm patches.
+Use the same shell, directory, values and overrides. Choose a fresh output directory.
+
+```bash
+"${scan[@]}" ./my-chart --release-name my-release --release-namespace production \
+  --values prod.yaml --output chart-report.json
+kubescape fix chart-report.json --release-name my-release --release-namespace production \
+  --values prod.yaml --output-kustomize ./replacement --output-post-renderer ./replacement
+```
+
+A no-output run can leave stale files. Review skipped-resource warnings even if both
+`Kustomize patches written` and `Helm post-renderer script written` appear.
+After both messages, render with `--post-renderer ./replacement/renderer.sh` and rescan.
+Deploy only if every affected resource and control passes the JSON checks above.
 
 ### Selecting controls to fix
 
@@ -1651,10 +1787,10 @@ written, since a patch that left a file out would read as complete.
 **Limitations.**
 
 - A change inside a line replaces the whole line in the patch.
-- YAML is edited in place, so comments, key order and the formatting of the
-  lines that are not fixed are kept. A JSON manifest is re-encoded with standard
-  indentation, as it is when fixed in place, so a manifest formatted another way
-  appears as changed throughout.
+- Manifests are edited in place, so comments, key order and the formatting of
+  the lines that are not fixed are kept, in YAML and JSON alike. A JSON manifest
+  that the editor cannot edit in place, such as one containing `\/`, is
+  re-encoded instead, so its formatting can change throughout the patch.
 - It is for manifest files. A cluster scan has no manifests to patch; use
   `--output-dir` to write one patched manifest per resource.
 - It cannot be combined with `--output-dir`, which also leaves the manifests
@@ -2136,12 +2272,31 @@ rejected: signing a file that carries no scan result proves nothing.
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--key` | Path to a PEM private key (Ed25519, ECDSA or RSA) | - |
+| `--key` | Path to a PEM private key (Ed25519, ECDSA or RSA; regular file, max 1 MiB) | - |
 | `-o, --out` | Write the attestation here instead of `<report>.att.json` | - |
 | `--cluster` | Cluster name the report describes | - |
 | `--policy-version` | Policy release the report was evaluated against | - |
-| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `--max-report-size` | Maximum report size to read, in bytes (regular file) | 104857600 |
 | `-h, --help` | Help for attest | - |
+
+### Input file restrictions
+
+Keys, reports, and attestations must be regular files. Directories, FIFOs (named
+pipes), device nodes, and shell process substitutions such as `<(...)` are
+rejected before the file is opened and again after opening. Keys passed to
+`--key` are limited to **1 MiB** (`1048576` bytes); there is no flag to raise
+this limit.
+
+If a workflow previously passed a key, report, or attestation via a FIFO or
+process substitution, write it to a private temporary regular file first:
+
+```bash
+key_file=$(mktemp)
+trap 'rm -f "$key_file"' EXIT
+chmod 600 "$key_file"
+get-signing-key > "$key_file"
+kubescape attest report.json --key "$key_file"
+```
 
 ### Examples
 
@@ -2179,10 +2334,15 @@ The default attestation path is `<report>.att.json`.
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--key` | Path to a PEM public key or certificate | - |
-| `--attestation` | Path to the attestation | `<report>.att.json` |
-| `--max-report-size` | Maximum report size to read, in bytes | 104857600 |
+| `--key` | Path to a PEM public key or certificate (regular file, max 1 MiB) | - |
+| `--attestation` | Path to the attestation (regular file) | `<report>.att.json` |
+| `--max-report-size` | Maximum report size to read, in bytes (regular file) | 104857600 |
+| `--max-attestation-size` | Maximum attestation size to read, in bytes (regular file) | 16777216 |
 | `-h, --help` | Help for verify | - |
+
+See [Input file restrictions](#input-file-restrictions) under `kubescape attest`
+for the regular-file requirement, the 1 MiB key limit, and how to migrate FIFO
+or process-substitution workflows.
 
 ### Examples
 
@@ -2305,6 +2465,76 @@ used. Use `kubescape list controls-config` to check that the released C-0236
 rule declares the inputs it should read; this confirms the scan's rule inputs
 only when the scan uses that same released policy source (if the scan uses a
 local policy or a pinned release, inspect the policy actually used by the scan).
+
+##### Who controls signature policy?
+
+By default, when a posture scan reads the cluster-scoped `ControlInput` named `default`,
+anyone who can change that object can change the signature settings the
+loaded rule consumes. A writer can change the accepted signers, whether
+verification requires a transparency log entry, and where the scanner
+sends Rekor lookups for signatures without a bundle. Selecting a private
+Rekor endpoint does not by itself establish trust in its log key.
+
+**Cluster-managed policy.** Reserve creation, updates, patches and deletion
+of `controlinputs.kubescape.io` for trusted policy administrators. Review
+automation accounts and broader grants too. For the input lookup alone,
+the scanner needs only this [ClusterRole rule](https://kubernetes.io/docs/reference/access-authn-authz/rbac/).
+
+```yaml
+rules:
+  - apiGroups: ["kubescape.io"]
+    resources: ["controlinputs"]
+    resourceNames: ["default"]
+    verbs: ["get"]
+```
+
+**Independent policy administration.** To keep other inputs cluster-managed,
+set `KUBESCAPE_COSIGN_POLICY_FILE` to an absolute path in the CLI or MCP
+server environment. Mount the file read-only and protect the process
+environment, policy file and rule source from cluster configuration writers.
+For example, to trust one keyless signer and require a transparency log,
+save the following JSON as `/etc/kubescape/signatures.json`.
+
+```json
+{
+  "trustedCosignIdentities": ["^https://issuer[.]example[.]org$ ^release@example[.]org$"],
+  "cosignRequireTransparencyLog": ["true"]
+}
+```
+
+```sh
+export KUBESCAPE_COSIGN_POLICY_FILE=/etc/kubescape/signatures.json
+kubescape list controls-config --format json
+```
+
+Each posture scan and control input listing reads the file after normal
+source selection and fallback, including when using `--controls-config`.
+It replaces all four signature inputs above. Omitted entries are removed,
+so a cluster cannot supply extra signers, select a different Rekor service
+or disable the default transparency requirement. Other inputs are unchanged.
+
+Use only the four keys above and supply at least one public key or identity.
+If present, the log setting must contain one `"true"` or `"false"` string,
+and the Rekor setting must contain one HTTPS URL without user information,
+query or fragment. An unreadable file or invalid configuration stops the
+scan or listing. The verifier still interprets keys and identity expressions
+as described below. Only include public material because listings and the
+results of MCP scans show the configured values.
+
+This setting governs inputs to trusted rules. It does not enable C-0236,
+replace fixed inputs embedded in a policy, or filter outbound connections.
+Unset the variable to restore normal input selection.
+
+**Network access.** Restrict outbound connections where the scanner runs.
+Allow the registries and trust services the deployment requires, including
+the approved private Rekor endpoint if applicable. For in-cluster scanners,
+use an enforced [egress policy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
+or gateway. For scanners outside the cluster, apply restrictions on the
+host or network. Manage these controls independently of cluster writers
+when duties are separated. Restricting network access alone cannot require
+a transparency log entry or limit which signers a rule accepts.
+
+##### Signature policy examples
 
 Key-signed image with no transparency-log entry:
 

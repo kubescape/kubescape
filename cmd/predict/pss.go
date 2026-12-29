@@ -193,6 +193,12 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 		}
 	}
 	flags.workload = strings.TrimSpace(flags.workload)
+	// Only a bare name may match multiple kinds.
+	if kind, name, qualified := strings.Cut(flags.workload, "/"); qualified {
+		if strings.TrimSpace(kind) == "" || strings.TrimSpace(name) == "" || strings.Contains(name, "/") {
+			return fmt.Errorf("invalid --workload %q: expected Kind/Name or a bare name", flags.workload)
+		}
+	}
 	flags.namespace = strings.TrimSpace(flags.namespace)
 
 	if flags.allNamespaces {

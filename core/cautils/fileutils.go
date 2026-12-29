@@ -168,8 +168,10 @@ func LoadResourcesFromHelmChartsInCloneWithSkips(ctx context.Context, basePath, 
 
 // ProtectHelmPathSeparators escapes backslashes in the value portions of Helm key=value expressions
 // (and within brace lists {path1,path2}) that do not precede Helm syntax delimiters
-// (',', '{', '}', '[', ']', '=', '.') so that native Windows path separators (e.g. C:\dir\file.txt)
+// (',', '{', '}', '[', ']', '=') so that native Windows path separators (e.g. C:\dir\file.txt)
 // are preserved across strvals decoding rather than being consumed as escape prefixes.
+// Whether `\.` in a value is an escape depends on the platform. On Windows the backslash is a path
+// separator (..\dir, dir\.hidden) and is preserved; elsewhere `\.` is a Helm escape that decodes to '.'.
 // Backslashes in keys (such as `my\ key` or `my\,key`) are preserved verbatim according to Helm key syntax.
 func ProtectHelmPathSeparators(s string) string {
 	var sb strings.Builder
@@ -232,11 +234,18 @@ func ProtectHelmPathSeparators(s string) string {
 			if i+1 < n {
 				next := runes[i+1]
 				switch next {
-				case ',', '{', '}', '[', ']', '=', '.':
+				case ',', '{', '}', '[', ']', '=':
 					sb.WriteRune(r)
 					sb.WriteRune(next)
 					i++
 					continue
+				case '.':
+					if runtime.GOOS != "windows" {
+						sb.WriteRune(r)
+						sb.WriteRune(next)
+						i++
+						continue
+					}
 				}
 			}
 			sb.WriteString(`\\`)
@@ -1753,6 +1762,12 @@ func (digests ManifestDigests) loadFiles(rootPath string, filePaths []string) (m
 			}
 		}
 
+		if onlySchemaErrors(e) {
+			// Every object of the file was loaded, so it is not a skipped
+			// manifest and its document indices are complete.
+			logger.L().Warning("manifest does not match the Kubernetes schema", helpers.String("path", filePaths[i]), helpers.Error(e))
+			e = nil
+		}
 		if e != nil {
 			errs = append(errs, fmt.Errorf("failed to parse %q: %w", filePaths[i], e))
 			skips = append(skips, SkippedManifest{Path: filePaths[i], Reason: "parse error: " + e.Error()})
@@ -2521,9 +2536,15 @@ func readJsonFile(jsonFile []byte) (workloads []workloadinterface.IMetadata, err
 func convertFastjsonToWorkloads(v *fastjson.Value, workloads *[]workloadinterface.IMetadata) error {
 	switch v.Type() {
 	case fastjson.TypeObject:
-		objects, err := manifestObjectToWorkloads(convertFastjsonToMap(v))
+		obj := convertFastjsonToMap(v)
+		// As in readYamlFile, an invalid manifest is reported but still loaded.
+		var validationErr error
+		if err := validateManifestAgainstScheme(obj); err != nil {
+			validationErr = &manifestSchemaError{err: err}
+		}
+		objects, objectErr := manifestObjectToWorkloads(obj)
 		*workloads = append(*workloads, objects...)
-		return err
+		return errors.Join(objectErr, validationErr)
 	case fastjson.TypeArray:
 		var itemErrs []error
 		for i, val := range v.GetArray() {
@@ -2857,6 +2878,27 @@ func validateManifestAgainstScheme(obj map[string]any) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// manifestSchemaError is what validateManifestAgainstScheme found in a JSON
+// manifest. It leaves nothing out of the scan, unlike a conversion error.
+type manifestSchemaError struct{ err error }
+
+func (e *manifestSchemaError) Error() string { return e.err.Error() }
+func (e *manifestSchemaError) Unwrap() error { return e.err }
+
+// onlySchemaErrors reports whether err holds manifestSchemaErrors and nothing
+// else. errors.As would also accept one joined with a conversion error.
+func onlySchemaErrors(err error) bool {
+	switch e := err.(type) {
+	case *manifestSchemaError:
+		return true
+	case interface{ Unwrap() []error }:
+		return !slices.ContainsFunc(e.Unwrap(), func(err error) bool { return !onlySchemaErrors(err) })
+	case interface{ Unwrap() error }:
+		return onlySchemaErrors(e.Unwrap())
+	}
+	return false
 }
 
 // validateSingleManifest validates one document's own type metadata and

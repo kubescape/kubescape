@@ -62,6 +62,7 @@ import (
 	containerregistryV1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/hashicorp/go-cleanhttp"
 	"github.com/hashicorp/go-getter"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -135,6 +136,10 @@ type RegistryCredentials struct {
 	// FromServiceAccount marks a pull secret that the workload does not name
 	// itself. Such a credential does not replace the ones the user passed.
 	FromServiceAccount bool
+
+	// Fallback marks a login that the kubelet would not use. It is only tried
+	// after every other login, including the keychain, has failed.
+	Fallback bool
 }
 
 func (c RegistryCredentials) hasAuthenticator() bool {
@@ -1509,10 +1514,11 @@ func applyDBFreshness(pb *cautils.ImageScanData, status *vulnerability.ProviderS
 // nil, errored, or also reports Unknown. Callers implementing a severity
 // threshold must treat unknown as exceeding (fail closed): an indeterminate
 // CVE must not silently pass. Negligible is a determinate severity and is
-// never reported as unknown.
+// never reported as unknown. Surrounding whitespace in metadata is trimmed via
+// ParseSeverity to match shared.ValidateSeverity.
 func MatchSeverity(m match.Match, vp vulnerability.Provider) (vulnerability.Severity, bool) {
 	metadata := m.Vulnerability.Metadata
-	if metadata == nil || vulnerability.ParseSeverity(metadata.Severity) == vulnerability.UnknownSeverity {
+	if metadata == nil || ParseSeverity(metadata.Severity) == vulnerability.UnknownSeverity {
 		if vp == nil {
 			return vulnerability.UnknownSeverity, true
 		}
@@ -1526,7 +1532,7 @@ func MatchSeverity(m match.Match, vp vulnerability.Provider) (vulnerability.Seve
 	if metadata == nil {
 		return vulnerability.UnknownSeverity, true
 	}
-	severity := vulnerability.ParseSeverity(metadata.Severity)
+	severity := ParseSeverity(metadata.Severity)
 	return severity, severity == vulnerability.UnknownSeverity
 }
 
@@ -1659,7 +1665,9 @@ func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, 
 }
 
 func buildDBHTTPClientWithPEM(caCertPath string, pemBytes []byte, timeout time.Duration) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// As in Grype, this does not depend on http.DefaultTransport, which a Go
+	// caller can replace with a RoundTripper of another type.
+	transport := cleanhttp.DefaultTransport()
 	if caCertPath != "" {
 		rootCAs := x509.NewCertPool()
 		rootCAs.AppendCertsFromPEM(pemBytes)
@@ -1849,13 +1857,17 @@ func (c *ctxDistributionClient) latestURL() string {
 	return u
 }
 
+func (c *ctxDistributionClient) userAgent() string {
+	return fmt.Sprintf("%s %s", c.cfg.ID.Name, c.cfg.ID.Version)
+}
+
 func (c *ctxDistributionClient) Latest() (*distribution.LatestDocument, error) {
 	req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, c.latestURL(), nil)
 	if err != nil {
 		return nil, err
 	}
 	if c.cfg.ID.Name != "" {
-		req.Header.Set("User-Agent", fmt.Sprintf("%s %s", c.cfg.ID.Name, c.cfg.ID.Version))
+		req.Header.Set("User-Agent", c.userAgent())
 	}
 	resp, err := c.latestClient.Do(req)
 	if err != nil {
@@ -1899,20 +1911,73 @@ func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*dis
 	if latestDoc == nil {
 		return nil, nil
 	}
-	if current == nil || latestDoc.Built.After(current.Built.Time) {
-		archive := latestDoc.Archive
-		return &archive, nil
+	switch latestDoc.Status {
+	case distribution.StatusDeprecated:
+		logger.L().Warning("this version of Kubescape will soon stop receiving vulnerability database updates, please update Kubescape")
+	case distribution.StatusEndOfLife:
+		logger.L().Warning("this version of Kubescape is no longer receiving vulnerability database updates, please update Kubescape")
 	}
-	return nil, nil
+	if !supersedesDB(latestDoc.Description, current) {
+		return nil, nil
+	}
+	archive := latestDoc.Archive
+	return &archive, nil
+}
+
+// supersedesDB reports whether candidate should replace the current database. As
+// in Grype, any candidate is better than no database, and one with another schema
+// model is not an update, because this version can't read it.
+func supersedesDB(candidate v6.Description, current *v6.Description) bool {
+	if current == nil {
+		return true
+	}
+	if !current.SchemaVersion.Valid() || !candidate.SchemaVersion.Valid() {
+		logger.L().Warning("skipping the vulnerability database update: the schema version is missing")
+		return false
+	}
+	if candidate.SchemaVersion.Model != current.SchemaVersion.Model {
+		logger.L().Warning("skipping the vulnerability database update: it has a different schema",
+			helpers.Int("current", current.SchemaVersion.Model), helpers.Int("available", candidate.SchemaVersion.Model))
+		return false
+	}
+	return candidate.Built.After(current.Built.Time)
 }
 
 func (c *ctxDistributionClient) ResolveArchiveURL(archive distribution.Archive) (string, error) {
 	return c.inner.ResolveArchiveURL(archive)
 }
 
+// maxUnpackedDBBytes is Grype's limit for the unpacked database.
+const maxUnpackedDBBytes = 5 * stereoscopeFile.GB
+
+// isArchiveURL reports whether go-getter unpacks the file at archiveURL with one
+// of decompressors. Like go-getter, it looks at the extension only when the
+// archive parameter, which the listing URL can set, does not name a format or
+// turn unpacking off.
+func isArchiveURL(archiveURL string, decompressors map[string]getter.Decompressor) bool {
+	u, err := url.Parse(archiveURL)
+	if err != nil {
+		return false
+	}
+	if format := u.Query().Get("archive"); format != "" {
+		return decompressors[format] != nil
+	}
+	for extension := range decompressors {
+		if strings.HasSuffix(u.Path, "."+extension) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgress *progress.Manual) (string, error) {
 	if downloadProgress != nil {
 		defer downloadProgress.SetCompleted()
+	}
+	decompressors := getter.LimitedDecompressors(0, maxUnpackedDBBytes)
+	// go-getter treats any other file as a page that names the real source.
+	if !isArchiveURL(archiveURL, decompressors) {
+		return "", errors.New("unable to download db: non-archive sources are not supported")
 	}
 	if err := os.MkdirAll(dest, 0o700); err != nil {
 		return "", fmt.Errorf("unable to create db download root dir: %w", err)
@@ -1925,6 +1990,9 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 		Client:      c.dbClient,
 		ReadTimeout: c.cfg.UpdateTimeout,
 	}
+	if c.cfg.ID.Name != "" {
+		httpGetter.Header = http.Header{"User-Agent": []string{c.userAgent()}}
+	}
 	client := &getter.Client{
 		Ctx: c.ctx,
 		Src: archiveURL,
@@ -1934,6 +2002,7 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 			"https": httpGetter,
 			"http":  httpGetter,
 		},
+		Decompressors: decompressors,
 	}
 	if err := client.Get(); err != nil {
 		_ = os.RemoveAll(tempDir)
@@ -1949,7 +2018,27 @@ func NewVulnerabilityDB(distCfg distribution.Config, installCfg installation.Con
 		// Grype reads the custom CA bundle even when it does not update.
 		return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, false)
 	}
+	if distCfg.CACert != "" {
+		// Grype only takes the path of the bundle. It reads it without a limit,
+		// blocks on a FIFO, and can get another file than the one checked here.
+		if usesHTTP(distCfg.LatestURL) {
+			return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, true)
+		}
+		// Grype also takes a listing from a file or a bucket. The bundle is not
+		// used for those, but it still has to be valid.
+		if _, err := readBoundedCACert(distCfg.CACert); err != nil {
+			return nil, nil, fmt.Errorf("unable to create distribution client: unable to configure root CAs for curator: %w", err)
+		}
+		distCfg.CACert = ""
+	}
 	return grype.LoadVulnerabilityDB(distCfg, installCfg, update)
+}
+
+// usesHTTP reports whether the listing at listingURL is fetched over HTTP. A URL
+// that can't be parsed counts as one, so that its error does not show it.
+func usesHTTP(listingURL string) bool {
+	u, err := url.Parse(listingURL)
+	return err != nil || u.Scheme == "http" || u.Scheme == "https"
 }
 
 // NewVulnerabilityDBWithContext loads the Grype vulnerability DB while binding

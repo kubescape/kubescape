@@ -2,6 +2,7 @@ package printer
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -602,6 +603,112 @@ func TestAssistedRemediationPathsWithCurrentValues(t *testing.T) {
 	})
 }
 
+func TestAssistedRemediationPathsWithCurrentValuesRedacts(t *testing.T) {
+	pod := &mockResource{kind: "Pod", name: "app", obj: map[string]any{
+		"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "app"},
+		"spec": map[string]any{"containers": []any{map[string]any{
+			"name": "app", "args": []any{"--password=super-secret-cli-pass"},
+		}}},
+	}}
+	secret := &mockResource{kind: "Secret", name: "db-creds", obj: map[string]any{
+		"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"name": "db-creds"},
+		"data": map[string]any{"password": "test-secret-data-value"},
+	}}
+
+	t.Run("credential in a command-line argument", func(t *testing.T) {
+		ctrl := makeControlWithPaths(nil, []string{"spec.containers[0].args[0]"})
+		got := AssistedRemediationPathsWithCurrentValues(ctrl, pod)
+		require.NotEmpty(t, got)
+		assert.Equal(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, pod, false), got)
+		assert.Equal(t, []string{"spec.containers[0].args[0] (current: --password=" + redactedValue + ")"}, got)
+	})
+
+	t.Run("fix value on a Secret's data", func(t *testing.T) {
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Paths: []armotypes.PosturePaths{
+					{FixPath: armotypes.FixPath{Path: "data.password", Value: "new-plaintext-password"}},
+					{ReviewPath: "data.password"},
+				},
+			}},
+		}
+		got := AssistedRemediationPathsWithCurrentValues(ctrl, secret)
+		require.NotEmpty(t, got)
+		assert.Equal(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, secret, false), got)
+		assert.Contains(t, got, "data.password="+redactedValue)
+		joined := strings.Join(got, "\n")
+		assert.NotContains(t, joined, "new-plaintext-password")
+		assert.NotContains(t, joined, "test-secret-data-value")
+	})
+
+	t.Run("nil control or resource", func(t *testing.T) {
+		ctrl := makeControlWithPaths(nil, []string{"spec.hostPID"})
+		assert.Nil(t, AssistedRemediationPathsWithCurrentValues(nil, pod))
+		assert.NotPanics(t, func() {
+			assert.Equal(t, []string{"spec.hostPID"}, AssistedRemediationPathsWithCurrentValues(ctrl, nil))
+		})
+	})
+
+	t.Run("nil resource hides every fix value", func(t *testing.T) {
+		// Without the resource its kind is unknown, so data.password cannot be
+		// told apart from a Secret's data.
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Paths: []armotypes.PosturePaths{
+					{FixPath: armotypes.FixPath{Path: "data.password", Value: "new-plaintext-password"}},
+					{FixPath: armotypes.FixPath{Path: "spec.hostPID", Value: "false"}},
+					{ReviewPath: "spec.hostNetwork"},
+				},
+			}},
+		}
+		assert.Equal(t, []string{
+			"data.password=" + redactedValue,
+			"spec.hostPID=" + redactedValue,
+			"spec.hostNetwork",
+		}, AssistedRemediationPathsWithCurrentValues(ctrl, nil))
+		assert.Contains(t, AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, nil, true),
+			"data.password=new-plaintext-password", "--show-secrets still shows the value")
+	})
+
+	t.Run("credential in a command-line fix value", func(t *testing.T) {
+		withArgs := &mockResource{kind: "Pod", name: "app", obj: map[string]any{
+			"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "app"},
+			"spec": map[string]any{"containers": []any{map[string]any{
+				"name": "app", "args": []any{"--password", "old-value", "--verbose"},
+			}}},
+		}}
+		fix := func(path, value string) *resourcesresults.ResourceAssociatedControl {
+			return &resourcesresults.ResourceAssociatedControl{
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+					Paths: []armotypes.PosturePaths{{FixPath: armotypes.FixPath{Path: path, Value: value}}},
+				}},
+			}
+		}
+		cases := []struct {
+			name, path, value, want string
+		}{
+			{"flag and value in one element", "spec.containers[0].args[2]", "--password=new-secret-value",
+				"spec.containers[0].args[2]=--password=" + redactedValue},
+			{"value after a bare credential flag", "spec.containers[0].args[1]", "new-secret-value",
+				"spec.containers[0].args[1]=" + redactedValue},
+			{"value appended after the list", "spec.containers[0].args[3]", "--token=new-secret-value",
+				"spec.containers[0].args[3]=--token=" + redactedValue},
+			{"list not in the resource", "spec.initContainers[0].args[0]", "--api-key=new-secret-value",
+				"spec.initContainers[0].args[0]=--api-key=" + redactedValue},
+			{"ordinary argument is kept", "spec.containers[0].args[2]", "--log-level=debug",
+				"spec.containers[0].args[2]=--log-level=debug"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := AssistedRemediationPathsWithCurrentValues(fix(tc.path, tc.value), withArgs)
+				assert.Equal(t, []string{tc.want}, got)
+				shown := AssistedRemediationPathsWithCurrentValuesFiltered(fix(tc.path, tc.value), withArgs, true)
+				assert.Equal(t, []string{tc.path + "=" + tc.value}, shown, "--show-secrets still shows the value")
+			})
+		}
+	})
+}
+
 func TestAssistedRemediationPathsWithCurrentValuesFiltered(t *testing.T) {
 	secretObj := map[string]any{
 		"apiVersion": "v1",
@@ -1011,5 +1118,59 @@ func BenchmarkAssistedRemediationPathsFiltered_NoReviewPaths(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, resource, false)
+	}
+}
+
+func TestRelatedCommandLineFixes(t *testing.T) {
+	const args = "spec.containers[0].args"
+	const command = "spec.containers[0].command"
+	const other = "spec.containers[1].args"
+	pod := &mockResource{kind: "Pod", obj: map[string]any{"spec": map[string]any{"containers": []any{
+		map[string]any{"args": []any{"--verbose", "old"}, "command": []any{"--password", "old"}},
+		map[string]any{"args": []any{"--verbose", "old"}},
+	}}}}
+	fix := func(path, value string) armotypes.PosturePaths {
+		return armotypes.PosturePaths{FixPath: armotypes.FixPath{Path: path, Value: value}}
+	}
+	flag := fix(args+"[0]", "--password")
+	ordinary := fix(args+"[0]", "--format")
+	t.Run("flag and value in one rule", func(t *testing.T) {
+		control := &resourcesresults.ResourceAssociatedControl{ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+			{Paths: []armotypes.PosturePaths{flag, fix(args+"[1]", "synthetic-secret")}},
+		}}
+		got := AssistedRemediationPathsWithCurrentValues(control, pod)
+		t.Logf("rendered fixes: %q", got)
+		assert.Equal(t, []string{args + "[0]=--password", args + "[1]=" + redactedValue}, got)
+	})
+
+	for _, tc := range []struct {
+		name, path string
+		related    []armotypes.PosturePaths
+		hide       bool
+	}{
+		{"new credential flag", args + "[1]", []armotypes.PosturePaths{flag}, true},
+		{"ordinary flag", args + "[1]", []armotypes.PosturePaths{ordinary}, false},
+		{"conflicting proposals", args + "[1]", []armotypes.PosturePaths{flag, ordinary}, true},
+		{"original flag still applies", command + "[1]", []armotypes.PosturePaths{fix(command+"[0]", "--format")}, true},
+		{"different container", other + "[1]", []armotypes.PosturePaths{flag}, false},
+		{"equivalent path", args + "[1]", []armotypes.PosturePaths{fix("spec.containers[0]['args'][0]", "--token")}, true},
+		{"whole list replacement", args + "[1]", []armotypes.PosturePaths{fix(args, `["--token"]`)}, true},
+		{"missing predecessor", args + "[4]", nil, true},
+		{"appended command pair", command + "[3]", []armotypes.PosturePaths{fix(command+"[2]", "--token")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			control := &resourcesresults.ResourceAssociatedControl{ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+				{Paths: []armotypes.PosturePaths{fix(tc.path, "synthetic-value")}},
+				{Paths: tc.related},
+			}}
+			want := "synthetic-value"
+			if tc.hide {
+				want = redactedValue
+			}
+			got := AssistedRemediationPathsWithCurrentValues(control, pod)
+			assert.Equal(t, tc.path+"="+want, got[0])
+			shown := AssistedRemediationPathsWithCurrentValuesFiltered(control, pod, true)
+			assert.Equal(t, tc.path+"=synthetic-value", shown[0])
+		})
 	}
 }

@@ -195,8 +195,8 @@ func stringHashFunc(newHash func() hash.Hash, encode func([]byte) string) functi
 	})
 }
 
-// nonsensitiveFunc returns its argument. In Terraform it declares that a value
-// may be shown.
+// nonsensitiveFunc returns its argument without the mark of a sensitive value.
+// In Terraform it declares that a value may be shown.
 var nonsensitiveFunc = function.New(&function.Spec{
 	Params: []function.Parameter{{
 		Name:             "value",
@@ -204,12 +204,14 @@ var nonsensitiveFunc = function.New(&function.Spec{
 		AllowNull:        true,
 		AllowUnknown:     true,
 		AllowDynamicType: true,
+		AllowMarked:      true,
 	}},
 	Type: func(args []cty.Value) (cty.Type, error) {
 		return args[0].Type(), nil
 	},
 	Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
-		return args[0], nil
+		val, _ := args[0].Unmark()
+		return val, nil
 	},
 })
 
