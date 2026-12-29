@@ -11,6 +11,7 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -327,4 +328,44 @@ func localObject(kind, sourcePath string) map[string]any {
 		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": kind, "sourcePath": sourcePath,
 		"metadata": map[string]any{"name": "reader"},
 	}
+}
+
+func TestTerraformFingerprintOverlappingInputs(t *testing.T) {
+	dir := t.TempDir()
+	app := filepath.Join(dir, "app")
+	require.NoError(t, os.Mkdir(app, 0750))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.tf"), []byte(`module "called" { source = "./app" }`), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(app, "main.tf"), []byte(`
+resource "kubernetes_manifest" "app" {
+ manifest = { apiVersion = "v1", kind = "Pod", metadata = { name = "web" }, spec = { hostNetwork = true } }
+}
+`), 0600))
+	scan := func(inputs ...string) map[string]any {
+		t.Helper()
+		info := &cautils.ScanInfo{InputPatterns: inputs}
+		match := reporthandling.RuleMatchObjects{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}}
+		rule := reporthandling.PolicyRule{Match: []reporthandling.RuleMatchObjects{match}}
+		framework := reporthandling.Framework{Controls: []reporthandling.Control{{Rules: []reporthandling.PolicyRule{rule}}}}
+		session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, info, nil)
+		_, resources, _, _, err := resourcehandler.NewFileResourceHandler().GetResources(context.Background(), session, info)
+		require.NoError(t, err)
+		require.Len(t, resources, 1)
+		session.Report = sarifExceptionSession(t).Report
+		session.AllResources = resources
+		session.ResourcesResult = map[string]resourcesresults.Result{}
+		for id := range resources {
+			control := sarifExceptionControl(failingRule("privileged", "spec.hostNetwork"))
+			session.ResourcesResult[id] = resourcesresults.Result{ResourceID: id, AssociatedControls: []resourcesresults.ResourceAssociatedControl{control}}
+		}
+		raw := renderSARIF(t, NewSARIFPrinter(false), session)
+		requireValidSARIF(t, raw)
+		results := parseSARIFResults(t, raw)
+		require.Len(t, results, 1)
+		fp := results[0].PartialFingerprints
+		require.NotEmpty(t, fp["kubescapeFindingFingerprint"])
+		require.NotEmpty(t, fp["kubescapeFindingFingerprint/v2"])
+		t.Logf("first=%s fingerprints=%v", filepath.Base(inputs[0]), fp)
+		return fp
+	}
+	assert.Equal(t, scan(dir, app), scan(app, dir))
 }
