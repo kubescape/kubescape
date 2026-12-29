@@ -51,6 +51,8 @@ type scanResponse struct {
 	NextOffset           *int                `json:"next_offset,omitempty"`
 	ExpiresAt            *time.Time          `json:"expires_at,omitempty"`
 	PaginationWarning    string              `json:"pagination_warning,omitempty"`
+	// ControlInputs is set for scans of the live cluster only.
+	ControlInputs *usedControlInputs `json:"control_inputs,omitempty"`
 }
 
 // scanRequest carries the parameters shared by every MCP scan entry point.
@@ -131,29 +133,34 @@ func scanControlInputs(ctx context.Context, client *k8sinterface.KubernetesApi) 
 // summarizes the session for scan tools) and runIaCScanControlsReport (which
 // serializes it as a full PostureReport for the remediation tool).
 //
-// The second return value is the non-fatal rule-processing error: rules that
+// The second return value tells which control inputs a scan of the live cluster
+// used. It is nil for a scan of files.
+//
+// The third return value is the non-fatal rule-processing error: rules that
 // failed to evaluate still leave usable partial results, so callers fold it
-// into a "degraded" signal rather than treating it as a failure. The third is a
+// into a "degraded" signal rather than treating it as a failure. The fourth is a
 // genuine failure, where scanData is nil.
-func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequest) (*cautils.OPASessionObj, error, error) {
+func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequest) (*cautils.OPASessionObj, *usedControlInputs, error, error) {
 	logger.L().Ctx(ctx).Info(fmt.Sprintf("Initiating on-demand MCP %s security scan", req.label), helpers.String("namespace", req.namespace))
 
 	rsrcHandler := req.rsrcHandler
 
 	var client *k8sinterface.KubernetesApi
+	var used *usedControlInputs
 	if rsrcHandler == nil {
 		var err error
 		client, err = ksServer.getK8sClient()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
+		used = &usedControlInputs{Source: controlInputsPolicy}
 	}
 
 	scanInfo := buildScanInfo(req)
 
 	policyGetter, err := ksServer.readyPolicyGetter(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	getters := cautils.Getters{
 		PolicyGetter: policyGetter,
@@ -174,7 +181,7 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 		// Matches CLI --exceptions semantics (loads only the given file).
 		fileGetter, err := ksServer.loadExceptionsFile(req.exceptionsPath)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		getters.ExceptionsGetter = fileGetter
 	}
@@ -190,12 +197,14 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 		inputs, err := scanControlInputs(ctx, client)
 		switch {
 		case ctx.Err() != nil:
-			return nil, nil, fmt.Errorf("failed to read the control inputs for the %s scan: %w", req.label, ctx.Err())
+			return nil, nil, nil, fmt.Errorf("failed to read the control inputs for the %s scan: %w", req.label, ctx.Err())
 		case err != nil:
 			logger.L().Ctx(ctx).Warning("failed to read the ControlInput resource, using the control inputs of the policy source", helpers.Error(err))
-			degradations = append(degradations, cautils.PolicyDegradation{Component: "controlInputs", Reason: err.Error()})
+			degradations = append(degradations, cautils.PolicyDegradation{Component: controlInputsComponent, Reason: err.Error()})
+			used.resourceUnreadable(err)
 		case inputs != nil:
 			getters.ControlsInputsGetter = inputs
+			used.Source = controlInputResource
 		}
 	}
 
@@ -206,13 +215,16 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	defer policyHandler.Close()
 	scanData, err := policyHandler.CollectPolicies(scanCtx, req.policyIdentifiers, scanInfo, &getters)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to collect %s policies: %w", req.label, err)
+		return nil, nil, nil, fmt.Errorf("failed to collect %s policies: %w", req.label, err)
+	}
+	if used != nil {
+		used.policiesCollected(scanData.PolicyDegradations)
 	}
 	scanData.PolicyDegradations = append(scanData.PolicyDegradations, degradations...)
 	if req.exceptionsPath != "" && scanData != nil {
 		for _, deg := range scanData.ScanCoverage.PolicyDegradations {
 			if deg.Component == "exceptions" {
-				return nil, nil, fmt.Errorf("failed to load exceptions file %q: %s", req.exceptionsPath, deg.Reason)
+				return nil, nil, nil, fmt.Errorf("failed to load exceptions file %q: %s", req.exceptionsPath, deg.Reason)
 			}
 		}
 	}
@@ -221,7 +233,7 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 		rsrcHandler = resourcehandler.NewK8sResourceHandler(scanCtx, client, nil, nil, "")
 	}
 	if err := resourcehandler.CollectResources(scanCtx, rsrcHandler, scanData, scanInfo); err != nil {
-		return nil, nil, fmt.Errorf("failed to collect %s resources: %w", req.label, err)
+		return nil, nil, nil, fmt.Errorf("failed to collect %s resources: %w", req.label, err)
 	}
 
 	k8sConfig := k8sinterface.GetK8sConfig()
@@ -240,8 +252,11 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 		logger.L().Ctx(ctx).Warning(fmt.Sprintf("failed to fully process %s rules (partial results will be returned)", req.label), helpers.Error(processErr))
 	}
 	opaprocessor.RedactTerraformValues(scanData)
+	if used != nil {
+		used.scanned(scanData)
+	}
 
-	return scanData, processErr, nil
+	return scanData, used, processErr, nil
 }
 
 type staticExceptionsGetter struct {
@@ -276,7 +291,7 @@ func (ksServer *KubescapeMcpserver) loadExceptionsFile(path string) (getter.IExc
 }
 
 func runScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequest) ([]byte, error) {
-	scanData, processErr, err := executeScan(ctx, ksServer, req)
+	scanData, used, processErr, err := executeScan(ctx, ksServer, req)
 	if err != nil {
 		return nil, err
 	}
@@ -324,6 +339,7 @@ func runScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequest)
 		limit = req.limit
 	}
 	response, ordered := buildRankedScanResponse(summary, scanData.ResourcesResult, complianceScore, frameworkName, degraded, notEvaluated, totalControls, limit)
+	response.ControlInputs = used
 	if req.namespaceDefaulted && req.scanObject != nil {
 		response.Warning = "Workload namespace was omitted and defaulted to 'default'. If your workload is in another namespace, specify 'namespace' explicitly or pass '*' to search cluster-wide."
 		response.TargetResource = &TargetResourceInfo{

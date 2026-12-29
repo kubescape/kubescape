@@ -25,7 +25,7 @@ var (
 	pipedInstallRe = regexp.MustCompile(`install\.sh[^|]*\|\s*(sudo\s+)?(/\S*/)?(env\s+)?(ba|da|z|k)?sh\b`)
 	// installCommandRe matches the documented command. Only text of exactly this
 	// form is run, so a document cannot bring other commands into the test.
-	installCommandRe = regexp.MustCompile(`script=\$\(curl -fsSL ` + regexp.QuoteMeta(installScriptURL) + `\)` +
+	installCommandRe = regexp.MustCompile(`script=\$\(curl -fsSL --max-redirs 0 ` + regexp.QuoteMeta(installScriptURL) + `\)` +
 		` && test -n "\$script" && bash -c "\$script"( install\.sh -v (v[0-9.]+|<version>))?( \|\| exit 1)?`)
 	versionArgRe = regexp.MustCompile(`-v \S+`)
 	// hintUnescaper undoes the escapes inside the quoted hint in install.sh.
@@ -147,6 +147,13 @@ func TestDocumentedInstallCommand(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, script)
 	})
+	// Both the redirect body and its destination contain a runnable script.
+	// Neither may run, even if curl is configured to follow redirects.
+	mux.HandleFunc("/redirect", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "/complete")
+		w.WriteHeader(http.StatusFound)
+		fmt.Fprint(w, script)
+	})
 	mux.HandleFunc("/cut", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(len(script)+100))
 		fmt.Fprint(w, script)
@@ -166,6 +173,7 @@ func TestDocumentedInstallCommand(t *testing.T) {
 	}{
 		{"empty response", server.URL + "/empty", false},
 		{"HTTP error", server.URL + "/error", false},
+		{"redirect", server.URL + "/redirect", false},
 		{"cut body", server.URL + "/cut", false},
 		{"no connection", closed.URL, false},
 		{"complete script", server.URL + "/complete", true},

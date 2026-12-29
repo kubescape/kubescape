@@ -477,7 +477,9 @@ func (pp *PrettyPrinter) printGroupedResource(indent string, title string, rsc [
 	resources := []string{}
 	for r := range rsc {
 		relatedObjectsStr := generateRelatedObjectsStr(rsc[r])
-		line := fmt.Sprintf("%s%s - %s %s", indent, rsc[r].resource.GetKind(), rsc[r].resource.GetName(), relatedObjectsStr)
+		// singleLine keeps manifest-controlled text on one line without
+		// trimming printable whitespace, which is part of the name.
+		line := fmt.Sprintf("%s%s - %s %s", indent, rsc[r].resource.GetKind(), singleLine(resourceDisplayName(rsc[r].resource)), relatedObjectsStr)
 		if rsc[r].assistedRemediation != "" {
 			line = strings.TrimRight(line, " ") + " " + rsc[r].assistedRemediation
 		}
@@ -536,7 +538,7 @@ func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
 	fmt.Fprintf(pp.writer, "Scan Coverage Warning\n")
 	fmt.Fprintf(pp.writer, "%s\n", getSeparator("─"))
 
-	fmt.Fprintf(pp.writer, "\nScan coverage score: %d%% (%d/%d controls evaluated)\n", cautils.Float32ToIntFloor(coverage.CoverageScore), coverage.EvaluatedControls, coverage.TotalControls)
+	fmt.Fprintf(pp.writer, "\nScan coverage score: %d%% (%d/%d controls evaluated)\n", coverageScoreToInt(coverage.CoverageScore), coverage.EvaluatedControls, coverage.TotalControls)
 
 	if len(coverage.FailedGVRPulls) > 0 {
 		fmt.Fprintf(pp.writer, "\nThe following resource types could not be collected:\n")

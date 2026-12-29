@@ -770,9 +770,9 @@ func TestReplacementOverwrites_DefaultFieldPath(t *testing.T) {
 	replacements := []interface{}{map[string]interface{}{"targets": []interface{}{
 		map[string]interface{}{"select": map[string]interface{}{"kind": "Deployment"}},
 	}}}
-	assert.True(t, replacementOverwrites(replacements, "Deployment", "my-app", "metadata.name"))
-	assert.True(t, replacementOverwrites(replacements, "Deployment", "my-app", "metadata"))
-	assert.False(t, replacementOverwrites(replacements, "Deployment", "my-app", "metadata.labels.app"))
+	assert.True(t, replacementOverwrites(replacements, &replacementTarget{kind: "Deployment", name: "my-app"}, "metadata.name"))
+	assert.True(t, replacementOverwrites(replacements, &replacementTarget{kind: "Deployment", name: "my-app"}, "metadata"))
+	assert.False(t, replacementOverwrites(replacements, &replacementTarget{kind: "Deployment", name: "my-app"}, "metadata.labels.app"))
 }
 
 func TestPatchTargetsResource_InvalidPatternCounts(t *testing.T) {
