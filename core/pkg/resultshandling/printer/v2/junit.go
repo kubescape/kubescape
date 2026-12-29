@@ -584,7 +584,7 @@ func resourceToString(resource workloadinterface.IMetadata, sourcePath string) s
 	if resource.GetNamespace() != "" {
 		s += fmt.Sprintf("namespace: %s", resource.GetNamespace()) + sep
 	}
-	s += fmt.Sprintf("name: %s", resource.GetName())
+	s += fmt.Sprintf("name: %s", resourceDisplayName(resource))
 	if sourcePath != "" {
 		s += sep + fmt.Sprintf("sourcePath: %s", sourcePath)
 	}

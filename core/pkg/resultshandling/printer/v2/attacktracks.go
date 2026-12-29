@@ -118,7 +118,7 @@ func (prettyPrinter *PrettyPrinter) printAttackTracks(opaSessionObj *cautils.OPA
 		}
 
 		fmt.Fprintf(prettyPrinter.writer, "\n%s\n", getSeparator("^"))
-		fmt.Fprintf(prettyPrinter.writer, "Name: %s\n", sanitizeText(resourceObj.GetName()))
+		fmt.Fprintf(prettyPrinter.writer, "Name: %s\n", sanitizeText(resourceDisplayName(resourceObj)))
 		fmt.Fprintf(prettyPrinter.writer, "Kind: %s\n", sanitizeText(resourceObj.GetKind()))
 		fmt.Fprintf(prettyPrinter.writer, "Namespace: %s\n\n", sanitizeText(resourceObj.GetNamespace()))
 

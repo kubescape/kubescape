@@ -899,6 +899,17 @@ List the security controls with their IDs, names and the frameworks they belong 
 
 List configurable control parameters, their resolved values (from cluster CRDs or policy defaults), descriptions, and the security controls that consume them. Useful for discovering which settings govern a failed control (e.g. `C-0016`) or inspecting active configuration values.
 
+**Live scan trust boundary.** By default, even a read-only MCP server can use signature
+settings supplied by writers of the cluster's `default` `ControlInput`.
+For rules that consume those settings, these writers can select trusted
+signers, change transparency log requirements and direct Rekor lookups.
+Restrict writes to policy administrators and enforce outbound access controls
+where the server runs. To administer signature settings independently, set
+`KUBESCAPE_COSIGN_POLICY_FILE` in the server environment to an absolute path
+to an operator-managed JSON file. This applies to live and local posture
+scans and `list_controls_config`. A missing configured file stops the request.
+See [Who controls signature policy?](cli-reference.md#who-controls-signature-policy).
+
 A source that sets no input at all, for example a `ControlInput` resource with empty `spec.controls`, is listed with the bundled defaults, because a scan that reads this source falls back to them. An input the source sets is listed as it is, also when it is set to an empty list. `set_by_source` tells the two apart: it is `false` for a parameter the source does not set, also when `values` shows a bundled default.
 
 The listing shows the inputs at the time of the call. The source can change, or fail to answer, between a scan and the listing, so the listing is not evidence of what a scan used. The [`control_inputs`](#control-inputs-of-a-scan) field of the scan result is.

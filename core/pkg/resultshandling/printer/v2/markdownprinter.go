@@ -271,7 +271,7 @@ func mdWriteFailedSection(ctx context.Context, w io.Writer, controls []reportsum
 				namespace = mdEscapeCell(ns)
 			}
 			ew.printf("| %s | %s | %s |\n",
-				mdEscapeCell(res.GetName()),
+				mdEscapeCell(resourceDisplayName(res)),
 				mdEscapeCell(res.GetKind()),
 				namespace,
 			)
