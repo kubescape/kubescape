@@ -526,7 +526,7 @@ func TestValidateFleetReportPath_RejectsWindowsShortNameParentAlias(t *testing.T
 		t.Skip("8.3 short paths exist only on Windows")
 	}
 	dir := t.TempDir()
-	out, err := exec.Command("cmd", "/c", `for %I in ("`+dir+`") do @echo %~sI`).Output()
+	out, err := exec.Command("cmd", "/c", `for %I in ("`+dir+`") do @echo %~sI`).Output() //nolint:gosec // G204: test-only; dir is created by t.TempDir(), not external input.
 	if err != nil {
 		t.Skipf("cannot query 8.3 short path: %v", err)
 	}
