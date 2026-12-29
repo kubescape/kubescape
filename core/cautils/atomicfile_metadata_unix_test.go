@@ -48,7 +48,7 @@ func alternateTestGroup(t *testing.T, dir string) int {
 func prepareExistingGroupFile(t *testing.T, dir string, gid int, data []byte) string {
 	t.Helper()
 	path := filepath.Join(dir, "report.json")
-	require.NoError(t, os.WriteFile(path, data, 0o640))
+	require.NoError(t, os.WriteFile(path, data, 0o600))
 	if err := os.Chown(path, -1, gid); err != nil {
 		t.Skipf("cannot change test file group to %d: %v", gid, err)
 	}
