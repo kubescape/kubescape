@@ -93,6 +93,37 @@ func TestCoverageCmd_ArgsAndFlagValidation(t *testing.T) {
 		err := cmd.Execute()
 		require.ErrorContains(t, err, "--output requires a file path")
 	})
+
+	t.Run("rejects empty or whitespace --output", func(t *testing.T) {
+		dir := t.TempDir()
+		whPath := filepath.Join(dir, "wh.yaml")
+		wlPath := filepath.Join(dir, "workloads.yaml")
+		require.NoError(t, os.WriteFile(whPath, []byte(sampleValidatingWebhook), 0o600))
+		require.NoError(t, os.WriteFile(wlPath, []byte(sampleWorkloads), 0o600))
+
+		for _, tc := range []struct {
+			name string
+			flag []string
+		}{
+			{name: "empty --output", flag: []string{"--output", ""}},
+			{name: "empty --output=", flag: []string{"--output="}},
+			{name: "empty -o", flag: []string{"-o", ""}},
+			{name: "spaces only", flag: []string{"--output", "   "}},
+			{name: "tab and newline", flag: []string{"--output", "\t\n"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var out bytes.Buffer
+				cmd := GetWebhookCmd()
+				cmd.SetOut(&out)
+				args := append([]string{"coverage", wlPath, "--webhooks", whPath, "--format", "json"}, tc.flag...)
+				cmd.SetArgs(args)
+
+				err := cmd.Execute()
+				require.EqualError(t, err, "--output requires a file path")
+				assert.Empty(t, out.String())
+			})
+		}
+	})
 }
 
 func TestCoverageCmd_StdinFiltersAndFailOnFlags(t *testing.T) {

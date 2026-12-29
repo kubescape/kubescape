@@ -56,6 +56,9 @@ func (opap *OPAProcessor) dropKindFilterContext() {
 		return
 	}
 
+	// A subject that stays can have a copy of the rules of a role that goes.
+	redactRulesInFindings(opap.OPASessionObj)
+
 	for _, id := range opap.contextOnlyVectors() {
 		opap.KindFilterContext[id] = struct{}{}
 	}

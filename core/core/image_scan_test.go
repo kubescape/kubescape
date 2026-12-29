@@ -24,6 +24,9 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling"
+	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
+	"github.com/kubescape/kubescape/v4/core/pkg/telemetry/telemetrytest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2054,4 +2057,56 @@ func BenchmarkIsOCILayoutTarball_20Layers(b *testing.B) {
 			b.Fatal("expected valid 20-layer OCI tarball")
 		}
 	}
+}
+
+func TestScanImageTelemetryCompleteness(t *testing.T) {
+	setupTelemetry := func(t *testing.T) context.Context {
+		t.Helper()
+		collector, err := telemetrytest.Start()
+		require.NoError(t, err)
+		t.Cleanup(collector.Close)
+		cfg, err := telemetry.ResolveConfig(collector.Endpoint(), "v3.1.0")
+		require.NoError(t, err)
+		shutdown, err := telemetry.Setup(context.Background(), cfg)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = shutdown(context.Background()) })
+		return telemetry.WithScanCompleteness(context.Background())
+	}
+
+	t.Run("missing exceptions file marks scan incomplete", func(t *testing.T) {
+		ctx := setupTelemetry(t)
+		ks := NewKubescape(ctx)
+		_, err := ks.ScanImageContext(ctx, &ksmetav1.ImageScanInfo{
+			Images:     []string{"nginx:latest"},
+			Exceptions: filepath.Join(t.TempDir(), "missing.json"),
+		}, &cautils.ScanInfo{})
+		require.Error(t, err)
+		assert.True(t, telemetry.ScanIncomplete(ctx))
+	})
+
+	t.Run("printer error after complete image jobs does not mark scan incomplete", func(t *testing.T) {
+		ctx := setupTelemetry(t)
+		rh := resultshandling.NewResultsHandler(nil, nil, nil)
+		published, err := publishImageScanResultsWithError(ctx, rh, &cautils.ScanInfo{
+			ScanType: cautils.ScanTypeImage,
+			Format:   "invalid-format",
+			Output:   filepath.Join(t.TempDir(), "out.txt"),
+		}, nil, nil)
+		require.Error(t, err)
+		assert.False(t, published)
+		assert.False(t, telemetry.ScanIncomplete(ctx))
+	})
+
+	t.Run("printer error after partial image failure marks scan incomplete", func(t *testing.T) {
+		ctx := setupTelemetry(t)
+		rh := resultshandling.NewResultsHandler(nil, nil, nil)
+		published, err := publishImageScanResultsWithError(ctx, rh, &cautils.ScanInfo{
+			ScanType: cautils.ScanTypeImage,
+			Format:   "invalid-format",
+			Output:   filepath.Join(t.TempDir(), "out.txt"),
+		}, errors.New("sibling failed"), nil)
+		require.Error(t, err)
+		assert.False(t, published)
+		assert.True(t, telemetry.ScanIncomplete(ctx))
+	})
 }

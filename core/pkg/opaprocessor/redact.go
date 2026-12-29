@@ -2635,10 +2635,81 @@ func RedactTerraformValues(session *cautils.OPASessionObj) {
 	if session == nil || len(session.TerraformSourceLocations) == 0 {
 		return
 	}
+	redactRulesInFindings(session)
 	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
 		redactTerraformResource(res, session.TerraformSourceLocations)
 		return true
 	})
+}
+
+// redactRulesInFindings masks the sensitive values in the rules that findings
+// on aggregated ClusterRoles have copies of. The ClusterRoles that declare the
+// rules must still be in the catalog, with their values.
+func redactRulesInFindings(session *cautils.OPASessionObj) {
+	if session == nil || len(session.TerraformSourceLocations) == 0 {
+		return
+	}
+	collected := sensitiveClusterRoleRules(session)
+	if len(collected) == 0 {
+		return
+	}
+	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+		if res == nil || !objectsenvelopes.IsTypeRegoResponseVector(res.GetObject()) {
+			return true
+		}
+		_ = cautils.ForEachRelatedObject(res.GetObject(), func(_ string, related map[string]any) error {
+			redactCollectedRules(related, collected)
+			return nil
+		})
+		return true
+	})
+}
+
+// sensitiveClusterRoleRules returns the sensitive fields in the rules of the
+// scanned ClusterRoles, by the JSON of the rule. A finding on an aggregated
+// ClusterRole has a copy of the rules it collects, and the source location of
+// that role does not know their fields.
+func sensitiveClusterRoleRules(session *cautils.OPASessionObj) map[string][][]any {
+	collected := map[string][][]any{}
+	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+		if res == nil || rbacKind(res.GetObject()) != "ClusterRole" {
+			return true
+		}
+		rules, _ := res.GetObject()["rules"].([]any)
+		for _, field := range session.TerraformSourceLocations[res.GetID()].SensitiveFields() {
+			if len(field) == 0 || field[0] != "rules" {
+				continue
+			}
+			for i, rule := range rules {
+				if len(field) > 1 && field[1] != i {
+					continue
+				}
+				if key, err := json.Marshal(rule); err == nil {
+					collected[string(key)] = append(collected[string(key)], field[min(2, len(field)):])
+				}
+			}
+		}
+		return true
+	})
+	return collected
+}
+
+// redactCollectedRules masks the rules that an aggregated ClusterRole has from
+// the ones in collected.
+func redactCollectedRules(object map[string]any, collected map[string][][]any) {
+	if rbacKind(object) != "ClusterRole" || object["aggregationRule"] == nil {
+		return
+	}
+	rules, _ := object["rules"].([]any)
+	for i, rule := range rules {
+		key, err := json.Marshal(rule)
+		if err != nil {
+			continue
+		}
+		for _, field := range collected[string(key)] {
+			rules[i] = redactField(rules[i], field, false)
+		}
+	}
 }
 
 func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation) {

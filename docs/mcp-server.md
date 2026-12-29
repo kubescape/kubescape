@@ -246,6 +246,8 @@ Results come in pages and carry `total`, `returned`, `truncated`, and `findings`
 
 Each new analysis recomputes findings from workloads, vulnerability reports, and exposure resources such as Services and NetworkPolicies. Pages do not share a snapshot. Changes between pages can cause a finding to appear twice or be skipped. Identical concurrent requests share one analysis. Because the server matches requests by `offset` as well as the other arguments, even a later page can reuse data read before a change.
 
+The response does not include an inventory version or snapshot identifier. Inventory changes may cause findings to be skipped or repeated even when `total` remains unchanged and no warnings are reported. Clients that require a consistent and complete traversal must establish inventory stability independently of the tool responses. Without such verification, the collected pages should be treated as best-effort results rather than a complete snapshot.
+
 Check warnings on every page for incomplete reads, such as unresolved workloads or missing reports. If reads are incomplete, resolve the failures before retrying. If resources changed or reads were incomplete, wait for the resources to stabilize. At every offset you may request, wait for all matching requests that started before stabilization to finish. Then restart at `offset: 0`. Keep the resources stable and use the same filters throughout.
 
 **Parameters:**
@@ -897,7 +899,20 @@ List the security controls with their IDs, names and the frameworks they belong 
 
 List configurable control parameters, their resolved values (from cluster CRDs or policy defaults), descriptions, and the security controls that consume them. Useful for discovering which settings govern a failed control (e.g. `C-0016`) or inspecting active configuration values.
 
+**Live scan trust boundary.** By default, even a read-only MCP server can use signature
+settings supplied by writers of the cluster's `default` `ControlInput`.
+For rules that consume those settings, these writers can select trusted
+signers, change transparency log requirements and direct Rekor lookups.
+Restrict writes to policy administrators and enforce outbound access controls
+where the server runs. To administer signature settings independently, set
+`KUBESCAPE_COSIGN_POLICY_FILE` in the server environment to an absolute path
+to an operator-managed JSON file. This applies to live and local posture
+scans and `list_controls_config`. A missing configured file stops the request.
+See [Who controls signature policy?](cli-reference.md#who-controls-signature-policy).
+
 A source that sets no input at all, for example a `ControlInput` resource with empty `spec.controls`, is listed with the bundled defaults, because a scan that reads this source falls back to them. An input the source sets is listed as it is, also when it is set to an empty list.
+
+Scans of the live cluster, such as `scan_controls`, use the same source: the `ControlInput` resource named `default` when the cluster has one, otherwise the policy source. Scans of local files, manifests and charts always use the policy source, so the listed values can differ from theirs when the cluster has a `ControlInput` resource. A scan that falls back to the bundled defaults, because its source sets no input at all, reports `degraded: true`. When the resource exists but cannot be read, for example because of missing RBAC permissions, or does not answer in time, this tool returns an error, while a scan uses the policy source and reports `degraded: true`.
 
 **Parameters:**
 | Parameter | Type | Required | Description |

@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/core"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
@@ -17,6 +19,8 @@ import (
 	"github.com/maruel/natural"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
 )
 
 const (
@@ -58,8 +62,55 @@ func (ksServer *KubescapeMcpserver) ListFrameworks(ctx context.Context, search s
 	return json.Marshal(sorted)
 }
 
+// controlInputs serves control inputs that have already been read.
+type controlInputs map[string][]string
+
+func (c controlInputs) GetControlsInputs(context.Context, string) (map[string][]string, error) {
+	return c, nil
+}
+
+// clusterControlInputs reads the control inputs from the ControlInput resource
+// of the cluster. It returns nil when there is no such resource; the inputs
+// then come from the policy source.
+//
+// Listing the inputs and scanning the live cluster both use it, so that they
+// read the same source.
+func clusterControlInputs(ctx context.Context, client *k8sinterface.KubernetesApi) (controlInputs, error) {
+	if client.DynamicClient == nil {
+		return nil, nil
+	}
+	resource, err := getter.NewCRDControlInputsWithClient(client.DynamicClient)
+	if err != nil {
+		return nil, err
+	}
+	inputs, err := resource.GetControlsInputs(ctx, "")
+	// Without the permission, the API server answers "forbidden" even when the
+	// cluster does not have the CRD.
+	if isMissingCRDErr(err) || (apierrors.IsForbidden(err) && !mayHaveControlInputCRD(ctx, client)) {
+		return nil, nil
+	}
+	return inputs, err
+}
+
+// mayHaveControlInputCRD returns false only when the discovery API shows that
+// the cluster does not have the ControlInput CRD.
+func mayHaveControlInputCRD(ctx context.Context, client *k8sinterface.KubernetesApi) bool {
+	if client.DiscoveryClient == nil {
+		return true
+	}
+	served, err := discovery.ToDiscoveryInterfaceWithContext(client.DiscoveryClient).
+		ServerResourcesForGroupVersionWithContext(ctx, "kubescape.io/v1")
+	if err != nil {
+		return !apierrors.IsNotFound(err)
+	}
+	return slices.ContainsFunc(served.APIResources, func(resource k8smetav1.APIResource) bool {
+		return resource.Name == "controlinputs"
+	})
+}
+
 // ListControlsConfig lists configurable control parameters, their resolved
-// values, descriptions, and the security controls that consume them.
+// values, descriptions, and the security controls that consume them. The values
+// come from the source that scans of the live cluster use.
 // A source that sets no input at all is listed with the bundled defaults,
 // because a scan that reads this source falls back to them.
 // Optional controlID filters to entries affecting a specific control;
@@ -71,18 +122,10 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 	}
 
 	var values map[string][]string
-	if dynClient, err := ksServer.getDynamicClient(); err == nil {
-		crdInputs, err := getter.NewCRDControlInputsWithClient(dynClient)
+	if client, err := ksServer.getDynamicK8sClient(); err == nil {
+		values, err = clusterControlInputs(ctx, client)
 		if err != nil {
 			return nil, err
-		}
-		crdValues, err := crdInputs.GetControlsInputs(ctx, "")
-		if err != nil {
-			if !isMissingCRDErr(err) {
-				return nil, err
-			}
-		} else {
-			values = crdValues
 		}
 	}
 	if values == nil {
@@ -103,6 +146,11 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 			return nil, fmt.Errorf("failed to load bundled default control inputs: %w", err)
 		}
 		values = defaults
+	}
+
+	values, err = getter.ApplyCosignPolicy(values)
+	if err != nil {
+		return nil, err
 	}
 
 	frameworks, err := pg.GetFrameworks()

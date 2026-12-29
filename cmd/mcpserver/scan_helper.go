@@ -114,6 +114,18 @@ func runControlScan(ctx context.Context, ksServer *KubescapeMcpserver, namespace
 	return runScan(ctx, ksServer, req)
 }
 
+// controlInputsTimeout limits how long a scan waits for the ControlInput
+// resource. It is not part of the scan's own timeout, so a slow answer leaves
+// the scan its full time.
+var controlInputsTimeout = 5 * time.Second
+
+// scanControlInputs is clusterControlInputs with that limit.
+func scanControlInputs(ctx context.Context, client *k8sinterface.KubernetesApi) (controlInputs, error) {
+	ctx, cancel := context.WithTimeout(ctx, controlInputsTimeout)
+	defer cancel()
+	return clusterControlInputs(ctx, client)
+}
+
 // executeScan runs the collect-policies → collect-resources → OPA pipeline and
 // returns the raw session object. It is the shared core of runScan (which
 // summarizes the session for scan tools) and runIaCScanControlsReport (which
@@ -170,6 +182,23 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 		getters = *req.customGetters
 	}
 
+	// As in the CLI, only a scan of the live cluster reads the ControlInput
+	// resource. A resource that cannot be read does not stop the scan, but the
+	// scan then reports itself as degraded.
+	var degradations []cautils.PolicyDegradation
+	if client != nil && req.customGetters == nil {
+		inputs, err := scanControlInputs(ctx, client)
+		switch {
+		case ctx.Err() != nil:
+			return nil, nil, fmt.Errorf("failed to read the control inputs for the %s scan: %w", req.label, ctx.Err())
+		case err != nil:
+			logger.L().Ctx(ctx).Warning("failed to read the ControlInput resource, using the control inputs of the policy source", helpers.Error(err))
+			degradations = append(degradations, cautils.PolicyDegradation{Component: "controlInputs", Reason: err.Error()})
+		case inputs != nil:
+			getters.ControlsInputsGetter = inputs
+		}
+	}
+
 	scanCtx, cancel := context.WithTimeout(ctx, scanInfo.ScanTimeout)
 	defer cancel()
 
@@ -179,6 +208,7 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to collect %s policies: %w", req.label, err)
 	}
+	scanData.PolicyDegradations = append(scanData.PolicyDegradations, degradations...)
 	if req.exceptionsPath != "" && scanData != nil {
 		for _, deg := range scanData.ScanCoverage.PolicyDegradations {
 			if deg.Component == "exceptions" {
