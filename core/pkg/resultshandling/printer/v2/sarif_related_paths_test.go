@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/stretchr/testify/assert"
@@ -264,5 +266,110 @@ spec:
 			assert.Equal(t, tt.wantPrimary, primary)
 			assert.Equal(t, tt.wantRelated, related)
 		})
+	}
+}
+
+// originTwoPrivilegedManifest is the file a Kustomize- or Helm-rendered
+// Deployment comes from, with a privileged init container and container.
+const originTwoPrivilegedManifest = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      initContainers:
+      - name: init
+        image: busybox
+        securityContext:
+          privileged: true
+      containers:
+      - name: app
+        image: nginx:1.19
+        securityContext:
+          privileged: true
+`
+
+// A Kustomize- or Helm-rendered resource has no document index, so its paths
+// are resolved in the file it came from, as its primary location is, and only
+// for fields that come straight from that file.
+func TestResolveRelatedLocationsOfARenderedResource(t *testing.T) {
+	const (
+		appPrivileged     = "spec.template.spec.containers[0].securityContext.privileged"
+		initPrivileged    = "spec.template.spec.initContainers[0].securityContext.privileged"
+		sidecarPrivileged = "spec.template.spec.containers[1].securityContext.privileged"
+	)
+	sidecar := map[string]any{"name": "sidecar", "image": "busybox", "securityContext": map[string]any{"privileged": true}}
+	tests := []struct {
+		name        string
+		render      func(map[string]any)
+		paths       []armotypes.PosturePaths
+		wantPrimary int
+		wantRelated map[string]locationresolver.Location
+	}{
+		{
+			name:        "second delete path",
+			paths:       deletePathEntries(appPrivileged, initPrivileged),
+			wantPrimary: 18,
+			wantRelated: map[string]locationresolver.Location{initPrivileged: {Line: 13, Column: 23}},
+		},
+		{
+			name:        "second delete path, other order",
+			paths:       deletePathEntries(initPrivileged, appPrivileged),
+			wantPrimary: 13,
+			wantRelated: map[string]locationresolver.Location{appPrivileged: {Line: 18, Column: 23}},
+		},
+		{
+			name:        "review path",
+			paths:       []armotypes.PosturePaths{{DeletePath: appPrivileged}, {ReviewPath: initPrivileged}},
+			wantPrimary: 18,
+			wantRelated: map[string]locationresolver.Location{initPrivileged: {Line: 13, Column: 23}},
+		},
+		{
+			// The file has no such container, so its line would be another's.
+			name: "container the overlay added",
+			render: func(rendered map[string]any) {
+				spec := rendered["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+				spec["containers"] = append(spec["containers"].([]any), sidecar)
+			},
+			paths:       deletePathEntries(appPrivileged, sidecarPrivileged),
+			wantPrimary: 18,
+			wantRelated: nil,
+		},
+		{
+			// The overlay changed the value, so the line in the file holds another one.
+			name: "field the overlay changed",
+			render: func(rendered map[string]any) {
+				spec := rendered["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+				init := spec["initContainers"].([]any)[0].(map[string]any)
+				init["securityContext"] = map[string]any{"privileged": "overridden"}
+			},
+			paths:       deletePathEntries(appPrivileged, initPrivileged),
+			wantPrimary: 18,
+			wantRelated: nil,
+		},
+	}
+	for _, fileType := range []string{reporthandling.SourceTypeKustomizeDirectory, reporthandling.SourceTypeHelmChart} {
+		for _, tt := range tests {
+			t.Run(fileType+"/"+tt.name, func(t *testing.T) {
+				rendered := renderedFrom(t, originTwoPrivilegedManifest)
+				if tt.render != nil {
+					tt.render(rendered)
+				}
+				session, resolver, resourceID := originLocationSession(t, fileType, originTwoPrivilegedManifest, rendered)
+				control := &resourcesresults.ResourceAssociatedControl{
+					ControlID: "C-0057",
+					ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+						Name:   "rule",
+						Status: apis.StatusFailed,
+						Paths:  tt.paths,
+					}},
+				}
+				primary := resolveFixLocation(session, resolver, control, resourceID)
+				assert.Equal(t, tt.wantPrimary, primary.Line)
+				assert.Equal(t, tt.wantRelated, resolveRelatedLocations(session, resolver, control, resourceID, primary))
+			})
+		}
 	}
 }

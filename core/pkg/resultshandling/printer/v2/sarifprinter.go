@@ -526,24 +526,30 @@ func intPointerValue(value *int) int {
 // resolves every path independently so each field that actually caused the failure can get its own
 // location instead of all sharing the fix location. Every ReviewPath is kept. A DeletePath or
 // FixPath is kept only when it resolves somewhere other than primary: the result's own location
-// already points there, so a related location would only repeat it. A path that doesn't resolve
-// (unknown docIndex, or ResolveLocation finding nothing) is omitted rather than defaulted to line
-// 1 - a relatedLocation with a fabricated line number would be worse than no relatedLocation at all.
+// already points there, so a related location would only repeat it. A Kustomize- or Helm-rendered
+// resource has no docIndex, so its paths are resolved in the file it came from, as the primary
+// location is, and only for fields that come straight from that file. A path that doesn't resolve
+// is omitted rather than defaulted to line 1 - a relatedLocation with a fabricated line number
+// would be worse than no relatedLocation at all.
 func resolveRelatedLocations(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string, primary locationresolver.Location) map[string]locationresolver.Location {
 	if opaSessionObj == nil {
 		return nil
 	}
-	tf, terraform := opaSessionObj.TerraformSourceLocations[resourceID]
-	var docIndex int
-	if !terraform {
-		if locationResolver == nil {
-			return nil
+	var locate func(path string) (locationresolver.Location, bool)
+	if tf, ok := opaSessionObj.TerraformSourceLocations[resourceID]; ok {
+		locate = func(path string) (locationresolver.Location, bool) {
+			field, ok := tf.Field(path)
+			return locationresolver.Location{Line: field.Line, Column: field.Column}, ok
 		}
-		var ok bool
-		docIndex, ok = getDocIndex(opaSessionObj, resourceID)
-		if !ok {
-			return nil
+	} else if locationResolver == nil {
+		return nil
+	} else if docIndex, ok := getDocIndex(opaSessionObj, resourceID); ok {
+		locate = func(path string) (locationresolver.Location, bool) {
+			location, err := locationResolver.ResolveLocation(path, docIndex)
+			return location, err == nil && location.Line > 0
 		}
+	} else if locate = originFileLocator(opaSessionObj, locationResolver, resourceID); locate == nil {
+		return nil
 	}
 
 	var locations map[string]locationresolver.Location
@@ -559,21 +565,8 @@ func resolveRelatedLocations(opaSessionObj *cautils.OPASessionObj, locationResol
 				if _, seen := locations[path]; seen {
 					continue
 				}
-				var location locationresolver.Location
-				if terraform {
-					field, ok := tf.Field(path)
-					if !ok {
-						continue
-					}
-					location = locationresolver.Location{Line: field.Line, Column: field.Column}
-				} else {
-					var err error
-					location, err = locationResolver.ResolveLocation(path, docIndex)
-					if err != nil || location.Line == 0 {
-						continue
-					}
-				}
-				if path != p.ReviewPath && location == primary {
+				location, ok := locate(path)
+				if !ok || path != p.ReviewPath && location == primary {
 					continue
 				}
 				if locations == nil {
