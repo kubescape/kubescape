@@ -300,6 +300,14 @@ func redactWordAt(word string, depth int) string {
 // redactURLPasswords masks URL passwords before any shell splitting, since a
 // password may contain ;, & or | that would otherwise break the URL apart.
 func redactURLPasswords(s string) string {
+	return redactURLPasswordsMode(s, false, 0)
+}
+
+func redactURLPasswordsRaw(s string) string {
+	return redactURLPasswordsMode(s, true, 0)
+}
+
+func redactURLPasswordsMode(s string, raw bool, depth int) string {
 	if !strings.Contains(s, "://") {
 		return s
 	}
@@ -315,10 +323,9 @@ func redactURLPasswords(s string) string {
 	// are preserved.
 	var b strings.Builder
 	i := 0
-	lower := strings.ToLower(s)
 	schemeRe := regexp.MustCompile(`(?i)https?://`)
 	for {
-		loc := schemeRe.FindStringIndex(lower[i:])
+		loc := schemeRe.FindStringIndex(s[i:])
 		if loc == nil {
 			b.WriteString(s[i:])
 			break
@@ -343,6 +350,14 @@ func redactURLPasswords(s string) string {
 			if k >= 0 {
 				endIdx = startIdx + k
 			}
+		} else if raw {
+			for k := startIdx; k < len(s); k++ {
+				c := s[k]
+				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' {
+					endIdx = k
+					break
+				}
+			}
 		} else {
 			for k := startIdx; k < len(s); k++ {
 				c := s[k]
@@ -357,14 +372,14 @@ func redactURLPasswords(s string) string {
 			}
 		}
 		url := s[startIdx:endIdx]
-		b.WriteString(maskURLQuery(url))
+		b.WriteString(maskURLQueryMode(url, raw, depth))
 		i = endIdx
 	}
 	s = b.String()
 	return s
 }
 
-func maskURLQuery(rawURL string) string {
+func maskURLQueryMode(rawURL string, raw bool, depth int) string {
 	fragStart := len(rawURL)
 	if i := strings.Index(rawURL, "#"); i >= 0 {
 		fragStart = i
@@ -390,7 +405,10 @@ func maskURLQuery(rawURL string) string {
 			decoded = d
 		}
 		if !isSecretName(decoded) {
-			return sub[1] + name + "=" + redactURLPasswords(sub[3])
+			if depth+1 > maxRedactionDepth {
+				return sub[1] + name + "=" + redactedValue
+			}
+			return sub[1] + name + "=" + redactURLPasswordsMode(sub[3], raw, depth+1)
 		}
 		if sub[1] == "" {
 			return name + "=" + redactedValue
@@ -2711,7 +2729,7 @@ func redactAnnotations(workload workloadinterface.IWorkload) {
 			if v, ok := value.(string); ok && !isBool(v) && isSecretName(name) {
 				annotations[key] = redactedValue
 			} else if ok {
-				annotations[key] = redactURLPasswords(v)
+				annotations[key] = redactURLPasswordsRaw(v)
 			}
 		}
 	}
@@ -2812,7 +2830,7 @@ func redactVolumes(workload workloadinterface.IWorkload) {
 		volume, _ := v.(map[string]any)
 		if gitRepo, ok := volume["gitRepo"].(map[string]any); ok {
 			if repository, ok := gitRepo["repository"].(string); ok {
-				gitRepo["repository"] = redactURLPasswords(repository)
+				gitRepo["repository"] = redactURLPasswordsRaw(repository)
 			}
 		}
 		if flexVolume, ok := volume["flexVolume"].(map[string]any); ok {
