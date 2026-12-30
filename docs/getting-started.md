@@ -532,7 +532,9 @@ values — each is listed with its reason. See the
 
 > **Warning**  
 > When fixing manifest files, the fix command modifies them in-place. Always
-> review changes or use `--dry-run` first. Fixing a cluster scan never writes to
+> review changes or use `--dry-run` first. This includes
+> [fields that are removed](cli-reference.md#removing-fields), such as
+> `hostNetwork`. Fixing a cluster scan never writes to
 > your files or your cluster — it only prints the manifests.
 
 ## Image Patching

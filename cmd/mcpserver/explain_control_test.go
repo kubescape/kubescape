@@ -1280,6 +1280,7 @@ func TestExplainControl_DeleteAndReviewPathsIncluded(t *testing.T) {
 	require.NotNil(t, resp.FailingResources)
 	require.Len(t, *resp.FailingResources, 1)
 	assert.Equal(t, []string{"spec.containers[0].env", "spec.hostNetwork"}, (*resp.FailingResources)[0].FailedPaths)
+	assert.False(t, resp.AutoFixAvailable, "fix removes fields from manifest files only")
 }
 
 func TestExplainControl_ExceptionAware(t *testing.T) {

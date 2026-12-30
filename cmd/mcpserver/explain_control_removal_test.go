@@ -1,0 +1,50 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/opa-utils/reporthandling"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestExplainControl_AutoFixAvailableForARemovableField(t *testing.T) {
+	ks := newExplainTestServer(t)
+	for path, want := range map[string]bool{
+		"spec.template.spec.hostNetwork": true,
+		"spec.template.spec.volumes[0]":  false,
+	} {
+		t.Run(path, func(t *testing.T) {
+			dir := t.TempDir()
+			res := remediationClusterResource("Deployment", "nginx", "default")
+			res.GetObject()["sourcePath"] = "deploy.yaml:0"
+			res.IMetadata = nil
+			res.ResourceID = res.GetID()
+			res.Source = &reporthandling.Source{FileType: reporthandling.SourceTypeYaml, Path: dir, RelativePath: "deploy.yaml"}
+			ctrl := remediationFailedControl("C-0041", "HostNetwork access", resourcesresults.ResourceAssociatedRule{
+				Name: "host-network-access", Status: apis.StatusFailed, Paths: []armotypes.PosturePaths{{DeletePath: path}},
+			})
+			report := remediationClusterReport([]resourcesresults.Result{remediationClusterResult(res, ctrl)}, res)
+			report.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Directory
+			report.Metadata.ContextMetadata.ClusterContextMetadata = nil
+			report.Metadata.ContextMetadata.DirectoryContextMetadata = &reporthandlingv2.DirectoryContextMetadata{BasePath: dir}
+
+			callRes, err := ks.CallTool(context.Background(), "explain_control", map[string]any{
+				"control_id":  "C-0041",
+				"report_path": writeRemediationReport(t, dir, report, nil),
+			})
+			require.NoError(t, err)
+			require.False(t, callRes.IsError, toolResultText(t, callRes))
+
+			var resp explainControlResponse
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, callRes)), &resp))
+			assert.Equal(t, want, resp.AutoFixAvailable)
+		})
+	}
+}

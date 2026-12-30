@@ -1073,6 +1073,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 	h.unfixedControls = h.unfixedControls[:0]
 	h.fixedControlsCount = 0
 	h.fixedControls = h.fixedControls[:0]
+	removalManifests := make(map[string]*removalManifest)
 
 	// The profile was loaded, or refused with an error, when the handler was
 	// built (see loadContainerProfile). Profile drift fixes are derived from
@@ -1164,6 +1165,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 			ac    *resourcesresults.ResourceAssociatedControl
 		}
 		var tentativeUnfixed []pendingUnfixed
+		var selected []*resourcesresults.ResourceAssociatedControl
 
 		for i := range result.AssociatedControls {
 			ac := &result.AssociatedControls[i]
@@ -1171,6 +1173,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 				continue
 			}
 
+			selected = append(selected, ac)
 			added, skipped := rfi.addYamlExpressionsFromResourceAssociatedControl(src.documentIndex, h.failingRules(ac), h.fixInfo.SkipUserValues)
 
 			rfi.failedControls = append(rfi.failedControls, UnfixedControl{
@@ -1279,6 +1282,10 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 		planned := dropWeakerPodSecurityLevels(resourceObj.GetKind(), slices.Collect(maps.Values(rfi.YamlExpressions)))
 		maps.DeleteFunc(rfi.YamlExpressions, func(_ string, fp armotypes.FixPath) bool { return !slices.Contains(planned, fp) })
 
+		// Last, so that a field another fix writes, such as privileged = false,
+		// is not removed as well.
+		removals := h.planRemovals(ctx, &rfi, resourceID, selected, removalManifests)
+
 		// Reconcile tentative-unfixed entries against the final set of planned
 		// YamlExpressions for this resource: a control's failed paths may be
 		// covered by another control's FixPath (e.g. C-0016's
@@ -1293,6 +1300,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 				continue
 			}
 			entry := pu.entry
+			entry.Reason = removals[pu.ac].reason(entry.Reason)
 			if !strings.HasPrefix(entry.Reason, partialReasonPrefix) && controlIsPartlyCoveredByPlannedPaths(h.failingRules(pu.ac), plannedPaths) {
 				entry.Reason = partlyCoveredReason(entry.Reason)
 			}
@@ -1838,9 +1846,9 @@ func formatExpectedChangesWithBuilder(resourcesToFix []ResourceFixInfo, chalk *g
 			chalk.BrightWhite(resKind))
 		sb.WriteString(chalk.Bold("Changes:") + "\n")
 
-		paths := make([]armotypes.FixPath, 0, len(resourceFixInfo.YamlExpressions))
-		for _, fixPath := range resourceFixInfo.YamlExpressions {
-			paths = append(paths, fixPath)
+		paths := make([]plannedFix, 0, len(resourceFixInfo.YamlExpressions))
+		for expression, fixPath := range resourceFixInfo.YamlExpressions {
+			paths = append(paths, plannedFix{Path: fixPath.Path, Value: fixPath.Value, Remove: isRemoval(expression)})
 		}
 		sort.Slice(paths, func(i, j int) bool {
 			return paths[i].Path < paths[j].Path
@@ -1848,9 +1856,13 @@ func formatExpectedChangesWithBuilder(resourcesToFix []ResourceFixInfo, chalk *g
 
 		i := 1
 		for _, fixPath := range paths {
-			fmt.Fprintf(&sb, "\t%d) %s = %s\n", i,
-				chalk.BrightYellow(fixPath.Path),
-				chalk.BrightGreen(fixPath.Value))
+			if fixPath.Remove {
+				fmt.Fprintf(&sb, "\t%d) remove %s\n", i, chalk.BrightYellow(fixPath.Path))
+			} else {
+				fmt.Fprintf(&sb, "\t%d) %s = %s\n", i,
+					chalk.BrightYellow(fixPath.Path),
+					chalk.BrightGreen(fixPath.Value))
+			}
 			i++
 		}
 		sb.WriteString("\n------\n")
@@ -2382,6 +2394,8 @@ func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []Re
 type plannedFix struct {
 	Path  string
 	Value string
+	// Remove marks an edit that removes the field at Path and writes nothing.
+	Remove bool
 }
 
 // plannedPathsFromExpressions returns every non-empty (Path, Value) pair
@@ -2403,11 +2417,11 @@ func plannedPathsFromExpressions(exprs map[string]armotypes.FixPath) []plannedFi
 		return nil
 	}
 	out := make([]plannedFix, 0, len(exprs))
-	for _, fp := range exprs {
+	for expr, fp := range exprs {
 		if fp.Path == "" {
 			continue
 		}
-		out = append(out, plannedFix{Path: fp.Path, Value: fp.Value})
+		out = append(out, plannedFix{Path: fp.Path, Value: fp.Value, Remove: isRemoval(expr)})
 	}
 	return out
 }
@@ -2681,7 +2695,7 @@ func controlIsCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedContr
 			ruleHasLocation = true
 			covered := false
 			for _, planned := range plannedPaths {
-				if plannedFixCoversPath(planned, loc, raw) {
+				if plannedFixCoversPath(planned, p, loc, raw) {
 					covered = true
 					break
 				}
@@ -2713,7 +2727,7 @@ func controlIsPartlyCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociate
 				continue
 			}
 			for _, planned := range plannedPaths {
-				if plannedFixCoversPath(planned, loc, raw) {
+				if plannedFixCoversPath(planned, p, loc, raw) {
 					return true
 				}
 			}
@@ -2726,8 +2740,13 @@ func controlIsPartlyCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociate
 // location loc (raw is the same entry before its "=<expected>" suffix was
 // stripped): the edit is at loc or above it, and an edit at loc itself writes
 // the value the failed check expected, when it recorded one. Same field with a
-// different value is overlap, not proof that the check would now pass.
-func plannedFixCoversPath(planned plannedFix, loc, raw string) bool {
+// different value is overlap, not proof that the check would now pass. A removal
+// only satisfies a check that asked for the field to be deleted: one that wants
+// a value there, or a review of it, would not pass without the field.
+func plannedFixCoversPath(planned plannedFix, entry armotypes.PosturePaths, loc, raw string) bool {
+	if planned.Remove {
+		return entry.DeletePath == planned.Path
+	}
 	if !yamlPathCovers(planned.Path, loc) {
 		return false
 	}
@@ -2749,7 +2768,7 @@ func plannedFixWritesFailedPath(planned plannedFix, ac *resourcesresults.Resourc
 		}
 		for _, p := range rule.Paths {
 			loc, raw := actionableLocation(p)
-			if loc != "" && planned.Path == loc && plannedFixCoversPath(planned, loc, raw) {
+			if loc != "" && planned.Path == loc && plannedFixCoversPath(planned, p, loc, raw) {
 				return true
 			}
 		}
@@ -2806,7 +2825,7 @@ func fileFixExpressions(fixes []ResourceFixInfo) []string {
 	for i := range fixes {
 		expressions = append(expressions, sortedYamlExpressions(&fixes[i])...)
 	}
-	return expressions
+	return orderExpressions(expressions)
 }
 
 func reduceYamlExpressions(resource *ResourceFixInfo) string {
@@ -2819,7 +2838,7 @@ func sortedYamlExpressions(resource *ResourceFixInfo) []string {
 		expressions = append(expressions, expr)
 	}
 	sort.Strings(expressions)
-	return expressions
+	return orderExpressions(expressions)
 }
 
 // safeFixPath matches the subset of yq's expression grammar that a fix path is
