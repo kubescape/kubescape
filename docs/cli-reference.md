@@ -42,6 +42,10 @@ from both `deploy/pods.tf` and `deploy/web/main.tf`. An uncalled module in
 `deploy/other/` is left out. Scanning the directory `deploy/` instead discovers
 Terraform modules recursively, including `other/`.
 
+The `.tofu` files of OpenTofu are read like `.tf` files. When a directory has both
+`main.tf` and `main.tofu`, only `main.tofu` is scanned, since OpenTofu ignores
+`main.tf` then. The scan log has a warning for each `.tf` file left out this way.
+
 When comparing scans, keep the same target and check the source of each
 reported resource (`resources[].source.relativePath` in JSON v2) and any
 skipped modules. Switching from a directory to a file can remove a workload
