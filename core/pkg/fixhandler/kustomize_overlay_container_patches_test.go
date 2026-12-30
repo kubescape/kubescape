@@ -797,3 +797,68 @@ func TestLoadReplacements_UnreadableFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, replacements)
 }
+
+func TestApplyKustomizeOverlay_LaterRemoval(t *testing.T) {
+	const contextPath = "/spec/template/spec/containers/0/securityContext"
+	const fixPath = "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem"
+	for _, tc := range []struct {
+		name, patch         string
+		file, other, refuse bool
+	}{
+		{name: "parent", patch: "- op: remove\n  path: " + contextPath, refuse: true},
+		{name: "move parent", patch: "- op: move\n  from: " + contextPath + "\n  path: /spec/template/spec/containers/0/previous", refuse: true},
+		{name: "exact field in file", patch: "- op: remove\n  path: " + contextPath + "/readOnlyRootFilesystem", file: true, refuse: true},
+		{name: "other target", patch: "- op: remove\n  path: " + contextPath, other: true},
+		{name: "unrelated sibling", patch: "- op: remove\n  path: " + contextPath + "/runAsUser"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := `patchesJson6902:
+- target:
+    group: apps
+    version: v1
+    kind: Deployment
+    name: my-app
+`
+			if tc.other {
+				fields = strings.Replace(fields, "name: my-app", "name: my-app-other", 1)
+			}
+			files := map[string]string{}
+			if tc.file {
+				fields += "  path: later.yaml\n"
+				files["later.yaml"] = tc.patch
+			} else {
+				fields += "  patch: |-\n    " + strings.ReplaceAll(tc.patch, "\n", "\n    ") + "\n"
+			}
+			root, dir := writeOverlay(t, fields, files)
+			// The base patch supplies the field before the overlay removes it.
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "kustomization.yaml"), []byte(`resources: [deployment.yaml]
+patches:
+- target: {kind: Deployment, name: my-app}
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/securityContext/readOnlyRootFilesystem
+      value: false
+`), 0600))
+			apply := func() (int, []error) {
+				count, errs := fixOverlayPathFrom(t, root, dir, "base/deployment.yaml", fixPath)
+				app := overlayContainersByName(t, renderOverlay(t, dir))["app"]
+				ctx, _ := app["securityContext"].(map[string]interface{})
+				t.Logf("applied=%d errors=%d rendered readOnlyRootFilesystem=%v", count, len(errs), ctx["readOnlyRootFilesystem"])
+				if tc.refuse {
+					require.Zero(t, count)
+				} else {
+					require.Equal(t, true, ctx["readOnlyRootFilesystem"])
+				}
+				return count, errs
+			}
+			if tc.refuse {
+				requireRefused(t, dir, apply)
+				require.NoDirExists(t, filepath.Join(dir, "patches"))
+				return
+			}
+			count, errs := apply()
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+		})
+	}
+}

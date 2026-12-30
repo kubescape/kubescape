@@ -516,6 +516,14 @@ func jsonPatchCanRename(entry map[string]interface{}, kind, name, overlayDir str
 	return (!ok || patchTargetsResource(target, kind, "")) && jsonPatchCanSet(entry, "/metadata/name", name, overlayDir, sourceRoot)
 }
 
+func overlayPatchData(entry map[string]interface{}, overlayDir string, root *os.Root) ([]byte, error) {
+	if inline, _ := entry["patch"].(string); inline != "" {
+		return []byte(inline), nil
+	}
+	path, _ := entry["path"].(string)
+	return readOverlayFile(path, overlayDir, root)
+}
+
 // jsonPatchCanSet reports whether a patch entry is a JSON 6902 patch that can
 // have set the field at pointer to value, or to a part of it, because Kustomize
 // may add a prefix and a suffix later. Kustomize applies such a change without
@@ -525,23 +533,14 @@ func jsonPatchCanSet(entry map[string]interface{}, pointer, value, overlayDir st
 	if entry == nil {
 		return false
 	}
-	content, _ := entry["patch"].(string)
-	if content == "" {
-		patchPath, _ := entry["path"].(string)
-		data, err := readOverlayFile(patchPath, overlayDir, sourceRoot)
-		if err != nil {
-			return true
-		}
-		content = string(data)
+	data, err := overlayPatchData(entry, overlayDir, sourceRoot)
+	if err != nil {
+		return true
 	}
-	var ops []struct {
-		Op    string      `yaml:"op"`
-		Path  string      `yaml:"path"`
-		Value interface{} `yaml:"value"`
-	}
-	if err := yaml.Unmarshal([]byte(content), &ops); err != nil {
+	var ops []kustomizePatchOp
+	if err := yaml.Unmarshal(data, &ops); err != nil {
 		var strategicMerge map[string]interface{}
-		return yaml.Unmarshal([]byte(content), &strategicMerge) != nil
+		return yaml.Unmarshal(data, &strategicMerge) != nil
 	}
 	for _, op := range ops {
 		switch {
@@ -652,6 +651,57 @@ func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp arm
 	return fp, nil
 }
 
+// patchesJson6902 runs after the generated patch. Check the requested paths,
+// not just the emitted operations, which may add an entire missing parent.
+func checkLaterRemovals(meta kustomizationMeta, target kustomizeTarget, fixes []armotypes.FixPath, overlayDir string, root *os.Root) error {
+	for _, raw := range meta.PatchesJson6902 {
+		entry, _ := raw.(map[string]interface{})
+		selector, _ := entry["target"].(map[string]interface{})
+		// The target is already resolved at the patches stage, so match
+		// the whole name, without guessing at prefixes or suffixes.
+		matches := func(key, value string) bool {
+			pattern, _ := selector[key].(string)
+			return pattern == "" || selectorPatternMatches("^(?:"+pattern+")$", value)
+		}
+		if !matches("kind", target.Kind) || !matches("name", target.Name) ||
+			!matches("group", target.Group) || !matches("version", target.Version) ||
+			(target.Namespace != "" && !matches("namespace", target.Namespace)) {
+			continue
+		}
+		data, err := overlayPatchData(entry, overlayDir, root)
+		if err != nil {
+			return fmt.Errorf("cannot inspect later JSON patch: %w", err)
+		}
+		var ops []kustomizePatchOp
+		if err := yaml.Unmarshal(data, &ops); err != nil {
+			return fmt.Errorf("cannot parse later JSON patch: %w", err)
+		}
+		for _, op := range ops {
+			removed := op.Path
+			switch op.Op {
+			case "move":
+				if op.From == op.Path {
+					continue
+				}
+				removed = op.From
+			case "remove":
+			default:
+				continue
+			}
+			for _, fix := range fixes {
+				pointer, err := fixPathToJSONPointer(fix.Path)
+				if err != nil {
+					return err
+				}
+				if pointer == removed || strings.HasPrefix(pointer, removed+"/") {
+					return fmt.Errorf("unsupported: cannot fix %s in %s/%s: patchesJson6902 removes %s after the remediation", fix.Path, target.Kind, target.Name, removed)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // buildOverlayPatchForResource compiles all FixPaths for a resource into RFC 6902 patch operations.
 func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]kustomizePatchOp, error) {
 	if fix.Resource == nil {
@@ -691,7 +741,8 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 	// The patch is registered under the identity the resource has when patches
 	// run, which differs from the rendered one if the overlay renames it.
 	selfPatchName := overlayPatchFileName(fix.Resource)
-	if target, err := resolveTargetIdentity(overlayDir, meta, fix, sourceRoot); err == nil {
+	target, targetErr := resolveTargetIdentity(overlayDir, meta, fix, sourceRoot)
+	if targetErr == nil {
 		selfPatchName = overlayPatchFileName(fix.Resource, target)
 	}
 
@@ -732,6 +783,12 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 			return nil, err
 		}
 		concreteFixPaths = append(concreteFixPaths, remapped)
+	}
+
+	if targetErr == nil {
+		if err := checkLaterRemovals(meta, target, concreteFixPaths, overlayDir, sourceRoot); err != nil {
+			return nil, err
+		}
 	}
 
 	// Sort concreteFixPaths so indexed additions (e.g. args[0], args[1]) are resolved in order
