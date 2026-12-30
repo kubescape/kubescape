@@ -5,6 +5,7 @@ package prioritize
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -120,4 +121,60 @@ func TestOutputReplacementPreservesExistingGroup(t *testing.T) {
 	report, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Contains(t, string(report), "RANK")
+}
+
+func TestReadOnlyOutputReportIsRefusedWithoutChangingIt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file write permissions")
+	}
+	dir := t.TempDir()
+	probe := filepath.Join(dir, ".probe")
+	require.NoError(t, os.WriteFile(probe, []byte("probe"), 0o400))
+	if f, err := os.OpenFile(probe, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("file write permissions are not enforced for this user")
+	}
+
+	for _, tc := range []struct {
+		name string
+		link bool
+	}{
+		{name: "regular report"},
+		{name: "symlinked report", link: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := filepath.Join(dir, "report-"+strings.ReplaceAll(tc.name, " ", "-")+".json")
+			require.NoError(t, os.WriteFile(target, []byte("previous report"), 0o600))
+			require.NoError(t, os.Chmod(target, 0o400))
+			t.Cleanup(func() { _ = os.Chmod(target, 0o600) })
+
+			path := target
+			if tc.link {
+				path = filepath.Join(dir, "link-"+strings.ReplaceAll(tc.name, " ", "-")+".json")
+				if err := os.Symlink(filepath.Base(target), path); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+
+			_, _, _, err := runCommand(t, sampleAnswer, nil, "-o", path)
+			require.ErrorIs(t, err, os.ErrPermission)
+
+			report, readErr := os.ReadFile(target)
+			require.NoError(t, readErr)
+			require.Equal(t, "previous report", string(report))
+			info, statErr := os.Lstat(target)
+			require.NoError(t, statErr)
+			require.Equal(t, os.FileMode(0o400), info.Mode().Perm())
+			if tc.link {
+				linkInfo, linkErr := os.Lstat(path)
+				require.NoError(t, linkErr)
+				require.NotZero(t, linkInfo.Mode()&os.ModeSymlink, "the output symlink must remain in place")
+			}
+			entries, readErr := os.ReadDir(dir)
+			require.NoError(t, readErr)
+			for _, entry := range entries {
+				require.NotContains(t, entry.Name(), ".kubescape-output-")
+			}
+		})
+	}
 }

@@ -258,6 +258,7 @@ func (o *AnchoredOutput) readExistingAccessMetadata(lstatInfo fs.FileInfo) (*exi
 		atomicWriteBeforeMetadataOpenHook()
 	}
 	f, openErr := openAnchoredReadOnlyNonBlock(o.root, o.baseName)
+	readable := openErr == nil
 	if openErr != nil && errors.Is(openErr, os.ErrPermission) {
 		f, openErr = openAnchoredWriteOnlyNonBlock(o.root, o.baseName)
 	}
@@ -277,6 +278,18 @@ func (o *AnchoredOutput) readExistingAccessMetadata(lstatInfo fs.FileInfo) (*exi
 	}
 	if !openedInfo.Mode().IsRegular() {
 		return nil, nil, 0, false, fmt.Errorf("refusing to inspect non-regular destination %q", o.rawPath)
+	}
+	if readable {
+		// Replacing a regular file used to require write permission on it.
+		// Check that permission without truncating the file so an atomic
+		// rename cannot bypass a read-only destination.
+		writeFile, writeErr := openAnchoredWriteOnlyNonBlock(o.root, o.baseName)
+		if writeErr != nil {
+			return nil, nil, 0, false, fmt.Errorf("inspect access metadata for %q: %w", o.rawPath, writeErr)
+		}
+		if closeErr := writeFile.Close(); closeErr != nil {
+			return nil, nil, 0, false, fmt.Errorf("inspect access metadata for %q: %w", o.rawPath, closeErr)
+		}
 	}
 	if !os.SameFile(lstatInfo, openedInfo) {
 		if latest, lerr := o.root.Lstat(o.baseName); lerr == nil && !latest.Mode().IsRegular() {

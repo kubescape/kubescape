@@ -164,3 +164,32 @@ func TestWriteFileAtomically_OwnershipFailureLeavesDestinationIntactOnUnix(t *te
 	assert.Equal(t, original, got)
 	assert.Empty(t, atomicTempFiles(t, path))
 }
+
+func TestWriteFileAtomically_ReadOnlyDestinationIsRefusedOnUnix(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file write permissions")
+	}
+	dir := t.TempDir()
+	probe := filepath.Join(dir, ".probe")
+	require.NoError(t, os.WriteFile(probe, []byte("probe"), 0o400))
+	if f, err := os.OpenFile(probe, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("file write permissions are not enforced for this user")
+	}
+
+	path := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(path, []byte("previous report"), 0o600))
+	require.NoError(t, os.Chmod(path, 0o400))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+	err := WriteFileAtomically(path, []byte("new report"), 0o600)
+	require.ErrorIs(t, err, os.ErrPermission)
+
+	got, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Equal(t, "previous report", string(got))
+	info, statErr := os.Stat(path)
+	require.NoError(t, statErr)
+	assert.Equal(t, os.FileMode(0o400), info.Mode().Perm())
+	assert.Empty(t, atomicTempFiles(t, path))
+}

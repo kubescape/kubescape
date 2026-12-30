@@ -201,12 +201,12 @@ func TestDirectorySymlinkOutputIsRefused(t *testing.T) {
 	require.NotZero(t, info.Mode()&os.ModeSymlink, "the directory symlink must remain unchanged")
 }
 
-func TestOutputSymlinkIsReplacedWithoutWritingTarget(t *testing.T) {
+func TestOutputSymlinkUpdatesItsTargetAndKeepsTheLink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target.txt")
-	require.NoError(t, os.WriteFile(target, []byte("keep"), 0o600))
+	require.NoError(t, os.WriteFile(target, []byte("previous report"), 0o600))
 	link := filepath.Join(dir, "report.json")
-	if err := os.Symlink(target, link); err != nil {
+	if err := os.Symlink("target.txt", link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
@@ -217,14 +217,72 @@ func TestOutputSymlinkIsReplacedWithoutWritingTarget(t *testing.T) {
 
 	targetBytes, err := os.ReadFile(target)
 	require.NoError(t, err)
-	require.Equal(t, "keep", string(targetBytes), "output must not follow a symlink into its target")
+	require.Equal(t, want, string(targetBytes), "the symlink target must receive the report")
 
 	info, err := os.Lstat(link)
 	require.NoError(t, err)
-	require.Zero(t, info.Mode()&os.ModeSymlink, "the output symlink itself must be replaced")
-	report, err := os.ReadFile(link)
+	require.NotZero(t, info.Mode()&os.ModeSymlink, "the output symlink must remain in place")
+}
+
+func TestOutputSymlinkInSubdirectoryUpdatesRelativeTarget(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "reports")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	target := filepath.Join(dir, "target.json")
+	require.NoError(t, os.WriteFile(target, []byte("previous report"), 0o600))
+	link := filepath.Join(sub, "report.json")
+	if err := os.Symlink(filepath.Join("..", "target.json"), link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	want, _, _, err := runCommand(t, sampleAnswer, nil, "--format", "json")
 	require.NoError(t, err)
-	require.Equal(t, want, string(report))
+	_, _, _, err = runCommand(t, sampleAnswer, nil, "--format", "json", "-o", link)
+	require.NoError(t, err)
+
+	targetBytes, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, want, string(targetBytes))
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	require.NotZero(t, info.Mode()&os.ModeSymlink, "the output symlink must remain in place")
+}
+
+func TestDanglingOutputSymlinkCreatesItsTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.json")
+	link := filepath.Join(dir, "report.json")
+	if err := os.Symlink("target.json", link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	want, _, _, err := runCommand(t, sampleAnswer, nil, "--format", "json")
+	require.NoError(t, err)
+	_, _, _, err = runCommand(t, sampleAnswer, nil, "--format", "json", "-o", link)
+	require.NoError(t, err)
+
+	targetBytes, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, want, string(targetBytes), "a dangling symlink must create its target")
+	info, err := os.Lstat(link)
+	require.NoError(t, err)
+	require.NotZero(t, info.Mode()&os.ModeSymlink, "the output symlink must remain in place")
+}
+
+func TestOutputSymlinkLoopIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first.json")
+	second := filepath.Join(dir, "second.json")
+	if err := os.Symlink("second.json", first); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	require.NoError(t, os.Symlink("first.json", second))
+
+	_, _, _, err := runCommand(t, sampleAnswer, nil, "-o", first)
+	require.ErrorIs(t, err, syscall.ELOOP)
+	info, statErr := os.Lstat(first)
+	require.NoError(t, statErr)
+	require.NotZero(t, info.Mode()&os.ModeSymlink)
 }
 
 func TestUnsupportedFormatIsRefused(t *testing.T) {
