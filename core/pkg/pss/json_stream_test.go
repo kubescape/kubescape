@@ -499,20 +499,24 @@ func TestJSONStream_CommentBetweenRecordsFailsConsistently(t *testing.T) {
 	third := jsonRecord(t, streamPod("third", true))
 
 	invalid := []struct {
-		name string
-		data string
+		name       string
+		data       string
+		wantRecord string
 	}{
 		{
-			name: "zero_records_before_comment",
-			data: "# header comment\n" + first + "\n" + second + "\n",
+			name:       "zero_records_before_comment",
+			data:       "# header comment\n" + first + "\n" + second + "\n",
+			wantRecord: "document 0 record 1",
 		},
 		{
-			name: "one_record_before_comment",
-			data: first + "\n# second and third pods below\n" + second + "\n" + third + "\n",
+			name:       "one_record_before_comment",
+			data:       first + "\n# second and third pods below\n" + second + "\n" + third + "\n",
+			wantRecord: "document 0 record 1",
 		},
 		{
-			name: "two_records_before_comment",
-			data: first + "\n" + second + "\n# third pod below\n" + third + "\n",
+			name:       "two_records_before_comment",
+			data:       first + "\n" + second + "\n# third pod below\n" + third + "\n",
+			wantRecord: "document 0 record 2",
 		},
 	}
 
@@ -524,7 +528,7 @@ func TestJSONStream_CommentBetweenRecordsFailsConsistently(t *testing.T) {
 			require.Error(t, err, "comment in JSON stream must not silently drop trailing records")
 			require.Nil(t, items)
 			require.Contains(t, err.Error(), path)
-			require.Contains(t, err.Error(), "document 0 record")
+			require.Contains(t, err.Error(), tc.wantRecord)
 		})
 	}
 
@@ -535,5 +539,36 @@ func TestJSONStream_CommentBetweenRecordsFailsConsistently(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, items, 1)
 		require.Equal(t, "first", items[0].GetName())
+	})
+
+	t.Run("single_json_object_with_escapes_and_trailing_comment", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			val  string
+			want string
+		}{
+			{name: "escaped_slash", val: `"a\/b"`, want: "a/b"},
+			{name: "surrogate_pair", val: `"\ud83d\ude00"`, want: "😀"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"escaped","annotations":{"k":` + tc.val + `}},"spec":{"containers":[{"name":"app","image":"nginx"}]}}` + "\n# trailing comment\n"
+				path := filepath.Join(t.TempDir(), tc.name+".yaml")
+				require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
+				items, err := ParseLocalWorkloads([]string{path})
+				require.NoError(t, err)
+				require.Len(t, items, 1)
+				require.Equal(t, tc.want, items[0].GetAnnotations()["k"])
+			})
+		}
+	})
+
+	t.Run("yaml_flow_mapping_with_unquoted_keys_remains_valid", func(t *testing.T) {
+		raw := "{apiVersion: v1, kind: Pod, metadata: {name: flow}, spec: {containers: [{name: app, image: nginx}]}}\n# trailing comment\n"
+		path := filepath.Join(t.TempDir(), "flow.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
+		items, err := ParseLocalWorkloads([]string{path})
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		require.Equal(t, "flow", items[0].GetName())
 	})
 }

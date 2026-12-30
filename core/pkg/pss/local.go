@@ -601,33 +601,93 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 				results = append(results, LocalWorkload{Unstructured: u, Source: src})
 			}
 		}
-		if !isJSONStream(doc) {
-			if err := validateSingleYAMLDocument(doc); err != nil {
-				return nil, fmt.Errorf("decoding document %d record %d in %s: %w", docIndex, recordCount, source, err)
+		if err := validateDocumentTail(doc, recordCount); err != nil {
+			errRecord, wrapped := err.(*documentRecordError)
+			if wrapped {
+				return nil, fmt.Errorf("decoding document %d record %d in %s: %w", docIndex, errRecord.record, source, errRecord.err)
 			}
+			return nil, fmt.Errorf("decoding document %d record %d in %s: %w", docIndex, recordCount, source, err)
 		}
 		docIndex++
 	}
 	return results, nil
 }
 
-// isJSONStream reports whether doc consists solely of zero or more JSON values
-// separated by JSON whitespace (no YAML syntax or '#' comments).
-func isJSONStream(doc []byte) bool {
-	dec := json.NewDecoder(bytes.NewReader(doc))
-	for {
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err == io.EOF {
-			return true
-		} else if err != nil {
-			return false
-		}
-	}
+type documentRecordError struct {
+	record int
+	err    error
 }
 
-// validateSingleYAMLDocument ensures a non-JSON-stream segment contains at most
-// one YAML document. k8syaml.NewYAMLOrJSONDecoder falls back to YAML after 0 or
-// 1 JSON records on a '#' comment and silently drops any trailing root values.
+func (e *documentRecordError) Error() string { return e.err.Error() }
+func (e *documentRecordError) Unwrap() error { return e.err }
+
+// skipYAMLBlanksAndComments skips leading whitespace and '#' comment lines.
+func skipYAMLBlanksAndComments(data []byte) []byte {
+	for len(data) > 0 {
+		trimmed := bytes.TrimLeft(data, " \t\r\n")
+		if len(trimmed) == 0 || trimmed[0] != '#' {
+			return trimmed
+		}
+		if nl := bytes.IndexByte(trimmed, '\n'); nl >= 0 {
+			data = trimmed[nl+1:]
+			continue
+		}
+		return nil
+	}
+	return nil
+}
+
+// validateDocumentTail guards against k8syaml.NewYAMLOrJSONDecoder switching
+// from JSON stream mode to YAML after 0 or 1 JSON records when it hits a '#'
+// comment and silently dropping subsequent root values. Pure JSON streams and
+// single JSON objects (even with valid JSON escapes such as "\/" or surrogate
+// pairs) followed only by whitespace/comments are accepted without passing JSON
+// syntax through yaml.v3.
+func validateDocumentTail(doc []byte, fallbackRecord int) error {
+	leading := skipYAMLBlanksAndComments(doc)
+	if len(leading) == 0 {
+		return nil
+	}
+	hasLeadingComment := len(bytes.TrimLeft(doc, " \t\r\n")) != len(leading)
+	if leading[0] == '{' || leading[0] == '[' {
+		dec := json.NewDecoder(bytes.NewReader(leading))
+		for rec := 0; ; rec++ {
+			var raw json.RawMessage
+			err := dec.Decode(&raw)
+			if err == io.EOF {
+				if hasLeadingComment && rec > 1 {
+					return &documentRecordError{
+						record: 1,
+						err:    fmt.Errorf("multiple JSON records after leading comment without '---' separator"),
+					}
+				}
+				return nil
+			}
+			if err != nil {
+				if rec == 0 {
+					// Not a JSON value (for example a YAML flow mapping with
+					// unquoted keys); fall back to single-document YAML check.
+					break
+				}
+				// If a single JSON value was followed only by whitespace and
+				// '#' comments, keep the document valid (preserving JSON
+				// escapes like "\/" and surrogate pairs that yaml.v3 rejects).
+				rem := leading[dec.InputOffset():]
+				if rec == 1 && len(skipYAMLBlanksAndComments(rem)) == 0 {
+					return nil
+				}
+				return &documentRecordError{record: rec, err: err}
+			}
+		}
+	}
+	if err := validateSingleYAMLDocument(doc); err != nil {
+		return &documentRecordError{record: fallbackRecord, err: err}
+	}
+	return nil
+}
+
+// validateSingleYAMLDocument ensures a non-JSON segment contains at most one
+// YAML document.
 func validateSingleYAMLDocument(doc []byte) error {
 	dec := yaml.NewDecoder(bytes.NewReader(doc))
 	var first yaml.Node
