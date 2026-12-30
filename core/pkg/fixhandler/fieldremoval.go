@@ -311,9 +311,9 @@ func sameValue(scanned, current any) bool {
 		// The scan reads YAML 1.1 booleans, and the editor keeps them as text.
 		if text, ok := current.(string); ok {
 			switch strings.ToLower(text) {
-			case "yes", "on":
+			case "y", "yes", "on":
 				return on
-			case "no", "off":
+			case "n", "no", "off":
 				return !on
 			}
 		}

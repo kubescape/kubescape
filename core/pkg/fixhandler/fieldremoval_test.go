@@ -387,6 +387,7 @@ func TestSameField(t *testing.T) {
 	}{
 		"number from JSON":      {map[string]any{"ports": []any{map[string]any{"hostPort": 8080.0}}}, "ports: [{hostPort: 8080}]", "ports[0].hostPort", true},
 		"YAML 1.1 yes":          {map[string]any{"hostPID": true}, "hostPID: yes", "hostPID", true},
+		"YAML 1.1 y":            {map[string]any{"hostPID": true}, "hostPID: y", "hostPID", true},
 		"YAML 1.1 no":           {map[string]any{"hostPID": true}, "hostPID: no", "hostPID", false},
 		"turned off":            {map[string]any{"hostPID": true}, "hostPID: false", "hostPID", false},
 		"containers of a name":  {decode("c: [{name: a, image: x, p: true}, {name: a, image: y, p: true}]"), "c: [{name: a, image: y, p: true}, {name: a, image: x, p: true}]", "c[0].p", false},
