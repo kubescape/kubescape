@@ -199,6 +199,7 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 				}
 				continue
 			}
+			doc.object = obj
 			if objectsenvelopes.NewObject(obj) != nil {
 				doc.identity = manifestIdentityOf(obj)
 				workloads = append(workloads, doc)

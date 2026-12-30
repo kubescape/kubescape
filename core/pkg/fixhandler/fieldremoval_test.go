@@ -247,6 +247,160 @@ func TestRemoval_ManifestChangedSinceTheScan(t *testing.T) {
 	}
 }
 
+// twoContainers has the same settings in both containers, so nothing but the
+// name of a container says which one a finding is about.
+func twoContainers(first, second string) string {
+	container := func(name string) string {
+		return `        - name: ` + name + `
+          image: ` + name + `:1
+          ports:
+            - containerPort: 80
+              hostPort: 8080
+            - containerPort: 53
+              hostPort: 8080
+              protocol: UDP
+          securityContext:
+            privileged: true
+            capabilities:
+              add: [SYS_ADMIN]
+`
+	}
+	return `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+` + container(first) + container(second)
+}
+
+var perContainerPaths = map[string]string{
+	"capability": template + "containers[0].securityContext.capabilities.add[0]",
+	"hostPort":   template + "containers[0].ports[0].hostPort",
+	"privileged": template + "containers[0].securityContext.privileged",
+}
+
+func TestRemoval_ContainersReorderedSinceTheScan(t *testing.T) {
+	for name, path := range perContainerPaths {
+		t.Run(name, func(t *testing.T) {
+			h, file := scannedManifest(t, "deploy.yaml", twoContainers("a", "b"), failedControl("C-DELETE", "delete", deleteRule(path)))
+			reordered := twoContainers("b", "a")
+			require.NoError(t, os.WriteFile(file, []byte(reordered), 0o600))
+
+			assert.Equal(t, reordered, fixManifest(t, h, file), "container b was not reported")
+			assert.Zero(t, h.FixedControlsCount())
+			require.Len(t, h.UnfixedControls(), 1)
+			assert.Equal(t, "skipped: "+errFieldChanged.Error(), h.UnfixedControls()[0].Reason)
+		})
+	}
+}
+
+func TestRemoval_PortsReorderedSinceTheScan(t *testing.T) {
+	manifest := twoContainers("a", "b")
+	h, file := scannedManifest(t, "deploy.yaml", manifest, failedControl("C-0044", "Container hostPort", deleteRule(perContainerPaths["hostPort"])))
+	reordered := strings.NewReplacer("containerPort: 80\n", "containerPort: 53\n", "containerPort: 53\n", "containerPort: 80\n").Replace(manifest)
+	require.NoError(t, os.WriteFile(file, []byte(reordered), 0o600))
+
+	assert.Equal(t, reordered, fixManifest(t, h, file))
+	assert.Zero(t, h.FixedControlsCount())
+}
+
+// The name identifies a container, so other changes to it don't matter.
+func TestRemoval_ContainerEditedSinceTheScan(t *testing.T) {
+	for name, path := range perContainerPaths {
+		t.Run(name, func(t *testing.T) {
+			h, file := scannedManifest(t, "deploy.yaml", twoContainers("a", "b"), failedControl("C-DELETE", "delete", deleteRule(path)))
+			edited := strings.Replace(twoContainers("a", "b"), "image: a:1", "image: a:2", 1)
+			require.NoError(t, os.WriteFile(file, []byte(edited), 0o600))
+
+			assert.NotEqual(t, edited, fixManifest(t, h, file))
+			assert.Equal(t, 1, h.FixedControlsCount())
+		})
+	}
+}
+
+// The manifest can also change after the fixes were planned, for example while
+// the command waits for a confirmation.
+func TestRemoval_ManifestChangedSincePlanning(t *testing.T) {
+	for name, source := range map[string]struct {
+		file   string
+		encode func(string) string
+	}{
+		"YAML": {"deploy.yaml", func(s string) string { return s }},
+		"JSON": {"deploy.json", func(s string) string { return manifestAsJSON(t, s) }},
+		// The YAML editor cannot read this escape, so the file is re-encoded.
+		"re-encoded JSON": {"deploy.json", func(s string) string {
+			return strings.Replace(manifestAsJSON(t, s), "apps/v1", `apps\/v1`, 1)
+		}},
+	} {
+		planned := source.encode(twoContainers("a", "b"))
+		for change, changed := range map[string]string{
+			"reordered":  source.encode(twoContainers("b", "a")),
+			"capability": source.encode(strings.Replace(twoContainers("a", "b"), "SYS_ADMIN", "CHOWN", 1)),
+		} {
+			t.Run(name+"/"+change, func(t *testing.T) {
+				h, file := scannedManifest(t, source.file, planned, failedControl("C-0046", "Insecure capabilities", deleteRule(perContainerPaths["capability"])))
+				fixes := h.PrepareResourcesToFix(context.Background())
+				require.Len(t, fixes, 1)
+				require.NoError(t, os.WriteFile(file, []byte(changed), 0o600))
+
+				_, _, err := ApplyFixesInPlace(context.Background(), file, changed, fixes)
+				if name == "re-encoded JSON" {
+					require.Error(t, err, "it does not read such a file")
+				} else {
+					require.ErrorIs(t, err, errFieldChanged)
+				}
+				_, errs := h.ApplyChanges(context.Background(), fixes)
+				require.Len(t, errs, 1)
+				require.ErrorIs(t, errs[0], errFieldChanged)
+				content, err := os.ReadFile(file)
+				require.NoError(t, err)
+				assert.Equal(t, changed, string(content))
+			})
+		}
+	}
+}
+
+func manifestAsJSON(t *testing.T, manifest string) string {
+	t.Helper()
+	var object map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(manifest), &object))
+	data, err := json.MarshalIndent(object, "", "  ")
+	require.NoError(t, err)
+	return string(data)
+}
+
+func TestSameField(t *testing.T) {
+	decode := func(manifest string) any {
+		var value any
+		require.NoError(t, yaml.Unmarshal([]byte(manifest), &value))
+		return value
+	}
+	for name, test := range map[string]struct {
+		scanned any
+		current string
+		path    string
+		want    bool
+	}{
+		"number from JSON":      {map[string]any{"ports": []any{map[string]any{"hostPort": 8080.0}}}, "ports: [{hostPort: 8080}]", "ports[0].hostPort", true},
+		"YAML 1.1 yes":          {map[string]any{"hostPID": true}, "hostPID: yes", "hostPID", true},
+		"YAML 1.1 no":           {map[string]any{"hostPID": true}, "hostPID: no", "hostPID", false},
+		"turned off":            {map[string]any{"hostPID": true}, "hostPID: false", "hostPID", false},
+		"containers of a name":  {decode("c: [{name: a, image: x, p: true}, {name: a, image: y, p: true}]"), "c: [{name: a, image: y, p: true}, {name: a, image: x, p: true}]", "c[0].p", false},
+		"nameless container":    {decode("c: [{image: x, p: true}]"), "c: [{image: y, p: true}]", "c[0].p", false},
+		"another type of field": {decode("c: [{name: a, p: true}]"), "c: {name: a, p: true}", "c[0].p", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path, err := parseYAMLPath(test.path)
+			require.NoError(t, err)
+			assert.Equal(t, test.want, sameField(test.scanned, decode(test.current), path))
+		})
+	}
+}
+
 // A field that cannot be edited costs the file only that fix.
 func TestRemoval_FieldBehindAnAnchor(t *testing.T) {
 	manifest := `apiVersion: apps/v1

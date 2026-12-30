@@ -162,8 +162,7 @@ func (h *FixHandler) tryRemoval(ctx context.Context, rfi *ResourceFixInfo, path,
 	if err != nil {
 		return err
 	}
-	scanned, found := valueAtPath(rfi.Resource.GetObject(), parts)
-	if !found {
+	if _, found := valueAtPath(rfi.Resource.GetObject(), parts); !found {
 		return errFieldNotScanned
 	}
 	manifest, read := manifests[rfi.FilePath]
@@ -178,16 +177,8 @@ func (h *FixHandler) tryRemoval(ctx context.Context, rfi *ResourceFixInfo, path,
 	if err != nil {
 		return err
 	}
-	value, found := valueAtPath(document, parts)
-	if !found {
+	if !sameField(rfi.Resource.GetObject(), document, parts) {
 		return errFieldChanged
-	}
-	// An index names whatever is there now. Compare the value for the fields
-	// where that decides what is lost.
-	if strings.HasSuffix(path, "]") || strings.HasSuffix(path, ".hostPort") {
-		if fmt.Sprint(scanned) != fmt.Sprint(value) {
-			return errFieldChanged
-		}
 	}
 	if manifest.yaml == nil {
 		return nil
@@ -245,9 +236,89 @@ func (m *removalManifest) document(index int) (any, error) {
 	if targets[index].unsupportedErr != "" {
 		return nil, errors.New(targets[index].unsupportedErr)
 	}
-	var document any
-	err = m.yaml.docs[targets[index].sourceIndex].Decode(&document)
-	return document, err
+	return targets[index].object, nil
+}
+
+// verifyRemovals checks the removals planned for a resource against the document
+// they are about to be applied to, which can have changed since they were planned.
+func verifyRemovals(fix ResourceFixInfo, document any) error {
+	for expression := range fix.YamlExpressions {
+		if !isRemoval(expression) {
+			continue
+		}
+		path := removalPath(expression)
+		parts, err := parseYAMLPath(path)
+		if err != nil {
+			return err
+		}
+		if !sameField(fix.Resource.GetObject(), document, parts) {
+			return fmt.Errorf("%s: %w", path, errFieldChanged)
+		}
+	}
+	return nil
+}
+
+// sameField reports whether path leads to the same field with the same value in
+// the scanned resource and in the manifest. An index only says where an item
+// was, so each item on the way has to be the scanned one too.
+func sameField(scanned, current any, path []yamlPathPart) bool {
+	for i, part := range path {
+		scannedValue, inScanned := valueAtPath(scanned, path[i:i+1])
+		currentValue, inCurrent := valueAtPath(current, path[i:i+1])
+		if !inScanned || !inCurrent {
+			return false
+		}
+		if part.sequence && !sameItem(scannedValue, currentValue, current.([]any)) {
+			return false
+		}
+		scanned, current = scannedValue, currentValue
+	}
+	return sameValue(scanned, current)
+}
+
+// sameItem compares an item of a list with the scanned one. The name of a
+// container identifies it, so its other fields may have changed. Everything
+// else, such as a port, whose name is optional, has to be equal.
+func sameItem(scanned, current any, list []any) bool {
+	name := containerName(scanned)
+	if name == "" {
+		return sameValue(scanned, current)
+	}
+	named := 0
+	for _, item := range list {
+		if containerName(item) == name {
+			named++
+		}
+	}
+	return containerName(current) == name && (named == 1 || sameValue(scanned, current))
+}
+
+// containerName returns the name of item if it is a container, and an empty
+// string for any other item.
+func containerName(item any) string {
+	fields, _ := item.(map[string]any)
+	if _, isPort := fields["containerPort"]; isPort {
+		return ""
+	}
+	name, _ := fields["name"].(string)
+	return name
+}
+
+// sameValue compares a value of the report, which was decoded from JSON, with
+// one from the manifest.
+func sameValue(scanned, current any) bool {
+	if on, ok := scanned.(bool); ok {
+		// The scan reads YAML 1.1 booleans, and the editor keeps them as text.
+		if text, ok := current.(string); ok {
+			switch strings.ToLower(text) {
+			case "yes", "on":
+				return on
+			case "no", "off":
+				return !on
+			}
+		}
+	}
+	return fmt.Sprint(scanned) == fmt.Sprint(current)
 }
 
 func valueAtPath(value any, path []yamlPathPart) (any, bool) {

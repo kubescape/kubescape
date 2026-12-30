@@ -1449,7 +1449,8 @@ A field stays in place, and its control is listed as unfixed, when:
 
 - Removing it needs a decision. For example, a `hostPath` volume can't be removed
   without the `volumeMounts` that use it.
-- The manifest no longer has the value that was scanned. Re-scan it first.
+- The manifest changed since the scan, so that the field, its value or its container
+  is no longer the scanned one. Re-scan it first.
 - It is part of a YAML anchor or alias.
 - The resource comes from a cluster scan, a Kustomize overlay or a Helm chart.
 
