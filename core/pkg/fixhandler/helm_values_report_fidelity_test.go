@@ -257,6 +257,126 @@ func TestWriteHelmValuesFile_LftpReportCompatibility(t *testing.T) {
 	}
 }
 
+// Masking a password must not hide where the command writes its output.
+func TestWriteHelmValuesFile_RedirectionAfterAPassword(t *testing.T) {
+	useScanReportRedactor(t)
+	for _, tt := range []struct {
+		name, scanned, rendered string
+		// refused is part of the error when no values file may be written.
+		refused string
+	}{
+		{"same descriptor", "mysql -pfake>&1 app", "mysql -pfake>&1 app", ""},
+		{"another descriptor", "mysql -pfake>&1 app", "mysql -pfake>&2 app", "value differs"},
+		{"another file", "mysql -pfake>a app", "mysql -pfake>b app", "value differs"},
+		{"another here-string", "mysql -pfake>&2<<<one", "mysql -pfake>&2<<<two", "is masked in the report"},
+		{"another here-string after the password", "mysql -pfake<<<one", "mysql -pfake<<<two", "is masked in the report"},
+		{"another here-string as the password", "tool --password <<< one", "tool --password <<< two", "is masked in the report"},
+		{"another here-string in a heredoc", "bash <<EOF\\nmysql -pfake>&2<<<one\\nEOF", "bash <<EOF\\nmysql -pfake>&2<<<two\\nEOF", "is masked in the report"},
+		{"another descriptor in a heredoc", "bash <<EOF\\nmysql -pfake>&1\\nEOF", "bash <<EOF\\nmysql -pfake>&2\\nEOF", "is masked in the report"},
+		{"here-string removed", "mysql -pfake<<<one", "mysql -pfake", "is masked in the report"},
+		{"here-string added", "mysql -pfake", "mysql -pfake<<<one", "value differs"},
+		{"same quoted password with <<<", "mysql -p'a<<<fake' app", "mysql -p'a<<<fake' app", ""},
+		// The report can't tell whether a masked here-string is the same.
+		{"same here-string", "mysql -pfake>&2<<<one", "mysql -pfake>&2<<<one", "is masked in the report"},
+		{"another here-string that is not masked", "mysql -pfake app <<<one", "mysql -pfake app <<<two", "value differs"},
+		{"same here-string that is not masked", "mysql -pfake app <<<one", "mysql -pfake app <<<one", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// The report holds what the scan writes for the scanned chart.
+			resource := reportResource(t, `[{"name":"app","image":"nginx","command":["sh","-c"],"args":["`+tt.scanned+`"],"resources":{},"securityContext":{"privileged":true}}]`)
+			reported, err := asReportedResource(resource.Object.(map[string]interface{}))
+			require.NoError(t, err)
+			data, err := json.Marshal(reported)
+			require.NoError(t, err)
+			require.NotContains(t, string(data), "fake")
+			resource.Object = reported
+
+			chartDir := writeFidelityChart(t, `      - name: app
+        image: nginx
+        command: ["sh", "-c"]
+        args: ["`+tt.rendered+`"]
+`)
+			out := filepath.Join(t.TempDir(), "values.yaml")
+			err = WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chartDir, resource)}, out, false)
+			if tt.refused != "" {
+				require.ErrorContains(t, err, "containers[0].args[0]: ")
+				require.ErrorContains(t, err, tt.refused)
+				assert.NoFileExists(t, out)
+				return
+			}
+			require.NoError(t, err)
+			assert.FileExists(t, out)
+		})
+	}
+}
+
+// Only a command that a shell reads can have its input masked. The same text in
+// another field must not stop the export.
+func TestWriteHelmValuesFile_MaskedInputOnlyInShellCommands(t *testing.T) {
+	useScanReportRedactor(t)
+	const masked = ": the input or a redirection of a command is masked in the report"
+	shell := func(script string) string { return `["sh", "-c", "` + script + `"]` }
+	for _, tt := range []struct {
+		name string
+		// field is put into the chart, with scanned and then rendered for %s.
+		field, scanned, rendered string
+		annotation               bool
+		refused                  string
+	}{
+		{name: "same annotation with the text of a masked here-string", annotation: true, field: "note: %s", scanned: `"<<<XXXXXX"`},
+		{name: "same annotation with the text of a masked redirection", annotation: true, field: "note: %s", scanned: `"XXXXXX>XXXXXX"`},
+		{name: "same annotation with a here-string and a password", annotation: true, field: "note: %s", scanned: `"<<<XXXXXX https://me:fake@example.com"`},
+		{name: "changed annotation", annotation: true, field: "note: %s", scanned: `"<<<XXXXXX one"`, rendered: `"<<<XXXXXX two"`, refused: "annotations.note: value differs"},
+		{name: "same environment variable name", field: "env: [{name: %s, value: a}]", scanned: `"<<<XXXXXX"`},
+		{name: "same working directory", field: "workingDir: %s", scanned: `"/<<<XXXXXX"`},
+		{name: "changed working directory", field: "workingDir: %s", scanned: `"/<<<XXXXXX"`, rendered: `"/<<<other"`, refused: "workingDir: value differs"},
+		{name: "same argument of a command without a shell", field: "command: %s", scanned: `["curl", "-d", "<<<XXXXXX", "https://example.com"]`},
+		{name: "changed argument of a command without a shell", field: "command: %s", scanned: `["curl", "-d", "<<<XXXXXX one", "https://example.com"]`, rendered: `["curl", "-d", "<<<XXXXXX two", "https://example.com"]`, refused: "command[2]: value differs"},
+		{name: "same here-string in a command", field: "command: %s", scanned: shell("mysql -pfake<<<one"), refused: "containers[0].command[2]" + masked},
+		{name: "another here-string in a command", field: "command: %s", scanned: shell("mysql -pfake<<<one"), rendered: shell("mysql -pfake<<<two"), refused: "containers[0].command[2]" + masked},
+		{name: "another here-string in a probe", field: "livenessProbe: {exec: {command: %s}}", scanned: shell("mysql -pfake<<<one"), rendered: shell("mysql -pfake<<<two"), refused: "livenessProbe.exec.command[2]" + masked},
+		{name: "another here-string in a lifecycle hook", field: "lifecycle: {preStop: {exec: {command: %s}}}", scanned: shell("mysql -pfake<<<one"), rendered: shell("mysql -pfake<<<two"), refused: "preStop.exec.command[2]" + masked},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chart := func(value string) string {
+				field := strings.Replace(tt.field, "%s", value, 1)
+				if !tt.annotation {
+					return writeFidelityChart(t, "      - name: app\n        image: nginx\n        "+field+"\n")
+				}
+				dir := writeFidelityChart(t, "      - name: app\n        image: nginx\n")
+				path := filepath.Join(dir, "templates", "web.yaml")
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				changed := strings.Replace(string(data), "  name: web\n", "  name: web\n  annotations:\n    "+field+"\n", 1)
+				require.NotEqual(t, string(data), changed)
+				require.NoError(t, os.WriteFile(path, []byte(changed), 0600)) // #nosec G703 -- the path is in the temporary folder of the test
+				return dir
+			}
+			resource := scanReportFromChart(t, chart(tt.scanned), opaprocessor.RedactForReport)
+			// Each chart has its own temporary folder.
+			delete(resource.Object.(map[string]interface{}), "sourcePath")
+			data, err := json.Marshal(resource.Object)
+			require.NoError(t, err)
+			require.NotContains(t, string(data), "fake")
+			require.Contains(t, string(data), "XXXXXX")
+
+			rendered := tt.rendered
+			if rendered == "" {
+				rendered = tt.scanned
+			}
+			out := filepath.Join(t.TempDir(), "values.yaml")
+			err = WriteHelmValuesFile([]HelmFixSuggestion{privilegedFixSuggestion(chart(rendered), resource)}, out, false)
+			if tt.refused != "" {
+				require.ErrorContains(t, err, tt.refused)
+				assert.NoFileExists(t, out)
+				return
+			}
+			require.NoError(t, err)
+			assert.FileExists(t, out)
+		})
+	}
+}
+
 var (
 	pre7215CurlOutputLookalike = regexp.MustCompile(`-sEreport:[^\s"']+`)
 	pre7215CurlUserLookalike   = regexp.MustCompile(`-busername=[^\s"']+`)

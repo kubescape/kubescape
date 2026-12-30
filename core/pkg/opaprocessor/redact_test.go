@@ -1,6 +1,8 @@
 package opaprocessor
 
 import (
+	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1716,6 +1718,13 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 		{"(docker login -p " + fake + ")>/dev/null", "(docker login -p XXXXXX)>/dev/null"},
 		{"(docker login -p " + fake + ")2>&1", "(docker login -p XXXXXX)2>&1"},
 		{"(docker login -p " + fake + ")<<<x", "(docker login -p XXXXXX)<<<x"},
+		{"(docker login -p " + fake + ")>log<<<'--password=" + fake + "'", "(docker login -p XXXXXX)>log<<<'--password=XXXXXX'"},
+		{"(docker login -p " + fake + ")2>log<<< '--password " + fake + "'>out", "(docker login -p XXXXXX)2>log<<< '--password XXXXXX'>out"},
+		{"(docker login -p " + fake + " )>&2<<<--password=" + fake, "(docker login -p XXXXXX )>&2<<<--password=XXXXXX"},
+		{"(docker login -p " + fake + ")<<<x<<<--password=" + fake, "(docker login -p XXXXXX)<<<x<<<--password=XXXXXX"},
+		{"(docker login -p " + fake + ")<>f<<<x>log<<<'--password=" + fake + "'", "(docker login -p XXXXXX)<>f<<<x>log<<<'--password=XXXXXX'"},
+		{"(cat)<<<'a<<<b'<<<\"--password " + fake + "\"", "(cat)<<<'a<<<b'<<<\"--password XXXXXX\""},
+		{"(cat)&>log<<<'Authorization: Bearer " + fake + "'", "(cat)&>log<<<'Authorization: XXXXXX'"},
 		{"(docker login -p " + fake + ")<<<x y", "(docker login -p XXXXXX)<<<x y"},
 		{"(docker login -p " + fake + ")<<<'--password=" + fake + "'", "(docker login -p XXXXXX)<<<'--password=XXXXXX'"},
 		{"(docker login -p " + fake + ")<<<'--password second'", "(docker login -p XXXXXX)<<<'--password XXXXXX'"},
@@ -1782,9 +1791,9 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 		{"(cat)<<< 'Authorization: Bearer " + fake + "'", "(cat)<<< 'Authorization: XXXXXX'"},
 		{"(docker login -p) ; echo ok", "(docker login -p) ; echo ok"},
 		// In a heredoc body a ) is text, so it stays part of the password.
-		{"(cat <<EOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF\n--password XXXXXX\nEOF\n)"},
+		{"(cat <<EOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF\n--password XXXXXX>XXXXXX\nEOF\n)"},
 		{"(cat <<-EOF\n--password )" + fake + "\nEOF\n)", "(cat <<-EOF\n--password XXXXXX\nEOF\n)"},
-		{"(cat <<EOF <<EOF\nfoo\nEOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF <<EOF\nfoo\nEOF\n--password XXXXXX\nEOF\n)"},
+		{"(cat <<EOF <<EOF\nfoo\nEOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF <<EOF\nfoo\nEOF\n--password XXXXXX>XXXXXX\nEOF\n)"},
 		{"(docker login -p " + fake + "); cat <<EOF\nx\nEOF", "(docker login -p XXXXXX); cat <<EOF\nx\nEOF"},
 		// Only a real heredoc keeps the ) on a word, and only in its body.
 		{"echo '<<'; (docker login -p " + fake + ")", "echo '<<'; (docker login -p XXXXXX)"},
@@ -1804,6 +1813,162 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 			assert.Equal(t, tc.want, redactArg(tc.in))
 		})
 	}
+}
+
+func TestRedactArg_ShellRedirections(t *testing.T) {
+	const fake = "fake-pass"
+	for _, tc := range []struct{ in, want string }{
+		// The & or | of a redirection does not end the command.
+		{"curl -s https://x >/dev/null 2>&1 -u me:" + fake, "curl -s https://x >/dev/null 2>&1 -u me:XXXXXX"},
+		{"curl -s https://x &>/dev/null -u me:" + fake, "curl -s https://x &>/dev/null -u me:XXXXXX"},
+		{"curl -s https://x &>>log -u me:" + fake, "curl -s https://x &>>log -u me:XXXXXX"},
+		{"curl -s https://x >& log -u me:" + fake, "curl -s https://x >& log -u me:XXXXXX"},
+		{"curl -s https://x >| log -u me:" + fake, "curl -s https://x >| log -u me:XXXXXX"},
+		{"mysql 2>&1 -p" + fake + " app", "mysql 2>&1 -pXXXXXX app"},
+		{"mysql 0<&3 -p" + fake + " app", "mysql 0<&3 -pXXXXXX app"},
+		{"mysql 2>&- -p" + fake + " app", "mysql 2>&- -pXXXXXX app"},
+		{"mysql 2>\\\n&1 -p" + fake + " app", "mysql 2>\\\n&1 -pXXXXXX app"},
+		{"redis-cli 2>&1 -a " + fake + " ping", "redis-cli 2>&1 -a XXXXXX ping"},
+		{"sshpass 2>&1 -p " + fake + " ssh host", "sshpass 2>&1 -p XXXXXX ssh host"},
+		{"2>&1 mysql -p" + fake + " app", "2>&1 mysql -pXXXXXX app"},
+		// A redirection and its target are not arguments of the command.
+		{"sshpass 2>/dev/null -p " + fake + " ssh host", "sshpass 2>/dev/null -p XXXXXX ssh host"},
+		{"sshpass > log -p " + fake + " ssh host", "sshpass > log -p XXXXXX ssh host"},
+		{"docker 2>&1 login -p " + fake + " reg", "docker 2>&1 login -p XXXXXX reg"},
+		{"redis-cli -a 2>&1 " + fake + " ping", "redis-cli -a 2>&1 XXXXXX ping"},
+		{"redis-cli -a > log " + fake + " ping", "redis-cli -a > log XXXXXX ping"},
+		{"curl -u 2>/dev/null me:" + fake + " https://x", "curl -u 2>/dev/null me:XXXXXX https://x"},
+		{"bash -c 2>&1 'mysql -p" + fake + "'", "bash -c 2>&1 'mysql -pXXXXXX'"},
+		{"mysql > $(mysql -p" + fake + ")", "mysql > $(mysql -pXXXXXX)"},
+		{"tool >; mysql -p" + fake, "tool >; mysql -pXXXXXX"},
+		// A redirection attached to a word is not part of it.
+		{"curl -u>&2 me:" + fake, "curl -u>&2 me:XXXXXX"},
+		{"curl -u >&2 me:" + fake, "curl -u >&2 me:XXXXXX"},
+		{"curl -u>log me:" + fake, "curl -u>log me:XXXXXX"},
+		{"curl -u >log me:" + fake, "curl -u >log me:XXXXXX"},
+		{"curl -u> log me:" + fake, "curl -u> log me:XXXXXX"},
+		{"mysql>log -p" + fake, "mysql>log -pXXXXXX"},
+		// Only the last of several joined redirections can take the next word.
+		{"curl -u>a> b me:" + fake, "curl -u>a> b me:XXXXXX"},
+		{"curl -u >a> b me:" + fake, "curl -u >a> b me:XXXXXX"},
+		{"curl -u > a> b me:" + fake, "curl -u > a> b me:XXXXXX"},
+		{"curl -u>a>b me:" + fake, "curl -u>a>b me:XXXXXX"},
+		{"curl -u >\\\n log me:" + fake, "curl -u >\\\n log me:XXXXXX"},
+		{"curl -u {fd}>log me:" + fake, "curl -u {fd}>log me:XXXXXX"},
+		// Neither is a heredoc or here-string, but its text can be a secret.
+		{"sshpass <<<x -p " + fake + " ssh host", "sshpass <<<x -p XXXXXX ssh host"},
+		{"sshpass <<< x -p " + fake + " ssh host", "sshpass <<< x -p XXXXXX ssh host"},
+		{"sshpass <<EOF -p " + fake + " ssh host\nx\nEOF", "sshpass <<EOF -p XXXXXX ssh host\nx\nEOF"},
+		{"mysql<<EOF -p" + fake + " app\nx\nEOF", "mysql<<EOF -pXXXXXX app\nx\nEOF"},
+		{"mysql<<<x -p" + fake + " app", "mysql<<<x -pXXXXXX app"},
+		// Text in a heredoc body and a here-string is not a redirection.
+		{"cat <<EOF\n--password >" + fake + "\nEOF", "cat <<EOF\n--password XXXXXX>XXXXXX\nEOF"},
+		{"tool --password <<<" + fake, "tool --password <<<XXXXXX"},
+		{"curl -u me:" + fake + "&>log", "curl -u me:XXXXXX&>log"},
+		{"(docker login -p " + fake + ")>&2", "(docker login -p XXXXXX)>&2"},
+		{"(docker login -p " + fake + ")&>log", "(docker login -p XXXXXX)&>log"},
+		{"(docker login -p " + fake + ")>| log", "(docker login -p XXXXXX)>| log"},
+		{"(docker login -p " + fake + ")>log 2>&1", "(docker login -p XXXXXX)>log 2>&1"},
+		{"(docker login -p " + fake + ")<>log", "(docker login -p XXXXXX)<>log"},
+		{"(docker login -p " + fake + ")>> log", "(docker login -p XXXXXX)>> log"},
+		// A real separator still does, so mkdir -p and ssh -p keep their value.
+		{"mysql 2>&1 & mkdir -pv /data", "mysql 2>&1 & mkdir -pv /data"},
+		{"mysql 2>&1 && mkdir -pv /data", "mysql 2>&1 && mkdir -pv /data"},
+		{"mysql 2>&1&&mkdir -pv /data", "mysql 2>&1&&mkdir -pv /data"},
+		{"mysql 2>&1 | ssh -p2222 host", "mysql 2>&1 | ssh -p2222 host"},
+		{"mysql 2>&1|ssh -p2222 host", "mysql 2>&1|ssh -p2222 host"},
+		{"mysql |& ssh -p2222 host", "mysql |& ssh -p2222 host"},
+		{"mysql 2>&1; ssh -p2222 host", "mysql 2>&1; ssh -p2222 host"},
+		// A quoted or escaped > is text, so the & after it is a separator.
+		{"mysql '>'& ssh -p2222 host", "mysql '>'& ssh -p2222 host"},
+		{"mysql \\>& ssh -p2222 host", "mysql \\>& ssh -p2222 host"},
+		{"echo x\\>&sshpass -p " + fake + " ssh host", "echo x\\>&sshpass -p XXXXXX ssh host"},
+		// A redirection attached to a password stays, as it is not part of it.
+		{"mysql -p" + fake + ">&1", "mysql -pXXXXXX>&1"},
+		{"mysql -p" + fake + ">&2", "mysql -pXXXXXX>&2"},
+		{"mysql -p" + fake + "2>&1 app", "mysql -pXXXXXX>&1 app"},
+		{"mysql -p" + fake + ">log>&2 app", "mysql -pXXXXXX>log>&2 app"},
+		{"mysql -p'" + fake + "'>\"$LOG\" app", "mysql -pXXXXXX>\"$LOG\" app"},
+		{"mysql -p\"a>&2" + fake + "\" app", "mysql -pXXXXXX app"},
+		{"mysql -pa\\>\\&2" + fake + " app", "mysql -pXXXXXX app"},
+		{"curl -u me:" + fake + ">&2 https://x", "curl -u me:XXXXXX>&2 https://x"},
+		{"(docker login -p " + fake + ")2>&1", "(docker login -p XXXXXX)2>&1"},
+		{"(docker login -p " + fake + ">&2)", "(docker login -p XXXXXX>&2)"},
+		// Heredoc and here-string text is still masked with it, and the report
+		// shows that there was a here-string.
+		{"cat <<EOF\nmysql -pa>&2" + fake + "\nEOF", "cat <<EOF\nmysql -pXXXXXX>XXXXXX\nEOF"},
+		{"cat <<EOF\nmysql -pXXXXXX>XXXXXX\nEOF", "cat <<EOF\nmysql -pXXXXXX>XXXXXX\nEOF"},
+		{"cat <<EOF\nmysql -pa>&2<<<" + fake + "\nEOF", "cat <<EOF\nmysql -pXXXXXX<<<XXXXXX\nEOF"},
+		{"cat <<EOF\nmysql -pa<" + fake + "\nEOF", "cat <<EOF\nmysql -pXXXXXX<XXXXXX\nEOF"},
+		{"mysql -pa<<<" + fake, "mysql -pXXXXXX<<<XXXXXX"},
+		{"mysql -pa>log<<<" + fake, "mysql -pXXXXXX>log<<<XXXXXX"},
+		{"mysql -pa>&2<<<" + fake + " app", "mysql -pXXXXXX>&2<<<XXXXXX app"},
+		{"mysql -pa<<<'" + fake + " x'>log app", "mysql -pXXXXXX<<<XXXXXX>log app"},
+		{"mysql -pa<<\\\n<" + fake, "mysql -pXXXXXX<<<XXXXXX"},
+		{"mysql -pXXXXXX>&2<<<XXXXXX", "mysql -pXXXXXX>&2<<<XXXXXX"},
+		{"mysql -pXXXXXX<<<XXXXXX", "mysql -pXXXXXX<<<XXXXXX"},
+		{"tool --password a<<<" + fake, "tool --password XXXXXX<<<XXXXXX"},
+		{"curl -u<<<me:" + fake, "curl -u<<<me:XXXXXX"},
+		{"mysql -pa<<< one app", "mysql -pXXXXXX<<< one app"},
+		{"mysql -pa>&2<<< one app", "mysql -pXXXXXX>&2<<< one app"},
+		{"tool --password <<< " + fake, "tool --password <<< XXXXXX"},
+		{"curl -u\"$(cat<<<me):pw\"<<<" + fake, "curl -u$(cat<<<me):XXXXXX<<<XXXXXX"},
+		// A quoted or escaped < or > is part of the password, not an operator.
+		{"mysql -p'a<<<" + fake + "' app", "mysql -pXXXXXX app"},
+		{`mysql -p"a<<<` + fake + `" app`, "mysql -pXXXXXX app"},
+		{`mysql -pa\<\<\<` + fake + " app", "mysql -pXXXXXX app"},
+		{"mysql -p$'a\\'<<<" + fake + "' app", "mysql -pXXXXXX app"},
+		{"cat <<EOF\nmysql -p'a>" + fake + "' app\nEOF", "cat <<EOF\nmysql -pXXXXXX app\nEOF"},
+		// A substitution in quotes is still run.
+		{`mysql -p"$(cat<<<` + fake + `)" app`, "mysql -pXXXXXX<<<XXXXXX app"},
+		// \' does not end $'...'.
+		{"mysql -p$'a\\'>" + fake + "' app", "mysql -pXXXXXX app"},
+		{"mysql -pa<<EOF\nx\nEOF", "mysql -pXXXXXX\nx\nEOF"},
+		{"(mysql -pa<<<" + fake + ")", "(mysql -pXXXXXX<<<XXXXXX)"},
+		// A line continuation can split an operator.
+		{"curl -u>\\\n& 2 me:" + fake, "curl -u>\\\n& 2 me:XXXXXX"},
+		{"curl -u <\\\n> log me:" + fake, "curl -u <\\\n> log me:XXXXXX"},
+		{"curl -u &\\\n>log me:" + fake, "curl -u &\\\n>log me:XXXXXX"},
+		{"curl -u 2\\\n>&1 me:" + fake, "curl -u 2\\\n>&1 me:XXXXXX"},
+		// A process substitution is part of a word or a target, not a redirection.
+		{"curl -u > >(tee log) me:" + fake, "curl -u > >(tee log) me:XXXXXX"},
+		{"curl -u 2> >(mysql -p" + fake + ") me:" + fake, "curl -u 2> >(mysql -pXXXXXX) me:XXXXXX"},
+		{"curl -K <(echo x)>log -u me:" + fake, "curl -K <(echo x)>log -u me:XXXXXX"},
+		{"curl -K <(echo x)> log -u me:" + fake, "curl -K <(echo x)> log -u me:XXXXXX"},
+		{"mysql <(cat x 2>&1)>&2 -p" + fake, "mysql <(cat x 2>&1)>&2 -pXXXXXX"},
+		// In lftp commands & always ends the command.
+		{"lftp -c 'ls >& open -u me," + fake + " host'", "lftp -c 'ls >& open -u me,XXXXXX host'"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+
+	t.Run("many joined redirections", func(t *testing.T) {
+		script := "true " + strings.Repeat(">x\\\n", (maxRedactionInputBytes-64)/4) + " ; mysql -p" + fake
+		assert.Equal(t, strings.Replace(script, fake, "XXXXXX", 1), redactArg(script))
+		// Copying the rest of the word for each one takes over 250 MB. TotalAlloc
+		// is that of the whole process, so the lowest of a few runs counts, and
+		// only the splitting is measured.
+		bodies := heredocBodies(script)
+		lowest := uint64(math.MaxUint64)
+		for range 5 {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			shellPieces(script, bodies, false)
+			runtime.ReadMemStats(&after)
+			lowest = min(lowest, after.TotalAlloc-before.TotalAlloc)
+		}
+		assert.Less(t, lowest, uint64(20<<20))
+	})
+
+	t.Run("many digits before joined heredocs", func(t *testing.T) {
+		word := strings.Repeat("1", maxRedactionInputBytes/2)
+		word += strings.Repeat("<<a", (maxRedactionInputBytes-len(word)-64)/3)
+		start := time.Now()
+		redactArg("true " + word)
+		assert.Less(t, time.Since(start), 5*time.Second)
+	})
 }
 
 func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
