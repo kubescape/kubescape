@@ -134,3 +134,33 @@ func TestParseLocalWorkloadSources_JSONAfterAByteOrderMark(t *testing.T) {
 	require.NotNil(t, workloads[1].Source)
 	assert.Equal(t, Source{File: path, Line: 10, Column: 4, UTF16Column: 2}, *workloads[1].Source)
 }
+
+// The decoder switches to YAML when a comment follows a JSON record, and reads
+// the next record as YAML. That record is after the comment, not at the start
+// of the document, and a List there keeps the positions of its items.
+func TestParseLocalWorkloadSources_CommentBetweenJSONRecords(t *testing.T) {
+	a := `{"kind":"Pod","metadata":{"name":"a"}}`
+	b := `{"kind":"Pod","metadata":{"name":"b"}}`
+	list := `{"apiVersion":"v1","items":[{"kind":"Pod","metadata":{"name":"b"}},{"kind":"Pod","metadata":{"name":"c"}}],"kind":"List"}`
+	item := func(name string) int {
+		return 1 + strings.Index(list, `{"kind":"Pod","metadata":{"name":"`+name+`"}}`)
+	}
+	for _, tc := range []struct {
+		name    string
+		content string
+		want    []listSource
+	}{
+		{"a comment between two records", a + "\n# comment\n" + b + "\n", []listSource{{"a", 1, 1}, {"b", 3, 1}}},
+		{"a comment that holds the next record", a + "\n# " + b + "\n" + b + "\n", []listSource{{"a", 1, 1}, {"b", 3, 1}}},
+		{"a comment after a record on its line", a + " # comment\n" + b + "\n", []listSource{{"a", 1, 1}, {"b", 2, 1}}},
+		{"a List after a comment", a + "\n# comment\n" + list + "\n", []listSource{{"a", 1, 1}, {"b", 3, item("b")}, {"c", 3, item("c")}}},
+		{"several comments and a blank line", a + "\n# one\n# two\n\n  # three\n" + b + "\n", []listSource{{"a", 1, 1}, {"b", 6, 1}}},
+		{"two identical records", a + "\n# comment\n" + a + "\n", []listSource{{"a", 1, 1}, {"a", 3, 1}}},
+		{"CRLF line endings", a + "\r\n# comment\r\n" + b + "\r\n", []listSource{{"a", 1, 1}, {"b", 3, 1}}},
+		{"CRLF and a List", a + "\r\n# comment\r\n" + list + "\r\n", []listSource{{"a", 1, 1}, {"b", 3, item("b")}, {"c", 3, item("c")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertListSources(t, "stream.yaml", tc.content, tc.want)
+		})
+	}
+}
