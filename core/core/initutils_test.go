@@ -1032,3 +1032,44 @@ func TestGetResourceHandlerWarnsLabelSelectorOnFileScan(t *testing.T) {
 		})
 	}
 }
+
+func TestGetUIPrinterDiscardOutputIsSilent(t *testing.T) {
+	previousLevel := logger.L().GetLevel()
+	t.Cleanup(func() {
+		logger.L().SetLevel(previousLevel)
+	})
+
+	for _, level := range []helpers.Level{
+		helpers.InfoLevel,
+		helpers.WarningLevel,
+	} {
+		t.Run(level.String(), func(t *testing.T) {
+			logger.L().SetLevel(level.String())
+
+			for _, output := range []string{
+				os.DevNull,
+				"  " + os.DevNull + "  ",
+			} {
+				for _, format := range []string{"json", ""} {
+					scanInfo := &cautils.ScanInfo{
+						Format: format,
+						Output: output,
+					}
+					scanInfo.SetScanType(cautils.ScanTypeImage)
+
+					got := GetUIPrinter(
+						context.Background(), scanInfo, "",
+					)
+
+					assert.Equal(
+						t,
+						"*printer.SilentPrinter",
+						reflect.TypeOf(got).String(),
+						"expected silent UI for level=%q format=%q output=%q",
+						level.String(), format, output,
+					)
+				}
+			}
+		})
+	}
+}
