@@ -372,3 +372,28 @@ func TestCancelledContextStopsTheRemainingValidations(t *testing.T) {
 		assert.False(t, res.Passed, "validation %d", i)
 	}
 }
+
+func TestReportDetailsSaturatesPendingCostWithoutOverflow(t *testing.T) {
+	e, err := NewEvaluator()
+	require.NoError(t, err)
+
+	obj := budgetPod()
+	activation := e.activationFor(context.Background(), obj, nil, nil, nil, nil)
+	prog, err := e.programs.get("object.spec.hostNetwork")
+	require.NoError(t, err)
+	_, details, err := e.run(context.Background(), prog, activation)
+	require.NoError(t, err)
+	require.NotNil(t, details)
+	require.NotNil(t, details.ActualCost())
+	require.Greater(t, *details.ActualCost(), uint64(0))
+
+	b := newCostBudget(100)
+	b.pending = math.MaxInt64
+	require.NoError(t, b.reportDetails(details))
+	assert.Equal(t, int64(math.MaxInt64), b.pending, "pending cost must saturate instead of wrapping negative")
+
+	err = b.charge(details)
+	require.ErrorIs(t, err, errOutOfBudget)
+	assert.True(t, b.exhausted())
+	assert.Equal(t, int64(100), b.remaining)
+}

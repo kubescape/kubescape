@@ -682,6 +682,24 @@ func TestParseSelector_InvalidSelectorReturnsError(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestParseSelector_NonMapSelectorReturnsError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  any
+	}{
+		{"string", "env=prod"},
+		{"slice", []any{"app=web"}},
+		{"bool", true},
+		{"number", int64(1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sel, err := parseSelector(tc.raw)
+			require.Error(t, err)
+			assert.Nil(t, sel)
+		})
+	}
+}
+
 func TestCollectFailingResourcesByControl_FrameworkScopedException(t *testing.T) {
 	controlID := "C-0041"
 	otherControlID := "C-0017"

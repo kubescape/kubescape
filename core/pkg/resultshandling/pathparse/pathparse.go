@@ -113,8 +113,13 @@ func ParsePath(path string) ([]Segment, error) {
 				if reason != "" {
 					return malformed(reason)
 				}
-				if _, isIndex := digitIndex(contents); isIndex && !quoted {
-					return malformed("index with no key to qualify")
+				if !quoted {
+					if _, isIndex, reason := digitIndex(contents); isIndex {
+						if reason != "" {
+							return malformed(reason)
+						}
+						return malformed("index with no key to qualify")
+					}
 				}
 				segments = append(segments, Segment{Key: contents, Index: -1})
 				i = end + 1
@@ -154,14 +159,22 @@ func ParsePath(path string) ([]Segment, error) {
 			if reason != "" {
 				return malformed(reason)
 			}
-			if index, isIndex := digitIndex(contents); isIndex && !quoted {
-				last := &segments[len(segments)-1]
-				if last.Index >= 0 {
-					return malformed("second index on one segment")
-				}
-				last.Index = index
-			} else {
+			if quoted {
 				segments = append(segments, Segment{Key: contents, Index: -1})
+			} else {
+				index, isIndex, reason := digitIndex(contents)
+				if reason != "" {
+					return malformed(reason)
+				}
+				if isIndex {
+					last := &segments[len(segments)-1]
+					if last.Index >= 0 {
+						return malformed("second index on one segment")
+					}
+					last.Index = index
+				} else {
+					segments = append(segments, Segment{Key: contents, Index: -1})
+				}
 			}
 			i = end + 1
 		default:
@@ -257,27 +270,89 @@ func readQuoted(path string, open int) (key string, closing int, reason string) 
 }
 
 // digitIndex reports the list index a bracket's contents name, if the contents
-// are a plain run of digits.
+// are a plain run of digits, plus a reason when those digits overflow an int.
 //
 // The digits are checked explicitly rather than left to strconv.Atoi, which
 // also accepts a sign: "[+0]" is not a list index any rule would write, and
 // reading it as one would silently resolve the path to an element. This matches
 // how isContainerEnvValue reads env[N] in pathvalue.go.
-func digitIndex(contents string) (int, bool) {
+//
+// A run of digits that does not fit in an int is reported as a reason rather
+// than falling back to "not an index": unquoted all-digit brackets are list
+// indexes by grammar, so treating an overflow as a map key would silently
+// resolve the path to an unrelated literal key. A key of that spelling must
+// be quoted.
+func digitIndex(contents string) (int, bool, string) {
 	if contents == "" {
-		return 0, false
+		return 0, false, ""
 	}
 	for i := 0; i < len(contents); i++ {
 		if contents[i] < '0' || contents[i] > '9' {
-			return 0, false
+			return 0, false, ""
 		}
 	}
 	index, err := strconv.Atoi(contents)
 	if err != nil {
-		// Only reachable for a run of digits too long for an int.
-		return 0, false
+		return 0, true, "numeric index out of range"
 	}
-	return index, true
+	return index, true, ""
+}
+
+// QuoteOverflowingDigits rewrites unquoted all-digit brackets whose value
+// overflows int ("data[12345678901234567890]") into quoted map keys
+// ("data['12345678901234567890']"), leaving the rest of the string unchanged.
+//
+// ParsePath rejects unquoted overflowing digits because an unquoted digit run
+// in brackets is a list index by grammar, and an index that does not fit in int
+// cannot address a list. Rules that format map keys without quoting -
+// sprintf("data[%v]", [map_key]) in regolibrary's rule-credentials-configmap is
+// one - emit such brackets when a map key itself is a long run of digits, such
+// as a 20-digit ConfigMap key. Quoting those brackets where rule output enters
+// the report keeps the key the rule named and yields the exact segments
+// ParsePath produced for it before overflow became an error, without loosening
+// ParsePath for callers that pass an unquoted path directly.
+//
+// Brackets that already carry quotes, brackets that fit in int (which remain
+// list indexes, as they did before), and any "=<value>" suffix are left as they
+// are. A string that ParsePath would reject as malformed is returned unchanged
+// so ParsePath reports it verbatim.
+func QuoteOverflowingDigits(path string) string {
+	var b strings.Builder
+	last := 0
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '"', '\'':
+			_, closing, reason := readQuoted(path, i)
+			if reason != "" {
+				return path
+			}
+			i = closing
+		case '[':
+			contents, quoted, closing, reason := readBracket(path, i)
+			if reason != "" {
+				return path
+			}
+			if !quoted {
+				if _, isIndex, overflow := digitIndex(contents); isIndex && overflow != "" {
+					b.WriteString(path[last:i])
+					b.WriteString("['")
+					b.WriteString(contents)
+					b.WriteString("']")
+					last = closing + 1
+				}
+			}
+			i = closing
+		case '=':
+			// Everything from an unquoted "=" outside brackets on is a value
+			// suffix ("spec.foo=bar=baz"), never path segments.
+			i = len(path)
+		}
+	}
+	if last == 0 {
+		return path
+	}
+	b.WriteString(path[last:])
+	return b.String()
 }
 
 // TruncateAtValueSeparator drops the "=<value>" half of an assisted-remediation

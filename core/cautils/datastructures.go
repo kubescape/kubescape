@@ -3,7 +3,9 @@ package cautils
 import (
 	"context"
 	"reflect"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +37,22 @@ type ExternalResources map[string][]string
 type VexStatus struct {
 	Status        string
 	Justification string
+}
+
+var vexCVEID = regexp.MustCompile(`(?i)^cve-[0-9]{4}-[0-9]+$`)
+
+// VEXStatusKey normalizes CVE references for storage and lookup only.
+// Other identifiers can be case-sensitive URIs, so preserve them verbatim.
+func VEXStatusKey(id string) string {
+	trimmed := strings.TrimSpace(id)
+	// Most scanner IDs already have the canonical prefix.
+	if len(trimmed) == len(id) && strings.HasPrefix(id, "CVE-") {
+		return id
+	}
+	if vexCVEID.MatchString(trimmed) {
+		return strings.ToUpper(trimmed)
+	}
+	return id
 }
 
 type ImageScanData struct {

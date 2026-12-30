@@ -1571,8 +1571,8 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 			credsList = append(credsList, resolvedCreds...)
 		}
 
-		if shouldAppendDefaultCredsWithSelectorMode(credsList, defaultCreds, img, registryMapping, false) {
-			credsList = append(credsList, defaultCreds)
+		if cli, ok := defaultCredsForJob(credsList, defaultCreds, img, registryMapping); ok {
+			credsList = append(credsList, cli)
 		}
 
 		jobs = append(jobs, ImageScanJob{
@@ -1593,44 +1593,51 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 	return jobs
 }
 
-func shouldAppendDefaultCreds(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string) bool {
-	return shouldAppendDefaultCredsWithSelectorMode(credsList, defaultCreds, image, registryMapping, true)
-}
-
-func shouldAppendDefaultCredsWithSelectorMode(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string, allowSourceSelectors bool) bool {
+func defaultCredsForJob(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string) (imagescan.RegistryCredentials, bool) {
 	if defaultCreds.Token == "" && defaultCreds.Username == "" && defaultCreds.Password == "" {
-		return false
+		return defaultCreds, false
 	}
 	credsList = slices.DeleteFunc(slices.Clone(credsList), func(creds imagescan.RegistryCredentials) bool {
 		return creds.FromServiceAccount
 	})
 	if len(credsList) == 0 {
-		return true
+		return defaultCreds, true
 	}
-	if cliCredsFillRegistryGapWithSelectorMode(credsList, defaultCreds, image, allowSourceSelectors) {
-		return true
-	}
-	if len(registryMapping) == 0 {
-		return false
-	}
-	mappedImage, matched, err := applyRegistryMappingWithSelectorMode(image, registryMapping, allowSourceSelectors)
+	// Workload image names are literal registry references, even when they resemble source selectors.
+	originalGap := cliCredsFillRegistryGap(credsList, defaultCreds, image)
+	mapped, matched, err := applyRegistryMappingWithSelectorMode(image, registryMapping, false)
 	if err != nil || !matched {
-		return false
+		return defaultCreds, originalGap
 	}
-	return cliCredsFillRegistryGapWithSelectorMode(credsList, defaultCreds, mappedImage, allowSourceSelectors)
+	mirrorGap := cliCredsFillRegistryGap(credsList, defaultCreds, mapped)
+	if originalGap == mirrorGap {
+		return defaultCreds, originalGap
+	}
+
+	// A host-wide login that fills one gap must not become a retry for
+	// the named pull secret on the other target. Host filtering already
+	// isolates the attempts when the CLI authority only matches one.
+	target, other := image, mapped
+	if mirrorGap {
+		target, other = mapped, image
+	}
+	if host, ok := imageRegistryHostWithSelectorMode(other, false); ok && credentialsMatchRegistry(defaultCreds, host) {
+		defaultCreds.TargetImage = target
+	}
+	return defaultCreds, true
 }
 
-func cliCredsFillRegistryGapWithSelectorMode(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, allowSourceSelectors bool) bool {
-	host, ok := imageRegistryHostWithSelectorMode(image, allowSourceSelectors)
+func cliCredsFillRegistryGap(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string) bool {
+	host, repository, ok := imageRegistryTarget(context.Background(), image, false)
 	if !ok {
 		return false
 	}
-	return credentialsMatchRegistry(defaultCreds, host) && !hasCredentialsForRegistry(credsList, host)
+	return credentialsMatchRegistry(defaultCreds, host) && !hasCredentialsForRegistry(credsList, host, repository)
 }
 
-func hasCredentialsForRegistry(credsList []imagescan.RegistryCredentials, host string) bool {
+func hasCredentialsForRegistry(credsList []imagescan.RegistryCredentials, host, repository string) bool {
 	for _, creds := range credsList {
-		if credentialsMatchRegistry(creds, host) {
+		if credentialsMatchRegistry(creds, host) && matchesRepository(creds.RepositoryPath, repository) {
 			return true
 		}
 	}
@@ -1780,7 +1787,7 @@ func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *ca
 	imageToCreds := make(map[string][]imagescan.RegistryCredentials, len(resolvedCreds))
 	for image, resolved := range resolvedCreds {
 		if len(resolved) > 0 {
-			imageToCreds[image] = orderRegistryCredentials(resolved)
+			imageToCreds[image] = orderRegistryCredentials(resolved, len(registryMapping) > 0)
 		}
 	}
 

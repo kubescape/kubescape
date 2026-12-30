@@ -129,6 +129,14 @@ func hasHiddenDBURLUserinfo(rawURL string, u *url.URL) bool {
 }
 
 type RegistryCredentials struct {
+	// RepositoryPath is the normalized pull-secret path used when selecting
+	// credentials for a mapped scan. An empty path covers the whole registry.
+	RepositoryPath string `json:"-" yaml:"-"`
+
+	// TargetImage confines a CLI login to the one image without a named
+	// pull secret when the same authority matches both scan attempts.
+	TargetImage string `json:"-" yaml:"-"`
+
 	Authority string
 	Username  string
 	Password  string
@@ -1307,7 +1315,7 @@ func expandHomePath(p string) string {
 func hasExistingLocalRegularFile(userInput string) bool {
 	expanded := expandHomePath(userInput)
 	info, err := os.Stat(expanded)
-	return err == nil && !info.IsDir()
+	return err == nil && info.Mode().IsRegular()
 }
 
 func isExplicitGrypeLiteralInput(userInput string) bool {
@@ -1319,18 +1327,26 @@ func isExplicitGrypeLiteralInput(userInput string) bool {
 }
 
 func isRecognizedImageArchiveFile(path string) bool {
+	preInfo, err := os.Stat(path)
+	if err != nil || !preInfo.Mode().IsRegular() {
+		return false
+	}
 	lower := strings.ToLower(path)
 	if strings.HasSuffix(lower, ".tar") || strings.HasSuffix(lower, ".tar.gz") ||
 		strings.HasSuffix(lower, ".tgz") || strings.HasSuffix(lower, ".sif") {
 		return true
 	}
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}
 	defer func() {
 		_ = f.Close()
 	}()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
 
 	header := make([]byte, 512)
 	n, _ := io.ReadFull(f, header)
@@ -1372,7 +1388,31 @@ func shouldStopOnLocalImageProbeError(userInput string, probeErr error) bool {
 		_, err := layout.FromPath(expanded)
 		return err == nil
 	}
+	if !info.Mode().IsRegular() {
+		return false
+	}
 	return isRecognizedImageArchiveFile(expanded)
+}
+
+func isFileBackedScheme(scheme string) bool {
+	switch scheme {
+	case "file", "dir", "oci-dir", "local-directory", "oci-archive", "docker-archive", "singularity", "snap":
+		return true
+	default:
+		return false
+	}
+}
+
+func rejectNonRegularLocalTarget(p string) error {
+	expanded := expandHomePath(p)
+	info, err := os.Stat(expanded)
+	if err != nil {
+		return nil
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return fmt.Errorf("local image path %q is not a regular file or directory", p)
+	}
+	return nil
 }
 
 // provideWithGuard resolves PURL, CPE, SBOM, local file/archive/directory, and
@@ -1398,6 +1438,9 @@ func (target *registryScan) provideWithGuard(ctx context.Context, userInput stri
 		}
 		return target.provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
 	case stereoscopesource.ImageTag:
+		if err := rejectNonRegularLocalTarget(strippedInput); err != nil {
+			return nil, pkg.Context{}, nil, err
+		}
 		packages, pkgContext, syftSBOM, err := pkg.Provide(strippedInput, getProviderConfigForTarget(strippedInput, RegistryCredentials{}, nonRegistryImageSources, options, nil))
 		if err == nil {
 			return packages, pkgContext, syftSBOM, nil
@@ -1409,6 +1452,9 @@ func (target *registryScan) provideWithGuard(ctx context.Context, userInput stri
 	case "oci-model":
 		return provideOCIModelFromRegistryWithGuard(ctx, strippedInput, creds, options, keychain)
 	case "":
+		if err := rejectNonRegularLocalTarget(userInput); err != nil {
+			return nil, pkg.Context{}, nil, err
+		}
 		sources := nonRegistrySources
 		if hasExistingLocalRegularFile(userInput) {
 			sources = nonRegistryWithSnap
@@ -1428,6 +1474,11 @@ func (target *registryScan) provideWithGuard(ctx context.Context, userInput stri
 		}
 		return target.provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, true, true)
 	default:
+		if isFileBackedScheme(schemeSource) {
+			if err := rejectNonRegularLocalTarget(strippedInput); err != nil {
+				return nil, pkg.Context{}, nil, err
+			}
+		}
 		// Explicit non-registry scheme (e.g., dir:, file:, docker:, podman:,
 		// docker-archive:, oci-archive:, oci-dir:, snap:, containers-storage:).
 		return pkg.Provide(strippedInput, getProviderConfigForTarget(strippedInput, creds, []string{schemeSource}, options, keychain))

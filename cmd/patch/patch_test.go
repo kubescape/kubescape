@@ -234,6 +234,8 @@ func Test_validateImagePatchInfo_PushWithNormalizedOutputMode(t *testing.T) {
 // scans (shared.ImageScanFormats) and rejects formats that are not (e.g. gitlab-codequality, which
 // anchors posture findings to repository files that patch's image-only results never populate), plus the empty-value case.
 func TestPatchCmd_FormatFlagValidation(t *testing.T) {
+	t.Setenv(shared.RegistryUsernameEnvVar, "")
+	t.Setenv(shared.RegistryPasswordEnvVar, "")
 	mockKubescape := &mocks.MockIKubescape{}
 
 	for _, format := range shared.ImageScanFormats {
@@ -374,6 +376,53 @@ func TestPatchCmd_RegistryCredentialFlagsBeatEnv(t *testing.T) {
 
 	assert.Equal(t, flagUser, cmd.PersistentFlags().Lookup("username").Value.String())
 	assert.Equal(t, flagCredential, cmd.PersistentFlags().Lookup("password").Value.String())
+}
+
+func TestPatchCmd_RegistryCredentialPairingValidation(t *testing.T) {
+	user := registryFixtureValue("test", "user")
+	cred := registryFixtureValue("test", "credential")
+
+	tests := []struct {
+		name      string
+		envUser   string
+		envPass   string
+		extraArgs []string
+		wantErr   error
+	}{
+		{name: "username flag only", extraArgs: []string{"--username", user}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "password flag only", extraArgs: []string{"--password", cred}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "whitespace username only", extraArgs: []string{"--username", " "}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "whitespace password only", extraArgs: []string{"--password", " "}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "both whitespace only", extraArgs: []string{"--username", " ", "--password", " "}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "whitespace password", extraArgs: []string{"--username", user, "--password", "   "}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "env username only", envUser: user, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "env whitespace username only", envUser: " ", wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "env pair with explicit empty password flag", envUser: user, envPass: cred, extraArgs: []string{"--password", ""}, wantErr: shared.ErrRegistryUsernamePassword},
+		{name: "username flag pairs with env password", envPass: cred, extraArgs: []string{"--username", user}},
+		{name: "both absent"},
+		{name: "explicitly empty flags", extraArgs: []string{"--username", "", "--password", ""}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KUBESCAPE_REGISTRY_USERNAME", tc.envUser)
+			t.Setenv("KUBESCAPE_REGISTRY_PASSWORD", tc.envPass)
+
+			called := false
+			ks := &recordingPatchKubescape{onPatch: func() { called = true }}
+			cmd := GetPatchCmd(ks)
+			cmd.SetArgs(append([]string{"--image", "nginx:1.23"}, tc.extraArgs...))
+
+			err := cmd.Execute()
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.False(t, called, "ks.Patch must not be called with incomplete credentials")
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, called)
+		})
+	}
 }
 
 func Test_applyRegistryCredentialsFromEnv(t *testing.T) {
@@ -679,6 +728,8 @@ func Test_validateImagePatchInfo_GeneratedTagLengthBoundary(t *testing.T) {
 	})
 
 	t.Run("cmd_fails_before_scanning_when_generated_tag_exceeds_limit", func(t *testing.T) {
+		t.Setenv(shared.RegistryUsernameEnvVar, "")
+		t.Setenv(shared.RegistryPasswordEnvVar, "")
 		called := false
 		ks := &recordingPatchKubescape{onPatch: func() { called = true }}
 		cmd := GetPatchCmd(ks)
@@ -696,6 +747,8 @@ func Test_validateImagePatchInfo_GeneratedTagLengthBoundary(t *testing.T) {
 	})
 
 	t.Run("cmd_dispatches_in_local_mode_when_generated_tag_exceeds_limit", func(t *testing.T) {
+		t.Setenv(shared.RegistryUsernameEnvVar, "")
+		t.Setenv(shared.RegistryPasswordEnvVar, "")
 		called := false
 		ks := &recordingPatchKubescape{onPatch: func() { called = true }}
 		cmd := GetPatchCmd(ks)
@@ -802,6 +855,8 @@ func (thresholdExceededKubescape) Patch(_ *metav1.PatchInfo, _ *cautils.ScanInfo
 }
 
 func TestGetPatchCmd_SeverityThresholdDoesNotPrintUsage(t *testing.T) {
+	t.Setenv(shared.RegistryUsernameEnvVar, "")
+	t.Setenv(shared.RegistryPasswordEnvVar, "")
 	cmd := GetPatchCmd(&thresholdExceededKubescape{})
 	var buf strings.Builder
 	cmd.SetOut(&buf)
@@ -815,6 +870,8 @@ func TestGetPatchCmd_SeverityThresholdDoesNotPrintUsage(t *testing.T) {
 }
 
 func TestGetPatchCmd_ValidationErrorStillPrintsUsage(t *testing.T) {
+	t.Setenv(shared.RegistryUsernameEnvVar, "")
+	t.Setenv(shared.RegistryPasswordEnvVar, "")
 	cmd := GetPatchCmd(&thresholdExceededKubescape{})
 	var buf strings.Builder
 	cmd.SetOut(&buf)
@@ -839,6 +896,8 @@ func TestGetPatchCmd_RejectsUnexpectedArgs(t *testing.T) {
 }
 
 func TestGetPatchCmd_WhitespaceFlags(t *testing.T) {
+	t.Setenv(shared.RegistryUsernameEnvVar, "")
+	t.Setenv(shared.RegistryPasswordEnvVar, "")
 	mockKubescape := &mocks.MockIKubescape{}
 
 	t.Run("rejects_whitespace_image", func(t *testing.T) {
@@ -936,6 +995,8 @@ func (c *capturePatchKubescape) Patch(patchInfo *metav1.PatchInfo, scanInfo *cau
 }
 
 func TestPatchCmd_OutputFlagValidation(t *testing.T) {
+	t.Setenv(shared.RegistryUsernameEnvVar, "")
+	t.Setenv(shared.RegistryPasswordEnvVar, "")
 	t.Run("rejects_empty_output", func(t *testing.T) {
 		mock := &capturePatchKubescape{}
 		cmd := GetPatchCmd(mock)

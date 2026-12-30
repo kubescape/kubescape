@@ -372,6 +372,10 @@ Coverage is an aggregate measure of scan completeness, not the
 percentage of Terraform resources successfully scanned. A lower
 threshold may therefore allow scans with skipped resources.
 
+`kubectl_manifest` resources count in the same way. Before Kubescape read them,
+they were left out without a skipped-manifest entry, so a module that uses them
+with values Kubescape can't resolve can now have a lower coverage score.
+
 This migration applies to both Terraform file and directory scans.
 The coverage gate evaluates recorded coverage limitations; it does
 not guarantee that every Terraform resource was discovered or
