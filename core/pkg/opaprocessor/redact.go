@@ -2136,7 +2136,7 @@ scan:
 	for i := span[0]; i < len(raw); i++ {
 		c := raw[i]
 		switch {
-		case quote == '\'' && !(ansi && c == '\\'):
+		case quote == '\'' && (!ansi || c != '\\'):
 			if c == '\'' {
 				quote = 0
 			}
