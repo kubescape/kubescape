@@ -20,12 +20,17 @@ A weekly run of `k8scveindex-feed.yaml` (and manual `workflow_dispatch`) checks 
 
 ### Issue triage and assignment
 
-`contribution-policy.yaml` handles issue assignment commands and checks linked
-issues for triage and ownership. Its scheduled run reminds contributors about
-inactive assignments and requested changes before releasing assignments or
-closing PRs. It calls the commit-pinned shared action in `kubescape/workflows` without
-checking out contributor code. It is disabled until maintainers configure the
-rollout timestamp. See the [shared policy and activation instructions](https://github.com/kubescape/workflows/blob/main/docs/contribution-policy.md).
+Once maintainers set `CONTRIBUTION_POLICY_START`, anyone can use `/assign-me`
+or `/assign @user` after triage. Triagers and maintainers can assign themselves
+or others earlier. A successful assignment then removes `status: needs-triage`.
+
+The limits are five active issue assignments and five open PRs per contributor
+in this repository. Drafts count. A sixth PR fails the **Contribution policy**
+check until a slot opens. The limit alone never closes a PR or cancels its CI.
+
+`contribution-policy.yaml` queues events in one repository-wide group so that
+assignment commands run in order. It calls a commit-pinned action without
+checking out contributor code. See the [shared policy and activation instructions](https://github.com/kubescape/workflows/blob/main/docs/contribution-policy.md).
 
 ### Reviewing a PR
 
@@ -47,8 +52,12 @@ The E2E system tests do **not** run on merge — `run-system-tests` is gated on 
 
 ### Managing concurrent PR runs
 
-Every workflow that runs on a pull request uses the same concurrency grouping: a PR's runs share one group keyed on its ref, so a new push cancels the run it made obsolete (`cancel-in-progress` on pull request events only), while runs from any other trigger — a push to `master`, a schedule, a manual dispatch — each get a group of their own and are never cancelled or replaced by a pending run (`github.run_id`). That is the whole of the CI-load control this repository applies, and it is applied per pull request by choice, not per contributor: grouping by PR author is expressible (`github.event.pull_request.user.login` is available in a concurrency group), but it would only serialize or cancel one contributor's PRs against each other — it does not cap how many PRs a contributor may hold open, and cancelling a legitimate second PR because a first is still running is worse than running both. Capping open PRs per contributor, or gating first-time contributors behind an approval label, remains an organization-level policy outside these workflow files; the tradeoff is recorded in issue #3020 and deliberately not implemented here, because a hard cap blocks legitimate parallel work (a fix, its test, and its docs change are often three PRs) while the per-ref grouping already removes the wasteful kind of run — superseded ones.
-
+The CI workflows group PR runs by ref. A new push cancels superseded runs
+for the same PR. Pushes to `master`, schedules and manual runs use
+`github.run_id` so each run keeps its own result. As discussed in #3020,
+CI runs for different PRs by the same author stay independent. The
+[contribution policy](#issue-triage-and-assignment) checks open PR counts
+separately.
 
 ## Release process
 

@@ -48,5 +48,8 @@ func TestContributionPolicyTrustBoundary(t *testing.T) {
 	step := job.Steps[0]
 	require.Empty(t, step.Run, "privileged caller must not execute shell snippets")
 	require.Regexp(t, `^kubescape/workflows/\.github/actions/contribution-policy@[0-9a-f]{40}$`, step.Uses)
-	require.Equal(t, map[string]string{"start": "${{ vars.CONTRIBUTION_POLICY_START }}"}, step.With)
+	require.Equal(t, map[string]string{
+		"start":            "${{ vars.CONTRIBUTION_POLICY_START }}",
+		"assignment-pilot": "true",
+	}, step.With)
 }
