@@ -69,6 +69,44 @@ variable "suffix" { default = "default" }
 	}
 }
 
+// A .tofu file that leads out of the workspace is not read. It is reported as
+// skipped, and doesn't take the place of the .tf file with the same name, nor
+// of the module calls in it.
+func TestLoadResourcesFromTerraform_OpenTofuSymlinkOutsideWorkspace(t *testing.T) {
+	outside := resolvedTempDir(t)
+	writeTerraformFiles(t, outside, map[string]string{
+		"main.tofu":  terraformConfigMap("outside", "outside"),
+		"extra.tofu": terraformConfigMap("outside_extra", "outside-extra"),
+	})
+	dir := resolvedTempDir(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "app"), 0o750))
+	writeTerraformFiles(t, dir, map[string]string{
+		"main.tf": terraformConfigMap("inside", "inside") + "module \"app\" {\n  source = \"./app\"\n  name = \"called\"\n}\n",
+		"app/main.tf": `
+variable "name" { default = "not-called" }
+
+resource "kubernetes_config_map_v1" "module" {
+  metadata { name = var.name }
+}
+`,
+	})
+	for _, name := range []string{"main.tofu", "extra.tofu"} {
+		if err := os.Symlink(filepath.Join(outside, name), filepath.Join(dir, name)); err != nil {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+	}
+
+	logs := captureFilterWarnings(t)
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil, dir)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"called", "inside"}, sortedNames(workloadsByName(t, workloads)))
+	assert.ElementsMatch(t, []SkippedManifest{
+		{Path: filepath.Join(dir, "main.tofu"), Reason: workspaceEscapeReason},
+		{Path: filepath.Join(dir, "extra.tofu"), Reason: workspaceEscapeReason},
+	}, skips)
+	assert.NotContains(t, logs(), "OpenTofu reads the .tofu file with the same name instead")
+}
+
 func TestOutputCollisionFileFormat_OpenTofu(t *testing.T) {
 	assert.Equal(t, FileFormat(TerraformFileFormat), OutputCollisionFileFormat("deploy/main.tofu"))
 }
