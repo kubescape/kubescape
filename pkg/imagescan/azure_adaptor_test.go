@@ -1374,19 +1374,82 @@ func TestSanitizeACRExchangeErrorBodyTruncatesAndRedacts(t *testing.T) {
 	tokVal := "dummy" + "Val99"
 	bearerVal := "opaque" + "Bearer88"
 	headerVal := "hdr" + "Bearer77"
+	escapedVal := "esc" + "Secret66"
 	raw := fmt.Sprintf(
-		`{"error":"bad_req","access_%s":"%s","authorization":"Bearer %s","note":"%s authorization: Bearer %s Bearer standalone%s %s"}`,
-		"token", tokVal, bearerVal, jwt, headerVal, tokVal, strings.Repeat("x", 400),
+		`{"error":"bad_req","access_%s":"%s","authorization":"Bearer %s","msg":"{\"access_%s\":\"%s\"}","note":"%s authorization: Bearer %s Bearer standalone%s %s"}`,
+		"token", tokVal, bearerVal, "token", escapedVal, jwt, headerVal, tokVal, strings.Repeat("x", 400),
 	)
 	got := sanitizeACRExchangeErrorBody([]byte(raw))
 	assert.NotContains(t, got, tokVal)
 	assert.NotContains(t, got, bearerVal)
 	assert.NotContains(t, got, headerVal)
+	assert.NotContains(t, got, escapedVal)
 	assert.NotContains(t, got, jwtSig)
 	assert.Contains(t, got, "[REDACTED]")
 	assert.Contains(t, got, "[REDACTED_JWT]")
 	assert.True(t, strings.HasSuffix(got, "... (truncated)"))
 	assert.LessOrEqual(t, len(got), acrExchangeErrBodyLimit+len("... (truncated)"))
+}
+
+func TestACRKeychainAuthenticatorRefreshesAfterExpiry(t *testing.T) {
+	const registryHost = "refresh-auth.azurecr.io"
+	var mu sync.Mutex
+	nowTime := time.Unix(1700000000, 0)
+	exchangeCalls := 0
+	var tok1, tok2 string
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		exchangeCalls++
+		callNum := exchangeCalls
+		curNow := nowTime
+		mu.Unlock()
+		var tok string
+		if callNum == 1 {
+			tok = fakeJWT(t, map[string]any{"exp": curNow.Add(2 * time.Minute).Unix()})
+			tok1 = tok
+		} else {
+			tok = fakeJWT(t, map[string]any{"exp": curNow.Add(10 * time.Minute).Unix()})
+			tok2 = tok
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"refresh_token":"` + tok + `"}`))
+	}))
+	defer server.Close()
+
+	stubCred := &stubTokenCredential{token: azcore.AccessToken{Token: "aad-tok", ExpiresOn: nowTime.Add(time.Hour)}}
+	k := &azureACRKeychain{
+		httpClient: newRedirectingClient(server.Listener.Addr().String()),
+		credProvider: func(cloud.Configuration) (azcore.TokenCredential, error) {
+			return stubCred, nil
+		},
+		now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return nowTime
+		},
+	}
+
+	ref, err := name.ParseReference(registryHost + "/team/app:v1")
+	require.NoError(t, err)
+
+	auth, err := k.ResolveContext(context.Background(), ref.Context())
+	require.NoError(t, err)
+	cfg1, err := auth.Authorization()
+	require.NoError(t, err)
+	assert.Equal(t, tok1, cfg1.IdentityToken)
+	assert.Equal(t, 1, exchangeCalls)
+
+	// Advance past tok1's exp - 1m skew and call Authorization on the SAME authenticator.
+	mu.Lock()
+	nowTime = nowTime.Add(90 * time.Second)
+	mu.Unlock()
+
+	cfg2, err := auth.Authorization()
+	require.NoError(t, err)
+	assert.Equal(t, tok2, cfg2.IdentityToken)
+	assert.NotEqual(t, tok1, tok2)
+	assert.Equal(t, 2, exchangeCalls)
 }
 
 func TestACRKeychainNearExpiryJWTIsNotCachedForFallbackInterval(t *testing.T) {

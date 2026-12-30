@@ -524,8 +524,8 @@ const (
 
 var (
 	acrErrorJWTRegex    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
-	acrErrorTokenRegex  = regexp.MustCompile(`(?i)("?(?:access_token|refresh_token|id_token|client_secret|authorization|bearer)"?\s*[:=]\s*"?(?:bearer\s+)?)([^\s",}&]+)`)
-	acrErrorBearerRegex = regexp.MustCompile(`(?i)\b(bearer\s+)([^\s",}&]+)`)
+	acrErrorTokenRegex  = regexp.MustCompile(`(?i)((?:\\?")?(?:access_token|refresh_token|id_token|client_secret|authorization|bearer)(?:\\?")?\s*[:=]\s*(?:\\?")?(?:bearer\s+)?)([^\s"\\,}&]+)`)
+	acrErrorBearerRegex = regexp.MustCompile(`(?i)\b(bearer\s+)([^\s"\\,}&]+)`)
 )
 
 // newACRKeychain returns an authn.Keychain (and authn.ContextKeychain) that
@@ -700,8 +700,7 @@ func (k *azureACRKeychain) ResolveContext(ctx context.Context, target authn.Reso
 	reqCtx, cancel := context.WithTimeout(ctx, acrExchangeTimeout)
 	defer cancel()
 
-	identityToken, err := k.acrIdentityToken(reqCtx, registry, cloudConfig)
-	if err != nil {
+	if _, err := k.acrIdentityToken(reqCtx, registry, cloudConfig); err != nil {
 		if ctx.Err() != nil {
 			return authn.Anonymous, ctx.Err()
 		}
@@ -712,7 +711,39 @@ func (k *azureACRKeychain) ResolveContext(ctx context.Context, target authn.Reso
 		return authn.Anonymous, nil
 	}
 
-	return authn.FromConfig(authn.AuthConfig{IdentityToken: identityToken}), nil
+	return &azureACRAuthenticator{
+		keychain:    k,
+		registry:    registry,
+		cloudConfig: cloudConfig,
+	}, nil
+}
+
+// azureACRAuthenticator re-consults the keychain's expiry-aware token cache
+// on every Authorization call, so long-lived pulls refresh near-expiry tokens
+// without retaining a static token for a fixed 30-minute window.
+type azureACRAuthenticator struct {
+	keychain    *azureACRKeychain
+	registry    string
+	cloudConfig cloud.Configuration
+}
+
+var _ authn.Authenticator = (*azureACRAuthenticator)(nil)
+
+func (a *azureACRAuthenticator) Authorization() (*authn.AuthConfig, error) {
+	return a.AuthorizationContext(context.Background())
+}
+
+func (a *azureACRAuthenticator) AuthorizationContext(ctx context.Context) (*authn.AuthConfig, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, acrExchangeTimeout)
+	defer cancel()
+	identityToken, err := a.keychain.acrIdentityToken(reqCtx, a.registry, a.cloudConfig)
+	if err != nil {
+		return nil, err
+	}
+	return &authn.AuthConfig{IdentityToken: identityToken}, nil
 }
 
 // acrIdentityToken returns a cached ACR refresh token for registry when valid,
