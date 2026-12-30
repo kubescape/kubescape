@@ -524,14 +524,44 @@ func TestJSONStream_CommentBetweenRecordsFailsConsistently(t *testing.T) {
 			wantRecord: "document 0 record 1",
 		},
 		{
-			name:       "one_record_before_comment",
-			data:       first + "\n# second and third pods below\n" + second + "\n" + third + "\n",
+			name:       "leading_comment_nel",
+			data:       "# c\u0085" + first + "\n" + second + "\n",
 			wantRecord: "document 0 record 1",
 		},
 		{
-			name:       "one_record_before_cr_comment",
-			data:       first + "\r# second below\r" + second + "\r",
+			name:       "leading_comment_line_sep",
+			data:       "# c\u2028" + first + "\n" + second + "\n",
 			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "leading_comment_para_sep",
+			data:       "# c\u2029" + first + "\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "one_record_before_comment",
+			data:       first + "\n# second and third pods below\n" + second + "\n" + third + "\n",
+			wantRecord: "document 0 record 2",
+		},
+		{
+			name:       "one_record_before_cr_comment",
+			data:       first + "\r# second and third below\r" + second + "\r" + third + "\r",
+			wantRecord: "document 0 record 2",
+		},
+		{
+			name:       "one_record_before_nel_comment",
+			data:       first + "\n# c\u0085" + second + "\u0085" + third + "\n",
+			wantRecord: "document 0 record 2",
+		},
+		{
+			name:       "one_record_before_line_sep_comment",
+			data:       first + "\n# c\u2028" + second + "\u2028" + third + "\n",
+			wantRecord: "document 0 record 2",
+		},
+		{
+			name:       "one_record_before_para_sep_comment",
+			data:       first + "\n# c\u2029" + second + "\u2029" + third + "\n",
+			wantRecord: "document 0 record 2",
 		},
 		{
 			name:       "two_records_before_comment",
@@ -544,8 +574,23 @@ func TestJSONStream_CommentBetweenRecordsFailsConsistently(t *testing.T) {
 			wantRecord: "document 0 record 1",
 		},
 		{
+			name:       "repeated_doc_end_markers_before_second_record",
+			data:       "# header\n" + first + "\n...\n...\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
 			name:       "doc_end_marker_with_comment_before_second_record",
 			data:       "# header\n" + first + "\n... # end\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "two_doc_end_markers_on_same_line",
+			data:       "# header\n" + first + "\n... ...\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "second_doc_end_marker_indented",
+			data:       "# header\n" + first + "\n...\n  ...\n",
 			wantRecord: "document 0 record 1",
 		},
 		{
@@ -583,12 +628,24 @@ func TestJSONStream_CommentBetweenRecordsFailsConsistently(t *testing.T) {
 	}
 
 	t.Run("single_json_object_with_trailing_comment_remains_valid_yaml", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "single.yaml")
-		require.NoError(t, os.WriteFile(path, []byte(first+"\n# trailing comment\n"), 0o600))
-		items, err := ParseLocalWorkloads([]string{path})
-		require.NoError(t, err)
-		require.Len(t, items, 1)
-		require.Equal(t, "first", items[0].GetName())
+		for _, tc := range []struct {
+			name   string
+			suffix string
+		}{
+			{name: "lf", suffix: "\n# trailing comment\n"},
+			{name: "nel", suffix: "\u0085# trailing\n"},
+			{name: "line_sep", suffix: "\u2028# trailing\n"},
+			{name: "para_sep", suffix: "\u2029# trailing\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), tc.name+".yaml")
+				require.NoError(t, os.WriteFile(path, []byte(first+tc.suffix), 0o600))
+				items, err := ParseLocalWorkloads([]string{path})
+				require.NoError(t, err)
+				require.Len(t, items, 1)
+				require.Equal(t, "first", items[0].GetName())
+			})
+		}
 	})
 
 	t.Run("single_json_object_with_explicit_end_marker_remains_valid", func(t *testing.T) {
@@ -597,6 +654,8 @@ func TestJSONStream_CommentBetweenRecordsFailsConsistently(t *testing.T) {
 			data string
 		}{
 			{name: "leading_comment_and_end_marker", data: "# header\n" + first + "\n...\n"},
+			{name: "repeated_end_markers", data: "# header\n" + first + "\n...\n...\n"},
+			{name: "repeated_end_markers_with_comments", data: "# header\n" + first + "\n... # first\n...\n# trailing\n"},
 			{name: "end_marker_with_inline_and_trailing_comments", data: "# header\n" + first + "\n... # end\n# trailing\n"},
 			{name: "cr_line_breaks_and_end_marker", data: "# header\r" + first + "\r...\r"},
 			{name: "leading_comment_and_end_marker_at_eof", data: "# header\n" + first + "\n..."},
@@ -629,9 +688,9 @@ func TestJSONStream_CommentBetweenRecordsFailsConsistently(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, items, 1)
 				require.Equal(t, tc.want, items[0].GetAnnotations()["k"])
-				require.NoError(t, validateDocumentTail([]byte(raw), 0))
-				require.NoError(t, validateDocumentTail([]byte(strings.Replace(raw, "\n# trailing comment\n", "\n...\n", 1)), 0))
-				require.NoError(t, validateDocumentTail([]byte(strings.Replace(raw, "\n# trailing comment\n", "\n... # end\n", 1)), 0))
+				for _, suffix := range []string{"\n# trailing comment\n", "\u0085# trailing\n", "\u2028# trailing\n", "\u2029# trailing\n", "\n...\n", "\n...\n...\n", "\n... # end\n"} {
+					require.NoError(t, validateDocumentTail([]byte(strings.Replace(raw, "\n# trailing comment\n", suffix, 1)), 0))
+				}
 			})
 		}
 	})

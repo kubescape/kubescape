@@ -621,51 +621,74 @@ type documentRecordError struct {
 func (e *documentRecordError) Error() string { return e.err.Error() }
 func (e *documentRecordError) Unwrap() error { return e.err }
 
-// skipYAMLBlanksAndComments skips leading whitespace and '#' comment lines.
+// trimYAMLWhitespace skips leading ASCII spaces, tabs, and any YAML line break
+// recognized by lineBreakLen (CR LF, CR, LF, NEL, U+2028, U+2029).
+func trimYAMLWhitespace(data []byte) []byte {
+	for len(data) > 0 {
+		if data[0] == ' ' || data[0] == '\t' {
+			data = data[1:]
+			continue
+		}
+		if n := lineBreakLen(data); n > 0 {
+			data = data[n:]
+			continue
+		}
+		break
+	}
+	return data
+}
+
+// skipToLineBreak returns the slice immediately after the first YAML line
+// break (see lineBreakLen), or nil if no line break is present.
+func skipToLineBreak(data []byte) []byte {
+	for i := 0; i < len(data); i++ {
+		if n := lineBreakLen(data[i:]); n > 0 {
+			return data[i+n:]
+		}
+	}
+	return nil
+}
+
+// skipYAMLBlanksAndComments skips leading whitespace (including YAML line
+// breaks) and '#' comment lines.
 func skipYAMLBlanksAndComments(data []byte) []byte {
 	for len(data) > 0 {
-		trimmed := bytes.TrimLeft(data, " \t\r\n")
+		trimmed := trimYAMLWhitespace(data)
 		if len(trimmed) == 0 || trimmed[0] != '#' {
 			return trimmed
 		}
-		if nl := bytes.IndexAny(trimmed, "\r\n"); nl >= 0 {
-			data = trimmed[nl+1:]
-			continue
-		}
-		return nil
+		data = skipToLineBreak(trimmed)
 	}
 	return nil
 }
 
 // isTrailingYAMLCommentOrDocEnd reports whether data (immediately after a
-// decoded JSON value) contains only whitespace, '#' comments, and an optional
-// YAML document-end marker ("...") starting at column 1.
+// decoded JSON value) contains only whitespace (including YAML line breaks),
+// '#' comments, and one or more optional YAML document-end markers ("...")
+// starting at column 1.
 func isTrailingYAMLCommentOrDocEnd(data []byte) bool {
-	if len(skipYAMLBlanksAndComments(data)) == 0 {
-		return true
-	}
 	pos := data
 	atLineStart := false
 	for len(pos) > 0 {
-		switch pos[0] {
-		case '\r', '\n':
+		if n := lineBreakLen(pos); n > 0 {
 			atLineStart = true
-			pos = pos[1:]
+			pos = pos[n:]
+			continue
+		}
+		switch pos[0] {
 		case ' ', '\t':
 			atLineStart = false
 			pos = pos[1:]
 		case '#':
-			nl := bytes.IndexAny(pos, "\r\n")
-			if nl < 0 {
-				return true
-			}
-			pos = pos[nl+1:]
+			pos = skipToLineBreak(pos)
 			atLineStart = true
 		default:
 			if atLineStart && bytes.HasPrefix(pos, []byte("...")) {
 				after := pos[3:]
-				if len(after) == 0 || after[0] == ' ' || after[0] == '\t' || after[0] == '\r' || after[0] == '\n' {
-					return len(skipYAMLBlanksAndComments(after)) == 0
+				if len(after) == 0 || after[0] == ' ' || after[0] == '\t' || lineBreakLen(after) > 0 {
+					pos = after
+					atLineStart = false
+					continue
 				}
 			}
 			return false
@@ -678,14 +701,20 @@ func isTrailingYAMLCommentOrDocEnd(data []byte) bool {
 // from JSON stream mode to YAML after 0 or 1 JSON records when it hits a '#'
 // comment and silently dropping subsequent root values. Pure JSON streams and
 // single JSON objects (even with valid JSON escapes such as "\/" or surrogate
-// pairs) followed only by whitespace, comments, or an explicit YAML "..."
-// document-end marker are accepted without passing JSON syntax through yaml.v3.
+// pairs) followed only by whitespace, comments, or explicit YAML "..."
+// document-end markers are accepted without passing JSON syntax through yaml.v3.
+// A single JSON record followed by a '#' comment and one trailing document is
+// also accepted because the decoder returns both records without dropping any.
 func validateDocumentTail(doc []byte, fallbackRecord int) error {
+	return validateDocumentTailWithOffset(doc, fallbackRecord, 0, true)
+}
+
+func validateDocumentTailWithOffset(doc []byte, fallbackRecord, recordOffset int, allowCommentSwitch bool) error {
 	leading := skipYAMLBlanksAndComments(doc)
 	if len(leading) == 0 {
 		return nil
 	}
-	hasLeadingComment := len(bytes.TrimLeft(doc, " \t\r\n")) != len(leading)
+	hasLeadingComment := len(trimYAMLWhitespace(doc)) != len(leading)
 	if leading[0] == '{' || leading[0] == '[' {
 		dec := json.NewDecoder(bytes.NewReader(leading))
 		var afterFirst int64
@@ -695,7 +724,7 @@ func validateDocumentTail(doc []byte, fallbackRecord int) error {
 			if err == io.EOF {
 				if hasLeadingComment && rec > 1 {
 					return &documentRecordError{
-						record: 1,
+						record: recordOffset + 1,
 						err:    fmt.Errorf("multiple JSON records after leading comment without '---' separator"),
 					}
 				}
@@ -708,13 +737,24 @@ func validateDocumentTail(doc []byte, fallbackRecord int) error {
 					break
 				}
 				// If a single JSON value was followed only by whitespace,
-				// '#' comments, or an explicit YAML document-end marker, keep
+				// '#' comments, or explicit YAML document-end markers, keep
 				// the document valid (preserving JSON escapes like "\/" and
 				// surrogate pairs that yaml.v3 rejects).
-				if rec == 1 && isTrailingYAMLCommentOrDocEnd(leading[afterFirst:]) {
+				rem := leading[afterFirst:]
+				if rec == 1 && isTrailingYAMLCommentOrDocEnd(rem) {
 					return nil
 				}
-				return &documentRecordError{record: rec, err: err}
+				// When the first JSON record is followed by a '#' comment and
+				// exactly one trailing document, k8syaml.NewYAMLOrJSONDecoder
+				// switches to YAML and returns both records without dropping
+				// anything. Validate the post-comment tail as a single document
+				// so any further record that would be dropped still fails.
+				if rec == 1 && allowCommentSwitch && !hasLeadingComment {
+					if trimmedRem := trimYAMLWhitespace(rem); len(trimmedRem) > 0 && trimmedRem[0] == '#' {
+						return validateDocumentTailWithOffset(rem, fallbackRecord, 1, false)
+					}
+				}
+				return &documentRecordError{record: recordOffset + rec, err: err}
 			}
 			if rec == 0 {
 				afterFirst = dec.InputOffset()
