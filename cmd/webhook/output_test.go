@@ -52,6 +52,7 @@ func sampleReport(dir string) *analysisReport {
 				}},
 			},
 			{
+				Ref:                  1,
 				APIVersion:           "apps/v1",
 				Kind:                 "Deployment",
 				Namespace:            "dev",
@@ -66,6 +67,7 @@ func sampleReport(dir string) *analysisReport {
 				}},
 			},
 			{
+				Ref:                  2,
 				APIVersion:           "apps/v1",
 				Kind:                 "Deployment",
 				Namespace:            "staging",
@@ -88,9 +90,10 @@ func sampleReport(dir string) *analysisReport {
 	manifestPath := filepath.Join(dir, "manifests", "deploy.yaml")
 	return &analysisReport{
 		Analysis: a,
-		Sources: map[string]workloadSource{
-			subjectKey("apps/v1", "Deployment", "dev", "worker"):     {File: manifestPath, Line: 12},
-			subjectKey("apps/v1", "Deployment", "staging", "canary"): {File: manifestPath, Line: 30},
+		Sources: []workloadSource{
+			{File: manifestPath, Line: 1},
+			{File: manifestPath, Line: 12},
+			{File: manifestPath, Line: 30},
 		},
 	}
 }

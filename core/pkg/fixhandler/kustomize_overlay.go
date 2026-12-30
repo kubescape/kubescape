@@ -435,7 +435,7 @@ func loadReplacements(meta kustomizationMeta, overlayDir string, sourceRoot *os.
 // replacementOverwrites reports whether a replacement writes the field at
 // fixPath or an object around it. Replacements run after patches, so such a
 // fix would be lost, or select another container if a container list is set.
-func replacementOverwrites(replacements []interface{}, targetKind, targetName, fixPath string) bool {
+func replacementOverwrites(replacements []interface{}, resource *replacementTarget, fixPath string) bool {
 	fixParts, err := parseYAMLPath(fixPath)
 	if err != nil {
 		return false
@@ -445,7 +445,7 @@ func replacementOverwrites(replacements []interface{}, targetKind, targetName, f
 		targets, _ := r["targets"].([]interface{})
 		for _, rawTarget := range targets {
 			target, _ := rawTarget.(map[string]interface{})
-			if sel, ok := target["select"].(map[string]interface{}); ok && !patchTargetsResource(sel, targetKind, targetName) {
+			if sel, ok := target["select"].(map[string]interface{}); ok && (!patchTargetsResource(sel, resource.kind, resource.name) || resource.isExcluded(target)) {
 				continue
 			}
 			fieldPaths, _ := target["fieldPaths"].([]interface{})
@@ -453,7 +453,7 @@ func replacementOverwrites(replacements []interface{}, targetKind, targetName, f
 				fieldPaths = []interface{}{"metadata.name"} // the default of Kustomize
 			}
 			for _, rawPath := range fieldPaths {
-				if fieldPath, ok := rawPath.(string); ok && fieldPathCovers(fieldPath, fixParts) {
+				if fieldPath, ok := rawPath.(string); ok && fieldPathCovers(fieldPath, fixParts, resource) {
 					return true
 				}
 			}
@@ -464,12 +464,15 @@ func replacementOverwrites(replacements []interface{}, targetKind, targetName, f
 
 // fieldPathCovers reports whether a replacement field path is the path in
 // fixParts, a parent of it or a field inside it. A list element counts as
-// covered however the field path selects it, because a selector such as
-// [name=app] cannot be compared with an index.
-func fieldPathCovers(fieldPath string, fixParts []yamlPathPart) bool {
+// covered unless the field path surely selects another container.
+func fieldPathCovers(fieldPath string, fixParts []yamlPathPart, resource *replacementTarget) bool {
 	parts := utils.SmarterPathSplitter(fieldPath, ".")
 	for i, part := range parts[:min(len(parts), len(fixParts))] {
-		if !fixParts[i].sequence && part != "*" && part != fixParts[i].key {
+		if fixParts[i].sequence {
+			if resource.isOtherContainer(part, fixParts[:i+1]) {
+				return false
+			}
+		} else if part != "*" && part != fixParts[i].key {
 			return false
 		}
 	}
@@ -696,26 +699,39 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 	if err != nil {
 		return nil, err
 	}
-	selectKind := selectableKind(meta, fix.Resource.GetKind(), overlayDir, sourceRoot)
-	selectName := selectableName(meta, fix.Resource.GetKind(), fix.Resource.GetName(), overlayDir, sourceRoot)
+	resource := &replacementTarget{object: workingObj, replacements: replacements}
+	if len(replacements) > 0 {
+		sources := &overlaySources{root: sourceRoot, kind: fix.Resource.GetKind(), name: fix.Resource.GetName(), namespace: fix.Resource.GetNamespace()}
+		if sources.readDir(overlayDir) {
+			resource.sources = sources
+		}
+		if !sources.renames {
+			resource.kind, resource.name = sources.kind, sources.name
+		}
+	}
+
+	var expandedFixPaths []armotypes.FixPath
+	for _, key := range exprKeys {
+		if fp := fix.YamlExpressions[key]; fp.Path != "" {
+			expandedFixPaths = append(expandedFixPaths, expandWildcardFixPaths(workingObj, fp)...)
+		}
+	}
+	for _, fp := range expandedFixPaths {
+		if parts, err := parseYAMLPath(fp.Path); err == nil {
+			resource.fixes = append(resource.fixes, parts)
+		}
+	}
 
 	var concreteFixPaths []armotypes.FixPath
-	for _, key := range exprKeys {
-		fp := fix.YamlExpressions[key]
-		if fp.Path == "" {
-			continue
+	for _, efp := range expandedFixPaths {
+		if replacementOverwrites(replacements, resource, efp.Path) {
+			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: a replacement overwrites it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
-		expanded := expandWildcardFixPaths(workingObj, fp)
-		for _, efp := range expanded {
-			if replacementOverwrites(replacements, selectKind, selectName, efp.Path) {
-				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: a replacement overwrites it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
-			}
-			remapped, err := remapContainerFixPath(workingObj, originObj, efp, meta, selfPatchName, overlayDir, sourceRoot)
-			if err != nil {
-				return nil, err
-			}
-			concreteFixPaths = append(concreteFixPaths, remapped)
+		remapped, err := remapContainerFixPath(workingObj, originObj, efp, meta, selfPatchName, overlayDir, sourceRoot)
+		if err != nil {
+			return nil, err
 		}
+		concreteFixPaths = append(concreteFixPaths, remapped)
 	}
 
 	// Sort concreteFixPaths so indexed additions (e.g. args[0], args[1]) are resolved in order

@@ -149,11 +149,14 @@ func runCoverage(ctx context.Context, flags *coverageFlags, args []string, outpu
 	if flags.cluster && len(flags.webhooks) > 0 {
 		return errors.New("cannot combine --cluster with --webhooks")
 	}
+	_, hasVerdict, err := normalizeVerdictFilter(flags.verdict)
+	if err != nil {
+		return err
+	}
 
 	var (
 		report     *analysisReport
 		inputFiles []string
-		err        error
 	)
 	if flags.cluster {
 		report, err = clusterAnalyzeFn(ctx, strings.TrimSpace(flags.namespace))
@@ -176,7 +179,7 @@ func runCoverage(ctx context.Context, flags *coverageFlags, args []string, outpu
 	}
 
 	displayed := scoped
-	if strings.TrimSpace(flags.verdict) != "" {
+	if hasVerdict {
 		displayed, err = filterAnalysis(scoped, filterOptions{
 			verdict: flags.verdict,
 		})

@@ -31,6 +31,44 @@ func TestCompletionUsesCommandWriter(t *testing.T) {
 	}
 }
 
+func TestCompletionAcceptsMixedCaseArguments(t *testing.T) {
+	for _, tc := range []struct {
+		arg  string
+		want string
+	}{
+		{"BASH", "bash"},
+		{"Zsh", "zsh"},
+		{"FiSh", "fish"},
+		{"PowerShell", "powershell"},
+	} {
+		t.Run(tc.arg, func(t *testing.T) {
+			var got, want bytes.Buffer
+
+			root := &cobra.Command{Use: "kubescape"}
+			root.AddCommand(GetCompletionCmd())
+			root.SetOut(&got)
+			root.SetErr(io.Discard)
+			root.SetArgs([]string{"completion", tc.arg})
+			if err := root.Execute(); err != nil {
+				t.Fatalf("generate %s completion: %v", tc.arg, err)
+			}
+
+			ref := &cobra.Command{Use: "kubescape"}
+			ref.AddCommand(GetCompletionCmd())
+			ref.SetOut(&want)
+			ref.SetErr(io.Discard)
+			ref.SetArgs([]string{"completion", tc.want})
+			if err := ref.Execute(); err != nil {
+				t.Fatalf("generate %s completion: %v", tc.want, err)
+			}
+
+			if got.String() != want.String() {
+				t.Fatalf("%s completion output did not match %s output", tc.arg, tc.want)
+			}
+		})
+	}
+}
+
 type failingCompletionWriter struct {
 	err error
 }
@@ -57,7 +95,7 @@ func TestCompletionReturnsWriteError(t *testing.T) {
 }
 
 func TestCompletionRejectsInvalidArguments(t *testing.T) {
-	for _, args := range [][]string{nil, {"unknown"}, {"bash", "zsh"}} {
+	for _, args := range [][]string{nil, {"unknown"}, {"UNKNOWN"}, {"ba\u017fh"}, {"bash", "zsh"}} {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
 			var output bytes.Buffer
 			root := &cobra.Command{Use: "kubescape", SilenceUsage: true}
@@ -65,8 +103,12 @@ func TestCompletionRejectsInvalidArguments(t *testing.T) {
 			root.SetOut(&output)
 			root.SetErr(io.Discard)
 			root.SetArgs(append([]string{"completion"}, args...))
-			if err := root.Execute(); err == nil {
+			err := root.Execute()
+			if err == nil {
 				t.Fatal("expected argument validation error")
+			}
+			if len(args) == 1 && !strings.Contains(err.Error(), `invalid argument "`+args[0]+`"`) {
+				t.Fatalf("expected error to preserve original argument %q, got %v", args[0], err)
 			}
 			if output.Len() != 0 {
 				t.Fatalf("invalid arguments generated output: %q", output.String())

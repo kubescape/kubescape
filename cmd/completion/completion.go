@@ -2,6 +2,7 @@ package completion
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -34,7 +35,12 @@ func GetCompletionCmd() *cobra.Command {
 		Example:               fmt.Sprintf(completionCmdExamples, cautils.ExecName()),
 		DisableFlagsInUseLine: true,
 		ValidArgs:             []string{"bash", "zsh", "fish", "powershell"},
-		Args:                  cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
+		Args: cobra.MatchAll(cobra.ExactArgs(1), func(cmd *cobra.Command, args []string) error {
+			if slices.Contains(cmd.ValidArgs, strings.ToLower(args[0])) {
+				return nil
+			}
+			return cobra.OnlyValidArgs(cmd, args)
+		}),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			switch strings.ToLower(args[0]) {
 			case "bash":

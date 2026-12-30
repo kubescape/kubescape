@@ -3,12 +3,14 @@ package k8scveindex
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -126,4 +128,90 @@ func TestLoad_PreservesSymlinkSemantics(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, SourceLocal, src)
 	assert.NotNil(t, ix)
+}
+
+func TestLoad_PropagatesContextErrorOnRefreshFailure(t *testing.T) {
+	t.Run("canceled context before fetch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Error("server should not be contacted with a canceled context")
+		}))
+		defer srv.Close()
+
+		ix, src, err := Load(ctx, Options{URL: srv.URL, Client: srv.Client()})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, ix)
+		assert.Empty(t, src)
+	})
+
+	t.Run("canceled context during fetch", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cancel()
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ix, src, err := Load(ctx, Options{URL: srv.URL, Client: srv.Client()})
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, ix)
+		assert.Empty(t, src)
+	})
+
+	t.Run("deadline exceeded context", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+
+		ix, src, err := Load(ctx, Options{URL: srv.URL, Client: srv.Client()})
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Nil(t, ix)
+		assert.Empty(t, src)
+	})
+
+	t.Run("client timeout still falls back to embedded feed", func(t *testing.T) {
+		var (
+			calls        int
+			hasDeadline  bool
+			transportErr error
+		)
+		// Wait on r.Context().Done() instead of delegating to *http.Transport:
+		// wrapping *http.Transport makes net/http's setRequestCancel also set
+		// req.Cancel, which can race with the deadline and return plain
+		// "net/http: request canceled" rather than a net.Error.
+		client := &http.Client{
+			Timeout: 20 * time.Millisecond,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				_, hasDeadline = r.Context().Deadline()
+				<-r.Context().Done()
+				transportErr = r.Context().Err()
+				return nil, transportErr
+			}),
+		}
+
+		ix, src, err := Load(context.Background(), Options{URL: "http://example.invalid/feed.json", Client: client})
+		require.NoError(t, err)
+		assert.Equal(t, 1, calls)
+		assert.True(t, hasDeadline, "expected client timeout to set a request deadline")
+		var netErr net.Error
+		require.ErrorAs(t, transportErr, &netErr)
+		assert.True(t, netErr.Timeout(), "expected timeout error, got %v", transportErr)
+		assert.Equal(t, SourceEmbedded, src)
+		assert.NotNil(t, ix)
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }

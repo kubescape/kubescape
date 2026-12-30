@@ -105,6 +105,33 @@ func statPSSOutputDestination(output string) (os.FileInfo, error) {
 }
 
 func resolveEffectivePSSOutputPath(output string) (string, error) {
+	return resolvePSSOutputPath(output, true)
+}
+
+// rejectPredictOutputSymlinksBeforeCreate rejects a symlink at the final output
+// path, even when a missing parent hides it until writeOutput creates
+// directories, before any directory is created.
+func rejectPredictOutputSymlinksBeforeCreate(output string) error {
+	_, err := resolvePSSOutputPath(output, false)
+	return err
+}
+
+const (
+	maxPSSSymlinkDepth      = 64
+	maxPSSSymlinkExpansions = 64
+)
+
+var errPSSSymlinkLimit = errors.New("pss output symlink resolution limit exceeded")
+
+func resolvePSSOutputPath(output string, followFinalSymlink bool) (string, error) {
+	expansions := 0
+	return resolvePSSOutputPathInternal(output, followFinalSymlink, make(map[string]struct{}), &expansions, 0)
+}
+
+func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, futureDirs map[string]struct{}, expansions *int, depth int) (string, error) {
+	if depth > maxPSSSymlinkDepth {
+		return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %q", errPSSSymlinkLimit, output)
+	}
 	real, rest, err := resolvePSSBaseAnchor(output)
 	if err != nil {
 		return "", err
@@ -136,17 +163,31 @@ func resolveEffectivePSSOutputPath(output string) (string, error) {
 			}
 			continue
 		}
+		isLast := i == len(segments)-1
 		if len(virtual) > 0 {
 			virtual = append(virtual, seg)
+			if !isLast {
+				// MkdirAll creates missing raw parent components, even when a
+				// later ".." removes them from the cleaned path.
+				futureDirs[filepath.Join(append([]string{real}, virtual...)...)] = struct{}{}
+			}
 			continue
 		}
 		candidate := filepath.Join(real, seg)
-		if _, err := os.Lstat(candidate); err != nil {
+		info, err := os.Lstat(candidate)
+		if err != nil {
 			if isNotExistError(err) {
 				virtual = append(virtual, seg)
+				if !isLast {
+					futureDirs[candidate] = struct{}{}
+				}
 				continue
 			}
 			return "", err
+		}
+		isSymlink := info.Mode()&os.ModeSymlink != 0
+		if isSymlink && isLast && !followFinalSymlink {
+			return "", fmt.Errorf("refusing to write output to symlink %q", candidate)
 		}
 		resolved, err := filepath.EvalSymlinks(candidate)
 		if err == nil {
@@ -154,13 +195,108 @@ func resolveEffectivePSSOutputPath(output string) (string, error) {
 			continue
 		}
 		if isNotExistError(err) {
-			// Candidate is a dangling symlink; keep remaining segments uncollapsed so
-			// os.Stat evaluates the unresolved target as the OS will.
-			return filepath.Join(append([]string{candidate}, segments[i+1:]...)...), nil
+			if isSymlink {
+				if resolved, resolveErr := resolveSymlinkWithFutureDirs(candidate, futureDirs, expansions, depth+1); resolveErr == nil {
+					real = resolved
+					continue
+				} else if errors.Is(resolveErr, errPSSSymlinkLimit) {
+					return "", resolveErr
+				}
+			}
+			// A dangling symlink cannot be resolved. Do not wrap ENOENT: callers
+			// treat ENOENT as a safe path that does not exist yet.
+			return "", fmt.Errorf("cannot resolve output symlink %q", candidate)
 		}
 		return "", err
 	}
 	return filepath.Join(append([]string{real}, virtual...)...), nil
+}
+
+// resolveSymlinkWithFutureDirs resolves a symlink whose target depends on
+// directories MkdirAll will create before writeOutput opens the output.
+func resolveSymlinkWithFutureDirs(link string, futureDirs map[string]struct{}, expansions *int, depth int) (string, error) {
+	if depth > maxPSSSymlinkDepth {
+		return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %q", errPSSSymlinkLimit, link)
+	}
+	if *expansions >= maxPSSSymlinkExpansions {
+		return "", fmt.Errorf("%w: too many symbolic link expansions while resolving %q", errPSSSymlinkLimit, link)
+	}
+	*expansions++
+	target, err := os.Readlink(link)
+	if err != nil {
+		return "", err
+	}
+	targetPath := target
+	switch {
+	case filepath.IsAbs(target):
+	case len(target) > 0 && os.IsPathSeparator(target[0]):
+		targetPath = filepath.VolumeName(link) + target
+	default:
+		targetPath = filepath.Dir(link) + string(filepath.Separator) + target
+	}
+	return resolveExistingOrFuturePath(targetPath, futureDirs, expansions, depth)
+}
+
+// resolveExistingOrFuturePath resolves an absolute path for a symlink target.
+// Missing components are allowed only when they are scheduled to be created by
+// MkdirAll; ordinary missing components cannot be traversed, even through "..".
+func resolveExistingOrFuturePath(path string, futureDirs map[string]struct{}, expansions *int, depth int) (string, error) {
+	if depth > maxPSSSymlinkDepth {
+		return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %q", errPSSSymlinkLimit, path)
+	}
+	real, rest, err := resolvePSSBaseAnchor(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(real); err == nil {
+		real = resolved
+	} else if !isNotExistError(err) {
+		return "", err
+	}
+
+	segments := strings.FieldsFunc(rest, isPathSeparatorRune)
+	for i, seg := range segments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			real = filepath.Dir(real)
+			continue
+		}
+		candidate := filepath.Join(real, seg)
+		if _, ok := futureDirs[candidate]; ok {
+			real = candidate
+			continue
+		}
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolved, err := resolveSymlinkWithFutureDirs(candidate, futureDirs, expansions, depth+1)
+			if err != nil {
+				return "", err
+			}
+			if i != len(segments)-1 {
+				if _, isFuture := futureDirs[resolved]; !isFuture {
+					resolvedInfo, statErr := os.Stat(resolved)
+					if statErr != nil {
+						return "", statErr
+					}
+					if !resolvedInfo.IsDir() {
+						return "", fmt.Errorf("path component %q is not a directory", resolved)
+					}
+				}
+			}
+			real = resolved
+			continue
+		}
+		if !info.IsDir() && i != len(segments)-1 {
+			return "", fmt.Errorf("path component %q is not a directory", candidate)
+		}
+		real = candidate
+	}
+	return real, nil
 }
 
 func resolvePSSBaseAnchor(output string) (string, string, error) {
