@@ -21,7 +21,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v2"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -195,12 +195,14 @@ func (p *localParsedInputs) parseBytes(sourcePath string, data []byte, includeSu
 // part of s. It returns only the first value of a YAML document, without an
 // error for what follows, such as the later objects of a JSON stream that has a
 // comment in it. Workloads left out that way would pass every --fail-on-* gate.
+// It uses the decoder's YAML library: another one can fail where that reads the
+// first value, and then can't tell whether anything follows it.
 func checkDocumentsReadInFull(s string) error {
 	_, rest, line := leadingJSONObjects(s)
 	return eachYAMLDocument(rest, line, func(document string, start int) error {
 		decoder := yaml.NewDecoder(strings.NewReader(document))
 		for first := true; ; first = false {
-			var value yaml.Node
+			var value any
 			err := decoder.Decode(&value)
 			if errors.Is(err, io.EOF) {
 				return nil
@@ -209,9 +211,7 @@ func checkDocumentsReadInFull(s string) error {
 				return fmt.Errorf("(document on line %d): content after its first object was not read: separate the objects with \"---\" lines", start)
 			}
 			if err != nil {
-				// The two YAML libraries disagree about this document, and the
-				// decoder has read it.
-				return nil
+				return fmt.Errorf("(document on line %d): %w", start, err)
 			}
 		}
 	})

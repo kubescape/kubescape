@@ -71,6 +71,12 @@ func TestParseBytes_RejectsUnreadContent(t *testing.T) {
 			manifest: "kind: Pod\n...\nkind: Pod\n",
 			want:     `failed to parse "pods.yaml" (document on line 1)`,
 		},
+		{
+			// The tab is invalid, but the decoder stops before it.
+			name:     "invalid content after an end marker",
+			manifest: "kind: Pod\nmetadata: {name: first}\n...\n\tkind: Pod\nmetadata: {name: second}\n",
+			want:     `failed to parse "pods.yaml" (document on line 1)`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
