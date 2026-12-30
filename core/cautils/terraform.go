@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -50,15 +51,54 @@ func isTerraformDirectory(path string) bool {
 		return false
 	}
 	for _, e := range entries {
-		if !e.IsDir() && filepath.Ext(e.Name()) == ".tf" {
+		if !e.IsDir() && IsTerraformFile(e.Name()) {
 			return true
 		}
 	}
 	return false
 }
 
+// IsTerraformFile reports whether path is a configuration file of Terraform
+// (.tf) or of OpenTofu, which reads .tofu files as well.
 func IsTerraformFile(path string) bool {
-	return filepath.Ext(path) == ".tf"
+	ext := filepath.Ext(path)
+	return ext == ".tf" || ext == opentofuExtension
+}
+
+// opentofuExtension is the extension of the files only OpenTofu reads. They
+// have the same syntax as .tf files.
+const opentofuExtension = ".tofu"
+
+// terraformConfigurationEntries returns the entries of directory dir that are
+// configuration files, the paths of the ones that lead out of workspaceDir
+// (when it is set), and the names of the .tf files left out. Like OpenTofu, it
+// leaves out main.tf when there is a main.tofu, which takes its place. A
+// main.tofu that leads out of the workspace is not read, so it doesn't take
+// the place of main.tf.
+func terraformConfigurationEntries(dir, workspaceDir string, entries []os.DirEntry) (files []os.DirEntry, outside, replaced []string) {
+	var contained []os.DirEntry
+	tofu := map[string]bool{}
+	for _, entry := range entries {
+		if !IsTerraformFile(entry.Name()) {
+			continue
+		}
+		if f := filepath.Join(dir, entry.Name()); workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, f) {
+			outside = append(outside, f)
+			continue
+		}
+		contained = append(contained, entry)
+		if base, ok := strings.CutSuffix(entry.Name(), opentofuExtension); ok && !entry.IsDir() {
+			tofu[base] = true
+		}
+	}
+	for _, entry := range contained {
+		if base, ok := strings.CutSuffix(entry.Name(), ".tf"); ok && tofu[base] {
+			replaced = append(replaced, entry.Name())
+			continue
+		}
+		files = append(files, entry)
+	}
+	return files, outside, replaced
 }
 
 type TerraformDirectory struct {
@@ -111,6 +151,14 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 
 	parser := hclparse.NewParser()
 	var errs []error
+	entries, outside, replaced := terraformConfigurationEntries(path, td.workspaceDir, entries)
+	for _, f := range outside {
+		logger.L().Warning("Skipping Terraform file outside workspace root", helpers.String("path", f), helpers.String("workspace", td.workspaceDir))
+	}
+	td.outsideFiles = append(td.outsideFiles, outside...)
+	for _, name := range replaced {
+		logger.L().Warning("Skipping Terraform file because OpenTofu reads the .tofu file with the same name instead", helpers.String("path", filepath.Join(path, name)))
+	}
 	// Override files (override.tf, *_override.tf) are merged into the primary
 	// files rather than read as configuration of their own, as in Terraform.
 	// os.ReadDir lists entries sorted by name, the order Terraform applies
@@ -118,16 +166,8 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 	var files, overrideFiles []*hcl.File
 	var parsedPaths []string
 	for _, entry := range entries {
-		if !IsTerraformFile(entry.Name()) {
-			continue
-		}
 		f := filepath.Join(path, entry.Name())
-		if td.workspaceDir != "" && !pathcontainment.IsPathContained(td.workspaceDir, f) {
-			logger.L().Warning("Skipping Terraform file outside workspace root", helpers.String("path", f), helpers.String("workspace", td.workspaceDir))
-			td.outsideFiles = append(td.outsideFiles, f)
-			continue
-		}
-		// Let the reader report invalid .tf entries, including directories.
+		// Let the reader report invalid entries, including directories.
 		content, readErr := readTerraformFile(f)
 		if readErr != nil {
 			errs = append(errs, fmt.Errorf("reading %s: %w", f, readErr))
