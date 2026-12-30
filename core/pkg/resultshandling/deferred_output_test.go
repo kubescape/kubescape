@@ -100,7 +100,7 @@ func TestMarkdownPrinter_HandleResultsNoDataPreservesExistingReportAndReturnsErr
 	p := NewPrinter(ctx, printer.MarkdownFormat, &cautils.ScanInfo{}, "cluster")
 	require.NoError(t, p.SetWriter(ctx, path))
 
-	rh := NewResultsHandler(nil, []printer.IPrinter{p}, printerv2.NewSilentPrinter())
+	rh := NewResultsHandler(nil, []printer.IPrinter{p}, &SpyPrinter{})
 	err := rh.HandleResults(ctx, &cautils.ScanInfo{Format: printer.MarkdownFormat, Output: path})
 	_ = ClosePrinter(p)
 	require.ErrorContains(t, err, "no data provided")
