@@ -2172,8 +2172,8 @@ func arithmeticEnd(s string, i int) (int, bool) {
 // backtick in it is left out, since counting its parentheses could then take
 // commands after it for arithmetic. A ${ } with a quote, a backtick or a
 // parenthesis in it can hold a } that does not end it, so no (( is read from
-// there on. The same goes for =~ and for a pattern such as @( outside any
-// parentheses, where (( groups a regex or a pattern and <( in it still runs.
+// there on. The same goes for =~ and for a pattern such as @( that is not in
+// arithmetic, where (( groups a regex or a pattern and <( in it still runs.
 func arithmeticEnds(s string) map[int]int {
 	if !strings.Contains(s, "((") || !strings.Contains(s, "<(") && !strings.Contains(s, ">(") {
 		return nil
@@ -2182,14 +2182,29 @@ func arithmeticEnds(s string) map[int]int {
 	var open []int
 	// The last ( that was closed, and where.
 	lastOpen, lastClose := -1, -1
-	// The number of ${ being read.
-	braces := 0
+	// The number of ${ being read, and of $( in open.
+	braces, commands := 0, 0
+	// The end of the arithmetic last found around a *( or the like.
+	arithmeticTo := -1
 	for i := 0; i < len(s); i++ {
 		if braces > 0 && strings.IndexByte("()\"'`", s[i]) >= 0 {
 			return ends
 		}
-		if strings.HasPrefix(s[i:], "=~") || len(open) == 0 && strings.IndexByte("@?*+!", s[i]) >= 0 && strings.HasPrefix(s[i+1:], "(") {
+		if strings.HasPrefix(s[i:], "=~") {
 			return ends
+		}
+		// In arithmetic *( multiplies a group. Anywhere else it starts a pattern.
+		if strings.IndexByte("@?*+!", s[i]) >= 0 && strings.HasPrefix(s[i+1:], "(") {
+			if commands > 0 {
+				return ends
+			}
+			if i > arithmeticTo {
+				end, ok := outerArithmeticEnd(s, open)
+				if !ok {
+					return ends
+				}
+				arithmeticTo = end
+			}
 		}
 		switch s[i] {
 		case '{':
@@ -2199,25 +2214,47 @@ func arithmeticEnds(s string) map[int]int {
 		case '}':
 			braces = max(braces-1, 0)
 		case '\\':
-			open = open[:0]
+			open, commands = open[:0], 0
 			i++
 		case '(':
 			open = append(open, i)
+			if startsCommand(s, i) {
+				commands++
+			}
 		case ')':
 			if len(open) == 0 {
 				continue
 			}
 			start := open[len(open)-1]
 			open = open[:len(open)-1]
+			if startsCommand(s, start) {
+				commands--
+			}
 			if lastOpen == start+1 && lastClose == i-1 {
 				ends[start] = i
 			}
 			lastOpen, lastClose = start, i
 		case '\n', '"', '\'', '`':
-			open = open[:0]
+			open, commands = open[:0], 0
 		}
 	}
 	return ends
+}
+
+// startsCommand reports whether the ( at i is that of a $( ) command.
+func startsCommand(s string, i int) bool {
+	return i > 0 && s[i-1] == '$' && !strings.HasPrefix(s[i+1:], "(")
+}
+
+// outerArithmeticEnd is arithmeticEnd for the outermost (( among the ( in open.
+// A single ( around it, as of a subshell, is not arithmetic.
+func outerArithmeticEnd(s string, open []int) (int, bool) {
+	for k := 1; k < len(open); k++ {
+		if open[k] == open[k-1]+1 {
+			return arithmeticEnd(s, open[k-1])
+		}
+	}
+	return 0, false
 }
 
 func inSpans(spans [][2]int, i int) bool {

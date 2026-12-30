@@ -1496,6 +1496,10 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		// The (( groups a regex or a pattern here.
 		{"process substitutions in a regex", strings.Repeat("[[ x =~ ((<(printf ok))) ]]; ", over), true},
 		{"process substitutions in a pattern", strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over), true},
+		{"process substitutions in a pattern in a subshell", "( " + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "); ", true},
+		{"process substitutions in a pattern after a group in a subshell", "((echo a); " + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "); ", true},
+		{"process substitutions in a pattern in a command in arithmetic", "((1+$(" + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "))); ", true},
+		{"multiplied group in arithmetic in a subshell", "( " + strings.Repeat("((i<2*((n)+(1)))); ", 2) + "cat <(ls) ); " + strings.Repeat("((i<(n+1))); ", over), false},
 		{"multiplied group in arithmetic", strings.Repeat("((i<2*((n)+(1)))); cat <(ls); ", 2) + strings.Repeat("((i<(n+1))); ", over), false},
 		{"unclosed arithmetic", "((" + strings.Repeat("i<(n)+", over), true},
 		{"comparisons in a comparison", "((1<(0" + strings.Repeat("+(i<(n))", over) + "))); ", true},
@@ -1521,7 +1525,7 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 
 	t.Run("bounded work", func(t *testing.T) {
 		nested := strings.Repeat("$(", 20) + strings.Repeat("((i<(1)));", 6000) + strings.Repeat(")", 20)
-		for _, unit := range []string{nested, "((i<(1)));", "$((i<(1)));", "((", "((i<(", "((" + strings.Repeat("1<(", 120) + "1" + strings.Repeat(")", 120) + "));"} {
+		for _, unit := range []string{nested, "((i<(1)));", "$((i<(1)));", "((", "((i<(", "((0*(1)<(1)));", "((*(<(", "((" + strings.Repeat("1<(", 120) + "1" + strings.Repeat(")", 120) + "));"} {
 			script := strings.Repeat(unit, maxRedactionInputBytes/len(unit))
 			start := time.Now()
 			redactArg(script)
