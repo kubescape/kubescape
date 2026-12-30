@@ -411,9 +411,17 @@ func isClusterScopedKind(apiVersion, kind string) bool {
 }
 
 // overrideTerraformNamespace sets the namespace of a kubectl_manifest that has
-// an override_namespace. As in the provider, an empty one changes nothing.
+// an override_namespace. As in the provider, an empty one changes nothing, and
+// neither does any value for a cluster-scoped object. So the value isn't
+// needed for such an object, and the object is scanned even when the value
+// can't be resolved.
 func overrideTerraformNamespace(object map[string]interface{}, attr *hcl.Attribute, evalCtx *hcl.EvalContext, reference terraformReferenceChecker) error {
 	if attr == nil {
+		return nil
+	}
+	apiVersion, _ := object["apiVersion"].(string)
+	kind, _ := object["kind"].(string)
+	if isClusterScopedKind(apiVersion, kind) {
 		return nil
 	}
 	val, diags := attr.Expr.Value(evalCtx)
@@ -431,9 +439,7 @@ func overrideTerraformNamespace(object map[string]interface{}, attr *hcl.Attribu
 	if err != nil {
 		return fmt.Errorf("%s: %s: %w", attr.Range, attr.Name, err)
 	}
-	apiVersion, _ := object["apiVersion"].(string)
-	kind, _ := object["kind"].(string)
-	if val.AsString() == "" || isClusterScopedKind(apiVersion, kind) {
+	if val.AsString() == "" {
 		return nil
 	}
 	metadata, ok := object["metadata"].(map[string]interface{})

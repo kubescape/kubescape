@@ -93,6 +93,31 @@ resource "kubectl_manifest" "cluster_scoped" {
 	assert.Empty(t, byName["cluster-scoped"].GetNamespace())
 }
 
+// A cluster-scoped object has no namespace to override, so an
+// override_namespace that can't be resolved doesn't keep it from the scan. For
+// a namespaced object it does, see "override_namespace without a value" below.
+func TestLoadResourcesFromTerraform_KubectlManifestClusterScopedUnresolvedOverride(t *testing.T) {
+	dir := resolvedTempDir(t)
+	writeTerraformFiles(t, dir, map[string]string{"main.tf": `
+resource "kubectl_manifest" "cluster_role" {
+  override_namespace = var.unset
+  yaml_body          = "{apiVersion: rbac.authorization.k8s.io/v1, kind: ClusterRole, metadata: {name: reader}, rules: []}"
+}
+
+resource "kubectl_manifest" "config_map" {
+  override_namespace = var.unset
+  yaml_body          = "{apiVersion: v1, kind: ConfigMap, metadata: {name: settings}}"
+}
+`})
+
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
+	require.NoError(t, err)
+	byName := workloadsByName(t, workloads)
+	require.Equal(t, []string{"reader"}, sortedNames(byName))
+	assert.Empty(t, byName["reader"].GetNamespace())
+	assert.Equal(t, []SkippedManifest{{Path: dir, Reason: "1" + terraformUnresolvedResourcesReasonSuffix, Resources: []string{"kubectl_manifest.config_map"}}}, skips)
+}
+
 func TestLoadResourcesFromTerraform_KubectlManifestNotScanned(t *testing.T) {
 	const unresolved = "1" + terraformUnresolvedResourcesReasonSuffix
 	const invalid = "1" + terraformInvalidResourcesReasonSuffix
