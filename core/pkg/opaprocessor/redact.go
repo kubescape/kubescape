@@ -291,7 +291,7 @@ func redactWordAt(word string, depth int) string {
 			return name + "=" + redactedValue
 		}
 		if value != "" {
-			return name + "=" + redactArgAt(value, depth+1)
+			return name + "=" + redactArgAtMode(value, depth+1, false)
 		}
 	}
 	return redactSubstitutionsAt(redactURLPasswordsRaw(word), depth)
@@ -1799,7 +1799,7 @@ func (s *argState) redactToolArg(word string) string {
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
 	}
-	return redactArgAt(word, s.depth)
+	return redactArgAtMode(word, s.depth, true)
 }
 
 func (s *argState) redactClientFlag(word string) (string, bool) {
@@ -1889,7 +1889,7 @@ func redactCookieValueAt(value string, depth int) string {
 	if _, cookieVal, ok := strings.Cut(value, "="); ok && cookieVal != "" {
 		return redactedValue
 	}
-	return redactArgAt(value, depth)
+	return redactArgAtMode(value, depth, false)
 }
 
 // redactProxy masks the password of a proxy given without a scheme, as in
@@ -1933,9 +1933,9 @@ func redactUserPasswordAt(value, seps string, depth int) string {
 	}
 	i := strings.IndexAny(value, seps)
 	if i < 0 || i == len(value)-1 {
-		return redactArgAt(value, depth)
+		return redactArgAtMode(value, depth, false)
 	}
-	masked := redactArgAt(value[:i], depth) + value[i:i+1] + redactedValue
+	masked := redactArgAtMode(value[:i], depth, false) + value[i:i+1] + redactedValue
 	// The ) of a process substitution, as in <(printf user:password), stays.
 	if isProcessSubstitutionStart(value, 0) && i > 1 && scanCommandSubstitution(value, 0) == len(value)-1 {
 		masked += ")"
@@ -1957,10 +1957,16 @@ func redactArg(arg string) string {
 }
 
 func redactArgAt(arg string, depth int) string {
+	return redactArgAtMode(arg, depth, false)
+}
+
+func redactArgAtMode(arg string, depth int, raw bool) string {
 	if !redactionWithinLimits(arg, depth) {
 		return redactedValue
 	}
-	if strings.ContainsAny(arg, shellSeparators) {
+	if raw {
+		arg = redactURLPasswordsRaw(arg)
+	} else if strings.ContainsAny(arg, shellSeparators) {
 		arg = redactURLPasswords(arg)
 	} else {
 		arg = redactURLPasswordsRaw(arg)
@@ -2057,7 +2063,7 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		case state.pendingSecret && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingFile:
-			masked = redactArgAt(word, state.depth)
+			masked = redactArgAtMode(word, state.depth, false)
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
 		case state.pendingUser != "":
@@ -2656,11 +2662,11 @@ func redactCommandLine(parts ...[]string) {
 			}
 			switch {
 			case isReferenceValue(state.pendingRef, arg):
-				argv[i] = redactURLPasswords(arg)
+				argv[i] = redactURLPasswordsRaw(arg)
 			case state.pendingSecret && (state.pendingClientValue || isFlagValue(arg) || state.pendingPassword && isBool(arg)):
 				argv[i] = redactedValue
 			case state.pendingFile:
-				argv[i] = redactArgAt(arg, state.depth)
+				argv[i] = redactArgAtMode(arg, state.depth, true)
 			case state.pendingScript:
 				argv[i] = state.redactScriptArg(arg)
 			case state.pendingUser != "":
