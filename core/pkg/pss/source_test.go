@@ -87,12 +87,12 @@ func TestParseLocalWorkloadSources_Positions(t *testing.T) {
 			want:    [][2]int{{1, 1}, {2, 1}},
 		},
 		{
-			name: "List items are located at the List",
+			name: "List items are located at their items",
 			file: "list.yaml",
 			content: sourcePod("a") + "---\n# a list\napiVersion: v1\nkind: List\nitems:\n" +
 				"- " + strings.ReplaceAll(strings.TrimSuffix(sourcePod("b"), "\n"), "\n", "\n  ") + "\n" +
 				"- " + strings.ReplaceAll(strings.TrimSuffix(sourcePod("c"), "\n"), "\n", "\n  ") + "\n",
-			want: [][2]int{{1, 1}, {11, 1}, {11, 1}},
+			want: [][2]int{{1, 1}, {14, 3}, {22, 3}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

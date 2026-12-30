@@ -2567,7 +2567,9 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 		}
 
 		// 1. Retarget /q/current from /p/a to /p/b.
-		tmpLink := filepath.Join(qDir, "current.tmp")
+		// Stage outside the watched directory so a Create event cannot
+		// accidentally wake the watcher and mask a missed atomic replacement.
+		tmpLink := filepath.Join(t.TempDir(), "current.tmp")
 		require.NoError(t, os.Symlink(pDirB, tmpLink))
 		if err := os.Rename(tmpLink, currentLink); err != nil {
 			require.NoError(t, os.Remove(currentLink))
