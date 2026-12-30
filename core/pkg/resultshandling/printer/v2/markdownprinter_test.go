@@ -223,7 +223,7 @@ func TestMarkdownPrinter_ActionPrint_NilSession(t *testing.T) {
 	mp := NewMarkdownPrinter()
 	mp.writer = os.Stdout
 	err := mp.ActionPrint(context.TODO(), nil, nil)
-	assert.NoError(t, err)
+	assert.Error(t, err)
 }
 
 func TestMarkdownPrinter_ActionPrint_NilReport(t *testing.T) {
@@ -232,7 +232,7 @@ func TestMarkdownPrinter_ActionPrint_NilReport(t *testing.T) {
 	session := cautils.NewOPASessionObjMock()
 	session.Report = nil
 	err := mp.ActionPrint(context.TODO(), session, nil)
-	assert.NoError(t, err, "nil Report must not panic")
+	assert.Error(t, err, "nil Report must not panic and must report missing data")
 }
 
 func TestMarkdownPrinter_ActionPrint_NilReportImageScanFallback(t *testing.T) {

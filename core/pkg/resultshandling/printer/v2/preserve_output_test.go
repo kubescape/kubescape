@@ -23,6 +23,7 @@ func TestPrintersPreserveExistingOutputWhenNoData(t *testing.T) {
 	tests := []struct {
 		name      string
 		ext       string
+		outputExt string
 		newP      func() outputPrinter
 		session   *cautils.OPASessionObj
 		images    []cautils.ImageScanData
@@ -57,12 +58,14 @@ func TestPrintersPreserveExistingOutputWhenNoData(t *testing.T) {
 		{
 			name:      "exceptions nil session",
 			ext:       ".json",
+			outputExt: ".json.exceptions.json",
 			newP:      func() outputPrinter { return NewExceptionsPrinter() },
 			wantError: true,
 		},
 		{
 			name:      "exceptions image scan rejected",
 			ext:       ".json",
+			outputExt: ".json.exceptions.json",
 			newP:      func() outputPrinter { return NewExceptionsPrinter() },
 			session:   &cautils.OPASessionObj{},
 			images:    []cautils.ImageScanData{{Image: "nginx:latest"}},
@@ -72,21 +75,27 @@ func TestPrintersPreserveExistingOutputWhenNoData(t *testing.T) {
 			name:      "markdown nil session",
 			ext:       ".md",
 			newP:      func() outputPrinter { return NewMarkdownPrinter() },
-			wantError: false,
+			wantError: true,
 		},
 		{
 			name:      "markdown nil report",
 			ext:       ".md",
 			newP:      func() outputPrinter { return NewMarkdownPrinter() },
 			session:   &cautils.OPASessionObj{},
-			wantError: false,
+			wantError: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "report"+tc.ext)
-			require.NoError(t, os.WriteFile(path, []byte(existing), 0o600))
+			dir := t.TempDir()
+			path := filepath.Join(dir, "report"+tc.ext)
+			outExt := tc.outputExt
+			if outExt == "" {
+				outExt = tc.ext
+			}
+			actualPath := filepath.Join(dir, "report"+outExt)
+			require.NoError(t, os.WriteFile(actualPath, []byte(existing), 0o600))
 
 			p := tc.newP()
 			require.NoError(t, p.SetWriter(context.Background(), path))
@@ -101,7 +110,7 @@ func TestPrintersPreserveExistingOutputWhenNoData(t *testing.T) {
 			}
 			require.NoError(t, p.CloseWriter())
 
-			got, readErr := os.ReadFile(path)
+			got, readErr := os.ReadFile(actualPath)
 			require.NoError(t, readErr)
 			assert.Equal(t, existing, string(got), "existing output file must not be truncated when no report is written")
 		})

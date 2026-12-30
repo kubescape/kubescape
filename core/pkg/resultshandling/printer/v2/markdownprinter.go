@@ -68,7 +68,7 @@ func (mp *MarkdownPrinter) ActionPrint(ctx context.Context, opaSessionObj *cauti
 	hasReport := opaSessionObj != nil && opaSessionObj.Report != nil
 	if !hasReport && len(imageScanData) == 0 {
 		logger.L().Ctx(ctx).Error("no data provided for markdown output")
-		return nil
+		return fmt.Errorf("failed to write markdown results: no data provided")
 	}
 	if err := printer.PrepareOutput(mp.writer); err != nil {
 		return err

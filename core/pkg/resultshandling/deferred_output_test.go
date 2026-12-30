@@ -91,6 +91,25 @@ func TestYamlPrinter_NoDataPreservesExistingReport(t *testing.T) {
 	}
 }
 
+func TestMarkdownPrinter_HandleResultsNoDataPreservesExistingReportAndReturnsError(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "report.md")
+	const previous = "# Previous Security Report\n"
+	require.NoError(t, os.WriteFile(path, []byte(previous), 0o600))
+
+	p := NewPrinter(ctx, printer.MarkdownFormat, &cautils.ScanInfo{}, "cluster")
+	require.NoError(t, p.SetWriter(ctx, path))
+
+	rh := NewResultsHandler(nil, []printer.IPrinter{p}, printerv2.NewSilentPrinter())
+	err := rh.HandleResults(ctx, &cautils.ScanInfo{Format: printer.MarkdownFormat, Output: path})
+	_ = ClosePrinter(p)
+	require.ErrorContains(t, err, "no data provided")
+
+	got, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Equal(t, previous, string(got))
+}
+
 // Every printer without a writer must return an error from ActionPrint and must not panic.
 func TestPrinters_NilWriterDoesNotPanic(t *testing.T) {
 	formats := printer.AllFormats
