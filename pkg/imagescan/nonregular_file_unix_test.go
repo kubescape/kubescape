@@ -37,7 +37,7 @@ func TestImagescan_RejectsFIFOAndNonRegularFilesWithoutBlocking(t *testing.T) {
 	defer cancel()
 
 	t.Chdir(dir)
-	for _, input := range []string{"image:" + fifoPath, "image-pipe"} {
+	for _, input := range []string{"image:" + fifoPath, "local-file:" + fifoPath, "sbom:" + fifoPath, "purl:" + fifoPath, "image-pipe"} {
 		doneScan := make(chan error, 1)
 		go func(in string) {
 			_, err := svc.Scan(ctx, in, RegistryCredentials{}, nil, nil)
