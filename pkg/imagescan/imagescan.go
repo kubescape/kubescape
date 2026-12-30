@@ -62,6 +62,7 @@ import (
 	containerregistryV1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	containerregistryV1Types "github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/hashicorp/go-cleanhttp"
 	"github.com/hashicorp/go-getter"
 	"github.com/kubescape/go-logger"
@@ -618,6 +619,10 @@ func normalizeDockerHubRegistry(registry string) string {
 }
 
 func sanitizeCredentialsForTransport(userInput string, creds RegistryCredentials) RegistryCredentials {
+	return sanitizeCredentialsForTransportWithMode(userInput, creds, false)
+}
+
+func sanitizeCredentialsForTransportWithMode(userInput string, creds RegistryCredentials, literalImageRef bool) RegistryCredentials {
 	if !creds.hasAuthenticator() {
 		return creds
 	}
@@ -626,10 +631,16 @@ func sanitizeCredentialsForTransport(userInput string, creds RegistryCredentials
 		logger.L().Warning("refusing to send registry credentials over plain http", helpers.String("authority", trimmed.Authority))
 		return RegistryCredentials{}
 	}
-	normalizedInput := normalizeImageRefRegistryHost(userInput)
-	_, parseTarget, isLocal := peelOptionalRegistrySelector(strings.TrimSpace(normalizedInput))
-	if isLocal {
-		return creds
+	var parseTarget string
+	if literalImageRef {
+		parseTarget = normalizeRegistryReferenceForRemote(userInput)
+	} else {
+		normalizedInput := normalizeImageRefRegistryHost(userInput)
+		var isLocal bool
+		_, parseTarget, isLocal = peelOptionalRegistrySelector(strings.TrimSpace(normalizedInput))
+		if isLocal {
+			return creds
+		}
 	}
 	ref, err := name.ParseReference(strings.TrimSpace(parseTarget))
 	if err != nil {
@@ -946,6 +957,10 @@ type registryScan struct {
 	opts   []remote.Option
 }
 
+var hostArch = func() string {
+	return runtime.GOARCH
+}
+
 // provideFromRegistryWithGuard pulls a remote registry image using a
 // scanner-owned httpsOnlyAuthTransport (without mutating http.DefaultTransport)
 // and catalogs packages via Syft with full context cancellation support.
@@ -970,7 +985,7 @@ func (target *registryScan) provideRegistryImageWithGuard(ctx context.Context, u
 	indexSelectPlatform := requiredPlatform
 	if indexSelectPlatform == nil && useHostDefaultPlatform {
 		indexSelectPlatform = &image.Platform{
-			Architecture: runtime.GOARCH,
+			Architecture: hostArch(),
 			OS:           "linux",
 		}
 	}
@@ -999,7 +1014,8 @@ func (target *registryScan) provideRegistryImageWithGuard(ctx context.Context, u
 
 	isSchema1 := false
 	v1Img, err := descriptor.Image()
-	if errors.Is(err, remote.ErrSchema1) {
+	if errors.Is(err, remote.ErrSchema1) &&
+		(descriptor.MediaType == containerregistryV1Types.DockerManifestSchema1 || descriptor.MediaType == containerregistryV1Types.DockerManifestSchema1Signed) {
 		isSchema1 = true
 		descriptor.Platform = nil
 		v1Img, err = descriptor.Schema1()
@@ -1007,7 +1023,7 @@ func (target *registryScan) provideRegistryImageWithGuard(ctx context.Context, u
 	if err != nil {
 		return nil, pkg.Context{}, nil, err
 	}
-	if requiredPlatform != nil {
+	if effectivePlatform != nil {
 		var givenOS, givenArch, givenVariant string
 		if isSchema1 {
 			givenOS, givenArch, givenVariant = schema1IndependentPlatform(descriptor.Manifest)
@@ -1018,7 +1034,7 @@ func (target *registryScan) provideRegistryImageWithGuard(ctx context.Context, u
 			}
 			givenOS, givenArch, givenVariant = cfgFile.OS, cfgFile.Architecture, cfgFile.Variant
 		}
-		if err := validateRequestedPlatform(requiredPlatform, givenOS, givenArch, givenVariant); err != nil {
+		if err := validateRequestedPlatform(effectivePlatform, givenOS, givenArch, givenVariant); err != nil {
 			return nil, pkg.Context{}, nil, err
 		}
 	}
@@ -1427,7 +1443,7 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 		return nil, err
 	}
 	options.Platform = platform
-	creds = sanitizeCredentialsForTransport(userInput, creds)
+	creds = sanitizeCredentialsForTransportWithMode(userInput, creds, options.LiteralImageRef)
 
 	var (
 		packages   []pkg.Package
@@ -1437,6 +1453,8 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 	var target registryScan
 	if len(s.sources) > 0 {
 		packages, pkgContext, syftSBOM, err = target.provideFromRegistryWithGuard(ctx, userInput, creds, options, s.keychain)
+	} else if options.LiteralImageRef {
+		packages, pkgContext, syftSBOM, err = target.provideRegistryImageWithGuard(ctx, userInput, creds, options, s.keychain, true, true)
 	} else {
 		packages, pkgContext, syftSBOM, err = target.provideWithGuard(ctx, userInput, creds, options, s.keychain)
 	}
@@ -2123,6 +2141,16 @@ func NewScanServiceWithMatchersAndSources(distCfg distribution.Config, installCf
 		sources:            sources,
 		keychain:           newRegistryKeychain(),
 	}, nil
+}
+
+// NewScanServiceWithVulnerabilityProvider creates a Service backed by a caller-supplied
+// vulnerability provider while wiring the registry keychain.
+func NewScanServiceWithVulnerabilityProvider(vp vulnerability.Provider, useDefaultMatchers bool) *Service {
+	return &Service{
+		vp:                 vp,
+		useDefaultMatchers: useDefaultMatchers,
+		keychain:           newRegistryKeychain(),
+	}
 }
 
 // wrapDBLoadError adds a hint when the database update was skipped and the

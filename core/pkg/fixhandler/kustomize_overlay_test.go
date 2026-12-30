@@ -2084,3 +2084,91 @@ func TestRemapContainerFixPath_UnreadableOriginWithContainerPatchesUnsupported(t
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "origin manifest is unreadable")
 }
+
+func TestAddPatchToKustomizationYAML_ReorderAnchoredAndTaggedStandaloneDash(t *testing.T) {
+	cases := []struct {
+		name           string
+		input          string
+		wantSubstring  string
+		wantAnchorName string
+	}{
+		{
+			name: "anchored sequence with standalone dash comment",
+			input: `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+patches: &p
+- # existing entry
+  path: first.yaml
+- path: second.yaml
+`,
+			wantSubstring:  "patches: &p",
+			wantAnchorName: "p",
+		},
+		{
+			name: "tagged sequence with indented standalone dash",
+			input: `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+patches: !!seq
+  - # existing entry
+    path: first.yaml
+  - path: second.yaml
+`,
+			wantSubstring: "patches: !!seq",
+		},
+		{
+			name: "anchored sequence with comment line between dash and mapping",
+			input: `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+patches: &p
+  -
+    # keep parsing cleanly
+    path: first.yaml
+  - path: second.yaml
+`,
+			wantSubstring:  "patches: &p",
+			wantAnchorName: "p",
+		},
+	}
+
+	target := kustomizeTarget{Kind: "Deployment", Name: "web"}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := addPatchToKustomizationYAML(tc.input, "first.yaml", target)
+			require.NoError(t, err)
+
+			assert.Contains(t, out, tc.wantSubstring)
+
+			docs, err := decodeDocumentRoots(out)
+			require.NoError(t, err, "output:\n%s", out)
+			require.Len(t, docs, 1)
+
+			if tc.wantAnchorName != "" {
+				root := &docs[0]
+				if root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
+					root = root.Content[0]
+				}
+				var patchesNode *yaml.Node
+				for i := 0; i+1 < len(root.Content); i += 2 {
+					if root.Content[i].Value == "patches" {
+						patchesNode = root.Content[i+1]
+						break
+					}
+				}
+				require.NotNil(t, patchesNode, "got:\n%s", out)
+				assert.Equal(t, tc.wantAnchorName, patchesNode.Anchor, "got:\n%s", out)
+			}
+
+			var parsed struct {
+				Patches []map[string]interface{} `yaml:"patches"`
+			}
+			require.NoError(t, docs[0].Decode(&parsed))
+			require.Len(t, parsed.Patches, 2, "reordering must keep exactly two patch entries without leaving a null item; got:\n%s", out)
+			for i, entry := range parsed.Patches {
+				require.NotNil(t, entry, "patch entry %d must not be nil; got:\n%s", i, out)
+			}
+			assert.Equal(t, "second.yaml", parsed.Patches[0]["path"], "got:\n%s", out)
+			assert.Equal(t, "first.yaml", parsed.Patches[1]["path"], "got:\n%s", out)
+			t.Logf("after:\n%s", out)
+		})
+	}
+}

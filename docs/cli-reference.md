@@ -1002,11 +1002,20 @@ scan listed all namespaces and the subject's is not among them, Kubescape
 reports the subject where its binding is: in the `ClusterPolicyReport` for a
 `ClusterRoleBinding`, or in the binding's namespace for a `RoleBinding`.
 
-If the scan reads bindings but not all Namespaces, as in `scan control C-0035`,
-or with `--label-selector` or a kind filter that leaves them out, this format
-makes Kubescape list the namespaces with an extra request. It uses only their
-names: they are not scanned or counted. If the account cannot list all
-namespaces, Kubescape logs a warning and the findings stay in the subject's
+The API server also rejects a new `PolicyReport` in a namespace that is
+`Terminating`, which can last as long as a finalizer holds the namespace.
+Kubescape reports an RBAC subject there as if the namespace were already
+deleted, or in the `ClusterPolicyReport` if its `RoleBinding` is in a
+terminating namespace too. All other findings in that namespace go to the
+`ClusterPolicyReport`. Each result still names its resource and the resource's
+namespace. Kubernetes deletes the reports that the namespace already has together
+with its other objects.
+
+If the scan does not read all Namespaces, as in `scan control C-0035`, or with
+`--label-selector` or a kind filter that leaves them out, this format makes
+Kubescape list the namespaces with an extra request. It uses only their names
+and deletion timestamps: they are not scanned or counted. If the account cannot
+list all namespaces, Kubescape logs a warning and the findings stay in the resource's
 namespace. They also stay there in a single-workload scan and with `--hide` and
 `--encrypt`, which send no extra request.
 
@@ -1586,13 +1595,22 @@ a config omits, so the live `envFrom` survives.
 
 **Verify without the old renderer.** After a patch test fails, render the current chart
 matching the release, namespace, values, overrides, upgrade mode and cluster capabilities.
-For every scan below, reuse the original controls or frameworks, pinned policy version,
-control inputs and exceptions. Adapt the flags and run from the parent of `my-chart/`.
+Use `--is-upgrade` when the deployment is an upgrade; `helm template --is-upgrade` does
+not reproduce the actual `.Release.Revision`, so scan the final manifests if a template
+reads it. Pass `--kube-version` and `--api-versions` matching the target cluster (the
+minimal example below uses the same capability flags as the chart scan). `--api-versions`
+adds to Helm's built-in API versions rather than exactly copying cluster capabilities, so
+a local render can still select a different API branch than the deployment even when
+resource identity matches; use a deployment-generated manifest or verify manually when a
+relevant API branch cannot be reproduced locally. For every scan below, reuse the
+original controls or frameworks, pinned policy version, control inputs and exceptions.
+Adapt the flags and run from the parent of `my-chart/`.
 
 ```bash
 scan=(kubescape scan control C-0016 --use-from policy.json --controls-config controls.json \
       --exceptions exceptions.json --format json)
-helm template my-release ./my-chart --namespace production --values prod.yaml > rendered.yaml
+helm template my-release ./my-chart --namespace production --values prod.yaml \
+  --kube-version 1.32.0 --api-versions monitoring.coreos.com/v1 > rendered.yaml
 "${scan[@]}" rendered.yaml --output verification.json
 ```
 
@@ -1604,19 +1622,43 @@ inline exceptions. For `status.subStatus` of `w/exceptions`, rescan without that
 Remove `--post-renderer` only if every affected control ran and passed on each resource.
 
 **If findings remain, scan the chart.** `fix` needs a chart report to generate Helm patches.
-Use the same shell, directory, values and overrides. Choose a fresh output directory.
+Use the same shell, directory, values and overrides. Chart scans render as a new install:
+they pass only the release name and namespace to Helm, and rendering defaults to install
+mode (`.Release.IsInstall` is `true`, `.Release.IsUpgrade` is `false`,
+`.Release.Revision` is `1`). They have no upgrade-mode flag. To render
+`.Capabilities`-gated templates the way the target cluster does, pass `--kube-version`
+and `--api-versions` matching the verification render. When `--kube-version` is omitted,
+rendering uses the newest supported Kubernetes minor that satisfies the chart's
+`kubeVersion` constraint, falling back to Helm's default when none does. Choose a fresh
+output directory.
 
 ```bash
 "${scan[@]}" ./my-chart --release-name my-release --release-namespace production \
-  --values prod.yaml --output chart-report.json
+  --values prod.yaml --kube-version 1.32.0 --api-versions monitoring.coreos.com/v1 \
+  --output chart-report.json
 kubescape fix chart-report.json --release-name my-release --release-namespace production \
   --values prod.yaml --output-kustomize ./replacement --output-post-renderer ./replacement
 ```
 
+`fix` has no `--kube-version` or `--api-versions` flags. When it checks and exports
+suggestions, it uses Helm's built-in API versions and chooses `.Capabilities.KubeVersion`
+from the chart's `kubeVersion` constraint: the newest supported Kubernetes minor that
+satisfies it, falling back to Helm's default when none does. A chart that branches on
+`.Capabilities` can therefore still render a different resource set during `fix` than
+during the scan or target deployment. Likewise, a template that branches on
+`.Release.IsUpgrade` (or another upgrade-only condition) can exist in the verification
+render but be missing or different in the chart scan and generated patches. In either
+case, chart-based replacement cannot represent the affected output: stop and remediate
+manually instead of relying on `--output-kustomize`/`--output-post-renderer`.
+
 A no-output run can leave stale files. Review skipped-resource warnings even if both
 `Kustomize patches written` and `Helm post-renderer script written` appear.
-After both messages, render with `--post-renderer ./replacement/renderer.sh` and rescan.
-Deploy only if every affected resource and control passes the JSON checks above.
+After both messages, render with `--post-renderer ./replacement/renderer.sh` using the
+deployment's release, namespace, values, overrides, upgrade mode and cluster
+capabilities, then rescan that output with the JSON checks above. Deploy only if every
+affected resource is matched uniquely and every original control passes; do not deploy
+when a resource or control is missing, ambiguous, or the rescan cannot reproduce
+upgrade-mode or capability-gated output.
 
 ### Selecting controls to fix
 
