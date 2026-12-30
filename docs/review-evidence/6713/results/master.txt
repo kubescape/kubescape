@@ -1,0 +1,24 @@
+checkout: /tmp/wt-master
+revision: 2284245 fix(printer): use mapped GitLab severity in image vulnerability description (#7031)
+
+=== 1. VerifyCommand must not exist in core/pkg/opaprocessor ===
+$ git grep -n 'VerifyCommand' -- core/pkg/opaprocessor
+core/pkg/opaprocessor/cosign_verify.go:31:// VerifyCommand verifies a signature on a supplied container image
+core/pkg/opaprocessor/cosign_verify.go:32:type VerifyCommand struct {
+exit=0
+RESULT: FAIL - VerifyCommand is still defined/referenced
+
+=== 2. Package builds without it ===
+$ go build ./core/pkg/opaprocessor/
+exit=0
+
+=== 3. Package vets without it ===
+$ go vet ./core/pkg/opaprocessor/
+exit=0
+
+=== 4. Package tests pass without it ===
+$ DOCKER_CONFIG=<empty dir> go test ./core/pkg/opaprocessor/
+ok  	github.com/kubescape/kubescape/v4/core/pkg/opaprocessor	35.076s
+exit=0
+
+RESULT: exit=1 (0 = passes, 1 = fails)

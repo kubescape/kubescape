@@ -275,14 +275,18 @@ func exclusionText(excluded *fleet.ExcludedCluster, minCoverage float32) string 
 	case fleet.ExcludedNotScored:
 		return "it was scanned but reported no score"
 	case fleet.ExcludedLowCoverage:
+		coverage := notMeasured
+		if excluded.Coverage != nil {
+			coverage = fmt.Sprintf("%d%%", coverageScoreToInt(*excluded.Coverage))
+		}
 		if minCoverage <= 0 {
 			// Zero means no floor was set, so there is none to name and the
 			// exclusion has to speak for itself.
 			return fmt.Sprintf("coverage was %s, and it scored %s",
-				percentOrDash(excluded.Coverage), percentOrDash(excluded.ComplianceScore))
+				coverage, percentOrDash(excluded.ComplianceScore))
 		}
 		return fmt.Sprintf("coverage was %s, below the %.0f%% floor, and it scored %s",
-			percentOrDash(excluded.Coverage), minCoverage, percentOrDash(excluded.ComplianceScore))
+			coverage, minCoverage, percentOrDash(excluded.ComplianceScore))
 	default:
 		return string(excluded.Reason)
 	}
@@ -310,7 +314,7 @@ func fleetCoverageText(cluster *fleet.ClusterResult) string {
 	if cluster.Coverage == nil {
 		return notMeasured
 	}
-	coverage := cautils.ComplianceScoreToString(cluster.Coverage.CoverageScore, 0) + "%"
+	coverage := fmt.Sprintf("%d%%", coverageScoreToInt(cluster.Coverage.CoverageScore))
 	if cluster.Coverage.Degraded {
 		return gchalk.WithYellow().Bold(coverage + " degraded")
 	}

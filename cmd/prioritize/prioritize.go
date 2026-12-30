@@ -3,8 +3,10 @@
 package prioritize
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -31,8 +33,8 @@ var prioritizeExample = fmt.Sprintf(`
   # Only findings whose package is loaded at runtime and that have a fix
   %[1]s prioritize --loaded-only --fixable-only
 
-  # Only workloads reachable from outside the cluster, as JSON
-  %[1]s prioritize --exposure external --format json
+  # Save workloads reachable from outside the cluster as JSON
+  %[1]s prioritize --exposure external --format json --output report.json
 `, cautils.ExecName())
 
 // options are the command's flags.
@@ -45,6 +47,7 @@ type options struct {
 	limit       int
 	topFindings int
 	format      string
+	output      string
 	// limitSet and topFindingsSet say whether the flag was given, so that an
 	// unset flag leaves the tool's default and a value of 0 is still passed.
 	limitSet, topFindingsSet bool
@@ -79,6 +82,9 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 				err := fmt.Errorf("unsupported format %q: use %s or %s", opts.format, formatTable, formatJSON)
 				return cmd.FlagErrorFunc()(cmd, err)
 			}
+			if cmd.Flags().Changed("output") && strings.TrimSpace(opts.output) == "" {
+				return cmd.FlagErrorFunc()(cmd, errors.New("output file path cannot be empty"))
+			}
 			opts.limitSet = cmd.Flags().Changed("limit")
 			opts.topFindingsSet = cmd.Flags().Changed("top-findings")
 			return nil
@@ -88,13 +94,25 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 			if ctx == nil {
 				ctx = context.Background()
 			}
+			errOut := cmd.ErrOrStderr()
+			if opts.output != "" {
+				// Render first so a ranking or formatting error leaves the file untouched.
+				var report bytes.Buffer
+				if err := run(ctx, &report, errOut, opts); err != nil {
+					return err
+				}
+				if err := os.WriteFile(opts.output, report.Bytes(), 0o600); err != nil {
+					return fmt.Errorf("write ranking report %q: %w", opts.output, err)
+				}
+				return nil
+			}
 			out := cmd.OutOrStdout()
 			if out == os.Stdout {
 				// The root command pointed os.Stdout at standard error; the
 				// answer goes to the real standard output.
 				out = lsp.ProtocolOut()
 			}
-			return run(ctx, out, cmd.ErrOrStderr(), opts)
+			return run(ctx, out, errOut, opts)
 		},
 	}
 	cmd.SetFlagErrorFunc(func(c *cobra.Command, err error) error {
@@ -109,6 +127,7 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 	cmd.Flags().IntVar(&opts.limit, "limit", 0, "How many workloads to show, 1 to 50 (default 10)")
 	cmd.Flags().IntVar(&opts.topFindings, "top-findings", 0, "How many findings to list per workload, 0 to 20 (default 3)")
 	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table or json")
+	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output file (default: stdout)")
 	return cmd
 }
 

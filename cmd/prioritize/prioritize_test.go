@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -96,6 +98,62 @@ func TestJSONFormatPrintsTheWholeAnswer(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(stdout), &decoded))
 	require.Equal(t, float64(2), decoded["total"])
 	require.Contains(t, decoded, "warnings")
+}
+
+func TestOutputFileMatchesStdout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		flag string
+	}{
+		{name: "table", flag: "--output"},
+		{name: "json", args: []string{"--format", "json"}, flag: "-o"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantReport, wantWarnings, _, err := runCommand(t, sampleAnswer, nil, tc.args...)
+			require.NoError(t, err)
+			require.Contains(t, wantWarnings, "Services could not all be listed")
+
+			path := filepath.Join(t.TempDir(), "report."+tc.name)
+			stdout, stderr, _, err := runCommand(t, sampleAnswer, nil, append(tc.args, tc.flag, path)...)
+			require.NoError(t, err)
+			require.Empty(t, stdout)
+			require.Equal(t, wantWarnings, stderr)
+			report, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, wantReport, string(report))
+		})
+	}
+}
+
+func TestEmptyOutputPathIsRefused(t *testing.T) {
+	for _, path := range []string{"", " \t"} {
+		stdout, _, got, err := runCommand(t, sampleAnswer, nil, "--output", path)
+		require.ErrorContains(t, err, "output file path cannot be empty")
+		require.Contains(t, stdout, "Usage:")
+		require.Nil(t, got)
+	}
+}
+
+func TestInvalidOutputPathIsReturned(t *testing.T) {
+	dir := t.TempDir()
+	for _, path := range []string{dir, filepath.Join(dir, "missing", "report.json")} {
+		stdout, _, _, err := runCommand(t, sampleAnswer, nil, "--output", path)
+		var pathErr *os.PathError
+		require.ErrorAs(t, err, &pathErr)
+		require.Equal(t, path, pathErr.Path)
+		require.Empty(t, stdout)
+	}
+}
+
+func TestInvalidRankingLeavesOutputFileUntouched(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	require.NoError(t, os.WriteFile(path, []byte("previous report"), 0o600))
+	_, _, _, err := runCommand(t, "invalid JSON", nil, "--format", "json", "-o", path)
+	require.ErrorContains(t, err, "could not read the ranking")
+	report, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "previous report", string(report))
 }
 
 func TestUnsupportedFormatIsRefused(t *testing.T) {
