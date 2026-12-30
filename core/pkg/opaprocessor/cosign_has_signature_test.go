@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -224,6 +225,129 @@ func Test_has_signature_InvalidReferrerEntry(t *testing.T) {
 			assert.Equal(t, tt.want, has_signature(context.Background(), img.String()))
 		})
 	}
+}
+
+func Test_has_signature_MovedTagIsLookedUpAgain(t *testing.T) {
+	var manifestGets atomic.Int32
+	handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/manifests/") {
+			manifestGets.Add(1)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	repo := strings.TrimPrefix(server.URL, "http://") + "/test/moved"
+	signed := pushRandomImage(t, repo) // pushed as :latest
+	attachBundle(t, signed, signed, signer, nil, types.CosignSignPredicateType)
+
+	opap := NewOPAProcessor(nil, nil, "test", "", "", false, nil)
+	rule := testMakeRule("has-image-signature", hasSignatureRule)
+	eval := func() []reporthandling.RuleResponse {
+		input := []map[string]any{signaturePod("pod", "default", repo+":latest").GetObject()}
+		responses, err := opap.runRegoOnK8s(context.Background(), rule, input, func(r *reporthandling.PolicyRule) string { return r.Rule }, resources.RegoDependenciesData{}, "C-0237")
+		require.NoError(t, err)
+		return responses
+	}
+
+	assert.Empty(t, eval())
+	manifestGets.Store(0)
+	assert.Empty(t, eval())
+	assert.Zero(t, manifestGets.Load(), "an unmoved tag only needs its digest")
+	pushRandomImage(t, repo) // moves :latest to an unsigned image
+	assert.Len(t, eval(), 1, "the tag now names an unsigned image")
+}
+
+func Test_has_signature_UnresolvedTagIsNotCached(t *testing.T) {
+	var headDenied atomic.Bool
+	handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if headDenied.Load() && r.Method == http.MethodHead && strings.Contains(r.URL.Path, "/manifests/") {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	repo := strings.TrimPrefix(server.URL, "http://") + "/test/nohead"
+	signed := pushRandomImage(t, repo)
+	attachBundle(t, signed, signed, signer, nil, types.CosignSignPredicateType)
+	headDenied.Store(true)
+
+	cache := &signatureCache{}
+	assert.True(t, has_signature(withSignatureCache(context.Background(), cache), repo+":latest"))
+	cache.results.Range(func(key, _ any) bool {
+		t.Errorf("cached %v without a resolved digest", key)
+		return true
+	})
+}
+
+func Test_has_signature_WaiterOutlivesCancelledLookup(t *testing.T) {
+	started := make(chan struct{})
+	var armed atomic.Bool
+	handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/referrers/") && armed.CompareAndSwap(true, false) {
+			close(started)
+			<-r.Context().Done()
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	img := pushRandomImage(t, strings.TrimPrefix(server.URL, "http://")+"/test/waiter")
+	attachBundle(t, img, img, signer, nil, types.CosignSignPredicateType)
+
+	armed.Store(true)
+
+	cache := &signatureCache{}
+	leaderCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	leader := make(chan bool)
+	go func() { leader <- has_signature(withSignatureCache(leaderCtx, cache), img.String()) }()
+	<-started
+	waiter := make(chan bool)
+	go func() { waiter <- has_signature(withSignatureCache(context.Background(), cache), img.String()) }()
+	time.Sleep(100 * time.Millisecond) // let the waiter join the stalled lookup
+	cancel()
+
+	assert.False(t, <-leader)
+	assert.True(t, <-waiter)
+}
+
+func Test_has_signature_ConcurrentLookupsAreShared(t *testing.T) {
+	var manifestGets atomic.Int32
+	handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/manifests/") {
+			manifestGets.Add(1)
+			time.Sleep(200 * time.Millisecond) // keep the first lookup in flight
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	img := pushRandomImage(t, strings.TrimPrefix(server.URL, "http://")+"/test/shared").String()
+
+	lookups := func(callers int) int32 {
+		ctx := withSignatureCache(context.Background(), &signatureCache{})
+		manifestGets.Store(0)
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Go(func() { assert.False(t, has_signature(ctx, img)) })
+		}
+		wg.Wait()
+		return manifestGets.Load()
+	}
+
+	one := lookups(1)
+	assert.Positive(t, one)
+	assert.Equal(t, one, lookups(8))
 }
 
 func TestProcess_SharesSignatureLookupsAcrossNamespaces(t *testing.T) {

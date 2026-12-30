@@ -12,29 +12,74 @@ import (
 	"github.com/sigstore/cosign/v3/pkg/cosign"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	"github.com/sigstore/cosign/v3/pkg/types"
+	"golang.org/x/sync/singleflight"
 )
 
 type signatureCacheKey struct{}
 
-// withSignatureCache returns ctx carrying the scan's signature lookups, image
-// reference to bool. Rego's own memoization ends with each evaluation, and a
-// large cluster is evaluated once per namespace.
-func withSignatureCache(ctx context.Context, cache *sync.Map) context.Context {
+// signatureCache holds the signature lookups of one scan by image digest, so a
+// tag that moves during the scan is looked up again.
+type signatureCache struct {
+	results  sync.Map // digest reference to bool
+	inflight singleflight.Group
+}
+
+// withSignatureCache returns ctx carrying the scan's signature lookups. Rego's
+// own memoization ends with each evaluation, and a large cluster is evaluated
+// once per namespace.
+func withSignatureCache(ctx context.Context, cache *signatureCache) context.Context {
 	return context.WithValue(ctx, signatureCacheKey{}, cache)
 }
 
 func has_signature(ctx context.Context, img string) bool {
-	cache, _ := ctx.Value(signatureCacheKey{}).(*sync.Map)
-	if cache != nil {
-		if signed, ok := cache.Load(img); ok {
-			return signed.(bool)
+	if cache, _ := ctx.Value(signatureCacheKey{}).(*signatureCache); cache != nil {
+		if digest, err := resolveDigest(ctx, img); err == nil {
+			return cache.lookup(ctx, digest)
 		}
 	}
-	signed, err := lookupSignature(ctx, img)
-	if err == nil && cache != nil {
-		cache.Store(img, signed)
-	}
+	signed, _ := lookupSignature(ctx, img)
 	return signed
+}
+
+// resolveDigest returns img as a reference to the digest it names now.
+func resolveDigest(ctx context.Context, img string) (string, error) {
+	ref, err := name.ParseReference(img)
+	if err != nil {
+		return "", err
+	}
+	if digest, ok := ref.(name.Digest); ok {
+		return digest.Name(), nil
+	}
+	descriptor, err := remote.Head(ref, remote.WithContext(ctx))
+	if err != nil {
+		return "", err
+	}
+	return ref.Context().Digest(descriptor.Digest.String()).Name(), nil
+}
+
+// lookup runs one lookup at a time for an image and keeps its complete answers.
+func (c *signatureCache) lookup(ctx context.Context, img string) bool {
+	for {
+		if signed, ok := c.results.Load(img); ok {
+			return signed.(bool)
+		}
+		signed, err, shared := c.inflight.Do(img, func() (any, error) {
+			if signed, ok := c.results.Load(img); ok {
+				return signed, nil
+			}
+			signed, err := lookupSignature(ctx, img)
+			if err == nil {
+				c.results.Store(img, signed)
+			}
+			return signed, err
+		})
+		// The shared lookup ran on another caller's context. Run it again if
+		// that context ended and ours did not.
+		if shared && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			continue
+		}
+		return signed.(bool)
+	}
 }
 
 // lookupSignature reports whether img has a signature. An error means the

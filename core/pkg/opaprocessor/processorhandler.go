@@ -102,7 +102,7 @@ type OPAProcessor struct {
 	compiledMu             sync.RWMutex
 	preparedQueries        map[string]rego.PreparedEvalQuery
 	preparedMu             sync.RWMutex
-	signatures             sync.Map // see withSignatureCache
+	signatures             signatureCache // see withSignatureCache
 	mu                     sync.Mutex
 	evaluated              bool // set once evaluation/finalization begins
 	// ControlTimeout, when non-zero, bounds the evaluation time of a single
