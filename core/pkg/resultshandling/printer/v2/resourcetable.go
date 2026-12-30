@@ -205,7 +205,7 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 			// resolveFixLocation, which defaults to line 1 when nothing resolves.
 			// A fabricated line is worse than none for an auditor reading this
 			// column, so an unresolved path degrades to today's bare output -
-			// the same choice resolveReviewPathLocations makes for SARIF's
+			// the same choice resolveRelatedLocations makes for SARIF's
 			// related locations.
 			location, err := resolver.ResolveLocation(path, docIndex)
 			if err != nil || location.Line == 0 {
