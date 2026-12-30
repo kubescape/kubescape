@@ -562,6 +562,7 @@ func TestGetUpdateCmd_CLIOutput_SourcePrereleaseAndNewerRunningVersion(t *testin
 
 	for _, tt := range tests {
 		t.Run(tt.name+"/text", func(t *testing.T) {
+			t.Setenv("NO_COLOR", "1")
 			withVersionCheckHandler(t, &stubVersionCheckHandler{latest: tt.latest})
 			withVersionGlobals(t, tt.build, "")
 
