@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1217,4 +1218,166 @@ func TestACRKeychainAuthenticatesARealRegistryPull(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, stubCred.calls, "the AAD token should be fetched once and then reused for the manifest pull")
 	assert.NotEmpty(t, desc.Manifest)
+}
+
+func TestACRKeychainCachesCredentialAndTokenAcrossResolves(t *testing.T) {
+	const registryHost = "cached.azurecr.io"
+	var mu sync.Mutex
+	credCalls := 0
+	exchangeCalls := 0
+	nowTime := time.Unix(1700000000, 0)
+
+	jwtWithExp := func(exp time.Time) string {
+		return fakeJWT(t, map[string]any{
+			"tid": "22222222-2222-2222-2222-222222222222",
+			"exp": exp.Unix(),
+		})
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		exchangeCalls++
+		callNum := exchangeCalls
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		tok := jwtWithExp(nowTime.Add(5 * time.Minute))
+		if callNum > 1 {
+			tok = jwtWithExp(nowTime.Add(15 * time.Minute))
+		}
+		_, _ = w.Write([]byte(`{"refresh_token":"` + tok + `"}`))
+	}))
+	defer server.Close()
+
+	stubCred := &stubTokenCredential{token: azcore.AccessToken{Token: "aad-tok", ExpiresOn: nowTime.Add(time.Hour)}}
+	k := &azureACRKeychain{
+		httpClient: newRedirectingClient(server.Listener.Addr().String()),
+		credProvider: func(cloud.Configuration) (azcore.TokenCredential, error) {
+			mu.Lock()
+			credCalls++
+			mu.Unlock()
+			return stubCred, nil
+		},
+		now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return nowTime
+		},
+	}
+
+	ref, err := name.ParseReference(registryHost + "/team/app:v1")
+	require.NoError(t, err)
+
+	for i := 0; i < 10; i++ {
+		auth, err := k.Resolve(ref.Context())
+		require.NoError(t, err)
+		assert.NotEqual(t, authn.Anonymous, auth)
+	}
+
+	assert.Equal(t, 1, credCalls, "credential should be constructed once per cloud")
+	assert.Equal(t, 1, stubCred.calls, "AAD token should be fetched once")
+	assert.Equal(t, 1, exchangeCalls, "10 Resolves for one host should trigger 1 exchange")
+
+	// Advance past JWT exp - 1m skew -> triggers refresh.
+	mu.Lock()
+	nowTime = nowTime.Add(5 * time.Minute)
+	mu.Unlock()
+
+	auth, err := k.Resolve(ref.Context())
+	require.NoError(t, err)
+	assert.NotEqual(t, authn.Anonymous, auth)
+	assert.Equal(t, 1, credCalls, "credential must remain cached after token expiry")
+	assert.Equal(t, 2, exchangeCalls, "expired refresh token should trigger a new exchange")
+}
+
+func TestACRKeychainSingleflightCoalescesConcurrentResolves(t *testing.T) {
+	const registryHost = "concurrent.azurecr.io"
+	var mu sync.Mutex
+	exchangeCalls := 0
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		exchangeCalls++
+		first := exchangeCalls == 1
+		mu.Unlock()
+		if first {
+			close(entered)
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"refresh_token":"acr-shared-token"}`))
+	}))
+	defer server.Close()
+
+	stubCred := &stubTokenCredential{token: azcore.AccessToken{Token: "aad-tok", ExpiresOn: time.Now().Add(time.Hour)}}
+	k := &azureACRKeychain{
+		httpClient: newRedirectingClient(server.Listener.Addr().String()),
+		credProvider: func(cloud.Configuration) (azcore.TokenCredential, error) {
+			return stubCred, nil
+		},
+	}
+
+	ref, err := name.ParseReference(registryHost + "/team/app:v1")
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			auth, resolveErr := k.ResolveContext(context.Background(), ref.Context())
+			assert.NoError(t, resolveErr)
+			assert.NotEqual(t, authn.Anonymous, auth)
+		}()
+	}
+
+	<-entered
+	time.Sleep(25 * time.Millisecond)
+	close(release)
+	wg.Wait()
+
+	assert.Equal(t, 1, exchangeCalls, "concurrent Resolves for the same host should coalesce into 1 exchange")
+}
+
+func TestACRKeychainResolveContextCancelledAbortsAndNonACRSkips(t *testing.T) {
+	var credCalls int
+	k := &azureACRKeychain{
+		httpClient: http.DefaultClient,
+		credProvider: func(cloud.Configuration) (azcore.TokenCredential, error) {
+			credCalls++
+			return nil, fmt.Errorf("should not be called")
+		},
+	}
+
+	// Non-ACR host makes zero Azure calls.
+	dockerRef, err := name.ParseReference("docker.io/library/alpine:latest")
+	require.NoError(t, err)
+	auth, err := k.ResolveContext(context.Background(), dockerRef.Context())
+	require.NoError(t, err)
+	assert.Equal(t, authn.Anonymous, auth)
+	assert.Equal(t, 0, credCalls)
+
+	// Cancelled ctx aborts immediately with context.Canceled.
+	acrRef, err := name.ParseReference("myreg.azurecr.io/team/app:v1")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	auth, err = k.ResolveContext(ctx, acrRef.Context())
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, authn.Anonymous, auth)
+	assert.Equal(t, 0, credCalls)
+}
+
+func TestSanitizeACRExchangeErrorBodyTruncatesAndRedacts(t *testing.T) {
+	jwt := fakeJWT(t, map[string]any{"sub": "test-subject"})
+	jwtSig := strings.Split(jwt, ".")[2]
+	tokVal := "dummy" + "Val99"
+	raw := fmt.Sprintf(`{"error":"bad_req","access_%s":"%s","note":"%s %s"}`, "token", tokVal, jwt, strings.Repeat("x", 400))
+	got := sanitizeACRExchangeErrorBody([]byte(raw))
+	assert.NotContains(t, got, tokVal)
+	assert.NotContains(t, got, jwtSig)
+	assert.Contains(t, got, "[REDACTED]")
+	assert.Contains(t, got, "[REDACTED_JWT]")
+	assert.True(t, strings.HasSuffix(got, "... (truncated)"))
+	assert.LessOrEqual(t, len(got), acrExchangeErrBodyLimit+len("... (truncated)"))
 }
