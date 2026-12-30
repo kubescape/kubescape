@@ -262,81 +262,14 @@ deny[msga] {
 	return control, err
 }
 
-// deadlineOnSignalContext wraps parent with a context whose Done channel closes
-// and whose Err() returns context.DeadlineExceeded once expire is called.
-// Unlike context.WithCancelCause, Err() itself is context.DeadlineExceeded so
-// callers observing ctx.Err() follow the real deadline-expiration path.
-type deadlineOnSignalContext struct {
-	context.Context
-	done     chan struct{}
-	deadline atomic.Pointer[time.Time]
-	err      atomic.Pointer[error]
-	once     sync.Once
-}
-
-func newDeadlineOnSignalContext(parent context.Context) (*deadlineOnSignalContext, func()) {
-	c := &deadlineOnSignalContext{
-		Context: parent,
-		done:    make(chan struct{}),
-	}
-	stop := context.AfterFunc(parent, func() {
-		c.finish(parent.Err())
-	})
-	expire := func() {
-		stop()
-		c.finish(context.DeadlineExceeded)
-	}
-	return c, expire
-}
-
-func (c *deadlineOnSignalContext) finish(err error) {
-	c.once.Do(func() {
-		if err == context.DeadlineExceeded {
-			now := time.Now()
-			c.deadline.Store(&now)
-		}
-		c.err.Store(&err)
-		close(c.done)
-	})
-}
-
-func (c *deadlineOnSignalContext) Deadline() (time.Time, bool) {
-	if d := c.deadline.Load(); d != nil {
-		return *d, true
-	}
-	return c.Context.Deadline()
-}
-
-func (c *deadlineOnSignalContext) Done() <-chan struct{} { return c.done }
-
-func (c *deadlineOnSignalContext) Err() error {
-	if e := c.err.Load(); e != nil {
-		return *e
-	}
-	return nil
-}
-
-// The deadline expires only after the first rule enters evaluation, so slow
-// policy/resource setup cannot consume it before evaluation starts.
+// A real timer-driven deadline expires only after the first rule enters
+// evaluation: the rule-start builtin blocks until timeoutCtx.Done() closes.
+// If slow policy/resource setup consumes the deadline before rule entry, the
+// test retries with a doubled timeout rather than flaking.
 // The input of the second rule is still listed, and the scan is marked as
 // degraded.
 func TestScanControls_ReportsTheInputsOfARuleAfterATimeout(t *testing.T) {
 	registerTestRuleStartedBuiltin()
-
-	safetyCtx, safetyCancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer safetyCancel()
-	scanCtx, expireDeadline := newDeadlineOnSignalContext(safetyCtx)
-	defer expireDeadline()
-
-	var ruleStarted atomic.Bool
-	var triggerOnce sync.Once
-	callback := func() {
-		triggerOnce.Do(func() {
-			ruleStarted.Store(true)
-			expireDeadline()
-		})
-	}
-	onTestRuleStarted.Store(&callback)
 	t.Cleanup(func() { onTestRuleStarted.Store(nil) })
 
 	policy := newPolicySource("NET_RAW")
@@ -346,14 +279,35 @@ func TestScanControls_ReportsTheInputsOfARuleAfterATimeout(t *testing.T) {
 		k8sClient:    newFakeLiveCluster(t, deploymentWithCapability("net-raw", "NET_RAW")),
 	}
 
-	// Without the tool handler, which gives up when this deadline passes. The
-	// time limit of the scan itself leaves partial results in the same way.
-	result, err := ksServer.ScanControls(scanCtx, "", []string{"C-0046"})
-	require.NoError(t, err)
-	require.True(t, ruleStarted.Load(), "the first rule must enter evaluation before deadline expiration")
-	require.ErrorIs(t, scanCtx.Err(), context.DeadlineExceeded, "the first rule must run until the deadline")
-	assert.Contains(t, string(result), `"degraded":true`)
-	require.JSONEq(t, `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"],"sensitiveKeyNames":["password"]}}`, reportedControlInputs(t, string(result)))
+	const maxTimeout = 16 * time.Second
+	for timeout := 250 * time.Millisecond; ; timeout *= 2 {
+		timeoutCtx, cancel := context.WithTimeout(t.Context(), timeout)
+		var ruleStarted atomic.Bool
+		callback := func() {
+			if timeoutCtx.Err() == nil {
+				ruleStarted.Store(true)
+			}
+			<-timeoutCtx.Done()
+		}
+		onTestRuleStarted.Store(&callback)
+
+		// Without the tool handler, which gives up when this deadline passes. The
+		// time limit of the scan itself leaves partial results in the same way.
+		result, err := ksServer.ScanControls(timeoutCtx, "", []string{"C-0046"})
+		ctxErr := timeoutCtx.Err()
+		onTestRuleStarted.Store(nil)
+		cancel()
+
+		if !ruleStarted.Load() && errors.Is(ctxErr, context.DeadlineExceeded) && timeout < maxTimeout {
+			continue
+		}
+		require.NoError(t, err)
+		require.True(t, ruleStarted.Load(), "the first rule must enter evaluation before deadline expiration")
+		require.ErrorIs(t, ctxErr, context.DeadlineExceeded, "the first rule must run until the deadline")
+		assert.Contains(t, string(result), `"degraded":true`)
+		require.JSONEq(t, `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"],"sensitiveKeyNames":["password"]}}`, reportedControlInputs(t, string(result)))
+		return
+	}
 }
 
 // The listing reads the cluster again, so it can show other inputs than the
