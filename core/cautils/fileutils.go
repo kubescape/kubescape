@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -2612,6 +2613,12 @@ func manifestObjectToWorkloads(obj map[string]any) ([]workloadinterface.IMetadat
 	trimManifestNamespace(obj)
 	setGeneratedManifestName(obj)
 	if o := objectsenvelopes.NewObject(obj); !isNilEnvelope(o) {
+		// Rules are evaluated on all resources together, encoded as JSON. One
+		// object that can't be encoded would fail every rule that reads its
+		// kind, and the findings of all other resources would be lost.
+		if path, found := nonFiniteNumberPath(obj); found {
+			return nil, fmt.Errorf("%s is not a finite number, which a Kubernetes object can't hold", path)
+		}
 		return []workloadinterface.IMetadata{o}, nil
 	}
 
@@ -2625,6 +2632,40 @@ func manifestObjectToWorkloads(obj map[string]any) ([]workloadinterface.IMetadat
 		return nil, fmt.Errorf("not a valid Kubernetes object")
 	}
 	return nil, nil
+}
+
+// nonFiniteNumberPath returns the path of the first number in v, in key order,
+// that is NaN, infinite or beyond the float64 range. YAML can express the first
+// two (.nan, .inf), JSON the last (1e999). The Kubernetes API accepts none of
+// them, so kubectl rejects such a manifest too.
+func nonFiniteNumberPath(v any) (path string, found bool) {
+	switch x := v.(type) {
+	case float64:
+		return "", math.IsNaN(x) || math.IsInf(x, 0)
+	case json.Number:
+		_, err := x.Float64()
+		return "", errors.Is(err, strconv.ErrRange)
+	case map[string]any:
+		for _, key := range slices.Sorted(maps.Keys(x)) {
+			if rest, found := nonFiniteNumberPath(x[key]); found {
+				return joinManifestPath(key, rest), true
+			}
+		}
+	case []any:
+		for i, item := range x {
+			if rest, found := nonFiniteNumberPath(item); found {
+				return joinManifestPath(fmt.Sprintf("[%d]", i), rest), true
+			}
+		}
+	}
+	return "", false
+}
+
+func joinManifestPath(first, rest string) string {
+	if rest == "" || strings.HasPrefix(rest, "[") {
+		return first + rest
+	}
+	return first + "." + rest
 }
 
 // trimManifestNamespace trims metadata.namespace once at ingestion so resource
@@ -2730,6 +2771,9 @@ func listEnvelopeItems(obj map[string]any, listKind string) ([]map[string]any, e
 		return nil, fmt.Errorf("%s.items must be an array", listKind)
 	}
 
+	if path, found := nonFiniteNumberPath(obj); found {
+		return nil, fmt.Errorf("invalid %s: %s is not a finite number, which a Kubernetes object can't hold", listKind, path)
+	}
 	data, err := json.Marshal(obj)
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", listKind, err)
@@ -2934,6 +2978,11 @@ func validateSingleManifest(obj map[string]any) error {
 		// A known kind in a version the bundled scheme does not register yet
 		// (e.g. autoscaling/v99): there is no concrete type to decode into, so
 		// structural validation is not possible. This is not a typo.
+		return nil
+	}
+
+	if _, found := nonFiniteNumberPath(obj); found {
+		// manifestObjectToWorkloads rejects the object and names the field.
 		return nil
 	}
 

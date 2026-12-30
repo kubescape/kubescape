@@ -640,7 +640,7 @@ func runSecurityScanGates(ctx context.Context, scanInfo *cautils.ScanInfo, ks me
 	}
 	if err := joinGateErrors(
 		complianceErr,
-		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, scanInfo),
+		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, results.GetData().ScanCoverage, scanInfo),
 		enforceCombinedImageGates(results, scanInfo),
 	); err != nil {
 		return results, err
