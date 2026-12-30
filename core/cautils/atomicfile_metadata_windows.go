@@ -57,10 +57,10 @@ func readAccessMetadataFromFile(f *os.File, rawPath string) (*existingAccessMeta
 	}, nil
 }
 
-func reopenWithWriteDAC(h windows.Handle) (windows.Handle, error) {
+func reopenWithAccess(h windows.Handle, desiredAccess uint32) (windows.Handle, error) {
 	r1, _, callErr := procReOpenFile.Call(
 		uintptr(h),
-		uintptr(windows.WRITE_DAC|windows.READ_CONTROL|windows.SYNCHRONIZE),
+		uintptr(desiredAccess),
 		uintptr(windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE),
 		0,
 	)
@@ -72,6 +72,10 @@ func reopenWithWriteDAC(h windows.Handle) (windows.Handle, error) {
 		return windows.InvalidHandle, windows.ERROR_ACCESS_DENIED
 	}
 	return newHandle, nil
+}
+
+func reopenWithWriteDAC(h windows.Handle) (windows.Handle, error) {
+	return reopenWithAccess(h, windows.WRITE_DAC|windows.READ_CONTROL|windows.SYNCHRONIZE)
 }
 
 func prepareTempForModeAndMetadata(temp *os.File, rawPath string, mode fs.FileMode, _ bool, meta *existingAccessMetadata) error {

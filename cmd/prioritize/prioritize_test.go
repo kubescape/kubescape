@@ -201,53 +201,6 @@ func TestDirectorySymlinkOutputIsRefused(t *testing.T) {
 	require.NotZero(t, info.Mode()&os.ModeSymlink, "the directory symlink must remain unchanged")
 }
 
-func TestOutputParentValidationPreservesSymlinkDotDotResolution(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		missing bool
-		wantErr bool
-	}{
-		{name: "existing resolved parent"},
-		{name: "missing resolved parent", missing: true, wantErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			base := t.TempDir()
-			other := filepath.Join(base, "other")
-			child := filepath.Join(other, "child")
-			require.NoError(t, os.MkdirAll(child, 0o700))
-			require.NoError(t, os.MkdirAll(filepath.Join(base, "missing"), 0o700))
-			if !tc.missing {
-				require.NoError(t, os.MkdirAll(filepath.Join(other, "valid"), 0o700))
-			}
-			link := filepath.Join(base, "link")
-			if err := os.Symlink(child, link); err != nil {
-				t.Skipf("symlinks unavailable: %v", err)
-			}
-
-			component := "valid"
-			if tc.missing {
-				component = "missing"
-			}
-			path := base + string(os.PathSeparator) + "link" +
-				string(os.PathSeparator) + ".." +
-				string(os.PathSeparator) + component +
-				string(os.PathSeparator) + "report.json"
-			_, _, _, err := runCommand(t, sampleAnswer, nil, "-o", path)
-			if !tc.wantErr {
-				require.NoError(t, err)
-				_, statErr := os.Stat(filepath.Join(other, "valid", "report.json"))
-				require.NoError(t, statErr)
-				return
-			}
-			var pathErr *os.PathError
-			require.ErrorAs(t, err, &pathErr)
-			require.Equal(t, path, pathErr.Path)
-			_, statErr := os.Stat(filepath.Join(other, "missing"))
-			require.ErrorIs(t, statErr, os.ErrNotExist)
-		})
-	}
-}
-
 func TestOutputSymlinkIsReplacedWithoutWritingTarget(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target.txt")

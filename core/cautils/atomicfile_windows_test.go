@@ -87,7 +87,42 @@ func TestWriteFileAtomically_PreservesDACLOnWindows(t *testing.T) {
 	assert.NotZero(t, afterControl&windows.SE_DACL_PROTECTED)
 	assert.Equal(t, beforeSD.String(), afterSD.String())
 
+	afterOwnerSD, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	require.NoError(t, err)
+	afterOwner, _, err := afterOwnerSD.Owner()
+	require.NoError(t, err)
+	require.NotNil(t, afterOwner)
+	assert.True(t, afterOwner.Equals(ownerSID), "replacement must preserve the owner")
+
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "updated report", string(got))
+}
+
+func TestWriteFileAtomically_OwnershipFailureLeavesDestinationIntactOnWindows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	original := []byte("initial report")
+	require.NoError(t, os.WriteFile(path, original, 0o600))
+
+	if _, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION); err != nil {
+		if errors.Is(err, windows.ERROR_NOT_SUPPORTED) || errors.Is(err, windows.ERROR_INVALID_FUNCTION) {
+			t.Skip("filesystem does not support Windows ownership")
+		}
+		require.NoError(t, err)
+	}
+
+	simulatedErr := errors.New("owner update denied")
+	origHook := atomicWriteApplyOwnershipHook
+	t.Cleanup(func() { atomicWriteApplyOwnershipHook = origHook })
+	atomicWriteApplyOwnershipHook = func() error {
+		return simulatedErr
+	}
+
+	err := WriteFileAtomically(path, []byte("updated report"), 0o600)
+	require.ErrorIs(t, err, simulatedErr)
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, original, got)
+	assert.Empty(t, atomicTempFiles(t, path))
 }
