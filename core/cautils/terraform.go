@@ -92,7 +92,8 @@ func NewTerraformDirectory(path string, workspaceOpt ...string) *TerraformDirect
 	return td
 }
 
-// GetWorkloads extracts embedded K8s manifests from resource "kubernetes_manifest" blocks.
+// GetWorkloads extracts embedded K8s manifests from resource "kubernetes_manifest" and
+// "kubectl_manifest" blocks.
 // Literals, built-in functions, locals, and var.x references resolved from a
 // same-module default, an auto-loaded tfvars file or, for a module rendered
 // through a local module call, the values the call passes are evaluated —
@@ -243,6 +244,11 @@ func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terr
 // an object.
 func terraformManifestShapeError(attr *hcl.Attribute, val cty.Value) error {
 	switch {
+	case attr.Name == terraformManifestAttributes["kubectl_manifest"]:
+		if val.IsNull() {
+			return fmt.Errorf("%s: %s has no Kubernetes object", attr.Range, attr.Name)
+		}
+		return fmt.Errorf("%s: %s must be the YAML of an object, not of a %s", attr.Range, attr.Name, val.Type().FriendlyName())
 	case val.IsNull():
 		return fmt.Errorf("%s: manifest must be an object, not null", attr.Range)
 	case val.Type() == cty.String:
@@ -322,8 +328,65 @@ func terraformVariableBool(attr *hcl.Attribute) (value, ok bool) {
 	return val.True(), true
 }
 
+// terraformManifestAttributes are the resources that hold a whole Kubernetes
+// object, with the attribute it is in. The kubernetes provider takes an object,
+// the kubectl provider takes YAML text.
+var terraformManifestAttributes = map[string]string{
+	"kubernetes_manifest": "manifest",
+	"kubectl_manifest":    "yaml_body",
+}
+
+// terraformManifestExpression is the expression that gives the Kubernetes
+// object of a manifest attribute. The YAML text of a kubectl_manifest is read
+// like yamldecode() in a kubernetes_manifest, so references and sensitive
+// values in it are handled the same way.
+func terraformManifestExpression(attr *hcl.Attribute) hcl.Expression {
+	text, ok := attr.Expr.(hclsyntax.Expression)
+	if attr.Name != terraformManifestAttributes["kubectl_manifest"] || !ok {
+		return attr.Expr
+	}
+	r := text.Range()
+	return &hclsyntax.FunctionCallExpr{Name: "yamldecode", Args: []hclsyntax.Expression{text},
+		NameRange: r, OpenParenRange: r, CloseParenRange: r}
+}
+
+// overrideTerraformNamespace sets the namespace of a kubectl_manifest that has
+// an override_namespace. As in the provider, an empty one changes nothing.
+func overrideTerraformNamespace(object map[string]interface{}, attr *hcl.Attribute, evalCtx *hcl.EvalContext, reference terraformReferenceChecker) error {
+	if attr == nil {
+		return nil
+	}
+	val, diags := attr.Expr.Value(evalCtx)
+	if diags.HasErrors() {
+		return diags
+	}
+	val, _ = val.UnmarkDeep()
+	if !val.IsWhollyKnown() || reference.hasUnresolvableVariables(attr.Expr, evalCtx) {
+		return fmt.Errorf("%s contains unresolved references", attr.Name)
+	}
+	if val.IsNull() {
+		return nil
+	}
+	val, err := convert.Convert(val, cty.String)
+	if err != nil {
+		return fmt.Errorf("%s: %s: %w", attr.Range, attr.Name, err)
+	}
+	kind, _ := object["kind"].(string)
+	if val.AsString() == "" || clusterScopedTypedKinds[kind] {
+		return nil
+	}
+	metadata, ok := object["metadata"].(map[string]interface{})
+	if !ok {
+		metadata = map[string]interface{}{}
+		object["metadata"] = metadata
+	}
+	metadata["namespace"] = val.AsString()
+	return nil
+}
+
 // extractKubernetesManifests finds resource "kubernetes_manifest" "x" { manifest = {...} }
-// blocks and returns each manifest as a plain Go map, ready for json.Marshal.
+// and resource "kubectl_manifest" "x" { yaml_body = "..." } blocks and returns
+// each manifest as a plain Go map, ready for json.Marshal.
 // A resource with count or for_each gives one manifest per known instance. A
 // manifest, count or for_each that can't be resolved leaves out only that
 // resource, and is returned as a *terraformResourceError so the loader reports
@@ -335,7 +398,7 @@ func extractKubernetesManifests(body hcl.Body, evalCtx *hcl.EvalContext, referen
 }
 
 // extractKubernetesManifestResources is extractKubernetesManifests, keeping
-// the source range of the kubernetes_manifest block each manifest came from.
+// the source range of the resource block each manifest came from.
 func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext, references ...terraformReferenceChecker) ([]terraformManifest, []error) {
 	var reference terraformReferenceChecker
 	if len(references) > 0 {
@@ -351,22 +414,31 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 
 	var manifests []terraformManifest
 	for _, block := range content.Blocks {
-		if len(block.Labels) < 2 || block.Labels[0] != "kubernetes_manifest" {
+		if len(block.Labels) < 2 {
 			continue
 		}
-		attrSchema := &hcl.BodySchema{
-			Attributes: []hcl.AttributeSchema{{Name: "manifest"}, {Name: "count"}, {Name: "for_each"}},
-		}
-		attrContent, _, _ := block.Body.PartialContent(attrSchema)
-		attr, ok := attrContent.Attributes["manifest"]
+		resourceType := block.Labels[0]
+		manifestAttribute, ok := terraformManifestAttributes[resourceType]
 		if !ok {
 			continue
 		}
+		attrSchema := &hcl.BodySchema{
+			Attributes: []hcl.AttributeSchema{{Name: manifestAttribute}, {Name: "count"}, {Name: "for_each"}},
+		}
+		if resourceType == "kubectl_manifest" {
+			attrSchema.Attributes = append(attrSchema.Attributes, hcl.AttributeSchema{Name: "override_namespace"})
+		}
+		attrContent, _, _ := block.Body.PartialContent(attrSchema)
+		attr, ok := attrContent.Attributes[manifestAttribute]
+		if !ok {
+			continue
+		}
+		expr := terraformManifestExpression(attr)
 		var sourceSize int
 		if synBody, ok := block.Body.(*hclsyntax.Body); ok {
 			sourceSize = reference.sourceSize(synBody, synBody.SrcRange.End.Byte-synBody.SrcRange.Start.Byte)
 		}
-		path := "kubernetes_manifest." + block.Labels[1]
+		path := resourceType + "." + block.Labels[1]
 		reference.sensitivity.startBlock()
 		instances, err := terraformResourceInstances(attrContent.Attributes["count"], attrContent.Attributes["for_each"],
 			evalCtx, reference, path, sourceSize)
@@ -380,12 +452,12 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 		var converted []terraformManifest
 		leftOut := false
 		for _, instanceCtx := range instances {
-			val, diags := attr.Expr.Value(instanceCtx)
-			checkReferences := len(attr.Expr.Variables()) > 0 || hasUnavailableTerraformFunctions(attr.Expr, instanceCtx)
-			if diags.HasErrors() || !val.IsWhollyKnown() || (checkReferences && reference.hasUnresolvableVariables(attr.Expr, instanceCtx)) {
+			val, diags := expr.Value(instanceCtx)
+			checkReferences := len(expr.Variables()) > 0 || hasUnavailableTerraformFunctions(expr, instanceCtx)
+			if diags.HasErrors() || !val.IsWhollyKnown() || (checkReferences && reference.hasUnresolvableVariables(expr, instanceCtx)) {
 				var err error = diags
 				if !diags.HasErrors() {
-					err = fmt.Errorf("manifest contains unresolved references")
+					err = fmt.Errorf("%s contains unresolved references", manifestAttribute)
 				}
 				errs = append(errs, &terraformResourceError{resource: path, err: err})
 				leftOut = true
@@ -397,10 +469,15 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 				leftOut = true
 				continue
 			}
+			if err := overrideTerraformNamespace(m, attrContent.Attributes["override_namespace"], instanceCtx, reference); err != nil {
+				errs = append(errs, &terraformResourceError{resource: path, err: err})
+				leftOut = true
+				continue
+			}
 			source := newTerraformLocation(block.DefRange)
 			source.Instance = terraformInstanceKey(instanceCtx)
-			source.expression(attr.Expr, instanceCtx)
-			reference.sensitivity.markFields(m, attr.Expr, instanceCtx, val)
+			source.expression(expr, instanceCtx)
+			reference.sensitivity.markFields(m, expr, instanceCtx, val)
 			converted = append(converted, terraformManifest{resource: path, object: m, source: source, sensitiveFields: reference.sensitivity.takeFields(m)})
 		}
 		if !leftOut {

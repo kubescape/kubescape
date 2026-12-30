@@ -47,6 +47,20 @@ reported resource (`resources[].source.relativePath` in JSON v2) and any
 skipped modules. Switching from a directory to a file can remove a workload
 from the report while its finding remains unresolved.
 
+#### Terraform resources
+
+Kubescape scans these resources of a Terraform module:
+
+- The typed resources of the `kubernetes` provider, such as
+  `kubernetes_deployment_v1`.
+- `kubernetes_manifest`, with the object in `manifest`.
+- `kubectl_manifest` of the `gavinbunney/kubectl` and `alekc/kubectl` providers,
+  with one object as YAML text in `yaml_body`. An `override_namespace` replaces
+  the namespace in the text.
+
+A resource that needs a value Kubescape can't resolve, such as a data source or a
+file read with `file()`, is not scanned and is listed among the skipped manifests.
+
 #### Aggregated ClusterRoles in files
 
 Kubernetes fills in the rules of a ClusterRole that has an `aggregationRule`
@@ -84,7 +98,8 @@ What this does not cover:
 - Warnings in the scan log, which can quote a value if an expression fails.
 
 A manifest decoded from text that contains a sensitive value, for example with
-`yamldecode()`, is sensitive as a whole. In a `List`, a field that is sensitive in
+`yamldecode()` or in the `yaml_body` of a `kubectl_manifest`, is sensitive as a
+whole. In a `List`, a field that is sensitive in
 one item is overwritten in all of them. A resource that uses the `sensitive()`
 function is not scanned, and is listed among the skipped manifests.
 
