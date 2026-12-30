@@ -492,3 +492,48 @@ func TestJSONStream_InvalidLaterKindCannotBecomeAnIgnoredRecord(t *testing.T) {
 		require.Nil(t, items)
 	}
 }
+
+func TestJSONStream_CommentBetweenRecordsFailsConsistently(t *testing.T) {
+	first := jsonRecord(t, streamPod("first", true))
+	second := jsonRecord(t, streamPod("second", true))
+	third := jsonRecord(t, streamPod("third", true))
+
+	invalid := []struct {
+		name string
+		data string
+	}{
+		{
+			name: "zero_records_before_comment",
+			data: "# header comment\n" + first + "\n" + second + "\n",
+		},
+		{
+			name: "one_record_before_comment",
+			data: first + "\n# second and third pods below\n" + second + "\n" + third + "\n",
+		},
+		{
+			name: "two_records_before_comment",
+			data: first + "\n" + second + "\n# third pod below\n" + third + "\n",
+		},
+	}
+
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name+".yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.data), 0o600))
+			items, err := ParseLocalWorkloads([]string{path})
+			require.Error(t, err, "comment in JSON stream must not silently drop trailing records")
+			require.Nil(t, items)
+			require.Contains(t, err.Error(), path)
+			require.Contains(t, err.Error(), "document 0 record")
+		})
+	}
+
+	t.Run("single_json_object_with_trailing_comment_remains_valid_yaml", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "single.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(first+"\n# trailing comment\n"), 0o600))
+		items, err := ParseLocalWorkloads([]string{path})
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		require.Equal(t, "first", items[0].GetName())
+	})
+}

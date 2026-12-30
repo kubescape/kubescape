@@ -526,7 +526,9 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 		start := Source{File: file, Line: docLine, Column: 1, UTF16Column: 1}
 		location, previousOffset := start, 0
 		text := &documentText{doc: doc, start: start}
+		recordCount := 0
 		for recordIndex := 0; ; recordIndex++ {
+			recordCount = recordIndex
 			var raw json.RawMessage
 			if err := decoder.Decode(&raw); err == io.EOF {
 				break
@@ -599,9 +601,50 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 				results = append(results, LocalWorkload{Unstructured: u, Source: src})
 			}
 		}
+		if !isJSONStream(doc) {
+			if err := validateSingleYAMLDocument(doc); err != nil {
+				return nil, fmt.Errorf("decoding document %d record %d in %s: %w", docIndex, recordCount, source, err)
+			}
+		}
 		docIndex++
 	}
 	return results, nil
+}
+
+// isJSONStream reports whether doc consists solely of zero or more JSON values
+// separated by JSON whitespace (no YAML syntax or '#' comments).
+func isJSONStream(doc []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	for {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err == io.EOF {
+			return true
+		} else if err != nil {
+			return false
+		}
+	}
+}
+
+// validateSingleYAMLDocument ensures a non-JSON-stream segment contains at most
+// one YAML document. k8syaml.NewYAMLOrJSONDecoder falls back to YAML after 0 or
+// 1 JSON records on a '#' comment and silently drops any trailing root values.
+func validateSingleYAMLDocument(doc []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(doc))
+	var first yaml.Node
+	if err := dec.Decode(&first); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("multiple YAML documents without '---' separator")
+	}
+	return nil
 }
 
 // recordOffset returns the offset in doc of a record the decoder returned as
