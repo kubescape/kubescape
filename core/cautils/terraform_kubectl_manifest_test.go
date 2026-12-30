@@ -2,8 +2,12 @@ package cautils
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -116,18 +120,28 @@ func TestLoadResourcesFromTerraform_KubectlManifestNotScanned(t *testing.T) {
 		},
 		"several documents": {
 			config: `yaml_body = "{apiVersion: v1, kind: ConfigMap, metadata: {name: a}}\n---\n{apiVersion: v1, kind: ConfigMap, metadata: {name: b}}\n"`,
-			reason: unresolved,
-			log:    "unexpected extra content after value",
+			reason: invalid,
+			log:    "yaml_body: it must have one YAML document",
 		},
 		"list": {
 			config: `yaml_body = "[]"`,
 			reason: invalid,
-			log:    "yaml_body must be the YAML of an object, not of a tuple",
+			log:    "yaml_body: it must be the YAML of an object",
 		},
 		"empty": {
 			config: `yaml_body = "---\n"`,
 			reason: invalid,
-			log:    "yaml_body has no Kubernetes object",
+			log:    "yaml_body: it has no Kubernetes object",
+		},
+		"null": {
+			config: `yaml_body = null`,
+			reason: invalid,
+			log:    "yaml_body: it is null",
+		},
+		"invalid YAML": {
+			config: `yaml_body = "{apiVersion: v1"`,
+			reason: invalid,
+			log:    "yaml_body: yaml: ",
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -159,6 +173,11 @@ resource "kubectl_manifest" "hidden" {
   yaml_body = "{apiVersion: v1, kind: ConfigMap, metadata: {name: hidden, annotations: {a: ${var.hidden}, b: b}}}"
 }
 
+resource "kubectl_manifest" "no_metadata" {
+  override_namespace = "apps"
+  yaml_body          = "{apiVersion: v1, kind: ConfigMap, metadata: null, data: {a: ${var.hidden}}}"
+}
+
 resource "kubectl_manifest" "open" {
   yaml_body = "{apiVersion: v1, kind: ConfigMap, metadata: {name: open, annotations: {a: a}}}"
 }
@@ -166,4 +185,62 @@ resource "kubectl_manifest" "open" {
 	assert.Equal(t, "value", terraformAnnotation(byName["hidden"], "a"))
 	assert.Equal(t, []string{"apiVersion", "kind", "metadata.annotations.a", "metadata.annotations.b", "metadata.name"}, fields["hidden"])
 	assert.Empty(t, fields["open"])
+}
+
+// The provider and kubectl read 0400 as an octal number and, for a boolean
+// field, yes as true. yamldecode() in a kubernetes_manifest reads 400.
+func TestLoadResourcesFromTerraform_KubectlManifestReadsYAMLLikeKubectl(t *testing.T) {
+	dir := resolvedTempDir(t)
+	writeTerraformFiles(t, dir, map[string]string{"main.tf": `
+resource "kubectl_manifest" "web" {
+  yaml_body = <<-YAML
+    apiVersion: v1
+    kind: Pod
+    metadata: {name: web}
+    spec:
+      hostNetwork: yes
+      containers: [{name: web, image: nginx, volumeMounts: [{name: keys, mountPath: /keys}]}]
+      volumes: [{name: keys, secret: {secretName: keys, defaultMode: 0400}}]
+  YAML
+}
+`})
+	workloads, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
+	require.NoError(t, err)
+	assert.Empty(t, skips)
+	object := workloadsByName(t, workloads)["web"].GetObject()
+	hostNetwork, _ := workloadinterface.InspectMap(object, "spec", "hostNetwork")
+	assert.Equal(t, true, hostNetwork)
+	volumes, _ := workloadinterface.InspectMap(object, "spec", "volumes")
+	mode, _ := workloadinterface.InspectMap(volumes.([]interface{})[0].(map[string]interface{}), "secret", "defaultMode")
+	assert.Equal(t, json.Number("256"), mode)
+}
+
+func TestOverrideTerraformNamespace_ClusterScopedKinds(t *testing.T) {
+	expr, diags := hclsyntax.ParseTemplate([]byte("apps"), "main.tf", hcl.InitialPos)
+	require.False(t, diags.HasErrors())
+	attr := &hcl.Attribute{Name: "override_namespace", Expr: expr}
+	for _, tt := range []struct {
+		apiVersion, kind string
+		namespaced       bool
+	}{
+		{"v1", "Node", false},
+		{"v1", "Namespace", false},
+		{"apiextensions.k8s.io/v1", "CustomResourceDefinition", false},
+		{"rbac.authorization.k8s.io/v1", "ClusterRoleBinding", false},
+		{"storage.k8s.io/v1", "StorageClass", false},
+		{"apiregistration.k8s.io/v1", "APIService", false},
+		{"admissionregistration.k8s.io/v1", "ValidatingWebhookConfiguration", false},
+		{"admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicy", false},
+		{"admissionregistration.k8s.io/v1", "ValidatingAdmissionPolicyBinding", false},
+		{"rbac.authorization.k8s.io/v1", "RoleBinding", true},
+		{"apps/v1", "Deployment", true},
+		{"example.com/v1", "Node", true},
+	} {
+		t.Run(tt.apiVersion+"/"+tt.kind, func(t *testing.T) {
+			object := map[string]interface{}{"apiVersion": tt.apiVersion, "kind": tt.kind, "metadata": map[string]interface{}{"name": "a"}}
+			require.NoError(t, overrideTerraformNamespace(object, attr, &hcl.EvalContext{}, terraformReferenceChecker{}))
+			_, namespaced := object["metadata"].(map[string]interface{})["namespace"]
+			assert.Equal(t, tt.namespaced, namespaced)
+		})
+	}
 }

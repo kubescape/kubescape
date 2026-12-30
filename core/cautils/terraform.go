@@ -19,6 +19,7 @@ import (
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
+	"sigs.k8s.io/kustomize/kyaml/resid"
 )
 
 const (
@@ -244,11 +245,6 @@ func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terr
 // an object.
 func terraformManifestShapeError(attr *hcl.Attribute, val cty.Value) error {
 	switch {
-	case attr.Name == terraformManifestAttributes["kubectl_manifest"]:
-		if val.IsNull() {
-			return fmt.Errorf("%s: %s has no Kubernetes object", attr.Range, attr.Name)
-		}
-		return fmt.Errorf("%s: %s must be the YAML of an object, not of a %s", attr.Range, attr.Name, val.Type().FriendlyName())
 	case val.IsNull():
 		return fmt.Errorf("%s: manifest must be an object, not null", attr.Range)
 	case val.Type() == cty.String:
@@ -336,18 +332,77 @@ var terraformManifestAttributes = map[string]string{
 	"kubectl_manifest":    "yaml_body",
 }
 
-// terraformManifestExpression is the expression that gives the Kubernetes
-// object of a manifest attribute. The YAML text of a kubectl_manifest is read
-// like yamldecode() in a kubernetes_manifest, so references and sensitive
-// values in it are handled the same way.
-func terraformManifestExpression(attr *hcl.Attribute) hcl.Expression {
-	text, ok := attr.Expr.(hclsyntax.Expression)
-	if attr.Name != terraformManifestAttributes["kubectl_manifest"] || !ok {
-		return attr.Expr
+// kubectlManifestObject returns the Kubernetes object in the text of a
+// yaml_body. The provider reads the text like kubectl reads a file, not like
+// yamldecode(): 0400 is an octal number. So it is read like a YAML file here.
+func kubectlManifestObject(text string) (map[string]interface{}, error) {
+	docs, err := splitYAMLDocuments([]byte(text))
+	if err != nil {
+		return nil, err
 	}
-	r := text.Range()
-	return &hclsyntax.FunctionCallExpr{Name: "yamldecode", Args: []hclsyntax.Expression{text},
-		NameRange: r, OpenParenRange: r, CloseParenRange: r}
+	var object map[string]interface{}
+	for _, doc := range docs {
+		if err := checkYAMLSize(doc, maxTerraformFunctionSize); err != nil {
+			return nil, err
+		}
+		var decoded any
+		if err := unmarshalWholeDocument(doc, &decoded); err != nil {
+			return nil, err
+		}
+		converted, err := convertYamlToJson(decoded)
+		if err != nil {
+			return nil, err
+		}
+		if converted == nil {
+			continue
+		}
+		fields, ok := converted.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("it must be the YAML of an object")
+		}
+		if object != nil {
+			return nil, fmt.Errorf("it must have one YAML document, a kubectl_manifest applies one object")
+		}
+		// As in readYamlFile, a document that doesn't match the schema can
+		// have the booleans of YAML 1.1, such as yes.
+		if validateManifestAgainstScheme(fields) != nil {
+			if reparsed, ok := reparseAsYAML11(doc); ok && validateManifestAgainstScheme(reparsed) == nil {
+				fields = reparsed
+			}
+		}
+		object = fields
+	}
+	if object == nil {
+		return nil, fmt.Errorf("it has no Kubernetes object")
+	}
+	return object, nil
+}
+
+// kubectlManifestFields is kubectlManifestObject for the value of a yaml_body.
+// If a part of the text is sensitive, every field of the object is.
+func kubectlManifestFields(attr *hcl.Attribute, evalCtx *hcl.EvalContext, val cty.Value, sensitivity *terraformSensitivity) (map[string]interface{}, error) {
+	text, err := convert.Convert(val, cty.String)
+	if err == nil && text.IsNull() {
+		err = fmt.Errorf("it is null")
+	}
+	var object map[string]interface{}
+	if err == nil {
+		object, err = kubectlManifestObject(text.AsString())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%s: %s: %w", attr.Range, attr.Name, err)
+	}
+	if sensitivity.value(attr.Expr, evalCtx, val).ContainsMarked() {
+		markAllTerraformFields(object)
+	}
+	return object, nil
+}
+
+// isClusterScopedKind reports whether objects of a built-in kind live in no
+// namespace.
+func isClusterScopedKind(apiVersion, kind string) bool {
+	group, version := resid.ParseGroupVersion(apiVersion)
+	return resid.NewGvk(group, version, kind).IsClusterScoped()
 }
 
 // overrideTerraformNamespace sets the namespace of a kubectl_manifest that has
@@ -371,8 +426,9 @@ func overrideTerraformNamespace(object map[string]interface{}, attr *hcl.Attribu
 	if err != nil {
 		return fmt.Errorf("%s: %s: %w", attr.Range, attr.Name, err)
 	}
+	apiVersion, _ := object["apiVersion"].(string)
 	kind, _ := object["kind"].(string)
-	if val.AsString() == "" || clusterScopedTypedKinds[kind] {
+	if val.AsString() == "" || isClusterScopedKind(apiVersion, kind) {
 		return nil
 	}
 	metadata, ok := object["metadata"].(map[string]interface{})
@@ -433,7 +489,6 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 		if !ok {
 			continue
 		}
-		expr := terraformManifestExpression(attr)
 		var sourceSize int
 		if synBody, ok := block.Body.(*hclsyntax.Body); ok {
 			sourceSize = reference.sourceSize(synBody, synBody.SrcRange.End.Byte-synBody.SrcRange.Start.Byte)
@@ -452,9 +507,9 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 		var converted []terraformManifest
 		leftOut := false
 		for _, instanceCtx := range instances {
-			val, diags := expr.Value(instanceCtx)
-			checkReferences := len(expr.Variables()) > 0 || hasUnavailableTerraformFunctions(expr, instanceCtx)
-			if diags.HasErrors() || !val.IsWhollyKnown() || (checkReferences && reference.hasUnresolvableVariables(expr, instanceCtx)) {
+			val, diags := attr.Expr.Value(instanceCtx)
+			checkReferences := len(attr.Expr.Variables()) > 0 || hasUnavailableTerraformFunctions(attr.Expr, instanceCtx)
+			if diags.HasErrors() || !val.IsWhollyKnown() || (checkReferences && reference.hasUnresolvableVariables(attr.Expr, instanceCtx)) {
 				var err error = diags
 				if !diags.HasErrors() {
 					err = fmt.Errorf("%s contains unresolved references", manifestAttribute)
@@ -463,12 +518,22 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 				leftOut = true
 				continue
 			}
-			m, ok := ctyToGo(val).(map[string]interface{})
-			if !ok {
-				errs = append(errs, &terraformResourceError{resource: path, invalid: true, err: terraformManifestShapeError(attr, val)})
+			var m map[string]interface{}
+			var invalid error
+			if resourceType == "kubectl_manifest" {
+				m, invalid = kubectlManifestFields(attr, instanceCtx, val, reference.sensitivity)
+			} else if object, ok := ctyToGo(val).(map[string]interface{}); ok {
+				m = object
+				reference.sensitivity.markFields(m, attr.Expr, instanceCtx, val)
+			} else {
+				invalid = terraformManifestShapeError(attr, val)
+			}
+			if invalid != nil {
+				errs = append(errs, &terraformResourceError{resource: path, invalid: true, err: invalid})
 				leftOut = true
 				continue
 			}
+			sensitiveFields := reference.sensitivity.takeFields(m)
 			if err := overrideTerraformNamespace(m, attrContent.Attributes["override_namespace"], instanceCtx, reference); err != nil {
 				errs = append(errs, &terraformResourceError{resource: path, err: err})
 				leftOut = true
@@ -476,9 +541,8 @@ func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext,
 			}
 			source := newTerraformLocation(block.DefRange)
 			source.Instance = terraformInstanceKey(instanceCtx)
-			source.expression(expr, instanceCtx)
-			reference.sensitivity.markFields(m, expr, instanceCtx, val)
-			converted = append(converted, terraformManifest{resource: path, object: m, source: source, sensitiveFields: reference.sensitivity.takeFields(m)})
+			source.expression(attr.Expr, instanceCtx)
+			converted = append(converted, terraformManifest{resource: path, object: m, source: source, sensitiveFields: sensitiveFields})
 		}
 		if !leftOut {
 			manifests = append(manifests, converted...)

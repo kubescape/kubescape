@@ -515,6 +515,25 @@ func markTerraformFields(converted any, val cty.Value, sensitive bool) any {
 	return converted
 }
 
+// markAllTerraformFields is markTerraformFields for an object in which every
+// value is sensitive.
+func markAllTerraformFields(converted any) any {
+	switch c := converted.(type) {
+	case nil:
+	case map[string]any:
+		for key := range c {
+			c[key] = markAllTerraformFields(c[key])
+		}
+	case []any:
+		for i := range c {
+			c[i] = markAllTerraformFields(c[i])
+		}
+	default:
+		return terraformSensitiveValue{converted}
+	}
+	return converted
+}
+
 // takeFields replaces every terraformSensitiveValue in object by its value and
 // returns their paths, made of the keys of maps and the indexes of lists.
 func (s *terraformSensitivity) takeFields(object map[string]any) [][]any {
