@@ -162,14 +162,15 @@ func loadManifests(t *testing.T, files map[string]string) []workloadinterface.IM
 // with the plain one (kubescape diff) and its findings are not all new.
 func TestDecryptReportRestoresTheIDOfAGenerateNameResource(t *testing.T) {
 	tests := []struct {
-		name  string
-		files map[string]string
+		name          string
+		files         map[string]string
+		wantWorkloads int
 	}{
-		{name: "one manifest", files: map[string]string{"job.yaml": generateNameJob}},
-		{name: "multi-document file", files: map[string]string{"all.yaml": generateNameJob + "---\n" + namedPod + "---\n" + generateNameSeedJob}},
-		{name: "multi-document file in the other order", files: map[string]string{"all.yaml": generateNameSeedJob + "---\n" + generateNameJob + "---\n" + namedPod}},
-		{name: "JSON manifest", files: map[string]string{"job.json": `{"apiVersion":"batch/v1","kind":"Job","metadata":{"generateName":"migrate-","namespace":"dev"},"spec":{"template":{"spec":{"restartPolicy":"Never","containers":[{"name":"c","image":"busybox"}]}}}}`}},
-		{name: "items of a List", files: map[string]string{"list.yaml": `apiVersion: v1
+		{name: "one manifest", wantWorkloads: 1, files: map[string]string{"job.yaml": generateNameJob}},
+		{name: "multi-document file", wantWorkloads: 3, files: map[string]string{"all.yaml": generateNameJob + "---\n" + namedPod + "---\n" + generateNameSeedJob}},
+		{name: "multi-document file in the other order", wantWorkloads: 3, files: map[string]string{"all.yaml": generateNameSeedJob + "---\n" + generateNameJob + "---\n" + namedPod}},
+		{name: "JSON manifest", wantWorkloads: 1, files: map[string]string{"job.json": `{"apiVersion":"batch/v1","kind":"Job","metadata":{"generateName":"migrate-","namespace":"dev"},"spec":{"template":{"spec":{"restartPolicy":"Never","containers":[{"name":"c","image":"busybox"}]}}}}`}},
+		{name: "items of a List", wantWorkloads: 3, files: map[string]string{"list.yaml": `apiVersion: v1
 kind: List
 items:
   - apiVersion: batch/v1
@@ -185,7 +186,7 @@ items:
     metadata: {name: tool, namespace: dev}
     spec: {containers: [{name: c, image: busybox}]}
 `}},
-		{name: "generateName from an anchor", files: map[string]string{"anchors.yaml": `apiVersion: batch/v1
+		{name: "generateName from an anchor", wantWorkloads: 1, files: map[string]string{"anchors.yaml": `apiVersion: batch/v1
 kind: Job
 metadata:
   generateName: &prefix migrate-
@@ -197,12 +198,14 @@ spec:
       restartPolicy: Never
       containers: [{name: c, image: busybox}]
 `}},
-		{name: "cluster-scoped, no namespace", files: map[string]string{"ns.yaml": "apiVersion: v1\nkind: Namespace\nmetadata:\n  generateName: team-\n"}},
-		{name: "name and generateName", files: map[string]string{"job.yaml": strings.Replace(generateNameJob, "  generateName: migrate-\n", "  name: migrate-x7k2p\n  generateName: migrate-\n", 1)}},
+		{name: "cluster-scoped, no namespace", wantWorkloads: 1, files: map[string]string{"ns.yaml": "apiVersion: v1\nkind: Namespace\nmetadata:\n  generateName: team-\n"}},
+		{name: "name and generateName", wantWorkloads: 1, files: map[string]string{"job.yaml": strings.Replace(generateNameJob, "  generateName: migrate-\n", "  name: migrate-x7k2p\n  generateName: migrate-\n", 1)}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			plain, resources, results := encryptDecryptReport(t, loadManifests(t, tt.files))
+			workloads := loadManifests(t, tt.files)
+			require.Len(t, workloads, tt.wantWorkloads, "all manifest workloads must be loaded")
+			plain, resources, results := encryptDecryptReport(t, workloads)
 			for _, id := range plain {
 				require.True(t, strings.HasPrefix(id, "path="), id)
 			}
