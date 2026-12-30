@@ -1460,6 +1460,112 @@ func TestRedactCommandLine_NestedScriptSubstitutionsBoundedWork(t *testing.T) {
 	})
 }
 
+// The <( in ((i<(n+1))) is a comparison. It runs no command, so any number of
+// them is fine, while the substitutions around and inside them still count.
+func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
+	const over = maxRedactionSubstitutions + 1
+	secret := "sshpass -p " + fake + " ssh host"
+	for _, tc := range []struct {
+		name, script string
+		masked       bool
+	}{
+		{"less than", strings.Repeat("((i<(n+1))); ", over), false},
+		{"greater than", strings.Repeat("((i>(n+1))); ", over), false},
+		{"for loop", strings.Repeat("for ((i=0;i<(n);i++)); do :; done; ", over), false},
+		// The $(( itself counts, as before.
+		{"arithmetic expansion", strings.Repeat("echo $((i<(n+1))); ", maxRedactionSubstitutions), false},
+		{"quoted arithmetic expansion", strings.Repeat(`echo "$((i<(n+1)))"; `, maxRedactionSubstitutions), false},
+		{"one arithmetic", "((0" + strings.Repeat("+(i<(n))", over) + ")); ", false},
+		{"with a variable in braces", strings.Repeat("((i<(${n}+1))); ", over), false},
+		{"in a substitution", "echo $(" + strings.Repeat("((i<(n+1))); ", over) + "); ", false},
+		{"in backticks", "echo `" + strings.Repeat("((i<(n+1))); ", over) + "`; ", false},
+		{"with substitutions at the limit", strings.Repeat("((i<(n+1))); cat <(ls); ", maxRedactionSubstitutions), false},
+
+		{"with substitutions over the limit", strings.Repeat("((i<(n+1))); cat <(ls); ", over), true},
+		{"command substitutions in arithmetic", "((0" + strings.Repeat("+$(ls)", over) + ")); ", true},
+		{"command substitutions in a comparison", "((i<(0" + strings.Repeat("+$(ls)", over) + "))); ", true},
+		{"process substitutions in a command in arithmetic", "((0+$(" + strings.Repeat("cat <(ls); ", over) + "))); ", true},
+		{"process substitutions in a group", strings.Repeat("((cat <(ls)) ); ", over), true},
+		// Bash ends the arithmetic at the first )) in these.
+		{"process substitutions after an escaped parenthesis", `((1\(\()); ` + strings.Repeat("cat <(ls); ", over) + ")); ", true},
+		{"process substitutions after a parenthesis in backticks", "((1+`#((`)); " + strings.Repeat("cat <(ls); ", over) + ")); ", true},
+		{"process substitutions after a parenthesis in braces", "((1+${x#((})); " + strings.Repeat("cat <(ls); ", over) + ")); ", true},
+		// The quoted or substituted } does not end the ${.
+		{"process substitutions after a single quoted brace", "echo ${x#'}'((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
+		{"process substitutions after a double quoted brace", `echo ${x#"}"((}; ` + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
+		{"process substitutions after a brace in a substitution", "echo ${x#$(echo })((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
+		{"process substitutions after a brace in backticks", "echo ${x#`echo }`((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
+		// The (( groups a regex or a pattern here.
+		{"process substitutions in a regex", strings.Repeat("[[ x =~ ((<(printf ok))) ]]; ", over), true},
+		{"process substitutions in a pattern", strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over), true},
+		{"process substitutions in a pattern in a subshell", "( " + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "); ", true},
+		{"process substitutions in a pattern after a group in a subshell", "((echo a); " + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "); ", true},
+		{"process substitutions in a pattern in a command in arithmetic", "((1+$(" + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "))); ", true},
+		// The (( )) read before these ends at the \ or the backtick.
+		{"process substitutions in a pattern after an escaped parenthesis", `((0*(1)+1\(\()); ` + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "# )); ", true},
+		{"process substitutions in a pattern after a parenthesis in backticks", "((0*(1)+`#((`)); " + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "# )); ", true},
+		// The (( opens two groups of a condition here.
+		{"process substitutions in a condition", strings.Repeat("[[ ((-e <(ls))) ]]; ", over), true},
+		{"process substitutions in a condition at the limit", strings.Repeat("[[ ((-e <(ls))) ]]; ", maxRedactionSubstitutions), false},
+		{"process substitutions in a condition without a space", strings.Repeat("[[((-e <(ls))) ]]; ", over), true},
+		{"process substitutions in a condition on two lines", strings.Repeat("[\\\n[ ((-e <(ls))) ]]; ", over), true},
+		{"process substitutions in a condition in a substitution", "echo $(" + strings.Repeat("[[ ((-e <(ls))) ]]; ", over) + "); ", true},
+		{"process substitutions in a condition in backticks", "echo `" + strings.Repeat("[[ ((-e <(ls))) ]]; ", over) + "`; ", true},
+		{"process substitutions in a condition after a quoted end", strings.Repeat(`[[ x != " ]] " && ((-e <(ls))) ]]; `, over), true},
+		{"process substitutions in a condition after an escaped end", strings.Repeat(`[[ x != \ ]] && ((-e <(ls))) ]]; `, over), true},
+		{"process substitutions in a condition after an end in braces", strings.Repeat("[[ ${x# ]] } && ((-e <(ls))) ]]; ", over), true},
+		{"process substitutions in a condition after an end in brackets", strings.Repeat("[[ $[ x[0 ]] && ((-e <(ls))) ]]; ", over), true},
+		{"process substitutions in a condition after an end in a comment", strings.Repeat("[[ x && # ]] \n((-e <(ls))) ]]; ", over), true},
+		{"arithmetic after a condition", strings.Repeat("[[ -n ${x} && ( a || b ) ]] && ((i<(n+1))); ", over), false},
+		{"arithmetic expansion in a condition", strings.Repeat("[[ $((i<(n+1))) == 1 ]]; ", maxRedactionSubstitutions), false},
+		{"arithmetic after a character class", "tr [[:lower:]] x; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"multiplied group in arithmetic in a subshell", "( " + strings.Repeat("((i<2*((n)+(1)))); ", 2) + "cat <(ls) ); " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"multiplied group in arithmetic", strings.Repeat("((i<2*((n)+(1)))); cat <(ls); ", 2) + strings.Repeat("((i<(n+1))); ", over), false},
+		{"unclosed arithmetic", "((" + strings.Repeat("i<(n)+", over), true},
+		{"comparisons in a comparison", "((1<(0" + strings.Repeat("+(i<(n))", over) + "))); ", true},
+		{"arithmetic in a comparison", strings.Repeat("((1<(((1<(n)))))); ", over), true},
+		{"nested too deep", "((" + strings.Repeat("i<(", maxRedactionDepth+1) + "n" + strings.Repeat(")", maxRedactionDepth+1) + ")); ", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.script + "sshpass -p XXXXXX ssh host"
+			if tc.masked {
+				want = redactedValue
+			}
+			got := redactArg(tc.script + secret)
+			assert.True(t, got == want, "got %d bytes, want %d, ending in %q", len(got), len(want), got[max(0, len(got)-60):])
+
+			argv := []string{"bash", "-c", tc.script + secret}
+			redactCommandLine(argv)
+			assert.True(t, argv[2] == want, "as a command line: got %d bytes, want %d", len(argv[2]), len(want))
+		})
+	}
+
+	t.Run("a command in arithmetic is still masked", func(t *testing.T) {
+		assert.Equal(t, "((i<($(mysql -pXXXXXX))))", redactArg("((i<($(mysql -p"+fake+"))))"))
+		assert.Equal(t, "echo $((i<($(mysql -pXXXXXX))))", redactArg("echo $((i<($(mysql -p"+fake+"))))"))
+		assert.Equal(t, `echo "$((1+$(mysql -pXXXXXX)))"`, redactArg(`echo "$((1+$(mysql -p`+fake+`)))"`))
+		assert.Equal(t, "((cat <(mysql -pXXXXXX)))", redactArg("((cat <(mysql -p"+fake+")))"))
+	})
+
+	t.Run("bounded work", func(t *testing.T) {
+		nested := strings.Repeat("$(", 20) + strings.Repeat("((i<(1)));", 6000) + strings.Repeat(")", 20)
+		for _, unit := range []string{nested, "((i<(1)));", "$((i<(1)));", "((", "((i<(", "((0*(1)<(1)));", "((*(<(", "[[ ((", "[[ ((i<(1))) ]];", "[[ ${x", "((" + strings.Repeat("1<(", 120) + "1" + strings.Repeat(")", 120) + "));"} {
+			script := strings.Repeat(unit, maxRedactionInputBytes/len(unit))
+			start := time.Now()
+			redactArg(script)
+			assert.Less(t, time.Since(start), 2*time.Second, "%.20s", unit)
+		}
+		// The end of each (( is at the end of the script.
+		for _, unit := range []string{"((0*(1)`", `((0*(1)\\`} {
+			n := maxRedactionInputBytes / (len(unit) + 2)
+			script := "cat <(ls); " + strings.Repeat(unit, n-1) + strings.Repeat("))", n-1)
+			start := time.Now()
+			redactArg(script)
+			assert.Less(t, time.Since(start), 2*time.Second, "%s", unit)
+		}
+	})
+}
+
 func TestRedactionLimitsFailClosed(t *testing.T) {
 	wrap := func(inner string, depth int) string {
 		s := inner

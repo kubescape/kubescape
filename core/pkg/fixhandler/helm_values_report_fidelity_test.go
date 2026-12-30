@@ -212,6 +212,28 @@ func TestAsReportedResourceLeavesTheReportUntouched(t *testing.T) {
 	assert.JSONEq(t, string(before), string(after))
 }
 
+// A command masked whole matches any other command. A script with many
+// arithmetic comparisons stays in the report, so a change to it is still found.
+func TestVerifyHelmRenderFidelity_ArithmeticComparisons(t *testing.T) {
+	useScanReportRedactor(t)
+	script := strings.Repeat("((i<(n+1))); ", 300)
+	container := func(script string) string {
+		return `      - name: app
+        image: nginx
+        command: ["bash", "-c", "` + script + `"]
+`
+	}
+	// The report holds the script as the scan cleans it.
+	scanned := reportResource(t, `[{"name":"app","image":"nginx","command":["bash","-c","`+script+`echo original"],"resources":{},"securityContext":{"privileged":true}}]`)
+	reported, err := asReportedResource(scanned.Object.(map[string]interface{}))
+	require.NoError(t, err)
+	scanned.Object = reported
+
+	require.NoError(t, verifyHelmRenderFidelity(privilegedFixSuggestion(writeFidelityChart(t, container(script+"echo original")), scanned)))
+	err = verifyHelmRenderFidelity(privilegedFixSuggestion(writeFidelityChart(t, container(script+"echo changed")), scanned))
+	require.ErrorContains(t, err, "containers[0].command[2]")
+}
+
 // Older scanners wrote the literal lftp input. The same chart must still
 // export, but masking a password must not hide changes to the rest of a script.
 func TestWriteHelmValuesFile_LftpReportCompatibility(t *testing.T) {

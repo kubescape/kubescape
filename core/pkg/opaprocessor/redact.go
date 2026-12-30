@@ -112,6 +112,11 @@ func escapedAt(s string, i int) bool {
 // size, and substitution bounds, starting at nesting depth. It scans with an
 // explicit stack so a deep input cannot exhaust the call stack before the
 // redactor itself runs.
+//
+// The <( of a comparison in arithmetic, as in ((i<(n+1))), runs no command, so
+// it doesn't count as a substitution. The redactor still reads it like one, so
+// it counts towards the depth, and one inside another counts as a substitution
+// to keep the work bounded.
 func redactionWithinLimits(s string, depth int) bool {
 	if depth > maxRedactionDepth || len(s) > maxRedactionInputBytes {
 		return false
@@ -120,17 +125,47 @@ func redactionWithinLimits(s string, depth int) bool {
 		kind   byte
 		quote  byte
 		parens int
+		// arithmeticEnd is the index of the last ) of the (( )) being read.
+		arithmeticEnd int
+		comparison    bool
+		// conditional is set in a [[ ]], where (( opens two groups.
+		conditional bool
 	}
 	stack := []frame{{}}
 	substitutions := 0
+	arithmetic := arithmeticEnds(s)
 	push := func(f frame) bool {
 		stack = append(stack, f)
 		substitutions++
 		return depth+len(stack)-1 <= maxRedactionDepth && substitutions <= maxRedactionSubstitutions
 	}
+	// pushParens enters the $(, <( or >( at i.
+	pushParens := func(i int) bool {
+		f := frame{kind: '(', parens: 1}
+		if s[i] == '$' {
+			f.arithmeticEnd = arithmetic[i+1]
+		} else if i < stack[len(stack)-1].arithmeticEnd {
+			f.comparison = true
+			substitutions--
+		}
+		return push(f)
+	}
 	for i := 0; i < len(s); i++ {
 		f := &stack[len(stack)-1]
 		c := s[i]
+		if f.quote == 0 && i >= f.arithmeticEnd {
+			switch {
+			case !f.conditional:
+				f.conditional = startsConditional(s, i)
+			case hidesConditionalEnd(s, i):
+				arithmetic = nil
+			case endsConditional(s, i):
+				f.conditional = false
+			}
+		}
+		if c == '(' && f.quote == 0 && !f.comparison && !f.conditional {
+			f.arithmeticEnd = max(f.arithmeticEnd, arithmetic[i])
+		}
 		if f.kind == '`' {
 			if c == '\\' {
 				i++
@@ -155,7 +190,7 @@ func redactionWithinLimits(s string, depth int) bool {
 				continue
 			}
 			if c == '$' && i+1 < len(s) && s[i+1] == '(' || f.quote == 0 && isProcessSubstitutionStart(s, i) {
-				if !push(frame{kind: '(', parens: 1}) {
+				if !pushParens(i) {
 					return false
 				}
 				i++
@@ -188,7 +223,7 @@ func redactionWithinLimits(s string, depth int) bool {
 					return false
 				}
 			case c == '$' && i+1 < len(s) && s[i+1] == '(':
-				if !push(frame{kind: '(', parens: 1}) {
+				if !pushParens(i) {
 					return false
 				}
 				i++
@@ -203,7 +238,7 @@ func redactionWithinLimits(s string, depth int) bool {
 				return false
 			}
 		case c == '$' && i+1 < len(s) && s[i+1] == '(', isProcessSubstitutionStart(s, i):
-			if !push(frame{kind: '(', parens: 1}) {
+			if !pushParens(i) {
 				return false
 			}
 			i++
@@ -3463,6 +3498,135 @@ func arithmeticEnd(s string, i int) (int, bool) {
 			}
 		case '\n', '"', '\'':
 			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// arithmeticEnds is arithmeticEnd for every (( in s, in one pass. It maps the
+// index of the (( to the index of its last ). A (( with a backslash or a
+// backtick in it is left out, since counting its parentheses could then take
+// commands after it for arithmetic. A ${ } with a quote, a backtick or a
+// parenthesis in it can hold a } that does not end it, so no (( is read from
+// there on. The same goes for =~ and for a pattern such as @( that is not in
+// arithmetic, where (( groups a regex or a pattern and <( in it still runs.
+func arithmeticEnds(s string) map[int]int {
+	if !strings.Contains(s, "((") || !strings.Contains(s, "<(") && !strings.Contains(s, ">(") {
+		return nil
+	}
+	ends := map[int]int{}
+	var open []int
+	// The last ( that was closed, and where.
+	lastOpen, lastClose := -1, -1
+	// The number of ${ being read, and of $( in open.
+	braces, commands := 0, 0
+	// The end of the arithmetic last found around a *( or the like.
+	arithmeticTo := -1
+	for i := 0; i < len(s); i++ {
+		if braces > 0 && strings.IndexByte("()\"'`", s[i]) >= 0 {
+			return ends
+		}
+		if strings.HasPrefix(s[i:], "=~") {
+			return ends
+		}
+		// The parentheses up to arithmeticTo were counted without regard to a
+		// backslash or a backtick, so the arithmetic may end before it.
+		if i < arithmeticTo && (s[i] == '\\' || s[i] == '`') {
+			return ends
+		}
+		// In arithmetic *( multiplies a group. Anywhere else it starts a pattern.
+		if strings.IndexByte("@?*+!", s[i]) >= 0 && strings.HasPrefix(s[i+1:], "(") {
+			if commands > 0 {
+				return ends
+			}
+			if i > arithmeticTo {
+				end, ok := outerArithmeticEnd(s, open)
+				if !ok {
+					return ends
+				}
+				arithmeticTo = end
+			}
+		}
+		switch s[i] {
+		case '{':
+			if i > 0 && s[i-1] == '$' {
+				braces++
+			}
+		case '}':
+			braces = max(braces-1, 0)
+		case '\\':
+			open, commands = open[:0], 0
+			i++
+		case '(':
+			open = append(open, i)
+			if startsCommand(s, i) {
+				commands++
+			}
+		case ')':
+			if len(open) == 0 {
+				continue
+			}
+			start := open[len(open)-1]
+			open = open[:len(open)-1]
+			if startsCommand(s, start) {
+				commands--
+			}
+			if lastOpen == start+1 && lastClose == i-1 {
+				ends[start] = i
+			}
+			lastOpen, lastClose = start, i
+		case '\n', '"', '\'', '`':
+			open, commands = open[:0], 0
+		}
+	}
+	return ends
+}
+
+// startsConditional reports whether the [ at i starts a [[ command, unlike the
+// one of [[:alpha:]].
+func startsConditional(s string, i int) bool {
+	if s[i] != '[' {
+		return false
+	}
+	i++
+	for i < len(s) && isShellContinuation(s, i) {
+		i += 2
+	}
+	return i < len(s) && s[i] == '[' && (i+1 == len(s) || strings.IndexByte(" \t\n(\\", s[i+1]) >= 0)
+}
+
+// endsConditional reports whether the ] at i starts the ]] of a [[ ]].
+func endsConditional(s string, i int) bool {
+	return strings.HasPrefix(s[i:], "]]") && strings.IndexByte(" \t\n", s[i-1]) >= 0 && !escapedAt(s, i-1) &&
+		(i+2 == len(s) || strings.IndexByte(" \t\n;&|)`", s[i+2]) >= 0)
+}
+
+// hidesConditionalEnd reports whether a comment, a $[ ] or a ${ } starts at i
+// that can hold a ]] which doesn't end the [[ ]] around it.
+func hidesConditionalEnd(s string, i int) bool {
+	switch {
+	case s[i] == '#':
+		return strings.IndexByte(" \t\n", s[i-1]) >= 0
+	case strings.HasPrefix(s[i:], "$["):
+		return true
+	case strings.HasPrefix(s[i:], "${"):
+		end := strings.IndexAny(s[i+2:], "} \t\n\\\"'`$")
+		return end < 0 || s[i+2+end] != '}'
+	}
+	return false
+}
+
+// startsCommand reports whether the ( at i is that of a $( ) command.
+func startsCommand(s string, i int) bool {
+	return i > 0 && s[i-1] == '$' && !strings.HasPrefix(s[i+1:], "(")
+}
+
+// outerArithmeticEnd is arithmeticEnd for the outermost (( among the ( in open.
+// A single ( around it, as of a subshell, is not arithmetic.
+func outerArithmeticEnd(s string, open []int) (int, bool) {
+	for k := 1; k < len(open); k++ {
+		if open[k] == open[k-1]+1 {
+			return arithmeticEnd(s, open[k-1])
 		}
 	}
 	return 0, false
