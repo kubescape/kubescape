@@ -484,3 +484,49 @@ func TestGetUpdateCmd_UnsupportedFormatTable(t *testing.T) {
 		})
 	}
 }
+
+func TestIsDevelopmentBuild(t *testing.T) {
+	tests := []struct {
+		version string
+		want    bool
+	}{
+		{"", true},
+		{"dev", true},
+		{"v3.0.0-rc", true},
+		{"v3.0.0-rc.1", true},
+		{"3.0.0-rc.2", true},
+		{"v3.0.0-source", false},
+		{"v3.0.0-search", false},
+		{"v3.0.0-research", false},
+		{"v3.0.0+rc.build", false},
+		{"v3.0.0", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.version, func(t *testing.T) {
+			assert.Equal(t, tt.want, isDevelopmentBuild(tt.version))
+		})
+	}
+}
+
+func TestIsLatestVersion(t *testing.T) {
+	tests := []struct {
+		name        string
+		buildNumber string
+		latest      string
+		want        bool
+	}{
+		{"empty latest", "v3.0.0", "", true},
+		{"identical", "v3.0.0", "v3.0.0", true},
+		{"equal without v prefix", "3.0.0", "v3.0.0", true},
+		{"running newer than latest", "v4.0.0", "v3.9.0", true},
+		{"running newer without v prefix", "4.0.0", "v3.9.0", true},
+		{"running older than latest", "v3.0.0", "v3.1.0", false},
+		{"invalid current semver", "dev", "v3.1.0", false},
+		{"invalid latest semver", "v3.0.0", "not-a-version", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isLatestVersion(tt.buildNumber, tt.latest))
+		})
+	}
+}
