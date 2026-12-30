@@ -1718,6 +1718,13 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 		{"(docker login -p " + fake + ")>/dev/null", "(docker login -p XXXXXX)>/dev/null"},
 		{"(docker login -p " + fake + ")2>&1", "(docker login -p XXXXXX)2>&1"},
 		{"(docker login -p " + fake + ")<<<x", "(docker login -p XXXXXX)<<<x"},
+		{"(docker login -p " + fake + ")>log<<<'--password=" + fake + "'", "(docker login -p XXXXXX)>log<<<'--password=XXXXXX'"},
+		{"(docker login -p " + fake + ")2>log<<< '--password " + fake + "'>out", "(docker login -p XXXXXX)2>log<<< '--password XXXXXX'>out"},
+		{"(docker login -p " + fake + " )>&2<<<--password=" + fake, "(docker login -p XXXXXX )>&2<<<--password=XXXXXX"},
+		{"(docker login -p " + fake + ")<<<x<<<--password=" + fake, "(docker login -p XXXXXX)<<<x<<<--password=XXXXXX"},
+		{"(docker login -p " + fake + ")<>f<<<x>log<<<'--password=" + fake + "'", "(docker login -p XXXXXX)<>f<<<x>log<<<'--password=XXXXXX'"},
+		{"(cat)<<<'a<<<b'<<<\"--password " + fake + "\"", "(cat)<<<'a<<<b'<<<\"--password XXXXXX\""},
+		{"(cat)&>log<<<'Authorization: Bearer " + fake + "'", "(cat)&>log<<<'Authorization: XXXXXX'"},
 		{"(docker login -p " + fake + ")<<<x y", "(docker login -p XXXXXX)<<<x y"},
 		{"(docker login -p " + fake + ")<<<'--password=" + fake + "'", "(docker login -p XXXXXX)<<<'--password=XXXXXX'"},
 		{"(docker login -p " + fake + ")<<<'--password second'", "(docker login -p XXXXXX)<<<'--password XXXXXX'"},
@@ -1786,7 +1793,7 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 		// In a heredoc body a ) is text, so it stays part of the password.
 		{"(cat <<EOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF\n--password XXXXXX>XXXXXX\nEOF\n)"},
 		{"(cat <<-EOF\n--password )" + fake + "\nEOF\n)", "(cat <<-EOF\n--password XXXXXX\nEOF\n)"},
-		{"(cat <<EOF <<EOF\nfoo\nEOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF <<EOF\nfoo\nEOF\n--password XXXXXX\nEOF\n)"},
+		{"(cat <<EOF <<EOF\nfoo\nEOF\n--password )>" + fake + "\nEOF\n)", "(cat <<EOF <<EOF\nfoo\nEOF\n--password XXXXXX>XXXXXX\nEOF\n)"},
 		{"(docker login -p " + fake + "); cat <<EOF\nx\nEOF", "(docker login -p XXXXXX); cat <<EOF\nx\nEOF"},
 		// Only a real heredoc keeps the ) on a word, and only in its body.
 		{"echo '<<'; (docker login -p " + fake + ")", "echo '<<'; (docker login -p XXXXXX)"},
@@ -1910,12 +1917,12 @@ func TestRedactArg_ShellRedirections(t *testing.T) {
 		{"mysql -p'a<<<" + fake + "' app", "mysql -pXXXXXX app"},
 		{`mysql -p"a<<<` + fake + `" app`, "mysql -pXXXXXX app"},
 		{`mysql -pa\<\<\<` + fake + " app", "mysql -pXXXXXX app"},
-		{"mysql -p$'a\\'<<<" + fake + "' app", "mysql -pXXXXXX"},
+		{"mysql -p$'a\\'<<<" + fake + "' app", "mysql -pXXXXXX app"},
 		{"cat <<EOF\nmysql -p'a>" + fake + "' app\nEOF", "cat <<EOF\nmysql -pXXXXXX app\nEOF"},
 		// A substitution in quotes is still run.
 		{`mysql -p"$(cat<<<` + fake + `)" app`, "mysql -pXXXXXX<<<XXXXXX app"},
 		// \' does not end $'...'.
-		{"mysql -p$'a\\'>" + fake + "' app", "mysql -pXXXXXX"},
+		{"mysql -p$'a\\'>" + fake + "' app", "mysql -pXXXXXX app"},
 		{"mysql -pa<<EOF\nx\nEOF", "mysql -pXXXXXX\nx\nEOF"},
 		{"(mysql -pa<<<" + fake + ")", "(mysql -pXXXXXX<<<XXXXXX)"},
 		// A line continuation can split an operator.

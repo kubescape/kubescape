@@ -1877,6 +1877,8 @@ func redactShellWords(script string, state argState) []lftpEdit {
 	redirectTarget, hereTarget := false, false
 	// maskedWord is set while the words joined to a masked one are read.
 	maskedWord := false
+	// groupEnded is set while the redirections joined to the ) of a group are read.
+	groupEnded := false
 	for _, piece := range shellPieces(script, bodies, state.lftpScript) {
 		span := piece.span
 		// A new command in a list or pipeline runs another client.
@@ -1885,6 +1887,7 @@ func redactShellWords(script string, state argState) []lftpEdit {
 			redirectTarget, hereTarget = false, false
 		}
 		maskedWord = maskedWord && span[0] == last
+		groupEnded = groupEnded && span[0] == last
 		source := script[span[0]:span[1]]
 		if pendingHereString {
 			pendingHereString = false
@@ -1908,6 +1911,20 @@ func redactShellWords(script string, state argState) []lftpEdit {
 			if groupClosing != "" {
 				state.newCommand()
 			}
+			continue
+		}
+		// In (cmd)>log<<<text the text belongs to no command, so it is masked on
+		// its own, as in (cmd)<<<text.
+		if at := pieceHereString(source, piece); groupEnded && at >= 0 {
+			tail := hereStringTailState(state)
+			text, closers := redactAfterGroupHereString(source[at:], tail, state.depth+1)
+			state.groupDepth -= min(closers, state.groupDepth)
+			if replacement := redactShellStateAt(source[:at], tail, state.depth+1) + text; replacement != source {
+				edits = append(edits, lftpEdit{span[0], span[1], replacement})
+			}
+			pendingHereString = piece.next == redirectText
+			redirectTarget, hereTarget = piece.next == redirectFile, false
+			last = span[1]
 			continue
 		}
 		// The ( and ) of a group are shell syntax, not part of the word, so
@@ -1971,6 +1988,7 @@ func redactShellWords(script string, state argState) []lftpEdit {
 				edits = append(edits, lftpEdit{span[0], span[1], replacement})
 			}
 			last = span[1]
+			groupEnded = true
 			continue
 		}
 		// JSON in one word, as in '{"token":"x y"}', is masked as written,
@@ -2069,6 +2087,7 @@ func redactShellWords(script string, state argState) []lftpEdit {
 			maskedWord = true
 		}
 		last = span[1]
+		groupEnded = groupEnded || closing != "" || closedGroup >= 0
 		// The group's command has ended, so nothing is pending after it.
 		if closing != "" {
 			state.newCommand()
@@ -2096,6 +2115,23 @@ type shellPiece struct {
 	// arg is the length of the word without a heredoc or here-string joined to
 	// it, as in -u<<EOF.
 	arg int
+}
+
+// pieceHereString returns where the <<< of a here-string starts in source, the
+// text of a piece that is a redirection, or -1.
+func pieceHereString(source string, piece shellPiece) int {
+	at := piece.arg
+	switch piece.kind {
+	case redirectFile:
+	case redirectText:
+		at = 0
+	default:
+		return -1
+	}
+	if at < len(source) && groupHereStringOperatorPattern.MatchString(source[at:]) {
+		return at
+	}
+	return -1
 }
 
 // shellPieces splits script into words, and splits a word before each file
@@ -2413,18 +2449,21 @@ func redactHereStringAt(word string, depth int) string {
 	if !redactionWithinLimits(word, depth) {
 		return redactedValue
 	}
-	content, syntax := splitHereStringRedirection(word)
-	if syntax != "" {
-		syntax = redactSubstitutionsAt(syntax, depth)
+	var b strings.Builder
+	for word != "" {
+		content, syntax := splitHereStringRedirection(word)
+		if content != "" {
+			b.WriteString(redactHereStringWord(content, depth))
+		}
+		// Another here-string can follow, as in x<<<y and x>log<<<y.
+		word = ""
+		if at := strings.Index(syntax, hereStringOperator); at >= 0 && !strings.ContainsAny(syntax[:at], "\\\"'`$(") {
+			at += len(hereStringOperator)
+			syntax, word = syntax[:at], syntax[at:]
+		}
+		b.WriteString(redactSubstitutionsAt(syntax, depth))
 	}
-	if content == "" {
-		return syntax
-	}
-	redacted := redactHereStringWord(content, depth)
-	if redacted == content {
-		return content + syntax
-	}
-	return redacted + syntax
+	return b.String()
 }
 
 func redactHereStringWord(word string, depth int) string {
