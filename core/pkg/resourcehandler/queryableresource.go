@@ -1,6 +1,7 @@
 package resourcehandler
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -24,6 +25,7 @@ type QueryableResource struct {
 	// RuleFiltered is true when a rule's match.fieldSelector narrows this
 	// query, so its LIST returns only some of the resource's objects.
 	RuleFiltered bool
+	rules        []int
 }
 
 func (qr *QueryableResource) String() string {
@@ -40,6 +42,7 @@ func (qr *QueryableResource) Copy() QueryableResource {
 		Namespaced:                  qr.Namespaced,
 		Kind:                        qr.Kind,
 		RuleFiltered:                qr.RuleFiltered,
+		rules:                       slices.Clone(qr.rules),
 	}
 }
 
@@ -76,5 +79,7 @@ func (qrm QueryableResources) ListedGVRs() map[string]bool {
 }
 
 func (qrm QueryableResources) Add(qr QueryableResource) {
-	qrm[qr.String()] = qr
+	key := qr.String()
+	qr.rules = append(qrm[key].rules, qr.rules...)
+	qrm[key] = qr
 }

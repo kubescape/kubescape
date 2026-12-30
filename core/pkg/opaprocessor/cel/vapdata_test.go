@@ -78,6 +78,16 @@ var paramsSettingsRef = regexp.MustCompile(`params\.settings(?:\.(\w+)|\[['"]([^
 // in basic-control-configuration.yaml and which arrived with a pin bump.
 var knownMissingSettings = map[string]string{}
 
+// optionalSettings are params.settings keys the shipped configuration leaves
+// unset on purpose, so a policy may read them only behind a
+// has(params.settings.<key>) guard. An unset key then means "no limit" and the
+// lookup does not error. TestBundleParamsSettingsAreShipped checks that every
+// expression reading one of them carries that guard.
+var optionalSettings = map[string]string{
+	"cpuLimitMax":   "no upper bound on the CPU limit unless a ControlConfiguration sets one; the CRD types the CPU parameters as numbers, so the key is left out and not set to an empty value",
+	"cpuRequestMax": "no upper bound on the CPU request unless a ControlConfiguration sets one; the CRD types the CPU parameters as numbers, so the key is left out and not set to an empty value",
+}
+
 // TestBundleParamsSettingsAreShipped asserts every params.settings key a bundle
 // policy reads is defined in the shipped control configuration.
 //
@@ -96,6 +106,9 @@ func TestBundleParamsSettingsAreShipped(t *testing.T) {
 	// Where each key is read, so a failure names the policy to look at rather
 	// than just the key.
 	readBy := map[string][]string{}
+	// The expressions that read each key, so an optional key can be checked for
+	// its has() guard.
+	readIn := map[string][]string{}
 	for name, vap := range catalog.byName {
 		var expressions []string
 		for _, v := range vap.Variables {
@@ -113,6 +126,9 @@ func TestBundleParamsSettingsAreShipped(t *testing.T) {
 				if !slices.Contains(readBy[key], name) {
 					readBy[key] = append(readBy[key], name)
 				}
+				if !slices.Contains(readIn[key], expression) {
+					readIn[key] = append(readIn[key], expression)
+				}
 			}
 		}
 	}
@@ -129,6 +145,16 @@ func TestBundleParamsSettingsAreShipped(t *testing.T) {
 	for key, policies := range readBy {
 		slices.Sort(policies)
 		_, shipped := config.Settings[key]
+		if _, optional := optionalSettings[key]; optional {
+			guard := "has(params.settings." + key + ")"
+			for _, expression := range readIn[key] {
+				assert.Containsf(t, expression, guard,
+					"policy %s reads the optional params.settings.%s without %s, so the lookup errors "+
+						"mid-expression whenever the key is not set",
+					strings.Join(policies, ", "), key, guard)
+			}
+			continue
+		}
 		if reason, known := knownMissingSettings[key]; known {
 			assert.Falsef(t, shipped,
 				"params.settings.%s is now shipped in basic-control-configuration.yaml; "+
@@ -147,6 +173,10 @@ func TestBundleParamsSettingsAreShipped(t *testing.T) {
 	for key := range knownMissingSettings {
 		assert.Containsf(t, readBy, key,
 			"knownMissingSettings lists params.settings.%s but no bundle policy reads it any more; remove the entry", key)
+	}
+	for key := range optionalSettings {
+		assert.Containsf(t, readBy, key,
+			"optionalSettings lists params.settings.%s but no bundle policy reads it any more; remove the entry", key)
 	}
 }
 

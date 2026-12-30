@@ -1,0 +1,12 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: invalid-named-job-applier
+rules:
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  resourceNames: ["migrate-*"]
+  verbs: ["create"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["patch"]

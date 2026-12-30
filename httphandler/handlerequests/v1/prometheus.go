@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -23,11 +24,13 @@ import (
 type MetricsQueryParams struct {
 	// Frameworks is a comma-separated list of frameworks to scan
 	// Example: "nsa,mitre,cis-v1.10.0"
-	// If not provided, all available frameworks will be scanned
+	// If not provided, or if one of the names is "all" (any case), all available frameworks will be scanned
+	// The other names are still looked up, so an unknown name fails the scrape even when "all" is present
 	Frameworks string `schema:"frameworks" json:"frameworks"`
 
-	// Do not persist data after scanning
-	// default: false
+	// SkipPersistence is deprecated and ignored: a metrics scrape is always
+	// read-only. It is still decoded so existing scrapers that send it keep
+	// working.
 	SkipPersistence bool `schema:"skipPersistence" json:"skipPersistence"`
 }
 
@@ -67,11 +70,17 @@ func (handler *HTTPHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 	scanInfo, policyIdentifiers := getPrometheusDefaultScanCommand(scanID, resultsFile, metricsQueryParams.Frameworks)
 
 	scanCtx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	// A scrape never persists its results. /v1/metrics is registered without
+	// the token check that guards the other /v1/* routes, so the caller has no
+	// identity that could authorize a write, and a scrape that stores what it
+	// scanned replaces the stored controls of every workload it reported on.
+	// The skipPersistence query param is accepted for compatibility only.
+	skipPersistence := true
 	scanParams := &scanRequestParams{
 		scanQueryParams: &ScanQueryParams{
 			ReturnResults:   true,
 			KeepResults:     false,
-			SkipPersistence: metricsQueryParams.SkipPersistence,
+			SkipPersistence: skipPersistence,
 		},
 		scanInfo:          scanInfo,
 		policyIdentifiers: policyIdentifiers,
@@ -101,18 +110,31 @@ func (handler *HTTPHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 		go func() {
 			defer releaseSlot()
 			<-scanParams.resp
-			removeResultsFile(scanID)
+			_ = handler.state.clearBlockedResult(scanID, func() error {
+				return removeResultsFileFn(scanID)
+			})
 			os.Remove(resultsFile)
 		}()
 		return
 	}
-	defer removeResultsFile(scanID) // remove json format results file
+	defer func() {
+		_ = handler.state.clearBlockedResult(scanID, func() error {
+			return removeResultsFileFn(scanID)
+		})
+	}() // remove json format results file
 	defer os.Remove(resultsFile)    // remove prometheus format results file
 
 	// handle response
+	if results == nil {
+		writeMetricsJSONError(w, &utilsmetav1.Response{
+			ID:       scanID,
+			Type:     utilsapisv1.ErrorScanResponseType,
+			Response: "metrics scan returned empty response",
+		})
+		return
+	}
 	if results.Type == utilsapisv1.ErrorScanResponseType {
-		w.WriteHeader(http.StatusInternalServerError)
-		w.Write(responseToBytes(results))
+		writeMetricsJSONError(w, results)
 		return
 	}
 
@@ -120,19 +142,26 @@ func (handler *HTTPHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 	resolvedFile, _ := printer.ResolveOutputFile(printer.PrometheusFormat, resultsFile, "")
 	f, err := openBoundedResultFile(resolvedFile, cautils.GetMaxFileSize())
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
 		results.Type = utilsapisv1.ErrorScanResponseType
 		results.Response = fmt.Sprintf("failed read results from file. reason: %s", err.Error())
-		w.Write(responseToBytes(results))
+		writeMetricsJSONError(w, results)
 		return
 	}
 
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	w.Write(f)
 }
 
+func writeMetricsJSONError(w http.ResponseWriter, results *utilsmetav1.Response) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusInternalServerError)
+	w.Write(responseToBytes(results))
+}
+
 func getPrometheusDefaultScanCommand(scanID, resultsFile, frameworksParam string) (*cautils.ScanInfo, []cautils.PolicyIdentifier) {
 	scanInfo := defaultScanInfo()
+	scanInfo.ArtifactsFromCache = true
 	scanInfo.UseArtifactsFrom = getter.DefaultLocalStore // Load files from cache (this will prevent kubescape from downloading the artifacts every time)
 	scanInfo.Submit.SetBool(false)                       // deliberate opt-out, not left at the default - never flipped into submit mode by backend auto-detection
 	scanInfo.Local = true                                // do not submit results every scan
@@ -146,17 +175,15 @@ func getPrometheusDefaultScanCommand(scanID, resultsFile, frameworksParam string
 	// is the default for the other REST endpoints, not for scrape output.
 	scanInfo.Format = printer.PrometheusFormat
 
-	var policyIdentifiers []cautils.PolicyIdentifier
-	// Check if specific frameworks are requested via query parameter
+	// Scan the frameworks requested via the query parameter (comma-separated
+	// list). Without any, scan all available frameworks (including CIS); the
+	// scan process sets their identifiers when ScanAll is true. As for
+	// POST /v1/scan with targetType "framework", the "all" keyword also selects
+	// all frameworks and is not looked up as a framework name, and the other
+	// names are still scanned.
 	frameworks := splitAndTrim(frameworksParam, ",")
-	if len(frameworks) > 0 {
-		// Scan specific frameworks (comma-separated list)
-		policyIdentifiers = cautils.BuildPolicyIdentifiers(frameworks, utilsapisv1.KindFramework)
-	} else {
-		// Default: scan all available frameworks (including CIS)
-		scanInfo.ScanAll = true
-		// Framework identifiers will be set dynamically by the scan process when ScanAll is true
-	}
+	scanInfo.ScanAll = len(frameworks) == 0 || slices.ContainsFunc(frameworks, getter.IsAllFrameworks)
+	policyIdentifiers := cautils.BuildPolicyIdentifiers(slices.DeleteFunc(frameworks, getter.IsAllFrameworks), utilsapisv1.KindFramework)
 
 	return scanInfo, policyIdentifiers
 }

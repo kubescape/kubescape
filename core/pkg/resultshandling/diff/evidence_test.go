@@ -1,6 +1,7 @@
 package diff
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -333,4 +334,63 @@ func TestDeduplicateFindingsUsesFullFingerprint(t *testing.T) {
 	result := deduplicateFindings([]finding{base, duplicate, differentControl, differentPath})
 
 	assert.Len(t, result, 3)
+}
+
+func TestFindingsForControl_KeepsPerRulePathlessFallback(t *testing.T) {
+	control := failedControlWithRules("C-0013", "Test control",
+		failedRule("a-path", evidencePath{FailedPath: "$.spec.value"}),
+		failedRule("b-empty", evidencePath{ReviewPath: "$"}),
+		failedRule("c-mixed", evidencePath{ReviewPath: "$"}, evidencePath{ReviewPath: "$.spec.other"}),
+		passedRule("d-ignored", evidencePath{FailedPath: "$.spec.ignored"}),
+	)
+	findings := findingsForControl(key{resourceID: "resource", controlID: "C-0013"}, control, "High", GranularityEvidence)
+	require.Len(t, findings, 3)
+	assert.Equal(t, "spec.value", findings[0].fingerprint.path)
+	assert.Equal(t, "b-empty", findings[1].fingerprint.ruleName)
+	assert.Equal(t, evidenceTypeRule, findings[1].fingerprint.evidenceType)
+	assert.Equal(t, "spec.other", findings[2].fingerprint.path)
+}
+
+func BenchmarkFindingsForControl(b *testing.B) {
+	controlKey := key{resourceID: "resource", controlID: "C-0013"}
+	p := evidencePath{FailedPath: "$.spec.template.spec.containers[0].securityContext.privileged"}
+	paths := make([]evidencePath, 64)
+	for i := range paths {
+		paths[i].FailedPath = fmt.Sprintf("$.spec.template.spec.containers[%d].securityContext.privileged", i)
+	}
+	cases := []struct {
+		name    string
+		control controlEntry
+	}{
+		{"single", failedControlWithRules("C-0013", "Test", failedRule("rule", p))},
+		{"many-paths", failedControlWithRules("C-0013", "Test", failedRule("one", paths...), failedRule("two", paths...))},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				findingsForControl(controlKey, tc.control, "High", GranularityEvidence)
+			}
+		})
+	}
+}
+
+func TestFindingsForControl_SingletonAllocationBudget(t *testing.T) {
+	controlKey := key{resourceID: "resource", controlID: "C-0013"}
+	control := failedControlWithRules("C-0013", "Test",
+		failedRule("rule", evidencePath{FailedPath: "$.spec.value"}),
+	)
+
+	var findings []finding
+	allocations := testing.AllocsPerRun(100, func() {
+		findings = findingsForControl(controlKey, control, "High", GranularityEvidence)
+	})
+
+	require.Len(t, findings, 1)
+	require.Equal(t, evidenceTypeFailedPath, findings[0].fingerprint.evidenceType)
+	require.Equal(t, "spec.value", findings[0].fingerprint.path)
+	// Allow one additional allocation beyond the singleton result slice.
+	const budget = 2.0
+	t.Logf("singleton allocations/run: %.0f (budget: %.0f)", allocations, budget)
+	require.LessOrEqual(t, allocations, budget)
 }

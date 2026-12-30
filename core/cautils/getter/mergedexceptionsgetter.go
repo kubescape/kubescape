@@ -34,13 +34,30 @@ func NewMergedExceptionsGetter(primary, secondary IExceptionsGetter) *MergedExce
 // GetExceptions loads policies and resets primary provenance before merging CRDs.
 // It preserves caller-owned policies and tolerates non-context secondary errors.
 func (g *MergedExceptionsGetter) GetExceptions(ctx context.Context, clusterName string) ([]armotypes.PostureExceptionPolicy, error) {
+	exceptions, _, err := g.getExceptions(ctx, clusterName)
+	return exceptions, err
+}
+
+// GetExceptionsWithCompleteness reports whether all configured sources were
+// read for this call. Primary-only fallback is usable for the current scan but
+// must not be cached as a successful merge. Return completeness with the data
+// so concurrent loads cannot confuse each other's cache admission decisions.
+func GetExceptionsWithCompleteness(ctx context.Context, source IExceptionsGetter, clusterName string) ([]armotypes.PostureExceptionPolicy, bool, error) {
+	if merged, ok := source.(*MergedExceptionsGetter); ok {
+		return merged.getExceptions(ctx, clusterName)
+	}
+	exceptions, err := source.GetExceptions(ctx, clusterName)
+	return exceptions, err == nil, err
+}
+
+func (g *MergedExceptionsGetter) getExceptions(ctx context.Context, clusterName string) ([]armotypes.PostureExceptionPolicy, bool, error) {
 	if g == nil || g.primary == nil {
-		return []armotypes.PostureExceptionPolicy{}, nil
+		return []armotypes.PostureExceptionPolicy{}, true, nil
 	}
 
 	exceptions, err := g.primary.GetExceptions(ctx, clusterName)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// Reloaded policies belong to the primary source, even if a saved report
@@ -55,26 +72,26 @@ func (g *MergedExceptionsGetter) GetExceptions(ctx context.Context, clusterName 
 	}
 
 	if g.secondary == nil {
-		return exceptions, nil
+		return exceptions, true, nil
 	}
 
 	crdExceptions, err := g.secondary.GetExceptions(ctx, clusterName)
 	if err != nil {
 		if isContextErr(err) {
-			return nil, err
+			return nil, false, err
 		}
 		// Secondary (CRD) failures must not break the scan, but a swallowed error hides
 		// version skew or RBAC gaps; surface it at Warning so it is observable.
 		logger.L().Ctx(ctx).Warning("failed to get CRD security exceptions; continuing with primary exceptions only",
 			helpers.Error(err))
-		return exceptions, nil
+		return exceptions, false, nil
 	}
 
 	if len(crdExceptions) == 0 {
-		return exceptions, nil
+		return exceptions, true, nil
 	}
 
-	return deduplicateExceptions(exceptions, crdExceptions), nil
+	return deduplicateExceptions(exceptions, crdExceptions), true, nil
 }
 
 // IncludesClusterExceptions reports whether a secondary source is merged into
@@ -97,7 +114,8 @@ func (g *MergedExceptionsGetter) CacheSource() string {
 }
 
 // LoadedCacheSource identifies what the primary source's last load read,
-// combined the way CacheSource combines it.
+// combined the way CacheSource combines it. It identifies the source, not
+// completeness; cache callers must also check GetExceptionsWithCompleteness.
 func (g *MergedExceptionsGetter) LoadedCacheSource() (string, bool) {
 	if g == nil {
 		return CacheSourceOf(nil), true
@@ -221,27 +239,61 @@ func deduplicateExceptions(
 // suppresses one.
 func coveredPostureScopes(exceptions []armotypes.PostureExceptionPolicy) (covered map[string][]armotypes.PosturePolicy, global []armotypes.PosturePolicy) {
 	covered = make(map[string][]armotypes.PosturePolicy, len(exceptions))
+	var coveredSeen map[string]map[armotypes.PosturePolicy]struct{}
+	var globalSeen map[armotypes.PosturePolicy]struct{}
 	for _, exception := range exceptions {
 		// These constraints must be evaluated at scan time. Removing a CRD here
 		// could discard its scope outside the selector or after primary expiry.
 		if exception.ObjectSelector != nil || exception.ExpirationDate != nil {
 			continue
 		}
-		for _, policy := range exception.PosturePolicies {
-			if policy.ControlID == "" {
-				continue
-			}
-			if len(exception.Resources) == 0 {
-				if !slices.Contains(global, policy) {
+		if len(exception.Resources) == 0 {
+			for _, policy := range exception.PosturePolicies {
+				if policy.ControlID == "" {
+					continue
+				}
+				if globalSeen == nil {
+					globalSeen = make(map[armotypes.PosturePolicy]struct{}, len(exception.PosturePolicies))
+				}
+				if _, exists := globalSeen[policy]; !exists {
+					globalSeen[policy] = struct{}{}
 					global = append(global, policy)
 				}
-				continue
 			}
-			for _, resource := range exception.Resources {
-				key := designatorDedupKey(resource)
-				if !slices.Contains(covered[key], policy) {
-					covered[key] = append(covered[key], policy)
+			continue
+		}
+
+		// Compute each designator key once per exception instead of serializing it
+		// once for every policy attached to the exception.
+		hasEligiblePolicy := false
+		for _, policy := range exception.PosturePolicies {
+			if policy.ControlID != "" {
+				hasEligiblePolicy = true
+				break
+			}
+		}
+		if !hasEligiblePolicy {
+			continue
+		}
+		for _, resource := range exception.Resources {
+			key := designatorDedupKey(resource)
+			seen := coveredSeen[key]
+			if seen == nil {
+				if coveredSeen == nil {
+					coveredSeen = make(map[string]map[armotypes.PosturePolicy]struct{}, len(exceptions))
 				}
+				seen = make(map[armotypes.PosturePolicy]struct{}, len(exception.PosturePolicies))
+				coveredSeen[key] = seen
+			}
+			for _, policy := range exception.PosturePolicies {
+				if policy.ControlID == "" {
+					continue
+				}
+				if _, exists := seen[policy]; exists {
+					continue
+				}
+				seen[policy] = struct{}{}
+				covered[key] = append(covered[key], policy)
 			}
 		}
 	}

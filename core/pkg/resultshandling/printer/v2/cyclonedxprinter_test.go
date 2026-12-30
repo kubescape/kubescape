@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-
 func TestSetWriter_CycloneDX_AppendsExtension(t *testing.T) {
 	cp := NewCycloneDXPrinter()
 	tmpDir := t.TempDir()
@@ -195,4 +194,30 @@ func TestCycloneDX_NilReceiverSafety(t *testing.T) {
 		cp.Score(0)
 		cp.PrintNextSteps()
 	})
+}
+
+func TestActionPrint_CycloneDX_PreservesExistingOutputOnError(t *testing.T) {
+	const existing = `{"bomFormat":"CycloneDX","sentinel":true}`
+	for _, tc := range []struct {
+		name string
+		data []cautils.ImageScanData
+	}{
+		{name: "no scanned images", data: nil},
+		{name: "all nil SBOMs", data: []cautils.ImageScanData{{SBOM: nil}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outPath := t.TempDir() + "/existing.cdx.json"
+			require.NoError(t, os.WriteFile(outPath, []byte(existing), 0o600))
+
+			cp := NewCycloneDXPrinter()
+			require.NoError(t, cp.SetWriter(context.Background(), outPath))
+			err := cp.ActionPrint(context.Background(), nil, tc.data)
+			require.Error(t, err)
+			require.NoError(t, cp.CloseWriter())
+
+			got, err := os.ReadFile(outPath)
+			require.NoError(t, err)
+			assert.Equal(t, existing, string(got), "error path must not truncate existing output file")
+		})
+	}
 }

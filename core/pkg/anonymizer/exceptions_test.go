@@ -65,7 +65,12 @@ func TestExceptionTransformer_RemovesIdentifiersAndKeepsStatusInputs(t *testing.
 
 			// What decides the rule's status and the report's audit fields survives.
 			assert.Equal(t, original.Actions, out[0].Actions)
-			assert.Equal(t, original.PosturePolicies, out[0].PosturePolicies)
+			require.Len(t, out[0].PosturePolicies, 1)
+			assert.Equal(t, original.PosturePolicies[0].FrameworkName, out[0].PosturePolicies[0].FrameworkName)
+			assert.Equal(t, original.PosturePolicies[0].ControlName, out[0].PosturePolicies[0].ControlName)
+			assert.Equal(t, original.PosturePolicies[0].RuleName, out[0].PosturePolicies[0].RuleName)
+			assert.NotEqual(t, original.PosturePolicies[0].ControlID, out[0].PosturePolicies[0].ControlID)
+			assert.NotEmpty(t, out[0].PosturePolicies[0].ControlID)
 			assert.Equal(t, original.ExpirationDate, out[0].ExpirationDate)
 			assert.True(t, out[0].IsAlertOnly())
 
@@ -92,6 +97,7 @@ func TestExceptionTransformer_SameExceptionTransformsIdentically(t *testing.T) {
 	assert.Equal(t, first[0].Name, second[0].Name)
 	assert.Equal(t, first[0].GUID, second[0].GUID)
 	assert.Equal(t, *first[0].Reason, *second[0].Reason)
+	assert.Equal(t, first[0].PosturePolicies[0].ControlID, second[0].PosturePolicies[0].ControlID)
 }
 
 func TestExceptionTransformer_EmptyFieldsStayEmpty(t *testing.T) {

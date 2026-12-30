@@ -1,0 +1,15 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: static-pod-manifest-write-potential
+spec:
+  description: A workload has writable access to a static Pod manifest directory, while kubelet consumption requires host evidence.
+  impact: node-control
+  steps:
+    - id: writable-static-manifest-path
+      require:
+        fact: workload.templateCapability
+        mode: static-manifest-writer
+    - id: kubelet-consumes-path
+      require:
+        fact: external.kubeletStaticManifestConsumption

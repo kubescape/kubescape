@@ -49,7 +49,7 @@ type gitLabOmittedResources struct {
 //
 // A skipped manifest's Reason is the loader's raw error, and a parser error can
 // quote the manifest content, a Secret's values included. Unless showSecrets is
-// set it is therefore never copied into a message; see gitLabSkipReason.
+// set it is therefore never copied into a message; see skippedManifestReason.
 func buildGitLabScanMessages(opaSessionObj *cautils.OPASessionObj, omitted gitLabOmittedResources, basePath string, showSecrets bool) []gitLabScanMessage {
 	if opaSessionObj == nil {
 		return nil
@@ -81,7 +81,7 @@ func buildGitLabScanMessages(opaSessionObj *cautils.OPASessionObj, omitted gitLa
 		return manifests[i].Reason < manifests[j].Reason
 	})
 	for _, m := range manifests {
-		add("Manifest %s was skipped: %s", gitLabDisplayPath(m.Path, basePath), gitLabSkipReason(m.Reason, showSecrets))
+		add("Manifest %s was skipped: %s", skippedManifestDisplayPath(m.Path, basePath), skippedManifestReason(m.Reason, showSecrets))
 	}
 
 	// A control that could not be evaluated only because a GVR failed to pull is
@@ -190,11 +190,12 @@ func boundGitLabMessage(s string) string {
 	return string(runes[:maxGitLabMessageLen-1]) + "…"
 }
 
-// gitLabDisplayPath shows a skipped manifest relative to the scan root when it
-// lies inside it, so the report does not carry the CI runner's absolute paths.
-// The root of a repository scan has its symlinks resolved and the manifest's
-// path does not, so the two are related the way the loader relates them.
-func gitLabDisplayPath(p, basePath string) string {
+// skippedManifestDisplayPath shows a skipped manifest relative to the scan root
+// when it lies inside it, so the report does not carry the CI runner's absolute
+// paths. The root of a repository scan has its symlinks resolved and the
+// manifest's path does not, so the two are related the way the loader relates
+// them. The GitLab SAST and SARIF printers both use it.
+func skippedManifestDisplayPath(p, basePath string) string {
 	if basePath != "" {
 		if rel, err := cautils.RelativeToRoot(basePath, p); err == nil && isRepositoryRelative(rel) {
 			return filepath.ToSlash(rel)
@@ -203,17 +204,21 @@ func gitLabDisplayPath(p, basePath string) string {
 	return filepath.ToSlash(p)
 }
 
-// gitLabSkipReason returns the reason to show for a skipped manifest. With
+// skippedManifestReason returns the reason to show for a skipped manifest. With
 // showSecrets it is the loader's text unchanged. Otherwise only the category is
 // kept: the loader prefixes each reason with a fixed label of its own
 // ("parse error: ", "read error: ", ...), the rest is the underlying error and
-// may quote the manifest, so it is dropped rather than filtered. Anything
-// unrecognised gets the generic text.
-func gitLabSkipReason(reason string, showSecrets bool) string {
-	if showSecrets {
+// may quote the manifest, so it is dropped rather than filtered. The loader's
+// own fixed reasons quote nothing and are shown as they are. Anything
+// unrecognised gets the generic text. The GitLab SAST and SARIF printers both
+// use it.
+func skippedManifestReason(reason string, showSecrets bool) string {
+	if showSecrets || cautils.IsFixedSkipReason(reason) {
 		return reason
 	}
 	switch {
+	case strings.HasPrefix(reason, cautils.ErrUnreadableDirectory.Error()):
+		return "it is a folder that could not be read"
 	case strings.HasPrefix(reason, "parse error"):
 		return "it could not be parsed"
 	case strings.HasPrefix(reason, "unrendered Helm template"):

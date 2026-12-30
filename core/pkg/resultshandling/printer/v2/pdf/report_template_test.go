@@ -56,3 +56,23 @@ func TestGenerateInfoRows(t *testing.T) {
 		test.New(t).Assert(template.GetStructure()).Equals("infoTemplate.json")
 	})
 }
+
+func TestTableRows_NilGetTextColor(t *testing.T) {
+	t.Run("TableObject handles nil getTextColor", func(t *testing.T) {
+		rowObj := pdf.NewTableRow("C-0001", "Control", "1", "2", "High", "50%", nil)
+		template := pdf.NewReportTemplate()
+		err := template.GenerateTable(&[]pdf.TableObject{*rowObj}, 10, 1, 50.0)
+		assert.NoError(t, err)
+		bytes, pdfErr := template.GetPdf()
+		assert.NoError(t, pdfErr)
+		assert.NotEmpty(t, bytes)
+	})
+
+	t.Run("ImageTableObject handles nil getTextColor", func(t *testing.T) {
+		imgRow := pdf.NewImageTableRow("CVE-2026-0001", "yes", "90.0%", "openssl", "3.0.0", "Critical", "3.0.1", nil)
+		assert.NotPanics(t, func() {
+			r := imgRow.GetContent(0)
+			assert.NotNil(t, r)
+		})
+	})
+}

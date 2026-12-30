@@ -14,8 +14,12 @@ func RecoverFunc(w http.ResponseWriter) {
 	if err := recover(); err != nil {
 		errMsg := fmt.Sprintf("%v", err)
 		logger.L().Error("", helpers.Error(fmt.Errorf("%s", errMsg)))
+		if w == nil {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		bErr, _ := json.Marshal(errMsg)
-		w.Write(bErr)
+		_, _ = w.Write(bErr)
 	}
 }

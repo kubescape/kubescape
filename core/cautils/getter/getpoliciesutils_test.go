@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	beClient "github.com/kubescape/backend/pkg/client/v1"
 	"github.com/stretchr/testify/assert"
@@ -203,9 +205,11 @@ func TestSaveInFile(t *testing.T) {
 
 		require.EqualValues(t, policy, retrieved)
 
-		info, err := os.Stat(target)
-		require.NoError(t, err)
-		require.Equal(t, savedJSONFileMode, info.Mode().Perm())
+		if runtime.GOOS != "windows" { // Windows has no Unix permission bits
+			info, err := os.Stat(target)
+			require.NoError(t, err)
+			require.Equal(t, savedJSONFileMode, info.Mode().Perm())
+		}
 	})
 
 	t.Run("should save data as JSON (new target folder)", func(t *testing.T) {
@@ -257,6 +261,9 @@ func TestSaveInFilePreservesExistingFileWhenCommitFails(t *testing.T) {
 }
 
 func TestSaveInFilePreservesExistingPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no Unix permission bits")
+	}
 	target := filepath.Join(t.TempDir(), "controls.json")
 	require.NoError(t, os.WriteFile(target, []byte(`{"old":true}`), 0o600))
 
@@ -322,7 +329,7 @@ func TestSaveInFileConcurrentWritersAlwaysPublishCompleteJSON(t *testing.T) {
 	}()
 
 	for {
-		contents, err := os.ReadFile(target)
+		contents, err := readPolicyFile(target)
 		require.NoError(t, err)
 		var published map[string]any
 		require.NoError(t, json.Unmarshal(contents, &published), "readers must never observe a partially written cache entry")
@@ -488,4 +495,22 @@ func TestSetHeaders(t *testing.T) {
 		assert.NotPanics(t, func() { setHeaders(req, nil) })
 		assert.Empty(t, req.Header)
 	})
+}
+
+func TestHttpRespToString_ErrorBodyTruncationKeepsValidUTF8(t *testing.T) {
+	t.Parallel()
+
+	// 1023 ASCII bytes then a 3-byte rune: the 1024-byte cut lands inside it.
+	body := strings.Repeat("a", 1023) + "世" + strings.Repeat("b", 10)
+	resp := &http.Response{
+		Status:     "502 Bad Gateway",
+		StatusCode: http.StatusBadGateway,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+
+	_, err := httpRespToString(resp)
+
+	require.Error(t, err)
+	assert.True(t, utf8.ValidString(err.Error()), "error message must stay valid UTF-8")
+	assert.Equal(t, "http-error: '502 Bad Gateway', reason: '"+strings.Repeat("a", 1023)+"'", err.Error())
 }

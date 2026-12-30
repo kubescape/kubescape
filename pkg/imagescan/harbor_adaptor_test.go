@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,7 +82,7 @@ func TestHarborAdaptor_Login(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			adaptor := NewHarborAdaptor()
+			adaptor := NewHarborAdaptor(WithHarborInsecureHTTPCredentials())
 			err := adaptor.Login(context.Background(), tt.registry, tt.credentials)
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -110,6 +111,103 @@ func TestHarborAPIWrapperRejectsOversizedResponse(t *testing.T) {
 
 	assert.Nil(t, body)
 	assert.ErrorContains(t, err, "exceeds the 8-byte limit")
+}
+
+func TestHarborAdaptor_Login_SecurityGuards(t *testing.T) {
+	t.Run("refuses credentials over plain http without opt-in and sends no request", func(t *testing.T) {
+		var hits int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"with_chartmuseum": true}`))
+		}))
+		defer server.Close()
+
+		for _, creds := range []RegistryCredentials{
+			{Token: "secret-token"},
+			{Username: "robot$user", Password: "secret-password"},
+		} {
+			adaptor := NewHarborAdaptor()
+			err := adaptor.Login(context.Background(), server.URL, creds)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "refusing to send credentials over plain http")
+		}
+		assert.Zero(t, hits)
+	})
+
+	t.Run("allows anonymous plain http login without opt-in", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"with_chartmuseum": true}`))
+		}))
+		defer server.Close()
+
+		adaptor := NewHarborAdaptor()
+		err := adaptor.Login(context.Background(), server.URL, RegistryCredentials{})
+		require.NoError(t, err)
+	})
+
+	t.Run("rejects mismatched credentials authority before network call", func(t *testing.T) {
+		var hits int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"with_chartmuseum": true}`))
+		}))
+		defer server.Close()
+
+		adaptor := NewHarborAdaptor()
+		err := adaptor.Login(context.Background(), server.URL, RegistryCredentials{
+			Authority: "other-harbor.example.com",
+			Username:  "robot$user",
+			Password:  "secret-password",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not match registry host")
+		assert.NotContains(t, err.Error(), "other-harbor.example.com")
+		assert.Zero(t, hits)
+	})
+
+	t.Run("accepts matching credentials authority with explicit http opt-in", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"with_chartmuseum": true}`))
+		}))
+		defer server.Close()
+
+		hostOnly := strings.TrimPrefix(server.URL, "http://")
+		adaptor := NewHarborAdaptor(WithHarborInsecureHTTPCredentials())
+		err := adaptor.Login(context.Background(), server.URL, RegistryCredentials{
+			Authority: hostOnly + "/",
+			Username:  "robot$user",
+			Password:  "secret-password",
+		})
+		require.NoError(t, err)
+	})
+
+	t.Run("rejects registry host containing URL userinfo even with empty RegistryCredentials", func(t *testing.T) {
+		var hits int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"with_chartmuseum": true}`))
+		}))
+		defer server.Close()
+
+		hostOnly := strings.TrimPrefix(server.URL, "http://")
+		for _, opt := range [][]HarborAdaptorOption{nil, {WithHarborInsecureHTTPCredentials()}} {
+			adaptor := NewHarborAdaptor(opt...)
+			for _, badRegistry := range []string{
+				"http://robot:secret@" + hostOnly,
+				"https://robot:secret@" + hostOnly,
+			} {
+				err := adaptor.Login(context.Background(), badRegistry, RegistryCredentials{})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "must not contain userinfo")
+			}
+		}
+		assert.Zero(t, hits)
+	})
 }
 
 func TestExtractProjectAndRepo(t *testing.T) {
@@ -204,6 +302,14 @@ func TestHarborAdaptor_GetImagesScanStatus(t *testing.T) {
 			"/api/v2.0/projects/myproject/repositories/malformedrepo/artifacts/sha256:999?with_scan_overview=true": []byte(`{
 				malformed json
 			}`),
+			"/api/v2.0/projects/myproject/repositories/failedrepo/artifacts/sha256:err?with_scan_overview=true": []byte(`{
+				"scan_overview": {
+					"application/vnd.security.vulnerability.report; version=1.1": {
+						"scan_status": "Error",
+						"end_time": "2023-01-01T10:00:00Z"
+					}
+				}
+			}`),
 		},
 		errors: map[string]error{
 			"/api/v2.0/projects/myproject/repositories/errorrepo/artifacts/sha256:789?with_scan_overview=true": fmt.Errorf("api error"),
@@ -221,6 +327,7 @@ func TestHarborAdaptor_GetImagesScanStatus(t *testing.T) {
 		{Repository: "invalidformat", Hash: "sha256:111"},           // Format error
 		{Repository: "myproject/malformedrepo", Hash: "sha256:999"}, // Malformed payload
 		{Repository: "myproject/team/backend", Hash: "sha256:nested"},
+		{Repository: "myproject/failedrepo", Hash: "sha256:err"},
 	}
 
 	statuses, err := adaptor.GetImagesScanStatus(context.Background(), imageIDs)
@@ -230,16 +337,25 @@ func TestHarborAdaptor_GetImagesScanStatus(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid harbor repository format")
 	assert.Contains(t, err.Error(), "api error")
 
-	assert.Len(t, statuses, 7)
+	assert.Len(t, statuses, 8)
 
 	assert.True(t, statuses[0].IsScanAvailable)
 	assert.Equal(t, 2023, statuses[0].LastScanDate.Year())
+	assert.Equal(t, ScanStatusScanned, statuses[0].Status)
 
 	assert.False(t, statuses[1].IsScanAvailable) // Pending
+	assert.Equal(t, ScanStatusQueued, statuses[1].Status)
+	assert.False(t, statuses[1].Status.IsTerminal())
 	assert.False(t, statuses[2].IsScanAvailable) // errorrepo
 	assert.False(t, statuses[4].IsScanAvailable) // invalidformat
 	assert.False(t, statuses[5].IsScanAvailable) // malformedrepo
 	assert.True(t, statuses[6].IsScanAvailable)  // nested Harbor repository
+	assert.Equal(t, ScanStatusScanned, statuses[6].Status)
+
+	assert.False(t, statuses[7].IsScanAvailable) // Harbor scan job failed
+	assert.True(t, statuses[7].LastScanDate.IsZero())
+	assert.Equal(t, ScanStatusFailed, statuses[7].Status)
+	assert.True(t, statuses[7].Status.IsTerminal())
 }
 
 func TestLatestSuccessfulHarborScan(t *testing.T) {
@@ -343,6 +459,48 @@ func TestLatestSuccessfulHarborScan(t *testing.T) {
 			want, err := time.Parse(time.RFC3339, tt.wantTime)
 			require.NoError(t, err)
 			assert.Equal(t, want, completedAt)
+		})
+	}
+}
+
+func TestMapHarborScanStatus(t *testing.T) {
+	one := func(status string) map[string]harborScanOverview {
+		return map[string]harborScanOverview{"report": {ScanStatus: status}}
+	}
+	two := func(a, b string) map[string]harborScanOverview {
+		return map[string]harborScanOverview{"a": {ScanStatus: a}, "b": {ScanStatus: b}}
+	}
+
+	tests := []struct {
+		name      string
+		overviews map[string]harborScanOverview
+		want      ScanStatus
+	}{
+		{name: "no scan overview", overviews: nil, want: ""},
+		{name: "empty status", overviews: one(""), want: ""},
+		{name: "success", overviews: one("Success"), want: ScanStatusScanned},
+		{name: "upper case success", overviews: one("SUCCESS"), want: ScanStatusScanned},
+		{name: "pending", overviews: one("Pending"), want: ScanStatusQueued},
+		{name: "running", overviews: one("Running"), want: ScanStatusQueued},
+		{name: "scheduled", overviews: one("Scheduled"), want: ScanStatusQueued},
+		{name: "error", overviews: one("Error"), want: ScanStatusFailed},
+		{name: "stopped", overviews: one("Stopped"), want: ScanStatusFailed},
+		{name: "unrecognised", overviews: one("Exploded"), want: ScanStatusUnknown},
+		{name: "success beats running", overviews: two("Success", "Running"), want: ScanStatusScanned},
+		{name: "success beats error", overviews: two("Success", "Error"), want: ScanStatusScanned},
+		{name: "running beats error", overviews: two("Running", "Error"), want: ScanStatusQueued},
+		{name: "error beats unrecognised", overviews: two("Error", "Exploded"), want: ScanStatusFailed},
+		{name: "unrecognised beats empty", overviews: two("", "Exploded"), want: ScanStatusUnknown},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := mapHarborScanStatus(tt.overviews)
+			assert.Equal(t, tt.want, got)
+
+			// Status must agree with IsScanAvailable for every input.
+			available, _ := latestSuccessfulHarborScan(tt.overviews)
+			assert.Equal(t, available, got == ScanStatusScanned)
 		})
 	}
 }
@@ -530,4 +688,18 @@ func TestHarborAdaptor_GetImagesInformation(t *testing.T) {
 func TestHarborAdaptor_Destroy(t *testing.T) {
 	adaptor := NewHarborAdaptor()
 	assert.NoError(t, adaptor.Destroy())
+}
+
+func TestHarborAdaptor_LoginUsesHTTPClientOption(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2.0/systeminfo" {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	require.Error(t, NewHarborAdaptor().Login(context.Background(), srv.URL, RegistryCredentials{}))
+	require.NoError(t, NewHarborAdaptor(WithHarborHTTPClient(srv.Client())).Login(context.Background(), srv.URL, RegistryCredentials{}))
 }

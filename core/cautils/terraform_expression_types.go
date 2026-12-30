@@ -123,15 +123,36 @@ func (c *terraformReferenceChecker) expressionType(expr hcl.Expression, ctx *hcl
 		}
 		if e.Name == "try" || e.Name == "coalesce" {
 			result := cty.NilType
+			// coalesce unifies its candidate types, as evaluateCoalesce does;
+			// try returns one alternative, so its candidates must be equal.
+			var coalesceTypes []cty.Type
 			for _, arg := range e.Args {
 				constant := len(arg.Variables()) == 0 && !hasUnavailableTerraformFunctions(arg, ctx)
+				candidate := cty.NilType
+				skipped := false
 				if constant {
 					value, diags := c.expressionValue(arg, ctx)
-					if diags.HasErrors() || (e.Name == "coalesce" && (value.IsNull() || (value.Type() == cty.String && value.AsString() == ""))) {
+					if diags.HasErrors() {
 						continue
 					}
+					if e.Name == "coalesce" && (value.IsNull() || (value.Type() == cty.String && value.AsString() == "")) {
+						// coalesce skips this value but, as in evaluateCoalesce, its type still counts.
+						candidate = terraformCoalesceArgumentType(value)
+						skipped = true
+					}
 				}
-				candidate := c.expressionType(arg, ctx)
+				if !skipped {
+					candidate = c.expressionType(arg, ctx)
+				}
+				if e.Name == "coalesce" {
+					if candidate != cty.NilType {
+						if candidate.HasDynamicTypes() {
+							return cty.DynamicPseudoType
+						}
+						coalesceTypes = append(coalesceTypes, candidate)
+					}
+					continue
+				}
 				if candidate != cty.NilType {
 					if result != cty.NilType && !result.Equals(candidate) {
 						return cty.DynamicPseudoType
@@ -146,6 +167,13 @@ func (c *terraformReferenceChecker) expressionType(expr hcl.Expression, ctx *hcl
 						break
 					}
 				}
+			}
+			if e.Name == "coalesce" && len(coalesceTypes) > 0 {
+				// Types that cannot unify make coalesce fail, so its type is unknown.
+				if unified, _ := convert.UnifyUnsafe(coalesceTypes); unified != cty.NilType {
+					return unified
+				}
+				return cty.DynamicPseudoType
 			}
 			if result != cty.NilType {
 				return result
@@ -560,7 +588,10 @@ func (c *terraformReferenceChecker) guaranteedCoalesceTypes(args []hclsyntax.Exp
 	return guaranteed
 }
 
-func (c *terraformReferenceChecker) coalesceTypesIndependent(args []hclsyntax.Expression, ctx *hcl.EvalContext, selected cty.Type) bool {
+// coalesceTypesIndependent reports whether supplying the unresolved inputs of
+// args, the arguments after the selected one, cannot change the result type.
+// skipped holds the types of the arguments before it, which take part too.
+func (c *terraformReferenceChecker) coalesceTypesIndependent(args []hclsyntax.Expression, ctx *hcl.EvalContext, selected cty.Type, skipped []cty.Type) bool {
 	needsTypeCheck := false
 	for _, arg := range args {
 		if c.hasUnresolvableVariables(arg, ctx) {
@@ -571,7 +602,13 @@ func (c *terraformReferenceChecker) coalesceTypesIndependent(args []hclsyntax.Ex
 	if !needsTypeCheck {
 		return true
 	}
-	observed := []cty.Type{selected}
+	resolved := []cty.Type{selected}
+	for _, ty := range skipped {
+		if !slices.ContainsFunc(resolved, ty.Equals) {
+			resolved = append(resolved, ty)
+		}
+	}
+	observed := slices.Clone(resolved)
 	var argumentCandidates [][]cty.Type
 	for _, arg := range args {
 		value, diags := c.expressionValue(arg, ctx)
@@ -613,7 +650,7 @@ func (c *terraformReferenceChecker) coalesceTypesIndependent(args []hclsyntax.Ex
 	if terraformCoalesceTypesInvariant(selected, observed, argumentCandidates) {
 		return true
 	}
-	possibilities := [][]cty.Type{{selected}}
+	possibilities := [][]cty.Type{resolved}
 	for _, candidates := range argumentCandidates {
 		var next [][]cty.Type
 		for _, types := range possibilities {
@@ -745,6 +782,6 @@ func (c *terraformReferenceChecker) visitCoalesceTypes(expr hcl.Expression, ctx 
 	if ty == cty.NilType || ty.HasDynamicTypes() {
 		return false
 	}
-	// An unresolved argument may become null, empty, or fail evaluation.
+	// An unresolved argument contributes its type, or none if it fails evaluation.
 	return visit(cty.NilType) && visit(ty)
 }

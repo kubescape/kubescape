@@ -24,11 +24,11 @@ var diffCmdExamples = fmt.Sprintf(`
   3) %[1]s scan --format json --output head.json .
   4) %[1]s diff base.json head.json
 
-	# Fail CI when new high-severity or above failures are introduced
-	%[1]s diff base.json head.json --fail-on-new --severity-threshold high
+  # Fail CI when new high-severity or above failures are introduced
+  %[1]s diff base.json head.json --fail-on-new --severity-threshold high
 
-	# Compare resource-and-control aggregates while keeping safety checks
-	%[1]s diff base.json head.json --granularity control
+  # Compare resource-and-control aggregates while keeping safety checks
+  %[1]s diff base.json head.json --granularity control
 
   # Output only new and incomparable regressions as SARIF for GitHub Code Scanning
   %[1]s diff base.json head.json --format sarif --output kubescape-diff
@@ -141,7 +141,26 @@ Image scan reports ("scan image --format json") are compared by vulnerability in
 	diffCmd.Flags().StringVarP(&diffInfo.Output, "output", "o", "", "Output file; defaults to stdout")
 	diffCmd.Flags().StringVar(&diffInfo.Granularity, "granularity", string(resultsdiff.GranularityEvidence), `Comparison unit for posture reports: "evidence" or "control"`)
 
+	registerDiffFlagCompletions(diffCmd)
+
 	return diffCmd
+}
+
+func registerDiffFlagCompletions(cmd *cobra.Command) {
+	completions := map[string][]string{
+		"format":             diffFormats(),
+		"severity-threshold": shared.SeverityLevels,
+		"granularity": {
+			string(resultsdiff.GranularityEvidence),
+			string(resultsdiff.GranularityControl),
+		},
+	}
+
+	for flagName, values := range completions {
+		if err := cmd.RegisterFlagCompletionFunc(flagName, shared.CompleteValues(values)); err != nil {
+			panic(err)
+		}
+	}
 }
 
 func isVulnerabilityDiff(base, head string) bool {
@@ -168,5 +187,9 @@ func diffFormats() []string {
 		printer.JunitResultFormat,
 		printer.GitLabSASTFormat,
 		printer.MarkdownFormat,
+		printer.GitHubActionsFormat,
+		printer.GitLabCodeQualityFormat,
+		printer.CsvFormat,
+		printer.GitLabContainerScanningFormat,
 	}
 }

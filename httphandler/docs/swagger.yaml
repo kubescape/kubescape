@@ -137,6 +137,54 @@ definitions:
         x-go-name: UseCachedArtifacts
     type: object
     x-go-package: github.com/kubescape/opa-utils/httpserver/meta/v1
+  StatusResponse:
+    allOf:
+    - $ref: '#/definitions/Response'
+    - properties:
+        outcome:
+          description: |-
+            Outcome of a scan that is no longer busy. Absent while the scan is busy, and when no scan ID was given and no user scan has run yet.
+            succeeded: the scan completed
+            failed: the scan failed; `error` has the reason
+            cancelled: the scan was cancelled; `error` says so
+            unknown: the server has no outcome for this ID, for example after a restart or once it is evicted (only the most recent scans keep their outcome)
+          enum:
+          - succeeded
+          - failed
+          - cancelled
+          - unknown
+          example: succeeded
+          type: string
+        error:
+          description: Redacted error message of a failed or cancelled scan
+          example: failed to download framework
+          type: string
+      type: object
+    description: The status of a scan. Same fields as a Scan Response, plus the outcome of a scan that is no longer busy.
+  ErrorResponse:
+    description: An error response with a string message
+    properties:
+      id:
+        description: ID of the scan (empty when the request fails before scan execution)
+        example: ""
+        type: string
+        x-go-name: ID
+      response:
+        description: Error message describing the failure
+        example: metrics scan already in progress
+        type: string
+        x-go-name: Response
+      type:
+        description: Type of this response
+        enum:
+        - error
+        example: error
+        type: string
+        x-go-name: Type
+    required:
+    - response
+    - type
+    type: object
   Response:
     description: A Scan Response object
     properties:
@@ -213,10 +261,52 @@ paths:
       description: Enables support for Prometheus metrics, runs a scan and returns
         its result in Prometheus metrics format.
       operationId: getMetrics
+      parameters:
+      - description: Comma-separated list of frameworks to scan (e.g. "nsa,mitre,cis-v1.10.0").
+          If omitted, or if one of the names is "all" (any case), all available frameworks are scanned.
+          The other names are still looked up, so an unknown name fails the scrape even when "all" is present.
+        in: query
+        name: frameworks
+        type: string
+        x-go-name: Frameworks
+      - default: true
+        description: Deprecated compatibility parameter; metrics scrapes are always
+          read-only.
+        in: query
+        name: skipPersistence
+        type: boolean
+        x-go-name: SkipPersistence
+      produces:
+      - text/plain; version=0.0.4; charset=utf-8
+      - application/json
       security: []
       responses:
         "200":
           $ref: '#/responses/enableMetricsResponse'
+        "400":
+          description: Malformed query parameters
+          schema:
+            $ref: '#/definitions/ErrorResponse'
+        "429":
+          description: A metrics scan is already in progress
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: integer
+          schema:
+            $ref: '#/definitions/ErrorResponse'
+        "500":
+          description: Metrics scan failed or returned an invalid result
+          schema:
+            $ref: '#/definitions/ErrorResponse'
+        "503":
+          description: The server is shutting down
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              type: integer
+          schema:
+            $ref: '#/definitions/ErrorResponse'
       summary: Returns current scan metrics in Prometheus format
       tags:
       - metrics
@@ -251,6 +341,10 @@ paths:
           $ref: '#/responses/scanResponse'
         "400":
           $ref: '#/responses/scanResponseBadRequest'
+        "500":
+          description: Failed to delete one or more scan results
+          schema:
+            $ref: '#/definitions/ErrorResponse'
       summary: Deletes results of a scan
       tags:
       - scanning
@@ -342,7 +436,7 @@ paths:
       description: |-
         Returns the current status of a scan with a given ID: whether it completed or not. Intended for asynchronous scanning, so you can check when a result is ready and fetch the results.
 
-        When a scan is in progress, the response's `type` will be `busy`. When a scan is complete, `type` is `notBusy`.
+        When a scan is in progress, the response's `type` will be `busy`. When a scan is complete, `type` is `notBusy`, `id` is the scan's ID, and `outcome` is `succeeded`, `failed`, `cancelled`, or `unknown` (an ID the server has no outcome for, for example after a restart; only the most recent scans keep their outcome). A failed or cancelled scan also returns its redacted error message in `error`.
       operationId: getStatus
       parameters:
       - description: ID of the scan to check
@@ -353,7 +447,7 @@ paths:
         x-go-name: ScanID
       responses:
         "200":
-          $ref: '#/responses/scanResponse'
+          $ref: '#/responses/statusResponse'
         "400":
           $ref: '#/responses/scanResponseBadRequest'
       summary: Returns a scan’s status
@@ -374,6 +468,10 @@ responses:
     description: A Scan Response object
     schema:
       $ref: '#/definitions/Response'
+  statusResponse:
+    description: The status of a scan
+    schema:
+      $ref: '#/definitions/StatusResponse'
   scanResponseBadRequest:
     description: A Scan Response that occurs after malformed requests
     schema:

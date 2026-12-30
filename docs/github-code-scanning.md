@@ -48,7 +48,7 @@ jobs:
 
       - name: Install Kubescape
         run: |
-          curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | bash
+          script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
           echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
       - name: Run Kubescape scan
@@ -74,7 +74,7 @@ If your manifests are in a subdirectory, pass the path directly to Kubescape:
 ```yaml
 - name: Install Kubescape
   run: |
-    curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | bash
+    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
 - name: Run Kubescape scan
@@ -90,7 +90,7 @@ You can also scan Helm charts or Kustomize directories by pointing to their root
 ```yaml
 - name: Install Kubescape
   run: |
-    curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | bash
+    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
 - name: Run Kubescape scan
@@ -108,7 +108,7 @@ To limit the scan to a particular compliance framework, use the `framework` subc
 ```yaml
 - name: Install Kubescape
   run: |
-    curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | bash
+    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
 - name: Run Kubescape scan (NSA framework)
@@ -128,7 +128,7 @@ To fail the workflow when the compliance score falls below a threshold, use `--c
 ```yaml
 - name: Install Kubescape
   run: |
-    curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | bash
+    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
 - name: Run Kubescape scan
@@ -145,12 +145,14 @@ To fail the workflow when the compliance score falls below a threshold, use `--c
 
 - name: Enforce compliance threshold
   run: |
-    kubescape scan . \
+    kubescape scan framework all . \
       --compliance-threshold 80 \
       --format pretty-printer
 ```
 
 > **Note:** Running Kubescape twice (once for SARIF, once for threshold enforcement) is intentional. The first run always produces the SARIF file; the second run applies the threshold and fails the job if the score is too low.
+
+> **Note:** `--compliance-threshold` applies to `scan framework`, `scan control`, `scan workload`, and `--view resource` or `--view control`. It also applies when `--scan-contract` selects a policy, unless you explicitly pass `--view security`. A default `kubescape scan .` without a policy-selecting contract ignores the threshold.
 
 ## Using the Official Kubescape GitHub Action
 
@@ -230,7 +232,7 @@ When evaluating static manifests, some controls may be skipped (for example, con
 
 In SARIF output:
 - Kubescape populates aggregate coverage metrics (`coverageScore`, `evaluatedControls`, `totalControls`, and `degraded`) in `runs[].invocations[].properties` whenever controls are evaluated (`totalControls > 0`).
-- When a scan is degraded (`degraded == true`), Kubescape populates `runs[].invocations[].toolExecutionNotifications` with structured warning notifications describing the degraded coverage and identifying each unevaluated control with its diagnostic skip reason and associated rule reference. If the scan is not degraded, these notifications are omitted.
+- When a scan is degraded (`degraded == true`), Kubescape populates `runs[].invocations[].toolExecutionNotifications` with structured warning notifications describing the degraded coverage, naming each skipped manifest file, and identifying each unevaluated control with its diagnostic skip reason and associated rule reference. If the scan is not degraded, these notifications are omitted.
 - Note that GitHub Code Scanning processes security result alerts and ignores invocation metadata. To surface coverage warnings and summaries directly in GitHub Actions pull request checks and run summaries, use the GitHub Actions output format (`--format github-actions`).
 
 For full details on scan coverage behavior and diagnostics, see the [Scan Coverage documentation](scan-coverage.md).
@@ -262,6 +264,8 @@ This is expected behaviour. `continue-on-error: true` allows subsequent steps to
 ### Duplicate alerts after multiple workflow runs
 
 GitHub deduplicates Code Scanning alerts by rule ID and location. If duplicates appear, check that you are not uploading results from both `push` and `pull_request` events for the same commit.
+
+Other tools can match findings by the `partialFingerprints` that Kubescape writes. For resources in Terraform files, use `kubescapeFindingFingerprint/v2`. `kubescapeFindingFingerprint` also depends on the folder that was scanned and on how many resources were read from the file before this one, so it can change for a resource that did not, for example when another call to the same module is added or can no longer be read. `/v2` has the name of the module call instead, and its `count` or `for_each` key, so it changes when one of those does. Both change when the finding moves to another line. A finding on a user or group of an RBAC binding written in Terraform has no line of its own, so it has no `/v2`. Reports written before `/v2` was added only have the first one, so such a finding can show up as new once after an upgrade.
 
 ### Alerts show severity `none`
 

@@ -7,8 +7,11 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 	"github.com/mark3labs/mcp-go/mcp"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
@@ -47,15 +50,17 @@ func createPSSPredictorTools(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool(
 		"predict_pss_compliance",
 		mcp.WithDescription("Predict which workloads in a namespace would fail Pod Security Standards (PSS "+pss.PolicyVersion+") enforcement at a given level (Privileged, Baseline, or Restricted) and report exactly what violates per container. Use this to assess the blast radius before enabling PSS enforcement — answers 'what would break if I enforced Baseline/Restricted on this namespace?' without touching the cluster's admission configuration. Reports namespace-level summary (total/passing/failing/current effective level) and per-workload violation details. Evaluates Deployments, DaemonSets, StatefulSets, ReplicaSets, Jobs, CronJobs, and standalone Pods."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace", mcp.Required(), mcp.Description("Namespace to analyze")),
 		mcp.WithString("level", mcp.Description("Target PSS level: Privileged, Baseline, or Restricted (optional; defaults to Restricted)")),
 		mcp.WithString("workload_name", mcp.Description("Name of a specific workload to check (optional; omit to report on every workload in the namespace)")),
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		namespace, toolErr := mcpRequiredStringArg(args, "namespace")
@@ -89,18 +94,18 @@ func createPSSPredictorTools(ksServer *KubescapeMcpserver) {
 			"workload_name": {workloadName},
 		}
 		return ksServer.doAnalysis(ctx, "predict_pss_compliance", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			dynClient, err := ksServer.getDynamicClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
-			dynClient := k8sClient.DynamicClient
 
 			listTargets := pssWorkloadTargets
 			var filterKind, filterName string
 			if workloadName != "" {
 				if strings.Contains(workloadName, "/") {
 					parts := strings.SplitN(workloadName, "/", 2)
-					filterKind = strings.TrimSpace(parts[0])
+					// Accept kubectl short names and plurals (deploy, deployments).
+					filterKind = cautils.NormalizeWorkloadKind(strings.TrimSpace(parts[0]))
 					filterName = strings.TrimSpace(parts[1])
 					if filterKind != "" {
 						listTargets = nil
@@ -119,6 +124,17 @@ func createPSSPredictorTools(ksServer *KubescapeMcpserver) {
 			workloads, listToolErr := listPSSWorkloads(ctx, dynClient, namespace, listTargets)
 			if listToolErr != nil {
 				return listToolErr
+			}
+
+			var warnings []string
+			if len(workloads) == 0 && namespace != "" {
+				nsWarning, nsToolErr := verifyPSSNamespace(ctx, dynClient, namespace)
+				if nsToolErr != nil {
+					return nsToolErr
+				}
+				if nsWarning != "" {
+					warnings = append(warnings, nsWarning)
+				}
 			}
 
 			var selected []unstructured.Unstructured
@@ -142,6 +158,9 @@ func createPSSPredictorTools(ksServer *KubescapeMcpserver) {
 
 			nsResult := pss.Aggregate(namespace, selected, targetLevel)
 			result := nsResult.ToMap()
+			if len(warnings) > 0 {
+				result["warnings"] = warnings
+			}
 
 			resBytes, err := jsonMarshal(result)
 			if err != nil {
@@ -168,6 +187,24 @@ func listPSSWorkloads(ctx context.Context, dynClient dynamic.Interface, namespac
 		return nil, mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list workloads: %v", err), nil)
 	}
 	return workloads, nil
+}
+
+func verifyPSSNamespace(ctx context.Context, dynClient dynamic.Interface, namespace string) (string, *mcp.CallToolResult) {
+	_, err := dynClient.Resource(namespaceGVR).Get(ctx, namespace, metav1.GetOptions{})
+	if err == nil {
+		return "", nil
+	}
+	if apierrors.IsNotFound(err) {
+		return "", mcpToolError(ErrCodeResourceNotFound,
+			fmt.Sprintf("namespace %q does not exist: %v", namespace, err),
+			map[string]any{"argument": "namespace", "namespace": namespace})
+	}
+	if apierrors.IsForbidden(err) {
+		return fmt.Sprintf("cannot verify namespace %q: %v", namespace, err), nil
+	}
+	return "", mcpToolError(classifyScanError(err),
+		fmt.Sprintf("cannot verify namespace %q: %v", namespace, err),
+		map[string]any{"resource_type": "Namespace", "namespace": namespace})
 }
 
 func deduplicateWorkloads(workloads []unstructured.Unstructured) []unstructured.Unstructured {

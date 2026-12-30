@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/mark3labs/mcp-go/server"
@@ -63,6 +64,7 @@ func newSecretExposureTestServer(t *testing.T, objects ...runtime.Object) *Kubes
 		cronJobGVR:     "CronJobList",
 		podGVR:         "PodList",
 		configMapGVR:   "ConfigMapList",
+		namespaceGVR:   "NamespaceList",
 	}
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, objects...)
 
@@ -604,12 +606,156 @@ func TestDetectSecretExposure_ErrorsAndValidation(t *testing.T) {
 	assert.Contains(t, toolResultText(t, invalidKind), "INVALID_ARGUMENT")
 
 	// Resource not found
-	notFound := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "detect_secret_exposure", map[string]any{
+	existingServer := newSecretExposureTestServer(t, newPSSNamespaceObject("prod"))
+	notFound := registeredToolResult(t, dispatchRegisteredTool(t, existingServer, "detect_secret_exposure", map[string]any{
 		"namespace":     "prod",
 		"resource_name": "non-existent-app",
 	}))
 	require.True(t, notFound.IsError)
 	assert.Contains(t, toolResultText(t, notFound), "RESOURCE_NOT_FOUND")
+	assert.Contains(t, toolResultText(t, notFound), `resource \"non-existent-app\" not found in namespace \"prod\"`)
+}
+
+func TestDetectSecretExposure_EmptyNamespaceReturnsZeroCounts(t *testing.T) {
+	ksServer := newSecretExposureTestServer(t, newPSSNamespaceObject("empty-ns"))
+
+	res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "detect_secret_exposure", map[string]any{
+		"namespace": "empty-ns",
+	}))
+	require.False(t, res.IsError)
+	var parsed SecretExposureResult
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &parsed))
+	assert.Equal(t, "empty-ns", parsed.Namespace)
+	assert.Equal(t, 0, parsed.TotalWorkloads)
+	assert.Equal(t, 0, parsed.TotalConfigMaps)
+	assert.Equal(t, 0, parsed.FindingsCount)
+	assert.Empty(t, parsed.Findings)
+	assert.Empty(t, parsed.Warnings)
+}
+
+func TestDetectSecretExposure_NonexistentNamespaceReturnsNotFound(t *testing.T) {
+	ksServer := newSecretExposureTestServer(t)
+
+	for _, toolName := range []string{"detect_secret_exposure", "analyze_secret_exposure"} {
+		t.Run(toolName, func(t *testing.T) {
+			res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, toolName, map[string]any{
+				"namespace": "does-not-exist",
+			}))
+			te := parsePSSToolError(t, res)
+			assert.Equal(t, ErrCodeResourceNotFound, te.Code)
+			assert.Contains(t, te.Message, `namespace "does-not-exist" does not exist`)
+		})
+	}
+}
+
+func TestDetectSecretExposure_NonexistentNamespaceWithResourceNameReturnsNotFound(t *testing.T) {
+	ksServer := newSecretExposureTestServer(t)
+
+	res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "detect_secret_exposure", map[string]any{
+		"namespace":     "does-not-exist",
+		"resource_name": "api",
+	}))
+	te := parsePSSToolError(t, res)
+	assert.Equal(t, ErrCodeResourceNotFound, te.Code)
+	assert.Contains(t, te.Message, `namespace "does-not-exist" does not exist`)
+}
+
+func TestDetectSecretExposure_NonexistentNamespaceWithNotFoundConfigMapsReturnsNotFound(t *testing.T) {
+	ksServer := newSecretExposureTestServer(t)
+	dyn := ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient)
+	dyn.PrependReactor("list", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "", Resource: "configmaps"}, "")
+	})
+
+	res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "detect_secret_exposure", map[string]any{
+		"namespace": "does-not-exist",
+	}))
+	te := parsePSSToolError(t, res)
+	assert.Equal(t, ErrCodeResourceNotFound, te.Code)
+	assert.Contains(t, te.Message, `namespace "does-not-exist" does not exist`)
+}
+
+func TestDetectSecretExposure_NamespaceGetForbiddenSucceedsWithWarning(t *testing.T) {
+	ksServer := newSecretExposureTestServer(t)
+	dyn := ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient)
+	dyn.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "", Resource: "namespaces"}, "production", errors.New("forbidden"))
+	})
+
+	res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "detect_secret_exposure", map[string]any{
+		"namespace": "production",
+	}))
+	require.False(t, res.IsError)
+	var parsed SecretExposureResult
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &parsed))
+	assert.Equal(t, 0, parsed.TotalWorkloads)
+	assert.Equal(t, 0, parsed.TotalConfigMaps)
+	assert.Equal(t, 0, parsed.FindingsCount)
+	require.Len(t, parsed.Warnings, 1)
+	assert.Contains(t, parsed.Warnings[0], `cannot verify namespace "production"`)
+	assert.Contains(t, parsed.Warnings[0], "forbidden")
+}
+
+func TestDetectSecretExposure_NamespaceGetForbiddenWithResourceNameIncludesWarning(t *testing.T) {
+	ksServer := newSecretExposureTestServer(t)
+	dyn := ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient)
+	dyn.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "", Resource: "namespaces"}, "production", errors.New("forbidden"))
+	})
+
+	res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "detect_secret_exposure", map[string]any{
+		"namespace":     "production",
+		"resource_name": "api",
+	}))
+	te := parsePSSToolError(t, res)
+	assert.Equal(t, ErrCodeResourceNotFound, te.Code)
+	assert.Contains(t, te.Message, `resource "api" not found in namespace "production"`)
+	warn, _ := te.Details["warning"].(string)
+	assert.Contains(t, warn, `cannot verify namespace "production"`)
+	assert.Contains(t, warn, "forbidden")
+}
+
+func TestDetectSecretExposure_NamespaceGetErrorReturnsToolError(t *testing.T) {
+	ksServer := newSecretExposureTestServer(t)
+	dyn := ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient)
+	dyn.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("connection reset by peer")
+	})
+
+	res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "detect_secret_exposure", map[string]any{
+		"namespace": "production",
+	}))
+	te := parsePSSToolError(t, res)
+	assert.Equal(t, ErrCodeScanFailed, te.Code)
+	assert.Contains(t, te.Message, `cannot verify namespace "production"`)
+	assert.Contains(t, te.Message, "connection reset by peer")
+}
+
+func TestDetectSecretExposure_NonEmptyNamespaceSkipsNamespaceGet(t *testing.T) {
+	cases := []struct {
+		name string
+		obj  runtime.Object
+	}{
+		{name: "workload present", obj: testSecretDeployment("prod", "web", nil)},
+		{name: "configmap present", obj: testSecretConfigMap("prod", "cfg", map[string]string{"k": "v"})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ksServer := newSecretExposureTestServer(t, tc.obj)
+			dyn := ksServer.k8sClient.DynamicClient.(*dynamicfake.FakeDynamicClient)
+			nsChecked := false
+			dyn.PrependReactor("get", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				nsChecked = true
+				return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "", Resource: "namespaces"}, "prod")
+			})
+
+			res := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "detect_secret_exposure", map[string]any{
+				"namespace": "prod",
+			}))
+			require.False(t, res.IsError)
+			assert.False(t, nsChecked, "namespace GET must not run when namespace is non-empty")
+		})
+	}
 }
 
 func TestDetectSecretExposure_AliasTool(t *testing.T) {
@@ -2504,4 +2650,64 @@ func TestDetectSecretExposure_WorkloadEnvFromConfigMap_OptionalEnvRefOverride(t 
 		assert.Contains(t, f.Description, "may override")
 		assert.Contains(t, f.Description, "db-"+"secret")
 	}
+}
+
+func TestMaskSecretUTF8(t *testing.T) {
+	tests := []struct {
+		name string
+		val  string
+		want string
+	}{
+		{
+			name: "short CJK secret under 20 runes but over 20 bytes is fully masked",
+			val:  "秘密パスワード", // 7 runes, 21 bytes
+			want: "******",
+		},
+		{
+			name: "19-rune accented secret over 20 bytes is fully masked",
+			val:  "ééééééééééééééééééé", // 19 runes, 38 bytes
+			want: "******",
+		},
+		{
+			name: "20-rune CJK secret slices on rune boundaries",
+			val:  "一二三四五六七八九十甲乙丙丁戊己庚辛壬癸", // 20 runes, 60 bytes
+			want: "一二三四****庚辛壬癸",
+		},
+		{
+			name: "20-rune mixed ASCII and multi-byte UTF-8 preserves valid UTF-8",
+			val:  "abcé012345678901éxyz", // 20 runes, 22 bytes
+			want: "abcé****éxyz",
+		},
+		{
+			name: "20-char ASCII secret keeps existing masking behavior",
+			val:  "abcdefghijklmnopqrst",
+			want: "abcd****qrst",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := maskSecret(tc.val)
+			assert.True(t, utf8.ValidString(got), "masked output must be valid UTF-8, got %q", got)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestDetectSecretExposure_NilDynamicClientReturnsError(t *testing.T) {
+	ksServer := &KubescapeMcpserver{
+		s:         server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		k8sClient: &k8sinterface.KubernetesApi{},
+	}
+	createSecretExposureTools(ksServer)
+
+	require.NotPanics(t, func() {
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "detect_secret_exposure", map[string]any{
+			"namespace": "default",
+		}))
+		require.True(t, result.IsError)
+		var toolErr ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+		assert.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+	})
 }

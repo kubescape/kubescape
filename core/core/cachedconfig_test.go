@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/go-logger/prettylogger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
@@ -201,6 +204,58 @@ func TestSetCachedConfig_EmptyFieldsDoNotOverride(t *testing.T) {
 	assert.Equal(t, before, after)
 }
 
+func TestSetCachedConfig_AccountChangeDropsStaleAccessKey(t *testing.T) {
+	seed := func(t *testing.T, ks *Kubescape) {
+		t.Helper()
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{
+			Account:   "account-a",
+			AccessKey: "keyA",
+		}))
+		persisted := readPersistedConfig(t)
+		require.Equal(t, "account-a", persisted.AccountID)
+		require.Equal(t, "keyA", persisted.AccessKey)
+	}
+
+	t.Run("switching account without a key drops the stale key", func(t *testing.T) {
+		isolateCachedConfigTest(t)
+		ks := NewKubescape(context.Background())
+		seed(t, ks)
+
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{Account: "account-b"}))
+
+		persisted := readPersistedConfig(t)
+		assert.Equal(t, "account-b", persisted.AccountID)
+		assert.Empty(t, persisted.AccessKey)
+	})
+
+	t.Run("re-setting the same account keeps the key", func(t *testing.T) {
+		isolateCachedConfigTest(t)
+		ks := NewKubescape(context.Background())
+		seed(t, ks)
+
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{Account: "account-a"}))
+
+		persisted := readPersistedConfig(t)
+		assert.Equal(t, "account-a", persisted.AccountID)
+		assert.Equal(t, "keyA", persisted.AccessKey)
+	})
+
+	t.Run("switching account with a new key stores the new key", func(t *testing.T) {
+		isolateCachedConfigTest(t)
+		ks := NewKubescape(context.Background())
+		seed(t, ks)
+
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{
+			Account:   "account-b",
+			AccessKey: "keyB",
+		}))
+
+		persisted := readPersistedConfig(t)
+		assert.Equal(t, "account-b", persisted.AccountID)
+		assert.Equal(t, "keyB", persisted.AccessKey)
+	})
+}
+
 func TestSetCachedConfig_ClusterName(t *testing.T) {
 	isolateCachedConfigTest(t)
 
@@ -224,6 +279,46 @@ func TestSetCachedConfig_ClusterName(t *testing.T) {
 		Writer:       &buf,
 	}))
 	assert.Equal(t, "production-cluster\n", buf.String())
+}
+
+func TestSetCachedConfig_ClusterNamePreservesSavedReportURL(t *testing.T) {
+	isolateCachedConfigTest(t)
+	ks := NewKubescape(context.Background())
+	const originalReportURL = "https://original-report.example.test"
+	require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{
+		ClusterName:    "original-cluster",
+		CloudReportURL: originalReportURL,
+	}))
+	require.Equal(t, originalReportURL, readPersistedConfig(t).CloudReportURL)
+
+	t.Setenv("KS_CLOUD_REPORT_URL", "https://temporary-report.example.test")
+	require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{ClusterName: "updated-cluster"}))
+
+	persisted := readPersistedConfig(t)
+	assert.Equal(t, "updated-cluster", persisted.ClusterName)
+	assert.Equal(t, originalReportURL, persisted.CloudReportURL)
+}
+
+func TestSetCachedConfig_ExplicitReportURLWithEnvOverride(t *testing.T) {
+	isolateCachedConfigTest(t)
+	ks := NewKubescape(context.Background())
+	require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{
+		ClusterName:    "original-cluster",
+		CloudReportURL: "https://original-report.example.test",
+	}))
+
+	const temporaryReportURL = "https://temporary-report.example.test"
+	const updatedReportURL = "https://updated-report.example.test"
+	t.Setenv("KS_CLOUD_REPORT_URL", temporaryReportURL)
+	require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{CloudReportURL: updatedReportURL}))
+
+	persisted := readPersistedConfig(t)
+	assert.Equal(t, "original-cluster", persisted.ClusterName)
+	assert.Equal(t, updatedReportURL, persisted.CloudReportURL)
+	assert.Equal(t, temporaryReportURL, cautils.NewLocalConfig("", "", "", "").GetCloudReportURL())
+
+	t.Setenv("KS_CLOUD_REPORT_URL", "")
+	assert.Equal(t, updatedReportURL, cautils.NewLocalConfig("", "", "", "").GetCloudReportURL())
 }
 
 func TestViewCachedConfig_FullJSON(t *testing.T) {
@@ -284,6 +379,26 @@ func TestDeleteCachedConfig_MissingFileIsNonFatal(t *testing.T) {
 
 	ks := NewKubescape(context.Background())
 	require.NoError(t, ks.DeleteCachedConfig(&metav1.DeleteConfig{}))
+}
+
+func TestDeleteCachedConfig_ClusterNamePreservesSavedReportURL(t *testing.T) {
+	isolateCachedConfigTest(t)
+	ks := NewKubescape(context.Background())
+	const originalReportURL = "https://original-report.example.test"
+	require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{
+		ClusterName:    "original-cluster",
+		CloudReportURL: originalReportURL,
+	}))
+	before := readPersistedConfig(t)
+	require.Equal(t, "original-cluster", before.ClusterName)
+	require.Equal(t, originalReportURL, before.CloudReportURL)
+
+	t.Setenv("KS_CLOUD_REPORT_URL", "https://temporary-report.example.test")
+	require.NoError(t, ks.DeleteCachedConfig(&metav1.DeleteConfig{Keys: []string{"clusterName"}}))
+
+	persisted := readPersistedConfig(t)
+	assert.Empty(t, persisted.ClusterName)
+	assert.Equal(t, originalReportURL, persisted.CloudReportURL)
 }
 
 func TestGetNormalizedKey(t *testing.T) {
@@ -458,6 +573,7 @@ func TestDeleteCachedConfig_SelectiveKeyDeletion(t *testing.T) {
 			keys: []string{"account"},
 			wantConfig: func(initial cautils.ConfigObj) cautils.ConfigObj {
 				initial.AccountID = ""
+				initial.AccessKey = ""
 				return initial
 			},
 		},
@@ -466,6 +582,7 @@ func TestDeleteCachedConfig_SelectiveKeyDeletion(t *testing.T) {
 			keys: []string{"account_id"},
 			wantConfig: func(initial cautils.ConfigObj) cautils.ConfigObj {
 				initial.AccountID = ""
+				initial.AccessKey = ""
 				return initial
 			},
 		},
@@ -474,6 +591,7 @@ func TestDeleteCachedConfig_SelectiveKeyDeletion(t *testing.T) {
 			keys: []string{"ACCOUNT-ID"},
 			wantConfig: func(initial cautils.ConfigObj) cautils.ConfigObj {
 				initial.AccountID = ""
+				initial.AccessKey = ""
 				return initial
 			},
 		},
@@ -490,6 +608,7 @@ func TestDeleteCachedConfig_SelectiveKeyDeletion(t *testing.T) {
 			keys: []string{"Account"},
 			wantConfig: func(initial cautils.ConfigObj) cautils.ConfigObj {
 				initial.AccountID = ""
+				initial.AccessKey = ""
 				return initial
 			},
 		},
@@ -630,4 +749,164 @@ func TestViewCachedConfig_NilParam(t *testing.T) {
 		err := ks.ViewCachedConfig(nil)
 		assert.NoError(t, err)
 	})
+}
+
+func TestViewCachedConfig_EmptyTextSaysNothingIsSet(t *testing.T) {
+	isolateCachedConfigTest(t)
+
+	originalConnected := k8sinterface.IsConnectedToCluster()
+	k8sinterface.SetConnectedToCluster(false)
+	t.Cleanup(func() { k8sinterface.SetConnectedToCluster(originalConnected) })
+
+	originalKubernetesAPIFunc := kubernetesAPIFunc
+	kubernetesAPIFunc = func() *k8sinterface.KubernetesApi { return nil }
+	t.Cleanup(func() { kubernetesAPIFunc = originalKubernetesAPIFunc })
+
+	ks := NewKubescape(context.Background())
+
+	t.Run("text says nothing is set", func(t *testing.T) {
+		var output bytes.Buffer
+		require.NoError(t, ks.ViewCachedConfig(&metav1.ViewConfig{Writer: &output}))
+		assert.Equal(t, emptyCachedConfigMessage+"\n", output.String())
+	})
+
+	t.Run("json stays an empty object", func(t *testing.T) {
+		var output bytes.Buffer
+		require.NoError(t, ks.ViewCachedConfig(&metav1.ViewConfig{OutputFormat: "json", Writer: &output}))
+		assert.NotContains(t, output.String(), emptyCachedConfigMessage)
+		var rendered map[string]string
+		require.NoError(t, json.Unmarshal(output.Bytes(), &rendered))
+		assert.Empty(t, rendered)
+	})
+
+	t.Run("include-empty lists the keys instead", func(t *testing.T) {
+		var output bytes.Buffer
+		require.NoError(t, ks.ViewCachedConfig(&metav1.ViewConfig{IncludeEmpty: true, Writer: &output}))
+		assert.NotContains(t, output.String(), emptyCachedConfigMessage)
+		assert.Contains(t, output.String(), "clusterName")
+	})
+
+	t.Run("a set value is printed as before", func(t *testing.T) {
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{ClusterName: "dev"}))
+		var output bytes.Buffer
+		require.NoError(t, ks.ViewCachedConfig(&metav1.ViewConfig{Writer: &output}))
+		assert.Equal(t, "clusterName: dev\n", output.String())
+	})
+}
+
+func TestCachedConfigUpdatesRefuseAnUnreadableFile(t *testing.T) {
+	const unreadable = `{"accountID":"11111111-2222-3333-4444-555555555555","accessKey":"keep-me",}`
+
+	updates := map[string]func(ks *Kubescape) error{
+		"set": func(ks *Kubescape) error { return ks.SetCachedConfig(&metav1.SetConfig{ClusterName: "other"}) },
+		"delete": func(ks *Kubescape) error {
+			return ks.DeleteCachedConfig(&metav1.DeleteConfig{Keys: []string{"clusterName"}})
+		},
+	}
+	for name, update := range updates {
+		t.Run(name, func(t *testing.T) {
+			isolateCachedConfigTest(t)
+			path := cautils.ConfigFileFullPath()
+			require.NoError(t, os.WriteFile(path, []byte(unreadable), 0o600))
+
+			err := update(NewKubescape(context.Background()))
+
+			require.ErrorIs(t, err, cautils.ErrCachedConfigUnreadable)
+			assert.Contains(t, err.Error(), path)
+			got, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			assert.Equal(t, unreadable, string(got), "the file must be left as it was")
+		})
+	}
+
+	t.Run("delete everything still removes the file", func(t *testing.T) {
+		isolateCachedConfigTest(t)
+		path := cautils.ConfigFileFullPath()
+		require.NoError(t, os.WriteFile(path, []byte(unreadable), 0o600))
+
+		require.NoError(t, NewKubescape(context.Background()).DeleteCachedConfig(&metav1.DeleteConfig{}))
+		_, err := os.Stat(path)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("a readable file is still updated", func(t *testing.T) {
+		isolateCachedConfigTest(t)
+		ks := NewKubescape(context.Background())
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{Account: "test-account"}))
+		require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{ClusterName: "other"}))
+
+		got := readPersistedConfig(t)
+		assert.Equal(t, "test-account", got.AccountID)
+		assert.Equal(t, "other", got.ClusterName)
+	})
+}
+
+func TestDeleteCachedConfig_ReportsRemovalOnlyAfterPersist(t *testing.T) {
+	const warning = "was removed"
+	const accountID = "test-account"
+	const accessKey = "synthetic-key"
+
+	for _, tc := range []struct {
+		name       string
+		keys       []string
+		blockWrite bool
+	}{
+		{name: "invalid mixed keys", keys: []string{"accountID", "invalid_key"}},
+		{name: "failed write", keys: []string{"accountID"}, blockWrite: true},
+		{name: "successful write", keys: []string{"accountID"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateCachedConfigTest(t)
+			ks := NewKubescape(context.Background())
+			require.NoError(t, ks.SetCachedConfig(&metav1.SetConfig{Account: accountID, AccessKey: accessKey}))
+			originalLogger := logger.L().LoggerName()
+			originalLevel := logger.L().GetLevel()
+			originalWriter := logger.L().GetWriter()
+			logger.InitLogger(prettylogger.LoggerName)
+			t.Cleanup(func() {
+				logger.InitLogger(originalLogger)
+				_ = logger.L().SetLevel(originalLevel)
+				logger.L().SetWriter(originalWriter)
+			})
+			require.NoError(t, logger.L().SetLevel(helpers.WarningLevel.String()))
+			logFile, err := os.CreateTemp(t.TempDir(), "delete-warning")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = logFile.Close() })
+			logger.L().SetWriter(logFile)
+
+			if tc.blockWrite {
+				// Block an atomic rename after loading the original config.
+				// A directory at the destination fails even when run as root.
+				tenant := cautils.NewLocalConfigFromCache()
+				blockedStore := t.TempDir()
+				err = deleteCachedConfigKeys(tenant.GetConfigObj(), tc.keys, func() error {
+					originalStore := getter.DefaultLocalStore
+					getter.DefaultLocalStore = blockedStore
+					defer func() { getter.DefaultLocalStore = originalStore }()
+					require.NoError(t, os.Mkdir(cautils.ConfigFileFullPath(), 0o700))
+					return tenant.UpdateCachedConfig()
+				})
+				var linkErr *os.LinkError
+				require.ErrorAs(t, err, &linkErr)
+				require.Equal(t, "rename", linkErr.Op)
+			} else {
+				err = ks.DeleteCachedConfig(&metav1.DeleteConfig{Keys: tc.keys})
+			}
+			got, readErr := os.ReadFile(logFile.Name())
+			require.NoError(t, readErr)
+			persisted := readPersistedConfig(t)
+			switch tc.name {
+			case "successful write":
+				require.NoError(t, err)
+				require.Contains(t, string(got), warning)
+				require.Empty(t, persisted.AccountID)
+				require.Empty(t, persisted.AccessKey)
+			default:
+				require.Error(t, err)
+				require.NotContains(t, string(got), warning)
+				require.Equal(t, accountID, persisted.AccountID)
+				require.Equal(t, accessKey, persisted.AccessKey)
+			}
+		})
+	}
 }

@@ -3,10 +3,12 @@ package configurationprinter
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jwalton/gchalk"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/utils"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
@@ -29,7 +31,7 @@ func (rp *RepoPrinter) PrintSummaryTable(_ io.Writer, _ *reportsummary.SummaryDe
 }
 
 func (rp *RepoPrinter) PrintCategoriesTables(writer io.Writer, summaryDetails *reportsummary.SummaryDetails, _ [][]string) {
-	if summaryDetails == nil {
+	if rp == nil || writer == nil || summaryDetails == nil {
 		return
 	}
 
@@ -118,7 +120,12 @@ func (rp *RepoPrinter) generateCountingCategoryRow(controlSummary reportsummary.
 }
 
 func (rp *RepoPrinter) generateTableNextSteps(controlSummary reportsummary.IControlSummary, inputPatterns []string) string {
-	if controlSummary == nil {
+	// Custom controls cannot be looked up by the standalone scan control command.
+	if controlSummary == nil || isCustomControlID(controlSummary.GetID()) {
+		return ""
+	}
+	// With a part of the input hidden, the command would scan something else.
+	if slices.ContainsFunc(inputPatterns, cautils.IsInputHidden) {
 		return ""
 	}
 	return fmt.Sprintf("$ kubescape scan control %s %s -v", controlSummary.GetID(), strings.Join(inputPatterns, ","))

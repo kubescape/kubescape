@@ -1,0 +1,10 @@
+$ kubescape scan framework nsa --format=json --keep-local --use-from=NSA.json --controls-config=controls-inputs.json --exceptions=exceptions.json --retries=0 --kube-contexts=alpha,beta,gamma,delta --parallel=2 --output=report.json
+{"case": "per-context", "exit": 0, "pods": {"alpha": 3, "beta": 11, "gamma": 7, "delta": 2}, "fleet": false}
+$ kubescape scan framework nsa --format=json --keep-local --use-from=NSA.json --controls-config=controls-inputs.json --exceptions=exceptions.json --retries=0 --kube-contexts=alpha,beta,gamma,delta --parallel=2 --output=report.json --compliance-threshold=100
+{"case": "gate", "exit": 1, "pods": {"alpha": 3, "beta": 11, "gamma": 7, "delta": 2}, "fleet": false}
+$ kubescape scan framework nsa --format=json --keep-local --use-from=NSA.json --controls-config=controls-inputs.json --exceptions=exceptions.json --retries=0 --kube-contexts=alpha,beta,gamma,delta --parallel=2 --output=report.json --fleet-report=fleet.json
+{"case": "fleet-report", "exit": 0, "pods": {"alpha": 3, "beta": 11, "gamma": 7, "delta": 2}, "fleet": [["alpha", "scanned", true], ["beta", "scanned", true], ["gamma", "scanned", true], ["delta", "scanned", true]]}
+$ kubescape scan framework nsa --format=json --keep-local --use-from=NSA.json --controls-config=controls-inputs.json --exceptions=exceptions.json --retries=0 --kube-contexts=alpha --output=direct.json --fleet-child-result=child.json
+{"mode": "full", "context": "alpha", "status": "scanned", "attempts": 1, "has_report": true}
+$ kubescape scan framework nsa --format=json --keep-local --use-from=NSA.json --controls-config=controls-inputs.json --exceptions=exceptions.json --retries=0 --kube-contexts=alpha --output=direct.json --fleet-child-result=child.json --fleet-child-status-only
+{"mode": "compact", "wire": {"context": "alpha", "status": "scanned", "attempts": 1}}

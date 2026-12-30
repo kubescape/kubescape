@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http/httptrace"
 	"os"
 	"slices"
@@ -25,6 +26,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/metrics"
 	"github.com/kubescape/kubescape/v4/core/pkg/hostsensorutils"
+	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler/partitionstore"
 	"github.com/kubescape/kubescape/v4/core/pkg/vapreconcile"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
@@ -97,7 +99,7 @@ func (k8sHandler *K8sResourceHandler) getMaxParallelPulls() int {
 	if k8sHandler.maxParallelResourcePulls > 0 {
 		return k8sHandler.maxParallelResourcePulls
 	}
-	if v := os.Getenv("KUBESCAPE_MAX_PARALLEL_PULLS"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("KUBESCAPE_MAX_PARALLEL_PULLS")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return n
 		}
@@ -114,7 +116,7 @@ func (k8sHandler *K8sResourceHandler) newStore() (partitionstore.Store, error) {
 	if k8sHandler.storeFactory != nil {
 		return k8sHandler.storeFactory()
 	}
-	if v := os.Getenv("KUBESCAPE_PARTITION_STORE"); v != "" {
+	if v := strings.TrimSpace(os.Getenv("KUBESCAPE_PARTITION_STORE")); v != "" {
 		if strings.EqualFold(v, "memory") {
 			logger.L().Info("using in-memory partition store (configured by KUBESCAPE_PARTITION_STORE)")
 			return partitionstore.NewMemoryStore(), nil
@@ -124,7 +126,7 @@ func (k8sHandler *K8sResourceHandler) newStore() (partitionstore.Store, error) {
 		}
 	}
 	var opts []partitionstore.Option
-	if baseDir := os.Getenv("KUBESCAPE_SPILL_DIR"); baseDir != "" {
+	if baseDir := strings.TrimSpace(os.Getenv("KUBESCAPE_SPILL_DIR")); baseDir != "" {
 		opts = append(opts, partitionstore.WithBaseDir(baseDir))
 	}
 	store, err := partitionstore.NewDiskStore(opts...)
@@ -157,7 +159,7 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	}
 
 	globalFieldSelectors := getFieldSelectorFromScanInfo(scanInfo)
-	resolver, discoveryFailures, discoveredResources := newDiscoveryResourceResolverWithKinds(k8sHandler.k8s.DiscoveryClient)
+	resolver, discoveryFailures, discoveredResources := k8sHandler.discoverScanResources(ctx, sessionObj, scanInfo)
 	sessionObj.PartialGVRFailures = append(sessionObj.PartialGVRFailures, discoveryFailures...)
 
 	if scanInfo.IsDeletedScanObject {
@@ -196,7 +198,7 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 
 	// pull k8s resources
 	k8sHandler.apiAnswered.Store(false)
-	k8sResourcesMap, allResources, failedQueries := k8sHandler.pullResources(ctx, queryableResources, globalFieldSelectors, scanInfo.LabelSelector)
+	k8sResourcesMap, allResources, failedQueries := k8sHandler.pullResourcesForScan(ctx, queryableResources, globalFieldSelectors, scanInfo.LabelSelector, sessionObj.SingleResourceScan != nil)
 
 	// Record failed GVR statuses before any early return so BuildScanCoverage
 	// has data even when every pull fails (severe RBAC restrictions).
@@ -231,10 +233,21 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	// so that external control-plane data added below is never discarded.
 	// Pass the single-resource-scan target so the filter can fail fast instead
 	// of silently dropping the explicitly requested workload.
-	if err := applyKindFilter(k8sResourcesMap, allResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+	context, err := applyKindFilter(k8sResourcesMap, allResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
 		cautils.StopSpinner()
 		return nil, nil, nil, nil, err
 	}
+	// Context kinds were listed without --label-selector; the ones it does not
+	// match are evaluated but not reported.
+	context, err = applyLabelSelectorContext(allResources, scanInfo.LabelSelector, context)
+	if err != nil {
+		cautils.StopSpinner()
+		return nil, nil, nil, nil, err
+	}
+	sessionObj.KindFilterContext = context
+	sessionObj.ControllerCandidates = make(map[string]string)
+	recordControllerCandidates(sessionObj.ControllerCandidates, allResources, queryableResources.workloadRules())
 	metrics.UpdateKubernetesResourcesCount(ctx, int64(len(allResources)))
 	if needsSupplementalCELNamespaces(scanInfo, sessionObj.Policies) {
 		context, err := k8sHandler.collectSupplementalCELNamespaces(ctx, globalFieldSelectors, namespaceContextTargets(allResources))
@@ -281,8 +294,13 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 		}
 	}
 
-	if err := k8sHandler.collectRbacResources(allResources); err != nil {
+	sessionObj.KindFilterContext, err = k8sHandler.collectRbacResources(allResources, scanInfo, sessionObj.KindFilterContext)
+	if err != nil {
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
+	}
+	// After the last list of bindings: a namespace created in between is not missing.
+	if needsClusterNamespaces(scanInfo, sessionObj) {
+		sessionObj.ClusterNamespaces = k8sHandler.collectClusterNamespaces(ctx)
 	}
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
 
@@ -307,6 +325,14 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	}
 
 	return k8sResourcesMap, allResources, ksResourceMap, excludedRulesMap, nil
+}
+
+func (k8sHandler *K8sResourceHandler) discoverScanResources(ctx context.Context, session *cautils.OPASessionObj, info *cautils.ScanInfo) (resourceResolver, []cautils.PartialGVRPull, []discoveredAPIResource) {
+	lists, err := discoverResources(k8sHandler.k8s.DiscoveryClient)
+	if info.GetScanningContext() == cautils.ContextCluster {
+		session.UnsupportedPolicies = networkpolicy.CollectUnsupportedPolicies(ctx, k8sHandler.k8s.DynamicClient, lists, err, "")
+	}
+	return resolverFromDiscovery(lists, err)
 }
 
 // collectVAPResources records the cluster's admission enforcement state on the
@@ -419,7 +445,7 @@ func (k8sHandler *K8sResourceHandler) StreamResourcesBatches(ctx context.Context
 
 	// Setup phase: collect metadata and queryable resources
 	globalFieldSelectors := getFieldSelectorFromScanInfo(scanInfo)
-	resolver, discoveryFailures, discoveredResources := newDiscoveryResourceResolverWithKinds(k8sHandler.k8s.DiscoveryClient)
+	resolver, discoveryFailures, discoveredResources := k8sHandler.discoverScanResources(ctx, sessionObj, scanInfo)
 	sessionObj.PartialGVRFailures = append(sessionObj.PartialGVRFailures, discoveryFailures...)
 
 	var setupErr error
@@ -540,7 +566,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		// Partition each object as the pager yields it: cluster-scoped objects
 		// land in the resident batch, while namespaced objects are spilled to
 		// the partition store rather than held on the Go heap.
-		selectorErrs, sinkErr := k8sHandler.pullSingleResourceInto(ctx, &gvr, scanInfo.LabelSelector, qr.FieldSelectors, globalFieldSelectors, qr.Namespaced, func(obj *unstructured.Unstructured) error {
+		selectorErrs, sinkErr := k8sHandler.pullSingleResourceInto(ctx, &gvr, labelSelectorForQuery(qr, scanInfo.LabelSelector), qr.FieldSelectors, globalFieldSelectors, qr.Namespaced, func(obj *unstructured.Unstructured) error {
+			if sessionObj.SingleResourceScan != nil && isOwnedScanWorkload(obj) {
+				return nil
+			}
 			metaObj := objectsenvelopes.NewObject(obj.Object)
 			if metaObj == nil {
 				// Same drop as ConvertMapListToMeta: an object no envelope
@@ -675,10 +704,16 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		addSingleResourceToResourceMaps(resident.K8SResources, allResources, sessionObj.SingleResourceScan, resolver)
 	}
 
-	if err := applyKindFilter(resident.K8SResources, resident.AllResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+	residentContext, err := applyKindFilter(resident.K8SResources, resident.AllResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
 		return err
 	}
-	residentK8sCount := len(resident.AllResources)
+	residentContext, err = applyLabelSelectorContext(resident.AllResources, scanInfo.LabelSelector, residentContext)
+	if err != nil {
+		return err
+	}
+	resident.KindFilterContext = residentContext
+	residentK8sCount := len(resident.AllResources) - len(residentContext)
 	if committedSingleResourceInStore && sessionObj.SingleResourceScan != nil {
 		if _, inResident := resident.AllResources[sessionObj.SingleResourceScan.GetID()]; inResident {
 			residentK8sCount--
@@ -731,8 +766,14 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		}
 	}
 
-	if err := k8sHandler.collectRbacResources(allResources); err != nil {
+	residentContext, err = k8sHandler.collectRbacResources(allResources, scanInfo, residentContext)
+	if err != nil {
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
+	}
+	resident.KindFilterContext = residentContext
+	// After the last list of bindings: a namespace created in between is not missing.
+	if needsClusterNamespaces(scanInfo, sessionObj) {
+		sessionObj.ClusterNamespaces = k8sHandler.collectClusterNamespaces(ctx)
 	}
 
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
@@ -744,6 +785,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 	residentCountedIDs := make(map[string]struct{})
 	for resourceID, resource := range allResources {
 		if committedSingleResourceInStore && sessionObj.SingleResourceScan != nil && resourceID == sessionObj.SingleResourceScan.GetID() {
+			continue
+		}
+		// Objects kept only as kind-filter context are not scan targets.
+		if _, contextOnly := residentContext[resourceID]; contextOnly {
 			continue
 		}
 		if obj := workloadinterface.NewWorkloadObj(resource.GetObject()); obj != nil {
@@ -803,6 +848,8 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 
 	// Stream namespace batches in deterministic sorted order, loading one
 	// partition at a time and purging it from disk to bound storage.
+	sessionObj.ControllerCandidates = make(map[string]string)
+	rules := queryableResources.workloadRules()
 	deduplicatedStoredResources := 0
 	for _, ns := range store.Namespaces() {
 		select {
@@ -817,12 +864,19 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		}
 
 		dedupeServedVersionAliases(batch.K8SResources, batch.AllResources)
-		if err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+		batchContext, err := applyKindFilter(batch.K8SResources, batch.AllResources, scanInfo, sessionObj.SingleResourceScan)
+		if err != nil {
 			return err
 		}
+		batchContext, err = applyLabelSelectorContext(batch.AllResources, scanInfo.LabelSelector, batchContext)
+		if err != nil {
+			return err
+		}
+		recordControllerCandidates(sessionObj.ControllerCandidates, batch.AllResources, rules)
+		batch.KindFilterContext = batchContext
 
-		addNamespaceResourceCounts(ctx, batch.AllResources, mapNamespaceToNumberOfResources, residentCountedIDs)
-		deduplicatedStoredResources += len(batch.AllResources)
+		addNamespaceResourceCounts(ctx, batch.AllResources, mapNamespaceToNumberOfResources, residentCountedIDs, batchContext)
+		deduplicatedStoredResources += len(batch.AllResources) - len(batchContext)
 
 		select {
 		case batchChan <- batch:
@@ -897,7 +951,7 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 	// not 'list') and respects RBAC resourceNames restrictions.
 	if !isNamespaced || resource.GetNamespace() != "" {
 		targetNS := resource.GetNamespace()
-		if targetNS == "" && gvr.Resource == "namespaces" {
+		if targetNS == "" && isCoreNamespaceResource(&gvr) {
 			targetNS = resource.GetName()
 		}
 		if globalFieldSelector != nil && !globalFieldSelector.AllowsNamespace(&gvr, targetNS, resolved[0].namespaced) {
@@ -913,7 +967,7 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 		if err == nil {
 			if globalFieldSelector != nil {
 				objNS := uObj.GetNamespace()
-				if objNS == "" && gvr.Resource == "namespaces" {
+				if objNS == "" && isCoreNamespaceResource(&gvr) {
 					objNS = uObj.GetName()
 				}
 				if !globalFieldSelector.AllowsNamespace(&gvr, objNS, resolved[0].namespaced) {
@@ -946,10 +1000,19 @@ func (k8sHandler *K8sResourceHandler) findScanObjectResource(ctx context.Context
 	// For namespaced resources where namespace is omitted (cluster-wide search across all namespaces),
 	// or as a fallback if Get failed, search via List using field selectors.
 	fieldSelectors := getNameFieldSelectorString(resource.GetName(), FieldSelectorsEqualsOperator)
-	if resource.GetNamespace() != "" && isNamespaced {
-		fieldSelectors = combineFieldSelectors(fieldSelectors, getNamespaceFieldSelectorString(resource.GetNamespace(), FieldSelectorsEqualsOperator))
+	listSelector, listScope := globalFieldSelector, resolved[0].namespaced
+	if namespace := resource.GetNamespace(); namespace != "" && isNamespaced {
+		// The target passed the namespace eligibility check above. Use its
+		// namespaced endpoint so LIST is authorized in that namespace.
+		listSelector = NewIncludeSelector(namespace)
+		listScope = &isNamespaced
 	}
-	result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, "", fieldSelectors, globalFieldSelector, resolved[0].namespaced)
+	result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, "", fieldSelectors, listSelector, listScope)
+	// Keep the same explicit-target semantics as the direct GET above.
+	result = slices.DeleteFunc(result, func(obj unstructured.Unstructured) bool {
+		return isOwnedScanWorkload(&obj)
+	})
+
 	if len(result) == 0 && len(selectorErrs) > 0 {
 		return nil, fmt.Errorf("failed to get resource %s, reason: %w", k8sinterface.GetReadableID(resource), selectorErrs[0].err)
 	}
@@ -1106,18 +1169,24 @@ func (k8sHandler *K8sResourceHandler) GetClusterAPIServerInfo(ctx context.Contex
 // set  namespaceToNumOfResources map in report
 func setMapNamespaceToNumOfResources(ctx context.Context, allResources map[string]workloadinterface.IMetadata, sessionObj *cautils.OPASessionObj) {
 	mapNamespaceToNumberOfResources := make(map[string]int)
-	addNamespaceResourceCounts(ctx, allResources, mapNamespaceToNumberOfResources, nil)
+	addNamespaceResourceCounts(ctx, allResources, mapNamespaceToNumberOfResources, nil, sessionObj.KindFilterContext)
 	sessionObj.SetMapNamespaceToNumberOfResources(mapNamespaceToNumberOfResources)
 }
 
 // addNamespaceResourceCounts accumulates reportable top-level resources into
 // mapNamespaceToNumberOfResources (workloads without ownerReferences, excluding
 // Jobs). If alreadyCounted is non-nil, a resource whose ID is present in alreadyCounted
-// is skipped; callers with unique maps can pass nil.
-func addNamespaceResourceCounts(ctx context.Context, allResources map[string]workloadinterface.IMetadata, mapNamespaceToNumberOfResources map[string]int, alreadyCounted map[string]struct{}) {
+// is skipped; callers with unique maps can pass nil. skip holds IDs that are not
+// scan targets (kind-filter evaluation context) and is skipped as well.
+func addNamespaceResourceCounts(ctx context.Context, allResources map[string]workloadinterface.IMetadata, mapNamespaceToNumberOfResources map[string]int, alreadyCounted, skip map[string]struct{}) {
 	for resourceID, resource := range allResources {
 		if alreadyCounted != nil {
 			if _, counted := alreadyCounted[resourceID]; counted {
+				continue
+			}
+		}
+		if skip != nil {
+			if _, contextOnly := skip[resourceID]; contextOnly {
 				continue
 			}
 		}
@@ -1229,7 +1298,17 @@ const (
 	maxParallelResourcePulls        = defaultMaxParallelResourcePulls
 )
 
+// isOwnedScanWorkload identifies workloads omitted from named-scan LIST context.
+// The explicitly selected workload is added independently of this filter.
+func isOwnedScanWorkload(obj *unstructured.Unstructured) bool {
+	return k8sinterface.IsTypeWorkload(obj.Object) && workloadHasParent(obj.Object)
+}
+
 func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryableResources QueryableResources, globalFieldSelectors IFieldSelector, labelSelector string) (cautils.K8SResources, map[string]workloadinterface.IMetadata, map[string]queryFailure) {
+	return k8sHandler.pullResourcesForScan(ctx, queryableResources, globalFieldSelectors, labelSelector, false)
+}
+
+func (k8sHandler *K8sResourceHandler) pullResourcesForScan(ctx context.Context, queryableResources QueryableResources, globalFieldSelectors IFieldSelector, labelSelector string, namedScan bool) (cautils.K8SResources, map[string]workloadinterface.IMetadata, map[string]queryFailure) {
 	k8sResources := queryableResources.ToK8sResourceMap()
 	allResources := map[string]workloadinterface.IMetadata{}
 
@@ -1240,68 +1319,74 @@ func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryab
 		wg sync.WaitGroup
 	)
 
-	sem := make(chan struct{}, k8sHandler.getMaxParallelPulls())
+	recordCanceled := func(qr QueryableResource, err error) {
+		mu.Lock()
+		failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{gvr: qr.GroupVersionResourceTriplet, err: err}
+		mu.Unlock()
+	}
+	pull := func(qr QueryableResource) {
+		if err := ctx.Err(); err != nil {
+			recordCanceled(qr, err)
+			return
+		}
+		apiGroup, apiVersion, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
+		gvr := schema.GroupVersionResource{Group: apiGroup, Version: apiVersion, Resource: resource}
+		result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, labelSelectorForQuery(qr, labelSelector), qr.FieldSelectors, globalFieldSelectors, qr.Namespaced)
+		if err := ctx.Err(); err != nil {
+			recordCanceled(qr, err)
+			return
+		}
 
-	for key := range queryableResources {
-		qr := queryableResources[key]
-		wg.Add(1)
-		go func(qr QueryableResource) {
-			defer wg.Done()
-
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				mu.Lock()
-				failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{
-					gvr: qr.GroupVersionResourceTriplet,
-					err: ctx.Err(),
-				}
-				mu.Unlock()
-				return
-			}
-			defer func() { <-sem }()
-
-			apiGroup, apiVersion, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
-			gvr := schema.GroupVersionResource{Group: apiGroup, Version: apiVersion, Resource: resource}
-			result, selectorErrs := k8sHandler.pullSingleResource(ctx, &gvr, labelSelector, qr.FieldSelectors, globalFieldSelectors, qr.Namespaced)
-			if err := ctx.Err(); err != nil {
-				mu.Lock()
-				failedQueries[qr.GroupVersionResourceTriplet] = queryFailure{
-					gvr: qr.GroupVersionResourceTriplet,
-					err: err,
-				}
-				mu.Unlock()
-				return
-			}
-
-			if failures := classifySelectorFailures(qr.GroupVersionResourceTriplet, selectorErrs); len(failures) > 0 {
-				mu.Lock()
-				for k, v := range failures {
-					failedQueries[k] = v
-				}
-				mu.Unlock()
-			}
-
-			if len(result) == 0 && len(selectorErrs) > 0 {
-				return
-			}
-
-			metaObjs := ConvertMapListToMeta(k8sinterface.ConvertUnstructuredSliceToMap(result))
-			ids := workloadinterface.ListMetaIDs(metaObjs)
-
+		if failures := classifySelectorFailures(qr.GroupVersionResourceTriplet, selectorErrs); len(failures) > 0 {
 			mu.Lock()
-			for j := range metaObjs {
-				allResources[metaObjs[j].GetID()] = metaObjs[j]
-			}
-			gvrKey := qr.GroupVersionResourceTriplet
-			if _, ok := k8sResources[gvrKey]; !ok {
-				k8sResources[gvrKey] = ids
-			} else {
-				k8sResources[gvrKey] = append(k8sResources[gvrKey], ids...)
+			for k, v := range failures {
+				failedQueries[k] = v
 			}
 			mu.Unlock()
-		}(qr)
+		}
+
+		if len(result) == 0 && len(selectorErrs) > 0 {
+			return
+		}
+
+		if namedScan {
+			result = slices.DeleteFunc(result, func(obj unstructured.Unstructured) bool { return isOwnedScanWorkload(&obj) })
+		}
+
+		metaObjs := ConvertMapListToMeta(k8sinterface.ConvertUnstructuredSliceToMap(result))
+		ids := workloadinterface.ListMetaIDs(metaObjs)
+
+		mu.Lock()
+		for j := range metaObjs {
+			allResources[metaObjs[j].GetID()] = metaObjs[j]
+		}
+		gvrKey := qr.GroupVersionResourceTriplet
+		if _, ok := k8sResources[gvrKey]; !ok {
+			k8sResources[gvrKey] = ids
+		} else {
+			k8sResources[gvrKey] = append(k8sResources[gvrKey], ids...)
+		}
+		mu.Unlock()
 	}
+
+	// Bound the workers as well as the simultaneous LIST calls. The unbuffered
+	// channel leaves queued resource types in the existing query map.
+	jobs := make(chan QueryableResource)
+	for range min(k8sHandler.getMaxParallelPulls(), len(queryableResources)) {
+		wg.Go(func() {
+			for qr := range jobs {
+				pull(qr)
+			}
+		})
+	}
+	for _, qr := range queryableResources {
+		select {
+		case jobs <- qr:
+		case <-ctx.Done():
+			recordCanceled(qr, ctx.Err())
+		}
+	}
+	close(jobs)
 
 	wg.Wait()
 	dedupeServedVersionAliases(k8sResources, allResources)
@@ -1322,18 +1407,40 @@ func (k8sHandler *K8sResourceHandler) pullResources(ctx context.Context, queryab
 // Every GVR keeps pointing at the surviving object, so a rule declaring either
 // version still matches it.
 func dedupeServedVersionAliases(k8sResources cautils.K8SResources, allResources map[string]workloadinterface.IMetadata) {
+	if len(allResources) < 2 {
+		return
+	}
+
+	// Quick check if any UID collision exists before doing full group-by and sorting.
+	seenUIDs := make(map[string]struct{}, len(allResources))
+	hasCollision := false
+	for _, res := range allResources {
+		if uid := resourceUID(res); uid != "" {
+			if _, exists := seenUIDs[uid]; exists {
+				hasCollision = true
+				break
+			}
+			seenUIDs[uid] = struct{}{}
+		}
+	}
+	if !hasCollision {
+		return
+	}
+
 	byUID := make(map[string][]string, len(allResources))
-	for _, id := range slices.Sorted(maps.Keys(allResources)) {
-		if uid := resourceUID(allResources[id]); uid != "" {
+	for id, res := range allResources {
+		if uid := resourceUID(res); uid != "" {
 			byUID[uid] = append(byUID[uid], id)
 		}
 	}
 
+	// For determinism when selecting survivor among equal-ranked versions, sort the IDs per colliding UID.
 	alias := map[string]string{} // dropped resource ID -> surviving one
 	for _, ids := range byUID {
 		if len(ids) < 2 {
 			continue
 		}
+		slices.Sort(ids)
 		survivor := ids[0]
 		for _, id := range ids[1:] {
 			if preferServedVersion(allResources[id], allResources[survivor]) {
@@ -1441,7 +1548,7 @@ func (k8sHandler *K8sResourceHandler) pullSingleResource(ctx context.Context, re
 
 // pullSingleResourceInto is the collection core shared by both collectors: it
 // runs one paginated LIST traversal per field selector and hands each object
-// that survives parent filtering to sink as it arrives.
+// to the sink as it arrives.
 //
 // The traversal contract the callers depend on is unchanged from when this
 // function accumulated a slice itself:
@@ -1467,6 +1574,9 @@ func (k8sHandler *K8sResourceHandler) pullSingleResourceInto(ctx context.Context
 	fieldSelectors := make([]string, len(queryNamespaces))
 	if len(queryNamespaces) == 0 {
 		fieldSelectors = fieldSelector.GetNamespacesSelectors(resource, namespaced)
+		if len(fieldSelectors) == 0 {
+			return []selectorFailure{{err: fmt.Errorf("cannot apply namespace filters to %s: unknown resource scope", resource)}}, nil
+		}
 	}
 
 	for i := range fieldSelectors {
@@ -1548,19 +1658,6 @@ func (k8sHandler *K8sResourceHandler) pullSingleResourceInto(ctx context.Context
 
 			uObject := obj.(*unstructured.Unstructured)
 
-			if k8sinterface.IsTypeWorkload(uObject.Object) &&
-				workloadHasParent(uObject.Object) {
-
-				logger.L().Debug(
-					"Skipping resource with parent",
-					helpers.String("resource", resource.String()),
-					helpers.String("namespace", uObject.GetNamespace()),
-					helpers.String("name", uObject.GetName()),
-				)
-
-				return nil
-			}
-
 			if err := sink(uObject); err != nil {
 				sinkErr = err
 				return err
@@ -1640,21 +1737,36 @@ func appendPartialPullsToSession(ctx context.Context, sessionObj *cautils.OPASes
 	}
 }
 
-func (k8sHandler *K8sResourceHandler) collectRbacResources(allResources map[string]workloadinterface.IMetadata) error {
+// collectRbacResources adds the cluster's RBAC objects to allResources. It runs
+// after applyKindFilter, so the objects whose kind the filter rejects are added
+// to kindFilterContext, which is returned: controls can still read them, but
+// they are not counted or reported.
+func (k8sHandler *K8sResourceHandler) collectRbacResources(allResources map[string]workloadinterface.IMetadata, scanInfo *cautils.ScanInfo, kindFilterContext map[string]struct{}) (map[string]struct{}, error) {
 	if k8sHandler.rbacObjectsAPI == nil {
-		return nil
+		return kindFilterContext, nil
 	}
 
 	logger.L().Start("Collecting RBAC resources...")
 	allRbacResources, err := k8sHandler.rbacObjectsAPI.ListAllResources()
 	if err != nil {
-		return err
+		return kindFilterContext, err
 	}
 	maps.Copy(allResources, allRbacResources)
 
+	filters := newKindFilters(scanInfo)
+	for id, resource := range allRbacResources {
+		if filters.allows(resource.GetKind()) {
+			continue
+		}
+		if kindFilterContext == nil {
+			kindFilterContext = make(map[string]struct{})
+		}
+		kindFilterContext[id] = struct{}{}
+	}
+
 	logger.L().StopSuccess("Collected RBAC resources")
 
-	return nil
+	return kindFilterContext, nil
 }
 
 // countNamespaces returns the number of namespaces that can contribute a
@@ -1671,6 +1783,20 @@ func (k8sHandler *K8sResourceHandler) countNamespaces(ctx context.Context, scanI
 
 	include := splitNamespaces(scanInfo.IncludeNamespaces)
 	exclude := splitNamespaces(scanInfo.ExcludedNamespaces)
+	var includeSet map[string]struct{}
+	if len(include) > 0 {
+		includeSet = make(map[string]struct{}, len(include))
+		for _, namespace := range include {
+			includeSet[namespace] = struct{}{}
+		}
+	}
+	var excludeSet map[string]struct{}
+	if len(include) == 0 && len(exclude) > 0 {
+		excludeSet = make(map[string]struct{}, len(exclude))
+		for _, namespace := range exclude {
+			excludeSet[namespace] = struct{}{}
+		}
+	}
 	count := 0
 
 	if err := getter.ListWithPagination(ctx, func(opts metav1.ListOptions) (string, error) {
@@ -1680,10 +1806,10 @@ func (k8sHandler *K8sResourceHandler) countNamespaces(ctx context.Context, scanI
 		}
 		for _, ns := range chunk.Items {
 			if len(include) > 0 {
-				if !slices.Contains(include, ns.Name) {
+				if _, included := includeSet[ns.Name]; !included {
 					continue
 				}
-			} else if slices.Contains(exclude, ns.Name) {
+			} else if _, excluded := excludeSet[ns.Name]; excluded {
 				continue
 			}
 			count++
@@ -1722,7 +1848,7 @@ func (k8sHandler *K8sResourceHandler) pullWorkerNodesNumber(ctx context.Context)
 
 // namespacedResourcesToEstimate is the set of common namespaced GVRs used to
 // estimate cluster size. These cover the vast majority of resources in a
-// typical cluster and keep the estimate cheap (one limit=1 LIST per type).
+// typical cluster and keep the unfiltered estimate cheap (one limit=1 LIST per type).
 var namespacedResourcesToEstimate = []schema.GroupVersionResource{
 	{Group: "", Version: "v1", Resource: "pods"},
 	{Group: "", Version: "v1", Resource: "services"},
@@ -1741,63 +1867,98 @@ var namespacedResourcesToEstimate = []schema.GroupVersionResource{
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},
 }
 
-// EstimateClusterSize estimates the number of namespaced resources in the
-// cluster by issuing LIST requests (limit=1) to the API server and summing the
-// returned items and remainingItemCount from each response. A per-GVR failure
-// (type unavailable, or the service account lacking read access) is tolerated,
-// but if no representative type can be listed at all the estimate is useless —
-// returning (0, nil) would be indistinguishable from a genuinely small cluster
-// — so the function reports the failure and lets the caller fall back to
-// non-streaming.
+// EstimateClusterSize estimates the number of namespaced resources in the scan
+// scope using limit=1 LIST requests and remainingItemCount. A failed LIST is
+// tolerated unless no representative resource could be listed at all.
 func (k8sHandler *K8sResourceHandler) EstimateClusterSize(ctx context.Context, scanInfo *cautils.ScanInfo) (int, error) {
 	if k8sHandler.k8s == nil || k8sHandler.k8s.DynamicClient == nil {
 		return 0, fmt.Errorf("kubernetes client not available")
 	}
 
 	namespaces := splitNamespaces(scanInfo.IncludeNamespaces)
+	var excluded []string
+	if len(namespaces) == 0 {
+		namespaces = []string{metav1.NamespaceAll}
+		excluded = splitNamespaces(scanInfo.ExcludedNamespaces)
+	}
 
 	var total int
 	var ok int
 	for _, gvr := range namespacedResourcesToEstimate {
-		if len(namespaces) > 0 {
-			// Scope estimation to the included namespaces only.
-			for _, ns := range namespaces {
-				result, err := k8sHandler.k8s.DynamicClient.Resource(gvr).Namespace(ns).List(ctx, metav1.ListOptions{Limit: 1})
-				if err != nil {
-					logger.L().Ctx(ctx).Debug("estimate: LIST failed",
-						helpers.String("gvr", gvr.Resource),
-						helpers.String("namespace", ns),
-						helpers.Error(err))
-					continue
-				}
-				ok++
-				total += len(result.Items)
-				if rc := result.GetRemainingItemCount(); rc != nil {
-					total += int(*rc)
-				}
+		resource := k8sHandler.k8s.DynamicClient.Resource(gvr)
+		for _, ns := range namespaces {
+			if err := ctx.Err(); err != nil {
+				return 0, err
 			}
-		} else {
-			// No include filter: query across all namespaces.
-			result, err := k8sHandler.k8s.DynamicClient.Resource(gvr).Namespace("").List(ctx, metav1.ListOptions{Limit: 1})
+			result, err := resource.Namespace(ns).List(ctx, metav1.ListOptions{Limit: 1})
 			if err != nil {
 				logger.L().Ctx(ctx).Debug("estimate: LIST failed",
 					helpers.String("gvr", gvr.Resource),
+					helpers.String("namespace", ns),
 					helpers.Error(err))
 				continue
 			}
 			ok++
-			total += len(result.Items)
-			if rc := result.GetRemainingItemCount(); rc != nil {
-				total += int(*rc)
+			count, complete := estimateListCount(result)
+			if len(excluded) > 0 && complete && count > 0 {
+				count = subtractExcludedResourceCounts(ctx, resource, excluded, result.GetResourceVersion(), count)
 			}
+			total += min(count, math.MaxInt-total)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if ok == 0 {
 		return 0, fmt.Errorf("no resource types could be listed for cluster size estimate")
 	}
 
 	return total, nil
+}
+
+// estimateListCount reports whether the page accounts for the entire list.
+func estimateListCount(list *unstructured.UnstructuredList) (int, bool) {
+	count := len(list.Items)
+	hasMore := list.GetContinue() != ""
+	remaining := list.GetRemainingItemCount()
+	if remaining == nil || *remaining < 0 {
+		return count, remaining == nil && !hasMore
+	}
+	if *remaining > int64(math.MaxInt-count) {
+		return math.MaxInt, false
+	}
+	return count + int(*remaining), (*remaining > 0) == hasMore
+}
+
+// Subtraction adds at most one limit=1 LIST per excluded namespace for this
+// resource type. Read the same snapshot and keep the original estimate if
+// any exclusion count cannot be established.
+func subtractExcludedResourceCounts(ctx context.Context, resource dynamic.NamespaceableResourceInterface, excluded []string, version string, count int) int {
+	if version == "" || version == "0" {
+		return count
+	}
+	opts := metav1.ListOptions{
+		Limit:                1,
+		ResourceVersion:      version,
+		ResourceVersionMatch: metav1.ResourceVersionMatchExact,
+	}
+	scopedCount := count
+	for _, ns := range excluded {
+		if ctx.Err() != nil {
+			return count
+		}
+		result, err := resource.Namespace(ns).List(ctx, opts)
+		if err != nil || result.GetResourceVersion() != version {
+			return count
+		}
+		excludedCount, complete := estimateListCount(result)
+		if !complete || excludedCount > scopedCount {
+			return count
+		}
+		scopedCount -= excludedCount
+	}
+	return scopedCount
 }
 
 func (k8sHandler *K8sResourceHandler) setCloudProvider(ctx context.Context) error {

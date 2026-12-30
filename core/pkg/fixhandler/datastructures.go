@@ -10,6 +10,7 @@ import (
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/opa-utils/reporthandling"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 )
 
 // FixHandler is a struct that holds the information of the report to be fixed
@@ -21,6 +22,9 @@ type FixHandler struct {
 	// directory descriptor instead of reopening report-supplied paths by name.
 	sourceRoot *os.Root
 	controls   controlSelector
+	// containerProfile is the --container-profile loaded by the constructor, or
+	// nil when none was given or a control selection disables drift remediation.
+	containerProfile *storagev1beta1.ContainerProfile
 
 	// unfixedControls is populated by PrepareResourcesToFix with every failed
 	// (resource, control) tuple that the fixer cannot or will not auto-remediate.
@@ -83,6 +87,16 @@ type HelmFixSuggestion struct {
 	TemplateFile string              // chart-relative, e.g. "templates/deployment.yaml"
 	ValuesPaths  []string            // candidate dotted .Values.* keys referenced by the template; may be empty
 	FixPaths     []armotypes.FixPath // rule-suggested rendered-YAML edits, for the user to translate into values.yaml
+	// ManualFixPaths are the edits whose value the user has to supply, held
+	// back by --skip-user-values. They are printed only: nothing that writes a
+	// file may read them, so that a placeholder is never exported.
+	ManualFixPaths []armotypes.FixPath
+	// ValuesScope is the chart-relative scope a correlated values key belongs
+	// to: "" for the chart named by ChartPath, or a dependency path such as
+	// "charts/worker" when the template came from a subchart of it. A values
+	// file is written per scope; merging scopes into one root snippet would
+	// write dependency-local keys where the parent release never reads them.
+	ValuesScope string
 
 	// FidelityProvenance establishes that Resource.Object is a complete, unredacted
 	// representation (e.g. from an unredacted rendered source).

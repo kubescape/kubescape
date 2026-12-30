@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/armosec/armoapi-go/identifiers"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -91,6 +94,9 @@ func NewRequestScopedPolicyHandler(clusterName string) *PolicyHandler {
 
 // Close stops all internal caches and background goroutines to prevent leaks.
 func (policyHandler *PolicyHandler) Close() {
+	if policyHandler == nil {
+		return
+	}
 	if policyHandler.cachedPolicies != nil {
 		policyHandler.cachedPolicies.Stop()
 	}
@@ -103,21 +109,42 @@ func (policyHandler *PolicyHandler) Close() {
 }
 
 func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyIdentifier []cautils.PolicyIdentifier, scanInfo *cautils.ScanInfo, getters *cautils.Getters) (*cautils.OPASessionObj, error) {
+	if policyHandler == nil {
+		return nil, fmt.Errorf("failed to collect policies: policy handler is nil")
+	}
 	// get policies, exceptions and controls inputs
 	policies, exceptions, controlInputs, degradations, err := policyHandler.getPolicies(ctx, policyIdentifier, scanInfo, getters)
 	if err != nil {
 		return cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier), err
 	}
+	if controlInputs == nil {
+		controlInputs = map[string][]string{}
+	}
+	// An operator policy error must stop the scan, not trigger the normal
+	// control-input fallback to bundled defaults.
+	controlInputs, digest, err := getter.ApplyCosignPolicyWithDigest(controlInputs)
+	if err != nil {
+		return cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier), err
+	}
+	// Session creation finalizes the run digest. Never record the operator's path.
+	cautils.RecordCachedScanContractRunnerInput(scanInfo, reporthandlingv2.ScanContractRunnerInput{
+		Role: "cosignPolicy", Digest: digest,
+	})
 	opaSessionObj := cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier)
 
-	// load user-authored custom rules, if any
-	if scanInfo.CustomRules != "" {
-		customFramework, err := getter.LoadCustomRules(scanInfo.CustomRules)
+	// load user-authored custom rules, if any; defer Rego package validation
+	// until after --exclude-controls so an explicitly excluded custom control
+	// does not block the rest of the scan.
+	var loadedCustom *getter.LoadedCustomRules
+	customIdx := -1
+	if scanInfo != nil && scanInfo.CustomRules != "" {
+		loadedCustom, err = getter.LoadCustomRulesDeferred(scanInfo.CustomRules)
 		if err != nil {
 			return opaSessionObj, err
 		}
-		if customFramework != nil {
-			policies = append(policies, *customFramework)
+		if loadedCustom != nil && loadedCustom.Framework != nil {
+			customIdx = len(policies)
+			policies = append(policies, *loadedCustom.Framework)
 		}
 	}
 
@@ -134,11 +161,14 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 		policies = result.policies
 	}
 
+	if loadedCustom != nil && customIdx >= 0 && customIdx < len(policies) {
+		if err := loadedCustom.ValidatePackages(policies[customIdx]); err != nil {
+			return opaSessionObj, err
+		}
+	}
+
 	opaSessionObj.Policies = policies
 	opaSessionObj.Exceptions = exceptions
-	if controlInputs == nil {
-		controlInputs = map[string][]string{}
-	}
 	opaSessionObj.RegoInputData.PostureControlInputs = controlInputs
 	opaSessionObj.PolicyDegradations = degradations
 
@@ -170,6 +200,10 @@ func (policyHandler *PolicyHandler) getPolicies(ctx context.Context, policyIdent
 		exceptions = []armotypes.PostureExceptionPolicy{}
 	} else {
 		logger.L().StopSuccess("Loaded exceptions")
+		if names := controlNameOnlyExceptions(exceptions); len(names) > 0 {
+			logger.L().Ctx(ctx).Warning("exceptions select a control by controlName, which is not supported; use controlID instead",
+				helpers.String("exceptions", quoteIdentifiers(names)))
+		}
 	}
 
 	logger.L().Start("Loading account configurations...")
@@ -328,17 +362,17 @@ func (policyHandler *PolicyHandler) getExceptions(ctx context.Context, scanInfo 
 	if cachedExceptions, exist := cache.Get(); exist && cachedExceptions.source == getter.CacheSourceOf(getters.ExceptionsGetter) {
 		logger.L().Info("Using cached exceptions")
 		cautils.RecordCachedScanContractRunnerInputFor(scanInfo, cachedExceptions.runnerInput, getters.ExceptionsGetter)
-		return cachedExceptions.exceptions, nil
+		return cloneExceptions(cachedExceptions.exceptions), nil
 	}
 
-	exceptions, err := getters.ExceptionsGetter.GetExceptions(ctx, policyHandler.clusterName)
+	exceptions, complete, err := getter.GetExceptionsWithCompleteness(ctx, getters.ExceptionsGetter, policyHandler.clusterName)
 	if err == nil {
 		runnerInput, _ := cautils.RecordScanContractRunnerInput(scanInfo, "exceptions", getters.ExceptionsGetter)
 		// Key the entry by what the load read, not by the source as it was
 		// before the load: a file can change in between.
-		if cache.enabled() {
+		if complete && cache.enabled() {
 			if source, ok := getter.LoadedCacheSourceOf(getters.ExceptionsGetter); ok {
-				cache.Set(cachedExceptionsEntry{exceptions: exceptions, runnerInput: runnerInput, source: source})
+				cache.Set(cachedExceptionsEntry{exceptions: cloneExceptions(exceptions), runnerInput: runnerInput, source: source})
 			}
 		}
 	}
@@ -354,7 +388,7 @@ func (policyHandler *PolicyHandler) getControlInputs(ctx context.Context, scanIn
 	if cachedControlInputs, exist := cache.Get(); exist && cachedControlInputs.source == getter.CacheSourceOf(getters.ControlsInputsGetter) {
 		logger.L().Info("Using cached control inputs")
 		cautils.RecordCachedScanContractRunnerInputFor(scanInfo, cachedControlInputs.runnerInput, getters.ControlsInputsGetter)
-		return cachedControlInputs.controlInputs, nil
+		return cloneControlInputs(cachedControlInputs.controlInputs), nil
 	}
 
 	controlInputs, err := getters.ControlsInputsGetter.GetControlsInputs(ctx, policyHandler.clusterName)
@@ -368,8 +402,88 @@ func (policyHandler *PolicyHandler) getControlInputs(ctx context.Context, scanIn
 	runnerInput, _ := cautils.RecordScanContractRunnerInput(scanInfo, "controlsConfig", getters.ControlsInputsGetter)
 	if cache.enabled() {
 		if source, ok := getter.LoadedCacheSourceOf(getters.ControlsInputsGetter); ok {
-			cache.Set(cachedControlInputsEntry{controlInputs: controlInputs, runnerInput: runnerInput, source: source})
+			cache.Set(cachedControlInputsEntry{controlInputs: cloneControlInputs(controlInputs), runnerInput: runnerInput, source: source})
 		}
 	}
 	return controlInputs, nil
+}
+
+func cloneExceptions(src []armotypes.PostureExceptionPolicy) []armotypes.PostureExceptionPolicy {
+	if src == nil {
+		return nil
+	}
+	dst := make([]armotypes.PostureExceptionPolicy, len(src))
+	for i, ex := range src {
+		ex.Attributes = cloneAnyMap(ex.Attributes)
+		ex.PosturePolicies = slices.Clone(ex.PosturePolicies)
+		ex.Actions = slices.Clone(ex.Actions)
+		if ex.Reason != nil {
+			reason := *ex.Reason
+			ex.Reason = &reason
+		}
+		if ex.ExpirationDate != nil {
+			exp := *ex.ExpirationDate
+			ex.ExpirationDate = &exp
+		}
+		if ex.Resources != nil {
+			resources := make([]identifiers.PortalDesignator, len(ex.Resources))
+			for j, r := range ex.Resources {
+				r.Attributes = maps.Clone(r.Attributes)
+				resources[j] = r
+			}
+			ex.Resources = resources
+		}
+		if ex.ObjectSelector != nil {
+			sel := *ex.ObjectSelector
+			sel.MatchLabels = maps.Clone(sel.MatchLabels)
+			if sel.MatchExpressions != nil {
+				exprs := make([]armotypes.LabelSelectorRequirement, len(sel.MatchExpressions))
+				for j, expr := range sel.MatchExpressions {
+					expr.Values = slices.Clone(expr.Values)
+					exprs[j] = expr
+				}
+				sel.MatchExpressions = exprs
+			}
+			ex.ObjectSelector = &sel
+		}
+		dst[i] = ex
+	}
+	return dst
+}
+
+func cloneAnyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = cloneAnyValue(v)
+	}
+	return dst
+}
+
+func cloneAnyValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(typed)
+	case []any:
+		dst := make([]any, len(typed))
+		for i, item := range typed {
+			dst[i] = cloneAnyValue(item)
+		}
+		return dst
+	default:
+		return v
+	}
+}
+
+func cloneControlInputs(src map[string][]string) map[string][]string {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string][]string, len(src))
+	for k, v := range src {
+		dst[k] = slices.Clone(v)
+	}
+	return dst
 }

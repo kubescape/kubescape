@@ -18,11 +18,20 @@ import (
 // exception.
 type exceptionTransformer struct {
 	transformer Transformer
+	controls    *controlIdentityTransformer
 	memo        map[string]string
 }
 
 func newExceptionTransformer(transformer Transformer) *exceptionTransformer {
-	return &exceptionTransformer{transformer: transformer, memo: make(map[string]string)}
+	return newExceptionTransformerWithControls(transformer, newControlIdentityTransformer(transformer))
+}
+
+func newExceptionTransformerWithControls(transformer Transformer, controls *controlIdentityTransformer) *exceptionTransformer {
+	return &exceptionTransformer{
+		transformer: transformer,
+		controls:    controls,
+		memo:        make(map[string]string),
+	}
 }
 
 func (t *exceptionTransformer) transform(prefix, value string) (string, error) {
@@ -43,10 +52,11 @@ func (t *exceptionTransformer) transform(prefix, value string) (string, error) {
 
 // policy returns an anonymized copy of exception. It is an allowlist: only what
 // readers need to tell exceptions apart and to recompute the rule's status
-// survives. The name, GUID and reason are transformed; the action, the
-// framework/control/rule tuples and the expiration are kept because they carry no
-// resource identity and drive the effective status; everything else, the resource
-// designators, label selector, attributes and author, is dropped.
+// survives. The name, GUID and reason are transformed; control IDs and names in
+// the framework/control/rule tuples are transformed so they still match the
+// anonymized summaries and results; the action and expiration are kept because
+// they drive the effective status without naming a resource; everything else,
+// the resource designators, label selector, attributes and author, is dropped.
 func (t *exceptionTransformer) policy(exception armotypes.PostureExceptionPolicy) (armotypes.PostureExceptionPolicy, error) {
 	var out armotypes.PostureExceptionPolicy
 	var err error
@@ -65,7 +75,18 @@ func (t *exceptionTransformer) policy(exception armotypes.PostureExceptionPolicy
 	}
 	out.PolicyType = exception.PolicyType
 	out.Actions = append([]armotypes.PostureExceptionPolicyActions(nil), exception.Actions...)
-	out.PosturePolicies = append([]armotypes.PosturePolicy(nil), exception.PosturePolicies...)
+	if len(exception.PosturePolicies) > 0 {
+		out.PosturePolicies = make([]armotypes.PosturePolicy, 0, len(exception.PosturePolicies))
+		for _, policy := range exception.PosturePolicies {
+			if policy.ControlID, err = t.controls.controlID(policy.ControlID); err != nil {
+				return out, err
+			}
+			if policy.ControlName, err = t.controls.controlName(policy.ControlName); err != nil {
+				return out, err
+			}
+			out.PosturePolicies = append(out.PosturePolicies, policy)
+		}
+	}
 	out.ExpirationDate = exception.ExpirationDate
 	return out, nil
 }

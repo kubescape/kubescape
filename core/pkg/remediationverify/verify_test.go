@@ -316,15 +316,49 @@ func keys(m map[string]any) []string {
 }
 
 func TestControlIDs(t *testing.T) {
-	got := ControlIDs([]Item{{resA, "c-0017"}, {resB, "C-0017"}, {resA, " C-0001 "}, {resA, "C-0017"}})
+	got := ControlIDs([]Item{
+		{resA, "c-013"},
+		{resB, "C-0013"},
+		{resA, "C-0017"},
+		{resB, " c-0017 "},
+		{resA, "C-0001"},
+	})
 
-	assert.Equal(t, []string{"C-0001", "C-0017"}, got, "distinct, normalized and sorted")
+	assert.Equal(t, []string{"C-0001", "C-0013", "C-0017", "C-013"}, got, "distinct, normalized and sorted")
 	assert.Empty(t, ControlIDs(nil))
 }
 
 func TestNormalizeControlID(t *testing.T) {
 	assert.Equal(t, "C-0017", NormalizeControlID("  c-0017\t"))
+	assert.Equal(t, "C-013", NormalizeControlID("c-013"))
+	assert.Equal(t, "C-0013", NormalizeControlID("C-0013"))
+	assert.Equal(t, "C-10000", NormalizeControlID("c-10000"))
+	assert.Equal(t, "CIS-3.1.1", NormalizeControlID(" cis-3.1.1 "))
 	assert.Equal(t, "", NormalizeControlID("   "))
+}
+
+func TestClassify_PreservesDistinctPaddedCatalogControlIDs(t *testing.T) {
+	report := &reporthandlingv2.PostureReport{
+		Results: []resourcesresults.Result{
+			result(resA, failed("C-013"), passed("C-0013")),
+		},
+	}
+
+	items := []Item{
+		{ResourceID: resA, ControlID: "c-013"},
+		{ResourceID: resA, ControlID: "C-0013"},
+		{ResourceID: resA, ControlID: "C-13"},
+	}
+	resp := Classify(report, complete(), false, items)
+
+	require.Len(t, resp.Results, len(items))
+	assert.Equal(t, VerdictStillFailing, resp.Results[0].Verdict)
+	assert.Equal(t, "c-013", resp.Results[0].ControlID)
+	assert.Equal(t, VerdictResolved, resp.Results[1].Verdict)
+	assert.Equal(t, "C-0013", resp.Results[1].ControlID)
+	assert.Equal(t, VerdictUnverified, resp.Results[2].Verdict)
+	assert.Equal(t, "C-13", resp.Results[2].ControlID)
+	assert.Equal(t, Summary{Resolved: 1, StillFailing: 1, Unverified: 1}, resp.Summary)
 }
 
 func TestExplanation(t *testing.T) {

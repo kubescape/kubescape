@@ -13,12 +13,13 @@ import (
 
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
-	"github.com/jwalton/gchalk"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/csvsafe"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/utils"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/maruel/natural"
 	"sigs.k8s.io/yaml"
@@ -168,7 +169,7 @@ func naturalSortControls(entries []metav1.ControlListEntry) []metav1.ControlList
 
 func listFrameworks(ctx context.Context, listPolicies *metav1.ListPolicies) ([]string, error) {
 	tenant := cautils.GetTenantConfig(ctx, listPolicies.AccountID, listPolicies.AccessKey, "", "", getKubernetesApi()) // change k8sinterface
-	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), true, nil, false)
+	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), true, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +180,7 @@ func listFrameworks(ctx context.Context, listPolicies *metav1.ListPolicies) ([]s
 func listControls(ctx context.Context, listPolicies *metav1.ListPolicies) ([]metav1.ControlListEntry, error) {
 	tenant := cautils.GetTenantConfig(ctx, listPolicies.AccountID, listPolicies.AccessKey, "", "", getKubernetesApi()) // change k8sinterface
 
-	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), false, nil, false)
+	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), false, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -330,33 +331,18 @@ func listExceptions(ctx context.Context, listPolicies *metav1.ListPolicies) ([]s
 	return exceptionsNames, nil
 }
 
-func shouldColor(w io.Writer) bool {
-	if _, set := os.LookupEnv("NO_COLOR"); set {
-		return false
-	}
-	if gchalk.GetLevel() == gchalk.LevelNone {
-		return false
-	}
-	if f, ok := w.(*os.File); ok {
-		if val, set := os.LookupEnv("FORCE_COLOR"); set {
-			return val != "0"
-		}
-		return isTerminal(f.Fd()) || isCygwinTerminal(f.Fd())
-	}
-	return true
-}
-
 // prettyPrintListFormat renders policy names as a formatted table to the destination writer.
 func prettyPrintListFormat(ctx context.Context, targetPolicy string, policies []string, writers ...io.Writer) error {
 	w := resolveWriter(writers...)
-	colored := shouldColor(w)
+	colored := termcolor.Enabled(w)
+	chalk := termcolor.Builder(colored)
 
 	policyTable := table.NewWriter()
 
 	header := fmt.Sprintf("Supported %s", targetPolicy)
 	headerRow := table.Row{header}
 	if colored {
-		headerRow = table.Row{gchalk.WithBrightWhite().Bold(header)}
+		headerRow = table.Row{chalk.WithBrightWhite().Bold(header)}
 	}
 	policyTable.AppendHeader(headerRow)
 	policyTable.Style().Options.SeparateHeader = true
@@ -465,7 +451,14 @@ func csvControlsFormat(entries []metav1.ControlListEntry, writers ...io.Writer) 
 // prettyPrintControls renders control entries as a formatted table to the destination writer.
 func prettyPrintControls(ctx context.Context, entries []metav1.ControlListEntry, writers ...io.Writer) error {
 	w := resolveWriter(writers...)
-	colored := shouldColor(w)
+	// An empty table with only its header gives no hint that --framework or
+	// --search left nothing to show, so say so instead.
+	if len(entries) == 0 {
+		_, err := fmt.Fprintln(w, "No controls match the given filters.")
+		return err
+	}
+	colored := termcolor.Enabled(w)
+	chalk := termcolor.Builder(colored)
 
 	controlsTable := table.NewWriter()
 
@@ -482,7 +475,7 @@ func prettyPrintControls(ctx context.Context, entries []metav1.ControlListEntry,
 	if short {
 		header := "Controls"
 		if colored {
-			header = gchalk.WithBrightWhite().Bold(header)
+			header = chalk.WithBrightWhite().Bold(header)
 		}
 		controlsTable.AppendHeader(table.Row{header})
 		controlRows = shortFormatControlRows(controlRows, colored)
@@ -490,10 +483,10 @@ func prettyPrintControls(ctx context.Context, entries []metav1.ControlListEntry,
 		headerRow := table.Row{"Control ID", "Control name", "Docs", "Frameworks"}
 		if colored {
 			headerRow = table.Row{
-				gchalk.WithBrightWhite().Bold("Control ID"),
-				gchalk.WithBrightWhite().Bold("Control name"),
-				gchalk.WithBrightWhite().Bold("Docs"),
-				gchalk.WithBrightWhite().Bold("Frameworks"),
+				chalk.WithBrightWhite().Bold("Control ID"),
+				chalk.WithBrightWhite().Bold("Control name"),
+				chalk.WithBrightWhite().Bold("Docs"),
+				chalk.WithBrightWhite().Bold("Frameworks"),
 			}
 		}
 		controlsTable.AppendHeader(headerRow)
@@ -505,6 +498,7 @@ func prettyPrintControls(ctx context.Context, entries []metav1.ControlListEntry,
 
 func generateControlRows(entries []metav1.ControlListEntry, colored ...bool) []table.Row {
 	isColored := len(colored) > 0 && colored[0]
+	chalk := termcolor.Builder(isColored)
 	rows := make([]table.Row, 0, len(entries))
 
 	for _, entry := range entries {
@@ -513,10 +507,10 @@ func generateControlRows(entries []metav1.ControlListEntry, colored ...bool) []t
 		id := entry.ID
 		if isColored {
 			if id != "" {
-				id = gchalk.WithBrightCyan().Bold(entry.ID)
+				id = chalk.WithBrightCyan().Bold(entry.ID)
 			}
 			if docs != "" {
-				docs = gchalk.Cyan(docs)
+				docs = chalk.Cyan(docs)
 			}
 		}
 		rows = append(rows, table.Row{id, entry.Name, docs, frameworks})
@@ -527,12 +521,13 @@ func generateControlRows(entries []metav1.ControlListEntry, colored ...bool) []t
 
 func generatePolicyRows(policies []string, colored ...bool) []table.Row {
 	isColored := len(colored) > 0 && colored[0]
+	chalk := termcolor.Builder(isColored)
 	rows := make([]table.Row, 0, len(policies))
 
 	for _, policy := range policies {
 		val := policy
 		if isColored {
-			val = gchalk.WithBrightCyan().Bold(policy)
+			val = chalk.WithBrightCyan().Bold(policy)
 		}
 		rows = append(rows, table.Row{val})
 	}
@@ -541,6 +536,7 @@ func generatePolicyRows(policies []string, colored ...bool) []table.Row {
 
 func shortFormatControlRows(controlRows []table.Row, colored ...bool) []table.Row {
 	isColored := len(colored) > 0 && colored[0]
+	chalk := termcolor.Builder(isColored)
 	rows := make([]table.Row, 0, len(controlRows))
 	for _, controlRow := range controlRows {
 		idLabel := "Control ID" + strings.Repeat(" ", 3)
@@ -548,10 +544,10 @@ func shortFormatControlRows(controlRows []table.Row, colored ...bool) []table.Ro
 		docsLabel := "Docs" + strings.Repeat(" ", 9)
 		fwLabel := "Frameworks" + strings.Repeat(" ", 3)
 		if isColored {
-			idLabel = gchalk.WithBrightWhite().Bold("Control ID") + strings.Repeat(" ", 3)
-			nameLabel = gchalk.WithBrightWhite().Bold("Control Name") + strings.Repeat(" ", 1)
-			docsLabel = gchalk.WithBrightWhite().Bold("Docs") + strings.Repeat(" ", 9)
-			fwLabel = gchalk.WithBrightWhite().Bold("Frameworks") + strings.Repeat(" ", 3)
+			idLabel = chalk.WithBrightWhite().Bold("Control ID") + strings.Repeat(" ", 3)
+			nameLabel = chalk.WithBrightWhite().Bold("Control Name") + strings.Repeat(" ", 1)
+			docsLabel = chalk.WithBrightWhite().Bold("Docs") + strings.Repeat(" ", 9)
+			fwLabel = chalk.WithBrightWhite().Bold("Frameworks") + strings.Repeat(" ", 3)
 		}
 		rows = append(rows, table.Row{fmt.Sprintf("%s: %+v\n%s: %+v\n%s: %+v\n%s: %+v", idLabel, controlRow[0], nameLabel, controlRow[1], docsLabel, controlRow[2], fwLabel, strings.ReplaceAll(controlRow[3].(string), "\n", " "))})
 	}
@@ -575,7 +571,7 @@ func listControlsConfig(ctx context.Context, listPolicies *metav1.ListPolicies) 
 	if err != nil {
 		return nil, err
 	}
-	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), false, downloadReleasedPolicy, false)
+	policyGetter, err := getPolicyGetter(ctx, nil, tenant.GetAccountID(), false, downloadReleasedPolicy, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -588,6 +584,19 @@ func listControlsConfig(ctx context.Context, listPolicies *metav1.ListPolicies) 
 // report, and without the policies every entry would be an orphan.
 func controlsConfigEntries(ctx context.Context, configGetter getter.IControlsInputsGetter, policyGetter getter.IPolicyGetter, clusterName string) ([]metav1.ControlConfigEntry, error) {
 	values, err := configGetter.GetControlsInputs(ctx, clusterName)
+	if err != nil {
+		return nil, err
+	}
+	if len(values) == 0 {
+		// A scan treats an empty configuration as unavailable and evaluates the
+		// controls with the bundled defaults (see PolicyHandler.getControlInputs).
+		logger.L().Ctx(ctx).Warning("the controls configuration is empty; showing the bundled default inputs, which a scan uses instead")
+		if values, err = getter.DefaultControlInputs(); err != nil {
+			return nil, fmt.Errorf("failed to load bundled default control inputs: %w", err)
+		}
+	}
+
+	values, err = getter.ApplyCosignPolicy(values)
 	if err != nil {
 		return nil, err
 	}
@@ -737,7 +746,8 @@ func csvControlsConfigFormat(entries []metav1.ControlConfigEntry, writers ...io.
 // prettyPrintControlsConfig renders control configuration entries as a formatted table to the destination writer.
 func prettyPrintControlsConfig(ctx context.Context, entries []metav1.ControlConfigEntry, writers ...io.Writer) error {
 	w := resolveWriter(writers...)
-	colored := shouldColor(w)
+	colored := termcolor.Enabled(w)
+	chalk := termcolor.Builder(colored)
 
 	configTable := table.NewWriter()
 
@@ -753,7 +763,7 @@ func prettyPrintControlsConfig(ctx context.Context, entries []metav1.ControlConf
 		displayValues := values
 		if values == "" {
 			if colored {
-				displayValues = gchalk.Yellow("<unset>")
+				displayValues = chalk.Yellow("<unset>")
 			} else {
 				displayValues = "<unset>"
 			}
@@ -761,9 +771,9 @@ func prettyPrintControlsConfig(ctx context.Context, entries []metav1.ControlConf
 		name := entry.Name
 		controls := strings.Join(entry.Controls, "\n")
 		if colored {
-			name = gchalk.WithBrightCyan().Bold(entry.Name)
+			name = chalk.WithBrightCyan().Bold(entry.Name)
 			if len(entry.Controls) > 0 {
-				controls = gchalk.Cyan(controls)
+				controls = chalk.Cyan(controls)
 			}
 		}
 		rows = append(rows, table.Row{name, entry.Title, displayValues, controls})
@@ -772,10 +782,10 @@ func prettyPrintControlsConfig(ctx context.Context, entries []metav1.ControlConf
 	headerRow := table.Row{"Key", "Configuration", "Value", "Controls"}
 	if colored {
 		headerRow = table.Row{
-			gchalk.WithBrightWhite().Bold("Key"),
-			gchalk.WithBrightWhite().Bold("Configuration"),
-			gchalk.WithBrightWhite().Bold("Value"),
-			gchalk.WithBrightWhite().Bold("Controls"),
+			chalk.WithBrightWhite().Bold("Key"),
+			chalk.WithBrightWhite().Bold("Configuration"),
+			chalk.WithBrightWhite().Bold("Value"),
+			chalk.WithBrightWhite().Bold("Controls"),
 		}
 	}
 	configTable.AppendHeader(headerRow)

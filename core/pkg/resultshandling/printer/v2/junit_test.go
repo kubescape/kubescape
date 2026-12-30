@@ -426,6 +426,45 @@ func TestJunitActionPrintImageScanKeepsMultiArchSuitesDistinct(t *testing.T) {
 	assert.Contains(t, string(raw), `name="platform" value="linux/arm64"`)
 }
 
+func TestJunitActionPrintImageScanDistinguishesPackageVersions(t *testing.T) {
+	const advisory = "CVE-TEST"
+	const image = "registry.example.com/app:v1"
+	matches := match.NewMatches()
+	for _, version := range []string{"1.0.0", "1.1.0", ""} {
+		matches.Add(match.Match{
+			Vulnerability: vulnerability.Vulnerability{
+				Reference: vulnerability.Reference{ID: advisory, Namespace: "nvd"},
+			},
+			Package: grypepkg.Package{ID: grypepkg.ID("pkg-" + version), Name: "pkg", Version: version},
+		})
+	}
+
+	ctx := context.Background()
+	outputPath := filepath.Join(t.TempDir(), "images.xml")
+	jp := NewJunitPrinter(false)
+	require.NoError(t, jp.SetWriter(ctx, outputPath))
+	require.NoError(t, jp.ActionPrint(ctx, nil, []cautils.ImageScanData{{Image: image, Matches: matches}}))
+	require.NoError(t, jp.CloseWriter())
+
+	raw, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	var got JUnitTestSuites
+	require.NoError(t, xml.Unmarshal(raw, &got))
+	require.Len(t, got.Suites, 1)
+	assert.Equal(t, 3, got.Failures)
+	var names []string
+	for _, testCase := range got.Suites[0].TestCases {
+		assert.Equal(t, image, testCase.Classname)
+		assert.NotNil(t, testCase.Failure)
+		names = append(names, testCase.Name)
+	}
+	assert.ElementsMatch(t, []string{
+		advisory + " (pkg) [1.0.0]",
+		advisory + " (pkg) [1.1.0]",
+		advisory + " (pkg)",
+	}, names)
+}
+
 func TestImageTestCasesIncludesVEXDetails(t *testing.T) {
 	cases := imageTestCases([]imageprinter.CVE{
 		{
@@ -441,9 +480,12 @@ func TestImageTestCasesIncludesVEXDetails(t *testing.T) {
 	}, "")
 
 	require.Len(t, cases, 1)
-	require.NotNil(t, cases[0].Failure)
-	assert.Contains(t, cases[0].Failure.Contents, "VEX Status: not_affected")
-	assert.Contains(t, cases[0].Failure.Contents, "VEX Justification: component_not_present")
+	assert.Nil(t, cases[0].Failure)
+	require.NotNil(t, cases[0].SkipMessage)
+	assert.Equal(t, "VEX status not_affected: component_not_present", cases[0].SkipMessage.Message)
+	assert.Contains(t, cases[0].SkipMessage.Contents, "Severity: High")
+	assert.Contains(t, cases[0].SkipMessage.Contents, "VEX Status: not_affected")
+	assert.Contains(t, cases[0].SkipMessage.Contents, "VEX Justification: component_not_present")
 }
 
 func TestImageTestCasesIncludesKEVAndEPSS(t *testing.T) {
@@ -479,6 +521,53 @@ func TestImageTestCasesIncludesKEVAndEPSS(t *testing.T) {
 		cases[0].Failure.Contents)
 	assert.Contains(t, cases[1].Failure.Contents, "\nKEV: no\nEPSS: N/A\n")
 	assert.Contains(t, cases[2].Failure.Contents, "\nKEV: unknown\nEPSS: N/A\n")
+}
+
+func TestImageTestCasesPreservesFixedState(t *testing.T) {
+	cases := imageTestCases([]imageprinter.CVE{
+		{
+			ID:          "CVE-2026-0001",
+			Severity:    "Critical",
+			Package:     "libc6",
+			Version:     "2.36-9",
+			Image:       "demo:latest",
+			FixedState:  "wont-fix",
+			FixVersions: nil,
+		},
+		{
+			ID:          "CVE-2026-0002",
+			Severity:    "High",
+			Package:     "openssl",
+			Version:     "3.0.0",
+			Image:       "demo:latest",
+			FixedState:  " fixed ",
+			FixVersions: nil,
+		},
+		{
+			ID:          "CVE-2026-0003",
+			Severity:    "Medium",
+			Package:     "zlib",
+			Version:     "1.2.11",
+			Image:       "demo:latest",
+			FixedState:  "fixed",
+			FixVersions: []string{"1.2.12", "1.2.13"},
+		},
+		{
+			ID:          "CVE-2026-0004",
+			Severity:    "Low",
+			Package:     "curl",
+			Version:     "8.0.0",
+			Image:       "demo:latest",
+			FixedState:  "not-fixed",
+			FixVersions: nil,
+		},
+	}, "")
+
+	require.Len(t, cases, 4)
+	assert.True(t, strings.HasSuffix(cases[0].Failure.Contents, "\nwont-fix"), "got: %s", cases[0].Failure.Contents)
+	assert.True(t, strings.HasSuffix(cases[1].Failure.Contents, "\nfixed"), "got: %s", cases[1].Failure.Contents)
+	assert.True(t, strings.HasSuffix(cases[2].Failure.Contents, "\nfixed in: 1.2.12, 1.2.13"), "got: %s", cases[2].Failure.Contents)
+	assert.True(t, strings.HasSuffix(cases[3].Failure.Contents, "\nno fix available"), "got: %s", cases[3].Failure.Contents)
 }
 
 // TestImageTestsSuitesReadsKEVAndEPSSFromMatches pins that the JUnit report
@@ -1561,7 +1650,7 @@ func TestJunitActionPrint_NilReport_FallbackToImageScan(t *testing.T) {
 	for _, tc := range got.Suites[0].TestCases {
 		caseNames = append(caseNames, tc.Name)
 	}
-	assert.Contains(t, caseNames, "CVE-KEPT (pkg-CVE-KEPT)")
+	assert.Contains(t, caseNames, "CVE-KEPT (pkg-CVE-KEPT) [1.0.0]")
 }
 
 func TestJunitActionPrintMissingResourceNoPanic(t *testing.T) {
@@ -1666,22 +1755,6 @@ func TestTestsCases_SourcePathFallback(t *testing.T) {
 	assert.NotContains(t, contents, "name: workload-none; sourcePath:", "should not include sourcePath when both are empty")
 }
 
-// TestXmlSanitize tests that illegal XML 1.0 characters are stripped while valid
-// whitespace (\t, \n, \r), DEL (0x7F), replacement characters (U+FFFD), and Unicode are preserved.
-func TestXmlSanitize(t *testing.T) {
-	assert.Equal(t, "", xmlSanitize(""))
-	assert.Equal(t, "clean string", xmlSanitize("clean string"))
-	// Strips non-whitespace C0 controls (0x00-0x1F)
-	assert.Equal(t, "hello world", xmlSanitize("hello\x00\x01\x08\x0b\x0c\x0e\x1f world"))
-	// Strips XML 1.0 noncharacters U+FFFE and U+FFFF
-	assert.Equal(t, "usethisversion", xmlSanitize("use\ufffethis\uffffversion"))
-	// Preserves valid XML 1.0 characters: \t, \n, \r, 0x7F (DEL), U+FFFD, and Unicode
-	assert.Equal(t, "tab\tnewline\ncarriage\rreturn", xmlSanitize("tab\tnewline\ncarriage\rreturn"))
-	assert.Equal(t, "del:\x7f-char", xmlSanitize("del:\x7f-char"))
-	assert.Equal(t, "replacement:\ufffd-char", xmlSanitize("replacement:\ufffd-char"))
-	assert.Equal(t, "unicode: 🚀 ✓ 测试", xmlSanitize("unicode: 🚀 ✓ 测试"))
-}
-
 // TestXmlSanitizeID verifies that custom control IDs with illegal XML characters
 // are escaped rather than stripped, preserving identifier uniqueness across classnames.
 func TestXmlSanitizeID(t *testing.T) {
@@ -1723,6 +1796,45 @@ func TestTestsCases_ResourceDeduplication_PreservesDistinctWithControls(t *testi
 	assert.Contains(t, cases[0].Failure.Message, "failed on 2 resource(s)")
 }
 
+// TestTestsCases_CountsResourcesWithSameIdentity verifies that failed resources
+// sharing a kind, namespace, name and file are each counted and listed, so the
+// report agrees with the failed resource count in the JSON output.
+func TestTestsCases_CountsResourcesWithSameIdentity(t *testing.T) {
+	session := &cautils.OPASessionObj{
+		Report: &reporthandlingv2.PostureReport{
+			SummaryDetails: reportsummary.SummaryDetails{Controls: reportsummary.ControlSummaries{}},
+		},
+		AllResources:   map[string]workloadinterface.IMetadata{},
+		ResourceSource: map[string]reporthandling.Source{},
+	}
+
+	// Two documents of one file have distinct resource IDs but the same identity.
+	resourceIDs := helpersv1.AllLists{}
+	for _, id := range []string{"path=1/api=/v1/shop/Pod/web", "path=2/api=/v1/shop/Pod/web"} {
+		session.AllResources[id] = workloadinterface.NewWorkloadObj(map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata":   map[string]any{"name": "web", "namespace": "shop"},
+		})
+		session.ResourceSource[id] = reporthandling.Source{RelativePath: "pods.yaml"}
+		resourceIDs.Append(apis.StatusFailed, id)
+	}
+
+	controls := reportsummary.ControlSummaries{"C-0270": {
+		ControlID:   "C-0270",
+		Name:        "Ensure CPU limits are set",
+		Status:      apis.StatusFailed,
+		StatusInfo:  apis.StatusInfo{InnerStatus: apis.StatusFailed},
+		ResourceIDs: resourceIDs,
+	}}
+
+	cases := testsCases(session, &controls, "TestSuite")
+	require.Len(t, cases, 1)
+	require.NotNil(t, cases[0].Failure)
+	assert.Equal(t, "Ensure CPU limits are set failed on 2 resource(s)", cases[0].Failure.Message)
+	assert.Equal(t, 2, strings.Count(cases[0].Failure.Contents, "apiVersion: v1; kind: Pod; namespace: shop; name: web; sourcePath: pods.yaml"))
+}
+
 // TestJunitActionPrint_SanitizesControlCharacters verifies that findings and image scans
 // containing non-printable ASCII control characters produce valid XML 1.0 that unmarshals cleanly
 // and preserves sanitized findings.
@@ -1749,7 +1861,7 @@ func TestJunitActionPrint_SanitizesControlCharacters(t *testing.T) {
 			Package: grypepkg.Package{
 				ID:      grypepkg.ID(packageName),
 				Name:    packageName,
-				Version: "1.0.0",
+				Version: "1.0\x03.0",
 			},
 		}
 	}
@@ -1813,7 +1925,7 @@ func TestJunitActionPrint_SanitizesControlCharacters(t *testing.T) {
 		if suite.Name == "maliciousimage:v1.0 [linux/amd64]" {
 			foundImageSuite = true
 			for _, tc := range suite.TestCases {
-				if tc.Name == "CVE-2026-0001 (badpkg)" {
+				if tc.Name == "CVE-2026-0001 (badpkg) [1.0%03.0]" {
 					foundVulnCase = true
 				}
 			}

@@ -274,46 +274,6 @@ func TestPrintJUnit_ClassnameFallsBackToKubescapeDiffPrefix(t *testing.T) {
 	assert.Equal(t, "kubescape.diff/", decoded.Suites[0].TestCases[0].Classname)
 }
 
-func TestXmlSanitize(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected string
-	}{
-		{
-			name:     "clean string untouched",
-			input:    "Clean control name - C-0001",
-			expected: "Clean control name - C-0001",
-		},
-		{
-			name:     "valid whitespace preserved",
-			input:    "line1\nline2\r\ttabbed",
-			expected: "line1\nline2\r\ttabbed",
-		},
-		{
-			name:     "illegal C0 controls stripped",
-			input:    "null\x00bell\x07esc\x1btest",
-			expected: "nullbellesctest",
-		},
-		{
-			name:     "noncharacters stripped",
-			input:    "valid\ufffe\uffffchars",
-			expected: "validchars",
-		},
-		{
-			name:     "empty string returns empty",
-			input:    "",
-			expected: "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, xmlSanitize(tt.input))
-		})
-	}
-}
-
 func TestPrintJUnit_SanitizesIllegalXMLControlCharacters(t *testing.T) {
 	change := ciChange("C-\x00001", "apps/v1/default/Deployment/foo\x07bar", "High")
 	change.ControlName = "Control with \x1b[31mANSI\x1b[0m and \x00null"
@@ -540,4 +500,36 @@ func gitLabVulnerabilityControlIDs(vulns []diffGitLabVuln) []string {
 		ids = append(ids, vuln.Identifiers[0].Value)
 	}
 	return ids
+}
+
+func TestMarkdownEscape_EncodesHTML(t *testing.T) {
+	assert.Equal(t, "web&lt;img src=x&gt;", markdownEscape("web<img src=x>"))
+	assert.Equal(t, "a&amp;b", markdownEscape("a&b"))
+	assert.Equal(t, "already&amp;lt;encoded", markdownEscape("already&lt;encoded"))
+	assert.Equal(t, `a\\&lt;b&gt;`, markdownEscape(`a\<b>`))
+	assert.Equal(t, "&lt;!--", markdownEscape("<!--"))
+}
+
+func TestPrintMarkdown_EncodesHTMLFromScannedResources(t *testing.T) {
+	change := ciChange("C-0057", "path=1/api=/v1/team<b>a</b>/Pod/web<img src=x>", "High")
+	change.ControlName = "Privileged <i>container</i>"
+	change.Path = "metadata.annotations[a&b]"
+	incomparable := ciChange("C-0013", "path=1/api=/v1//Pod/", "Medium")
+	incomparable.BaseStatus = "failed"
+	incomparable.Reason = `repository identities differ: base="file@<base>"`
+
+	var output bytes.Buffer
+	require.NoError(t, PrintMarkdown(&output, &ChangeSet{
+		New:          []ControlChange{change},
+		Incomparable: []ControlChange{incomparable},
+		Warnings:     []string{"scope <differs>"},
+	}, ""))
+	got := output.String()
+
+	assert.Contains(t, got, "| High | Privileged &lt;i&gt;container&lt;/i&gt; (C-0057) | path=1/api=/v1/team&lt;b&gt;a&lt;/b&gt;/Pod/web&lt;img src=x&gt; | rule=rule-c-0057 type=reviewPath path=metadata.annotations[a&amp;b] | - |")
+	assert.Contains(t, got, `repository identities differ: base="file@&lt;base&gt;"`)
+	assert.Contains(t, got, "- scope &lt;differs&gt;")
+	for _, raw := range []string{"<b>", "<img", "<i>", "<base>", "<differs>", "[a&b]"} {
+		assert.NotContains(t, got, raw)
+	}
 }

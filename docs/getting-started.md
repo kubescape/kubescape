@@ -27,7 +27,7 @@ The best way to get started with Kubescape is to download it to the machine you 
 ## Install Kubescape
 
 ```bash
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 (We're a security product; please read the file before you run it!)
@@ -136,7 +136,7 @@ Capabilities
 ## Misconfigurations Scanning
 Scan Kubernetes clusters, YAML files, Helm charts for misconfigurations.
 Kubescape will highlight the misconfigurations and provide remediation steps.
-The misconfigurations are based on multiple frameworks (including [NSA-CISA](https://www.armosec.io/blog/kubernetes-hardening-guidance-summary-by-armo/?utm_source=github&utm_medium=repository), [MITRE ATT&CK®](https://www.microsoft.com/security/blog/2021/03/23/secure-containerized-environments-with-updated-threat-matrix-for-kubernetes/) and the [CIS Benchmark](https://www.armosec.io/blog/cis-kubernetes-benchmark-framework-scanning-tools-comparison/?utm_source=github&utm_medium=repository)).
+The misconfigurations are based on multiple frameworks (including [NSA-CISA](https://www.nsa.gov/Press-Room/News-Highlights/Article/Article/2716980/nsa-cisa-release-kubernetes-hardening-guidance/), [MITRE ATT&CK®](https://www.microsoft.com/security/blog/2021/03/23/secure-containerized-environments-with-updated-threat-matrix-for-kubernetes/) and the [CIS Benchmark](https://www.cisecurity.org/benchmark/kubernetes)).
 
 ### Examples
 
@@ -147,7 +147,7 @@ kubescape scan
 ```
 
 > **Note**  
-> For certain controls, Kubescape collects node-level data from the cluster. By default it auto-detects node-agent CRDs and uses a CRD-based host sensor when available; run `kubescape scan --host-scan=false` to disable host data collection. The deprecated `--enable-host-scan` daemonset deployment is removed — use the [Kubescape operator](https://github.com/kubescape/helm-charts/tree/main/charts/kubescape-operator) for the managed alternative. [Read more about host scanning](https://hub.armosec.io/docs/host-sensor?utm_source=github&utm_medium=repository).
+> For certain controls, Kubescape collects node-level data from the cluster. By default it auto-detects node-agent CRDs and uses a CRD-based host sensor when available; run `kubescape scan --host-scan=false` to disable host data collection. The deprecated `--enable-host-scan` daemonset deployment is removed — use the [Kubescape operator](https://github.com/kubescape/helm-charts/tree/main/charts/kubescape-operator) for the managed alternative. [Read more about host scanning](https://kubescape.io/docs/components/host-sensor/).
 
 #### Scan NSA framework
 Scan a running Kubernetes cluster with the [NSA framework](https://www.nsa.gov/Press-Room/News-Highlights/Article/Article/2716980/nsa-cisa-release-kubernetes-hardening-guidance/):
@@ -259,6 +259,22 @@ To include dependencies, review their sources and explicitly prepare the chart
 with Helm before scanning, for example `helm dependency build /path/to/chart/`.
 That Helm command can access the network and modify the chart directory.
 
+Every regular file in a scanned Helm chart directory that is not excluded by
+`.helmignore`—including non-template assets and packaged `.tgz` dependencies—must
+be within `KUBESCAPE_MAX_FILE_SIZE` (default 32 MiB). Top-level `.tgz` chart
+archives and each of their entries must also fit within this limit. Helm also
+enforces a separate 100 MiB limit on the total decompressed chart size. A chart
+can exceed that limit even if every entry fits within `KUBESCAPE_MAX_FILE_SIZE`.
+Helm rejects any non-ignored loose file in a chart directory or any
+individual entry inside a packaged `charts/*.tgz` dependency larger than 5 MiB
+regardless of `KUBESCAPE_MAX_FILE_SIZE`, so raising the environment variable
+above 5 MiB does not allow oversized loose files or oversized `charts/*.tgz`
+dependency entries; `KUBESCAPE_MAX_FILE_SIZE` only tightens those limits below
+5 MiB or bounds top-level `.tgz` archives and their entries. Use `.helmignore`
+to exclude large non-chart assets or whole dependencies; root `.helmignore` rules
+do not exclude individual entries inside `charts/*.tgz` archives, so repackage a
+dependency without the oversized entry when a scan fails for that reason.
+
 #### Scan a Kustomize directory
 
 Kubescape automatically detects a Kustomize directory by the 
@@ -269,11 +285,28 @@ kubescape scan /path/to/kustomize/directory
 > **Note**  
 > Kubescape will generate Kubernetes YAML objects using the 
 > `kustomization.yaml` file and scan them for security.
-> A broader directory scan also builds nested Kustomizations. Kustomize may
-> follow references outside the scan root, and a nested `helmCharts.repo` may
-> fetch remote chart content, so scan only source you trust to build.
+> A broader directory scan also builds nested Kustomizations.
 > If a directory contains both `Chart.yaml` and 
 > `kustomization.yaml`, Kubescape will treat it as a Helm chart.
+
+A scanned Kustomization is untrusted input, so a scan confines the Kustomize
+build:
+
+- A Kustomization that sets `helmGlobals.configHome` (or the deprecated
+  `helmHome`) is refused. Kustomize passes that value to Helm as its config and
+  data home, which lets the scanned repository ship a Helm downloader plugin and
+  have `helm pull` run it. With no `configHome`, Helm runs with a throwaway
+  temporary home that no repository file can populate.
+- Remote `resources`, `bases` and `components` (http(s) URLs or Git references),
+  and remote `helmCharts[].repo` repositories, are not fetched. A nested
+  Kustomization that needs one is skipped with a warning and the rest of the scan
+  continues; an explicitly scanned Kustomization that needs one fails.
+
+To allow a scan to fetch the remote resources, bases, components and Helm chart
+repositories a Kustomization declares, pass
+`--enable-kustomize-remote-resources`. Use it only on source you trust to build,
+since the fetched content is rendered and scanned. `helmGlobals.configHome` stays
+refused even with this flag.
 
 #### Trigger in cluster components for scanning your cluster
 
@@ -435,11 +468,11 @@ We publish [a Helm chart](https://github.com/kubescape/helm-charts) for our in-c
 
 ![Visual Studio Marketplace Downloads](https://img.shields.io/visual-studio-marketplace/d/kubescape.kubescape?label=VScode) ![Open VSX](https://img.shields.io/open-vsx/dt/kubescape/kubescape?label=openVSX&color=yellowgreen)
 
-Scan your YAML files while writing them using our [VS Code extension](https://github.com/armosec/vscode-kubescape/blob/master/README.md).
+Scan your YAML files while writing them using our [VS Code extension](https://github.com/kubescape/vscode-kubescape).
 
 ### Lens Extension
 
-View Kubescape scan results directly in the [Lens IDE](https://k8slens.dev/) using the [Kubescape Lens extension](https://github.com/armosec/lens-kubescape/blob/master/README.md).
+View Kubescape scan results directly in the [Lens IDE](https://k8slens.dev/) using the [Kubescape Lens extension](https://github.com/kubescape/lens-extension).
 
 ## Playground
 
@@ -580,7 +613,7 @@ Bind policies to specific resources:
 ```bash
 kubescape vap create-policy-binding \
   --name my-policy-binding \
-  --policy c-0016 \
+  --control C-0016 \
   --namespace my-namespace | kubectl apply -f -
 ```
 
@@ -589,7 +622,8 @@ kubescape vap create-policy-binding \
 | Flag | Description | Required |
 |------|-------------|----------|
 | `-n, --name` | Name of the policy binding | Yes |
-| `-p, --policy` | Policy/control to bind | Yes |
+| `-c, --control` | Kubescape control ID to bind, e.g. `C-0057`; binds that control's policy by its name in the library embedded in kubescape, which `vap deploy-library` installs by default. After `deploy-library --from-release`, check that the installed policy has the same name | One of `--control` or `--policy` |
+| `-p, --policy` | Exact name of an installed ValidatingAdmissionPolicy, e.g. `kubescape-c-0057-privileged-container-denied`. Not a control ID: a binding to a name no policy has enforces nothing | One of `--control` or `--policy` |
 | `--namespace` | Namespace selector (can be repeated) | No |
 | `--label` | Label selector in `key=value` format | No |
 | `-a, --action` | Action on failure: `Deny`, `Audit`, `Warn` (can be repeated; `Deny` and `Warn` cannot be combined) | No (default: `Deny`) |
@@ -601,14 +635,14 @@ kubescape vap create-policy-binding \
 # Report on non-compliant resources in production first
 kubescape vap create-policy-binding \
   --name privileged-containers \
-  --policy c-0057 \
+  --control C-0057 \
   --namespace production \
   --action Audit --action Warn | kubectl apply -f -
 
 # Once the findings look right, switch the same binding to Deny
 kubescape vap create-policy-binding \
   --name privileged-containers \
-  --policy c-0057 \
+  --control C-0057 \
   --namespace production \
   --action Deny | kubectl apply -f -
 ```

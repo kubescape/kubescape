@@ -62,7 +62,9 @@ func writeRestrictedScript(root *os.Root, filename string, data []byte) error {
 // EmitPostRenderer writes executable Helm post-renderer scripts (POSIX bash and Windows batch)
 // into outputDir. The script accepts Helm-rendered manifests on stdin, pipes them through Kustomize
 // with the patches emitted in kustomizeDir in an isolated workspace, and emits the remediated
-// manifests to stdout.
+// manifests to stdout. The patches test the values they were generated from, so
+// the script fails, and Helm with it, rather than overwrite a value that a later
+// render has changed.
 //
 // Usage with Helm:
 //
@@ -163,7 +165,10 @@ else
 fi
 
 # Execute kustomize build and emit remediated YAML directly to stdout
-kustomize build "$WORK_DIR"
+if ! kustomize build "$WORK_DIR"; then
+  echo "[error] kustomize build failed. If a test operation failed, the chart no longer renders what the patches were generated from: scan it again and rerun kubescape fix" >&2
+  exit 1
+fi
 `, outputDir, shQuote(cleanKustDir), shQuote(kustBaseName), shQuote(kustBaseName))
 
 	if err := writeRestrictedScript(root, "renderer.sh", []byte(shContent)); err != nil {
@@ -250,6 +255,7 @@ if errorlevel 1 (
 
 kustomize build "!WORK_DIR!"
 set EXIT_CODE=%%ERRORLEVEL%%
+if %%EXIT_CODE%% neq 0 echo [error] kustomize build failed. If a test operation failed, the chart no longer renders what the patches were generated from: scan it again and rerun kubescape fix >&2
 
 rd /s /q "!WORK_DIR!" >nul 2>nul
 exit /b %%EXIT_CODE%%

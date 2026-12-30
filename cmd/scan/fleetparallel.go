@@ -1,7 +1,6 @@
 package scan
 
 import (
-	"bufio"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -9,12 +8,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,6 +20,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/fleet"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -56,7 +54,7 @@ type fleetOutcome struct {
 // fleetOnlyFlags are set per child, or only make sense for the whole run.
 var fleetOnlyFlags = map[string]bool{
 	"kube-contexts": true, "fleet-report": true, "reference-cluster": true,
-	"retries": true, "fleet-config": true, "parallel": true, "output": true, "fleet-child-result": true,
+	"retries": true, "fleet-config": true, "parallel": true, "output": true, "fleet-child-result": true, "fleet-child-status-only": true,
 }
 
 // validateParallel rejects an explicit --parallel below 1, and one without --kube-contexts.
@@ -108,15 +106,28 @@ func fleetChildBaseArgs(invocation fleetCommandLine) []string {
 }
 
 // fleetChildArgs adds one context's fleet settings and the user's positional arguments to the base arguments.
-func fleetChildArgs(base, positional []string, kubeContext, output, result string, retries int) []string {
+func fleetChildArgs(base, positional []string, kubeContext, output, result string, retries int, statusOnly bool) []string {
 	args := slices.Clone(base)
 	args = append(args, "--kube-contexts="+csvField(kubeContext), "--output="+output, "--fleet-child-result="+result, fmt.Sprintf("--retries=%d", retries))
+	if statusOnly {
+		args = append(args, "--fleet-child-status-only")
+	}
 	return append(append(args, "--"), positional...)
 }
 
 // scanFleetInProcesses scans every context in its own process, at most KubeContextParallel at once.
 func scanFleetInProcesses(ctx context.Context, scanInfo *cautils.ScanInfo, outputPaths map[string]string) []fleetOutcome {
 	outcomes := make([]fleetOutcome, len(scanInfo.KubeContexts))
+	if len(outcomes) == 0 {
+		return outcomes
+	}
+	if err := ctx.Err(); err != nil {
+		for i, kubeContext := range scanInfo.KubeContexts {
+			outcomes[i] = failedOutcome(kubeContext, interruptedError{err: err}, 0)
+		}
+		return outcomes
+	}
+
 	dir, err := os.MkdirTemp("", "kubescape-fleet-")
 	if err != nil {
 		for i, kubeContext := range scanInfo.KubeContexts {
@@ -127,20 +138,36 @@ func scanFleetInProcesses(ctx context.Context, scanInfo *cautils.ScanInfo, outpu
 	defer os.RemoveAll(dir)
 
 	// Built once, since reading the command's flags is not safe from several goroutines.
+
 	base := fleetChildBaseArgs(fleetInvocation)
-	slots := make(chan struct{}, scanInfo.KubeContextParallel)
-	var wg sync.WaitGroup
-	for i, kubeContext := range scanInfo.KubeContexts {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			logger.L().Info("fleet scan: scanning context in its own process", helpers.String("context", kubeContext), helpers.String("output", outputPaths[kubeContext]))
-			outcomes[i] = runFleetChild(ctx, kubeContext, scanInfo, base, filepath.Join(dir, fmt.Sprint(i)))
-		}()
+	jobs := make(chan int)
+	var workers sync.WaitGroup
+	for range min(len(outcomes), scanInfo.KubeContextParallel) {
+		workers.Go(func() {
+			for i := range jobs {
+				kubeContext := scanInfo.KubeContexts[i]
+				logger.L().Info("fleet scan: scanning context in its own process", helpers.String("context", kubeContext), helpers.String("output", outputPaths[kubeContext]))
+				outcomes[i] = runFleetChild(ctx, kubeContext, scanInfo, base, filepath.Join(dir, fmt.Sprint(i)))
+			}
+		})
 	}
-	wg.Wait()
+
+	next := 0
+dispatch:
+	for ; next < len(outcomes) && ctx.Err() == nil; next++ {
+		select {
+		case jobs <- next:
+		case <-ctx.Done():
+			break dispatch
+		}
+	}
+	close(jobs)
+	// Workers own the dispatched indices. The dispatcher fills the remaining
+	// indices so the caller still sees one ordered outcome per context.
+	for i := next; i < len(outcomes); i++ {
+		outcomes[i] = failedOutcome(scanInfo.KubeContexts[i], interruptedError{err: ctx.Err()}, 0)
+	}
+	workers.Wait()
 	return outcomes
 }
 
@@ -151,7 +178,8 @@ func runFleetChild(ctx context.Context, kubeContext string, scanInfo *cautils.Sc
 		return failedOutcome(kubeContext, interruptedError{err: err}, time.Since(started))
 	}
 	resultPath, logPath := base+".json", base+".log"
-	command, err := fleetChildCommand(ctx, fleetChildArgs(baseArgs, fleetInvocation.args, kubeContext, scanInfo.Output, resultPath, scanInfo.KubeContextRetries))
+	statusOnly := !fleetReportRequested(scanInfo.FleetReport) && scanInfo.FleetChildResult == ""
+	command, err := fleetChildCommand(ctx, fleetChildArgs(baseArgs, fleetInvocation.args, kubeContext, scanInfo.Output, resultPath, scanInfo.KubeContextRetries, statusOnly))
 	if err != nil {
 		return failedOutcome(kubeContext, fmt.Errorf("start the scan: %w", err), time.Since(started))
 	}
@@ -166,14 +194,19 @@ func runFleetChild(ctx context.Context, kubeContext string, scanInfo *cautils.Sc
 	if ctx.Err() != nil {
 		return failedOutcome(kubeContext, interruptedError{err: ctx.Err()}, time.Since(started))
 	}
-	cluster, readErr := readChildCluster(resultPath, kubeContext)
-	if readErr != nil {
-		return failedOutcome(kubeContext, fmt.Errorf("the scan wrote no result (%v): %s", runErr, lastLines(logPath, 3)), time.Since(started))
+	outcome, readErr := readFleetChildOutcome(resultPath, kubeContext, statusOnly)
+	if statusOnly && readErr == nil && runErr == nil && !outcome.scanned {
+		readErr = errors.New("child exited successfully without completing the scan")
 	}
-	outcome := fleetOutcome{cluster: cluster, scanned: cluster.Scanned(), attempts: cluster.Attempts}
-	// Only a fleet report or a child result reads the cluster's report, so without one it is not kept until every child is done.
-	if !fleetReportRequested(scanInfo.FleetReport) && scanInfo.FleetChildResult == "" {
-		outcome.cluster.Report = nil
+	if readErr != nil {
+		err := fmt.Errorf("the scan wrote no result: %w", readErr)
+		if runErr != nil {
+			err = fmt.Errorf("%w (child process: %v)", err, runErr)
+		}
+		if tail := lastLines(logPath, 3); tail != "" {
+			err = fmt.Errorf("%w: %s", err, tail)
+		}
+		return failedOutcome(kubeContext, err, time.Since(started))
 	}
 	if runErr == nil {
 		return outcome
@@ -196,22 +229,7 @@ func failedOutcome(kubeContext string, err error, elapsed time.Duration) fleetOu
 var (
 	// ErrFleetFileNotRegular is returned when a fleet child file is not a regular file.
 	ErrFleetFileNotRegular = errors.New("fleet child file is not a regular file")
-	// ErrFleetFileTooLarge is returned when a fleet child file exceeds the maximum allowed size.
-	ErrFleetFileTooLarge = errors.New("fleet child file exceeds maximum size limit")
 )
-
-func getMaxFleetChildFileSize() int64 {
-	if v, ok := os.LookupEnv(cautils.MaxFileSizeEnvVar); ok {
-		trimmed := strings.TrimSpace(v)
-		if trimmed != "" {
-			if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil && parsed > 0 && parsed != math.MaxInt64 {
-				return parsed
-			}
-			logger.L().Warning("invalid KUBESCAPE_MAX_FILE_SIZE, using default", helpers.String("value", v), helpers.Int("default", int(cautils.DefaultMaxFileSize)))
-		}
-	}
-	return cautils.DefaultMaxFileSize
-}
 
 func openFleetChildFile(path string) (*os.File, error) {
 	if strings.TrimSpace(path) == "" {
@@ -249,38 +267,54 @@ func openFleetChildFile(path string) (*os.File, error) {
 	return file, nil
 }
 
-func readFleetChildFile(path string) ([]byte, error) {
+// fleetChildStatus is the private wire format when the parent needs no posture report.
+type fleetChildStatus struct {
+	Context  string                  `json:"context"`
+	Status   fleet.ClusterScanStatus `json:"status"`
+	Attempts int                     `json:"attempts"`
+}
+
+func readFleetChildOutcome(path, kubeContext string, statusOnly bool) (fleetOutcome, error) {
+	if !statusOnly {
+		cluster, err := readChildCluster(path, kubeContext)
+		return fleetOutcome{cluster: cluster, scanned: cluster.Scanned(), attempts: cluster.Attempts}, err
+	}
 	file, err := openFleetChildFile(path)
 	if err != nil {
-		return nil, err
+		return fleetOutcome{}, err
 	}
 	defer func() { _ = file.Close() }()
-
-	limit := getMaxFleetChildFileSize()
-
-	info, err := file.Stat()
-	if err == nil && info.Size() > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrFleetFileTooLarge, path, limit)
+	status := fleetChildStatus{Attempts: -1}
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&status); err != nil {
+		return fleetOutcome{}, err
 	}
-
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		return nil, err
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		return fleetOutcome{}, errors.New("unexpected data after the child status")
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrFleetFileTooLarge, path, limit)
+	switch status.Status {
+	case fleet.ClusterScanned, fleet.ClusterCancelled, fleet.ClusterUnreachable, fleet.ClusterError:
+	default:
+		return fleetOutcome{}, fmt.Errorf("invalid child status %q", status.Status)
 	}
-	return data, nil
+	if status.Context != kubeContext || status.Attempts < 0 || (status.Attempts == 0 && status.Status != fleet.ClusterCancelled) {
+		return fleetOutcome{}, fmt.Errorf("inconsistent child status for %q", kubeContext)
+	}
+	cluster := fleet.ClusterResult{ClusterID: kubeContext, Context: kubeContext, Status: status.Status, Attempts: status.Attempts}
+	return fleetOutcome{cluster: cluster, scanned: status.Status == fleet.ClusterScanned, attempts: status.Attempts}, nil
 }
 
 // readChildCluster reads the one cluster a child's result holds.
+// It has no size cap: our own child wrote it to our private temp dir, and it grows with the cluster like an in-process report.
 func readChildCluster(path, kubeContext string) (fleet.ClusterResult, error) {
-	contents, err := readFleetChildFile(path)
+	file, err := openFleetChildFile(path)
 	if err != nil {
 		return fleet.ClusterResult{}, err
 	}
+	defer func() { _ = file.Close() }()
 	var report fleet.FleetReport
-	if err := json.Unmarshal(contents, &report); err != nil {
+	if err := json.NewDecoder(file).Decode(&report); err != nil {
 		return fleet.ClusterResult{}, err
 	}
 	for _, cluster := range report.Clusters {
@@ -293,15 +327,17 @@ func readChildCluster(path, kubeContext string) (fleet.ClusterResult, error) {
 
 // childFailure finds the child's own "<context>: <error>" line, which its fleet summary prints on failure.
 func childFailure(logPath, kubeContext string) string {
-	file, err := openFleetChildFile(logPath)
+	tail, startsMidLine, err := readFleetChildLogTail(logPath)
 	if err != nil {
 		return "the scan failed"
 	}
-	defer file.Close()
-	scanner := bufio.NewScanner(io.LimitReader(file, getMaxFleetChildFileSize()))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		if message, ok := strings.CutPrefix(scanner.Text(), kubeContext+": "); ok {
+	summaryLines := tail
+	if startsMidLine {
+		_, summaryLines, _ = strings.Cut(tail, "\n")
+	}
+	for line := range strings.Lines(summaryLines) {
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if message, ok := strings.CutPrefix(line, kubeContext+": "); ok {
 			// The parent adds the attempt count itself, so the child's copy is dropped.
 			if i := strings.LastIndex(message, " (after "); i >= 0 && strings.HasSuffix(message, " attempts)") {
 				message = message[:i]
@@ -309,7 +345,7 @@ func childFailure(logPath, kubeContext string) string {
 			return message
 		}
 	}
-	return "the scan failed: " + lastLines(logPath, 3)
+	return "the scan failed: " + formatLastLines(tail, 3)
 }
 
 // csvField quotes a value so that pflag, which reads comma-separated flags as CSV, gets it back whole.
@@ -324,14 +360,55 @@ func csvField(value string) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
+// readFleetChildLogTail reads a bounded window ending at the log's recorded size.
+func readFleetChildLogTail(path string) (tail string, startsMidLine bool, err error) {
+	file, err := openFleetChildFile(path)
+	if err != nil {
+		return "", false, err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return "", false, err
+	}
+	limit := filesizelimit.GetMaxFileSize()
+	length := min(info.Size(), limit)
+	start := info.Size() - length
+	if start > 0 {
+		// A clipped line is useful in the log excerpt but cannot be a child summary.
+		var previous [1]byte
+		if _, err := file.ReadAt(previous[:], start-1); err != nil {
+			return "", false, err
+		}
+		startsMidLine = previous[0] != '\n'
+	}
+	data, err := io.ReadAll(io.NewSectionReader(file, start, length))
+	return string(data), startsMidLine, err
+}
+
 // lastLines returns the end of a child's log, for errors that left no report behind.
 func lastLines(path string, n int) string {
-	contents, err := readFleetChildFile(path)
+	tail, _, err := readFleetChildLogTail(path)
 	if err != nil {
 		return ""
 	}
-	lines := strings.Split(strings.TrimSpace(string(contents)), "\n")
-	return strings.Join(lines[max(0, len(lines)-n):], " | ")
+	return formatLastLines(tail, n)
+}
+
+func formatLastLines(tail string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	tail = strings.TrimSpace(tail)
+	start := len(tail)
+	for range n {
+		start = strings.LastIndexByte(tail[:start], '\n')
+		if start < 0 {
+			break
+		}
+	}
+	return strings.ReplaceAll(tail[max(0, start+1):], "\n", " | ")
 }
 
 // writeFleetChildResult saves a child's result for the parent; under --hide or --encrypt the scan already protected it.

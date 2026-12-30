@@ -10,6 +10,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/kubescape/kubescape/v4/core/meta"
@@ -88,6 +89,18 @@ func getOperatorRemediateCmd(ks meta.IKubescape, operatorInfo cautils.OperatorIn
 		Short:   "Act on scan findings via the Kubescape Operator (annotate, patch, quarantine, revert — dry-run by default)",
 		Long:    ``,
 		Example: operatorRemediateExamples,
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			if len(args) > 0 {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			var matches []string
+			for _, action := range remediateActions {
+				if strings.HasPrefix(action, toComplete) {
+					matches = append(matches, action)
+				}
+			}
+			return matches, cobra.ShellCompDirectiveNoFileComp
+		},
 		Args: func(cmd *cobra.Command, args []string) error {
 			operatorInfo.Subcommands = append(operatorInfo.Subcommands, cautils.RemediateCommand)
 			if len(args) != 1 {
@@ -190,7 +203,23 @@ func getOperatorRemediateCmd(ks meta.IKubescape, operatorInfo cautils.OperatorIn
 	remediateCmd.PersistentFlags().StringVar(&remediationInfo.PatchType, "patch-type", "", "patch type for the patch action: strategic (default) or merge (requires Kubescape Operator >= v0.2.240)")
 	remediateCmd.PersistentFlags().BoolVar(&remediationInfo.Confirm, "confirm", false, "perform the real cluster write; without it the action is a dry-run preview")
 
+	registerOperatorRemediateFlagCompletions(remediateCmd)
+
 	return remediateCmd
+}
+
+func registerOperatorRemediateFlagCompletions(cmd *cobra.Command) {
+	completions := map[string][]string{
+		"kind":         {"Deployment", "StatefulSet", "DaemonSet", "Pod"},
+		"min-severity": {"Critical", "High", "Medium", "Low", "Unknown"},
+		"patch-type":   {"strategic", "merge"},
+	}
+
+	for flagName, values := range completions {
+		if err := cmd.RegisterFlagCompletionFunc(flagName, shared.CompleteValues(values)); err != nil {
+			panic(err)
+		}
+	}
 }
 
 func displayPatchPlan(info *cautils.RemediationInfo, resultPayload string) {

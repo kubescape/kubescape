@@ -89,6 +89,16 @@ func (ks *Kubescape) Download(downloadInfo *metav1.DownloadInfo) (*metav1.Downlo
 	if err := os.MkdirAll(downloadInfo.Path, downloadDirPerm); err != nil {
 		return nil, fmt.Errorf("failed to create download directory %q: %w", downloadInfo.Path, err)
 	}
+	// setPathAndFilename also keeps names such as frameworks.json.bak as a
+	// file name, and a bulk download ignores any of them, so warn whenever one
+	// is set.
+	if downloadInfo.Target == TargetFramework && downloadInfo.Identifier == "" &&
+		downloadInfo.FileName != "" {
+		logger.L().Ctx(ks.Context()).Warning(
+			"Ignoring output filename because bulk framework downloads write individual JSON files. Specify a framework name to write a single JSON file",
+			helpers.String("filename", downloadInfo.FileName),
+			helpers.String("directory", downloadInfo.Path))
+	}
 	files, err := downloadArtifact(ks.Context(), downloadInfo, downloadFunc)
 	if err != nil {
 		return nil, err
@@ -128,6 +138,14 @@ func setPathAndFilename(downloadInfo *metav1.DownloadInfo) {
 	}
 
 	dir, file := filepath.Split(downloadInfo.Path)
+	// Only an existing .json directory overrides the legacy filename
+	// interpretation for artifact bundles.
+	if downloadInfo.Target == TargetArtifacts && strings.EqualFold(filepath.Ext(file), ".json") {
+		if info, err := os.Stat(downloadInfo.Path); err == nil && info.IsDir() {
+			downloadInfo.Path = filepath.Clean(downloadInfo.Path)
+			return
+		}
+	}
 	if dir == "" && file != "." && file != ".." && strings.EqualFold(filepath.Ext(file), ".json") {
 		// Bare .json file name (e.g. "nsa.json" passed straight to the API):
 		// save it to the current directory instead of misreading it as a
@@ -276,7 +294,7 @@ func downloadFramework(ctx context.Context, downloadInfo *metav1.DownloadInfo) (
 
 	tenant := tenantConfigFunc(ctx, downloadInfo.AccountID, downloadInfo.AccessKey, "", "", kubernetesAPIFunc())
 
-	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), true, nil, false)
+	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), true, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -378,7 +396,7 @@ func downloadControl(ctx context.Context, downloadInfo *metav1.DownloadInfo) ([]
 
 	tenant := tenantConfigFunc(ctx, downloadInfo.AccountID, downloadInfo.AccessKey, "", "", kubernetesAPIFunc())
 
-	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), false, nil, false)
+	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), false, nil, false, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"time"
@@ -56,6 +57,21 @@ func NewReportEventReceiver(tenantConfig cautils.ITenantConfig, reportID string,
 }
 
 func (report *ReportEventReceiver) Submit(ctx context.Context, opaSessionObj *cautils.OPASessionObj) error {
+	if report == nil {
+		return fmt.Errorf("failed to submit scan results: reporter is nil")
+	}
+	if opaSessionObj == nil {
+		return fmt.Errorf("failed to submit scan results: no data provided")
+	}
+	if report.tenantConfig == nil {
+		return fmt.Errorf("failed to submit scan results: tenant config is nil")
+	}
+	if report.client == nil {
+		return fmt.Errorf("failed to submit scan results: client is nil")
+	}
+	if opaSessionObj.Report == nil {
+		return fmt.Errorf("failed to submit scan results: report is nil")
+	}
 	ctx, span := otel.Tracer("").Start(ctx, "reportEventReceiver.Submit")
 	defer span.End()
 	report.reportTime = time.Now().UTC()
@@ -82,7 +98,7 @@ func (report *ReportEventReceiver) Submit(ctx context.Context, opaSessionObj *ca
 		}
 	}()
 
-	if opaSessionObj.Metadata.ScanMetadata.ScanningTarget == reporthandlingv2.Cluster && report.GetClusterName() == "" {
+	if opaSessionObj.Metadata != nil && opaSessionObj.Metadata.ScanMetadata.ScanningTarget == reporthandlingv2.Cluster && report.GetClusterName() == "" {
 		logger.L().Ctx(ctx).Error("failed to publish results because the cluster name is Unknown. If you are scanning YAML files the results are not submitted to the Kubescape SaaS")
 		return nil
 	}
@@ -97,14 +113,23 @@ func (report *ReportEventReceiver) Submit(ctx context.Context, opaSessionObj *ca
 }
 
 func (report *ReportEventReceiver) SetTenantConfig(tenantConfig cautils.ITenantConfig) {
+	if report == nil {
+		return
+	}
 	report.tenantConfig = tenantConfig
 }
 
 func (report *ReportEventReceiver) GetAccountID() string {
+	if report == nil || report.tenantConfig == nil {
+		return ""
+	}
 	return report.tenantConfig.GetAccountID()
 }
 
 func (report *ReportEventReceiver) GetClusterName() string {
+	if report == nil || report.tenantConfig == nil {
+		return ""
+	}
 	return cautils.AdoptClusterName(report.tenantConfig.GetContextName()) // clean cluster name
 }
 
@@ -114,13 +139,15 @@ func (report *ReportEventReceiver) prepareReport(ctx context.Context, opaSession
 	// etc). So, to submit a compatible report to the backend, we have to
 	// override the scanning target, submit the report and then restore the
 	// original value.
-	originalScanningTarget := opaSessionObj.Metadata.ScanMetadata.ScanningTarget
+	if opaSessionObj != nil && opaSessionObj.Metadata != nil {
+		originalScanningTarget := opaSessionObj.Metadata.ScanMetadata.ScanningTarget
 
-	if opaSessionObj.Metadata.ScanMetadata.ScanningTarget != reporthandlingv2.Cluster {
-		opaSessionObj.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.File
-		defer func() {
-			opaSessionObj.Metadata.ScanMetadata.ScanningTarget = originalScanningTarget
-		}()
+		if opaSessionObj.Metadata.ScanMetadata.ScanningTarget != reporthandlingv2.Cluster {
+			opaSessionObj.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.File
+			defer func() {
+				opaSessionObj.Metadata.ScanMetadata.ScanningTarget = originalScanningTarget
+			}()
+		}
 	}
 
 	cautils.StartSpinner()
@@ -130,6 +157,9 @@ func (report *ReportEventReceiver) prepareReport(ctx context.Context, opaSession
 }
 
 func (report *ReportEventReceiver) getReportUrl() string {
+	if report == nil || report.client == nil {
+		return ""
+	}
 	url, err := client.GetPostureReportUrl(report.client.GetCloudReportURL(), report.GetAccountID(), report.GetClusterName(), report.reportID)
 	if err != nil {
 		return ""
@@ -161,6 +191,11 @@ func (report *ReportEventReceiver) setResults(ctx context.Context, reportObj *re
 }
 
 func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, reportObj *reporthandlingv2.PostureReport, results map[string]resourcesresults.Result, catalog cautils.ResourceCatalog, resourcesSource map[string]reporthandling.Source, prioritizedResources map[string]prioritization.PrioritizedResource, counter, reportCounter *int) error {
+	itemLimit, err := reportItemLimit(reportObj)
+	if err != nil {
+		return fmt.Errorf("size posture report envelope: %w", err)
+	}
+
 	// Chunk boundaries depend on iteration order, so keep the input order stable.
 	resourceIDs := make([]string, 0, len(results))
 	for resourceID := range results {
@@ -180,7 +215,7 @@ func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, re
 			continue
 		}
 		resource := reporthandling.NewResourceIMetadata(resMeta)
-		if r, ok := resourcesSource[resourceID]; ok {
+		if r, ok := cautils.ResolveResourceSource(resMeta, resourceID, resourcesSource); ok {
 			resource.SetSource(&r)
 		}
 		v.RawResource = resource
@@ -194,7 +229,7 @@ func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, re
 			sourcePath = source.RelativePath
 		}
 
-		r, err := json.Marshal(v)
+		encodedSize, err := encodedJSONSize(v)
 		if err != nil {
 			logger.L().Error("failed to marshal resource to JSON - skipping",
 				helpers.Error(err),
@@ -203,7 +238,7 @@ func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, re
 			continue
 		}
 
-		if *counter+len(r) >= MAX_REPORT_SIZE && (len(reportObj.Results) > 0 || len(reportObj.Resources) > 0) {
+		if *counter+encodedSize+1 >= itemLimit && (len(reportObj.Results) > 0 || len(reportObj.Resources) > 0) {
 
 			// send report
 			if err := report.sendReport(ctx, reportObj, *reportCounter, false); err != nil {
@@ -219,7 +254,7 @@ func (report *ReportEventReceiver) setResultsFromCatalog(ctx context.Context, re
 			*counter = 0
 		}
 
-		*counter += len(r)
+		*counter += encodedSize + 1
 		reportObj.Results = append(reportObj.Results, v)
 	}
 	return nil
@@ -233,6 +268,11 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 	if catalog == nil {
 		return nil
 	}
+	itemLimit, err := reportItemLimit(reportObj)
+	if err != nil {
+		return fmt.Errorf("size posture report envelope: %w", err)
+	}
+
 	// Chunk boundaries depend on iteration order, so keep the input order stable.
 	resourceIDs := catalog.ListIDs()
 	sort.Strings(resourceIDs)
@@ -252,14 +292,14 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 		*/
 
 		resource := reporthandling.NewResourceIMetadata(v)
-		if r, ok := resourcesSource[resourceID]; ok {
+		if r, ok := cautils.ResolveResourceSource(v, resourceID, resourcesSource); ok {
 			resource.SetSource(&r)
 		}
 		sourcePath := ""
 		if source := resource.GetSource(); source != nil {
 			sourcePath = source.RelativePath
 		}
-		r, err := json.Marshal(resource)
+		encodedSize, err := encodedJSONSize(resource)
 		if err != nil {
 			logger.L().Error("failed to marshal resource to JSON - skipping",
 				helpers.Error(err),
@@ -268,7 +308,7 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 			continue
 		}
 
-		if *counter+len(r) >= MAX_REPORT_SIZE && len(reportObj.Resources) > 0 {
+		if *counter+encodedSize+1 >= itemLimit && len(reportObj.Resources) > 0 {
 
 			// send report
 			if err := report.sendReport(ctx, reportObj, *reportCounter, false); err != nil {
@@ -284,13 +324,49 @@ func (report *ReportEventReceiver) setResourcesFromCatalog(ctx context.Context, 
 			*counter = 0
 		}
 
-		*counter += len(r)
+		*counter += encodedSize + 1
 		reportObj.Resources = append(reportObj.Resources, *resource)
 	}
 	return nil
 }
 
+// reportItemLimit reserves the report envelope once per collection. The
+// largest page number and false final flag cover every page. Empty arrays
+// are omitted by PostureReport, so reserve both field wrappers separately.
+func reportItemLimit(report *reporthandlingv2.PostureReport) (int, error) {
+	envelope := *report
+	envelope.Resources = nil
+	envelope.Results = nil
+	envelope.PaginationInfo = apis.PaginationMarks{ReportNumber: math.MaxInt}
+	size, err := encodedJSONSize(&envelope)
+	if err != nil {
+		return 0, err
+	}
+	return MAX_REPORT_SIZE - size - len(`,"resources":[],"results":[]`), nil
+}
+
+// countingWriter counts bytes written without retaining or allocating an output buffer.
+type countingWriter int
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	*c += countingWriter(len(p))
+	return len(p), nil
+}
+
+// encodedJSONSize returns the exact byte length json.Marshal(v) would produce
+// without allocating and discarding a serialized []byte slice per item.
+func encodedJSONSize(v any) (int, error) {
+	var cw countingWriter
+	if err := json.NewEncoder(&cw).Encode(v); err != nil {
+		return 0, err
+	}
+	return int(cw) - 1, nil
+}
+
 func (report *ReportEventReceiver) sendReport(ctx context.Context, postureReport *reporthandlingv2.PostureReport, counter int, isLastReport bool) error {
+	if postureReport == nil {
+		return fmt.Errorf("failed to send report: report is nil")
+	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("scan canceled: %w", err)
 	}
@@ -306,7 +382,7 @@ func (report *ReportEventReceiver) sendReport(ctx context.Context, postureReport
 		helpers.Int("reportNumber", counter),
 	)
 
-	strResponse, err := report.client.SubmitReport(postureReport)
+	strResponse, err := report.client.SubmitReportWithContext(ctx, postureReport)
 	if err != nil {
 		return fmt.Errorf("%w:%s", err, strResponse)
 	}
@@ -326,10 +402,16 @@ func (report *ReportEventReceiver) sendReport(ctx context.Context, postureReport
 }
 
 func (report *ReportEventReceiver) setMessage(message string) {
+	if report == nil {
+		return
+	}
 	report.message = message
 }
 
 func (report *ReportEventReceiver) DisplayMessage() {
+	if report == nil {
+		return
+	}
 
 	// print if logger level is lower than warning (debug/info)
 	if report.message != "" && helpers.ToLevel(logger.L().GetLevel()) < helpers.WarningLevel {

@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -43,8 +42,21 @@ import (
 )
 
 const (
-	copaProduct = "copa"
+	copaProduct           = "copa"
+	copaPatchTimeoutGrace = 1 * time.Second
 )
+
+// onBeforePatchScanInit is an internal test hook invoked right before patch
+// vulnerability DB initialization and scanning begin.
+var onBeforePatchScanInit func()
+
+// patchRendersVulnerabilityReport reports whether Patch re-scans the patched
+// image and renders vulnerability report printers for patchInfo.OutputMode.
+// Both upfront printer validation and the post-patch early return use this
+// helper so OCI/local export modes stay exempt from unused printer checks.
+func patchRendersVulnerabilityReport(patchInfo *ksmetav1.PatchInfo) bool {
+	return patchInfo != nil && patchInfo.OutputMode != "oci" && patchInfo.OutputMode != "local"
+}
 
 func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.ScanInfo) (bool, error) {
 	if patchInfo == nil {
@@ -52,6 +64,19 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 	}
 	if scanInfo == nil {
 		return false, errors.New("uninitialized scan parameters")
+	}
+
+	if patchRendersVulnerabilityReport(patchInfo) {
+		// Validate output printer compatibility, multi-format path collisions, and
+		// destination safety upfront before Grype DB updates, scanning, BuildKit
+		// patching/pushing, or re-scanning.
+		scanInfo.SetScanType(cautils.ScanTypeImage)
+		if err := ValidateOutputPrinters(scanInfo); err != nil {
+			return false, err
+		}
+	}
+	if onBeforePatchScanInit != nil {
+		onBeforePatchScanInit()
 	}
 
 	// ===================== Scan the image =====================
@@ -67,7 +92,7 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 	_, maxDBAge := imagescan.ResolveDBAgeGate(false, true, scanInfo.MaxDBAge, scanInfo.MaxDBAgeSet)
 	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, false, false)
 	if err != nil {
-		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", scanInfo.ListingURL, err))
+		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", imagescan.RedactDBURLCredentials(scanInfo.ListingURL), err))
 		return false, err
 	}
 	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
@@ -142,7 +167,7 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 	}
 
 	err = runWithCopaLoggerMuted(logger.L().GetLevel() == "debug", func() error {
-		return copaPatch(ks.Context(), patchInfo.Timeout, patchInfo.BuildkitAddress, patchInfo.Image, fileName, patchedImageName, "", patchInfo.IgnoreError, patchInfo.OutputMode, patchInfo.OutputPath, patchInfo.BuildKitOpts)
+		return copaPatch(ks.Context(), patchInfo.Timeout, patchInfo.BuildkitAddress, patchInfo.Image, fileName, patchedImageName, "", patchInfo.OutputMode, patchInfo.OutputPath, patchInfo.BuildKitOpts)
 	})
 	if err != nil {
 		return false, err
@@ -161,7 +186,7 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 	// Re-scan and vulnerability report are not applicable for these output modes.
 	// Skipping them avoids a nil-pointer panic in JSON/SARIF printers and prevents
 	// a misleading empty vulnerability report with default formatting.
-	if patchInfo.OutputMode == "oci" || patchInfo.OutputMode == "local" {
+	if !patchRendersVulnerabilityReport(patchInfo) {
 		logger.L().Warning("Re-scan not applicable for OCI/Local exports; skipping vulnerability report")
 		return false, nil
 	}
@@ -177,7 +202,6 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 
 	// ===================== Results Handling =====================
 
-	scanInfo.SetScanType(cautils.ScanTypeImage)
 	outputPrinters, err := GetOutputPrinters(scanInfo, ks.Context(), "")
 	if err != nil {
 		return false, err
@@ -195,6 +219,9 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 // the prefix docker's resolver and grype's docker-provider expect; without it,
 // the patched image is unresolvable locally — see kubescape/kubescape#2189.
 func buildPatchedImageName(image, patchedTag string) (string, error) {
+	if patchedTag == "" {
+		return "", errors.New("patched image tag cannot be empty")
+	}
 	ref, err := reference.ParseNormalizedNamed(image)
 	if err != nil {
 		return "", fmt.Errorf("failed to parse image reference %q: %w", image, err)
@@ -271,26 +298,62 @@ func runWithCopaLoggerMuted(debug bool, fn func() error) error {
 
 // copaPatch is a slightly modified copy of the Patch function from the original "project-copacetic/copacetic" repo
 // https://github.com/project-copacetic/copacetic/blob/main/pkg/patch/patch.go
-func copaPatch(ctx context.Context, timeout time.Duration, buildkitAddr, image, reportFile, patchedImageName, workingFolder string, ignoreError bool, outputMode, outputPath string, bkOpts buildkit.Opts) error {
+func copaPatch(ctx context.Context, timeout time.Duration, buildkitAddr, image, reportFile, patchedImageName, workingFolder string, outputMode, outputPath string, bkOpts buildkit.Opts) error {
+	return runWithTimeoutGrace(ctx, timeout, copaPatchTimeoutGrace, func(timeoutCtx context.Context) error {
+		return patchWithContext(timeoutCtx, buildkitAddr, image, reportFile, patchedImageName, workingFolder, outputMode, outputPath, bkOpts)
+	})
+}
+
+// runWithTimeoutGraceWorkerDone is an internal test seam called by the wrapper goroutine after its send on ch.
+var runWithTimeoutGraceWorkerDone = func() {}
+
+func runWithTimeoutGrace(ctx context.Context, timeout, gracePeriod time.Duration, fn func(context.Context) error) error {
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	ch := make(chan error, 1)
+	workerDone := runWithTimeoutGraceWorkerDone // read before go so a late goroutine never reads the global
 	go func() {
-		ch <- patchWithContext(timeoutCtx, buildkitAddr, image, reportFile, patchedImageName, workingFolder, ignoreError, outputMode, outputPath, bkOpts)
+		defer workerDone() // runs after the send below completes
+		ch <- fn(timeoutCtx)
 	}()
 
 	select {
 	case err := <-ch:
+		// If the worker completed successfully, return nil even if the context
+		// reached its deadline/cancellation concurrently. If it failed after
+		// timeout/cancellation, return the wrapped context cause so callers can
+		// reliably inspect context.DeadlineExceeded / context.Canceled.
+		if err != nil && timeoutCtx.Err() != nil {
+			return formatTimeoutOrCancelError(timeout, timeoutCtx.Err())
+		}
 		return err
 	case <-timeoutCtx.Done():
-		// add a grace period for long running deferred cleanup functions to complete
-		<-time.After(1 * time.Second)
+		// Give deferred cleanup up to gracePeriod to finish, but return immediately if it completes earlier.
+		graceTimer := time.NewTimer(gracePeriod)
+		defer graceTimer.Stop()
 
-		err := fmt.Errorf("patch exceeded timeout %v", timeout)
-		log.Error(err)
-		return err
+		select {
+		case err := <-ch:
+			if err == nil {
+				return nil
+			}
+		case <-graceTimer.C:
+		}
+
+		return formatTimeoutOrCancelError(timeout, timeoutCtx.Err())
 	}
+}
+
+func formatTimeoutOrCancelError(timeout time.Duration, ctxErr error) error {
+	var err error
+	if errors.Is(ctxErr, context.Canceled) {
+		err = fmt.Errorf("patch canceled: %w", ctxErr)
+	} else {
+		err = fmt.Errorf("patch exceeded timeout %v: %w", timeout, ctxErr)
+	}
+	log.Error(err)
+	return err
 }
 
 // resolveBuildkitOpts fills Addr from the --address flag unless a caller
@@ -302,7 +365,7 @@ func resolveBuildkitOpts(buildkitAddr string, bkOpts buildkit.Opts) buildkit.Opt
 	return bkOpts
 }
 
-func patchWithContext(ctx context.Context, buildkitAddr, image, reportFile, patchedImageName, workingFolder string, ignoreError bool, outputMode, outputPath string, bkOpts buildkit.Opts) error {
+func patchWithContext(ctx context.Context, buildkitAddr, image, reportFile, patchedImageName, workingFolder string, outputMode, outputPath string, bkOpts buildkit.Opts) error {
 	// Ensure working folder exists for call to InstallUpdates
 	if workingFolder == "" {
 		var err error
@@ -404,7 +467,7 @@ func patchWithContext(ctx context.Context, buildkitAddr, image, reportFile, patc
 		}
 
 		log.Infof("Patching %d vulnerabilities", updatesCount(updates))
-		patchedImageState, errPkgs, err := manager.InstallUpdates(ctx, updates, ignoreError)
+		patchedImageState, _, err := manager.InstallUpdates(ctx, updates, false)
 		if err != nil {
 			return nil, fmt.Errorf("copa: error installing updates :: %w", err)
 		}
@@ -424,34 +487,9 @@ func patchWithContext(ctx context.Context, buildkitAddr, image, reportFile, patc
 
 		res.AddMeta(exptypes.ExporterImageConfigKey, config.ConfigData)
 
-		// Currently can only validate updates if updating via scanner
-		if reportFile != "" {
-			// create a new manifest with the successfully patched packages
-			validatedManifest := &unversioned.UpdateManifest{
-				Metadata: unversioned.Metadata{
-					OS: unversioned.OS{
-						Type:    updates.Metadata.OS.Type,
-						Version: updates.Metadata.OS.Version,
-					},
-					Config: unversioned.Config{
-						Arch: updates.Metadata.Config.Arch,
-					},
-				},
-				OSUpdates:   []unversioned.UpdatePackage{},
-				LangUpdates: []unversioned.UpdatePackage{},
-			}
-			for _, update := range updates.OSUpdates {
-				if !slices.Contains(errPkgs, update.Name) {
-					validatedManifest.OSUpdates = append(validatedManifest.OSUpdates, update)
-				}
-			}
-			for _, update := range updates.LangUpdates {
-				if !slices.Contains(errPkgs, update.Name) {
-					validatedManifest.LangUpdates = append(validatedManifest.LangUpdates, update)
-				}
-			}
-			_ = validatedManifest
-		}
+		// Currently can only validate updates if updating via scanner.
+		// (The previous validatedManifest reconstruction was never consumed;
+		// keeping it would only mask partial-patch failures.)
 		return res, nil
 	}
 
@@ -512,12 +550,7 @@ func buildPatchExport(outputMode, outputPath, patchedImageName string) (client.E
 				"name": patchedImageName,
 			},
 			Output: func(_ map[string]string) (io.WriteCloser, error) {
-				if dir := filepath.Dir(outputPath); dir != "." {
-					if err := os.MkdirAll(dir, 0o750); err != nil {
-						return nil, fmt.Errorf("failed to create parent directory for output-path %q: %w", outputPath, err)
-					}
-				}
-				return os.Create(filepath.Clean(outputPath))
+				return openOCIExportFile(outputPath)
 			},
 		}, nil, nil
 	case "local":
@@ -545,6 +578,67 @@ func buildPatchExport(outputMode, outputPath, patchedImageName string) (client.E
 			},
 		}, pipeR, nil
 	}
+}
+
+const ociExportFilePerm = os.FileMode(0o600)
+
+// beforeExistingOCIExportOpen is an internal test seam invoked between pre-open
+// Lstat validation and openExistingOCIExportNoFollow so tests can reproduce a
+// concurrent symlink swap on the final path component.
+var beforeExistingOCIExportOpen = func(string) {}
+
+// openOCIExportFile opens clean(outputPath) for writing an OCI tarball with
+// owner-only permissions (0600 on Unix / protected owner-only DACL on Windows),
+// refusing symbolic links and non-regular files.
+func openOCIExportFile(outputPath string) (*os.File, error) {
+	cleanPath := filepath.Clean(outputPath)
+	if dir := filepath.Dir(cleanPath); dir != "." {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, fmt.Errorf("failed to create parent directory for output-path %q: %w", outputPath, err)
+		}
+	}
+
+	target, exists, err := captureOCIExportTarget(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if !exists {
+		f, openErr := openNewOCIExportFile(cleanPath)
+		if openErr == nil {
+			return f, nil
+		}
+		if !errors.Is(openErr, os.ErrExist) {
+			return nil, openErr
+		}
+		target, exists, err = captureOCIExportTarget(cleanPath)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, fmt.Errorf("inspect existing OCI export path %q: %w", cleanPath, os.ErrNotExist)
+		}
+	}
+
+	beforeExistingOCIExportOpen(cleanPath)
+
+	f, err := openExistingOCIExportNoFollow(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyOpenedOCIExportTarget(f, cleanPath, target); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if chmodErr := restrictOCIExportFile(f); chmodErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("restrict OCI export file permissions: %w", chmodErr)
+	}
+	if truncErr := f.Truncate(0); truncErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("truncate OCI export file %q: %w", cleanPath, truncErr)
+	}
+	return f, nil
 }
 
 // dockerLoad streams an OCI tarball from r into `docker load`. Used for the

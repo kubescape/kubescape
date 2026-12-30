@@ -1,8 +1,13 @@
 package scan
 
 import (
+	"context"
+	"os"
+	"strings"
 	"testing"
 
+	logger "github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/prettylogger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/mocks"
 	"github.com/spf13/cobra"
@@ -141,4 +146,34 @@ func TestGetControlCmd_NilKubescape(t *testing.T) {
 	require.NotNil(t, cmd)
 	err := cmd.RunE(cmd, []string{"C-0001"})
 	require.EqualError(t, err, "uninitialized kubescape interface")
+}
+
+func TestScanRunnersDoNotLogVerboseHint(t *testing.T) {
+	originalLogger := logger.L()
+	logger.InitLogger(prettylogger.LoggerName)
+	t.Cleanup(func() {
+		logger.InitLogger(originalLogger.LoggerName())
+		_ = logger.L().SetLevel(originalLogger.GetLevel())
+		logger.L().SetWriter(originalLogger.GetWriter())
+	})
+	require.NoError(t, logger.L().SetLevel("info"))
+
+	runners := map[string]fleetRunner{"framework": runFrameworkScan, "control": runControlScan, "workload": runWorkloadScan}
+	for name, run := range runners {
+		t.Run(name, func(t *testing.T) {
+			logFile, err := os.CreateTemp(t.TempDir(), "scan-log-*")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = logFile.Close() })
+			originalWriter := logger.L().GetWriter()
+			logger.L().SetWriter(logFile)
+			t.Cleanup(func() { logger.L().SetWriter(originalWriter) })
+
+			_, err = run(context.Background(), &cautils.ScanInfo{}, &scoredWorkloadKubescape{complianceScore: 100}, nil)
+			require.NoError(t, err)
+
+			output, err := os.ReadFile(logFile.Name())
+			require.NoError(t, err)
+			assert.False(t, strings.Contains(string(output), "--verbose"), "unexpected verbose hint in log output: %s", output)
+		})
+	}
 }

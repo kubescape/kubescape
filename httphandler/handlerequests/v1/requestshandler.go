@@ -2,6 +2,7 @@ package v1
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -216,10 +217,23 @@ func (handler *HTTPHandler) Status(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusOK)
-	if scanID == "" || !handler.state.isBusy(scanID) {
+	if scanID == "" {
 		response.Type = utilsapisv1.NotBusyScanResponseType
-		logger.L().Debug("status: not busy", helpers.String("ID", scanID))
+		logger.L().Debug("status: not busy, no scan")
 		w.Write(responseToBytes(&response))
+		return
+	}
+	if !handler.state.isBusy(scanID) {
+		// The scan finished (or never ran here): report its ID and outcome, so
+		// a caller can tell a successful scan from a failed one.
+		status := statusResponse{Outcome: scanOutcomeUnknown}
+		status.ID = scanID
+		status.Type = utilsapisv1.NotBusyScanResponseType
+		if o, ok := handler.state.outcome(scanID); ok {
+			status.Outcome, status.Error = o.outcome, o.err
+		}
+		logger.L().Debug("status: not busy", helpers.String("ID", scanID), helpers.String("outcome", status.Outcome))
+		w.Write(statusResponseToBytes(&status))
 		return
 	}
 
@@ -229,6 +243,24 @@ func (handler *HTTPHandler) Status(w http.ResponseWriter, r *http.Request) {
 
 	logger.L().Debug("status: busy", helpers.String("ID", scanID))
 	w.Write(responseToBytes(&response))
+}
+
+// statusResponse is the /v1/status response for a scan that is no longer
+// busy: the usual response, plus the scan's outcome and, for a failed or
+// cancelled scan, its redacted error message.
+type statusResponse struct {
+	utilsmetav1.Response
+	Outcome string `json:"outcome,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+func statusResponseToBytes(res *statusResponse) []byte {
+	b, err := json.Marshal(res)
+	if err != nil {
+		logger.L().Error("failed to marshal status response", helpers.Error(err))
+		return []byte(`{"response":"internal error: failed to marshal response","type":"error"}`)
+	}
+	return b
 }
 
 // ============================================== SCAN ========================================================
@@ -252,6 +284,13 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 			handler.writeErrorWithStatus(w,
 				fmt.Errorf("scan request body exceeds the %d byte limit", handler.maxRequestBodyBytes),
 				"", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if errors.Is(err, errStageExceptions) {
+			// A server-side failure, not a bad request. The detail names
+			// server paths, so it is logged rather than returned.
+			logger.L().Error("failed to stage scan exceptions", helpers.String("scanID", scanID), helpers.Error(err))
+			handler.writeErrorWithStatus(w, errStageExceptions, "", http.StatusInternalServerError)
 			return
 		}
 		handler.writeError(w, err, "")
@@ -285,7 +324,9 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 				// The worker may still be writing results after the caller leaves.
 				go func() {
 					<-scanRequestParams.resp
-					removeResultsFile(scanID)
+					_ = handler.state.clearBlockedResult(scanID, func() error {
+						return removeResultsFileFn(scanID)
+					})
 				}()
 			}
 			return
@@ -308,7 +349,9 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 		if !scanRequestParams.scanQueryParams.KeepResults {
 			// delete results after returning
 			logger.L().Debug("deleting results", helpers.String("ID", scanID))
-			removeResultsFile(scanID)
+			_ = handler.state.clearBlockedResult(scanID, func() error {
+				return removeResultsFileFn(scanID)
+			})
 		}
 	}
 
@@ -424,7 +467,11 @@ func (handler *HTTPHandler) validateScanID(w http.ResponseWriter, resultsQueryPa
 		return false, false
 	}
 
-	if handler.state.isBusy(resultsQueryParams.ScanID) { // if requested ID is still scanning
+	lookupID := resultsQueryParams.ScanID
+	if id, err := uuid.Parse(lookupID); err == nil {
+		lookupID = id.String()
+	}
+	if handler.state.isBusy(lookupID) { // if requested ID is still scanning
 		logger.L().Info("scan in process", helpers.String("ID", resultsQueryParams.ScanID))
 		w.WriteHeader(http.StatusOK)
 		response := utilsmetav1.Response{
@@ -453,6 +500,32 @@ func (handler *HTTPHandler) GetResults(w http.ResponseWriter, r *http.Request) {
 	isLatestFallback, ok := handler.validateScanID(w, resultsQueryParams)
 	if !ok {
 		return
+	}
+
+	// File lookup canonicalizes UUIDs, so use the same identity here.
+	// Read-only requests (keep=true or latest-scan fallback) stay strictly
+	// read-only and never initiate deletion; only result-removing requests
+	// (authorized for delete by resultsDeleteGuard) retry cleanup for
+	// suppressed cancelled scans without exposing the report, retiring the
+	// suppression entry once removal is confirmed.
+	if id, parseErr := uuid.Parse(resultsQueryParams.ScanID); parseErr == nil {
+		canonicalID := id.String()
+		var suppressed bool
+		if !resultsQueryParams.KeepResults && !isLatestFallback {
+			suppressed = handler.state.cleanupBlockedResult(canonicalID, func() error {
+				return removeResultsFileFn(canonicalID)
+			})
+		} else {
+			suppressed = handler.state.blocksResults(canonicalID)
+		}
+		if suppressed {
+			w.WriteHeader(http.StatusNoContent)
+			w.Write(responseToBytes(&utilsmetav1.Response{
+				ID:       resultsQueryParams.ScanID,
+				Response: "scan results not found",
+			}))
+			return
+		}
 	}
 
 	response := utilsmetav1.Response{ID: resultsQueryParams.ScanID}
@@ -503,8 +576,12 @@ func (handler *HTTPHandler) DeleteResults(w http.ResponseWriter, r *http.Request
 
 	if resultsQueryParams.AllResults {
 		logger.L().Info("deleting all results")
-		if err := handler.state.removeAllIfIdle(removeResultDirs); err != nil {
-			handler.writeError(w, err, "")
+		if err := handler.state.removeAllIfIdle(removeResultDirsFn); err != nil {
+			if errors.Is(err, errDeleteAllBusy) {
+				handler.writeError(w, err, "")
+			} else {
+				handler.writeErrorWithStatus(w, errors.New("failed to delete all results"), "", http.StatusInternalServerError)
+			}
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -522,7 +599,16 @@ func (handler *HTTPHandler) DeleteResults(w http.ResponseWriter, r *http.Request
 		handler.writeError(w, fmt.Errorf("scan ID must be provided for deletion"), resultsQueryParams.ScanID)
 		return
 	}
-	removeResultsFile(resultsQueryParams.ScanID)
+	lookupID := resultsQueryParams.ScanID
+	if id, err := uuid.Parse(lookupID); err == nil {
+		lookupID = id.String()
+	}
+	if err := handler.state.clearBlockedResult(lookupID, func() error {
+		return removeResultsFileFn(resultsQueryParams.ScanID)
+	}); err != nil {
+		handler.writeErrorWithStatus(w, errors.New("failed to delete scan results"), lookupID, http.StatusInternalServerError)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -539,6 +625,7 @@ func (handler *HTTPHandler) recover(ctx context.Context, w http.ResponseWriter, 
 	if err := recover(); err != nil {
 		handler.state.setNotBusy(scanID)
 		logger.L().Ctx(ctx).Error("recover", helpers.Error(fmt.Errorf("%v", err)))
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		response.Response = fmt.Sprintf("%v", err)
 		response.Type = utilsapisv1.ErrorScanResponseType
@@ -552,6 +639,7 @@ func (handler *HTTPHandler) writeError(w http.ResponseWriter, err error, scanID 
 
 func (handler *HTTPHandler) writeErrorWithStatus(w http.ResponseWriter, err error, scanID string, status int) {
 	response := utilsmetav1.Response{}
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	response.Response = err.Error()
 	response.Type = utilsapisv1.ErrorScanResponseType

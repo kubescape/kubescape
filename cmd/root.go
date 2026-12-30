@@ -3,11 +3,14 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/go-logger/zaplogger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/cmd/attest"
 	"github.com/kubescape/kubescape/v4/cmd/completion"
 	"github.com/kubescape/kubescape/v4/cmd/config"
 	"github.com/kubescape/kubescape/v4/cmd/decrypt"
@@ -22,10 +25,12 @@ import (
 	"github.com/kubescape/kubescape/v4/cmd/policy"
 	"github.com/kubescape/kubescape/v4/cmd/predict"
 	"github.com/kubescape/kubescape/v4/cmd/prerequisites"
+	"github.com/kubescape/kubescape/v4/cmd/prioritize"
 	"github.com/kubescape/kubescape/v4/cmd/scan"
 	"github.com/kubescape/kubescape/v4/cmd/update"
 	"github.com/kubescape/kubescape/v4/cmd/vap"
 	"github.com/kubescape/kubescape/v4/cmd/version"
+	"github.com/kubescape/kubescape/v4/cmd/webhook"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/core"
@@ -71,12 +76,30 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 			// First: a command that speaks a protocol on standard output must not
 			// have anything else written there, and the logger is made below.
+			// Registry discovery writes only image references to stdout.
+			// Scope initialization diagnostics to stderr and restore stdout on return.
+			if cmd.Name() == "image" && cmd.Parent() != nil && cmd.Parent().Name() == "scan" {
+				if listOnly, err := cmd.Flags().GetBool("list-only"); err == nil && listOnly {
+					originalStdout := os.Stdout
+					defer func() { os.Stdout = originalStdout }()
+					os.Stdout = os.Stderr
+				}
+			}
+			// list writes its result to stdout, where the structured logger writes too.
+			// The logger is chosen by the real stdout first, and then made with stderr.
+			if cmd.Name() == "list" && cmd.Parent() == cmd.Root() {
+				resolveLoggerName()
+				originalStdout := os.Stdout
+				defer func() { os.Stdout = originalStdout }()
+				os.Stdout = os.Stderr
+			}
 			lsp.ClaimStdout(cmd)
 			k8sinterface.SetClusterContextName(rootInfo.KubeContext)
 			initLogger()
 			if err := initLoggerLevel(cmd); err != nil {
 				return err
 			}
+			initCacheDir(cmd)
 			ctx := cmd.Context()
 			if ks != nil && ks.Context() != nil {
 				ctx = ks.Context()
@@ -84,7 +107,6 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 			if err := initEnvironment(ctx); err != nil {
 				return err
 			}
-			initCacheDir(cmd)
 			return nil
 		},
 	}
@@ -123,7 +145,20 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 		) ([]string, cobra.ShellCompDirective) {
 			var matches []string
 
+			loggerName := rootInfo.LoggerName
+			if cmd != nil {
+				if flag := cmd.Flag("logger-name"); flag != nil && flag.Value.String() != "" {
+					loggerName = flag.Value.String()
+				}
+			}
+			if loggerName == "" {
+				loggerName = strings.TrimSpace(os.Getenv("KS_LOGGER_NAME"))
+			}
+
 			for _, level := range helpers.SupportedLevels() {
+				if strings.EqualFold(loggerName, zaplogger.LoggerName) && strings.EqualFold(level, "success") {
+					continue
+				}
 				if strings.HasPrefix(
 					strings.ToLower(level),
 					strings.ToLower(toComplete),
@@ -146,6 +181,8 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 	// Supported commands
 	rootCmd.AddCommand(scan.GetScanCommand(ks))
 	rootCmd.AddCommand(decrypt.GetDecryptCommand())
+	rootCmd.AddCommand(attest.GetAttestCommand(ksVersion))
+	rootCmd.AddCommand(attest.GetVerifyCommand())
 	rootCmd.AddCommand(download.GetDownloadCmd(ks))
 	rootCmd.AddCommand(list.GetListCmd(ks))
 	rootCmd.AddCommand(completion.GetCompletionCmd())
@@ -160,8 +197,10 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 	rootCmd.AddCommand(operator.GetOperatorCmd(ks))
 	rootCmd.AddCommand(prerequisites.GetPreReqCmd(ks))
 	rootCmd.AddCommand(mcpserver.GetMCPServerCmd())
+	rootCmd.AddCommand(prioritize.GetPrioritizeCmd())
 	rootCmd.AddCommand(lsp.GetLSPCmd(ks))
 	rootCmd.AddCommand(predict.GetPredictCmd())
+	rootCmd.AddCommand(webhook.GetWebhookCmd())
 
 	// deprecated commands
 	rootCmd.AddCommand(&cobra.Command{

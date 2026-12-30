@@ -54,8 +54,35 @@ func (w *harborAPIWrapper) DoRequest(ctx context.Context, method, path string) (
 	return readRegistryAPIResponse(resp.Body, w.maxResponseSize)
 }
 
+// HarborAdaptorConfig configures optional behavior for HarborAdaptor.
+type HarborAdaptorConfig struct {
+	// AllowInsecureHTTPCredentials allows transmitting credentials over plain HTTP.
+	// This should only be used in local test environments.
+	AllowInsecureHTTPCredentials bool
+	// HTTPClient replaces the default Harbor API client when set.
+	HTTPClient *http.Client
+}
+
+// HarborAdaptorOption configures optional settings on HarborAdaptor.
+type HarborAdaptorOption func(*HarborAdaptorConfig)
+
+// WithHarborInsecureHTTPCredentials allows transmitting credentials over plain HTTP (e.g. for local test environments).
+func WithHarborInsecureHTTPCredentials() HarborAdaptorOption {
+	return func(c *HarborAdaptorConfig) {
+		c.AllowInsecureHTTPCredentials = true
+	}
+}
+
+// WithHarborHTTPClient sets a custom HTTP client for Harbor API interactions.
+func WithHarborHTTPClient(client *http.Client) HarborAdaptorOption {
+	return func(c *HarborAdaptorConfig) {
+		c.HTTPClient = client
+	}
+}
+
 // HarborAdaptor implements IContainerImageVulnerabilityAdaptor for Harbor Container Registry.
 type HarborAdaptor struct {
+	config HarborAdaptorConfig
 	mu     sync.RWMutex
 	client HarborAPI
 	host   string
@@ -76,8 +103,14 @@ type harborScanOverview struct {
 }
 
 // NewHarborAdaptor creates a new Harbor adaptor instance.
-func NewHarborAdaptor() *HarborAdaptor {
-	return &HarborAdaptor{}
+func NewHarborAdaptor(opts ...HarborAdaptorOption) *HarborAdaptor {
+	var cfg HarborAdaptorConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return &HarborAdaptor{config: cfg}
 }
 
 // Login authenticates with Harbor. The registry string should be the host (e.g. core.harbor.domain).
@@ -89,20 +122,23 @@ func (a *HarborAdaptor) Login(ctx context.Context, registry string, credentials 
 	a.client = nil
 	a.host = ""
 
-	cleanHost := registry
-	scheme := "https"
-	if strings.HasPrefix(cleanHost, "http://") {
-		scheme = "http"
-		cleanHost = strings.TrimPrefix(cleanHost, "http://")
-	} else {
-		cleanHost = strings.TrimPrefix(cleanHost, "https://")
+	scheme, cleanHost, err := parseRegistryHostAndScheme(registry)
+	if err != nil {
+		return err
+	}
+	if err := validateRegistryLoginSecurity(scheme, cleanHost, credentials, a.config.AllowInsecureHTTPCredentials, "WithHarborInsecureHTTPCredentials"); err != nil {
+		return err
 	}
 
 	baseURL := fmt.Sprintf("%s://%s", scheme, cleanHost)
 
+	httpClient := a.config.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 15 * time.Second}
+	}
 	wrapper := &harborAPIWrapper{
 		baseURL:         baseURL,
-		httpClient:      &http.Client{Timeout: 15 * time.Second},
+		httpClient:      httpClient,
 		maxResponseSize: maxRegistryAPIResponseBytes,
 	}
 
@@ -117,13 +153,13 @@ func (a *HarborAdaptor) Login(ctx context.Context, registry string, credentials 
 	// so this primarily validates that the Harbor endpoint is reachable and the URL is correct,
 	// rather than strictly verifying the validity of the credentials for all projects.
 	// We rely on actual vulnerability fetch calls to return 401/403 if credentials are invalid.
-	_, err := wrapper.DoRequest(ctx, http.MethodGet, "/api/v2.0/systeminfo")
+	_, err = wrapper.DoRequest(ctx, http.MethodGet, "/api/v2.0/systeminfo")
 	if err != nil {
 		return fmt.Errorf("failed to connect to harbor at %s: %w", baseURL, err)
 	}
 
 	a.client = wrapper
-	a.host = registry
+	a.host = baseURL
 	return nil
 }
 
@@ -201,9 +237,7 @@ func (a *HarborAdaptor) GetImagesScanStatus(ctx context.Context, imageIDs []Cont
 		}
 
 		status.IsScanAvailable, status.LastScanDate = latestSuccessfulHarborScan(artifact.ScanOverview)
-		if status.IsScanAvailable {
-			status.Status = ScanStatusScanned
-		}
+		status.Status = mapHarborScanStatus(artifact.ScanOverview)
 
 		return status, nil
 	})
@@ -231,6 +265,41 @@ func latestSuccessfulHarborScan(overviews map[string]harborScanOverview) (bool, 
 	}
 
 	return available, latest
+}
+
+// mapHarborScanStatus folds every report's job status into one ScanStatus. Any
+// success wins, then an in-progress job (it may still succeed), then a failure.
+func mapHarborScanStatus(overviews map[string]harborScanOverview) ScanStatus {
+	var scanned, queued, failed, unknown bool
+	for _, overview := range overviews {
+		// Same predicate as latestSuccessfulHarborScan, so scanned == IsScanAvailable.
+		if strings.EqualFold(overview.ScanStatus, "Success") {
+			scanned = true
+			continue
+		}
+		switch strings.ToLower(overview.ScanStatus) {
+		case "pending", "running", "scheduled":
+			queued = true
+		case "error", "stopped":
+			failed = true
+		case "": // no job recorded for this report
+		default:
+			unknown = true
+		}
+	}
+
+	switch {
+	case scanned:
+		return ScanStatusScanned
+	case queued:
+		return ScanStatusQueued
+	case failed:
+		return ScanStatusFailed
+	case unknown:
+		return ScanStatusUnknown
+	default:
+		return ""
+	}
 }
 
 // GetImagesVulnerabilities retrieves the vulnerability reports for a list of image identifiers.

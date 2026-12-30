@@ -178,8 +178,12 @@ func (opap *OPAProcessor) newCacheCandidate(controlID string, cacheWrite *cacheW
 // attributions are kept. Every consumer of attributions uses it, so the
 // cache's verification sees exactly what results are built from.
 func (opap *OPAProcessor) attributedFailedResources(response reporthandling.RuleResponse, enumeratedIDs map[string]struct{}) []workloadinterface.IMetadata {
+	return opap.attributedResources(response.GetFailedResources(), enumeratedIDs)
+}
+
+func (opap *OPAProcessor) attributedResources(failed []map[string]any, enumeratedIDs map[string]struct{}) []workloadinterface.IMetadata {
 	var attributed []workloadinterface.IMetadata
-	for _, failedResource := range opap.policyResources(response.GetFailedResources()) {
+	for _, failedResource := range opap.policyResources(failed) {
 		if opap.skipObject(failedResource) {
 			continue
 		}

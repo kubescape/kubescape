@@ -1,0 +1,22 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: csr-locked-creator
+rules:
+- apiGroups: ["certificates.k8s.io"]
+  resources: ["certificatesigningrequests"]
+  resourceNames: ["locked"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: csr-locked-creator-crb
+subjects:
+- kind: ServiceAccount
+  name: ci-bot
+  namespace: ci
+roleRef:
+  kind: ClusterRole
+  name: csr-locked-creator
+  apiGroup: rbac.authorization.k8s.io

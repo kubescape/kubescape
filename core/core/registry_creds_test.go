@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -91,6 +92,54 @@ func TestExtractCredsFromAuthsPreservesBasicAuth(t *testing.T) {
 	}
 }
 
+func TestPullSecretWithUsernameAndAuth(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("user:password"))
+	tests := []struct {
+		name string
+		auth dockerAuthConfig
+	}{
+		{
+			name: "username and auth",
+			auth: dockerAuthConfig{Username: "user", Auth: encoded},
+		},
+		{
+			name: "password and auth",
+			auth: dockerAuthConfig{Password: "password", Auth: encoded},
+		},
+		{
+			name: "undecodable auth keeps the explicit username and password",
+			auth: dockerAuthConfig{Username: "user", Password: "password", Auth: "not base64"},
+		},
+		{
+			name: "auth without a password keeps the explicit username and password",
+			auth: dockerAuthConfig{Username: "user", Password: "password", Auth: base64.StdEncoding.EncodeToString([]byte("other:"))},
+		},
+		{
+			name: "auth without a username keeps the explicit username and password",
+			auth: dockerAuthConfig{Username: "user", Password: "password", Auth: base64.StdEncoding.EncodeToString([]byte(":other"))},
+		},
+		{
+			name: "auth with a whitespace-only username and password keeps the explicit username and password",
+			auth: dockerAuthConfig{Username: "user", Password: "password", Auth: base64.StdEncoding.EncodeToString([]byte(" : "))},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matches := extractCredsFromAuths(map[string]dockerAuthConfig{
+				"registry.example.com": tt.auth,
+			}, "registry.example.com", "team/app")
+
+			require.Len(t, matches, 1)
+			assert.Equal(t, imagescan.RegistryCredentials{
+				Authority: "registry.example.com",
+				Username:  "user",
+				Password:  "password",
+			}, matches[0].credentials)
+		})
+	}
+}
+
 func TestExtractCredsFromAuthsFollowsKubeletKeyMatching(t *testing.T) {
 	basic := func(user string) dockerAuthConfig {
 		return dockerAuthConfig{Username: user, Password: "password"}
@@ -134,6 +183,39 @@ func TestExtractCredsFromAuthsFollowsKubeletKeyMatching(t *testing.T) {
 			auths:      map[string]dockerAuthConfig{"registry.example.com/team-a": basic("team-a")},
 			domain:     "registry.example.com",
 			repository: "team-b/app",
+		},
+		{
+			name:       "path-scoped key does not apply to sibling repository with shared prefix",
+			auths:      map[string]dockerAuthConfig{"registry.example.com/team": basic("team")},
+			domain:     "registry.example.com",
+			repository: "team-evil/app",
+		},
+		{
+			name:       "path-scoped key with trailing slash does not apply to sibling repository with shared prefix",
+			auths:      map[string]dockerAuthConfig{"registry.example.com/team/": basic("team")},
+			domain:     "registry.example.com",
+			repository: "team-evil/app",
+		},
+		{
+			name:         "path-scoped key applies to exact matching repository",
+			auths:        map[string]dockerAuthConfig{"registry.example.com/team": basic("team")},
+			domain:       "registry.example.com",
+			repository:   "team",
+			expectedUser: "team",
+		},
+		{
+			name:         "uppercase registry host key matches lowercase image domain",
+			auths:        map[string]dockerAuthConfig{"https://Registry.Example.COM/team": basic("team")},
+			domain:       "registry.example.com",
+			repository:   "team/app",
+			expectedUser: "team",
+		},
+		{
+			name:         "registry API version path without trailing slash is ignored",
+			auths:        map[string]dockerAuthConfig{"https://index.docker.io/v1": basic("hub")},
+			domain:       "docker.io",
+			repository:   "library/nginx",
+			expectedUser: "hub",
 		},
 		{
 			name:         "path-scoped key is tried before the bare host",
@@ -264,6 +346,38 @@ func TestResolveRegistryCredentialsMatchesWildcardKey(t *testing.T) {
 		Username:  "user",
 		Password:  "password",
 	}, resolved[0].credentials)
+}
+
+func TestResolveRegistryCredentialsRespectsPathSegmentBoundary(t *testing.T) {
+	const namespace = "default"
+	client := fake.NewClientset(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-auth", Namespace: namespace},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{
+			corev1.DockerConfigJsonKey: []byte(`{"auths":{"registry.example.com/team":{"username":"team-user","password":"team-password"}}}`),
+		},
+	})
+	k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: client}
+	workload := workloadinterface.NewWorkloadObj(map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]interface{}{
+			"name":      "app",
+			"namespace": namespace,
+		},
+		"spec": map[string]interface{}{
+			"imagePullSecrets": []interface{}{
+				map[string]interface{}{"name": "team-auth"},
+			},
+		},
+	})
+	cache := newPullSecretCache(k8sAPI)
+
+	assert.Empty(t, resolveRegistryCredentials(context.Background(), cache, workload, "registry.example.com/team-evil/app:tag"))
+
+	matched := resolveRegistryCredentials(context.Background(), cache, workload, "registry.example.com/team/app:tag")
+	require.Len(t, matched, 1)
+	assert.Equal(t, "team-user", matched[0].credentials.Username)
 }
 
 func TestResolveRegistryCredentialsSkipsUnusableSecrets(t *testing.T) {
@@ -642,6 +756,83 @@ func TestCollectImageScanTargetsOffersEveryPullSecretCredential(t *testing.T) {
 	}
 }
 
+func deploymentPullingImage(serviceAccount, image string, pullSecrets ...string) workloadinterface.IMetadata {
+	pod := podPullingImage("app", "default", image, pullSecrets...).GetObject()
+	spec := pod["spec"].(map[string]interface{})
+	if serviceAccount != "" {
+		spec["serviceAccountName"] = serviceAccount
+	}
+	return workloadinterface.NewWorkloadObj(map[string]interface{}{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   pod["metadata"],
+		"spec":       map[string]interface{}{"template": map[string]interface{}{"spec": spec}},
+	})
+}
+
+func cronJobPullingImage(serviceAccount, image string) workloadinterface.IMetadata {
+	deployment := deploymentPullingImage(serviceAccount, image).GetObject()
+	return workloadinterface.NewWorkloadObj(map[string]interface{}{
+		"apiVersion": "batch/v1",
+		"kind":       "CronJob",
+		"metadata":   deployment["metadata"],
+		"spec":       map[string]interface{}{"jobTemplate": map[string]interface{}{"spec": deployment["spec"]}},
+	})
+}
+
+// A Deployment's pod template does not show the pull secrets that the
+// ServiceAccount admission plugin copies to its pods.
+func TestCollectImageScanTargetsUsesServiceAccountPullSecrets(t *testing.T) {
+	serviceAccount := func(name, namespace, pullSecret string) *corev1.ServiceAccount {
+		return &corev1.ServiceAccount{
+			ObjectMeta:       metav1.ObjectMeta{Name: name, Namespace: namespace},
+			ImagePullSecrets: []corev1.LocalObjectReference{{Name: pullSecret}},
+		}
+	}
+	objects := []runtime.Object{
+		serviceAccount("default", "default", "default-pull"),
+		serviceAccount("builder", "default", "builder-pull"),
+		serviceAccount("missing", "other", "default-pull"),
+		dockerConfigSecret(t, "default-pull", registryAuth{"registry.example.com", "default-user"}),
+		dockerConfigSecret(t, "builder-pull", registryAuth{"registry.example.com", "builder-user"}),
+		dockerConfigSecret(t, "own-pull", registryAuth{"registry.example.com", "own-user"}),
+	}
+
+	tests := []struct {
+		name      string
+		workload  workloadinterface.IMetadata
+		wantUsers []string
+	}{
+		{name: "named service account", workload: deploymentPullingImage("builder", pullSecretTestImage), wantUsers: []string{"builder-user"}},
+		{name: "default service account", workload: deploymentPullingImage("", pullSecretTestImage), wantUsers: []string{"default-user"}},
+		{name: "the workload's own pull secrets win", workload: deploymentPullingImage("builder", pullSecretTestImage, "own-pull"), wantUsers: []string{"own-user"}},
+		{name: "a pod already has them from admission", workload: podPullingImage("app", "default", pullSecretTestImage), wantUsers: []string{}},
+		{name: "service account of a CronJob", workload: cronJobPullingImage("builder", pullSecretTestImage), wantUsers: []string{"builder-user"}},
+		{name: "service account that is not in the namespace", workload: deploymentPullingImage("missing", pullSecretTestImage), wantUsers: []string{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(objects...)}
+			credentials := collectPullSecretCredentials(t, k8sAPI, tt.workload)
+			assert.Equal(t, tt.wantUsers, registryUsers(credentials[pullSecretTestImage]))
+		})
+	}
+}
+
+func TestServiceAccountIsReadOncePerScan(t *testing.T) {
+	client := fake.NewClientset(&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "builder", Namespace: "default"}})
+	for _, name := range []string{"builder", "missing"} {
+		client.ClearActions()
+		cache := newPullSecretCache(&k8sinterface.KubernetesApi{KubernetesClient: client})
+		workload := workloadinterface.NewWorkloadObj(deploymentPullingImage(name, pullSecretTestImage).GetObject())
+
+		for range 3 {
+			assert.Empty(t, resolveRegistryCredentials(context.Background(), cache, workload, pullSecretTestImage))
+		}
+		assert.Len(t, client.Actions(), 1, name)
+	}
+}
+
 // Workloads are visited in map order, so credentials for an image shared by
 // several workloads must be ordered after all of them have been collected.
 func TestCollectImageScanTargetsOrdersCredentialsAcrossWorkloads(t *testing.T) {
@@ -830,15 +1021,16 @@ func TestPullSecretCacheRetriesFailedReads(t *testing.T) {
 }
 
 // acceptingImageScanService stands in for a registry that accepts a single
-// username and records the credentials each scan attempt used.
+// login and records the credentials each scan attempt used.
 type acceptingImageScanService struct {
 	username string
+	password string
 	attempts []string
 }
 
 func (s *acceptingImageScanService) Scan(_ context.Context, image string, credentials imagescan.RegistryCredentials, _, _ []string) (*cautils.ImageScanData, error) {
 	s.attempts = append(s.attempts, credentials.Username)
-	if credentials.Username != s.username {
+	if credentials.Username != s.username || credentials.Password != s.password {
 		return nil, errors.New("UNAUTHORIZED: authentication required")
 	}
 	return &cautils.ImageScanData{Image: image}, nil
@@ -890,7 +1082,7 @@ func TestImageScanTriesEveryPullSecretCredential(t *testing.T) {
 			jobs := buildWorkloadImageScanJobs(targets, credentials, imagescan.RegistryCredentials{}, nil)
 			require.Len(t, jobs, 1)
 
-			svc := &acceptingImageScanService{username: tt.registryUser}
+			svc := &acceptingImageScanService{username: tt.registryUser, password: containerTypesPlaceholderPassword}
 			scanResult, err := scanWithRegistryMapping(context.Background(), svc, jobs[0].Image, jobs[0].RegistryCredentials, nil, nil, nil, "")
 
 			require.NoError(t, err)
@@ -898,4 +1090,290 @@ func TestImageScanTriesEveryPullSecretCredential(t *testing.T) {
 			assert.Equal(t, tt.wantAttempts, svc.attempts)
 		})
 	}
+}
+
+// Before service accounts were read, such an image got the CLI credential. It must
+// still be tried when the registry refuses the one of the service account.
+func TestImageScanTriesCLICredentialsAfterServiceAccount(t *testing.T) {
+	builder := deploymentPullingImage("builder", pullSecretTestImage)
+	tests := []struct {
+		name         string
+		workload     workloadinterface.IMetadata
+		cliAuthority string
+		registryUser string
+		wantAttempts []string
+		wantErr      bool
+	}{
+		{name: "service account refused", workload: builder, cliAuthority: "registry.example.com", registryUser: "cli-user", wantAttempts: []string{"builder-user", "cli-user"}},
+		{name: "service account refused, CLI without a registry", workload: builder, registryUser: "cli-user", wantAttempts: []string{"builder-user", "cli-user"}},
+		{name: "service account accepted", workload: builder, cliAuthority: "registry.example.com", registryUser: "builder-user", wantAttempts: []string{"builder-user"}},
+		{name: "CLI credentials of another registry are not sent", workload: builder, cliAuthority: "other.example.com", registryUser: "cli-user", wantAttempts: []string{"builder-user", ""}, wantErr: true},
+		{name: "keychain after a refused service account", workload: builder, cliAuthority: "other.example.com", registryUser: "", wantAttempts: []string{"builder-user", ""}},
+		{name: "the workload's own pull secret still wins", workload: deploymentPullingImage("builder", pullSecretTestImage, "own-pull"), cliAuthority: "registry.example.com", registryUser: "cli-user", wantAttempts: []string{"own-user"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+				&corev1.ServiceAccount{
+					ObjectMeta:       metav1.ObjectMeta{Name: "builder", Namespace: "default"},
+					ImagePullSecrets: []corev1.LocalObjectReference{{Name: "builder-pull"}},
+				},
+				dockerConfigSecret(t, "builder-pull", registryAuth{"registry.example.com", "builder-user"}),
+				dockerConfigSecret(t, "own-pull", registryAuth{"registry.example.com", "own-user"}),
+			)}
+			scanData := cautils.NewOPASessionObjMock()
+			scanData.AllResources[tt.workload.GetID()] = tt.workload
+			targets, credentials, containerErrors := collectImageScanTargets(
+				cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "")
+			require.Empty(t, containerErrors)
+			cliCreds := imagescan.RegistryCredentials{Authority: tt.cliAuthority, Username: "cli-user", Password: containerTypesPlaceholderPassword}
+			jobs := buildWorkloadImageScanJobs(targets, credentials, cliCreds, nil)
+			require.Len(t, jobs, 1)
+
+			svc := &acceptingImageScanService{username: tt.registryUser}
+			// The keychain is offered as an empty login.
+			if tt.registryUser != "" {
+				svc.password = containerTypesPlaceholderPassword
+			}
+			_, err := scanWithRegistryMapping(context.Background(), svc, jobs[0].Image, jobs[0].RegistryCredentials, nil, nil, nil, "")
+
+			assert.Equal(t, tt.wantErr, err != nil)
+			assert.Equal(t, tt.wantAttempts, svc.attempts)
+		})
+	}
+}
+
+func TestCollectImageScanTargetsWithMappingResolvesMappedPullSecrets(t *testing.T) {
+	const (
+		origImage   = "internal.registry.svc:5000/team-a/app:1.0"
+		mappedImage = "mirror.example.com/team-a/app:1.0"
+	)
+	mapping := map[string]string{"internal.registry.svc:5000": "mirror.example.com"}
+
+	t.Run("extracts pull secret matching mapped host only", func(t *testing.T) {
+		k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+			dockerConfigSecret(t, "mirror-pull", registryAuth{"mirror.example.com", "mirror-user"}),
+		)}
+		scanData := cautils.NewOPASessionObjMock()
+		workload := podPullingImage("app", "default", origImage, "mirror-pull")
+		scanData.AllResources[workload.GetID()] = workload
+
+		targets, creds, errs := collectImageScanTargetsWithMapping(
+			cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "", mapping,
+		)
+		require.Empty(t, errs)
+		assert.True(t, targets.Contains(ImageScanTarget{Image: origImage}))
+		assert.Equal(t, []imagescan.RegistryCredentials{{
+			Authority: "mirror.example.com",
+			Username:  "mirror-user",
+			Password:  containerTypesPlaceholderPassword,
+		}}, creds[origImage])
+	})
+
+	t.Run("combines original and mapped pull secrets across secret types in kubelet order", func(t *testing.T) {
+		k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+			pullSecretObject("orig-dockercfg", "default", corev1.SecretTypeDockercfg, map[string][]byte{
+				corev1.DockerConfigKey: dockerAuths(t, registryAuth{"internal.registry.svc:5000", "orig-user"}),
+			}),
+			dockerConfigSecret(t, "mirror-secrets",
+				registryAuth{"*.example.com", "wildcard-user"},
+				registryAuth{"mirror.example.com", "mirror-host"},
+				registryAuth{"mirror.example.com/team-a", "stale-path"},
+			),
+		)}
+		scanData := cautils.NewOPASessionObjMock()
+		workload := podPullingImage("app", "default", origImage, "orig-dockercfg", "mirror-secrets")
+		scanData.AllResources[workload.GetID()] = workload
+
+		targets, creds, errs := collectImageScanTargetsWithMapping(
+			cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "", mapping,
+		)
+		require.Empty(t, errs)
+		jobs := buildWorkloadImageScanJobs(targets, creds, imagescan.RegistryCredentials{}, mapping)
+		require.Len(t, jobs, 1)
+
+		var recorded []string
+		svc := &mappingRecordingImageScanService{
+			scanFn: func(_ context.Context, image string, c imagescan.RegistryCredentials) (*cautils.ImageScanData, error) {
+				recorded = append(recorded, image+"="+c.Username+"@"+c.Authority)
+				if image == origImage {
+					return nil, &net.DNSError{Err: "no such host", Name: "internal.registry.svc"}
+				}
+				if c.Authority != "mirror.example.com" || c.Username != "mirror-host" {
+					return nil, errors.New("UNAUTHORIZED: authentication required")
+				}
+				return &cautils.ImageScanData{Image: image}, nil
+			},
+		}
+
+		res, err := scanWithRegistryMapping(
+			context.Background(), svc, jobs[0].Image, jobs[0].RegistryCredentials, jobs[0].RegistryMapping, nil, nil, "",
+		)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, mappedImage, res.Image)
+		assert.Equal(t, []string{
+			origImage + "=orig-user@internal.registry.svc:5000",
+			mappedImage + "=stale-path@mirror.example.com",
+			mappedImage + "=mirror-host@mirror.example.com",
+		}, recorded)
+	})
+
+	t.Run("normalizes Docker Hub shorthand before resolving mapped path secret", func(t *testing.T) {
+		k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+			dockerConfigSecret(t, "mirror-pull", registryAuth{"mirror.example.com/library", "mirror-lib"}),
+		)}
+		scanData := cautils.NewOPASessionObjMock()
+		workload := podPullingImage("web", "default", "nginx:1.25", "mirror-pull")
+		scanData.AllResources[workload.GetID()] = workload
+
+		_, creds, errs := collectImageScanTargetsWithMapping(
+			cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "",
+			map[string]string{"docker.io": "mirror.example.com"},
+		)
+		require.Empty(t, errs)
+		assert.Equal(t, []imagescan.RegistryCredentials{{
+			Authority: "mirror.example.com",
+			Username:  "mirror-lib",
+			Password:  containerTypesPlaceholderPassword,
+		}}, creds["nginx:1.25"])
+	})
+
+	t.Run("mirror-only pull secret retains original-host CLI credentials for reachable private original registry", func(t *testing.T) {
+		k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: fake.NewClientset(
+			dockerConfigSecret(t, "mirror-pull", registryAuth{"mirror.example.com", "mirror-user"}),
+		)}
+		scanData := cautils.NewOPASessionObjMock()
+		workload := podPullingImage("app", "default", origImage, "mirror-pull")
+		scanData.AllResources[workload.GetID()] = workload
+
+		targets, creds, errs := collectImageScanTargetsWithMapping(
+			cautils.ScanTypeCluster, scanData, context.Background(), cautils.ContextCluster, k8sAPI, "", mapping,
+		)
+		require.Empty(t, errs)
+		cliOrigCreds := imagescan.RegistryCredentials{
+			Authority: "internal.registry.svc:5000",
+			Username:  "cli-orig-user",
+			Password:  containerTypesPlaceholderPassword,
+		}
+		jobs := buildWorkloadImageScanJobs(targets, creds, cliOrigCreds, mapping)
+		require.Len(t, jobs, 1)
+
+		svc := &stereoscopeAuthImageScanService{
+			acceptedUserBy: map[string]string{"internal.registry.svc:5000": "cli-orig-user"},
+		}
+		res, err := scanWithRegistryMapping(
+			context.Background(), svc, jobs[0].Image, jobs[0].RegistryCredentials, jobs[0].RegistryMapping, nil, nil, "",
+		)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, origImage, res.Image)
+		assert.Equal(t, []string{
+			origImage + "[cli-orig-user](rawAuth=internal.registry.svc:5000)",
+		}, svc.attempts)
+	})
+
+	t.Run("offline scans do not read cluster pullSecrets even with mapping", func(t *testing.T) {
+		for _, ctxKind := range []cautils.ScanningContext{cautils.ContextFile, cautils.ContextDir, cautils.ContextGitLocal} {
+			client := fake.NewClientset(
+				dockerConfigSecret(t, "mirror-pull", registryAuth{"mirror.example.com", "mirror-user"}),
+			)
+			k8sAPI := &k8sinterface.KubernetesApi{KubernetesClient: client}
+			scanData := cautils.NewOPASessionObjMock()
+			workload := podPullingImage("app", "default", origImage, "mirror-pull")
+			scanData.AllResources[workload.GetID()] = workload
+
+			_, creds, errs := collectImageScanTargetsWithMapping(
+				cautils.ScanTypeCluster, scanData, context.Background(), ctxKind, k8sAPI, "", mapping,
+			)
+			require.Empty(t, errs)
+			assert.Empty(t, creds)
+			assert.Empty(t, client.Actions())
+		}
+	})
+}
+
+type mappingRecordingImageScanService struct {
+	scanFn func(context.Context, string, imagescan.RegistryCredentials) (*cautils.ImageScanData, error)
+}
+
+func (s *mappingRecordingImageScanService) Scan(ctx context.Context, image string, credentials imagescan.RegistryCredentials, _, _ []string) (*cautils.ImageScanData, error) {
+	return s.scanFn(ctx, image, credentials)
+}
+
+func TestCredentialsMatchRegistry_CaseAndSchemeNormalization(t *testing.T) {
+	const (
+		origHost   = "internal.registry.svc:5000"
+		mirrorHost = "mirror.example.com"
+		origImage  = origHost + "/team/app:v1"
+	)
+
+	t.Run("matches mixed-case and https-prefixed non-Docker-Hub authorities", func(t *testing.T) {
+		for _, authority := range []string{
+			"Mirror.Example.Com",
+			"MIRROR.EXAMPLE.COM",
+			"https://Mirror.Example.Com",
+			"HTTPS://mirror.example.com",
+			"https://Mirror.Example.Com/",
+			"https://mirror.example.com/v2/",
+			"mirror.example.com/v1/",
+		} {
+			creds := imagescan.RegistryCredentials{
+				Authority: authority,
+				Username:  "mirror-user",
+				Password:  containerTypesPlaceholderPassword,
+			}
+			assert.True(t, credentialsMatchRegistry(creds, mirrorHost), "authority=%q must match %q", authority, mirrorHost)
+
+			selected := credentialsForImage(mirrorHost+"/team/app:v1", []imagescan.RegistryCredentials{creds})
+			assert.Equal(t, []imagescan.RegistryCredentials{creds}, selected, "credentialsForImage must keep authority=%q", authority)
+		}
+	})
+
+	t.Run("retains mixed-case CLI authority credentials alongside original pull secret", func(t *testing.T) {
+		mapping := map[string]string{origHost: mirrorHost}
+		origCred := imagescan.RegistryCredentials{
+			Authority: origHost,
+			Username:  "orig-user",
+			Password:  containerTypesPlaceholderPassword,
+		}
+		cliMirrorMixed := imagescan.RegistryCredentials{
+			Authority: "Mirror.Example.Com",
+			Username:  "cli-mirror-user",
+			Password:  containerTypesPlaceholderPassword,
+		}
+
+		assert.True(t, shouldAppendDefaultCreds([]imagescan.RegistryCredentials{origCred}, cliMirrorMixed, origImage, mapping))
+	})
+
+	t.Run("matches https-prefixed and /v1/ Docker Hub authority aliases without matching unsafe or sub-path values", func(t *testing.T) {
+		for _, authority := range []string{
+			"https://INDEX.DOCKER.IO",
+			"https://index.docker.io/v1/",
+			"https://index.docker.io/v1",
+			"index.docker.io/v1/",
+			"https://registry-1.docker.io/",
+		} {
+			assert.True(t, credentialsMatchRegistry(imagescan.RegistryCredentials{
+				Authority: authority,
+				Username:  "hub-user",
+				Password:  containerTypesPlaceholderPassword,
+			}, "docker.io"), "authority=%q must match docker.io", authority)
+		}
+		for _, rejected := range []string{
+			"http://mirror.example.com",
+			"https://",
+			"https:///",
+			"https:///v1/",
+			"/",
+			"/v1/",
+			"https://mirror.example.com/team/v1",
+		} {
+			assert.False(t, credentialsMatchRegistry(imagescan.RegistryCredentials{
+				Authority: rejected,
+				Username:  "mirror-user",
+				Password:  containerTypesPlaceholderPassword,
+			}, mirrorHost), "authority=%q must not match %q", rejected, mirrorHost)
+		}
+	})
 }

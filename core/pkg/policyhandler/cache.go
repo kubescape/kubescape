@@ -51,14 +51,20 @@ func NewTimedCache[T any](ttl time.Duration) *TimedCache[T] {
 // enabled reports whether the cache can hold a value at all. ttl is fixed at
 // construction, so this needs no lock.
 func (c *TimedCache[T]) enabled() bool {
+	if c == nil {
+		return false
+	}
 	return c.ttl > 0
 }
 
 func (c *TimedCache[T]) Set(value T) {
+	if c == nil {
+		return
+	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
-	if c.ttl == 0 {
+	if c.ttl <= 0 || c.stopped.Load() != cacheStateActive {
 		return
 	}
 
@@ -72,15 +78,19 @@ func (c *TimedCache[T]) Set(value T) {
 }
 
 func (c *TimedCache[T]) Get() (T, bool) {
+	var zero T
+	if c == nil {
+		return zero, false
+	}
 	c.mutex.RLock()
 	defer c.mutex.RUnlock()
 
 	if c.stopped.Load() != cacheStateActive {
-		return c.value, false
+		return zero, false
 	}
 
 	if !c.isSet || time.Now().After(c.expiration) {
-		return c.value, false
+		return zero, false
 	}
 	return c.value, true
 }
@@ -112,15 +122,24 @@ func (c *TimedCache[T]) invalidateTask() {
 }
 
 func (c *TimedCache[T]) Stop() {
+	if c == nil {
+		return
+	}
 	if !c.stopped.CompareAndSwap(cacheStateActive, cacheStateStopping) {
 		return
 	}
 	close(c.stopChan)
 	c.stopWg.Wait()
+
+	c.mutex.Lock()
+	var zero T
+	c.value = zero
+	c.isSet = false
+	c.mutex.Unlock()
 }
 
 func (c *TimedCache[T]) Invalidate() {
-	if c.stopped.Load() != cacheStateActive {
+	if c == nil || c.stopped.Load() != cacheStateActive {
 		return
 	}
 	c.invalidateExternal()
@@ -136,5 +155,7 @@ func (c *TimedCache[T]) invalidateLocked() {
 	if c.stopped.Load() != cacheStateActive {
 		return
 	}
+	var zero T
+	c.value = zero
 	c.isSet = false
 }

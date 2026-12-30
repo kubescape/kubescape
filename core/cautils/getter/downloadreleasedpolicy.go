@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +37,8 @@ var (
 // arrived so far. At most one download is in progress at a time, and the scans
 // that need the release meanwhile wait for it.
 type DownloadReleasedPolicy struct {
-	version string
+	version       string
+	validationErr error
 
 	// mu guards gs and loading. It is never held while a download runs.
 	mu sync.RWMutex
@@ -76,6 +78,28 @@ type releaseLoad struct {
 	err error
 }
 
+// releaseTagPattern is the shape a GitHub release tag may take. It is
+// deliberately an allowlist: the tag is interpolated into the release download
+// URL, so any character that carries meaning in a URL path has to stay out.
+// Requiring an alphanumeric first character also rules out "." and ".." on its
+// own. Real tags ("v2.0.301", "v0.11") and the usual semver decorations
+// ("v1.2.3-rc1", "v1.2.3+build.5") all satisfy it.
+var releaseTagPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
+
+// ValidateReleaseTag rejects a tag that would change the shape of a GitHub
+// release URL rather than just name a release within it. Without this, a tag
+// can walk out of the kubescape release path entirely ("../../../../owner/repo/..."):
+// Go's HTTP client forwards "../" segments verbatim and GitHub resolves them
+// server-side, so assets can be served from an unrelated repository while logs
+// still name the requested release. Characters such as "?" or "#" are the same
+// class of bug without an attacker—they truncate or alter the URL path.
+func ValidateReleaseTag(tag string) error {
+	if strings.Contains(tag, "..") || !releaseTagPattern.MatchString(tag) {
+		return fmt.Errorf("invalid release tag %q: expected a release tag such as v2.0.301", tag)
+	}
+	return nil
+}
+
 // store returns the store to read from. A caller makes one call per operation
 // and reads everything from what it got, so that an operation never mixes two
 // stores.
@@ -83,6 +107,13 @@ func (drp *DownloadReleasedPolicy) store() *gitregostore.GitRegoStore {
 	drp.mu.RLock()
 	defer drp.mu.RUnlock()
 	return drp.gs
+}
+
+func (drp *DownloadReleasedPolicy) validatedStore() (*gitregostore.GitRegoStore, error) {
+	if drp.validationErr != nil {
+		return nil, drp.validationErr
+	}
+	return drp.store(), nil
 }
 
 func NewDownloadReleasedPolicy() *DownloadReleasedPolicy {
@@ -94,10 +125,22 @@ func NewDownloadReleasedPolicy() *DownloadReleasedPolicy {
 // NewDownloadReleasedPolicyWithVersion returns a DownloadReleasedPolicy pinned
 // to a specific regolibrary release tag (e.g. "v2.0.301"). An empty version
 // falls back to the latest release, matching NewDownloadReleasedPolicy.
+// If a non-empty version fails ValidateReleaseTag, the returned getter records
+// the validation error without constructing a release URL and surfaces that
+// error on policy load or access before making any network request.
 func NewDownloadReleasedPolicyWithVersion(version string) *DownloadReleasedPolicy {
 	version = strings.TrimSpace(version)
 	if version == "" {
 		return NewDownloadReleasedPolicy()
+	}
+	if err := ValidateReleaseTag(version); err != nil {
+		emptyStore := gitregostore.NewGitRegoStore("", "", "", "", "", "", -1)
+		emptyStore.URL = ""
+		return &DownloadReleasedPolicy{
+			gs:            emptyStore,
+			version:       version,
+			validationErr: err,
+		}
 	}
 	return &DownloadReleasedPolicy{
 		gs:      gitregostore.NewGitRegoStore("https://github.com", "kubescape", "regolibrary", "releases", "download/"+version, "", -1),
@@ -182,7 +225,10 @@ func (drp *DownloadReleasedPolicy) GetControl(ID string) (*reporthandling.Contro
 		return nil, ErrIDRequired
 	}
 
-	gs := drp.store()
+	gs, err := drp.validatedStore()
+	if err != nil {
+		return nil, err
+	}
 	control, err := gs.GetOPAControlByID(id)
 	if err == nil {
 		return control, nil
@@ -211,7 +257,10 @@ func (drp *DownloadReleasedPolicy) GetControl(ID string) (*reporthandling.Contro
 }
 
 func (drp *DownloadReleasedPolicy) GetFramework(name string) (*reporthandling.Framework, error) {
-	gs := drp.store()
+	gs, err := drp.validatedStore()
+	if err != nil {
+		return nil, err
+	}
 	framework, err := gs.GetOPAFrameworkByName(name)
 	if err != nil {
 		return nil, err
@@ -227,7 +276,10 @@ func (drp *DownloadReleasedPolicy) GetFramework(name string) (*reporthandling.Fr
 }
 
 func (drp *DownloadReleasedPolicy) GetFrameworks() ([]reporthandling.Framework, error) {
-	gs := drp.store()
+	gs, err := drp.validatedStore()
+	if err != nil {
+		return nil, err
+	}
 	frameworks, err := gs.GetOPAFrameworks()
 	if err != nil {
 		return nil, err
@@ -245,11 +297,18 @@ func (drp *DownloadReleasedPolicy) GetFrameworks() ([]reporthandling.Framework, 
 }
 
 func (drp *DownloadReleasedPolicy) ListFrameworks() ([]string, error) {
-	return drp.store().GetOPAFrameworksNamesList()
+	gs, err := drp.validatedStore()
+	if err != nil {
+		return nil, err
+	}
+	return gs.GetOPAFrameworksNamesList()
 }
 
 func (drp *DownloadReleasedPolicy) ListControls() ([]string, error) {
-	gs := drp.store()
+	gs, err := drp.validatedStore()
+	if err != nil {
+		return []string{}, err
+	}
 	controlsIDsList, err := gs.GetOPAControlsIDsList()
 	if err != nil {
 		return []string{}, err
@@ -275,7 +334,11 @@ func (drp *DownloadReleasedPolicy) ListControls() ([]string, error) {
 }
 
 func (drp *DownloadReleasedPolicy) GetControlsInputs(ctx context.Context, clusterName string) (map[string][]string, error) {
-	defaultConfigInputs, err := drp.store().GetDefaultConfigInputs()
+	gs, err := drp.validatedStore()
+	if err != nil {
+		return nil, err
+	}
+	defaultConfigInputs, err := gs.GetDefaultConfigInputs()
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +351,11 @@ func (drp *DownloadReleasedPolicy) GetControlsInputs(ctx context.Context, cluste
 }
 
 func (drp *DownloadReleasedPolicy) GetAttackTracks() ([]v1alpha1.AttackTrack, error) {
-	attackTracks, err := drp.store().GetAttackTracks()
+	gs, err := drp.validatedStore()
+	if err != nil {
+		return nil, err
+	}
+	attackTracks, err := gs.GetAttackTracks()
 	if err != nil {
 		return nil, err
 	}
@@ -311,6 +378,9 @@ func (drp *DownloadReleasedPolicy) SetRegoObjects() error {
 func (drp *DownloadReleasedPolicy) SetRegoObjectsContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if drp.validationErr != nil {
+		return drp.validationErr
 	}
 
 	drp.mu.Lock()
@@ -454,7 +524,11 @@ func bindRequests(gs *gitregostore.GitRegoStore, ctx context.Context) bool {
 }
 
 func (drp *DownloadReleasedPolicy) GetExceptions(ctx context.Context, clusterName string) ([]armotypes.PostureExceptionPolicy, error) {
-	exceptions, err := drp.store().GetSystemPostureExceptionPolicies()
+	gs, err := drp.validatedStore()
+	if err != nil {
+		return nil, err
+	}
+	exceptions, err := gs.GetSystemPostureExceptionPolicies()
 	if err != nil {
 		return nil, err
 	}

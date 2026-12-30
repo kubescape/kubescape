@@ -58,11 +58,12 @@ func generateRow(cve CVE) table.Row {
 	row[imageColumnImage] = cve.Image
 
 	// if the CVE is fixed, show all the versions that fix it
-	if cve.FixedState == string(v5.FixedState) {
+	fixedState := strings.TrimSpace(cve.FixedState)
+	if strings.EqualFold(fixedState, string(v5.FixedState)) {
 		row[imageColumnFixedIn] = strings.Join(cve.FixVersions, ",")
 		// if the CVE is not fixed, show the state
-	} else if cve.FixedState == string(v5.WontFixState) {
-		row[imageColumnFixedIn] = cve.FixedState
+	} else if strings.EqualFold(fixedState, string(v5.WontFixState)) {
+		row[imageColumnFixedIn] = fixedState
 	} else {
 		row[imageColumnFixedIn] = ""
 	}

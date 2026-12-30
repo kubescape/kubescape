@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/attacktrack/v1alpha1"
 )
@@ -24,10 +27,12 @@ import (
 // =======================================================================================================================
 // ============================================== LoadPolicy =============================================================
 // =======================================================================================================================
-// maxPolicyFileBytes is the maximum allowed size for local policy files (32 MiB),
+// MaxPolicyFileBytes is the maximum allowed size for local policy files (32 MiB),
 // matching cautils.DefaultMaxFileSize to prevent uncontrolled resource consumption
 // from oversized inputs or decompression bombs (CWE-400).
-const maxPolicyFileBytes int64 = 32 * 1024 * 1024
+const MaxPolicyFileBytes int64 = 32 * 1024 * 1024
+
+const maxPolicyFileBytes = MaxPolicyFileBytes
 
 var (
 	DefaultLocalStore = getCacheDir()
@@ -70,7 +75,7 @@ func openPolicyFile(path string) (*os.File, error) {
 		return nil, fmt.Errorf("%w: %q", ErrPolicyNotRegular, path)
 	}
 
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := openForRead(path, os.O_RDONLY|syscall.O_NONBLOCK)
 	if err != nil {
 		return nil, err
 	}
@@ -114,19 +119,39 @@ func readPolicyFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-// unmarshalPolicy decodes the JSON contents of a local policy file. A leading
-// UTF-8 byte order mark is not part of the JSON text: Windows editors and
-// PowerShell's Out-File -Encoding utf8 write one, and the decoder would reject
-// the whole file at the first byte. Only the decoded text drops it; digests
-// of the file still cover its exact bytes.
+// unmarshalPolicy decodes the JSON contents of a local policy file, given as
+// UTF-8 or as UTF-16 with a byte order mark (what Windows PowerShell 5.1
+// redirection writes). A leading UTF-8 byte order mark is not part of the JSON
+// text: Windows editors and PowerShell's Out-File -Encoding utf8 write one, and
+// the decoder would reject the whole file at the first byte. Only the decoded
+// text is changed; digests of the file still cover its exact bytes.
 func unmarshalPolicy(buf []byte, v any) error {
-	return json.Unmarshal(bytes.TrimPrefix(buf, []byte("\xef\xbb\xbf")), v)
+	text, err := textencoding.DecodeUTF16(buf)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(bytes.TrimPrefix(text, []byte("\xef\xbb\xbf")), v)
 }
 
 // ReadPolicyFile returns the contents of the policy file at path, reading at most
 // maxPolicyFileBytes bytes so that reading remains bounded (CWE-400).
 func ReadPolicyFile(path string) ([]byte, error) {
 	return readPolicyFile(path)
+}
+
+// ReadPolicyFilePrefix returns up to maxBytes leading bytes from the policy
+// file at path without loading the entire file into memory.
+func ReadPolicyFilePrefix(path string, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, nil
+	}
+	file, err := openPolicyFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	return io.ReadAll(io.LimitReader(file, int64(maxBytes)))
 }
 
 // fileDigest streams path into a SHA-256 hash, rejecting non-regular files and
@@ -305,6 +330,9 @@ func (lp *LoadPolicy) GetFrameworks() ([]reporthandling.Framework, error) {
 			// ignore invalid framework files
 			continue
 		}
+		if framework.Name == "" {
+			continue
+		}
 
 		// dedupe
 		_, alreadyLoaded := seenFws[framework.Name]
@@ -430,13 +458,58 @@ func (lp *LoadPolicy) GetExceptions(_ context.Context, _ /* clusterName */ strin
 		return nil, err
 	}
 
-	exception := make([]armotypes.PostureExceptionPolicy, 0, 300)
-	err = unmarshalPolicy(buf, &exception)
-	if err == nil {
-		lp.recordConsumedFile(filePath, buf)
+	exception, err := ParseExceptions(buf)
+	if err != nil {
+		return nil, err
+	}
+	lp.recordConsumedFile(filePath, buf)
+
+	return exception, nil
+}
+
+// ParseExceptions decodes an exceptions file and rejects it if any entry would
+// apply more widely than written: a misspelled key is otherwise ignored, and a
+// missing constraint covers everything. Skipping only that entry would let a
+// lower-precedence cluster exception take over the findings it matched.
+func ParseExceptions(buf []byte) ([]armotypes.PostureExceptionPolicy, error) {
+	var entries []stdjson.RawMessage
+	if err := unmarshalPolicy(buf, &entries); err != nil {
+		return nil, err
 	}
 
-	return exception, err
+	exceptions := make([]armotypes.PostureExceptionPolicy, 0, len(entries))
+	for i, entry := range entries {
+		// The fast decoder does not unescape field names, so it can lose a
+		// restriction: return the value decoded by the one that validates.
+		exception, err := checkException(entry)
+		if err != nil {
+			return nil, fmt.Errorf("invalid exception at index %d (name %q): %w", i, exception.Name, err)
+		}
+		exceptions = append(exceptions, exception)
+	}
+	return exceptions, nil
+}
+
+// checkException rejects an entry with an unknown field at any depth, or with
+// nothing that limits what it applies to. An empty posturePolicies element
+// matches every control, so it limits nothing.
+func checkException(entry []byte) (armotypes.PostureExceptionPolicy, error) {
+	var exception armotypes.PostureExceptionPolicy
+	if err := stdjson.Unmarshal(entry, &exception); err != nil {
+		return exception, err
+	}
+	decoder := stdjson.NewDecoder(bytes.NewReader(entry))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(new(armotypes.PostureExceptionPolicy)); err != nil {
+		return exception, err
+	}
+	selector := exception.ObjectSelector
+	if len(exception.Resources) == 0 &&
+		(len(exception.PosturePolicies) == 0 || slices.Contains(exception.PosturePolicies, armotypes.PosturePolicy{})) &&
+		(selector == nil || len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0) {
+		return exception, errors.New("no resources, posturePolicies or objectSelector")
+	}
+	return exception, nil
 }
 
 // GetControlsInputs retrieves the map of control configs.

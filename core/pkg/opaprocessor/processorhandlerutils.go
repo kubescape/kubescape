@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"context"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
+	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 	"github.com/kubescape/opa-utils/exceptions"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -26,6 +29,108 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+// addKindFilterContext records the IDs of resources a batch kept only because a
+// control may join on them (see resourcehandler.applyKindFilter), so they can
+// be dropped from the report once evaluation is done.
+func (opap *OPAProcessor) addKindFilterContext(ids map[string]struct{}) {
+	if len(ids) == 0 {
+		return
+	}
+	if opap.KindFilterContext == nil {
+		opap.KindFilterContext = make(map[string]struct{}, len(ids))
+	}
+	for id := range ids {
+		opap.KindFilterContext[id] = struct{}{}
+	}
+}
+
+// dropKindFilterContext removes evaluation-only resources from everything that
+// reaches the report: their results, the catalog and the GVR index. They were
+// kept so a scan narrowed by --include-kinds/--exclude-kinds or
+// --label-selector still evaluates controls such as C-0272, but the flags
+// filtered them out, so listing them as scanned resources would contradict
+// the flags and inflate the namespace rollups. RBAC subjects built only from
+// such resources are dropped with them (see contextOnlyVectors).
+func (opap *OPAProcessor) dropKindFilterContext() {
+	if len(opap.KindFilterContext) == 0 {
+		return
+	}
+
+	// A subject that stays can have a copy of the rules of a role that goes.
+	redactRulesInFindings(opap.OPASessionObj)
+
+	for _, id := range opap.contextOnlyVectors() {
+		opap.KindFilterContext[id] = struct{}{}
+	}
+
+	logger.L().Debug("scan filters dropped evaluation-only resources",
+		helpers.Int("count", len(opap.KindFilterContext)))
+
+	opap.dropResourceIDs(opap.KindFilterContext)
+}
+
+func (opap *OPAProcessor) dropResourceIDs(idsToDrop map[string]struct{}) {
+	catalog := opap.GetCatalog()
+	for id := range idsToDrop {
+		delete(opap.ResourcesResult, id)
+		delete(opap.AllResources, id)
+		catalog.Remove(id)
+	}
+
+	for gvr, ids := range opap.K8SResources {
+		kept := ids[:0]
+		for _, id := range ids {
+			if _, removed := idsToDrop[id]; removed {
+				continue
+			}
+			kept = append(kept, id)
+		}
+		if len(kept) == 0 {
+			delete(opap.K8SResources, gvr)
+			continue
+		}
+		opap.K8SResources[gvr] = kept
+	}
+}
+
+// contextOnlyVectors returns the IDs of the RegoResponseVectorObjects in the
+// results whose related objects are all evaluation-only context. RBAC rules
+// report a subject joined to its role and binding as such a vector; its ID is
+// a composite, never a collected object's, so it is not in KindFilterContext
+// itself. When every role and binding behind it is context, the subject
+// describes only objects the scan flags left out, so it is not reported either.
+func (opap *OPAProcessor) contextOnlyVectors() []string {
+	catalog := opap.GetCatalog()
+	var ids []string
+	for id := range opap.ResourcesResult {
+		if _, contextOnly := opap.KindFilterContext[id]; contextOnly {
+			continue
+		}
+		obj, ok := catalog.Get(id)
+		if !ok {
+			obj, ok = opap.AllResources[id]
+		}
+		if !ok || obj == nil || objectsenvelopes.GetObjectType(obj.GetObject()) != objectsenvelopes.TypeRegoResponseVectorObject {
+			continue
+		}
+		related := objectsenvelopes.NewRegoResponseVectorObject(obj.GetObject()).GetRelatedObjects()
+		if len(related) == 0 {
+			continue
+		}
+		allContext := true
+		for _, r := range related {
+			if _, contextOnly := opap.KindFilterContext[r.GetID()]; !contextOnly {
+				allContext = false
+				break
+			}
+		}
+		if allContext {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
 // updateResults updates the results objects and report objects. This is a critical function - DO NOT CHANGE
 //
 // The function:
@@ -36,6 +141,11 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	_, span := otel.Tracer("").Start(ctx, "OPAProcessor.updateResults")
 	defer span.End()
 	defer logger.L().Ctx(ctx).Success("Done aggregating results")
+
+	// Objects the kind filter kept only as evaluation context must not reach
+	// the summary, the catalog or any printer: the flags decide what is scanned
+	// and reported.
+	opap.dropKindFilterContext()
 
 	cautils.StartSpinner()
 	defer cautils.StopSpinner()
@@ -53,20 +163,30 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	if opap.HonorInlineExceptions {
 		opap.Exceptions = append(opap.Exceptions, opap.gatherInlineExceptions()...)
 	}
+	// The audit traces matches back to loaded exceptions through a source index that
+	// is removed again once the audit is built.
+	originalExceptions := opap.Exceptions
+	if opap.AuditExceptions {
+		opap.Exceptions = tagExceptionAuditSources(opap.Exceptions)
+	}
 	loadedExceptions := append([]armotypes.PostureExceptionPolicy(nil), opap.Exceptions...)
 
 	// filter expired exceptions before applying them
 	opap.Exceptions = filterExpiredExceptions(opap.Exceptions)
 
 	// set exceptions
+	summarized := make([]*resourcesresults.Result, 0, len(opap.ResourcesResult))
 	for i := range opap.ResourcesResult {
 		t := opap.ResourcesResult[i]
 
 		// first set exceptions (reuse the same exceptions processor)
 		if resource, ok := opap.GetResource(i); ok {
+			// Scope-less exceptions need no rewriting: opa-utils natively treats empty Resources
+			// as scope-less across both regular workloads and RegoResponseVector objects
+			// (without compiling unescaped resourceID regexes or breaking ObjectSelector).
 			t.SetExceptions(
 				resource,
-				resourceScopedExceptions(opap.Exceptions, i),
+				narrowExceptions(processor, opap.Exceptions, resource, t.AssociatedControls, opap.clusterName),
 				opap.clusterName,
 				opap.AllPolicies.Controls, // update status depending on action required
 				resourcesresults.WithExceptionsProcessor(processor),
@@ -89,12 +209,34 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 			opap.emitExceptionMatchEvents(resource, t)
 		}
 
-		// summarize the resources
-		opap.Report.AppendResourceResultToSummary(&t)
+		summarized = append(summarized, &t)
 
 		// save changes
 		opap.ResourcesResult[i] = t
 	}
+
+	// Compare completed verdicts, including resource-specific exceptions,
+	// before the summary and score count a child alongside its controller.
+	dropped := opap.representedControllerChildren()
+	if len(dropped) > 0 {
+		if opap.WebhookConfigurations != nil {
+			for id := range dropped {
+				if resource, ok := opap.GetResource(id); ok && resource != nil {
+					opap.WebhookDeduplicatedSubjects = append(opap.WebhookDeduplicatedSubjects, webhookcoverage.SubjectFromResource(resource))
+				}
+			}
+		}
+		for id := range dropped {
+			opap.RetainDeduplicatedVAPResource(id)
+		}
+		summarized = slices.DeleteFunc(summarized, func(result *resourcesresults.Result) bool {
+			_, removed := dropped[result.ResourceID]
+			return removed
+		})
+	}
+
+	// summarize the resources in one batch: appending them one by one recounts every resource each time
+	opap.Report.SummaryDetails.AppendResourceResults(summarized...)
 
 	// manual controls have no resource results, so exceptions must be applied directly on the summary.
 	manualControlMatches := applyExceptionsToManualControls(&opap.Report.SummaryDetails, opap.Exceptions, opap.clusterName, processor)
@@ -106,6 +248,76 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 
 	if opap.AuditExceptions {
 		opap.ExceptionAudit = buildExceptionAudit(loadedExceptions, opap.Exceptions, opap.ResourcesResult, opap.GetCatalog(), opap.AllPolicies, processor, manualControlMatches, &opap.Report.SummaryDetails)
+		opap.untagExceptionAuditSources(originalExceptions)
+	}
+
+	// Keep the evaluated results and their resource identities available until
+	// the audit has recorded each applied exception. They were already omitted
+	// from the compliance summary above.
+	if len(dropped) > 0 {
+		opap.dropResourceIDs(dropped)
+	}
+}
+
+// narrowExceptions drops the policies whose resources cannot match resource.
+// SetExceptions compares every policy it is given with the resource again for
+// each failed control, and most policies, such as the published ones for system
+// components, name other resources.
+func narrowExceptions(processor *exceptions.Processor, policies []armotypes.PostureExceptionPolicy, resource workloadinterface.IMetadata, controls []resourcesresults.ResourceAssociatedControl, clusterName string) []armotypes.PostureExceptionPolicy {
+	// SetExceptions leaves passed controls alone, so it needs no policies here.
+	if !slices.ContainsFunc(controls, func(control resourcesresults.ResourceAssociatedControl) bool {
+		return !control.GetStatus(nil).IsPassed()
+	}) {
+		return nil
+	}
+
+	// A containerName exception on an RBAC subject depends on the containers a
+	// finding's paths point at in any related object, which are not known here.
+	if len(policies) == 0 || objectsenvelopes.GetObjectType(resource.GetObject()) == objectsenvelopes.TypeRegoResponseVectorObject {
+		return policies
+	}
+
+	// Without a finding's paths, containerName is not compared with a container
+	// list that fails to decode, although a path can still resolve to a container
+	// in it. Leave such a resource to the check that knows the paths.
+	workload := workloadinterface.NewWorkloadObj(resource.GetObject())
+	if _, err := workload.GetContainers(); err != nil {
+		return policies
+	}
+	if _, err := workload.GetInitContainers(); err != nil {
+		return policies
+	}
+
+	var narrowed []armotypes.PostureExceptionPolicy
+	for i := range policies {
+		// One at a time: a policy is returned once per matching designator.
+		if len(processor.GetResourceExceptions(policies[i:i+1], resource, clusterName)) > 0 {
+			narrowed = append(narrowed, policies[i])
+		}
+	}
+	if len(narrowed) == 0 {
+		// SetExceptions also refreshes the control statuses, but does nothing
+		// for an empty list. Keep one policy, which is known not to match.
+		return policies[:1]
+	}
+	return narrowed
+}
+
+// untagExceptionAuditSources restores the original attributes on the active
+// exceptions and on every copy attached to a rule result.
+func (opap *OPAProcessor) untagExceptionAuditSources(originals []armotypes.PostureExceptionPolicy) {
+	for i := range opap.Exceptions {
+		untagExceptionAuditSource(&opap.Exceptions[i], originals)
+	}
+	for _, result := range opap.ResourcesResult {
+		for ci := range result.AssociatedControls {
+			rules := result.AssociatedControls[ci].ResourceAssociatedRules
+			for ri := range rules {
+				for ei := range rules[ri].Exception {
+					untagExceptionAuditSource(&rules[ri].Exception[ei], originals)
+				}
+			}
+		}
 	}
 }
 
@@ -165,18 +377,7 @@ func applyExceptionsToManualControls(
 		}
 	}
 
-	// A partial framework match is still an audit match, but the same exception
-	// applied through multiple frameworks counts only once for each control.
-	seen := make(map[struct{ exception, control string }]bool)
-	unique := matches[:0]
-	for _, match := range matches {
-		key := struct{ exception, control string }{exceptionAuditKey(match.exception), match.controlID}
-		if !seen[key] {
-			seen[key] = true
-			unique = append(unique, match)
-		}
-	}
-	return unique
+	return matches
 }
 
 // applyExceptionsToControlSummaries updates manual controls in a single ControlSummaries map.
@@ -249,26 +450,53 @@ const (
 	skipExpiryAnnotation   = "kubescape.io/skip-expiry"
 )
 
-// getAnnotation returns the value of a Kubernetes annotation from a workload
-// metadata object. It prefers the typed accessor when available, and falls back
-// to a manual map inspection for non-workload implementations of IMetadata.
-func getAnnotation(obj workloadinterface.IMetadata, key string) (string, bool) {
+// getAnnotation returns the value of a Kubernetes annotation from a workload.
+// An annotation on the object's own metadata takes precedence over one on its
+// pod template, which is where pod-level annotations are normally placed. It
+// prefers the typed accessor when available, and falls back to a manual map
+// inspection for non-workload implementations of IMetadata. The final bool
+// reports whether a present value is a string; a present non-string value is
+// still authoritative over the pod template.
+func getAnnotation(obj workloadinterface.IMetadata, key string) (string, bool, bool) {
 	if w, ok := obj.(interface {
 		GetAnnotation(string) (string, bool)
 	}); ok {
-		return w.GetAnnotation(key)
-	}
-
-	if val, ok := workloadinterface.InspectMap(obj.GetObject(), "metadata", "annotations"); ok {
-		if m, ok := val.(map[string]interface{}); ok {
-			if v, ok := m[key]; ok {
-				if s, ok := v.(string); ok {
-					return s, true
-				}
-			}
+		if value, found := w.GetAnnotation(key); found {
+			return value, true, true
 		}
 	}
-	return "", false
+
+	if value, found, valid := inspectAnnotation(obj.GetObject(), key, []string{"metadata", "annotations"}); found {
+		return value, found, valid
+	}
+
+	podMetadata, ok := podTemplateMetadataPath(obj.GetApiVersion(), obj.GetKind())
+	if !ok {
+		return "", false, false
+	}
+	return inspectAnnotation(obj.GetObject(), key, append(podMetadata, "annotations"))
+}
+
+func inspectAnnotation(object map[string]any, key string, path []string) (string, bool, bool) {
+	node := object
+	for _, segment := range path {
+		next, ok := node[segment].(map[string]any)
+		if !ok {
+			return "", false, false
+		}
+		node = next
+	}
+	raw, present := node[key]
+	if !present {
+		return "", false, false
+	}
+	value, ok := raw.(string)
+	if !ok {
+		// The key is present even though its value is invalid; report it as
+		// found so a malformed top-level annotation still takes precedence.
+		return "", true, false
+	}
+	return value, true, true
 }
 
 // parseControlList splits a comma-separated control ID list and trims whitespace.
@@ -287,8 +515,8 @@ func parseControlList(value string) []string {
 // inlineExceptionFromResource synthesises a PostureExceptionPolicy from the
 // kubescape.io/skip-* annotations on a single resource.
 func inlineExceptionFromResource(obj workloadinterface.IMetadata, clusterName string) []armotypes.PostureExceptionPolicy {
-	raw, ok := getAnnotation(obj, skipControlsAnnotation)
-	if !ok || strings.TrimSpace(raw) == "" {
+	raw, ok, valid := getAnnotation(obj, skipControlsAnnotation)
+	if !ok || !valid || strings.TrimSpace(raw) == "" {
 		return nil
 	}
 
@@ -297,10 +525,16 @@ func inlineExceptionFromResource(obj workloadinterface.IMetadata, clusterName st
 		return nil
 	}
 
-	reason, _ := getAnnotation(obj, skipReasonAnnotation)
-	expiry, _ := getAnnotation(obj, skipExpiryAnnotation)
+	reason, _, _ := getAnnotation(obj, skipReasonAnnotation)
+	expiry, expiryFound, expiryValid := getAnnotation(obj, skipExpiryAnnotation)
 
 	var expirationDate *time.Time
+	if expiryFound && !expiryValid {
+		logger.L().Warning("ignoring kubescape.io/skip-expiry annotation: malformed timestamp; inline exception will not be created",
+			helpers.String("resourceID", obj.GetID()),
+			helpers.String("expiry", "<non-string>"))
+		return nil
+	}
 	if expiry != "" {
 		t, err := time.Parse(time.RFC3339, expiry)
 		if err != nil {
@@ -362,57 +596,79 @@ func inlineExceptionFromResource(obj workloadinterface.IMetadata, clusterName st
 // gatherInlineExceptions scans all collected resources and returns exception
 // policies synthesised from their kubescape.io/skip-* annotations.
 func (opap *OPAProcessor) gatherInlineExceptions() []armotypes.PostureExceptionPolicy {
+	serviceAccounts := map[string]int{}
+	opap.GetCatalog().ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
+		if resource != nil && isCoreServiceAccount(resource) {
+			serviceAccounts[serviceAccountIdentity(resource)]++
+		}
+		return true
+	})
+
 	var exceptions []armotypes.PostureExceptionPolicy
 	opap.GetCatalog().ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
-		if resource != nil {
-			exceptions = append(exceptions, inlineExceptionFromResource(resource, opap.clusterName)...)
+		if resource == nil {
+			return true
 		}
+		policies := inlineExceptionFromResource(resource, opap.clusterName)
+		if len(policies) > 0 && isCoreServiceAccount(resource) {
+			policies = withSubjectScope(policies, resource, serviceAccounts[serviceAccountIdentity(resource)])
+		}
+		exceptions = append(exceptions, policies...)
 		return true
 	})
 	return exceptions
 }
 
-// resourceScopedExceptions returns exceptionPolicies with every scope-less exception
-// (Resources unset) given a designator naming resourceID, so the vendored opa-utils
-// exceptions.Processor evaluates it the same way it evaluates any other resource-backed
-// exception. Without this, a scope-less exception silently matches zero resources for
-// resource-backed findings: exceptions.Processor.getResourceExceptions iterates
-// ruleException.Resources per candidate, so an empty Resources list is zero iterations
-// and therefore never a match - the opposite of the "no resources = no scope constraint,
-// matches any cluster" convention matchingControlExceptions already implements for manual
-// controls below, and that a scope-less exception is documented to mean (see #1994).
-//
-// Only exceptions with an empty Resources list are touched; anything already scoped is
-// returned unchanged. Since a scope-less exception currently matches nothing at all for
-// resource-backed findings, this can only add a match where there was none - it cannot
-// change the outcome of any exception that already resolves correctly today.
-func resourceScopedExceptions(exceptionPolicies []armotypes.PostureExceptionPolicy, resourceID string) []armotypes.PostureExceptionPolicy {
-	needsScoping := false
-	for i := range exceptionPolicies {
-		if len(exceptionPolicies[i].Resources) == 0 {
-			needsScoping = true
-			break
-		}
-	}
-	if !needsScoping {
-		return exceptionPolicies
-	}
+func isCoreServiceAccount(obj workloadinterface.IMetadata) bool {
+	return obj.GetKind() == "ServiceAccount" && obj.GetApiVersion() == "v1"
+}
 
-	scoped := make([]armotypes.PostureExceptionPolicy, len(exceptionPolicies))
-	for i, policy := range exceptionPolicies {
-		if len(policy.Resources) != 0 {
-			scoped[i] = policy
-			continue
-		}
-		policy.Resources = []identifiers.PortalDesignator{
-			{
-				DesignatorType: identifiers.DesignatorAttributes,
-				Attributes:     map[string]string{identifiers.AttributeResourceID: resourceID},
-			},
-		}
-		scoped[i] = policy
+func serviceAccountIdentity(obj workloadinterface.IMetadata) string {
+	return obj.GetNamespace() + "/" + obj.GetName()
+}
+
+// withSubjectScope lets the exception of an annotated ServiceAccount cover the
+// RBAC findings reported against it.
+//
+// The RBAC controls report a ServiceAccount subject under a composite ID made
+// from the binding and the role, not the ServiceAccount's own ID, so the
+// resourceID pin of the exception never matches those findings. The subject
+// carries only a kind, a name, a namespace and an API group, and no source
+// file, so it can be matched by identity only. That is safe when exactly one
+// scanned ServiceAccount has that identity: the annotation cannot be mistaken
+// for one on another file, so that identity selects the annotated object itself
+// as well as its subject findings, and the findings on any other object stay
+// pinned to their own resource. When the same ServiceAccount is declared more than once
+// (alternative configurations scanned together), or when it has no name or
+// namespace to match by, the exception keeps covering only the annotated
+// object itself.
+func withSubjectScope(policies []armotypes.PostureExceptionPolicy, obj workloadinterface.IMetadata, declarations int) []armotypes.PostureExceptionPolicy {
+	if obj.GetName() == "" || obj.GetNamespace() == "" {
+		return policies
 	}
-	return scoped
+	if declarations != 1 {
+		logger.L().Warning("a kubescape.io/skip-controls annotation on a ServiceAccount covers only that object, because the same ServiceAccount is declared more than once",
+			helpers.String("namespace", obj.GetNamespace()),
+			helpers.String("name", obj.GetName()))
+		return policies
+	}
+	subject := identifiers.PortalDesignator{
+		DesignatorType: identifiers.DesignatorAttributes,
+		Attributes: map[string]string{
+			"kind":                        "ServiceAccount",
+			"name":                        regexp.QuoteMeta(obj.GetName()),
+			"namespace":                   regexp.QuoteMeta(obj.GetNamespace()),
+			identifiers.AttributeApiGroup: "",
+		},
+	}
+	// The subject designator replaces the resourceID pin instead of joining it:
+	// with a single declaration it identifies the annotated object just as
+	// exactly, and two designators matching the same finding would be counted
+	// twice by the exception audit.
+	for i := range policies {
+		policies[i].Resources = []identifiers.PortalDesignator{subject}
+	}
+	return policies
 }
 
 // matchingControlExceptions returns the exception policies that explicitly target
@@ -754,6 +1010,8 @@ func getRuleDependencies(ctx context.Context) (map[string]string, error) {
 // cleanProcessedResource strips sensitive and oversized fields (such as managedFields,
 // last-applied-configuration, and sensitive data/env values via removeData) from obj as soon
 // as its OPA rule evaluation is completed, bounding heap footprint during large cluster scans.
+// When ShowSecrets is enabled, it first captures the unredacted values for failing DeletePath
+// and ReviewPath entries so evidence printers can display them while keeping raw resources scrubbed.
 // It is thread-safe and idempotent; each distinct resource object is cleaned at most once.
 func (opap *OPAProcessor) cleanProcessedResource(resourceID string, res workloadinterface.IMetadata) {
 	if res == nil {
@@ -770,14 +1028,105 @@ func (opap *OPAProcessor) cleanProcessedResource(resourceID string, res workload
 	opap.cleanedResources[resourceID] = res
 	opap.cleanedResourcesMu.Unlock()
 
-	if refsByContainer := removeData(res); len(refsByContainer) > 0 {
+	if opap.ShowSecrets {
+		opap.preserveEvidenceValues(resourceID, res)
+	}
+
+	refs := map[string]map[string]map[string]struct{}{}
+	if objectsenvelopes.IsTypeRegoResponseVector(res.GetObject()) {
+		// A related object's reference-backed env var names are kept per
+		// object, so --hide can still anonymize them once removeData has
+		// cleared their references.
+		for path, refsByContainer := range removeRelatedObjectsData(res.GetObject()) {
+			refs[cautils.RelatedObjectEnvVarSecretRefsKey(resourceID, path)] = refsByContainer
+		}
+	} else if refsByContainer := removeData(res); len(refsByContainer) > 0 {
+		refs[resourceID] = refsByContainer
+	}
+	if len(refs) > 0 {
 		opap.mu.Lock()
 		if opap.EnvVarSecretRefs == nil {
 			opap.EnvVarSecretRefs = make(map[string]map[string]map[string]struct{})
 		}
-		opap.EnvVarSecretRefs[resourceID] = refsByContainer
+		for key, refsByContainer := range refs {
+			opap.EnvVarSecretRefs[key] = refsByContainer
+		}
 		opap.mu.Unlock()
 	}
+}
+
+// preserveEvidenceValues extracts and records unredacted string values for the
+// DeletePath and ReviewPath fields of resourceID's evaluated controls before
+// removeData scrubs the resource in place. Metadata identifier and parent paths
+// (such as metadata.name, metadata["name"], metadata) are never scrubbed and are
+// excluded so their values cannot leak past anonymization.
+func (opap *OPAProcessor) preserveEvidenceValues(resourceID string, res workloadinterface.IMetadata) {
+	if opap.OPASessionObj == nil || res == nil {
+		return
+	}
+	opap.mu.Lock()
+	result, ok := opap.ResourcesResult[resourceID]
+	opap.mu.Unlock()
+	if !ok || len(result.AssociatedControls) == 0 {
+		return
+	}
+
+	var paths []string
+	seen := make(map[string]struct{})
+	addPath := func(p string) {
+		if p == "" || pathparse.ClassifyMetadataPath(p) != pathparse.PathKindOther || pathparse.IsEnvVarNamePath(p) {
+			return
+		}
+		if _, exists := seen[p]; exists {
+			return
+		}
+		seen[p] = struct{}{}
+		paths = append(paths, p)
+	}
+	for i := range result.AssociatedControls {
+		ctrl := &result.AssociatedControls[i]
+		for j := range ctrl.ResourceAssociatedRules {
+			rule := &ctrl.ResourceAssociatedRules[j]
+			for k := range rule.Paths {
+				addPath(rule.Paths[k].DeletePath)
+				addPath(rule.Paths[k].ReviewPath)
+			}
+		}
+	}
+	if len(paths) == 0 {
+		return
+	}
+
+	obj := pathparse.NormalizeForPathExtraction(res.GetObject())
+	var captured map[string]string
+	for _, p := range paths {
+		if val, isStructured, found := pathparse.ExtractRawValueResolved(obj, p); found {
+			if isStructured && !pathparse.IsPayloadPath(p) && pathparse.HasObjectMetaIdentifiers(val) {
+				continue
+			}
+			if captured == nil {
+				captured = make(map[string]string, len(paths))
+			}
+			captured[p] = val
+		}
+	}
+	if len(captured) == 0 {
+		return
+	}
+
+	opap.cleanedResourcesMu.Lock()
+	if opap.PreservedEvidenceValues == nil {
+		opap.PreservedEvidenceValues = make(map[string]map[string]string)
+	}
+	existing := opap.PreservedEvidenceValues[resourceID]
+	if existing == nil {
+		opap.PreservedEvidenceValues[resourceID] = captured
+	} else {
+		for k, v := range captured {
+			existing[k] = v
+		}
+	}
+	opap.cleanedResourcesMu.Unlock()
 }
 
 func (opap *OPAProcessor) isResourceCleaned(resourceID string) bool {
@@ -823,6 +1172,19 @@ func removeData(obj workloadinterface.IMetadata) map[string]map[string]struct{} 
 	}
 }
 
+// RedactForReport cleans obj in place as a scanned resource is cleaned before
+// it is written to the report: secret values and references are masked, and
+// pod containers are rewritten through their Kubernetes types, which adds
+// fields such as an empty "resources" and canonicalizes quantities. Code that
+// compares a freshly built object with a report resource must clean it the
+// same way first, or every such difference reads as a mismatch.
+func RedactForReport(obj map[string]any) {
+	if obj == nil {
+		return
+	}
+	removeData(workloadinterface.NewWorkloadObj(obj))
+}
+
 // removeRelatedObjectsData cleans the objects a RegoResponseVectorObject
 // carries under relatedObjects, such as the Service that exposes a workload or
 // the roles and bindings of an RBAC subject. They are copies made by the rule,
@@ -830,21 +1192,26 @@ func removeData(obj workloadinterface.IMetadata) map[string]map[string]struct{} 
 // vector, so each is cleaned as removeData cleans a reported object. Rules
 // attach either one object or a list of them, and a related object may itself
 // be a vector.
-func removeRelatedObjectsData(vector map[string]any) {
-	switch related := vector[objectsenvelopes.RelatedObjectsKey].(type) {
-	case map[string]any:
-		removeData(workloadinterface.NewWorkloadObj(related))
-	case []map[string]any:
-		for _, object := range related {
-			removeData(workloadinterface.NewWorkloadObj(object))
-		}
-	case []any:
-		for _, item := range related {
-			if object, ok := item.(map[string]any); ok {
-				removeData(workloadinterface.NewWorkloadObj(object))
+//
+// It returns the reference-backed env var names removeData found in each
+// related object, keyed by the object's path within the vector (see
+// cautils.ForEachRelatedObject), so that same-named containers of two related
+// objects stay apart.
+func removeRelatedObjectsData(vector map[string]any) map[string]map[string]map[string]struct{} {
+	refs := map[string]map[string]map[string]struct{}{}
+	_ = cautils.ForEachRelatedObject(vector, func(path string, object map[string]any) error {
+		if objectsenvelopes.IsTypeRegoResponseVector(object) {
+			for nested, refsByContainer := range removeRelatedObjectsData(object) {
+				refs[cautils.JoinRelatedObjectPath(path, nested)] = refsByContainer
 			}
+			return nil
 		}
-	}
+		if refsByContainer := removeData(workloadinterface.NewWorkloadObj(object)); len(refsByContainer) > 0 {
+			refs[path] = refsByContainer
+		}
+		return nil
+	})
+	return refs
 }
 
 func removeConfigMapData(workload workloadinterface.IWorkload) {
@@ -887,6 +1254,7 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 	workload.RemoveAnnotation("kubectl.kubernetes.io/last-applied-configuration")
 	workloadinterface.RemoveFromMap(workload.GetObject(), "metadata", "managedFields")
 	workloadinterface.RemoveFromMap(workload.GetObject(), "status")
+	redactVolumes(workload)
 
 	var refsByContainer map[string]map[string]struct{}
 	addRefsByContainer := func(byContainer map[string]map[string]struct{}) {
@@ -905,56 +1273,48 @@ func removePodData(workload workloadinterface.IWorkload) map[string]map[string]s
 		}
 	}
 
+	obj, kind := workload.GetObject(), workload.GetKind()
+
 	// containers
-	if containers, err := workload.GetContainers(); err == nil && len(containers) > 0 {
+	if containers, err := podContainers[corev1.Container](obj, kind, "containers"); err == nil && len(containers) > 0 {
 		addRefsByContainer(removeContainersData(containers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "containers", containers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "containers", containers)
 	}
 
 	// init containers
-
-	if initContainers, err := workload.GetInitContainers(); err == nil && len(initContainers) > 0 {
+	if initContainers, err := podContainers[corev1.Container](obj, kind, "initContainers"); err == nil && len(initContainers) > 0 {
 		addRefsByContainer(removeContainersData(initContainers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "initContainers", initContainers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "initContainers", initContainers)
 	}
 
 	// ephemeral containers
-	if ephemeralContainers, err := workload.GetEphemeralContainers(); err == nil && len(ephemeralContainers) > 0 {
+	if ephemeralContainers, err := podContainers[corev1.EphemeralContainer](obj, kind, "ephemeralContainers"); err == nil && len(ephemeralContainers) > 0 {
 		addRefsByContainer(removeEphemeralContainersData(ephemeralContainers))
-		workloadinterface.SetInMap(workload.GetObject(), workloadinterface.PodSpec(workload.GetKind()), "ephemeralContainers", ephemeralContainers)
+		workloadinterface.SetInMap(obj, podSpecPath(kind), "ephemeralContainers", ephemeralContainers)
 	}
 
 	return refsByContainer
 }
 
-// removeContainersData clears each env var's value and reference, returning,
-// per container name, the names of that container's env vars that had a
-// reference before it was cleared (see removeData's doc comment for why
-// only the name is kept, and why this is scoped per container).
+// redactEnvFrom drops the Secret and ConfigMap references of an envFrom list and
+// leaves one reference-free entry marked with the redaction placeholder, so a
+// container that had envFrom is still recognisable as redacted in the report.
+// Without it a container using only envFrom ends up with no envFrom and no env,
+// and kubescape fix cannot tell its manifest is incomplete.
+func redactEnvFrom(envFrom []corev1.EnvFromSource) []corev1.EnvFromSource {
+	if len(envFrom) == 0 {
+		return nil
+	}
+	return []corev1.EnvFromSource{{Prefix: redactedValue}}
+}
+
+// removeContainersData clears each env var's value and reference, returning, per
+// container name, the names of that container's env vars that had a reference
+// before it was cleared.
 func removeContainersData(containers []corev1.Container) map[string]map[string]struct{} {
 	var refsByContainer map[string]map[string]struct{}
 	for i := range containers {
-		container := &containers[i]
-		var refs map[string]struct{}
-		for j := range container.Env {
-			if container.Env[j].ValueFrom != nil {
-				if refs == nil {
-					refs = make(map[string]struct{})
-				}
-				refs[container.Env[j].Name] = struct{}{}
-			}
-			container.Env[j].Value = "XXXXXX"
-			container.Env[j].ValueFrom = nil
-		}
-		container.EnvFrom = nil
-		redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
-			container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
-		if len(refs) > 0 {
-			if refsByContainer == nil {
-				refsByContainer = make(map[string]map[string]struct{})
-			}
-			refsByContainer[container.Name] = refs
-		}
+		refsByContainer = removeContainerData(&containers[i], refsByContainer)
 	}
 	return refsByContainer
 }
@@ -963,27 +1323,33 @@ func removeContainersData(containers []corev1.Container) map[string]map[string]s
 func removeEphemeralContainersData(containers []corev1.EphemeralContainer) map[string]map[string]struct{} {
 	var refsByContainer map[string]map[string]struct{}
 	for i := range containers {
-		container := &containers[i]
-		var refs map[string]struct{}
-		for j := range container.Env {
-			if container.Env[j].ValueFrom != nil {
-				if refs == nil {
-					refs = make(map[string]struct{})
-				}
-				refs[container.Env[j].Name] = struct{}{}
+		refsByContainer = removeContainerData((*corev1.Container)(&containers[i].EphemeralContainerCommon), refsByContainer)
+	}
+	return refsByContainer
+}
+
+// removeContainerData clears one container's data in place and adds the names of
+// its env vars that had a reference to refsByContainer, which may be nil.
+func removeContainerData(container *corev1.Container, refsByContainer map[string]map[string]struct{}) map[string]map[string]struct{} {
+	var refs map[string]struct{}
+	for j := range container.Env {
+		if container.Env[j].ValueFrom != nil {
+			if refs == nil {
+				refs = make(map[string]struct{})
 			}
-			container.Env[j].Value = "XXXXXX"
-			container.Env[j].ValueFrom = nil
+			refs[container.Env[j].Name] = struct{}{}
 		}
-		container.EnvFrom = nil
-		redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
-			container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
-		if len(refs) > 0 {
-			if refsByContainer == nil {
-				refsByContainer = make(map[string]map[string]struct{})
-			}
-			refsByContainer[container.Name] = refs
+		container.Env[j].Value = "XXXXXX"
+		container.Env[j].ValueFrom = nil
+	}
+	container.EnvFrom = redactEnvFrom(container.EnvFrom)
+	redactContainerSecrets(container.Command, container.Args, container.Lifecycle,
+		container.LivenessProbe, container.ReadinessProbe, container.StartupProbe)
+	if len(refs) > 0 {
+		if refsByContainer == nil {
+			refsByContainer = make(map[string]map[string]struct{})
 		}
+		refsByContainer[container.Name] = refs
 	}
 	return refsByContainer
 }

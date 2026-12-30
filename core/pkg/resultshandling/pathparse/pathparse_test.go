@@ -1,6 +1,10 @@
 package pathparse
 
 import (
+	"bytes"
+	"encoding/json"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -403,3 +407,374 @@ func TestParsePath_SafeFieldPathsAreUnchanged(t *testing.T) {
 // the key the path names, rather than the map containing it. Dropping the
 // bracket did not fail - it returned the whole map, which reads as a successful
 // lookup of the wrong field.
+
+func TestClassifyMetadataPath(t *testing.T) {
+	cases := []struct {
+		path string
+		want PathKind
+	}{
+		{"metadata.name", PathKindResourceName},
+		{`metadata["name"]`, PathKindResourceName},
+		{`metadata['name']`, PathKindResourceName},
+		{"spec.template.metadata.name", PathKindResourceName},
+		{`spec.template.metadata["name"]`, PathKindResourceName},
+		{"metadata.namespace", PathKindNamespace},
+		{`metadata["namespace"]`, PathKindNamespace},
+		{`metadata['namespace']`, PathKindNamespace},
+		{"metadata", PathKindMetadataParent},
+		{"spec.template.metadata", PathKindMetadataParent},
+		{"metadata.labels", PathKindLabels},
+		{`metadata.labels["app"]`, PathKindLabels},
+		{`metadata['labels']['app.kubernetes.io/name']`, PathKindLabels},
+		{"metadata.annotations", PathKindAnnotations},
+		{`metadata.annotations["foo"]`, PathKindAnnotations},
+		{`metadata['annotations']['foo.bar/baz']`, PathKindAnnotations},
+		{"data[key]", PathKindOther},
+		{`data["setting"]`, PathKindOther},
+		{`data["metadata"]`, PathKindOther},
+		{`data['metadata']`, PathKindOther},
+		{`stringData["metadata"]`, PathKindOther},
+		{`binaryData["metadata"]`, PathKindOther},
+		{"spec.containers[0].env[0].value", PathKindOther},
+		{"spec.containers[0].image", PathKindOther},
+		{"", PathKindOther},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			assert.Equal(t, tc.want, ClassifyMetadataPath(tc.path))
+		})
+	}
+}
+
+func TestIsPayloadPath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{`data["foo"]`, true},
+		{`data["metadata"]`, true},
+		{`stringData["secret"]`, true},
+		{`binaryData["cert"]`, true},
+		{"spec.containers[0].env[0].value", true},
+		{"spec.template.spec.containers[0].env[0].value", true},
+		{"spec.containers[0].env[0].name", false},
+		{"spec.containers[0].env[0]", false},
+		{"metadata.name", false},
+		{"spec.template", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsPayloadPath(tc.path))
+		})
+	}
+}
+
+func TestIsEnvVarNamePath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"spec.containers[0].env[0].name", true},
+		{"spec.template.spec.containers[0].env[0].name", true},
+		{"spec.initContainers[0].env[0].name", true},
+		{"spec.containers[0].env[0].value", false},
+		{"spec.containers[0].env[0]", false},
+		{"metadata.name", false},
+		{"data[key]", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsEnvVarNamePath(tc.path))
+		})
+	}
+}
+
+func TestExtractRawValueResolved(t *testing.T) {
+	manifest := map[string]any{
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"name": "nginx",
+				},
+				"spec": map[string]any{
+					"containers": []any{
+						map[string]any{
+							"name": "web",
+							"env": []any{
+								map[string]any{
+									"name":  "JSON_CONFIG",
+									"value": `{"namespace":"production","setting":"val123"}`,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	// Environment variable string value: must NOT be reported as structured
+	val, isStructured, ok := ExtractRawValueResolved(manifest, "spec.template.spec.containers[0].env[0].value")
+	require.True(t, ok)
+	assert.False(t, isStructured)
+	assert.Equal(t, `{"namespace":"production","setting":"val123"}`, val)
+
+	// Template ancestor object: must be reported as structured
+	val, isStructured, ok = ExtractRawValueResolved(manifest, "spec.template")
+	require.True(t, ok)
+	assert.True(t, isStructured)
+	assert.Contains(t, val, `"name":"nginx"`)
+}
+
+func TestHasObjectMetaIdentifiers(t *testing.T) {
+	cases := []struct {
+		name string
+		val  string
+		want bool
+	}{
+		{
+			name: "spec.template with labels",
+			val:  `{"metadata":{"labels":{"app":"nginx"}}}`,
+			want: true,
+		},
+		{
+			name: "parent metadata object",
+			val:  `{"name":"nginx","namespace":"default"}`,
+			want: true,
+		},
+		{
+			name: "metadata object with creationTimestamp and name",
+			val:  `{"name":"nginx","creationTimestamp":"2023-01-01T00:00:00Z"}`,
+			want: true,
+		},
+		{
+			name: "nested workload template",
+			val:  `{"template":{"metadata":{"name":"pod-name"}}}`,
+			want: true,
+		},
+		{
+			name: "scalar string",
+			val:  "sample-scalar-val",
+			want: false,
+		},
+		{
+			name: "json config data without metadata",
+			val:  `{"host":"localhost","port":5432,"db":"mydb"}`,
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, HasObjectMetaIdentifiers(tc.val))
+		})
+	}
+}
+
+func legacyJSONRoundTrip(t *testing.T, obj map[string]any) map[string]any {
+	t.Helper()
+	b, err := json.Marshal(obj)
+	require.NoError(t, err)
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	var out map[string]any
+	require.NoError(t, dec.Decode(&out))
+	return out
+}
+
+func TestNormalizeForPathExtraction(t *testing.T) {
+	t.Run("nil and empty maps", func(t *testing.T) {
+		assert.Nil(t, NormalizeForPathExtraction(nil))
+		empty := map[string]any{}
+		assert.Equal(t, map[string]any{}, NormalizeForPathExtraction(empty))
+	})
+
+	t.Run("already generic JSON tree performs zero allocations", func(t *testing.T) {
+		obj := map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":      "nginx",
+				"namespace": "default",
+				"labels":    map[string]any{"app": "web"},
+			},
+			"spec": map[string]any{
+				"hostNetwork": true,
+				"replicas":    json.Number("3"),
+				"containers": []any{
+					map[string]any{
+						"name":  "app",
+						"image": "nginx:1.25",
+					},
+				},
+			},
+		}
+
+		allocs := testing.AllocsPerRun(50, func() {
+			got := NormalizeForPathExtraction(obj)
+			if got == nil {
+				t.Fatal("unexpected nil")
+			}
+		})
+		assert.Equal(t, float64(0), allocs)
+		assert.Equal(t, legacyJSONRoundTrip(t, obj), NormalizeForPathExtraction(obj))
+	})
+
+	t.Run("numbers convert identically to JSON decoder UseNumber without mutating input", func(t *testing.T) {
+		obj := map[string]any{
+			"intVal":        42,
+			"int64Large":    int64(9007199254740993),
+			"uintVal":       uint64(18446744073709551615),
+			"floatNormal":   12.34,
+			"floatZero":     0.0,
+			"floatNegZero":  math.Copysign(0, -1),
+			"floatTiny":     1e-8,
+			"floatHuge":     1e25,
+			"float32Tiny":   float32(1e-8),
+			"float32Cutoff": float32(1e-6),
+			"float32Zero":   float32(0),
+			"float32Neg":    float32(math.Copysign(0, -1)),
+			"float32Huge":   float32(1e21),
+			"nestedNumbers": []any{int32(-7), float32(1.5)},
+		}
+
+		got := NormalizeForPathExtraction(obj)
+		want := legacyJSONRoundTrip(t, obj)
+		assert.Equal(t, want, got)
+
+		// Original input must remain untouched.
+		assert.IsType(t, int(0), obj["intVal"])
+		assert.IsType(t, int64(0), obj["int64Large"])
+	})
+
+	t.Run("invalid UTF-8 strings and keys match JSON replacement", func(t *testing.T) {
+		obj := map[string]any{
+			"x":    "\xff",
+			"\xff": "key-val",
+		}
+		got := NormalizeForPathExtraction(obj)
+		want := legacyJSONRoundTrip(t, obj)
+		assert.Equal(t, want, got)
+		assert.Equal(t, "\xff", obj["x"])
+	})
+
+	t.Run("empty and invalid json.Number literals match JSON behavior", func(t *testing.T) {
+		emptyNum := map[string]any{"x": json.Number("")}
+		assert.Equal(t, legacyJSONRoundTrip(t, emptyNum), NormalizeForPathExtraction(emptyNum))
+		assert.Equal(t, json.Number(""), emptyNum["x"])
+
+		for _, bad := range []string{"invalid", "01", "1.", "1e", "1e+"} {
+			invalidNum := map[string]any{"bad": json.Number(bad), "n": int64(7)}
+			got := NormalizeForPathExtraction(invalidNum)
+			assert.IsType(t, int64(0), got["n"], "invalid json.Number %q should fall back to original map", bad)
+			assert.Equal(t, json.Number(bad), got["bad"])
+		}
+	})
+
+	t.Run("typed structs and typed slices convert cleanly", func(t *testing.T) {
+		type securityContext struct {
+			Privileged bool `json:"privileged"`
+		}
+		type container struct {
+			Name            string           `json:"name"`
+			Args            []string         `json:"args"`
+			SecurityContext *securityContext `json:"securityContext,omitempty"`
+		}
+
+		obj := map[string]any{
+			"kind": "Pod",
+			"metadata": map[string]string{
+				"name": "typed-pod",
+			},
+			"spec": map[string]any{
+				"containers": []container{
+					{
+						Name:            "app",
+						Args:            []string{"--port", "8080"},
+						SecurityContext: &securityContext{Privileged: true},
+					},
+				},
+			},
+		}
+
+		got := NormalizeForPathExtraction(obj)
+		assert.Equal(t, legacyJSONRoundTrip(t, obj), got)
+
+		val, ok := ExtractRawValue(got, "spec.containers[0].securityContext.privileged")
+		require.True(t, ok)
+		assert.Equal(t, "true", val)
+
+		nameVal, ok := ExtractRawValue(got, "metadata.name")
+		require.True(t, ok)
+		assert.Equal(t, "typed-pod", nameVal)
+
+		// Original typed slice must not be mutated.
+		_, stillTyped := obj["spec"].(map[string]any)["containers"].([]container)
+		assert.True(t, stillTyped)
+	})
+
+	t.Run("typed nil map and slice match JSON null", func(t *testing.T) {
+		var nilMap map[string]any
+		var nilSlice []any
+		obj := map[string]any{
+			"m": nilMap,
+			"s": nilSlice,
+		}
+		got := NormalizeForPathExtraction(obj)
+		assert.Equal(t, legacyJSONRoundTrip(t, obj), got)
+	})
+
+	t.Run("unmarshalable value falls back to original object", func(t *testing.T) {
+		obj := map[string]any{
+			"bad": math.NaN(),
+		}
+		got := NormalizeForPathExtraction(obj)
+		assert.True(t, math.IsNaN(got["bad"].(float64)))
+	})
+}
+
+func BenchmarkNormalizeForPathExtraction(b *testing.B) {
+	genericObj := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      "bench-pod",
+			"namespace": "default",
+			"labels":    map[string]any{"app": "example"},
+		},
+		"spec": map[string]any{
+			"hostNetwork": true,
+			"description": strings.Repeat("x", 4096),
+		},
+	}
+
+	b.Run("generic-json", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = NormalizeForPathExtraction(genericObj)
+		}
+	})
+
+	withIntsObj := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name":      "bench-deploy",
+			"namespace": "default",
+			"labels":    map[string]any{"app": "example"},
+		},
+		"spec": map[string]any{
+			"replicas":    int64(3),
+			"hostNetwork": true,
+			"description": strings.Repeat("x", 4096),
+		},
+	}
+
+	b.Run("with-integers", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = NormalizeForPathExtraction(withIntsObj)
+		}
+	})
+}

@@ -383,9 +383,9 @@ func TestGenerateControlRowsWithAllFields(t *testing.T) {
 	}
 
 	want := []table.Row{
-		{"1", "Control 1", "https://hub.armosec.io/docs/1", "NSA\nMITRE"},
-		{"2", "Control 2", "https://hub.armosec.io/docs/2", "AllControls"},
-		{"3", "Control 3", "https://hub.armosec.io/docs/3", ""},
+		{"1", "Control 1", "https://kubescape.io/docs/controls/", "NSA\nMITRE"},
+		{"2", "Control 2", "https://kubescape.io/docs/controls/", "AllControls"},
+		{"3", "Control 3", "https://kubescape.io/docs/controls/", ""},
 	}
 
 	got := generateControlRows(entries)
@@ -402,9 +402,9 @@ func TestGenerateControlRowsHandlesMissingFields(t *testing.T) {
 	}
 
 	want := []table.Row{
-		{"", "", "https://hub.armosec.io/docs/", ""},
-		{"1", "", "https://hub.armosec.io/docs/1", ""},
-		{"2", "Control 2", "https://hub.armosec.io/docs/2", "NSA\nMITRE"},
+		{"", "", "https://kubescape.io/docs/controls/", ""},
+		{"1", "", "https://kubescape.io/docs/controls/", ""},
+		{"2", "Control 2", "https://kubescape.io/docs/controls/", "NSA\nMITRE"},
 	}
 
 	got := generateControlRows(entries)
@@ -538,16 +538,16 @@ func TestGenerateTableWithCorrectHeadersAndRows(t *testing.T) {
 	got, _ := io.ReadAll(r)
 	os.Stdout = rescueStdout
 
-	want := `╭────────────┬──────────────┬───────────────────────────────┬────────────╮
-│ Control ID │ Control name │ Docs                          │ Frameworks │
-├────────────┼──────────────┼───────────────────────────────┼────────────┤
-│          1 │ Control 1    │ https://hub.armosec.io/docs/1 │ NSA        │
-├────────────┼──────────────┼───────────────────────────────┼────────────┤
-│          2 │ Control 2    │ https://hub.armosec.io/docs/2 │ MITRE      │
-├────────────┼──────────────┼───────────────────────────────┼────────────┤
-│          3 │ Control 3    │ https://hub.armosec.io/docs/3 │ NSA        │
-│            │              │                               │ MITRE      │
-╰────────────┴──────────────┴───────────────────────────────┴────────────╯
+	want := `╭────────────┬──────────────┬─────────────────────────────────────┬────────────╮
+│ Control ID │ Control name │ Docs                                │ Frameworks │
+├────────────┼──────────────┼─────────────────────────────────────┼────────────┤
+│          1 │ Control 1    │ https://kubescape.io/docs/controls/ │ NSA        │
+├────────────┼──────────────┼─────────────────────────────────────┼────────────┤
+│          2 │ Control 2    │ https://kubescape.io/docs/controls/ │ MITRE      │
+├────────────┼──────────────┼─────────────────────────────────────┼────────────┤
+│          3 │ Control 3    │ https://kubescape.io/docs/controls/ │ NSA        │
+│            │              │                                     │ MITRE      │
+╰────────────┴──────────────┴─────────────────────────────────────┴────────────╯
 `
 
 	assert.Equal(t, want, string(got))
@@ -576,23 +576,23 @@ func TestGenerateTableWithPartialEntriesAndPrettyPrintHeadersAndRows(t *testing.
 
 	os.Stdout = rescueStdout
 
-	want := `╭────────────┬──────────────┬───────────────────────────────┬────────────╮
-│ Control ID │ Control name │ Docs                          │ Frameworks │
-├────────────┼──────────────┼───────────────────────────────┼────────────┤
-│            │              │ https://hub.armosec.io/docs/  │            │
-├────────────┼──────────────┼───────────────────────────────┼────────────┤
-│          1 │              │ https://hub.armosec.io/docs/1 │            │
-├────────────┼──────────────┼───────────────────────────────┼────────────┤
-│          2 │ Control 2    │ https://hub.armosec.io/docs/2 │ NSA        │
-├────────────┼──────────────┼───────────────────────────────┼────────────┤
-│          3 │ Control 3    │ https://hub.armosec.io/docs/3 │ MITRE      │
-├────────────┼──────────────┼───────────────────────────────┼────────────┤
-│          4 │              │ https://hub.armosec.io/docs/4 │ NSA        │
-├────────────┼──────────────┼───────────────────────────────┼────────────┤
-│            │              │ https://hub.armosec.io/docs/  │            │
-├────────────┼──────────────┼───────────────────────────────┼────────────┤
-│          5 │ Control 5    │ https://hub.armosec.io/docs/5 │            │
-╰────────────┴──────────────┴───────────────────────────────┴────────────╯
+	want := `╭────────────┬──────────────┬─────────────────────────────────────┬────────────╮
+│ Control ID │ Control name │ Docs                                │ Frameworks │
+├────────────┼──────────────┼─────────────────────────────────────┼────────────┤
+│            │              │ https://kubescape.io/docs/controls/ │            │
+├────────────┼──────────────┼─────────────────────────────────────┼────────────┤
+│          1 │              │ https://kubescape.io/docs/controls/ │            │
+├────────────┼──────────────┼─────────────────────────────────────┼────────────┤
+│          2 │ Control 2    │ https://kubescape.io/docs/controls/ │ NSA        │
+├────────────┼──────────────┼─────────────────────────────────────┼────────────┤
+│          3 │ Control 3    │ https://kubescape.io/docs/controls/ │ MITRE      │
+├────────────┼──────────────┼─────────────────────────────────────┼────────────┤
+│          4 │              │ https://kubescape.io/docs/controls/ │ NSA        │
+├────────────┼──────────────┼─────────────────────────────────────┼────────────┤
+│            │              │ https://kubescape.io/docs/controls/ │            │
+├────────────┼──────────────┼─────────────────────────────────────┼────────────┤
+│          5 │ Control 5    │ https://kubescape.io/docs/controls/ │            │
+╰────────────┴──────────────┴─────────────────────────────────────┴────────────╯
 `
 
 	assert.Equal(t, want, string(got))

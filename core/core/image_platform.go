@@ -50,7 +50,7 @@ func buildNodePlatformIndexFromCatalog(catalog cautils.ResourceCatalog) map[stri
 		return index
 	}
 	catalog.ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
-		if resource == nil || !strings.EqualFold(resource.GetKind(), "Node") {
+		if resource == nil || resource.GetApiVersion() != "v1" || !strings.EqualFold(resource.GetKind(), "Node") {
 			return true
 		}
 		if platform := platformFromNode(resource); platform != "" {
@@ -98,6 +98,13 @@ func canonicalInferredPlatform(osName, architecture string) string {
 	return platform
 }
 
+func podOSName(podSpec *corev1.PodSpec) string {
+	if podSpec.OS == nil {
+		return ""
+	}
+	return strings.TrimSpace(string(podSpec.OS.Name))
+}
+
 // inferWorkloadPlatforms returns every concrete platform allowed by the
 // workload's hard scheduling constraints. It deliberately ignores preferred
 // affinity because the scheduler may choose a different platform. Partial and
@@ -133,8 +140,19 @@ func selectWorkloadPlatforms(workload *workloadinterface.Workload, nodePlatforms
 			platforms: platforms, constrained: true, skipUnavailable: len(platforms) > 1,
 		}
 	}
-
+	// An explicit nodeName is a hard scheduling decision. If that Node was not
+	// collected and the workload does not provide a complete platform fallback,
+	// do not substitute every other observed Node platform. With no observed
+	// Node platform at all (a file scan, or a scan that collected no labelled
+	// Node) there is nothing to substitute: keep the image provider's default
+	// platform, as for a Pod without nodeName. A Pod that declares its OS
+	// (spec.os.name) without a complete platform is the exception: the default
+	// platform may not be that OS, so it stays an error.
 	observed := uniqueNodePlatforms(nodePlatforms)
+	if podSpec.NodeName != "" && (len(observed) > 0 || podOSName(podSpec) != "") {
+		return workloadPlatformSelection{constrained: true}
+	}
+
 	filtered, constrained := filterObservedPlatforms(podSpec, nodePlatforms)
 	if constrained {
 		return workloadPlatformSelection{
@@ -159,7 +177,10 @@ func filterObservedPlatforms(podSpec *corev1.PodSpec, nodePlatforms map[string]s
 		return observed, false
 	}
 
-	hasConstraint := false
+	osName := podOSName(podSpec)
+	// A declared OS is a constraint even when no Node platform was observed: the
+	// image provider's default platform may be a different OS.
+	hasConstraint := osName != ""
 	for key := range podSpec.NodeSelector {
 		if isPlatformLabel(key) {
 			hasConstraint = true
@@ -186,7 +207,7 @@ func filterObservedPlatforms(podSpec *corev1.PodSpec, nodePlatforms map[string]s
 	platformSet := make(map[string]struct{}, len(observed))
 	for nodeName, platform := range nodePlatforms {
 		parts := strings.Split(platform, "/")
-		if len(parts) < 2 {
+		if len(parts) < 2 || (osName != "" && parts[0] != osName) {
 			continue
 		}
 		labels := map[string]string{
@@ -408,7 +429,11 @@ func platformsFromSchedulingConstraints(podSpec *corev1.PodSpec) []string {
 		return nil
 	}
 
+	osName := podOSName(podSpec)
 	base := newPlatformConstraint()
+	if osName != "" {
+		base.addExact(stableOSLabel, osName)
+	}
 	for key, value := range podSpec.NodeSelector {
 		base.addExact(key, value)
 	}
@@ -425,9 +450,17 @@ func platformsFromSchedulingConstraints(podSpec *corev1.PodSpec) []string {
 	}
 
 	platformSet := make(map[string]struct{})
+	podOSLabels := map[string]string{stableOSLabel: osName, betaOSLabel: osName}
+requiredTerms:
 	for _, term := range terms {
 		constraint := base.clone()
 		for _, expression := range term.MatchExpressions {
+			if osName != "" && podOSLabels[expression.Key] != "" && isFilterablePlatformExpression(expression) {
+				if !platformExpressionMatches(expression, podOSLabels) {
+					continue requiredTerms
+				}
+				continue
+			}
 			switch expression.Operator {
 			case corev1.NodeSelectorOpIn:
 				constraint.addAllowed(expression.Key, expression.Values)

@@ -3,11 +3,15 @@ package resourcehandler
 import (
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler/partitionstore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -17,6 +21,10 @@ import (
 )
 
 func TestPullSingleResource_RateLimit429RetrySuccess(t *testing.T) {
+	synctest.Test(t, testPullSingleResourceRetrySuccess)
+}
+
+func testPullSingleResourceRetrySuccess(t *testing.T) {
 	var attempts atomic.Int32
 	mockClient := &mockDynamicClient{
 		listFunc: func(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
@@ -136,6 +144,40 @@ func TestPullResources_ConfigurableParallelism(t *testing.T) {
 		assert.Equal(t, 5, handler.getMaxParallelPulls())
 	})
 
+	t.Run("configured via environment variable with whitespace padding", func(t *testing.T) {
+		t.Setenv("KUBESCAPE_MAX_PARALLEL_PULLS", "  7  \n")
+		handler := &K8sResourceHandler{}
+		assert.Equal(t, 7, handler.getMaxParallelPulls())
+	})
+
+	t.Run("partition store in-memory configured with whitespace padding", func(t *testing.T) {
+		t.Setenv("KUBESCAPE_PARTITION_STORE", "  memory  ")
+		handler := &K8sResourceHandler{}
+		store, err := handler.newStore()
+		require.NoError(t, err)
+		require.NotNil(t, store)
+		t.Cleanup(func() { _ = store.Close() })
+		assert.IsType(t, &partitionstore.MemoryStore{}, store)
+	})
+
+	t.Run("spill dir configured with whitespace padding", func(t *testing.T) {
+		spillDir := t.TempDir()
+		t.Setenv("KUBESCAPE_PARTITION_STORE", " disk ")
+		t.Setenv("KUBESCAPE_SPILL_DIR", "  "+spillDir+"  \n")
+		handler := &K8sResourceHandler{}
+		store, err := handler.newStore()
+		require.NoError(t, err)
+		require.NotNil(t, store)
+		t.Cleanup(func() { _ = store.Close() })
+		assert.IsType(t, &partitionstore.DiskStore{}, store)
+
+		entries, err := os.ReadDir(spillDir)
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		assert.True(t, entries[0].IsDir())
+		assert.True(t, strings.HasPrefix(entries[0].Name(), "kubescape-spill-"))
+	})
+
 	t.Run("configured via scanInfo in GetResources", func(t *testing.T) {
 		handler, sessionObj, scanInfo := listedGVRsSession()
 		scanInfo.MaxParallelResourcePulls = 3
@@ -162,42 +204,46 @@ func TestPullResources_ConfigurableParallelism(t *testing.T) {
 	})
 
 	t.Run("enforces concurrency limit during pullResources", func(t *testing.T) {
-		var activeConcurrency atomic.Int32
-		var maxObservedConcurrency atomic.Int32
-
-		mockClient := &mockDynamicClient{
-			listFunc: func(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
-				current := activeConcurrency.Add(1)
-				for {
-					oldMax := maxObservedConcurrency.Load()
-					if current <= oldMax || maxObservedConcurrency.CompareAndSwap(oldMax, current) {
-						break
-					}
-				}
-				time.Sleep(20 * time.Millisecond)
-				activeConcurrency.Add(-1)
-				return &unstructured.UnstructuredList{}, nil
-			},
-		}
-
-		handler := &K8sResourceHandler{
-			k8s: &k8sinterface.KubernetesApi{
-				DynamicClient: mockClient,
-			},
-		}
-		handler.SetMaxParallelResourcePulls(2)
-
-		qrs := make(QueryableResources)
-		for i := 0; i < 6; i++ {
-			triplet := "//v1/configmaps"
-			key := triplet + fmt.Sprintf("/sel-%d", i)
-			qrs[key] = QueryableResource{
-				GroupVersionResourceTriplet: triplet,
-				FieldSelectors:              fmt.Sprintf("metadata.name=cm-%d", i),
-			}
-		}
-
-		_, _, _ = handler.pullResources(context.Background(), qrs, &EmptySelector{}, "")
-		assert.LessOrEqual(t, maxObservedConcurrency.Load(), int32(2), "concurrency must not exceed configured limit of 2")
+		synctest.Test(t, testPullResourcesConcurrencyLimit)
 	})
+}
+
+func testPullResourcesConcurrencyLimit(t *testing.T) {
+	var activeConcurrency atomic.Int32
+	var maxObservedConcurrency atomic.Int32
+
+	mockClient := &mockDynamicClient{
+		listFunc: func(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+			current := activeConcurrency.Add(1)
+			for {
+				oldMax := maxObservedConcurrency.Load()
+				if current <= oldMax || maxObservedConcurrency.CompareAndSwap(oldMax, current) {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			activeConcurrency.Add(-1)
+			return &unstructured.UnstructuredList{}, nil
+		},
+	}
+
+	handler := &K8sResourceHandler{
+		k8s: &k8sinterface.KubernetesApi{
+			DynamicClient: mockClient,
+		},
+	}
+	handler.SetMaxParallelResourcePulls(2)
+
+	qrs := make(QueryableResources)
+	for i := 0; i < 6; i++ {
+		triplet := "//v1/configmaps"
+		key := triplet + fmt.Sprintf("/sel-%d", i)
+		qrs[key] = QueryableResource{
+			GroupVersionResourceTriplet: triplet,
+			FieldSelectors:              fmt.Sprintf("metadata.name=cm-%d", i),
+		}
+	}
+
+	_, _, _ = handler.pullResources(context.Background(), qrs, &EmptySelector{}, "")
+	assert.LessOrEqual(t, maxObservedConcurrency.Load(), int32(2), "concurrency must not exceed configured limit of 2")
 }

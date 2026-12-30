@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -306,7 +305,7 @@ func validateAndResolvePrinters(scanInfo *cautils.ScanInfo, traverseDirs bool) (
 			continue
 		}
 
-		if path := resolvedOutputPath(format, scanInfo.Output); path != "" {
+		if path := resolvedScanOutputPath(format, scanInfo); path != "" {
 			if existing, collision := resolvedPaths[path]; collision {
 				return nil, fmt.Errorf("output path collision: formats %q and %q both resolve to %q; specify distinct output paths or use format-specific file extensions", existing, format, path)
 			}
@@ -394,6 +393,23 @@ func resolvedOutputPath(format, outputFile string) string {
 	return path
 }
 
+// resolvedScanOutputPath uses the same view-specific resolver as the printer
+// that will receive the report, so safety validation examines the actual
+// destination before SetWriter opens it.
+func resolvedScanOutputPath(format string, scanInfo *cautils.ScanInfo) string {
+	if scanInfo != nil && scanInfo.View == string(cautils.AttackScenarioViewType) {
+		path, explicit := printer.ResolveAttackScenarioOutputFile(format, scanInfo.Output)
+		if !explicit || path == "" || path == os.DevNull {
+			return ""
+		}
+		return path
+	}
+	if scanInfo == nil {
+		return ""
+	}
+	return resolvedOutputPath(format, scanInfo.Output)
+}
+
 // fileExtForFormat returns the extension the format's printer appends to
 // --output. An unknown format falls back to the pretty extension because
 // NewPrinter falls back to the pretty printer for it.
@@ -417,19 +433,22 @@ func isGenuineManifest(filePath string) (bool, error) {
 		return false, nil
 	}
 	statInfo, err := os.Stat(filePath)
-	if err != nil || statInfo.IsDir() || !statInfo.Mode().IsRegular() || statInfo.Size() == 0 {
+	if err != nil || statInfo.IsDir() || !statInfo.Mode().IsRegular() {
 		return false, nil
 	}
-
-	ext := strings.ToLower(filepath.Ext(filePath))
-	if ext == ".tf" {
+	if filepath.Base(filePath) == ".helmignore" {
 		return true, nil
 	}
-
-	isYaml := cautils.IsYaml(filePath) || ext == ".yaml" || ext == ".yml"
-	isJson := cautils.IsJson(filePath) || ext == ".json"
-	if !isYaml && !isJson {
+	format := cautils.OutputCollisionFileFormat(filePath)
+	if format == "" {
 		return false, nil
+	}
+	if statInfo.Size() == 0 {
+		return false, nil
+	}
+
+	if format == cautils.TerraformFileFormat {
+		return true, nil
 	}
 
 	if statInfo.Size() > cautils.DefaultMaxFileSize {
@@ -461,17 +480,12 @@ func isGenuineManifest(filePath string) (bool, error) {
 		return false, nil
 	}
 
-	format := cautils.YAML_FILE_FORMAT
-	if isJson {
-		format = cautils.JSON_FILE_FORMAT
-	}
-
 	workloads, _ := cautils.ReadFile(data, format)
 	if len(workloads) > 0 {
 		return true, nil
 	}
 
-	return hasKubernetesManifestSignatures(data, isJson), nil
+	return hasKubernetesManifestSignatures(data, format == cautils.JSON_FILE_FORMAT), nil
 }
 
 // hasKubernetesManifestSignatures checks if the data contains document-level Kubernetes
@@ -509,11 +523,23 @@ func hasKubernetesManifestSignatures(data []byte, isJson bool) bool {
 
 	// For YAML: check if document contains document-level (column-zero, unindented)
 	// apiVersion and kind or items keys.
-	scanner := bufio.NewScanner(bytes.NewReader(data))
+	// Iterate lines directly over data instead of bufio.Scanner so lines longer than
+	// bufio.MaxScanTokenSize (64KB) do not prematurely abort manifest detection.
 	hasAPIVersion := false
 	hasKindOrItems := false
-	for scanner.Scan() {
-		rawLine := scanner.Text()
+	for rest := data; len(rest) > 0; {
+		var lineBytes []byte
+		if idx := bytes.IndexByte(rest, '\n'); idx >= 0 {
+			lineBytes = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			lineBytes = rest
+			rest = nil
+		}
+		if len(lineBytes) > 0 && lineBytes[len(lineBytes)-1] == '\r' {
+			lineBytes = lineBytes[:len(lineBytes)-1]
+		}
+		rawLine := string(lineBytes)
 		trimmed := strings.TrimSpace(rawLine)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
@@ -548,8 +574,9 @@ func hasKubernetesManifestSignatures(data []byte, isJson bool) bool {
 // checkDirectoryCollision recursively inspects a directory input to verify that the
 // output destination does not alias any genuine manifest file within the directory.
 // It respects scanner path exclusion filters, prevents symlink cycles, and fails closed
-// if directory traversal encounters an unexpected error.
-func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInfo fs.FileInfo, outputFile string, visitedDirs map[any]bool) error {
+// if directory traversal encounters an unexpected error. A selected renderer can
+// consume any file in its directory, independently of plain-manifest exclusions.
+func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInfo fs.FileInfo, outputFile string, visitedDirs map[any]bool, rendererInput bool) error {
 	resolvedDir, err := filepath.EvalSymlinks(dirPath)
 	if err != nil {
 		resolvedDir = dirPath
@@ -568,7 +595,10 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 	}
 	visitedDirs[dirInfo] = true
 
-	pathFilter, _ := cautils.NewScanPathFilter(dirPath, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)
+	var pathFilter *cautils.PathFilter
+	if !rendererInput {
+		pathFilter, _ = cautils.NewScanPathFilter(resolvedDir, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)
+	}
 
 	var collisionErr error
 	walkErr := filepath.WalkDir(resolvedDir, func(source string, d fs.DirEntry, walkErr error) error {
@@ -581,7 +611,7 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 
 		if d.IsDir() {
 			// Do not skip the walk root itself even if its name begins with a dot (e.g. .manifests)
-			if source != resolvedDir && strings.HasPrefix(d.Name(), ".") {
+			if !rendererInput && source != resolvedDir && strings.HasPrefix(d.Name(), ".") {
 				return filepath.SkipDir
 			}
 			if pathFilter != nil && pathFilter.Excluded(source, true) {
@@ -600,7 +630,7 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 			if pathFilter != nil && pathFilter.Excluded(source, true) {
 				return nil
 			}
-			if err := checkDirectoryCollision(source, scanInfo, destInfo, outputFile, visitedDirs); err != nil {
+			if err := checkDirectoryCollision(source, scanInfo, destInfo, outputFile, visitedDirs, rendererInput); err != nil {
 				collisionErr = err
 				return fs.SkipAll
 			}
@@ -612,6 +642,11 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 		}
 
 		if os.SameFile(destInfo, targetInfo) {
+			if rendererInput {
+				collisionErr = fmt.Errorf("output path %q would overwrite renderer input %q; choose a different output file", outputFile, source)
+				return fs.SkipAll
+			}
+
 			isManifest, manifestErr := isGenuineManifest(source)
 			if isManifest || errors.Is(manifestErr, ErrManifestTooLargeToClassify) {
 				collisionErr = fmt.Errorf("output path %q would overwrite input manifest %q; choose a different output file", outputFile, source)
@@ -634,26 +669,41 @@ func checkDirectoryCollision(dirPath string, scanInfo *cautils.ScanInfo, destInf
 // matched by a glob pattern, checking both directly matched files and nested directories.
 // Bare relative glob patterns without a directory prefix (e.g. "*.yaml") search the
 // current directory recursively while honoring scanner exclusion rules.
-func checkGlobCollision(rawPath string, scanInfo *cautils.ScanInfo, destInfo fs.FileInfo, outputFile string) error {
-	if matches, globErr := filepath.Glob(rawPath); globErr == nil {
-		for _, match := range matches {
-			matchInfo, err := os.Stat(match)
-			if err != nil {
-				continue
+func checkGlobCollision(rawPath, scanRoot string, scanInfo *cautils.ScanInfo, destInfo fs.FileInfo, outputFile string) error {
+	nestedPattern := scanRoot != filepath.Dir(rawPath)
+	var matches []string
+	if nestedPattern {
+		filter, err := cautils.NewScanPathFilter(scanRoot, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)
+		if err != nil {
+			return fmt.Errorf("failed preparing output collision check for %q: %w", rawPath, err)
+		}
+		var discoveryErrs []error
+		matches, discoveryErrs = cautils.ScanGlobCollisionPaths(rawPath, filter)
+		if err := errors.Join(discoveryErrs...); err != nil {
+			return fmt.Errorf("failed checking output collision for %q: %w", rawPath, err)
+		}
+	} else {
+		matches, _ = filepath.Glob(rawPath)
+	}
+	for _, match := range matches {
+		matchInfo, err := os.Stat(match)
+		if err != nil {
+			continue
+		}
+		if matchInfo.IsDir() {
+			if err := checkDirectoryCollision(match, scanInfo, destInfo, outputFile, nil, nestedPattern); err != nil {
+				return err
 			}
-			if matchInfo.IsDir() {
-				if err := checkDirectoryCollision(match, scanInfo, destInfo, outputFile, nil); err != nil {
-					return err
-				}
-			} else {
-				if os.SameFile(destInfo, matchInfo) {
-					isManifest, manifestErr := isGenuineManifest(match)
-					if isManifest || errors.Is(manifestErr, ErrManifestTooLargeToClassify) {
-						return fmt.Errorf("output path %q would overwrite input manifest %q; choose a different output file", outputFile, match)
-					}
-				}
+		} else if os.SameFile(destInfo, matchInfo) {
+			isManifest, manifestErr := isGenuineManifest(match)
+			if isManifest || errors.Is(manifestErr, ErrManifestTooLargeToClassify) {
+				return fmt.Errorf("output path %q would overwrite input manifest %q; choose a different output file", outputFile, match)
 			}
 		}
+	}
+
+	if nestedPattern {
+		return nil
 	}
 
 	root, pattern := filepath.Split(rawPath)
@@ -742,7 +792,7 @@ func validateScanOutputSafety(outputFile string, scanInfo *cautils.ScanInfo, tra
 				return fmt.Errorf("output path %q would overwrite %s %q; choose a different output file", outputFile, label, inputPath)
 			}
 			if traverseDirs {
-				return checkDirectoryCollision(inputPath, scanInfo, destInfo, outputFile, nil)
+				return checkDirectoryCollision(inputPath, scanInfo, destInfo, outputFile, nil, false)
 			}
 			return nil
 		}
@@ -864,7 +914,7 @@ func validateScanOutputSafety(outputFile string, scanInfo *cautils.ScanInfo, tra
 						return fmt.Errorf("output path %q would overwrite %s %q; choose a different output file", outputFile, label, pattern)
 					}
 					if traverseDirs {
-						if err := checkDirectoryCollision(candidate, scanInfo, destInfo, outputFile, nil); err != nil {
+						if err := checkDirectoryCollision(candidate, scanInfo, destInfo, outputFile, nil, false); err != nil {
 							return err
 						}
 					}
@@ -872,8 +922,8 @@ func validateScanOutputSafety(outputFile string, scanInfo *cautils.ScanInfo, tra
 				continue
 			}
 
-			if strings.ContainsAny(candidate, "*?[]") {
-				if err := checkGlobCollision(candidate, scanInfo, destInfo, outputFile); err != nil {
+			if scanRoot, isGlob := cautils.GlobInputRoot(candidate); isGlob {
+				if err := checkGlobCollision(candidate, scanRoot, scanInfo, destInfo, outputFile); err != nil {
 					return err
 				}
 			}
@@ -896,11 +946,134 @@ func collectPolicies(ctx context.Context, clusterName string, policyIdentifiers 
 // migrated to passing their own context explicitly; see ScanContext's
 // documentation for why that matters when a *Kubescape instance is reused
 // or scan operations can overlap.
+// ScanCompletion describes how far a scan got before it returned, so a
+// caller can tell a finished scan from a finalized partial result without
+// guessing from whether an error came back.
+type ScanCompletion string
+
+const (
+	// ScanComplete means the scan finished every stage it was asked to run.
+	ScanComplete ScanCompletion = "complete"
+	// ScanPartial means useful results were finalized and are attached to
+	// the outcome, but the scan stopped before finishing: the error in Err
+	// is the reason, and the results must not be read as a complete scan.
+	ScanPartial ScanCompletion = "partial"
+	// ScanFailed means no trustworthy evaluation state exists: either no
+	// results are attached, or the attached handler was never given scan
+	// data. Err holds the failure.
+	ScanFailed ScanCompletion = "failed"
+)
+
+// ScanStage names a stage of the scan pipeline. An outcome reports the
+// stage it stopped at so a caller can tell, for example, a collection
+// failure from an evaluation failure without parsing the error text.
+type ScanStage string
+
+const (
+	StageInitialization ScanStage = "initialization"
+	StagePolicies       ScanStage = "policies"
+	StagePreflight      ScanStage = "preflight"
+	StageResources      ScanStage = "resources"
+	StageProcessing     ScanStage = "processing"
+	StagePrioritization ScanStage = "prioritization"
+	StageResults        ScanStage = "results"
+)
+
+// ScanOutcome is the typed result of ScanWithOutcome: the results handler
+// (when the scan got far enough to build one), how far the scan got, which
+// stage it stopped at (empty for a complete scan), and the error that
+// stopped it, if any. It exists so a caller does not have to infer
+// completion from the (handler, error) pair, where a partial result and a
+// total failure both arrive as a non-nil error.
+type ScanOutcome struct {
+	Results    *resultshandling.ResultsHandler
+	Completion ScanCompletion
+	Stage      ScanStage
+	Err        error
+}
+
+// ScanWithOutcome runs the scan like ScanContext but returns the typed
+// outcome instead of discarding the distinction between a finalized
+// partial result and a total failure. Scan and ScanContext remain
+// compatibility wrappers with their established behaviour.
+func (ks *Kubescape) ScanWithOutcome(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) ScanOutcome {
+	results, stage, finalized, err := ks.scanContext(ctx, scanInfo, policyIdentifiers)
+	return classifyScanOutcome(results, stage, err, finalized)
+}
+
+// classifyScanOutcome is the single place that decides completion: a scan
+// with an error is partial only when finalized results are attached to the
+// handler, because a handler that was never given scan data holds no
+// trustworthy evaluation state. A complete scan reports no stage.
+func classifyScanOutcome(results *resultshandling.ResultsHandler, stage ScanStage, err error, finalized bool) ScanOutcome {
+	// Some failures are stored on the handler instead of returned (image
+	// scanning records its error via SetScanError and the scan continues to
+	// a results handler). Fold a stored error in so such a scan can never
+	// read as complete; with finalized posture data attached it is partial.
+	if err == nil && results != nil {
+		if stored := results.GetScanError(); stored != nil {
+			err = stored
+		}
+	}
+	if err == nil {
+		// A dry run that passed preflight finished everything it was asked to
+		// run; it evaluated nothing and must expose no typed results, while the
+		// legacy handler keeps its preflight data for Scan/ScanContext callers.
+		if stage == StagePreflight {
+			return ScanOutcome{Completion: ScanComplete}
+		}
+		return ScanOutcome{Results: results, Completion: ScanComplete}
+	}
+	if !finalized || stage == StagePreflight {
+		// Preflight has collected nothing yet, and a handler whose data is
+		// only legacy state (policy selection failed before evaluation) holds
+		// no finalized evaluation state.
+		return ScanOutcome{Completion: ScanFailed, Stage: stage, Err: err}
+	}
+	if results != nil && results.GetData() != nil {
+		// Every ScanPartial returned by ScanWithOutcome must carry the partial
+		// marker so HandleResults never publishes it as a complete scan, even
+		// when the failure was stored on the handler (e.g. an image-scan error)
+		// rather than returned by scanContext.
+		if !results.IsPartial() {
+			results.MarkPartial(err)
+		}
+		return ScanOutcome{Results: results, Completion: ScanPartial, Stage: stage, Err: err}
+	}
+	// A failed outcome exposes no public handler: the proposal contract says
+	// callers cannot accidentally use an invalid result. ScanContext keeps its
+	// legacy return behavior.
+	return ScanOutcome{Completion: ScanFailed, Stage: stage, Err: err}
+}
+
 func (ks *Kubescape) Scan(scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) (*resultshandling.ResultsHandler, error) {
 	return ks.ScanContext(ks.Context(), scanInfo, policyIdentifiers)
 }
 
-// ScanContext runs a scan bound to the given ctx for its complete execution
+// ScanContext runs a scan and returns its results handler and error,
+// discarding the typed outcome. Prefer ScanWithOutcome when the caller
+// needs to distinguish a finalized partial result from a total failure.
+func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) (scanResult *resultshandling.ResultsHandler, scanErr error) {
+	results, _, finalized, err := ks.scanContext(ctx, scanInfo, policyIdentifiers)
+	// Legacy dry runs treated an access review that did not reach a verdict as
+	// non-fatal; keep that for compatibility wrappers while ScanWithOutcome
+	// reports the inconclusive preflight as a failure.
+	if errors.Is(err, errPreflightInconclusive) {
+		err = nil
+	}
+	if err != nil && results != nil && finalized {
+		// A finalized partial result returns with printer ownership transferred
+		// for ScanWithOutcome callers. Legacy callers discard the handler on
+		// error, so close its printers here. Unfinalized returns were already
+		// closed by scanContext's deferred cleanup.
+		if closeErr := results.ClosePrinters(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close printers after scan failure: %w", closeErr))
+		}
+	}
+	return results, err
+}
+
+// scanContext runs a scan bound to the given ctx for its complete execution
 // (initialization, policy/resource collection, OPA evaluation, image
 // scanning, prioritization, and teardown all observe this same ctx), rather
 // than re-reading ks.Context() at each stage. Callers that need a deadline
@@ -910,13 +1083,14 @@ func (ks *Kubescape) Scan(scanInfo *cautils.ScanInfo, policyIdentifiers []cautil
 // reused or another operation could run concurrently against it, since a
 // mid-operation ks.Context() read could observe a different deadline than
 // the one that started the operation, or an already-restored/canceled one.
-func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) (scanResult *resultshandling.ResultsHandler, scanErr error) {
+func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []cautils.PolicyIdentifier) (scanResult *resultshandling.ResultsHandler, outcomeStage ScanStage, resultsFinalized bool, scanErr error) {
+	outcomeStage = StageInitialization
 	if scanInfo == nil {
-		return nil, errors.New("uninitialized scan parameters")
+		return nil, outcomeStage, false, errors.New("uninitialized scan parameters")
 	}
 	if scanInfo.ScanImages {
 		if err := registryCredentialsFromScanInfo(scanInfo).ValidateWorkloadAuthority(); err != nil {
-			return nil, err
+			return nil, outcomeStage, false, err
 		}
 	}
 
@@ -982,7 +1156,7 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		}
 
 		// set policy getter only after setting the customerGUID
-		getters.PolicyGetter, err = getPolicyGetter(ctxInit, scanInfo.UseFrom, interfaces.tenantConfig.GetAccountID(), scanInfo.FrameworkScan, downloadReleasedPolicy, airGapped)
+		getters.PolicyGetter, err = getPolicyGetter(ctxInit, scanInfo.UseFrom, interfaces.tenantConfig.GetAccountID(), scanInfo.FrameworkScan, downloadReleasedPolicy, airGapped, policyIdentifiers)
 		if err != nil {
 			return err
 		}
@@ -1021,9 +1195,10 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	}()
 	defer scanInfo.Cleanup()
 	if err != nil {
-		return nil, err
+		return nil, outcomeStage, false, err
 	}
 
+	outcomeStage = StagePolicies
 	// ===================== policies =====================
 	var scanData *cautils.OPASessionObj
 	err = func() error {
@@ -1044,28 +1219,40 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		return nil
 	}()
 	if err != nil {
-		return resultsHandling, err
+		return resultsHandling, outcomeStage, false, err
 	}
 
 	// A dry run and collection both start with discovery calls that take no context, so a deadline that already passed stops the scan here.
 	if err := ctx.Err(); err != nil {
-		return resultsHandling, fmt.Errorf("scan stopped before collecting resources: %w", err)
+		return resultsHandling, outcomeStage, false, fmt.Errorf("scan stopped before collecting resources: %w", err)
 	}
+	outcomeStage = StagePreflight
 	if scanInfo.DryRun {
+		// Keep the legacy handler state identical to before: Scan/ScanContext
+		// callers can still read the scan data after preflight. The typed
+		// outcome classifies a dry run by its stage, not by attached data.
 		resultsHandling.SetData(scanData)
 		result, err := interfaces.resourceHandler.Preflight(ctx, scanData, scanInfo)
 		if err != nil {
-			return resultsHandling, err
+			return resultsHandling, outcomeStage, false, err
 		}
 		printPreflightResult(result)
 		if denied := result.Denied(); len(denied) > 0 {
-			return resultsHandling, fmt.Errorf("dry-run: %d required resource type(s) cannot be listed with the current credentials", len(denied))
+			return resultsHandling, outcomeStage, false, fmt.Errorf("dry-run: %d required resource type(s) cannot be listed with the current credentials", len(denied))
+		}
+		if errored := result.Errored(); len(errored) > 0 {
+			reason := errored[0].Reason
+			if reason == "" {
+				reason = "no access decision obtained"
+			}
+			return resultsHandling, outcomeStage, false, fmt.Errorf("%w: %d required resource type(s) could not be checked (%s: %s)", errPreflightInconclusive, len(errored), errored[0].GVR, reason)
 		}
 		// Nothing was collected or evaluated, so callers skip HandleResults
 		// for a dry run. Scan keeps ownership of the printers and closes them.
-		return resultsHandling, nil
+		return resultsHandling, outcomeStage, false, nil
 	}
 
+	outcomeStage = StageResources
 	// ===================== resources =====================
 	// Determine if streaming should be enabled
 	enableStreaming := scanInfo.EnableStreaming
@@ -1095,10 +1282,12 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		err = func() error {
 			ctxResources, spanResources := otel.Tracer("").Start(ctx, "resources")
 			defer spanResources.End()
-			return collectAndProcessResourcesWithStreaming(ctxResources, interfaces.resourceHandler, scanData, scanInfo, interfaces.tenantConfig.GetContextName(), scanInfo.ExcludedNamespaces, scanInfo.IncludeNamespaces, scanInfo.EnableRegoPrint, scanInfo.ControlTimeout, estimatedClusterSize)
+			streamStage, streamErr := collectAndProcessResourcesWithStreaming(ctxResources, interfaces.resourceHandler, scanData, scanInfo, interfaces.tenantConfig.GetContextName(), scanInfo.ExcludedNamespaces, scanInfo.IncludeNamespaces, scanInfo.EnableRegoPrint, scanInfo.ControlTimeout, estimatedClusterSize)
+			outcomeStage = streamStage
+			return streamErr
 		}()
 		if err != nil {
-			return resultsHandling, err
+			return resultsHandling, outcomeStage, false, err
 		}
 	} else {
 		// Use traditional approach for small clusters
@@ -1108,7 +1297,7 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 			return resourcehandler.CollectResources(ctxResources, interfaces.resourceHandler, scanData, scanInfo)
 		}()
 		if err != nil {
-			return resultsHandling, err
+			return resultsHandling, outcomeStage, false, err
 		}
 
 		k8sConfig := k8sinterface.GetK8sConfig()
@@ -1121,25 +1310,61 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 			defer shutdownRecorder()
 		}
 		reportResults := opaprocessor.NewOPAProcessor(scanData, deps, interfaces.tenantConfig.GetContextName(), scanInfo.ExcludedNamespaces, scanInfo.IncludeNamespaces, scanInfo.EnableRegoPrint, exceptionRecorder)
+		reportResults.ShowSecrets = scanInfo.ShowSecrets
 		reportResults.ControlTimeout = scanInfo.ControlTimeout
 		reportResults.SetWholeClusterPolicy(scanInfo.GetWholeClusterPolicy())
 		if cacheStore := loadIncrementalCacheIfEnabled(ctxOpa, scanInfo, scanData); cacheStore != nil {
 			reportResults.SetIncrementalCache(cacheStore)
 			defer func() {
-				if flushErr := cacheStore.Flush(); flushErr != nil {
+				if flushErr := cacheStore.FlushContext(ctxOpa); flushErr != nil {
 					logger.L().Ctx(ctxOpa).Warning("failed to persist incremental scan cache", helpers.Error(flushErr))
 				}
 			}()
 		}
+		outcomeStage = StageProcessing
 		if err = reportResults.ProcessRulesListener(ctxOpa, cautils.NewProgressHandler("")); err != nil {
 			logger.L().Ctx(ctxOpa).Error("failed to process rules", helpers.Error(err))
-			// The eager listener finalizes its accumulated results before returning
-			// an error. Streaming errors can return before that invariant holds.
-			resultsHandling.SetData(scanData)
-			return resultsHandling, fmt.Errorf("%w", err)
+			// The eager listener finalizes its accumulated results before
+			// returning an evaluation error, but a policy-selection error
+			// (for example an --include-controls name that matches nothing)
+			// returns before any evaluation or finalization, so attaching
+			// scanData there would dress a scan that evaluated nothing as
+			// a partial result. Only attach when finalization ran (the
+			// listener builds the summary/coverage state), keeping the
+			// selection failure a ScanFailed outcome.
+			if reportResults.HasEvaluated() {
+				resultsHandling.SetData(scanData)
+				// Prepare before protection because the report needs the original
+				// resource identities, and partial results may still be rendered.
+				prepareErr := resultsHandling.PrepareAttackScenarioReport(scanInfo)
+				// ScanWithOutcome exposes this handler as a partial result, so the
+				// requested --hide/--encrypt protection must run before the return.
+				protected, protectErr := protectResults(scanInfo, resultsHandling)
+				if protectErr != nil {
+					return nil, outcomeStage, false, errors.Join(err, prepareErr, protectErr)
+				}
+				resultsHandling = protected
+				resultsFinalized = true
+				// A partial handler may be rendered by its caller, so it owns the
+				// printers from here on instead of the scan's deferred close.
+				printersOwnedByScan = false
+				if prepareErr != nil {
+					err = errors.Join(err, prepareErr)
+				}
+				// Carry the partial state to the rendering/submission boundary so
+				// HandleResults never presents or uploads this as a complete scan.
+				resultsHandling.MarkPartial(err)
+			} else {
+				// Legacy Scan/ScanContext callers always received scanData on
+				// this path; keep that data on the legacy handler while the
+				// typed outcome reports ScanFailed because nothing was finalized.
+				resultsHandling.SetData(scanData)
+			}
+			return resultsHandling, outcomeStage, resultsFinalized, fmt.Errorf("%w", err)
 		}
 	}
 
+	outcomeStage = StagePrioritization
 	// ======================== prioritization ===================
 	if scanInfo.PrintAttackTree || isPrioritizationScanType(scanInfo.ScanType) {
 		err := func() error {
@@ -1157,7 +1382,7 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 			return nil
 		}()
 		if err != nil {
-			return resultsHandling, err
+			return resultsHandling, outcomeStage, false, err
 		}
 		if isPrioritizationScanType(scanInfo.ScanType) {
 			scanData.SetTopWorkloads()
@@ -1167,11 +1392,60 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	if scanInfo.ScanImages {
 		resultsHandling.SetScanError(scanImages(scanInfo.ScanType, scanData, ctx, resultsHandling, scanInfo, interfaces.k8s))
 	}
+	outcomeStage = StageResults
 	// ========================= results handling =====================
 	resultsHandling.SetData(scanData)
+	// VAP policy labels carry original control IDs, so reconcile them before
+	// --hide or encryption rekeys summary controls.
+	resultsHandling.PrepareVAPReport()
+	resultsHandling.PrepareWebhookReport(scanInfo)
+	// Scenario evaluation must observe real resource identities. Keep it after
+	// every collector/analyzer (and optional image scan) has finished, but
+	// before --hide or encryption mutates the shared posture session.
+	if err := resultsHandling.PrepareAttackScenarioReport(scanInfo); err != nil {
+		protected, protectErr := protectResults(scanInfo, resultsHandling)
+		if protectErr != nil {
+			return nil, outcomeStage, false, errors.Join(err, protectErr)
+		}
+		resultsFinalized = true
+		printersOwnedByScan = false
+		protected.MarkPartial(err)
+		return protected, outcomeStage, resultsFinalized, err
+	}
+	if scanInfo != nil && scanInfo.View == string(cautils.AttackScenarioViewType) {
+		if err := attackScenarioEvaluationContextError(ctx); err != nil {
+			protected, protectErr := protectResults(scanInfo, resultsHandling)
+			if protectErr != nil {
+				return nil, outcomeStage, false, errors.Join(err, protectErr)
+			}
+			resultsFinalized = true
+			printersOwnedByScan = false
+			protected.MarkPartial(err)
+			return protected, outcomeStage, resultsFinalized, err
+		}
+	}
 
+	resultsHandling, err = protectResults(scanInfo, resultsHandling)
+	if err != nil {
+		return nil, outcomeStage, false, err
+	}
+
+	resultsFinalized = true
+	printersOwnedByScan = false
+	return resultsHandling, outcomeStage, resultsFinalized, nil
+}
+
+// protectResults masks sensitive Terraform values in results and applies the
+// scan's requested privacy transform to them before they are exposed, including
+// a partial result returned after an evaluation error. A failed transform
+// returns no handler so unprotected data cannot be published as a partial
+// outcome.
+func protectResults(scanInfo *cautils.ScanInfo, resultsHandling *resultshandling.ResultsHandler) (*resultshandling.ResultsHandler, error) {
+	if scanInfo == nil || resultsHandling == nil {
+		return resultsHandling, nil
+	}
+	opaprocessor.RedactTerraformValues(resultsHandling.GetData())
 	if scanInfo.EncryptionEnabled {
-
 		masterKey, err := reportcrypto.GetMasterKeyFromEnv("encryption")
 		if err != nil {
 			return nil, err
@@ -1205,21 +1479,29 @@ func (ks *Kubescape) ScanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 				err,
 			)
 		}
-
-	} else if scanInfo.Hide {
-
-		if err := anonymizer.Apply(
-			resultsHandling,
-		); err != nil {
+		return resultsHandling, nil
+	}
+	if scanInfo.Hide {
+		if err := anonymizer.Apply(resultsHandling); err != nil {
 			return nil, fmt.Errorf(
 				"failed to hide sensitive fields: %w",
 				err,
 			)
 		}
 	}
-
-	printersOwnedByScan = false
 	return resultsHandling, nil
+}
+
+// errPreflightInconclusive marks a dry run whose access review did not reach a
+// verdict for at least one required resource type. The typed outcome reports
+// it as a failed preflight; legacy Scan/ScanContext ignore it as before.
+var errPreflightInconclusive = errors.New("dry-run: could not determine access for required resource type(s)")
+
+func attackScenarioEvaluationContextError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("scan stopped during attack-scenario evaluation: %w", err)
+	}
+	return nil
 }
 
 func resolveClusterContext(scanInfo *cautils.ScanInfo) error {
@@ -1234,14 +1516,14 @@ func resolveClusterContext(scanInfo *cautils.ScanInfo) error {
 
 func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx context.Context, resultsHandling *resultshandling.ResultsHandler, scanInfo *cautils.ScanInfo, k8sApi *k8sinterface.KubernetesApi) error {
 	var scanningContext cautils.ScanningContext
+	var platformOverride string
+	var registryMapping map[string]string
 	if scanInfo != nil {
 		scanningContext = scanInfo.GetScanningContext()
-	}
-	platformOverride := ""
-	if scanInfo != nil {
 		platformOverride = scanInfo.ImagePlatform
+		registryMapping = scanInfo.RegistryMapping
 	}
-	imagesToScan, imageToCreds, containerErrors := collectImageScanTargets(scanType, scanData, ctx, scanningContext, k8sApi, platformOverride)
+	imagesToScan, imageToCreds, containerErrors := collectImageScanTargetsWithMapping(scanType, scanData, ctx, scanningContext, k8sApi, platformOverride, registryMapping)
 	if imagesToScan.IsEmpty() {
 		return errors.Join(containerErrors...)
 	}
@@ -1249,8 +1531,9 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 	failOnStale, maxDBAge := imagescan.ResolveDBAgeGate(scanInfo.FailOnStaleDB, scanInfo.FailOnStaleDBSet, scanInfo.MaxDBAge, scanInfo.MaxDBAgeSet)
 	distCfg, installCfg, shouldUpdate, err := imagescan.NewDefaultDBConfig(scanInfo.ListingURL, scanInfo.SkipDBUpdate, failOnStale)
 	if err != nil {
-		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", scanInfo.ListingURL, err))
-		return errors.Join(append(containerErrors, fmt.Errorf("invalid Grype database URL %q: %w", scanInfo.ListingURL, err))...)
+		safeURL := imagescan.RedactDBURLCredentials(scanInfo.ListingURL)
+		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", safeURL, err))
+		return errors.Join(append(containerErrors, fmt.Errorf("invalid Grype database URL %q: %w", safeURL, err))...)
 	}
 	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {
@@ -1262,7 +1545,7 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 	// Deferred into the joined error so image results are still collected first.
 	staleDBErr := imagescan.EnforceDBAge(svc, shouldUpdate, failOnStale, maxDBAge)
 	defaultCreds := registryCredentialsFromScanInfo(scanInfo)
-	jobs := buildWorkloadImageScanJobs(imagesToScan, imageToCreds, defaultCreds, scanInfo.RegistryMapping)
+	jobs := buildWorkloadImageScanJobs(imagesToScan, imageToCreds, defaultCreds, registryMapping)
 
 	concurrency := scanInfo.ImageScanConcurrency
 	if concurrency <= 0 {
@@ -1274,9 +1557,11 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 
 // buildWorkloadImageScanJobs turns the collected targets into scan jobs, ordered by
 // image and then platform. Credentials resolved from a workload's
-// imagePullSecrets win, in the order collectImageScanTargets put them in, which
-// is the order the scan tries them; the CLI registry credentials are used only
-// when none resolved for the image.
+// imagePullSecrets win per registry host, in the order collectImageScanTargets
+// put them in, which is the order the scan tries them; the CLI registry
+// credentials are evaluated independently for the original and mapped mirror
+// hosts and added last when no pull secret that a workload names itself resolved
+// for that host. A credential from a service account does not displace them.
 func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageToCreds map[string][]imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, registryMapping map[string]string) []ImageScanJob {
 	jobs := make([]ImageScanJob, 0, imagesToScan.Cardinality())
 	for target := range imagesToScan.Iter() {
@@ -1286,7 +1571,7 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 			credsList = append(credsList, resolvedCreds...)
 		}
 
-		if len(credsList) == 0 && (defaultCreds.Token != "" || defaultCreds.Username != "" || defaultCreds.Password != "") {
+		if shouldAppendDefaultCredsWithSelectorMode(credsList, defaultCreds, img, registryMapping, false) {
 			credsList = append(credsList, defaultCreds)
 		}
 
@@ -1294,6 +1579,7 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 			Image:                   img,
 			Platform:                target.Platform,
 			SkipUnavailablePlatform: target.SkipUnavailable,
+			LiteralImageRef:         true,
 			RegistryCredentials:     credsList,
 			RegistryMapping:         registryMapping,
 		})
@@ -1305,6 +1591,50 @@ func buildWorkloadImageScanJobs(imagesToScan mapset.Set[ImageScanTarget], imageT
 		return jobs[i].Platform < jobs[j].Platform
 	})
 	return jobs
+}
+
+func shouldAppendDefaultCreds(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string) bool {
+	return shouldAppendDefaultCredsWithSelectorMode(credsList, defaultCreds, image, registryMapping, true)
+}
+
+func shouldAppendDefaultCredsWithSelectorMode(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, registryMapping map[string]string, allowSourceSelectors bool) bool {
+	if defaultCreds.Token == "" && defaultCreds.Username == "" && defaultCreds.Password == "" {
+		return false
+	}
+	credsList = slices.DeleteFunc(slices.Clone(credsList), func(creds imagescan.RegistryCredentials) bool {
+		return creds.FromServiceAccount
+	})
+	if len(credsList) == 0 {
+		return true
+	}
+	if cliCredsFillRegistryGapWithSelectorMode(credsList, defaultCreds, image, allowSourceSelectors) {
+		return true
+	}
+	if len(registryMapping) == 0 {
+		return false
+	}
+	mappedImage, matched, err := applyRegistryMappingWithSelectorMode(image, registryMapping, allowSourceSelectors)
+	if err != nil || !matched {
+		return false
+	}
+	return cliCredsFillRegistryGapWithSelectorMode(credsList, defaultCreds, mappedImage, allowSourceSelectors)
+}
+
+func cliCredsFillRegistryGapWithSelectorMode(credsList []imagescan.RegistryCredentials, defaultCreds imagescan.RegistryCredentials, image string, allowSourceSelectors bool) bool {
+	host, ok := imageRegistryHostWithSelectorMode(image, allowSourceSelectors)
+	if !ok {
+		return false
+	}
+	return credentialsMatchRegistry(defaultCreds, host) && !hasCredentialsForRegistry(credsList, host)
+}
+
+func hasCredentialsForRegistry(credsList []imagescan.RegistryCredentials, host string) bool {
+	for _, creds := range credsList {
+		if credentialsMatchRegistry(creds, host) {
+			return true
+		}
+	}
+	return false
 }
 
 func scanImageJobsWithDiscoveryErrors(ctx context.Context, svc imageScanService, concurrency int, jobs []ImageScanJob, resultsHandling *resultshandling.ResultsHandler, discoveryErrors []error) error {
@@ -1346,8 +1676,20 @@ func scanImageJobs(ctx context.Context, svc imageScanService, concurrency int, j
 }
 
 func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx context.Context, scanningContext cautils.ScanningContext, k8sApi *k8sinterface.KubernetesApi, platformOverride string) (mapset.Set[ImageScanTarget], map[string][]imagescan.RegistryCredentials, []error) {
+	return collectImageScanTargetsWithMapping(scanType, scanData, ctx, scanningContext, k8sApi, platformOverride, nil)
+}
+
+func collectImageScanTargetsWithMapping(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx context.Context, scanningContext cautils.ScanningContext, k8sApi *k8sinterface.KubernetesApi, platformOverride string, registryMapping map[string]string) (mapset.Set[ImageScanTarget], map[string][]imagescan.RegistryCredentials, []error) {
 	imagesToScan := mapset.NewSet[ImageScanTarget]()
 	resolvedCreds := make(map[string][]registryCredential)
+	normalizedPlatformOverride := strings.TrimSpace(platformOverride)
+	if normalizedPlatformOverride != "" {
+		var err error
+		normalizedPlatformOverride, err = imagescan.NormalizePlatform(normalizedPlatformOverride)
+		if err != nil {
+			return imagesToScan, map[string][]imagescan.RegistryCredentials{}, []error{fmt.Errorf("invalid image platform override: %w", err)}
+		}
+	}
 	var containerErrors []error
 	var nodePlatforms map[string]string
 	if scanData != nil {
@@ -1362,21 +1704,38 @@ func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASe
 	pullSecrets := newPullSecretCache(k8sApi)
 
 	collectWorkload := func(wl *workloadinterface.Workload) {
+		// Read the pod spec where the kind keeps it; wl still names the workload.
+		pod := podSpecView(wl)
 		images, workloadContainerErrors := getAllWorkloadImages(wl)
 		for _, containerErr := range workloadContainerErrors {
 			logger.L().Error("failed to collect image scan targets", helpers.Error(containerErr))
 			containerErrors = append(containerErrors, containerErr)
 		}
-		platforms := []string{platformOverride}
+		recordPlatforms := func(platforms []string) {
+			if scanData == nil {
+				return
+			}
+			if scanData.ImageScanPlatforms == nil {
+				scanData.ImageScanPlatforms = make(map[string][]string)
+			}
+			scanData.ImageScanPlatforms[wl.GetID()] = append([]string(nil), platforms...)
+		}
+
+		selection := selectWorkloadPlatforms(pod, nodePlatforms)
+		// Keep workload evidence separate from the scanner's default-platform
+		// fallback. An empty inferred selection is meaningful: it must not turn
+		// the unscoped scan job below into evidence for this workload.
+		recordPlatforms(selection.platforms)
+
+		platforms := []string{normalizedPlatformOverride}
 		skipUnavailable := false
-		if platformOverride == "" {
-			selection := selectWorkloadPlatforms(wl, nodePlatforms)
+		if normalizedPlatformOverride == "" {
 			platforms = selection.platforms
 			skipUnavailable = selection.skipUnavailable
 			if len(platforms) == 0 {
 				if selection.constrained {
 					containerErrors = append(containerErrors, fmt.Errorf(
-						"no observed image platform satisfies the scheduling constraints for %s", wl.GetID()))
+						"no observed image platform satisfies the scheduling constraints for %s; use --image-platform to choose one", wl.GetID()))
 					return
 				}
 				platforms = []string{""}
@@ -1392,7 +1751,12 @@ func collectImageScanTargets(scanType cautils.ScanTypes, scanData *cautils.OPASe
 					Image: image, Platform: platform, SkipUnavailable: skipUnavailable,
 				})
 			}
-			resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, wl, image)...)
+			resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, pod, image)...)
+			if len(registryMapping) > 0 {
+				if mappedImage, matched, err := applyWorkloadRegistryMapping(image, registryMapping); err == nil && matched {
+					resolvedCreds[image] = append(resolvedCreds[image], resolveRegistryCredentials(ctx, pullSecrets, pod, mappedImage)...)
+				}
+			}
 		}
 	}
 
@@ -1589,7 +1953,7 @@ func loadIncrementalCacheIfEnabled(ctx context.Context, scanInfo *cautils.ScanIn
 		logger.L().Ctx(ctx).Warning("failed to derive incremental scan cache version, proceeding without cache", helpers.Error(versionErr))
 		return nil
 	}
-	cacheStore, cacheErr := scancache.Load(getter.DefaultLocalStore, cacheVersion)
+	cacheStore, cacheErr := scancache.LoadContext(ctx, getter.DefaultLocalStore, cacheVersion)
 	if cacheErr != nil {
 		logger.L().Ctx(ctx).Warning("failed to load incremental scan cache, proceeding without it", helpers.Error(cacheErr))
 		return nil
@@ -1597,11 +1961,14 @@ func loadIncrementalCacheIfEnabled(ctx context.Context, scanInfo *cautils.ScanIn
 	return cacheStore
 }
 
-func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandler resourcehandler.IResourceHandler, scanData *cautils.OPASessionObj, scanInfo *cautils.ScanInfo, clusterName string, excludedNamespaces string, includeNamespaces string, enableRegoPrint bool, controlTimeout time.Duration, estimatedClusterSize int) error {
+func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandler resourcehandler.IResourceHandler, scanData *cautils.OPASessionObj, scanInfo *cautils.ScanInfo, clusterName string, excludedNamespaces string, includeNamespaces string, enableRegoPrint bool, controlTimeout time.Duration, estimatedClusterSize int) (ScanStage, error) {
 	// The eager collector initializes this metadata before constructing the OPA
 	// processor. Do the same here because the cloud provider is a policy input,
 	// not only report metadata.
 	resourcehandler.CollectClusterMetadata(ctx, resourceHandler, scanData)
+	if err := cautils.CheckRequestedControlsScope(ctx, scanData, scanInfo); err != nil {
+		return StageResources, err
+	}
 
 	// Construct the processor before starting the producer goroutine. The
 	// producer does not touch scanData's resource maps (it carries them on the
@@ -1619,12 +1986,13 @@ func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandle
 		defer shutdownRecorder()
 	}
 	reportResults := opaprocessor.NewOPAProcessor(scanData, deps, clusterName, excludedNamespaces, includeNamespaces, enableRegoPrint, exceptionRecorder)
+	reportResults.ShowSecrets = scanInfo.ShowSecrets
 	reportResults.ControlTimeout = controlTimeout
 	reportResults.SetWholeClusterPolicy(scanInfo.GetWholeClusterPolicy())
 	if cacheStore := loadIncrementalCacheIfEnabled(ctx, scanInfo, scanData); cacheStore != nil {
 		reportResults.SetIncrementalCache(cacheStore)
 		defer func() {
-			if flushErr := cacheStore.Flush(); flushErr != nil {
+			if flushErr := cacheStore.FlushContext(ctx); flushErr != nil {
 				logger.L().Ctx(ctx).Warning("failed to persist incremental scan cache", helpers.Error(flushErr))
 			}
 		}()
@@ -1636,7 +2004,7 @@ func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandle
 
 	batchChan, errChan, expectedNamespaceBatches, err := resourceHandler.StreamResourcesBatches(streamCtx, scanData, scanInfo)
 	if err != nil {
-		return fmt.Errorf("failed to start resource streaming: %w", err)
+		return StageResources, fmt.Errorf("failed to start resource streaming: %w", err)
 	}
 	// AllResources is still empty here — the producer goroutine fills it only
 	// after the resident batch is sent — so the frozen bucketing count must
@@ -1645,10 +2013,26 @@ func collectAndProcessResourcesWithStreaming(ctx context.Context, resourceHandle
 
 	// Process batches with streaming
 	if err := reportResults.ProcessWithStreaming(streamCtx, batchChan, errChan, cautils.NewProgressHandler(""), expectedNamespaceBatches); err != nil {
-		return fmt.Errorf("failed to process rules with streaming: %w", err)
+		// Producer failures collected resources, so they are resource-stage
+		// failures like an eager collection error. Evaluation failures belong
+		// to the processing stage, matching the eager path's ProcessRulesListener.
+		if streamingFailureStage(err) == StageResources {
+			return StageResources, fmt.Errorf("failed to collect resources with streaming: %w", err)
+		}
+		return StageProcessing, fmt.Errorf("failed to process rules with streaming: %w", err)
 	}
 
-	return nil
+	return StageProcessing, nil
+}
+
+// streamingFailureStage reports whether a ProcessWithStreaming error came from
+// the asynchronous resource producer or from evaluation.
+func streamingFailureStage(err error) ScanStage {
+	var streamErr *opaprocessor.ResourceStreamError
+	if errors.As(err, &streamErr) {
+		return StageResources
+	}
+	return StageProcessing
 }
 
 func getAllWorkloadImages(wl *workloadinterface.Workload) ([]string, []error) {
@@ -1657,8 +2041,9 @@ func getAllWorkloadImages(wl *workloadinterface.Workload) ([]string, []error) {
 	addContainerError := func(containerClass string, err error) {
 		containerErrors = append(containerErrors, fmt.Errorf("failed to get %s for kind: %s, name: %s, namespace: %s: %w", containerClass, wl.GetKind(), wl.GetName(), wl.GetNamespace(), err))
 	}
+	pod := podSpecView(wl)
 
-	if containers, err := wl.GetContainers(); err != nil {
+	if containers, err := pod.GetContainers(); err != nil {
 		addContainerError("containers", err)
 	} else {
 		for _, c := range containers {
@@ -1667,7 +2052,7 @@ func getAllWorkloadImages(wl *workloadinterface.Workload) ([]string, []error) {
 			}
 		}
 	}
-	if initContainers, err := wl.GetInitContainers(); err != nil {
+	if initContainers, err := pod.GetInitContainers(); err != nil {
 		addContainerError("init containers", err)
 	} else {
 		for _, c := range initContainers {
@@ -1676,7 +2061,7 @@ func getAllWorkloadImages(wl *workloadinterface.Workload) ([]string, []error) {
 			}
 		}
 	}
-	if ephemeralContainers, err := wl.GetEphemeralContainers(); err != nil {
+	if ephemeralContainers, err := pod.GetEphemeralContainers(); err != nil {
 		addContainerError("ephemeral containers", err)
 	} else {
 		for _, c := range ephemeralContainers {

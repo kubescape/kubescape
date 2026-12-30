@@ -5,18 +5,21 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/pprof"
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/metrics"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/httphandler/docs"
 	handlerequestsv1 "github.com/kubescape/kubescape/v4/httphandler/handlerequests/v1"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -81,14 +84,13 @@ func SetupHTTPListener(ctx context.Context, auth func(http.Handler) http.Handler
 
 	logger.L().Info("Started Kubescape server", helpers.String("port", getPort()), helpers.String("version", versioncheck.BuildNumber))
 
-	servePprof()
-
-	return serveUntilShutdown(ctx, server, ln, httpHandler, scanDrainPeriod, applicationShutdownTimeout)
+	pprofServer := servePprof()
+	return serveUntilShutdown(ctx, server, ln, httpHandler, scanDrainPeriod, applicationShutdownTimeout, pprofServer)
 }
 
 // serveUntilShutdown joins both HTTP draining and the application-owned worker.
 // Durations are internal policy, passed explicitly for deterministic tests.
-func serveUntilShutdown(ctx context.Context, server *http.Server, ln net.Listener, handler *handlerequestsv1.HTTPHandler, drainPeriod, shutdownTimeout time.Duration) error {
+func serveUntilShutdown(ctx context.Context, server *http.Server, ln net.Listener, handler *handlerequestsv1.HTTPHandler, drainPeriod, shutdownTimeout time.Duration, pprofServer *http.Server) error {
 	served := make(chan error, 1)
 	go func() {
 		if server.TLSConfig != nil {
@@ -115,6 +117,17 @@ func serveUntilShutdown(ctx context.Context, server *http.Server, ln net.Listene
 	go func() {
 		workerResult <- handler.Shutdown(shutdownCtx, time.Until(shutdownStarted.Add(drainPeriod)))
 	}()
+	var pprofResult chan error
+	if pprofServer != nil {
+		pprofResult = make(chan error, 1)
+		go func() {
+			err := pprofServer.Shutdown(shutdownCtx)
+			if err != nil {
+				err = errors.Join(err, pprofServer.Close())
+			}
+			pprofResult <- err
+		}()
+	}
 	httpErr := server.Shutdown(shutdownCtx)
 	if httpErr != nil {
 		httpErr = errors.Join(httpErr, server.Close())
@@ -126,11 +139,85 @@ func serveUntilShutdown(ctx context.Context, server *http.Server, ln net.Listene
 	if expectedClose && errors.Is(serveErr, http.ErrServerClosed) {
 		serveErr = nil
 	}
+	if pprofResult != nil {
+		httpErr = errors.Join(httpErr, <-pprofResult)
+	}
 	err := errors.Join(serveErr, httpErr, workerErr)
 	if err == nil {
 		logger.L().Info("Kubescape server shutdown complete")
 	}
 	return err
+}
+
+var (
+	errTLSFileNotRegular = errors.New("TLS credential file is not a regular file")
+	errTLSFileTooLarge   = errors.New("TLS credential file exceeds maximum size limit")
+)
+
+func readBoundedTLSFile(kind, path string, limit int64) ([]byte, os.FileInfo, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil, fmt.Errorf("failed to stat %s file %q: %w", kind, path, os.ErrNotExist)
+	}
+	statInfo, err := os.Stat(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to stat %s file %q: %w", kind, path, err)
+	}
+	if statInfo.IsDir() {
+		return nil, nil, fmt.Errorf("%q is a directory, not a file: %w", path, errTLSFileNotRegular)
+	}
+	if !statInfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: %q", errTLSFileNotRegular, path)
+	}
+
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if info.IsDir() {
+		return nil, nil, fmt.Errorf("%q is a directory, not a file: %w", path, errTLSFileNotRegular)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%w: %q", errTLSFileNotRegular, path)
+	}
+	if info.Size() > limit {
+		return nil, nil, fmt.Errorf("%w: %q exceeds the %d byte limit", errTLSFileTooLarge, path, limit)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		clear(data)
+		return nil, nil, err
+	}
+	if int64(len(data)) > limit {
+		clear(data)
+		return nil, nil, fmt.Errorf("%w: %q exceeds the %d byte limit", errTLSFileTooLarge, path, limit)
+	}
+	return data, info, nil
+}
+
+func loadBoundedTLSKeyPair(certFile, keyFile string) (tls.Certificate, os.FileInfo, os.FileInfo, error) {
+	limit := filesizelimit.GetMaxFileSize()
+	certPEM, certInfo, err := readBoundedTLSFile("cert", certFile, limit)
+	if err != nil {
+		return tls.Certificate{}, nil, nil, err
+	}
+	keyPEM, keyInfo, err := readBoundedTLSFile("key", keyFile, limit)
+	if err != nil {
+		return tls.Certificate{}, nil, nil, err
+	}
+	defer clear(keyPEM)
+
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return tls.Certificate{}, nil, nil, err
+	}
+	return pair, certInfo, keyInfo, nil
 }
 
 func loadTLSKey(certFile, keyFile string) (*tls.Certificate, error) {
@@ -141,7 +228,7 @@ func loadTLSKey(certFile, keyFile string) (*tls.Certificate, error) {
 		return nil, fmt.Errorf("both KS_CERT_FILE and KS_KEY_FILE must be set to enable TLS (got certFile=%q, keyFile=%q)", certFile, keyFile)
 	}
 
-	pair, err := tls.LoadX509KeyPair(certFile, keyFile)
+	pair, _, _, err := loadBoundedTLSKeyPair(certFile, keyFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load key pair: %w", err)
 	}
@@ -209,31 +296,21 @@ func (r *tlsReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, 
 }
 
 // reload reads and parses the certificate and private key files unconditionally,
-// recording file metadata.
+// recording file metadata from the opened descriptors.
 func (r *tlsReloader) reload() error {
-	certStat, err := os.Stat(r.certFile)
+	pair, certInfo, keyInfo, err := loadBoundedTLSKeyPair(r.certFile, r.keyFile)
 	if err != nil {
-		return fmt.Errorf("failed to stat cert file %q: %w", r.certFile, err)
-	}
-
-	keyStat, err := os.Stat(r.keyFile)
-	if err != nil {
-		return fmt.Errorf("failed to stat key file %q: %w", r.keyFile, err)
-	}
-
-	pair, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
-	if err != nil {
-		return fmt.Errorf("failed to load key pair: %w", err)
+		return err
 	}
 
 	r.mu.Lock()
 	r.cert = &pair
-	r.certFileInfo = certStat
-	r.keyFileInfo = keyStat
-	r.certModTime = certStat.ModTime()
-	r.certSize = certStat.Size()
-	r.keyModTime = keyStat.ModTime()
-	r.keySize = keyStat.Size()
+	r.certFileInfo = certInfo
+	r.keyFileInfo = keyInfo
+	r.certModTime = certInfo.ModTime()
+	r.certSize = certInfo.Size()
+	r.keyModTime = keyInfo.ModTime()
+	r.keySize = keyInfo.Size()
 	r.mu.Unlock()
 
 	return nil
@@ -278,18 +355,18 @@ func (r *tlsReloader) maybeReload() error {
 		return nil
 	}
 
-	pair, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	pair, certInfo, keyInfo, err := loadBoundedTLSKeyPair(r.certFile, r.keyFile)
 	if err != nil {
 		return fmt.Errorf("failed to load rotated key pair: %w", err)
 	}
 
 	r.cert = &pair
-	r.certFileInfo = certStat
-	r.keyFileInfo = keyStat
-	r.certModTime = certStat.ModTime()
-	r.certSize = certStat.Size()
-	r.keyModTime = keyStat.ModTime()
-	r.keySize = keyStat.Size()
+	r.certFileInfo = certInfo
+	r.keyFileInfo = keyInfo
+	r.certModTime = certInfo.ModTime()
+	r.certSize = certInfo.Size()
+	r.keyModTime = keyInfo.ModTime()
+	r.keySize = keyInfo.Size()
 
 	logger.L().Info("reloaded TLS certificate and key pair",
 		helpers.String("certFile", r.certFile),
@@ -351,19 +428,20 @@ func getPprofAddr() string {
 // mux does not undo that. It's inert here because SetupHTTPListener always
 // sets server.Handler, so no server in this binary falls back to the global
 // mux - but a future handler-less http.Server would expose them.
-func servePprof() {
+func servePprof() *http.Server {
 	if !getPprofEnabled() {
-		return
+		return nil
 	}
 	addr := getPprofAddr()
 	srv := newPprofServer(addr)
 
 	go func() {
 		logger.L().Info("starting pprof server", helpers.String("address", addr))
-		if err := srv.ListenAndServe(); err != nil {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.L().Error("pprof server stopped", helpers.Error(err))
 		}
 	}()
+	return srv
 }
 
 // newPprofServer builds the pprof debug *http.Server on its own dedicated

@@ -94,9 +94,11 @@ func (h *ManifestResourceHandler) GetResources(ctx context.Context, sessionObj *
 	logger.L().StopSuccess("Done accessing in-memory manifest objects")
 	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
 
-	if err := applyKindFilter(k8sResources, allResources, scanInfo, sessionObj.SingleResourceScan); err != nil {
+	context, err := applyKindFilter(k8sResources, allResources, scanInfo, sessionObj.SingleResourceScan)
+	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	sessionObj.KindFilterContext = context
 
 	return k8sResources, allResources, externalResources, excludedRulesMap, nil
 }

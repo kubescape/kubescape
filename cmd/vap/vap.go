@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/spf13/cobra"
@@ -44,6 +44,10 @@ var vapHelperCmdExamples = fmt.Sprintf(`
   %[1]s vap create-policy-binding --name my-policy-binding --control C-0016 --namespace=my-namespace | kubectl apply -f -
   # Create a policy binding by ValidatingAdmissionPolicy name
   %[1]s vap create-policy-binding --name my-policy-binding --policy kubescape-c-0016-allow-privilege-escalation --namespace=my-namespace | kubectl apply -f -
+  # Generate a ValidatingAdmissionPolicy manifest by Kubescape control ID
+  %[1]s vap generate-policy --control C-0016
+  # Generate a ValidatingAdmissionPolicy manifest by ValidatingAdmissionPolicy name
+  %[1]s vap generate-policy --policy kubescape-c-0016-allow-privilege-escalation
   # Roll a control out in report-only mode before switching it to Deny
   %[1]s vap create-policy-binding --name my-policy-binding --control C-0016 --action Audit --action Warn | kubectl apply -f -
   # Narrow a policy binding to specific resources, including custom ones
@@ -65,6 +69,7 @@ func GetVapHelperCmd() *cobra.Command {
 	vapHelperCmd.AddCommand(getListPoliciesCmd())
 	vapHelperCmd.AddCommand(getDeployLibraryCmd())
 	vapHelperCmd.AddCommand(getCreatePolicyBindingCmd())
+	vapHelperCmd.AddCommand(getGeneratePolicyCmd())
 
 	return vapHelperCmd
 }
@@ -127,6 +132,9 @@ func getCreatePolicyBindingCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := rejectEmptySelectorFlags(cmd, "namespace", "label", "resource-rule"); err != nil {
+				return err
+			}
 			result, err := BuildPolicyBinding(BindingOptions{
 				Name:               policyBindingName,
 				PolicyName:         policyName,
@@ -157,7 +165,101 @@ func getCreatePolicyBindingCmd() *cobra.Command {
 	createPolicyBindingCmd.Flags().StringVarP(&parameterReference, "parameter-reference", "r", "", "Name of the object the policy reads as params. Required for a policy declaring a paramKind, and rejected for one that declares none")
 	createPolicyBindingCmd.Flags().StringVarP(&outputFile, "output", "o", "", "Write output to file instead of stdout")
 
+	registerVapPolicyBindingCompletions(createPolicyBindingCmd)
+
 	return createPolicyBindingCmd
+}
+
+func getGeneratePolicyCmd() *cobra.Command {
+	var outputFile string
+	var policyName string
+	var controlID string
+
+	cmd := &cobra.Command{
+		Use:   "generate-policy",
+		Short: "Generate a ValidatingAdmissionPolicy manifest from the embedded CEL library",
+		Long:  ``,
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			outPath, err := validateOutputFile(outputFile, cmd.Flags().Changed("output"))
+			if err != nil {
+				return err
+			}
+			result, err := GeneratePolicy(GeneratePolicyOptions{
+				PolicyName: policyName,
+				ControlID:  controlID,
+			})
+			if err != nil {
+				return err
+			}
+			return writeOutput(result.Manifest, outPath, cmd.OutOrStdout())
+		},
+	}
+	cmd.Flags().StringVarP(&policyName, "policy", "p", "", "Name of the ValidatingAdmissionPolicy to generate")
+	cmd.Flags().StringVarP(&controlID, "control", "c", "", "Kubescape control ID to generate a ValidatingAdmissionPolicy for")
+	cmd.Flags().StringVarP(&outputFile, "output", "o", "", "Write output to file instead of stdout")
+
+	registerVapGeneratePolicyCompletions(cmd)
+
+	return cmd
+}
+
+// GeneratePolicyResult holds the output of GeneratePolicy.
+type GeneratePolicyResult struct {
+	PolicyName  string
+	ControlID   string
+	Manifest    string
+	TakesParams bool
+}
+
+// GeneratePolicyOptions contains options for generating a ValidatingAdmissionPolicy manifest.
+type GeneratePolicyOptions struct {
+	PolicyName string
+	ControlID  string
+}
+
+// GeneratePolicy returns the ValidatingAdmissionPolicy manifest for a control ID or policy name.
+// It reads only the embedded policy library: no cluster, file or network access.
+func GeneratePolicy(opts GeneratePolicyOptions) (*GeneratePolicyResult, error) {
+	policyName := strings.TrimSpace(opts.PolicyName)
+	controlID := strings.ToUpper(strings.TrimSpace(opts.ControlID))
+
+	switch {
+	case policyName == "" && controlID == "":
+		return nil, fmt.Errorf("either --policy or --control must be specified")
+	case policyName != "" && controlID != "":
+		return nil, fmt.Errorf("only one of --policy or --control can be specified")
+	}
+
+	if controlID != "" {
+		manifest, pName, takesParams, err := cel.PolicyManifestForControl(controlID)
+		if err != nil {
+			if errors.Is(err, cel.ErrNoCELEquivalent) {
+				return nil, fmt.Errorf("control %q has no CEL equivalent yet", controlID)
+			}
+			return nil, err
+		}
+		return &GeneratePolicyResult{
+			PolicyName:  pName,
+			ControlID:   controlID,
+			Manifest:    manifest,
+			TakesParams: takesParams,
+		}, nil
+	}
+
+	manifest, cID, takesParams, err := cel.PolicyManifestForPolicy(policyName)
+	if err != nil {
+		if errors.Is(err, cel.ErrNoCELEquivalent) {
+			return nil, fmt.Errorf("policy %q has no CEL equivalent yet", policyName)
+		}
+		return nil, err
+	}
+	return &GeneratePolicyResult{
+		PolicyName:  policyName,
+		ControlID:   cID,
+		Manifest:    manifest,
+		TakesParams: takesParams,
+	}, nil
 }
 
 // ErrMarshalManifest marks a failure to serialize the binding, as opposed to a
@@ -340,28 +442,10 @@ var libraryReleaseFiles = []string{
 	"kubescape-validating-admission-policies.yaml",
 }
 
-// releaseTagPattern is the shape a cel-admission-library release tag may take.
-// It is deliberately an allowlist: the tag is interpolated into the release
-// URL, so any character that carries meaning in a URL path has to stay out.
-// Requiring an alphanumeric first character also rules out "." and ".." on its
-// own. Real tags ("v0.11") and the usual semver decorations ("v1.2.3-rc1",
-// "v1.2.3+build.5") all satisfy it.
-var releaseTagPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
-
 // validateReleaseTag rejects a tag that would change the shape of the release
-// URL rather than just name a release within it. Without this the tag can walk
-// out of the kubescape release path entirely ("../../../../owner/repo/..."):
-// Go's HTTP client forwards the "../" segments verbatim and GitHub resolves
-// them server-side, so the library is served from an unrelated repository while
-// the log line still names the requested kubescape release. A "?" or "#" is the
-// same class of bug without an attacker - it truncates the URL, so every file
-// in libraryReleaseFiles resolves to the same object and the concatenated
-// output is silently wrong.
+// URL rather than just name a release within it.
 func validateReleaseTag(tag string) error {
-	if !releaseTagPattern.MatchString(tag) {
-		return fmt.Errorf("invalid release tag %q: expected a release tag such as v0.11", tag)
-	}
-	return nil
+	return getter.ValidateReleaseTag(tag)
 }
 
 // downloadLibrary fetches the library files from one pinned release tag and
@@ -469,6 +553,28 @@ func writeOutput(content string, outputFile string, out ...io.Writer) (retErr er
 func isValidK8sObjectName(name string) error {
 	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
 		return fmt.Errorf("invalid name: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// rejectEmptySelectorFlags returns an error for a selector flag that was given
+// but holds no value, as with --namespace "" or --namespace "$NS" when NS is
+// unset. The flags are string slices, so an empty value parses to an empty
+// list, the same as leaving the flag out, and the binding would match
+// everything the policy matches instead of what the caller meant to narrow it
+// to.
+func rejectEmptySelectorFlags(cmd *cobra.Command, names ...string) error {
+	for _, name := range names {
+		if !cmd.Flags().Changed(name) {
+			continue
+		}
+		values, err := cmd.Flags().GetStringSlice(name)
+		if err != nil {
+			return err
+		}
+		if len(values) == 0 {
+			return fmt.Errorf("--%s was given an empty value; omit the flag to bind everything the policy matches", name)
+		}
 	}
 	return nil
 }
@@ -700,10 +806,12 @@ func validateRuleSegment(kind string, value string, validate func(string) []stri
 // on its binding to be functional, so emitting a binding without one is silently
 // broken.
 //
-// The refusal names the paramKind because the library no longer takes only one:
-// most policies want the ControlConfiguration it ships, but C-0281 wants an
-// ate.dev WorkerPool. "uses params" alone sent the caller to the wrong object,
-// which the apiserver accepts and then resolves to nothing.
+// The refusal names the paramKind because the library's paramKind is not
+// always its ControlConfiguration: a policy may declare any other kind, and
+// a --parameter-reference naming the wrong object is accepted by the
+// apiserver and then resolves to nothing. The name in the error is guidance
+// for choosing an object of the declared kind; this check compares presence,
+// not the kind of the object the caller named.
 //
 // The reverse is refused too. A policy declaring no paramKind has the apiserver
 // ignore the binding's ParamRef outright and evaluate the rules without params,

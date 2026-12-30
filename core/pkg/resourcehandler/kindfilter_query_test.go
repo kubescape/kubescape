@@ -87,6 +87,29 @@ func TestFilterQueryableResourcesByKind(t *testing.T) {
 	}
 }
 
+// The RBAC objects a control joins on are still listed under a workload-only
+// filter, so C-0272 can see the role binding behind a workload (issue #6045).
+// applyKindFilter keeps them as evaluation context and out of the report.
+func TestFilterQueryableResourcesByKindKeepsRBACContext(t *testing.T) {
+	kept := kindFilteredQueries(t, &cautils.ScanInfo{IncludeKinds: "Deployment"},
+		queryableResource("apps/v1/deployments", "Deployment"),
+		queryableResource("v1/serviceaccounts", "ServiceAccount"),
+		queryableResource("rbac.authorization.k8s.io/v1/roles", "Role"),
+		queryableResource("rbac.authorization.k8s.io/v1/clusterroles", "ClusterRole"),
+		queryableResource("rbac.authorization.k8s.io/v1/rolebindings", "RoleBinding"),
+		queryableResource("rbac.authorization.k8s.io/v1/clusterrolebindings", "ClusterRoleBinding"),
+		queryableResource("v1/pods", "Pod"))
+
+	assert.Equal(t, []string{
+		"apps/v1/deployments",
+		"rbac.authorization.k8s.io/v1/clusterrolebindings",
+		"rbac.authorization.k8s.io/v1/clusterroles",
+		"rbac.authorization.k8s.io/v1/rolebindings",
+		"rbac.authorization.k8s.io/v1/roles",
+		"v1/serviceaccounts",
+	}, kept)
+}
+
 // TestFilterQueryableResourcesByKindKeepsFieldSelectorVariants covers the map
 // key being the triplet plus its field selectors: every variant of a rejected
 // kind has to go, not just the bare one.

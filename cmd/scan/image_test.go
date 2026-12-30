@@ -83,6 +83,30 @@ func TestGetImageCmdAcceptsNotify(t *testing.T) {
 	assert.Equal(t, []string{"https://example.com/webhook"}, scanInfo.NotifyURLs)
 }
 
+func TestGetImageCmd_RunE_AcceptsImageBaseline(t *testing.T) {
+	baseline := filepath.Join(t.TempDir(), "base.json")
+	require.NoError(t, os.WriteFile(baseline, []byte(`{"matches":[]}`), 0600))
+	mockKubescape := &imageScanCaptureKubescape{}
+	scanInfo := cautils.ScanInfo{Baseline: baseline, BaselineFailOnNew: true, BaselineSeverityThreshold: " High "}
+
+	cmd := getImageCmd(mockKubescape, &scanInfo)
+	require.NoError(t, cmd.RunE(cmd, []string{"nginx"}))
+
+	require.NotNil(t, mockKubescape.scanInfo)
+	assert.Equal(t, baseline, mockKubescape.scanInfo.Baseline)
+	assert.True(t, mockKubescape.scanInfo.BaselineFailOnNew)
+	assert.Equal(t, "high", mockKubescape.scanInfo.BaselineSeverityThreshold)
+}
+
+func TestGetImageCmd_RunE_BaselineWithEncryptReportsImageAnonymization(t *testing.T) {
+	baseline := filepath.Join(t.TempDir(), "base.json")
+	require.NoError(t, os.WriteFile(baseline, []byte(`{"matches":[]}`), 0600))
+	scanInfo := cautils.ScanInfo{Baseline: baseline, EncryptionEnabled: true}
+
+	cmd := getImageCmd(&mocks.MockIKubescape{}, &scanInfo)
+	require.ErrorIs(t, cmd.RunE(cmd, []string{"nginx"}), shared.ErrImageScanAnonymization)
+}
+
 func TestGetImageCmd_RunE_InvalidSeverity(t *testing.T) {
 	mockKubescape := &mocks.MockIKubescape{}
 	scanInfo := cautils.ScanInfo{FailThresholdSeverity: "unknown"}
@@ -118,7 +142,7 @@ func TestGetImageCmd_RunE_FormatFlagInvalid(t *testing.T) {
 	assert.NoError(t, parent.PersistentFlags().Set("format", "xml"))
 
 	err := cmd.RunE(cmd, []string{"nginx"})
-	assert.EqualError(t, err, `invalid format "xml", supported formats: pretty-printer, json, junit, prometheus, pdf, html, sarif, gitlab-sast, gitlab-container-scanning, yaml, csv, markdown, cyclonedx-json, spdx-json, policyreport`)
+	assert.EqualError(t, err, `invalid format "xml", supported formats: pretty-printer, json, junit, prometheus, pdf, html, sarif, gitlab-sast, gitlab-container-scanning, github-actions, yaml, csv, markdown, cyclonedx-json, spdx-json, policyreport`)
 }
 
 func TestGetImageCmd_RunE_Success(t *testing.T) {
@@ -526,21 +550,6 @@ func TestGetImageCmd_RunE_RejectsPostureFlags(t *testing.T) {
 			wantErr:  "--controls-version is not supported for image scans: an image scan evaluates vulnerabilities, not posture controls",
 		},
 		{
-			name:     "baseline is rejected",
-			scanInfo: cautils.ScanInfo{Baseline: "base.json"},
-			wantErr:  "--baseline is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
-			name:     "baseline-fail-on-new is rejected",
-			scanInfo: cautils.ScanInfo{BaselineFailOnNew: true},
-			wantErr:  "--baseline-fail-on-new is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
-			name:     "baseline-severity-threshold is rejected",
-			scanInfo: cautils.ScanInfo{BaselineSeverityThreshold: "high"},
-			wantErr:  "--baseline-severity-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
 			name:     "compliance-threshold is rejected",
 			scanInfo: cautils.ScanInfo{ComplianceThreshold: 80},
 			wantErr:  "--compliance-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture compliance scores (use --severity-threshold instead)",
@@ -548,7 +557,7 @@ func TestGetImageCmd_RunE_RejectsPostureFlags(t *testing.T) {
 		{
 			name:     "baseline-granularity is rejected",
 			scanInfo: cautils.ScanInfo{BaselineGranularity: "control"},
-			wantErr:  "--baseline-granularity is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
+			wantErr:  "--baseline-granularity is not supported for image scans: an image baseline is compared by vulnerability, package and package type",
 		},
 		{
 			name:     "fail-coverage-below is rejected",
@@ -685,6 +694,31 @@ func TestGetImageCmd_RunE_RejectsPostureFlags(t *testing.T) {
 			scanInfo: cautils.ScanInfo{ReferenceCluster: "prod"},
 			wantErr:  "--reference-cluster is not supported for image scans: an image scan evaluates vulnerabilities, not Kubernetes clusters",
 		},
+		{
+			name:     "submit is rejected",
+			scanInfo: cautils.ScanInfo{Submit: cautils.NewBoolPtr(&trueVal)},
+			wantErr:  "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
+		},
+		{
+			name:     "submit with keep-local reports image-specific submit error",
+			scanInfo: cautils.ScanInfo{Submit: cautils.NewBoolPtr(&trueVal), Local: true},
+			wantErr:  "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
+		},
+		{
+			name:     "submit with omit-raw-resources reports image-specific submit error",
+			scanInfo: cautils.ScanInfo{Submit: cautils.NewBoolPtr(&trueVal), OmitRawResources: true},
+			wantErr:  "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
+		},
+		{
+			name:     "use-from is rejected",
+			scanInfo: cautils.ScanInfo{UseFrom: []string{"framework.json"}},
+			wantErr:  "--use-from is not supported for image scans: an image scan evaluates vulnerabilities, not posture policies",
+		},
+		{
+			name:     "use-default is rejected",
+			scanInfo: cautils.ScanInfo{UseDefault: true},
+			wantErr:  "--use-default is not supported for image scans: an image scan evaluates vulnerabilities, not posture policies",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -739,21 +773,6 @@ func TestGetScanCommand_RejectsPostureFlagsOnImageScan(t *testing.T) {
 			wantErr: "--controls-version is not supported for image scans: an image scan evaluates vulnerabilities, not posture controls",
 		},
 		{
-			name:    "baseline flag",
-			args:    []string{"image", "--baseline", "base.json", "nginx:1.27"},
-			wantErr: "--baseline is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
-			name:    "baseline-fail-on-new flag",
-			args:    []string{"image", "--baseline-fail-on-new", "nginx:1.27"},
-			wantErr: "--baseline-fail-on-new is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
-			name:    "baseline-severity-threshold flag",
-			args:    []string{"image", "--baseline-severity-threshold", "high", "nginx:1.27"},
-			wantErr: "--baseline-severity-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
-		},
-		{
 			name:    "compliance-threshold flag",
 			args:    []string{"image", "--compliance-threshold", "80", "nginx:1.27"},
 			wantErr: "--compliance-threshold is not supported for image scans: an image scan evaluates vulnerabilities, not posture compliance scores (use --severity-threshold instead)",
@@ -761,12 +780,12 @@ func TestGetScanCommand_RejectsPostureFlagsOnImageScan(t *testing.T) {
 		{
 			name:    "baseline-granularity flag",
 			args:    []string{"image", "--baseline-granularity", "control", "nginx:1.27"},
-			wantErr: "--baseline-granularity is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
+			wantErr: "--baseline-granularity is not supported for image scans: an image baseline is compared by vulnerability, package and package type",
 		},
 		{
 			name:    "baseline-granularity flag with default value",
 			args:    []string{"image", "--baseline-granularity", "evidence", "nginx:1.27"},
-			wantErr: "--baseline-granularity is not supported for image scans: an image scan evaluates vulnerabilities, not posture baseline drift (use 'kubescape diff' to compare image scan reports)",
+			wantErr: "--baseline-granularity is not supported for image scans: an image baseline is compared by vulnerability, package and package type",
 		},
 		{
 			name:    "fail-coverage-below flag",
@@ -952,6 +971,31 @@ func TestGetScanCommand_RejectsPostureFlagsOnImageScan(t *testing.T) {
 			name:    "contract-allow flag",
 			args:    []string{"image", "--contract-allow", "policy", "nginx:1.27"},
 			wantErr: "--contract-allow is supported for posture scans, not image scans",
+		},
+		{
+			name:    "submit flag",
+			args:    []string{"image", "--submit", "nginx:1.27"},
+			wantErr: "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
+		},
+		{
+			name:    "submit with keep-local flag",
+			args:    []string{"image", "--submit", "--keep-local", "nginx:1.27"},
+			wantErr: "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
+		},
+		{
+			name:    "submit with omit-raw-resources flag",
+			args:    []string{"image", "--submit", "--omit-raw-resources", "nginx:1.27"},
+			wantErr: "--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS",
+		},
+		{
+			name:    "use-from flag",
+			args:    []string{"image", "--use-from", "framework.json", "nginx:1.27"},
+			wantErr: "--use-from is not supported for image scans: an image scan evaluates vulnerabilities, not posture policies",
+		},
+		{
+			name:    "use-default flag",
+			args:    []string{"image", "--use-default", "nginx:1.27"},
+			wantErr: "--use-default is not supported for image scans: an image scan evaluates vulnerabilities, not posture policies",
 		},
 	}
 

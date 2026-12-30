@@ -11,6 +11,7 @@ import (
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
@@ -71,6 +72,9 @@ func (gp *GitHubActionsPrinter) PrintNextSteps() {}
 // — and honors an explicit --output path for users who want to cat the file in
 // a later step.
 func (gp *GitHubActionsPrinter) SetWriter(ctx context.Context, outputFile string) error {
+	if gp == nil {
+		return fmt.Errorf("failed to set writer: printer is nil")
+	}
 	outputFile, explicitOutput := printer.ResolveOutputFile(printer.GitHubActionsFormat, outputFile, githubActionsOutputFile)
 	if explicitOutput {
 		var err error
@@ -81,43 +85,38 @@ func (gp *GitHubActionsPrinter) SetWriter(ctx context.Context, outputFile string
 	return nil
 }
 
-// ActionPrint writes failed High/Critical controls as workflow commands. Only
-// configuration scans are supported: image findings have no manifest location
-// to anchor an annotation to.
+// ActionPrint writes failed High/Critical controls, or High/Critical image
+// vulnerabilities for an image scan, as workflow commands. A combined scan is
+// rejected so neither set of findings is silently dropped.
 func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OPASessionObj, imageScanData []cautils.ImageScanData) error {
+	if gp == nil {
+		return fmt.Errorf("failed to write github-actions results: printer is nil")
+	}
+	hasPosture := opaSessionObj != nil && opaSessionObj.Report != nil
+	if !hasPosture && len(imageScanData) == 0 {
+		return fmt.Errorf("github-actions output requires configuration or image scan results")
+	}
+	if hasPosture && len(imageScanData) > 0 {
+		return fmt.Errorf("github-actions requires separate posture and image scans; use json or sarif for a combined scan with --scan-images")
+	}
+	if gp.writer == nil {
+		return fmt.Errorf("failed to write github-actions results: output writer is nil")
+	}
 	if err := printer.PrepareOutput(gp.writer); err != nil {
 		return err
 	}
-	if opaSessionObj == nil || opaSessionObj.Report == nil {
-		return fmt.Errorf("github-actions output is only supported for configuration scanning: image findings have no manifest location to annotate")
-	}
-	if len(imageScanData) > 0 {
-		return fmt.Errorf("github-actions cannot carry image vulnerabilities; use json or sarif for a combined scan with --scan-images")
+	if !hasPosture {
+		return gp.printImageScan(ctx, imageScanData)
 	}
 
-	annotations, belowThreshold := gp.collectAnnotations(ctx, opaSessionObj)
-
-	// Critical before High, then stable ControlID/ResourceID order, so the
-	// ten most severe findings are the ones that survive the runner's cap.
-	sort.SliceStable(annotations, func(i, j int) bool {
-		if annotations[i].severityRank != annotations[j].severityRank {
-			return annotations[i].severityRank > annotations[j].severityRank
-		}
-		if annotations[i].controlID != annotations[j].controlID {
-			return annotations[i].controlID < annotations[j].controlID
-		}
-		return annotations[i].resourceID < annotations[j].resourceID
-	})
+	annotations, eligible, belowThreshold := gp.collectAnnotations(ctx, opaSessionObj)
 
 	// Assemble the bounded annotation output before writing so every output
 	// path shares the same error check.
 	var output strings.Builder
 	emitted := 0
 	for _, annotation := range annotations {
-		if emitted == githubActionsMaxAnnotations {
-			break
-		}
-		if annotation.file != "" && stripAnnotationControls(annotation.file) == annotation.file {
+		if annotation.file != "" && printer.StripWorkflowControls(annotation.file) == annotation.file {
 			fmt.Fprintf(&output, "::error file=%s,line=%d,title=%s::%s\n",
 				escapeAnnotationProperty(annotation.file),
 				annotation.line,
@@ -132,7 +131,7 @@ func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *
 	}
 
 	fmt.Fprintf(&output, "Kubescape: %d of %d High/Critical finding(s) annotated; %d suppressed by GitHub's 10-annotation step limit; %d finding(s) below the High severity threshold. Use --format json for the complete report.\n",
-		emitted, len(annotations), len(annotations)-emitted, belowThreshold)
+		emitted, eligible, eligible-emitted, belowThreshold)
 
 	if opaSessionObj.ScanCoverage.Degraded {
 		scoreStr := cautils.ComplianceScoreToString(opaSessionObj.ScanCoverage.CoverageScore, 2)
@@ -168,7 +167,8 @@ func (gp *GitHubActionsPrinter) ActionPrint(ctx context.Context, opaSessionObj *
 	}
 
 	if summaryPath := gp.stepSummaryPath; summaryPath != "" {
-		if err := writeStepSummary(ctx, summaryPath, opaSessionObj); err != nil {
+		render := func(maxBytes int) string { return generateStepSummaryWithBudget(opaSessionObj, maxBytes) }
+		if err := writeStepSummary(ctx, summaryPath, render); err != nil {
 			logger.L().Ctx(ctx).Warning("failed to write GitHub Actions step summary", helpers.Error(err))
 		}
 	}
@@ -288,20 +288,24 @@ func generateStepSummaryWithBudget(opaSessionObj *cautils.OPASessionObj, maxByte
 		})
 	}
 
+	return renderSummaryWithBudget(base.String(), sections, maxBytes)
+}
+
+func renderSummaryWithBudget(base string, sections []summarySection, maxBytes int) string {
 	totalEntries := 0
 	for _, sec := range sections {
 		totalEntries += len(sec.rows)
 	}
 
 	if totalEntries == 0 {
-		if base.Len() <= maxBytes {
-			return base.String()
+		if len(base) <= maxBytes {
+			return base
 		}
 		return ""
 	}
 
 	// Fast path: if the entire summary fits within maxBytes, return it un-truncated.
-	totalFullLen := base.Len()
+	totalFullLen := len(base)
 	for _, sec := range sections {
 		totalFullLen += len(sec.header)
 		for _, r := range sec.rows {
@@ -310,7 +314,7 @@ func generateStepSummaryWithBudget(opaSessionObj *cautils.OPASessionObj, maxByte
 	}
 	if totalFullLen <= maxBytes {
 		var sb strings.Builder
-		sb.WriteString(base.String())
+		sb.WriteString(base)
 		for _, sec := range sections {
 			sb.WriteString(sec.header)
 			for _, r := range sec.rows {
@@ -321,7 +325,7 @@ func generateStepSummaryWithBudget(opaSessionObj *cautils.OPASessionObj, maxByte
 	}
 
 	// Truncation required.
-	if base.Len()+len(formatTruncationNotice(totalEntries)) > maxBytes {
+	if len(base)+len(formatTruncationNotice(totalEntries)) > maxBytes {
 		notice := formatTruncationNotice(totalEntries)
 		if len(notice) <= maxBytes {
 			return notice
@@ -330,7 +334,7 @@ func generateStepSummaryWithBudget(opaSessionObj *cautils.OPASessionObj, maxByte
 	}
 
 	var sb strings.Builder
-	sb.WriteString(base.String())
+	sb.WriteString(base)
 
 	emittedEntries := 0
 outerLoop:
@@ -374,21 +378,24 @@ outerLoop:
 	return sb.String()
 }
 
+// Break GFM URL autolinks so Markdown escapes render as literal punctuation.
 var mdTableCellReplacer = strings.NewReplacer(
+	"://", "&#58;//",
+	"www.", "www&#46;",
 	"\\", "\\\\",
 	"|", "\\|",
 	"`", "'",
 	"*", "\\*",
 	"_", "\\_",
-	"<", "\\<",
-	">", "\\>",
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
 	"[", "\\[",
 	"]", "\\]",
 	"~", "\\~",
 )
 
 func sanitizeMarkdownTableCell(s string) string {
-	s = mdTableCellReplacer.Replace(s)
 	s = strings.ReplaceAll(s, "\r\n", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
@@ -400,16 +407,23 @@ func sanitizeMarkdownTableCell(s string) string {
 		}
 		b.WriteRune(r)
 	}
-	return strings.TrimFunc(b.String(), func(r rune) bool {
+	cell := strings.TrimFunc(b.String(), func(r rune) bool {
 		return unicode.IsSpace(r) && r != '\t'
 	})
+	// Stripping controls can bring the characters of a URL prefix together.
+	return mdTableCellReplacer.Replace(cell)
 }
 
-func writeStepSummary(ctx context.Context, summaryPath string, opaSessionObj *cautils.OPASessionObj) error {
-	if summaryPath == "" || opaSessionObj == nil {
+func writeStepSummary(ctx context.Context, summaryPath string, render func(maxBytes int) string) error {
+	if summaryPath == "" || render == nil {
 		return nil
 	}
 
+	// The raw path is checked: filepath.Clean would remove a ".." component,
+	// which the guard rejects.
+	if err := cautils.RejectSymlinkInPath(summaryPath); err != nil {
+		return fmt.Errorf("refusing to write step summary to %q: %w", summaryPath, err)
+	}
 	cleanPath := filepath.Clean(summaryPath)
 	var existingSize int64
 	if stat, err := os.Stat(cleanPath); err == nil {
@@ -431,7 +445,7 @@ func writeStepSummary(ctx context.Context, summaryPath string, opaSessionObj *ca
 			helpers.Int("safetyMarginBytes", githubActionsStepSummarySafetyMargin))
 		return nil
 	}
-	content := generateStepSummaryWithBudget(opaSessionObj, remainingBytes)
+	content := render(remainingBytes)
 	if content == "" {
 		logger.L().Ctx(ctx).Warning("GitHub Actions step summary content could not fit within remaining budget, skipping append",
 			helpers.Int("remainingBytes", remainingBytes))
@@ -450,16 +464,46 @@ func writeStepSummary(ctx context.Context, summaryPath string, opaSessionObj *ca
 	return nil
 }
 
-// ghAnnotation is one candidate workflow command before the per-step cap.
+// ghAnnotation is one rendered workflow command.
 type ghAnnotation struct {
-	severityRank int
-	severity     string
-	controlID    string
-	resourceID   string
-	file         string
-	line         int
-	title        string
-	message      string
+	file    string
+	line    int
+	title   string
+	message string
+}
+
+// annotationResourceName names a resource in an annotation message as
+// apiVersion/kind/namespace/name, leaving out an empty namespace. The scan's
+// resource ID is not used: for a file it starts with a hash of the workload's
+// path ("path=2282957127/api=/v1/dev/Pod/tool"). A resource with generateName
+// and no name gives its generateName, and an RBAC subject the binding that
+// names it. The ID is used only when the resource itself is not known.
+func annotationResourceName(resource workloadinterface.IMetadata, resourceID string) string {
+	if resource == nil {
+		return resourceID
+	}
+	name := joinNonEmpty(resource.GetApiVersion(), resource.GetKind(), resource.GetNamespace(), resource.GetName())
+	if resource.GetName() == "" {
+		if metadata, ok := resource.GetObject()["metadata"].(map[string]interface{}); ok {
+			if generateName, ok := metadata["generateName"].(string); ok && generateName != "" {
+				name += fmt.Sprintf(" (generateName %s)", generateName)
+			}
+		}
+	}
+	if binding, _, ok := rbacSubjectBinding(resource); ok {
+		name += " bound by " + joinNonEmpty(binding.GetKind(), binding.GetNamespace(), binding.GetName())
+	}
+	return name
+}
+
+func joinNonEmpty(parts ...string) string {
+	kept := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			kept = append(kept, part)
+		}
+	}
+	return strings.Join(kept, "/")
 }
 
 // collectAnnotations resolves every failed High/Critical control on every
@@ -468,7 +512,7 @@ type ghAnnotation struct {
 // repository-relative manifest path cannot be anchored to a PR line and are
 // skipped with a warning. belowThreshold counts failed findings at severities
 // the format deliberately does not annotate.
-func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessionObj *cautils.OPASessionObj) (annotations []ghAnnotation, belowThreshold int) {
+func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessionObj *cautils.OPASessionObj) (annotations []ghAnnotation, eligible, belowThreshold int) {
 	basePath := getBasePathFromMetadata(opaSessionObj)
 
 	var withoutFilePath, outsideRepository int
@@ -478,7 +522,7 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 			continue
 		}
 
-		resourceSource := opaSessionObj.ResourceSource[resourceID]
+		resourceSource := reportedSource(opaSessionObj, resourceID)
 		relPath := resourceSource.RelativePath
 
 		if relPath == "" {
@@ -493,9 +537,10 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
 		})
 	}
 
@@ -510,9 +555,15 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 			helpers.Int("excludedResources", withoutFilePath))
 	}
 
-	var caches manifestCache
+	// Keep the best candidates in order, placing equal keys after earlier ones.
+	type candidate struct {
+		rank                  int
+		controlID, resourceID string
+		render                func() ghAnnotation
+	}
+	shortlist := make([]candidate, 0, githubActionsMaxAnnotations)
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
-		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitHub Actions")
 
 		for _, toPin := range opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls {
 			ac := toPin
@@ -532,81 +583,74 @@ func (gp *GitHubActionsPrinter) collectAnnotations(ctx context.Context, opaSessi
 				continue
 			}
 
-			// the location and the message must come from the same evidence, or the
-			// annotation could point at a field that an exception removed from the message
-			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
-			location := resolveFixLocation(opaSessionObj, locationResolver, &evidence, resource.resourceID)
-			msg := fmt.Sprintf("%s severity finding on %s. Remediation: %s",
-				apis.ControlSeverityToString(ctl.GetScoreFactor()), resource.resourceID, cautils.GetControlLink(ctl.GetID()))
-			if res, ok := opaSessionObj.GetResource(resource.resourceID); ok && res != nil {
-				if paths := AssistedRemediationPathsWithCurrentValuesFiltered(&evidence, res, false); len(paths) > 0 {
-					msg += "\nFailed paths:\n" + strings.Join(paths, "\n")
+			eligible++
+			pos := sort.Search(len(shortlist), func(i int) bool {
+				old := shortlist[i]
+				if severityRank != old.rank {
+					return severityRank > old.rank
 				}
-			}
-			annotations = append(annotations, ghAnnotation{
-				severityRank: severityRank,
-				severity:     apis.ControlSeverityToString(ctl.GetScoreFactor()),
-				controlID:    ctl.GetID(),
-				resourceID:   resource.resourceID,
-				file:         resource.relPath,
-				line:         location.Line,
-				title:        fmt.Sprintf("%s %s", ctl.GetID(), ctl.GetName()),
-				message:      msg,
+				if ctl.GetID() != old.controlID {
+					return ctl.GetID() < old.controlID
+				}
+				return resource.resourceID < old.resourceID
 			})
+			if pos == githubActionsMaxAnnotations {
+				continue
+			}
+			if len(shortlist) < githubActionsMaxAnnotations {
+				shortlist = append(shortlist, candidate{})
+			}
+			copy(shortlist[pos+1:], shortlist[pos:])
+			shortlist[pos] = candidate{severityRank, ctl.GetID(), resource.resourceID, func() ghAnnotation {
+				// the location and the message must come from the same evidence, or the
+				// annotation could point at a field that an exception removed from the message
+				evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
+				res, _ := opaSessionObj.GetResource(resource.resourceID)
+				msg := fmt.Sprintf("%s severity finding on %s. Remediation: %s",
+					apis.ControlSeverityToString(ctl.GetScoreFactor()), annotationResourceName(res, resource.resourceID), cautils.GetControlLink(ctl.GetID()))
+				if res != nil {
+					if paths := AssistedRemediationPathsWithCurrentValuesFiltered(&evidence, res, false); len(paths) > 0 {
+						msg += "\nFailed paths:\n" + strings.Join(paths, "\n")
+					}
+				}
+				annotation := ghAnnotation{
+					title:   fmt.Sprintf("%s %s", ctl.GetID(), ctl.GetName()),
+					message: msg,
+				}
+				// The workflow checkout may be unrelated to the scanned clone.
+				if !resource.privateCheckout {
+					resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitHub Actions")
+					annotation.file = resource.relPath
+					annotation.line = resolveFixLocation(opaSessionObj, resolver, &evidence, resource.resourceID).Line
+				}
+				return annotation
+			}}
 		}
 	}
 
-	return annotations, belowThreshold
-}
-
-// stripAnnotationControls removes non-printable ASCII control characters (except tab, CR, and LF)
-// and DEL to prevent command truncation or terminal sequence injection (CWE-150).
-func stripAnnotationControls(s string) string {
-	hasControl := false
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			hasControl = true
-			break
-		}
+	for _, selected := range shortlist {
+		annotations = append(annotations, selected.render())
 	}
-	if !hasControl {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
+	return annotations, eligible, belowThreshold
 }
 
 // escapeAnnotationData escapes the message portion of a workflow command,
 // where only %, CR and LF break the command syntax.
 func escapeAnnotationData(s string) string {
-	s = stripAnnotationControls(s)
-	s = strings.ReplaceAll(s, "%", "%25")
-	s = strings.ReplaceAll(s, "\r", "%0D")
-	s = strings.ReplaceAll(s, "\n", "%0A")
-	return s
+	return printer.EscapeWorkflowData(s)
 }
 
 // escapeAnnotationProperty escapes a workflow-command property value, which in
 // addition to the data escapes must mask ',' and ':' — the property
 // delimiters.
 func escapeAnnotationProperty(s string) string {
-	s = escapeAnnotationData(s)
-	s = strings.ReplaceAll(s, ",", "%2C")
-	s = strings.ReplaceAll(s, ":", "%3A")
-	return s
+	return printer.EscapeWorkflowProperty(s)
 }
 
 // CloseWriter closes the annotations output writer, returning any error from
 // flushing or closing.
 func (gp *GitHubActionsPrinter) CloseWriter() error {
-	if gp.writer != nil && gp.writer != os.Stdout {
+	if gp != nil && gp.writer != nil && gp.writer != os.Stdout {
 		return printer.CloseOutput(gp.writer)
 	}
 	return nil

@@ -166,6 +166,98 @@ func decryptClusterMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey)
 	return nil
 }
 
+// decryptScanMetadata restores the namespace scope and local policy file paths
+// the anonymizer encrypted in scan metadata. The scan contract restates the
+// same namespaces, so its resolved scope is restored as well.
+func decryptScanMetadata(metadata *reporthandlingv2.Metadata, dek *ReportKey) error {
+	if metadata == nil {
+		return fmt.Errorf("metadata is nil")
+	}
+
+	scan := &metadata.ScanMetadata
+
+	var err error
+
+	if scan.ControlsInputs != "" {
+		if scan.ControlsInputs, err = decryptIfEncrypted(scan.ControlsInputs, dek); err != nil {
+			return fmt.Errorf("failed to decrypt controlsInputs: %w", err)
+		}
+	}
+
+	if scan.UseExceptions != "" {
+		if scan.UseExceptions, err = decryptIfEncrypted(scan.UseExceptions, dek); err != nil {
+			return fmt.Errorf("failed to decrypt useExceptions: %w", err)
+		}
+	}
+
+	if scan.IncludeNamespaces, err = decryptNamespaceList(scan.IncludeNamespaces, dek); err != nil {
+		return fmt.Errorf("failed to decrypt includeNamespaces: %w", err)
+	}
+
+	if scan.ExcludedNamespaces, err = decryptNamespaceList(scan.ExcludedNamespaces, dek); err != nil {
+		return fmt.Errorf("failed to decrypt excludedNamespaces: %w", err)
+	}
+
+	contract := scan.ScanContract
+	if contract == nil {
+		return nil
+	}
+
+	if contract.Source, err = decryptIfEncrypted(contract.Source, dek); err != nil {
+		return fmt.Errorf("failed to decrypt scan contract source: %w", err)
+	}
+
+	for i := range contract.RunnerInputs {
+		if contract.RunnerInputs[i].Source, err = decryptIfEncrypted(contract.RunnerInputs[i].Source, dek); err != nil {
+			return fmt.Errorf("failed to decrypt scan contract runner input source: %w", err)
+		}
+	}
+
+	if contract.Effective != nil && contract.Effective.Scope != nil {
+		scope := contract.Effective.Scope
+
+		if scope.IncludeNamespaces, err = decryptNamespaceList(scope.IncludeNamespaces, dek); err != nil {
+			return fmt.Errorf("failed to decrypt scan contract includeNamespaces: %w", err)
+		}
+
+		if scope.ExcludeNamespaces, err = decryptNamespaceList(scope.ExcludeNamespaces, dek); err != nil {
+			return fmt.Errorf("failed to decrypt scan contract excludedNamespaces: %w", err)
+		}
+	}
+
+	if contract.OrdinaryCLIOverrides != nil && contract.OrdinaryCLIOverrides.Scope != nil {
+		scope := contract.OrdinaryCLIOverrides.Scope
+
+		for _, namespaces := range []*[]string{scope.IncludeNamespaces, scope.ExcludeNamespaces} {
+			if namespaces == nil {
+				continue
+			}
+			if *namespaces, err = decryptNamespaceList(*namespaces, dek); err != nil {
+				return fmt.Errorf("failed to decrypt scan contract override namespaces: %w", err)
+			}
+		}
+	}
+
+	return nil
+}
+
+func decryptNamespaceList(namespaces []string, dek *ReportKey) ([]string, error) {
+	if len(namespaces) == 0 {
+		return namespaces, nil
+	}
+
+	decrypted := make([]string, len(namespaces))
+	for i, namespace := range namespaces {
+		value, err := decryptIfEncrypted(namespace, dek)
+		if err != nil {
+			return nil, err
+		}
+		decrypted[i] = value
+	}
+
+	return decrypted, nil
+}
+
 func decryptClusterMetadataFields(clusterMetadata *reporthandlingv2.ClusterMetadata, dek *ReportKey) error {
 	var err error
 
@@ -527,6 +619,7 @@ func DecryptResourceSource(
 // Current coverage:
 //
 //   - Name
+//   - GenerateName
 //   - Namespace
 func DecryptResourceMetadata(
 	resource workloadinterface.IMetadata,
@@ -553,6 +646,22 @@ func DecryptResourceMetadata(
 		resource.SetName(name)
 	}
 
+	if obj := resource.GetObject(); obj != nil {
+		if metadata, ok := obj["metadata"].(map[string]any); ok {
+			if generateName, ok := metadata["generateName"].(string); ok && generateName != "" {
+				generateName, err = decryptIfEncrypted(generateName, dek)
+				if err != nil {
+					return fmt.Errorf(
+						"failed to decrypt resource generateName: %w",
+						err,
+					)
+				}
+				metadata["generateName"] = generateName
+				resource.SetObject(obj)
+			}
+		}
+	}
+
 	if namespace := resource.GetNamespace(); namespace != "" {
 		namespace, err = decryptIfEncrypted(
 			namespace,
@@ -574,7 +683,8 @@ func DecryptResourceMetadata(
 }
 
 // decryptRegoRelatedObjects applies decryptFn to each related object of a
-// RegoResponseVectorObject and writes any updated object map back to the slice.
+// RegoResponseVectorObject, whether the rule attached one object or a list of
+// them, and writes any updated object map back.
 func decryptRegoRelatedObjects(
 	resource workloadinterface.IMetadata,
 	decryptFn func(workloadinterface.IMetadata) error,
@@ -604,6 +714,12 @@ func decryptRegoRelatedObjects(
 	}
 
 	switch relatedList := rawRelated.(type) {
+	case map[string]any:
+		updated, err := decryptEntry(relatedList)
+		if err != nil {
+			return err
+		}
+		regoObj.GetObject()[objectsenvelopes.RelatedObjectsKey] = updated
 	case []map[string]any:
 		for i, item := range relatedList {
 			updated, err := decryptEntry(item)
@@ -650,50 +766,20 @@ func decryptIfEncrypted(value string, dek *ReportKey) (string, error) {
 	return dek.DecryptString(trimmed)
 }
 
-// DecryptResourceLabels restores encrypted resource label values.
+// DecryptResourceLabels restores encrypted label values wherever
+// RewriteLabelValues finds them: in metadata, pod templates and label
+// selectors.
 //
 // Every label value is passed through decryptIfEncrypted, which leaves
 // plaintext values unchanged while restoring encrypted values.
 func DecryptResourceLabels(resource workloadinterface.IMetadata, dek *ReportKey) error {
-
-	if resource == nil {
-		return nil
-	}
-
-	bw, ok := resource.(workloadinterface.IWorkload)
-	if !ok {
-		return nil
-	}
-
-	labels := bw.GetLabels()
-	if len(labels) == 0 {
-		return nil
-	}
-
-	for key, value := range labels {
-		if value == "" {
-			continue
-		}
-
-		decryptedValue, err := decryptIfEncrypted(
-			value,
-			dek,
-		)
+	return RewriteLabelValues(resource, func(key, value string) (string, error) {
+		decryptedValue, err := decryptIfEncrypted(value, dek)
 		if err != nil {
-			return fmt.Errorf(
-				"failed to decrypt label %q: %w",
-				key,
-				err,
-			)
+			return "", fmt.Errorf("failed to decrypt label %q: %w", key, err)
 		}
-
-		bw.SetLabel(
-			key,
-			decryptedValue,
-		)
-	}
-
-	return nil
+		return decryptedValue, nil
+	})
 }
 
 // DecryptResourceAnnotations restores encrypted annotation values

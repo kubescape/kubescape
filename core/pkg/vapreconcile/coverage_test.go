@@ -824,3 +824,111 @@ func TestBuildCoverage_NamespacedResourceWithoutNamespaceCoveredWhenNoNamespaceS
 	assert.True(t, c.Resources[0].Covered)
 	assert.Empty(t, c.Resources[0].Reason)
 }
+
+func TestBuildCoverage_DeterministicMultiPolicyReason(t *testing.T) {
+	policyA := makeVAP("policy-a", "C-0001")
+	policyB := unstructured.Unstructured{
+		Object: map[string]any{
+			"spec": map[string]any{
+				"matchConstraints": map[string]any{
+					"objectSelector": matchLabels("tier", "critical"),
+				},
+			},
+		},
+	}
+	policyB.SetName("policy-b")
+	policyB.SetLabels(map[string]string{controlIDLabel: "C-0001"})
+	bindings := []unstructured.Unstructured{
+		makeVAPBScoped("binding-a", "policy-a", matchLabels("env", "prod"), nil),
+		makeVAPB("binding-b", "policy-b", []string{"Deny"}),
+	}
+	failing := map[string][]ResourceInfo{
+		"C-0001": {{
+			ResourceID: "res-1",
+			Namespace:  "dev",
+			Labels:     map[string]string{"tier": "internal"},
+		}},
+	}
+	nsLabels := map[string]map[string]string{"dev": {"env": "dev"}}
+
+	baseline := BuildCoverage([]unstructured.Unstructured{policyA, policyB}, bindings, failing, nsLabels)["C-0001"]
+	require.NotNil(t, baseline)
+	require.Len(t, baseline.Resources, 1)
+	require.False(t, baseline.Resources[0].Covered)
+	wantReason := baseline.Resources[0].Reason
+	// policy-b follows policy-a in sorted order and fails on policy objectSelector.
+	assert.Contains(t, wantReason, "policy objectSelector")
+
+	for i := 0; i < 50; i++ {
+		got := BuildCoverage([]unstructured.Unstructured{policyB, policyA}, bindings, failing, nsLabels)["C-0001"]
+		require.NotNil(t, got)
+		require.Len(t, got.Resources, 1)
+		assert.Equal(t, wantReason, got.Resources[0].Reason, "uncovered reason must be deterministic across invocations and policy order (iter %d)", i)
+	}
+}
+
+func TestBuildCoverage_DeterministicMultiBindingReason(t *testing.T) {
+	policy := makeVAP("policy-a", "C-0001")
+	bindingA := makeVAPBScoped("binding-a", "policy-a", matchLabels("env", "prod"), nil)
+	bindingB := makeVAPBScoped("binding-b", "policy-a", nil, matchLabels("tier", "critical"))
+
+	failing := map[string][]ResourceInfo{
+		"C-0001": {{
+			ResourceID: "res-1",
+			Namespace:  "dev",
+			Labels:     map[string]string{"tier": "internal"},
+		}},
+	}
+	nsLabels := map[string]map[string]string{"dev": {"env": "dev"}}
+
+	baseline := BuildCoverage([]unstructured.Unstructured{policy}, []unstructured.Unstructured{bindingA, bindingB}, failing, nsLabels)["C-0001"]
+	require.NotNil(t, baseline)
+	require.Len(t, baseline.Resources, 1)
+	require.False(t, baseline.Resources[0].Covered)
+	wantReason := baseline.Resources[0].Reason
+	// binding-b follows binding-a in sorted order and fails on binding objectSelector.
+	assert.Contains(t, wantReason, "objectSelector")
+
+	for i := 0; i < 50; i++ {
+		got := BuildCoverage([]unstructured.Unstructured{policy}, []unstructured.Unstructured{bindingB, bindingA}, failing, nsLabels)["C-0001"]
+		require.NotNil(t, got)
+		require.Len(t, got.Resources, 1)
+		assert.Equal(t, wantReason, got.Resources[0].Reason, "uncovered reason must be deterministic across invocations and binding order (iter %d)", i)
+	}
+}
+
+func TestCollectFailingResourcesByControl_DeterministicOrder(t *testing.T) {
+	w1 := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "alpha", "namespace": "default"},
+	})
+	w2 := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "beta", "namespace": "default"},
+	})
+	w3 := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "gamma", "namespace": "default"},
+	})
+
+	id1, id2, id3 := w1.GetID(), w2.GetID(), w3.GetID()
+	resourcesResult := map[string]resourcesresults.Result{
+		id1: {ResourceID: id1, AssociatedControls: []resourcesresults.ResourceAssociatedControl{{ControlID: "C-0001", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}}}},
+		id2: {ResourceID: id2, AssociatedControls: []resourcesresults.ResourceAssociatedControl{{ControlID: "C-0001", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}}}},
+		id3: {ResourceID: id3, AssociatedControls: []resourcesresults.ResourceAssociatedControl{{ControlID: "C-0001", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}}}},
+	}
+	allResources := map[string]workloadinterface.IMetadata{id1: w1, id2: w2, id3: w3}
+
+	first := CollectFailingResourcesByControl(nil, resourcesResult, allResources)["C-0001"]
+	require.Len(t, first, 3)
+	assert.Equal(t, []string{id1, id2, id3}, []string{first[0].ResourceID, first[1].ResourceID, first[2].ResourceID})
+
+	for i := 0; i < 50; i++ {
+		got := CollectFailingResourcesByControl(nil, resourcesResult, allResources)["C-0001"]
+		require.Len(t, got, 3)
+		assert.Equal(t, first, got, "collected failing resources must stay in deterministic order (iter %d)", i)
+	}
+}

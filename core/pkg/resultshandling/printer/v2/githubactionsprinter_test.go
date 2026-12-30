@@ -23,7 +23,7 @@ import (
 // ghSessionFixture builds a session with one failed control on a real
 // manifest, so the location resolver has a file to read. It mirrors the
 // gitlab-sast fixture.
-func ghSessionFixture(t *testing.T, controlID string, scoreFactor float32) *cautils.OPASessionObj {
+func ghSessionFixture(t testing.TB, controlID string, scoreFactor float32) *cautils.OPASessionObj {
 	t.Helper()
 	t.Setenv("GITHUB_STEP_SUMMARY", "")
 
@@ -150,7 +150,7 @@ func TestGitHubActionsPrinter_GoldenAnnotation(t *testing.T) {
 
 	lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
 	require.NotEmpty(t, lines)
-	wantMsg := fmt.Sprintf("High severity finding on apps/v1/Deployment/default/demo. Remediation: https://hub.armosec.io/docs/c-0057%%0AFailed paths:%%0Aspec.template.spec.containers[0].securityContext.privileged=false")
+	wantMsg := fmt.Sprintf("High severity finding on apps/v1/Deployment/default/demo. Remediation: https://kubescape.io/docs/controls/c-0057/%%0AFailed paths:%%0Aspec.template.spec.containers[0].securityContext.privileged=false")
 	assert.Equal(t,
 		fmt.Sprintf("::error file=deploy.yaml,line=%d,title=C-0057 Privileged container::%s",
 			privilegedLine, wantMsg),
@@ -257,9 +257,24 @@ func TestGitHubActionsPrinter_SkipsResourcesWithoutFilePath(t *testing.T) {
 	assert.Contains(t, output, "0 of 0 High/Critical finding(s) annotated")
 }
 
-// TestGitHubActionsPrinter_RejectsImageScanData pins the config-scan boundary:
-// image findings have no manifest location to anchor an annotation to.
-func TestGitHubActionsPrinter_RejectsImageScanData(t *testing.T) {
+func TestGitHubActionsPrinter_ReportsPrivateCheckoutFindingsWithoutFile(t *testing.T) {
+	session := ghSessionFixture(t, "C-0057", 9.0)
+	resourceID := "apps/v1/Deployment/default/demo"
+	source := session.ResourceSource[resourceID]
+	session.CloneRoots = map[string]string{resourceID: source.Path}
+	source.Path = ""
+	session.ResourceSource[resourceID] = source
+	session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Repo
+	session.Metadata.ContextMetadata = reporthandlingv2.ContextMetadata{RepoContextMetadata: &reporthandlingv2.RepoContextMetadata{}}
+
+	output := ghOutputFor(t, session)
+
+	assert.NotContains(t, output, "::error file=")
+	assert.Contains(t, output, "::error title=C-0057")
+	assert.Contains(t, output, "1 of 1 High/Critical finding(s) annotated")
+}
+
+func TestGitHubActionsPrinter_RejectsCombinedScan(t *testing.T) {
 	tmpFile, err := os.CreateTemp(t.TempDir(), "gha-*.txt")
 	require.NoError(t, err)
 	defer tmpFile.Close()
@@ -268,18 +283,14 @@ func TestGitHubActionsPrinter_RejectsImageScanData(t *testing.T) {
 	gp.writer = tmpFile
 	images := []cautils.ImageScanData{{Image: "nginx:1.23"}}
 
-	// Standalone image scan with nil session
-	err = gp.ActionPrint(context.Background(), nil, images)
+	err = gp.ActionPrint(context.Background(), nil, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "only supported for configuration scanning")
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
 
-	// Standalone image scan with nil report
-	sessionWithNilReport := &cautils.OPASessionObj{Report: nil}
-	err = gp.ActionPrint(context.Background(), sessionWithNilReport, images)
+	err = gp.ActionPrint(context.Background(), &cautils.OPASessionObj{}, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "only supported for configuration scanning")
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
 
-	// Combined scan: configuration scan + image scan
 	session := ghSessionFixture(t, "C-0057", 9.0)
 	tmp, err := os.CreateTemp("", "github-actions-combined-*.txt")
 	require.NoError(t, err)
@@ -291,7 +302,7 @@ func TestGitHubActionsPrinter_RejectsImageScanData(t *testing.T) {
 
 	err = gp.ActionPrint(context.Background(), session, images)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "github-actions cannot carry image vulnerabilities; use json or sarif for a combined scan with --scan-images")
+	assert.Contains(t, err.Error(), "github-actions requires separate posture and image scans; use json or sarif for a combined scan with --scan-images")
 
 	raw, err := os.ReadFile(tmp.Name())
 	require.NoError(t, err)
@@ -463,7 +474,7 @@ func TestGitHubActionsPrinter_StepSummary(t *testing.T) {
 		FailedGVRPulls: []cautils.FailedGVRPull{
 			{
 				GVR:   "apps/v1/deployments",
-				Error: "the server could not find the requested resource",
+				Error: "failed to read https://example.com/pod_test.yaml and https://example.com<b title=x>warning",
 			},
 		},
 	}
@@ -483,8 +494,7 @@ func TestGitHubActionsPrinter_StepSummary(t *testing.T) {
 	assert.Contains(t, summary, "| C-0099 |")
 	assert.Contains(t, summary, "missing: apps/v1/deployments")
 	assert.Contains(t, summary, "#### Failed Resource Queries")
-	assert.Contains(t, summary, "| apps/v1/deployments |")
-	assert.Contains(t, summary, "the server could not find the requested resource")
+	assert.Contains(t, summary, "| apps/v1/deployments | failed to read https&#58;//example.com/pod\\_test.yaml and https&#58;//example.com&lt;b title=x&gt;warning |")
 }
 
 func TestGitHubActionsPrinter_StepSummaryUnset(t *testing.T) {
@@ -740,11 +750,17 @@ func TestGitHubActionsPrinter_StepSummaryPrePopulatedWithinSafetyMargin(t *testi
 }
 
 func TestGitHubActionsActionPrintNilReport(t *testing.T) {
+	tmpFile, err := os.CreateTemp(t.TempDir(), "gha-*.txt")
+	require.NoError(t, err)
+	defer tmpFile.Close()
+
 	gp := NewGitHubActionsPrinter()
+	gp.writer = tmpFile
 	session := &cautils.OPASessionObj{Report: nil}
 	assert.NotPanics(t, func() {
 		err := gp.ActionPrint(context.Background(), session, nil)
 		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "requires configuration or image scan results")
 	})
 }
 
@@ -892,7 +908,7 @@ func TestSanitizeMarkdownTableCell_StripsControlsAndBackticks(t *testing.T) {
 		{
 			name:     "escapes markdown formatting characters (*, _, <, >, [, ], ~)",
 			input:    "error in *.yaml* and _value_ and <nil> and [selector] and ~~strikethrough~~ and path\\to\\file",
-			expected: "error in \\*.yaml\\* and \\_value\\_ and \\<nil\\> and \\[selector\\] and \\~\\~strikethrough\\~\\~ and path\\\\to\\\\file",
+			expected: "error in \\*.yaml\\* and \\_value\\_ and &lt;nil&gt; and \\[selector\\] and \\~\\~strikethrough\\~\\~ and path\\\\to\\\\file",
 		},
 		{
 			name:     "escapes standalone asterisk and underscore",
@@ -902,7 +918,27 @@ func TestSanitizeMarkdownTableCell_StripsControlsAndBackticks(t *testing.T) {
 		{
 			name:     "escapes angle-bracket tags to prevent html swallowing",
 			input:    "resource <default/pod> failed <nil>",
-			expected: "resource \\<default/pod\\> failed \\<nil\\>",
+			expected: "resource &lt;default/pod&gt; failed &lt;nil&gt;",
+		},
+		{
+			name:     "prevents URL autolinking without changing displayed text",
+			input:    "https://example.com/pod_test.yaml?ref=a&name=b",
+			expected: "https&#58;//example.com/pod\\_test.yaml?ref=a&amp;name=b",
+		},
+		{
+			name:     "escapes angle brackets adjacent to a URL",
+			input:    "https://example.com<b title=x>warning",
+			expected: "https&#58;//example.com&lt;b title=x&gt;warning",
+		},
+		{
+			name:     "prevents autolinks formed by stripping controls",
+			input:    "https:\x00//example.com and ww\x1bw.example.com/pod_test.yaml",
+			expected: "https&#58;//example.com and www&#46;example.com/pod\\_test.yaml",
+		},
+		{
+			name:     "preserves literal character references",
+			input:    "received &lt; and &#95;",
+			expected: "received &amp;lt; and &amp;#95;",
 		},
 		{
 			name:     "preserves tab and unicode",
@@ -993,9 +1029,9 @@ func TestGenerateStepSummary_EscapesMarkdownCharactersInTables(t *testing.T) {
 	}
 
 	summary := generateStepSummaryWithBudget(session, 1024*1024)
-	assert.Contains(t, summary, "failed with \\*.yaml\\* and \\<nil\\> and \\[selector\\]")
+	assert.Contains(t, summary, "failed with \\*.yaml\\* and &lt;nil&gt; and \\[selector\\]")
 	assert.Contains(t, summary, "manifests/pod\\_test.yaml")
-	assert.Contains(t, summary, "skipped because of \\~\\~deprecated\\~\\~ and \\<custom-tag\\>")
+	assert.Contains(t, summary, "skipped because of \\~\\~deprecated\\~\\~ and &lt;custom-tag&gt;")
 }
 
 func TestGitHubActionsPrinter_FilePathWithControls_EmitsWithoutLocation(t *testing.T) {
@@ -1016,4 +1052,134 @@ func TestGitHubActionsPrinter_FilePathWithControls_EmitsWithoutLocation(t *testi
 	assert.Contains(t, output, "::error title=C-0057 Privileged container::")
 	assert.NotContains(t, output, "file=deployevil.yaml")
 	assert.NotContains(t, output, "file=deploy\x01evil.yaml")
+}
+
+func TestGitHubActionsActionPrint_NilWriterReturnsError(t *testing.T) {
+	ctx := context.Background()
+	gp := NewGitHubActionsPrinter()
+	require.Nil(t, gp.writer)
+
+	// Posture scan data with nil writer returns descriptive error and does not panic
+	session := ghSessionFixture(t, "C-0057", 8.0)
+	err := gp.ActionPrint(ctx, session, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "output writer is nil")
+}
+
+func TestGitHubActionsActionPrint_MissingReportValidationPrecedence(t *testing.T) {
+	ctx := context.Background()
+	gp := NewGitHubActionsPrinter()
+	require.Nil(t, gp.writer)
+
+	// Nil session returns input-validation error; verifies input error takes precedence over writer error
+	err := gp.ActionPrint(ctx, nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
+	assert.NotContains(t, err.Error(), "output writer is nil")
+
+	// Nil report in session returns input-validation error; verifies input error takes precedence over writer error
+	sessionWithNilReport := &cautils.OPASessionObj{Report: nil}
+	err = gp.ActionPrint(ctx, sessionWithNilReport, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
+	assert.NotContains(t, err.Error(), "output writer is nil")
+
+	// Empty image data when no valid report is provided returns input-validation error
+	err = gp.ActionPrint(ctx, nil, []cautils.ImageScanData{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
+
+	err = gp.ActionPrint(ctx, sessionWithNilReport, []cautils.ImageScanData{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
+}
+
+func TestGitHubActionsActionPrint_PreservesOutputFileOnInvalidInput(t *testing.T) {
+	tempDir := t.TempDir()
+	filePath := filepath.Join(tempDir, "existing_output.txt")
+	const originalContent = "KNOWN_EXISTING_CONTENT_MUST_NOT_BE_TRUNCATED"
+	require.NoError(t, os.WriteFile(filePath, []byte(originalContent), 0o600))
+
+	gp := NewGitHubActionsPrinter()
+	require.NoError(t, gp.SetWriter(context.Background(), filePath))
+	t.Cleanup(func() { _ = gp.CloseWriter() })
+
+	// ActionPrint with nil report must return input-validation error
+	sessionWithNilReport := &cautils.OPASessionObj{Report: nil}
+	err := gp.ActionPrint(context.Background(), sessionWithNilReport, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
+
+	// File content must remain completely unchanged
+	contents, err := os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, originalContent, string(contents), "output file must not be truncated when input validation fails")
+
+	// Also verify with nil session
+	err = gp.ActionPrint(context.Background(), nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "requires configuration or image scan results")
+
+	contents, err = os.ReadFile(filePath)
+	require.NoError(t, err)
+	assert.Equal(t, originalContent, string(contents), "output file must not be truncated when session is nil")
+}
+
+func TestGitHubActions_NilReceiverSafety(t *testing.T) {
+	var gp *GitHubActionsPrinter
+
+	assert.NotPanics(t, func() {
+		err := gp.ActionPrint(context.Background(), nil, nil)
+		assert.Error(t, err)
+	})
+
+	assert.NotPanics(t, func() {
+		err := gp.CloseWriter()
+		assert.NoError(t, err)
+	})
+
+	assert.NotPanics(t, func() {
+		err := gp.SetWriter(context.Background(), "")
+		assert.Error(t, err)
+	})
+
+	assert.NotPanics(t, func() {
+		gp.Score(100)
+		gp.PrintNextSteps()
+	})
+}
+
+func TestGitHubActionsPrinter_BoundedSelectionKeepsEqualKeyOrder(t *testing.T) {
+	for _, n := range []int{0, 9, 10, 11} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			session := ghSessionFixture(t, "C-0001", 9)
+			const id = "apps/v1/Deployment/default/demo"
+			result := session.ResourcesResult[id]
+			control := result.AssociatedControls[0]
+			result.AssociatedControls = nil
+			for i := range n {
+				a := control
+				a.ResourceAssociatedRules = []resourcesresults.ResourceAssociatedRule{{
+					Name: "rule", Status: apis.StatusFailed,
+					Paths: []armotypes.PosturePaths{{FixPath: armotypes.FixPath{
+						Path: fmt.Sprintf("spec.field%02d", i), Value: "false",
+					}}},
+				}}
+				result.AssociatedControls = append(result.AssociatedControls, a)
+			}
+			session.ResourcesResult[id] = result
+			output := ghOutputFor(t, session)
+			emitted := min(n, 10)
+			assert.Equal(t, emitted, strings.Count(output, "::error "))
+			assert.Contains(t, output, fmt.Sprintf("%d of %d High/Critical", emitted, n))
+			assert.Contains(t, output, fmt.Sprintf("%d suppressed", n-emitted))
+			last := -1
+			for i := range emitted {
+				pos := strings.Index(output, fmt.Sprintf("spec.field%02d", i))
+				require.Greater(t, pos, last, "equal ranking keys must retain traversal order")
+				last = pos
+			}
+			assert.NotContains(t, output, "spec.field10")
+		})
+	}
 }

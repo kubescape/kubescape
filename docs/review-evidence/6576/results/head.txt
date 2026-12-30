@@ -1,0 +1,16 @@
+$ bash docs/review-evidence/6576/reproduce.sh /mnt/c/Users/pray8/.codex/worktrees/6576-deterministic-findings/kubescape
+=== RUN   TestRankFindingIdentityOrder
+=== RUN   TestRankFindingIdentityOrder/original
+    prioritize_order_test.go:39: top_findings=5: ["app 1.0 maven pkg:maven/a/parser@1.0" "app 1.0 maven pkg:maven/z/parser@1.0" "app 1.0 npm pkg:npm/parser@1.0" "app 2.0 maven pkg:maven/a/parser@2.0" "sidecar 0.5 maven pkg:maven/a/parser@0.5"]
+    prioritize_order_test.go:39: top_findings=1: ["app 1.0 maven pkg:maven/a/parser@1.0"]
+    prioritize_order_test.go:39: top_findings=2: ["app 1.0 maven pkg:maven/a/parser@1.0" "app 1.0 maven pkg:maven/z/parser@1.0"]
+=== RUN   TestRankFindingIdentityOrder/reversed
+    prioritize_order_test.go:39: top_findings=5: ["app 1.0 maven pkg:maven/a/parser@1.0" "app 1.0 maven pkg:maven/z/parser@1.0" "app 1.0 npm pkg:npm/parser@1.0" "app 2.0 maven pkg:maven/a/parser@2.0" "sidecar 0.5 maven pkg:maven/a/parser@0.5"]
+    prioritize_order_test.go:39: top_findings=1: ["app 1.0 maven pkg:maven/a/parser@1.0"]
+    prioritize_order_test.go:39: top_findings=2: ["app 1.0 maven pkg:maven/a/parser@1.0" "app 1.0 maven pkg:maven/z/parser@1.0"]
+--- PASS: TestRankFindingIdentityOrder (0.00s)
+    --- PASS: TestRankFindingIdentityOrder/original (0.00s)
+    --- PASS: TestRankFindingIdentityOrder/reversed (0.00s)
+PASS
+ok      github.com/kubescape/kubescape/v4/core/pkg/prioritize   0.064s
+exit=0

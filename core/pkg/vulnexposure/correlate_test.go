@@ -1,6 +1,7 @@
 package vulnexposure
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/exposure"
@@ -119,6 +120,35 @@ func TestCorrelate_FiltersBelowMinSeverity(t *testing.T) {
 
 	if len(findings) != 1 || findings[0].Vulnerability.ID != "CVE-CRIT" {
 		t.Errorf("expected only CVE-CRIT to survive the High threshold, got %+v", findings)
+	}
+}
+
+func TestCorrelate_PreservesVulnerabilityMetadata(t *testing.T) {
+	web := Workload{Namespace: "prod", Kind: "Deployment", Name: "web"}
+	endpoints := map[Workload]networkpolicy.Endpoint{
+		web: {Namespace: web.Namespace, Name: web.Name},
+	}
+	first := vuln("CVE-1", "Critical", true)
+	first.DataSource = "https://example.org/first"
+	first.URLs = []string{"https://example.org/advisory/first"}
+	second := first
+	second.DataSource = "https://example.org/second"
+	second.URLs = []string{"https://example.org/advisory/second"}
+
+	findings, _ := Correlate(openIndex(t), endpoints, map[Workload][]storagev1beta1.Vulnerability{
+		web: {first, second},
+	}, SeverityLow, nil)
+	if len(findings) != 2 {
+		t.Fatalf("got %d findings, want both records with distinct metadata", len(findings))
+	}
+	sources := make(map[string][]string)
+	for _, finding := range findings {
+		sources[finding.Vulnerability.DataSource] = finding.Vulnerability.URLs
+	}
+	for _, v := range []storagev1beta1.Vulnerability{first, second} {
+		if got := sources[v.DataSource]; !slices.Equal(got, v.URLs) {
+			t.Errorf("advisory URL for %s = %q, want %q", v.DataSource, got, v.URLs)
+		}
 	}
 }
 

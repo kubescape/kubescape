@@ -50,10 +50,10 @@ Missing or invalid tokens get `401`, tokens without the RBAC permission get `403
 
 The server's own service account needs permission to create `tokenreviews` and `subjectaccessreviews` (the `system:auth-delegator` ClusterRole); it checks this at startup and exits if it is missing. Set `POD_NAMESPACE` (for example from the downward API) or, to turn authentication off, `KS_API_AUTH_DISABLED=true`.
 
-To call the API by hand:
+Set `SERVICE_ACCOUNT` to the service account name. If the server uses a custom `KS_API_AUDIENCE`, set the same value in your shell before creating the token.
 
 ```bash
-TOKEN=$(kubectl create token <service-account> --audience kubescape.io)
+TOKEN=$(kubectl create token "$SERVICE_ACCOUNT" --audience "${KS_API_AUDIENCE:-kubescape.io}")
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/status
 ```
 
@@ -122,7 +122,7 @@ Retrieve scan results.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `id` | string | - | Scan ID. If empty, returns latest results |
+| `id` | string | - | Scan ID. Required unless the server runs with `KS_OFFLINE=true`, where an empty ID returns the latest scan's results |
 | `keep` | bool | `false` | Keep results in cache after returning |
 
 **Response (success):**
@@ -181,13 +181,35 @@ Check if a scan is still in progress. Useful for polling without retrieving full
 
 **Response (complete):**
 
+Once the scan is no longer running, the response reports its ID and `outcome`:
+
 ```json
 {
   "id": "scan-12345",
   "type": "notBusy",
-  "response": "scanning completed"
+  "outcome": "succeeded"
 }
 ```
+
+A failed or cancelled scan also returns its error message, with file paths redacted:
+
+```json
+{
+  "id": "scan-12345",
+  "type": "notBusy",
+  "outcome": "failed",
+  "error": "open <path>: file does not exist"
+}
+```
+
+| `outcome` | Meaning |
+|-----------|---------|
+| `succeeded` | The scan finished without an error |
+| `failed` | The scan returned an error or panicked |
+| `cancelled` | The scan was cancelled with `DELETE /v1/scan` |
+| `unknown` | The server has no outcome for this ID: it never ran here, or its outcome was dropped (only the most recent scans keep their outcome, and a restart clears them) |
+
+Without an `id`, and before any scan has run, the response is `{"id": "", "type": "notBusy"}`.
 
 ---
 
@@ -195,13 +217,13 @@ Check if a scan is still in progress. Useful for polling without retrieving full
 
 **Endpoint:** `DELETE /v1/results`
 
-Delete cached scan results.
+Delete cached scan results. If any removal fails, both single and bulk requests return HTTP 500. Some files may already have been removed. Correct the storage problem and retry. Before retrying `all=true`, check for newer reports that the retry would also delete.
 
 **Query Parameters:**
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `id` | string | - | Scan ID to delete. If empty, deletes latest |
+| `id` | string | - | Scan ID to delete. Required unless `all=true` |
 | `all` | bool | `false` | Delete all cached results |
 
 ---
@@ -231,7 +253,7 @@ Delete cached scan results.
 | `includeNamespaces` | []string | Namespaces to include in scan |
 | `useCachedArtifacts` | bool | Use cached artifacts (offline mode) |
 | `keepLocal` | bool | Don't submit results to backend |
-| `targetType` | string | `"framework"` or `"control"` |
+| `targetType` | string | `"framework"` (default) or `"control"` |
 | `targetNames` | []string | Frameworks/controls to scan |
 
 `excludeControls` uses the existing CLI `--exclude-controls` filter. An absent,
@@ -242,9 +264,9 @@ marked as passing. These requests narrow the assessment rather than improve
 cluster security. The scanner uses only the supplied list; installation-wide
 settings are added by a compatible operator before forwarding.
 
-> **`account` / `accessKey` are ignored.** These endpoints are unauthenticated,
-> so the server never takes its Kubescape SaaS identity from the request body —
-> otherwise any caller could redirect results to an account they control. The
+> **`account` / `accessKey` are ignored.** The server never takes its Kubescape
+> SaaS identity from the request body — otherwise any caller allowed to start a
+> scan could redirect results to an account they control. The
 > identity comes from the server's own configuration (`KS_ACCOUNT_ID` /
 > `KS_ACCESS_KEY`, or the credentials loaded at startup). The fields are still
 > accepted in the payload for backward compatibility, but have no effect.
@@ -279,25 +301,53 @@ settings are added by a compatible operator before forwarding.
 
 ## API Examples
 
+These examples send a service-account token in `$TOKEN`; see [API authentication](#api-authentication) for how to create one and which RBAC verbs it needs.
+
 ### Basic Scan (Async)
 
+Before starting scans, configure the server to log cleanup warnings. For example, use the default logger (`KS_LOGGER_NAME=zap`) with `KS_LOGGER_LEVEL=info`. Either `KS_LOGGER_NAME=none` or `KS_LOGGER_LEVEL=error` suppresses these warnings.
+
+The server reads these settings at startup. The [example deployment](examples/microservice/ks-deployment.yaml) stores reports locally in the pod. Before replacing the pod to change logging, follow these steps to preserve reports.
+
+1. Pause new scan submissions and metrics scrapes to the pod. Keep the status and results APIs available.
+2. Wait for the server to finish handling all in-flight `POST /v1/scan` requests and metrics scrapes. A request still reading its body can queue a scan later.
+3. Wait for all queued and running scans to finish.
+4. Have callers download and verify all retained reports or back up the reports outside the pod.
+5. Replace the pod. Resume submissions and scrapes only after the replacement pod is ready.
+
 ```bash
-# 1. Trigger scan
-curl -X POST http://127.0.0.1:8080/v1/scan \
+# 1. Trigger scan, and save the "id" from the response as SCAN_ID
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
   -H "Content-Type: application/json" \
   -d '{"targetType": "framework", "targetNames": ["nsa"]}'
 
-# 2. Check status
-curl http://127.0.0.1:8080/v1/status
+# 2. Repeat until "type" is "notBusy", then check that "outcome" is "succeeded"
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/status?id=$SCAN_ID"
 
-# 3. Get results
-curl http://127.0.0.1:8080/v1/results -o results.json
+# 3. Get results, using the ID from step 1
+curl -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID" -o results.json
 ```
+
+By default, step 3 schedules the cached report for deletion even if the download is interrupted. For retryable downloads, **replace step 3** with the following request. It requires only `get` on `scanresults` and leaves the report in the cache.
+
+```bash
+curl --fail -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID&keep=true" -o results.json
+```
+
+Verify that the saved `results.json` contains a complete report for the requested scan ID. Retry the same request if needed.
+
+Once you have verified the report, a caller with `delete` on `scanresults` can remove the cached copy to free space.
+
+```bash
+curl --fail -X DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?id=$SCAN_ID"
+```
+
+If DELETE returns HTTP 500, `curl --fail` exits with an error. Check the server logs for `failed to remove result file` and the scan ID in the file path. Correct the underlying problem and retry the DELETE request with the same ID.
 
 ### Synchronous Scan
 
 ```bash
-curl -X POST "http://127.0.0.1:8080/v1/scan?wait=true" \
+curl -X POST -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/scan?wait=true" \
   -H "Content-Type: application/json" \
   -d '{"targetType": "framework", "targetNames": ["nsa"]}' \
   -o results.json
@@ -306,7 +356,7 @@ curl -X POST "http://127.0.0.1:8080/v1/scan?wait=true" \
 ### Scan Specific Namespaces
 
 ```bash
-curl -X POST http://127.0.0.1:8080/v1/scan \
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
   -H "Content-Type: application/json" \
   -d '{
     "includeNamespaces": ["production"],
@@ -327,7 +377,7 @@ export KS_ACCESS_KEY="YOUR-ACCESS-KEY"
 ```
 
 ```bash
-curl -X POST http://127.0.0.1:8080/v1/scan \
+curl -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/scan \
   -H "Content-Type: application/json" \
   -d '{
     "submit": true,
@@ -339,7 +389,7 @@ curl -X POST http://127.0.0.1:8080/v1/scan \
 ### Delete All Cached Results
 
 ```bash
-curl -X DELETE "http://127.0.0.1:8080/v1/results?all=true"
+curl -X DELETE -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/results?all=true"
 ```
 
 ---
@@ -362,15 +412,20 @@ Configure the HTTP handler using environment variables:
 | `KS_SWEEP_ORPHANED_POSTURE_RESULTS` | Enable sweeping of orphaned posture results | `true`, `false` |
 | `OTEL_COLLECTOR_SVC` | OpenTelemetry collector endpoint (host:port) enabling OTLP export | `otel-collector:4317` |
 | `KS_SUBMIT` | Submit scan results to the Kubescape SaaS backend | `true`, `false` |
+| `KS_KEEP_LOCAL` | Default for keeping scan results local. A scan request can override this (`keepLocal: false` may submit when other submission conditions are satisfied, such as a configured report endpoint and `KS_SUBMIT` not set to `false`) | `true`, `false` |
 | `KS_ACCOUNT_ID` | Kubescape SaaS account ID used for every scan | `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` |
 | `KS_ACCESS_KEY` | Kubescape SaaS access key used for every scan | `your-access-key` |
 | `KS_EXCLUDE_NAMESPACES` | Default namespaces to exclude | `kube-system,kube-public` |
 | `KS_INCLUDE_NAMESPACES` | Default namespaces to include | `production,staging` |
 | `KS_NAMESPACE_FILTERS_FILE` | Optional JSON file supplying live namespace defaults for scan and metrics requests | `/etc/namespace-filters/namespaceFilters.json` |
 | `KS_FORMAT` | Default output format | `json` |
+| `KS_FORMAT_VERSION` | Results format version (scan requests currently return v2; the scan handler forces v2) | `v2` |
 | `KS_LOGGER_NAME` | Logger name | `kubescape` |
 | `KS_LOGGER_LEVEL` | Log level | `info`, `debug`, `warning`, `error` |
+| `KS_REGO_PRINT` | Print rego rule evaluation output (logged at debug level; requires `KS_LOGGER_LEVEL=debug`) | `true`, `false` |
 | `KS_DOWNLOAD_ARTIFACTS` | Download artifacts on each scan | `true`, `false` |
+| `KS_ENABLE_HOST_SCANNER` | Default host-scanner setting (`true`/`false`). A scan request can override it with `hostScanner`. When unset, the CRD-based host sensor is used if a dynamic client can be created and the cluster lists at least one node | `true`, `false` |
+| `KS_HOST_SCAN_YAML` | Path to a host-sensor YAML manifest (checked only for output-path collisions if set; a nonexistent path is accepted; not used by the current CRD-based host sensor) | `/path/to/host-scanner.yaml` |
 | `KS_SCAN_QUEUE_CAPACITY` | Maximum number of scans waiting behind the active scan | `10` |
 | `KS_SCAN_REQUEST_MAX_BYTES` | Maximum size in bytes of a `POST /v1/scan` request body | `1048576` |
 | `KS_PPROF_ENABLED` | Enable the pprof debug server (off by default; binds to loopback only) | `true`, `false` |
@@ -461,7 +516,7 @@ Deploy Kubescape as a microservice in your cluster for API-driven scanning.
 
 Expose Kubescape metrics for Prometheus scraping.
 
-`GET /v1/metrics` stays unauthenticated and runs one scan at a time: a scrape that arrives while another metrics scan is running receives `429 Too Many Requests` with `Retry-After: 1`. Metrics scans are admitted through their own one-slot lane and never occupy the `POST /v1/scan` queue (`KS_SCAN_QUEUE_CAPACITY`), so scrapes cannot cause `429` for authorized scans. Scans from both lanes still run one at a time.
+`GET /v1/metrics` stays unauthenticated and runs one scan at a time: a scrape that arrives while another metrics scan is running receives `429 Too Many Requests` with `Retry-After: 1`. A scrape caught by a server shutdown receives `503 Service Unavailable` with the same header. Metrics scans are admitted through their own one-slot lane and never occupy the `POST /v1/scan` queue (`KS_SCAN_QUEUE_CAPACITY`), so scrapes cannot cause `429` for authorized scans. Scans from both lanes still run one at a time.
 
 📖 **[Prometheus Integration Guide →](examples/prometheus/README.md)**
 

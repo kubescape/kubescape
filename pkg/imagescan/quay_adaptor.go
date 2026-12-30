@@ -305,7 +305,7 @@ func (w *quayAPIWrapper) DoRequestWithHeaders(ctx context.Context, method, path 
 	var attemptToken string
 	for attempt := 0; attempt <= w.maxRetries; attempt++ {
 		if attempt > 0 && !rateLimitSlept {
-			backoff := w.retryBackoff * time.Duration(1<<(attempt-1))
+			backoff := quayExponentialBackoff(w.retryBackoff, attempt-1)
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
@@ -508,12 +508,17 @@ func parseRetryAfter(header string, defaultBackoff time.Duration) time.Duration 
 	if header == "" {
 		return defaultBackoff
 	}
-	if seconds, err := strconv.Atoi(header); err == nil && seconds > 0 {
-		d := time.Duration(seconds) * time.Second
-		if d > maxQuayRetryAfter {
+	maxSeconds := int(maxQuayRetryAfter / time.Second)
+	if seconds, err := strconv.Atoi(header); err == nil {
+		if seconds <= 0 {
+			return defaultBackoff
+		}
+		if seconds > maxSeconds {
 			return maxQuayRetryAfter
 		}
-		return d
+		return time.Duration(seconds) * time.Second
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(strings.TrimSpace(header), "-") {
+		return maxQuayRetryAfter
 	}
 	if t, err := http.ParseTime(header); err == nil {
 		if d := time.Until(t); d > 0 {
@@ -684,39 +689,12 @@ func (a *QuayAdaptor) Login(ctx context.Context, registry string, credentials Re
 	a.client = nil
 	a.registryHost = ""
 
-	trimmed := strings.TrimSpace(registry)
-	if trimmed == "" {
-		return fmt.Errorf("registry host cannot be empty")
+	scheme, host, err := parseRegistryHostAndScheme(registry)
+	if err != nil {
+		return err
 	}
-
-	scheme := "https"
-	host := trimmed
-	if strings.HasPrefix(trimmed, "http://") {
-		scheme = "http"
-		host = strings.TrimPrefix(trimmed, "http://")
-	} else if strings.HasPrefix(trimmed, "https://") {
-		host = strings.TrimPrefix(trimmed, "https://")
-	}
-
-	host = strings.TrimRight(host, "/")
-
-	// Validate authority binding if specified
-	trimmedAuth := strings.TrimSpace(credentials.Authority)
-	if trimmedAuth != "" {
-		authHost := trimmedAuth
-		if strings.HasPrefix(authHost, "http://") {
-			authHost = strings.TrimPrefix(authHost, "http://")
-		} else if strings.HasPrefix(authHost, "https://") {
-			authHost = strings.TrimPrefix(authHost, "https://")
-		}
-		authHost = strings.TrimRight(authHost, "/")
-		if !strings.EqualFold(authHost, host) {
-			return fmt.Errorf("credentials authority %q does not match registry host %q", credentials.Authority, host)
-		}
-	}
-
-	if scheme == "http" && credentials.hasAuthenticator() && !a.config.AllowInsecureHTTPCredentials {
-		return fmt.Errorf("refusing to send credentials over plain http to %s; use https or enable WithInsecureHTTPCredentials", host)
+	if err := validateRegistryLoginSecurity(scheme, host, credentials, a.config.AllowInsecureHTTPCredentials, "WithInsecureHTTPCredentials"); err != nil {
+		return err
 	}
 
 	baseURL := fmt.Sprintf("%s://%s", scheme, host)
@@ -732,8 +710,7 @@ func (a *QuayAdaptor) Login(ctx context.Context, registry string, credentials Re
 	client := a.clientFactory(baseURL, username, password, token)
 
 	// Ping Quay discovery endpoint to verify network reachability and API compatibility
-	_, err := client.DoRequest(ctx, http.MethodGet, "/api/v1/discovery")
-	if err != nil {
+	if _, err := client.DoRequest(ctx, http.MethodGet, "/api/v1/discovery"); err != nil {
 		return fmt.Errorf("failed to connect to quay registry at %s: %w", baseURL, err)
 	}
 

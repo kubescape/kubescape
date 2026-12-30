@@ -59,6 +59,15 @@ func TestSetContextMetadata(t *testing.T) {
 		assert.Nil(t, ctx.HelmContextMetadata)
 		assert.Nil(t, ctx.RepoContextMetadata)
 	})
+	t.Run("in-memory manifest uses file scope", func(t *testing.T) {
+		scanInfo := &ScanInfo{InMemoryManifest: true}
+		metadata := scanInfoToScanMetadata(context.Background(), scanInfo, nil)
+
+		assert.Equal(t, reporthandlingv2.File, metadata.ScanMetadata.ScanningTarget)
+		assert.Nil(t, metadata.ContextMetadata.ClusterContextMetadata)
+		assert.Nil(t, metadata.ContextMetadata.FileContextMetadata)
+		assert.Nil(t, metadata.ContextMetadata.RepoContextMetadata)
+	})
 	t.Run("git local repository metadata", func(t *testing.T) {
 		// metadataGitLocal only parses the local repo's configured remote URL,
 		// so a local fixture reproduces the remote metadata without any HTTP calls.
@@ -1354,5 +1363,36 @@ func TestAppendPolicyIdentifiers_TrimmingAndDeduplication(t *testing.T) {
 			{Kind: apisv1.KindFramework, Identifier: "mitre"},
 		}
 		assert.Equal(t, want, got)
+	})
+}
+
+func TestSetUseArtifactsFrom_IgnoresNonFrameworkArtifacts(t *testing.T) {
+	t.Run("excludes controls-inputs, attack-tracks, exceptions, and unrelated JSON objects from UseFrom", func(t *testing.T) {
+		dir := t.TempDir()
+		nsaPath := filepath.Join(dir, "nsa.json")
+		require.NoError(t, os.WriteFile(nsaPath, []byte(`{"name":"nsa","controls":[]}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalControlInputsFilename), []byte(`{"allowedRegistries":["docker.io"]}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalAttackTracksFilename), []byte(`{"apiVersion":"kubescape.io/v1alpha1","kind":"AttackTrack"}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalExceptionsFilename), []byte(`[]`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "unrelated.json"), []byte(`{"foo":"bar"}`), 0o600))
+
+		scanInfo := &ScanInfo{UseArtifactsFrom: dir}
+		require.NoError(t, scanInfo.setUseArtifactsFrom(context.Background()))
+
+		assert.Equal(t, []string{nsaPath}, scanInfo.UseFrom)
+		assert.Equal(t, filepath.Join(dir, LocalControlInputsFilename), scanInfo.ControlsInputs)
+		assert.Equal(t, filepath.Join(dir, LocalExceptionsFilename), scanInfo.UseExceptions)
+		assert.Equal(t, filepath.Join(dir, LocalAttackTracksFilename), scanInfo.AttackTracks)
+	})
+
+	t.Run("directory with only config/attack-track artifacts leaves UseFrom empty", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalControlInputsFilename), []byte(`{"allowedRegistries":["docker.io"]}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, LocalAttackTracksFilename), []byte(`{"kind":"AttackTrack"}`), 0o600))
+
+		scanInfo := &ScanInfo{UseArtifactsFrom: dir}
+		require.NoError(t, scanInfo.setUseArtifactsFrom(context.Background()))
+
+		assert.Empty(t, scanInfo.UseFrom)
 	})
 }

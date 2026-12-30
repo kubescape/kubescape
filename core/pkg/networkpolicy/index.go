@@ -111,6 +111,14 @@ func (d Direction) String() string {
 type Index struct {
 	byNamespace map[string][]*compiledPolicy
 	namespaces  map[string]NamespaceInfo
+	// unsupported is set by WithUnsupportedPolicies; nil when none is known.
+	unsupported *unsupportedIndex
+	// unsupportedIn is what WithUnsupportedPolicies was given.
+	unsupportedIn UnsupportedPolicies
+	// cilium is set by WithCiliumPolicies; nil when none is known.
+	cilium *ciliumIndex
+	// calico is set by WithCalicoPolicies; nil when none is known.
+	calico *calicoIndex
 }
 
 // compiledPolicy pre-parses one NetworkPolicy's selectors once, rather than
@@ -280,6 +288,10 @@ type Decision struct {
 	// for an Allowed verdict that holds only because the endpoint is not
 	// isolated for this direction at all (no specific policy to name).
 	MatchedPolicy string
+	// Uncertainty is non-zero when the verdict is Unknown, or was widened to
+	// Unknown, because of unsupported policy (see WithUnsupportedPolicies).
+	// It is independent of the other reasons an Unknown can arise.
+	Uncertainty Uncertainty
 }
 
 func allow(reason, policy string) Decision {

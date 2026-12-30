@@ -1,6 +1,8 @@
 package exposure
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -138,6 +140,54 @@ func TestServiceExposure_IngressRuleExposesServiceWithHost(t *testing.T) {
 	}
 }
 
+func TestServiceExposure_IngressReportsEachHostOnce(t *testing.T) {
+	rule := func(host string, services ...string) networkingv1.IngressRule {
+		http := &networkingv1.HTTPIngressRuleValue{}
+		for i, name := range services {
+			http.Paths = append(http.Paths, networkingv1.HTTPIngressPath{Path: fmt.Sprintf("/p%d", i), Backend: ingressBackend(name)})
+		}
+		return networkingv1.IngressRule{Host: host, IngressRuleValue: networkingv1.IngressRuleValue{HTTP: http}}
+	}
+	path := func(host string) ExposurePath {
+		return ExposurePath{Kind: ExposureIngress, Source: "ns/web", Host: host}
+	}
+	tests := []struct {
+		name string
+		spec networkingv1.IngressSpec
+		want []ExposurePath
+	}{
+		{
+			name: "several paths of one rule",
+			spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{rule("a.example.com", "app", "other", "app")}},
+			want: []ExposurePath{path("a.example.com")},
+		},
+		{
+			name: "several rules for one host",
+			spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{rule("a.example.com", "app"), rule("a.example.com", "app")}},
+			want: []ExposurePath{path("a.example.com")},
+		},
+		{
+			name: "default backend and a rule without a host",
+			spec: networkingv1.IngressSpec{DefaultBackend: ptrBackend(ingressBackend("app")), Rules: []networkingv1.IngressRule{rule("", "app")}},
+			want: []ExposurePath{path("")},
+		},
+		{
+			name: "different hosts stay separate, in rule order",
+			spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{rule("b.example.com", "app", "app"), rule("a.example.com", "app")}},
+			want: []ExposurePath{path("b.example.com"), path("a.example.com")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ing := networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "web"}, Spec: tt.spec}
+			idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, []networkingv1.Ingress{ing}, nil, nil, nil)
+			if paths, _ := idx.ServiceExposure(ref("ns", "app")); !slices.Equal(paths, tt.want) {
+				t.Errorf("paths = %+v, want %+v", paths, tt.want)
+			}
+		})
+	}
+}
+
 func TestServiceExposure_IngressForDifferentServiceDoesNotMatch(t *testing.T) {
 	ing := networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "web"},
@@ -172,29 +222,31 @@ func TestServiceExposure_HTTPRouteWithUncollectedGatewayStillReportsPath(t *test
 	// what was collected rather than not exist -- so it must be treated as a
 	// possible exposure, not silently dropped.
 	idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{route}, nil, nil)
-	if paths, _ := idx.ServiceExposure(ref("ns", "app")); len(paths) != 1 {
+	if paths, _ := idx.ServiceExposure(ref("ns", "app")); len(paths) != 1 || !paths[0].Possible {
 		t.Errorf("paths = %v, want one path: an uncollected Gateway must be treated as a possible exposure", paths)
 	}
 }
 
 func TestServiceExposure_HTTPRouteAttachedToGatewayExposesService(t *testing.T) {
-	gw := gateway{Namespace: "ns", Name: "gw", Listeners: []listener{{Name: "http"}}}
+	gw := gateway{Namespace: "ns", Name: "gw", Listeners: []listener{{Name: "http", Protocol: "HTTP"}}}
 	route := gatewayRoute{Kind: "HTTPRoute",
 		Namespace:  "ns",
 		Name:       "route",
 		ParentRefs: []parentRef{{Name: "gw"}},
 		Hostnames:  []string{"app.example.com"},
-		Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app"}}}},
+		Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app", Port: int32Ptr(80)}}}},
 	}
-	idx := NewIndex([]corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
+	service := svc("ns", "app", corev1.ServiceTypeClusterIP)
+	service.Spec.Ports = []corev1.ServicePort{{Port: 80}}
+	idx := NewIndex([]corev1.Service{service}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
 	paths, _ := idx.ServiceExposure(ref("ns", "app"))
-	if len(paths) != 1 || paths[0].Kind != ExposureHTTPRoute || paths[0].Source != "ns/route" || paths[0].Host != "app.example.com" {
+	if len(paths) != 1 || paths[0].Possible || paths[0].Kind != ExposureHTTPRoute || paths[0].Source != "ns/route" || paths[0].Host != "app.example.com" {
 		t.Errorf("paths = %+v, want one ExposureHTTPRoute from ns/route with host app.example.com", paths)
 	}
 }
 
 func TestServiceExposure_HTTPRouteWithNoHostnamesProducesOnePathWithEmptyHost(t *testing.T) {
-	gw := gateway{Namespace: "ns", Name: "gw", Listeners: []listener{{Name: "http"}}}
+	gw := gateway{Namespace: "ns", Name: "gw", Listeners: []listener{{Name: "http", Protocol: "HTTP"}}}
 	route := gatewayRoute{Kind: "HTTPRoute",
 		Namespace:  "ns",
 		Name:       "route",
@@ -585,15 +637,11 @@ func TestNilIndex_SafeReceiverMethods(t *testing.T) {
 		t.Errorf("ServiceExposure on nil index = (%v, %v), want (nil, true)", paths, unclear)
 	}
 
-	if ns := idx.routeNamespacesFor(target); ns != nil {
-		t.Errorf("routeNamespacesFor on nil index = %v, want nil", ns)
-	}
-
 	route := &gatewayRoute{Kind: "HTTPRoute", Namespace: "ns", Name: "route"}
 	s := &corev1.Service{}
-	permitted, undetermined := idx.routeReferencesService(route, target, s)
-	if permitted || undetermined {
-		t.Errorf("routeReferencesService on nil index = (%v, %v), want (false, false)", permitted, undetermined)
+	confirmed, possible, unresolved, _ := idx.routeReferencesService(route, target, s)
+	if confirmed || possible || unresolved {
+		t.Errorf("routeReferencesService on nil index = (%v, %v, %v), want all false", confirmed, possible, unresolved)
 	}
 
 	if verdict := idx.authorizeServiceReference(route, target); verdict != referenceUndetermined {
@@ -604,7 +652,7 @@ func TestNilIndex_SafeReceiverMethods(t *testing.T) {
 		t.Errorf("routeAttachesToAGateway on nil index = true, want false")
 	}
 
-	if hostnames := idx.attachedRouteHostnames(route); hostnames != nil {
+	if hostnames, _ := idx.attachedRouteHostnames(route); hostnames != nil {
 		t.Errorf("attachedRouteHostnames on nil index = %v, want nil", hostnames)
 	}
 
@@ -613,7 +661,110 @@ func TestNilIndex_SafeReceiverMethods(t *testing.T) {
 		t.Errorf("gatewayAdmitsRouteNamespace on nil index = (%v, %v), want (false, false)", admits, determinable)
 	}
 
-	if canForward := idx.mirrorParentCanForward(backendRef{}, route); canForward {
-		t.Errorf("mirrorParentCanForward on nil index = true, want false")
+	if state := idx.mirrorParentForwardState(backendRef{}, route); state != referenceUndetermined {
+		t.Errorf("mirrorParentForwardState on nil index = %v, want undetermined", state)
+	}
+}
+
+func TestUnresolvedListenerProtocolProducesOnlyPossiblePath(t *testing.T) {
+	service := svc("ns", "app", corev1.ServiceTypeClusterIP)
+	service.Spec.Ports = []corev1.ServicePort{{Port: 80}}
+	route := gatewayRoute{
+		Kind: "HTTPRoute", Namespace: "ns", Name: "route",
+		ParentRefs: []parentRef{{Name: "gw"}},
+		Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app", Port: int32Ptr(80)}}}},
+	}
+	build := func(protocol string) *Index {
+		gw := gateway{Namespace: "ns", Name: "gw", Listeners: []listener{{Name: "web", Protocol: protocol, Port: 80}}}
+		return NewIndex([]corev1.Service{service}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
+	}
+	paths, unclear := build("example.com/custom").ServiceExposure(ref("ns", "app"))
+	if unclear || len(paths) != 1 || !paths[0].Possible {
+		t.Fatalf("extension protocol paths = %+v unclear=%v, want one possible path", paths, unclear)
+	}
+	paths, unclear = build("HTTP").ServiceExposure(ref("ns", "app"))
+	if unclear || len(paths) != 1 || paths[0].Possible {
+		t.Fatalf("HTTP protocol paths = %+v unclear=%v, want one confirmed path", paths, unclear)
+	}
+}
+
+func TestMissingServicePortsProduceOnlyPossibleGatewayPath(t *testing.T) {
+	service := svc("ns", "app", corev1.ServiceTypeClusterIP)
+	route := gatewayRoute{
+		Kind: "HTTPRoute", Namespace: "ns", Name: "route",
+		ParentRefs: []parentRef{{Name: "gw"}},
+		Rules:      []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app", Port: int32Ptr(80)}}}},
+	}
+	gw := gateway{Namespace: "ns", Name: "gw", Listeners: []listener{{Name: "http", Protocol: "HTTP", Port: 80}}}
+	idx := NewIndex([]corev1.Service{service}, nil, []gatewayRoute{route}, []gateway{gw}, nil)
+	paths, unclear := idx.ServiceExposure(ref("ns", "app"))
+	if unclear || len(paths) != 1 || !paths[0].Possible {
+		t.Fatalf("missing Service ports = paths:%+v unclear:%v, want one possible path", paths, unclear)
+	}
+}
+
+func int32Ptr(value int32) *int32 { return &value }
+
+func TestRoutesByBackendDeduplicatesAndOrdersCandidates(t *testing.T) {
+	target := "target"
+	cross := backendRef{Name: "svc", Namespace: &target}
+	local := backendRef{Name: "svc"}
+	makeRoute := func(ns, name string, refs ...backendRef) gatewayRoute {
+		return gatewayRoute{Namespace: ns, Name: name, Rules: []gatewayRouteRule{{BackendRefs: refs}}}
+	}
+	routes := []gatewayRoute{
+		makeRoute("z", "last", cross),
+		makeRoute(target, "local-first", local, local),
+		makeRoute("a", "remote-first", cross),
+		makeRoute(target, "local-second", local),
+		makeRoute("a", "remote-second", cross),
+		makeRoute("a", "unrelated", backendRef{Name: "other"}),
+		makeRoute(target, "empty"),
+	}
+	idx := NewIndex(nil, nil, routes, nil, nil)
+	got := idx.routesByBackend[ServiceRef{Namespace: target, Name: "svc"}]
+	want := []*gatewayRoute{&routes[1], &routes[3], &routes[2], &routes[4], &routes[0]}
+	if !slices.Equal(got, want) {
+		t.Fatalf("indexed candidates = %v, want %v", got, want)
+	}
+}
+
+func TestServiceExposureWithCause(t *testing.T) {
+	target := "ns"
+	services := []corev1.Service{svc("ns", "app", corev1.ServiceTypeClusterIP)}
+	backend := []gatewayRouteRule{{BackendRefs: []backendRef{{Name: "app", Namespace: &target}}}}
+	route := func(namespace, hostname string) gatewayRoute {
+		return gatewayRoute{
+			Kind: "HTTPRoute", Namespace: namespace, Name: "route",
+			ParentRefs: []parentRef{{Name: "gw"}},
+			Hostnames:  []string{hostname}, Rules: backend,
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		route gatewayRoute
+		want  Uncertainty
+	}{
+		{name: "same namespace, rejected hostname", route: route("ns", "app.${DOMAIN}"), want: Uncertainty{Hostname: true}},
+		{name: "other namespace, no grant data", route: route("edge", "app.example.com"), want: Uncertainty{ReferenceGrant: true}},
+		{name: "other namespace, rejected hostname", route: route("edge", "app.${DOMAIN}"), want: Uncertainty{Hostname: true, ReferenceGrant: true}},
+		{name: "same namespace, valid hostname", route: route("ns", "app.example.com"), want: Uncertainty{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			idx := NewIndex(services, nil, []gatewayRoute{tc.route}, nil, nil)
+			paths, why := idx.ServiceExposureWithCause(ref("ns", "app"))
+			if why != tc.want {
+				t.Fatalf("why = %+v, want %+v (paths %+v)", why, tc.want, paths)
+			}
+			if _, unclear := idx.ServiceExposure(ref("ns", "app")); unclear != tc.want.Any() {
+				t.Fatalf("unclear = %v, want %v", unclear, tc.want.Any())
+			}
+		})
+	}
+
+	var none *Index
+	if _, why := none.ServiceExposureWithCause(ref("ns", "app")); why != (Uncertainty{Unavailable: true}) {
+		t.Fatalf("nil index: why = %+v", why)
 	}
 }

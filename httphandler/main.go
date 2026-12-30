@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/kubescape/go-logger/zaplogger"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/httphandler/config"
 	_ "github.com/kubescape/kubescape/v4/httphandler/docs"
 	"github.com/kubescape/kubescape/v4/httphandler/listener"
@@ -76,7 +79,7 @@ func run(ctx context.Context) error {
 
 	clusterName := getClusterName(cfg)
 
-	// to enable otel, set OTEL_COLLECTOR_SVC=otel-collector:4317
+	// OTEL_COLLECTOR_SVC expects an OTLP/HTTP receiver, for example 127.0.0.1:4318.
 	if otelHost, present := os.LookupEnv("OTEL_COLLECTOR_SVC"); present {
 		logger.InitOtel("kubescape",
 			version,
@@ -86,13 +89,14 @@ func run(ctx context.Context) error {
 		defer flushOtel(ctx, logger.ShutdownOtel)
 	}
 
-	logger.L().Debug("setting cluster context name", helpers.String("context", os.Getenv("KS_CONTEXT")))
-	k8sinterface.SetClusterContextName(os.Getenv("KS_CONTEXT"))
+	kubeContext := os.Getenv("KS_CONTEXT")
+	logger.L().Debug("setting cluster context name", helpers.String("context", kubeContext))
+	k8sinterface.SetClusterContextName(kubeContext)
 
 	initializeLoggerName()
 	initializeLoggerLevel()
 	initializeSaaSEnv()
-	initializeStorage(clusterName, cfg)
+	initializeStorage(clusterName, cfg, kubeContext)
 	// traces will be created by otelmux.Middleware in SetupHTTPListener()
 
 	auth, err := listener.NewAPIAuth(ctx)
@@ -110,12 +114,12 @@ func flushOtel(ctx context.Context, shutdown func(context.Context)) {
 	shutdown(flushCtx)
 }
 
-func initializeStorage(clusterName string, cfg config.Config) {
+func initializeStorage(clusterName string, cfg config.Config, kubeContext string) {
 	namespace := getNamespace(cfg)
 	logger.L().Debug("initializing storage", helpers.String("namespace", namespace))
 
-	// Use shared ksinit logic for storage connection
-	ksClient, err := ksinit.CreateKsObjectConnection(namespace, 0)
+	// Use shared ksinit logic for storage connection, on the same context as the scans
+	ksClient, err := ksinit.CreateKsObjectConnection(namespace, 0, kubeContext)
 	if err != nil {
 		logger.L().Fatal("storage initialization error", helpers.Error(err))
 		return
@@ -168,10 +172,12 @@ func initializeSaaSEnv() {
 	if hasExplicitPath {
 		path = envPath
 	}
-	_, fileDiscoveryErr := os.Stat(path)
-	hasFileDiscovery := fileDiscoveryErr == nil
-
-	if !hasFileDiscovery {
+	data, fileDiscoveryErr := config.ReadBoundedRegularFile(path, filesizelimit.GetMaxFileSize(), errServiceDiscoveryNotRegular, errServiceDiscoveryTooLarge)
+	if fileDiscoveryErr != nil {
+		if !errors.Is(fileDiscoveryErr, os.ErrNotExist) {
+			logger.L().Warning("invalid service-discovery file - skipping SaaS wiring", helpers.String("path", path), helpers.Error(fileDiscoveryErr))
+			return
+		}
 		// An explicit file path was configured but isn't there (typo, or a
 		// configmap that hasn't finished mounting yet) - this is a
 		// configuration problem, not "no backend configured", and falling
@@ -190,9 +196,9 @@ func initializeSaaSEnv() {
 		}
 	}
 
-	if hasFileDiscovery {
+	if fileDiscoveryErr == nil {
 		logger.L().Info("using file-based service discovery", helpers.String("path", path))
-		sdGetter = servicediscoveryv3.NewServiceDiscoveryFileV3(path)
+		sdGetter = servicediscoveryv3.NewServiceDiscoveryStreamV3(data)
 	} else {
 		apiURL := "api.armosec.io"
 		if envVar := os.Getenv("API_URL"); envVar != "" {
@@ -259,13 +265,50 @@ func getNamespace(cfg config.Config) string {
 	return defaultNamespace
 }
 
+var (
+	errServiceDiscoveryNotRegular = errors.New("service discovery file is not a regular file")
+	errServiceDiscoveryTooLarge   = errors.New("service discovery file exceeds maximum size limit")
+	errCredentialNotRegular       = errors.New("credential file is not a regular file")
+	errCredentialTooLarge         = errors.New("credential file exceeds maximum size limit")
+)
+
+func loadCredentialsBounded(secretPath string) (*utils.Credentials, error) {
+	creds := &utils.Credentials{}
+	limit := filesizelimit.GetMaxFileSize()
+	found := false
+
+	fields := []struct {
+		key    string
+		target *string
+	}{
+		{key: utils.AccessKeySecretKey, target: &creds.AccessKey},
+		{key: utils.AccountSecretKey, target: &creds.Account},
+	}
+	for _, field := range fields {
+		b, err := config.ReadBoundedRegularFile(config.JoinPreserveSymlinks(secretPath, field.key), limit, errCredentialNotRegular, errCredentialTooLarge)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		found = true
+		*field.target = strings.TrimSuffix(string(b), "\n")
+		clear(b)
+	}
+	if !found {
+		return nil, fmt.Errorf("access key and account files are missing in path %s", secretPath)
+	}
+	return creds, nil
+}
+
 func loadAndSetCredentials() {
 	credentialsPath := "/etc/credentials"
 	if envVar := os.Getenv("KS_CREDENTIALS_SECRET_PATH"); envVar != "" {
 		credentialsPath = envVar
 	}
 
-	credentials, err := utils.LoadCredentialsFromFile(credentialsPath)
+	credentials, err := loadCredentialsBounded(credentialsPath)
 	if err != nil {
 		logger.L().Error("failed to load credentials", helpers.Error(err))
 		// fallback (backward compatibility)

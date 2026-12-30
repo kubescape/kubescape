@@ -1,0 +1,45 @@
+goos: linux
+goarch: amd64
+pkg: github.com/kubescape/kubescape/v4/cmd/scan
+cpu: 12th Gen Intel(R) Core(TM) i7-1255U
+BenchmarkFleetChildIPC/1ctx/1findings/encode-4  	      22	   5866068 ns/op	      4096 disk-B/fleet	        72.00 wire-B/fleet	    1759 B/op	      18 allocs/op
+BenchmarkFleetChildIPC/1ctx/1findings/encode-4  	      20	   7203126 ns/op	      4096 disk-B/fleet	        72.00 wire-B/fleet	    1691 B/op	      18 allocs/op
+BenchmarkFleetChildIPC/1ctx/1findings/encode-4  	      19	   6582788 ns/op	      4096 disk-B/fleet	        72.00 wire-B/fleet	    1776 B/op	      19 allocs/op
+BenchmarkFleetChildIPC/1ctx/1findings/encode-4  	      32	   5842434 ns/op	      4096 disk-B/fleet	        72.00 wire-B/fleet	    1700 B/op	      18 allocs/op
+BenchmarkFleetChildIPC/1ctx/1findings/encode-4  	      20	   6288111 ns/op	      4096 disk-B/fleet	        72.00 wire-B/fleet	    1691 B/op	      18 allocs/op
+BenchmarkFleetChildIPC/1ctx/1findings/decode-4  	    8187	     25126 ns/op	    1435 B/op	      14 allocs/op
+BenchmarkFleetChildIPC/1ctx/1findings/decode-4  	    5712	     22080 ns/op	    1434 B/op	      14 allocs/op
+BenchmarkFleetChildIPC/1ctx/1findings/decode-4  	    8096	     19257 ns/op	    1433 B/op	      14 allocs/op
+BenchmarkFleetChildIPC/1ctx/1findings/decode-4  	    9771	     15434 ns/op	    1433 B/op	      14 allocs/op
+BenchmarkFleetChildIPC/1ctx/1findings/decode-4  	   10000	     13165 ns/op	    1433 B/op	      14 allocs/op
+BenchmarkFleetChildIPC/1ctx/1000findings/encode-4         	      30	   4724239 ns/op	      4096 disk-B/fleet	        72.00 wire-B/fleet	    1714 B/op	      18 allocs/op
+BenchmarkFleetChildIPC/1ctx/1000findings/encode-4         	      25	   5363984 ns/op	      4096 disk-B/fleet	        72.00 wire-B/fleet	    1712 B/op	      18 allocs/op
+BenchmarkFleetChildIPC/1ctx/1000findings/encode-4         	      24	  11655940 ns/op	      4096 disk-B/fleet	        72.00 wire-B/fleet	    1766 B/op	      18 allocs/op
+BenchmarkFleetChildIPC/1ctx/1000findings/encode-4         	      10	  13688955 ns/op	      4096 disk-B/fleet	        72.00 wire-B/fleet	    1727 B/op	      18 allocs/op
+BenchmarkFleetChildIPC/1ctx/1000findings/encode-4         	      13	  10107981 ns/op	      4096 disk-B/fleet	        72.00 wire-B/fleet	    1751 B/op	      18 allocs/op
+BenchmarkFleetChildIPC/1ctx/1000findings/decode-4         	    3224	     81731 ns/op	    1435 B/op	      14 allocs/op
+BenchmarkFleetChildIPC/1ctx/1000findings/decode-4         	    2382	     54304 ns/op	    1434 B/op	      14 allocs/op
+BenchmarkFleetChildIPC/1ctx/1000findings/decode-4         	    1102	    119363 ns/op	    1437 B/op	      14 allocs/op
+BenchmarkFleetChildIPC/1ctx/1000findings/decode-4         	    1424	     87386 ns/op	    1439 B/op	      14 allocs/op
+BenchmarkFleetChildIPC/1ctx/1000findings/decode-4         	    4340	     31005 ns/op	    1434 B/op	      14 allocs/op
+BenchmarkFleetChildIPC/64ctx/1findings/encode-4           	       1	 844609079 ns/op	    262144 disk-B/fleet	      4608 wire-B/fleet	  107768 B/op	    1167 allocs/op
+BenchmarkFleetChildIPC/64ctx/1findings/encode-4           	       1	 536392178 ns/op	    262144 disk-B/fleet	      4608 wire-B/fleet	  106872 B/op	    1158 allocs/op
+BenchmarkFleetChildIPC/64ctx/1findings/encode-4           	       1	 754294026 ns/op	    262144 disk-B/fleet	      4608 wire-B/fleet	  106872 B/op	    1158 allocs/op
+BenchmarkFleetChildIPC/64ctx/1findings/encode-4           	       1	1033649548 ns/op	    262144 disk-B/fleet	      4608 wire-B/fleet	  107400 B/op	    1163 allocs/op
+BenchmarkFleetChildIPC/64ctx/1findings/encode-4           	       1	 451826079 ns/op	    262144 disk-B/fleet	      4608 wire-B/fleet	  106872 B/op	    1158 allocs/op
+BenchmarkFleetChildIPC/64ctx/1findings/decode-4           	      36	   3993939 ns/op	   92975 B/op	     960 allocs/op
+BenchmarkFleetChildIPC/64ctx/1findings/decode-4           	      67	   4045847 ns/op	   92757 B/op	     960 allocs/op
+BenchmarkFleetChildIPC/64ctx/1findings/decode-4           	      48	   2863561 ns/op	   92682 B/op	     960 allocs/op
+BenchmarkFleetChildIPC/64ctx/1findings/decode-4           	      72	   1843877 ns/op	   92679 B/op	     960 allocs/op
+BenchmarkFleetChildIPC/64ctx/1findings/decode-4           	      75	   1824194 ns/op	   92678 B/op	     960 allocs/op
+BenchmarkFleetChildIPC/64ctx/1000findings/encode-4        	       1	 286539000 ns/op	    262144 disk-B/fleet	      4608 wire-B/fleet	  108280 B/op	    1171 allocs/op
+BenchmarkFleetChildIPC/64ctx/1000findings/encode-4        	       1	 243563279 ns/op	    262144 disk-B/fleet	      4608 wire-B/fleet	  108280 B/op	    1171 allocs/op
+BenchmarkFleetChildIPC/64ctx/1000findings/encode-4        	       1	 257483798 ns/op	    262144 disk-B/fleet	      4608 wire-B/fleet	  108456 B/op	    1173 allocs/op
+BenchmarkFleetChildIPC/64ctx/1000findings/encode-4        	       1	 241655904 ns/op	    262144 disk-B/fleet	      4608 wire-B/fleet	  107912 B/op	    1168 allocs/op
+BenchmarkFleetChildIPC/64ctx/1000findings/encode-4        	       1	 269536900 ns/op	    262144 disk-B/fleet	      4608 wire-B/fleet	  108440 B/op	    1173 allocs/op
+BenchmarkFleetChildIPC/64ctx/1000findings/decode-4        	     124	   1098406 ns/op	   92764 B/op	     960 allocs/op
+BenchmarkFleetChildIPC/64ctx/1000findings/decode-4        	     213	    647733 ns/op	   92728 B/op	     960 allocs/op
+BenchmarkFleetChildIPC/64ctx/1000findings/decode-4        	     219	    587010 ns/op	   92726 B/op	     960 allocs/op
+BenchmarkFleetChildIPC/64ctx/1000findings/decode-4        	     162	    798098 ns/op	   92775 B/op	     960 allocs/op
+BenchmarkFleetChildIPC/64ctx/1000findings/decode-4        	     193	    641675 ns/op	   92758 B/op	     960 allocs/op
+PASS

@@ -3,11 +3,24 @@ package ruledir
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/unicode"
 )
+
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		require.NoError(t, err)
+	}
+}
 
 const sampleMetadata = `{
   "name": "approve-csr-v1",
@@ -113,6 +126,39 @@ func TestDiscoverMissingRoot(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestDiscoverFollowsSymlinkedRuleDirectories(t *testing.T) {
+	root := t.TempDir()
+	completeRule(t, root, "local-rule")
+	target := completeRule(t, t.TempDir(), "linked-rule")
+	symlinkOrSkip(t, target, filepath.Join(root, "linked-rule"))
+
+	emptyTarget := filepath.Join(t.TempDir(), "empty")
+	require.NoError(t, os.Mkdir(emptyTarget, 0o750))
+	symlinkOrSkip(t, emptyTarget, filepath.Join(root, "linked-empty"))
+	symlinkOrSkip(t, filepath.Join(t.TempDir(), "missing"), filepath.Join(root, "dangling"))
+
+	rules, err := Discover(root)
+
+	require.NoError(t, err)
+	require.Len(t, rules, 2)
+	assert.Equal(t, "linked-rule", rules[0].Name)
+	assert.Equal(t, filepath.Join(root, "linked-rule"), rules[0].Dir)
+	assert.Equal(t, "local-rule", rules[1].Name)
+}
+
+func TestDiscoverRealRuleDirectoryWinsOverSymlinkToSameRule(t *testing.T) {
+	root := t.TempDir()
+	target := completeRule(t, root, "no-latest")
+	symlinkOrSkip(t, target, filepath.Join(root, "current"))
+
+	rules, err := Discover(root)
+
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	assert.Equal(t, "no-latest", rules[0].Name)
+	assert.Equal(t, target, rules[0].Dir)
+}
+
 func TestDiscoverPathAcceptsARuleDirectoryOrItsParent(t *testing.T) {
 	root := t.TempDir()
 	dir := completeRule(t, root, "approve-csr-v1")
@@ -213,4 +259,45 @@ func TestLoadOversizedRuleFile(t *testing.T) {
 		require.ErrorIs(t, err, ErrFileTooLarge, name)
 		assert.Contains(t, err.Error(), name)
 	}
+}
+
+// encodings are the ways Windows tools save a text file: with a UTF-8 byte
+// order mark, or as UTF-16.
+func encodings(t *testing.T, text string) map[string][]byte {
+	t.Helper()
+
+	encoded := map[string][]byte{"UTF-8 with a mark": append([]byte{0xEF, 0xBB, 0xBF}, text...)}
+	for name, order := range map[string]unicode.Endianness{"UTF-16 LE": unicode.LittleEndian, "UTF-16 BE": unicode.BigEndian} {
+		data, err := unicode.UTF16(order, unicode.UseBOM).NewEncoder().Bytes([]byte(text))
+		require.NoError(t, err)
+		encoded[name] = data
+	}
+	return encoded
+}
+
+func TestLoadDecodesByteOrderMarks(t *testing.T) {
+	for name, metadata := range encodings(t, sampleMetadata) {
+		t.Run(name, func(t *testing.T) {
+			dir := writeRule(t, t.TempDir(), "rule", map[string]string{
+				MetadataFileName: string(metadata),
+				RegoFileName:     string(encodings(t, "package armo_builtins")[name]),
+			})
+
+			rule, ok, err := Load(dir)
+
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, "approve-csr-v1", rule.Rule.Name)
+			assert.Equal(t, "package armo_builtins", rule.Rule.Rule)
+		})
+	}
+}
+
+func TestReadFileRejectsInvalidUTF16(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(path, []byte{0xFF, 0xFE, 'a'}, 0o600))
+
+	_, err := ReadFile(path)
+
+	assert.ErrorIs(t, err, textencoding.ErrInvalidUTF16)
 }

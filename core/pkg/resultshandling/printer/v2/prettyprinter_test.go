@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/anchore/grype/grype/match"
+	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -74,9 +76,10 @@ func newTestPrettyPrinterFile(t *testing.T) (*PrettyPrinter, func() string) {
 	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "pp-test-*.txt")
 	require.NoError(t, err)
+	// Some tests never call the reader. Close before TempDir cleanup on Windows.
+	t.Cleanup(func() { _ = f.Close() })
 	pp := &PrettyPrinter{writer: f}
 	return pp, func() string {
-		f.Close()
 		data, err := os.ReadFile(f.Name())
 		require.NoError(t, err)
 		return string(data)
@@ -801,4 +804,33 @@ func TestPrettyPrinter_PrintNextSteps_NilWriter(t *testing.T) {
 	assert.NotPanics(t, func() {
 		pp.PrintNextSteps()
 	})
+}
+
+func TestPrettyPrinter_ImageScan_CaseInsensitiveFixedState(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "pp-image-fixedstate-*.txt")
+	require.NoError(t, err)
+
+	pp := NewPrettyPrinter(true, "v2", false, cautils.ControlViewType, cautils.ScanTypeImage, nil, "", false, false)
+	pp.writer = f
+	pp.SetMainPrinter()
+
+	imageScanData := []cautils.ImageScanData{
+		{
+			Image: "nginx:1.25",
+			Matches: match.NewMatches(
+				mdImageMatch("CVE-2026-0001", "High", "openssl", "3.0.0", vulnerability.FixState(" Fixed "), "3.0.1", "3.0.2"),
+				mdImageMatch("CVE-2026-0002", "Low", "zlib", "1.2.11", vulnerability.FixState(" Wont-Fix ")),
+			),
+		},
+	}
+
+	require.NoError(t, pp.ActionPrint(context.Background(), nil, imageScanData))
+	require.NoError(t, f.Close())
+	data, err := os.ReadFile(f.Name())
+	require.NoError(t, err)
+	out := string(data)
+	t.Logf("generated pretty image scan output:\n%s", out)
+
+	assert.Contains(t, out, "3.0.1,3.0.2")
+	assert.Contains(t, out, "Wont-Fix")
 }

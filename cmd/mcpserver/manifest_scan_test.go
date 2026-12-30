@@ -3,10 +3,14 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -20,6 +24,31 @@ metadata:
 spec:
   containers:
   - name: myapp
+    image: nginx
+    securityContext:
+      privileged: true
+`
+
+const sampleMultiPrivilegedPodManifest = `apiVersion: v1
+kind: Pod
+metadata:
+  name: privileged-pod-1
+  namespace: default
+spec:
+  containers:
+  - name: myapp1
+    image: nginx
+    securityContext:
+      privileged: true
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: privileged-pod-2
+  namespace: default
+spec:
+  containers:
+  - name: myapp2
     image: nginx
     securityContext:
       privileged: true
@@ -119,6 +148,80 @@ func TestManifestScan_ValidJSON(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, 1, resp.TotalFailed)
+}
+
+func TestManifestScan_CallToolMatchesFileScope(t *testing.T) {
+	const pod = `apiVersion: v1
+kind: Pod
+metadata:
+  name: sample-web
+  namespace: default
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27
+`
+	manifestRule := reporthandling.PolicyRule{
+		PortalBase:   armotypes.PortalBase{Name: "pod-owner-label"},
+		RuleLanguage: reporthandling.RegoLanguage,
+		Match:        []reporthandling.RuleMatchObjects{{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}}},
+		Rule: `package armo_builtins
+deny contains alert if {
+    pod := input[_]
+    not pod.metadata.labels.owner
+    alert := {"alertMessage": "Missing owner label", "alertObject": {"k8sApiObjects": [pod]}}
+}`,
+	}
+	clusterRule := manifestRule
+	clusterRule.Name = "cluster-pod-check"
+	clusterRule.Rule = "package armo_builtins\ndeny := []"
+	framework := reporthandling.Framework{
+		PortalBase: armotypes.PortalBase{Name: "manifest-scope-test"},
+		Controls: []reporthandling.Control{
+			{ControlID: "C-0001", BaseScore: 1, Rules: []reporthandling.PolicyRule{manifestRule}},
+			{
+				ControlID: "C-0002",
+				BaseScore: 1,
+				ScanningScope: &reporthandling.ScanningScope{
+					Matches: []reporthandling.ScanningScopeType{reporthandling.ScopeCluster},
+				},
+				Rules: []reporthandling.PolicyRule{clusterRule},
+			},
+		},
+	}
+
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "framework.json")
+	require.NoError(t, getter.SaveInFile(framework, policyPath))
+	manifestPath := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(manifestPath, []byte(pod), 0o600))
+	ksServer := &KubescapeMcpserver{
+		policyGetter: getter.NewLoadPolicy([]string{policyPath}),
+		workspaceDir: dir,
+	}
+	scan := func(tool, inputName, input string) scanResponse {
+		t.Helper()
+		result, err := ksServer.CallTool(context.Background(), tool, map[string]any{
+			inputName:   input,
+			"framework": framework.Name,
+		})
+		require.NoError(t, err)
+		responseText := toolResultText(t, result)
+		require.False(t, result.IsError, responseText)
+		var response scanResponse
+		require.NoError(t, json.Unmarshal([]byte(responseText), &response))
+		return response
+	}
+
+	file := scan("scan_local_iac", "path", manifestPath)
+	require.Equal(t, 1, file.TotalControls)
+	require.Equal(t, 1, file.TotalFailed)
+	require.NotNil(t, file.ComplianceScore)
+	inline := scan("scan_manifest", "manifest", pod)
+	assert.Equal(t, file.TotalControls, inline.TotalControls)
+	assert.Equal(t, file.TotalFailed, inline.TotalFailed)
+	require.NotNil(t, inline.ComplianceScore)
+	assert.Equal(t, *file.ComplianceScore, *inline.ComplianceScore)
 }
 
 func TestManifestScan_CallTool(t *testing.T) {
@@ -250,19 +353,167 @@ func TestManifestScan_CallTool_WithoutControlIDs(t *testing.T) {
 	})
 
 	t.Run("manifest alone with filters", func(t *testing.T) {
-		result, err := ksServer.CallTool(context.Background(), "scan_manifest", map[string]any{
-			"manifest":     samplePrivilegedPodManifest,
-			"min_severity": "High",
-			"limit":        10,
+		// Baseline with no limit and no severity filter: both resources fail
+		baseResult, err := ksServer.CallTool(context.Background(), "scan_manifest", map[string]any{
+			"manifest": sampleMultiPrivilegedPodManifest,
 		})
 		require.NoError(t, err)
-		require.False(t, result.IsError)
+		require.False(t, baseResult.IsError)
 
-		var resp scanResponse
-		err = json.Unmarshal([]byte(toolResultText(t, result)), &resp)
+		var baseResp scanResponse
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, baseResult)), &baseResp))
+		assert.True(t, strings.EqualFold(baseResp.FrameworkName, "nsa"))
+		assert.Equal(t, 2, baseResp.TotalFailed, "expected both privileged pods to fail")
+		assert.Equal(t, 2, baseResp.ReturnedFailed)
+		assert.Len(t, baseResp.FailedResources, 2)
+		assert.False(t, baseResp.Truncated)
+
+		// limit: 1 restricts returned results to 1 while reporting total_failed=2
+		limitResult, err := ksServer.CallTool(context.Background(), "scan_manifest", map[string]any{
+			"manifest": sampleMultiPrivilegedPodManifest,
+			"limit":    1,
+		})
 		require.NoError(t, err)
+		require.False(t, limitResult.IsError)
 
-		assert.True(t, strings.EqualFold(resp.FrameworkName, "nsa"))
-		assert.Greater(t, resp.TotalFailed, 0)
+		var limitResp scanResponse
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, limitResult)), &limitResp))
+		assert.Equal(t, 2, limitResp.TotalFailed)
+		assert.Equal(t, 1, limitResp.ReturnedFailed)
+		assert.Len(t, limitResp.FailedResources, 1, "limit: 1 must restrict failed_resources to 1 item")
+		assert.True(t, limitResp.Truncated, "truncated must be true when limit < total_failed")
+
+		// min_severity: "High" retains the High-severity C-0017 failure on privileged pods
+		highResult, err := ksServer.CallTool(context.Background(), "scan_manifest", map[string]any{
+			"manifest":     sampleMultiPrivilegedPodManifest,
+			"min_severity": "High",
+			"limit":        1,
+		})
+		require.NoError(t, err)
+		require.False(t, highResult.IsError)
+
+		var highResp scanResponse
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, highResult)), &highResp))
+		assert.Equal(t, 2, highResp.TotalFailed)
+		assert.Equal(t, 1, highResp.ReturnedFailed)
+		assert.Len(t, highResp.FailedResources, 1)
+		assert.True(t, highResp.Truncated)
+		assert.Less(t, highResp.TotalControls, baseResp.TotalControls, "min_severity filter must reduce evaluated control count")
+
+		// min_severity: "Critical" excludes the High/Medium/Low failures, yielding 0 failed resources
+		critResult, err := ksServer.CallTool(context.Background(), "scan_manifest", map[string]any{
+			"manifest":     sampleMultiPrivilegedPodManifest,
+			"min_severity": "Critical",
+		})
+		require.NoError(t, err)
+		require.False(t, critResult.IsError)
+
+		var critResp scanResponse
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, critResult)), &critResp))
+		assert.Equal(t, 0, critResp.TotalFailed, "min_severity: Critical must exclude lower-severity failures")
+		assert.Equal(t, 0, critResp.ReturnedFailed)
+		assert.Empty(t, critResp.FailedResources)
+		assert.False(t, critResp.Truncated)
+		assert.Less(t, critResp.TotalControls, highResp.TotalControls)
 	})
+}
+
+func TestManifestScan_ExceptionsApplied(t *testing.T) {
+	manifestRule := reporthandling.PolicyRule{
+		PortalBase:   armotypes.PortalBase{Name: "pod-owner-label"},
+		RuleLanguage: reporthandling.RegoLanguage,
+		Match:        []reporthandling.RuleMatchObjects{{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}}},
+		Rule: `package armo_builtins
+deny contains alert if {
+    pod := input[_]
+    not pod.metadata.labels.owner
+    alert := {"alertMessage": "Missing owner label", "alertObject": {"k8sApiObjects": [pod]}}
+}`,
+	}
+	framework := reporthandling.Framework{
+		PortalBase: armotypes.PortalBase{Name: "exceptions-e2e-test"},
+		Controls: []reporthandling.Control{
+			{ControlID: "C-0001", BaseScore: 7, Rules: []reporthandling.PolicyRule{manifestRule}},
+		},
+	}
+
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "framework.json")
+	require.NoError(t, getter.SaveInFile(framework, policyPath))
+
+	exceptionsJSON := `[{
+		"name": "allow-sample-web",
+		"policyType": "postureExceptionPolicy",
+		"actions": ["disable"],
+		"resources": [{"designatorType": "Attributes", "attributes": {"kind": "Pod", "name": "sample-web", "namespace": "default"}}],
+		"posturePolicies": [{"controlID": "C-0001"}]
+	}]`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "exceptions.json"), []byte(exceptionsJSON), 0o600))
+
+	ksServer := &KubescapeMcpserver{
+		policyGetter: getter.NewLoadPolicy([]string{policyPath}),
+		workspaceDir: dir,
+	}
+
+	annotatedPod := `apiVersion: v1
+kind: Pod
+metadata:
+  name: sample-web
+  namespace: default
+  annotations:
+    kubescape.io/skip-controls: "C-0001"
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27
+`
+	plainPod := `apiVersion: v1
+kind: Pod
+metadata:
+  name: sample-web
+  namespace: default
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27
+`
+
+	runScanTool := func(args map[string]any) scanResponse {
+		t.Helper()
+		res, err := ksServer.CallTool(context.Background(), "scan_manifest", args)
+		require.NoError(t, err)
+		text := toolResultText(t, res)
+		require.False(t, res.IsError, text)
+		var resp scanResponse
+		require.NoError(t, json.Unmarshal([]byte(text), &resp))
+		return resp
+	}
+
+	// 1. Inline exception annotation is ignored by default, honored when opted in.
+	withoutInline := runScanTool(map[string]any{
+		"manifest":  annotatedPod,
+		"framework": framework.Name,
+	})
+	assert.Equal(t, 1, withoutInline.TotalFailed)
+
+	withInline := runScanTool(map[string]any{
+		"manifest":                annotatedPod,
+		"framework":               framework.Name,
+		"honor_inline_exceptions": true,
+	})
+	assert.Equal(t, 0, withInline.TotalFailed)
+
+	// 2. Custom exceptions file in workspace suppresses matching control failures.
+	withoutFile := runScanTool(map[string]any{
+		"manifest":  plainPod,
+		"framework": framework.Name,
+	})
+	assert.Equal(t, 1, withoutFile.TotalFailed)
+
+	withFile := runScanTool(map[string]any{
+		"manifest":   plainPod,
+		"framework":  framework.Name,
+		"exceptions": "exceptions.json",
+	})
+	assert.Equal(t, 0, withFile.TotalFailed)
 }

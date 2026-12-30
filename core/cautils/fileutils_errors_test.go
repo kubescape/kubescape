@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -138,6 +139,184 @@ func TestLoadResourcesFromFilesKeepsFilesFoundBeforeDirectoryReadError(t *testin
 	require.NoError(t, err)
 	require.Contains(t, workloads, valid)
 	assert.Len(t, workloads[valid], 1)
+}
+
+// makeUnreadableDir creates dir and makes it unreadable, skipping the test
+// where the filesystem doesn't enforce that for the test user.
+func makeUnreadableDir(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.Chmod(dir, 0))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := os.ReadDir(dir); err == nil {
+		t.Skip("filesystem permissions are not enforced for the test user")
+	}
+}
+
+// assertUnreadableDirectorySkip checks that the skipped folder is reported, so
+// it counts against scan coverage instead of only showing up in the log.
+func assertUnreadableDirectorySkip(t *testing.T, skips []SkippedManifest, dir string) {
+	t.Helper()
+	require.Len(t, skips, 1)
+	assert.Equal(t, dir, skips[0].Path)
+	assert.Contains(t, skips[0].Reason, ErrUnreadableDirectory.Error())
+	assert.NotContains(t, skips[0].Reason, filepath.Base(dir), "the reason must not repeat the path, it is hidden separately under --hide")
+}
+
+func TestLoadResourcesFromFilesKeepsFilesAfterDirectoryReadError(t *testing.T) {
+	dir := t.TempDir()
+	before := writeManifestFixture(t, dir, "a-valid.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "m-unreadable")
+	makeUnreadableDir(t, unreadable)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "z-dir"), 0o755))
+	after := writeManifestFixture(t, filepath.Join(dir, "z-dir"), "valid.yaml", validPodManifest)
+
+	files, errs := listFiles(dir, nil)
+	assert.ElementsMatch(t, []string{before, after}, files, "the walk goes on past the unreadable folder")
+	require.Len(t, errs, 1, "the read error is still reported")
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.NoError(t, err)
+	assert.Contains(t, workloads, before)
+	assert.Contains(t, workloads, after)
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromFilesWithUnreadableDirectoryFirst(t *testing.T) {
+	dir := t.TempDir()
+	unreadable := filepath.Join(dir, ".data")
+	makeUnreadableDir(t, unreadable)
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "deploy"), 0o755))
+	valid := writeManifestFixture(t, filepath.Join(dir, "deploy"), "pod.yaml", validPodManifest)
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.NoError(t, err, "an unreadable folder that sorts first doesn't fail the whole scan")
+	assert.Contains(t, workloads, valid)
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromFilesWithOnlyAnUnreadableDirectoryFindsNoManifests(t *testing.T) {
+	dir := t.TempDir()
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	_, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.ErrorIs(t, err, ErrNoManifestFiles, "the other loaders (Terraform, Helm) still get to scan the input")
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestLoadResourcesFromFilesReportsUnreadableFolderInKustomizeInput(t *testing.T) {
+	dir := t.TempDir()
+	writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n- pod.yaml\n")
+	writeManifestFixture(t, dir, "pod.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.NoError(t, err)
+	assert.Empty(t, workloads, "the kustomize render loads the folder, not the plain-YAML loader")
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestNotInBuildSkips_ReportsUnreadableSubfolderOnce(t *testing.T) {
+	dir := t.TempDir()
+	kustomization := writeManifestFixture(t, dir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n")
+	pod := writeManifestFixture(t, dir, "pod.yaml", validPodManifest)
+	unreadable := filepath.Join(dir, "cache")
+	makeUnreadableDir(t, unreadable)
+
+	result := KustomizeRenderResult{
+		OriginFiles:        map[string]string{"pod": pod},
+		ownedSourcePathSet: newDirSet(pathAliasesForPaths([]string{kustomization, pod})),
+	}
+
+	skips := result.NotInBuildSkips(dir, nil, nil)
+	assertUnreadableDirectorySkip(t, skips, unreadable)
+}
+
+func TestNotInBuildSkips_ReportsWorkspaceEscapingSymlinkWithoutReading(t *testing.T) {
+	workspace := resolvedTempDir(t)
+	kustomizeDir := filepath.Join(workspace, "app")
+	require.NoError(t, os.MkdirAll(kustomizeDir, 0o755))
+	kustomization := writeManifestFixture(t, kustomizeDir, "kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n")
+	pod := writeManifestFixture(t, kustomizeDir, "pod.yaml", validPodManifest)
+
+	outside := resolvedTempDir(t)
+	// Invalid YAML ensures any read attempt would surface as a parse error instead.
+	outsideFile := writeManifestFixture(t, outside, "secret.yaml", "apiVersion: v1\nmetadata: [unterminated\n")
+	escapingLink := filepath.Join(kustomizeDir, "escape.yaml")
+	if err := os.Symlink(outsideFile, escapingLink); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	result := KustomizeRenderResult{
+		OriginFiles:        map[string]string{"pod": pod},
+		ownedSourcePathSet: newDirSet(pathAliasesForPaths([]string{kustomization, pod})),
+	}
+
+	skips := result.NotInBuildSkips(kustomizeDir, nil, nil, workspace)
+	require.Len(t, skips, 1)
+	assert.Equal(t, escapingLink, skips[0].Path)
+	assert.Equal(t, "file or symlink target escapes workspace root", skips[0].Reason)
+}
+
+func TestLoadResourcesFromFilesReportsUnreadableKustomizeRoot(t *testing.T) {
+	dir := t.TempDir()
+	kustomization := writeManifestFixture(t, dir, "kustomization.yaml", "resources: []\n")
+
+	// Allow direct lookups in the root while denying directory listings.
+	if runtime.GOOS == "windows" {
+		currentUser, err := user.Current()
+		require.NoError(t, err)
+		sid := "*" + currentUser.Uid
+		output, err := exec.Command("icacls", dir, "/deny", sid+":(RD)").CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		t.Cleanup(func() {
+			output, err := exec.Command("icacls", dir, "/remove:d", sid).CombinedOutput()
+			assert.NoError(t, err, "%s", output)
+		})
+	} else {
+		require.NoError(t, os.Chmod(dir, 0o111))
+		t.Cleanup(func() { assert.NoError(t, os.Chmod(dir, 0o700)) })
+	}
+	if _, err := os.ReadDir(dir); err == nil {
+		t.Skip("directory listing is allowed for the test user")
+	} else {
+		require.ErrorIs(t, err, os.ErrPermission)
+	}
+	_, err := os.Stat(kustomization)
+	require.NoError(t, err)
+	require.True(t, isKustomizeDirectory(dir))
+
+	workloads, skips, err := LoadResourcesFromFiles(context.Background(), dir, dir, nil)
+	require.ErrorIs(t, err, os.ErrPermission)
+	assert.ErrorContains(t, err, "failed to discover all manifest files")
+	assert.Empty(t, workloads)
+	assert.Empty(t, skips)
+}
+
+func TestLoadResourcesFromTerraformAfterDirectoryReadError(t *testing.T) {
+	dir := resolvedTempDir(t)
+	makeUnreadableDir(t, filepath.Join(dir, "cache"))
+	tfDir := filepath.Join(dir, "infra")
+	require.NoError(t, os.MkdirAll(tfDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(tfDir, "main.tf"), []byte(`
+resource "kubernetes_pod_v1" "app" {
+  metadata {
+    name = "app"
+  }
+  spec {
+    container {
+      name  = "app"
+      image = "nginx:1.27.0"
+    }
+  }
+}
+`), 0o600))
+
+	workloads, err := LoadResourcesFromTerraform(context.Background(), dir)
+	require.NoError(t, err)
+	assert.Contains(t, workloads, filepath.Join(tfDir, "main.tf"))
 }
 
 func TestListHelmChartDirsReportsMetadataIOErrorsAndKeepsValidCharts(t *testing.T) {
@@ -643,6 +822,33 @@ func TestLoadResourcesFromFilesRecordsUnrenderedChartTemplatesAsSkips(t *testing
 	for _, skip := range skips {
 		assert.True(t, strings.HasPrefix(skip.Reason, "unrendered Helm template"), "unexpected skip reason %q", skip.Reason)
 		assert.Contains(t, skip.Path, filepath.Join("templates"), "templated files outside templates/ must not be classified as unrendered")
+	}
+}
+
+// A chart above the workspace is not in the scan. That the workspace is below
+// its templates directory does not make the manifests of the workspace its
+// templates, whether its Chart.yaml is one of a chart or not.
+func TestLoadResourcesFromFilesIgnoresChartAboveWorkspace(t *testing.T) {
+	for name, chartFile := range map[string]string{
+		"chart":       "apiVersion: v2\nname: above\nversion: 0.1.0\n",
+		"not a chart": "kind: Pod\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			above := t.TempDir()
+			writeManifestFixture(t, above, "Chart.yaml", chartFile)
+			workspace := filepath.Join(above, "templates", "workspace")
+			require.NoError(t, os.MkdirAll(workspace, 0o700))
+			pod := writeManifestFixture(t, workspace, "pod.yaml", "apiVersion: v1\nkind: Pod\nmetadata:\n  name: pod\n")
+
+			assert.False(t, isUnrenderedHelmTemplate(pod, workspace))
+			workloads, skips, err := LoadResourcesFromFilesFiltered(context.Background(), workspace, workspace, nil, nil, workspace)
+			require.NoError(t, err)
+			assert.Contains(t, workloads, pod)
+			assert.Empty(t, skips)
+
+			// Without a workspace the chart is in reach of the scan, as before.
+			assert.Equal(t, name == "chart", isUnrenderedHelmTemplate(pod))
+		})
 	}
 }
 

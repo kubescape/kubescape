@@ -849,3 +849,56 @@ func TestClassifyRenamesAreNotLookedForWhenAManifestWasSkipped(t *testing.T) {
 		assert.Contains(t, strings.Join(result.Warnings, "\n"), "could not be identified")
 	})
 }
+
+// An object a control built from others is identified by the files they were
+// read from, so it is renamed when one of them moves to another file.
+func TestClassifyRenamesAnObjectBuiltFromAnObjectThatMoved(t *testing.T) {
+	t.Parallel()
+	report := func(serviceFile string) []byte {
+		service := webService("path=2/svc")
+		service.File = serviceFile
+		return addRelatedObjectsResource(t, buildReport(t, []fixtureResource{
+			deployment("path=1/web", "deploy.yaml", "web"),
+			service,
+		}), serviceFile+":0", true)
+	}
+	const (
+		from = "related#default::Deployment::web::svc.yaml::v1::default::Service::web"
+		to   = "related#default::Deployment::web::other.yaml::v1::default::Service::web"
+	)
+
+	result, err := Classify(report("svc.yaml"), report("other.yaml"), diff.Options{})
+	require.NoError(t, err)
+
+	assert.Contains(t, result.Renames, Rename{From: from, To: to})
+	require.Len(t, result.Renamed, 1)
+	assert.Equal(t, from, result.Renamed[0].From)
+	assert.Equal(t, to, result.Renamed[0].Finding.ResourceID)
+	assert.Empty(t, result.Removed, "the finding moved with its object")
+	assert.Empty(t, result.New)
+	assert.Empty(t, result.Warnings)
+}
+
+func TestContentFingerprintOfAnObjectBuiltFromOthers(t *testing.T) {
+	built := func(sourcePath, port string) map[string]any {
+		return map[string]any{"kind": "Deployment", "name": "web", "namespace": "shop",
+			"relatedObjects": []any{map[string]any{"apiVersion": "v1", "kind": "Service",
+				"metadata": map[string]any{"name": "web", "namespace": "shop"}, "spec": map[string]any{"port": port}, "sourcePath": sourcePath}}}
+	}
+	fingerprint := func(object map[string]any) string {
+		t.Helper()
+		sum, err := contentFingerprint(object)
+		require.NoError(t, err)
+		return sum
+	}
+
+	assert.Equal(t, fingerprint(built("svc.yaml:0", "80")), fingerprint(built("other.yaml:3", "80")), "where the related objects were read from is not content")
+	assert.NotEqual(t, fingerprint(built("svc.yaml:0", "80")), fingerprint(built("svc.yaml:0", "81")), "what they hold is")
+
+	read := func(sourcePath string) map[string]any {
+		object := built(sourcePath, "80")
+		object["metadata"] = map[string]any{"name": "web"}
+		return object
+	}
+	assert.NotEqual(t, fingerprint(read("svc.yaml:0")), fingerprint(read("other.yaml:0")), "an object read from a file keeps all of its own fields")
+}

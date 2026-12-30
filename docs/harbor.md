@@ -103,6 +103,16 @@ Once the adapter is registered, Harbor will use Kubescape to scan images automat
 
 Scan results appear in the **Vulnerabilities** column of the repository view.
 
+### Listing Images
+
+`kubescape scan image` can enumerate every tagged image in a Harbor project and scan them in one run:
+
+```bash
+kubescape scan image --registry harbor --registry-url harbor.example.com --org myproject
+```
+
+Only `IMAGE` artifacts are listed; charts, signatures, and untagged artifacts are skipped. Anonymous access works for public projects; for private projects pass `-u`/`-p` or a registry token. Registry credentials passed with `-u`/`-p` or a token are used only for the Harbor host. `--registry-url` must be a host reached over https, with no path; localhost, loopback, link-local, private and unspecified addresses (10.x, 172.16-31.x, 192.168.x, fc00::/7, 0.0.0.0, ::) and numeric forms such as `127.1` are rejected unless `--allow-http-registry` is set, because image pulls from them may use plain http. A `--registry-mapping` that maps the Harbor host to such an address is refused unless `--allow-http-registry` is set. This does not cover a registry that redirects its https requests to http; that is handled by the image pull library. With `--allow-http-registry`, image pulls and the Harbor login may use plain http and send credentials unencrypted, so use it only for local or test registries. A host without a dot needs a port (e.g. `harbor:443`). Enumerated images are pulled straight from the registry, never through a local docker, podman or containerd daemon, and appear as `registry:<host>/<project>/<repo>:<tag>` in logs and reports.
+
 ## Configuration
 
 The adapter is configured via environment variables. When deploying with Helm, pass values using `--set`:

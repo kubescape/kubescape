@@ -71,6 +71,7 @@ func TestInstallTelemetrySkipsCommandsWithoutRunE(t *testing.T) {
 
 func TestWrapWithTelemetryDisabledRunsCommandUntouched(t *testing.T) {
 	clearTelemetryEnvironment(t)
+	t.Setenv(telemetry.EnvProtocol, "http/json")
 
 	ks := &contextKubescape{ctx: context.Background()}
 	var observedCtx context.Context
@@ -292,4 +293,27 @@ func funcAddress(fn func(*cobra.Command, []string) error) uintptr {
 func assertRewrapped(t *testing.T, original, wrapped func(*cobra.Command, []string) error, name string) {
 	t.Helper()
 	assert.NotEqual(t, funcAddress(original), funcAddress(wrapped), "%s should be wrapped with the telemetry lifecycle", name)
+}
+
+func TestImageListOnlyFailureDoesNotRecordScanCoverage(t *testing.T) {
+	clearTelemetryEnvironment(t)
+	collector, err := telemetrytest.Start()
+	require.NoError(t, err)
+	t.Cleanup(collector.Close)
+
+	cfg, err := telemetry.ResolveConfig(collector.Endpoint(), "test")
+	require.NoError(t, err)
+	shutdown, err := telemetry.Setup(context.Background(), cfg)
+	require.NoError(t, err)
+	defer func() { _ = shutdown(context.Background()) }()
+
+	var scanInfo cautils.ScanInfo
+	imgCmd := getImageCmd(&contextKubescape{ctx: context.Background()}, &scanInfo)
+	imgCmd.SetArgs([]string{"--list-only", "--registry", "harbor", "--org", "my-org", "--registry-url", "http://127.0.0.1:1", "--allow-http-registry"})
+	err = imgCmd.Execute()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "127.0.0.1:1")
+
+	require.NoError(t, shutdown(context.Background()))
+	assert.False(t, collector.HasMetric("kubescape_scan_incomplete_total"), "--list-only inventory failure must not record incomplete scan metrics")
 }

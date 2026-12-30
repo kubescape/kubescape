@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/mocks"
+	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/resources"
@@ -196,6 +197,7 @@ func TestProcess_C0261ShapedControlCatchesCrossNamespaceBinding(t *testing.T) {
 			assert.True(t, ctrl.GetStatus().IsSkipped(), "control must have skipped status")
 			assert.Equal(t, apis.SubStatusNotEvaluated, ctrl.GetStatus().GetSubStatus())
 			assert.Contains(t, ctrl.GetStatus().Info(), "skipped by execution policy")
+			assert.NotContains(t, ctrl.GetStatus().Info(), "C-0261")
 		}
 		if res, ok := opap.ResourcesResult[podID]; ok {
 			assert.False(t, res.GetStatus(nil).IsFailed(), "pod must not fail for skipped whole-cluster control")
@@ -316,6 +318,7 @@ func TestProcessWithStreaming_WholeClusterPolicies(t *testing.T) {
 			if ne.ControlID == "C-0261" {
 				found = true
 				assert.Contains(t, ne.Reason, "policy: skip")
+				assert.NotContains(t, ne.Reason, "C-0261")
 			}
 		}
 		assert.True(t, found, "C-0261 must be in NotEvaluatedControls when skipped")
@@ -455,9 +458,19 @@ func TestProcess_WholeClusterControl_NoMatchers_FailsClosed(t *testing.T) {
 
 	t.Run("process projected policy", func(t *testing.T) {
 		k8sResources, allResources := saTokenBindingFixture()
+		var serviceObject map[string]any
+		require.NoError(t, json.Unmarshal([]byte(`{"apiVersion":"v1","kind":"Service","metadata":{"name":"app","namespace":"ns-a"},"spec":{"selector":{"app":"app"},"ports":[{"port":80}]}}`), &serviceObject))
+		service := workloadinterface.NewWorkloadObj(serviceObject)
+		allResources[service.GetID()] = service
+		k8sResources["/v1/services"] = []string{service.GetID()}
+
 		sessionObj := cautils.NewOPASessionObjMock()
 		sessionObj.K8SResources = k8sResources
 		sessionObj.AllResources = allResources
+		if sessionObj.ListedGVRs == nil {
+			sessionObj.ListedGVRs = map[string]bool{}
+		}
+		sessionObj.ListedGVRs["/v1/services"] = true
 		opap := NewOPAProcessor(sessionObj, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
 		opap.AllPolicies = policies
 		opap.SetWholeClusterPolicy(cautils.WholeClusterPolicyProjected)
@@ -473,9 +486,15 @@ func TestProcess_WholeClusterControl_NoMatchers_FailsClosed(t *testing.T) {
 				found = true
 				assert.Contains(t, ne.Reason, "no Match or DynamicMatch declared for projected evaluation")
 				assert.Contains(t, ne.Reason, "policy: projected")
+				assert.NotContains(t, ne.Reason, controlID)
 			}
 		}
 		assert.True(t, found, "control without matchers must be in NotEvaluatedControls (fail closed)")
+
+		runtime := attackscenario.NewKubescapeRuntimeWithInputs(sessionObj, attackscenario.RuntimeInputs{ScanInfo: &cautils.ScanInfo{}})
+		domain := runtime.Domain("posture.serviceControls", 10)
+		assert.False(t, domain.Complete, "matcher-less applicability must remain unknown to the runtime")
+		assert.Equal(t, "posture_service_control_not_evaluated", domain.Reason)
 	})
 
 	t.Run("process verify policy", func(t *testing.T) {
@@ -498,6 +517,7 @@ func TestProcess_WholeClusterControl_NoMatchers_FailsClosed(t *testing.T) {
 				found = true
 				assert.Contains(t, ne.Reason, "no Match or DynamicMatch declared for projected evaluation")
 				assert.Contains(t, ne.Reason, "policy: verify")
+				assert.NotContains(t, ne.Reason, controlID)
 			}
 		}
 		assert.True(t, found, "control without matchers must be in NotEvaluatedControls under verify policy")
@@ -532,6 +552,7 @@ func TestProcess_WholeClusterControl_NoMatchers_FailsClosed(t *testing.T) {
 			if ne.ControlID == controlID {
 				found = true
 				assert.Contains(t, ne.Reason, "no Match or DynamicMatch declared for projected evaluation")
+				assert.NotContains(t, ne.Reason, controlID)
 			}
 		}
 		assert.True(t, found, "control without matchers must be in NotEvaluatedControls for streaming")

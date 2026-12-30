@@ -36,16 +36,22 @@ type dockerAuthConfig struct {
 // pull secret reuse one read and the next scan reads the secrets again. A
 // failed read is not cached and is retried on the next lookup. It is not safe
 // for concurrent use; collectImageScanTargets visits workloads one at a time.
+// It also keeps the pull secret references of each service account it reads.
 type pullSecretCache struct {
-	k8sApi  *k8sinterface.KubernetesApi
-	secrets map[string]*corev1.Secret
+	k8sApi          *k8sinterface.KubernetesApi
+	secrets         map[string]*corev1.Secret
+	serviceAccounts map[string][]corev1.LocalObjectReference
 }
 
 func newPullSecretCache(k8sApi *k8sinterface.KubernetesApi) *pullSecretCache {
 	if k8sApi == nil || k8sApi.KubernetesClient == nil {
 		return nil
 	}
-	return &pullSecretCache{k8sApi: k8sApi, secrets: make(map[string]*corev1.Secret)}
+	return &pullSecretCache{
+		k8sApi:          k8sApi,
+		secrets:         make(map[string]*corev1.Secret),
+		serviceAccounts: make(map[string][]corev1.LocalObjectReference),
+	}
 }
 
 func (c *pullSecretCache) get(ctx context.Context, namespace, name string) (*corev1.Secret, error) {
@@ -61,25 +67,55 @@ func (c *pullSecretCache) get(ctx context.Context, namespace, name string) (*cor
 	return secret, nil
 }
 
-// resolveRegistryCredentials extracts imagePullSecrets from a workload, fetches
-// them through the scan's secret cache, and returns every usable credential
-// that applies to the image registry. Like the kubelet, which adds all of a
-// pod's pull secrets to one keyring and tries every match, it does not stop at
-// the first secret with a match; orderRegistryCredentials puts the result in
-// the kubelet's order.
+// serviceAccountPullSecrets returns the imagePullSecrets of a service account.
+// Unlike a secret, a failed read is kept, so a missing service account or
+// missing RBAC is reported once and not for every image that uses it.
+func (c *pullSecretCache) serviceAccountPullSecrets(ctx context.Context, namespace, name string) []corev1.LocalObjectReference {
+	key := namespace + "/" + name
+	if refs, ok := c.serviceAccounts[key]; ok {
+		return refs
+	}
+	var refs []corev1.LocalObjectReference
+	serviceAccount, err := c.k8sApi.KubernetesClient.CoreV1().ServiceAccounts(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		logger.L().Ctx(ctx).Warning("failed to fetch service account for its imagePullSecrets", helpers.String("serviceAccount", name), helpers.String("namespace", namespace), helpers.Error(err))
+	} else {
+		refs = serviceAccount.ImagePullSecrets
+	}
+	c.serviceAccounts[key] = refs
+	return refs
+}
+
+// resolveRegistryCredentials extracts imagePullSecrets from a workload, or from
+// its service account when its pod template names none, as the ServiceAccount
+// admission plugin does when it creates the pod. It fetches them through the
+// scan's secret cache, and returns every usable credential that applies to the
+// image registry. Like the kubelet, which adds all of a pod's pull secrets to
+// one keyring and tries every match, it does not stop at the first secret with a
+// match; orderRegistryCredentials puts the result in the kubelet's order.
 func resolveRegistryCredentials(ctx context.Context, secrets *pullSecretCache, wl workloadinterface.IWorkload, image string) []registryCredential {
 	if secrets == nil {
 		return nil
 	}
 
 	imagePullSecrets, err := wl.GetImagePullSecret()
-	if err != nil || len(imagePullSecrets) == 0 {
+	if err != nil {
 		return nil
 	}
 
 	namespace := wl.GetNamespace()
 	if namespace == "" {
 		namespace = "default"
+	}
+
+	fromServiceAccount := len(imagePullSecrets) == 0
+	if fromServiceAccount {
+		// Admission has already copied them to a pod, so a pod without any uses none.
+		if wl.GetKind() == "Pod" {
+			return nil
+		}
+		serviceAccountName := cmp.Or(wl.GetServiceAccountName(), "default")
+		imagePullSecrets = secrets.serviceAccountPullSecrets(ctx, namespace, serviceAccountName)
 	}
 
 	ref, err := reference.ParseNormalizedNamed(image)
@@ -115,6 +151,7 @@ func resolveRegistryCredentials(ctx context.Context, secrets *pullSecretCache, w
 
 		for _, m := range matches {
 			m.secret = i
+			m.credentials.FromServiceAccount = fromServiceAccount
 			resolved = append(resolved, m)
 		}
 	}
@@ -124,7 +161,7 @@ func resolveRegistryCredentials(ctx context.Context, secrets *pullSecretCache, w
 
 // registryCredential is a usable credential for an image, with the normalized
 // key (host and path) that matched it and the position of its pull secret in
-// the workload's imagePullSecrets. Both decide the order the kubelet tries it in.
+// the imagePullSecrets it came from. Both decide the order the kubelet tries it in.
 type registryCredential struct {
 	key         string
 	secret      int
@@ -185,12 +222,14 @@ func parseRegistryKey(raw string) (registryKey, bool) {
 	if err != nil || u.Host == "" {
 		return registryKey{}, false
 	}
-	host := u.Host
+	host := strings.ToLower(u.Host)
 	if host == "registry-1.docker.io" || host == "index.docker.io" {
 		host = "docker.io"
 	}
 	keyPath := u.Path
-	if strings.HasPrefix(keyPath, "/v1/") || strings.HasPrefix(keyPath, "/v2/") {
+	if keyPath == "/v1" || keyPath == "/v2" {
+		keyPath = ""
+	} else if strings.HasPrefix(keyPath, "/v1/") || strings.HasPrefix(keyPath, "/v2/") {
 		keyPath = keyPath[3:]
 	}
 	if keyPath == "/" {
@@ -207,12 +246,19 @@ func parseRegistryKey(raw string) (registryKey, bool) {
 // path (so "registry.example.com/team" covers "registry.example.com/team/app").
 func (k registryKey) matches(domain, repository string) bool {
 	keyLabels, keyPort := splitRegistryHost(k.host)
-	domainLabels, domainPort := splitRegistryHost(domain)
+	domainLabels, domainPort := splitRegistryHost(strings.ToLower(domain))
 	if keyPort != domainPort || len(keyLabels) != len(domainLabels) {
 		return false
 	}
-	if !strings.HasPrefix("/"+repository, k.path) {
-		return false
+	if k.path != "" {
+		repoPath := "/" + repository
+		if strings.HasSuffix(k.path, "/") {
+			if !strings.HasPrefix(repoPath, k.path) {
+				return false
+			}
+		} else if repoPath != k.path && !strings.HasPrefix(repoPath, k.path+"/") {
+			return false
+		}
 	}
 	for i, pattern := range keyLabels {
 		if matched, err := path.Match(pattern, domainLabels[i]); err != nil || !matched {
@@ -242,7 +288,8 @@ func splitRegistryHost(hostport string) (labels []string, port string) {
 // kubelet, it orders the matching keys in reverse lexical order, so a key
 // scoped to a repository path comes before the bare registry host and a
 // literal host before a wildcard one. The order is deterministic even when
-// several keys match.
+// several keys match. An explicit username and password that auth overrides
+// are marked as a fallback, which credentialsForImage moves to the end.
 func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository string) []registryCredential {
 	keys := make([]registryKey, 0, len(auths))
 	for raw := range auths {
@@ -260,6 +307,7 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 	var matches []registryCredential
 	for _, key := range keys {
 		auth := auths[key.raw]
+		var overridden *imagescan.RegistryCredentials
 		creds := imagescan.RegistryCredentials{
 			// The scanner matches credentials to the registry an image is
 			// pulled from, so a wildcard key must not become the authority.
@@ -268,25 +316,35 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 			Password:  auth.Password,
 		}
 		if auth.Auth != "" {
-			// auth is base64 encoded username:password. sometimes it's used as token, but actually syft expects username/password if present, or token
-			// Let's decode if username and password are empty
-			if auth.Username == "" && auth.Password == "" {
-				decoded, err := base64.StdEncoding.DecodeString(auth.Auth)
-				if err == nil {
-					parts := strings.SplitN(string(decoded), ":", 2)
-					if len(parts) == 2 {
-						creds.Username = parts[0]
-						creds.Password = parts[1]
-					} else {
-						creds.Token = auth.Auth
+			// auth is base64 encoded username:password. Like the kubelet, let
+			// it override the username and password fields, even if they are set.
+			// Unlike the kubelet, ignore it when either half is blank, so it
+			// does not replace working explicit credentials with unusable ones.
+			decoded, err := base64.StdEncoding.DecodeString(auth.Auth)
+			username, password, found := strings.Cut(string(decoded), ":")
+			if err == nil && found {
+				if strings.TrimSpace(username) != "" && strings.TrimSpace(password) != "" {
+					// The scanner ignores blank fields, so only a complete
+					// explicit pair is worth a retry.
+					if strings.TrimSpace(auth.Username) != "" && strings.TrimSpace(auth.Password) != "" {
+						explicit := creds
+						explicit.Fallback = true
+						overridden = &explicit
 					}
-				} else {
-					creds.Token = auth.Auth
+					creds.Username = username
+					creds.Password = password
 				}
+			} else if auth.Username == "" && auth.Password == "" {
+				// auth is sometimes used as a token. Only fall back to that
+				// when the entry has no explicit username or password.
+				creds.Token = auth.Auth
 			}
 		}
 		if creds.Token != "" || (creds.Username != "" && creds.Password != "") {
 			matches = append(matches, registryCredential{key: key.host + key.path, credentials: creds})
+		}
+		if overridden != nil {
+			matches = append(matches, registryCredential{key: key.host + key.path, credentials: *overridden})
 		}
 	}
 	return matches

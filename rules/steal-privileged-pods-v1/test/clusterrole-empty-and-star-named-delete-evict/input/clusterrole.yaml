@@ -1,0 +1,12 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: placeholder-evictor
+rules:
+- apiGroups: [""]
+  resources: ["pods", "pods/eviction", "nodes"]
+  resourceNames: ["", "*"]
+  verbs: ["delete", "create"]
+- apiGroups: [""]
+  resources: ["nodes/status"]
+  verbs: ["update"]

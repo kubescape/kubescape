@@ -5,9 +5,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/jwalton/gchalk"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/policytest"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 	"github.com/spf13/cobra"
 )
 
@@ -20,9 +20,16 @@ func getPolicyTestCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "test <path>",
-		Short: "Run a Rego control's test fixtures and report pass/fail",
-		Long:  `Discovers rule directories (raw.rego + rule.metadata.json, with test cases under test/<case>/{input,expected.json} and an optional data.json of control inputs) under <path>, evaluates every case, and reports which ones match their expected.json.`,
-		Args:  cobra.ExactArgs(1),
+		Short: "Run Rego or CEL policy fixtures and report pass/fail",
+		Long: `Discovers rule directories under <path>, evaluates their cases under
+test/<case>/input, and compares findings with test/<case>/expected.json.
+
+A rule directory contains raw.rego with rule.metadata.json, or policy.yaml
+with one standalone ValidatingAdmissionPolicy without spec.paramKind.
+Rego cases can supply control inputs in an optional data.json.
+
+Example: kubescape policy test ./my-rules/require-team-label`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var pattern *regexp.Regexp
 			if run != "" {
@@ -58,15 +65,23 @@ func getPolicyTestCmd() *cobra.Command {
 }
 
 func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) error {
-	rules, err := discoverRules(path, pattern)
+	allRules, err := discoverRuleDirs(path)
 	if err != nil {
+		return err
+	}
+	rules, err := selectRules(allRules, path, pattern)
+	if err != nil {
+		return err
+	}
+	if err := policytest.CheckUpdateDestinations(allRules, rules); err != nil {
 		return err
 	}
 
 	ctx := cmd.Context()
 	changed, failed := 0, 0
 	out := cmd.OutOrStdout()
-	colored := shouldColor(out)
+	colored := termcolor.Enabled(out)
+	chalk := termcolor.Builder(colored)
 
 	for _, rule := range rules {
 		if err := ctx.Err(); err != nil {
@@ -75,7 +90,7 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 		if len(rule.Cases) == 0 {
 			msg := fmt.Sprintf("%s: no test cases\n", rule.Name)
 			if colored {
-				msg = fmt.Sprintf("%s: %s\n", gchalk.WithBrightCyan().Bold(rule.Name), gchalk.BrightYellow("no test cases"))
+				msg = fmt.Sprintf("%s: %s\n", chalk.WithBrightCyan().Bold(rule.Name), chalk.BrightYellow("no test cases"))
 			}
 			if _, err := fmt.Fprint(out, msg); err != nil {
 				return fmt.Errorf("write policy test output: %w", err)
@@ -92,8 +107,8 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 				failed++
 				badge := "ERROR"
 				if colored {
-					badge = gchalk.WithBrightRed().Bold("ERROR")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.WithBrightRed().Bold("ERROR")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s: %v\n", badge, ruleCase, result.Err); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -102,8 +117,8 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 				changed++
 				badge := "UPDATED"
 				if colored {
-					badge = gchalk.WithBrightYellow().Bold("UPDATED")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.WithBrightYellow().Bold("UPDATED")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s\n", badge, ruleCase); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -111,8 +126,8 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 			default:
 				badge := "UNCHANGED"
 				if colored {
-					badge = gchalk.Bold("UNCHANGED")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.Bold("UNCHANGED")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s\n", badge, ruleCase); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -122,9 +137,9 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 	}
 
 	if colored {
-		changedStr := gchalk.Bold(fmt.Sprintf("%d", changed))
+		changedStr := chalk.Bold(fmt.Sprintf("%d", changed))
 		if changed > 0 {
-			changedStr = gchalk.WithBrightYellow().Bold(fmt.Sprintf("%d", changed))
+			changedStr = chalk.WithBrightYellow().Bold(fmt.Sprintf("%d", changed))
 		}
 		if _, err := fmt.Fprintf(out, "\n%s case(s) updated\n", changedStr); err != nil {
 			return fmt.Errorf("write policy test output: %w", err)
@@ -140,26 +155,45 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 	return nil
 }
 
-// discoverRules finds the rules under path and, when pattern is set, narrows
-// them to the cases it selects.
-func discoverRules(path string, pattern *regexp.Regexp) ([]policytest.RuleUnderTest, error) {
+// discoverRuleDirs finds the rules under path without applying --run, so
+// update can compare every selected case against all discovered case baselines.
+func discoverRuleDirs(path string) ([]policytest.RuleUnderTest, error) {
 	rules, err := policytest.DiscoverPath(path)
 	if err != nil {
 		return nil, fmt.Errorf("discover rules: %w", err)
 	}
 	if len(rules) == 0 {
-		return nil, fmt.Errorf("no rule directories (raw.rego + rule.metadata.json) found under %q", path)
-	}
-	if pattern == nil {
-		return rules, nil
-	}
-	rules = policytest.FilterCases(rules, pattern)
-	if len(rules) == 0 {
-		// Report it rather than printing 0/0 cases passed, so a mistyped
-		// pattern cannot turn a CI run into a silent success.
-		return nil, fmt.Errorf("no test cases under %q match --run %q", path, pattern.String())
+		return nil, fmt.Errorf("no rule directories (raw.rego + rule.metadata.json, or policy.yaml) found under %q", path)
 	}
 	return rules, nil
+}
+
+// selectRules narrows discovered rules to the cases matched by pattern.
+func selectRules(rules []policytest.RuleUnderTest, path string, pattern *regexp.Regexp) ([]policytest.RuleUnderTest, error) {
+	if pattern != nil {
+		rules = policytest.FilterCases(rules, pattern)
+		if len(rules) == 0 {
+			// Report it rather than printing 0/0 cases passed, so a mistyped
+			// pattern cannot turn a CI run into a silent success.
+			return nil, fmt.Errorf("no test cases under %q match --run %q", path, pattern.String())
+		}
+	}
+	for _, rule := range rules {
+		if len(rule.Cases) > 0 {
+			return rules, nil
+		}
+	}
+	return nil, fmt.Errorf("no test cases found under %q", path)
+}
+
+// discoverRules finds the rules under path and, when pattern is set, narrows
+// them to the cases it selects.
+func discoverRules(path string, pattern *regexp.Regexp) ([]policytest.RuleUnderTest, error) {
+	rules, err := discoverRuleDirs(path)
+	if err != nil {
+		return nil, err
+	}
+	return selectRules(rules, path, pattern)
 }
 
 func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, junitReport string) error {
@@ -171,7 +205,8 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 	ctx := cmd.Context()
 	total, failed := 0, 0
 	out := cmd.OutOrStdout()
-	colored := shouldColor(out)
+	colored := termcolor.Enabled(out)
+	chalk := termcolor.Builder(colored)
 	var results []policytest.CaseResult
 
 	for _, rule := range rules {
@@ -181,7 +216,7 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 		if len(rule.Cases) == 0 {
 			msg := fmt.Sprintf("%s: no test cases\n", rule.Name)
 			if colored {
-				msg = fmt.Sprintf("%s: %s\n", gchalk.WithBrightCyan().Bold(rule.Name), gchalk.BrightYellow("no test cases"))
+				msg = fmt.Sprintf("%s: %s\n", chalk.WithBrightCyan().Bold(rule.Name), chalk.BrightYellow("no test cases"))
 			}
 			if _, err := fmt.Fprint(out, msg); err != nil {
 				return fmt.Errorf("write policy test output: %w", err)
@@ -200,8 +235,8 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 				failed++
 				badge := "FAIL"
 				if colored {
-					badge = gchalk.WithBrightRed().Bold("FAIL")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.WithBrightRed().Bold("FAIL")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s: %v\n", badge, ruleCase, result.Err); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -210,8 +245,8 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 				failed++
 				badge := "FAIL"
 				if colored {
-					badge = gchalk.WithBrightRed().Bold("FAIL")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.WithBrightRed().Bold("FAIL")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s\n%s\n", badge, ruleCase, result.Diff); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -219,8 +254,8 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 			default:
 				badge := "PASS"
 				if colored {
-					badge = gchalk.WithBrightGreen().Bold("PASS")
-					ruleCase = gchalk.WithBrightCyan().Bold(ruleCase)
+					badge = chalk.WithBrightGreen().Bold("PASS")
+					ruleCase = chalk.WithBrightCyan().Bold(ruleCase)
 				}
 				if _, err := fmt.Fprintf(out, "%s %s\n", badge, ruleCase); err != nil {
 					return fmt.Errorf("write policy test output: %w", err)
@@ -231,11 +266,11 @@ func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, juni
 
 	passedCount := total - failed
 	if colored {
-		passedStr := gchalk.WithBrightGreen().Bold(fmt.Sprintf("%d", passedCount))
+		passedStr := chalk.WithBrightGreen().Bold(fmt.Sprintf("%d", passedCount))
 		if passedCount == 0 && total > 0 {
-			passedStr = gchalk.WithBrightRed().Bold(fmt.Sprintf("%d", passedCount))
+			passedStr = chalk.WithBrightRed().Bold(fmt.Sprintf("%d", passedCount))
 		}
-		totalStr := gchalk.Bold(fmt.Sprintf("%d", total))
+		totalStr := chalk.Bold(fmt.Sprintf("%d", total))
 		if _, err := fmt.Fprintf(out, "\n%s/%s cases passed\n", passedStr, totalStr); err != nil {
 			return fmt.Errorf("write policy test output: %w", err)
 		}

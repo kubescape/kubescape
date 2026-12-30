@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	containeranalysis "cloud.google.com/go/containeranalysis/apiv1"
 	grafeas "cloud.google.com/go/grafeas/apiv1"
@@ -96,6 +97,7 @@ func (a *GCPAdaptor) Login(ctx context.Context, registry string, credentials Reg
 	// Drop the previous session before validating the new login, so a failed
 	// re-login does not leave the previous project's client callable.
 	a.client = nil
+	a.projectID = ""
 	if a.owningClient != nil {
 		if err := a.owningClient.Close(); err != nil {
 			return fmt.Errorf("failed to close previous container analysis client: %w", err)
@@ -107,13 +109,14 @@ func (a *GCPAdaptor) Login(ctx context.Context, registry string, credentials Reg
 		return fmt.Errorf("explicit credentials are intentionally unsupported for gcp; use Application Default Credentials or Workload Identity")
 	}
 
-	parts := strings.Split(registry, "/")
-	var newProjectID string
-	if len(parts) >= 2 {
-		newProjectID = parts[1]
-	} else {
+	// The scheme is ignored: GCP queries go to the Container Analysis API, never to the registry.
+	// parseRegistryHostAndScheme is not used here: it rejects "@", which a path may contain.
+	_, address := stripRegistryScheme(registry)
+	parts := strings.Split(address, "/")
+	if len(parts) < 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
 		return fmt.Errorf("invalid gcp registry format: expected location-docker.pkg.dev/project/repository, got %s", registry)
 	}
+	newProjectID := strings.TrimSpace(parts[1])
 
 	c, err := a.clientFactory(ctx)
 	if err != nil {
@@ -139,7 +142,8 @@ func (a *GCPAdaptor) Login(ctx context.Context, registry string, credentials Reg
 			}
 			a.owningClient = nil
 			a.client = nil
-			return fmt.Errorf("failed to authenticate or access gcp project %s: %w", a.projectID, err)
+			a.projectID = ""
+			return fmt.Errorf("failed to authenticate or access gcp project %s: %w", newProjectID, err)
 		}
 		// iterator.Done means authentication succeeded but there are no occurrences yet.
 	}
@@ -186,6 +190,7 @@ func (a *GCPAdaptor) getImageScanStatus(ctx context.Context, imageID ContainerIm
 	it := a.client.ListOccurrences(ctx, req)
 	const maxScanStatusOccurrences = 1000
 	seen := 0
+	var latest *grafeaspb.Occurrence
 	for {
 		occurrence, err := it.Next()
 		if err == iterator.Done {
@@ -200,6 +205,13 @@ func (a *GCPAdaptor) getImageScanStatus(ctx context.Context, imageID ContainerIm
 		seen++
 
 		mergeSuccessfulGCPScan(&status, occurrence)
+		latest = newerGCPDiscovery(latest, occurrence)
+	}
+
+	// Findings from a successful scan stay available after a failed rescan, so
+	// a failure is reported only when no scan succeeded.
+	if status.Status == "" {
+		status.Status = unsuccessfulGCPScanStatus(latest)
 	}
 
 	return status, nil
@@ -228,6 +240,50 @@ func mergeSuccessfulGCPScan(status *ContainerImageScanStatus, occurrence *grafea
 	completedAt := occurrence.UpdateTime.AsTime()
 	if completedAt.After(status.LastScanDate) {
 		status.LastScanDate = completedAt
+	}
+}
+
+// newerGCPDiscovery returns the more recently updated of two occurrences,
+// ignoring ones without discovery details. A missing or invalid time counts as
+// oldest. On equal times the lower analysis status wins: that puts unfinished
+// scans before finished ones, and keeps the result independent of list order.
+func newerGCPDiscovery(current, candidate *grafeaspb.Occurrence) *grafeaspb.Occurrence {
+	if candidate.GetDiscovery() == nil {
+		return current
+	}
+	if current == nil {
+		return candidate
+	}
+
+	switch gcpUpdateTime(candidate).Compare(gcpUpdateTime(current)) {
+	case 1:
+		return candidate
+	case 0:
+		if candidate.GetDiscovery().GetAnalysisStatus() < current.GetDiscovery().GetAnalysisStatus() {
+			return candidate
+		}
+	}
+	return current
+}
+
+func gcpUpdateTime(occurrence *grafeaspb.Occurrence) time.Time {
+	updated := occurrence.GetUpdateTime()
+	if updated == nil || updated.CheckValid() != nil {
+		return time.Time{}
+	}
+	return updated.AsTime()
+}
+
+// unsuccessfulGCPScanStatus maps a scan that finished without results. Other
+// states, such as a pending scan, stay unset.
+func unsuccessfulGCPScanStatus(occurrence *grafeaspb.Occurrence) ScanStatus {
+	switch occurrence.GetDiscovery().GetAnalysisStatus() {
+	case grafeaspb.DiscoveryOccurrence_FINISHED_FAILED:
+		return ScanStatusFailed
+	case grafeaspb.DiscoveryOccurrence_FINISHED_UNSUPPORTED:
+		return ScanStatusUnsupported
+	default:
+		return ""
 	}
 }
 
@@ -263,9 +319,7 @@ func (a *GCPAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs []Co
 				return report, errors.Join(discoveryErr, ctx.Err())
 			}
 
-			if scanStatus.Status == ScanStatusScanned {
-				report.Status = ScanStatusScanned
-			}
+			report.Status = scanStatus.Status
 
 			req := &grafeaspb.ListOccurrencesRequest{
 				Parent:   fmt.Sprintf("projects/%s", a.projectID),

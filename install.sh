@@ -1,6 +1,12 @@
 #!/bin/bash
 set -e
 
+{
+# The rest of this script is one group in braces. bash reads a group up to its
+# closing brace before it runs any of it. Piped in from curl, a download that
+# stops early is then a syntax error and nothing runs. Read line by line, bash
+# would run the part that arrived and exit 0 with the installation unfinished.
+
 reset_colors() {
     printf '\033[0m'
     if [ -t 2 ]; then
@@ -47,18 +53,10 @@ get_latest_version() {
     latest_release=$(curl -s "https://api.github.com/repos/kubescape/kubescape/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
     if [ -z "$latest_release" ]; then
         echo -e "\033[31mError: Failed to fetch latest release version" >&2
-        echo -e "\033[33mTo install a specific version, use: curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash -s -- -v <version>" >&2
+        echo -e "\033[33mTo install a specific version, use: script=\$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n \"\$script\" && bash -c \"\$script\" install.sh -v <version>" >&2
 	exit 1
     fi
     echo "$latest_release"
-}
-
-# Function to remove old installations
-remove_old_install() {
-    local exec_path=$1
-    if [ -f "$exec_path" ]; then
-        $SUDO rm -f "$exec_path" && echo -e "\033[32mRemoved old installation at $exec_path" || echo -e "\033[31mFailed to remove old installation at $exec_path"
-    fi
 }
 
 # Compute the SHA256 of a file. sha256sum ships with GNU coreutils, shasum with
@@ -140,12 +138,25 @@ verify_checksum() {
 
 # Parse command-line arguments
 VERSION=""
-while getopts v: option; do
-    case ${option} in
+# Use silent getopts mode so argument errors can stop before any network call.
+while getopts ":v:" option; do
+    case "${option}" in
         v) VERSION="${OPTARG}";;
-        *) ;;
+        \?)
+            printf 'Error: Unknown option: -%s\n' "$OPTARG" >&2
+            exit 2
+            ;;
+        :)
+            printf 'Error: Option -%s requires a version\n' "$OPTARG" >&2
+            exit 2
+            ;;
     esac
 done
+shift "$((OPTIND - 1))"
+if [ "$#" -gt 0 ]; then
+    printf 'Error: Unexpected argument: %s\n' "$1" >&2
+    exit 2
+fi
 
 echo -e "\033[0;36mInstalling Kubescape..."
 
@@ -157,8 +168,9 @@ if [ -z "${VERSION}" ]; then
     echo -e "\033[0;36mLatest version: $VERSION"
 fi
 
-# Remove 'v' prefix if present for the filename
+# Release tags are v-prefixed and asset names are not; accept either form
 VERSION_NUM="${VERSION#v}"
+VERSION="v${VERSION_NUM}"
 
 mkdir -p "$BASE_DIR"
 
@@ -195,30 +207,27 @@ echo -e "\033[32mChecksum verified."
 
 # Determine install directory
 install_dir="/usr/local/bin"
-[ "$(id -u)" -ne 0 ] && install_dir="$BASE_DIR/bin" && export PATH="$PATH:$BASE_DIR/bin"
+[ "$(id -u)" -ne 0 ] && install_dir="$BASE_DIR/bin" && export PATH="$BASE_DIR/bin:$PATH"
 
 # Create install dir if it does not exist
 mkdir -p "$install_dir"
 
-chmod +x "$OUTPUT"
-
-# Remove old installations — restricted to the two canonical locations only.
-# Previous versions iterated over every directory in $PATH and called `rm -f`
-# with sudo, which could delete an unrelated `kubescape` binary system-wide.
-SUDO=""
-[ "$(id -u)" -ne 0 ] && [ -n "$(command -v sudo)" ] && [ -f "/usr/local/bin/$KUBESCAPE_EXEC" ] && SUDO=sudo
-
-remove_old_install "/usr/local/bin/$KUBESCAPE_EXEC"
-remove_old_install "$BASE_DIR/bin/$KUBESCAPE_EXEC"
-
-# Move the new executable to the install directory
-mv "$OUTPUT" "$install_dir/$KUBESCAPE_EXEC"
+# Stage in the destination directory so the final rename is atomic even when
+# the download directory is on another filesystem. A failed copy or chmod
+# leaves the working installation in place.
+staged=$(mktemp "$install_dir/.kubescape.XXXXXXXX")
+if ! cp "$OUTPUT" "$staged" || ! chmod 755 "$staged" || ! mv -f "$staged" "$install_dir/$KUBESCAPE_EXEC"; then
+    rm -f "$staged"
+    echo -e "\033[31mError: Failed to install $KUBESCAPE_EXEC" >&2
+    exit 1
+fi
+rm -f "$OUTPUT"
 
 echo -e "\033[32mFinished Installation."
 
 if [ "$(id -u)" -ne 0 ]; then
   echo -e "\033[1;35;32m\nRemember to add the Kubescape CLI to your path with:"
-  echo -e "\033[1;35;40m$ export PATH=\$PATH:$BASE_DIR/bin"
+  echo -e "\033[1;35;40m$ export PATH=\"$BASE_DIR/bin:\$PATH\""
 fi
 
 # Check cluster access by getting nodes
@@ -233,3 +242,4 @@ echo -e "\033[0;37;40m"
 echo -e "\033[0;37;32mFinished Installation.\n"
 $KUBESCAPE_EXEC version
 echo -e "\033[0;37;35m\nUsage: $ kubescape scan"
+}

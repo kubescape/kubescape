@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -49,6 +51,8 @@ type scanResponse struct {
 	NextOffset           *int                `json:"next_offset,omitempty"`
 	ExpiresAt            *time.Time          `json:"expires_at,omitempty"`
 	PaginationWarning    string              `json:"pagination_warning,omitempty"`
+	// ControlInputs is set for scans of the live cluster only.
+	ControlInputs *usedControlInputs `json:"control_inputs,omitempty"`
 }
 
 // scanRequest carries the parameters shared by every MCP scan entry point.
@@ -68,8 +72,9 @@ type scanRequest struct {
 	// rsrcHandler overrides resource collection. Nil means build a
 	// K8sResourceHandler against the live cluster; a FileResourceHandler here is
 	// what makes the local-manifest scans work.
-	rsrcHandler   resourcehandler.IResourceHandler
-	inputPatterns []string
+	rsrcHandler      resourcehandler.IResourceHandler
+	inputPatterns    []string
+	inMemoryManifest bool
 	// customGetters replaces the policy getters wholesale. Nil means derive them
 	// from the server's own policy getter.
 	customGetters *cautils.Getters
@@ -83,14 +88,16 @@ type scanRequest struct {
 	workspaceDir string
 
 	// Optional CLI filter fields
-	includeKinds       string
-	excludeKinds       string
-	labelSelector      string
-	excludeControls    []string
-	minSeverity        string
-	maxSeverity        string
-	excludedNamespaces string
-	limit              int
+	includeKinds          string
+	excludeKinds          string
+	labelSelector         string
+	excludeControls       []string
+	minSeverity           string
+	maxSeverity           string
+	excludedNamespaces    string
+	limit                 int
+	honorInlineExceptions bool
+	exceptionsPath        string
 }
 
 func runControlScan(ctx context.Context, ksServer *KubescapeMcpserver, namespace string, controlIDs []string, label string, filters ...scanFilterArgs) ([]byte, error) {
@@ -109,34 +116,51 @@ func runControlScan(ctx context.Context, ksServer *KubescapeMcpserver, namespace
 	return runScan(ctx, ksServer, req)
 }
 
+// controlInputsTimeout limits how long a scan waits for the ControlInput
+// resource. It is not part of the scan's own timeout, so a slow answer leaves
+// the scan its full time.
+var controlInputsTimeout = 5 * time.Second
+
+// scanControlInputs is clusterControlInputs with that limit.
+func scanControlInputs(ctx context.Context, client *k8sinterface.KubernetesApi) (controlInputs, error) {
+	ctx, cancel := context.WithTimeout(ctx, controlInputsTimeout)
+	defer cancel()
+	return clusterControlInputs(ctx, client)
+}
+
 // executeScan runs the collect-policies → collect-resources → OPA pipeline and
 // returns the raw session object. It is the shared core of runScan (which
 // summarizes the session for scan tools) and runIaCScanControlsReport (which
 // serializes it as a full PostureReport for the remediation tool).
 //
-// The second return value is the non-fatal rule-processing error: rules that
+// The second return value tells which control inputs a scan of the live cluster
+// used. It is nil for a scan of files.
+//
+// The third return value is the non-fatal rule-processing error: rules that
 // failed to evaluate still leave usable partial results, so callers fold it
-// into a "degraded" signal rather than treating it as a failure. The third is a
+// into a "degraded" signal rather than treating it as a failure. The fourth is a
 // genuine failure, where scanData is nil.
-func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequest) (*cautils.OPASessionObj, error, error) {
+func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequest) (*cautils.OPASessionObj, *usedControlInputs, error, error) {
 	logger.L().Ctx(ctx).Info(fmt.Sprintf("Initiating on-demand MCP %s security scan", req.label), helpers.String("namespace", req.namespace))
 
 	rsrcHandler := req.rsrcHandler
 
 	var client *k8sinterface.KubernetesApi
+	var used *usedControlInputs
 	if rsrcHandler == nil {
 		var err error
 		client, err = ksServer.getK8sClient()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
+		used = &usedControlInputs{Source: controlInputsPolicy}
 	}
 
 	scanInfo := buildScanInfo(req)
 
 	policyGetter, err := ksServer.readyPolicyGetter(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	getters := cautils.Getters{
 		PolicyGetter: policyGetter,
@@ -150,8 +174,38 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	if atg, ok := policyGetter.(getter.IAttackTracksGetter); ok {
 		getters.AttackTracksGetter = atg
 	}
+	if req.exceptionsPath != "" {
+		// Read and parse the requested exceptions file upfront through the
+		// workspace root (when configured) so symlink escapes and malformed
+		// JSON fail immediately instead of silently degrading.
+		// Matches CLI --exceptions semantics (loads only the given file).
+		fileGetter, err := ksServer.loadExceptionsFile(req.exceptionsPath)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		getters.ExceptionsGetter = fileGetter
+	}
 	if req.customGetters != nil {
 		getters = *req.customGetters
+	}
+
+	// As in the CLI, only a scan of the live cluster reads the ControlInput
+	// resource. A resource that cannot be read does not stop the scan, but the
+	// scan then reports itself as degraded.
+	var degradations []cautils.PolicyDegradation
+	if client != nil && req.customGetters == nil {
+		inputs, err := scanControlInputs(ctx, client)
+		switch {
+		case ctx.Err() != nil:
+			return nil, nil, nil, fmt.Errorf("failed to read the control inputs for the %s scan: %w", req.label, ctx.Err())
+		case err != nil:
+			logger.L().Ctx(ctx).Warning("failed to read the ControlInput resource, using the control inputs of the policy source", helpers.Error(err))
+			degradations = append(degradations, cautils.PolicyDegradation{Component: controlInputsComponent, Reason: err.Error()})
+			used.resourceUnreadable(err)
+		case inputs != nil:
+			getters.ControlsInputsGetter = inputs
+			used.Source = controlInputResource
+		}
 	}
 
 	scanCtx, cancel := context.WithTimeout(ctx, scanInfo.ScanTimeout)
@@ -161,14 +215,25 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	defer policyHandler.Close()
 	scanData, err := policyHandler.CollectPolicies(scanCtx, req.policyIdentifiers, scanInfo, &getters)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to collect %s policies: %w", req.label, err)
+		return nil, nil, nil, fmt.Errorf("failed to collect %s policies: %w", req.label, err)
+	}
+	if used != nil {
+		used.policiesCollected(scanData.PolicyDegradations)
+	}
+	scanData.PolicyDegradations = append(scanData.PolicyDegradations, degradations...)
+	if req.exceptionsPath != "" && scanData != nil {
+		for _, deg := range scanData.ScanCoverage.PolicyDegradations {
+			if deg.Component == "exceptions" {
+				return nil, nil, nil, fmt.Errorf("failed to load exceptions file %q: %s", req.exceptionsPath, deg.Reason)
+			}
+		}
 	}
 
 	if rsrcHandler == nil {
 		rsrcHandler = resourcehandler.NewK8sResourceHandler(scanCtx, client, nil, nil, "")
 	}
 	if err := resourcehandler.CollectResources(scanCtx, rsrcHandler, scanData, scanInfo); err != nil {
-		return nil, nil, fmt.Errorf("failed to collect %s resources: %w", req.label, err)
+		return nil, nil, nil, fmt.Errorf("failed to collect %s resources: %w", req.label, err)
 	}
 
 	k8sConfig := k8sinterface.GetK8sConfig()
@@ -177,6 +242,7 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	}
 	deps := resources.NewRegoDependenciesData(k8sConfig, "")
 	opap := opaprocessor.NewOPAProcessor(scanData, deps, "", scanInfo.ExcludedNamespaces, scanInfo.IncludeNamespaces, false, nil)
+	opap.HonorInlineExceptions = req.honorInlineExceptions
 	if req.wantComplianceScore {
 		opap.ControlTimeout = scanInfo.ScanTimeout / 4
 	}
@@ -185,12 +251,47 @@ func executeScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequ
 	if processErr != nil {
 		logger.L().Ctx(ctx).Warning(fmt.Sprintf("failed to fully process %s rules (partial results will be returned)", req.label), helpers.Error(processErr))
 	}
+	opaprocessor.RedactTerraformValues(scanData)
+	if used != nil {
+		used.scanned(scanData)
+	}
 
-	return scanData, processErr, nil
+	return scanData, used, processErr, nil
+}
+
+type staticExceptionsGetter struct {
+	exceptions []armotypes.PostureExceptionPolicy
+}
+
+func (g *staticExceptionsGetter) GetExceptions(_ context.Context, _ string) ([]armotypes.PostureExceptionPolicy, error) {
+	return slices.Clone(g.exceptions), nil
+}
+
+func (ksServer *KubescapeMcpserver) loadExceptionsFile(path string) (getter.IExceptionsGetter, error) {
+	var data []byte
+	var err error
+	if ksServer.workspaceDir != "" {
+		root, cleanup, openErr := ksServer.openWorkspaceRoot()
+		if openErr != nil {
+			return nil, fmt.Errorf("failed to open workspace root for exceptions file %q: %w", path, openErr)
+		}
+		defer cleanup()
+		data, err = readFileUnderRoot(root, path, maxManifestBytes)
+	} else {
+		data, err = getter.ReadPolicyFile(path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read exceptions file %q: %w", path, err)
+	}
+	parsed, err := getter.ParseExceptions(data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse exceptions file %q: %w", path, err)
+	}
+	return &staticExceptionsGetter{exceptions: parsed}, nil
 }
 
 func runScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequest) ([]byte, error) {
-	scanData, processErr, err := executeScan(ctx, ksServer, req)
+	scanData, used, processErr, err := executeScan(ctx, ksServer, req)
 	if err != nil {
 		return nil, err
 	}
@@ -231,12 +332,14 @@ func runScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequest)
 	}
 
 	limit := maxFailedResources
-	if full, _ := ctx.Value(fullScanResultsKey{}).(bool); full {
-		limit = len(scanData.ResourcesResult)
-	} else if req.limit > 0 {
+	prepared, _ := ctx.Value(preparedScanResultsKey{}).(*preparedScanResults)
+	// Shared execution must cover the largest supported page. Each caller
+	// applies its own limit after the shared result is available.
+	if prepared == nil && req.limit > 0 {
 		limit = req.limit
 	}
-	response := buildScanResponseWithLimit(summary, scanData.ResourcesResult, complianceScore, frameworkName, degraded, notEvaluated, totalControls, limit)
+	response, ordered := buildRankedScanResponse(summary, scanData.ResourcesResult, complianceScore, frameworkName, degraded, notEvaluated, totalControls, limit)
+	response.ControlInputs = used
 	if req.namespaceDefaulted && req.scanObject != nil {
 		response.Warning = "Workload namespace was omitted and defaulted to 'default'. If your workload is in another namespace, specify 'namespace' explicitly or pass '*' to search cluster-wide."
 		response.TargetResource = &TargetResourceInfo{
@@ -252,7 +355,20 @@ func runScan(ctx context.Context, ksServer *KubescapeMcpserver, req scanRequest)
 		helpers.Int("returned_resources", response.ReturnedFailed),
 	)
 
-	responseJSON, err := json.MarshalIndent(response, "", "  ")
+	if prepared != nil {
+		if response.Truncated {
+			if err := prepared.buildSnapshot(response, len(ordered), func(i int) any {
+				return scanData.ResourcesResult[ordered[i].key]
+			}); err != nil {
+				return nil, err
+			}
+		}
+		if prepared.oversized {
+			response.PaginationWarning = "Full results could not be retained (retention limit exceeded); narrow the scan scope."
+		}
+	}
+
+	responseJSON, err := json.Marshal(response)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal %s scan results: %w", req.label, err)
 	}
@@ -292,19 +408,23 @@ func buildScanInfo(req scanRequest) *cautils.ScanInfo {
 	if namespace == "*" {
 		namespace = ""
 	}
-	return &cautils.ScanInfo{
+	scanInfo := &cautils.ScanInfo{
 		ScanAll:            false,
 		IncludeNamespaces:  namespace,
 		ExcludedNamespaces: req.excludedNamespaces,
 		ScanTimeout:        timeout,
 		InputPatterns:      req.inputPatterns,
+		InMemoryManifest:   req.inMemoryManifest,
 		ScanObject:         req.scanObject,
 		WorkspaceDir:       req.workspaceDir,
 		IncludeKinds:       req.includeKinds,
 		ExcludeKinds:       req.excludeKinds,
 		LabelSelector:      req.labelSelector,
 		ExcludeControls:    req.excludeControls,
+		UseExceptions:      req.exceptionsPath,
 	}
+	scanInfo.HonorInlineExceptions.SetBool(req.honorInlineExceptions)
+	return scanInfo
 }
 
 func resourceMaxSeverityRank(summary *reportsummary.SummaryDetails, result *resourcesresults.Result) int {
@@ -331,14 +451,20 @@ func buildScanResponse(summary *reportsummary.SummaryDetails, results map[string
 }
 
 func buildScanResponseWithLimit(summary *reportsummary.SummaryDetails, results map[string]resourcesresults.Result, complianceScore *float32, frameworkName string, degraded bool, notEvaluated int, totalControls, limit int) scanResponse {
-	type rankedResource struct {
-		key  string
-		rank int
-	}
-	failed := make([]rankedResource, 0, len(results))
+	response, _ := buildRankedScanResponse(summary, results, complianceScore, frameworkName, degraded, notEvaluated, totalControls, limit)
+	return response
+}
+
+type rankedScanResource struct {
+	key  string
+	rank int
+}
+
+func buildRankedScanResponse(summary *reportsummary.SummaryDetails, results map[string]resourcesresults.Result, complianceScore *float32, frameworkName string, degraded bool, notEvaluated int, totalControls, limit int) (scanResponse, []rankedScanResource) {
+	failed := make([]rankedScanResource, 0, len(results))
 	for k, result := range results {
 		if cautils.ResourceStatus(summary, &result).IsFailed() {
-			failed = append(failed, rankedResource{
+			failed = append(failed, rankedScanResource{
 				key:  k,
 				rank: resourceMaxSeverityRank(summary, &result),
 			})
@@ -373,5 +499,5 @@ func buildScanResponseWithLimit(summary *reportsummary.SummaryDetails, results m
 		ReturnedFailed:       len(failedResources),
 		Truncated:            totalFailed > limit,
 		FailedResources:      failedResources,
-	}
+	}, failed
 }

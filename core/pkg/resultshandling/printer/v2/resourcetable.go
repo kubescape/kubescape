@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/jedib0t/go-pretty/v6/text"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/utils"
@@ -69,12 +71,12 @@ func failedResourcesInPrintOrder(opaSessionObj *cautils.OPASessionObj) []scanned
 			continue
 		}
 
-		resourceSource := opaSessionObj.ResourceSource[resourceID]
+		resourceSource := reportedSource(opaSessionObj, resourceID)
 		relPath := resourceSource.RelativePath
 
 		var absPath string
 		if relPath != "" {
-			absPath = filepath.Join(effectiveBasePath(resourceSource, basePath), relPath)
+			absPath = filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath)
 		}
 
 		failed = append(failed, scannedResource{
@@ -96,7 +98,7 @@ func (prettyPrinter *PrettyPrinter) resourceTable(opaSessionObj *cautils.OPASess
 		summary = &opaSessionObj.Report.SummaryDetails
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, scanned := range failedResourcesInPrintOrder(opaSessionObj) {
 		resourceID := scanned.resourceID
 		result := opaSessionObj.ResourcesResult[resourceID]
@@ -107,16 +109,14 @@ func (prettyPrinter *PrettyPrinter) resourceTable(opaSessionObj *cautils.OPASess
 
 		fmt.Fprintf(prettyPrinter.writer, "\n%s\n", getSeparator("#"))
 
-		if source, ok := opaSessionObj.ResourceSource[resourceID]; ok {
-			if srcPath := BestSourcePath(source); srcPath != "" {
-				fmt.Fprintf(prettyPrinter.writer, "Source: %s\n", srcPath)
-			}
+		if srcPath := BestSourcePath(reportedSource(opaSessionObj, resourceID)); srcPath != "" {
+			fmt.Fprintf(prettyPrinter.writer, "Source: %s\n", sanitizeText(srcPath))
 		}
-		fmt.Fprintf(prettyPrinter.writer, "ApiVersion: %s\n", resource.GetApiVersion())
-		fmt.Fprintf(prettyPrinter.writer, "Kind: %s\n", resource.GetKind())
-		fmt.Fprintf(prettyPrinter.writer, "Name: %s\n", resource.GetName())
+		fmt.Fprintf(prettyPrinter.writer, "ApiVersion: %s\n", sanitizeText(resource.GetApiVersion()))
+		fmt.Fprintf(prettyPrinter.writer, "Kind: %s\n", sanitizeText(resource.GetKind()))
+		fmt.Fprintf(prettyPrinter.writer, "Name: %s\n", sanitizeText(resourceDisplayName(resource)))
 		if resource.GetNamespace() != "" {
-			fmt.Fprintf(prettyPrinter.writer, "Namespace: %s\n", resource.GetNamespace())
+			fmt.Fprintf(prettyPrinter.writer, "Namespace: %s\n", sanitizeText(resource.GetNamespace()))
 		}
 		fmt.Fprintf(prettyPrinter.writer, "\n%s\n\n", prettyprinter.ControlCountersForResource(cautils.ControlIDsByStatus(summary, &result)))
 
@@ -129,12 +129,8 @@ func (prettyPrinter *PrettyPrinter) resourceTable(opaSessionObj *cautils.OPASess
 		summaryTable.Style().Format.Header = text.FormatDefault
 		summaryTable.Style().Box = table.StyleBoxRounded
 
-		var source reporthandling.Source
-		var sourcePath string
-		if src, ok := opaSessionObj.ResourceSource[resourceID]; ok {
-			source = src
-			sourcePath = BestSourcePath(src)
-		}
+		source := reportedSource(opaSessionObj, resourceID)
+		sourcePath := BestSourcePath(source)
 		lineFor := prettyPrinter.pathLineResolver(opaSessionObj, &caches, scanned)
 		var patchFor func([]string) string
 		if source.FileType == reporthandling.SourceTypeKustomizeDirectory && source.KustomizeDirectoryName != "" {
@@ -142,7 +138,7 @@ func (prettyPrinter *PrettyPrinter) resourceTable(opaSessionObj *cautils.OPASess
 				return cautils.TraceKustomizePatch(resource, paths, source)
 			}
 		}
-		resourceRows := generateResourceRows(result.ListControls(), summary, resource, prettyPrinter.showEvidence, prettyPrinter.showSecrets, sourcePath, lineFor, patchFor)
+		resourceRows := generateResourceRowsWithPreserved(result.ListControls(), summary, resource, prettyPrinter.showEvidence, prettyPrinter.showSecrets, sourcePath, lineFor, opaSessionObj.PreservedValuesForResource(resourceID), patchFor)
 
 		short := utils.CheckShortTerminalWidth(resourceRows, generateResourceHeader(false))
 		if short {
@@ -194,9 +190,12 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 		return nil
 	}
 
+	if tf, ok := opaSessionObj.TerraformSourceLocations[scanned.resourceID]; ok {
+		return func(path string) (int, bool) { loc, ok := tf.Field(path); return loc.Line, ok }
+	}
 	docIndex, ok := getDocIndex(opaSessionObj, scanned.resourceID)
 	if ok {
-		resolver := caches.get(scanned.absPath).locationResolver(scanned.absPath, "evidence")
+		resolver := caches.forSource(scanned.absPath, reportedSource(opaSessionObj, scanned.resourceID)).locationResolver(scanned.absPath, "evidence")
 		if resolver == nil {
 			return nil
 		}
@@ -232,17 +231,42 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 		return nil
 	}
 
-	resolver := caches.get(scanned.absPath).locationResolver(scanned.absPath, "evidence")
+	resolver := caches.forSource(scanned.absPath, reportedSource(opaSessionObj, scanned.resourceID)).locationResolver(scanned.absPath, "evidence")
 	if resolver == nil {
 		return nil
 	}
 
-	resource, ok := opaSessionObj.GetResource(scanned.resourceID)
+	locate := originFileLocator(opaSessionObj, resolver, scanned.resourceID)
+	if locate == nil {
+		return nil
+	}
+	return func(path string) (int, bool) {
+		location, ok := locate(path)
+		return location.Line, ok
+	}
+}
+
+// originFileLocator resolves the paths of a Kustomize- or Helm-rendered
+// resource in the manifest file it came from, which resolver reads. It returns
+// nil when the resource isn't one, or its document in that file can't be found
+// unambiguously. A path resolves only when its field comes straight from that
+// file; for a field an overlay or a template action composed, it reports false
+// rather than give the line of something else.
+func originFileLocator(opaSessionObj *cautils.OPASessionObj, resolver *locationresolver.PathLocationResolver, resourceID string) func(path string) (locationresolver.Location, bool) {
+	if opaSessionObj == nil || resolver == nil {
+		return nil
+	}
+	resourceSource := opaSessionObj.ResourceSource[resourceID]
+	if resourceSource.FileType != reporthandling.SourceTypeKustomizeDirectory && resourceSource.FileType != reporthandling.SourceTypeHelmChart {
+		return nil
+	}
+
+	resource, ok := opaSessionObj.GetResource(resourceID)
 	if !ok || resource == nil {
 		return nil
 	}
 
-	docIndex, ok = resolver.FindDocumentIndex(resource.GetKind(), resource.GetName(), resource.GetNamespace())
+	docIndex, ok := resolver.FindDocumentIndex(resource.GetKind(), resource.GetName(), resource.GetNamespace())
 	if !ok {
 		return nil
 	}
@@ -258,15 +282,15 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 	rawObj = normalizeForPathExtraction(rawObj)
 	renderedObj := normalizeForPathExtraction(resource.GetObject())
 
-	return func(path string) (int, bool) {
+	return func(path string) (locationresolver.Location, bool) {
 		if !isFieldUncomposed(rawObj, renderedObj, path) {
-			return 0, false
+			return locationresolver.Location{}, false
 		}
 		location, err := resolver.ResolveDocumentLocation(path, docIndex)
 		if err != nil || location.Line == 0 {
-			return 0, false
+			return locationresolver.Location{}, false
 		}
-		return location.Line, true
+		return location, true
 	}
 }
 
@@ -453,6 +477,10 @@ func valuesMatch(a, b any) bool {
 }
 
 func generateResourceRows(controls []resourcesresults.ResourceAssociatedControl, summaryDetails *reportsummary.SummaryDetails, resource workloadinterface.IMetadata, showEvidence bool, showSecrets bool, sourcePath string, lineFor func(string) (int, bool), patchFor ...func([]string) string) []table.Row {
+	return generateResourceRowsWithPreserved(controls, summaryDetails, resource, showEvidence, showSecrets, sourcePath, lineFor, nil, patchFor...)
+}
+
+func generateResourceRowsWithPreserved(controls []resourcesresults.ResourceAssociatedControl, summaryDetails *reportsummary.SummaryDetails, resource workloadinterface.IMetadata, showEvidence bool, showSecrets bool, sourcePath string, lineFor func(string) (int, bool), preserved map[string]string, patchFor ...func([]string) string) []table.Row {
 	var rows []table.Row
 
 	for i := range controls {
@@ -463,9 +491,12 @@ func generateResourceRows(controls []resourcesresults.ResourceAssociatedControl,
 		}
 
 		row[resourceColumnURL] = cautils.GetControlLink(controls[i].GetID())
+		// Only --show-evidence fills the assisted remediation column. Without
+		// it the cell is empty: a nil cell is rendered as "<nil>".
+		row[resourceColumnPath] = ""
 		if showEvidence {
 			displayed := cautils.EvidenceControl(summaryDetails, controls[i])
-			paths := evidencePathsWithCurrentValues(&displayed, resource, showSecrets)
+			paths := evidencePathsWithCurrentValues(&displayed, resource, showSecrets, preserved)
 			addContainerNameToAssistedRemediation(resource, &paths)
 			annotatePathLines(&paths, &displayed, lineFor)
 			srcDisplay := sourcePath
@@ -480,6 +511,10 @@ func generateResourceRows(controls []resourcesresults.ResourceAssociatedControl,
 			}
 			if srcDisplay != "" {
 				paths = append([]string{"@ " + srcDisplay}, paths...)
+			}
+			for j := range paths {
+				// file names, current values and container names come from the scanned files
+				paths[j] = sanitizeText(paths[j])
 			}
 			row[resourceColumnPath] = strings.Join(paths, "\n")
 		}
@@ -523,12 +558,13 @@ func annotatePathLines(paths *[]string, control *resourcesresults.ResourceAssoci
 	}
 
 	renderings := []struct {
-		paths   []string
-		matches func(entry, path string) bool
+		paths    []string
+		matches  func(entry, path string) bool
+		suffixes []string
 	}{
-		{paths: fixPathsToString(control, true), matches: renderedAsFixPath},
-		{paths: deletePathsToString(control), matches: renderedAsBarePath},
-		{paths: reviewPathsToString(control), matches: renderedAsBarePath},
+		{fixPathsToString(control, true), renderedAsFixPath, []string{"="}},
+		{deletePathsToString(control), renderedAsBarePath, []string{"", " ("}},
+		{reviewPathsToString(control), renderedAsBarePath, []string{"", " ("}},
 	}
 
 	// Each entry is annotated at most once. The rendered list is deduplicated
@@ -555,9 +591,33 @@ func annotatePathLines(paths *[]string, control *resourcesresults.ResourceAssoci
 		return line, ok
 	}
 
+	// Keep the search keys stable as annotations change the displayed strings.
+	original := slices.Clone(*paths)
+	order := make([]int, len(original))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int { return strings.Compare(original[a], original[b]) })
+	candidates := func(path string, suffixes []string) func(func(int) bool) {
+		return func(yield func(int) bool) {
+			for _, suffix := range suffixes {
+				key := path + suffix
+				start, _ := slices.BinarySearchFunc(order, key, func(i int, key string) int { return strings.Compare(original[i], key) })
+				for _, i := range order[start:] {
+					if !strings.HasPrefix(original[i], key) || suffix == "" && original[i] != key {
+						break
+					}
+					if !yield(i) {
+						return
+					}
+				}
+			}
+		}
+	}
 	for _, rendering := range renderings {
 		for _, path := range rendering.paths {
-			for i, entry := range *paths {
+			for i := range candidates(path, rendering.suffixes) {
+				entry := (*paths)[i]
 				if annotated[i] || !rendering.matches(entry, path) {
 					continue
 				}

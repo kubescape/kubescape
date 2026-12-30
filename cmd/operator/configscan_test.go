@@ -12,6 +12,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/kubescape/kubescape/v4/core/mocks"
+	utilsmetav1 "github.com/kubescape/opa-utils/httpserver/meta/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -152,4 +153,154 @@ func TestOperatorScanConfigCmd_RejectsUnexpectedArgs(t *testing.T) {
 	err := cmd.Execute()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `unknown command "unexpected-arg" for "scan configurations"`)
+}
+
+// TestOperatorScanConfigCmd_NamespaceValidation verifies that mutually exclusive or empty/whitespace-only
+// namespace flags fail validation before newOperatorAdapter is called.
+func TestOperatorScanConfigCmd_NamespaceValidation(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		errContains string
+	}{
+		{
+			name:        "mutually exclusive include and exclude namespaces",
+			args:        []string{"configurations", "--include-namespaces", "ns-a", "--exclude-namespaces", "ns-b"},
+			errContains: "include-namespaces and exclude-namespaces can't pass together",
+		},
+		{
+			name:        "whitespace-only include-namespaces",
+			args:        []string{"configurations", "--include-namespaces", " "},
+			errContains: "--include-namespaces",
+		},
+		{
+			name:        "empty include-namespaces",
+			args:        []string{"configurations", "--include-namespaces", ""},
+			errContains: "--include-namespaces",
+		},
+		{
+			name:        "comma-only include-namespaces",
+			args:        []string{"configurations", "--include-namespaces", " , "},
+			errContains: "--include-namespaces",
+		},
+		{
+			name:        "whitespace-only exclude-namespaces",
+			args:        []string{"configurations", "--exclude-namespaces", " "},
+			errContains: "--exclude-namespaces",
+		},
+		{
+			name:        "empty exclude-namespaces",
+			args:        []string{"configurations", "--exclude-namespaces", ""},
+			errContains: "--exclude-namespaces",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adapterCalled := false
+			prevAdapter := newOperatorAdapter
+			newOperatorAdapter = func(_ cautils.OperatorScanInfo, _ string, _ ...context.Context) (*core.OperatorAdapter, error) {
+				adapterCalled = true
+				return nil, errors.New("should not be called")
+			}
+			t.Cleanup(func() { newOperatorAdapter = prevAdapter })
+
+			cmd := getOperatorScanCmd(&mocks.MockIKubescape{}, &cautils.OperatorInfo{})
+			cmd.SetArgs(tt.args)
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errContains)
+			assert.False(t, adapterCalled, "newOperatorAdapter must not be called when namespace validation fails")
+		})
+	}
+}
+
+// TestOperatorScanConfigCmd_FrameworksValidation verifies that explicitly passing empty,
+// whitespace-only, or comma-only --frameworks values fails before newOperatorAdapter is called,
+// while omitting the flag or mixing valid and blank names keeps working.
+func TestOperatorScanConfigCmd_FrameworksValidation(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		errContains string
+	}{
+		{
+			name:        "whitespace-only frameworks",
+			args:        []string{"configurations", "--frameworks", " "},
+			errContains: `--frameworks value " " contains no valid framework names`,
+		},
+		{
+			name:        "empty frameworks",
+			args:        []string{"configurations", "--frameworks", ""},
+			errContains: `--frameworks value "" contains no valid framework names`,
+		},
+		{
+			name:        "empty frameworks with equals syntax",
+			args:        []string{"configurations", "--frameworks="},
+			errContains: `--frameworks value "" contains no valid framework names`,
+		},
+		{
+			name:        "comma-only frameworks",
+			args:        []string{"configurations", "--frameworks", " , "},
+			errContains: `--frameworks value " , " contains no valid framework names`,
+		},
+		{
+			name:        "bare comma frameworks",
+			args:        []string{"configurations", "--frameworks", ","},
+			errContains: `--frameworks value "," contains no valid framework names`,
+		},
+		{
+			name:        "repeated empty frameworks",
+			args:        []string{"configurations", "--frameworks", "", "--frameworks", " "},
+			errContains: `--frameworks value " " contains no valid framework names`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adapterCalled := false
+			prevAdapter := newOperatorAdapter
+			newOperatorAdapter = func(_ cautils.OperatorScanInfo, _ string, _ ...context.Context) (*core.OperatorAdapter, error) {
+				adapterCalled = true
+				return nil, errors.New("should not be called")
+			}
+			t.Cleanup(func() { newOperatorAdapter = prevAdapter })
+
+			cmd := getOperatorScanCmd(&mocks.MockIKubescape{}, &cautils.OperatorInfo{})
+			cmd.SetArgs(tt.args)
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.errContains)
+			assert.False(t, adapterCalled, "newOperatorAdapter must not be called when frameworks validation fails")
+		})
+	}
+
+	t.Run("mixed valid and empty frameworks keeps valid frameworks", func(t *testing.T) {
+		var gotScanInfo cautils.OperatorScanInfo
+		prevAdapter := newOperatorAdapter
+		newOperatorAdapter = func(scanInfo cautils.OperatorScanInfo, _ string, _ ...context.Context) (*core.OperatorAdapter, error) {
+			gotScanInfo = scanInfo
+			return nil, errors.New("stub: no real cluster in unit tests")
+		}
+		t.Cleanup(func() { newOperatorAdapter = prevAdapter })
+
+		cmd := getOperatorScanCmd(&mocks.MockIKubescape{}, &cautils.OperatorInfo{})
+		cmd.SetArgs([]string{"configurations", "--frameworks", "nsa, ,mitre"})
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+
+		err := cmd.Execute()
+		require.ErrorContains(t, err, "stub: no real cluster in unit tests")
+		cfgInfo, ok := gotScanInfo.(*cautils.ConfigScanInfo)
+		require.True(t, ok)
+		payload := cfgInfo.GetRequestPayload()
+		require.Len(t, payload.Commands, 1)
+		assert.Equal(t, []string{"nsa", "mitre"}, payload.Commands[0].Args[cautils.KubescapeScanV1].(utilsmetav1.PostScanRequest).TargetNames)
+	})
 }

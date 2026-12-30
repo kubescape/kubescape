@@ -14,6 +14,7 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -32,7 +33,9 @@ func removeContainersData(containers []corev1.Container) {
 			container.Env[j].Value = "XXXXXX"
 			container.Env[j].ValueFrom = nil
 		}
-		container.EnvFrom = nil
+		if len(container.EnvFrom) > 0 {
+			container.EnvFrom = []corev1.EnvFromSource{{Prefix: "XXXXXX"}}
+		}
 	}
 }
 
@@ -237,6 +240,60 @@ func TestEmitKustomizePatch_CombinesMultipleSuggestionsForSameResource(t *testin
 	// Both operations must be in the single patch file
 	assert.Contains(t, patchStr, "/spec/template/spec/securityContext/runAsNonRoot")
 	assert.Contains(t, patchStr, "/spec/template/spec/containers/0/securityContext/privileged")
+}
+
+func TestEmitKustomizePatch_KeepsStrictestPodSecurityLevel(t *testing.T) {
+	const (
+		path   = "metadata.labels[pod-security.kubernetes.io/enforce]"
+		quoted = `metadata."labels"."pod-security.kubernetes.io/enforce"`
+	)
+	for name, fixPaths := range map[string][]armotypes.FixPath{
+		"same spelling":     {{Path: path, Value: "restricted"}, {Path: path, Value: "baseline"}},
+		"restricted quoted": {{Path: quoted, Value: "restricted"}, {Path: path, Value: "baseline"}},
+		"baseline quoted":   {{Path: path, Value: "restricted"}, {Path: quoted, Value: "baseline"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			res := makeResource("Namespace", "prod")
+			res.GetObject()["apiVersion"] = "v1"
+			_, err := EmitKustomizePatch([]HelmFixSuggestion{{
+				Resource:           res,
+				ChartName:          "my-chart",
+				FidelityProvenance: true,
+				FixPaths:           fixPaths,
+			}}, dir)
+			require.NoError(t, err)
+
+			files, err := filepath.Glob(filepath.Join(dir, "*Namespace*.yaml"))
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			patch, err := os.ReadFile(files[0])
+			require.NoError(t, err)
+			assert.Contains(t, string(patch), "restricted")
+			assert.NotContains(t, string(patch), "baseline")
+		})
+	}
+}
+
+// Only a Namespace's label sets a Pod Security level. On another kind the fixes
+// apply in order, as they do for any label.
+func TestEmitKustomizePatch_PodSecurityLabelOfAnotherKind(t *testing.T) {
+	const quoted = `metadata."labels"."pod-security.kubernetes.io/enforce"`
+	dir := t.TempDir()
+	_, err := EmitKustomizePatch([]HelmFixSuggestion{{
+		Resource:           makeResource("Deployment", "my-app"),
+		ChartName:          "my-chart",
+		FidelityProvenance: true,
+		FixPaths:           []armotypes.FixPath{{Path: quoted, Value: "restricted"}, {Path: quoted, Value: "baseline"}},
+	}}, dir)
+	require.NoError(t, err)
+
+	files, err := filepath.Glob(filepath.Join(dir, "*Deployment*.yaml"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	patch, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+	assert.Contains(t, string(patch), "value: baseline")
 }
 
 // TestEmitKustomizePatch_EmptyValueIsAssignment verifies that an empty Value
@@ -889,7 +946,7 @@ func TestReview4034HelmOverlayPreservesEnvironment(t *testing.T) {
 
 		// Run the actual scanner container-redaction function (processorhandlerutils.go:826)
 		removeContainersData(containers)
-		require.Nil(t, containers[0].EnvFrom, "actual scanner redactor must have cleared EnvFrom")
+		require.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, containers[0].EnvFrom, "scanner redactor must leave only the placeholder")
 		require.Empty(t, containers[0].Env, "Env must remain empty")
 
 		// Marshal containers via JSON round-trip to simulate report serialization
@@ -1719,7 +1776,7 @@ spec:
 		},
 	}
 	removeContainersData(containers)
-	require.Nil(t, containers[0].EnvFrom, "scanner must have cleared envFrom")
+	require.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, containers[0].EnvFrom, "scanner redactor must leave only the placeholder")
 	require.Empty(t, containers[0].Env, "env must remain empty")
 
 	b, err := json.Marshal(map[string]interface{}{
@@ -2191,7 +2248,7 @@ spec:
 	// Save an unredacted base copy for later preservation verification
 	unredactedBase := deepCopyMap(renderedObj)
 
-	// 3. Redact using the actual scanner removeContainersData (clears envFrom without leaving placeholder)
+	// 3. Redact using the actual scanner removeContainersData (replaces envFrom with a placeholder entry)
 	containers := getContainersFromObj(renderedObj)
 	require.NotEmpty(t, containers)
 	var coreContainers []corev1.Container
@@ -2199,7 +2256,7 @@ spec:
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(containerBytes, &coreContainers))
 	removeContainersData(coreContainers)
-	require.Nil(t, coreContainers[0].EnvFrom, "scanner redactor must have cleared envFrom")
+	require.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, coreContainers[0].EnvFrom, "scanner redactor must leave only the placeholder")
 
 	// 4. JSON serialization roundtrip to simulate scan report persistence
 	redactedContainerBytes, err := json.Marshal(coreContainers)
@@ -2429,7 +2486,7 @@ spec:
 	// Save an unredacted base copy for later provenance verification
 	unredactedObj := deepCopyMap(renderedObj)
 
-	// 3. Redact using the actual scanner removeContainersData (clears envFrom without leaving placeholder)
+	// 3. Redact using the actual scanner removeContainersData (replaces envFrom with a placeholder entry)
 	renderedContainers := getContainersFromObj(renderedObj)
 	require.Len(t, renderedContainers, 1)
 	coreContainers := []corev1.Container{
@@ -2445,7 +2502,7 @@ spec:
 		},
 	}
 	removeContainersData(coreContainers)
-	require.Nil(t, coreContainers[0].EnvFrom, "actual scanner redactor must have cleared envFrom")
+	require.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, coreContainers[0].EnvFrom, "scanner redactor must leave only the placeholder")
 	require.Empty(t, coreContainers[0].Env, "env must remain empty")
 
 	bContainers, err := json.Marshal(coreContainers)
@@ -2503,7 +2560,7 @@ spec:
 		}
 	}
 	require.NotNil(t, candidateObj)
-	assert.False(t, hasRedactedEnvironment(scannedObj, candidateObj), "hasRedactedEnvironment is false when both lack envFrom")
+	assert.True(t, hasRedactedEnvironment(scannedObj, candidateObj), "the scan's envFrom marker shows envFrom was redacted even though the render has none")
 	assert.NoError(t, verifyScannedFieldsMatch(scannedObj, candidateObj, ""), "comparison is nil because surviving fields match")
 	resolved, reason := resolveBaseObject(suggs[0], nil)
 	assert.Nil(t, resolved, "resolveBaseObject must decline ambiguous values-driven template")
@@ -3416,6 +3473,7 @@ func TestReview4034_SliceIndexingCreatesList(t *testing.T) {
 	var ops []kustomizePatchOp
 	err = yaml.Unmarshal(patchContent, &ops)
 	require.NoError(t, err)
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 	assert.Equal(t, "add", ops[0].Op)
 	assert.Equal(t, "/spec/externalIPs", ops[0].Path)
@@ -3701,6 +3759,7 @@ func TestReview4034_NumericZeroAndOnePreservedAsIntegers(t *testing.T) {
 
 	var ops []kustomizePatchOp
 	require.NoError(t, yaml.Unmarshal(patchContent, &ops))
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 
 	assert.Equal(t, "/spec/minAvailable", ops[0].Path)
@@ -4047,6 +4106,7 @@ func TestReview4034_OctalLeadingZeroNumericParsing(t *testing.T) {
 
 	var ops []kustomizePatchOp
 	require.NoError(t, yaml.Unmarshal(patchContent, &ops))
+	ops = changeOps(ops)
 	require.Len(t, ops, 2)
 
 	assert.Equal(t, "/spec/template/spec/volumes/0/configMap/defaultMode", ops[0].Path)
@@ -6271,4 +6331,219 @@ spec:
 	_, err := EmitKustomizePatch(suggestions, outDir, WithOverwrite(true))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "ambiguous patch target detected")
+}
+
+func TestExtractCRDsFromChartDir_BoundedReads(t *testing.T) {
+	t.Run("skips oversized CRD file while reading valid CRD within limit", func(t *testing.T) {
+		t.Setenv(filesizelimit.MaxFileSizeEnvVar, "256")
+
+		chartDir := t.TempDir()
+		crdsDir := filepath.Join(chartDir, "crds")
+		require.NoError(t, os.MkdirAll(crdsDir, 0o755))
+
+		smallCRD := `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: smalls.example.com
+spec:
+  group: example.com
+  scope: Cluster
+  names:
+    kind: SmallThing
+`
+		require.NoError(t, os.WriteFile(filepath.Join(crdsDir, "small.yaml"), []byte(smallCRD), 0o600))
+
+		oversizedCRD := `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: huges.example.com
+spec:
+  group: example.com
+  scope: Cluster
+  names:
+    kind: HugeThing
+# ` + strings.Repeat("x", 400) + "\n"
+		require.NoError(t, os.WriteFile(filepath.Join(crdsDir, "huge.yaml"), []byte(oversizedCRD), 0o600))
+
+		scopes := extractCRDsFromChartDir(chartDir, chartDir)
+		assert.Contains(t, scopes, crdScopeKey{Group: "example.com", Kind: "SmallThing"})
+		assert.NotContains(t, scopes, crdScopeKey{Group: "example.com", Kind: "HugeThing"})
+	})
+}
+
+// A scanned container whose envFrom was replaced by the redaction marker must
+// still match a verified unredacted base that has the real envFrom, and must
+// not let an unverified chart render stand in for it.
+func TestEnvFromRedactionMarkerWithVerifiedBase(t *testing.T) {
+	newDeployment := func(envFrom []interface{}) map[string]interface{} {
+		container := map[string]interface{}{"name": "app", "image": "example:v1"}
+		if envFrom != nil {
+			container["envFrom"] = envFrom
+		}
+		return map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   map[string]interface{}{"name": "prod-app"},
+			"spec": map[string]interface{}{
+				"template": map[string]interface{}{
+					"spec": map[string]interface{}{"containers": []interface{}{container}},
+				},
+			},
+		}
+	}
+	scanned := newDeployment([]interface{}{map[string]interface{}{"prefix": "XXXXXX"}})
+	real := newDeployment([]interface{}{
+		map[string]interface{}{"configMapRef": map[string]interface{}{"name": "prod-config"}},
+		map[string]interface{}{"secretRef": map[string]interface{}{"name": "prod-secret"}},
+	})
+
+	assert.True(t, hasRedactedEnvironment(scanned, real), "the marker is redaction evidence")
+	assert.True(t, hasRedactedEnvironment(scanned, newDeployment(nil)), "the marker is redaction evidence when the render has no envFrom")
+	assert.NoError(t, verifyScannedFieldsMatch(scanned, real, ""), "the marker is not compared with the real envFrom")
+	assert.NoError(t, verifyScannedFieldsMatch(scanned, newDeployment(nil), ""), "the marker is not compared with a missing envFrom")
+
+	otherEntry := newDeployment([]interface{}{map[string]interface{}{"prefix": "APP_"}})
+	assert.Error(t, verifyScannedFieldsMatch(otherEntry, real, ""), "a real envFrom entry is still compared")
+
+	res := &reporthandling.Resource{Object: scanned}
+	resolved, reason := resolveBaseObject(HelmFixSuggestion{Resource: res, UnredactedBase: real}, nil)
+	assert.NotNil(t, resolved, reason, "a verified unredacted base is accepted")
+	assert.Empty(t, reason)
+
+	resolved, reason = resolveBaseObject(HelmFixSuggestion{Resource: res}, nil)
+	assert.Nil(t, resolved, "an unverified render is not accepted")
+	assert.Contains(t, reason, "unproven report fidelity")
+}
+
+func TestResolveBaseObjectNilResource(t *testing.T) {
+	base := map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]interface{}{"name": "example"},
+	}
+	namespaced := map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   map[string]interface{}{"name": "example", "namespace": "prod"},
+	}
+
+	for _, tc := range []struct {
+		name       string
+		suggestion HelmFixSuggestion
+		want       map[string]interface{}
+		reason     string
+	}{
+		{
+			name:       "candidate without resource",
+			suggestion: HelmFixSuggestion{UnredactedBase: base},
+			reason:     "declined: nil resource",
+		},
+		{
+			name: "candidate with release namespace but without resource",
+			suggestion: HelmFixSuggestion{
+				UnredactedBase:   base,
+				HelmValueOptions: cautils.HelmValueOptions{ReleaseNamespace: "prod"},
+			},
+			reason: "declined: nil resource",
+		},
+		{
+			name: "candidate with missing scanned object",
+			suggestion: HelmFixSuggestion{
+				Resource:       &reporthandling.Resource{},
+				UnredactedBase: base,
+			},
+			reason: "declined: nil resource object",
+		},
+		{
+			name: "matching resource",
+			suggestion: HelmFixSuggestion{
+				Resource:       &reporthandling.Resource{Object: base},
+				UnredactedBase: base,
+			},
+			want: base,
+		},
+		{
+			name:   "no candidate",
+			reason: "unproven report fidelity",
+		},
+		{
+			name: "normalize candidate namespace",
+			suggestion: HelmFixSuggestion{
+				Resource:         &reporthandling.Resource{Object: namespaced},
+				UnredactedBase:   base,
+				HelmValueOptions: cautils.HelmValueOptions{ReleaseNamespace: "prod"},
+			},
+			want: namespaced,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resolved map[string]interface{}
+			var reason string
+			if !assert.NotPanics(t, func() {
+				resolved, reason = resolveBaseObject(tc.suggestion, nil)
+			}) {
+				return
+			}
+			assert.Equal(t, tc.want, resolved)
+			if tc.name == "no candidate" {
+				assert.Contains(t, reason, tc.reason)
+			} else {
+				assert.Equal(t, tc.reason, reason)
+			}
+			assert.NotContains(t, base["metadata"], "namespace")
+		})
+	}
+}
+
+func TestChartCacheKey(t *testing.T) {
+	type options = cautils.HelmValueOptions
+	tests := []struct {
+		name          string
+		first, second options
+		equal         bool
+	}{
+		{"identical configurations",
+			options{ValueFiles: []string{"base.yaml", "override.yaml"}, ReleaseName: "demo"},
+			options{ValueFiles: []string{"base.yaml", "override.yaml"}, ReleaseName: "demo"}, true},
+		{"nil and empty slices", options{},
+			options{ValueFiles: []string{}, Values: []string{}, StringValues: []string{}, FileValues: []string{}, APIVersions: []string{}}, true},
+		{"value file boundaries", options{ValueFiles: []string{"a.yaml,b.yaml"}},
+			options{ValueFiles: []string{"a.yaml", "b.yaml"}}, false},
+		{"value file order", options{ValueFiles: []string{"a.yaml", "b.yaml"}},
+			options{ValueFiles: []string{"b.yaml", "a.yaml"}}, false},
+		{"set order", options{Values: []string{"color=red", "color=blue"}},
+			options{Values: []string{"color=blue", "color=red"}}, false},
+		{"set option boundaries", options{Values: []string{"items={a", "b}"}},
+			options{Values: []string{"items={a,b}"}}, false},
+		{"set string boundaries", options{StringValues: []string{"items={a", "b}"}},
+			options{StringValues: []string{"items={a,b}"}}, false},
+		{"set file boundaries", options{FileValues: []string{"data=a,b=c"}},
+			options{FileValues: []string{"data=a", "b=c"}}, false},
+		{"option types", options{Values: []string{"color=blue"}},
+			options{StringValues: []string{"color=blue"}}, false},
+		{"quote and space in list entry", options{ValueFiles: []string{"a", "b"}},
+			options{ValueFiles: []string{`a" "b`}}, false},
+		{"quote and separator in scalar", options{ReleaseName: `x"|"y`, ReleaseNamespace: "z"},
+			options{ReleaseName: "x", ReleaseNamespace: `y"|"z`}, false},
+		{"empty entry", options{}, options{ValueFiles: []string{""}}, false},
+		{"release name", options{ReleaseName: "demo"}, options{ReleaseName: "other"}, false},
+		{"release namespace", options{ReleaseNamespace: "test"}, options{ReleaseNamespace: "other"}, false},
+		{"Kubernetes version", options{KubeVersion: "1.30"}, options{KubeVersion: "1.31"}, false},
+		{"API versions", options{APIVersions: []string{"example.test/v1"}}, options{APIVersions: []string{"example.test/v2"}}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first := chartCacheKey("charts/demo", tt.first)
+			second := chartCacheKey("charts/demo", tt.second)
+			assert.Equal(t, tt.equal, first == second, "key equality")
+		})
+	}
+
+	t.Run("chart path", func(t *testing.T) {
+		assert.NotEqual(t, chartCacheKey("charts/demo", options{}), chartCacheKey("charts/other", options{}))
+	})
+	t.Run("field boundaries", func(t *testing.T) {
+		assert.NotEqual(t, chartCacheKey("charts/demo|a.yaml", options{}),
+			chartCacheKey("charts/demo", options{ValueFiles: []string{"a.yaml|"}}))
+	})
 }

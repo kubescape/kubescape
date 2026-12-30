@@ -170,31 +170,28 @@ func (gp *GitLabSASTPrinter) ActionPrint(ctx context.Context, opaSessionObj *cau
 	if gp == nil {
 		return fmt.Errorf("failed to write gitlab-sast results: printer is nil")
 	}
-	if err := printer.PrepareOutput(gp.writer); err != nil {
-		return err
-	}
 	// GitLab expects SAST and dependency scanning in separate artifacts. A
 	// successful SAST report must not silently discard image vulnerabilities.
 	if opaSessionObj != nil && opaSessionObj.Report != nil && len(imageScanData) > 0 {
 		return fmt.Errorf("gitlab-sast requires separate posture and image scans; use json or sarif for a combined scan")
 	}
-	if opaSessionObj == nil || opaSessionObj.Report == nil {
-		if len(imageScanData) == 0 {
-			return fmt.Errorf("failed to write results in GitLab SAST format: no data provided")
-		}
-		if gp.writer == nil {
-			return fmt.Errorf("failed to write gitlab-sast results: output writer is nil")
-		}
+	imageOnly := opaSessionObj == nil || opaSessionObj.Report == nil
+	if imageOnly && len(imageScanData) == 0 {
+		return fmt.Errorf("failed to write results in GitLab SAST format: no data provided")
+	}
+	if gp.writer == nil {
+		return fmt.Errorf("failed to write gitlab-sast results: output writer is nil")
+	}
+	if err := printer.PrepareOutput(gp.writer); err != nil {
+		return err
+	}
+	if imageOnly {
 		if err := gp.printImageScan(imageScanData); err != nil {
 			logger.L().Ctx(ctx).Error("failed to write results in GitLab dependency scanning format", helpers.Error(err))
 			return fmt.Errorf("failed to write results in GitLab dependency scanning format: %w", err)
 		}
 		printer.LogOutputFile(gp.writer.Name())
 		return nil
-	}
-
-	if gp.writer == nil {
-		return fmt.Errorf("failed to write gitlab-sast results: output writer is nil")
 	}
 
 	if err := gp.printConfigurationScan(ctx, opaSessionObj); err != nil {
@@ -214,10 +211,26 @@ func (gp *GitLabSASTPrinter) printImageScan(imageScanData []cautils.ImageScanDat
 		Vulnerabilities: []gitLabVulnerability{},
 	}
 
+	// Grype matches a package once per location, so a library or Go binary present
+	// twice in an image yields two matches. They are one finding with one id.
+	type finding struct{ image, pkg, version, cveID, platform string }
+	index := make(map[finding]int)
+	cves := make(map[finding]imageprinter.CVE)
 	for _, data := range imageScanData {
-		cves := extractCVEs(data.Matches, data.Image, nil)
-		for _, cve := range cves {
-			report.Vulnerabilities = append(report.Vulnerabilities, toGitLabImageVulnerability(data.Image, data.Platform, cve))
+		for _, cve := range extractCVEs(data.Matches, data.Image, nil) {
+			key := finding{data.Image, cve.Package, cve.Version, cve.ID, data.Platform}
+			idx, duplicate := index[key]
+			if duplicate {
+				merged := cves[key]
+				mergeDuplicateCVE(&merged, cve)
+				cve = merged
+			} else {
+				idx = len(report.Vulnerabilities)
+				index[key] = idx
+				report.Vulnerabilities = append(report.Vulnerabilities, gitLabVulnerability{})
+			}
+			cves[key] = cve
+			report.Vulnerabilities[idx] = toGitLabImageVulnerability(data.Image, data.Platform, cve)
 		}
 	}
 
@@ -253,16 +266,16 @@ func (gp *GitLabSASTPrinter) printImageScan(imageScanData []cautils.ImageScanDat
 // isn't in that list — passed through unmapped, one Negligible CVE invalidates the entire
 // report (#2782 review).
 func mapGitLabSeverity(severity string) string {
-	switch severity {
-	case apis.SeverityCriticalString:
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case strings.ToLower(apis.SeverityCriticalString):
 		return "Critical"
-	case apis.SeverityHighString:
+	case strings.ToLower(apis.SeverityHighString):
 		return "High"
-	case apis.SeverityMediumString:
+	case strings.ToLower(apis.SeverityMediumString):
 		return "Medium"
-	case apis.SeverityLowString:
+	case strings.ToLower(apis.SeverityLowString):
 		return "Low"
-	case apis.SeverityNegligibleString:
+	case strings.ToLower(apis.SeverityNegligibleString):
 		return "Info"
 	default:
 		return "Unknown"
@@ -272,8 +285,9 @@ func mapGitLabSeverity(severity string) string {
 // toGitLabImageVulnerability maps a CVE found in an image to a GitLab Dependency Scanning vulnerability
 func toGitLabImageVulnerability(image, platform string, cve imageprinter.CVE) gitLabVulnerability {
 	message := fmt.Sprintf("%s in %s %s", cve.ID, cve.Package, cve.Version)
+	severity := mapGitLabSeverity(cve.Severity)
 
-	description := fmt.Sprintf("Package %s version %s is affected by %s (severity: %s).", cve.Package, cve.Version, cve.ID, cve.Severity)
+	description := fmt.Sprintf("Package %s version %s is affected by %s (severity: %s).", cve.Package, cve.Version, cve.ID, severity)
 	if platform != "" {
 		description += fmt.Sprintf(" Scanned platform: %s.", platform)
 	}
@@ -289,7 +303,7 @@ func toGitLabImageVulnerability(image, platform string, cve imageprinter.CVE) gi
 		Name:        message,
 		Message:     message,
 		Description: description,
-		Severity:    mapGitLabSeverity(cve.Severity),
+		Severity:    severity,
 		Scanner:     gitLabScannerRef{ID: gitLabScannerID, Name: gitLabScannerName},
 		Location: gitLabLocation{
 			File: image,
@@ -347,12 +361,19 @@ func gitLabAdvisoryIdentifier(id string) gitLabIdentifier {
 	return identifier
 }
 
+// gitLabIDPartEscaper escapes the separator of the parts of an image finding's id, and "%" so that an escaped part
+// differs from one that already looked escaped.
+var gitLabIDPartEscaper = strings.NewReplacer("%", "%25", "/", "%2F")
+
 // gitLabImageVulnerabilityID returns a stable id so GitLab can track a CVE finding across scans for triage and dismissal.
 // The platform is part of that identity: one image reference can be scanned for several platforms, and a finding
 // dismissed on one is not thereby dismissed on another. It is appended only when a platform was requested, so ids
 // for scans that do not pass --platform stay as they were.
+//
+// Images contain "/" too, so it is escaped in the package and version; otherwise image "a" with package "b/c" and
+// image "a/b" with package "c" would share an id. Packages without "/" or "%" keep the id they always had.
 func gitLabImageVulnerabilityID(image, pkg, version, cveID, platform string) string {
-	id := image + "/" + pkg + "/" + version + "/" + cveID
+	id := image + "/" + gitLabIDPartEscaper.Replace(pkg) + "/" + gitLabIDPartEscaper.Replace(version) + "/" + cveID
 	if platform != "" {
 		id += "/" + platform
 	}
@@ -381,7 +402,7 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 			continue
 		}
 
-		resourceSource := opaSessionObj.ResourceSource[resourceID]
+		resourceSource := reportedSource(opaSessionObj, resourceID)
 		relPath := resourceSource.RelativePath
 
 		// location.file is built from the relative path alone, and GitLab can only anchor a finding to a file inside the repository
@@ -397,15 +418,15 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
 		})
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
-		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab SAST")
 
 		for _, toPin := range opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls {
 			ac := toPin
@@ -422,9 +443,13 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 			// resolve the location from the same evidence the report shows, so it never
 			// points at a field that an exception removed from the description
 			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
-			location := resolveFixLocation(opaSessionObj, locationResolver, &evidence, resource.resourceID)
+			location := locationresolver.Location{Line: 1, Column: 1}
+			if !resource.privateCheckout {
+				resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitLab SAST")
+				location = resolveFixLocation(opaSessionObj, resolver, &evidence, resource.resourceID)
+			}
 			res, _ := opaSessionObj.GetResource(resource.resourceID)
-			report.Vulnerabilities = append(report.Vulnerabilities, toGitLabVulnerability(ctl, &evidence, res, resource.resourceID, resource.relPath, location, gp.showSecrets))
+			report.Vulnerabilities = append(report.Vulnerabilities, toGitLabVulnerability(ctl, &evidence, res, resource.resourceID, resource.relPath, location, gp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID)))
 		}
 	}
 
@@ -473,14 +498,14 @@ func (gp *GitLabSASTPrinter) printConfigurationScan(ctx context.Context, opaSess
 // toGitLabVulnerability maps a failed control on a resource to a GitLab SAST vulnerability.
 // ac and resource are used to populate the Solution field with fix paths and current field values,
 // matching what the pretty-printer and HTML printer already emit.
-func toGitLabVulnerability(ctl reportsummary.IControlSummary, ac *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, resourceID, filePath string, location locationresolver.Location, showSecrets bool) gitLabVulnerability {
+func toGitLabVulnerability(ctl reportsummary.IControlSummary, ac *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, resourceID, filePath string, location locationresolver.Location, showSecrets bool, preserved ...map[string]string) gitLabVulnerability {
 	controlID := ctl.GetID()
 	// Kubescape severities (Critical/High/Medium/Low/Unknown) are all valid GitLab severities
 	severity := apis.ControlSeverityToString(ctl.GetScoreFactor())
 
 	var solution string
 	if resource != nil {
-		if paths := AssistedRemediationPathsWithCurrentValuesFiltered(ac, resource, showSecrets); len(paths) > 0 {
+		if paths := AssistedRemediationPathsWithCurrentValuesFiltered(ac, resource, showSecrets, preserved...); len(paths) > 0 {
 			solution = strings.Join(paths, "\n")
 		}
 	}

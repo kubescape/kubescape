@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kubescape/k8s-interface/workloadinterface"
+
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/anonymizer"
 	"github.com/kubescape/kubescape/v4/core/pkg/reportcrypto"
@@ -133,4 +135,138 @@ func TestEncryptedReportRoundTripWithoutSkippedManifests(t *testing.T) {
 	require.NoError(t, err)
 	_, err = reportcrypto.DecryptReport(encrypted, []byte(exceptionTestMasterKey))
 	require.NoError(t, err)
+}
+
+// TestEncryptedReportRoundTripRestoresScanCoverageIdentities protects the
+// encryption/decryption contract for resource identities embedded in coverage
+// selectors and diagnostic strings.
+func TestEncryptedReportRoundTripRestoresScanCoverageIdentities(t *testing.T) {
+	const masterKey = "01234567890123456789012345678901"
+
+	const (
+		resourceName = "my-secret-pod"
+		namespace    = "my-secret-ns"
+	)
+
+	pod := workloadinterface.NewWorkloadObj(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      resourceName,
+			"namespace": namespace,
+		},
+	})
+
+	oldID := pod.GetID()
+
+	wantFailed := cautils.FailedGVRPull{
+		GVR:      "v1/pods",
+		Error:    "failed to collect my-secret-pod from namespace my-secret-ns",
+		Controls: []string{"C-0001"},
+	}
+
+	wantPartial := cautils.PartialGVRPull{
+		GVR:      "v1/pods",
+		Selector: "metadata.name=my-secret-pod,metadata.namespace=my-secret-ns",
+		Error:    "failed to list my-secret-pod in namespace my-secret-ns",
+	}
+
+	wantPolicy := cautils.PolicyDegradation{
+		Component: "controlInputs",
+		Reason:    "unable to load policy for my-secret-pod in namespace my-secret-ns",
+	}
+
+	wantNotEvaluated := cautils.NotEvaluatedControl{
+		ControlID: "C-0001",
+		Reason:    "evaluation skipped for my-secret-pod in namespace my-secret-ns",
+	}
+
+	session := cautils.NewOPASessionObjMock()
+	session.AllResources[oldID] = pod
+	session.ResourceSource = make(map[string]reporthandling.Source)
+	session.ScanCoverage = cautils.ScanCoverage{
+		FailedGVRPulls:       []cautils.FailedGVRPull{wantFailed},
+		PartialGVRPulls:      []cautils.PartialGVRPull{wantPartial},
+		PolicyDegradations:   []cautils.PolicyDegradation{wantPolicy},
+		NotEvaluatedControls: []cautils.NotEvaluatedControl{wantNotEvaluated},
+		Degraded:             true,
+	}
+
+	handler := &resultshandling.ResultsHandler{ScanData: session}
+
+	dek, err := reportcrypto.GenerateDEK()
+	require.NoError(t, err)
+
+	require.NoError(t, anonymizer.ApplyEncrypted(
+		handler,
+		dek,
+		[]byte(masterKey),
+	))
+
+	encryptedJSON, err := handler.ToJson()
+	require.NoError(t, err)
+
+	// Neither original identity may remain anywhere in the encrypted report.
+	assert.NotContains(t, string(encryptedJSON), resourceName)
+	assert.NotContains(t, string(encryptedJSON), namespace)
+
+	var encrypted map[string]any
+	require.NoError(t, json.Unmarshal(encryptedJSON, &encrypted))
+
+	coverage, ok := encrypted["scanCoverage"].(map[string]any)
+	require.True(t, ok, "scanCoverage must be present")
+
+	failed := coverage["failedGVRPulls"].([]any)[0].(map[string]any)
+	assert.Contains(t, failed["error"].(string), "ENC[AES256_GCM,")
+
+	partial := coverage["partialGVRPulls"].([]any)[0].(map[string]any)
+	assert.Contains(t, partial["selector"].(string), "ENC[AES256_GCM,")
+	assert.Contains(t, partial["error"].(string), "ENC[AES256_GCM,")
+
+	policy := coverage["policyDegradations"].([]any)[0].(map[string]any)
+	assert.Contains(t, policy["reason"].(string), "ENC[AES256_GCM,")
+
+	notEvaluated := coverage["notEvaluatedControls"].([]any)[0].(map[string]any)
+	assert.Contains(t, notEvaluated["reason"].(string), "ENC[AES256_GCM,")
+
+	// Unknown fields must survive the decryption process.
+	coverage["futureCoverageField"] = "kept-coverage"
+	partial["futurePartialField"] = "kept-partial"
+
+	encryptedJSON, err = json.Marshal(encrypted)
+	require.NoError(t, err)
+
+	decryptedJSON, err := reportcrypto.DecryptReport(
+		encryptedJSON,
+		[]byte(masterKey),
+	)
+	require.NoError(t, err)
+
+	// No encrypted envelopes should remain after decryption.
+	assert.NotContains(t, string(decryptedJSON), "ENC[AES256_GCM,")
+
+	var decrypted struct {
+		ScanCoverage cautils.ScanCoverage `json:"scanCoverage"`
+	}
+	require.NoError(t, json.Unmarshal(decryptedJSON, &decrypted))
+
+	require.Len(t, decrypted.ScanCoverage.FailedGVRPulls, 1)
+	require.Len(t, decrypted.ScanCoverage.PartialGVRPulls, 1)
+	require.Len(t, decrypted.ScanCoverage.PolicyDegradations, 1)
+	require.Len(t, decrypted.ScanCoverage.NotEvaluatedControls, 1)
+
+	assert.Equal(t, wantFailed, decrypted.ScanCoverage.FailedGVRPulls[0])
+	assert.Equal(t, wantPartial, decrypted.ScanCoverage.PartialGVRPulls[0])
+	assert.Equal(t, wantPolicy, decrypted.ScanCoverage.PolicyDegradations[0])
+	assert.Equal(t, wantNotEvaluated, decrypted.ScanCoverage.NotEvaluatedControls[0])
+	assert.True(t, decrypted.ScanCoverage.Degraded)
+
+	var raw map[string]any
+	require.NoError(t, json.Unmarshal(decryptedJSON, &raw))
+
+	rawCoverage := raw["scanCoverage"].(map[string]any)
+	assert.Equal(t, "kept-coverage", rawCoverage["futureCoverageField"])
+
+	rawPartial := rawCoverage["partialGVRPulls"].([]any)[0].(map[string]any)
+	assert.Equal(t, "kept-partial", rawPartial["futurePartialField"])
 }

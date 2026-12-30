@@ -49,6 +49,11 @@ type EscalationResult struct {
 	// grants further escalation), and every rule directly held by each
 	// identity in Reached. Also truncated once ClusterAdmin is confirmed.
 	EffectiveRules []ScopedRule
+	// ClusterAdminPath, when non-nil, records the ordered chain of escalation
+	// hops and adopted grants (including any grants needed along the path and
+	// the confirming grant or edge) that established ClusterAdmin. It is nil
+	// when Start already holds cluster-admin-equivalent rules directly.
+	ClusterAdminPath *EscalationPath
 	// ClusterAdmin is true when EffectiveRules includes a cluster-wide
 	// */*/* rule, an Unbounded finding covers the whole cluster
 	// (Scope == "" and !ScopeUnknown and !PermissionsUnconfirmed, excluding User/ServiceAccount target
@@ -73,6 +78,13 @@ type EscalationResult struct {
 	// what was explored. Distinguish this from a genuine "nothing found"
 	// before treating ClusterAdmin == false as a clean bill of health.
 	Truncated bool
+	// Undecided is true when ClusterAdmin is false only because some binding
+	// name could not be confirmed as available: another step of the analysis
+	// needs it, or the collected bindings may be incomplete. The same search
+	// with every such name available does reach cluster-admin, or runs out of
+	// budget, so like Truncated this is not a confirmed negative. The steps
+	// concerned are in Unbounded, with PermissionsUnconfirmed set.
+	Undecided bool
 }
 
 // UnboundedFinding records that Subject holds an unrestricted escalation
@@ -161,14 +173,43 @@ var maxEscalationHops = 20000 // var, not const: tests override this to exercise
 // way, stops the search early -- see EscalationResult.ClusterAdmin and
 // EscalationResult.Truncated for what that does and doesn't mean.
 func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
+	result, blocked := idx.analyzeEscalation(start, false)
+	if blocked && !result.ClusterAdmin && !result.Truncated {
+		// Which grant keeps a contested name is a choice, and one that was
+		// refused may be the one that leads on. Granting them all is an upper
+		// bound: if that does not reach cluster-admin, no choice does.
+		bound, _ := idx.analyzeEscalation(start, true)
+		result.Undecided = bound.ClusterAdmin || bound.Truncated
+	}
+	return result
+}
+
+// analyzeEscalation is one search from start. It also reports whether a grant
+// was left out for want of a confirmed binding name. With assumeNames, every
+// name a grant could use is taken to be available, so none is.
+func (idx *Index) analyzeEscalation(start Subject, assumeNames bool) (EscalationResult, bool) {
 	subjectRules := map[Subject][]ScopedRule{start: idx.DirectRules(start)}
 	grantedSeen := map[Subject]map[grantKey]bool{start: {}}
-	unboundedSeen := map[unboundedKey]bool{}
+	unboundedSeen := map[unboundedKey]int{} // position in unbounded
 	pathTo := map[Subject][]EscalationEdge{}
-	visited := map[Subject]bool{start: true}
+	provenanceTo := map[Subject][]EscalationEdge{}
+	// Keep queue membership and discovery in the same per-subject map.
+	const (
+		subjectUnseen uint8 = iota
+		subjectSeen
+		subjectPending
+	)
+	subjectState := map[Subject]uint8{start: subjectPending}
 	var order []Subject
 	var unbounded []UnboundedFinding
 	var granted []GrantedFinding
+	var clusterAdminPath *EscalationPath
+	claims := newBindingClaims()
+	// Bindings the analysis has handed each subject, which the Index does not
+	// hold, and the warnings left by grants that were blocked on a name.
+	acquired := map[Subject][]acquiredBinding{}
+	blocked := blockedWarnings{}
+	removedWarnings := map[int]bool{}
 	clusterAdmin := IsClusterAdminEquivalent(subjectRules[start]) || superuserGroups[start.Name] && start.Kind == KindGroup
 
 	var rewrites []roleRewrite
@@ -182,6 +223,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 		}
 		s := worklist[0]
 		worklist = worklist[1:]
+		subjectState[s] = subjectSeen
 
 		// A rewrite can benefit identities reached before or after its owner.
 		// Revisit known identities only when a genuinely new target is learned.
@@ -191,45 +233,96 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 				continue
 			}
 			rewriteSeen[*edge.Target] = true
-			rewrites = append(rewrites, roleRewrite{subject: s, edge: edge})
+			rewrites = append(rewrites, roleRewrite{
+				subject:    s,
+				edge:       edge,
+				provenance: slices.Clone(provenanceTo[s]),
+			})
 			learnedRewrite = true
 		}
 		if learnedRewrite {
 			for _, known := range append([]Subject{start}, order...) {
-				if known != s && !slices.Contains(worklist, known) {
+				if known != s && subjectState[known] != subjectPending {
+					subjectState[known] = subjectPending
 					worklist = append(worklist, known)
 				}
 			}
 		}
-		edges := idx.directEscalationEdges(s, subjectRules[s], rewrites)
+		candidates := idx.directEscalationCandidatesAcquired(s, subjectRules[s], rewrites, nil, acquired[s])
+		// Grants that need a binding name go last, the ones that are enough on
+		// their own first, so a lesser grant does not take the only name.
+		slices.SortStableFunc(candidates, func(a, b escalationCandidate) int {
+			return claimRank(a.edge) - claimRank(b.edge)
+		})
+		baseProv := slices.Clone(provenanceTo[s])
 		grew := false
-		for _, e := range edges {
+		for _, cand := range candidates {
+			e := cand.edge
+			var blockedOn *acquisitionKey
+			if e.claim != nil && !e.PermissionsUnconfirmed && !assumeNames {
+				clusterWide := e
+				clusterWide.Scope = ""
+				if grantedSeen[s][grantKeyOf(e)] || grantedSeen[s][grantKeyOf(clusterWide)] {
+					continue
+				}
+				key := acquisitionOf(s, e)
+				why := ""
+				switch {
+				case claims.held[key]:
+				case idx.bindingsPartial:
+					why = partialBindingsReason
+				case !claims.reserve(key, e.claim):
+					why = "each binding name it could use is needed by another step"
+				}
+				if why != "" {
+					if hasAcquired(acquired[s], key.target, key.namespace) {
+						continue // s got the role another way, so nothing is blocked
+					}
+					e = unconfirmedAcquisition(e, why)
+					blockedOn = &key
+				}
+			}
+			if e.Target != nil && !e.PermissionsUnconfirmed && !e.ScopeUnknown {
+				// This confirms the role for s, by whatever way in, so a warning
+				// that an earlier way in was blocked no longer says anything.
+				for _, i := range blocked.settle(s, *e.Target, e.Scope) {
+					removedWarnings[i] = true
+				}
+			}
 			switch {
 			case e.ToSubject != nil:
 				t := *e.ToSubject
 				if t.Kind == KindGroup && superuserGroups[t.Name] {
 					clusterAdmin = true
 					pathTo[t] = append(append([]EscalationEdge{}, pathTo[s]...), e)
-					if !visited[t] {
-						visited[t] = true
+					provenanceTo[t] = append(slices.Clone(baseProv), e)
+					clusterAdminPath = &EscalationPath{From: start, Edges: slices.Clone(provenanceTo[t])}
+					if subjectState[t] == subjectUnseen {
+						subjectState[t] = subjectSeen
 						order = append(order, t)
 					}
 					break
 				}
-				if visited[t] {
+				if subjectState[t] != subjectUnseen {
 					continue
 				}
-				visited[t] = true
+				subjectState[t] = subjectPending
 				order = append(order, t)
 				pathTo[t] = append(append([]EscalationEdge{}, pathTo[s]...), e)
+				provenanceTo[t] = append(slices.Clone(baseProv), e)
 				subjectRules[t] = idx.DirectRules(t)
 				grantedSeen[t] = map[grantKey]bool{}
 				worklist = append(worklist, t)
 			case e.Unbounded:
 				key := unboundedKey{subject: s, grant: grantKeyOf(e)}
-				if !unboundedSeen[key] {
-					unboundedSeen[key] = true
+				warning, reported := unboundedSeen[key]
+				if !reported {
+					warning = len(unbounded)
+					unboundedSeen[key] = warning
 					unbounded = append(unbounded, UnboundedFinding{Subject: s, Edge: e})
+				}
+				if blockedOn != nil {
+					blocked.add(*blockedOn, warning)
 				}
 				if e.Primitive == PrimitiveImpersonate &&
 					(e.ImpersonatedKind == KindUser || e.ImpersonatedKind == KindServiceAccount) {
@@ -243,6 +336,7 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 				}
 				if e.Scope == "" {
 					clusterAdmin = true
+					clusterAdminPath = &EscalationPath{From: start, Edges: append(mergeProvenance(cand.ownerProvenance, baseProv), e)}
 					break
 				}
 				// A namespace-scoped Unbounded finding proves s can grant
@@ -263,6 +357,10 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 						Rule:      rbacv1.PolicyRule{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}},
 						Namespace: e.Scope,
 					})
+					provenanceTo[s] = append(mergeProvenance(cand.ownerProvenance, provenanceTo[s]), e)
+					if e.Target != nil {
+						acquired[s] = append(acquired[s], acquiredBinding{target: *e.Target, namespace: e.Scope})
+					}
 					grew = true
 				}
 			default:
@@ -273,18 +371,27 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 				grantedSeen[s][grant] = true
 				subjectRules[s] = append(subjectRules[s], e.GrantedRules...)
 				granted = append(granted, GrantedFinding{Subject: s, Edge: e})
+				if e.Target != nil {
+					acquired[s] = append(acquired[s], acquiredBinding{target: *e.Target, namespace: e.Scope})
+				}
+				provenanceTo[s] = append(provenanceTo[s], e)
 				grew = true
+				if IsClusterAdminEquivalent(subjectRules[s]) {
+					clusterAdmin = true
+					if IsClusterAdminEquivalent(e.GrantedRules) {
+						clusterAdminPath = &EscalationPath{From: start, Edges: append(slices.Clone(baseProv), e)}
+					} else {
+						clusterAdminPath = &EscalationPath{From: start, Edges: slices.Clone(provenanceTo[s])}
+					}
+				}
 			}
 			if clusterAdmin {
 				break
 			}
 		}
 		if grew && !clusterAdmin {
-			if IsClusterAdminEquivalent(subjectRules[s]) {
-				clusterAdmin = true
-			} else {
-				worklist = append(worklist, s)
-			}
+			subjectState[s] = subjectPending
+			worklist = append(worklist, s)
 		}
 	}
 
@@ -296,6 +403,15 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 	}
 
 	if !clusterAdmin {
+		for _, s := range order {
+			if IsClusterAdminEquivalent(subjectRules[s]) {
+				clusterAdmin = true
+				clusterAdminPath = &EscalationPath{From: start, Edges: slices.Clone(provenanceTo[s])}
+				break
+			}
+		}
+	}
+	if !clusterAdmin {
 		clusterAdmin = IsClusterAdminEquivalent(allRules)
 	}
 	if clusterAdmin {
@@ -303,14 +419,15 @@ func (idx *Index) AnalyzeEscalation(start Subject) EscalationResult {
 	}
 
 	return EscalationResult{
-		Start:          start,
-		Reached:        reached,
-		Unbounded:      unbounded,
-		Granted:        sortGranted(granted),
-		EffectiveRules: allRules,
-		ClusterAdmin:   clusterAdmin,
-		Truncated:      truncated,
-	}
+		Start:            start,
+		Reached:          reached,
+		Unbounded:        withoutWarnings(unbounded, removedWarnings),
+		Granted:          sortGranted(granted),
+		EffectiveRules:   allRules,
+		ClusterAdminPath: clusterAdminPath,
+		ClusterAdmin:     clusterAdmin,
+		Truncated:        truncated,
+	}, len(blocked) > 0
 }
 
 // sortGranted orders findings by subject, then primitive, scope and detail --
@@ -330,4 +447,60 @@ func sortGranted(granted []GrantedFinding) []GrantedFinding {
 		return strings.Compare(a.Edge.Detail, b.Edge.Detail)
 	})
 	return granted
+}
+
+// withoutWarnings drops the findings at the given positions.
+func withoutWarnings(findings []UnboundedFinding, removed map[int]bool) []UnboundedFinding {
+	if len(removed) == 0 {
+		return findings
+	}
+	kept := make([]UnboundedFinding, 0, len(findings))
+	for i, f := range findings {
+		if !removed[i] {
+			kept = append(kept, f)
+		}
+	}
+	return kept
+}
+
+// claimRank orders candidates for name reservation: those needing no name, then
+// those that alone give cluster-wide control, then the rest.
+func claimRank(e EscalationEdge) int {
+	switch {
+	case e.claim == nil:
+		return 0
+	case e.Scope == "" && (e.Unbounded || IsClusterAdminEquivalent(e.GrantedRules)):
+		return 1
+	}
+	return 2
+}
+
+// mergeProvenance combines a shared-rewrite owner's prerequisite provenance with
+// the acquiring subject's path, deduplicating shared prefix steps.
+func mergeProvenance(ownerProv, baseProv []EscalationEdge) []EscalationEdge {
+	if len(ownerProv) == 0 {
+		return slices.Clone(baseProv)
+	}
+	merged := slices.Clone(ownerProv)
+	for _, b := range baseProv {
+		if !slices.ContainsFunc(merged, func(a EscalationEdge) bool { return sameEscalationEdge(a, b) }) {
+			merged = append(merged, b)
+		}
+	}
+	return merged
+}
+
+func sameEscalationEdge(a, b EscalationEdge) bool {
+	if a.Primitive != b.Primitive || a.Detail != b.Detail || a.Scope != b.Scope ||
+		a.Unbounded != b.Unbounded || a.ScopeUnknown != b.ScopeUnknown ||
+		a.PermissionsUnconfirmed != b.PermissionsUnconfirmed || a.ImpersonatedKind != b.ImpersonatedKind {
+		return false
+	}
+	if (a.ToSubject == nil) != (b.ToSubject == nil) || (a.ToSubject != nil && *a.ToSubject != *b.ToSubject) {
+		return false
+	}
+	if (a.Target == nil) != (b.Target == nil) || (a.Target != nil && *a.Target != *b.Target) {
+		return false
+	}
+	return true
 }

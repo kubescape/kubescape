@@ -55,6 +55,24 @@ type Inputs struct {
 	NpNS                     []networkpolicy.NamespaceInfo
 	NetworkPolicyUnavailable bool
 	AmbiguousPolicies        []string // sorted Kind/namespace/name identities
+	// UnsupportedPolicies are the Cilium and Calico policies found in the
+	// resource map, whose semantics are not modelled. Callers should attach
+	// them with networkpolicy.Index.WithUnsupportedPolicies. Collection status
+	// is not known here, so Sources is empty; a caller that listed these APIs
+	// itself records it there.
+	UnsupportedPolicies networkpolicy.UnsupportedPolicies
+	// CiliumPolicies are the Cilium policies found in the resource map, those
+	// the networkpolicy package can evaluate and those it cannot. Attach them
+	// with networkpolicy.Index.WithCiliumPolicies, together with
+	// UnsupportedPolicies in either order: a Cilium policy listed in both is
+	// evaluated or scoped by the former, not widened by the latter.
+	CiliumPolicies networkpolicy.CiliumPolicies
+	// CalicoPolicies are the Calico policies found in the resource map, those
+	// the networkpolicy package can evaluate and those it cannot. Attach them
+	// with networkpolicy.Index.WithCalicoPolicies, together with
+	// UnsupportedPolicies in either order: a Calico policy listed in both is
+	// evaluated or scoped by the former, not widened by the latter.
+	CalicoPolicies networkpolicy.CalicoPolicies
 
 	// RBAC engine. Callers MUST check RBACUnavailable before evaluation;
 	// conflicting definitions remain present for diagnosis, not authorization.
@@ -65,6 +83,13 @@ type Inputs struct {
 	RoleBindings        []rbacv1.RoleBinding
 	ClusterRoleBindings []rbacv1.ClusterRoleBinding
 	ServiceAccounts     []corev1.ServiceAccount
+	// BindingInventoryComplete says that RoleBindings and ClusterRoleBindings
+	// hold every binding in the cluster. CollectInputs leaves it false, because
+	// a resource map cannot show that an object is missing from it; a caller
+	// that listed both kinds itself sets it. Until then, an escalation that
+	// needs an unused binding name is uncertain: a binding that was not
+	// collected may already have that name.
+	BindingInventoryComplete bool
 
 	// Aggregated decode errors and ambiguity diagnostics, attributed by engine.
 	Warnings []string
@@ -76,6 +101,16 @@ type Inputs struct {
 // surfaced as a warning; it never aborts the collection.
 func CollectInputs(resources map[string]workloadinterface.IMetadata) Inputs {
 	var inp Inputs
+	// Unsupported CNI policies are identified before the resource map is
+	// narrowed to the kinds the engines decode.
+	var unsupportedErrs []error
+	inp.UnsupportedPolicies, unsupportedErrs = networkpolicy.UnsupportedPoliciesFromResources(resources)
+	for _, e := range unsupportedErrs {
+		inp.Warnings = append(inp.Warnings, "networkpolicy: "+e.Error())
+	}
+	// Its errors repeat the ones above, so they are not reported twice.
+	inp.CiliumPolicies, _ = networkpolicy.CiliumPoliciesFromResources(resources)
+	inp.CalicoPolicies = networkpolicy.CalicoPoliciesFromResources(resources)
 	resources = supportedInputResources(resources)
 	malformedNamespaces := make(map[string]bool)
 	for _, res := range resources {

@@ -84,10 +84,17 @@ func (g *CRDExceptionsGetter) GetExceptions(ctx context.Context, _ string) ([]ar
 	}
 
 	var out []armotypes.PostureExceptionPolicy
+	namespaceSelectors := namespaceSelectorCache{
+		client: g.k8sClient,
+		values: make(map[string][]string),
+	}
 
 	processFunc := func(list *unstructured.UnstructuredList, kind string) error {
+		if list == nil {
+			return fmt.Errorf("%s list is nil", kind)
+		}
 		for i := range list.Items {
-			policies, convErr := convertCRDObjectToPosturePolicies(ctx, &list.Items[i], kind, g.k8sClient)
+			policies, convErr := convertCRDObjectToPosturePoliciesWithNamespaceResolver(ctx, &list.Items[i], kind, namespaceSelectors.resolve)
 			if convErr != nil {
 				if isContextErr(convErr) {
 					return convErr
@@ -121,10 +128,19 @@ func (g *CRDExceptionsGetter) GetExceptions(ctx context.Context, _ string) ([]ar
 }
 
 func listCRDsWithPagination(ctx context.Context, gvr schema.GroupVersionResource, dynamicClient dynamic.Interface, processFunc func(*unstructured.UnstructuredList) error) error {
+	if dynamicClient == nil {
+		return fmt.Errorf("failed to list %s CRDs: kubernetes dynamic client is nil", gvr.Resource)
+	}
 	err := ListWithPagination(ctx, func(opts metav1.ListOptions) (string, error) {
 		list, err := dynamicClient.Resource(gvr).List(ctx, opts)
 		if err != nil {
 			return "", err
+		}
+		if list == nil {
+			if opts.Continue != "" {
+				return "", fmt.Errorf("nil list page after continuation token %q", opts.Continue)
+			}
+			return "", fmt.Errorf("nil list page")
 		}
 		if err := processFunc(list); err != nil {
 			return "", err
@@ -142,6 +158,17 @@ func convertCRDObjectToPosturePolicies(
 	obj *unstructured.Unstructured,
 	kind string,
 	k8sClient client.Client,
+) ([]armotypes.PostureExceptionPolicy, error) {
+	return convertCRDObjectToPosturePoliciesWithNamespaceResolver(ctx, obj, kind, func(ctx context.Context, selector metav1.LabelSelector) ([]string, error) {
+		return resolveNamespaceSelector(ctx, selector, k8sClient)
+	})
+}
+
+func convertCRDObjectToPosturePoliciesWithNamespaceResolver(
+	ctx context.Context,
+	obj *unstructured.Unstructured,
+	kind string,
+	resolveNamespaceSelector func(context.Context, metav1.LabelSelector) ([]string, error),
 ) ([]armotypes.PostureExceptionPolicy, error) {
 	if obj == nil {
 		return nil, fmt.Errorf("nil object")
@@ -172,7 +199,7 @@ func convertCRDObjectToPosturePolicies(
 	if !postureFound {
 		postureItems = nil
 	}
-	resources, err := buildResourceDesignators(ctx, obj, kind, k8sClient)
+	resources, err := buildResourceDesignatorsWithNamespaceResolver(ctx, obj, kind, resolveNamespaceSelector)
 	if err != nil {
 		return nil, err
 	}
@@ -229,6 +256,20 @@ func buildResourceDesignators(
 	kind string,
 	k8sClient client.Client,
 ) ([]map[string]string, error) {
+	return buildResourceDesignatorsWithNamespaceResolver(ctx, obj, kind, func(ctx context.Context, selector metav1.LabelSelector) ([]string, error) {
+		if k8sClient == nil {
+			return nil, fmt.Errorf("namespaceSelector requires a kubernetes client")
+		}
+		return resolveNamespaceSelector(ctx, selector, k8sClient)
+	})
+}
+
+func buildResourceDesignatorsWithNamespaceResolver(
+	ctx context.Context,
+	obj *unstructured.Unstructured,
+	kind string,
+	resolveNamespaceSelector func(context.Context, metav1.LabelSelector) ([]string, error),
+) ([]map[string]string, error) {
 	designators := make([]map[string]string, 0, 2)
 
 	// A namespaced SecurityException is implicitly scoped to its own namespace. That
@@ -251,18 +292,18 @@ func buildResourceDesignators(
 		}
 		if found {
 			namespaceSelectorFound = true
-			if k8sClient == nil {
-				return nil, fmt.Errorf("namespaceSelector requires a kubernetes client")
-			}
 			selectorMap, ok := selectorRaw.(map[string]any)
 			if !ok {
 				return nil, fmt.Errorf("namespaceSelector has unexpected type")
 			}
-			labelSelector := metav1.LabelSelector{}
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(selectorMap, &labelSelector); err != nil {
+			labelSelector, err := decodeLabelSelector(selectorMap)
+			if err != nil {
 				return nil, fmt.Errorf("decode namespaceSelector: %w", err)
 			}
-			names, err := resolveNamespaceSelector(ctx, labelSelector, k8sClient)
+			if resolveNamespaceSelector == nil {
+				return nil, fmt.Errorf("namespaceSelector requires a kubernetes client")
+			}
+			names, err := resolveNamespaceSelector(ctx, labelSelector)
 			if err != nil {
 				return nil, err
 			}
@@ -360,14 +401,29 @@ func decodeObjectSelector(obj *unstructured.Unstructured) (*armotypes.LabelSelec
 	if !ok {
 		return nil, fmt.Errorf("objectSelector has unexpected type")
 	}
-	labelSelector := metav1.LabelSelector{}
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(selectorMap, &labelSelector); err != nil {
+	labelSelector, err := decodeLabelSelector(selectorMap)
+	if err != nil {
 		return nil, fmt.Errorf("decode objectSelector: %w", err)
 	}
 	if len(labelSelector.MatchLabels) == 0 && len(labelSelector.MatchExpressions) == 0 {
 		return nil, nil // empty selector: no label constraint
 	}
 	return toArmoLabelSelector(labelSelector), nil
+}
+
+// decodeLabelSelector decodes a selector read from spec.match and rejects fields that
+// metav1.LabelSelector does not have. The CRD schemas preserve unknown fields under
+// namespaceSelector and objectSelector, so the API server accepts a misspelled key such
+// as matchLabel. Dropping that key would leave an empty selector, and an empty selector
+// selects everything: every namespace for namespaceSelector, every workload in scope
+// for objectSelector. An exception written to be narrow must not widen on a typo, so
+// the object fails to convert instead and is skipped with a warning naming the field.
+func decodeLabelSelector(selectorMap map[string]any) (metav1.LabelSelector, error) {
+	labelSelector := metav1.LabelSelector{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructuredWithValidation(selectorMap, &labelSelector, true); err != nil {
+		return metav1.LabelSelector{}, err
+	}
+	return labelSelector, nil
 }
 
 // toArmoLabelSelector converts a metav1.LabelSelector to the armotypes.LabelSelector
@@ -392,16 +448,54 @@ func resolveNamespaceSelector(ctx context.Context, selector metav1.LabelSelector
 	if k8sClient == nil {
 		return nil, fmt.Errorf("kubernetes client is nil")
 	}
-	parsedSelector := labels.Everything()
-	if len(selector.MatchLabels) != 0 || len(selector.MatchExpressions) != 0 {
-		selectorStr := metav1.FormatLabelSelector(&selector)
-		var err error
-		parsedSelector, err = labels.Parse(selectorStr)
-		if err != nil {
-			return nil, fmt.Errorf("parse namespaceSelector: %w", err)
-		}
+	parsedSelector, err := parseNamespaceSelector(selector)
+	if err != nil {
+		return nil, err
 	}
+	return listNamespacesMatchingSelector(ctx, parsedSelector, k8sClient)
+}
 
+type namespaceSelectorCache struct {
+	client client.Client
+	values map[string][]string
+}
+
+func (c *namespaceSelectorCache) resolve(ctx context.Context, selector metav1.LabelSelector) ([]string, error) {
+	if c == nil || c.client == nil {
+		return nil, fmt.Errorf("namespaceSelector requires a kubernetes client")
+	}
+	parsedSelector, err := parseNamespaceSelector(selector)
+	if err != nil {
+		return nil, err
+	}
+	key := parsedSelector.String()
+	if names, ok := c.values[key]; ok {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return names, nil
+	}
+	names, err := listNamespacesMatchingSelector(ctx, parsedSelector, c.client)
+	if err != nil {
+		return nil, err
+	}
+	c.values[key] = names
+	return names, nil
+}
+
+func parseNamespaceSelector(selector metav1.LabelSelector) (labels.Selector, error) {
+	if len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0 {
+		return labels.Everything(), nil
+	}
+	selectorStr := metav1.FormatLabelSelector(&selector)
+	parsedSelector, err := labels.Parse(selectorStr)
+	if err != nil {
+		return nil, fmt.Errorf("parse namespaceSelector: %w", err)
+	}
+	return parsedSelector, nil
+}
+
+func listNamespacesMatchingSelector(ctx context.Context, parsedSelector labels.Selector, k8sClient client.Client) ([]string, error) {
 	var namespaces corev1.NamespaceList
 	if err := k8sClient.List(ctx, &namespaces, client.MatchingLabelsSelector{Selector: parsedSelector}); err != nil {
 		return nil, fmt.Errorf("list namespaces: %w", err)

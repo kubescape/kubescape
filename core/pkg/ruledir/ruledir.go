@@ -1,5 +1,4 @@
-// Package ruledir reads the on-disk rule layout shared by the repository's
-// rules/ tree: a directory holding raw.rego next to rule.metadata.json.
+// Package ruledir defines rule directory layouts and reads Rego rule directories.
 package ruledir
 
 import (
@@ -12,12 +11,14 @@ import (
 	"sort"
 	"syscall"
 
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/reporthandling"
 )
 
 const (
-	RegoFileName     = "raw.rego"
-	MetadataFileName = "rule.metadata.json"
+	RegoFileName      = "raw.rego"
+	MetadataFileName  = "rule.metadata.json"
+	CELPolicyFileName = "policy.yaml"
 
 	// maxRuleFileBytes caps how much of a rule file is read (32 MiB), matching
 	// cautils.DefaultMaxFileSize, so an oversized input cannot exhaust memory
@@ -81,8 +82,10 @@ func openRegular(path string) (*os.File, error) {
 	return file, nil
 }
 
-// ReadFile returns the contents of the rule file at path. It rejects anything
-// but a regular file, and a file larger than 32 MiB, rather than reading it.
+// ReadFile returns the text of the rule file at path as UTF-8, without a byte
+// order mark. Windows editors and PowerShell add one, or write UTF-16, which
+// neither the JSON nor the Rego parser accepts. It rejects anything but a
+// regular file, and a file larger than 32 MiB, rather than reading it.
 func ReadFile(path string) ([]byte, error) {
 	file, err := openRegular(path)
 	if err != nil {
@@ -99,7 +102,11 @@ func ReadFile(path string) ([]byte, error) {
 	if int64(len(data)) > maxRuleFileBytes {
 		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrFileTooLarge, path, maxRuleFileBytes)
 	}
-	return data, nil
+	text, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, fmt.Errorf("decode %q: %w", path, err)
+	}
+	return text, nil
 }
 
 // Load reads dir as a rule directory. ok is false, with no error, when dir is
@@ -122,19 +129,42 @@ func Load(dir string) (Rule, bool, error) {
 }
 
 // Discover returns the rule directories among root's immediate children,
-// ordered by name so callers produce stable output.
+// ordered by name so callers produce stable output. A directory reachable both
+// directly and through a symlink is returned once; the direct directory wins so
+// its name, and any control ID derived from it, does not change when a link is
+// added beside it.
 func Discover(root string) ([]Rule, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, fmt.Errorf("read %q: %w", root, err)
 	}
 
-	var rules []Rule
+	var direct, linked []os.DirEntry
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !EntryIsDir(root, entry) {
 			continue
 		}
-		rule, ok, err := Load(filepath.Join(root, entry.Name()))
+		if entry.IsDir() {
+			direct = append(direct, entry)
+		} else {
+			linked = append(linked, entry)
+		}
+	}
+
+	var rules []Rule
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range append(direct, linked...) {
+		entryPath := filepath.Join(root, entry.Name())
+		resolved, err := filepath.EvalSymlinks(entryPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve rule %q: %w", entry.Name(), err)
+		}
+		if _, duplicate := seen[resolved]; duplicate {
+			continue
+		}
+		seen[resolved] = struct{}{}
+
+		rule, ok, err := Load(entryPath)
 		if err != nil {
 			return nil, fmt.Errorf("rule %q: %w", entry.Name(), err)
 		}
@@ -145,6 +175,19 @@ func Discover(root string) ([]Rule, error) {
 
 	sort.Slice(rules, func(i, j int) bool { return rules[i].Name < rules[j].Name })
 	return rules, nil
+}
+
+// EntryIsDir reports whether entry is a directory or a symlink to one.
+// DirEntry.IsDir does not follow symlinks.
+func EntryIsDir(root string, entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return true
+	}
+	if entry.Type()&os.ModeSymlink == 0 {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(root, entry.Name()))
+	return err == nil && info.IsDir()
 }
 
 // DiscoverPath resolves path to rule directories, accepting either a single

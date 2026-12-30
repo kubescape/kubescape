@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kubescape.io/schemas/attackscenario/v1alpha1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "metadata", "spec"],
+  "properties": {
+    "apiVersion": {"const": "scenarios.kubescape.io/v1alpha1"},
+    "kind": {"const": "AttackScenario"},
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$", "maxLength": 128},
+        "annotations": {"type": "object", "additionalProperties": {"type": "string"}}
+      }
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["description", "impact", "steps"],
+      "properties": {
+        "description": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "impact": {"enum": ["cluster-control", "node-control", "code-execution", "service-availability", "restricted-read-modify", "audit-tampering", "recon"]},
+        "maxBindings": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "bind": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {"pattern": "^[a-z][a-z0-9-]*$", "maxLength": 128},
+          "additionalProperties": {"$ref": "#/$defs/binding"}
+        },
+        "steps": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/step"}},
+        "exclude": {"type": "array", "maxItems": 32, "items": {"$ref": "#/$defs/expression"}}
+      }
+    }
+  },
+  "$defs": {
+    "binding": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["from"], "properties": {"from": {"type": "string", "minLength": 1, "maxLength": 128}}},
+        {"type": "object", "additionalProperties": false, "required": ["values"], "properties": {"values": {"type": "array", "maxItems": 10000}}}
+      ]
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "require"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$", "maxLength": 128},
+        "require": {"$ref": "#/$defs/expression"}
+      }
+    },
+    "expression": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["fact"],
+          "not": {"anyOf": [{"required": ["all"]}, {"required": ["any"]}]},
+          "properties": {"fact": {"type": "string", "minLength": 1, "maxLength": 128}}
+        },
+        {"type": "object", "additionalProperties": false, "required": ["all"], "properties": {"all": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/expression"}}}},
+        {"type": "object", "additionalProperties": false, "required": ["any"], "properties": {"any": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/expression"}}}}
+      ]
+    }
+  }
+}

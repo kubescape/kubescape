@@ -2,6 +2,7 @@ package scan
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -27,6 +29,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
 	"github.com/spf13/cobra"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 // validateKubeContextsSupported rejects --kube-contexts up front for any
@@ -72,7 +76,7 @@ func validateKubeContextsSupported(cmd *cobra.Command, scanInfo *cautils.ScanInf
 	}
 	switch cmd.Name() {
 	case "scan":
-		if scanInfo.View != string(cautils.SecurityViewType) {
+		if shared.NormalizeView(scanInfo.View) != string(cautils.SecurityViewType) {
 			return fmt.Errorf("--kube-contexts is not yet supported with --view=%s; only the default security view (no --view, or --view=%s) supports scanning multiple contexts in one run", scanInfo.View, cautils.SecurityViewType)
 		}
 	case "framework", "control", "workload":
@@ -215,8 +219,8 @@ func validateRetries(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error {
 	return nil
 }
 
-// printerDestinations returns every file the printers will actually write for
-// one context's --output path, one per requested format.
+// printerDestinations returns every file the printers may write for one
+// context's --output path, including the CSV companion when scanning images.
 //
 // This is not the same as the --output path itself. Each printer passes the
 // path through printer.ResolveOutputFile, which appends the format's extension
@@ -225,7 +229,7 @@ func validateRetries(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error {
 // fleet report, agree on a real destination while looking distinct.
 //
 // Formats that print to stdout and the discard sink contribute no destination.
-func printerDestinations(outputPath string, formats []string) []string {
+func printerDestinations(outputPath string, formats []string, scanImages bool) []string {
 	if strings.TrimSpace(outputPath) == os.DevNull {
 		return nil
 	}
@@ -245,6 +249,9 @@ func printerDestinations(outputPath string, formats []string) []string {
 		}
 		seen[resolved] = struct{}{}
 		destinations = append(destinations, resolved)
+		if format == printer.CsvFormat && scanImages {
+			destinations = append(destinations, printer.CsvImageCompanionPath(resolved))
+		}
 	}
 	return destinations
 }
@@ -274,11 +281,11 @@ func validateFleetScanInvocation(scanInfo *cautils.ScanInfo) (map[string]string,
 	}
 
 	formats := scanInfo.Formats()
-	outputPaths, err := perContextOutputPaths(scanInfo.Output, scanInfo.KubeContexts, formats)
+	outputPaths, err := perContextOutputPaths(scanInfo.Output, scanInfo.KubeContexts, formats, scanInfo.ScanImages)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateFleetReportPath(scanInfo.FleetReport, outputPaths, formats); err != nil {
+	if err := validateFleetReportPath(scanInfo.FleetReport, outputPaths, formats, scanInfo.ScanImages); err != nil {
 		return nil, err
 	}
 	return outputPaths, nil
@@ -292,11 +299,11 @@ func validateFleetScanInvocation(scanInfo *cautils.ScanInfo) (map[string]string,
 //
 // It compares against the destinations the printers resolve to, not the raw
 // --output paths, since those differ whenever a format appends an extension.
-func validateFleetReportPath(fleetReport string, outputPaths map[string]string, formats []string) error {
+func validateFleetReportPath(fleetReport string, outputPaths map[string]string, formats []string, scanImages bool) error {
 	if !fleetReportRequested(fleetReport) {
 		return nil
 	}
-	return fleetReportAliasesPerContextReport(fleetReport, outputPaths, formats)
+	return fleetReportAliasesPerContextReport(fleetReport, outputPaths, formats, scanImages)
 }
 
 // fleetReportAliasesPerContextReport catches aliases that string comparison
@@ -310,20 +317,21 @@ func validateFleetReportPath(fleetReport string, outputPaths map[string]string, 
 // --fleet-report side. File identity via os.SameFile is kept as a second check
 // for what a path walk cannot see, such as a hard link; it only applies when
 // both files exist.
-func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[string]string, formats []string) error {
+func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[string]string, formats []string, scanImages bool) error {
 	target, err := resolvePath(fleetReport)
 	if err != nil {
 		return fmt.Errorf("--fleet-report %q: %w", fleetReport, err)
 	}
+	targetKey := outputCollisionKey(target)
 	fleetInfo, fleetExists := existingFileTarget(fleetReport)
 
 	for kubeContext, path := range outputPaths {
-		for _, destination := range printerDestinations(path, formats) {
+		for _, destination := range printerDestinations(path, formats, scanImages) {
 			resolved, err := resolvePath(destination)
 			if err != nil {
 				return fmt.Errorf("--output for %q: %w", kubeContext, err)
 			}
-			if resolved == target {
+			if outputCollisionKey(resolved) == targetKey {
 				return fmt.Errorf("--fleet-report %q resolves to the per-context report for %q; the fleet report would overwrite it", fleetReport, kubeContext)
 			}
 			if !fleetExists {
@@ -337,16 +345,25 @@ func fleetReportAliasesPerContextReport(fleetReport string, outputPaths map[stri
 	return nil
 }
 
+var (
+	lstatPath       = os.Lstat
+	readlinkPath    = os.Readlink
+	driveWorkingDir = func(volume string) (string, error) {
+		return filepath.Abs(volume + ".")
+	}
+)
+
 // resolvePath returns the file a create at path would actually land on,
 // whether or not anything exists there yet.
 //
 // It walks the components left to right and resolves each one as the kernel
 // does when it opens the path, because the order matters and no amount of
-// string tidying reproduces it. filepath.Abs and filepath.Clean collapse
-// "link/.." lexically, dropping the link before it is ever followed, while an
-// open resolves "link" to its target first and only then applies "..". For a
-// link pointing at target/sub the two disagree completely: cleaning says the
-// directory holding the link, the kernel says target.
+// string tidying reproduces it. On POSIX, filepath.Abs and filepath.Clean
+// collapse "link/.." lexically, dropping the link before it is ever followed,
+// while an open resolves "link" to its target first and only then applies "..".
+// On Windows, Win32 normalizes ordinary (non-\\?\) paths lexically before
+// opening them, so resolvePath collapses "." and ".." before walking symlinks
+// to match os.OpenRoot in WriteFileAtomically.
 //
 // A component that does not exist is taken as itself. The fleet report's
 // directory is created before the write, so a missing directory here is one
@@ -358,18 +375,22 @@ func resolvePath(path string) (string, error) {
 	anchor := path
 	remaining := splitPath(path)
 	if !filepath.IsAbs(path) {
-		cwd, err := os.Getwd()
+		var prefix []string
+		var err error
+		anchor, prefix, err = relativeBaseAndComponents(path)
 		if err != nil {
 			return "", err
 		}
-		// The components are concatenated rather than the paths, because
-		// filepath.Join would clean the result and undo the very distinction
-		// this function exists to preserve.
-		anchor = cwd
-		remaining = append(splitPath(cwd), remaining...)
+		remaining = append(prefix, remaining...)
 	}
 
 	resolved := rootOf(anchor)
+	if runtime.GOOS == "windows" && !strings.HasPrefix(path, `\\?\`) && !strings.HasPrefix(path, `\\.\`) {
+		// Win32 lexically normalizes "." and ".." in ordinary paths before opening
+		// (matching os.OpenRoot in WriteFileAtomically), so a parent link followed
+		// by ".." is collapsed before the link is followed.
+		remaining = collapseDotDot(remaining)
+	}
 	hops := 0
 
 	for len(remaining) > 0 {
@@ -380,12 +401,20 @@ func resolvePath(path string) (string, error) {
 		case ".", "":
 			continue
 		case "..":
+			// On POSIX, traversing ".." through a regular file fails with ENOTDIR.
+			// On Windows, Win32 normalizes "a\.." lexically before opening so the
+			// writer (os.OpenRoot) succeeds even when "a" is a regular file.
+			if runtime.GOOS != "windows" {
+				if info, err := lstatPath(resolved); err == nil && info.Mode().IsRegular() {
+					return "", fmt.Errorf("%q is not a directory", resolved)
+				}
+			}
 			resolved = filepath.Dir(resolved)
 			continue
 		}
 
 		next := filepath.Join(resolved, component)
-		info, err := os.Lstat(next)
+		info, err := lstatPath(next)
 		if err != nil || info.Mode()&os.ModeSymlink == 0 {
 			resolved = next
 			continue
@@ -395,12 +424,17 @@ func resolvePath(path string) (string, error) {
 		if hops > maxHops {
 			return "", fmt.Errorf("too many levels of symbolic links resolving %q", path)
 		}
-		target, err := os.Readlink(next)
+		target, err := readlinkPath(next)
 		if err != nil {
 			return "", err
 		}
-		if filepath.IsAbs(target) {
+		switch {
+		case filepath.IsAbs(target):
 			resolved = rootOf(target)
+		case rootedOnCurrentVolume(target):
+			// On Windows, a rooted symlink target (\dir\file) starts at the
+			// root of the link's own volume rather than its parent directory.
+			resolved = rootOf(next)
 		}
 		// Splice the link's own components in front of what is left, so a ".."
 		// that followed the link is applied to where the link actually led.
@@ -410,6 +444,40 @@ func resolvePath(path string) (string, error) {
 	return resolved, nil
 }
 
+// relativeBaseAndComponents resolves the base anchor and leading path
+// components for a non-absolute path. On Windows, a path carrying a drive
+// volume (e.g. D:report.json) anchors at that drive's current working
+// directory rather than the process working directory's drive.
+func relativeBaseAndComponents(path string) (anchor string, prefix []string, err error) {
+	if volume := filepath.VolumeName(path); volume != "" {
+		driveCwd, err := driveWorkingDir(volume)
+		if err != nil {
+			return "", nil, err
+		}
+		return driveCwd, splitPath(driveCwd), nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", nil, err
+	}
+	// On Windows, \reports\fleet.json starts at the root of the current
+	// drive: only the volume comes from the working directory. Otherwise the
+	// components are concatenated rather than the paths, because
+	// filepath.Join would clean the result and undo the very distinction
+	// this function exists to preserve.
+	if rootedOnCurrentVolume(path) {
+		return cwd, nil, nil
+	}
+	return cwd, splitPath(cwd), nil
+}
+
+// rootedOnCurrentVolume reports whether path names the root of the current
+// volume without saying which volume, as \reports\fleet.json does on Windows.
+// Elsewhere such a path is absolute and never reaches here.
+func rootedOnCurrentVolume(path string) bool {
+	return filepath.VolumeName(path) == "" && path != "" && os.IsPathSeparator(path[0])
+}
+
 // splitPath breaks path into its components, dropping the leading root and any
 // empty segments left by repeated or trailing separators.
 func splitPath(path string) []string {
@@ -417,6 +485,25 @@ func splitPath(path string) []string {
 	return strings.FieldsFunc(trimmed, func(r rune) bool {
 		return r == '/' || r == filepath.Separator
 	})
+}
+
+// collapseDotDot lexically resolves "." and ".." segments, discarding leading
+// ".." segments so paths stay anchored at the volume root.
+func collapseDotDot(components []string) []string {
+	collapsed := make([]string, 0, len(components))
+	for _, component := range components {
+		switch component {
+		case ".", "":
+			continue
+		case "..":
+			if len(collapsed) > 0 {
+				collapsed = collapsed[:len(collapsed)-1]
+			}
+		default:
+			collapsed = append(collapsed, component)
+		}
+	}
+	return collapsed
 }
 
 // rootOf returns the anchor a walk over path starts from: the volume name plus
@@ -433,7 +520,17 @@ func rootOf(path string) string {
 // dangling link, a parent that is not a directory, means the same thing to the
 // identity check: there is no existing file here to compare against.
 func existingFileTarget(path string) (os.FileInfo, bool) {
-	resolved, err := filepath.EvalSymlinks(path)
+	var (
+		resolved string
+		err      error
+	)
+	if runtime.GOOS == "windows" {
+		resolved, err = resolvePath(path)
+	} else {
+		// Keep filepath.EvalSymlinks on POSIX so relative lookups continue to
+		// work if an ancestor directory loses search (+x) permission.
+		resolved, err = filepath.EvalSymlinks(path)
+	}
 	if err != nil {
 		return nil, false
 	}
@@ -475,7 +572,12 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 	// A plain --kube-contexts run keeps its memory profile: each context's
 	// results are released as soon as that context is done, exactly as before.
 	wantFleetReport := fleetReportRequested(baseScanInfo.FleetReport)
-	keepClusters := wantFleetReport || baseScanInfo.FleetChildResult != ""
+	statusOnly := baseScanInfo.FleetChildStatusOnly
+	if statusOnly && (baseScanInfo.FleetChildResult == "" || len(baseScanInfo.KubeContexts) != 1 || baseScanInfo.KubeContextParallel > 1 || wantFleetReport) {
+		return errors.New("status-only child results require one in-process context and a child-result path")
+	}
+	keepClusters := wantFleetReport || (baseScanInfo.FleetChildResult != "" && !statusOnly)
+	var childStatus fleetChildStatus
 
 	var failed []string
 	incomplete := false
@@ -499,6 +601,8 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 			if keepClusters {
 				outcome.cluster = newClusterResult(kubeContext, results, err, elapsed)
 				outcome.cluster.Attempts = attempts
+			} else if statusOnly {
+				childStatus = fleetChildStatus{kubeContext, clusterResultStatus(results, err), attempts}
 			}
 		}
 		attempts, err := outcome.attempts, outcome.err
@@ -521,7 +625,11 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 		logger.L().Success("fleet scan: context completed", helpers.String("context", kubeContext))
 	}
 
-	if baseScanInfo.FleetChildResult != "" {
+	if statusOnly {
+		if err := writeFleetJSON(baseScanInfo.FleetChildResult, childStatus); err != nil {
+			logger.L().Error("fleet scan: result for the parent not written", helpers.Error(err))
+		}
+	} else if baseScanInfo.FleetChildResult != "" {
 		writeFleetChildResult(baseScanInfo.FleetChildResult, clusters)
 	}
 
@@ -544,7 +652,7 @@ func fleetScan(baseScanInfo cautils.ScanInfo, ks meta.IKubescape, policyIdentifi
 		report.Divergence = fleet.BuildDivergence(report.ControlMatrix, baseScanInfo.ReferenceCluster)
 		// Re-check after the per-context files exist so os.SameFile can detect
 		// hard-link aliases that were not observable before the scans ran.
-		fleetReportErr = fleetReportAliasesPerContextReport(baseScanInfo.FleetReport, outputPaths, baseScanInfo.Formats())
+		fleetReportErr = fleetReportAliasesPerContextReport(baseScanInfo.FleetReport, outputPaths, baseScanInfo.Formats(), baseScanInfo.ScanImages)
 		if fleetReportErr == nil {
 			fleetReportErr = writeFleetReport(baseScanInfo.FleetReport, &report)
 		}
@@ -708,10 +816,10 @@ func newClusterResult(kubeContext string, results *resultshandling.ResultsHandle
 		ClusterID: kubeContext,
 		Context:   kubeContext,
 		Duration:  elapsed.String(),
+		Status:    clusterResultStatus(results, err),
 	}
 
-	if results == nil || results.GetData() == nil || results.GetData().Report == nil {
-		cluster.Status = failureStatus(err)
+	if cluster.Status != fleet.ClusterScanned {
 		if err != nil {
 			cluster.Error = err.Error()
 		}
@@ -724,7 +832,6 @@ func newClusterResult(kubeContext string, results *resultshandling.ResultsHandle
 	score := results.GetComplianceScore()
 	coverage := results.GetData().ScanCoverage
 
-	cluster.Status = fleet.ClusterScanned
 	cluster.Report = report
 	cluster.ComplianceScore = &score
 	cluster.Coverage = &coverage
@@ -732,6 +839,13 @@ func newClusterResult(kubeContext string, results *resultshandling.ResultsHandle
 }
 
 // failureStatus classifies a context whose scan produced no results.
+func clusterResultStatus(results *resultshandling.ResultsHandler, err error) fleet.ClusterScanStatus {
+	if results != nil && results.GetData() != nil && results.GetData().Report != nil {
+		return fleet.ClusterScanned
+	}
+	return failureStatus(err)
+}
+
 func failureStatus(err error) fleet.ClusterScanStatus {
 	var interrupted interruptedError
 	switch {
@@ -810,6 +924,10 @@ func networkFailure(err error) bool {
 // encoded and flushed, so a failed write cannot destroy a previous good
 // report or leave a truncated report that still looks like the latest run.
 func writeFleetReport(path string, report *fleet.FleetReport) error {
+	return writeFleetJSON(path, report)
+}
+
+func writeFleetJSON(path string, report any) error {
 	// A discard sink has no report to publish. In particular, do not pass
 	// it to the atomic writer, which would try to replace the device.
 	if strings.TrimSpace(path) == os.DevNull {
@@ -836,16 +954,28 @@ func writeFleetReport(path string, report *fleet.FleetReport) error {
 // would ever surface the clobbered report as an error. Failing fast here
 // with the colliding context names named explicitly is far more useful than
 // discovering it later from a report that doesn't match its own context.
-func perContextOutputPaths(output string, kubeContexts, formats []string) (map[string]string, error) {
+func perContextOutputPaths(output string, kubeContexts, formats []string, scanImages bool) (map[string]string, error) {
 	output = fleetOutputFile(output, formats)
 	paths := make(map[string]string, len(kubeContexts))
-	collisions := make(map[string][]string)   // lowered-destination -> contexts that derived it
-	collisionPaths := make(map[string]string) // lowered-destination -> first original spelling
+	collisions := make(map[string][]string)   // comparison key -> contexts that derived it
+	collisionPaths := make(map[string]string) // comparison key -> first original spelling
 
 	for _, kubeContext := range kubeContexts {
 		path, err := perContextOutputPath(output, kubeContext)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", kubeContext, err)
+		}
+		// The printers add a format extension or a CSV companion suffix to
+		// this name, so the bound has to cover what they write.
+		// Hashing an overlong name can drop an extension it had, which makes
+		// the printers append more, so measure again until the bound holds.
+		reserved := 0
+		for suffix := printerSuffixBytes(path, formats, scanImages); suffix > reserved; suffix = printerSuffixBytes(path, formats, scanImages) {
+			reserved = suffix
+			path, err = perContextOutputPathWithSuffix(output, kubeContext, reserved)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", kubeContext, err)
+			}
 		}
 		paths[kubeContext] = path
 		if path == os.DevNull {
@@ -857,12 +987,8 @@ func perContextOutputPaths(output string, kubeContexts, formats []string) (map[s
 		// --output paths differ only by an extension a format then appends,
 		// such as "report.prod" and "report.prod.json" under --format json,
 		// are still caught.
-		for _, destination := range printerDestinations(path, formats) {
-			// Case-fold so that paths differing only by case - e.g.
-			// report.Prod.json vs report.prod.json - are caught: on
-			// case-insensitive filesystems (macOS APFS, Windows NTFS)
-			// both resolve to the same file.
-			key := strings.ToLower(destination)
+		for _, destination := range printerDestinations(path, formats, scanImages) {
+			key := outputCollisionKey(destination)
 			collisions[key] = append(collisions[key], kubeContext)
 			if _, ok := collisionPaths[key]; !ok {
 				collisionPaths[key] = destination // keep the first spelling for the error message
@@ -884,6 +1010,27 @@ func perContextOutputPaths(output string, kubeContexts, formats []string) (map[s
 	}
 
 	return paths, nil
+}
+
+// printerSuffixBytes returns how many bytes the longest file name the printers
+// write for path has beyond path's own name.
+func printerSuffixBytes(path string, formats []string, scanImages bool) int {
+	own := len(filepath.Base(path))
+	suffix := 0
+	for _, destination := range printerDestinations(path, formats, scanImages) {
+		if extra := len(filepath.Base(destination)) - own; extra > suffix {
+			suffix = extra
+		}
+	}
+	return suffix
+}
+
+// outputCollisionKey is the form two report paths are compared in. Case and
+// Unicode composition are folded, because the default filesystems on Windows
+// and macOS open the same file for names that differ only in those, so
+// "REPORT.prod.json" there replaces "report.prod.json".
+func outputCollisionKey(path string) string {
+	return norm.NFD.String(cases.Fold().String(norm.NFD.String(path)))
 }
 
 // fleetOutputFile gives an --output that names a directory (a trailing
@@ -914,16 +1061,21 @@ func fleetOutputFile(output string, formats []string) string {
 // perContextOutputPath derives context's own report path from the
 // --output the user gave for the fleet as a whole, by inserting a
 // filesystem-safe form of context before the final extension: report.json +
-// "kind-fleet-test-a" -> report.kind-fleet-test-a.json. Path separators in
-// context (which kube context names can technically contain, e.g. some
-// cloud-provider-generated names) are replaced so the result can't escape
-// the output directory or be misread as one. Callers scanning a batch of
+// "kind-fleet-test-a" -> report.kind-fleet-test-a.json. Path separators
+// retain their existing underscore mapping. Windows-invalid characters,
+// control characters, percent signs, and trailing dots and spaces are
+// escaped to preserve distinguishable report names. Callers scanning a batch of
 // contexts should use perContextOutputPaths instead, which also rejects
 // collisions between two different contexts' derived paths.
 func perContextOutputPath(output, kubeContext string) (string, error) {
-	sanitized := strings.NewReplacer("/", "_", "\\", "_", string(filepath.Separator), "_").Replace(kubeContext)
-	sanitized = strings.TrimSpace(sanitized)
-	if sanitized == "" {
+	return perContextOutputPathWithSuffix(output, kubeContext, 0)
+}
+
+// perContextOutputPathWithSuffix is perContextOutputPath for a report whose
+// printer appends suffix more bytes to the file name, as a format extension
+// or the CSV image companion does. They count toward the filename limit.
+func perContextOutputPathWithSuffix(output, kubeContext string, suffix int) (string, error) {
+	if strings.TrimSpace(kubeContext) == "" {
 		return "", fmt.Errorf("empty kube context name")
 	}
 
@@ -936,8 +1088,47 @@ func perContextOutputPath(output, kubeContext string) (string, error) {
 		return os.DevNull, nil
 	}
 
+	// Preserve the existing path-separator mapping, but escape newly
+	// sanitized characters instead of collapsing them into underscores.
+	// Escape the percent marker itself so literal escape sequences cannot
+	// collide with encoded characters in a separate fleet invocation.
+	trailingStart := len(strings.TrimRight(kubeContext, ". "))
+	var encoded strings.Builder
+	for i, r := range kubeContext {
+		switch {
+		case r == '/' || r == '\\':
+			encoded.WriteByte('_')
+		case r < 32 || strings.ContainsRune(`<>:"|?*%`, r):
+			fmt.Fprintf(&encoded, "%%%02x", r)
+		case i >= trailingStart && (r == '.' || r == ' '):
+			fmt.Fprintf(&encoded, "%%%02x", r)
+		default:
+			encoded.WriteRune(r)
+		}
+	}
+	sanitized := encoded.String()
+
 	dir, base := filepath.Split(output)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
+	// Bound the complete filename component, not just the encoded context.
+	// A 255-byte budget also conservatively bounds Windows UTF-16 components.
+	const maxFilenameBytes = 255
+
+	if len(stem)+1+len(sanitized)+len(ext)+suffix > maxFilenameBytes {
+		// Use the original context for a stable, collision-resistant identity.
+		// "%h" cannot occur in a normally encoded context because literal
+		// percent characters are escaped and encoded bytes use hexadecimal.
+		digest := sha256.Sum256([]byte(kubeContext))
+		sanitized = fmt.Sprintf("%%h%x", digest)
+
+		if len(stem)+1+len(sanitized)+len(ext)+suffix > maxFilenameBytes {
+			return "", fmt.Errorf(
+				"output filename %q leaves insufficient space for a bounded per-context report filename (maximum %d bytes); use a shorter output basename",
+				base, maxFilenameBytes,
+			)
+		}
+	}
+
 	return filepath.Join(dir, stem+"."+sanitized+ext), nil
 }

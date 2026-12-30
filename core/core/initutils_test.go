@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/hostsensorutils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -172,7 +173,7 @@ func TestGetReleasedExceptionsGetterReportsCacheFallback(t *testing.T) {
 		getter.DefaultLocalStore = t.TempDir()
 		t.Cleanup(func() { getter.DefaultLocalStore = originalStore })
 
-		want := []armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: "cached-exception"}}}
+		want := []armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: "cached-exception"}, PosturePolicies: []armotypes.PosturePolicy{{ControlID: "C-0001"}}}}
 		require.NoError(t, getter.SaveInFile(want, getter.GetDefaultPath(cautils.LocalExceptionsFilename)))
 
 		got, fromCache, err := getReleasedExceptionsGetter(context.Background(), &releasedExceptionsGetterStub{fallback: true}, false)
@@ -198,7 +199,7 @@ func TestGettersAirGappedUseCache(t *testing.T) {
 	ctx := context.Background()
 	for _, accountID := range []string{"", "123456789012"} {
 		t.Run("accountID="+accountID, func(t *testing.T) {
-			policyGetter, err := getPolicyGetter(ctx, nil, accountID, true, nil, true)
+			policyGetter, err := getPolicyGetter(ctx, nil, accountID, true, nil, true, nil)
 			assert.NoError(t, err)
 			assert.Equal(t, "*getter.LoadPolicy", reflect.TypeOf(policyGetter).String())
 			configInputsGetter, _, err := getConfigInputsGetter(ctx, "", accountID, nil, false, true)
@@ -289,7 +290,7 @@ func TestScanAllWithUseDefaultResolvesCachePaths(t *testing.T) {
 	assert.ElementsMatch(t, wantPaths, scanInfo.UseFrom)
 	assert.True(t, isAirGappedMode(scanInfo), "cached paths must put the scan in air-gapped mode")
 
-	policyGetter, err := getPolicyGetter(context.Background(), scanInfo.UseFrom, "123456789012", scanInfo.FrameworkScan, nil, isAirGappedMode(scanInfo))
+	policyGetter, err := getPolicyGetter(context.Background(), scanInfo.UseFrom, "123456789012", scanInfo.FrameworkScan, nil, isAirGappedMode(scanInfo), nil)
 	require.NoError(t, err)
 	assert.Equal(t, "*getter.LoadPolicy", reflect.TypeOf(policyGetter).String())
 }
@@ -453,6 +454,95 @@ func Test_getUIPrinter(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetUIPrinterAttackScenarioFormattedStdoutIsSilent(t *testing.T) {
+	previousLevel := logger.L().GetLevel()
+	t.Cleanup(func() { logger.L().SetLevel(previousLevel) })
+	logger.L().SetLevel(helpers.InfoLevel.String())
+
+	for _, output := range []string{os.Stdout.Name(), "  " + os.Stdout.Name() + "  "} {
+		scanInfo := &cautils.ScanInfo{
+			View:   string(cautils.AttackScenarioViewType),
+			Format: "json",
+			Output: output,
+		}
+		assert.Equal(t, "*printer.SilentPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String())
+	}
+
+	scanInfo := &cautils.ScanInfo{
+		View:   string(cautils.AttackScenarioViewType),
+		Format: "json",
+		Output: filepath.Join(t.TempDir(), "report.json"),
+	}
+	assert.Equal(t, "*printer.AttackScenarioPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String())
+}
+
+func TestGetUIPrinterFormattedStdoutIsSilentAcrossViewsAndScanTypes(t *testing.T) {
+	previousLevel := logger.L().GetLevel()
+	t.Cleanup(func() { logger.L().SetLevel(previousLevel) })
+	logger.L().SetLevel(helpers.InfoLevel.String())
+
+	stdoutOutputs := []string{"", os.Stdout.Name(), "  " + os.Stdout.Name() + "  "}
+	formats := []string{"json", "sarif", "pretty-printer", "yaml"}
+	scanTypes := []cautils.ScanTypes{
+		cautils.ScanTypeCluster,
+		cautils.ScanTypeRepo,
+		cautils.ScanTypeImage,
+	}
+	views := []string{
+		"",
+		string(cautils.ResourceViewType),
+		string(cautils.ControlViewType),
+		string(cautils.AttackScenarioViewType),
+	}
+
+	for _, scanType := range scanTypes {
+		for _, view := range views {
+			for _, format := range formats {
+				for _, output := range stdoutOutputs {
+					scanInfo := &cautils.ScanInfo{
+						View:   view,
+						Format: format,
+						Output: output,
+					}
+					scanInfo.SetScanType(scanType)
+					assert.Equal(
+						t,
+						"*printer.SilentPrinter",
+						reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String(),
+						"expected SilentPrinter for scanType=%q view=%q format=%q output=%q",
+						scanType, view, format, output,
+					)
+				}
+			}
+		}
+	}
+
+	fileOutput := filepath.Join(t.TempDir(), "report.json")
+	for _, nonFileSink := range []string{fileOutput, "   "} {
+		for _, view := range []string{"", string(cautils.ResourceViewType), string(cautils.ControlViewType)} {
+			scanInfo := &cautils.ScanInfo{
+				View:   view,
+				Format: "json",
+				Output: nonFileSink,
+			}
+			assert.Equal(
+				t,
+				"*printer.PrettyPrinter",
+				reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String(),
+				"expected PrettyPrinter for file output %q and view %q",
+				nonFileSink, view,
+			)
+		}
+	}
+
+	unformattedStdout := &cautils.ScanInfo{
+		View:   string(cautils.ResourceViewType),
+		Format: "",
+		Output: os.Stdout.Name(),
+	}
+	assert.Equal(t, "*printer.PrettyPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), unformattedStdout, "test-cluster")).String())
 }
 
 func TestGetSensorHandler(t *testing.T) {
@@ -663,6 +753,25 @@ func TestSetSubmitBehavior(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "Test SetSubmitBehavior attack-scenario view never auto-submits",
+			args: args{
+				scanInfo: &cautils.ScanInfo{
+					ScanType: cautils.ScanTypeCluster,
+					View:     string(cautils.AttackScenarioViewType),
+					Local:    false,
+				},
+				tenantConfig: &TenantConfigMock{
+					clusterName:    "test",
+					accountID:      "",
+					accessKey:      "",
+					cloudReportURL: "https://example.kubescape.com",
+				},
+				isScanTypeForSubmission: true,
+				isLocal:                 false,
+			},
+			want: false,
+		},
+		{
 			name: "Test SetSubmitBehavior CloudReportURL is set, Invalid AccountID",
 			args: args{
 				scanInfo: &cautils.ScanInfo{
@@ -811,12 +920,27 @@ func TestGetDefaultFrameworksPaths(t *testing.T) {
 	}
 }
 
+func TestCachedFrameworksPaths(t *testing.T) {
+	native := getDefaultFrameworksPaths()
+	assert.Equal(t, native, cachedFrameworksPaths(nil))
+
+	workloadscan, err := getter.PolicyCachePath("workloadscan")
+	require.NoError(t, err)
+	got := cachedFrameworksPaths([]cautils.PolicyIdentifier{
+		{Identifier: "workloadscan", Kind: apisv1.KindFramework},
+		{Identifier: "NSA", Kind: apisv1.KindFramework}, // native, already listed
+		{Identifier: "C-0001", Kind: apisv1.KindControl},
+		{Identifier: "../x", Kind: apisv1.KindFramework}, // not a valid cache name
+	})
+	assert.Equal(t, append(native, workloadscan), got)
+}
+
 // getDownloadReleasedPolicy should always have a non-nil result
 func TestGetDownloadReleasedPolicy(t *testing.T) {
 	ctx := context.Background()
 	downloadReleasedPolicy := getter.NewDownloadReleasedPolicy()
 
-	result, err := getDownloadReleasedPolicy(ctx, downloadReleasedPolicy)
+	result, err := getDownloadReleasedPolicy(ctx, downloadReleasedPolicy, nil)
 
 	require.NoError(t, err)
 	assert.NotNil(t, result)
@@ -835,7 +959,7 @@ func TestPinnedVersionGettersReturnHardError(t *testing.T) {
 	}
 
 	t.Run("getPolicyGetter", func(t *testing.T) {
-		g, err := getPolicyGetter(ctx, nil, "", true, newPinned(), false)
+		g, err := getPolicyGetter(ctx, nil, "", true, newPinned(), false, nil)
 		require.Error(t, err)
 		require.Nil(t, g)
 	})
@@ -876,4 +1000,35 @@ func TestClusterConnectionError_CarriesTheReason(t *testing.T) {
 	err := clusterConnectionError()
 	require.ErrorIs(t, err, ErrClusterConnection)
 	assert.Contains(t, err.Error(), loadErr.Error(), "the reason the kubeconfig could not be loaded has to reach the operator")
+}
+
+// --label-selector only filters resources collected from a cluster. A file,
+// directory or repository scan ignores it, so the scan warns instead of
+// silently reporting every resource, as it does for --exclude-path on a
+// cluster scan.
+func TestGetResourceHandlerWarnsLabelSelectorOnFileScan(t *testing.T) {
+	const warning = "--label-selector has no effect on a file, directory or repository scan"
+	cases := []struct {
+		name          string
+		labelSelector string
+		wantWarning   bool
+	}{
+		{name: "label selector", labelSelector: "app=web", wantWarning: true},
+		{name: "no label selector", labelSelector: "", wantWarning: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			readLog := captureLoggerOutput(t)
+			scanInfo := &cautils.ScanInfo{InputPatterns: []string{"app.yaml"}, LabelSelector: tc.labelSelector}
+
+			handler := getResourceHandler(context.Background(), scanInfo, &TenantConfigMock{}, nil, nil)
+
+			assert.IsType(t, &resourcehandler.FileResourceHandler{}, handler)
+			if tc.wantWarning {
+				assert.Contains(t, readLog(), warning)
+			} else {
+				assert.NotContains(t, readLog(), "--label-selector")
+			}
+		})
+	}
 }

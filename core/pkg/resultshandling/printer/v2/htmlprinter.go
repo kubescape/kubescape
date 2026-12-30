@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	v5 "github.com/anchore/grype/grype/db/v5"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -113,6 +114,52 @@ func (hp *HtmlPrinter) PrintNextSteps() {
 
 }
 
+func newHTMLReportTemplate() *template.Template {
+	tplFuncMap := template.FuncMap{
+		"sum": func(nums ...int) int {
+			total := 0
+			for _, n := range nums {
+				total += n
+			}
+			return total
+		},
+		"riskScoreToInt":          cautils.RiskScoreToInt,
+		"lower":                   strings.ToLower,
+		"sortByNamespace":         sortHTMLResourceTableView,
+		"controlSeverityToString": apis.ControlSeverityToString,
+		"resourceName":            resourceDisplayName,
+		"sortBySeverityName":      sortHTMLControlsBySeverityName,
+		"sortCVEsByRisk":          imageprinter.SortedCVEs,
+		"formatKEV":               imageprinter.FormatKEV,
+		"formatEPSS":              imageprinter.FormatEPSS,
+		"formatFixedIn":           formatHTMLFixedIn,
+	}
+	return template.Must(
+		template.New("htmlReport").Funcs(tplFuncMap).Parse(reportTemplate),
+	)
+}
+
+func formatHTMLFixedIn(cve imageprinter.CVE) string {
+	var versions []string
+	for _, v := range cve.FixVersions {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			versions = append(versions, trimmed)
+		}
+	}
+	if len(versions) > 0 {
+		return strings.Join(versions, ", ")
+	}
+	trimmedState := strings.TrimSpace(cve.FixedState)
+	switch strings.ToLower(trimmedState) {
+	case strings.ToLower(string(v5.FixedState)):
+		return "fixed"
+	case strings.ToLower(string(v5.WontFixState)):
+		return trimmedState
+	default:
+		return ""
+	}
+}
+
 // sortHTMLResourceTableView returns a copy of resourceTableView sorted deterministically:
 // primarily by Namespace ascending, then by Kind ascending, Name ascending, and ID ascending.
 func sortHTMLResourceTableView(resourceTableView ResourceTableView) ResourceTableView {
@@ -195,26 +242,7 @@ func (hp *HtmlPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 		return fmt.Errorf("failed to print results, missing data")
 	}
 
-	tplFuncMap := template.FuncMap{
-		"sum": func(nums ...int) int {
-			total := 0
-			for _, n := range nums {
-				total += n
-			}
-			return total
-		},
-		"riskScoreToInt":          cautils.RiskScoreToInt,
-		"lower":                   strings.ToLower,
-		"sortByNamespace":         sortHTMLResourceTableView,
-		"controlSeverityToString": apis.ControlSeverityToString,
-		"sortBySeverityName":      sortHTMLControlsBySeverityName,
-		"sortCVEsByRisk":          imageprinter.SortedCVEs,
-		"formatKEV":               imageprinter.FormatKEV,
-		"formatEPSS":              imageprinter.FormatEPSS,
-	}
-	tpl := template.Must(
-		template.New("htmlReport").Funcs(tplFuncMap).Parse(reportTemplate),
-	)
+	tpl := newHTMLReportTemplate()
 
 	var resourceTableView ResourceTableView
 	var imageScanSummary *imageprinter.ImageScanSummary
@@ -264,7 +292,7 @@ func buildResourceTableView(opaSessionObj *cautils.OPASessionObj, showSecrets bo
 					helpers.String("resourceID", resourceID))
 				continue
 			}
-			ctlResults := buildResourceControlResultTable(result.AssociatedControls, summary, resource, showSecrets)
+			ctlResults := buildResourceControlResultTable(result.AssociatedControls, summary, resource, showSecrets, opaSessionObj.PreservedValuesForResource(resourceID))
 			resourceTableView = append(resourceTableView, ResourceResult{resource, ctlResults})
 		}
 	}
@@ -272,7 +300,7 @@ func buildResourceTableView(opaSessionObj *cautils.OPASessionObj, showSecrets bo
 	return resourceTableView
 }
 
-func buildResourceControlResult(resourceControl resourcesresults.ResourceAssociatedControl, control reportsummary.IControlSummary, resource workloadinterface.IMetadata, showSecrets bool) ResourceControlResult {
+func buildResourceControlResult(resourceControl resourcesresults.ResourceAssociatedControl, control reportsummary.IControlSummary, resource workloadinterface.IMetadata, showSecrets bool, preserved ...map[string]string) ResourceControlResult {
 	ctlSeverity := ""
 	if control != nil {
 		ctlSeverity = apis.ControlSeverityToString(control.GetScoreFactor())
@@ -280,13 +308,13 @@ func buildResourceControlResult(resourceControl resourcesresults.ResourceAssocia
 	ctlName := resourceControl.GetName()
 	ctlID := resourceControl.GetID()
 	ctlURL := cautils.GetControlLink(resourceControl.GetID())
-	failedPaths := AssistedRemediationPathsWithCurrentValuesFiltered(&resourceControl, resource, showSecrets)
+	failedPaths := AssistedRemediationPathsWithCurrentValuesFiltered(&resourceControl, resource, showSecrets, preserved...)
 	addContainerNameToAssistedRemediation(resource, &failedPaths)
 
 	return ResourceControlResult{ctlSeverity, ctlName, ctlID, ctlURL, failedPaths}
 }
 
-func buildResourceControlResultTable(resourceControls []resourcesresults.ResourceAssociatedControl, summaryDetails *reportsummary.SummaryDetails, resource workloadinterface.IMetadata, showSecrets bool) []ResourceControlResult {
+func buildResourceControlResultTable(resourceControls []resourcesresults.ResourceAssociatedControl, summaryDetails *reportsummary.SummaryDetails, resource workloadinterface.IMetadata, showSecrets bool, preserved ...map[string]string) []ResourceControlResult {
 	var ctlResults []ResourceControlResult
 	for _, resourceControl := range resourceControls {
 		if cautils.ControlStatus(summaryDetails, &resourceControl).IsFailed() {
@@ -297,7 +325,7 @@ func buildResourceControlResultTable(resourceControls []resourcesresults.Resourc
 			if control == nil {
 				continue
 			}
-			ctlResult := buildResourceControlResult(cautils.EvidenceControl(summaryDetails, resourceControl), control, resource, showSecrets)
+			ctlResult := buildResourceControlResult(cautils.EvidenceControl(summaryDetails, resourceControl), control, resource, showSecrets, preserved...)
 
 			ctlResults = append(ctlResults, ctlResult)
 		}
@@ -340,7 +368,7 @@ func buildHTMLCoverageData(opaSessionObj *cautils.OPASessionObj) *HTMLCoverageDa
 		})
 	}
 	return &HTMLCoverageData{
-		Score:             cautils.ComplianceScoreToInt(coverage.CoverageScore),
+		Score:             coverageScoreToInt(coverage.CoverageScore),
 		EvaluatedControls: coverage.EvaluatedControls,
 		TotalControls:     coverage.TotalControls,
 		Degraded:          coverage.Degraded,

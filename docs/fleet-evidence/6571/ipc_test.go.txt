@@ -1,0 +1,69 @@
+package scan
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+
+	"github.com/kubescape/kubescape/v4/core/pkg/fleet"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
+	reportv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+)
+
+func BenchmarkFleetChildIPC(b *testing.B) {
+	for _, count := range []int{1, 64} {
+		for _, findings := range []int{1, 1000} {
+			b.Run(fmt.Sprintf("%dctx/%dfindings", count, findings), func(b *testing.B) {
+				dir := b.TempDir()
+				report := &reportv2.PostureReport{Results: make([]resourcesresults.Result, findings)}
+				for i := range report.Results {
+					report.Results[i] = resourcesresults.Result{
+						ResourceID:         fmt.Sprintf("/v1/default/Pod/pod-%06d", i),
+						AssociatedControls: []resourcesresults.ResourceAssociatedControl{{ControlID: "C-0016", Name: "Allow privilege escalation"}},
+					}
+				}
+				clusters := make([]fleet.ClusterResult, count)
+				paths := make([]string, count)
+				for i := range clusters {
+					context := fmt.Sprintf("context-%04d", i)
+					clusters[i] = fleet.ClusterResult{Context: context, ClusterID: context, Status: fleet.ClusterScanned, Attempts: 1, Report: report}
+					paths[i] = filepath.Join(dir, context+".json")
+				}
+				writeAll := func(b *testing.B) {
+					b.Helper()
+					for i, path := range paths {
+						benchWriteChild(path, clusters[i])
+					}
+				}
+				writeAll(b)
+				var wire, disk int64
+				for _, path := range paths {
+					info, err := os.Stat(path)
+					if err != nil {
+						b.Fatal(err)
+					}
+					wire += info.Size()
+					disk += info.Sys().(*syscall.Stat_t).Blocks * 512
+				}
+				b.Run("encode", func(b *testing.B) {
+					for b.Loop() {
+						writeAll(b)
+					}
+					b.ReportMetric(float64(wire), "wire-B/fleet")
+					b.ReportMetric(float64(disk), "disk-B/fleet")
+				})
+				b.Run("decode", func(b *testing.B) {
+					for b.Loop() {
+						for i, path := range paths {
+							if err := benchReadChild(path, clusters[i].Context); err != nil {
+								b.Fatal(err)
+							}
+						}
+					}
+				})
+			})
+		}
+	}
+}

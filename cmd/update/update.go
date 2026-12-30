@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/kubescape/kubescape/v4/core/meta"
+	"github.com/kubescape/kubescape/v4/internal/termcolor"
 
 	"github.com/kubescape/backend/pkg/versioncheck"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -94,8 +95,8 @@ func GetUpdateCmd(ks meta.IKubescape) *cobra.Command {
 
 			// Checking the user's version of kubescape to the latest release
 			out := cmd.OutOrStdout()
-			useColor := shouldColor(out)
-			chalk := colorBuilder(useColor)
+			useColor := termcolor.Enabled(out)
+			chalk := termcolor.Builder(useColor)
 
 			if isDevelopmentBuild(versioncheck.BuildNumber) {
 				msg := "Nothing to update: you are running the development version"
@@ -131,11 +132,8 @@ func GetUpdateCmd(ks meta.IKubescape) *cobra.Command {
 // "dev" version of a build from source, any other version that is not semver,
 // or a release candidate.
 func isDevelopmentBuild(buildNumber string) bool {
-	version := buildNumber
-	if version != "" && !strings.HasPrefix(version, "v") {
-		version = "v" + version
-	}
-	return !semver.IsValid(version) || strings.Contains(buildNumber, "rc")
+	version := normalizeVersion(buildNumber)
+	return !semver.IsValid(version) || strings.Contains(semver.Prerelease(version), "rc")
 }
 
 // isLatestVersion reports whether a successful version check found no newer
@@ -143,5 +141,17 @@ func isDevelopmentBuild(buildNumber string) bool {
 // reached, and the service only names a latest release when it is newer than
 // the running version, so no latest release means this one is up to date.
 func isLatestVersion(buildNumber, latest string) bool {
-	return latest == "" || buildNumber == latest
+	if latest == "" || buildNumber == latest {
+		return true
+	}
+
+	current := semver.Canonical(normalizeVersion(buildNumber))
+	return current != "" && current == semver.Canonical(normalizeVersion(latest))
+}
+
+func normalizeVersion(version string) string {
+	if version != "" && !strings.HasPrefix(version, "v") {
+		return "v" + version
+	}
+	return version
 }

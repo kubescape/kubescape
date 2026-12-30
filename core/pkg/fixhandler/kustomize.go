@@ -1,6 +1,7 @@
 package fixhandler
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -17,6 +18,8 @@ import (
 	"strings"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
@@ -42,7 +45,8 @@ type KustomizeSkippedResource struct {
 type kustomizePatchOp struct {
 	Op    string      `yaml:"op"`
 	Path  string      `yaml:"path"`
-	Value interface{} `yaml:"value"`
+	From  string      `yaml:"from,omitempty"`
+	Value interface{} `yaml:"value,omitempty"`
 }
 
 // kustomizeTarget identifies which Kubernetes resources a patch applies to.
@@ -603,6 +607,9 @@ func hasRedactedPlaceholder(data interface{}) bool {
 		}
 	}
 	for _, c := range getContainersFromObj(m) {
+		if isEnvFromRedactionMarker(c["envFrom"]) {
+			return true
+		}
 		if envList, ok := c["env"].([]interface{}); ok {
 			for _, item := range envList {
 				if envMap, ok := item.(map[string]interface{}); ok {
@@ -614,6 +621,22 @@ func hasRedactedPlaceholder(data interface{}) bool {
 		}
 	}
 	return false
+}
+
+// isEnvFromRedactionMarker reports whether v is the envFrom list the scan
+// redactor leaves in place of a container's real one: a single entry with only
+// the "XXXXXX" placeholder as its prefix and no Secret or ConfigMap reference.
+func isEnvFromRedactionMarker(v interface{}) bool {
+	list, ok := v.([]interface{})
+	if !ok || len(list) != 1 {
+		return false
+	}
+	entry, ok := list[0].(map[string]interface{})
+	if !ok || len(entry) != 1 {
+		return false
+	}
+	prefix, _ := entry["prefix"].(string)
+	return prefix == "XXXXXX"
 }
 
 // resolveBaseObject determines the verified unredacted base Kubernetes object for a suggestion.
@@ -628,14 +651,18 @@ func hasRedactedPlaceholder(data interface{}) bool {
 // is visibly declined with an explanatory reason.
 // chartCacheKey builds an unambiguous cache key encoding the chart path and all Helm value options.
 func chartCacheKey(chartPath string, opts cautils.HelmValueOptions) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s",
+	// %q quotes each string and each slice element. It preserves boundaries and
+	// order, and formats both nil and empty slices as [].
+	return fmt.Sprintf("%q|%q|%q|%q|%q|%q|%q|%q|%q",
 		chartPath,
-		strings.Join(opts.ValueFiles, ","),
-		strings.Join(opts.Values, ","),
-		strings.Join(opts.StringValues, ","),
-		strings.Join(opts.FileValues, ","),
+		opts.ValueFiles,
+		opts.Values,
+		opts.StringValues,
+		opts.FileValues,
 		opts.ReleaseName,
 		opts.ReleaseNamespace,
+		opts.KubeVersion,
+		opts.APIVersions,
 	)
 }
 
@@ -894,7 +921,8 @@ func isSourceMetadataKey(path, key string) bool {
 
 // isContainerEnvFrom reports whether key is "envFrom" on a container object
 // (spec.containers[i], initContainers, ephemeralContainers), which the scanner
-// redactor removes without leaving a placeholder.
+// redactor replaces with a one-entry marker. Reports written by earlier versions
+// have no envFrom at all.
 func isContainerEnvFrom(kind, path, key string) bool {
 	if key != "envFrom" {
 		return false
@@ -981,6 +1009,11 @@ func verifyScannedFieldsMatch(scannedVal, candVal interface{}, path string, kind
 		}
 		for k, v := range sTyped {
 			if isSourceMetadataKey(path, k) {
+				continue
+			}
+			if isContainerEnvFrom(rKind, path, k) && isEnvFromRedactionMarker(v) {
+				// The scan redactor replaced the real envFrom with a marker, so
+				// there is nothing in the report to compare it against.
 				continue
 			}
 			childPath := joinPath(path, k)
@@ -1221,6 +1254,13 @@ func resolveBaseObject(s HelmFixSuggestion, chartCache map[string]map[string][]w
 			return nil, fmt.Sprintf("declined: %s", loadErr.Error())
 		}
 		return nil, "unproven report fidelity: scan reports redact container environment variables and remove envFrom without leaving placeholders; provide a verified unredacted rendered base or explicit fidelity provenance"
+	}
+
+	if s.Resource == nil {
+		return nil, "declined: nil resource"
+	}
+	if s.Resource.GetObject() == nil {
+		return nil, "declined: nil resource object"
 	}
 
 	// If the scan report comes from a scan (not an unredacted base or proven fidelity),
@@ -1681,11 +1721,12 @@ func extractCRDsFromChartDir(chartPath string, allowedBasePath string) map[crdSc
 					return nil
 				}
 			}
-			data, readErr := crdRoot.ReadFile(path)
+			data, readErr := readRegularFileFromRoot(crdRoot, path, filepath.Join(dir, path))
 			if readErr != nil {
+				logger.L().Warning("skipping CRD file in chart crds directory", helpers.String("path", filepath.Join(dir, path)), helpers.Error(readErr))
 				return nil
 			}
-			decoder := yaml.NewDecoder(strings.NewReader(string(data)))
+			decoder := yaml.NewDecoder(bytes.NewReader(data))
 			for {
 				var obj map[string]interface{}
 				if decErr := decoder.Decode(&obj); decErr != nil {
@@ -2018,6 +2059,16 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 
 		resKeyStr := fmt.Sprintf("%s/%s", s.Resource.GetKind(), s.Resource.GetName())
 
+		// A patch target without a name selects every object of its kind in
+		// the namespace, not just the one that was scanned.
+		if s.Resource.GetName() == "" {
+			result.SkippedResources = append(result.SkippedResources, KustomizeSkippedResource{
+				ResourceKey: resKeyStr,
+				Reason:      noNameSkipReason,
+			})
+			continue
+		}
+
 		baseObj, reason := resolveBaseObject(s, chartCache)
 		if reason != "" {
 			result.SkippedResources = append(result.SkippedResources, KustomizeSkippedResource{
@@ -2098,7 +2149,7 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 
 		// Expand any wildcard paths into concrete indices
 		var concreteFixPaths []armotypes.FixPath
-		for _, fp := range rg.fixPaths {
+		for _, fp := range dropWeakerPodSecurityLevels(rg.resource.GetKind(), rg.fixPaths) {
 			if fp.Path == "" {
 				continue
 			}
@@ -2142,7 +2193,8 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 			}
 		}
 
-		patchBytes, err := yaml.Marshal(ops)
+		cleanObj := stripServerManagedFields(rg.baseObj)
+		patchBytes, err := yaml.Marshal(guardedPatch(cleanObj, ops))
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to marshal patch for %s/%s: %w", rg.key.Kind, rg.key.Name, err)
 		}
@@ -2186,7 +2238,6 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 		}
 		registeredTargets = append(registeredTargets, currentRegistered)
 
-		cleanObj := stripServerManagedFields(rg.baseObj)
 		baseDocBytes, err := yaml.Marshal(cleanObj)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to marshal base document for %s/%s: %w", rg.key.Kind, rg.key.Name, err)

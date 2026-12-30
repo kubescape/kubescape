@@ -50,7 +50,7 @@ Add a step to install the Kubescape CLI inside the job. The install script place
 - run:
     name: Install Kubescape
     command: |
-      curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+      script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
       echo 'export PATH=$PATH:$HOME/.kubescape/bin' >> $BASH_ENV
       source $BASH_ENV
 ```
@@ -62,15 +62,17 @@ Add a step to scan all Kubernetes manifests in the repository:
 ```yaml
 - run:
     name: Scan Kubernetes manifests
-    command: kubescape scan . --compliance-threshold 80
+    command: kubescape scan framework all . --compliance-threshold 80
 ```
 
 Kubescape exits with code `1` if the compliance score is below the threshold, marking the CircleCI job as failed.
 
+> **Note:** `--compliance-threshold` applies to `scan framework`, `scan control`, `scan workload`, and `--view resource` or `--view control`. It also applies when `--scan-contract` selects a policy, unless you explicitly pass `--view security`. A default `kubescape scan .` without a policy-selecting contract ignores the threshold.
+
 To scan a specific directory instead of the entire repository, pass the path explicitly:
 
 ```bash
-kubescape scan ./manifests/ --compliance-threshold 80
+kubescape scan framework all ./manifests/ --compliance-threshold 80
 ```
 
 ### Step 4 — Scan with a Specific Framework
@@ -116,7 +118,7 @@ The `|| true` prevents the step from failing before the artifact is stored. Add 
 ```yaml
 - run:
     name: Enforce compliance threshold
-    command: kubescape scan . --compliance-threshold 80
+    command: kubescape scan framework all . --compliance-threshold 80
 ```
 
 ## Full Example
@@ -135,7 +137,7 @@ jobs:
       - run:
           name: Install Kubescape
           command: |
-            curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+            script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
             echo 'export PATH=$PATH:$HOME/.kubescape/bin' >> $BASH_ENV
             source $BASH_ENV
       - run:
@@ -147,7 +149,7 @@ jobs:
           destination: kubescape-results
       - run:
           name: Enforce compliance threshold
-          command: kubescape scan . --compliance-threshold 80
+          command: kubescape scan framework all . --compliance-threshold 80
 
 workflows:
   security-scan:
@@ -208,7 +210,7 @@ A Docker daemon is only needed if scanning a locally built image that has not be
 Kubescape scans the current directory by default. If your manifests are in a subdirectory, pass the path explicitly:
 
 ```bash
-kubescape scan ./manifests/ --compliance-threshold 80
+kubescape scan framework all ./manifests/ --compliance-threshold 80
 ```
 
 ## Further Reading

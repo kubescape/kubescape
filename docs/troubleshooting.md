@@ -57,7 +57,7 @@ mkdir -p ~/.kubescape
 chmod 755 ~/.kubescape
 
 # Re-run the installation
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 ### Installation fails on Windows
@@ -174,7 +174,7 @@ curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh 
 3. Update Kubescape to get latest controls:
    ```bash
    # Re-run installation to get latest version
-   curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+   script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
    ```
 
 4. Download latest artifacts:
@@ -262,6 +262,8 @@ The selected platform is shown next to the image in scan summaries. See [multi-a
    If your registry uses bearer tokens, set `KUBESCAPE_REGISTRY_TOKEN` instead of username/password.
 
    For `kubescape scan --scan-images`, also pass `--registry-authority myregistry.io` so the credentials are only used for that registry.
+
+   When scanning a cluster, `--scan-images` also uses the workloads' image pull secrets. If an entry's `auth` holds a different login than its `username` and `password`, Kubescape tries `auth` first, as the kubelet does. The kubelet ignores the other login, but Kubescape tries it for the same registry after every other login has failed, including the ones you pass on the command line and your local Docker login. An image that scans this way may still fail to pull in the cluster, so make the fields agree.
 
    `kubescape patch` reads `KUBESCAPE_REGISTRY_USERNAME` / `KUBESCAPE_REGISTRY_PASSWORD` too (it has no token flag). Prefer them over `--password`, which is visible to other users on the host via `ps` and is written to your shell history:
 
@@ -479,6 +481,42 @@ kubescape scan --format sarif --output results.sarif  # cluster scan
 ```
 
 GitLab SAST, GitLab Code Quality and GitHub Actions output are still only supported for file and repository scans.
+
+### A diff finding links to a Kustomize directory
+
+Older JSON reports from scans through a symlink can record the resolved checkout
+root alongside the symlinked Kustomize directory. A directory fallback and a
+real manifest can then have the same saved path. `kubescape diff` keeps that
+path because clearing it could remove a valid file location.
+
+To regenerate the reports, use the same Kubescape build for both scans and the
+diff. The build needs the [Kustomize path fix](https://github.com/kubescape/kubescape/pull/6654).
+
+1. Check out the original base revision and scan from the resolved checkout path.
+   Use the original scan inputs and policy settings, and address local inputs
+   through the resolved path. Use `--format json --output /path/to/reports/base.json`
+   to save the report outside the checkout. Leave `--hide` off so the report keeps
+   its source paths.
+2. Check out the original head revision in the same location. Repeat the scan and
+   use `--format json --output /path/to/reports/head.json`.
+3. From the report directory, generate a fresh SARIF report:
+
+   ```sh
+   kubescape diff base.json head.json --format sarif --output diff.sarif
+   ```
+
+   The SARIF report lists only new and incomparable findings. To also see unchanged
+   findings, with their `sourcePath` where one is known, write the JSON diff:
+
+   ```sh
+   kubescape diff base.json head.json --format json --output diff.json
+   ```
+
+Open `diff.sarif` in your SARIF viewer or use it in place of the old report in
+your CI upload. A finding with a known manifest uses its path relative to the
+repository. When Kustomize only identifies the directory, the SARIF location uses
+the resource ID. If either revision is unavailable, the saved report alone
+cannot reliably recover its file locations.
 
 ### HTML/PDF report generation fails
 

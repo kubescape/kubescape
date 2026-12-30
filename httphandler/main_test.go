@@ -8,8 +8,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/backend/pkg/servicediscovery/schema"
@@ -17,6 +19,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/go-logger/zaplogger"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/httphandler/config"
 	"github.com/kubescape/kubescape/v4/httphandler/storage"
 )
@@ -210,13 +213,12 @@ func TestInitializeSaaSEnv_explicitServiceDiscoveryFileMissing(t *testing.T) {
 	}
 }
 
-// slowGetter implements schema.IServiceDiscoveryServiceGetter but blocks
-// longer than any reasonable test timeout, forcing the timeout branch of
-// getServicesWithTimeout.
-type slowGetter struct{ delay time.Duration }
+// slowGetter implements schema.IServiceDiscoveryServiceGetter and blocks
+// until the test releases it after the timeout.
+type slowGetter struct{ release <-chan struct{} }
 
 func (s slowGetter) Get() (io.Reader, error) {
-	time.Sleep(s.delay)
+	<-s.release
 	return strings.NewReader(validServicesV3JSON), nil
 }
 
@@ -225,13 +227,17 @@ func (s slowGetter) ParseResponse(json.RawMessage) (schema.IBackendServices, err
 }
 
 func TestGetServicesWithTimeout_timesOut(t *testing.T) {
-	_, err := getServicesWithTimeout(slowGetter{delay: 200 * time.Millisecond}, 20*time.Millisecond)
-	if err == nil {
-		t.Fatal("expected a timeout error, got nil")
-	}
-	if !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("expected timeout error, got: %v", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		_, err := getServicesWithTimeout(slowGetter{release: release}, 20*time.Millisecond)
+		if err == nil {
+			t.Fatal("expected a timeout error, got nil")
+		}
+		if !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("expected timeout error, got: %v", err)
+		}
+	})
 }
 
 // TestInitializeSaaSEnv_clientCreationError forces servicediscoveryv3.NewServiceDiscoveryClientV3
@@ -423,6 +429,114 @@ func TestLoadAndSetCredentials_missingFilesFallback(t *testing.T) {
 	}
 }
 
+func TestInitializeSaaSEnv_rejectsOversizedServiceDiscoveryFile(t *testing.T) {
+	resetSaaSState(t)
+	t.Setenv(filesizelimit.MaxFileSizeEnvVar, "64")
+
+	path := filepath.Join(t.TempDir(), "services.json")
+	if err := os.WriteFile(path, []byte(validServicesV3JSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KS_SERVICE_DISCOVERY_FILE_PATH", path)
+
+	initializeSaaSEnv()
+
+	conn := getter.GetKSCloudAPIConnector()
+	if conn.GetCloudAPIURL() != "" || conn.GetCloudReportURL() != "" {
+		t.Fatalf("expected oversized service-discovery file to be rejected, got apiURL=%q reportURL=%q", conn.GetCloudAPIURL(), conn.GetCloudReportURL())
+	}
+}
+
+func TestLoadAndSetCredentials_rejectsOversizedCredentialFile(t *testing.T) {
+	resetSaaSState(t)
+	t.Setenv(filesizelimit.MaxFileSizeEnvVar, "8")
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "accessKey"), []byte("my-very-long-access-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "account"), []byte("acct\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KS_CREDENTIALS_SECRET_PATH", dir)
+
+	loadAndSetCredentials()
+
+	if got := config.GetAccessKey(); got != "" {
+		t.Fatalf("expected oversized accessKey file to be rejected, got %q", got)
+	}
+}
+
+func TestInitializeSaaSEnv_rejectsDirectoryServiceDiscoveryFile(t *testing.T) {
+	resetSaaSState(t)
+	t.Setenv("KS_SERVICE_DISCOVERY_FILE_PATH", t.TempDir())
+	t.Setenv("API_URL", "http://127.0.0.1:1")
+
+	initializeSaaSEnv()
+
+	conn := getter.GetKSCloudAPIConnector()
+	if conn.GetCloudAPIURL() != "" || conn.GetCloudReportURL() != "" {
+		t.Fatalf("expected directory service-discovery path to be skipped without fallback, got apiURL=%q reportURL=%q", conn.GetCloudAPIURL(), conn.GetCloudReportURL())
+	}
+}
+
+func TestInitializeSaaSEnv_preservesSymlinkParentPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	resetSaaSState(t)
+
+	root := t.TempDir()
+	cfgDir := filepath.Join(root, "cfg")
+	secretsDir := filepath.Join(root, "secrets")
+	currentDir := filepath.Join(secretsDir, "current")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(currentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secretsDir, "services.json"), []byte(validServicesV3JSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(cfgDir, "link")
+	if err := os.Symlink(currentDir, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("KS_SERVICE_DISCOVERY_FILE_PATH", linkPath+string(os.PathSeparator)+".."+string(os.PathSeparator)+"services.json")
+
+	initializeSaaSEnv()
+
+	conn := getter.GetKSCloudAPIConnector()
+	if got := conn.GetCloudAPIURL(); got != "https://api.test.io" {
+		t.Fatalf("expected cloud API URL https://api.test.io, got %q", got)
+	}
+}
+
+func TestLoadAndSetCredentials_rejectsDirectoryCredentialFile(t *testing.T) {
+	resetSaaSState(t)
+
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "accessKey"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "account"), []byte("acct\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KS_CREDENTIALS_SECRET_PATH", dir)
+	t.Setenv("ACCOUNT_ID", "fallback-account")
+
+	loadAndSetCredentials()
+
+	if got := config.GetAccessKey(); got != "" {
+		t.Fatalf("expected empty accessKey when directory rejected, got %q", got)
+	}
+	if got := config.GetAccount(); got != "fallback-account" {
+		t.Fatalf("expected fallback-account, got %q", got)
+	}
+}
+
 // fakeKubeconfig is a minimal, well-formed kubeconfig. clientcmd only parses
 // and validates this file's shape; building a rest.Config and a typed client
 // from it performs no network I/O, so this is safe to use in unit tests.
@@ -456,7 +570,7 @@ func TestInitializeStorage_success(t *testing.T) {
 	}
 	t.Setenv("KUBECONFIG", kubeconfigPath)
 
-	initializeStorage("test-cluster", config.Config{Namespace: "ks-ns"})
+	initializeStorage("test-cluster", config.Config{Namespace: "ks-ns"}, "")
 
 	s := storage.GetStorage()
 	if s == nil {
@@ -464,6 +578,39 @@ func TestInitializeStorage_success(t *testing.T) {
 	}
 	if s.StorageClient == nil {
 		t.Fatal("expected storage client to be set from the valid kubeconfig")
+	}
+}
+
+// TestInitializeStorage_usesKSContext guards KS_CONTEXT: the storage client
+// must be built for the context the scans run against, not for the
+// kubeconfig's current-context.
+func TestInitializeStorage_usesKSContext(t *testing.T) {
+	origStorage := storage.GetStorage()
+	t.Cleanup(func() { storage.SetStorage(origStorage) })
+
+	kubeconfig := strings.Replace(fakeKubeconfig, "current-context:", `- context:
+    cluster: other-cluster
+    user: test-user
+  name: other-context
+current-context:`, 1)
+	kubeconfig = strings.Replace(kubeconfig, "contexts:", `- cluster:
+    server: https://other.example:6443
+  name: other-cluster
+contexts:`, 1)
+	kubeconfigPath := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kubeconfigPath, []byte(kubeconfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", kubeconfigPath)
+
+	initializeStorage("test-cluster", config.Config{Namespace: "ks-ns"}, "other-context")
+
+	s := storage.GetStorage()
+	if s == nil || s.StorageClient == nil {
+		t.Fatal("expected storage client to be set")
+	}
+	if got := s.StorageClient.RESTClient().Get().URL().Host; got != "other.example:6443" {
+		t.Fatalf("expected the storage client to use KS_CONTEXT's cluster other.example:6443, got %q", got)
 	}
 }
 
@@ -487,7 +634,7 @@ func TestInitializeStorage_connectionError(t *testing.T) {
 	t.Setenv("KUBERNETES_SERVICE_PORT", "")
 	os.Unsetenv("KUBERNETES_SERVICE_PORT")
 
-	initializeStorage("test-cluster", config.Config{Namespace: "ks-ns"})
+	initializeStorage("test-cluster", config.Config{Namespace: "ks-ns"}, "")
 
 	if got := storage.GetStorage(); got != origStorage {
 		t.Fatalf("expected storage to be left untouched after a connection error, got %v, want %v", got, origStorage)

@@ -536,3 +536,22 @@ func TestAnalyzeServiceExposure_BackendRedirectDoesNotExposeService(t *testing.T
 		})
 	}
 }
+
+func TestAnalyzeServiceExposure_NilDynamicClientReturnsError(t *testing.T) {
+	ksServer := &KubescapeMcpserver{
+		s:         server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		k8sClient: &k8sinterface.KubernetesApi{},
+	}
+	createServiceExposureTools(ksServer)
+
+	require.NotPanics(t, func() {
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_service_exposure", map[string]any{
+			"namespace":    "prod",
+			"service_name": "app",
+		}))
+		require.True(t, result.IsError)
+		var toolErr ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+		require.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+	})
+}

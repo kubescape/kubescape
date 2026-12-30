@@ -40,7 +40,7 @@ func TestCopy(t *testing.T) {
 	rsrc := &QueryableResource{GroupVersionResourceTriplet: "gvr1", FieldSelectors: "fs1"}
 	copy := rsrc.Copy()
 
-	if copy != *rsrc {
+	if !reflect.DeepEqual(copy, *rsrc) {
 		t.Errorf("Expected: %v, got: %v", *rsrc, copy)
 	}
 
@@ -80,7 +80,7 @@ func TestAddFieldSelector(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.initial.AddFieldSelector(tc.fieldSelector)
 
-			if tc.initial != tc.expected {
+			if !reflect.DeepEqual(tc.initial, tc.expected) {
 				t.Errorf("Expected: %v, got: %v", tc.expected, tc.initial)
 			}
 		})

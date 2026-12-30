@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"syscall"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/exceptions"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	helpersv1 "github.com/kubescape/opa-utils/reporthandling/helpers/v1"
@@ -25,20 +27,212 @@ import (
 // makes finding identities incomparable without decrypting them first.
 var ErrEncryptedReport = errors.New("cannot diff encrypted report: decrypt first with 'kubescape decrypt'")
 
-type rawEncryptionMetadata struct {
-	EncryptionMetadata *struct {
-		EncryptedDEK string `json:"encryptedDEK"`
-	} `json:"encryptionMetadata,omitempty"`
+// encryptedValuePrefix starts every value kubescape scan --encrypt encrypts
+// with the report's data key (reportcrypto's ciphertext envelope). kubescape
+// decrypt deliberately keeps the wrapped data key in
+// metadata.encryptionMetadata.encryptedDEK, so that one field is not a sign
+// that a report is still encrypted: only a remaining ciphertext elsewhere is.
+// Current releases wrap the key in ENC[ARGON2ID_AES256_GCM,...], but releases
+// before the Argon2id key derivation wrapped it in this same envelope.
+const encryptedValuePrefix = "ENC[AES256_GCM,"
+
+// encryptedValue matches a whole ciphertext in that envelope, as reportcrypto
+// writes it: the prefix, a base64 nonce, a comma, base64 ciphertext and "]".
+// Plain text that only mentions the prefix, or another tool's value in the
+// same notation such as a SOPS "ENC[AES256_GCM,data:...,iv:...]" in scanned
+// content, doesn't match, so it doesn't make a report look encrypted.
+var encryptedValue = regexp.MustCompile(`ENC\[AES256_GCM,[A-Za-z0-9+/]+={0,2},[A-Za-z0-9+/]+={0,2}\]`)
+
+// containsCiphertext reports whether any JSON string in data, a key or a value,
+// still holds an encryptedValue ciphertext, other than the wrapped data
+// key at metadata.encryptionMetadata.encryptedDEK. A report holding neither the
+// prefix nor a \u escape can't hold one, since no shorter JSON escape stands
+// for any of its characters; any other report is decoded token by token, to
+// compare strings as they decode ("\u0045NC[...") and to know where each
+// string sits. A report that is not valid JSON is left to the parser to reject.
+func containsCiphertext(data []byte) bool {
+	if !bytes.Contains(data, []byte(encryptedValuePrefix)) && !bytes.Contains(data, []byte(`\u`)) {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	// Keep numbers as text: converting one such as 1e1000 to float64 fails,
+	// and that error would end the scan before a ciphertext further on.
+	decoder.UseNumber()
+	// path holds a frame for each open object or array; key is the name of the
+	// object member being read, and expectKey whether the next token is a name.
+	type frame struct {
+		object    bool
+		expectKey bool
+		key       string
+	}
+	var path []frame
+	valueDone := func() {
+		if n := len(path); n > 0 && path[n-1].object {
+			path[n-1].expectKey = true
+		}
+	}
+	isWrappedDEK := func() bool {
+		return len(path) == 3 &&
+			path[0].object && path[0].key == "metadata" &&
+			path[1].object && path[1].key == "encryptionMetadata" &&
+			path[2].object && path[2].key == "encryptedDEK"
+	}
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		switch t := token.(type) {
+		case json.Delim:
+			switch t {
+			case '{':
+				path = append(path, frame{object: true, expectKey: true})
+			case '[':
+				path = append(path, frame{})
+			default:
+				path = path[:len(path)-1]
+				valueDone()
+			}
+		case string:
+			if n := len(path); n > 0 && path[n-1].object && path[n-1].expectKey {
+				if encryptedValue.MatchString(t) {
+					return true
+				}
+				path[n-1].key, path[n-1].expectKey = t, false
+				continue
+			}
+			if encryptedValue.MatchString(t) && !isWrappedDEK() {
+				return true
+			}
+			valueDone()
+		default:
+			valueDone()
+		}
+	}
 }
 
 // These intentionally small report types parse only fields that affect diff
 // identity, severity, scope, and evaluation completeness. Unknown fields from
 // newer Kubescape versions remain forward compatible.
 type scanReport struct {
-	Results        []resultEntry  `json:"results"`
-	SummaryDetails summaryDetails `json:"summaryDetails"`
-	Metadata       reportMetadata `json:"metadata,omitempty"`
-	ScanCoverage   scanCoverage   `json:"scanCoverage,omitempty"`
+	AzureAmbiguousRefManifestIDs []string          `json:"azureAmbiguousRefManifestIDs,omitempty"`
+	AzureAmbiguousManifestIDs    []string          `json:"azureAmbiguousManifestIDs,omitempty"`
+	AzureAmbiguousLegacyIDs      []string          `json:"azureAmbiguousLegacyIDs,omitempty"`
+	AzureRefManifestIDs          map[string]string `json:"azureRefManifestIDs,omitempty"`
+	AzureManifestIDs             map[string]string `json:"azureManifestIDs,omitempty"`
+	LegacyAzureResourceIDs       map[string]string `json:"legacyAzureResourceIDs,omitempty"`
+	Resources                    []resourceEntry   `json:"resources,omitempty"`
+	Results                      []resultEntry     `json:"results"`
+	SummaryDetails               summaryDetails    `json:"summaryDetails"`
+	Metadata                     reportMetadata    `json:"metadata,omitempty"`
+	ScanCoverage                 scanCoverage      `json:"scanCoverage,omitempty"`
+}
+
+type resourceEntry struct {
+	ResourceID string              `json:"resourceID"`
+	Source     *resourceSourceInfo `json:"source,omitempty"`
+	Object     *relatedObjectsRef  `json:"object,omitempty"`
+}
+
+type resourceSourceInfo struct {
+	Path                   string `json:"path,omitempty"`
+	RelativePath           string `json:"relativePath,omitempty"`
+	FileType               string `json:"fileType,omitempty"`
+	KustomizeDirectoryName string `json:"kustomizeDirectoryName,omitempty"`
+}
+
+// relatedObjectsRef keeps what identifies a subject (an RBAC user, group or
+// service account) and the objects related to it: its resource ID joins their
+// IDs, so a local manifest's path hashes end up inside it. Local workloads
+// also carry the anchored source path, including the document index.
+type relatedObjectsRef struct {
+	SourcePath     string
+	Ref            objectRef
+	RelatedObjects []objectRef
+}
+
+type objectRef struct {
+	APIVersion, Namespace, Kind, Name string
+}
+
+func (r objectRef) String() string {
+	return r.APIVersion + "/" + r.Namespace + "/" + r.Kind + "/" + r.Name
+}
+
+// MarshalJSON writes the fields in the report's own shape, so a written
+// report reads back the same.
+func (r relatedObjectsRef) MarshalJSON() ([]byte, error) {
+	type metadata struct {
+		Name      string `json:"name,omitempty"`
+		Namespace string `json:"namespace,omitempty"`
+	}
+	type related struct {
+		APIVersion string   `json:"apiVersion,omitempty"`
+		Kind       string   `json:"kind,omitempty"`
+		Metadata   metadata `json:"metadata"`
+	}
+	out := struct {
+		SourcePath     string    `json:"sourcePath,omitempty"`
+		APIVersion     string    `json:"apiVersion,omitempty"`
+		Kind           string    `json:"kind,omitempty"`
+		Name           string    `json:"name,omitempty"`
+		Namespace      string    `json:"namespace,omitempty"`
+		RelatedObjects []related `json:"relatedObjects,omitempty"`
+	}{SourcePath: r.SourcePath, APIVersion: r.Ref.APIVersion, Kind: r.Ref.Kind, Name: r.Ref.Name, Namespace: r.Ref.Namespace}
+	for _, object := range r.RelatedObjects {
+		out.RelatedObjects = append(out.RelatedObjects, related{
+			APIVersion: object.APIVersion, Kind: object.Kind,
+			Metadata: metadata{Name: object.Name, Namespace: object.Namespace},
+		})
+	}
+	return json.Marshal(out)
+}
+
+// UnmarshalJSON reads only these fields and never fails: an object it can't
+// read is treated like one without related objects.
+func (r *relatedObjectsRef) UnmarshalJSON(data []byte) error {
+	type metadata struct {
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+	}
+	type object struct {
+		SourcePath string   `json:"sourcePath"`
+		APIVersion string   `json:"apiVersion"`
+		APIGroup   string   `json:"apiGroup"`
+		Kind       string   `json:"kind"`
+		Name       string   `json:"name"`
+		Namespace  string   `json:"namespace"`
+		Metadata   metadata `json:"metadata"`
+	}
+	var raw struct {
+		object
+		RelatedObjects []object `json:"relatedObjects"`
+	}
+	*r = relatedObjectsRef{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	r.SourcePath = raw.SourcePath
+	if len(raw.RelatedObjects) == 0 {
+		return nil
+	}
+	// The subject's fields are top-level, as in opa-utils' RegoResponseVectorObject.
+	apiVersion := raw.APIVersion
+	if apiVersion == "" {
+		apiVersion = raw.APIGroup
+	}
+	r.Ref = objectRef{APIVersion: apiVersion, Namespace: raw.Namespace, Kind: raw.Kind, Name: raw.Name}
+	for _, related := range raw.RelatedObjects {
+		// RBAC subjects inherit the binding's manifest source.
+		if r.SourcePath == "" && strings.HasSuffix(related.Kind, "Binding") {
+			r.SourcePath = related.SourcePath
+		}
+		r.RelatedObjects = append(r.RelatedObjects, objectRef{
+			APIVersion: related.APIVersion, Namespace: related.Metadata.Namespace,
+			Kind: related.Kind, Name: related.Metadata.Name,
+		})
+	}
+	return nil
 }
 
 type resultEntry struct {
@@ -128,12 +322,13 @@ type scanMetadata struct {
 }
 
 type scanCoverage struct {
-	FailedGVRPulls       []failedGVRPull       `json:"failedGVRPulls,omitempty"`
-	PartialGVRPulls      []json.RawMessage     `json:"partialGVRPulls,omitempty"`
-	PolicyDegradations   []json.RawMessage     `json:"policyDegradations,omitempty"`
-	SkippedManifests     []json.RawMessage     `json:"skippedManifests,omitempty"`
-	NotEvaluatedControls []notEvaluatedControl `json:"notEvaluatedControls,omitempty"`
-	Degraded             bool                  `json:"degraded,omitempty"`
+	MissingNamespaceControls []string              `json:"missingNamespaceControls,omitempty"`
+	FailedGVRPulls           []failedGVRPull       `json:"failedGVRPulls,omitempty"`
+	PartialGVRPulls          []json.RawMessage     `json:"partialGVRPulls,omitempty"`
+	PolicyDegradations       []json.RawMessage     `json:"policyDegradations,omitempty"`
+	SkippedManifests         []json.RawMessage     `json:"skippedManifests,omitempty"`
+	NotEvaluatedControls     []notEvaluatedControl `json:"notEvaluatedControls,omitempty"`
+	Degraded                 bool                  `json:"degraded,omitempty"`
 }
 
 type failedGVRPull struct {
@@ -214,6 +409,10 @@ func loadReport(path string) (*scanReport, error) {
 // the shared tail of loadReport and ComputeFromJSON, so a report held in memory
 // is held to exactly the checks a report file is.
 func parseReport(data []byte) (*scanReport, error) {
+	data, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, fmt.Errorf("invalid report: %w", err)
+	}
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, fmt.Errorf("invalid report: expected a JSON object")
@@ -227,19 +426,11 @@ func parseReport(data []byte) (*scanReport, error) {
 		return nil, fmt.Errorf("invalid report: expected a JSON object")
 	}
 
-	if metadataJSON, exists := topLevel["metadata"]; exists && !isJSONNull(metadataJSON) {
-		var encCheck rawEncryptionMetadata
-		if err := json.Unmarshal(metadataJSON, &encCheck); err == nil && encCheck.EncryptionMetadata != nil && strings.TrimSpace(encCheck.EncryptionMetadata.EncryptedDEK) != "" {
-			return nil, ErrEncryptedReport
-		}
-	}
-	if encJSON, exists := topLevel["encryptionMetadata"]; exists && !isJSONNull(encJSON) {
-		var encDek struct {
-			EncryptedDEK string `json:"encryptedDEK"`
-		}
-		if err := json.Unmarshal(encJSON, &encDek); err == nil && strings.TrimSpace(encDek.EncryptedDEK) != "" {
-			return nil, ErrEncryptedReport
-		}
+	// A report is encrypted while any of its values is still ciphertext. Its
+	// encryptionMetadata alone does not say so: a report kubescape decrypt has
+	// restored keeps the wrapped data key, and must still be comparable.
+	if containsCiphertext(data) {
+		return nil, ErrEncryptedReport
 	}
 
 	summaryJSON, hasSummary := topLevel["summaryDetails"]
@@ -272,6 +463,41 @@ func parseReport(data []byte) (*scanReport, error) {
 	if metadataJSON, exists := topLevel["metadata"]; exists && !isJSONNull(metadataJSON) {
 		if err := json.Unmarshal(metadataJSON, &report.Metadata); err != nil {
 			return nil, fmt.Errorf("invalid report metadata: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureRefManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureRefManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureRefManifestIDs: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureManifestIDs: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureAmbiguousManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureAmbiguousManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureAmbiguousManifestIDs: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureAmbiguousRefManifestIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureAmbiguousRefManifestIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureAmbiguousRefManifestIDs: %w", err)
+		}
+	}
+	if ids, ok := topLevel["azureAmbiguousLegacyIDs"]; ok {
+		if err := json.Unmarshal(ids, &report.AzureAmbiguousLegacyIDs); err != nil {
+			return nil, fmt.Errorf("invalid azureAmbiguousLegacyIDs: %w", err)
+		}
+	}
+	if aliasesJSON, ok := topLevel["legacyAzureResourceIDs"]; ok {
+		if err := json.Unmarshal(aliasesJSON, &report.LegacyAzureResourceIDs); err != nil {
+			return nil, fmt.Errorf("invalid legacyAzureResourceIDs: %w", err)
+		}
+	}
+	if resourcesJSON, exists := topLevel["resources"]; exists && !isJSONNull(resourcesJSON) {
+		if err := json.Unmarshal(resourcesJSON, &report.Resources); err != nil {
+			return nil, fmt.Errorf("invalid report resources: %w", err)
 		}
 	}
 	if coverageJSON, exists := topLevel["scanCoverage"]; exists && !isJSONNull(coverageJSON) {
@@ -522,12 +748,15 @@ func coverageGapAffects(coverage scanCoverage, controlID string) bool {
 	if len(coverage.PartialGVRPulls) > 0 || len(coverage.PolicyDegradations) > 0 || len(coverage.SkippedManifests) > 0 {
 		return true
 	}
+	if slices.Contains(coverage.MissingNamespaceControls, controlID) {
+		return true
+	}
 	for _, pull := range coverage.FailedGVRPulls {
 		if len(pull.Controls) == 0 || slices.Contains(pull.Controls, controlID) {
 			return true
 		}
 	}
-	return coverage.Degraded && len(coverage.FailedGVRPulls) == 0 && len(coverage.NotEvaluatedControls) == 0
+	return coverage.Degraded && len(coverage.FailedGVRPulls) == 0 && len(coverage.NotEvaluatedControls) == 0 && len(coverage.MissingNamespaceControls) == 0
 }
 
 func summaryContainsControl(report *scanReport, controlID string) bool {

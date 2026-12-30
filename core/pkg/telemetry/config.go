@@ -62,13 +62,17 @@ func ResolveConfig(flagEndpoint, version string) (Config, error) {
 		ServiceName: resolveServiceName(),
 		Version:     version,
 	}
+	flagEndpoint = strings.TrimSpace(flagEndpoint)
+	cfg.FromEnvironment = flagEndpoint == "" && hasEndpointInEnvironment()
+	if flagEndpoint == "" && !cfg.FromEnvironment {
+		return cfg, nil
+	}
+
 	if cfg.Protocol != ProtocolGRPC && cfg.Protocol != ProtocolHTTP {
 		return Config{}, fmt.Errorf("invalid %s %q: supported protocols are %q and %q", EnvProtocol, cfg.Protocol, ProtocolGRPC, ProtocolHTTP)
 	}
 
-	flagEndpoint = strings.TrimSpace(flagEndpoint)
-	if flagEndpoint == "" {
-		cfg.FromEnvironment = hasEndpointInEnvironment()
+	if cfg.FromEnvironment {
 		return cfg, nil
 	}
 
@@ -104,6 +108,16 @@ func parseEndpoint(raw string) (string, bool, error) {
 	if parsed.Host == "" {
 		return "", false, fmt.Errorf("invalid --otel-endpoint %q: missing host", raw)
 	}
+	// A URL may leave the port out, but one it names has to be usable. Port is
+	// empty for a colon with nothing after it too.
+	if strings.HasSuffix(parsed.Host, ":") {
+		return "", false, fmt.Errorf("invalid --otel-endpoint %q: missing port", raw)
+	}
+	if port := parsed.Port(); port != "" {
+		if err := validatePort(port); err != nil {
+			return "", false, fmt.Errorf("invalid --otel-endpoint %q: %w", raw, err)
+		}
+	}
 
 	switch parsed.Scheme {
 	case "http":
@@ -125,8 +139,21 @@ func validateHostPort(raw string) error {
 	if host == "" {
 		return fmt.Errorf("missing host")
 	}
-	if _, err := strconv.Atoi(port); err != nil {
-		return fmt.Errorf("port %q is not a number", port)
+	if port == "" {
+		return fmt.Errorf("missing port")
+	}
+	return validatePort(port)
+}
+
+func validatePort(port string) error {
+	for i := 0; i < len(port); i++ {
+		if port[i] < '0' || port[i] > '9' {
+			return fmt.Errorf("port %q is not a valid port number", port)
+		}
+	}
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || portNum == 0 {
+		return fmt.Errorf("port %q must be between 1 and 65535", port)
 	}
 	return nil
 }

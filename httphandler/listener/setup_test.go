@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -353,7 +354,9 @@ func TestServePprof_ListensWhenEnabled(t *testing.T) {
 	addr := "127.0.0.1:" + freePort(t)
 	t.Setenv("KS_PPROF_ADDR", addr)
 
-	servePprof()
+	server := servePprof()
+	require.NotNil(t, server)
+	t.Cleanup(func() { require.NoError(t, server.Close()) })
 
 	require.Eventually(t, func() bool {
 		resp, err := http.Get("http://" + addr + "/debug/pprof/")
@@ -373,16 +376,7 @@ func TestServePprof_DoesNotListenWhenDisabled(t *testing.T) {
 	addr := "127.0.0.1:" + freePort(t)
 	t.Setenv("KS_PPROF_ADDR", addr)
 
-	servePprof()
-
-	require.Never(t, func() bool {
-		conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
-		if err != nil {
-			return false
-		}
-		conn.Close()
-		return true
-	}, 250*time.Millisecond, 25*time.Millisecond, "pprof server must not listen when KS_PPROF_ENABLED is unset")
+	require.Nil(t, servePprof())
 }
 
 func freePort(t *testing.T) string {
@@ -463,6 +457,14 @@ func TestNewTLSReloader(t *testing.T) {
 	})
 }
 
+// backdateTLSFixture makes a subsequent write observable even on filesystems
+// with coarse timestamp resolution.
+func backdateTLSFixture(t *testing.T, path string) {
+	t.Helper()
+	stamp := time.Unix(946684800, 0) // 2000-01-01 UTC
+	require.NoError(t, os.Chtimes(path, stamp, stamp))
+}
+
 func TestTLSReloader_DynamicReload(t *testing.T) {
 	dir := t.TempDir()
 	certFile := filepath.Join(dir, "tls.crt")
@@ -472,6 +474,7 @@ func TestTLSReloader_DynamicReload(t *testing.T) {
 	require.NoError(t, os.WriteFile(certFile, certPEM1, 0o600))
 	require.NoError(t, os.WriteFile(keyFile, keyPEM1, 0o600))
 
+	backdateTLSFixture(t, certFile)
 	reloader, err := newTLSReloader(certFile, keyFile)
 	require.NoError(t, err)
 	require.NotNil(t, reloader)
@@ -482,9 +485,6 @@ func TestTLSReloader_DynamicReload(t *testing.T) {
 	parsed1, err := x509.ParseCertificate(cert1.Certificate[0])
 	require.NoError(t, err)
 	require.Equal(t, "initial.example.com", parsed1.Subject.CommonName)
-
-	// Sleep briefly to ensure filesystem mtime difference
-	time.Sleep(10 * time.Millisecond)
 
 	// Update files with new certificate
 	certPEM2, keyPEM2 := generateTestCertAndKey(t, "rotated.example.com")
@@ -508,6 +508,7 @@ func TestTLSReloader_FallbackOnInvalidRotatedFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(certFile, certPEM, 0o600))
 	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
 
+	backdateTLSFixture(t, certFile)
 	reloader, err := newTLSReloader(certFile, keyFile)
 	require.NoError(t, err)
 
@@ -516,8 +517,6 @@ func TestTLSReloader_FallbackOnInvalidRotatedFile(t *testing.T) {
 	parsed1, err := x509.ParseCertificate(cert1.Certificate[0])
 	require.NoError(t, err)
 	require.Equal(t, "stable.example.com", parsed1.Subject.CommonName)
-
-	time.Sleep(10 * time.Millisecond)
 
 	// Corrupt the cert file to simulate an in-progress or broken write
 	require.NoError(t, os.WriteFile(certFile, []byte("invalid-cert-bytes"), 0o600))
@@ -565,8 +564,6 @@ func TestTLSReloader_SymlinkRotation(t *testing.T) {
 	parsed1, err := x509.ParseCertificate(cert1.Certificate[0])
 	require.NoError(t, err)
 	require.Equal(t, "k8s-cert-1.example.com", parsed1.Subject.CommonName)
-
-	time.Sleep(10 * time.Millisecond)
 
 	// Atomically swap ..data symlink
 	tmpDataSymlink := filepath.Join(rootDir, "..data_tmp")
@@ -694,4 +691,73 @@ func TestTLSReloader_ConcurrentGetCertificate(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestLoadTLSKey_RejectsOversizedFile(t *testing.T) {
+	t.Setenv(filesizelimit.MaxFileSizeEnvVar, "64")
+	certFile, keyFile := writeTestTLSFiles(t)
+
+	pair, err := loadTLSKey(certFile, keyFile)
+	require.ErrorIs(t, err, errTLSFileTooLarge)
+	require.Nil(t, pair)
+}
+
+func TestLoadTLSKey_RejectsDirectory(t *testing.T) {
+	_, keyFile := writeTestTLSFiles(t)
+	dirPath := t.TempDir()
+
+	pair, err := loadTLSKey(dirPath, keyFile)
+	require.ErrorIs(t, err, errTLSFileNotRegular)
+	require.Nil(t, pair)
+}
+
+func TestTLSReloader_FallbackOnOversizedRotatedFile(t *testing.T) {
+	certFile, keyFile := writeTestTLSFiles(t)
+	backdateTLSFixture(t, certFile)
+	reloader, err := newTLSReloader(certFile, keyFile)
+	require.NoError(t, err)
+
+	cert1, err := reloader.GetCertificate(&tls.ClientHelloInfo{})
+	require.NoError(t, err)
+
+	t.Setenv(filesizelimit.MaxFileSizeEnvVar, "64")
+	certPEM2, keyPEM2 := generateTestCertAndKey(t, "oversized.example.com")
+	require.NoError(t, os.WriteFile(certFile, certPEM2, 0o600))
+	require.NoError(t, os.WriteFile(keyFile, keyPEM2, 0o600))
+
+	cert2, err := reloader.GetCertificate(&tls.ClientHelloInfo{})
+	require.NoError(t, err)
+	require.Equal(t, cert1.Certificate, cert2.Certificate)
+}
+
+func TestLoadTLSKey_PreservesSymlinkParentPath(t *testing.T) {
+	rootDir := t.TempDir()
+	cfgDir := filepath.Join(rootDir, "cfg")
+	secretsDir := filepath.Join(rootDir, "secrets")
+	currentDir := filepath.Join(secretsDir, "current")
+	require.NoError(t, os.MkdirAll(cfgDir, 0o700))
+	require.NoError(t, os.MkdirAll(currentDir, 0o700))
+
+	certPEM, keyPEM := generateTestCertAndKey(t, "symlink-parent.example.com")
+	require.NoError(t, os.WriteFile(filepath.Join(secretsDir, "tls.crt"), certPEM, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(secretsDir, "tls.key"), keyPEM, 0o600))
+
+	linkPath := filepath.Join(cfgDir, "link")
+	require.NoError(t, os.Symlink(currentDir, linkPath))
+
+	// Uncleaned relative traversal through symlink: /cfg/link/../tls.crt -> /secrets/tls.crt
+	certPath := linkPath + string(filepath.Separator) + ".." + string(filepath.Separator) + "tls.crt"
+	keyPath := linkPath + string(filepath.Separator) + ".." + string(filepath.Separator) + "tls.key"
+
+	pair, err := loadTLSKey(certPath, keyPath)
+	require.NoError(t, err)
+	require.NotNil(t, pair)
+
+	reloader, err := newTLSReloader(certPath, keyPath)
+	require.NoError(t, err)
+	cert, err := reloader.GetCertificate(&tls.ClientHelloInfo{})
+	require.NoError(t, err)
+	parsed, err := x509.ParseCertificate(cert.Certificate[0])
+	require.NoError(t, err)
+	require.Equal(t, "symlink-parent.example.com", parsed.Subject.CommonName)
 }

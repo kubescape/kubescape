@@ -2,7 +2,11 @@ package cautils
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
@@ -24,6 +28,8 @@ var typedResourceGVK = map[string]struct{ apiVersion, kind string }{
 	"kubernetes_daemonset":                  {"apps/v1", "DaemonSet"},
 	"kubernetes_daemon_set":                 {"apps/v1", "DaemonSet"},
 	"kubernetes_daemon_set_v1":              {"apps/v1", "DaemonSet"},
+	"kubernetes_replication_controller":     {"v1", "ReplicationController"},
+	"kubernetes_replication_controller_v1":  {"v1", "ReplicationController"},
 	"kubernetes_pod":                        {"v1", "Pod"},
 	"kubernetes_pod_v1":                     {"v1", "Pod"},
 	"kubernetes_service":                    {"v1", "Service"},
@@ -98,46 +104,54 @@ var typedResourceGVK = map[string]struct{ apiVersion, kind string }{
 // (block "container" -> field "containers"). Anything not listed here just
 // gets its singular name camelCased.
 var pluralOverrides = map[string]string{
-	"container":               "containers",
-	"init_container":          "initContainers",
-	"volume":                  "volumes",
-	"volume_mount":            "volumeMounts",
-	"env_from":                "envFrom",
-	"port":                    "ports",
-	"toleration":              "tolerations",
-	"host_alias":              "hostAliases",
-	"host_aliases":            "hostAliases",
-	"rule":                    "rules",
-	"path":                    "paths",
-	"subject":                 "subjects",
-	"image_pull_secret":       "imagePullSecrets",
-	"image_pull_secrets":      "imagePullSecrets",
-	"match_expressions":       "matchExpressions",
-	"match_expression":        "matchExpressions",
-	"match_fields":            "matchFields",
-	"match_field":             "matchFields",
-	"volume_claim_template":   "volumeClaimTemplates",
-	"http_header":             "httpHeaders",
-	"sysctl":                  "sysctls",
-	"limit":                   "limits",
-	"metric":                  "metrics",
-	"policy":                  "policies",
-	"node_selector_term":      "nodeSelectorTerms",
-	"node_selector_terms":     "nodeSelectorTerms",
-	"webhook":                 "webhooks",
-	"match_condition":         "matchConditions",
-	"match_conditions":        "matchConditions",
-	"match_label_expression":  "matchLabelExpressions",
-	"match_label_expressions": "matchLabelExpressions",
-	"allowed_topology":        "allowedTopologies",
-	"allowed_topologies":      "allowedTopologies",
-	"token_request":           "tokenRequests",
-	"token_requests":          "tokenRequests",
-	"subset":                  "subsets",
-	"endpoint":                "endpoints",
-	"address":                 "addresses",
-	"not_ready_address":       "notReadyAddresses",
-	"condition":               "conditions",
+	"container":                  "containers",
+	"init_container":             "initContainers",
+	"volume":                     "volumes",
+	"volume_mount":               "volumeMounts",
+	"volume_device":              "volumeDevices",
+	"volume_devices":             "volumeDevices",
+	"env_from":                   "envFrom",
+	"port":                       "ports",
+	"toleration":                 "tolerations",
+	"host_alias":                 "hostAliases",
+	"host_aliases":               "hostAliases",
+	"rule":                       "rules",
+	"path":                       "paths",
+	"subject":                    "subjects",
+	"image_pull_secret":          "imagePullSecrets",
+	"image_pull_secrets":         "imagePullSecrets",
+	"match_expressions":          "matchExpressions",
+	"match_expression":           "matchExpressions",
+	"match_fields":               "matchFields",
+	"match_field":                "matchFields",
+	"volume_claim_template":      "volumeClaimTemplates",
+	"http_header":                "httpHeaders",
+	"sysctl":                     "sysctls",
+	"limit":                      "limits",
+	"metric":                     "metrics",
+	"policy":                     "policies",
+	"node_selector_term":         "nodeSelectorTerms",
+	"node_selector_terms":        "nodeSelectorTerms",
+	"webhook":                    "webhooks",
+	"match_condition":            "matchConditions",
+	"match_conditions":           "matchConditions",
+	"match_label_expression":     "matchLabelExpressions",
+	"match_label_expressions":    "matchLabelExpressions",
+	"allowed_topology":           "allowedTopologies",
+	"allowed_topologies":         "allowedTopologies",
+	"token_request":              "tokenRequests",
+	"token_requests":             "tokenRequests",
+	"subset":                     "subsets",
+	"endpoint":                   "endpoints",
+	"address":                    "addresses",
+	"not_ready_address":          "notReadyAddresses",
+	"condition":                  "conditions",
+	"readiness_gate":             "readinessGates",
+	"topology_spread_constraint": "topologySpreadConstraints",
+	"option":                     "options",
+	"options":                    "options",
+	"on_pod_condition":           "onPodConditions",
+	"on_pod_conditions":          "onPodConditions",
 }
 
 // repeatableBlocks lists HCL block labels that always encode as a JSON array,
@@ -145,6 +159,7 @@ var pluralOverrides = map[string]string{
 // but the K8s field underneath (e.g. spec.containers) is always a list.
 var repeatableBlocks = map[string]bool{
 	"container": true, "init_container": true, "volume": true, "volume_mount": true,
+	"volume_device": true, "volume_devices": true,
 	"env": true, "env_from": true, "port": true, "ports": true, "toleration": true,
 	"host_alias": true, "host_aliases": true, "rule": true, "subject": true,
 	"image_pull_secret": true, "image_pull_secrets": true,
@@ -161,6 +176,12 @@ var repeatableBlocks = map[string]bool{
 	"token_request": true, "token_requests": true,
 	"subset": true, "endpoint": true,
 	"address": true, "not_ready_address": true,
+	"readiness_gate": true, "topology_spread_constraint": true,
+	"items": true, "sources": true,
+	"preferred_during_scheduling_ignored_during_execution": true,
+	"cluster_role_selectors":                               true,
+	"option":                                               true, "options": true,
+	"on_pod_condition": true, "on_pod_conditions": true,
 }
 
 // resourceMetaAttributes are Terraform meta-argument attributes valid on any
@@ -183,6 +204,30 @@ var resourceMetaBlocks = map[string]bool{
 	"lifecycle":   true,
 	"provisioner": true,
 	"connection":  true,
+}
+
+// providerControlAttributes are top-level attributes of the Kubernetes
+// provider's resources that tell the provider how to apply the object, such
+// as whether to wait for a rollout. They are not part of the Kubernetes object
+// the provider creates, so like the meta-arguments they are stripped at the
+// resource's top level only.
+var providerControlAttributes = map[string]bool{
+	"wait_for_rollout":                 true, // deployments, stateful sets, daemon sets
+	"wait_for_load_balancer":           true, // services, ingresses
+	"wait_for_completion":              true, // jobs
+	"wait_for_default_service_account": true, // namespaces
+	"wait_for_service_account_token":   true, // secrets
+	"wait_until_bound":                 true, // persistent volume claims
+	"auto_approve":                     true, // certificate signing requests
+	"target_state":                     true, // pods
+	"data_wo_revision":                 true, // secrets
+	"binary_data_wo_revision":          true, // secrets
+}
+
+// providerControlBlocks are the provider's top-level control blocks, stripped
+// for the same reason.
+var providerControlBlocks = map[string]bool{
+	"timeouts": true,
 }
 
 var fieldInitialisms = map[string]string{
@@ -229,6 +274,14 @@ func attributeNameFor(name string) string {
 		return "diskURI"
 	case "target_ww_ns":
 		return "targetWWNs"
+	case "timezone":
+		return "timeZone"
+	case "run_as_username":
+		// windows_options in a pod security_context.
+		return "runAsUserName"
+	case "endpoints_name":
+		// glusterfs volume source.
+		return "endpoints"
 	}
 	if name == "storage_provisioner" {
 		return "provisioner"
@@ -250,6 +303,19 @@ var rbdAttributeNames = map[string]string{
 // attributeKeyFor is attributeNameFor for an attribute of the block at path,
 // for the attributes whose Kubernetes name depends on the block they are in.
 func attributeKeyFor(path, name string) string {
+	if isSecretResource(path) {
+		// The provider sends data and the write-only data_wo as the Secret's
+		// stringData, and binary_data and binary_data_wo, already base64, as
+		// its data. A Secret has no binaryData field. The write-only values
+		// are kept even without their *_revision argument, which only tells
+		// the provider when to send them; they are masked like the rest.
+		switch name {
+		case "data", "data_wo":
+			return "stringData"
+		case "binary_data", "binary_data_wo":
+			return "data"
+		}
+	}
 	if strings.HasSuffix(path, ".rbd") {
 		if key, ok := rbdAttributeNames[name]; ok {
 			return key
@@ -354,6 +420,25 @@ func isConvertiblePortField(path, name string) bool {
 	return isNetworkPolicyPortField(path, name) || isLegacyIngressBackendPortField(path, name) || isIngressBackendServicePortNumberField(path, name)
 }
 
+// isSecretResource reports whether path is the top level of a Secret
+// resource. The provider takes its data attribute as plain text and sends it
+// as the Secret's stringData; data in Kubernetes holds base64 values.
+func isSecretResource(path string) bool {
+	return (strings.HasPrefix(path, "kubernetes_secret.") || strings.HasPrefix(path, "kubernetes_secret_v1.")) &&
+		strings.Count(path, ".") == 1
+}
+
+// isDaemonSetStrategyBlock reports whether blockType is the strategy block of
+// a DaemonSet spec. The provider calls it strategy, but builds the DaemonSet's
+// updateStrategy from it.
+func isDaemonSetStrategyBlock(path, blockType string) bool {
+	if blockType != "strategy" || !strings.HasSuffix(path, ".spec") || strings.Count(path, ".") != 2 {
+		return false
+	}
+	return strings.HasPrefix(path, "kubernetes_daemonset.") || strings.HasPrefix(path, "kubernetes_daemon_set.") ||
+		strings.HasPrefix(path, "kubernetes_daemon_set_v1.")
+}
+
 func isServiceAccountSecretBlock(path, blockType string) bool {
 	if blockType != "secret" {
 		return false
@@ -387,11 +472,73 @@ func usesHPAV2beta2(obj map[string]interface{}) bool {
 	return hasMetrics || hasBehavior
 }
 
+// isPodAffinityRequiredBlock reports whether blockType is the
+// required_during_scheduling_ignored_during_execution block of a pod affinity
+// or anti-affinity, which is a list of terms. The node affinity block of the
+// same name is a single NodeSelector.
+func isPodAffinityRequiredBlock(path, blockType string) bool {
+	if blockType != "required_during_scheduling_ignored_during_execution" {
+		return false
+	}
+	return strings.HasSuffix(path, ".pod_affinity") || strings.HasSuffix(path, ".pod_anti_affinity")
+}
+
+// projectedSourceBlocks are the blocks a projected volume's sources block can
+// hold, in the order the provider expands them.
+var projectedSourceBlocks = []string{"secret", "config_map", "downward_api", "service_account_token"}
+
+// isProjectedSourcesBlock reports whether blockType is the sources block of a
+// projected volume.
+func isProjectedSourcesBlock(path, blockType string) bool {
+	return blockType == "sources" && strings.HasSuffix(path, ".projected")
+}
+
+// projectedSources converts the sources blocks of a projected volume. One
+// sources block can hold several secret, config_map, downward_api and
+// service_account_token blocks, but a VolumeProjection holds a single source,
+// so the provider sends each of them as its own entry of sources. A block type
+// the provider doesn't have yet, such as cluster_trust_bundle, is kept the same
+// way after them rather than left out of the scan.
+func (c *terraformBodyConverter) projectedSources(blocks []terraformBlock, path string, node *terraformSourceNode) []interface{} {
+	sources := []interface{}{}
+	for _, b := range blocks {
+		byType := map[string][]terraformBlock{}
+		var otherTypes []string
+		for _, source := range c.blocks(b.Body, b.evalCtx, path, b.generated) {
+			if _, seen := byType[source.Type]; !seen && !slices.Contains(projectedSourceBlocks, source.Type) {
+				otherTypes = append(otherTypes, source.Type)
+			}
+			byType[source.Type] = append(byType[source.Type], source)
+		}
+		for _, blockType := range slices.Concat(projectedSourceBlocks, otherTypes) {
+			field := fieldNameFor(blockType)
+			for _, source := range byType[blockType] {
+				item := node.item(source.TypeRange)
+				value := c.bodyToMap(source.Body, source.evalCtx, path+"."+blockType, false, source.generated, item.field(field, source.TypeRange))
+				sources = append(sources, map[string]interface{}{field: value})
+			}
+		}
+	}
+	return sources
+}
+
 func isNestedHPAMetricBlock(path, blockType string) bool {
 	if blockType != "metric" {
 		return false
 	}
 	return strings.HasSuffix(path, ".external") || strings.HasSuffix(path, ".pods") || strings.HasSuffix(path, ".object")
+}
+
+// isEphemeralVolumeClaimTemplateBlock reports whether blockType is the
+// volume_claim_template of an ephemeral volume source. The provider reuses the
+// name from StatefulSet, but in an EphemeralVolumeSource it is a single object
+// named volumeClaimTemplate, not the list of volumeClaimTemplates a StatefulSet
+// takes.
+func isEphemeralVolumeClaimTemplateBlock(path, blockType string) bool {
+	if blockType != "volume_claim_template" {
+		return false
+	}
+	return strings.HasSuffix(path, ".ephemeral")
 }
 
 // isServiceTargetPortField reports whether name is a Service port's
@@ -434,12 +581,135 @@ func isSecurityContextIDField(path, name string) bool {
 	return false
 }
 
+// isJobTTLField reports whether name is a Job spec's ttl_seconds_after_finished,
+// in a Job or in a CronJob's job template. The provider declares it as a
+// string and parses it with strconv.Atoi.
+func isJobTTLField(path, name string) bool {
+	if name != "ttl_seconds_after_finished" || !strings.HasSuffix(path, ".spec") {
+		return false
+	}
+	return strings.HasPrefix(path, "kubernetes_job") || strings.HasPrefix(path, "kubernetes_cron_job")
+}
+
+// isReplicasField reports whether name is replicas in a Deployment or
+// StatefulSet spec. The provider declares it as a string, so that 0 can be
+// told apart from unset, and parses it with strconv.ParseInt; "" leaves it
+// unset.
+func isReplicasField(path, name string) bool {
+	if name != "replicas" || !strings.HasSuffix(path, ".spec") || strings.Count(path, ".") != 2 {
+		return false
+	}
+	return strings.HasPrefix(path, "kubernetes_deployment") || strings.HasPrefix(path, "kubernetes_stateful_set")
+}
+
+// ReplicationController uses a provider integer, so an empty string does
+// not have the unset semantics of Deployment and StatefulSet replicas.
+func isReplicationControllerReplicas(path, name string) bool {
+	if name != "replicas" || !strings.HasSuffix(path, ".spec") || strings.Count(path, ".") != 2 {
+		return false
+	}
+	resourceType, _, _ := strings.Cut(path, ".")
+	return resourceType == "kubernetes_replication_controller" || resourceType == "kubernetes_replication_controller_v1"
+}
+
+var replicaDecimal = regexp.MustCompile(`^([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE]([+-]?[0-9]+))?$`)
+
+// replicationControllerReplicaCount checks the decimal digits directly. A
+// fixed-precision conversion can round a long fraction to a whole number.
+func replicationControllerReplicaCount(s string) any {
+	parts := replicaDecimal.FindStringSubmatch(s)
+	if parts == nil || (parts[2] == "" && parts[3] == "") {
+		return s
+	}
+	var exponent int64
+	if parts[4] != "" {
+		var err error
+		exponent, err = strconv.ParseInt(parts[4], 10, 32)
+		if err != nil {
+			return s
+		}
+	}
+
+	digits := strings.TrimLeft(parts[2]+parts[3], "0")
+	if digits == "" {
+		return json.Number("0")
+	}
+	// Shift the decimal point by the exponent, accounting for any trailing
+	// zeros. An int32 needs at most ten digits, even for a huge exponent.
+	significant := strings.TrimRight(digits, "0")
+	zeros := exponent - int64(len(parts[3])) + int64(len(digits)-len(significant))
+	if zeros < 0 || int64(len(significant))+zeros > 10 {
+		return s
+	}
+	n, err := strconv.ParseInt(parts[1]+significant+strings.Repeat("0", int(zeros)), 10, 32)
+	if err != nil {
+		return s
+	}
+	return json.Number(strconv.FormatInt(n, 10))
+}
+
+// isRollingUpdateIntOrStringField reports whether name is max_surge or
+// max_unavailable in the rolling_update block of a Deployment or DaemonSet
+// strategy. The provider declares them as strings and converts them with
+// intstr.Parse, so "1" is the number 1 and "25%" stays a string.
+func isRollingUpdateIntOrStringField(path, name string) bool {
+	if name != "max_surge" && name != "max_unavailable" {
+		return false
+	}
+	return strings.HasSuffix(path, ".spec.strategy.rolling_update")
+}
+
+// isTolerationSecondsField reports whether name is toleration_seconds in a
+// pod toleration. The provider declares it as a string and parses it with
+// strconv.ParseInt; "" leaves it unset.
+func isTolerationSecondsField(path, name string) bool {
+	return name == "toleration_seconds" && (strings.HasSuffix(path, ".toleration") || path == "toleration")
+}
+
+// isEmptyUnsetField covers the string-typed numeric fields whose empty value
+// the provider treats as unset.
+func isEmptyUnsetField(path, name string) bool {
+	return isSecurityContextIDField(path, name) || isReplicasField(path, name) || isTolerationSecondsField(path, name)
+}
+
+// providerIntBits reports the bit size of the integer the provider parses
+// replicas, the rolling update limits and toleration seconds into. It parses
+// replicas and toleration seconds with strconv.ParseInt and the rolling update
+// limits with intstr.Parse, which holds an int32; both accept a leading sign,
+// so "+3" is 3 and "-1" is -1, and anything else, such as "25%", is not a
+// number.
+func providerIntBits(path, name string) (int, bool) {
+	switch {
+	case isReplicasField(path, name), isRollingUpdateIntOrStringField(path, name):
+		return 32, true
+	case isTolerationSecondsField(path, name):
+		return 64, true
+	}
+	return 0, false
+}
+
 // isStringTypedNumberField covers the provider's string-typed fields that hold
 // a number: int-or-string ports, where a value made of digits only is a port
 // number and anything else a port name, as intstr.Parse reads it, and the
 // security context IDs.
 func isStringTypedNumberField(path, name string) bool {
-	return isServiceTargetPortField(path, name) || isHandlerPortField(path, name) || isSecurityContextIDField(path, name)
+	return isServiceTargetPortField(path, name) || isHandlerPortField(path, name) || isSecurityContextIDField(path, name) ||
+		isJobTTLField(path, name)
+}
+
+// isVolumeFileModeField reports whether name is the default_mode of a secret,
+// config_map, downward_api or projected volume source, or the mode of one of
+// their items. The provider declares these as strings holding an octal number,
+// such as "0644", and parses them with strconv.ParseInt(v, 8, 32).
+func isVolumeFileModeField(path, name string) bool {
+	switch name {
+	case "default_mode":
+		return strings.HasSuffix(path, ".secret") || strings.HasSuffix(path, ".config_map") ||
+			strings.HasSuffix(path, ".downward_api") || strings.HasSuffix(path, ".projected")
+	case "mode":
+		return strings.HasSuffix(path, ".items")
+	}
+	return false
 }
 
 // isPDBIntOrStringField reports whether name is min_available or
@@ -456,15 +726,86 @@ func isPDBIntOrStringField(path, name string) bool {
 	return strings.Contains(path, "kubernetes_pod_disruption_budget")
 }
 
+// providerBoolFields are the attributes the provider declares as bools, taken
+// from its schema for the resources in typedResourceGVK. Each of these names
+// is a bool wherever it appears, so the name alone is enough.
+var providerBoolFields = map[string]bool{
+	"allocate_load_balancer_node_ports": true,
+	"allow_privilege_escalation":        true,
+	"allow_volume_expansion":            true,
+	"attach_required":                   true,
+	"auto_approve":                      true,
+	"automount_service_account_token":   true,
+	"enable_service_links":              true,
+	"global_default":                    true,
+	"host_ipc":                          true,
+	"host_network":                      true,
+	"host_pid":                          true,
+	"host_process":                      true,
+	"immutable":                         true,
+	"manual_selector":                   true,
+	"optional":                          true,
+	"paused":                            true,
+	"pod_info_on_mount":                 true,
+	"privileged":                        true,
+	"publish_not_ready_addresses":       true,
+	"read_only":                         true,
+	"read_only_root_filesystem":         true,
+	"ready":                             true,
+	"run_as_non_root":                   true,
+	"serving":                           true,
+	"share_process_namespace":           true,
+	"stdin":                             true,
+	"stdin_once":                        true,
+	"suspend":                           true,
+	"terminating":                       true,
+	"tty":                               true,
+}
+
+// terraformBoolString converts a string set on a bool attribute the way
+// Terraform does before the provider sees it: only "true", "false", "1" and
+// "0" convert, anything else is a Terraform error. strconv.ParseBool is not
+// used because it also takes "TRUE" and "True", which Terraform rejects.
+func terraformBoolString(s string) (bool, bool) {
+	switch s {
+	case "true", "1":
+		return true, true
+	case "false", "0":
+		return false, true
+	}
+	return false, false
+}
+
 func attributeValueFor(path, name string, val interface{}) interface{} {
-	// The provider keeps the security context IDs in strings so that "" can
-	// leave them unset: it sets runAsUser, runAsGroup and fsGroup only from a
-	// non-empty value.
-	if s, ok := val.(string); ok && s == "" && isSecurityContextIDField(path, name) {
+	// The provider keeps the security context IDs, replicas and toleration
+	// seconds in strings so that "" can leave them unset: it sets them only
+	// from a non-empty value.
+	if s, ok := val.(string); ok && s == "" && isEmptyUnsetField(path, name) {
 		return nil
+	}
+	if s, ok := val.(string); ok && isVolumeFileModeField(path, name) {
+		if mode, err := strconv.ParseInt(s, 8, 32); err == nil {
+			return json.Number(strconv.FormatInt(mode, 10))
+		}
+	}
+	if s, ok := val.(string); ok {
+		if isReplicationControllerReplicas(path, name) {
+			return replicationControllerReplicaCount(s)
+		}
+		if bits, ok := providerIntBits(path, name); ok {
+			if n, err := strconv.ParseInt(s, 10, bits); err == nil {
+				return json.Number(strconv.FormatInt(n, 10))
+			}
+			return val
+		}
 	}
 	if s, ok := val.(string); ok && (isConvertiblePortField(path, name) || isStringTypedNumberField(path, name) || isPDBIntOrStringField(path, name) || isEndpointSlicePortField(path, name)) && isDigitOnly(s) {
 		return json.Number(canonicalizeNumericString(s))
+	}
+	if s, ok := val.(string); ok && providerBoolFields[name] {
+		if b, ok := terraformBoolString(s); ok {
+			return b
+		}
 	}
 	return val
 }
@@ -478,17 +819,17 @@ func attributeValueFor(path, name string, val interface{}) interface{} {
 // are expanded with their iterator context before field conversion.
 func hclBodyToMap(body *hclsyntax.Body, evalCtx *hcl.EvalContext, errs *[]error, path string) map[string]interface{} {
 	converter := terraformBodyConverter{errs: errs, remaining: maxTerraformLocalSize}
-	return converter.bodyToMap(body, evalCtx, path, false, false)
+	return converter.bodyToMap(body, evalCtx, path, false, false, nil)
 }
 
-func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.EvalContext, path string, resource, generated bool) map[string]interface{} {
+func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.EvalContext, path string, resource, generated bool, parent *terraformSourceNode) map[string]interface{} {
 	out := map[string]interface{}{}
 
 	for name, attr := range body.Attributes {
 		if c.exhausted {
 			break
 		}
-		if resource && resourceMetaAttributes[name] {
+		if resource && (resourceMetaAttributes[name] || providerControlAttributes[name]) {
 			continue
 		}
 		val, diags := attr.Expr.Value(evalCtx)
@@ -499,12 +840,12 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 		if generated && !c.reserve(terraformValueSize(val, c.remaining)+len(name), path) {
 			continue
 		}
-		if generated {
-			checkReferences := len(attr.Expr.Variables()) > 0 || hasUnavailableTerraformFunctions(attr.Expr, evalCtx)
-			if !val.IsWhollyKnown() || (checkReferences && c.references.hasUnresolvableVariables(attr.Expr, evalCtx)) {
-				*c.errs = append(*c.errs, fmt.Errorf("%s: generated attribute %q contains unresolved references", path, name))
-				continue
-			}
+		// A successful evaluation can still hide an unresolved reference through try or can,
+		// in nested blocks as much as at the top of the resource.
+		checkReferences := len(attr.Expr.Variables()) > 0 || hasUnavailableTerraformFunctions(attr.Expr, evalCtx)
+		if !val.IsWhollyKnown() || (checkReferences && c.references.hasUnresolvableVariables(attr.Expr, evalCtx)) {
+			*c.errs = append(*c.errs, fmt.Errorf("%s: attribute %q contains unresolved references", path, name))
+			continue
 		}
 		value := attributeValueFor(path, name, ctyToGo(val))
 		if value == nil {
@@ -513,7 +854,9 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			// a rule read the field as set.
 			continue
 		}
-		out[attributeKeyFor(path, name)] = value
+		key := attributeKeyFor(path, name)
+		out[key] = c.references.sensitivity.markFields(value, attr.Expr, evalCtx, val)
+		parent.field(key, attr.NameRange).expression(attr.Expr, evalCtx)
 	}
 	if c.exhausted {
 		return out
@@ -523,6 +866,9 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 	}
 	if takesProviderNamespaceDefault(path) || isPersistentVolumeClaimRefBlock(path) {
 		applyProviderDefaults(body, evalCtx, out, providerNamespaceDefault)
+	}
+	if isJobPodFailurePolicyConditionBlock(path) {
+		applyProviderDefaults(body, evalCtx, out, providerPodFailurePolicyConditionDefaults)
 	}
 
 	grouped := map[string][]terraformBlock{}
@@ -534,6 +880,11 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			}
 			continue
 		}
+		// A provider control block is an ordinary block of the resource, so a
+		// dynamic block may generate it.
+		if resource && providerControlBlocks[b.Type] {
+			continue
+		}
 		if _, seen := grouped[b.Type]; !seen {
 			order = append(order, b.Type)
 		}
@@ -542,12 +893,8 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 
 	for _, blockType := range order {
 		blocks := grouped[blockType]
-		if isBackendServicePortBlock(path, blockType) {
-			out["port"] = c.bodyToMap(blocks[0].Body, blocks[0].evalCtx, path+"."+blockType, false, blocks[0].generated)
-			continue
-		}
 		if isPersistentVolumeSourceBlock(path, blockType) {
-			pvSource := c.bodyToMap(blocks[0].Body, blocks[0].evalCtx, path+"."+blockType, false, blocks[0].generated)
+			pvSource := c.bodyToMap(blocks[0].Body, blocks[0].evalCtx, path+"."+blockType, false, blocks[0].generated, parent)
 			for k, v := range pvSource {
 				out[k] = v
 			}
@@ -559,20 +906,39 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			field = "secrets"
 			isRepeatable = true
 		}
+		if isDaemonSetStrategyBlock(path, blockType) {
+			field = "updateStrategy"
+		}
 		if isNestedHPAMetricBlock(path, blockType) {
 			field = "metric"
 			isRepeatable = false
 		}
+		if isEphemeralVolumeClaimTemplateBlock(path, blockType) {
+			field = "volumeClaimTemplate"
+			isRepeatable = false
+		}
+		if isPodAffinityRequiredBlock(path, blockType) {
+			isRepeatable = true
+		}
 
+		if isBackendServicePortBlock(path, blockType) {
+			field, isRepeatable = "port", false
+		}
+		child := parent.field(field, blocks[0].TypeRange)
+		if isProjectedSourcesBlock(path, blockType) {
+			out[field] = c.projectedSources(blocks, path+"."+blockType, child)
+			continue
+		}
 		if isRepeatable {
 			var arr []interface{}
 			for _, b := range blocks {
-				arr = append(arr, c.bodyToMap(b.Body, b.evalCtx, path+"."+blockType, false, b.generated))
+				item := child.item(b.TypeRange)
+				arr = append(arr, c.bodyToMap(b.Body, b.evalCtx, path+"."+blockType, false, b.generated, item))
 			}
 			out[field] = arr
 			continue
 		}
-		out[field] = c.bodyToMap(blocks[0].Body, blocks[0].evalCtx, path+"."+blockType, false, blocks[0].generated)
+		out[field] = c.bodyToMap(blocks[0].Body, blocks[0].evalCtx, path+"."+blockType, false, blocks[0].generated, child)
 	}
 
 	if strings.HasSuffix(path, ".path") && strings.HasPrefix(path, "kubernetes_ingress_v1") {
@@ -595,7 +961,7 @@ func hclResourceBodyToMap(body *hclsyntax.Body, evalCtx *hcl.EvalContext, errs *
 	if len(references) > 0 {
 		converter.references = references[0]
 	}
-	return converter.bodyToMap(body, evalCtx, path, true, false)
+	return converter.bodyToMap(body, evalCtx, path, true, false, nil)
 }
 
 // extractTypedResources finds resource "kubernetes_<type>" "name" { ... }
@@ -603,9 +969,20 @@ func hclResourceBodyToMap(body *hclsyntax.Body, evalCtx *hcl.EvalContext, errs *
 // converts each into a K8s manifest map. Resource types with no entry in the
 // table are left alone (not guessed at); a metadata.name is defaulted from
 // the Terraform resource label when the block doesn't set one explicitly. A
-// resource with count or for_each becomes one manifest per known instance; a
-// count or for_each that can't be resolved is an error.
+// resource with count or for_each becomes one manifest per known instance.
+//
+// An attribute that can't be resolved is left unset rather than guessed at.
+// Its errors are returned as *terraformResourceError, so the loader can leave
+// out only that resource and still scan the rest of the configuration.
 func extractTypedResources(body hcl.Body, evalCtx *hcl.EvalContext, references ...terraformReferenceChecker) ([]map[string]interface{}, []error) {
+	manifests, errs := extractTypedResourceManifests(body, evalCtx, references...)
+	return terraformManifestObjects(manifests), errs
+}
+
+// extractTypedResourceManifests is extractTypedResources, keeping the source
+// range of the resource block each manifest was converted from and marking
+// the manifests of a resource with errors as incomplete.
+func extractTypedResourceManifests(body hcl.Body, evalCtx *hcl.EvalContext, references ...terraformReferenceChecker) ([]terraformManifest, []error) {
 	synBody, ok := body.(*hclsyntax.Body)
 	if !ok {
 		return nil, nil
@@ -615,7 +992,7 @@ func extractTypedResources(body hcl.Body, evalCtx *hcl.EvalContext, references .
 		reference = references[0]
 	}
 	var errs []error
-	var manifests []map[string]interface{}
+	var manifests []terraformManifest
 
 	for _, block := range synBody.Blocks {
 		if block.Type != "resource" || len(block.Labels) < 2 {
@@ -627,21 +1004,115 @@ func extractTypedResources(body hcl.Body, evalCtx *hcl.EvalContext, references .
 		}
 
 		path := block.Labels[0] + "." + block.Labels[1]
+		reference.sensitivity.startBlock()
 		instances, err := terraformResourceInstances(
 			syntaxAttribute(block.Body, "count"), syntaxAttribute(block.Body, "for_each"),
-			evalCtx, reference, path, block.Range().End.Byte-block.Range().Start.Byte)
+			evalCtx, reference, path, reference.sourceSize(block.Body, block.Range().End.Byte-block.Range().Start.Byte))
 		if err != nil {
-			errs = append(errs, err)
+			errs = append(errs, &terraformResourceError{resource: path, err: err})
 			continue
 		}
 		// All instances of the resource share one converter, so the values and
 		// dynamic blocks they generate are bounded together, not per instance.
-		converter := terraformBodyConverter{errs: &errs, remaining: maxTerraformLocalSize, references: reference}
+		var resourceErrs []error
+		converter := terraformBodyConverter{errs: &resourceErrs, remaining: maxTerraformLocalSize, references: reference}
+		var converted []terraformManifest
 		for _, instanceCtx := range instances {
-			manifests = append(manifests, typedResourceManifest(&converter, block, gvk.apiVersion, gvk.kind, instanceCtx, path))
+			source := newTerraformLocation(block.DefRange())
+			source.Instance = terraformInstanceKey(instanceCtx)
+			object := typedResourceManifest(&converter, block, gvk.apiVersion, gvk.kind, instanceCtx, path, source)
+			converted = append(converted, terraformManifest{
+				resource:        path,
+				object:          object,
+				source:          source,
+				sensitiveFields: reference.sensitivity.takeFields(object),
+			})
 		}
+		for _, err := range resourceErrs {
+			errs = append(errs, &terraformResourceError{resource: path, err: err})
+		}
+		for i := range converted {
+			converted[i].incomplete = len(resourceErrs) > 0
+		}
+		manifests = append(manifests, converted...)
 	}
 	return manifests, errs
+}
+
+// terraformResourceError is an error converting one resource, such as an
+// attribute that depends on another resource, a data source or a variable
+// without a value, or a manifest that is no Kubernetes object. Only that
+// resource is left out of the scan.
+type terraformResourceError struct {
+	// resource is the resource's address, such as kubernetes_pod_v1.web.
+	resource string
+	// invalid is set when the resource could be resolved, but isn't a
+	// Kubernetes object.
+	invalid bool
+	err     error
+}
+
+func (e *terraformResourceError) Error() string {
+	return e.err.Error()
+}
+
+func (e *terraformResourceError) Unwrap() error {
+	return e.err
+}
+
+// onlyTerraformResourceErrors returns the resources errs left out, in order
+// and without repeats, when every error in errs is a *terraformResourceError,
+// so the rest of the configuration can still be scanned. ok is false when errs
+// is empty or holds any other error.
+func onlyTerraformResourceErrors(errs []error) (resources []string, ok bool) {
+	resources, _, others := splitTerraformResourceErrors(errs)
+	if len(errs) == 0 || len(others) > 0 {
+		return nil, false
+	}
+	return resources, true
+}
+
+// splitTerraformResourceErrors splits errs into the resources that were left
+// out, in order and without repeats, with the *terraformResourceError values
+// that name them, and every other error.
+func splitTerraformResourceErrors(errs []error) (resources []string, resourceErrs, others []error) {
+	seen := map[string]bool{}
+	for _, err := range errs {
+		var resourceErr *terraformResourceError
+		if !errors.As(err, &resourceErr) {
+			others = append(others, err)
+			continue
+		}
+		resourceErrs = append(resourceErrs, err)
+		if !seen[resourceErr.resource] {
+			seen[resourceErr.resource] = true
+			resources = append(resources, resourceErr.resource)
+		}
+	}
+	return resources, resourceErrs, others
+}
+
+// terraformUnresolvedResourcesSkip records that some resources of the
+// Terraform configuration in dir were left out. Like the other Terraform
+// skips, its reason carries neither resource labels nor file names, which
+// --hide can't anonymize in free text; the resources are listed in Resources,
+// which it does, and the scan logs name them with the reasons.
+func terraformUnresolvedResourcesSkip(dir string, resources []string) SkippedManifest {
+	return SkippedManifest{
+		Path:      dir,
+		Reason:    fmt.Sprintf("%d%s", len(resources), terraformUnresolvedResourcesReasonSuffix),
+		Resources: resources,
+	}
+}
+
+// terraformInvalidResourcesSkip is terraformUnresolvedResourcesSkip for
+// resources whose manifest is no Kubernetes object.
+func terraformInvalidResourcesSkip(dir string, resources []string) SkippedManifest {
+	return SkippedManifest{
+		Path:      dir,
+		Reason:    fmt.Sprintf("%d%s", len(resources), terraformInvalidResourcesReasonSuffix),
+		Resources: resources,
+	}
 }
 
 // syntaxAttribute returns the named attribute of body, or nil when it isn't set.
@@ -654,8 +1125,8 @@ func syntaxAttribute(body *hclsyntax.Body, name string) *hcl.Attribute {
 
 // typedResourceManifest converts one instance of a typed resource block,
 // evaluated in evalCtx, into a Kubernetes manifest.
-func typedResourceManifest(converter *terraformBodyConverter, block *hclsyntax.Block, apiVersion, kind string, evalCtx *hcl.EvalContext, path string) map[string]interface{} {
-	obj := converter.bodyToMap(block.Body, evalCtx, path, true, false)
+func typedResourceManifest(converter *terraformBodyConverter, block *hclsyntax.Block, apiVersion, kind string, evalCtx *hcl.EvalContext, path string, source *terraformSourceNode) map[string]interface{} {
+	obj := converter.bodyToMap(block.Body, evalCtx, path, true, false, source)
 	obj["apiVersion"] = apiVersion
 	if block.Labels[0] == "kubernetes_horizontal_pod_autoscaler" && usesHPAV2beta2(obj) {
 		obj["apiVersion"] = "autoscaling/v2beta2"
@@ -683,7 +1154,7 @@ func podSpecBlockPath(kind string) string {
 	switch kind {
 	case "Pod":
 		return "spec"
-	case "Deployment", "StatefulSet", "DaemonSet", "Job":
+	case "Deployment", "StatefulSet", "DaemonSet", "ReplicationController", "Job":
 		return "spec.template.spec"
 	case "CronJob":
 		return "spec.job_template.spec.template.spec"
@@ -720,6 +1191,26 @@ func isPodSpecBlockPath(path string) bool {
 	want := podSpecBlockPath(kind)
 	return want != "" && blocks == want
 }
+
+// isJobPodFailurePolicyConditionBlock reports whether path is a condition
+// pattern in the pod failure policy of a Job or a CronJob's job template.
+func isJobPodFailurePolicyConditionBlock(path string) bool {
+	kind, blocks, ok := typedBlockPath(path)
+	if !ok {
+		return false
+	}
+	const jobConditionPath = "spec.pod_failure_policy.rule.on_pod_condition"
+	switch kind {
+	case "Job":
+		return blocks == jobConditionPath
+	case "CronJob":
+		return blocks == "spec.job_template."+jobConditionPath
+	}
+	return false
+}
+
+// The provider's on_pod_condition schema defaults status to "True".
+var providerPodFailurePolicyConditionDefaults = map[string]interface{}{"status": "True"}
 
 // clusterScopedTypedKinds are the typed resource kinds that live in no
 // namespace. The provider gives their metadata no namespace field.
@@ -827,6 +1318,20 @@ type terraformReferenceChecker struct {
 	proofVariables      map[hcl.Expression][]hcl.Traversal
 	referenceResults    map[terraformReferenceContext]terraformReferenceResult
 	forItems            map[terraformReferenceContext]terraformForItems
+	// sourceSizes holds the source size of resource bodies merged from
+	// override files, whose own source ranges cover only the base block.
+	sourceSizes map[*hclsyntax.Body]int
+	sensitivity *terraformSensitivity
+}
+
+// sourceSize is the source size in bytes of a resource block with the given
+// body: span, the size of its source range, unless the body was merged from
+// override files.
+func (c *terraformReferenceChecker) sourceSize(body *hclsyntax.Body, span int) int {
+	if size, ok := c.sourceSizes[body]; ok {
+		return size
+	}
+	return span
 }
 
 type terraformReferenceResult struct {
@@ -1195,6 +1700,8 @@ func (c *terraformReferenceChecker) hasUnresolvableSelection(expr hcl.Expression
 	}
 
 	if call, ok := expr.(*hclsyntax.FunctionCallExpr); ok && call.Name == "coalesce" {
+		// Types of the skipped arguments, which still shape the result type.
+		var skippedTypes []cty.Type
 		for i, rawArg := range call.Args {
 			arg := unwrapParentheses(rawArg)
 			val, diags := c.expressionValue(arg, evalCtx)
@@ -1211,9 +1718,12 @@ func (c *terraformReferenceChecker) hasUnresolvableSelection(expr hcl.Expression
 				if c.hasUnresolvableVariables(arg, evalCtx) {
 					return true
 				}
+				if ty := terraformCoalesceArgumentType(val); ty != cty.NilType {
+					skippedTypes = append(skippedTypes, ty)
+				}
 				continue
 			}
-			if !c.coalesceTypesIndependent(call.Args[i+1:], evalCtx, val.Type()) {
+			if !c.coalesceTypesIndependent(call.Args[i+1:], evalCtx, val.Type(), skippedTypes) {
 				return true
 			}
 			return c.hasUnresolvableSelection(arg, evalCtx, selection)
@@ -1610,9 +2120,13 @@ func terraformFunctionAvailable(name string, ctx *hcl.EvalContext) bool {
 	return false
 }
 
-func hasUnavailableTerraformFunctions(expr hclsyntax.Expression, ctx *hcl.EvalContext) bool {
+func hasUnavailableTerraformFunctions(expr hcl.Expression, ctx *hcl.EvalContext) bool {
+	synNode, ok := expr.(hclsyntax.Node)
+	if !ok {
+		return false
+	}
 	unavailable := false
-	hclsyntax.VisitAll(expr, func(node hclsyntax.Node) hcl.Diagnostics {
+	hclsyntax.VisitAll(synNode, func(node hclsyntax.Node) hcl.Diagnostics {
 		if call, ok := node.(*hclsyntax.FunctionCallExpr); ok && !terraformFunctionAvailable(call.Name, ctx) {
 			unavailable = true
 		}

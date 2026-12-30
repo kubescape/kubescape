@@ -3,7 +3,6 @@ package cautils
 import (
 	"fmt"
 	"path/filepath"
-	"time"
 
 	"github.com/kubescape/go-git-url/apis"
 	"github.com/kubescape/go-logger"
@@ -38,7 +37,6 @@ func (g *gitRepository) GetFileLastCommit(filePath string) (*apis.Commit, error)
 }
 
 func (g *gitRepository) buildCommitMap() {
-	filePathToCommitTime := map[string]time.Time{}
 	filePathToCommit := map[string]*gitlog.Commit{}
 	allCommits, err := g.gitRepo.Log(nil, &gitlog.Params{IgnoreMerges: true})
 	if err != nil {
@@ -50,16 +48,8 @@ func (g *gitRepository) buildCommitMap() {
 	// builds a map of all files to their last commit
 	for _, commit := range allCommits {
 		for _, file := range commit.Files {
-			commitTime := commit.Author.Date
-
-			// In case we have the commit information for the file which is not the latest - we override it
-			if currentCommitTime, exists := filePathToCommitTime[file]; exists {
-				if currentCommitTime.Before(commitTime) {
-					filePathToCommitTime[file] = commitTime
-					filePathToCommit[file] = commit
-				}
-			} else {
-				filePathToCommitTime[file] = commitTime
+			// Keep the first commit encountered when author dates tie.
+			if current := filePathToCommit[file]; current == nil || current.Author.Date.Before(commit.Author.Date) {
 				filePathToCommit[file] = commit
 			}
 		}

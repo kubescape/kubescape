@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2405,4 +2406,127 @@ func TestCreatePolicyBindingCmd_OutputFlagValidation(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "is a directory, not a file")
 	})
+}
+
+func TestGeneratePolicyCmd(t *testing.T) {
+	t.Run("generate by control ID writes ValidatingAdmissionPolicy", func(t *testing.T) {
+		cmd := getGeneratePolicyCmd()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetArgs([]string{"--control", "C-0016"})
+		require.NoError(t, cmd.Execute())
+		assert.Contains(t, buf.String(), "kind: ValidatingAdmissionPolicy")
+		assert.Contains(t, buf.String(), "name: kubescape-c-0016-allow-privilege-escalation")
+	})
+
+	t.Run("generate by policy name writes ValidatingAdmissionPolicy", func(t *testing.T) {
+		cmd := getGeneratePolicyCmd()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetArgs([]string{"--policy", "kubescape-c-0016-allow-privilege-escalation"})
+		require.NoError(t, cmd.Execute())
+		assert.Contains(t, buf.String(), "kind: ValidatingAdmissionPolicy")
+	})
+
+	t.Run("absent control returns clear no CEL equivalent error", func(t *testing.T) {
+		cmd := getGeneratePolicyCmd()
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		cmd.SetArgs([]string{"--control", "C-9999"})
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `control "C-9999" has no CEL equivalent yet`)
+	})
+
+	t.Run("absent policy returns clear no CEL equivalent error", func(t *testing.T) {
+		cmd := getGeneratePolicyCmd()
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		cmd.SetArgs([]string{"--policy", "nonexistent-policy"})
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `policy "nonexistent-policy" has no CEL equivalent yet`)
+	})
+
+	t.Run("missing both flags fails", func(t *testing.T) {
+		cmd := getGeneratePolicyCmd()
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		cmd.SetArgs([]string{})
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "either --policy or --control must be specified")
+	})
+
+	t.Run("both flags specified fails", func(t *testing.T) {
+		cmd := getGeneratePolicyCmd()
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		cmd.SetArgs([]string{"--control", "C-0016", "--policy", "kubescape-c-0016-allow-privilege-escalation"})
+		err := cmd.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "only one of --policy or --control can be specified")
+	})
+
+	t.Run("output to file writes manifest", func(t *testing.T) {
+		outFile := filepath.Join(t.TempDir(), "policy.yaml")
+		cmd := getGeneratePolicyCmd()
+		cmd.SetArgs([]string{"--control", "C-0016", "--output", outFile})
+		require.NoError(t, cmd.Execute())
+		content, err := os.ReadFile(outFile)
+		require.NoError(t, err)
+		assert.Contains(t, string(content), "kind: ValidatingAdmissionPolicy")
+	})
+}
+
+// TestCreatePolicyBindingCmdRejectsEmptySelectorFlags covers a selector flag
+// given an empty value, as from an unset shell variable. Parsed as an empty
+// list, it read as an omitted flag, and the binding matched everything the
+// policy matches instead of what the flag was meant to narrow it to.
+func TestCreatePolicyBindingCmdRejectsEmptySelectorFlags(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "empty namespace", args: []string{"--namespace", ""}, wantErr: "--namespace was given an empty value"},
+		{name: "empty namespace with equals", args: []string{"--namespace="}, wantErr: "--namespace was given an empty value"},
+		{name: "empty label", args: []string{"--label", ""}, wantErr: "--label was given an empty value"},
+		{name: "empty resource rule", args: []string{"--resource-rule", ""}, wantErr: "--resource-rule was given an empty value"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := getCreatePolicyBindingCmd()
+			cmd.SetOut(&out)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(append([]string{"--name", "my-binding", "--control", "C-0016"}, tt.args...))
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.NotContains(t, out.String(), "ValidatingAdmissionPolicyBinding", "no binding may be written")
+		})
+	}
+
+	for _, tt := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "no selector flags", want: "matchResources: {}"},
+		{name: "namespace", args: []string{"--namespace", "team-a"}, want: "- team-a"},
+		{name: "empty value next to a namespace", args: []string{"--namespace", "", "--namespace", "team-a"}, want: "- team-a"},
+		{name: "label", args: []string{"--label", "app=web"}, want: "app: web"},
+		{name: "resource rule", args: []string{"--resource-rule", "apps/v1/deployments"}, want: "- deployments"},
+	} {
+		t.Run("accepts "+tt.name, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := getCreatePolicyBindingCmd()
+			cmd.SetOut(&out)
+			cmd.SetArgs(append([]string{"--name", "my-binding", "--control", "C-0016"}, tt.args...))
+
+			require.NoError(t, cmd.Execute())
+			assert.Contains(t, out.String(), tt.want)
+		})
+	}
 }

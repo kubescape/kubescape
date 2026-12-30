@@ -220,6 +220,10 @@ func TestReadResourceWithFakeClient(t *testing.T) {
 		Spec: storagev1beta1.VulnerabilityManifestSpec{Payload: storagev1beta1.GrypeDocument{Matches: []storagev1beta1.Match{
 			{Vulnerability: storagev1beta1.Vulnerability{VulnerabilityMetadata: storagev1beta1.VulnerabilityMetadata{ID: "CVE-1"}}},
 			{Vulnerability: storagev1beta1.Vulnerability{VulnerabilityMetadata: storagev1beta1.VulnerabilityMetadata{ID: "CVE-2"}}},
+			{
+				Vulnerability:          storagev1beta1.Vulnerability{VulnerabilityMetadata: storagev1beta1.VulnerabilityMetadata{ID: "GHSA-3"}},
+				RelatedVulnerabilities: []storagev1beta1.VulnerabilityMetadata{{ID: "CVE-3"}},
+			},
 		}}},
 	}
 	client := storagefake.NewClientset(manifest)
@@ -231,9 +235,13 @@ func TestReadResourceWithFakeClient(t *testing.T) {
 		wantIDs []string
 		details bool
 	}{
-		{name: "default CVE list", uri: "kubescape://vulnerability-manifests/security/manifest", wantIDs: []string{"CVE-1", "CVE-2"}},
-		{name: "explicit CVE list", uri: "kubescape://vulnerability-manifests/security/manifest/cve_list", wantIDs: []string{"CVE-1", "CVE-2"}},
+		{name: "default CVE list", uri: "kubescape://vulnerability-manifests/security/manifest", wantIDs: []string{"CVE-1", "CVE-2", "GHSA-3"}},
+		{name: "explicit CVE list", uri: "kubescape://vulnerability-manifests/security/manifest/cve_list", wantIDs: []string{"CVE-1", "CVE-2", "GHSA-3"}},
 		{name: "CVE details", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/CVE-2", wantIDs: []string{"CVE-2"}, details: true},
+		{name: "CVE details ignore case", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/cve-2", wantIDs: []string{"CVE-2"}, details: true},
+		{name: "CVE details by related CVE", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/CVE-3", wantIDs: []string{"GHSA-3"}, details: true},
+		{name: "CVE details by advisory ID", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/GHSA-3", wantIDs: []string{"GHSA-3"}, details: true},
+		{name: "missing CVE details", uri: "kubescape://vulnerability-manifests/security/manifest/cve_details/CVE-999", wantIDs: nil, details: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := mcp.ReadResourceRequest{}
@@ -385,4 +393,81 @@ func assertConfigurationScanNamespaces(want ...string) func(*testing.T, any) {
 		}
 		assert.ElementsMatch(t, want, got)
 	}
+}
+
+func TestReadResourceEmptyMatches(t *testing.T) {
+	manifest := &storagev1beta1.VulnerabilityManifest{
+		ObjectMeta: metav1.ObjectMeta{Name: "empty-manifest", Namespace: "security"},
+	}
+	client := storagefake.NewClientset(manifest)
+	ksServer := &KubescapeMcpserver{ksClient: client.SpdxV1beta1()}
+
+	req := mcp.ReadResourceRequest{}
+	req.Params.URI = "kubescape://vulnerability-manifests/security/empty-manifest/cve_list"
+	contents, err := ksServer.ReadResource(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, contents, 1)
+	text, ok := contents[0].(mcp.TextResourceContents)
+	require.True(t, ok)
+	assert.Equal(t, "null", text.Text)
+}
+
+func BenchmarkReadResource_CVEList(b *testing.B) {
+	for _, count := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("matches_%d", count), func(b *testing.B) {
+			matches := make([]storagev1beta1.Match, count)
+			for i := 0; i < count; i++ {
+				matches[i] = storagev1beta1.Match{
+					Vulnerability: storagev1beta1.Vulnerability{
+						VulnerabilityMetadata: storagev1beta1.VulnerabilityMetadata{
+							ID:       fmt.Sprintf("CVE-2026-%05d", i),
+							Severity: "High",
+						},
+					},
+				}
+			}
+			manifest := &storagev1beta1.VulnerabilityManifest{
+				ObjectMeta: metav1.ObjectMeta{Name: "manifest", Namespace: "security"},
+				Spec:       storagev1beta1.VulnerabilityManifestSpec{Payload: storagev1beta1.GrypeDocument{Matches: matches}},
+			}
+			client := storagefake.NewClientset(manifest)
+			ksServer := &KubescapeMcpserver{ksClient: client.SpdxV1beta1()}
+			req := mcp.ReadResourceRequest{}
+			req.Params.URI = "kubescape://vulnerability-manifests/security/manifest/cve_list"
+			ctx := context.Background()
+
+			b.ResetTimer()
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := ksServer.ReadResource(ctx, req); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestGetConfigurationDrift_NilKubernetesClientReturnsError(t *testing.T) {
+	profile := &storagev1beta1.ContainerProfile{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-profile", Namespace: "default"},
+	}
+	ksClient := storagefake.NewClientset(profile)
+	ksServer := &KubescapeMcpserver{
+		ksClient:  ksClient.SpdxV1beta1(),
+		k8sClient: &k8sinterface.KubernetesApi{},
+	}
+
+	require.NotPanics(t, func() {
+		result, err := ksServer.CallTool(context.Background(), "get_configuration_drift", map[string]any{
+			"profile_name":  "test-profile",
+			"workload_name": "test-workload",
+			"workload_kind": "pod",
+		})
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.True(t, result.IsError)
+		var toolErr ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+		assert.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+	})
 }

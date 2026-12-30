@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,9 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/kubescape/kubescape/v4/core/mocks"
+	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
+	"github.com/kubescape/kubescape/v4/core/pkg/watch"
 	v1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -64,6 +68,9 @@ func TestValidateWatchFlags(t *testing.T) {
 		{name: "raw resources omitted by the flag", args: []string{"."}, flags: []string{"--omit-raw-resources"}, mutate: func(info *cautils.ScanInfo) { info.OmitRawResources = true }, wantErr: "--omit-raw-resources cannot be used with --watch"},
 		{name: "raw resources explicitly kept by the flag", args: []string{"."}, flags: []string{"--omit-raw-resources=false"}},
 		{name: "another view", args: []string{"."}, mutate: func(info *cautils.ScanInfo) { info.View = string(cautils.ControlViewType) }, wantErr: "--view"},
+		{name: "security view mixed case", args: []string{"."}, mutate: func(info *cautils.ScanInfo) { info.View = "Security" }},
+		{name: "security view whitespace-padded", args: []string{"."}, mutate: func(info *cautils.ScanInfo) { info.View = " security " }},
+		{name: "another view mixed case", args: []string{"."}, mutate: func(info *cautils.ScanInfo) { info.View = "Control" }, wantErr: "--view"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -268,6 +275,54 @@ func TestWatchReportsWhatEachChangeDid(t *testing.T) {
 	assert.Contains(t, w.out.String(), "Watching "+dir)
 	assert.Contains(t, w.out.String(), "Watch stopped.")
 	assert.Empty(t, w.errOut.String())
+}
+
+// Each kind of finding a scan lists is under its own heading, and a list cut
+// at maxListedFindings says how many more there are.
+func TestWatchListsEachKindUnderItsHeadingWithHowManyMore(t *testing.T) {
+	finding := func(container int) diff.ControlChange {
+		return diff.ControlChange{ControlID: "C-0001", ControlName: "control", ResourceID: "app.yaml::v1::default::Pod::web",
+			Path: fmt.Sprintf("spec.containers[%d].image", container)}
+	}
+	n := maxListedFindings + 2
+	result := &watch.Result{Incomparable: []diff.ControlChange{finding(0)}}
+	for i := 0; i < n; i++ {
+		result.Changed = append(result.Changed, watch.ChangedFinding{Before: finding(i), After: finding(i + 1)})
+		result.Renamed = append(result.Renamed, watch.RenamedFinding{Finding: finding(i), From: "old.yaml::v1::default::Pod::web"})
+	}
+
+	var out bytes.Buffer
+	(&watchSession{out: &out}).report(nil, &watch.Observation{Result: result})
+	text := out.String()
+
+	assert.Contains(t, text, fmt.Sprintf("Findings: 0 new, 0 resolved, %d changed, 0 removed, %d renamed, 0 existing, 1 not comparable.\n", n, n))
+	notComparable := strings.Index(text, "Not comparable:\n")
+	changed := strings.Index(text, "Changed:\n")
+	renamed := strings.Index(text, "Renamed:\n")
+	require.True(t, notComparable >= 0 && changed > notComparable && renamed > changed, "every kind has its heading:\n%s", text)
+
+	assert.Equal(t, 1, strings.Count(text[notComparable:changed], "  ? "), "only the finding that is not comparable is under its heading")
+	assert.Equal(t, maxListedFindings, strings.Count(text[changed:renamed], "  ~ "))
+	assert.Contains(t, text[changed:renamed], "  ~ [C-0001] control on app.yaml::v1::default::Pod::web at spec.containers[1].image\n"+
+		"      moved from \"spec.containers[0].image\" to \"spec.containers[1].image\"\n")
+	assert.Contains(t, text[changed:renamed], "  ... and 2 more\n")
+	assert.Equal(t, maxListedFindings, strings.Count(text[renamed:], "  > "))
+	assert.Contains(t, text[renamed:], "  > [C-0001] control on app.yaml::v1::default::Pod::web at spec.containers[0].image\n"+
+		"      moved with its resource from old.yaml::v1::default::Pod::web\n")
+	assert.Contains(t, text[renamed:], "  ... and 2 more\n")
+}
+
+func TestWatchReportsConfirmedFailuresBeforeFirstCompleteScan(t *testing.T) {
+	var out bytes.Buffer
+	session := watchSession{out: &out}
+	session.report(&watchScan{FailedControls: 1, FailedResources: 2}, &watch.Observation{
+		Gaps: []string{"namespace-dependent checks were skipped for: C-TEST"},
+	})
+
+	assert.Contains(t, out.String(), "Scan incomplete")
+	assert.Contains(t, out.String(), "Confirmed findings: 1 failing control(s) on 2 resource(s)")
+	assert.NotContains(t, out.String(), "Initial scan complete")
+	assert.NotContains(t, out.String(), "Scan complete")
 }
 
 // A scan that could not read a manifest is not a baseline, and what it did not
@@ -709,6 +764,271 @@ func TestWatchSecurityScanWatchesWhatAKustomizationInputRenders(t *testing.T) {
 	require.NoError(t, stop())
 }
 
+func TestWatchSecurityScanWatchesSharedKustomizeBase(t *testing.T) {
+	for _, name := range []string{"outside the scan root", "excluded from the scan"} {
+		t.Run(name, func(t *testing.T) {
+			repo := t.TempDir()
+			overlay := filepath.Join(repo, "overlay")
+			base := filepath.Join(repo, "base")
+			pod := filepath.Join(base, "pod.yaml")
+			const kustomization = "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: "
+			writeFile(t, filepath.Join(overlay, "kustomization.yaml"), kustomization+"[../base]\n")
+			writeFile(t, filepath.Join(base, "kustomization.yaml"), kustomization+"[pod.yaml]\n")
+			writeFile(t, pod, podManifest("web", false))
+			root := overlay
+			if name == "excluded from the scan" {
+				root = repo
+				writeFile(t, filepath.Join(repo, cautils.IgnoreFileName), "base/\n")
+			}
+
+			out, stop := startSecurityWatch(t, localWatchScanInfo(t, root))
+			out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+			out.waitFor(t, "No change in findings")
+			writeFile(t, pod, podManifest("web", true))
+			out.waitFor(t, "0 new, 1 resolved")
+			require.NoError(t, stop())
+		})
+	}
+}
+
+func TestWatchSecurityScanFollowsChangedKustomizeBase(t *testing.T) {
+	repo := t.TempDir()
+	overlay := filepath.Join(repo, "overlay", "kustomization.yaml")
+	first := filepath.Join(repo, "first")
+	second := filepath.Join(repo, "second")
+	const kustomization = "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: "
+	writeFile(t, overlay, kustomization+"[../first]\n")
+	writeFile(t, filepath.Join(first, "kustomization.yaml"), kustomization+"[pod.yaml]\n")
+	writeFile(t, filepath.Join(first, "pod.yaml"), podManifest("web", false))
+	writeFile(t, filepath.Join(second, "kustomization.yaml"), kustomization+"[pod.yaml]\n")
+	pod := filepath.Join(second, "pod.yaml")
+	writeFile(t, pod, podManifest("web", true))
+
+	out, stop := startSecurityWatch(t, localWatchScanInfo(t, overlay))
+	out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+	out.waitFor(t, "No change in findings")
+	writeFile(t, overlay, kustomization+"[../second]\n")
+	out.waitFor(t, "0 new, 1 resolved")
+	out.waitFor(t, "No change in findings")
+
+	// Editors often replace the dependency by renaming a temporary file.
+	replacement := filepath.Join(second, "pod.tmp")
+	writeFile(t, replacement, podManifest("web", false))
+	require.NoError(t, os.Rename(replacement, pod))
+	out.waitFor(t, "1 new, 0 resolved")
+	require.NoError(t, stop())
+}
+
+func TestWatchSecurityScanRecoversWhenSharedKustomizeBaseAppears(t *testing.T) {
+	repo := t.TempDir()
+	overlay := filepath.Join(repo, "overlay")
+	base := filepath.Join(repo, "base")
+	const kustomization = "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: "
+	writeFile(t, filepath.Join(overlay, "kustomization.yaml"), kustomization+"[../base]\n")
+
+	out, stop := startSecurityWatchOutput(t, localWatchScanInfo(t, overlay))
+	out.waitFor(t, "the watch waits for a change")
+	out.waitFor(t, "Scan failed")
+	require.NoError(t, os.Mkdir(base, 0o750))
+	out.waitFor(t, "Change detected, scanning again...")
+	writeFile(t, filepath.Join(base, "kustomization.yaml"), kustomization+"[pod.yaml]\n")
+	writeFile(t, filepath.Join(base, "pod.yaml"), podManifest("web", false))
+	out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+	require.NoError(t, stop())
+}
+
+func TestWatchSecurityScanFollowsDirectoryLinksInSharedBase(t *testing.T) {
+	for _, name := range []string{"retargeted link", "chained link", "broken link", "dangling target", "file instead of target directory"} {
+		t.Run(name, func(t *testing.T) {
+			blocked := name == "file instead of target directory"
+			missing := name == "dangling target" || blocked
+			broken := name == "broken link" || missing
+			overlay, base := sharedKustomizeWatchFixture(t, "resources: [current/pod.yaml]\n")
+			writeFile(t, filepath.Join(base, "old", "pod.yaml"), podManifest("web", false))
+			writeFile(t, filepath.Join(base, "new", "pod.yaml"), podManifest("web", !broken))
+			link := filepath.Join(base, "current")
+			target := "old"
+			switch name {
+			case "broken link":
+				target = "current"
+			case "dangling target", "file instead of target directory":
+				target = "missing"
+			}
+			if blocked {
+				writeFile(t, filepath.Join(base, target), "not a directory")
+			}
+			if err := os.Symlink(target, link); err != nil && runtime.GOOS == "windows" {
+				t.Skipf("directory symlink unavailable: %v", err)
+			} else {
+				require.NoError(t, err)
+			}
+			if name == "chained link" {
+				require.NoError(t, os.Rename(link, filepath.Join(base, "slot")))
+				require.NoError(t, os.Symlink("slot", link))
+				link = filepath.Join(base, "slot")
+			}
+
+			out, stop := startSecurityWatchOutput(t, localWatchScanInfo(t, overlay))
+			const initial = "Initial scan complete: 1 failing control(s) on 1 resource(s)"
+			if broken {
+				out.waitFor(t, "the watch waits for a change")
+				out.waitFor(t, "Scan failed")
+			} else {
+				out.waitFor(t, initial)
+				out.waitFor(t, "No change in findings")
+			}
+			if missing {
+				if blocked {
+					require.NoError(t, os.Remove(filepath.Join(base, target)))
+				}
+				writeFile(t, filepath.Join(base, "missing", "pod.yaml"), podManifest("web", false))
+			} else {
+				replacement := filepath.Join(base, "replacement")
+				require.NoError(t, os.Symlink("new", replacement))
+				require.NoError(t, os.Rename(replacement, link))
+			}
+			if broken {
+				out.waitFor(t, initial)
+			} else {
+				out.waitFor(t, "0 new, 1 resolved")
+			}
+			require.NoError(t, stop())
+		})
+	}
+}
+
+func TestWatchSecurityScanKeepsSharedBaseWatchAfterPolicyError(t *testing.T) {
+	overlay, base := sharedKustomizeWatchFixture(t, "resources: [pod.yaml]\n")
+	pod := filepath.Join(base, "pod.yaml")
+	writeFile(t, pod, podManifest("web", false))
+	info := localWatchScanInfo(t, overlay)
+	policy, err := os.ReadFile(info.UseFrom[0])
+	require.NoError(t, err)
+	policyPath := filepath.Join(t.TempDir(), "policy.json")
+	writeFile(t, policyPath, string(policy))
+	info.UseFrom = []string{policyPath}
+
+	out, stop := startSecurityWatchOutput(t, info)
+	out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+	out.waitFor(t, "No change in findings")
+	writeFile(t, policyPath, "invalid policy")
+	config := filepath.Join(overlay, "kustomization.yaml")
+	before, err := os.ReadFile(config)
+	require.NoError(t, err)
+	writeFile(t, config, string(before)+"# trigger a rescan\n")
+	out.waitFor(t, "Scan failed")
+	writeFile(t, policyPath, string(policy))
+	writeFile(t, pod, podManifest("web", true))
+	out.waitFor(t, "0 new, 1 resolved")
+	require.NoError(t, stop())
+}
+
+func TestWatchSecurityScanKeepsDependenciesAcrossFailedRenders(t *testing.T) {
+	overlay, base := sharedKustomizeWatchFixture(t, "resources: [pod.yaml]\n")
+	writeFile(t, filepath.Join(base, "pod.yaml"), podManifest("web", false))
+	repo := filepath.Dir(overlay)
+	second, third := filepath.Join(repo, "second"), filepath.Join(repo, "third")
+	const config = "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources: "
+	for _, dir := range []string{second, third} {
+		writeFile(t, filepath.Join(dir, "kustomization.yaml"), config+"[pod.yaml]\n")
+		writeFile(t, filepath.Join(dir, "pod.yaml"), "kind: [broken\n")
+	}
+
+	out, stop := startSecurityWatchOutput(t, localWatchScanInfo(t, overlay))
+	out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+	out.waitFor(t, "No change in findings")
+	for _, resources := range []string{"[../second]", "[../third, ../second]"} {
+		writeFile(t, filepath.Join(overlay, "kustomization.yaml"), config+resources+"\n")
+		out.waitFor(t, "Scan failed:")
+		out.waitFor(t, "Scan failed:") // catch up after adding the new dependency
+	}
+
+	// The last render failed in third before it reached second.
+	writeFile(t, filepath.Join(second, "pod.yaml"), podManifest("web", true))
+	out.waitFor(t, "Scan failed:") // the edit requests a fresh scan
+	require.NoError(t, stop())
+}
+
+func TestWatchSecurityScanWatchesSharedBaseWithDifferentFilenameCase(t *testing.T) {
+	overlay, base := sharedKustomizeWatchFixture(t, "resources: [pod.yaml]\n")
+	pod := filepath.Join(base, "Pod.yaml")
+	writeFile(t, pod, podManifest("web", false))
+	if _, err := os.Stat(filepath.Join(base, "pod.yaml")); errors.Is(err, os.ErrNotExist) {
+		t.Skip("the test filesystem is case-sensitive")
+	} else {
+		require.NoError(t, err)
+	}
+	out, stop := startSecurityWatch(t, localWatchScanInfo(t, overlay))
+	out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+	out.waitFor(t, "No change in findings")
+	writeFile(t, pod, podManifest("web", true))
+	out.waitFor(t, "0 new, 1 resolved")
+	require.NoError(t, stop())
+}
+
+func TestWatchSecurityScanWatchesHelmTemplatesInSharedBase(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Helm stub uses a POSIX shell")
+	}
+	bin := t.TempDir()
+	helm := filepath.Join(bin, "helm")
+	writeFile(t, helm, "#!/bin/sh\ncase \"$1\" in\n  version) printf '%s\\n' 'v3.19.0' ;;\n  template) /bin/cat \"$3/templates/pod.yaml\" ;;\n  *) exit 1 ;;\nesac\n")
+	require.NoError(t, os.Chmod(helm, 0o700))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for _, name := range []string{"helmCharts", "builtin generator", "linked kustomization", "broken template"} {
+		t.Run(name, func(t *testing.T) {
+			config := "helmCharts:\n- name: web\n  releaseName: web\n"
+			if name == "builtin generator" {
+				config = "generators: [chart-generator.yaml]\n"
+			}
+			overlay, base := sharedKustomizeWatchFixture(t, config)
+			switch name {
+			case "builtin generator":
+				writeFile(t, filepath.Join(base, "chart-generator.yaml"), "apiVersion: builtin\nkind: HelmChartInflationGenerator\nmetadata:\n  name: web\nname: web\nreleaseName: web\n")
+			case "linked kustomization":
+				require.NoError(t, os.Mkdir(filepath.Join(base, "configs"), 0o750))
+				require.NoError(t, os.Rename(filepath.Join(base, "kustomization.yaml"), filepath.Join(base, "configs", "kustomization.yaml")))
+				require.NoError(t, os.Symlink("configs/kustomization.yaml", filepath.Join(base, "kustomization.yaml")))
+			}
+			chart := filepath.Join(base, "charts", "web")
+			writeFile(t, filepath.Join(chart, "Chart.yaml"), "apiVersion: v2\nname: web\nversion: 0.1.0\n")
+			writeFile(t, filepath.Join(chart, "values.yaml"), "{}\n")
+			template := filepath.Join(chart, "templates", "pod.yaml")
+			broken := name == "broken template"
+			if broken {
+				writeFile(t, template, "kind: [broken\n")
+			} else {
+				writeFile(t, template, podManifest("web", false))
+			}
+			out, stop := startSecurityWatchOutput(t, localWatchScanInfo(t, overlay))
+			const initial = "Initial scan complete: 1 failing control(s) on 1 resource(s)"
+			if broken {
+				out.waitFor(t, "the watch waits for a change")
+				out.waitFor(t, "Scan failed")
+				writeFile(t, template, podManifest("web", false))
+				out.waitFor(t, initial)
+			} else {
+				out.waitFor(t, initial)
+				out.waitFor(t, "No change in findings")
+				writeFile(t, template, podManifest("web", true))
+				out.waitFor(t, "0 new, 1 resolved")
+			}
+			require.NoError(t, stop())
+		})
+	}
+}
+
+func sharedKustomizeWatchFixture(t *testing.T, baseConfig string) (overlay, base string) {
+	t.Helper()
+	repo := t.TempDir()
+	overlay, base = filepath.Join(repo, "overlay"), filepath.Join(repo, "base")
+	const header = "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n"
+	writeFile(t, filepath.Join(overlay, "kustomization.yaml"), header+"resources: [../base]\n")
+	writeFile(t, filepath.Join(base, "kustomization.yaml"), header+baseConfig)
+	return overlay, base
+}
+
 // The kustomization itself is watched as well when its directory is: kustomize
 // also accepts it under the extensionless name Kustomization, and an edit to it
 // is an edit to the input.
@@ -963,6 +1283,136 @@ resources:
 	writeFile(t, pod, podManifest("web", true))
 	out.waitFor(t, "0 new, 1 resolved")
 	require.NoError(t, stop())
+}
+
+// configMapManifest is a ConfigMap, which C-0017 does not read.
+const configMapManifest = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: settings\n  namespace: prod\ndata:\n  mode: fast\n"
+
+// deploymentManifest is a Deployment named web in namespace. Its container
+// does not set readOnlyRootFilesystem unless readOnly is true.
+func deploymentManifest(namespace string, readOnly bool) string {
+	manifest := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\n  namespace: " + namespace + "\nspec:\n  selector:\n    matchLabels: {app: web}\n  template:\n    metadata:\n      labels: {app: web}\n    spec:\n      containers:\n      - name: c\n        image: nginx\n"
+	if readOnly {
+		manifest += "        securityContext:\n          readOnlyRootFilesystem: true\n"
+	}
+	return manifest
+}
+
+// A namespace filter that leaves nothing to scan is an input error: moving the
+// manifest into the namespace mends it, so the watch outlives the first scan
+// and scans the edit, and its watchers stay open for the edits after it.
+func TestWatchOutlivesAnInitialScanOutsideTheIncludedNamespaces(t *testing.T) {
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "deployment.yaml")
+	writeFile(t, manifest, deploymentManifest("dev", false))
+	info := localWatchScanInfo(t, dir)
+	info.IncludeNamespaces = "prod"
+	out, stop := startSecurityWatchOutput(t, info)
+
+	out.waitFor(t, "the watch waits for a change")
+	assert.Contains(t, out.String(), "the namespace filter (--include-namespaces prod) left nothing to evaluate")
+	writeFile(t, manifest, deploymentManifest("prod", false))
+	out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+	writeFile(t, manifest, deploymentManifest("prod", true))
+	out.waitFor(t, "0 new, 1 resolved")
+	require.NoError(t, stop())
+	assert.NotContains(t, out.String(), "the initial scan failed")
+}
+
+// Without --watch, the same scan still fails on the namespace filter.
+func TestSecurityScanFailsWhenTheIncludedNamespacesLeaveNothing(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "deployment.yaml"), deploymentManifest("dev", false))
+	info := localWatchScanInfo(t, dir)
+	info.IncludeNamespaces = "prod"
+
+	err := securityScan(*info, core.NewKubescape(context.Background()), readOnlyRootFilesystem)
+
+	require.ErrorIs(t, err, resourcehandler.ErrNamespaceFilterLeftNothing)
+	assert.ErrorContains(t, err, "the namespace filter (--include-namespaces prod) left nothing to evaluate")
+}
+
+func TestIsInputErrorRecognizesAnEmptyNamespaceScope(t *testing.T) {
+	err := fmt.Errorf("scan: %w", fmt.Errorf("%w: the namespace filter (--include-namespaces prod) left nothing to evaluate", resourcehandler.ErrNamespaceFilterLeftNothing))
+	assert.True(t, isInputError(err))
+	assert.False(t, isInputError(errors.New("no resources found to scan")), "only the sentinel is recognized, not its text")
+}
+
+// A kind filter that leaves nothing to scan is an input error as well: adding a
+// manifest of that kind mends it, so the watch outlives the first scan, streamed
+// or not.
+func TestWatchOutlivesAnInitialScanWithoutTheIncludedKinds(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming=%t", streaming), func(t *testing.T) {
+			dir := t.TempDir()
+			manifest := filepath.Join(dir, "manifest.yaml")
+			writeFile(t, manifest, "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\nspec:\n  containers:\n  - name: c\n    image: nginx\n")
+			info := localWatchScanInfo(t, dir)
+			info.IncludeKinds = "Deployment"
+			info.EnableStreaming = streaming
+			out, stop := startSecurityWatchOutput(t, info)
+
+			out.waitFor(t, "the watch waits for a change")
+			assert.Contains(t, out.String(), "the kind filter (--include-kinds Deployment) left nothing to evaluate")
+			writeFile(t, manifest, deploymentManifest("prod", false))
+			out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+			writeFile(t, manifest, deploymentManifest("prod", true))
+			out.waitFor(t, "0 new, 1 resolved")
+			require.NoError(t, stop())
+			assert.NotContains(t, out.String(), "the initial scan failed")
+		})
+	}
+}
+
+// Without --watch, a streamed scan whose kind filter matches nothing fails.
+func TestSecurityScanFailsWhenTheIncludedKindsLeaveNothing(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "deployment.yaml"), deploymentManifest("prod", false))
+	info := localWatchScanInfo(t, dir)
+	info.IncludeKinds = "Service"
+	info.EnableStreaming = true
+
+	err := securityScan(*info, core.NewKubescape(context.Background()), readOnlyRootFilesystem)
+
+	require.ErrorIs(t, err, resourcehandler.ErrKindFilterLeftNothing)
+	assert.ErrorContains(t, err, "the kind filter (--include-kinds Service) left nothing to evaluate")
+}
+
+// An input with no resource that the selected controls read is an input error
+// too, with no filter set: adding a workload mends it, so the watch outlives the
+// first scan, streamed or not, and scans the workload.
+func TestWatchOutlivesAnInitialScanWithoutAResourceTheControlsRead(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming=%t", streaming), func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "config.yaml"), configMapManifest)
+			info := localWatchScanInfo(t, dir)
+			info.EnableStreaming = streaming
+			out, stop := startSecurityWatchOutput(t, info)
+
+			out.waitFor(t, "the watch waits for a change")
+			assert.Contains(t, out.String(), "no resources found to scan")
+			workload := filepath.Join(dir, "deployment.yaml")
+			writeFile(t, workload, deploymentManifest("prod", false))
+			out.waitFor(t, "Initial scan complete: 1 failing control(s) on 1 resource(s)")
+			writeFile(t, workload, deploymentManifest("prod", true))
+			out.waitFor(t, "0 new, 1 resolved")
+			require.NoError(t, stop())
+			assert.NotContains(t, out.String(), "the initial scan failed")
+		})
+	}
+}
+
+// Without --watch, the same streamed scan fails.
+func TestSecurityScanFailsWithoutAResourceTheControlsRead(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "config.yaml"), configMapManifest)
+	info := localWatchScanInfo(t, dir)
+	info.EnableStreaming = true
+
+	err := securityScan(*info, core.NewKubescape(context.Background()), readOnlyRootFilesystem)
+
+	require.ErrorIs(t, err, resourcehandler.ErrNoScanTargets)
 }
 
 // startSecurityWatchOutput is startSecurityWatch with the command's error output

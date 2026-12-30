@@ -67,3 +67,47 @@ func sameRegistryAPIOrigin(a, b *url.URL) bool {
 	return strings.EqualFold(a.Scheme, b.Scheme) &&
 		strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
 }
+
+// parseRegistryHostAndScheme normalizes a registry host or URL into its transport
+// scheme ("https" by default, or "http") and trimmed host.
+func parseRegistryHostAndScheme(registry string) (string, string, error) {
+	scheme, host := stripRegistryScheme(registry)
+	if host == "" {
+		return "", "", errors.New("registry host cannot be empty")
+	}
+	if strings.Contains(host, "@") {
+		return "", "", errors.New("registry host must not contain userinfo; pass credentials in RegistryCredentials")
+	}
+	return scheme, host, nil
+}
+
+// stripRegistryScheme trims spaces, an http:// or https:// prefix (any case) and
+// trailing slashes. It keeps any path and does not validate the result.
+func stripRegistryScheme(registry string) (scheme, address string) {
+	trimmed := strings.TrimSpace(registry)
+	lower := strings.ToLower(trimmed)
+	scheme = "https"
+	address = trimmed
+	if strings.HasPrefix(lower, "http://") {
+		scheme = "http"
+		address = trimmed[len("http://"):]
+	} else if strings.HasPrefix(lower, "https://") {
+		address = trimmed[len("https://"):]
+	}
+	return scheme, strings.TrimRight(address, "/")
+}
+
+// validateRegistryLoginSecurity enforces credentials.Authority binding and refuses
+// transmitting credentials over plain HTTP unless explicitly opted in.
+func validateRegistryLoginSecurity(scheme, host string, credentials RegistryCredentials, allowInsecureHTTP bool, optInOption string) error {
+	if trimmedAuth := strings.TrimSpace(credentials.Authority); trimmedAuth != "" {
+		_, authHost, err := parseRegistryHostAndScheme(trimmedAuth)
+		if err != nil || !strings.EqualFold(authHost, host) {
+			return fmt.Errorf("credentials authority does not match registry host %q", host)
+		}
+	}
+	if strings.EqualFold(scheme, "http") && credentials.hasAuthenticator() && !allowInsecureHTTP {
+		return fmt.Errorf("refusing to send credentials over plain http to %s; use https or enable %s", host, optInOption)
+	}
+	return nil
+}

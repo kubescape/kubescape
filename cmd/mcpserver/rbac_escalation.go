@@ -40,15 +40,17 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool(
 		"analyze_rbac_escalation_paths",
 		mcp.WithDescription("Determine every privilege-escalation path reachable from a starting RBAC identity (ServiceAccount, User, or Group) via graph analysis of the cluster's Roles/ClusterRoles/RoleBindings/ClusterRoleBindings -- not just a single-object posture check. Detects impersonation, the escalate/bind verb self-escalation-prevention bypasses, gaining a ServiceAccount's token by running a workload as it (creating a Pod, or a controller such as a Deployment or CronJob, or updating an existing controller), and minting a ServiceAccount token directly via the TokenRequest API, chained across multiple hops. Reports every other identity reachable and whether cluster-admin-equivalent power is reachable at all, however indirectly."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("subject_kind", mcp.Required(), mcp.Description("Kind of the starting identity: ServiceAccount, User, or Group")),
 		mcp.WithString("namespace", mcp.Description("Namespace of the starting ServiceAccount (required when subject_kind is ServiceAccount; ignored otherwise)")),
 		mcp.WithString("name", mcp.Required(), mcp.Description("Name of the starting identity")),
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		subjectKindStr, toolErr := mcpRequiredStringArg(args, "subject_kind")
@@ -85,12 +87,12 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 			"name":         {name},
 		}
 		return ksServer.doAnalysis(ctx, "analyze_rbac_escalation_paths", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			dynClient, err := ksServer.getDynamicClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
 
-			resources, err := listRBACResources(ctx, k8sClient.DynamicClient)
+			resources, err := listRBACResources(ctx, dynClient)
 			if err != nil {
 				code := classifyScanError(err)
 				return mcpToolError(code, classifyScanErrorMessage(code, "RBAC escalation", err), nil)
@@ -98,9 +100,13 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 
 			roles, clusterRoles, roleBindings, clusterRoleBindings, serviceAccounts, decodeErrs := rbacgraph.FromResources(resources)
 			idx := rbacgraph.NewIndex(roles, clusterRoles, roleBindings, clusterRoleBindings, serviceAccounts)
+			if len(decodeErrs) > 0 {
+				idx.MarkBindingInventoryPartial()
+			}
 
 			start := rbacgraph.Subject{Kind: kind, Namespace: namespace, Name: name}
 			result := idx.AnalyzeEscalation(start)
+			effectiveAccess := idx.EffectiveAccessWithOptions(ctx, start, rbacgraph.EffectiveAccessOptions{})
 
 			out := map[string]any{
 				"subject":                  start.String(),
@@ -108,9 +114,13 @@ func createRBACEscalationTools(ksServer *KubescapeMcpserver) {
 				"reached":                  buildReachedSummaries(result.Reached),
 				"unbounded_findings":       buildUnboundedSummaries(result.Unbounded),
 				"grants":                   grantSummaries(result.Granted),
+				"effective_access":         buildEffectiveAccessSummary(effectiveAccess),
 			}
 			if result.Truncated {
 				out["truncated"] = "the search hit its safety bound before confirming cluster_admin_equivalent one way or the other -- this result may be an incomplete negative, not a confirmed one"
+			}
+			if result.Undecided {
+				out["undecided"] = "cluster_admin_equivalent is false only because a binding name some step needs could not be confirmed as available -- see the unconfirmed entries in unbounded_findings; this is not a confirmed negative"
 			}
 			if len(decodeErrs) > 0 {
 				msgs := make([]string, len(decodeErrs))

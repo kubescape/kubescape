@@ -13,11 +13,37 @@ var (
 	// errMetricsScanInFlight rejects a scrape while another metrics scan holds
 	// the single metrics admission slot.
 	errMetricsScanInFlight = errors.New("a metrics scan is already running; retry the request later")
+	errDeleteAllBusy       = errors.New("cannot delete all results while a scan is in progress")
 )
 
 type scanEntry struct {
 	cancel    context.CancelFunc
 	cancelled bool
+	// metricsScan marks a scan admitted for /v1/metrics. No caller can poll
+	// its ID, so finish keeps no outcome for it.
+	metricsScan bool
+}
+
+// Terminal outcomes of a scan, as /v1/status reports them once the scan is no
+// longer busy. The operator completes a CRD-triggered scan only on
+// scanOutcomeSucceeded for its own scan ID.
+const (
+	scanOutcomeSucceeded = "succeeded"
+	scanOutcomeFailed    = "failed"
+	scanOutcomeCancelled = "cancelled"
+	// scanOutcomeUnknown is reported for an ID the server has no outcome for:
+	// it never ran here, or its outcome was evicted or lost in a restart.
+	scanOutcomeUnknown = "unknown"
+)
+
+// maxScanOutcomes bounds how many finished scans keep their outcome. Callers
+// poll a scan shortly after it finishes, so only recent outcomes are needed.
+const maxScanOutcomes = 100
+
+type scanOutcome struct {
+	outcome string
+	// err is the redacted error message of a failed or cancelled scan.
+	err string
 }
 
 type serverState struct {
@@ -26,7 +52,16 @@ type serverState struct {
 	latestID          string
 	latestUserScanID  string
 	runningUserScanID string
-	mtx               sync.RWMutex
+	// outcomes holds the outcome of the most recent finished scans, oldest
+	// first in outcomeOrder.
+	// Keep failed cancellation cleanups independent of bounded status history.
+	// Each entry carries a monotonic generation so lock-free retries only
+	// retire the suppression they observed.
+	blockedResults map[string]uint64
+	blockedSeq     uint64
+	outcomes       map[string]scanOutcome
+	outcomeOrder   []string
+	mtx            sync.RWMutex
 }
 
 // isBusy is server busy with ID, if id is empty will check for latest ID
@@ -58,7 +93,7 @@ func (s *serverState) admitScan(id string, cancel context.CancelFunc, userScan b
 	if s.shuttingDown {
 		return errShuttingDown
 	}
-	s.statusID[id] = &scanEntry{cancel: cancel}
+	s.statusID[id] = &scanEntry{cancel: cancel, metricsScan: !userScan}
 	s.latestID = id
 	if !enqueue() {
 		delete(s.statusID, id)
@@ -92,11 +127,140 @@ func (s *serverState) cancelAll() {
 
 func (s *serverState) setNotBusy(id string) {
 	s.mtx.Lock()
+	s.setNotBusyLocked(id)
+	s.mtx.Unlock()
+}
+
+func (s *serverState) setNotBusyLocked(id string) {
 	delete(s.statusID, id)
 	if s.runningUserScanID == id {
 		s.runningUserScanID = ""
 	}
-	s.mtx.Unlock()
+}
+
+// finish publishes the outcome of scan id, releases its CancelFunc and marks
+// it not busy, all under one lock, so Status never sees a finished scan that
+// is neither busy nor recorded. If DELETE /v1/scan accepted a cancellation
+// before this point, the scan is recorded as cancelled whatever outcome the
+// caller computed: the caller has already been told it was cancelled. When
+// the recorded outcome is cancelled, removeResults runs before the scan stops
+// being busy. If removal fails, suppress the artifact for this process.
+// finish returns the recorded outcome, which the caller must use for its
+// response and callback so all of them agree. A /v1/metrics scan's outcome is
+// returned but not kept: no caller can poll its ID, and keeping it would push
+// out the outcomes of the scans callers do poll, such as the operator's.
+func (s *serverState) finish(id, outcome, errMsg string, removeResults func() error) scanOutcome {
+	s.mtx.Lock()
+	defer s.mtx.Unlock()
+	metricsScan := false
+	if entry, ok := s.statusID[id]; ok {
+		if entry.cancelled && outcome != scanOutcomeCancelled {
+			outcome, errMsg = scanOutcomeCancelled, fmt.Sprintf("scan '%s' was cancelled", id)
+		}
+		// Release without marking: the scan has stopped running.
+		entry.cancel()
+		metricsScan = entry.metricsScan
+	}
+	if outcome == scanOutcomeCancelled && removeResults != nil && removeResults() != nil {
+		if s.blockedResults == nil {
+			s.blockedResults = make(map[string]uint64)
+		}
+		s.blockedSeq++
+		s.blockedResults[id] = s.blockedSeq
+	}
+	recorded := scanOutcome{outcome: outcome, err: errMsg}
+	if !metricsScan {
+		s.keepOutcomeLocked(id, recorded)
+	}
+	s.setNotBusyLocked(id)
+	return recorded
+}
+
+// keepOutcomeLocked keeps the outcome of scan id for Status, dropping the
+// oldest kept outcomes beyond maxScanOutcomes.
+func (s *serverState) keepOutcomeLocked(id string, recorded scanOutcome) {
+	if s.outcomes == nil {
+		s.outcomes = make(map[string]scanOutcome)
+	}
+	if _, seen := s.outcomes[id]; !seen {
+		s.outcomeOrder = append(s.outcomeOrder, id)
+	}
+	s.outcomes[id] = recorded
+	for len(s.outcomeOrder) > maxScanOutcomes {
+		delete(s.outcomes, s.outcomeOrder[0])
+		s.outcomeOrder = s.outcomeOrder[1:]
+	}
+}
+
+func (s *serverState) blocksResults(id string) bool {
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	_, blocked := s.blockedResults[id]
+	return blocked
+}
+
+// cleanupBlockedResult reports whether id is suppressed because cancellation
+// cleanup previously failed. When suppressed and removeResults is non-nil, it
+// retries cleanup without holding s.mtx so stalled filesystem I/O cannot block
+// unrelated scans, and retires the suppression entry only after removeResults
+// returns nil (and only if the same suppression generation is still active).
+// Keeping id in blockedResults until removal completes guarantees concurrent
+// GetResults calls cannot observe an unblocked state while a surviving
+// cancelled artifact is still on disk. Even when the retry succeeds and
+// retires the entry, it returns true so the current request still suppresses
+// the cancelled scan without exposing it.
+func (s *serverState) cleanupBlockedResult(id string, removeResults func() error) bool {
+	s.mtx.RLock()
+	gen, blocked := s.blockedResults[id]
+	s.mtx.RUnlock()
+	if !blocked {
+		return false
+	}
+
+	if removeResults != nil && removeResults() == nil {
+		s.mtx.Lock()
+		if cur, stillBlocked := s.blockedResults[id]; stillBlocked && cur == gen {
+			if _, busy := s.statusID[id]; !busy {
+				delete(s.blockedResults, id)
+			}
+		}
+		s.mtx.Unlock()
+	}
+	return true
+}
+
+// clearBlockedResult runs removeResults for id without holding s.mtx and, when
+// removal succeeds, retires any suppression entry observed before removal.
+// Leaving id in blockedResults until removeResults returns nil guarantees
+// concurrent GetResults callers cannot observe an unblocked entry before all
+// artifacts are removed while avoiding blocking unrelated scans on disk I/O.
+func (s *serverState) clearBlockedResult(id string, removeResults func() error) error {
+	s.mtx.RLock()
+	gen, blocked := s.blockedResults[id]
+	s.mtx.RUnlock()
+
+	var err error
+	if removeResults != nil {
+		err = removeResults()
+	}
+	if blocked && err == nil {
+		s.mtx.Lock()
+		if cur, stillBlocked := s.blockedResults[id]; stillBlocked && cur == gen {
+			if _, busy := s.statusID[id]; !busy {
+				delete(s.blockedResults, id)
+			}
+		}
+		s.mtx.Unlock()
+	}
+	return err
+}
+
+// outcome returns the recorded outcome of a finished scan.
+func (s *serverState) outcome(id string) (scanOutcome, bool) {
+	s.mtx.RLock()
+	defer s.mtx.RUnlock()
+	o, ok := s.outcomes[id]
+	return o, ok
 }
 
 func (s *serverState) getLatestID() string {
@@ -154,13 +318,18 @@ func (s *serverState) len() int {
 	return l
 }
 
-func (s *serverState) removeAllIfIdle(removeFn func()) error {
+func (s *serverState) removeAllIfIdle(removeFn func() error) error {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
 	if len(s.statusID) > 0 {
-		return fmt.Errorf("cannot delete all results while a scan is in progress")
+		return errDeleteAllBusy
 	}
-	removeFn()
+	if removeFn != nil {
+		if err := removeFn(); err != nil {
+			return err
+		}
+		clear(s.blockedResults)
+	}
 	return nil
 }
 
@@ -188,9 +357,8 @@ func (s *serverState) cancel(id string) bool {
 }
 
 // releaseCancel invokes the CancelFunc for id, if present, without regard to
-// whether it was already cancelled. executeScan calls this on every
-// completion path (success, failure, or cancellation) so a scan's cancel
-// func is always released once it stops running.
+// whether it was already cancelled. Scans that finish through executeScan or
+// runQueuedScan are released by finish instead.
 func (s *serverState) releaseCancel(id string) {
 	s.mtx.Lock()
 	defer s.mtx.Unlock()
@@ -212,6 +380,7 @@ func (s *serverState) isCancelled(id string) bool {
 func newServerState() *serverState {
 	return &serverState{
 		statusID: make(map[string]*scanEntry),
+		outcomes: make(map[string]scanOutcome),
 		mtx:      sync.RWMutex{},
 	}
 }

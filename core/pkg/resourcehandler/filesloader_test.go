@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	gitv5 "github.com/go-git/go-git/v5"
+	giturl "github.com/kubescape/go-git-url"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
@@ -18,6 +21,8 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	helmchart "helm.sh/helm/v3/pkg/chart"
+	helmchartutil "helm.sh/helm/v3/pkg/chartutil"
 )
 
 func drainFileResourceStream(batchChan <-chan *cautils.ResourceBatch, errChan <-chan error, setupErr error) ([]*cautils.ResourceBatch, []error) {
@@ -977,6 +982,95 @@ func TestGetResourcesFromPathRejectsDirectoryWithoutKubernetesResources(t *testi
 	assert.Contains(t, err.Error(), "no scannable Kubernetes resources")
 }
 
+func TestGetResourcesFromPathWithInvalidManifest(t *testing.T) {
+	cases := []struct {
+		name     string
+		prepare  func(t *testing.T, dir string) string
+		manifest string
+		content  string
+		kind     string
+		source   string
+	}{
+		{
+			name: "Helm chart with invalid YAML helper",
+			prepare: func(t *testing.T, dir string) string {
+				return createTestHelmChartHelper(t, dir, "example")
+			},
+			manifest: "helper.yaml",
+			content:  "pattern: \"v?\\d+\"\n",
+			kind:     "Deployment",
+			source:   reporthandling.SourceTypeHelmChart,
+		},
+		{
+			name: "parent directory with Helm chart and invalid JSON helper",
+			prepare: func(t *testing.T, dir string) string {
+				createTestHelmChartHelper(t, dir, "example")
+				return dir
+			},
+			manifest: "helper.json",
+			content:  "{\"title\": \"{{ include \"example\" . }}\"}\n",
+			kind:     "Deployment",
+			source:   reporthandling.SourceTypeHelmChart,
+		},
+		{
+			name: "Terraform directory",
+			prepare: func(t *testing.T, dir string) string {
+				writeTerraformFixture(t, dir, terraformPodFixture)
+				return dir
+			},
+			kind:   "Pod",
+			source: "Terraform",
+		},
+		{
+			name: "directory with generated Kustomize resource",
+			prepare: func(t *testing.T, dir string) string {
+				app := filepath.Join(dir, "app")
+				require.NoError(t, os.Mkdir(app, 0o750))
+				require.NoError(t, os.WriteFile(filepath.Join(app, "kustomization.yaml"), []byte("configMapGenerator:\n  - name: generated\n    literals:\n      - key=value\n"), 0o600))
+				return dir
+			},
+			kind:   "ConfigMap",
+			source: reporthandling.SourceTypeKustomizeDirectory,
+		},
+		{
+			name: "empty Helm chart",
+			prepare: func(t *testing.T, dir string) string {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "Chart.yaml"), []byte("apiVersion: v2\nname: empty\nversion: 0.1.0\n"), 0o600))
+				return dir
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := tc.prepare(t, t.TempDir())
+			name, content := tc.manifest, tc.content
+			if name == "" {
+				name, content = "bad.yaml", "pattern: \"v?\\d+\"\n"
+			}
+			invalid := filepath.Join(dir, name)
+			require.NoError(t, os.WriteFile(invalid, []byte(content), 0o600))
+
+			sources, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+			if tc.kind == "" {
+				require.ErrorIs(t, err, cautils.ErrManifestsNotLoaded)
+				assert.Empty(t, workloads)
+			} else {
+				require.NoError(t, err)
+				require.Len(t, workloads, 1)
+				assert.Equal(t, tc.kind, workloads[0].GetKind())
+				assert.Equal(t, tc.source, sources[workloads[0].GetID()].FileType)
+			}
+			require.Len(t, skips, 1)
+			assert.Equal(t, invalid, skips[0].Path)
+			assert.Contains(t, skips[0].Reason, "parse error")
+
+			_, _, _, err = getResourcesFromPath(context.Background(), invalid, cautils.HelmValueOptions{}, nil)
+			require.ErrorIs(t, err, cautils.ErrManifestsNotLoaded)
+		})
+	}
+}
+
 const terraformPodFixture = `
 resource "kubernetes_pod_v1" "example" {
   metadata {
@@ -997,6 +1091,71 @@ func writeTerraformFixture(t *testing.T, dir, contents string) string {
 	path := filepath.Join(dir, "main.tf")
 	require.NoError(t, os.WriteFile(path, []byte(contents), 0o600))
 	return path
+}
+
+func TestGetResourcesFromPathReportsUnreadableFolder(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFixture(t, dir, terraformPodFixture)
+	unreadable := filepath.Join(dir, "cache")
+	require.NoError(t, os.Mkdir(unreadable, 0o700))
+	require.NoError(t, os.Chmod(unreadable, 0))
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+	if _, err := os.ReadDir(unreadable); err == nil {
+		t.Skip("filesystem permissions are not enforced for the test user")
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1, "the Terraform pod next to the folder is still scanned")
+	require.Len(t, skips, 1, "the folder lowers scan coverage")
+	assert.Equal(t, unreadable, skips[0].Path)
+	assert.Contains(t, skips[0].Reason, cautils.ErrUnreadableDirectory.Error())
+}
+
+func TestGetResourcesFromPathReportsUnreadableFolderInKustomizeInput(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "kustomization.yaml"), []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n- pod.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: app\nspec:\n  containers:\n  - name: app\n    image: nginx:1.27.0\n"), 0o600))
+	unreadable := filepath.Join(dir, "cache")
+	require.NoError(t, os.Mkdir(unreadable, 0o700))
+	require.NoError(t, os.Chmod(unreadable, 0))
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+	if _, err := os.ReadDir(unreadable); err == nil {
+		t.Skip("filesystem permissions are not enforced for the test user")
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1, "the pod from the Kustomization is still scanned")
+	require.Len(t, skips, 1, "the folder lowers scan coverage")
+	assert.Equal(t, unreadable, skips[0].Path)
+	assert.Contains(t, skips[0].Reason, cautils.ErrUnreadableDirectory.Error())
+}
+
+func TestGetResourcesFromPath_KustomizeFolderReportsWorkspaceEscapingFile(t *testing.T) {
+	workspace := t.TempDir()
+	kustomizeDir := filepath.Join(workspace, "app")
+	require.NoError(t, os.MkdirAll(kustomizeDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(kustomizeDir, "kustomization.yaml"), []byte("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - pod.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(kustomizeDir, "pod.yaml"), []byte(singlePodManifest), 0o600))
+
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.yaml")
+	require.NoError(t, os.WriteFile(outsideFile, []byte("apiVersion: v1\nmetadata: [unterminated\n"), 0o600))
+	escapingLink := filepath.Join(kustomizeDir, "escape.yaml")
+	if err := os.Symlink(outsideFile, escapingLink); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), kustomizeDir, cautils.HelmValueOptions{}, nil, workspace)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	require.Len(t, skips, 1)
+	assert.Equal(t, escapingLink, skips[0].Path)
+	assert.Equal(t, "file or symlink target escapes workspace root", skips[0].Reason)
 }
 
 func TestGetResourcesFromPathLoadsTerraformOnlyDirectory(t *testing.T) {
@@ -1093,6 +1252,43 @@ func TestGetResourcesFromPathKeepsNoManifestErrorForUnsupportedTerraformOnlyDire
 	assert.Nil(t, sources)
 	assert.Nil(t, workloads)
 	assert.Empty(t, skips)
+}
+
+// A folder whose only Terraform resources are all left out is not a folder
+// without manifests. The error says nothing could be scanned, and why.
+func TestGetResourcesFromPathExplainsTerraformOnlyDirectoryWithEveryResourceLeftOut(t *testing.T) {
+	for name, contents := range map[string]string{
+		"variable without a value": `variable "img" {}
+
+resource "kubernetes_pod_v1" "p" {
+  metadata { name = "p" }
+  spec {
+    container {
+      name  = "c"
+      image = var.img
+    }
+  }
+}
+`,
+		"manifest read from a file": `resource "kubernetes_manifest" "m" {
+  manifest = yamldecode(file("${path.module}/pod.yaml.tmpl"))
+}
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeTerraformFixture(t, dir, contents)
+
+			_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+
+			require.Error(t, err)
+			assert.Nil(t, workloads)
+			require.Len(t, skips, 1)
+			assert.ErrorIs(t, err, ErrNoScannableResources)
+			assert.NotErrorIs(t, err, cautils.ErrNoManifestFiles)
+			assert.Contains(t, err.Error(), skips[0].Reason)
+		})
+	}
 }
 
 func TestGetResourcesFromPathLoadsMixedYamlAndTerraformDirectory(t *testing.T) {
@@ -1217,6 +1413,50 @@ metadata:
 	}
 	assert.Equal(t, 1, counts["Deployment/prod-app"])
 	assert.Equal(t, 1, counts["ConfigMap/standalone"], "a manifest outside the Kustomize directory must still be scanned")
+}
+
+func TestGetResourcesFromPath_KustomizeInputReportsWhatItsBuildLeavesOut(t *testing.T) {
+	dir := t.TempDir()
+	write := func(path, contents string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(path))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o750))
+		require.NoError(t, os.WriteFile(full, []byte(contents), 0o600))
+	}
+	pod := func(name string) string {
+		return "apiVersion: v1\nkind: Pod\nmetadata:\n  name: " + name + "\nspec:\n  containers:\n  - name: c\n    image: nginx:1.27.0\n"
+	}
+	write("kustomization.yaml", "resources:\n- base\ncomponents:\n- components/used\n")
+	write("base/kustomization.yaml", "resources:\n- pod.yaml\n")
+	write("base/pod.yaml", pod("web"))
+	write("base/unused.yaml", pod("unused"))
+	write("components/used/kustomization.yaml", "apiVersion: kustomize.config.k8s.io/v1alpha1\nkind: Component\nlabels:\n- pairs:\n    team: a\n")
+	write("overlays/prod/kustomization.yaml", "resources:\n- ../../base\nnameSuffix: -prod\n")
+	write("overlays/prod/extra.yaml", pod("prod-extra"))
+	write("extra/loose.yaml", pod("loose"))
+	write("extra/notes.yaml", "owner: someone\n")
+	write("extra/broken.yaml", "apiVersion: v1\nkind: Pod\nmetadata: [\n")
+	write("chart/Chart.yaml", "apiVersion: v2\nname: chart\nversion: 0.1.0\n")
+	write("chart/templates/pod.yaml", pod("from-chart"))
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), dir, cautils.HelmValueOptions{}, nil)
+	require.NoError(t, err)
+
+	var names []string
+	for _, workload := range workloads {
+		names = append(names, workload.GetName())
+	}
+	assert.ElementsMatch(t, []string{"web", "from-chart"}, names, "only the selected build and the chart below it are scanned")
+
+	var skipped []string
+	for _, skip := range skips {
+		rel, err := filepath.Rel(dir, skip.Path)
+		require.NoError(t, err)
+		skipped = append(skipped, filepath.ToSlash(rel))
+		assert.NotEmpty(t, skip.Reason)
+	}
+	assert.ElementsMatch(t, []string{"base/unused.yaml", "overlays/prod", "extra/loose.yaml", "extra/broken.yaml"}, skipped,
+		"what the selected build leaves out is listed, once per other Kustomize folder")
 }
 
 // TestExcludeFilesUnderDirectories asserts that only sources inside the given
@@ -1419,7 +1659,7 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 		return filepath.Join(string(filepath.Separator), filepath.FromSlash(path))
 	}
 	// pods builds an input holding a default/app Pod for each recorded path.
-	pods := func(root, remote string, paths ...string) loadedInput {
+	pods := func(root string, remote remoteAnchor, paths ...string) loadedInput {
 		input := loadedInput{root: root, remote: remote, sources: map[string]reporthandling.Source{}}
 		for _, p := range paths {
 			lw := localworkload.NewLocalWorkload(map[string]interface{}{
@@ -1433,6 +1673,12 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 			}
 		}
 		return input
+	}
+	// remote is the name a cloned Azure DevOps link gets.
+	remote := func(link string) remoteAnchor {
+		gitURL, err := giturl.NewGitAPI("https://dev.azure.com/o/" + link)
+		require.NoError(t, err)
+		return gitRemoteName(gitURL)
 	}
 	type entry struct{ path, sourcePath, relativePath string }
 	entries := func(inputs []loadedInput) []entry {
@@ -1455,35 +1701,119 @@ func TestAnchorInputsKeepsRootsApart(t *testing.T) {
 	}{
 		{
 			name:   "local roots share a parent",
-			inputs: []loadedInput{pods(abs("w/dev"), "", "pod.yaml:0"), pods(abs("w/prod"), "", "pod.yaml:0")},
+			inputs: []loadedInput{pods(abs("w/dev"), remoteAnchor{}, "pod.yaml:0"), pods(abs("w/prod"), remoteAnchor{}, "pod.yaml:0")},
 			want:   []entry{{"dev/pod.yaml:0", abs("w"), "dev/pod.yaml"}, {"prod/pod.yaml:0", abs("w"), "prod/pod.yaml"}},
 		},
 		{
 			name:   "local root beside a cloned repository",
-			inputs: []loadedInput{pods(abs("w"), "", "dev/pod.yaml:0"), pods("", "github.com/o/r", "dev/pod.yaml:0")},
+			inputs: []loadedInput{pods(abs("w"), remoteAnchor{}, "dev/pod.yaml:0"), pods("", remoteAnchor{legacy: "github.com/o/r", qualified: "github.com/o/r"}, "dev/pod.yaml:0")},
 			want:   []entry{{"dev/pod.yaml:0", abs("w"), "dev/pod.yaml"}, {"github.com/o/r/dev/pod.yaml:0", "", "dev/pod.yaml"}},
 		},
 		{
 			name:   "two cloned repositories",
-			inputs: []loadedInput{pods("", "github.com/o/a", "pod.yaml:0"), pods("", "github.com/o/b", "pod.yaml:0")},
+			inputs: []loadedInput{pods("", remoteAnchor{legacy: "github.com/o/a", qualified: "github.com/o/a"}, "pod.yaml:0"), pods("", remoteAnchor{legacy: "github.com/o/b", qualified: "github.com/o/b"}, "pod.yaml:0")},
 			want:   []entry{{"github.com/o/a/pod.yaml:0", "", "pod.yaml"}, {"github.com/o/b/pod.yaml:0", "", "pod.yaml"}},
 		},
 		{
+			name:   "one repository cloned at two tags",
+			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r?version=GTv2"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~p/r@tag~v2/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "a tag and a branch named after its full ref",
+			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r?version=GBrefs/tags/v1"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@refs/tags/v1/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "Azure branch with unrelated root retains legacy ID",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "pod.yaml:0"), pods("", remoteAnchor{legacy: "github.com/o/other", qualified: "github.com/o/other"}, "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o/r@main/pod.yaml:0", "", "pod.yaml"}, {"github.com/o/other/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name: "Azure slash refs with unrelated root keep historical paths",
+			inputs: []loadedInput{
+				pods("", remote("a/_git/r?version=GBfeature/x"), "pod.yaml:0"),
+				pods("", remote("b/_git/r?version=GTrelease/v1"), "pod.yaml:0"),
+				pods("", remoteAnchor{legacy: "github.com/o/other", qualified: "github.com/o/other"}, "pod.yaml:0"),
+			},
+			want: []entry{{"dev.azure.com/o/r@feature/x/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r@tag~release/v1/pod.yaml:0", "", "pod.yaml"}, {"github.com/o/other/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "Azure explicit branches in different projects",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "pod.yaml:0", "unique.yaml:0"), pods("", remote("b/_git/r?version=GBmain"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@main/pod.yaml:0", "", "pod.yaml"}, {"unique.yaml:0", "", "unique.yaml"}, {"dev.azure.com/o~b/r@main/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "Azure branch path cannot join with a manifest path",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "x/pod.yaml:0"), pods("", remote("b/_git/r?version=GBmain/x"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@main/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~b/r@main%2Fx/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "Azure branch paths within one project",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GBmain"), "x/pod.yaml:0"), pods("", remote("a/_git/r?version=GBmain/x"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@main/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~a/r@main%2Fx/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "Azure default branches in different projects",
+			inputs: []loadedInput{pods("", remote("a/_git/r"), "pod.yaml:0"), pods("", remote("b/_git/r"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "the same tag of same-named repositories in two projects",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("b/_git/r?version=GTv1"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "repository name cannot join with a tag name",
+			inputs: []loadedInput{pods("", remote("p/_git/r?version=GTv1"), "pod.yaml:0"), pods("", remote("p/_git/r@tag~v1"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~p/r@tag~v1/pod.yaml:0", "", "pod.yaml"}, {"dev.azure.com/o/r@tag~v1/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
+			name:   "tags in two projects whose name and path join alike",
+			inputs: []loadedInput{pods("", remote("a/_git/r?version=GTv1"), "x/pod.yaml:0"), pods("", remote("b/_git/r?version=GTv1/x"), "pod.yaml:0")},
+			want:   []entry{{"dev.azure.com/o~a/r@tag~v1/x/pod.yaml:0", "", "x/pod.yaml"}, {"dev.azure.com/o~b/r@tag~v1/x/pod.yaml:0", "", "pod.yaml"}},
+		},
+		{
 			name:   "one cloned repository read twice",
-			inputs: []loadedInput{pods("", "github.com/o/r", "dev/pod.yaml:0"), pods("", "github.com/o/r", "prod/pod.yaml:0")},
+			inputs: []loadedInput{pods("", remoteAnchor{legacy: "github.com/o/r", qualified: "github.com/o/r"}, "dev/pod.yaml:0"), pods("", remoteAnchor{legacy: "github.com/o/r", qualified: "github.com/o/r"}, "prod/pod.yaml:0")},
 			want:   []entry{{"dev/pod.yaml:0", "", "dev/pod.yaml"}, {"prod/pod.yaml:0", "", "prod/pod.yaml"}},
 		},
 		{
 			name:   "one local root",
-			inputs: []loadedInput{pods(abs("w"), "", "dev/pod.yaml:0"), pods(abs("w"), "", "prod/pod.yaml:0")},
+			inputs: []loadedInput{pods(abs("w"), remoteAnchor{}, "dev/pod.yaml:0"), pods(abs("w"), remoteAnchor{}, "prod/pod.yaml:0")},
 			want:   []entry{{"dev/pod.yaml:0", abs("w"), "dev/pod.yaml"}, {"prod/pod.yaml:0", abs("w"), "prod/pod.yaml"}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			anchorInputs(context.Background(), tc.inputs)
+			ids := map[string]struct{}{}
+			workloads := 0
+			for _, input := range tc.inputs {
+				for _, w := range input.workloads {
+					ids[w.GetID()] = struct{}{}
+					workloads++
+				}
+			}
+			assert.Len(t, ids, workloads, "no two inputs share a resource ID")
 			assert.Equal(t, tc.want, entries(tc.inputs))
 		})
 	}
+}
+
+func TestGitRemoteNameNamesTheTag(t *testing.T) {
+	const repoURL = "https://dev.azure.com/o/p/_git/r"
+	name := func(query string) string {
+		gitURL, err := giturl.NewGitAPI(repoURL + query)
+		require.NoError(t, err)
+		return gitRemoteName(gitURL).qualified
+	}
+
+	repo := name("")
+	assert.Equal(t, "dev.azure.com/o~p/r", repo)
+	assert.Equal(t, repo+"@main", name("?version=GBmain"))
+	assert.Equal(t, "dev.azure.com/o~p/r@tag~v1.0.0", name("?version=GTv1.0.0"))
+	assert.NotEqual(t, name("?version=GTv1.0.0"), name("?version=GTv1.0.1"))
+	assert.NotEqual(t, name("?version=GTv1.0.0"), name("?version=GBrefs/tags/v1.0.0"))
 }
 
 func TestGetResources_MultiInputPartialFailureRecoversValidManifests(t *testing.T) {
@@ -1639,6 +1969,147 @@ func TestGetWorkloadFromHelmChart_WorkspaceContainment(t *testing.T) {
 	})
 }
 
+func TestGetResources_ChartAndFileRoute_RelativePaths(t *testing.T) {
+	ctx := context.Background()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	chart := createTestHelmChartHelper(t, dir, "chart")
+	templateDir := filepath.Join(chart, "templates")
+	t.Chdir(dir)
+
+	assertScan := func(t *testing.T, filePath, workspaceDir, wantRoot, wantRelativePath string) {
+		t.Helper()
+		filePath = filepath.FromSlash(filePath)
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns: []string{filePath},
+			ChartPath:     filepath.FromSlash("./chart"),
+			FilePath:      filePath,
+			WorkspaceDir:  workspaceDir,
+			ScanObject:    scanObject("apps/v1", "Deployment", "", "demo-deploy"),
+		}
+		session := cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, nil)
+
+		_, workloads, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+		require.NoError(t, err)
+		require.Len(t, workloads, 1)
+		require.NotNil(t, session.SingleResourceScan)
+		assert.Equal(t, "demo-deploy", session.SingleResourceScan.GetName())
+		for id := range workloads {
+			source, ok := session.ResourceSource[id]
+			require.True(t, ok, "missing source for %s", id)
+			assert.Equal(t, wantRoot, source.Path)
+			assert.Equal(t, wantRelativePath, source.RelativePath)
+			assert.Equal(t, chart, source.HelmPath)
+		}
+	}
+
+	t.Run("direct template path", func(t *testing.T) {
+		assertScan(t, "./chart/templates/deployment.yaml", "", templateDir, "deployment.yaml")
+	})
+	t.Run("template reached through symlink", func(t *testing.T) {
+		if err := os.Symlink(chart, filepath.Join(dir, "alias")); err != nil {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		assertScan(t, "./alias/templates/deployment.yaml", dir, templateDir, "deployment.yaml")
+	})
+	t.Run("template in Git repository", func(t *testing.T) {
+		_, err := gitv5.PlainInit(dir, false)
+		require.NoError(t, err)
+		assertScan(t, "./chart/templates/deployment.yaml", "", dir, filepath.FromSlash("chart/templates/deployment.yaml"))
+	})
+}
+
+func TestGetResources_ChartAndFileRoute_SymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves parent path components lexically")
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	chart := createTestHelmChartHelper(t, dir, "chart")
+	templates := filepath.Join(chart, "templates")
+	targetDir := filepath.Join(templates, "other")
+	linkTarget := filepath.Join(targetDir, "empty")
+	require.NoError(t, os.MkdirAll(linkTarget, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(targetDir, "deployment.yaml"), []byte("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: linked-deploy\n"), 0o600))
+	if err := os.Symlink(linkTarget, filepath.Join(templates, "link")); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	t.Chdir(dir)
+	filePath := filepath.FromSlash("./chart/templates/link/../deployment.yaml")
+	scanInfo := &cautils.ScanInfo{
+		InputPatterns: []string{filePath},
+		ChartPath:     filepath.FromSlash("./chart"),
+		FilePath:      filePath,
+		WorkspaceDir:  dir,
+		ScanObject:    scanObject("apps/v1", "Deployment", "", "linked-deploy"),
+	}
+	ctx := context.Background()
+	session := cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, nil)
+
+	_, workloads, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	for id := range workloads {
+		source := session.ResourceSource[id]
+		assert.Equal(t, targetDir, source.Path)
+		assert.Equal(t, "deployment.yaml", source.RelativePath)
+	}
+}
+
+func TestGetWorkloadFromHelmChart_AmbiguousTemplateAlias(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	chart := createTestHelmChartHelper(t, dir, "chart")
+	templatePath := filepath.Join(chart, "templates", "deployment.yaml")
+	aliasPath := filepath.Join(dir, "alias.yaml")
+	if err := os.Symlink(templatePath, aliasPath); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+	require.NoError(t, os.Symlink(templatePath, filepath.Join(chart, "templates", "second.yaml")))
+
+	_, _, err := getWorkloadFromHelmChart(ctx, aliasPath, chart, aliasPath, cautils.HelmValueOptions{}, 0)
+	require.ErrorContains(t, err, "matches multiple templates")
+	_, workloads, err := getWorkloadFromHelmChart(ctx, templatePath, chart, templatePath, cautils.HelmValueOptions{}, 0)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+}
+
+func TestGetWorkloadFromHelmChart_PackagedDependency(t *testing.T) {
+	chart := createTestHelmChartHelper(t, t.TempDir(), "chart")
+	dependency := &helmchart.Chart{
+		Metadata:  &helmchart.Metadata{APIVersion: "v2", Name: "child", Version: "0.1.0"},
+		Templates: []*helmchart.File{{Name: "templates/pod.yaml", Data: []byte(singlePodManifest)}},
+	}
+	chartsDir := filepath.Join(chart, "charts")
+	_, err := helmchartutil.Save(dependency, chartsDir)
+	require.NoError(t, err)
+	templatePath := filepath.Join(chartsDir, "child", "templates", "pod.yaml")
+
+	assertTemplateMatch := func(t *testing.T) {
+		t.Helper()
+		_, workloads, err := getWorkloadFromHelmChart(context.Background(), templatePath, chart, templatePath, cautils.HelmValueOptions{}, 0)
+		require.NoError(t, err)
+		require.Len(t, workloads, 1)
+		assert.Equal(t, "test-pod", workloads[0].GetName())
+	}
+
+	t.Run("missing dependency directory", func(t *testing.T) {
+		_, err := os.Stat(templatePath)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		assertTemplateMatch(t)
+	})
+	t.Run("ignored file at dependency directory", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(chart, ".helmignore"), []byte("charts/child\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(chartsDir, "child"), []byte("ignored\n"), 0o600))
+		_, err := os.Stat(templatePath)
+		require.Error(t, err)
+		if runtime.GOOS != "windows" {
+			require.ErrorIs(t, err, syscall.ENOTDIR)
+		}
+		assertTemplateMatch(t)
+	})
+}
+
 func TestGetResources_ChartAndFileRoute_EnforcesWorkspaceContainment(t *testing.T) {
 	wsDir := t.TempDir()
 	outsideDir := t.TempDir()
@@ -1741,5 +2212,199 @@ func TestGetResources_IgnoreFileError(t *testing.T) {
 			// The anonymizer hides this path in the reason.
 			assert.Equal(t, filepath.Join(badRoot, cautils.IgnoreFileName), session.SkippedManifests[0].IgnoreFile)
 		})
+	}
+}
+
+func TestGetResources_SelectedWorkloadPolicyApplicability(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	rolloutPath := filepath.Join(dir, "rollout.yaml")
+	require.NoError(t, os.WriteFile(rolloutPath, []byte(`apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: web-rollout
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27
+`), 0o600))
+
+	deployPath := filepath.Join(dir, "deployment.yaml")
+	require.NoError(t, os.WriteFile(deployPath, []byte(`apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web-deploy
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27
+`), 0o600))
+
+	deploymentOnlyFramework := *mockFramework("deploy-only-framework", []reporthandling.Control{
+		mockControl("deploy-control", []reporthandling.PolicyRule{
+			mockRule("deploy-rule", []reporthandling.RuleMatchObjects{
+				{
+					APIGroups:   []string{"apps"},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"deployments"},
+				},
+			}, ""),
+		}),
+	})
+
+	t.Run("unmatched selected target records skipped manifest while populating evaluation maps", func(t *testing.T) {
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns: []string{rolloutPath},
+			ScanObject:    scanObject("argoproj.io/v1alpha1", "Rollout", "default", "web-rollout"),
+		}
+		session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{deploymentOnlyFramework}, nil, scanInfo, nil)
+
+		k8sResources, allResources, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+		require.NoError(t, err)
+		require.NotNil(t, session.SingleResourceScan)
+		assert.Equal(t, "web-rollout", session.SingleResourceScan.GetName())
+		require.Len(t, allResources, 1)
+		assert.NotEmpty(t, k8sResources)
+		require.Len(t, session.SkippedManifests, 1)
+		assert.Equal(t, "rollout.yaml", session.SkippedManifests[0].Path)
+		assert.Contains(t, session.SkippedManifests[0].Reason, "argoproj.io/v1alpha1/Rollout")
+	})
+
+	t.Run("matching selected target does not record skipped manifest", func(t *testing.T) {
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns: []string{deployPath},
+			ScanObject:    scanObject("apps/v1", "Deployment", "default", "web-deploy"),
+		}
+		session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{deploymentOnlyFramework}, nil, scanInfo, nil)
+
+		k8sResources, allResources, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+		require.NoError(t, err)
+		require.NotNil(t, session.SingleResourceScan)
+		assert.Equal(t, "web-deploy", session.SingleResourceScan.GetName())
+		require.Len(t, allResources, 1)
+		assert.NotEmpty(t, k8sResources)
+		assert.Empty(t, session.SkippedManifests)
+	})
+
+	t.Run("control filter excludes rollout control and records skipped manifest", func(t *testing.T) {
+		deployCtrl := mockControl("deploy-control", []reporthandling.PolicyRule{
+			mockRule("deploy-rule", []reporthandling.RuleMatchObjects{
+				{
+					APIGroups:   []string{"apps"},
+					APIVersions: []string{"v1"},
+					Resources:   []string{"deployments"},
+				},
+			}, ""),
+		})
+		deployCtrl.ControlID = "C-DEPLOY"
+		rolloutCtrl := mockControl("rollout-control", []reporthandling.PolicyRule{
+			mockRule("rollout-rule", []reporthandling.RuleMatchObjects{
+				{
+					APIGroups:   []string{"argoproj.io"},
+					APIVersions: []string{"v1alpha1"},
+					Resources:   []string{"rollouts"},
+				},
+			}, ""),
+		})
+		rolloutCtrl.ControlID = "C-ROLLOUT"
+		mixedFramework := *mockFramework("mixed-framework", []reporthandling.Control{deployCtrl, rolloutCtrl})
+
+		scanInfo := &cautils.ScanInfo{
+			InputPatterns:   []string{dir},
+			IncludeControls: "C-DEPLOY",
+		}
+		session := cautils.NewOPASessionObj(ctx, []reporthandling.Framework{mixedFramework}, nil, scanInfo, nil)
+
+		k8sResources, allResources, _, _, err := NewFileResourceHandler().GetResources(ctx, session, scanInfo)
+		require.NoError(t, err)
+		assert.NotEmpty(t, k8sResources)
+		assert.NotEmpty(t, allResources)
+		require.Len(t, session.SkippedManifests, 1)
+		assert.Contains(t, session.SkippedManifests[0].Path, "rollout.yaml")
+		assert.Contains(t, session.SkippedManifests[0].Reason, "argoproj.io/v1alpha1/Rollout")
+	})
+}
+
+// The root has its symlinks resolved and the scan path does not. The directory is
+// recorded under the same root as the relative path, or kubescape diff could not
+// tell the directory apps/base/pod.yaml from the file base/pod.yaml in it.
+func TestGetResourcesFromPath_KustomizeDirectoryReachedThroughSymlink(t *testing.T) {
+	repoRoot := newRepoWithUnusableGitMetadata(t, "base/pod.yaml")
+	const overlay = "apps/base/pod.yaml"
+	overlayDir := filepath.Join(repoRoot, filepath.FromSlash(overlay))
+	require.NoError(t, os.MkdirAll(overlayDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(repoRoot, "base", "kustomization.yaml"), []byte("resources:\n- pod.yaml\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"), []byte("resources:\n- ../../../base\n"), 0o600))
+
+	link := filepath.Join(t.TempDir(), "linked-repo")
+	if err := os.Symlink(repoRoot, link); err != nil {
+		t.Skipf("symlinks are unavailable: %v", err)
+	}
+
+	sources, workloads, _, err := getResourcesFromPath(context.Background(), filepath.Join(link, filepath.FromSlash(overlay)), cautils.HelmValueOptions{}, nil)
+
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	source := sources[workloads[0].GetID()]
+	assert.Equal(t, repoRoot, source.Path)
+	assert.Equal(t, "base/pod.yaml", filepath.ToSlash(source.RelativePath))
+	assert.Equal(t, overlayDir, source.KustomizeDirectoryName)
+}
+
+// kubescape diff recognizes a resource with no known file by these fields.
+func TestGetResourcesFromPath_KustomizeResourceWithNoOriginFileReportsItsDirectory(t *testing.T) {
+	for _, directory := range []string{"overlay", "."} {
+		t.Run(directory, func(t *testing.T) {
+			root := t.TempDir()
+			overlay := filepath.Join(root, directory)
+			require.NoError(t, os.MkdirAll(overlay, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(overlay, "pod.yaml"), []byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n"), 0o600))
+			// With replacements, Kustomize does not say which file a resource is from.
+			require.NoError(t, os.WriteFile(filepath.Join(overlay, "kustomization.yaml"), []byte(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- pod.yaml
+replacements:
+- source:
+    kind: Pod
+    fieldPath: metadata.name
+  targets:
+  - select:
+      kind: Pod
+    fieldPaths:
+    - metadata.labels.app
+    options:
+      create: true
+`), 0o600))
+
+			sources, workloads, _, err := getResourcesFromPath(context.Background(), root, cautils.HelmValueOptions{}, nil)
+
+			require.NoError(t, err)
+			require.Len(t, workloads, 1)
+			source := sources[workloads[0].GetID()]
+			assert.Equal(t, reporthandling.SourceTypeKustomizeDirectory, source.FileType)
+			assert.Equal(t, directory, source.RelativePath)
+			assert.Equal(t, source.KustomizeDirectoryName, filepath.Join(source.Path, source.RelativePath))
+		})
+	}
+}
+
+func TestLogicalRemoteNamePreservesExistingAnchors(t *testing.T) {
+	for _, input := range []string{
+		"https://github.com/team/app/tree/main",
+		"https://gitlab.com/team/app/-/tree/main",
+		"https://bitbucket.org/team/app/src/main",
+		"https://dev.azure.com/team/project/_git/app?version=GTv1",
+	} {
+		gitURL, err := giturl.NewGitAPI(input)
+		require.NoError(t, err)
+		assert.Equal(t, gitRemoteName(gitURL).legacy, logicalRemoteName(gitURL), input)
 	}
 }

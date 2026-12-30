@@ -49,6 +49,16 @@ func TestApplyFixToJSONContentRewritesTheValue(t *testing.T) {
 	assert.Equal(t, false, securityContext["allowPrivilegeEscalation"])
 }
 
+func TestApplyFixToJSONContentPreservesTrailingBackslash(t *testing.T) {
+	value := `C:\new\`
+	expression := FixPathToValidYamlExpression("target", value, 0)
+	got, err := applyFixToJSONContent(context.Background(), `{"target":"old"}`, expression, nil)
+	require.NoError(t, err)
+	var decoded map[string]string
+	require.NoError(t, json.Unmarshal([]byte(got), &decoded))
+	require.Equal(t, value, decoded["target"])
+}
+
 func TestApplyFixToJSONContentAddsAMissingField(t *testing.T) {
 	fixed, err := applyFixToJSONContent(context.Background(), jsonDeployment,
 		`select(di==0) | .spec.template.spec.automountServiceAccountToken |= false`, nil)
@@ -77,22 +87,26 @@ func TestApplyFixToJSONContentRejectsMalformedInput(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestDetectJSONIndent(t *testing.T) {
+func TestDetectJSONLayout(t *testing.T) {
 	tests := []struct {
 		name string
 		in   string
-		want int
+		want jsonLayout
 	}{
-		{name: "two spaces", in: "{\n  \"a\": 1\n}", want: 2},
-		{name: "four spaces", in: "{\n    \"a\": 1\n}", want: 4},
-		{name: "tabs fall back to the default", in: "{\n\t\"a\": 1\n}", want: defaultJSONIndent},
-		{name: "minified falls back to the default", in: `{"a":1}`, want: defaultJSONIndent},
-		{name: "empty falls back to the default", in: "", want: defaultJSONIndent},
+		{name: "two spaces", in: "{\n  \"a\": 1\n}", want: jsonLayout{indent: 2, newline: "\n"}},
+		{name: "four spaces", in: "{\n    \"a\": 1\n}", want: jsonLayout{indent: 4, newline: "\n"}},
+		{name: "tabs", in: "{\n\t\"a\": 1\n}", want: jsonLayout{indent: defaultJSONIndent, tabs: true, newline: "\n"}},
+		{name: "CRLF line breaks", in: "{\r\n    \"a\": 1\r\n}\r\n", want: jsonLayout{indent: 4, newline: "\r\n", end: "\r\n"}},
+		{name: "tabs and CRLF line breaks", in: "{\r\n\t\"a\": 1\r\n}", want: jsonLayout{indent: defaultJSONIndent, tabs: true, newline: "\r\n"}},
+		{name: "a final line break", in: "{\n  \"a\": 1\n}\n", want: jsonLayout{indent: 2, newline: "\n", end: "\n"}},
+		{name: "blank lines after the document", in: "{\n  \"a\": 1\n}\n\n", want: jsonLayout{indent: 2, newline: "\n", end: "\n\n"}},
+		{name: "minified falls back to the default", in: `{"a":1}`, want: jsonLayout{indent: defaultJSONIndent, newline: "\n"}},
+		{name: "empty falls back to the default", in: "", want: jsonLayout{indent: defaultJSONIndent, newline: "\n"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, detectJSONIndent(tt.in))
+			assert.Equal(t, tt.want, detectJSONLayout(tt.in))
 		})
 	}
 }
@@ -179,9 +193,8 @@ func TestBuildPatchKeepsWhatTheFixDoesNotTouchInAJSONManifest(t *testing.T) {
 	assert.Equal(t, []string{`  "spec": {"containers": [{"name": "c", "image": "nginx:1.25"}]}`}, added)
 }
 
-// A field a fix adds can't be written into JSON in place, so the file is
-// re-encoded then, and stays JSON.
-func TestApplyFixToFileContentReEncodesAJSONManifestWhenAFixAddsAField(t *testing.T) {
+// A field a fix adds is written as JSON, so the file stays JSON.
+func TestApplyFixToFileContentKeepsAJSONManifestJSONWhenAFixAddsAField(t *testing.T) {
 	const expression = `select(di==0) | .spec.containers[0].securityContext.privileged |= false`
 	fixes := []ResourceFixInfo{{
 		Resource:        podResource("first"),
@@ -195,4 +208,22 @@ func TestApplyFixToFileContentReEncodesAJSONManifestWhenAFixAddsAField(t *testin
 	require.NoError(t, json.Unmarshal([]byte(fixed), &decoded), "the fixed file must still parse as JSON:\n%s", fixed)
 	container := decoded["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
 	assert.Equal(t, map[string]any{"privileged": false}, container["securityContext"])
+}
+
+// The scan reads JSON objects written one after another in a .yaml file as one
+// workload each. The editor can't rewrite such a file yet, and a field added in
+// place would be YAML that neither the scan nor kubectl reads back, so the fix
+// stops before writing anything.
+func TestApplyChangesLeavesAJSONStreamUntouched(t *testing.T) {
+	const stream = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}
+{"apiVersion":"v1","kind":"Pod","metadata":{"name":"second"},"spec":{"containers":[{"name":"c","image":"nginx"}]}}
+`
+	baseDir := t.TempDir()
+	source := writeManifest(t, baseDir, "stream.yaml", stream)
+
+	count, errs := outputDirHandler(baseDir, "").ApplyChanges(context.Background(), []ResourceFixInfo{imageFix(source, "stream.yaml", 1)})
+
+	require.NotEmpty(t, errs)
+	assert.Zero(t, count)
+	assert.Equal(t, stream, readText(t, source))
 }

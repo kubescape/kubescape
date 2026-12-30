@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -20,6 +21,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -33,6 +35,62 @@ var _ printer.IPrinter = &JsonPrinter{}
 
 type JsonPrinter struct {
 	writer *os.File
+}
+
+// reportAzureIDs includes the corresponding IDs of RBAC vectors,
+// whose IDs are the sorted IDs of their related manifests plus the subject.
+func reportAzureIDs(session *cautils.OPASessionObj, ids map[string]string) map[string]string {
+	aliases := maps.Clone(ids)
+	for _, result := range session.ResourcesResult {
+		id := result.ResourceID
+		resource, _ := session.GetResource(id)
+		subject, ok := resource.(*objectsenvelopes.RegoResponseVectorObject)
+		if !ok {
+			continue
+		}
+		parts := []string{fmt.Sprintf("%s/%s/%s/%s", subject.GetApiVersion(), subject.GetNamespace(), subject.GetKind(), subject.GetName())}
+		changed := false
+		for _, related := range subject.GetRelatedObjects() {
+			if related == nil {
+				continue
+			}
+			id := related.GetID()
+			if legacy, ok := ids[id]; ok {
+				id, changed = legacy, true
+			}
+			parts = append(parts, id)
+		}
+		if changed {
+			sort.Strings(parts)
+			aliases[id] = strings.Join(parts, "/")
+		}
+	}
+	return aliases
+}
+
+// Only expose identities of resources present in results or their evidence.
+func reportedAzureIDs(session *cautils.OPASessionObj, ids map[string]string) map[string]string {
+	all := reportAzureIDs(session, ids)
+	selected := make(map[string]string)
+	include := func(id string) {
+		if value, ok := all[id]; ok {
+			selected[id] = value
+		}
+	}
+	for _, result := range session.ResourcesResult {
+		include(result.ResourceID)
+		for _, control := range result.AssociatedControls {
+			for _, rule := range control.ResourceAssociatedRules {
+				for _, id := range rule.RelatedResourcesIDs {
+					include(id)
+				}
+				for _, path := range rule.Paths {
+					include(path.ResourceID)
+				}
+			}
+		}
+	}
+	return selected
 }
 
 func NewJsonPrinter() *JsonPrinter {
@@ -91,7 +149,7 @@ func (jp *JsonPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 	if hasReport {
 		err = printConfigurationsScanning(opaSessionObj, imageScanData, jp)
 	} else if len(imageScanData) > 0 {
-		err = printImageScanning(imageScanData, jp)
+		err = WriteImageScanJSON(jp.writer, imageScanData)
 	}
 
 	if err != nil {
@@ -103,17 +161,17 @@ func (jp *JsonPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 	return nil
 }
 
-// printImageScanning keeps grype's bare document shape for a single image and
+// WriteImageScanJSON keeps grype's bare document shape for a single image and
 // wraps several in an array, as the CycloneDX and SPDX printers already do.
-func printImageScanning(imageScanData []cautils.ImageScanData, jp *JsonPrinter) error {
+func WriteImageScanJSON(w io.Writer, imageScanData []cautils.ImageScanData) error {
 	if len(imageScanData) == 0 {
 		return fmt.Errorf("no data provided for JSON output")
 	}
-	if jp == nil || jp.writer == nil {
+	if w == nil {
 		return fmt.Errorf("failed to write json results: output writer is nil")
 	}
 	if len(imageScanData) == 1 {
-		return presentImageScan(imageScanData[0], jp.writer)
+		return presentImageScan(imageScanData[0], w)
 	}
 
 	documents := make([]json.RawMessage, 0, len(imageScanData))
@@ -129,7 +187,7 @@ func printImageScanning(imageScanData []cautils.ImageScanData, jp *JsonPrinter) 
 	if err != nil {
 		return fmt.Errorf("failed to marshal multi-image json output: %w", err)
 	}
-	_, err = jp.writer.Write(append(encoded, '\n'))
+	_, err = w.Write(append(encoded, '\n'))
 	return err
 }
 
@@ -172,7 +230,11 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 		finalizedReport.ReportGenerationTime = time.Now().UTC()
 	}
 	if finalizedReport.ClusterName == "" {
-		finalizedReport.ClusterName = cautils.AdoptClusterName(scanContextName(opaSessionObj))
+		name := scanContextName(opaSessionObj)
+		if !strings.HasPrefix(name, "ENC[AES256_GCM,") {
+			name = cautils.AdoptClusterName(name)
+		}
+		finalizedReport.ClusterName = name
 	}
 	if finalizedReport.ReportID == "" {
 		finalizedReport.ReportID = opaSessionObj.SessionID
@@ -204,8 +266,82 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 	if header.ScanCoverage != nil {
 		s.field(&first, "scanCoverage", header.ScanCoverage)
 	}
+	if sources := opaSessionObj.UnsupportedPolicies.Sources; len(sources) > 0 {
+		type sourceCoverage struct {
+			State    string `json:"state"`
+			Observed int    `json:"observed"`
+		}
+		counts := make(map[string]int)
+		for _, p := range opaSessionObj.UnsupportedPolicies.Policies {
+			counts[p.Source.String()]++
+		}
+		states := make(map[string]sourceCoverage, len(sources))
+		for _, status := range sources {
+			states[status.Source.String()] = sourceCoverage{State: status.State.String(), Observed: counts[status.Source.String()]}
+		}
+		s.field(&first, "networkPolicySources", states)
+	}
 	if opaSessionObj.ExceptionAudit != nil {
 		s.field(&first, "exceptionAudit", opaSessionObj.ExceptionAudit)
+	}
+	if len(opaSessionObj.LegacyAzureResourceIDs) != 0 && !opaSessionObj.SourcePathsAnonymized {
+		if ids := reportedAzureIDs(opaSessionObj, opaSessionObj.LegacyAzureResourceIDs); len(ids) > 0 {
+			s.field(&first, "legacyAzureResourceIDs", ids)
+			counts := make(map[string]int)
+			for _, legacy := range opaSessionObj.LegacyAzureResourceIDs {
+				counts[legacy]++
+			}
+			var ambiguous []string
+			for id, legacy := range ids {
+				if counts[legacy] > 1 {
+					ambiguous = append(ambiguous, id)
+				}
+			}
+			if len(ambiguous) > 0 {
+				sort.Strings(ambiguous)
+				s.field(&first, "azureAmbiguousLegacyIDs", ambiguous)
+			}
+		}
+	}
+	showManifestIDs := !opaSessionObj.SourcePathsAnonymized || opaSessionObj.AzureManifestIDsAnonymized
+	if opaSessionObj.AzureManifestIDs != nil && showManifestIDs {
+		ids := opaSessionObj.AzureManifestIDs
+		if len(ids) > 0 {
+			ids = reportedAzureIDs(opaSessionObj, ids)
+		}
+		s.field(&first, "azureManifestIDs", ids)
+		counts := make(map[string]int)
+		for _, stable := range opaSessionObj.AzureManifestIDs {
+			counts[stable]++
+		}
+		var ambiguous []string
+		for id, stable := range ids {
+			if counts[stable] > 1 {
+				ambiguous = append(ambiguous, id)
+			}
+		}
+		if len(ambiguous) > 0 {
+			sort.Strings(ambiguous)
+			s.field(&first, "azureAmbiguousManifestIDs", ambiguous)
+		}
+	}
+	if len(opaSessionObj.AzureRefManifestIDs) > 0 && showManifestIDs {
+		if ids := reportedAzureIDs(opaSessionObj, opaSessionObj.AzureRefManifestIDs); len(ids) > 0 {
+			s.field(&first, "azureRefManifestIDs", ids)
+			counts := make(map[string]int)
+			for _, ref := range opaSessionObj.AzureRefManifestIDs {
+				counts[ref]++
+			}
+			ambiguous := make([]string, 0)
+			for id, ref := range ids {
+				if counts[ref] > 1 {
+					ambiguous = append(ambiguous, id)
+				}
+			}
+			sort.Strings(ambiguous)
+			// An empty array confirms that the full ref inventory was checked.
+			s.field(&first, "azureAmbiguousRefManifestIDs", ambiguous)
+		}
 	}
 	if len(opaSessionObj.NamespaceSummaries) > 0 {
 		s.field(&first, "namespaceSummaries", opaSessionObj.NamespaceSummaries)
@@ -257,7 +393,9 @@ func writeConfigurationJSON(w io.Writer, opaSessionObj *cautils.OPASessionObj, i
 				s.raw("[")
 			}
 			resource := reporthandling.NewResourceIMetadata(obj)
-			if source, ok := opaSessionObj.ResourceSource[result.ResourceID]; ok {
+			source := reportedSource(opaSessionObj, result.ResourceID)
+			if _, ok := opaSessionObj.ResourceSource[result.ResourceID]; ok || source.RelativePath != "" {
+				source = reportSource(source)
 				resource.SetSource(&source)
 			}
 			s.separator(&firstResource)

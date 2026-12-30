@@ -4,11 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strings"
-	"syscall"
+	"slices"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclparse"
@@ -16,9 +14,11 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/convert"
 )
 
 const (
@@ -33,71 +33,11 @@ var (
 	ErrTerraformFileTooLarge = errors.New("terraform file exceeds maximum size limit")
 )
 
-// openTerraformFile opens path for reading and rejects anything but a regular file.
-// A pre-open stat check prevents opening device nodes (e.g. tape or character devices).
-// O_NONBLOCK keeps opening a FIFO from waiting for a writer, and descriptor-based
-// validation ensures a path swapped after stat cannot slip past.
-func openTerraformFile(path string) (*os.File, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, os.ErrNotExist
-	}
-	cleaned := filepath.Clean(path)
-	statInfo, err := os.Stat(cleaned)
-	if err != nil {
-		return nil, err
-	}
-	if statInfo.IsDir() {
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrTerraformFileNotRegular)
-	}
-	if !statInfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w: %q", ErrTerraformFileNotRegular, path)
-	}
-
-	file, err := os.OpenFile(cleaned, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		file.Close()
-		return nil, err
-	}
-	if info.IsDir() {
-		file.Close()
-		return nil, fmt.Errorf("%q is a directory, not a file: %w", path, ErrTerraformFileNotRegular)
-	}
-	if !info.Mode().IsRegular() {
-		file.Close()
-		return nil, fmt.Errorf("%w: %q", ErrTerraformFileNotRegular, path)
-	}
-	return file, nil
-}
-
 // readTerraformFile returns the contents of the Terraform file at path, reading at most
 // getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
 // DefaultMaxFileSize) so that reading remains bounded.
 func readTerraformFile(path string) ([]byte, error) {
-	file, err := openTerraformFile(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	limit := getMaxFileSize()
-
-	info, err := file.Stat()
-	if err == nil && info.Size() > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrTerraformFileTooLarge, path, limit)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: %q exceeds the %d byte limit", ErrTerraformFileTooLarge, path, limit)
-	}
-	return data, nil
+	return filesizelimit.ReadBoundedFile(path, ErrTerraformFileNotRegular, ErrTerraformFileTooLarge)
 }
 
 func isTerraformDirectory(path string) bool {
@@ -123,6 +63,25 @@ func IsTerraformFile(path string) bool {
 type TerraformDirectory struct {
 	path         string
 	workspaceDir string
+	// sourceLocations holds the resource block location of each workload of
+	// the last GetWorkloads call, by workload path.
+	sourceLocations map[string]SourceLocation
+	// moduleInputs, when set, are the values a module block passes to this
+	// directory. They take the place of its tfvars files, which Terraform
+	// reads for the root module only.
+	moduleInputs *terraformModuleInputs
+	// moduleInstance names the module call that renders this directory, see
+	// SourceLocation.Instance. It is empty for a root module.
+	moduleInstance string
+	// moduleCalls are the module blocks with a local source found by the
+	// last GetWorkloads call.
+	moduleCalls []terraformModuleCall
+	// outsideFiles are the files the last GetWorkloads call left out because
+	// they lead out of workspaceDir.
+	outsideFiles []string
+	// indexOffsets continue the workload index of each file across renders
+	// of the same module, so every call keeps its own workload paths.
+	indexOffsets map[string]int
 }
 
 func NewTerraformDirectory(path string, workspaceOpt ...string) *TerraformDirectory {
@@ -135,9 +94,13 @@ func NewTerraformDirectory(path string, workspaceOpt ...string) *TerraformDirect
 
 // GetWorkloads extracts embedded K8s manifests from resource "kubernetes_manifest" blocks.
 // Literals, built-in functions, locals, and var.x references resolved from a
-// same-module default or an auto-loaded tfvars file are evaluated — deliberately
-// not a full Terraform evaluator (see LoadResourcesFromTerraform doc).
+// same-module default, an auto-loaded tfvars file or, for a module rendered
+// through a local module call, the values the call passes are evaluated —
+// deliberately not a full Terraform evaluator (see LoadResourcesFromTerraform doc).
 func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadinterface.IMetadata, []error) {
+	td.sourceLocations = make(map[string]SourceLocation)
+	td.moduleCalls = nil
+	td.outsideFiles = nil
 	path = filepath.Clean(path)
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -146,9 +109,11 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 
 	parser := hclparse.NewParser()
 	var errs []error
-	varDefaults := map[string]cty.Value{}
-	declared := map[string]terraformVariable{}
-	var files []*hcl.File
+	// Override files (override.tf, *_override.tf) are merged into the primary
+	// files rather than read as configuration of their own, as in Terraform.
+	// os.ReadDir lists entries sorted by name, the order Terraform applies
+	// override files in.
+	var files, overrideFiles []*hcl.File
 	var parsedPaths []string
 	for _, entry := range entries {
 		if !IsTerraformFile(entry.Name()) {
@@ -157,6 +122,7 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 		f := filepath.Join(path, entry.Name())
 		if td.workspaceDir != "" && !pathcontainment.IsPathContained(td.workspaceDir, f) {
 			logger.L().Warning("Skipping Terraform file outside workspace root", helpers.String("path", f), helpers.String("workspace", td.workspaceDir))
+			td.outsideFiles = append(td.outsideFiles, f)
 			continue
 		}
 		// Let the reader report invalid .tf entries, including directories.
@@ -170,50 +136,120 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 			errs = append(errs, fmt.Errorf("parsing %s: %w", f, diags))
 			continue
 		}
+		if isTerraformOverrideFile(f) {
+			overrideFiles = append(overrideFiles, file)
+			continue
+		}
 		files = append(files, file)
 		parsedPaths = append(parsedPaths, f)
-		collectVariableDefaults(file.Body, varDefaults, declared)
 	}
 
-	if len(files) > 0 {
-		errs = append(errs, applyTerraformVarFiles(parser, path, td.workspaceDir, declared, varDefaults)...)
+	merged, overrideErrs := applyTerraformOverrides(files, overrideFiles)
+	errs = append(errs, overrideErrs...)
+	files = merged.files
+
+	varDefaults := map[string]cty.Value{}
+	declared := map[string]terraformVariable{}
+	for _, file := range files {
+		collectVariableDefaults(file.Body, varDefaults, declared)
 	}
-	locals, localExpressions := resolveLocals(files, varDefaults)
+	applyTerraformVariableOverrides(merged.variables, varDefaults, declared)
+	if td.moduleInputs != nil {
+		errs = append(errs, applyTerraformModuleInputs(*td.moduleInputs, declared, varDefaults)...)
+	} else if len(files) > 0 {
+		outsideFiles, varFileErrs := applyTerraformVarFiles(parser, path, td.workspaceDir, declared, varDefaults)
+		td.outsideFiles = append(td.outsideFiles, outsideFiles...)
+		errs = append(errs, varFileErrs...)
+	}
+	sensitivity := newTerraformSensitivity(declared, varDefaults, td.moduleInputs)
+	locals, localExpressions := resolveLocals(files, varDefaults, sensitivity)
 	evalCtx := newTerraformEvalContext(varDefaults, locals)
-	references := terraformReferenceChecker{localExpressions: localExpressions, moduleCtx: evalCtx, declaredVariables: declared}
+	sensitivity.bind(evalCtx)
+	references := terraformReferenceChecker{localExpressions: localExpressions, moduleCtx: evalCtx, declaredVariables: declared, sourceSizes: merged.sourceSizes, sensitivity: sensitivity}
+	td.moduleCalls = collectTerraformModuleCalls(files, path, evalCtx, references)
 
 	workloads := map[string][]workloadinterface.IMetadata{}
 	for i, file := range files {
-		manifests, fileErrs := extractKubernetesManifests(file.Body, evalCtx, references)
+		manifests, fileErrs := extractKubernetesManifestResources(file.Body, evalCtx, references)
 		errs = append(errs, fileErrs...)
 
-		typedManifests, typedErrs := extractTypedResources(file.Body, evalCtx, references)
+		typedManifests, typedErrs := extractTypedResourceManifests(file.Body, evalCtx, references)
 		errs = append(errs, typedErrs...)
-		manifests = append(manifests, typedManifests...)
+		for _, manifest := range typedManifests {
+			// A resource with unresolved values is reported through its
+			// *terraformResourceError instead of being scanned incomplete.
+			if !manifest.incomplete {
+				manifests = append(manifests, manifest)
+			}
+		}
 
 		src := parsedPaths[i]
-		for j, m := range manifests {
-			data, err := json.Marshal(m)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("%s: manifest %d: %w", src, j, err))
-				continue
+		manifests, invalidErrs := decodeTerraformManifests(src, manifests)
+		errs = append(errs, invalidErrs...)
+		offset := td.indexOffsets[src]
+		if td.indexOffsets != nil {
+			td.indexOffsets[src] += len(manifests)
+		}
+		for j, manifest := range manifests {
+			workloadPath := terraformWorkloadPath(src, offset+j)
+			// List items share the enclosing manifest's workload path.
+			location := manifest.source.SourceLocation
+			location.Instance = td.moduleInstance + location.Instance
+			if _, list, _ := listEnvelopeKind(manifest.object); !list {
+				location.tree = manifest.source
 			}
-			wls, err := ReadFile(data, JSON_FILE_FORMAT)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("%s: manifest %d not a valid k8s object: %w", src, j, err))
-				continue
-			}
-			for _, w := range wls {
+			location.sensitiveFields = terraformWorkloadFields(manifest.object, manifest.sensitiveFields)
+			td.sourceLocations[workloadPath] = location
+			for _, w := range manifest.workloads {
 				if td.workspaceDir != "" && !pathcontainment.IsPathContained(td.workspaceDir, src) {
 					continue
 				}
 				lw := localworkload.NewLocalWorkload(w.GetObject())
-				lw.SetPath(fmt.Sprintf("%s:%d", src, j))
+				lw.SetPath(workloadPath)
 				workloads[src] = append(workloads[src], lw)
 			}
 		}
 	}
 	return workloads, errs
+}
+
+// decodeTerraformManifests reads the Kubernetes objects of the manifests from
+// the file src. A resource with a manifest that isn't one, such as a List whose
+// items are no array, is left out with all its instances and returned as an
+// error, like a resource that can't be resolved.
+func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terraformManifest, []error) {
+	var errs []error
+	invalid := map[string]bool{}
+	for i := range manifests {
+		data, err := json.Marshal(manifests[i].object)
+		if err == nil {
+			manifests[i].workloads, err = ReadFile(data, JSON_FILE_FORMAT)
+		}
+		if err != nil && !onlySchemaErrors(err) {
+			resource := manifests[i].resource
+			invalid[resource] = true
+			errs = append(errs, &terraformResourceError{resource: resource, invalid: true,
+				err: fmt.Errorf("%s: %s is not a valid Kubernetes object: %w", src, resource, err)})
+		} else if err != nil {
+			// A schema error leaves nothing out of the scan, even when the
+			// manifest is an empty list and so has no workloads.
+			logger.L().Warning("Terraform manifest does not match the Kubernetes schema", helpers.String("resource", manifests[i].resource), helpers.Error(err))
+		}
+	}
+	return slices.DeleteFunc(manifests, func(manifest terraformManifest) bool { return invalid[manifest.resource] }), errs
+}
+
+// terraformManifestShapeError says what the manifest attribute holds instead of
+// an object.
+func terraformManifestShapeError(attr *hcl.Attribute, val cty.Value) error {
+	switch {
+	case val.IsNull():
+		return fmt.Errorf("%s: manifest must be an object, not null", attr.Range)
+	case val.Type() == cty.String:
+		return fmt.Errorf("%s: manifest must be an object, not string; use yamldecode() or jsondecode() for a manifest written as text", attr.Range)
+	default:
+		return fmt.Errorf("%s: manifest must be an object, not %s", attr.Range, val.Type().FriendlyName())
+	}
 }
 
 // collectVariableDefaults walks top-level `variable "x" { default = ... }` blocks
@@ -233,14 +269,17 @@ func collectVariableDefaults(body hcl.Body, defaults map[string]cty.Value, decla
 		}
 		name := block.Labels[0]
 		attrSchema := &hcl.BodySchema{
-			Attributes: []hcl.AttributeSchema{{Name: "default"}, {Name: "type"}, {Name: "nullable"}},
+			Attributes: []hcl.AttributeSchema{{Name: "default"}, {Name: "type"}, {Name: "nullable"}, {Name: "sensitive"}},
 		}
 		attrContent, _, _ := block.Body.PartialContent(attrSchema)
 		variable := newTerraformVariable(attrContent.Attributes["type"])
 		if attr, ok := attrContent.Attributes["nullable"]; ok {
-			if val, diags := attr.Expr.Value(nil); !diags.HasErrors() && val.Type() == cty.Bool && val.IsKnown() && !val.IsNull() {
-				variable.nonNullable = val.False()
+			if nonNullable, ok := terraformVariableNonNullable(attr); ok {
+				variable.nonNullable = nonNullable
 			}
+		}
+		if attr, ok := attrContent.Attributes["sensitive"]; ok {
+			variable.sensitive = terraformVariableSensitive(attr)
 		}
 		if attr, ok := attrContent.Attributes["default"]; ok {
 			if val, diags := attr.Expr.Value(nil); !diags.HasErrors() {
@@ -254,13 +293,50 @@ func collectVariableDefaults(body hcl.Body, defaults map[string]cty.Value, decla
 	}
 }
 
+// terraformVariableNonNullable reads a variable's nullable argument, reporting
+// whether it is set to false. As in Terraform, a value that converts to bool,
+// such as "false", is accepted; ok is false when the value isn't a known bool
+// after conversion.
+func terraformVariableNonNullable(attr *hcl.Attribute) (nonNullable, ok bool) {
+	nullable, ok := terraformVariableBool(attr)
+	return ok && !nullable, ok
+}
+
+// terraformVariableSensitive reads a variable's sensitive argument. Terraform
+// rejects a value that isn't a known bool; the variable is then taken to be
+// sensitive.
+func terraformVariableSensitive(attr *hcl.Attribute) bool {
+	sensitive, ok := terraformVariableBool(attr)
+	return sensitive || !ok
+}
+
+func terraformVariableBool(attr *hcl.Attribute) (value, ok bool) {
+	val, diags := attr.Expr.Value(nil)
+	if diags.HasErrors() || !val.IsWhollyKnown() || val.IsNull() {
+		return false, false
+	}
+	val, err := convert.Convert(val, cty.Bool)
+	if err != nil || !val.IsKnown() || val.IsNull() {
+		return false, false
+	}
+	return val.True(), true
+}
+
 // extractKubernetesManifests finds resource "kubernetes_manifest" "x" { manifest = {...} }
 // blocks and returns each manifest as a plain Go map, ready for json.Marshal.
-// A resource with count or for_each gives one manifest per known instance. As
-// with an unresolved manifest, a count or for_each that can't be resolved
-// skips only that resource, with a warning. references checks count and
-// for_each for unresolved references, including ones hidden in locals.
+// A resource with count or for_each gives one manifest per known instance. A
+// manifest, count or for_each that can't be resolved leaves out only that
+// resource, and is returned as a *terraformResourceError so the loader reports
+// it, like a typed resource. references checks count and for_each for
+// unresolved references, including ones hidden in locals.
 func extractKubernetesManifests(body hcl.Body, evalCtx *hcl.EvalContext, references ...terraformReferenceChecker) ([]map[string]interface{}, []error) {
+	manifests, errs := extractKubernetesManifestResources(body, evalCtx, references...)
+	return terraformManifestObjects(manifests), errs
+}
+
+// extractKubernetesManifestResources is extractKubernetesManifests, keeping
+// the source range of the kubernetes_manifest block each manifest came from.
+func extractKubernetesManifestResources(body hcl.Body, evalCtx *hcl.EvalContext, references ...terraformReferenceChecker) ([]terraformManifest, []error) {
 	var reference terraformReferenceChecker
 	if len(references) > 0 {
 		reference = references[0]
@@ -273,7 +349,7 @@ func extractKubernetesManifests(body hcl.Body, evalCtx *hcl.EvalContext, referen
 	}
 	content, _, _ := body.PartialContent(schema)
 
-	var manifests []map[string]interface{}
+	var manifests []terraformManifest
 	for _, block := range content.Blocks {
 		if len(block.Labels) < 2 || block.Labels[0] != "kubernetes_manifest" {
 			continue
@@ -288,29 +364,47 @@ func extractKubernetesManifests(body hcl.Body, evalCtx *hcl.EvalContext, referen
 		}
 		var sourceSize int
 		if synBody, ok := block.Body.(*hclsyntax.Body); ok {
-			sourceSize = synBody.SrcRange.End.Byte - synBody.SrcRange.Start.Byte
+			sourceSize = reference.sourceSize(synBody, synBody.SrcRange.End.Byte-synBody.SrcRange.Start.Byte)
 		}
+		path := "kubernetes_manifest." + block.Labels[1]
+		reference.sensitivity.startBlock()
 		instances, err := terraformResourceInstances(attrContent.Attributes["count"], attrContent.Attributes["for_each"],
-			evalCtx, reference, "kubernetes_manifest."+block.Labels[1], sourceSize)
+			evalCtx, reference, path, sourceSize)
 		if err != nil {
-			logger.L().Warning("skipping kubernetes_manifest with unresolved count or for_each",
-				helpers.String("resource", block.Labels[1]), helpers.Error(err))
+			errs = append(errs, &terraformResourceError{resource: path, err: err})
 			continue
 		}
+		// Like a typed resource, the resource is left out when any of its
+		// instances can't be resolved or isn't an object, so it is never
+		// reported as skipped while part of it is scanned.
+		var converted []terraformManifest
+		leftOut := false
 		for _, instanceCtx := range instances {
 			val, diags := attr.Expr.Value(instanceCtx)
-			if diags.HasErrors() {
-				logger.L().Warning("skipping unresolved kubernetes_manifest reference",
-					helpers.String("resource", block.Labels[1]), helpers.Error(diags))
+			checkReferences := len(attr.Expr.Variables()) > 0 || hasUnavailableTerraformFunctions(attr.Expr, instanceCtx)
+			if diags.HasErrors() || !val.IsWhollyKnown() || (checkReferences && reference.hasUnresolvableVariables(attr.Expr, instanceCtx)) {
+				var err error = diags
+				if !diags.HasErrors() {
+					err = fmt.Errorf("manifest contains unresolved references")
+				}
+				errs = append(errs, &terraformResourceError{resource: path, err: err})
+				leftOut = true
 				continue
 			}
-			goVal := ctyToGo(val)
-			m, ok := goVal.(map[string]interface{})
+			m, ok := ctyToGo(val).(map[string]interface{})
 			if !ok {
-				errs = append(errs, fmt.Errorf("resource %q: manifest is not an object", block.Labels[1]))
+				errs = append(errs, &terraformResourceError{resource: path, invalid: true, err: terraformManifestShapeError(attr, val)})
+				leftOut = true
 				continue
 			}
-			manifests = append(manifests, m)
+			source := newTerraformLocation(block.DefRange)
+			source.Instance = terraformInstanceKey(instanceCtx)
+			source.expression(attr.Expr, instanceCtx)
+			reference.sensitivity.markFields(m, attr.Expr, instanceCtx, val)
+			converted = append(converted, terraformManifest{resource: path, object: m, source: source, sensitiveFields: reference.sensitivity.takeFields(m)})
+		}
+		if !leftOut {
+			manifests = append(manifests, converted...)
 		}
 	}
 	return manifests, errs
@@ -333,7 +427,8 @@ func ctyToGo(v cty.Value) interface{} {
 		}
 		return out
 	case t.IsTupleType() || t.IsListType() || t.IsSetType():
-		var out []interface{}
+		// Not a nil slice, which is null in JSON: a List without items is valid.
+		out := []interface{}{}
 		for _, val := range v.AsValueSlice() {
 			out = append(out, ctyToGo(val))
 		}

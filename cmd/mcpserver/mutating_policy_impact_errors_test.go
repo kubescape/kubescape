@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/mapreconcile"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -82,4 +84,23 @@ func TestAnalyzeMutatingAdmissionPolicyImpact_FailuresAreClassified(t *testing.T
 			})
 		}
 	}
+}
+
+func TestAnalyzeMutatingAdmissionPolicyImpact_NilDynamicClientReturnsError(t *testing.T) {
+	ksServer := &KubescapeMcpserver{
+		s:         server.NewMCPServer("kubescape-test", "test", server.WithToolCapabilities(false)),
+		k8sClient: &k8sinterface.KubernetesApi{},
+	}
+	createMutatingAdmissionPolicyTools(ksServer)
+
+	require.NotPanics(t, func() {
+		result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_mutating_admission_policy_impact", map[string]any{
+			"namespace":   "prod",
+			"name":        "server",
+			"api_version": "v1",
+			"resource":    "pods",
+		}))
+		te := toolErrorOf(t, result)
+		require.Equal(t, ErrCodeK8sClientError, te.Code)
+	})
 }

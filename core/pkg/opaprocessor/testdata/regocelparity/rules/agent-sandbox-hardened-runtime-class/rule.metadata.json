@@ -1,0 +1,46 @@
+{
+    "name": "agent-sandbox-hardened-runtime-class",
+    "attributes": {
+        "hostSensorRule": "false",
+        "imageScanRelated": false
+    },
+    "ruleLanguage": "Rego",
+    "match": [
+        {
+            "apiGroups": [
+                "agents.x-k8s.io"
+            ],
+            "apiVersions": [
+                "v1beta1"
+            ],
+            "resources": [
+                "Sandbox"
+            ]
+        },
+        {
+            "apiGroups": [
+                "extensions.agents.x-k8s.io"
+            ],
+            "apiVersions": [
+                "v1beta1"
+            ],
+            "resources": [
+                "SandboxTemplate"
+            ]
+        }
+    ],
+    "ruleDependencies": [],
+    "configInputs": [
+        "settings.postureControlInputs.hardenedSandboxRuntimeClasses"
+    ],
+    "controlConfigInputs": [
+        {
+            "path": "settings.postureControlInputs.hardenedSandboxRuntimeClasses",
+            "name": "Hardened sandbox runtime classes",
+            "description": "Approved runtimeClassName values for Sandbox and SandboxTemplate resources; a missing or empty list disables the check."
+        }
+    ],
+    "description": "Checks Sandbox and SandboxTemplate runtimeClassName against hardenedSandboxRuntimeClasses; missing or empty configuration disables the check.",
+    "remediation": "Set spec.podTemplate.spec.runtimeClassName to an approved hardened runtime such as gvisor.",
+    "ruleQuery": "armo_builtins"
+}

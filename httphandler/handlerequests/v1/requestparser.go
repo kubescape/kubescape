@@ -107,6 +107,11 @@ func getScanParamsFromRequest(r *http.Request, scanID string) (*scanRequestParam
 		if err := json.Unmarshal(readBuffer, &scanRequest); err != nil {
 			return nil, fmt.Errorf("failed to parse request payload, reason: %w", err)
 		}
+		// A JSON null body sets the pointer to nil without an error, so reject
+		// it here instead of dereferencing it below.
+		if scanRequest == nil {
+			return nil, fmt.Errorf("failed to parse request payload, reason: expected a JSON object")
+		}
 		for _, control := range scanRequest.ExcludeControls {
 			if strings.TrimSpace(control) == "" {
 				return nil, fmt.Errorf("excludeControls contains an empty control identifier")
@@ -128,7 +133,10 @@ func getScanParamsFromRequest(r *http.Request, scanID string) (*scanRequestParam
 		}
 	}
 
-	scanInfo, policyIdentifiers := getScanCommand(scanRequest, scanID)
+	scanInfo, policyIdentifiers, err := getScanCommand(scanRequest, scanID)
+	if err != nil {
+		return nil, err
+	}
 	p := &scanRequestParams{
 		scanID:            scanID,
 		scanQueryParams:   scanQueryParams,

@@ -9,6 +9,7 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
@@ -624,7 +625,7 @@ func TestSetMapNamespaceToNumOfResources(t *testing.T) {
 func TestCloudResourceRequired(t *testing.T) {
 	// Assert on the behavior of mapKSResourceToApiGroup to verify the mapping
 	assert.ElementsMatch(t, []string{"container.googleapis.com/v1", "eks.amazonaws.com/v1", "management.azure.com/v1"}, mapKSResourceToApiGroup(ClusterDescribe))
-	assert.ElementsMatch(t, []string{"container.googleapis.com/v1", "eks.amazonaws.com/v1"}, mapKSResourceToApiGroup(DescribeRepositories))
+	assert.ElementsMatch(t, []string{"container.googleapis.com/v1", "eks.amazonaws.com/v1", "management.azure.com/v1"}, mapKSResourceToApiGroup(DescribeRepositories))
 	assert.ElementsMatch(t, []string{"container.googleapis.com/v1", "eks.amazonaws.com/v1", "management.azure.com/v1"}, mapKSResourceToApiGroup(ListEntitiesForPolicies))
 
 	// Test the cloudResourceRequired helper function
@@ -687,76 +688,83 @@ func Test_isMasterNodeTaints(t *testing.T) {
 	}
 }
 
-// TestDescribeRepositoriesAzureRequiresRegoSupport is a regression guard for
-// issue #3839. Adding "management.azure.com/v1" to DescribeRepositories before
-// the ensure-image-scanning-enabled-cloud Rego rule supports AKS/ACR causes a
-// coverage accounting bug: insertControls registers a third GVR dependency for
-// the control that rule-driven collection never fetches, so BuildScanCoverage
-// never sees it fail, breaking the "all deps must fail" check.
-//
-// Remove this guard and add Azure to the mapping once:
-//  1. The regolibrary's ensure-image-scanning-enabled-cloud rule.metadata.json
-//     includes "management.azure.com" in dynamicMatch.apiGroups and "AKS" in
-//     relevantCloudProviders, AND
-//  2. raw.rego contains a deny rule for AKS/ACR with test fixtures.
-func TestDescribeRepositoriesAzureRequiresRegoSupport(t *testing.T) {
-	azureAPIGroup := "management.azure.com/v1"
+// TestDescribeRepositoriesAzureRegistration covers Azure ACR support (issue
+// #3901). DescribeRepositories is served under GCP, EKS and Azure API groups,
+// and a rule registers a dependency only for the groups it selects. Recording
+// a group the rule never selects would leave a dependency that is never
+// fetched, and BuildScanCoverage would then keep the control evaluated. That
+// is the coverage bug behind issue #3839.
+func TestDescribeRepositoriesAzureRegistration(t *testing.T) {
+	azureGVR := "management.azure.com/v1/DescribeRepositories"
 
-	groups, ok := MapResourceToApiGroupCloud[DescribeRepositories]
-	assert.True(t, ok, "DescribeRepositories should be present in MapResourceToApiGroupCloud")
+	groups := MapResourceToApiGroupCloud[DescribeRepositories]
+	assert.ElementsMatch(t,
+		[]string{"container.googleapis.com/v1", "eks.amazonaws.com/v1", "management.azure.com/v1"}, groups,
+		"DescribeRepositories should support GCP, AWS EKS and Azure AKS")
 
-	// Azure must NOT be present until the Rego rule supports it.
-	assert.NotContains(t, groups, azureAPIGroup,
-		"DescribeRepositories must not include Azure (management.azure.com/v1) until "+
-			"the ensure-image-scanning-enabled-cloud Rego rule supports AKS/ACR; "+
-			"see issue #3839 and the TODO in the mapping")
+	control := reporthandling.Control{ControlID: "C-0221"}
 
-	// GCP and EKS must still be present.
-	assert.Contains(t, groups, "container.googleapis.com/v1",
-		"DescribeRepositories should support GCP")
-	assert.Contains(t, groups, "eks.amazonaws.com/v1",
-		"DescribeRepositories should support AWS EKS")
+	// A rule that matches only GKE and EKS must not record the Azure GVR.
+	dependencies := map[string][]string{}
+	insertKSResourcesAndControls(map[string]map[string]map[string]any{}, reporthandling.RuleMatchObjects{
+		APIGroups:   []string{"eks.amazonaws.com", "container.googleapis.com"},
+		APIVersions: []string{"v1"},
+		Resources:   []string{"DescribeRepositories"},
+	}, dependencies, control)
 
-	// Demonstrate the coverage bug: if Azure were added, a control depending
-	// on DescribeRepositories would have 3 GVR dependencies. When only 2 fail
-	// (EKS and GCP — the ones actually fetched), the Azure GVR is never in
-	// the failed set because it was never attempted. BuildScanCoverage requires
-	// ALL deps to fail, so the control incorrectly stays "evaluated".
-	fakeControlID := "C-0221"
-	resourceToControlsMap := map[string][]string{
-		"eks.amazonaws.com/v1/DescribeRepositories":        {fakeControlID},
-		"container.googleapis.com/v1/DescribeRepositories": {fakeControlID},
-		// If Azure were added, this third entry would exist:
-		// "management.azure.com/v1/DescribeRepositories":  {fakeControlID},
-	}
+	assert.NotContains(t, dependencies, azureGVR,
+		"a GKE/EKS-only rule must not record the unfetched Azure dependency")
+	assert.Contains(t, dependencies, "eks.amazonaws.com/v1/DescribeRepositories")
+	assert.Contains(t, dependencies, "container.googleapis.com/v1/DescribeRepositories")
+	assert.Len(t, dependencies, 2)
+
+	// A rule that also matches Azure records the Azure GVR, so its collection
+	// and its coverage stay in step.
+	dependenciesWithAzure := map[string][]string{}
+	insertKSResourcesAndControls(map[string]map[string]map[string]any{}, reporthandling.RuleMatchObjects{
+		APIGroups:   []string{"eks.amazonaws.com", "container.googleapis.com", "management.azure.com"},
+		APIVersions: []string{"v1"},
+		Resources:   []string{"DescribeRepositories"},
+	}, dependenciesWithAzure, control)
+
+	assert.Contains(t, dependenciesWithAzure, azureGVR)
+	assert.Len(t, dependenciesWithAzure, 3)
+}
+
+// TestRuleSelectingOnlyEKSAndGKEStaysNotEvaluatedWhenCloudPullsFail walks the
+// coverage bug end to end: a rule that selects only EKS and GKE must register
+// only those two GVRs, so when both pulls fail BuildScanCoverage marks the
+// control not evaluated instead of reading the never-fetched Azure dependency
+// as a successful one.
+func TestRuleSelectingOnlyEKSAndGKEStaysNotEvaluatedWhenCloudPullsFail(t *testing.T) {
+	framework := reporthandling.Framework{Controls: []reporthandling.Control{{
+		ControlID: "C-0221",
+		Rules: []reporthandling.PolicyRule{{Match: []reporthandling.RuleMatchObjects{{
+			APIGroups:   []string{"eks.amazonaws.com", "container.googleapis.com"},
+			APIVersions: []string{"v1"},
+			Resources:   []string{"DescribeRepositories"},
+		}}}},
+	}}}
+
+	resourceToControls := map[string][]string{}
+	setComplexKSResourceMap([]reporthandling.Framework{framework}, resourceToControls, defaultResourceResolver)
+
+	eksGVR := "eks.amazonaws.com/v1/DescribeRepositories"
+	gkeGVR := "container.googleapis.com/v1/DescribeRepositories"
+	assert.Contains(t, resourceToControls, eksGVR)
+	assert.Contains(t, resourceToControls, gkeGVR)
+	assert.NotContains(t, resourceToControls, "management.azure.com/v1/DescribeRepositories")
+	assert.Len(t, resourceToControls, 2)
+
 	infoMap := map[string]apis.StatusInfo{
-		"eks.amazonaws.com/v1/DescribeRepositories":        {InnerStatus: apis.StatusSkipped, InnerInfo: "cloud fetch failed"},
-		"container.googleapis.com/v1/DescribeRepositories": {InnerStatus: apis.StatusSkipped, InnerInfo: "cloud fetch failed"},
+		eksGVR: {InnerStatus: apis.StatusSkipped, InnerInfo: "list repositories denied"},
+		gkeGVR: {InnerStatus: apis.StatusSkipped, InnerInfo: "list repositories denied"},
 	}
-	coverage := cautils.BuildScanCoverage(infoMap, resourceToControlsMap, nil, nil, nil, nil)
+	coverage := cautils.BuildScanCoverage(infoMap, resourceToControls, nil, nil, nil, nil)
 
-	// With only 2 GVRs (correct state): both fail → control is NotEvaluated. ✓
-	controlIDs := make(map[string]struct{})
-	for _, ne := range coverage.NotEvaluatedControls {
-		controlIDs[ne.ControlID] = struct{}{}
+	if assert.Len(t, coverage.NotEvaluatedControls, 1) {
+		ne := coverage.NotEvaluatedControls[0]
+		assert.Equal(t, "C-0221", ne.ControlID)
+		assert.ElementsMatch(t, []string{eksGVR, gkeGVR}, ne.MissingGVRs)
 	}
-	assert.Contains(t, controlIDs, fakeControlID,
-		"when all DescribeRepositories GVRs fail, the control should be NotEvaluated")
-
-	// Now simulate what happens if Azure is added but never fetched:
-	resourceToControlsMapWithAzure := map[string][]string{
-		"eks.amazonaws.com/v1/DescribeRepositories":        {fakeControlID},
-		"container.googleapis.com/v1/DescribeRepositories": {fakeControlID},
-		"management.azure.com/v1/DescribeRepositories":     {fakeControlID}, // premature
-	}
-	coverageWithAzure := cautils.BuildScanCoverage(infoMap, resourceToControlsMapWithAzure, nil, nil, nil, nil)
-
-	// With 3 GVRs but only 2 failed: Azure never failed → control stays evaluated. ✗
-	azureControlIDs := make(map[string]struct{})
-	for _, ne := range coverageWithAzure.NotEvaluatedControls {
-		azureControlIDs[ne.ControlID] = struct{}{}
-	}
-	assert.NotContains(t, azureControlIDs, fakeControlID,
-		"BUG DEMONSTRATION: with Azure GVR added but never fetched, "+
-			"the control incorrectly stays evaluated — this is why the TODO exists")
 }

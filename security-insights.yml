@@ -1,6 +1,6 @@
 header:
   schema-version: 2.2.0
-  last-updated: '2026-11-05'
+  last-updated: '2026-12-12'
   last-reviewed: '2026-11-05'
   url: https://raw.githubusercontent.com/kubescape/kubescape/master/security-insights.yml
 
@@ -109,6 +109,16 @@ repository:
           release: false
         results: {}
         comment: Runs through golangci-lint on pull requests.
+      - name: CodeQL
+        type: SAST
+        rulesets:
+          - default
+        integration:
+          adhoc: true
+          ci: true
+          release: false
+        results: {}
+        comment: Go analysis in .github/workflows/codeql.yml on every pull request and push to master, weekly, and on manual dispatch. Findings are reported to code scanning (https://github.com/kubescape/kubescape/security/code-scanning) and do not fail the workflow.
       - name: GitGuardian
         type: secret
         rulesets:

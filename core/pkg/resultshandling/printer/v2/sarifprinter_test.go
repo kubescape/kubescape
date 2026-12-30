@@ -3,9 +3,11 @@ package printer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -59,7 +61,6 @@ func Test_collectDiffs(t *testing.T) {
 		Name        string
 		fileString  string
 		fixedString string
-		fixesNum    int
 		region      [][4]int
 		text        []string
 	}{
@@ -94,7 +95,6 @@ spec:
         drop: [NET_RAW, SYS_ADM]
       runAsRoot: false
       allowPrivilegeEscalation: false`,
-			3,
 			[][4]int{
 				{12, 23, 12, 23},
 				{13, 18, 13, 19},
@@ -116,31 +116,97 @@ spec:
 			run := sarif.NewRunWithInformationURI(toolName, toolInfoURI)
 			result := run.CreateResultForRule("0")
 			collectDiffs(dmp, diffs, result, "", testCase.fileString)
-			if len(result.Fixes) != testCase.fixesNum {
-				t.Errorf("wrong number of fixes, got %d, want %d", len(result.Fixes), testCase.fixesNum)
+			// one edit is one fix, however many regions it touches
+			require.Len(t, result.Fixes, 1)
+			require.Len(t, result.Fixes[0].ArtifactChanges, 1)
+			replacements := result.Fixes[0].ArtifactChanges[0].Replacements
+			require.Len(t, replacements, len(testCase.region))
+			for index, replacement := range replacements {
+				region := replacement.DeletedRegion
+				assert.Equal(t, testCase.region[index], [4]int{*region.StartLine, *region.StartColumn, *region.EndLine, *region.EndColumn})
+				assert.Equal(t, testCase.text[index], *replacement.InsertedContent.Text)
 			}
-			for index, fix := range result.Fixes {
-				if len(fix.ArtifactChanges) != 1 {
-					t.Errorf("wrong number of artifactChanges in fix %d, got %d, want %d", index, len(fix.ArtifactChanges), 1)
-				}
-				replacements := fix.ArtifactChanges[0].Replacements
-				if len(replacements) != 1 {
-					t.Errorf("wrong number of replacements in fix %d, got %d, want %d", index, len(replacements), 1)
-				}
-				startLine := *replacements[0].DeletedRegion.StartLine
-				startColumn := *replacements[0].DeletedRegion.StartColumn
-				endLine := *replacements[0].DeletedRegion.EndLine
-				endColumn := *replacements[0].DeletedRegion.EndColumn
-				location := testCase.region[index]
-				if location[0] != startLine || location[1] != startColumn || location[2] != endLine || location[3] != endColumn {
-					t.Errorf("wrong deleted region in fix %d, got (%d, %d, %d, %d), want (%d, %d, %d, %d)",
-						index, startLine, startColumn, endLine, endColumn, location[0], location[1], location[2], location[3])
-				}
-				if testCase.text[index] != *replacements[0].InsertedContent.Text {
-					t.Errorf("wrong inserted text in fix %d, got (%s), want (%s)",
-						index, *replacements[0].InsertedContent.Text, testCase.text[index])
+		})
+	}
+}
+
+// Every fix has to give the fixed manifest when it is the only one applied.
+func TestCollectDiffs_FixAppliesByItself(t *testing.T) {
+	tests := []struct{ name, before, after string }{
+		{"value sharing letters with the old one", "strategy:\n  type: Recreate\n", "strategy:\n  type: RollingUpdate\n"},
+		{"pod security level", "enforce: privileged\n", "enforce: baseline\n"},
+		{"null replaced by a mapping", "resources: null\nname: a\n", "resources: {limits: {cpu: 100m}}\nname: a\n"},
+		{"edits on several lines", "a: true\nb: é\nc: true\n", "a: false\nb: é\nc: false\nd: 1\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dmp := diffmatchpatch.New()
+			result := sarif.NewRuleResult("0")
+			collectDiffs(dmp, dmp.DiffMain(tt.before, tt.after, false), result, "a.yaml", tt.before)
+
+			require.NotEmpty(t, result.Fixes)
+			for _, fix := range result.Fixes {
+				require.Len(t, fix.ArtifactChanges, 1)
+				assert.Equal(t, tt.after, applyReplacements(tt.before, fix.ArtifactChanges[0].Replacements))
+			}
+		})
+	}
+}
+
+// applyReplacements applies replacements given in document order, from the last
+// to the first so that the earlier regions keep their positions.
+func applyReplacements(content string, replacements []*sarif.Replacement) string {
+	offset := func(line, column int) int {
+		at := 0
+		for ; line > 1; line-- {
+			at += strings.IndexByte(content[at:], '\n') + 1
+		}
+		return at + len(string([]rune(content[at:])[:column-1]))
+	}
+	for _, r := range slices.Backward(replacements) {
+		region := r.DeletedRegion
+		start, end := offset(*region.StartLine, *region.StartColumn), offset(*region.EndLine, *region.EndColumn)
+		content = content[:start] + *r.InsertedContent.Text + content[end:]
+	}
+	return content
+}
+
+// TestDiffRegions_InsertedTextIsExact checks that a fix region carries the
+// inserted text exactly. DiffToDelta writes an escaped "+" back as a literal
+// one, which used to be decoded as a space.
+func TestDiffRegions_InsertedTextIsExact(t *testing.T) {
+	tc := []struct {
+		name   string
+		before string
+		after  string
+	}{
+		{"plus in an image tag", "image: nginx\n", "image: nginx:1.27+build\n"},
+		{"plus in a flow sequence", "args: []\n", "args: [\"a+b\"]\n"},
+		{"plus in base64", "data: {}\n", "data: {key: dGVzdA+/dGVzdA==}\n"},
+		{"space", "x: 1\n", "x: 1 2\n"},
+		{"percent sign", "cpu: 1\n", "cpu: 1 # 50%\n"},
+		{"escaped plus written literally", "v: a\n", "v: a%2Bb\n"},
+		{"plus and non-ASCII", "name: a\n", "name: aé+ü\n"},
+	}
+
+	for _, testCase := range tc {
+		t.Run(testCase.name, func(t *testing.T) {
+			dmp := diffmatchpatch.New()
+			diffs := dmp.DiffMain(testCase.before, testCase.after, false)
+
+			var wantInserted strings.Builder
+			for _, d := range diffs {
+				if d.Type == diffmatchpatch.DiffInsert {
+					wantInserted.WriteString(d.Text)
 				}
 			}
+			var gotInserted strings.Builder
+			for _, region := range diffRegions(dmp, diffs, testCase.before) {
+				gotInserted.WriteString(region.text)
+			}
+
+			require.NotEmpty(t, wantInserted.String())
+			assert.Equal(t, wantInserted.String(), gotInserted.String())
 		})
 	}
 }
@@ -335,7 +401,7 @@ func TestClosesFixRegion(t *testing.T) {
 }
 
 // Adds a new fix to the result with the given filepath, start and end positions, and text.
-func TestAddFix_AddsNewFixToResult(t *testing.T) {
+func TestAddFixRegions_AddsNewFixToResult(t *testing.T) {
 	result := sarif.Result{}
 	filepath := "example/file.txt"
 	startLine := 1
@@ -344,7 +410,7 @@ func TestAddFix_AddsNewFixToResult(t *testing.T) {
 	endColumn := 5
 	text := "example text"
 
-	addFix(&result, filepath, startLine, startColumn, endLine, endColumn, text)
+	addFixRegions(&result, filepath, []fixRegion{{startLine, startColumn, endLine, endColumn, text}})
 
 	expectedFix := sarif.NewFix().WithArtifactChanges([]*sarif.ArtifactChange{
 		sarif.NewArtifactChange(
@@ -402,7 +468,7 @@ func TestAddResult_AnnotatesInitAndEphemeralContainerNames(t *testing.T) {
 	ac := makeControlWithPaths(privilegedInitAndEphemeralPaths(), nil)
 	ac.ControlID = "C-0057"
 
-	result := sp.createResult(control, "pod.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", privilegedInitAndEphemeralPod(), nil, nil)
+	result := sp.createResult(control, "pod.yaml", "pod.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", privilegedInitAndEphemeralPod(), nil, nil)
 	require.NotNil(t, result.Message)
 	require.NotNil(t, result.Message.Text)
 	for _, path := range privilegedInitAndEphemeralNamedPaths() {
@@ -437,7 +503,7 @@ func TestAddResult_RedactsSecretFixPathValueUnlessShowSecrets(t *testing.T) {
 
 	t.Run("redacted by default", func(t *testing.T) {
 		sp := NewSARIFPrinter(false)
-		result := sp.createResult(control, "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
+		result := sp.createResult(control, "secret.yaml", "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
 		require.NotNil(t, result.Message.Text)
 		assert.NotContains(t, *result.Message.Text, "s3cr3t-plaintext-password")
 		assert.Contains(t, *result.Message.Text, "[redacted]")
@@ -445,7 +511,7 @@ func TestAddResult_RedactsSecretFixPathValueUnlessShowSecrets(t *testing.T) {
 
 	t.Run("revealed with showSecrets", func(t *testing.T) {
 		sp := NewSARIFPrinter(true)
-		result := sp.createResult(control, "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
+		result := sp.createResult(control, "secret.yaml", "secret.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "v1/Secret/default/demo", resource, nil, nil)
 		require.NotNil(t, result.Message.Text)
 		assert.Contains(t, *result.Message.Text, "s3cr3t-plaintext-password")
 	})
@@ -474,7 +540,7 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 			},
 		}
 
-		result := sp.createResult(control, "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
 		require.NotNil(t, result)
 		require.NotNil(t, result.Properties)
 		assert.Equal(t, "8.50", result.Properties["priority-score"])
@@ -483,7 +549,7 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 	})
 
 	t.Run("omits priority properties when prioritized resource is nil", func(t *testing.T) {
-		result := sp.createResult(control, "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", resource, nil, nil)
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, "apps/v1/Deployment/default/demo", resource, nil, nil)
 		require.NotNil(t, result)
 		if result.Properties != nil {
 			assert.Nil(t, result.Properties["priority-score"])
@@ -499,7 +565,7 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 			Severity:   apis.SeverityLow,
 		}
 
-		result := sp.createResult(control, "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml", locationresolver.Location{Line: 1, Column: 1}, ac, prioritized.ResourceID, resource, nil, prioritized)
 		require.NotNil(t, result)
 		require.NotNil(t, result.Properties)
 		assert.Equal(t, "3.20", result.Properties["priority-score"])
@@ -2419,4 +2485,217 @@ func TestSARIF_NilReceiverSafety(t *testing.T) {
 		sp.Score(100)
 		sp.PrintNextSteps()
 	})
+}
+
+func TestSARIFSortKeysPreserveEncodedOrder(t *testing.T) {
+	ac := fingerprintControlWithRules(
+		fingerprintRule("rule\nsuffix", "spec.z", ""),
+		fingerprintRule("rule\"", "spec.y", ""),
+		fingerprintRule("rule", "spec.x", ""),
+		fingerprintRule("rule", "spec.x", ""),
+		fingerprintRule("rule", "spec.a", ""),
+	)
+	fragments := sarifEvidenceIdentity(&ac)
+	require.Len(t, fragments, 5)
+	assertSARIFEncodedOrder(t, fragments)
+
+	locations := sarifLocationIdentities([]*sarif.Location{
+		imageSARIFLocation("pkg/x.json", 2, 1),
+		imageSARIFLocation("pkg/x.json", 10, 1),
+		nil,
+		imageSARIFLocation("pkg/<escaped>.json", 1, 1),
+		imageSARIFLocation("pkg/x.json", 2, 1),
+	})
+	require.Len(t, locations, 4)
+	assertSARIFEncodedOrder(t, locations)
+	require.Equal(t, 10, locations[1].StartLine, "JSON numeric order differs from numeric field order")
+}
+
+func assertSARIFEncodedOrder[T any](t *testing.T, values []T) {
+	t.Helper()
+	keys := make([]string, 0, len(values))
+	for _, value := range values {
+		encoded, err := json.Marshal(value)
+		require.NoError(t, err)
+		keys = append(keys, string(encoded))
+	}
+	require.True(t, slices.IsSorted(keys), "SARIF fingerprint inputs must retain their JSON order")
+}
+
+func BenchmarkSARIFFingerprintSort(b *testing.B) {
+	for _, size := range []int{1, 8, 64} {
+		b.Run(fmt.Sprintf("evidence-%d", size), func(b *testing.B) {
+			rules := make([]resourcesresults.ResourceAssociatedRule, size)
+			for i := range rules {
+				rules[i] = fingerprintRule(fmt.Sprintf("rule-%03d", size-i), "spec.template.spec.containers[0].image", "spec.ports[0].name")
+			}
+			control := fingerprintControlWithRules(rules...)
+			b.ReportAllocs()
+			for b.Loop() {
+				sarifEvidenceIdentity(&control)
+			}
+		})
+		b.Run(fmt.Sprintf("locations-%d", size), func(b *testing.B) {
+			locations := make([]*sarif.Location, size)
+			for i := range locations {
+				locations[i] = imageSARIFLocation(fmt.Sprintf("pkg/manifest-%03d.json", size-i), i+1, 3)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				sarifLocationIdentities(locations)
+			}
+		})
+	}
+}
+
+func TestSARIFSnapshotFingerprintRequiresResolvedField(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		line    int
+		precise bool
+	}{
+		{"resolved field", 13, true},
+		{"document fallback", 2, false},
+		{"ancestor fallback", 5, false},
+		{"unmatched workload", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const id = "apps/v1/Deployment/default/demo"
+			session := gitLabSessionFixture(t, "C-0057", 8.0)
+			source := session.ResourceSource[id]
+			path := filepath.Join(source.Path, source.RelativePath)
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			switch tc.name {
+			case "document fallback":
+				entry := session.ResourcesResult[id].AssociatedControls[0].ResourceAssociatedRules[0].Paths
+				entry[0].FixPath = armotypes.FixPath{}
+			case "ancestor fallback":
+				entry := session.ResourcesResult[id].AssociatedControls[0].ResourceAssociatedRules[0].Paths
+				entry[0].FixPath = armotypes.FixPath{Path: "spec.missing.field", Value: "false"}
+			case "unmatched workload":
+				data = append([]byte("values: true\r---\rapiVersion: v1\rkind: Pod\rmetadata:\r  name: a\n---\n"), data...)
+				require.NoError(t, os.WriteFile(path, data, 0600)) // #nosec G703 -- path comes from the temporary test fixture.
+			}
+			session.ManifestDigests = cautils.ManifestDigests{path: sha256.Sum256(data)}
+
+			var output bytes.Buffer
+			require.NoError(t, NewSARIFPrinter(false).writeConfigurationSARIF(context.Background(), &output, session))
+			var report sarif.Report
+			require.NoError(t, json.Unmarshal(output.Bytes(), &report))
+			require.Len(t, report.Runs, 1)
+			require.Len(t, report.Runs[0].Results, 1)
+			result := report.Runs[0].Results[0]
+			require.Equal(t, tc.line, *result.Locations[0].PhysicalLocation.Region.StartLine)
+			assert.NotEmpty(t, result.PartialFingerprints["kubescapeLogicalFindingFingerprint"])
+			_, precise := result.PartialFingerprints["kubescapeFindingFingerprint"]
+			assert.Equal(t, tc.precise, precise)
+			if tc.name == "unmatched workload" {
+				assert.Empty(t, result.Fixes)
+			}
+		})
+	}
+}
+
+func TestSARIFSnapshotFollowsResourceProvenance(t *testing.T) {
+	const id = "apps/v1/Deployment/default/demo"
+	session := gitLabSessionFixture(t, "C-0057", 8.0)
+	plainSource := session.ResourceSource[id]
+	path := filepath.Join(plainSource.Path, plainSource.RelativePath)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	session.ManifestDigests = cautils.ManifestDigests{path: sha256.Sum256(data)}
+	require.NoError(t, os.WriteFile(path, append([]byte("# comment\n"), data...), 0600)) // #nosec G703 -- path comes from the temporary test fixture.
+
+	// The rendered object shares an origin with an independently scanned plain
+	// resource. Its field can still be located by matching the origin's value.
+	plain, ok := session.GetResource(id)
+	require.True(t, ok)
+	rendered := localworkload.NewLocalWorkload(maps.Clone(plain.GetObject()))
+	rendered.SetPath(path)
+	renderedID := "rendered/deployment"
+	session.AllResources[renderedID] = rendered
+	renderedSource := plainSource
+	renderedSource.FileType = reporthandling.SourceTypeKustomizeDirectory
+	session.ResourceSource[renderedID] = renderedSource
+	result := session.ResourcesResult[id]
+	result.AssociatedControls[0].ResourceAssociatedRules[0].Paths[0].FixPath = armotypes.FixPath{Path: "metadata.name", Value: "demo"}
+	result.ResourceID = renderedID
+	session.ResourcesResult[renderedID] = result
+
+	var output bytes.Buffer
+	require.NoError(t, NewSARIFPrinter(false).writeConfigurationSARIF(context.Background(), &output, session))
+	var report sarif.Report
+	require.NoError(t, json.Unmarshal(output.Bytes(), &report))
+	require.Len(t, report.Runs, 1)
+	require.Len(t, report.Runs[0].Results, 2)
+	lines := make(map[bool]int)
+	for _, result := range report.Runs[0].Results {
+		_, snapshot := result.PartialFingerprints["kubescapeLogicalFindingFingerprint"]
+		lines[snapshot] = *result.Locations[0].PhysicalLocation.Region.StartLine
+	}
+	assert.Equal(t, map[bool]int{true: 1, false: 4}, lines)
+}
+
+func TestSARIFLogicalIdentityRelatedResourcesAndRepositories(t *testing.T) {
+	makeSession := func(index int) (*cautils.OPASessionObj, string, string) {
+		session := cautils.NewOPASessionObjMock()
+		session.ResourceSource = map[string]reporthandling.Source{}
+		resources := map[string]workloadinterface.IMetadata{}
+		var ids []string
+		for _, repo := range []string{"github.com/owner/one@main", "github.com/owner/two@main"} {
+			obj := map[string]interface{}{"apiVersion": "v1", "kind": "Service", "metadata": map[string]interface{}{"name": "web", "namespace": "default"}}
+			lw := localworkload.NewLocalWorkload(obj)
+			lw.SetPath(fmt.Sprintf("%s/pod.yaml:%d", repo, index))
+			id := lw.GetID()
+			ids = append(ids, id)
+			resources[id] = lw
+			session.ResourceSource[id] = reporthandling.Source{Path: filepath.Join(t.TempDir(), repo), RelativePath: "pod.yaml", FileType: reporthandling.SourceTypeYaml}
+		}
+		session.SetCatalog(cautils.NewMapResourceCatalog(resources))
+		return session, ids[0], ids[1]
+	}
+	before, oldID, otherID := makeSession(0)
+	after, newID, _ := makeSession(1)
+	oldIDs, newIDs := sarifLogicalResourceIDs(before, ""), sarifLogicalResourceIDs(after, "")
+	require.NotEmpty(t, oldIDs[oldID])
+	require.Equal(t, oldIDs[oldID], newIDs[newID])
+	require.NotEqual(t, oldIDs[oldID], oldIDs[otherID])
+	association := func(id string) *resourcesresults.ResourceAssociatedControl {
+		return &resourcesresults.ResourceAssociatedControl{ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{Name: "exposure", Status: apis.StatusFailed, RelatedResourcesIDs: []string{id}}}}
+	}
+	first := sarifFindingFingerprint("control", "pod", "pod.yaml", locationresolver.Location{}, association(oldID), oldIDs)
+	moved := sarifFindingFingerprint("control", "pod", "pod.yaml", locationresolver.Location{}, association(newID), newIDs)
+	other := sarifFindingFingerprint("control", "pod", "pod.yaml", locationresolver.Location{}, association(otherID), oldIDs)
+	require.Equal(t, first, moved)
+	require.NotEqual(t, first, other)
+}
+
+func TestSARIFLogicalIdentityPreservesIndexedCloneIDs(t *testing.T) {
+	const remote = "github.com/owner/one@main"
+	session := cautils.NewOPASessionObjMock()
+	root := t.TempDir()
+	session.CloneIdentities = map[string]string{root: remote}
+	session.CloneRoots = map[string]string{}
+	session.ResourceSource = map[string]reporthandling.Source{}
+	resources := map[string]workloadinterface.IMetadata{}
+	want := map[string]string{}
+	for i, name := range []string{"web", "web", ""} {
+		obj := map[string]interface{}{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]interface{}{"name": name}}
+		lw := localworkload.NewLocalWorkload(obj)
+		path := fmt.Sprintf("pods.yaml:%d", i)
+		lw.SetPath(filepath.Join(remote, path))
+		anchoredID := lw.GetID()
+		lw.SetPath(path)
+		id := lw.GetID()
+		resources[id] = lw
+		session.CloneRoots[id] = root
+		session.ResourceSource[id] = reporthandling.Source{RelativePath: "pods.yaml", FileType: reporthandling.SourceTypeYaml}
+		want[id] = anchoredID
+	}
+	session.SetCatalog(cautils.NewMapResourceCatalog(resources))
+	require.Equal(t, want, sarifLogicalResourceIDs(session, ""))
+	for id, resource := range resources {
+		require.Equal(t, id, resource.GetID(), "printing must leave catalog IDs intact")
+	}
 }

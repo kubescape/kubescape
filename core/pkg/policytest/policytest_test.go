@@ -6,14 +6,26 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		require.NoError(t, err)
+	}
+}
 
 func rulesRoot(t *testing.T) string {
 	t.Helper()
@@ -48,6 +60,29 @@ func TestDiscoverPath_DirectoryOfRules(t *testing.T) {
 	rules, err := DiscoverPath(rulesRoot(t))
 	require.NoError(t, err)
 	assert.Greater(t, len(rules), 1)
+}
+
+func TestDiscoverFollowsSymlinkedRuleAndCaseDirectories(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(t.TempDir(), "linked-rule")
+	require.NoError(t, os.MkdirAll(filepath.Join(target, "test", "real-case"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(target, ruledir.MetadataFileName), []byte(`{"name":"linked-rule","ruleLanguage":"Rego"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(target, ruledir.RegoFileName), []byte("package armo_builtins\n"), 0o600))
+
+	caseTarget := filepath.Join(t.TempDir(), "linked-case")
+	require.NoError(t, os.MkdirAll(filepath.Join(caseTarget, "input"), 0o750))
+	symlinkOrSkip(t, caseTarget, filepath.Join(target, "test", "linked-case"))
+	symlinkOrSkip(t, target, filepath.Join(root, "linked-rule"))
+
+	rules, err := Discover(root)
+
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	assert.Equal(t, "linked-rule", rules[0].Name)
+	assert.Equal(t, filepath.Join(root, "linked-rule"), rules[0].Dir)
+	require.Len(t, rules[0].Cases, 2)
+	assert.Equal(t, "linked-case", rules[0].Cases[0].Name)
+	assert.Equal(t, "real-case", rules[0].Cases[1].Name)
 }
 
 func TestFilterCases(t *testing.T) {
@@ -310,4 +345,39 @@ func TestRunRuleIgnoresFixPathValueOrder(t *testing.T) {
 	actual, err := os.ReadFile(expectedPath)
 	require.NoError(t, err)
 	assert.Equal(t, string(expected), string(actual))
+}
+
+func TestDiscover_MissingRuleMetadataReturnsError(t *testing.T) {
+	root := t.TempDir()
+	healthyDir := filepath.Join(root, "healthy")
+	_, err := Scaffold(context.Background(), healthyDir, ScaffoldOptions{})
+	require.NoError(t, err)
+
+	incompleteDir := filepath.Join(root, "incomplete")
+	_, err = Scaffold(context.Background(), incompleteDir, ScaffoldOptions{})
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(incompleteDir, "rule.metadata.json")))
+
+	// Unrelated directories without raw.rego or policy.yaml should still be ignored.
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "helpers"), 0o750))
+
+	_, err = Discover(root)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "incomplete")
+	assert.Contains(t, err.Error(), "rule.metadata.json")
+
+	_, err = DiscoverPath(incompleteDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "incomplete")
+	assert.Contains(t, err.Error(), "rule.metadata.json")
+
+	metaOnlyDir := filepath.Join(root, "meta-only")
+	_, err = Scaffold(context.Background(), metaOnlyDir, ScaffoldOptions{})
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(filepath.Join(metaOnlyDir, "raw.rego")))
+
+	_, err = DiscoverPath(metaOnlyDir)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "meta-only")
+	assert.Contains(t, err.Error(), "raw.rego")
 }

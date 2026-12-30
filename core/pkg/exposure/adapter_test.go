@@ -90,6 +90,37 @@ func TestFromResources_MalformedServiceIsSkippedNotFatal(t *testing.T) {
 	}
 }
 
+func TestAdaptersIgnoreForeignObjectsReusingNativeKinds(t *testing.T) {
+	foreignService := unstructuredResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "Service",
+		"metadata": map[string]any{"name": "app", "namespace": "ns"},
+		"spec":     map[string]any{"type": "LoadBalancer"},
+	})
+	foreignRoute := unstructuredResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "HTTPRoute",
+		"metadata": map[string]any{"name": "route", "namespace": "ns"},
+		"spec":     map[string]any{"parentRefs": []any{map[string]any{"name": "gw"}}},
+	})
+	foreignGrant := unstructuredResource(map[string]any{
+		"apiVersion": "example.io/v1", "kind": "ReferenceGrant",
+		"metadata": map[string]any{"name": "grant", "namespace": "ns"},
+		"spec": map[string]any{
+			"from": []any{map[string]any{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "edge"}},
+			"to":   []any{map[string]any{"group": "", "kind": "Service"}},
+		},
+	})
+	resources := map[string]workloadinterface.IMetadata{"service": foreignService, "route": foreignRoute, "grant": foreignGrant}
+	services, ingresses, namespaces, resourceErrs := FromResources(resources)
+	routes, gateways, gatewayErrs := FromUnstructuredGatewayAPI(resources)
+	grants, grantErrs := FromUnstructuredReferenceGrants(resources)
+	if len(services)+len(ingresses)+len(namespaces)+len(routes)+len(gateways)+len(grants) != 0 {
+		t.Fatalf("foreign native-kind objects were decoded: services=%v ingresses=%v namespaces=%v routes=%v gateways=%v grants=%v", services, ingresses, namespaces, routes, gateways, grants)
+	}
+	if len(resourceErrs)+len(gatewayErrs)+len(grantErrs) != 0 {
+		t.Fatalf("ignored foreign objects produced errors: %v %v %v", resourceErrs, gatewayErrs, grantErrs)
+	}
+}
+
 func TestFromUnstructuredGatewayAPI_DecodesHTTPRouteAndGateway(t *testing.T) {
 	route := unstructuredResource(map[string]any{
 		"apiVersion": "gateway.networking.k8s.io/v1",

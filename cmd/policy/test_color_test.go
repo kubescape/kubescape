@@ -153,14 +153,11 @@ func TestPolicy_NoColorEnvTakesPrecedence(t *testing.T) {
 }
 
 func TestPolicy_DestinationFileNotTerminal(t *testing.T) {
-	// Without FORCE_COLOR, writing to a file should not output ANSI
-	if _, set := os.LookupEnv("FORCE_COLOR"); set {
-		_ = os.Unsetenv("FORCE_COLOR")
-		t.Cleanup(func() { _ = os.Setenv("FORCE_COLOR", "1") })
-	}
-	if _, set := os.LookupEnv("NO_COLOR"); set {
-		_ = os.Unsetenv("NO_COLOR")
-	}
+	// The color decision treats an empty value as unset, and t.Setenv
+	// restores the original values when the test ends, so clearing color
+	// here cannot leak into other tests in this package.
+	t.Setenv("FORCE_COLOR", "")
+	t.Setenv("NO_COLOR", "")
 
 	dir := filepath.Join(t.TempDir(), "rule-file")
 	_, err := runPolicyCmdWithOut(t, "policy", "init", dir)
@@ -184,40 +181,4 @@ func TestPolicy_DestinationFileNotTerminal(t *testing.T) {
 	assert.False(t, ansiRegex.MatchString(string(content)), "file destination should not contain ANSI codes")
 	assert.Contains(t, string(content), "PASS")
 	assert.Contains(t, string(content), "2/2 cases passed")
-}
-
-func TestShouldColor_ForceColorVariations(t *testing.T) {
-	oldLevel := gchalk.GetLevel()
-	defer gchalk.SetLevel(oldLevel)
-	gchalk.SetLevel(gchalk.LevelAnsi256)
-
-	tmpFile, err := os.Create(filepath.Join(t.TempDir(), "check.txt"))
-	require.NoError(t, err)
-	defer tmpFile.Close()
-
-	// Isolate from inherited NO_COLOR
-	if old, set := os.LookupEnv("NO_COLOR"); set {
-		_ = os.Unsetenv("NO_COLOR")
-		defer os.Setenv("NO_COLOR", old)
-	}
-
-	// 1. FORCE_COLOR unset on non-terminal file -> false
-	_ = os.Unsetenv("FORCE_COLOR")
-	assert.False(t, shouldColor(tmpFile), "unset FORCE_COLOR on file should be false")
-
-	// 2. FORCE_COLOR empty string -> true
-	t.Setenv("FORCE_COLOR", "")
-	assert.True(t, shouldColor(tmpFile), "empty string FORCE_COLOR should force color")
-
-	// 3. FORCE_COLOR="0" -> false
-	t.Setenv("FORCE_COLOR", "0")
-	assert.False(t, shouldColor(tmpFile), "FORCE_COLOR=0 should disable color")
-
-	// 4. FORCE_COLOR="1" -> true
-	t.Setenv("FORCE_COLOR", "1")
-	assert.True(t, shouldColor(tmpFile), "FORCE_COLOR=1 should force color")
-
-	// 5. NO_COLOR set takes precedence over FORCE_COLOR
-	t.Setenv("NO_COLOR", "1")
-	assert.False(t, shouldColor(tmpFile), "NO_COLOR should take precedence over FORCE_COLOR")
 }

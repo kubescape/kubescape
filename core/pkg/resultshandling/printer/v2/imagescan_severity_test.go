@@ -276,3 +276,33 @@ func TestSARIFPrinter_ImageScan_StdoutPipeCompletes(t *testing.T) {
 	require.NotEmpty(t, report.Runs)
 	assert.Equal(t, "Kubescape", report.Runs[0].Tool.Driver.Name)
 }
+
+func TestSARIFVEXRequiresExactVulnerabilityID(t *testing.T) {
+	scan := buildSeverityExceptionImageScanData()
+	scan.VexStatuses = map[string]cautils.VexStatus{
+		"CVE":       {Status: "fixed"},
+		"CVE-FIXED": {Status: "fixed"},
+	}
+	runs, err := NewSARIFPrinter(false).buildImageScanRuns([]cautils.ImageScanData{scan})
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Len(t, runs[0].Results, 4)
+	require.Len(t, runs[0].Tool.Driver.Rules, 4)
+	for _, result := range runs[0].Results {
+		require.NotNil(t, result.RuleID)
+		if *result.RuleID == "CVE-FIXED-pkg-CVE-FIXED" {
+			assert.Equal(t, "note", *result.Level)
+			assert.Contains(t, *result.Message.Text, "VEX Status: fixed")
+		} else {
+			assert.NotEqual(t, "note", *result.Level)
+			assert.NotContains(t, *result.Message.Text, "VEX Status:")
+		}
+	}
+	for _, rule := range runs[0].Tool.Driver.Rules {
+		if rule.ID == "CVE-FIXED-pkg-CVE-FIXED" {
+			assert.Equal(t, "0.0", rule.Properties["security-severity"])
+		} else {
+			assert.NotEqual(t, "0.0", rule.Properties["security-severity"])
+		}
+	}
+}

@@ -10,6 +10,8 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/exceptions"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
@@ -173,6 +175,260 @@ func TestRemoveData(t *testing.T) {
 			}
 		})
 	}
+}
+
+func newResultWithPaths(resourceID string, deletePaths, reviewPaths []string) resourcesresults.Result {
+	var paths []armotypes.PosturePaths
+	for _, p := range deletePaths {
+		paths = append(paths, armotypes.PosturePaths{DeletePath: p})
+	}
+	for _, p := range reviewPaths {
+		paths = append(paths, armotypes.PosturePaths{ReviewPath: p})
+	}
+	return resourcesresults.Result{
+		ResourceID: resourceID,
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			{
+				ControlID: "C-0012",
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+					{Name: "test-rule", Status: apis.StatusFailed, Paths: paths},
+				},
+			},
+		},
+	}
+}
+
+//nolint:gosec // G101: test fixture for secret preservation verification
+func TestCleanProcessedResource_ShowSecrets(t *testing.T) {
+	//nolint:gosec // G101: test fixture for secret preservation verification
+	secretRaw := `{"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "example-secret", "namespace": "default", "annotations": {"kubectl.kubernetes.io/last-applied-configuration": "{}"}}, "type": "Opaque", "data": {"key": "dGVzdA=="}, "stringData": {"field": "sensitive-value"}}`
+	//nolint:gosec // G101: test fixture for secret preservation verification
+	cmRaw := `{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "example-cm", "namespace": "default"}, "data": {"setting": "config-value"}}`
+	//nolint:gosec // G101: test fixture for secret preservation verification
+	podRaw := `{"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "example-pod", "namespace": "default"}, "spec": {"containers": [{"name": "app", "image": "nginx", "args": ["--api-key=cli-secret"], "envFrom": [{"secretRef": {"name": "other"}}], "env": [{"name": "APP_CONFIG", "value": "runtime-value"}]}]}}`
+
+	t.Run("secret resource is scrubbed on disk/JSON while evidence paths are captured", func(t *testing.T) {
+		obj, err := workloadinterface.NewWorkload([]byte(secretRaw))
+		require.NoError(t, err)
+		resID := obj.GetID()
+
+		session := &cautils.OPASessionObj{
+			ShowSecrets:     true,
+			AllResources:    map[string]workloadinterface.IMetadata{resID: obj},
+			ResourcesResult: map[string]resourcesresults.Result{resID: newResultWithPaths(resID, []string{"data[key]"}, []string{"stringData[field]"})},
+		}
+		opap := NewOPAProcessor(session, nil, "test", "", "", false, nil)
+		opap.cleanProcessedResource(resID, obj)
+
+		// In-memory resource must still be completely scrubbed.
+		workload := workloadinterface.NewWorkloadObj(obj.GetObject())
+		_, found := workload.GetAnnotation("kubectl.kubernetes.io/last-applied-configuration")
+		assert.False(t, found)
+
+		d, ok := workloadinterface.InspectMap(workload.GetObject(), "data")
+		require.True(t, ok)
+		assert.Equal(t, "XXXXXX", d.(map[string]any)["key"])
+
+		sd, ok := workloadinterface.InspectMap(workload.GetObject(), "stringData")
+		require.True(t, ok)
+		assert.Equal(t, "XXXXXX", sd.(map[string]any)["field"])
+
+		// Evidence paths are captured pre-scrub for evidence printers.
+		assert.Equal(t, "dGVzdA==", session.PreservedValuesForResource(resID)["data[key]"])
+		assert.Equal(t, "sensitive-value", session.PreservedValuesForResource(resID)["stringData[field]"])
+	})
+
+	t.Run("configmap resource is scrubbed while evidence path is captured", func(t *testing.T) {
+		obj, err := workloadinterface.NewWorkload([]byte(cmRaw))
+		require.NoError(t, err)
+		resID := obj.GetID()
+
+		session := &cautils.OPASessionObj{
+			ShowSecrets:     true,
+			AllResources:    map[string]workloadinterface.IMetadata{resID: obj},
+			ResourcesResult: map[string]resourcesresults.Result{resID: newResultWithPaths(resID, []string{"data[setting]"}, nil)},
+		}
+		opap := NewOPAProcessor(session, nil, "test", "", "", false, nil)
+		opap.cleanProcessedResource(resID, obj)
+
+		workload := workloadinterface.NewWorkloadObj(obj.GetObject())
+		d, ok := workloadinterface.InspectMap(workload.GetObject(), "data")
+		require.True(t, ok)
+		assert.Equal(t, "XXXXXX", d.(map[string]any)["setting"])
+		assert.Equal(t, "config-value", session.PreservedValuesForResource(resID)["data[setting]"])
+	})
+
+	t.Run("pod env, envFrom, and args are scrubbed while evidence path is captured", func(t *testing.T) {
+		obj, err := workloadinterface.NewWorkload([]byte(podRaw))
+		require.NoError(t, err)
+		resID := obj.GetID()
+
+		session := &cautils.OPASessionObj{
+			ShowSecrets:     true,
+			AllResources:    map[string]workloadinterface.IMetadata{resID: obj},
+			ResourcesResult: map[string]resourcesresults.Result{resID: newResultWithPaths(resID, []string{"spec.containers[0].env[0].value"}, nil)},
+		}
+		opap := NewOPAProcessor(session, nil, "test", "", "", false, nil)
+		opap.cleanProcessedResource(resID, obj)
+
+		workload := workloadinterface.NewWorkloadObj(obj.GetObject())
+		containers, err := workload.GetContainers()
+		require.NoError(t, err)
+		require.Len(t, containers, 1)
+		require.Len(t, containers[0].Env, 1)
+		assert.Equal(t, "XXXXXX", containers[0].Env[0].Value)
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, containers[0].EnvFrom)
+		assert.Equal(t, []string{"--api-key=XXXXXX"}, containers[0].Args)
+
+		assert.Equal(t, "runtime-value", session.PreservedValuesForResource(resID)["spec.containers[0].env[0].value"])
+	})
+
+	t.Run("metadata identifier and parent paths are not captured", func(t *testing.T) {
+		obj, err := workloadinterface.NewWorkload([]byte(podRaw))
+		require.NoError(t, err)
+		resID := obj.GetID()
+
+		session := &cautils.OPASessionObj{
+			ShowSecrets:  true,
+			AllResources: map[string]workloadinterface.IMetadata{resID: obj},
+			ResourcesResult: map[string]resourcesresults.Result{
+				resID: newResultWithPaths(resID, []string{
+					"metadata.name",
+					`metadata["name"]`,
+					`metadata['namespace']`,
+					"metadata",
+					"spec.containers[0].env[0].value",
+				}, nil),
+			},
+		}
+		opap := NewOPAProcessor(session, nil, "test", "", "", false, nil)
+		opap.cleanProcessedResource(resID, obj)
+
+		preserved := session.PreservedValuesForResource(resID)
+		require.NotNil(t, preserved)
+		assert.Equal(t, "runtime-value", preserved["spec.containers[0].env[0].value"])
+		assert.NotContains(t, preserved, "metadata.name")
+		assert.NotContains(t, preserved, `metadata["name"]`)
+		assert.NotContains(t, preserved, `metadata['namespace']`)
+		assert.NotContains(t, preserved, "metadata")
+	})
+
+	t.Run("configmap data key named metadata is captured under --show-secrets", func(t *testing.T) {
+		cmWithMetadataKey := `{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "app-config", "namespace": "default"}, "data": {"metadata": "secret-config-value"}}`
+		obj, err := workloadinterface.NewWorkload([]byte(cmWithMetadataKey))
+		require.NoError(t, err)
+		resID := obj.GetID()
+
+		session := &cautils.OPASessionObj{
+			ShowSecrets:  true,
+			AllResources: map[string]workloadinterface.IMetadata{resID: obj},
+			ResourcesResult: map[string]resourcesresults.Result{
+				resID: newResultWithPaths(resID, []string{`data["metadata"]`}, nil),
+			},
+		}
+		opap := NewOPAProcessor(session, nil, "test", "", "", false, nil)
+		opap.cleanProcessedResource(resID, obj)
+
+		workload := workloadinterface.NewWorkloadObj(obj.GetObject())
+		d, ok := workloadinterface.InspectMap(workload.GetObject(), "data")
+		require.True(t, ok)
+		assert.Equal(t, "XXXXXX", d.(map[string]any)["metadata"])
+
+		assert.Equal(t, "secret-config-value", session.PreservedValuesForResource(resID)[`data["metadata"]`])
+	})
+
+	t.Run("JSON-valued environment variable is captured under --show-secrets", func(t *testing.T) {
+		podWithJSONEnv := `{"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "json-env-pod", "namespace": "default"}, "spec": {"containers": [{"name": "app", "env": [{"name": "CONFIG_JSON", "value": "{\"namespace\":\"production\",\"setting\":\"val123\"}"}]}]}}`
+		obj, err := workloadinterface.NewWorkload([]byte(podWithJSONEnv))
+		require.NoError(t, err)
+		resID := obj.GetID()
+
+		session := &cautils.OPASessionObj{
+			ShowSecrets:  true,
+			AllResources: map[string]workloadinterface.IMetadata{resID: obj},
+			ResourcesResult: map[string]resourcesresults.Result{
+				resID: newResultWithPaths(resID, []string{"spec.containers[0].env[0].value"}, nil),
+			},
+		}
+		opap := NewOPAProcessor(session, nil, "test", "", "", false, nil)
+		opap.cleanProcessedResource(resID, obj)
+
+		workload := workloadinterface.NewWorkloadObj(obj.GetObject())
+		containers, err := workload.GetContainers()
+		require.NoError(t, err)
+		require.Len(t, containers, 1)
+		require.Len(t, containers[0].Env, 1)
+		assert.Equal(t, "XXXXXX", containers[0].Env[0].Value)
+
+		assert.Equal(t, `{"namespace":"production","setting":"val123"}`, session.PreservedValuesForResource(resID)["spec.containers[0].env[0].value"])
+	})
+
+	t.Run("whole ConfigMap data map is captured under --show-secrets when control selects data", func(t *testing.T) {
+		cmRaw := `{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "app-cm", "namespace": "default"}, "data": {"namespace": "production", "setting": "custom-val"}}`
+		obj, err := workloadinterface.NewWorkload([]byte(cmRaw))
+		require.NoError(t, err)
+		resID := obj.GetID()
+
+		session := &cautils.OPASessionObj{
+			ShowSecrets:  true,
+			AllResources: map[string]workloadinterface.IMetadata{resID: obj},
+			ResourcesResult: map[string]resourcesresults.Result{
+				resID: newResultWithPaths(resID, []string{"data"}, nil),
+			},
+		}
+		opap := NewOPAProcessor(session, nil, "test", "", "", false, nil)
+		opap.cleanProcessedResource(resID, obj)
+
+		workload := workloadinterface.NewWorkloadObj(obj.GetObject())
+		d, ok := workloadinterface.InspectMap(workload.GetObject(), "data")
+		require.True(t, ok)
+		assert.Equal(t, "XXXXXX", d.(map[string]any)["namespace"])
+		assert.Equal(t, "XXXXXX", d.(map[string]any)["setting"])
+
+		preserved := session.PreservedValuesForResource(resID)
+		require.NotNil(t, preserved)
+		assert.Contains(t, preserved["data"], `"namespace":"production"`)
+		assert.Contains(t, preserved["data"], `"setting":"custom-val"`)
+	})
+
+	t.Run("env var name paths are not captured under --show-secrets", func(t *testing.T) {
+		podRaw := `{"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "test-pod", "namespace": "default"}, "spec": {"containers": [{"name": "app", "env": [{"name": "SECRET_KEY", "value": "val123"}]}]}}`
+		obj, err := workloadinterface.NewWorkload([]byte(podRaw))
+		require.NoError(t, err)
+		resID := obj.GetID()
+
+		session := &cautils.OPASessionObj{
+			ShowSecrets:  true,
+			AllResources: map[string]workloadinterface.IMetadata{resID: obj},
+			ResourcesResult: map[string]resourcesresults.Result{
+				resID: newResultWithPaths(resID, []string{"spec.containers[0].env[0].name", "spec.containers[0].env[0].value"}, nil),
+			},
+		}
+		opap := NewOPAProcessor(session, nil, "test", "", "", false, nil)
+		opap.cleanProcessedResource(resID, obj)
+
+		preserved := session.PreservedValuesForResource(resID)
+		require.NotNil(t, preserved)
+		assert.Equal(t, "val123", preserved["spec.containers[0].env[0].value"])
+		assert.NotContains(t, preserved, "spec.containers[0].env[0].name")
+	})
+
+	t.Run("nothing is captured when ShowSecrets is false", func(t *testing.T) {
+		obj, err := workloadinterface.NewWorkload([]byte(podRaw))
+		require.NoError(t, err)
+		resID := obj.GetID()
+
+		session := &cautils.OPASessionObj{
+			ShowSecrets:     false,
+			AllResources:    map[string]workloadinterface.IMetadata{resID: obj},
+			ResourcesResult: map[string]resourcesresults.Result{resID: newResultWithPaths(resID, []string{"spec.containers[0].env[0].value"}, nil)},
+		}
+		opap := NewOPAProcessor(session, nil, "test", "", "", false, nil)
+		opap.cleanProcessedResource(resID, obj)
+
+		assert.Nil(t, session.PreservedValuesForResource(resID))
+	})
 }
 
 // TestRemoveData_ReturnsReferenceBackedEnvVarNamesOnly guards the contract
@@ -398,7 +654,7 @@ func TestRemoveContainersData_ClearsEnvFrom(t *testing.T) {
 	removeContainersData(containers)
 
 	for _, c := range containers {
-		assert.Nil(t, c.EnvFrom, "EnvFrom must be cleared to prevent secret name leakage")
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, c.EnvFrom, "EnvFrom must keep only a placeholder, no Secret or ConfigMap name")
 	}
 }
 
@@ -425,7 +681,7 @@ func TestRemoveEphemeralContainersData_ClearsEnvFrom(t *testing.T) {
 	removeEphemeralContainersData(containers)
 
 	for _, c := range containers {
-		assert.Nil(t, c.EnvFrom, "EnvFrom must be cleared to prevent secret name leakage")
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, c.EnvFrom, "EnvFrom must keep only a placeholder, no Secret or ConfigMap name")
 	}
 }
 
@@ -1213,6 +1469,238 @@ func TestInlineExceptionFromResource_NoSkipAnnotation(t *testing.T) {
 	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
 }
 
+func TestInlineExceptionFromResource_PodTemplateAnnotations(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "Deployment pod template",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {
+								"kubescape.io/skip-controls": "C-0016, C-0017",
+								"kubescape.io/skip-reason":   "accepted by security team",
+								"kubescape.io/skip-expiry":   "2099-12-31T23:59:59Z"
+							}
+						},
+						"spec": {"containers": [{"name": "c", "image": "nginx"}]}
+					}
+				}
+			}`,
+		},
+		{
+			name: "DaemonSet pod template",
+			raw:  `{"apiVersion":"apps/v1","kind":"DaemonSet","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016, C-0017","kubescape.io/skip-reason":"accepted by security team","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`,
+		},
+		{
+			name: "StatefulSet pod template",
+			raw:  `{"apiVersion":"apps/v1","kind":"StatefulSet","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016, C-0017","kubescape.io/skip-reason":"accepted by security team","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`,
+		},
+		{
+			name: "ReplicaSet pod template",
+			raw:  `{"apiVersion":"apps/v1","kind":"ReplicaSet","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016, C-0017","kubescape.io/skip-reason":"accepted by security team","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`,
+		},
+		{
+			name: "ReplicationController pod template",
+			raw:  `{"apiVersion":"v1","kind":"ReplicationController","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016, C-0017","kubescape.io/skip-reason":"accepted by security team","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`,
+		},
+		{
+			name: "Job pod template",
+			raw:  `{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016, C-0017","kubescape.io/skip-reason":"accepted by security team","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}},"spec":{"containers":[{"name":"c","image":"nginx"}]}}}}`,
+		},
+		{
+			name: "CronJob pod template",
+			raw: `{
+				"apiVersion": "batch/v1",
+				"kind": "CronJob",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"spec": {
+					"jobTemplate": {
+						"spec": {
+							"template": {
+								"metadata": {
+									"annotations": {
+										"kubescape.io/skip-controls": "C-0016, C-0017",
+										"kubescape.io/skip-reason":   "accepted by security team",
+										"kubescape.io/skip-expiry":   "2099-12-31T23:59:59Z"
+									}
+								},
+								"spec": {"containers": [{"name": "c", "image": "nginx"}]}
+							}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "PodTemplate pod template",
+			raw: `{
+				"apiVersion": "v1",
+				"kind": "PodTemplate",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"template": {
+					"metadata": {
+						"annotations": {
+							"kubescape.io/skip-controls": "C-0016, C-0017",
+							"kubescape.io/skip-reason":   "accepted by security team",
+							"kubescape.io/skip-expiry":   "2099-12-31T23:59:59Z"
+						}
+					},
+					"spec": {"containers": [{"name": "c", "image": "nginx"}]}
+				}
+			}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := inlineExceptionFromResource(makeTestWorkload(t, tt.raw), "test-cluster")
+			require.Len(t, got, 1)
+
+			assert.Equal(t, "C-0016", got[0].PosturePolicies[0].ControlID)
+			assert.Equal(t, "C-0017", got[0].PosturePolicies[1].ControlID)
+			require.NotNil(t, got[0].Reason)
+			assert.Equal(t, "accepted by security team", *got[0].Reason)
+			require.NotNil(t, got[0].ExpirationDate)
+			assert.Equal(t, "web", got[0].Resources[0].Attributes["name"])
+		})
+	}
+}
+
+func TestInlineExceptionFromResource_CustomResourceTemplateAnnotationsIgnored(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "unrelated custom resource",
+			raw:  `{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016","kubescape.io/skip-reason":"not a pod","kubescape.io/skip-expiry":"2099-12-31T23:59:59Z"}}}}}`,
+		},
+		{
+			name: "custom resource reusing Deployment kind",
+			raw:  `{"apiVersion":"example.com/v1","kind":"Deployment","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016"}}}}}`,
+		},
+		{
+			name: "custom resource reusing Job kind in another group",
+			raw:  `{"apiVersion":"batch.volcano.sh/v1alpha1","kind":"Job","metadata":{"name":"web","namespace":"prod"},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016"}}}}}`,
+		},
+		{
+			name: "custom resource reusing PodTemplate kind",
+			raw:  `{"apiVersion":"example.com/v1","kind":"PodTemplate","metadata":{"name":"web","namespace":"prod"},"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0016"}}}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Empty(t, inlineExceptionFromResource(makeTestWorkload(t, tt.raw), "test-cluster"))
+		})
+	}
+}
+
+func TestInlineExceptionFromResource_TopLevelAnnotationOnCustomResource(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "unrelated custom resource",
+			raw:  `{"apiVersion":"example.com/v1","kind":"Widget","metadata":{"name":"web","namespace":"prod","annotations":{"kubescape.io/skip-controls":"C-0016"}},"spec":{"template":{"metadata":{"annotations":{"kubescape.io/skip-controls":"C-0017"}}}}}`,
+		},
+		{
+			name: "custom resource reusing Deployment kind",
+			raw:  `{"apiVersion":"example.com/v1","kind":"Deployment","metadata":{"name":"web","namespace":"prod","annotations":{"kubescape.io/skip-controls":"C-0016"}}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := inlineExceptionFromResource(makeTestWorkload(t, tt.raw), "test-cluster")
+			require.Len(t, got, 1)
+			require.Len(t, got[0].PosturePolicies, 1)
+			assert.Equal(t, "C-0016", got[0].PosturePolicies[0].ControlID)
+		})
+	}
+}
+
+func TestInlineExceptionFromResource_TopLevelAnnotationTakesPrecedence(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "web",
+			"namespace": "prod",
+			"annotations": {"kubescape.io/skip-controls": "C-0017"}
+		},
+		"spec": {
+			"template": {
+				"metadata": {
+					"annotations": {"kubescape.io/skip-controls": "C-0016"}
+				}
+			}
+		}
+	}`)
+
+	got := inlineExceptionFromResource(workload, "test-cluster")
+	require.Len(t, got, 1)
+	require.Len(t, got[0].PosturePolicies, 1)
+	assert.Equal(t, "C-0017", got[0].PosturePolicies[0].ControlID)
+}
+
+func TestInlineExceptionFromResource_NonStringTopLevelAnnotationTakesPrecedence(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "web",
+			"namespace": "prod",
+			"annotations": {"kubescape.io/skip-controls": 16}
+		},
+		"spec": {
+			"template": {
+				"metadata": {
+					"annotations": {"kubescape.io/skip-controls": "C-0016"}
+				}
+			}
+		}
+	}`)
+
+	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
+}
+
+func TestInlineExceptionFromResource_PodTemplateReasonAndExpiry(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "web",
+			"namespace": "prod",
+			"annotations": {"kubescape.io/skip-controls": "C-0016"}
+		},
+		"spec": {
+			"template": {
+				"metadata": {
+					"annotations": {
+						"kubescape.io/skip-reason": "accepted by security team",
+						"kubescape.io/skip-expiry": "2099-12-31T23:59:59Z"
+					}
+				}
+			}
+		}
+	}`)
+
+	got := inlineExceptionFromResource(workload, "test-cluster")
+	require.Len(t, got, 1)
+	require.NotNil(t, got[0].Reason)
+	assert.Equal(t, "accepted by security team", *got[0].Reason)
+	require.NotNil(t, got[0].ExpirationDate)
+}
+
 func TestInlineExceptionFromResource_MalformedExpiry(t *testing.T) {
 	workload := makeTestWorkload(t, `{
 		"apiVersion": "v1",
@@ -1228,6 +1716,140 @@ func TestInlineExceptionFromResource_MalformedExpiry(t *testing.T) {
 	}`)
 
 	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
+}
+
+func TestInlineExceptionFromResource_NonStringExpiryInvalidatesException(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {
+			"name": "web",
+			"namespace": "prod",
+			"annotations": {
+				"kubescape.io/skip-controls": "C-0001",
+				"kubescape.io/skip-expiry":   16
+			}
+		},
+		"spec": {
+			"template": {
+				"metadata": {
+					"annotations": {
+						"kubescape.io/skip-controls": "C-0016",
+						"kubescape.io/skip-expiry": "2099-12-31T23:59:59Z"
+					}
+				}
+			}
+		}
+	}`)
+
+	assert.Empty(t, inlineExceptionFromResource(workload, "test-cluster"))
+}
+
+func TestInlineExceptionFromResource_NullAnnotations(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "top-level skip-controls null overrides template controls",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {
+					"name": "web",
+					"namespace": "prod",
+					"annotations": {"kubescape.io/skip-controls": null}
+				},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {"kubescape.io/skip-controls": "C-0016"}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "top-level skip-expiry null invalidates template controls",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {
+					"name": "web",
+					"namespace": "prod",
+					"annotations": {"kubescape.io/skip-expiry": null}
+				},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {
+								"kubescape.io/skip-controls": "C-0016",
+								"kubescape.io/skip-expiry": "2099-12-31T23:59:59Z"
+							}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "template skip-controls null creates no exception",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {"kubescape.io/skip-controls": null}
+						}
+					}
+				}
+			}`,
+		},
+		{
+			name: "template skip-expiry null invalidates template controls",
+			raw: `{
+				"apiVersion": "apps/v1",
+				"kind": "Deployment",
+				"metadata": {"name": "web", "namespace": "prod"},
+				"spec": {
+					"template": {
+						"metadata": {
+							"annotations": {
+								"kubescape.io/skip-controls": "C-0016",
+								"kubescape.io/skip-expiry": null
+							}
+						}
+					}
+				}
+			}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Empty(t, inlineExceptionFromResource(makeTestWorkload(t, tt.raw), "test-cluster"))
+		})
+	}
+}
+
+func TestInlineExceptionFromResource_EmptyExpiryIsNoExpiry(t *testing.T) {
+	workload := makeTestWorkload(t, `{
+		"apiVersion": "v1",
+		"kind": "Pod",
+		"metadata": {
+			"name": "nginx",
+			"namespace": "default",
+			"annotations": {
+				"kubescape.io/skip-controls": "C-0001",
+				"kubescape.io/skip-expiry":   ""
+			}
+		}
+	}`)
+
+	got := inlineExceptionFromResource(workload, "test-cluster")
+	require.Len(t, got, 1)
+	assert.Nil(t, got[0].ExpirationDate)
 }
 
 func TestGatherInlineExceptions(t *testing.T) {
@@ -1261,59 +1883,133 @@ func TestGatherInlineExceptions(t *testing.T) {
 	assert.Equal(t, "C-0001", got[0].PosturePolicies[0].ControlID)
 }
 
-// Regression for issue-3368: a scope-less exception (no Resources) is documented
-// and implemented as "applies everywhere" for manual controls (see
-// matchingControlExceptions above and #1994), but the vendored opa-utils
-// exceptions.Processor.GetResourceExceptions iterates ruleException.Resources per
-// candidate, so an empty Resources list is zero iterations and therefore never a
-// match for resource-backed findings. resourceScopedExceptions closes that gap by
-// giving each scope-less exception a resource-specific designator right before it
-// reaches that matching code.
-func TestResourceScopedExceptions(t *testing.T) {
-	scoped := armotypes.PostureExceptionPolicy{
-		PortalBase: armotypes.PortalBase{Name: "already-scoped"},
-		Resources: []identifiers.PortalDesignator{
-			{DesignatorType: identifiers.DesignatorAttributes, Attributes: map[string]string{"namespace": "default"}},
+func TestUpdateResults_PodTemplateInlineExceptionSkipsFailedControls(t *testing.T) {
+	workload := localworkload.NewLocalWorkload(map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "web", "namespace": "prod"},
+		"spec": map[string]any{
+			"selector": map[string]any{"matchLabels": map[string]any{"a": "b"}},
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"labels": map[string]any{"a": "b"},
+					"annotations": map[string]any{
+						"kubescape.io/skip-controls": "C-0016,C-0017",
+					},
+				},
+				"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "image": "nginx"}}},
+			},
+		},
+		"sourcePath": "/repo/deploy.yaml",
+	})
+
+	session := cautils.NewOPASessionObjMock()
+	session.AllResources[workload.GetID()] = workload
+	session.ResourcesResult[workload.GetID()] = resourcesresults.Result{
+		ResourceID: workload.GetID(),
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			{
+				ControlID: "C-0016",
+				Name:      "control-16",
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+					{Name: "rule-16", Status: apis.StatusFailed},
+				},
+			},
+			{
+				ControlID: "C-0017",
+				Name:      "control-17",
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+					{Name: "rule-17", Status: apis.StatusFailed},
+				},
+			},
 		},
 	}
-	scopeLess := armotypes.PostureExceptionPolicy{
-		PortalBase: armotypes.PortalBase{Name: "scope-less"},
+	session.AllPolicies = &cautils.Policies{
+		Controls: map[string]reporthandling.Control{
+			"C-0016": {ControlID: "C-0016"},
+			"C-0017": {ControlID: "C-0017"},
+		},
+	}
+	session.Report.SummaryDetails.Controls = reportsummary.ControlSummaries{
+		"C-0016": {ControlID: "C-0016"},
+		"C-0017": {ControlID: "C-0017"},
 	}
 
-	t.Run("nil input returned as is", func(t *testing.T) {
-		got := resourceScopedExceptions(nil, "res-1")
-		assert.Nil(t, got)
-	})
+	opap := &OPAProcessor{
+		OPASessionObj: session,
+		clusterName:   "test-cluster",
+	}
+	opap.HonorInlineExceptions = true
+	opap.updateResults(context.Background())
 
-	t.Run("all exceptions already scoped are returned unchanged", func(t *testing.T) {
-		in := []armotypes.PostureExceptionPolicy{scoped}
-		got := resourceScopedExceptions(in, "res-1")
-		assert.Equal(t, in, got)
-	})
-
-	t.Run("scope-less exception gets a resourceID designator", func(t *testing.T) {
-		got := resourceScopedExceptions([]armotypes.PostureExceptionPolicy{scopeLess}, "res-1")
-		require.Len(t, got, 1)
-		require.Len(t, got[0].Resources, 1)
-		assert.Equal(t, identifiers.DesignatorAttributes, got[0].Resources[0].DesignatorType)
-		assert.Equal(t, "res-1", got[0].Resources[0].Attributes[identifiers.AttributeResourceID])
-		// the original slice element must not be mutated
-		assert.Empty(t, scopeLess.Resources)
-	})
-
-	t.Run("mixed scoped and scope-less: only the scope-less one is touched", func(t *testing.T) {
-		got := resourceScopedExceptions([]armotypes.PostureExceptionPolicy{scoped, scopeLess}, "res-2")
-		require.Len(t, got, 2)
-		assert.Equal(t, scoped, got[0])
-		require.Len(t, got[1].Resources, 1)
-		assert.Equal(t, "res-2", got[1].Resources[0].Attributes[identifiers.AttributeResourceID])
-	})
+	result := opap.ResourcesResult[workload.GetID()]
+	require.Len(t, result.AssociatedControls, 2)
+	for _, ctrl := range result.AssociatedControls {
+		assert.True(t, ctrl.GetStatus(nil).IsPassed(), "%s must be skipped by the pod template annotation", ctrl.ControlID)
+		assert.Equal(t, apis.SubStatusException, ctrl.GetStatus(nil).GetSubStatus())
+	}
 }
 
-// End-to-end regression for issue-3368: runs the real updateResults path against a
-// resource-backed failing control with a scope-less exception targeting it, and
-// checks that the exception actually suppresses the finding - not just that
-// resourceScopedExceptions produces the right shape in isolation.
+func TestUpdateResults_CustomResourceTemplateDoesNotSuppressFailedControls(t *testing.T) {
+	workload := localworkload.NewLocalWorkload(map[string]any{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata":   map[string]any{"name": "web", "namespace": "prod"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]any{
+						"kubescape.io/skip-controls": "C-0016",
+					},
+				},
+			},
+		},
+		"sourcePath": "/repo/widget.yaml",
+	})
+
+	session := cautils.NewOPASessionObjMock()
+	session.AllResources[workload.GetID()] = workload
+	session.ResourcesResult[workload.GetID()] = resourcesresults.Result{
+		ResourceID: workload.GetID(),
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			{
+				ControlID: "C-0016",
+				Name:      "control-16",
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+				ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+					{Name: "rule-16", Status: apis.StatusFailed},
+				},
+			},
+		},
+	}
+	session.AllPolicies = &cautils.Policies{
+		Controls: map[string]reporthandling.Control{
+			"C-0016": {ControlID: "C-0016"},
+		},
+	}
+	session.Report.SummaryDetails.Controls = reportsummary.ControlSummaries{
+		"C-0016": {ControlID: "C-0016"},
+	}
+
+	opap := &OPAProcessor{
+		OPASessionObj: session,
+		clusterName:   "test-cluster",
+	}
+	opap.HonorInlineExceptions = true
+	opap.updateResults(context.Background())
+
+	result := opap.ResourcesResult[workload.GetID()]
+	require.Len(t, result.AssociatedControls, 1)
+	assert.True(t, result.AssociatedControls[0].GetStatus(nil).IsFailed(),
+		"a custom resource's spec.template must not create an inline exception")
+}
+
+// End-to-end regression for issue-3368: runs the real updateResults path against
+// resource-backed failing controls with scope-less exceptions targeting them,
+// including resource IDs with regex metacharacters and RegoResponseVectorObjects
+// with ObjectSelector.
 func TestUpdateResults_ScopeLessExceptionSuppressesResourceBackedFinding(t *testing.T) {
 	resource := workloadinterface.NewWorkloadObj(map[string]any{
 		"apiVersion": "apps/v1",
@@ -1392,6 +2088,128 @@ func TestUpdateResults_ScopeLessExceptionSuppressesResourceBackedFinding(t *test
 		require.Len(t, result.AssociatedControls, 1)
 		assert.True(t, result.AssociatedControls[0].GetStatus(nil).IsFailed(),
 			"an exception for an unrelated control must not suppress this finding")
+	})
+
+	t.Run("scope-less exception suppresses resource whose ID contains regex metacharacters", func(t *testing.T) {
+		localRes := localworkload.NewLocalWorkload(map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "User",
+			"metadata": map[string]any{
+				"name": "alice+dev@example.com",
+			},
+			"sourcePath": "/repo/app(v1)/[prod]/user.yaml",
+		})
+		resID := localRes.GetID()
+
+		session := cautils.NewOPASessionObjMock()
+		session.AllResources[resID] = localRes
+		session.ResourcesResult[resID] = resourcesresults.Result{
+			ResourceID: resID,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				{
+					ControlID: "C-0001",
+					Name:      "control-1",
+					Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+					ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+						{Name: "rule-a", Status: apis.StatusFailed},
+					},
+				},
+			},
+		}
+		session.Exceptions = []armotypes.PostureExceptionPolicy{{
+			PortalBase: armotypes.PortalBase{Name: "scope-less-local"},
+			PosturePolicies: []armotypes.PosturePolicy{
+				{ControlID: "C-0001"},
+			},
+		}}
+		session.AllPolicies = &cautils.Policies{
+			Controls: map[string]reporthandling.Control{
+				"C-0001": {ControlID: "C-0001"},
+			},
+		}
+		session.Report.SummaryDetails.Controls = reportsummary.ControlSummaries{
+			"C-0001": {ControlID: "C-0001"},
+		}
+
+		opap := &OPAProcessor{OPASessionObj: session}
+		opap.updateResults(context.Background())
+
+		result := opap.ResourcesResult[resID]
+		require.Len(t, result.AssociatedControls, 1)
+		ctrl := result.AssociatedControls[0]
+		assert.True(t, ctrl.GetStatus(nil).IsPassed(),
+			"a scope-less exception must suppress a LocalWorkload even when its ID contains regex metacharacters")
+		assert.Equal(t, apis.SubStatusException, ctrl.GetStatus(nil).GetSubStatus())
+	})
+
+	t.Run("scope-less exception with ObjectSelector applies to RegoResponseVectorObject related workloads", func(t *testing.T) {
+		vector := objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
+			"apiVersion": "result.vulnscan.com/v1",
+			"kind":       "Pod",
+			"name":       "web-pod",
+			"namespace":  "default",
+			"relatedObjects": []any{
+				map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Pod",
+					"metadata": map[string]any{
+						"name":      "web-pod",
+						"namespace": "default",
+						"labels":    map[string]any{"env": "prod"},
+					},
+				},
+			},
+		})
+		resID := vector.GetID()
+
+		newVectorSession := func(selectorLabel string) *cautils.OPASessionObj {
+			session := cautils.NewOPASessionObjMock()
+			session.AllResources[resID] = vector
+			session.ResourcesResult[resID] = resourcesresults.Result{
+				ResourceID: resID,
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{
+						ControlID: "C-0001",
+						Name:      "control-1",
+						Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+						ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+							{Name: "rule-a", Status: apis.StatusFailed},
+						},
+					},
+				},
+			}
+			session.Exceptions = []armotypes.PostureExceptionPolicy{{
+				PortalBase: armotypes.PortalBase{Name: "scope-less-selector"},
+				PosturePolicies: []armotypes.PosturePolicy{
+					{ControlID: "C-0001"},
+				},
+				ObjectSelector: &armotypes.LabelSelector{
+					MatchLabels: map[string]string{"env": selectorLabel},
+				},
+			}}
+			session.AllPolicies = &cautils.Policies{
+				Controls: map[string]reporthandling.Control{
+					"C-0001": {ControlID: "C-0001"},
+				},
+			}
+			session.Report.SummaryDetails.Controls = reportsummary.ControlSummaries{
+				"C-0001": {ControlID: "C-0001"},
+			}
+			return session
+		}
+
+		opapMatch := &OPAProcessor{OPASessionObj: newVectorSession("prod")}
+		opapMatch.updateResults(context.Background())
+		ctrlMatch := opapMatch.ResourcesResult[resID].AssociatedControls[0]
+		assert.True(t, ctrlMatch.GetStatus(nil).IsPassed(),
+			"a scope-less exception whose ObjectSelector matches a related workload must suppress the RegoResponseVector finding")
+		assert.Equal(t, apis.SubStatusException, ctrlMatch.GetStatus(nil).GetSubStatus())
+
+		opapMiss := &OPAProcessor{OPASessionObj: newVectorSession("staging")}
+		opapMiss.updateResults(context.Background())
+		ctrlMiss := opapMiss.ResourcesResult[resID].AssociatedControls[0]
+		assert.True(t, ctrlMiss.GetStatus(nil).IsFailed(),
+			"a scope-less exception whose ObjectSelector does not match any related workload must not suppress the finding")
 	})
 }
 
@@ -1904,4 +2722,172 @@ func TestControlHasMatcherEvidence(t *testing.T) {
 		},
 	}
 	assert.False(t, controlHasMatcherEvidence(controlMixedRules), "control where any rule lacks matchers fails matcher evidence")
+}
+
+func TestRemoveContainersData_NoEnvFromStaysEmpty(t *testing.T) {
+	containers := []corev1.Container{{Name: "app"}}
+	removeContainersData(containers)
+	assert.Nil(t, containers[0].EnvFrom, "a container without envFrom must not gain a placeholder")
+}
+
+// TestContainerRedactionSharedByRegularAndEphemeralContainers exercises every
+// field removeContainerData redacts through both wrappers. They used to have a
+// copy each, and a missing redaction had to be added to both (see #2132).
+func TestContainerRedactionSharedByRegularAndEphemeralContainers(t *testing.T) {
+	execProbe := func(command ...string) *corev1.Probe {
+		return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+			Exec: &corev1.ExecAction{Command: command},
+		}}
+	}
+	httpProbe := func() *corev1.Probe {
+		return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
+			HTTPGet: &corev1.HTTPGetAction{HTTPHeaders: []corev1.HTTPHeader{
+				{Name: "Authorization", Value: "Bearer " + fake},
+				{Name: "Accept", Value: "application/json"},
+			}},
+		}}
+	}
+	fixture := func() corev1.Container {
+		return corev1.Container{
+			Name: "app",
+			Env: []corev1.EnvVar{
+				{Name: "LITERAL", Value: "visible"},
+				{Name: "SECRET_KEY", ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "creds"},
+						Key:                  "password",
+					},
+				}},
+				{Name: "CONFIG_KEY", ValueFrom: &corev1.EnvVarSource{
+					ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: "cfg"},
+						Key:                  "token",
+					},
+				}},
+			},
+			EnvFrom: []corev1.EnvFromSource{{
+				SecretRef: &corev1.SecretEnvSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "creds"},
+				},
+			}},
+			Command: []string{"server", "--password=" + fake},
+			Args:    []string{"--db-password=" + fake, "--anonymous-auth=false"},
+			Lifecycle: &corev1.Lifecycle{
+				PostStart: &corev1.LifecycleHandler{
+					Exec: &corev1.ExecAction{Command: []string{"sh", "-c", "export API_TOKEN=" + fake + " && ./run"}},
+				},
+				PreStop: &corev1.LifecycleHandler{
+					HTTPGet: &corev1.HTTPGetAction{HTTPHeaders: []corev1.HTTPHeader{
+						{Name: "Authorization", Value: "Bearer " + fake},
+						{Name: "Accept", Value: "application/json"},
+					}},
+				},
+			},
+			LivenessProbe:  httpProbe(),
+			ReadinessProbe: execProbe("curl", "--token", fake),
+			StartupProbe:   execProbe("server", "--password="+fake),
+		}
+	}
+	checkRedacted := func(t *testing.T, name string, env []corev1.EnvVar, envFrom []corev1.EnvFromSource, command, args []string, lifecycle *corev1.Lifecycle, liveness, readiness, startup *corev1.Probe) {
+		t.Helper()
+		assert.Equal(t, "app", name)
+		assert.Equal(t, []corev1.EnvVar{
+			{Name: "LITERAL", Value: "XXXXXX"},
+			{Name: "SECRET_KEY", Value: "XXXXXX"},
+			{Name: "CONFIG_KEY", Value: "XXXXXX"},
+		}, env)
+		assert.Equal(t, []corev1.EnvFromSource{{Prefix: "XXXXXX"}}, envFrom)
+		assert.Equal(t, []string{"server", "--password=XXXXXX"}, command)
+		assert.Equal(t, []string{"--db-password=XXXXXX", "--anonymous-auth=false"}, args)
+
+		require.NotNil(t, lifecycle)
+		require.NotNil(t, lifecycle.PostStart)
+		require.NotNil(t, lifecycle.PostStart.Exec)
+		assert.Equal(t, []string{"sh", "-c", "export API_TOKEN=XXXXXX && ./run"}, lifecycle.PostStart.Exec.Command)
+		require.NotNil(t, lifecycle.PreStop)
+		require.NotNil(t, lifecycle.PreStop.HTTPGet)
+		assert.Equal(t, []corev1.HTTPHeader{
+			{Name: "Authorization", Value: "XXXXXX"},
+			{Name: "Accept", Value: "application/json"},
+		}, lifecycle.PreStop.HTTPGet.HTTPHeaders)
+
+		require.NotNil(t, liveness)
+		require.NotNil(t, liveness.HTTPGet)
+		assert.Equal(t, []corev1.HTTPHeader{
+			{Name: "Authorization", Value: "XXXXXX"},
+			{Name: "Accept", Value: "application/json"},
+		}, liveness.HTTPGet.HTTPHeaders)
+		require.NotNil(t, readiness)
+		require.NotNil(t, readiness.Exec)
+		assert.Equal(t, []string{"curl", "--token", "XXXXXX"}, readiness.Exec.Command)
+		require.NotNil(t, startup)
+		require.NotNil(t, startup.Exec)
+		assert.Equal(t, []string{"server", "--password=XXXXXX"}, startup.Exec.Command)
+	}
+	wantRefs := map[string]map[string]struct{}{
+		"app": {"SECRET_KEY": {}, "CONFIG_KEY": {}},
+	}
+
+	t.Run("containers", func(t *testing.T) {
+		containers := []corev1.Container{fixture()}
+		refs := removeContainersData(containers)
+		c := containers[0]
+		checkRedacted(t, c.Name, c.Env, c.EnvFrom, c.Command, c.Args, c.Lifecycle, c.LivenessProbe, c.ReadinessProbe, c.StartupProbe)
+		assert.Equal(t, wantRefs, refs)
+	})
+	t.Run("ephemeral containers", func(t *testing.T) {
+		base := fixture()
+		containers := []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+				Name:           base.Name,
+				Env:            base.Env,
+				EnvFrom:        base.EnvFrom,
+				Command:        base.Command,
+				Args:           base.Args,
+				Lifecycle:      base.Lifecycle,
+				LivenessProbe:  base.LivenessProbe,
+				ReadinessProbe: base.ReadinessProbe,
+				StartupProbe:   base.StartupProbe,
+			},
+		}}
+		refs := removeEphemeralContainersData(containers)
+		c := containers[0]
+		checkRedacted(t, c.Name, c.Env, c.EnvFrom, c.Command, c.Args, c.Lifecycle, c.LivenessProbe, c.ReadinessProbe, c.StartupProbe)
+		assert.Equal(t, wantRefs, refs)
+	})
+}
+
+func TestContainerRedactionRetainsReferencesPerContainer(t *testing.T) {
+	app := corev1.Container{Name: "app", Env: []corev1.EnvVar{
+		{Name: "DB_PASSWORD", ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{Key: "password"},
+		}},
+	}}
+	worker := corev1.Container{Name: "worker", Env: []corev1.EnvVar{
+		{Name: "QUEUE_NAME", ValueFrom: &corev1.EnvVarSource{
+			ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "queue"},
+		}},
+	}}
+	wantRefs := map[string]map[string]struct{}{
+		"app":    {"DB_PASSWORD": {}},
+		"worker": {"QUEUE_NAME": {}},
+	}
+	wantApp := []corev1.EnvVar{{Name: "DB_PASSWORD", Value: "XXXXXX"}}
+	wantWorker := []corev1.EnvVar{{Name: "QUEUE_NAME", Value: "XXXXXX"}}
+
+	t.Run("containers", func(t *testing.T) {
+		containers := []corev1.Container{*app.DeepCopy(), *worker.DeepCopy()}
+		assert.Equal(t, wantRefs, removeContainersData(containers))
+		assert.Equal(t, wantApp, containers[0].Env)
+		assert.Equal(t, wantWorker, containers[1].Env)
+	})
+	t.Run("ephemeral containers", func(t *testing.T) {
+		containers := []corev1.EphemeralContainer{
+			{EphemeralContainerCommon: corev1.EphemeralContainerCommon(*app.DeepCopy())},
+			{EphemeralContainerCommon: corev1.EphemeralContainerCommon(*worker.DeepCopy())},
+		}
+		assert.Equal(t, wantRefs, removeEphemeralContainersData(containers))
+		assert.Equal(t, wantApp, containers[0].Env)
+		assert.Equal(t, wantWorker, containers[1].Env)
+	})
 }

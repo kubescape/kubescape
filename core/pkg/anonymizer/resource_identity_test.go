@@ -450,13 +450,18 @@ func TestAnonymizationKeepsControlDescriptionAndRemediation(t *testing.T) {
 				"framework controls": session.Report.SummaryDetails.Frameworks[0].Controls,
 			}
 			for name, controls := range summaries {
-				control := controls[identityControlID]
-				assert.Equal(t, identityDescription, control.Description, name)
-				assert.Equal(t, identityRemediation, control.Remediation, name)
-				assert.Len(t, control.ResourceIDs.All(), 1, name)
-				for id := range control.ResourceIDs.All() {
-					_, ok := session.GetResource(id)
-					assert.True(t, ok, "%s: resource ID %q does not resolve", name, id)
+				require.Len(t, controls, 1, name)
+				for controlID, control := range controls {
+					assert.NotEqual(t, identityControlID, controlID, name)
+					assert.NotEqual(t, identityControlID, control.ControlID, name)
+					assert.NotEqual(t, identityControlName, control.Name, name)
+					assert.Equal(t, identityDescription, control.Description, name)
+					assert.Equal(t, identityRemediation, control.Remediation, name)
+					assert.Len(t, control.ResourceIDs.All(), 1, name)
+					for id := range control.ResourceIDs.All() {
+						_, ok := session.GetResource(id)
+						assert.True(t, ok, "%s: resource ID %q does not resolve", name, id)
+					}
 				}
 			}
 		})

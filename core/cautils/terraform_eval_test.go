@@ -2,6 +2,7 @@ package cautils
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
 )
 
 func writeTerraformFiles(t *testing.T, dir string, files map[string]string) {
@@ -23,6 +25,15 @@ func terraformObject(t *testing.T, dir string) (map[string]interface{}, []error)
 	t.Helper()
 	workloads, errs := NewTerraformDirectory(dir).GetWorkloads(dir)
 	wls := workloads[filepath.Join(dir, "main.tf")]
+	for _, err := range errs {
+		var resourceErr *terraformResourceError
+		if errors.As(err, &resourceErr) {
+			// A resource that can't be converted completely is left out
+			// rather than scanned with fields missing.
+			require.Empty(t, wls, "a resource with conversion errors must not be scanned")
+			return nil, errs
+		}
+	}
 	require.Len(t, wls, 1)
 	return wls[0].GetObject(), errs
 }
@@ -250,8 +261,7 @@ resource "kubernetes_pod_v1" "app" {
 	obj, errs := terraformObject(t, dir)
 	require.Len(t, errs, 1)
 	assert.Contains(t, errs[0].Error(), `"image"`)
-	assert.Equal(t, "app", obj["metadata"].(map[string]interface{})["name"])
-	assert.NotContains(t, terraformFirstContainer(t, obj), "image")
+	assert.Nil(t, obj, "the pod is left out rather than scanned without its image")
 }
 
 func TestTerraformDirectory_GetWorkloads_Functions(t *testing.T) {
@@ -497,7 +507,7 @@ variable "privileged" {
 		require.NotEmpty(t, errs)
 		assert.Contains(t, errs[0].Error(), "production.auto.tfvars")
 		assert.Contains(t, errs[0].Error(), "not nullable and has no default")
-		assert.NotEqual(t, true, terraformFirstContainer(t, obj)["securityContext"].(map[string]interface{})["privileged"], "the overridden value must not be used")
+		assert.Nil(t, obj, "the overridden value must not be used: the pod is left out")
 	})
 	t.Run("a nullable variable keeps null", func(t *testing.T) {
 		dir := t.TempDir()
@@ -538,7 +548,7 @@ resource "kubernetes_pod_v1" "app" {
 	obj, errs := terraformObject(t, dir)
 	require.Len(t, errs, 1)
 	assert.Contains(t, errs[0].Error(), `"owner"`)
-	assert.Equal(t, "app", obj["metadata"].(map[string]interface{})["name"])
+	assert.Nil(t, obj, "the pod is left out rather than scanned without its owner")
 }
 
 func TestTerraformDirectory_GetWorkloads_LocalSizeLimit(t *testing.T) {
@@ -571,7 +581,7 @@ resource "kubernetes_pod_v1" "app" {
 	obj, errs := terraformObject(t, dir)
 	require.Len(t, errs, 1)
 	assert.Contains(t, errs[0].Error(), `"args"`)
-	assert.NotContains(t, terraformFirstContainer(t, obj), "args")
+	assert.Nil(t, obj, "the pod is left out rather than scanned without its args")
 }
 
 func TestTerraformDirectory_GetWorkloads_LocalsTotalSizeLimit(t *testing.T) {
@@ -609,9 +619,371 @@ resource "kubernetes_pod_v1" "app" {
 	})
 
 	obj, errs := terraformObject(t, dir)
-	container := terraformFirstContainer(t, obj)
-	assert.Equal(t, fmt.Sprintf("nginx:%d", localSize), container["image"])
-	assert.NotContains(t, container, "command")
+	assert.Nil(t, obj, "the pod is left out rather than scanned without its command")
 	require.Len(t, errs, 1)
 	assert.Contains(t, errs[0].Error(), `"command"`)
+}
+
+func TestTerraformDirectory_GetWorkloads_ExtraBuiltinFunctions(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFiles(t, dir, map[string]string{
+		"main.tf": `
+variable "env" {
+  default = "prod-us-east"
+}
+
+variable "containers" {
+  default = ["init", "web", "sidecar"]
+}
+
+variable "namespaces" {
+  default = ["payments"]
+}
+
+variable "replicas_per_zone" {
+  default = [1, 2, 1]
+}
+
+locals {
+  is_prod         = startswith(var.env, "prod-")
+  is_east         = endswith(var.env, "-east")
+  has_us          = strcontains(var.env, "-us-")
+  all_non_empty   = alltrue([for c in var.containers : length(c) > 0])
+  any_web         = anytrue([for c in var.containers : c == "web"])
+  web_idx         = index(var.containers, "web")
+  single_ns       = one(var.namespaces)
+  empty_one       = one([])
+  total_replicas  = sum(var.replicas_per_zone)
+}
+
+resource "kubernetes_deployment_v1" "app" {
+  metadata {
+    name      = "api"
+    namespace = local.single_ns
+    labels = {
+      prod    = tostring(local.is_prod)
+      east    = tostring(local.is_east)
+      has_us  = tostring(local.has_us)
+      all_ok  = tostring(local.all_non_empty)
+      any_web = tostring(local.any_web)
+      web_idx = tostring(local.web_idx)
+      empty   = local.empty_one == null ? "none" : local.empty_one
+    }
+  }
+  spec {
+    replicas = local.total_replicas
+    selector {
+      match_labels = {
+        app = "api"
+      }
+    }
+    template {
+      metadata {
+        labels = {
+          app = "api"
+        }
+      }
+      spec {
+        container {
+          name  = "web"
+          image = "nginx:1.27"
+        }
+      }
+    }
+  }
+}
+`,
+	})
+
+	obj, errs := terraformObject(t, dir)
+	require.Empty(t, errs)
+	require.NotNil(t, obj)
+
+	meta, ok := obj["metadata"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "payments", meta["namespace"])
+
+	labels, ok := meta["labels"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, "true", labels["prod"])
+	assert.Equal(t, "true", labels["east"])
+	assert.Equal(t, "true", labels["has_us"])
+	assert.Equal(t, "true", labels["all_ok"])
+	assert.Equal(t, "true", labels["any_web"])
+	assert.Equal(t, "1", labels["web_idx"])
+	assert.Equal(t, "none", labels["empty"])
+
+	spec, ok := obj["spec"].(map[string]interface{})
+	require.True(t, ok)
+	assert.Equal(t, json.Number("4"), spec["replicas"])
+}
+
+func TestTerraformBuiltinFunctions_EdgeCases(t *testing.T) {
+	t.Run("startswith, endswith, strcontains", func(t *testing.T) {
+		v, err := terraformFunctions["startswith"].Call([]cty.Value{cty.StringVal("prod-api"), cty.StringVal("dev-")})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		v, err = terraformFunctions["endswith"].Call([]cty.Value{cty.StringVal("prod-api"), cty.StringVal("-svc")})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		v, err = terraformFunctions["strcontains"].Call([]cty.Value{cty.StringVal("nginx:1.27"), cty.StringVal(":latest")})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+	})
+
+	t.Run("alltrue and anytrue", func(t *testing.T) {
+		empty := cty.ListValEmpty(cty.Bool)
+		v, err := terraformFunctions["alltrue"].Call([]cty.Value{empty})
+		require.NoError(t, err)
+		assert.Equal(t, cty.True, v)
+
+		v, err = terraformFunctions["anytrue"].Call([]cty.Value{empty})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		mixed := cty.ListVal([]cty.Value{cty.True, cty.False})
+		v, err = terraformFunctions["alltrue"].Call([]cty.Value{mixed})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		v, err = terraformFunctions["anytrue"].Call([]cty.Value{mixed})
+		require.NoError(t, err)
+		assert.Equal(t, cty.True, v)
+
+		nullOnly := cty.ListVal([]cty.Value{cty.NullVal(cty.Bool)})
+		v, err = terraformFunctions["alltrue"].Call([]cty.Value{nullOnly})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		v, err = terraformFunctions["anytrue"].Call([]cty.Value{nullOnly})
+		require.NoError(t, err)
+		assert.Equal(t, cty.False, v)
+
+		nullAndTrue := cty.ListVal([]cty.Value{cty.NullVal(cty.Bool), cty.True})
+		v, err = terraformFunctions["anytrue"].Call([]cty.Value{nullAndTrue})
+		require.NoError(t, err)
+		assert.Equal(t, cty.True, v)
+	})
+
+	t.Run("one", func(t *testing.T) {
+		v, err := terraformFunctions["one"].Call([]cty.Value{cty.ListVal([]cty.Value{cty.StringVal("only")})})
+		require.NoError(t, err)
+		assert.Equal(t, cty.StringVal("only"), v)
+
+		v, err = terraformFunctions["one"].Call([]cty.Value{cty.ListValEmpty(cty.String)})
+		require.NoError(t, err)
+		assert.True(t, v.IsNull())
+
+		_, err = terraformFunctions["one"].Call([]cty.Value{cty.NullVal(cty.List(cty.String))})
+		require.Error(t, err)
+
+		_, err = terraformFunctions["one"].Call([]cty.Value{cty.ListVal([]cty.Value{cty.StringVal("a"), cty.StringVal("b")})})
+		require.Error(t, err)
+	})
+
+	t.Run("sum", func(t *testing.T) {
+		v, err := terraformFunctions["sum"].Call([]cty.Value{cty.ListVal([]cty.Value{cty.NumberFloatVal(1.5), cty.NumberFloatVal(2.5)})})
+		require.NoError(t, err)
+		assert.True(t, v.Equals(cty.NumberIntVal(4)).True())
+
+		_, err = terraformFunctions["sum"].Call([]cty.Value{cty.ListValEmpty(cty.Number)})
+		require.Error(t, err)
+	})
+
+	t.Run("index", func(t *testing.T) {
+		v, err := terraformFunctions["index"].Call([]cty.Value{
+			cty.ListVal([]cty.Value{cty.StringVal("a"), cty.StringVal("b")}),
+			cty.StringVal("b"),
+		})
+		require.NoError(t, err)
+		assert.True(t, v.Equals(cty.NumberIntVal(1)).True())
+
+		_, err = terraformFunctions["index"].Call([]cty.Value{
+			cty.ListVal([]cty.Value{cty.StringVal("a")}),
+			cty.StringVal("missing"),
+		})
+		require.Error(t, err)
+
+		// Nested unknown attribute inside a known object must return UnknownVal(Number), not panic.
+		v, err = terraformFunctions["index"].Call([]cty.Value{
+			cty.TupleVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{"name": cty.UnknownVal(cty.String)})}),
+			cty.ObjectVal(map[string]cty.Value{"name": cty.StringVal("web")}),
+		})
+		require.NoError(t, err)
+		assert.False(t, v.IsKnown())
+
+		// Null search target must be rejected so try() can fall back.
+		_, err = terraformFunctions["index"].Call([]cty.Value{
+			cty.ListVal([]cty.Value{cty.NullVal(cty.String)}),
+			cty.NullVal(cty.String),
+		})
+		require.Error(t, err)
+	})
+}
+
+func TestTerraformDirectory_GetWorkloads_YAMLFunctions(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFiles(t, dir, map[string]string{
+		"main.tf": `
+variable "image" {
+  default = "nginx:1.27"
+}
+
+locals {
+  documents = <<-YAML
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: builder
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: deployer
+    YAML
+}
+
+resource "kubernetes_manifest" "web" {
+  manifest = yamldecode(<<-YAML
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: web
+      labels: &labels
+        app: web
+      annotations:
+        <<: *labels
+        port: "8080"
+    spec:
+      hostNetwork: true
+      containers:
+      - name: web
+        image: ${var.image}
+        ports:
+        - containerPort: 8080
+    YAML
+  )
+}
+
+resource "kubernetes_manifest" "account" {
+  for_each = { for doc in split("---\n", local.documents) : yamldecode(doc).metadata.name => yamldecode(doc) }
+  manifest = each.value
+}
+
+resource "kubernetes_config_map_v1" "config" {
+  metadata {
+    name = "config"
+  }
+  data = {
+    "config.yaml" = yamlencode({ server = { port = 8080, hosts = ["a", "b"] } })
+  }
+}
+`,
+	})
+
+	workloads, errs := NewTerraformDirectory(dir).GetWorkloads(dir)
+	require.Empty(t, errs)
+	objects := map[string]map[string]interface{}{}
+	for _, wl := range workloads[filepath.Join(dir, "main.tf")] {
+		objects[wl.GetKind()+"/"+wl.GetName()] = wl.GetObject()
+	}
+	require.Len(t, objects, 4)
+	assert.Contains(t, objects, "ServiceAccount/builder")
+	assert.Contains(t, objects, "ServiceAccount/deployer")
+
+	pod := objects["Pod/web"]
+	require.NotNil(t, pod)
+	assert.Equal(t, map[string]interface{}{"app": "web", "port": "8080"}, pod["metadata"].(map[string]interface{})["annotations"])
+	assert.Equal(t, true, pod["spec"].(map[string]interface{})["hostNetwork"])
+	container := terraformFirstContainer(t, pod)
+	assert.Equal(t, "nginx:1.27", container["image"])
+	assert.Equal(t, []interface{}{map[string]interface{}{"containerPort": json.Number("8080")}}, container["ports"])
+
+	config := objects["ConfigMap/config"]
+	require.NotNil(t, config)
+	assert.Equal(t, map[string]interface{}{"config.yaml": `"server":
+  "hosts":
+  - "a"
+  - "b"
+  "port": 8080
+`}, config["data"])
+}
+
+// A checksum of the configuration in the Pod template restarts the Pods when
+// the configuration changes. It may not keep the workload out of the scan.
+func TestGetWorkloads_HashFunctions(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFiles(t, dir, map[string]string{
+		"main.tf": `
+variable "token" {
+  default   = "s3cr3t"
+  sensitive = true
+}
+
+locals {
+  config = { color = "blue" }
+}
+
+resource "kubernetes_deployment_v1" "web" {
+  metadata {
+    name = "web"
+  }
+  spec {
+    template {
+      metadata {
+        annotations = { "checksum/config" = sha256(jsonencode(local.config)) }
+      }
+      spec {
+        container {
+          name  = "web"
+          image = "nginx"
+          env {
+            name  = "TOKEN"
+            value = var.token
+          }
+          security_context {
+            privileged = true
+          }
+        }
+      }
+    }
+  }
+}
+
+resource "kubernetes_manifest" "job" {
+  manifest = {
+    apiVersion = "batch/v1"
+    kind       = "Job"
+    metadata   = { name = "job-${substr(md5(jsonencode(local.config)), 0, 8)}" }
+    spec = {
+      template = {
+        spec = { containers = [{ name = "job", image = nonsensitive("busybox") }] }
+      }
+    }
+  }
+}
+`,
+	})
+
+	workloads, errs := NewTerraformDirectory(dir).GetWorkloads(dir)
+	require.Empty(t, errs)
+	wls := workloads[filepath.Join(dir, "main.tf")]
+	require.Len(t, wls, 2)
+	names := map[string]map[string]interface{}{}
+	for _, wl := range wls {
+		names[wl.GetName()] = wl.GetObject()["spec"].(map[string]interface{})["template"].(map[string]interface{})
+	}
+	require.Contains(t, names, "web")
+	require.Contains(t, names, "job-27a23927")
+
+	web := names["web"]
+	assert.Equal(t, map[string]interface{}{
+		"checksum/config": "f234cb93c08ad64e15e04f6bfce153d704a2da911fb50a45fd45c81064b62617",
+	}, web["metadata"].(map[string]interface{})["annotations"])
+	container := terraformFirstContainer(t, web)
+	assert.Equal(t, []interface{}{map[string]interface{}{"name": "TOKEN", "value": "s3cr3t"}}, container["env"])
+	assert.Equal(t, map[string]interface{}{"privileged": true}, container["securityContext"])
+	assert.Equal(t, "busybox", terraformFirstContainer(t, names["job-27a23927"])["image"])
 }

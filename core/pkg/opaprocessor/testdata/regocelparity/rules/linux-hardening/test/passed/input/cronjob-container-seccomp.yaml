@@ -1,0 +1,29 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: hello-container-seccomp
+spec:
+  schedule: "*/1 * * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          hostNetwork: true
+          containers:
+            - name: mysql
+              image: mysql
+              securityContext:
+                seccompProfile:
+                  type: RuntimeDefault
+              env:
+                - name: MYSQL_ROOT_PASSWORD
+                  value: "rootpasswd"
+              volumeMounts:
+                - mountPath: /var/lib/mysql
+                  name: site-data
+                  subPath: mysql
+          volumes:
+            - name: site-data
+              persistentVolumeClaim:
+                claimName: my-lamp-site-data
+          restartPolicy: OnFailure

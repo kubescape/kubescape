@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/sergi/go-diff/diffmatchpatch"
 )
 
@@ -38,15 +39,24 @@ type readResult struct {
 }
 
 // fixReportCache memoizes the per-file work that report generation would
-// otherwise repeat for every finding: the read, the location resolver, and the
-// regions a fix expression produces. None of it depends on which finding asked,
+// otherwise repeat for every finding: the read, the location resolver, the
+// decoded manifest that fix expressions are applied to, and the regions a fix
+// expression produces. None of it depends on which finding asked,
 // and every pass covers the whole file, so uncached the cost grew with resources
 // times controls times file size. Report generation only reads, so a repeat
 // lookup has the same answer. One cache per report.
+type manifestResolverKey struct {
+	path          string
+	checkSnapshot bool
+}
+
 type fixReportCache struct {
-	reads     map[string]readResult
-	resolvers map[string]*locationresolver.PathLocationResolver
-	regions   map[fixCacheKey][]fixRegion
+	digests       cautils.ManifestDigests
+	checkSnapshot bool
+	reads         map[string]readResult
+	resolvers     map[manifestResolverKey]*locationresolver.PathLocationResolver
+	regions       map[fixCacheKey][]fixRegion
+	prepared      map[string]*fixhandler.PreparedYAML
 }
 
 // scannedResource is one failed resource paired with the manifest it came from.
@@ -60,6 +70,8 @@ type scannedResource struct {
 	absPath string
 	// isVirtual marks resources synthesized without a local manifest file (e.g. cluster scans).
 	isVirtual bool
+	// A private checkout is not bound to the checkout consuming the report.
+	privateCheckout bool
 }
 
 // groupByManifest orders failed resources so every resource of one manifest is
@@ -79,27 +91,41 @@ func groupByManifest(resources []scannedResource) []scannedResource {
 	return ordered
 }
 
-// manifestCache hands out one cache per manifest, dropping the previous one when
-// the walk reaches the next file, so only one manifest's decoded documents are
-// held at a time. Callers must visit a manifest's resources consecutively.
+// manifestCache keeps only the current file's work. Plain and rendered resources
+// can share a path but require different snapshot checks.
 type manifestCache struct {
-	path    string
-	current *fixReportCache
+	digests         cautils.ManifestDigests
+	path            string
+	plain, rendered *fixReportCache
 }
 
-func (m *manifestCache) get(path string) *fixReportCache {
-	if m.current == nil || m.path != path {
-		m.path = path
-		m.current = newFixReportCache()
+func (m *manifestCache) forSource(path string, source reporthandling.Source) *fixReportCache {
+	return m.get(path, cautils.IsPlainManifestSource(source) && m.digests.Has(path))
+}
+
+func (m *manifestCache) get(path string, checkSnapshot bool) *fixReportCache {
+	if m.path != path {
+		m.path, m.plain, m.rendered = path, nil, nil
 	}
-	return m.current
+	cache := &m.rendered
+	if checkSnapshot {
+		cache = &m.plain
+	}
+	if *cache == nil {
+		*cache = newFixReportCache()
+		(*cache).digests = m.digests
+		(*cache).checkSnapshot = checkSnapshot
+	}
+	return *cache
 }
 
 func newFixReportCache() *fixReportCache {
 	return &fixReportCache{
-		reads:     make(map[string]readResult),
-		resolvers: make(map[string]*locationresolver.PathLocationResolver),
-		regions:   make(map[fixCacheKey][]fixRegion),
+		checkSnapshot: true,
+		reads:         make(map[string]readResult),
+		resolvers:     make(map[manifestResolverKey]*locationresolver.PathLocationResolver),
+		regions:       make(map[fixCacheKey][]fixRegion),
+		prepared:      make(map[string]*fixhandler.PreparedYAML),
 	}
 }
 
@@ -110,6 +136,11 @@ func (c *fixReportCache) fileString(path string) (string, error) {
 	}
 
 	content, err := fixhandler.GetFileString(path)
+	if err == nil && c.checkSnapshot {
+		if err = c.digests.Check(path, []byte(content)); err != nil {
+			content = ""
+		}
+	}
 	if err != nil {
 		logger.L().Debug("failed to access "+path, helpers.Error(err))
 	}
@@ -123,16 +154,31 @@ func (c *fixReportCache) fileString(path string) (string, error) {
 // only names the output format in the warning. A failure caches a nil resolver,
 // which resolveFixLocation already reads as "fall back to line 1".
 func (c *fixReportCache) locationResolver(path, format string) *locationresolver.PathLocationResolver {
-	if resolver, ok := c.resolvers[path]; ok {
+	return c.resolverFor(path, format, c.checkSnapshot)
+}
+
+func (c *fixReportCache) resolverFor(path, format string, checkSnapshot bool) *locationresolver.PathLocationResolver {
+	if cautils.IsTerraformFile(path) {
+		return nil
+	}
+	key := manifestResolverKey{path: path, checkSnapshot: checkSnapshot}
+	if resolver, ok := c.resolvers[key]; ok {
 		return resolver
 	}
 
-	resolver, err := locationresolver.NewPathLocationResolver(path, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
+	var resolver *locationresolver.PathLocationResolver
+	data, err := locationresolver.ReadManifest(path)
+	if err == nil && checkSnapshot {
+		err = c.digests.Check(path, data)
+	}
+	if err == nil {
+		resolver, err = locationresolver.NewPathLocationResolverFromBytes(path, data, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
+	}
 	if err != nil {
 		logger.L().Warning("failed to create location resolver, "+format+" locations will default to line 1", helpers.Error(err))
 		resolver = nil
 	}
-	c.resolvers[path] = resolver
+	c.resolvers[key] = resolver
 	return resolver
 }
 
@@ -156,7 +202,12 @@ func (c *fixReportCache) computeFixRegions(ctx context.Context, path, expression
 		return nil
 	}
 
-	fixedYamlString, err := fixhandler.ApplyFixToContent(ctx, fileAsString, expression)
+	prepared, ok := c.prepared[path]
+	if !ok {
+		prepared = fixhandler.PrepareYAML(fileAsString)
+		c.prepared[path] = prepared
+	}
+	fixedYamlString, err := prepared.Apply(ctx, expression)
 	if err != nil {
 		logger.L().Debug("failed to fix "+path+" with "+expression, helpers.Error(err))
 		return nil

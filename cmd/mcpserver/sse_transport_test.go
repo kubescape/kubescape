@@ -85,9 +85,17 @@ func TestSSETransportOrigins(t *testing.T) {
 		{origin: "http://127.0.0.1:3000", want: http.StatusOK},
 		{origin: "http://[::1]:8080", want: http.StatusOK},
 		{origin: "https://localhost", want: http.StatusOK},
+		{origin: "http://LOCALHOST:8080", want: http.StatusOK},
 		{origin: "https://evil.example", want: http.StatusForbidden},
 		{origin: "http://localhost.evil.example", want: http.StatusForbidden},
 		{origin: "http://127.0.0.1.evil.example", want: http.StatusForbidden},
+		{origin: "http://user@localhost:8080", want: http.StatusForbidden},
+		{origin: "http://localhost:8080/path", want: http.StatusForbidden},
+		{origin: "http://localhost:8080?", want: http.StatusForbidden},
+		{origin: "http://localhost:8080?a=1", want: http.StatusForbidden},
+		{origin: "http://localhost:8080#", want: http.StatusForbidden},
+		{origin: "http://localhost:8080#frag", want: http.StatusForbidden},
+		{origin: "http://localho\u017ft:8080", want: http.StatusForbidden},
 		{origin: "null", want: http.StatusForbidden}, // sandboxed frames and file: pages
 	}
 	ts, _ := newTestSSEServer(t)
@@ -126,4 +134,52 @@ func TestSSETransportRejectsCrossOriginToolCalls(t *testing.T) {
 	assert.Equal(t, http.StatusAccepted, postMessage(t, ts, endpoint, "", callPing))
 	assert.Eventually(t, func() bool { return calls.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
 		"a client that sends no Origin must still be able to call tools")
+}
+
+func TestRejectCrossOriginRequests_HeaderVariants(t *testing.T) {
+	tests := []struct {
+		name       string
+		origins    []string
+		wantStatus int
+		wantNext   bool
+	}{
+		{
+			name:       "multiple Origin headers with non-loopback second value",
+			origins:    []string{"http://localhost:3000", "https://evil.example"},
+			wantStatus: http.StatusForbidden,
+			wantNext:   false,
+		},
+		{
+			name:       "empty Origin header slice",
+			origins:    []string{},
+			wantStatus: http.StatusForbidden,
+			wantNext:   false,
+		},
+		{
+			name:       "multiple loopback Origin headers",
+			origins:    []string{"http://localhost:3000", "http://127.0.0.1:8080"},
+			wantStatus: http.StatusOK,
+			wantNext:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			handler := rejectCrossOriginRequests(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				called = true
+				w.WriteHeader(http.StatusOK)
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/sse", nil)
+			req.Header["Origin"] = tt.origins
+			rec := httptest.NewRecorder()
+
+			require.NotPanics(t, func() {
+				handler.ServeHTTP(rec, req)
+			})
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.Equal(t, tt.wantNext, called)
+		})
+	}
 }

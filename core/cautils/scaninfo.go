@@ -22,6 +22,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	apisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -117,6 +118,11 @@ const (
 	// score, so namespaces are ranked worst-first and stay comparable to one
 	// another and to the cluster-wide score.
 	NamespaceViewType ViewTypes = "namespace"
+
+	// AttackScenarioViewType composes evidence already produced by a scan into
+	// reviewed declarative attack scenarios. It performs no extra collection
+	// and does not claim that an attack was executed.
+	AttackScenarioViewType ViewTypes = "attack-scenario"
 )
 
 type PolicyIdentifier struct {
@@ -134,6 +140,7 @@ type ScanInfo struct {
 	UseFrom                   []string                               // Load framework from local file (instead of download). Use when running offline
 	UseDefault                bool                                   // Load framework from cached file (instead of download). Use when running offline
 	UseArtifactsFrom          string                                 // Load artifacts from local path. Use when running offline
+	ArtifactsFromCache        bool                                   // UseArtifactsFrom is a cache of downloaded artifacts, so the policies may be downloaded when it has no framework
 	ControlsVersion           string                                 // Pin the regolibrary release used to download policies (e.g. "v2.0.301"). Empty uses the latest release
 	ReleasedPolicyStore       *getter.DownloadReleasedPolicy         // Optional. A store of the released policies that the caller keeps across a series of scans, so that they, the control configuration, the exceptions and the attack tracks are downloaded once for the series and not once per scan. Used only by a scan of the release ControlsVersion names; any other scan makes its own
 	ScanContract              *reporthandlingv2.ScanContractMetadata // Selected repository scan contract provenance, populated only when --scan-contract is used
@@ -154,11 +161,13 @@ type ScanInfo struct {
 	LabelSelector             string                       // filter collected resources by Kubernetes label selector (e.g. "app=nginx,env!=dev")
 	ExcludePaths              []string                     // gitignore-style patterns excluding paths from file, directory and repository scans
 	NoIgnoreFile              bool                         // do not read the .kubescapeignore file at the scan root
+	EnableKustomizeRemote     bool                         // allow Kustomize builds during a scan to fetch remote resources, bases, components and Helm chart repositories declared by the scanned configuration. Use with caution (off by default; a Helm configHome is always rejected)
 	Namespace                 string                       // target namespace for workload scans
 	NamespaceDefaulted        bool                         // true when target namespace for workload scans was defaulted to "default"
 	WorkspaceDir              string                       // Workspace root directory for containment enforcement
 	MaxParallelResourcePulls  int                          // Maximum parallel resource pulls from the Kubernetes API (defaults to 8, or KUBESCAPE_MAX_PARALLEL_PULLS)
 	InputPatterns             []string                     // Yaml files input patterns
+	InMemoryManifest          bool                         // Manifest content supplied without a filesystem path
 	Silent                    bool                         // Silent mode - Do not print progress logs
 	FailThreshold             float32                      // DEPRECATED - Failure score threshold
 	ComplianceThreshold       float32                      // Compliance score threshold
@@ -241,6 +250,7 @@ type ScanInfo struct {
 	KubeContextRetries        int                         // --retries: with --kube-contexts, how many more times to try a cluster whose API server never answered
 	KubeContextParallel       int                         // --parallel: with --kube-contexts, how many contexts to scan at once, each in its own process
 	FleetChildResult          string                      // internal: where a --parallel child writes its context's result for the parent to read back
+	FleetChildStatusOnly      bool                        // internal: send only completion status and attempts to the parent
 	WholeClusterPolicy        WholeClusterExecutionPolicy // Execution policy for whole-cluster controls (projected, fallback, skip, verify)
 	GitCloneDepth             *int                        // Clone depth for remote Git repository scans (default: 0 for full commit history; set > 0 e.g. 1 for shallow tip-only clone; nil defaults to 0)
 }
@@ -344,6 +354,11 @@ func (scanInfo *ScanInfo) Init(ctx context.Context, policyIdentifiers []PolicyId
 	// --use-artifacts-from both point at the local store on the offline HTTP handler path -
 	// and a repeated path costs an extra read and unmarshal per policy load.
 	scanInfo.UseFrom = unique(scanInfo.UseFrom)
+	// Without a local framework the scan would go on with a downloaded one, which
+	// is not what a directory of offline artifacts is for.
+	if scanInfo.UseArtifactsFrom != "" && !scanInfo.ArtifactsFromCache && len(scanInfo.UseFrom) == 0 {
+		return fmt.Errorf("no usable framework in artifacts directory %q: run 'kubescape download artifacts --output <dir>' to get one, or pass a framework file with --use-from", scanInfo.UseArtifactsFrom)
+	}
 	if scanInfo.ScanID == "" {
 		scanInfo.ScanID = uuid.NewString()
 	}
@@ -403,17 +418,26 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to read files from directory %q: %w", scanInfo.UseArtifactsFrom, err)
 	}
-	framework := &reporthandling.Framework{}
 	for _, f := range files {
 		if f.IsDir() {
 			continue
 		}
+		switch f.Name() {
+		case LocalControlInputsFilename, LocalExceptionsFilename, LocalAttackTracksFilename:
+			continue
+		}
 		filePath := filepath.Join(scanInfo.UseArtifactsFrom, f.Name())
 		file, err := readArtifactFile(filePath)
-		if err == nil {
-			if err := json.Unmarshal(file, framework); err == nil {
-				scanInfo.UseFrom = append(scanInfo.UseFrom, filepath.Join(scanInfo.UseArtifactsFrom, f.Name()))
+		if err != nil {
+			// A mounted ConfigMap or Secret has a link to a directory next to its
+			// files, so only a regular file that cannot be read is worth a warning.
+			if !errors.Is(err, ErrArtifactFileNotRegular) {
+				logger.L().Ctx(ctx).Warning("skipping artifact file", helpers.String("path", filePath), helpers.Error(err))
 			}
+			continue
+		}
+		if isFrameworkFile(file) {
+			scanInfo.UseFrom = append(scanInfo.UseFrom, filePath)
 		}
 	}
 	// set config-inputs file
@@ -430,6 +454,18 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 		scanInfo.AttackTracks = filepath.Join(scanInfo.UseArtifactsFrom, LocalAttackTracksFilename)
 	}
 	return nil
+}
+
+// isFrameworkFile reports whether data is a framework definition. A byte order
+// mark is accepted, as it is when the policy is loaded: skipping such a file
+// here would leave the user's framework out of the scan.
+func isFrameworkFile(data []byte) bool {
+	text, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return false
+	}
+	var framework reporthandling.Framework
+	return json.Unmarshal(text, &framework) == nil && framework.Name != ""
 }
 
 var (
@@ -883,15 +919,17 @@ func (scanInfo *ScanInfo) GetClusterContextName() string {
 	return k8sinterface.GetContextName()
 }
 
-// getScanningContext classifies the scan target type from the input string.
+// getScanningContext classifies the scan target from the type of input.
 // Remote URL classification (ContextGitRemote) is purely syntactic and performs
 // no network or disk I/O — in particular, it no longer clones the repository.
 // Local-path classification still inspects the filesystem (os.Getwd,
 // NewLocalGitRepository, isFile) to distinguish directories, files, and local
 // git repositories.
 func (scanInfo *ScanInfo) getScanningContext(input string) ScanningContext {
-	//  cluster
 	if input == "" {
+		if scanInfo.InMemoryManifest {
+			return ContextFile
+		}
 		return ContextCluster
 	}
 
@@ -905,15 +943,11 @@ func (scanInfo *ScanInfo) getScanningContext(input string) ScanningContext {
 
 	// If it looks like a URL but wasn't recognized as a git URL, still don't treat it as a local path
 	if isURL {
-		logger.L().Error("URL provided but not recognized as a valid git repository. Ensure the URL is correct and accessible", helpers.String("url", input))
+		logger.L().Error("URL provided but not recognized as a valid git repository. Ensure the URL is correct and accessible", helpers.String("url", DisplayInput(input)))
 		return ContextDir
 	}
 
-	if !filepath.IsAbs(input) { // parse path
-		if o, err := os.Getwd(); err == nil {
-			input = filepath.Join(o, input)
-		}
-	}
+	input = getAbsPath(input)
 
 	// local git repo. A glob is probed through the directory it reads from: on
 	// Windows a path containing '*' cannot be opened, so go-git cannot walk up from it.
@@ -935,13 +969,10 @@ func (scanInfo *ScanInfo) getScanningContext(input string) ScanningContext {
 // InputPatterns, registers their cleanup hooks with ScanInfo, and returns
 // an error immediately if cloning fails.
 //
-// The ctx parameter provides pre-clone cancellation: if the context is
-// cancelled or expired, no further clones are attempted and any already-
-// cloned workspaces are cleaned up. Note that CloneGitRepo itself does
-// not accept a context (it delegates to git.PlainClone, not
-// git.PlainCloneContext), so an in-progress clone cannot be interrupted
-// mid-operation. Making the underlying clone context-aware is a possible
-// future improvement outside the scope of this refactor.
+// The ctx parameter provides pre-clone cancellation and propagates to
+// CloneGitRepoContext so that in-progress clones are interrupted if the
+// context is cancelled or expired. Any already-cloned workspaces are
+// cleaned up on error.
 func (scanInfo *ScanInfo) MaterializeRemoteInputs(ctx context.Context) error {
 	for _, candidate := range scanInfo.InputPatterns {
 		if err := ctx.Err(); err != nil {
@@ -954,31 +985,43 @@ func (scanInfo *ScanInfo) MaterializeRemoteInputs(ctx context.Context) error {
 
 		originalInput := candidate
 		depth := scanInfo.EffectiveGitCloneDepth()
-		clonedDir, err := CloneGitRepo(&candidate, depth)
+		clonedDir, err := CloneGitRepoContext(ctx, &candidate, depth)
 		if err != nil {
 			scanInfo.Cleanup()
-			return fmt.Errorf("failed to clone remote git repository %q: %w", originalInput, err)
-		}
-
-		if _, err := NewLocalGitRepository(clonedDir); err != nil {
-			if releaseErr := ReleaseClonedRepo(originalInput, depth); releaseErr != nil {
-				logger.L().Warning("failed to clean up invalid cloned repository", helpers.String("url", originalInput), helpers.Error(releaseErr))
-			}
-			scanInfo.Cleanup()
-			return fmt.Errorf("cloned repository %q is not a valid git repository: %w", originalInput, err)
+			return fmt.Errorf("failed to clone remote git repository %q: %w", DisplayInput(originalInput), err)
 		}
 
 		scanInfo.AddCleanup(func() {
 			if err := ReleaseClonedRepo(originalInput, depth); err != nil {
-				logger.L().Warning("failed to clean up cloned repository", helpers.String("url", originalInput), helpers.Error(err))
+				logger.L().Warning("failed to clean up cloned repository", helpers.String("url", DisplayInput(originalInput)), helpers.Error(err))
 			}
 		})
+
+		if err := ctx.Err(); err != nil {
+			scanInfo.Cleanup()
+			return err
+		}
+
+		if _, err := NewLocalGitRepository(clonedDir); err != nil {
+			scanInfo.Cleanup()
+			return fmt.Errorf("cloned repository %q is not a valid git repository: %w", DisplayInput(originalInput), err)
+		}
+
+		if err := ctx.Err(); err != nil {
+			scanInfo.Cleanup()
+			return err
+		}
 	}
 	return nil
 }
 
 func (scanInfo *ScanInfo) setContextMetadata(ctx context.Context, contextMetadata *reporthandlingv2.ContextMetadata) {
 	input := scanInfo.GetInputFiles()
+	if CheckInputURL(input) != nil {
+		// Nothing is loaded from this input, so no resource is relative to it.
+		// The report must not have its credentials.
+		input = DisplayInput(input)
+	}
 	switch scanInfo.GetScanningContext() {
 	case ContextCluster:
 		contextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{
@@ -1005,6 +1048,10 @@ func (scanInfo *ScanInfo) setContextMetadata(ctx context.Context, contextMetadat
 		}
 
 	case ContextFile:
+		if input == "" {
+			// An in-memory manifest has no file path or repository identity.
+			return
+		}
 		contextMetadata.FileContextMetadata = &reporthandlingv2.FileContextMetadata{
 			FilePath: getAbsPath(input),
 			HostName: getHostname(),
@@ -1087,11 +1134,16 @@ func getHostname() string {
 	return ""
 }
 
+// getAbsPath returns p as an absolute path, resolved the way the OS opens it.
+// On Windows, \dir\f.yaml starts at the root of the current drive and
+// C:f.yaml at drive C's current directory: neither is absolute, but joining
+// them to the working directory names a path that does not exist.
 func getAbsPath(p string) string {
-	if !filepath.IsAbs(p) { // parse path
-		if o, err := os.Getwd(); err == nil {
-			return filepath.Join(o, p)
-		}
+	if filepath.IsAbs(p) {
+		return p
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
 	}
 	return p
 }

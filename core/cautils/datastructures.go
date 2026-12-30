@@ -15,6 +15,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 	"github.com/kubescape/kubescape/v4/core/pkg/vapreconcile"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -37,9 +38,13 @@ type VexStatus struct {
 }
 
 type ImageScanData struct {
-	Context               pkg.Context
-	IgnoredMatches        []match.IgnoredMatch
-	Image                 string
+	Context        pkg.Context
+	IgnoredMatches []match.IgnoredMatch
+	Image          string
+	// RequestedImage is the image reference from the scan job. Image can name a
+	// resolved mirror after registry fallback; keeping both prevents consumers
+	// from attributing a separately scanned mirror result to the wrong job.
+	RequestedImage        string `json:"-"`
 	Platform              string
 	Matches               match.Matches
 	Packages              []pkg.Package
@@ -81,6 +86,12 @@ type SkippedManifest struct {
 	// because that file could not be used. Reason names it, and --hide and
 	// --encrypt replace it there. It is not part of the report.
 	IgnoreFile string `json:"-"`
+	// Resources are the addresses of the Terraform resources, such as
+	// kubernetes_pod_v1.web, that were left out of a configuration whose
+	// other resources were scanned. They are listed here and not in Reason,
+	// which must not expose labels from the scanned configuration; --hide and
+	// --encrypt replace them.
+	Resources []string `json:"resources,omitempty"`
 }
 
 type ScanTypes string
@@ -96,49 +107,83 @@ const (
 )
 
 type OPASessionObj struct {
-	K8SResources          K8SResources                                  // input k8s objects
-	ExternalResources     ExternalResources                             // input non-k8s objects (external resources)
-	AllPolicies           *Policies                                     // list of all frameworks
-	ExcludedRules         map[string]bool                               // rules to exclude map[rule name>]X
-	catalogMu             sync.RWMutex                                  // guards lazy initialization and catalog swaps
-	catalog               ResourceCatalog                               // accessor abstraction over scan resources; access via GetCatalog/SetCatalog
-	AllResources          map[string]workloadinterface.IMetadata        // all scanned resources, map[<resource ID>]<resource>
-	CELNamespaceContext   map[string]workloadinterface.IMetadata        // supplemental Namespaces for CEL; not scanned resources
-	ResourcesResult       map[string]resourcesresults.Result            // resources scan results, map[<resource ID>]<resource result>
-	ResourceSource        map[string]reporthandling.Source              // resources sources, map[<resource ID>]<resource result>
-	ResourcesPrioritized  map[string]prioritization.PrioritizedResource // resources prioritization information, map[<resource ID>]<prioritized resource>
-	ResourceAttackTracks  map[string][]v1alpha1.IAttackTrack            // resources attack tracks, map[<resource ID>][]<attack track> -- a resource can be implicated by more than one attack track at once, each contributing to its score
-	AttackTracks          map[string]v1alpha1.IAttackTrack
-	Report                *reporthandlingv2.PostureReport // scan results v2 - Remove
-	RegoInputData         RegoInputData                   // input passed to rego for scanning. map[<control name>][<input arguments>]
-	Metadata              *reporthandlingv2.Metadata
-	InfoMap               map[string]apis.StatusInfo         // Map errors of resources to StatusInfo
-	ResourceToControlsMap map[string][]string                // map[<apigroup/apiversion/resource>] = [<control_IDs>]
-	ScanCoverage          ScanCoverage                       // runtime coverage gaps (failed GVR pulls + not-evaluated controls)
-	PartialGVRFailures    []PartialGVRPull                   // per-selector LIST failures for GVRs that were partially collected
-	UnexaminedKinds       []UnexaminedKind                   // cluster-served resource kinds no control in the policy set queried
-	ListedGVRs            map[string]bool                    // queried <apigroup/apiversion/resource> -> listed at least once without a rule field selector
-	NamespaceSummaries    NamespaceSummaries                 // per-namespace compliance rollup, see BuildNamespaceSummaries
-	PolicyDegradations    []PolicyDegradation                // policy inputs (control configurations, exceptions) served from a fallback
-	ZeroScoredControls    map[string]struct{}                // controls the compliance score counts as 0 (timed out or failed); set by the OPA processor, kept by any recompute
-	SkippedManifests      []SkippedManifest                  // manifest files skipped during loading (invalid YAML, missing kind, etc.)
-	SessionID             string                             // SessionID
-	Policies              []reporthandling.Framework         // list of frameworks to scan
-	Exceptions            []armotypes.PostureExceptionPolicy // list of exceptions to apply on scan results
-	ExceptionAudit        *ExceptionAudit                    // optional exception usage audit
-	AuditExceptions       bool                               // include exception usage audit in supported outputs
-	HonorInlineExceptions bool                               // honor kubescape.io/skip-* annotations as inline exception policies
-	OmitRawResources      bool                               // omit raw resources from output
-	SourcePathsAnonymized bool                               // ResourceSource paths are pseudonyms (--hide/--encrypt), so no manifest can be opened from them
-	SingleResourceScan    workloadinterface.IWorkload        // single resource scan
-	TopWorkloadsByScore   []reporthandling.IResource
-	TriggeredByCLI        bool
-	LabelsToCopy          []string                    // Labels to copy from workloads to scan reports
-	SkipControls          string                      // Comma-separated control IDs to skip
-	IncludeControls       string                      // Comma-separated control IDs to include (all others skipped)
-	VAPPolicies           []unstructured.Unstructured // ValidatingAdmissionPolicy resources collected from the cluster
-	VAPBindings           []unstructured.Unstructured // ValidatingAdmissionPolicyBinding resources collected from the cluster
-	VAPParamObjects       []unstructured.Unstructured // ControlConfiguration resources collected from the cluster for binding paramRefs
+	// UnsupportedPolicies records CNI policy identities and live collection coverage.
+	UnsupportedPolicies networkpolicy.UnsupportedPolicies
+	K8SResources        K8SResources                           // input k8s objects
+	ExternalResources   ExternalResources                      // input non-k8s objects (external resources)
+	AllPolicies         *Policies                              // list of all frameworks
+	ExcludedRules       map[string]bool                        // rules to exclude map[rule name>]X
+	catalogMu           sync.RWMutex                           // guards lazy initialization and catalog swaps
+	catalog             ResourceCatalog                        // accessor abstraction over scan resources; access via GetCatalog/SetCatalog
+	AllResources        map[string]workloadinterface.IMetadata // all scanned resources, map[<resource ID>]<resource>
+	// ImageScanPlatforms records the exact platform variants selected for each
+	// workload by the image-scan target collector. It is transient adapter
+	// state: reports must not expose it, and no additional registry or cluster
+	// request is made to populate it.
+	ImageScanPlatforms  map[string][]string                    `json:"-"`
+	CELNamespaceContext map[string]workloadinterface.IMetadata // supplemental Namespaces for CEL; not scanned resources
+	// ClusterNamespaces holds the names of all namespaces in the cluster, and whether
+	// each accepts new objects (see NamespaceAcceptsObjects). It is nil if they are not
+	// needed or the scan lists them as resources, empty if the list failed.
+	ClusterNamespaces map[string]bool `json:"-"`
+	// KindFilterContext holds the IDs of resources kept only so kind-filtered
+	// scans can still evaluate the objects a control joins on (ServiceAccounts,
+	// roles and bindings). They are never reported or counted.
+	KindFilterContext map[string]struct{}
+	// ControllerCandidates maps a live workload to its collected template-equivalent
+	// controller. Both must be evaluated before their rule results can be compared.
+	ControllerCandidates map[string]string                  `json:"-"`
+	ResourcesResult      map[string]resourcesresults.Result // resources scan results, map[<resource ID>]<resource result>
+	ResourceSource       map[string]reporthandling.Source   // resources sources, map[<resource ID>]<resource result>
+	CloneRoots           map[string]string                  `json:"-"` // private checkout roots by final resource ID
+	CloneIdentities      map[string]string                  `json:"-"` // stable logical repository and ref by private checkout root
+	ManifestDigests      ManifestDigests                    `json:"-"`
+	// LegacyAzureResourceIDs records the pre-qualification ID of rekeyed manifests.
+	LegacyAzureResourceIDs map[string]string `json:"-"`
+	// AzureManifestIDs identifies a workload by project and file across document index changes.
+	AzureManifestIDs           map[string]string `json:"-"`
+	AzureRefManifestIDs        map[string]string `json:"-"`
+	AzureManifestIDsAnonymized bool              `json:"-"` // Both manifest maps use pseudonyms for keys and values.
+	// TerraformSourceLocations maps each resource ID to its Terraform block,
+	// the source positions of fields written in that file and the fields with
+	// sensitive values. It is per scan, so scans in one process don't share or
+	// overwrite locations.
+	TerraformSourceLocations map[string]SourceLocation
+	ResourcesPrioritized     map[string]prioritization.PrioritizedResource // resources prioritization information, map[<resource ID>]<prioritized resource>
+	ResourceAttackTracks     map[string][]v1alpha1.IAttackTrack            // resources attack tracks, map[<resource ID>][]<attack track> -- a resource can be implicated by more than one attack track at once, each contributing to its score
+	AttackTracks             map[string]v1alpha1.IAttackTrack
+	Report                   *reporthandlingv2.PostureReport // scan results v2 - Remove
+	RegoInputData            RegoInputData                   // input passed to rego for scanning. map[<control name>][<input arguments>]
+	Metadata                 *reporthandlingv2.Metadata
+	InfoMap                  map[string]apis.StatusInfo         // Map errors of resources to StatusInfo
+	ResourceToControlsMap    map[string][]string                // map[<apigroup/apiversion/resource>] = [<control_IDs>]
+	ScanCoverage             ScanCoverage                       // runtime coverage gaps (failed GVR pulls + not-evaluated controls)
+	PartialGVRFailures       []PartialGVRPull                   // per-selector LIST failures for GVRs that were partially collected
+	UnexaminedKinds          []UnexaminedKind                   // cluster-served resource kinds no control in the policy set queried
+	ListedGVRs               map[string]bool                    // queried <apigroup/apiversion/resource> -> listed at least once without a rule field selector
+	NamespaceSummaries       NamespaceSummaries                 // per-namespace compliance rollup, see BuildNamespaceSummaries
+	PolicyDegradations       []PolicyDegradation                // policy inputs (control configurations, exceptions) served from a fallback
+	ZeroScoredControls       map[string]struct{}                // controls the compliance score counts as 0 (timed out or failed); set by the OPA processor, kept by any recompute
+	SkippedManifests         []SkippedManifest                  // manifest files skipped during loading (invalid YAML, missing kind, etc.)
+	SessionID                string                             // SessionID
+	Policies                 []reporthandling.Framework         // list of frameworks to scan
+	Exceptions               []armotypes.PostureExceptionPolicy // list of exceptions to apply on scan results
+	ExceptionAudit           *ExceptionAudit                    // optional exception usage audit
+	AuditExceptions          bool                               // include exception usage audit in supported outputs
+	HonorInlineExceptions    bool                               // honor kubescape.io/skip-* annotations as inline exception policies
+	ShowSecrets              bool                               // preserve secret values for evidence display (--show-secrets)
+	PreservedEvidenceValues  map[string]map[string]string       // per-resource path -> unredacted value captured before scrubbing when ShowSecrets is enabled
+	OmitRawResources         bool                               // omit raw resources from output
+	SourcePathsAnonymized    bool                               // ResourceSource paths are pseudonyms (--hide/--encrypt), so no manifest can be opened from them
+	SingleResourceScan       workloadinterface.IWorkload        // single resource scan
+	TopWorkloadsByScore      []reporthandling.IResource
+	TriggeredByCLI           bool
+	LabelsToCopy             []string                    // Labels to copy from workloads to scan reports
+	SkipControls             string                      // Comma-separated control IDs to skip
+	IncludeControls          string                      // Comma-separated control IDs to include (all others skipped)
+	VAPPolicies              []unstructured.Unstructured // ValidatingAdmissionPolicy resources collected from the cluster
+	VAPBindings              []unstructured.Unstructured // ValidatingAdmissionPolicyBinding resources collected from the cluster
+	VAPParamObjects          []unstructured.Unstructured // ControlConfiguration resources collected from the cluster for binding paramRefs
 
 	// VAPCoverage refines VAPPolicies/VAPBindings' coarse "is any binding
 	// present" signal (see reportsummary.ControlSummary.VAPEnforcement) with
@@ -155,6 +200,13 @@ type OPASessionObj struct {
 	// the client could not list at all); an empty list is only ever a list that
 	// was read and was empty.
 	WebhookConfigurations *webhookcoverage.Collection
+	// WebhookDeduplicatedSubjects holds workloads omitted only from compliance results.
+	WebhookDeduplicatedSubjects []webhookcoverage.Subject
+
+	// Admission coverage uses these transient inputs even when compliance reports
+	// collapse a child. They are not part of the serialized session.
+	vapDeduplicatedResources map[string]workloadinterface.IMetadata
+	vapDeduplicatedResults   map[string]resourcesresults.Result
 	// WebhookCoverage is the webhook matching analysis of the collected
 	// workloads, populated by resultshandling. It is neutral analysis data, not
 	// a finding: see core/pkg/webhookcoverage.
@@ -179,6 +231,9 @@ type OPASessionObj struct {
 }
 
 func NewOPASessionObj(ctx context.Context, frameworks []reporthandling.Framework, k8sResources K8SResources, scanInfo *ScanInfo, policyIdentifiers []PolicyIdentifier) *OPASessionObj {
+	if scanInfo == nil {
+		scanInfo = &ScanInfo{}
+	}
 	// Inline annotation exceptions are off by default for live-cluster scans and on by
 	// default when scanning local manifests, unless the CLI explicitly sets the flag.
 	if scanInfo.HonorInlineExceptions.Get() == nil {
@@ -201,6 +256,7 @@ func NewOPASessionObj(ctx context.Context, frameworks []reporthandling.Framework
 		SessionID:             scanInfo.ScanID,
 		Metadata:              scanInfoToScanMetadata(ctx, scanInfo, policyIdentifiers),
 		OmitRawResources:      scanInfo.OmitRawResources,
+		ShowSecrets:           scanInfo.ShowSecrets,
 		AuditExceptions:       scanInfo.AuditExceptions,
 		HonorInlineExceptions: scanInfo.HonorInlineExceptions.GetBool(),
 		TriggeredByCLI:        scanInfo.TriggeredByCLI,
@@ -395,6 +451,15 @@ func (sessionObj *OPASessionObj) SetResource(resource workloadinterface.IMetadat
 // ResourceCount returns the total number of unique resources in the catalog.
 func (sessionObj *OPASessionObj) ResourceCount() int {
 	return sessionObj.GetCatalog().Len()
+}
+
+// PreservedValuesForResource returns the pre-scrub evidence path values
+// captured for resourceID when --show-secrets is enabled, or nil.
+func (sessionObj *OPASessionObj) PreservedValuesForResource(resourceID string) map[string]string {
+	if sessionObj == nil || sessionObj.PreservedEvidenceValues == nil {
+		return nil
+	}
+	return sessionObj.PreservedEvidenceValues[resourceID]
 }
 
 type ComponentConfig struct {

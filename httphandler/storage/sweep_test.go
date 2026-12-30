@@ -220,12 +220,16 @@ func TestSweepOrphanedPostureResults_KeepsRBACRecordsWhenRBACNotListedInFull(t *
 	partial := listedInFull(rbac...)
 	partial.Incomplete = []string{"rbac.authorization.k8s.io/v1/rolebindings"}
 
+	coreDiscoveryFailed := listedInFull(rbac...)
+	coreDiscoveryFailed.Incomplete = []string{"discovery:v1"}
+
 	tests := map[string]struct {
 		collection Collection
 		want       []string
 	}{
 		"rolebindings listed with a field selector": {collection: filtered, want: []string{"kubescape/serviceaccount-sa-role-binding"}},
 		"rolebindings partial":                      {collection: partial, want: []string{"kubescape/serviceaccount-sa-role-binding"}},
+		"core discovery failed":                     {collection: coreDiscoveryFailed, want: []string{"kubescape/serviceaccount-sa-role-binding"}},
 		"rbac listed in full":                       {collection: listedInFull(rbac...)},
 	}
 	for name, tt := range tests {
@@ -436,4 +440,317 @@ func TestSweepOrphanedPostureResults_DeletesLegacyRecordsWithoutReportTime(t *te
 		sweepReport(sweepLater, map[string]apis.ScanningStatus{"C-0264": apis.StatusPassed}), listedInFull("/v1/persistentvolumes")))
 
 	assert.Empty(t, summaryNames(t, store))
+}
+
+func TestSweepOrphanedPostureResults_KeepsRBACRecordsWhenRBACIncompleteOrNotListed(t *testing.T) {
+	controls := map[string]apis.ScanningStatus{"C-0015": apis.StatusPassed}
+
+	rbacDiscoveryFailed := listedInFull("/v1/serviceaccounts")
+	rbacDiscoveryFailed.Incomplete = []string{"discovery:rbac.authorization.k8s.io/v1"}
+
+	noRBACListed := listedInFull("/v1/pods")
+
+	unlistedPartial := listedInFull(
+		"rbac.authorization.k8s.io/v1/roles",
+		"rbac.authorization.k8s.io/v1/rolebindings",
+		"rbac.authorization.k8s.io/v1/clusterroles",
+	)
+	unlistedPartial.Incomplete = []string{"rbac.authorization.k8s.io/v1/clusterrolebindings"}
+
+	tests := map[string]Collection{
+		"rbac discovery failed":                   rbacDiscoveryFailed,
+		"no rbac kinds listed":                    noRBACListed,
+		"incomplete rbac kind absent from listed": unlistedPartial,
+	}
+	for name, collection := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			record := &v1beta1.WorkloadConfigurationScanSummary{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "serviceaccount-sa-role-binding",
+					Namespace: "kubescape",
+					Labels: map[string]string{
+						helpersv1.RbacResourceMetadataKey: "true",
+						helpersv1.RelatedKindMetadataKey:  "ServiceAccount",
+					},
+				},
+				Spec: v1beta1.WorkloadConfigurationScanSummarySpec{
+					Controls: map[string]v1beta1.ScannedControlSummary{"C-0015": {ControlID: "C-0015"}},
+				},
+			}
+			//nolint:staticcheck // The pinned storage client lacks the summary apply schema required by NewClientset.
+			client := fake.NewSimpleClientset(record)
+			store := &APIServerStore{StorageClient: client.SpdxV1beta1(), namespace: "kubescape"}
+
+			require.NoError(t, store.SweepOrphanedPostureResults(ctx, sweepReport(sweepLater, controls), collection))
+
+			assert.Equal(t, []string{"kubescape/serviceaccount-sa-role-binding"}, summaryNames(t, store))
+		})
+	}
+}
+
+func TestSweepOrphanedPostureResults_KeepsRBACRecordsWhenRoleOrBindingNamespaceExcluded(t *testing.T) {
+	controls := map[string]apis.ScanningStatus{"C-0015": apis.StatusPassed}
+	rbac := listedInFull(
+		"rbac.authorization.k8s.io/v1/roles",
+		"rbac.authorization.k8s.io/v1/rolebindings",
+		"rbac.authorization.k8s.io/v1/clusterroles",
+		"rbac.authorization.k8s.io/v1/clusterrolebindings",
+	)
+
+	tests := map[string]map[string]string{
+		"sa in default bound to role and rolebinding in excluded namespace": {
+			helpersv1.RbacResourceMetadataKey:         "true",
+			helpersv1.RelatedKindMetadataKey:          "ServiceAccount",
+			helpersv1.RelatedNamespaceMetadataKey:     "default",
+			helpersv1.RoleNamespaceMetadataKey:        "kube-system",
+			helpersv1.RoleBindingNamespaceMetadataKey: "kube-system",
+		},
+		"cluster-scoped user bound to rolebinding in excluded namespace": {
+			helpersv1.RbacResourceMetadataKey:         "true",
+			helpersv1.RelatedKindMetadataKey:          "User",
+			helpersv1.RoleBindingNamespaceMetadataKey: "kube-system",
+		},
+		"sa in default bound to role in excluded namespace": {
+			helpersv1.RbacResourceMetadataKey:     "true",
+			helpersv1.RelatedKindMetadataKey:      "ServiceAccount",
+			helpersv1.RelatedNamespaceMetadataKey: "default",
+			helpersv1.RoleNamespaceMetadataKey:    "kube-system",
+		},
+	}
+
+	for name, labels := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			record := &v1beta1.WorkloadConfigurationScanSummary{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "rbac-record-in-excluded-ns",
+					Namespace: "kubescape",
+					Labels:    labels,
+				},
+				Spec: v1beta1.WorkloadConfigurationScanSummarySpec{
+					Controls: map[string]v1beta1.ScannedControlSummary{"C-0015": {ControlID: "C-0015"}},
+				},
+			}
+			//nolint:staticcheck // The pinned storage client lacks the summary apply schema required by NewClientset.
+			client := fake.NewSimpleClientset(record)
+			store := &APIServerStore{StorageClient: client.SpdxV1beta1(), namespace: "kubescape"}
+
+			latest := sweepReport(sweepLater, controls)
+			latest.Metadata.ScanMetadata.ExcludedNamespaces = []string{"kube-system"}
+			require.NoError(t, store.SweepOrphanedPostureResults(ctx, latest, rbac))
+
+			assert.Equal(t, []string{"kubescape/rbac-record-in-excluded-ns"}, summaryNames(t, store))
+		})
+	}
+}
+
+func TestCollectedKindsCovers_RequiresAllRBACKinds(t *testing.T) {
+	allFourRBAC := []string{
+		"rbac.authorization.k8s.io/v1/roles",
+		"rbac.authorization.k8s.io/v1/rolebindings",
+		"rbac.authorization.k8s.io/v1/clusterroles",
+		"rbac.authorization.k8s.io/v1/clusterrolebindings",
+	}
+	allFive := append([]string{"/v1/serviceaccounts"}, allFourRBAC...)
+	rbacLabels := map[string]string{
+		helpersv1.RbacResourceMetadataKey: "true",
+		helpersv1.RelatedKindMetadataKey:  "ServiceAccount",
+	}
+	userRBACLabels := map[string]string{
+		helpersv1.RbacResourceMetadataKey: "true",
+		helpersv1.RelatedKindMetadataKey:  "User",
+	}
+	nonRBACLabels := map[string]string{
+		helpersv1.RelatedKindMetadataKey: "ConfigMap",
+	}
+
+	withOverride := func(gvrs []string, key string, val bool, incomplete ...string) Collection {
+		col := listedInFull(gvrs...)
+		col.Listed[key] = val
+		col.Incomplete = incomplete
+		return col
+	}
+	withIncomplete := func(gvrs []string, incomplete ...string) Collection {
+		col := listedInFull(gvrs...)
+		col.Incomplete = incomplete
+		return col
+	}
+	without := func(gvrs []string, drop string) Collection {
+		col := listedInFull(gvrs...)
+		delete(col.Listed, drop)
+		return col
+	}
+
+	tests := []struct {
+		name       string
+		labels     map[string]string
+		collection Collection
+		want       bool
+	}{
+		{
+			name:       "only roles fully listed",
+			labels:     rbacLabels,
+			collection: listedInFull("rbac.authorization.k8s.io/v1/roles"),
+			want:       false,
+		},
+		{
+			name:       "only rolebindings fully listed",
+			labels:     rbacLabels,
+			collection: listedInFull("rbac.authorization.k8s.io/v1/rolebindings"),
+			want:       false,
+		},
+		{
+			name:       "only clusterroles fully listed",
+			labels:     rbacLabels,
+			collection: listedInFull("rbac.authorization.k8s.io/v1/clusterroles"),
+			want:       false,
+		},
+		{
+			name:       "only clusterrolebindings fully listed",
+			labels:     rbacLabels,
+			collection: listedInFull("rbac.authorization.k8s.io/v1/clusterrolebindings"),
+			want:       false,
+		},
+		{
+			name:       "roles omitted",
+			labels:     rbacLabels,
+			collection: without(allFourRBAC, "rbac.authorization.k8s.io/v1/roles"),
+			want:       false,
+		},
+		{
+			name:       "rolebindings omitted",
+			labels:     rbacLabels,
+			collection: without(allFourRBAC, "rbac.authorization.k8s.io/v1/rolebindings"),
+			want:       false,
+		},
+		{
+			name:       "clusterroles omitted",
+			labels:     rbacLabels,
+			collection: without(allFourRBAC, "rbac.authorization.k8s.io/v1/clusterroles"),
+			want:       false,
+		},
+		{
+			name:       "clusterrolebindings omitted",
+			labels:     rbacLabels,
+			collection: without(allFourRBAC, "rbac.authorization.k8s.io/v1/clusterrolebindings"),
+			want:       false,
+		},
+		{
+			name:       "required kind listed with field selector",
+			labels:     rbacLabels,
+			collection: withOverride(allFourRBAC, "rbac.authorization.k8s.io/v1/clusterroles", false),
+			want:       false,
+		},
+		{
+			name:       "required kind marked incomplete",
+			labels:     rbacLabels,
+			collection: withIncomplete(allFourRBAC, "rbac.authorization.k8s.io/v1/roles"),
+			want:       false,
+		},
+		{
+			name:       "rbac discovery failure",
+			labels:     rbacLabels,
+			collection: withIncomplete(allFourRBAC, "discovery:rbac.authorization.k8s.io/v1"),
+			want:       false,
+		},
+		{
+			name:       "core discovery failure",
+			labels:     rbacLabels,
+			collection: withIncomplete(allFourRBAC, "discovery:v1"),
+			want:       false,
+		},
+		{
+			name:       "all four rbac kinds fully listed for user",
+			labels:     userRBACLabels,
+			collection: listedInFull(allFourRBAC...),
+			want:       true,
+		},
+		{
+			name:       "all four rbac kinds fully listed for serviceaccount",
+			labels:     rbacLabels,
+			collection: listedInFull(allFourRBAC...),
+			want:       true,
+		},
+		{
+			name:       "all five rbac kinds fully listed for serviceaccount",
+			labels:     rbacLabels,
+			collection: listedInFull(allFive...),
+			want:       true,
+		},
+		{
+			name:       "serviceaccounts listed with field selector",
+			labels:     rbacLabels,
+			collection: withOverride(allFive, "/v1/serviceaccounts", false),
+			want:       false,
+		},
+		{
+			name:       "serviceaccounts listed and marked incomplete",
+			labels:     rbacLabels,
+			collection: withIncomplete(allFive, "/v1/serviceaccounts"),
+			want:       false,
+		},
+		{
+			name:       "serviceaccounts omitted from listed and marked incomplete",
+			labels:     rbacLabels,
+			collection: withIncomplete(allFourRBAC, "/v1/serviceaccounts"),
+			want:       false,
+		},
+		{
+			name:       "unrelated resource incomplete does not block rbac coverage",
+			labels:     rbacLabels,
+			collection: withIncomplete(allFourRBAC, "/v1/configmaps"),
+			want:       true,
+		},
+		{
+			name:       "non-rbac finding unchanged when rbac kinds missing",
+			labels:     nonRBACLabels,
+			collection: listedInFull("/v1/configmaps"),
+			want:       true,
+		},
+		{
+			name:       "nil labels",
+			labels:     nil,
+			collection: listedInFull(allFourRBAC...),
+			want:       false,
+		},
+		{
+			name:       "empty collection",
+			labels:     rbacLabels,
+			collection: Collection{},
+			want:       false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			collected, ok := newCollectedKinds(tt.collection)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, collected.covers(tt.labels))
+		})
+	}
+}
+
+func TestSweepOrphanedPostureResults_KeepsRBACRecordWhenOnlyRolesListed(t *testing.T) {
+	ctx := context.Background()
+	controls := map[string]apis.ScanningStatus{"C-0015": apis.StatusPassed}
+	record := &v1beta1.WorkloadConfigurationScanSummary{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "serviceaccount-sa-role-binding",
+			Namespace: "kubescape",
+			Labels: map[string]string{
+				helpersv1.RbacResourceMetadataKey: "true",
+				helpersv1.RelatedKindMetadataKey:  "ServiceAccount",
+			},
+		},
+		Spec: v1beta1.WorkloadConfigurationScanSummarySpec{
+			Controls: map[string]v1beta1.ScannedControlSummary{"C-0015": {ControlID: "C-0015"}},
+		},
+	}
+	//nolint:staticcheck // The pinned storage client lacks the summary apply schema required by NewClientset.
+	client := fake.NewSimpleClientset(record)
+	store := &APIServerStore{StorageClient: client.SpdxV1beta1(), namespace: "kubescape"}
+
+	require.NoError(t, store.SweepOrphanedPostureResults(ctx, sweepReport(sweepLater, controls), listedInFull("rbac.authorization.k8s.io/v1/roles")))
+	assert.Equal(t, []string{"kubescape/serviceaccount-sa-role-binding"}, summaryNames(t, store))
 }

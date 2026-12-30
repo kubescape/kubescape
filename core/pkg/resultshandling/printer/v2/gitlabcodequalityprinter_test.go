@@ -66,6 +66,28 @@ func TestGitLabCodeQuality_MapsFailedControlToIssue(t *testing.T) {
 	assert.Contains(t, issue.Content.Body, cautils.GetControlLink(controlID))
 }
 
+func TestGitLabReportsUseFileLevelLocationsForPrivateCheckout(t *testing.T) {
+	session := gitLabSessionFixture(t, "C-0057", 8.0)
+	id := "apps/v1/Deployment/default/demo"
+	source := session.ResourceSource[id]
+	require.NotEmpty(t, source.Path)
+	session.CloneRoots = map[string]string{id: source.Path}
+	source.Path = ""
+	session.ResourceSource[id] = source
+	session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Repo
+	session.Metadata.ContextMetadata = reporthandlingv2.ContextMetadata{RepoContextMetadata: &reporthandlingv2.RepoContextMetadata{}}
+
+	issues, _ := codeQualityReportFor(t, session)
+	require.Len(t, issues, 1)
+	assert.Equal(t, "deploy.yaml", issues[0].Location.Path)
+	assert.Equal(t, 1, issues[0].Location.Lines.Begin)
+
+	report := gitLabReportFor(t, session)
+	require.Len(t, report.Vulnerabilities, 1)
+	assert.Equal(t, "deploy.yaml", report.Vulnerabilities[0].Location.File)
+	assert.Equal(t, 1, report.Vulnerabilities[0].Location.StartLine)
+}
+
 func TestGitLabCodeQuality_FingerprintIsStableAcrossRuns(t *testing.T) {
 	first, _ := codeQualityReportFor(t, gitLabSessionFixture(t, "C-0057", 8.0))
 	second, _ := codeQualityReportFor(t, gitLabSessionFixture(t, "C-0057", 8.0))
@@ -374,4 +396,40 @@ func TestGitLabCodeQuality_NilReceiverSafety(t *testing.T) {
 		cp.Score(100)
 		cp.PrintNextSteps()
 	})
+}
+
+func TestGitLabCodeQualityActionPrint_PreservesExistingOutputOnError(t *testing.T) {
+	const existing = `[{"description":"sentinel"}]`
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		name    string
+		session *cautils.OPASessionObj
+		images  []cautils.ImageScanData
+	}{
+		{
+			name:   "image scan rejected",
+			images: []cautils.ImageScanData{buildSeverityExceptionImageScanData()},
+		},
+		{
+			name:    "combined scan rejected",
+			session: gitLabSessionFixture(t, "C-0057", 8.0),
+			images:  []cautils.ImageScanData{buildSeverityExceptionImageScanData()},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outPath := t.TempDir() + "/gl-codequality.json"
+			require.NoError(t, os.WriteFile(outPath, []byte(existing), 0o600))
+
+			cp := NewGitLabCodeQualityPrinter(false)
+			require.NoError(t, cp.SetWriter(ctx, outPath))
+			err := cp.ActionPrint(ctx, tc.session, tc.images)
+			require.Error(t, err)
+			require.NoError(t, cp.CloseWriter())
+
+			got, err := os.ReadFile(outPath)
+			require.NoError(t, err)
+			assert.Equal(t, existing, string(got), "error path must not truncate existing output file")
+		})
+	}
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/kubescape/go-logger"
@@ -190,6 +192,11 @@ func getResourceHandler(ctx context.Context, scanInfo *cautils.ScanInfo, tenantC
 
 	if len(scanInfo.InputPatterns) > 0 || k8s == nil {
 		// scanInfo.HostSensor.SetBool(false)
+		if scanInfo.LabelSelector != "" {
+			// The selector filters resources while they are collected from a
+			// cluster; the file resource handler never reads it.
+			logger.L().Ctx(ctx).Warning("--label-selector has no effect on a file, directory or repository scan; it applies to cluster scans")
+		}
 		return resourcehandler.NewFileResourceHandler()
 	}
 
@@ -289,6 +296,15 @@ func setSubmitBehavior(scanInfo *cautils.ScanInfo, tenantConfig cautils.ITenantC
 
 	*/
 
+	// The attack-scenario view emits a ScenarioReport, while the backend
+	// submission path publishes a posture report. Keep this off even when cloud
+	// configuration would otherwise enable submission by default. The CLI
+	// validation separately rejects an explicit --submit request.
+	if scanInfo.View == string(cautils.AttackScenarioViewType) {
+		scanInfo.Submit.SetBool(false)
+		return
+	}
+
 	// respect an explicit opt-out - never auto-submit against the caller's wishes
 	if explicit := scanInfo.Submit.Get(); explicit != nil && !*explicit {
 		return
@@ -328,7 +344,7 @@ func isScanTypeForSubmission(scanType cautils.ScanTypes) bool {
 }
 
 // setPolicyGetter set the policy getter - local file/github release/Kubescape Cloud API
-func getPolicyGetter(ctx context.Context, loadPoliciesFromFile []string, accountID string, frameworkScope bool, downloadReleasedPolicy *getter.DownloadReleasedPolicy, airGapped bool) (getter.IPolicyGetter, error) {
+func getPolicyGetter(ctx context.Context, loadPoliciesFromFile []string, accountID string, frameworkScope bool, downloadReleasedPolicy *getter.DownloadReleasedPolicy, airGapped bool, policyIdentifiers []cautils.PolicyIdentifier) (getter.IPolicyGetter, error) {
 	if len(loadPoliciesFromFile) > 0 {
 		return getter.NewLoadPolicy(loadPoliciesFromFile), nil
 	}
@@ -348,7 +364,7 @@ func getPolicyGetter(ctx context.Context, loadPoliciesFromFile []string, account
 	if downloadReleasedPolicy == nil {
 		downloadReleasedPolicy = getter.NewDownloadReleasedPolicy()
 	}
-	return getDownloadReleasedPolicy(ctx, downloadReleasedPolicy)
+	return getDownloadReleasedPolicy(ctx, downloadReleasedPolicy, policyIdentifiers)
 
 }
 
@@ -428,15 +444,36 @@ func releasedPolicyStoreFor(scanInfo *cautils.ScanInfo) *getter.DownloadReleased
 	return own
 }
 
-func getDownloadReleasedPolicy(ctx context.Context, downloadReleasedPolicy *getter.DownloadReleasedPolicy) (getter.IPolicyGetter, error) {
+func getDownloadReleasedPolicy(ctx context.Context, downloadReleasedPolicy *getter.DownloadReleasedPolicy, policyIdentifiers []cautils.PolicyIdentifier) (getter.IPolicyGetter, error) {
 	if fallback, err := downloadReleasedPolicy.SetRegoObjectsWithFallbackContext(ctx); err != nil {
 		// pinned version: hard error, do not silently serve cached policies
 		return nil, err
 	} else if fallback { // if failed to pull policy, fallback to cache
 		logger.L().Ctx(ctx).Warning("failed to get policies from github release, loading policies from cache")
-		return getter.NewLoadPolicy(getDefaultFrameworksPaths()), nil
+		return getter.NewLoadPolicy(cachedFrameworksPaths(policyIdentifiers)), nil
 	}
 	return downloadReleasedPolicy, nil
+}
+
+// cachedFrameworksPaths returns the NativeFrameworks cache files plus the file
+// each requested framework is cached under by a scan (getter.PolicyCachePath),
+// so the default scan's workloadscan or clusterscan, or any framework scanned
+// before, can still be served from the cache. Without requested frameworks it
+// is just the NativeFrameworks, which also decide what a scan of all
+// frameworks evaluates.
+func cachedFrameworksPaths(policyIdentifiers []cautils.PolicyIdentifier) []string {
+	paths := getDefaultFrameworksPaths()
+	for _, policy := range policyIdentifiers {
+		if policy.Kind != apisv1.KindFramework {
+			continue
+		}
+		path, err := getter.PolicyCachePath(policy.Identifier)
+		if err != nil || slices.Contains(paths, path) {
+			continue
+		}
+		paths = append(paths, path)
+	}
+	return paths
 }
 
 func getDefaultFrameworksPaths() []string {
@@ -506,12 +543,23 @@ func getAttackTracksGetter(ctx context.Context, attackTracks, accountID string, 
 // GetUIPrinter returns a printer that will be used to print to the program’s UI (terminal)
 func GetUIPrinter(ctx context.Context, scanInfo *cautils.ScanInfo, clusterName string) printer.IPrinter {
 	var p printer.IPrinter
-	if helpers.ToLevel(logger.L().GetLevel()) >= helpers.WarningLevel || (scanInfo.Format != "" && scanInfo.Output == "") {
+	formattedStdout := scanInfo.Format != "" &&
+		(scanInfo.Output == "" || strings.TrimSpace(scanInfo.Output) == os.Stdout.Name())
+	if helpers.ToLevel(logger.L().GetLevel()) >= helpers.WarningLevel || formattedStdout {
 		p = &printerv2.SilentPrinter{}
 	} else {
+		if scanInfo.View == string(cautils.AttackScenarioViewType) {
+			p = printerv2.NewAttackScenarioPrinter(printer.PrettyFormat, scanInfo)
+			if err := p.SetWriter(ctx, os.Stdout.Name()); err != nil {
+				logger.L().Ctx(ctx).Warning("failed to configure terminal output", helpers.Error(err))
+				return &printerv2.SilentPrinter{}
+			}
+			return p
+		}
 		prettyPrinter := printerv2.NewPrettyPrinter(scanInfo.VerboseMode, scanInfo.FormatVersion, scanInfo.PrintAttackTree, cautils.ViewTypes(scanInfo.View), scanInfo.ScanType, scanInfo.InputPatterns, clusterName, scanInfo.ShowEvidence, scanInfo.ShowSecrets)
 		prettyPrinter.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
 		prettyPrinter.SetKubeconfig(scanInfo.GetKubeconfigPath())
+		prettyPrinter.SetSeverityFilter(scanInfo.MinSeverity, scanInfo.MaxSeverity)
 		p = prettyPrinter
 		if err := p.SetWriter(ctx, os.Stdout.Name()); err != nil {
 			logger.L().Ctx(ctx).Warning("failed to configure terminal output", helpers.Error(err))

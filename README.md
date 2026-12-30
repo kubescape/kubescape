@@ -73,7 +73,7 @@ _Please [star ⭐](https://github.com/kubescape/kubescape/stargazers) the repo i
 ### 1. Install Kubescape
 
 ```sh
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 > 💡 See [Installation](#-installation) for more options (Homebrew, Krew, Windows, etc.)
@@ -107,7 +107,7 @@ Kubescape provides a detailed security posture overview including:
 ### One-Line Install (Linux/macOS)
 
 ```bash
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 ### Package Managers
@@ -187,6 +187,12 @@ kubescape scan https://github.com/kubescape/kubescape
 kubescape scan /path/to/kustomize/directory/
 ```
 
+A Kustomize scan renders only local inputs by default. A Kustomization that sets
+a Helm `configHome` is refused (it can make Helm run a plugin from the scanned
+repository), and remote resources, bases, components and Helm chart repositories
+are not fetched. Pass `--enable-kustomize-remote-resources` to allow the remote
+fetches on source you trust; `configHome` stays refused.
+
 Helm scans use only dependencies already vendored in `charts/` and do not
 fetch dependencies or modify the chart directory. Missing dependencies produce
 a warning; rendering is attempted, but a missing dependency can prevent the entire
@@ -220,7 +226,8 @@ kubescape scan --severity-threshold high
 # Hide sensitive metadata using deterministic pseudonymization
 kubescape scan --hide
 
-# Set exactly one master key before encrypting and decrypting (at least 16 characters)
+# Set exactly one master key before encrypting and decrypting (at least 16 bytes).
+# Keep it: decrypting needs exactly the same key.
 export KUBESCAPE_MASTER_KEY="your-secure-passphrase"
 
 # Encrypt sensitive metadata into a JSON report
@@ -391,7 +398,7 @@ kubescape vap deploy-library | kubectl apply -f -
 # Create a policy binding
 kubescape vap create-policy-binding \
   --name my-policy-binding \
-  --policy c-0016 \
+  --control C-0016 \
   --namespace my-namespace | kubectl apply -f -
 ```
 
@@ -488,8 +495,12 @@ helm upgrade --install kubescape kubescape/kubescape-operator \
 | Platform | Integration |
 |----------|-------------|
 | **GitHub Actions** | [kubescape/github-action](https://github.com/marketplace/actions/kubescape) |
-| **GitLab CI** | [Documentation](https://kubescape.io/docs/integrations/gitlab/) |
-| **Jenkins** | [Documentation](https://kubescape.io/blog/2026/06/09/kubescape-cicd-integrations/#jenkins) |
+| **GitLab CI** | [Documentation](docs/gitlab-ci.md) |
+| **Jenkins** | [Documentation](docs/jenkins.md) |
+| **Azure Pipelines** | [Documentation](docs/azure-pipelines.md) |
+| **CircleCI** | [Documentation](docs/circleci.md) |
+| **GitHub Code Scanning** | [Documentation](docs/github-code-scanning.md) |
+| **Harbor** | [Documentation](docs/harbor.md) — *(Community / Experimental, not officially supported)* |
 | **MegaLinter** | [Documentation](https://megalinter.io/latest/descriptors/kubernetes_kubescape/) — open-source linters aggregator that embeds Kubescape and runs it when Kubernetes files are detected |
 
 ### IDE Extensions
@@ -497,7 +508,16 @@ helm upgrade --install kubescape kubescape/kubescape-operator \
 | IDE | Extension |
 |-----|-----------|
 | **VS Code** | [Kubescape Extension](https://marketplace.visualstudio.com/items?itemName=kubescape.kubescape) |
-| **Lens** | [Kubescape Lens Extension](https://github.com/armosec/lens-kubescape) |
+| **Lens** | [Kubescape Lens Extension](https://github.com/kubescape/lens-extension) |
+
+### AI Agents
+
+An agent-agnostic plugin marketplace lives at
+[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). It
+registers the [`plugins/kubescape`](plugins/kubescape) plugin, which ships
+[agent skills](https://agentskills.io/) for scanning, fixing findings and using
+the [MCP server](docs/mcp-server.md), plus a `kubescape mcpserver` config.
+Codex and Claude Code manifests are included in the plugin directory.
 
 ### Where You Can Use Kubescape
 

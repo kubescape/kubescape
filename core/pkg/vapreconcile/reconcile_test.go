@@ -471,3 +471,26 @@ func TestBuildIndex_PolicyListedTwiceIsOnePolicy(t *testing.T) {
 	assert.True(t, index["C-0041"].Bound)
 	assert.Equal(t, []string{"Deny"}, index["C-0041"].Actions)
 }
+
+func TestCollect_WithoutClientIsUnsupported(t *testing.T) {
+	tests := []struct {
+		name string
+		k8s  *k8sinterface.KubernetesApi
+	}{
+		{name: "nil KubernetesApi"},
+		{name: "nil DynamicClient without DiscoveryClient", k8s: &k8sinterface.KubernetesApi{}},
+		{name: "nil DynamicClient with DiscoveryClient", k8s: &k8sinterface.KubernetesApi{DiscoveryClient: discoveryServing("v1")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var policies, bindings []unstructured.Unstructured
+			var err error
+			require.NotPanics(t, func() {
+				policies, bindings, err = Collect(context.Background(), tt.k8s)
+			})
+			assert.ErrorIs(t, err, ErrUnsupported)
+			assert.Nil(t, policies)
+			assert.Nil(t, bindings)
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 
 	"github.com/kubescape/go-logger"
@@ -17,7 +18,15 @@ func readRegistryAPIResponse(body io.Reader, limit int64) ([]byte, error) {
 		limit = maxRegistryAPIResponseBytes
 	}
 
-	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	// LimitReader needs one byte past limit to detect an oversized response,
+	// but limit+1 overflows at math.MaxInt64 and wraps negative, so LimitReader
+	// would return EOF immediately and silently drop the whole body.
+	readLimit := limit
+	if limit < math.MaxInt64 {
+		readLimit = limit + 1
+	}
+
+	data, err := io.ReadAll(io.LimitReader(body, readLimit))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read registry api response: %w", err)
 	}

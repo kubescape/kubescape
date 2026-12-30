@@ -3,6 +3,7 @@ package anonymizer
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -45,6 +46,7 @@ type transactionSnapshot struct {
 	ResourceAttackTrackIDs []string                                      `json:"resourceAttackTrackIds"`
 	NamespaceSummaries     cautils.NamespaceSummaries                    `json:"namespaceSummaries"`
 	SourcePathsAnonymized  bool                                          `json:"sourcePathsAnonymized"`
+	ZeroScoredControls     map[string]struct{}                           `json:"zeroScoredControls"`
 }
 
 func snapshotTransformState(t *testing.T, session *cautils.OPASessionObj) []byte {
@@ -65,6 +67,7 @@ func snapshotTransformState(t *testing.T, session *cautils.OPASessionObj) []byte
 		ResourceAttackTrackIDs: attackTrackIDs,
 		NamespaceSummaries:     session.NamespaceSummaries,
 		SourcePathsAnonymized:  session.SourcePathsAnonymized,
+		ZeroScoredControls:     session.ZeroScoredControls,
 	}
 	raw, err := json.Marshal(snapshot)
 	require.NoError(t, err)
@@ -132,7 +135,8 @@ func transactionalSessionFixture() (*cautils.OPASessionObj, workloadinterface.IM
 		NamespaceSummaries: cautils.NamespaceSummaries{
 			{Namespace: "summary-only", ComplianceScore: 73},
 		},
-		LabelsToCopy: []string{"team"},
+		ZeroScoredControls: map[string]struct{}{"C-ZERO": {}},
+		LabelsToCopy:       []string{"team"},
 	}, first
 }
 
@@ -166,6 +170,11 @@ func TestTransformSessionRollsBackEveryFailureStage(t *testing.T) {
 			name:       "namespace summary at final stage",
 			failPrefix: "ns",
 			failValue:  "summary-only",
+		},
+		{
+			name:       "zero-scored control map before commit",
+			failPrefix: "control",
+			failValue:  "C-ZERO",
 		},
 	}
 
@@ -218,6 +227,11 @@ func TestTransformSessionCommitsCompleteWorkingCopy(t *testing.T) {
 		assert.NotEqual(t, "/secret/path", source.Path)
 	}
 	assert.NotEqual(t, "summary-only", session.NamespaceSummaries[0].Namespace)
+	require.Len(t, session.ZeroScoredControls, 1)
+	for controlID := range session.ZeroScoredControls {
+		assert.NotEqual(t, "C-ZERO", controlID)
+		assert.True(t, strings.HasPrefix(controlID, "control-"), "zero-scored control ID %q lacks hide prefix", controlID)
+	}
 
 	// Existing callers may retain workload pointers outside the session. They
 	// see the transformed object only after the full transaction succeeds.
@@ -307,7 +321,14 @@ func TestTransformSessionPreservesFrameworkControlResourceIDs(t *testing.T) {
 	for resourceID := range session.AllResources {
 		newID = resourceID
 	}
-	frameworkControl := session.Report.SummaryDetails.Frameworks[0].Controls["C-framework"]
+	controls := session.Report.SummaryDetails.Frameworks[0].Controls
+	require.Len(t, controls, 1)
+	var frameworkControl reportsummary.ControlSummary
+	for controlID, control := range controls {
+		assert.NotEqual(t, "C-framework", controlID)
+		assert.NotEqual(t, "C-framework", control.ControlID)
+		frameworkControl = control
+	}
 	require.NotNil(t, frameworkControl.ResourceIDs.All())
 	assert.Equal(t, apis.StatusFailed, frameworkControl.ResourceIDs.All()[newID])
 	assert.NotContains(t, frameworkControl.ResourceIDs.All(), oldID)

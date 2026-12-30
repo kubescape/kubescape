@@ -1,0 +1,11 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: controller-generated-overprivileged-identity
+spec:
+  description: A custom controller owns a ServiceAccount that has direct Secret read permission.
+  impact: restricted-read-modify
+  steps:
+    - id: controller-owned-identity-reads-secrets
+      require:
+        fact: controller.generatedIdentity

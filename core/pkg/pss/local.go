@@ -9,14 +9,21 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
+	"unicode/utf16"
+	"unicode/utf8"
 
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sjson "k8s.io/apimachinery/pkg/util/json"
+	strictjson "sigs.k8s.io/json"
+
+	"gopkg.in/yaml.v3"
 )
 
 // supportedKinds maps each Kubernetes resource kind whose PodSpec can be
@@ -55,6 +62,46 @@ func isSupportedWorkload(u *unstructured.Unstructured) bool {
 	return err != nil || gv.Group == group
 }
 
+// embeddedPodSpecPaths are the places where an unsupported kind commonly keeps
+// a PodSpec: like a Deployment (an Argo Rollout), like a CronJob, and as a KEDA
+// ScaledJob does. "kubescape scan" looks at the same places before it reports a
+// manifest as skipped.
+var embeddedPodSpecPaths = [][]string{
+	{"spec", "template", "spec"},
+	{"spec", "jobTemplate", "spec", "template", "spec"},
+	{"spec", "jobTargetRef", "template", "spec"},
+}
+
+// embedsPodSpec reports whether u holds a PodSpec with at least one container
+// at one of embeddedPodSpecPaths.
+func embedsPodSpec(u *unstructured.Unstructured) bool {
+	for _, path := range embeddedPodSpecPaths {
+		podSpec, ok := navigatePath(u.Object, path).(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
+			if containers, ok := podSpec[field].([]any); ok && len(containers) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// splitSkipped separates the workloads to evaluate from the objects the parser
+// kept only because they embed a PodSpec.
+func splitSkipped(objs []LocalWorkload) (workloads, skipped []LocalWorkload) {
+	for _, obj := range objs {
+		if isSupportedWorkload(&obj.Unstructured) {
+			workloads = append(workloads, obj)
+		} else {
+			skipped = append(skipped, obj)
+		}
+	}
+	return workloads, skipped
+}
+
 // ParseLocalWorkloads reads YAML/JSON files from the given paths and
 // returns unstructured objects suitable for PSS evaluation. Each path
 // may be a file or a directory (non-recursive). Multi-document YAML
@@ -66,7 +113,8 @@ func isSupportedWorkload(u *unstructured.Unstructured) bool {
 // ReplicationController, Job, CronJob) in its built-in API group are
 // returned (an object whose apiVersion is missing or does not parse is matched
 // by its kind alone); other kinds, and custom resources reusing one of those
-// kind names, are silently skipped.
+// kind names, are skipped. ParseLocalManifests also returns the skipped objects
+// that embed a PodSpec.
 func ParseLocalWorkloads(paths []string) ([]unstructured.Unstructured, error) {
 	workloads, err := ParseLocalWorkloadSources(paths)
 	if err != nil {
@@ -92,24 +140,38 @@ type Source struct {
 	File string
 
 	// Line and Column are 1-based and point at the start of the YAML
-	// document or JSON value holding the workload. A workload taken from a
-	// List is located at the List.
+	// document or JSON value holding the workload. Column counts UTF-8 bytes.
+	// A workload taken from a List is located at its item, or at the List when
+	// the item cannot be told apart from another object (see listItemNodes).
 	Line   int
 	Column int
+
+	// UTF16Column is the 1-based column in UTF-16 code units, or zero if unknown.
+	UTF16Column int `json:"-"`
 }
 
 // ParseLocalWorkloadSources is ParseLocalWorkloads, but records the file and
 // position each workload was read from.
 func ParseLocalWorkloadSources(paths []string) ([]LocalWorkload, error) {
+	workloads, _, err := ParseLocalManifests(paths)
+	return workloads, err
+}
+
+// ParseLocalManifests is ParseLocalWorkloadSources, but also returns the
+// objects that are not evaluated although they embed a PodSpec, such as an Argo
+// Rollout. Their pods are subject to Pod Security Admission too, so a caller
+// that reports a verdict can name what the verdict does not cover.
+func ParseLocalManifests(paths []string) (workloads, skipped []LocalWorkload, err error) {
 	var results []LocalWorkload
 	for _, p := range paths {
 		objs, err := parseLocalPath(p)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		results = append(results, objs...)
 	}
-	return results, nil
+	workloads, skipped = splitSkipped(results)
+	return workloads, skipped, nil
 }
 
 func localWorkloadObjects(workloads []LocalWorkload) []unstructured.Unstructured {
@@ -134,7 +196,7 @@ func parseLocalPath(p string) ([]LocalWorkload, error) {
 	if info.IsDir() {
 		return parseDirectory(p)
 	}
-	return parseFile(p)
+	return parseFile(p, false)
 }
 
 // parseDirectory lists YAML and JSON files in a directory (non-recursive)
@@ -154,7 +216,7 @@ func parseDirectory(dir string) ([]LocalWorkload, error) {
 		if ext != ".yaml" && ext != ".yml" && ext != ".json" {
 			continue
 		}
-		objs, err := parseFile(filepath.Join(dir, entry.Name()))
+		objs, err := parseFile(filepath.Join(dir, entry.Name()), true)
 		if err != nil {
 			return nil, err
 		}
@@ -220,12 +282,179 @@ func readWorkloadFile(path string) ([]byte, error) {
 	return data, nil
 }
 
+// GitLabReportEngine and GitLabReportCheckPrefix are the engine_name and the
+// start of the check_name of every issue in a gitlab-codequality report. They
+// tell a saved report apart from a manifest in a scanned directory.
+const (
+	GitLabReportEngine      = "kubescape"
+	GitLabReportCheckPrefix = "pss/"
+)
+
+// IsJSONReportFile reports whether a file contains only a report that predict
+// pss wrote as JSON: its json, sarif or gitlab-codequality format.
+func IsJSONReportFile(path string) bool {
+	data, err := readWorkloadFile(path)
+	return err == nil && isJSONReport(data)
+}
+
+// isJSONReport reports whether data is a saved report of predict pss. Like a
+// manifest, the report may start with a byte order mark or be UTF-16, which is
+// how Windows PowerShell saves redirected output.
+func isJSONReport(data []byte) bool {
+	data, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return false
+	}
+	data = bytes.TrimSpace(data)
+	if bytes.HasPrefix(data, []byte("[")) {
+		return isGitLabReport(data)
+	}
+	if !bytes.HasPrefix(data, []byte("{")) {
+		return false
+	}
+	if bytes.Contains(data, []byte(`"runs"`)) && bytes.Contains(data, []byte(`"$schema"`)) {
+		return isPSSSARIFReport(data)
+	}
+	if !bytes.Contains(data, []byte(`"failing_workloads"`)) {
+		return false
+	}
+	var report struct {
+		Kind       json.RawMessage `json:"kind"`
+		APIVersion json.RawMessage `json:"apiVersion"`
+		Namespace  *string         `json:"namespace"`
+		Level      string          `json:"target_level"`
+		Summary    *struct {
+			TotalWorkloads *int `json:"total_workloads"`
+			Passing        *int `json:"passing"`
+			Failing        *int `json:"failing"`
+		} `json:"summary"`
+		FailingWorkloads []json.RawMessage `json:"failing_workloads"`
+	}
+	// Decode the entire file so a report followed by another document is still
+	// handled by the manifest parser.
+	if err := json.Unmarshal(data, &report); err != nil {
+		return false
+	}
+	_, validLevel := ParseLevel(report.Level)
+	return report.Kind == nil && report.APIVersion == nil && report.Namespace != nil &&
+		validLevel && report.Summary != nil && report.Summary.TotalWorkloads != nil &&
+		report.Summary.Passing != nil && report.Summary.Failing != nil && report.FailingWorkloads != nil
+}
+
+// The overwrite decision must not depend on case folding or the order of
+// duplicate keys. Apply the same strict checks at each RawMessage boundary.
+func decodeSARIF(data []byte, dst any) bool {
+	strictErrors, err := strictjson.UnmarshalStrict(data, dst)
+	return err == nil && len(strictErrors) == 0
+}
+
+// isPSSSARIFReport also authorizes replacing the file. Match writeSARIF's
+// schema and driver even for a passing scan, where both arrays are empty.
+func isPSSSARIFReport(data []byte) bool {
+	const schemaURL = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/main/sarif-2.1/schema/sarif-schema-2.1.0.json"
+	var report struct {
+		Schema  string          `json:"$schema"`
+		Version string          `json:"version"`
+		Runs    json.RawMessage `json:"runs"`
+	}
+	if !decodeSARIF(data, &report) || report.Schema != schemaURL || report.Version != "2.1.0" {
+		return false
+	}
+	var run struct {
+		Tool *struct {
+			Driver *struct {
+				Name           string          `json:"name"`
+				Version        string          `json:"version"`
+				InformationURI string          `json:"informationUri"`
+				Rules          json.RawMessage `json:"rules"`
+			} `json:"driver"`
+		} `json:"tool"`
+		Results    json.RawMessage `json:"results"`
+		ColumnKind json.RawMessage `json:"columnKind"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(report.Runs))
+	var raw json.RawMessage
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') || dec.Decode(&raw) != nil || dec.More() ||
+		!decodeSARIF(raw, &run) || run.Tool == nil || run.Tool.Driver == nil {
+		return false
+	}
+	driver := run.Tool.Driver
+	return (run.ColumnKind == nil || string(run.ColumnKind) == `"utf16CodeUnits"`) &&
+		driver.Name == "kubescape" && driver.InformationURI == "https://kubescape.io" &&
+		pssSARIFEntries(driver.Rules, "id") && pssSARIFEntries(run.Results, "ruleId")
+}
+
+// Check one entry at a time, as for GitLab reports. The enclosing document
+// has already been decoded in full, including the closing array delimiter.
+func pssSARIFEntries(data []byte, field string) bool {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return false
+	}
+	for dec.More() {
+		var raw json.RawMessage
+		var entry map[string]any
+		if dec.Decode(&raw) != nil || !decodeSARIF(raw, &entry) {
+			return false
+		}
+		for key := range entry {
+			if key != field && strings.EqualFold(key, field) {
+				return false
+			}
+		}
+		id, _ := entry[field].(string)
+		if !strings.HasPrefix(id, "PSS/") {
+			return false
+		}
+	}
+	return true
+}
+
+// isGitLabReport reports whether data is a gitlab-codequality report of predict
+// pss: a JSON array in which every entry is a PSS issue that kubescape
+// reported. A scan without violations writes an empty array. Reports of other
+// tools, and arrays holding anything that looks like a manifest, are not one.
+//
+// Entries are decoded one at a time up to the first that does not match: the
+// input is not known to be a report yet, and decoding all of a large array of
+// short entries takes many times its size in memory.
+func isGitLabReport(data []byte) bool {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
+		return false
+	}
+	for decoder.More() {
+		var issue struct {
+			Kind       json.RawMessage `json:"kind"`
+			APIVersion json.RawMessage `json:"apiVersion"`
+			CheckName  string          `json:"check_name"`
+			EngineName string          `json:"engine_name"`
+		}
+		if err := decoder.Decode(&issue); err != nil {
+			return false
+		}
+		if issue.Kind != nil || issue.APIVersion != nil ||
+			issue.EngineName != GitLabReportEngine || !strings.HasPrefix(issue.CheckName, GitLabReportCheckPrefix) {
+			return false
+		}
+	}
+	// The array must be closed and be all the file holds.
+	if _, err := decoder.Token(); err != nil {
+		return false
+	}
+	_, err := decoder.Token()
+	return err == io.EOF
+}
+
 // parseFile reads a single file and extracts all YAML/JSON documents from it,
-// filtering to supported workload kinds.
-func parseFile(path string) ([]LocalWorkload, error) {
+// filtering to supported workload kinds. Directory scans skip saved reports.
+func parseFile(path string, skipJSONReport bool) ([]LocalWorkload, error) {
 	data, err := readWorkloadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read file %q: %w", path, err)
+	}
+	if skipJSONReport && isJSONReport(data) {
+		return nil, nil
 	}
 	return parseDocuments(data, path, path)
 }
@@ -233,18 +462,28 @@ func parseFile(path string) ([]LocalWorkload, error) {
 // parseMultiDoc splits data into YAML documents and decodes each one.
 // The source parameter is used only for error messages.
 func parseMultiDoc(data []byte, source string) ([]unstructured.Unstructured, error) {
-	workloads, err := parseDocuments(data, source, "")
+	objs, err := parseDocuments(data, source, "")
 	if err != nil {
 		return nil, err
 	}
+	workloads, _ := splitSkipped(objs)
 	return localWorkloadObjects(workloads), nil
 }
 
-// parseDocuments is parseMultiDoc, but records where each workload was found.
+// parseDocuments is parseMultiDoc, but records where each workload was found
+// and keeps unsupported objects that embed a PodSpec (see splitSkipped).
 // file is the path the data was read from, recorded as each workload's
 // Source, or empty when the data did not come from a file.
 func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 	var results []LocalWorkload
+
+	// Decode UTF-8/UTF-16 BOMs before splitting documents on "---" lines; otherwise
+	// UTF-16 multi-document streams silently truncate after the first document.
+	var err error
+	data, err = textencoding.DecodeBOM(data)
+	if err != nil {
+		return nil, fmt.Errorf("decoding %s: %w", source, err)
+	}
 
 	input := bytes.NewReader(data)
 	buffered := bufio.NewReader(input)
@@ -279,6 +518,9 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 		// A YAML reader segment can contain a stream of JSON values. Decode
 		// through EOF so neither later workloads nor trailing errors disappear.
 		searchFrom := 0
+		start := Source{File: file, Line: docLine, Column: 1, UTF16Column: 1}
+		location, previousOffset := start, 0
+		text := &documentText{doc: doc, start: start}
 		for recordIndex := 0; ; recordIndex++ {
 			var raw json.RawMessage
 			if err := decoder.Decode(&raw); err == io.EOF {
@@ -290,11 +532,19 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 				continue
 			}
 			var src *Source
+			// verbatim is whether raw was found as written in doc, at offset.
+			var offset int
+			var verbatim bool
 			if file != "" {
-				var offset int
-				offset, searchFrom = recordOffset(doc, raw, searchFrom)
-				src = &Source{File: file}
-				src.Line, src.Column = position(doc, docLine, offset)
+				offset, searchFrom, verbatim = recordOffset(doc, raw, searchFrom)
+				// A fallback to the document's first content may move backwards.
+				if offset < previousOffset {
+					location, previousOffset = start, 0
+				}
+				location.advance(doc[previousOffset:offset])
+				previousOffset = offset
+				current := location
+				src = &current
 			}
 			var object map[string]any
 			if err := k8sjson.Unmarshal(raw, &object); err != nil {
@@ -317,14 +567,30 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 			}
 
 			if listKind, isList := listEnvelopeKind(u.Object); isList {
-				workloads, err := expandListEnvelope(&u, listKind)
+				// Each item is located at its own node in the record, where
+				// one can be found; otherwise at the List.
+				var listText *recordText
+				if src != nil {
+					listText = parseRecordText(text, raw, offset, verbatim)
+				}
+				var listNode *yaml.Node
+				if listText != nil {
+					listNode = listText.root
+				}
+				members, err := expandListEnvelope(&u, listKind, listNode)
 				if err != nil {
 					return nil, fmt.Errorf("document %d record %d in %s: %w", docIndex, recordIndex, source, err)
 				}
-				for _, w := range workloads {
-					results = append(results, LocalWorkload{Unstructured: w, Source: src})
+				for _, m := range members {
+					itemSrc := src
+					if m.node != nil {
+						if itemLocation, ok := listText.locationOf(m.node); ok {
+							itemSrc = &itemLocation
+						}
+					}
+					results = append(results, LocalWorkload{Unstructured: m.object, Source: itemSrc})
 				}
-			} else if isSupportedWorkload(&u) {
+			} else if isSupportedWorkload(&u) || embedsPodSpec(&u) {
 				results = append(results, LocalWorkload{Unstructured: u, Source: src})
 			}
 		}
@@ -334,16 +600,208 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 }
 
 // recordOffset returns the offset in doc of a record the decoder returned as
-// raw, and the offset to search for the next record from. A JSON record is
-// decoded verbatim, so it is found where it starts. A YAML document is
-// converted to JSON first and decodes to a single record, which is placed at
-// the document's first line of content.
-func recordOffset(doc, raw []byte, searchFrom int) (offset, next int) {
+// raw, the offset to search for the next record from, and whether raw was
+// found as written. A JSON record is decoded verbatim, so it is found where
+// it starts. A YAML document is converted to JSON first and decodes to a
+// single record, which is placed at the document's first line of content.
+func recordOffset(doc, raw []byte, searchFrom int) (offset, next int, verbatim bool) {
 	if i := bytes.Index(doc[searchFrom:], raw); i >= 0 {
 		offset = searchFrom + i
-		return offset, offset + len(raw)
+		return offset, offset + len(raw), true
 	}
-	return contentOffset(doc), searchFrom
+	return contentOffset(doc), searchFrom, false
+}
+
+// documentText is the text of a document, and finds the location in the file
+// of an offset in it. The records of a document share one, so that locating
+// the items of every List in a JSON stream reads the document once.
+type documentText struct {
+	// doc is the document, which starts at start in the file.
+	doc   []byte
+	start Source
+
+	// newlines is the offset in doc of each "\n", built on first use.
+	newlines []int
+	indexed  bool
+	// last is the most recently located offset, and lastSource its location,
+	// from which a later offset on the same line is found.
+	last       int
+	lastSource Source
+	located    bool
+}
+
+// locationOf returns the location in the file of offset in the document. Lines
+// are counted by "\n" only, as in the rest of the file. Source.advance then
+// counts the columns from the start of the line, or from the last offset
+// located, when that is earlier on the same line.
+func (d *documentText) locationOf(offset int) Source {
+	if !d.indexed {
+		d.indexed = true
+		for i, b := range d.doc {
+			if b == '\n' {
+				d.newlines = append(d.newlines, i)
+			}
+		}
+	}
+	before := sort.SearchInts(d.newlines, offset)
+	from := 0
+	if before > 0 {
+		from = d.newlines[before-1] + 1
+	}
+	location := d.start
+	location.Line += before
+	if d.located && from <= d.last && d.last <= offset {
+		location, from = d.lastSource, d.last
+	}
+	location.advance(d.doc[from:offset])
+	d.last, d.lastSource, d.located = offset, location, true
+	return location
+}
+
+// recordText is the text of one record of a document, parsed into YAML nodes
+// so that the objects inside it can be located.
+type recordText struct {
+	doc *documentText
+	// text is the record's text, and start its offset in doc.
+	text  []byte
+	start int
+	// root is the record's top-level node.
+	root *yaml.Node
+
+	// lineStarts[i] is the offset in text of column 1 of the parser's line
+	// i+1. It is built on first use, so that locating every item of a List
+	// reads the text once.
+	lineStarts []int
+	// last is the most recently located node's line, column and offset in
+	// text, from which the next node on the same line is found.
+	lastLine, lastColumn, lastOffset int
+}
+
+// parseRecordText parses the text of a record found at offset in doc. A record
+// found verbatim is a JSON value, which is also YAML, and is parsed on its own;
+// any other record is the whole YAML document. It returns nil when the text
+// does not parse, and the record's objects are then not located.
+func parseRecordText(doc *documentText, raw []byte, offset int, verbatim bool) *recordText {
+	r := &recordText{doc: doc, text: doc.doc}
+	if verbatim {
+		r.text, r.start = doc.doc[offset:offset+len(raw)], offset
+	}
+	var root yaml.Node
+	if err := yaml.Unmarshal(r.text, &root); err != nil {
+		return nil
+	}
+	if root.Kind != yaml.DocumentNode || len(root.Content) != 1 {
+		return nil
+	}
+	r.root = root.Content[0]
+	return r
+}
+
+// locationOf returns the location in the file of node, which is in r.root, and
+// whether node was found. The parser counts lines and columns from 1, and
+// columns in characters, so they are converted to a byte offset first.
+//
+// The parser ends a line at every YAML line break (see lineBreakLen), also
+// one inside a quoted string, and not only at "\n". Counting only "\n" here
+// would put an object that follows such a break on a later line, which can
+// be another object's.
+func (r *recordText) locationOf(node *yaml.Node) (Source, bool) {
+	if r.lineStarts == nil {
+		// The parser takes a byte order mark at the start of the text, which
+		// a later document of a file can have, as no column of its own.
+		first := 0
+		if bytes.HasPrefix(r.text, []byte("\uFEFF")) {
+			first = len("\uFEFF")
+		}
+		r.lineStarts = []int{first}
+		for i := first; i < len(r.text); {
+			if n := lineBreakLen(r.text[i:]); n > 0 {
+				i += n
+				r.lineStarts = append(r.lineStarts, i)
+			} else {
+				i++
+			}
+		}
+	}
+	if node.Line < 1 || node.Line > len(r.lineStarts) || node.Column < 1 {
+		return Source{}, false
+	}
+
+	// Walk to the node's column from the start of its line, or from the
+	// last node located, when that is earlier on the same line, as the
+	// items of a List on one line are.
+	at, offset := 1, r.lineStarts[node.Line-1]
+	if r.lastLine == node.Line && r.lastColumn <= node.Column {
+		at, offset = r.lastColumn, r.lastOffset
+	}
+	for ; at < node.Column; at++ {
+		if offset >= len(r.text) || lineBreakLen(r.text[offset:]) > 0 {
+			return Source{}, false
+		}
+		_, size := utf8.DecodeRune(r.text[offset:])
+		offset += size
+	}
+
+	r.lastLine, r.lastColumn, r.lastOffset = node.Line, node.Column, offset
+	return r.doc.locationOf(r.start + offset), true
+}
+
+// lineBreakLen returns the length of the line break text starts with, or 0.
+// These are the breaks the YAML parser counts lines by: CR LF, CR, LF, NEL,
+// and the Unicode line and paragraph separators.
+func lineBreakLen(text []byte) int {
+	switch {
+	case bytes.HasPrefix(text, []byte("\r\n")):
+		return 2
+	case len(text) > 0 && (text[0] == '\r' || text[0] == '\n'):
+		return 1
+	case bytes.HasPrefix(text, []byte("\u0085")):
+		return 2
+	case bytes.HasPrefix(text, []byte("\u2028")), bytes.HasPrefix(text, []byte("\u2029")):
+		return 3
+	}
+	return 0
+}
+
+// listItemNodes returns the node of each item of a List whose mapping node is
+// list, when the nodes are certain to be those items: the List writes
+// "items" once, as a sequence of count objects that are not aliases, and has
+// no alias key, "<<" merge key or "!!binary" key. An alias's position is that of the anchored
+// object, which is another item or not an item at all. Otherwise it returns
+// nil, or a nil entry for an item that cannot be located.
+func listItemNodes(list *yaml.Node, count int) []*yaml.Node {
+	if list == nil || list.Kind != yaml.MappingNode {
+		return nil
+	}
+	var items *yaml.Node
+	for i := 0; i+1 < len(list.Content); i += 2 {
+		key := list.Content[i]
+		if key.Kind == yaml.AliasNode || (key.Kind == yaml.ScalarNode && (key.Value == "<<" || key.ShortTag() == "!!binary")) {
+			// An alias key can stand for "items", as can the Base64 of a
+			// "!!binary" key, and a merge key can bring in items of its own.
+			// Each can replace the written items in the decoded List, so no
+			// item node is certain.
+			return nil
+		}
+		if key.Kind != yaml.ScalarNode || key.Value != "items" {
+			continue
+		}
+		if items != nil {
+			// Which of two "items" the decoder kept is not known here.
+			return nil
+		}
+		items = list.Content[i+1]
+	}
+	if items == nil || items.Kind != yaml.SequenceNode || len(items.Content) != count {
+		return nil
+	}
+	nodes := make([]*yaml.Node, count)
+	for i, item := range items.Content {
+		if item.Kind == yaml.MappingNode {
+			nodes[i] = item
+		}
+	}
+	return nodes
 }
 
 // contentOffset returns the offset of the first character of doc that is not
@@ -377,13 +835,18 @@ func isDocumentMarker(line []byte) bool {
 	return len(rest) == 0 || rest[0] == '#'
 }
 
-// position converts offset in doc, a document starting on line docLine, to a
-// 1-based line and column.
-func position(doc []byte, docLine, offset int) (line, column int) {
-	before := doc[:offset]
-	line = docLine + bytes.Count(before, []byte("\n"))
-	column = offset - (bytes.LastIndexByte(before, '\n') + 1) + 1
-	return line, column
+// advance counts only the bytes between record starts so records on a long
+// JSON line do not repeatedly scan the same prefix.
+func (src *Source) advance(between []byte) {
+	if lastNewline := bytes.LastIndexByte(between, '\n'); lastNewline >= 0 {
+		src.Line += bytes.Count(between[:lastNewline+1], []byte("\n"))
+		between = between[lastNewline+1:]
+		src.Column, src.UTF16Column = 1, 1
+	}
+	src.Column += len(between)
+	for _, r := range string(between) {
+		src.UTF16Column += utf16.RuneLen(r)
+	}
 }
 
 // listEnvelopeKind recognizes the canonical List kind and typed list
@@ -443,9 +906,17 @@ func restoreTypedListItemTypeMeta(list *unstructured.UnstructuredList, listKind 
 	}
 }
 
+// listMember is an object taken from a List, and its node in the List's
+// YAML nodes, or nil when it was not located.
+type listMember struct {
+	object unstructured.Unstructured
+	node   *yaml.Node
+}
+
 // expandListEnvelope unpacks a Kubernetes List or typed-list envelope (e.g. PodList),
 // restoring item type metadata if omitted, and recursively unwrapping any nested lists.
-func expandListEnvelope(u *unstructured.Unstructured, listKind string) ([]unstructured.Unstructured, error) {
+// node is the List's mapping node, or nil when the List is not to be located.
+func expandListEnvelope(u *unstructured.Unstructured, listKind string, node *yaml.Node) ([]listMember, error) {
 	itemsRaw, ok := u.Object["items"]
 	if !ok || itemsRaw == nil {
 		return nil, fmt.Errorf("%s.items must be an array", listKind)
@@ -479,20 +950,37 @@ func expandListEnvelope(u *unstructured.Unstructured, listKind string) ([]unstru
 
 	restoreTypedListItemTypeMeta(ulist, listKind)
 
-	var results []unstructured.Unstructured
+	// ToList keeps every item, in order, so item i is the i-th entry of items.
+	itemNodes := listItemNodes(node, len(items))
+	if len(ulist.Items) != len(items) {
+		itemNodes = nil
+	}
+
+	var results []listMember
 	for i := range ulist.Items {
 		item := ulist.Items[i]
 		if item.Object == nil {
 			return nil, fmt.Errorf("%s.items[%d] is not a Kubernetes object", listKind, i)
 		}
+		var itemNode *yaml.Node
+		if itemNodes != nil {
+			itemNode = itemNodes[i]
+		}
 		if nestedKind, isList := listEnvelopeKind(item.Object); isList {
-			nestedWorkloads, err := expandListEnvelope(&item, nestedKind)
+			nestedMembers, err := expandListEnvelope(&item, nestedKind, itemNode)
 			if err != nil {
 				return nil, fmt.Errorf("%s.items[%d]: %w", listKind, i, err)
 			}
-			results = append(results, nestedWorkloads...)
-		} else if isSupportedWorkload(&item) {
-			results = append(results, item)
+			// An item of a nested List that was not located is located at
+			// the nested List, as near as is known.
+			for j := range nestedMembers {
+				if nestedMembers[j].node == nil {
+					nestedMembers[j].node = itemNode
+				}
+			}
+			results = append(results, nestedMembers...)
+		} else if isSupportedWorkload(&item) || embedsPodSpec(&item) {
+			results = append(results, listMember{object: item, node: itemNode})
 		}
 	}
 	return results, nil
@@ -512,12 +1000,24 @@ func ParseLocalWorkloadsFromReader(r io.Reader, source string) ([]unstructured.U
 // callers that also handle file sources. A reader is not a file, so the
 // workloads it returns have no Source.
 func ParseLocalWorkloadSourcesFromReader(r io.Reader, source string) ([]LocalWorkload, error) {
+	workloads, _, err := ParseLocalManifestsFromReader(r, source)
+	return workloads, err
+}
+
+// ParseLocalManifestsFromReader is ParseLocalManifests for a reader. The
+// objects it returns have no Source.
+func ParseLocalManifestsFromReader(r io.Reader, source string) (workloads, skipped []LocalWorkload, err error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxWorkloadBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("reading from %s: %w", source, err)
+		return nil, nil, fmt.Errorf("reading from %s: %w", source, err)
 	}
 	if int64(len(data)) > maxWorkloadBytes {
-		return nil, fmt.Errorf("%w: reading from %s exceeded the %d byte limit", ErrWorkloadTooLarge, source, int64(maxWorkloadBytes))
+		return nil, nil, fmt.Errorf("%w: reading from %s exceeded the %d byte limit", ErrWorkloadTooLarge, source, int64(maxWorkloadBytes))
 	}
-	return parseDocuments(data, source, "")
+	objs, err := parseDocuments(data, source, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	workloads, skipped = splitSkipped(objs)
+	return workloads, skipped, nil
 }

@@ -16,6 +16,26 @@ You can also specify a specific tag:
 kubescape scan image "nginx:1.27"
 ```
 
+## Verify image VEX attestations
+
+To trust vulnerability statements from a specific publisher, set
+`KUBESCAPE_VEX_PUBLIC_KEY` to the contents of its PEM-encoded Cosign public key.
+Obtain the key independently from the publisher. Scope it to the scan where
+you trust that publisher to mark vulnerabilities as fixed or not affected.
+
+```bash
+KUBESCAPE_VEX_PUBLIC_KEY="$(cat publisher.pub)" kubescape scan image registry.example.com/team/app:v1 --format csv
+```
+
+Without a key, Kubescape makes no attestation requests. For registry images,
+it checks Sigstore bundles and legacy Cosign attestations against the selected
+platform manifest digest using the image pull credentials. This is public-key
+verification only. It does not establish a keyless identity or require a
+transparency log. Local files and daemon images do not trigger lookups.
+
+See [image VEX output](image-vex-output.md) for supported documents and how
+the results appear.
+
 ## Advanced Usage
 
 ### Scanning Multiple Images
@@ -63,6 +83,29 @@ posture report in `results.csv` and writes the image vulnerabilities to
 `results-vulnerabilities.csv` next to it. When the report goes to stdout or a
 pipe, only the posture report is written and a warning is logged.
 
+### GitHub Actions Annotations
+
+`--format github-actions` writes Critical and High vulnerabilities as `::error`
+workflow commands, so they show up as annotations on the workflow run and the
+pull request checks:
+
+```yaml
+- name: Scan image
+  run: kubescape scan image "ghcr.io/${{ github.repository }}:${{ github.sha }}" --format github-actions --severity-threshold high
+```
+
+Annotations do not fail the step on their own; `--severity-threshold`,
+`--fail-on-kev` or `--epss-threshold` sets the exit code, as described in
+[failing on exploitable vulnerabilities](#failing-on-exploitable-vulnerabilities).
+
+GitHub shows at most 10 error annotations per step, so findings are ordered by
+severity, then by CISA KEV listing, then by EPSS score, and the 10 most urgent
+are annotated. When the job sets `GITHUB_STEP_SUMMARY`, which GitHub Actions
+does by default, Kubescape also adds a per-image severity table and the full
+Critical and High list to the job summary. Vulnerabilities that VEX marks as
+`not_affected` or `fixed` are counted but not annotated. A posture scan with
+`--scan-images` rejects this format; run `kubescape scan image` as its own step.
+
 ### Exploitability: KEV and EPSS
 
 The vulnerability table in the pretty, HTML, Markdown and PDF outputs has two
@@ -90,7 +133,7 @@ The machine-readable outputs carry the same data:
 - **SARIF:** each image result has a `kev` property (`true` or `false`) and,
   when the vulnerability has a score, `epss` and `epssPercentile`, both from 0
   to 1.
-- **JUnit:** each vulnerability's failure text has a `KEV: yes|no` line and an
+- **JUnit:** each vulnerability's failure or skipped text has a `KEV: yes|no` line and an
   `EPSS:` line in the table's format.
 - **Prometheus:** `kubescape_image_count_cve_kev` counts the KEV vulnerabilities
   per image and severity, alongside `kubescape_image_count_cve`.
@@ -105,6 +148,47 @@ If you want to ignore certain vulnerabilities based on an exceptions file, use t
 ```bash
 kubescape scan image "nginx" --exceptions exceptions.json
 ```
+
+The file is a JSON array of policies. Each policy waives the listed
+vulnerability IDs, or every vulnerability of the listed severities, in the
+images its targets match. A CVE also waives a finding reported under an advisory
+ID, such as a GHSA. An advisory that covers several CVEs, as Oracle's ELSA and
+Amazon's ALAS advisories can, is waived only when all of its CVEs, or the
+advisory ID itself, are listed. Target attributes (`registry`, `organization`,
+`imageName`, `imageTag`) are evaluated as **unanchored Go regular expressions**
+by default, and an empty attribute matches anything.
+
+Because unanchored regexes match substrings and `.` matches any single character,
+literal-looking values like `"registry": "docker.io"` or `"imageName": "nginx"`
+will also match lookalike images such as `evil-docker.io.attacker.com/library/my-nginx-backdoor`.
+Anchor patterns with `^...$` and escape literal dots (`\.`) when you intend an
+exact match; Kubescape logs a warning at scan time for any unanchored non-empty
+target pattern.
+
+```json
+[
+  {
+    "metadata": { "name": "openssl-awaiting-upstream-fix" },
+    "kind": "VulnerabilitiesIgnorePolicy",
+    "targets": [
+      {
+        "designatorType": "Attributes",
+        "attributes": { "registry": "^docker\\.io$", "imageName": "^nginx$" }
+      }
+    ],
+    "vulnerabilities": ["CVE-2024-6119"],
+    "severities": [],
+    "expirationDate": "2026-12-31"
+  }
+]
+```
+
+`expirationDate` is optional. Use it when a vulnerability is accepted only
+until a fix ships. It takes an RFC 3339 timestamp (`2026-12-31T18:00:00Z`) or a
+date (`2026-12-31`). A date keeps the policy in force until the end of that day
+in UTC. Once a policy expires, the scan warns and stops applying it, so its
+vulnerabilities are reported and counted by the failure gates again. A policy
+without `expirationDate` never expires.
 
 ### Failing on Exploitable Vulnerabilities
 
@@ -140,6 +224,33 @@ database fails the scan instead of gating on old scores:
 kubescape scan image "nginx:1.17.0" --epss-threshold 0.1 --max-db-age 48h --fail-on-stale-db
 ```
 
+### Failing Only on New Vulnerabilities
+
+`--baseline` compares the scan with an earlier image report and prints which
+vulnerabilities are new, resolved or unchanged. Add `--baseline-fail-on-new` to
+fail only when the image gained vulnerabilities, so known ones in a base image
+do not block every build:
+
+```bash
+# On the main branch, save the report of the released image
+kubescape scan image "registry.example.com/app:main" --format json --output app-main.json
+
+# In a pull request, fail only on new High or Critical vulnerabilities
+kubescape scan image "registry.example.com/app:pr-42" --baseline app-main.json \
+  --baseline-fail-on-new --baseline-severity-threshold high
+```
+
+The baseline must be a report from `kubescape scan image --format json`, saved
+without `--min-severity` or `--max-severity`: a filtered baseline leaves
+vulnerabilities out, and they then show up as new. The
+comparison is the one `kubescape diff` uses: a vulnerability is matched by its
+ID, package and package type, so upgrading a package that keeps the same CVE
+is not new. A new vulnerability whose severity is unknown counts toward
+`--baseline-severity-threshold`, as it does for `--severity-threshold`. The
+drift report goes to stderr, so it never mixes with `--format json` on stdout,
+and it is written after the scan results, so a failed gate keeps the report.
+`--baseline-granularity` applies to posture scans only.
+
 ### Multi-Architecture Images
 
 When scanning multi-architecture images, you can specify the target platform (e.g., `linux/amd64`, `linux/arm64/v8`) using the `--platform` flag:
@@ -149,6 +260,14 @@ kubescape scan image "nginx" --platform linux/amd64
 ```
 
 For more details on scanning images built for multiple architectures, please see the [Multi-Architecture Image Scanning guide](multi-architecture-image-scanning.md).
+
+### Local OCI Classification Budget
+
+When classifying whether an input (such as `image:<path>`) is a local OCI layout directory or tarball, Kubescape bounds total decompressed bytes (`max(4 GiB, 8 × compressed size)` by default), tar entry count (`1,000,000`), layer count (`512`), and wall-clock time (`30s`) to protect against decompression bombs. To raise or lower the decompressed byte budget for unusually large local OCI archives, set `KS_IMAGE_CLASSIFY_MAX_BYTES` to a positive integer number of bytes:
+
+```bash
+KS_IMAGE_CLASSIFY_MAX_BYTES=17179869184 kubescape scan image "image:./large-oci.tar"
+```
 
 ## Further Reading
 

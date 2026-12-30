@@ -59,13 +59,15 @@ func TestControlConfigPreservesIntegerTypes(t *testing.T) {
 	e, err := NewEvaluator()
 	require.NoError(t, err)
 
+	// The shipped configuration sets no CPU maximum and a minimum of 0 for both
+	// CPU bounds, so it carries no fractional value; the integers it does carry
+	// must stay integers.
 	results, err := e.EvaluateOnObject(context.Background(), hostNetworkPod(), nil, params, nil, []Validation{
-		{Expression: "type(params.settings.cpuLimitMax) == int && params.settings.cpuLimitMax + 1 == 6"},
-		{Expression: "type(params.settings.cpuLimitMin) == double && params.settings.cpuLimitMin == 0.5"},
+		{Expression: "type(params.settings.cpuLimitMin) == int && params.settings.cpuLimitMin + 1 == 1"},
 		{Expression: "params.settings.maxCriticalVulnerabilities.all(n, type(n) == int && n + 1 == 6)"},
 	})
 	require.NoError(t, err)
-	require.Len(t, results, 3)
+	require.Len(t, results, 2)
 	for _, result := range results {
 		assert.NoError(t, result.Err, result.Expression)
 		assert.True(t, result.Passed, result.Expression)

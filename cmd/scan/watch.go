@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/core"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
@@ -52,7 +54,7 @@ func validateWatchFlags(cmd *cobra.Command, scanInfo *cautils.ScanInfo, args []s
 	if scanInfo.OmitRawResources {
 		return errors.New("invalid arguments: --omit-raw-resources cannot be used with --watch: a watch compares scans by the resources in their reports, which this option leaves out")
 	}
-	if scanInfo.View != string(cautils.SecurityViewType) {
+	if shared.NormalizeView(scanInfo.View) != string(cautils.SecurityViewType) {
 		return fmt.Errorf("invalid arguments: --watch supports only the default --view=%s", cautils.SecurityViewType)
 	}
 	inputs := args
@@ -184,7 +186,8 @@ func watchSecurityScan(cmd *cobra.Command, ks interface{ Context() context.Conte
 	cmd.SilenceUsage = true
 	timeout := scanInfo.ScanTimeout
 	return runWatch(ks.Context(), watchConfig{
-		Roots: roots,
+		Roots:                      roots,
+		TrackKustomizeDependencies: true,
 		AcceptDependencies: func(root, path string) bool {
 			return isRenderedDirectory(root, scanInfo.InputPatterns) || inKustomizationBelow(root, path) || inHelmChartBelow(root, path)
 		},
@@ -294,6 +297,9 @@ type watchScan struct {
 type watchConfig struct {
 	// Roots are the files and directories scanned, and watched.
 	Roots []string
+	// TrackKustomizeDependencies watches inputs consulted by the render as
+	// well as paths selected for scan discovery.
+	TrackKustomizeDependencies bool
 	// AcceptDependencies reports whether a file at path, in the watch of root,
 	// should be accepted as a dependency regardless of its extension, because
 	// a render reads its directory. It is consulted as files change, so a
@@ -360,16 +366,19 @@ func runWatch(ctx context.Context, cfg watchConfig) error {
 	// into one of capacity one that is sent to without blocking, which is what the
 	// scheduler expects of its channel.
 	changes := make(chan struct{}, 1)
+	signal := func() {
+		select {
+		case changes <- struct{}{}:
+		default:
+		}
+	}
 	var forwarders sync.WaitGroup
 	for _, watcher := range watchers {
 		forwarders.Add(1)
 		go func() {
 			defer forwarders.Done()
 			for range watcher.Changes() {
-				select {
-				case changes <- struct{}{}:
-				default:
-				}
+				signal()
 			}
 			// The channel closes when the watcher ends: with the context, which is
 			// the end of the watch, or on its own, which is a watch that can no
@@ -380,8 +389,46 @@ func runWatch(ctx context.Context, cfg watchConfig) error {
 		}()
 	}
 
+	scan := cfg.Scan
+	if cfg.TrackKustomizeDependencies {
+		var lastFiles, lastCharts map[string]struct{}
+		scan = func(ctx context.Context) (*watchScan, error) {
+			files, charts := make(map[string]struct{}), make(map[string]struct{})
+			result, scanErr := cfg.Scan(cautils.WithKustomizeDependencyObserver(ctx, func(path string, chart bool) {
+				if chart {
+					charts[path] = struct{}{}
+				} else {
+					files[path] = struct{}{}
+				}
+			}))
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if scanErr != nil {
+				// A failed scan can stop before it reads any render inputs.
+				// Keep the prior watches and add paths that could repair it.
+				if len(files) == 0 && len(charts) == 0 {
+					return result, scanErr
+				}
+				maps.Copy(files, lastFiles)
+				maps.Copy(charts, lastCharts)
+			}
+			added, err := watch.ReplaceRenderDependencies(ctx, watchers, files, charts)
+			if err != nil {
+				return nil, err
+			}
+			lastFiles, lastCharts = files, charts
+			if added {
+				// Reread inputs that could have changed before their new
+				// watches were installed, using the normal scan budget.
+				signal()
+			}
+			return result, scanErr
+		}
+	}
+
 	session := &watchSession{
-		scan:     cfg.Scan,
+		scan:     scan,
 		baseline: watch.NewBaseline(),
 		out:      out,
 		errOut:   errOut,
@@ -458,13 +505,17 @@ func (s *watchSession) scanOnce(ctx context.Context) error {
 }
 
 // isInputError reports whether a scan failed on what it was given to read: no
-// manifest yet, one that does not parse, or no Kubernetes object in the files.
-// An edit to a manifest mends each of them, so the watch keeps watching, even
-// when the first scan is the one that failed.
+// manifest yet, one that does not parse, no Kubernetes object in the files, none
+// that the selected controls read, or none in the namespaces or of the kinds the
+// scan is limited to. An edit to a manifest mends each of them, so the watch
+// keeps watching, even when the first scan is the one that failed.
 func isInputError(err error) bool {
 	return errors.Is(err, cautils.ErrNoManifestFiles) ||
 		errors.Is(err, cautils.ErrManifestsNotLoaded) ||
-		errors.Is(err, resourcehandler.ErrNoScannableResources)
+		errors.Is(err, resourcehandler.ErrNoScannableResources) ||
+		errors.Is(err, resourcehandler.ErrNamespaceFilterLeftNothing) ||
+		errors.Is(err, resourcehandler.ErrKindFilterLeftNothing) ||
+		errors.Is(err, resourcehandler.ErrNoScanTargets)
 }
 
 // report says what a scan found, in terms of the baseline it was compared with.
@@ -481,7 +532,7 @@ func (s *watchSession) report(scan *watchScan, observation *watch.Observation) {
 		if observation.Initial {
 			fmt.Fprintf(s.out, "Initial scan complete: %d failing control(s) on %d resource(s). Later scans are compared with it.\n", scan.FailedControls, scan.FailedResources)
 		} else {
-			fmt.Fprintf(s.out, "Scan complete: %d failing control(s) on %d resource(s). There is no baseline yet to compare with.\n", scan.FailedControls, scan.FailedResources)
+			fmt.Fprintf(s.out, "Confirmed findings: %d failing control(s) on %d resource(s). There is no baseline yet to compare with.\n", scan.FailedControls, scan.FailedResources)
 		}
 		return
 	}
@@ -500,28 +551,36 @@ func (s *watchSession) report(scan *watchScan, observation *watch.Observation) {
 	s.list("resolved", "-", result.Resolved)
 	s.list("removed with their resource", "-", result.Removed)
 	s.list("not comparable", "?", result.Incomparable)
-	for _, finding := range limit(result.Changed) {
-		fmt.Fprintf(s.out, "  ~ %s\n      moved from %q to %q\n", describe(finding.After), finding.Before.Path, finding.After.Path)
-	}
-	for _, finding := range limit(result.Renamed) {
-		fmt.Fprintf(s.out, "  > %s\n      moved with its resource from %s\n", describe(finding.Finding), finding.From)
-	}
+	writeList(s.out, "changed", result.Changed, func(finding watch.ChangedFinding) string {
+		return fmt.Sprintf("  ~ %s\n      moved from %q to %q", describe(finding.After), finding.Before.Path, finding.After.Path)
+	})
+	writeList(s.out, "renamed", result.Renamed, func(finding watch.RenamedFinding) string {
+		return fmt.Sprintf("  > %s\n      moved with its resource from %s", describe(finding.Finding), finding.From)
+	})
 }
 
 func (s *watchSession) list(title, marker string, findings []diff.ControlChange) {
-	if len(findings) == 0 {
-		return
-	}
-	fmt.Fprintf(s.out, "%s%s:\n", strings.ToUpper(title[:1]), title[1:])
-	for _, finding := range limit(findings) {
+	writeList(s.out, title, findings, func(finding diff.ControlChange) string {
 		line := fmt.Sprintf("  %s %s", marker, describe(finding))
 		if finding.Reason != "" {
 			line += " (" + finding.Reason + ")"
 		}
-		fmt.Fprintln(s.out, line)
+		return line
+	})
+}
+
+// writeList writes the findings of one kind under a heading: the first
+// maxListedFindings of them, then how many more there are.
+func writeList[T any](out io.Writer, title string, findings []T, format func(T) string) {
+	if len(findings) == 0 {
+		return
+	}
+	fmt.Fprintf(out, "%s%s:\n", strings.ToUpper(title[:1]), title[1:])
+	for _, finding := range limit(findings) {
+		fmt.Fprintln(out, format(finding))
 	}
 	if more := len(findings) - maxListedFindings; more > 0 {
-		fmt.Fprintf(s.out, "  ... and %d more\n", more)
+		fmt.Fprintf(out, "  ... and %d more\n", more)
 	}
 }
 

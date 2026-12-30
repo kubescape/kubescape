@@ -113,7 +113,9 @@ func Explanation(reason string) string {
 	return unverifiedMessages[reason]
 }
 
-// NormalizeControlID is the form control IDs are compared in.
+// NormalizeControlID trims whitespace and uppercases a control ID while
+// preserving exact catalog padding so distinct controls such as C-013 and
+// C-0013 are never conflated during rescanning or report matching.
 func NormalizeControlID(id string) string {
 	return strings.ToUpper(strings.TrimSpace(id))
 }

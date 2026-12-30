@@ -1,0 +1,48 @@
+apiVersion: scenarios.kubescape.io/v1alpha1
+kind: AttackScenario
+metadata:
+  name: cluster-role-escalation-and-binding
+spec:
+  description: A subject can create and escalate ClusterRoles, bind them, and create ClusterRoleBindings, composing the permissions needed for RBAC privilege escalation.
+  impact: cluster-control
+  maxBindings: 512
+  bind:
+    actor:
+      from: rbac.subjects
+  steps:
+    - id: actor-creates-clusterroles
+      require:
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
+        verb: create
+        resource:
+          group: rbac.authorization.k8s.io
+          resource: clusterroles
+        scope: cluster
+    - id: actor-escalates-clusterroles
+      require:
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
+        verb: escalate
+        resource:
+          group: rbac.authorization.k8s.io
+          resource: clusterroles
+        scope: cluster
+    - id: actor-binds-clusterroles
+      require:
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
+        verb: bind
+        resource:
+          group: rbac.authorization.k8s.io
+          resource: clusterroles
+        scope: cluster
+    - id: actor-creates-clusterrolebindings
+      require:
+        fact: rbac.directlyAllows
+        subject: $bindings.actor.subject
+        verb: create
+        resource:
+          group: rbac.authorization.k8s.io
+          resource: clusterrolebindings
+        scope: cluster

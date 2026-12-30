@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -19,7 +18,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
-	"github.com/kubescape/kubescape/v4/core/pkg/remediationverify"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -182,16 +181,13 @@ func newRemediationInputError(format string, args ...any) error {
 	return &remediationInputError{msg: fmt.Sprintf(format, args...)}
 }
 
-// normalizeControlID makes control IDs comparable regardless of how the caller
-// spelled or padded them: "c-0013", "c-13", and "C-013" all normalize to "C-0013".
+// normalizeControlID makes control IDs comparable using the exact same canonical
+// form as fixhandler.NormalizeControlID: numeric "C-<digits>" IDs match
+// regardless of case or zero-padding ("c-0013", "c-13", "C-013", "C-00013" all
+// normalize to "C-0013"), while other custom IDs match case-insensitively after
+// trimming whitespace.
 func normalizeControlID(id string) string {
-	id = strings.ToUpper(strings.TrimSpace(id))
-	if strings.HasPrefix(id, "C-") {
-		if n, err := strconv.Atoi(strings.TrimPrefix(id, "C-")); err == nil {
-			return fmt.Sprintf("C-%04d", n)
-		}
-	}
-	return remediationverify.NormalizeControlID(id)
+	return fixhandler.NormalizeControlID(id)
 }
 
 // reportedControlIDs collects every control the scan actually accounted for,
@@ -269,6 +265,8 @@ func createRemediationTools(ksServer *KubescapeMcpserver) {
 	applyRemediationTool := mcp.NewTool(
 		"apply_remediation",
 		mcp.WithDescription("Compute the exact, deterministic YAML patch for failed controls, from either local IaC (path) or an existing posture report JSON (report_path), which may be a live-cluster report. Derives Kubescape's official yq-based fixes and returns the patched YAML as a string; a cluster resource's patched manifest is returned in rendered_manifests, a file's in files. DOES NOT modify any file on disk and DOES NOT change the cluster — the caller decides whether to write or apply the returned content. items lists every failed (resource, control) pair with a classification and the fixer's own reason; controls with no automatic fix are also listed in unfixed_controls and must not be fixed by guesswork. Use list_controls to discover valid IDs."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("path",
 			mcp.Description("Absolute or relative path to the local YAML file or directory to scan and remediate (e.g., /path/to/manifest.yaml). Exactly one of path or report_path is required."),
 		),
@@ -278,7 +276,8 @@ func createRemediationTools(ksServer *KubescapeMcpserver) {
 		mcp.WithString("base_path",
 			mcp.Description("Directory a file-backed report's files must stay inside. Required with report_path for a report of a file, directory or git scan, because the report itself names where those files are; ignored for a cluster report, which has none. Not allowed with path."),
 		),
-		withControlIDsProperty("Control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). At least one ID is required."),
+		withControlIDsProperty("Control IDs to remediate: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). At least one ID is required. With path, identifiers must resolve in the policy catalog (numeric C-<digits> IDs also match equivalent zero-padding when unambiguous, e.g. C-13 matches C-0013). With report_path, match findings by control ID, ignoring case and surrounding whitespace. Numeric C-<digits> IDs match regardless of zero-padding."),
+		withOptionalSkipControlIDsProperty("Optional control IDs to skip: a comma-separated string (e.g. \"C-0013,C-0017\") or an array of strings (e.g. [\"C-0013\"]). Takes precedence over control_ids when selecting fixes in either mode. Matching ignores case and surrounding whitespace, and numeric C-<digits> IDs match regardless of zero-padding. With path, included IDs must still resolve in the policy catalog even if skipped."),
 	)
 	ksServer.s.AddTool(applyRemediationTool, ksServer.toolHandler(applyRemediationTool.Name))
 }
@@ -287,19 +286,25 @@ func createRemediationTools(ksServer *KubescapeMcpserver) {
 // report_path and base_path both change the result, so both are in it: two calls
 // that differ only in either must not share one execution.
 func toolRemediationKey(toolName, path, reportPath, basePath string, controlIDs []string) string {
-	return fmt.Sprintf("%s:%s:%s:%s:%s",
+	return toolRemediationKeyWithSkip(toolName, path, reportPath, basePath, controlIDs, nil)
+}
+
+func toolRemediationKeyWithSkip(toolName, path, reportPath, basePath string, controlIDs, skipControlIDs []string) string {
+	return fmt.Sprintf("%s:%s:%s:%s:%s:%s",
 		toolName,
 		url.QueryEscape(path),
 		url.QueryEscape(reportPath),
 		url.QueryEscape(basePath),
-		canonicalControlKey(controlIDs),
+		canonicalControlListKey(controlIDs),
+		canonicalControlListKey(skipControlIDs),
 	)
 }
 
 // remediationRequest carries what runRemediation needs beyond the report.
 type remediationRequest struct {
-	controlIDs    []string
-	workspaceRoot *os.Root
+	controlIDs     []string
+	skipControlIDs []string
+	workspaceRoot  *os.Root
 	// basePath, when set, is handed to the fixer as FixInfo.BasePath.
 	basePath string
 	// selectControls narrows the fixer to controlIDs. A scan already limited to
@@ -322,7 +327,7 @@ type remediationRequest struct {
 	wantDiff bool
 }
 
-func (ksServer *KubescapeMcpserver) runRemediationScan(ctx context.Context, path string, controlIDs []string, wantDiff bool, workspaceRoots ...*os.Root) ([]byte, error) {
+func (ksServer *KubescapeMcpserver) runRemediationScan(ctx context.Context, path string, controlIDs, skipControlIDs []string, wantDiff bool, workspaceRoots ...*os.Root) ([]byte, error) {
 	// 1. Scan in memory.
 	outcome, err := iacScanReportFn(ksServer, ctx, path, controlIDs)
 	if err != nil {
@@ -334,6 +339,7 @@ func (ksServer *KubescapeMcpserver) runRemediationScan(ctx context.Context, path
 	}
 	return runRemediation(ctx, outcome.ReportJSON, remediationRequest{
 		controlIDs:     controlIDs,
+		skipControlIDs: skipControlIDs,
 		selectControls: len(controlIDs) > 0,
 		workspaceRoot:  workspaceRoot,
 		degraded:       outcome.Degraded,
@@ -347,7 +353,7 @@ func (ksServer *KubescapeMcpserver) runRemediationScan(ctx context.Context, path
 // produced elsewhere. It reads at most maxRemediationReportLen bytes, once, and
 // works from that copy, so the file cannot change between the checks and the
 // use.
-func runRemediationFromReport(ctx context.Context, reportPath, basePath string, controlIDs []string, wantDiff bool, workspaceRoots ...*os.Root) ([]byte, error) {
+func runRemediationFromReport(ctx context.Context, reportPath, basePath string, controlIDs, skipControlIDs []string, wantDiff bool, workspaceRoots ...*os.Root) ([]byte, error) {
 	var workspaceRoot *os.Root
 	if len(workspaceRoots) > 0 {
 		workspaceRoot = workspaceRoots[0]
@@ -364,6 +370,7 @@ func runRemediationFromReport(ctx context.Context, reportPath, basePath string, 
 
 	req := remediationRequest{
 		controlIDs:     controlIDs,
+		skipControlIDs: skipControlIDs,
 		selectControls: len(controlIDs) > 0 || !wantDiff,
 		inputErrors:    true,
 		report:         &report,
@@ -440,13 +447,22 @@ func (ksServer *KubescapeMcpserver) handleRemediationTool(ctx context.Context, t
 		}
 	}
 
+	var skipControlIDs []string
+	rawSkipControlIDs, hasSkipControlIDs := arguments["skip_control_ids"]
+	if hasSkipControlIDs && rawSkipControlIDs != nil {
+		skipControlIDs, toolErr = parseSkipControlIDs(rawSkipControlIDs, hasSkipControlIDs)
+		if toolErr != nil {
+			return toolErr, nil
+		}
+	}
+
 	wantDiff := toolName == "suggest_fix"
-	key := toolRemediationKey(toolName, path, reportPath, basePath, controlIDs)
+	key := toolRemediationKeyWithSkip(toolName, path, reportPath, basePath, controlIDs, skipControlIDs)
 	v, err := ksServer.doScanChan(ctx, key, func(scanCtx context.Context) (interface{}, error) {
 		if reportPath != "" {
-			return runRemediationFromReport(scanCtx, reportPath, basePath, controlIDs, wantDiff, workspaceRoot)
+			return runRemediationFromReport(scanCtx, reportPath, basePath, controlIDs, skipControlIDs, wantDiff, workspaceRoot)
 		}
-		return ksServer.runRemediationScan(scanCtx, path, controlIDs, wantDiff, workspaceRoot)
+		return ksServer.runRemediationScan(scanCtx, path, controlIDs, skipControlIDs, wantDiff, workspaceRoot)
 	})
 	if err != nil {
 		var inputErr *remediationInputError
@@ -491,7 +507,7 @@ func readRemediationReportWithRoot(reportPath string, root *os.Root) ([]byte, er
 		if len(raw) > maxRemediationReportLen {
 			return nil, newRemediationInputError("report_path %q is larger than the %d byte limit", reportPath, int64(maxRemediationReportLen))
 		}
-		return raw, nil
+		return decodeRemediationReport(reportPath, raw)
 	}
 	abs, err := filepath.Abs(reportPath)
 	if err != nil {
@@ -534,7 +550,18 @@ func readRemediationReportWithRoot(reportPath string, root *os.Root) ([]byte, er
 	if len(raw) > maxRemediationReportLen {
 		return nil, newRemediationInputError("report_path %q is larger than the %d byte limit", reportPath, int64(maxRemediationReportLen))
 	}
-	return raw, nil
+	return decodeRemediationReport(reportPath, raw)
+}
+
+// decodeRemediationReport drops a byte order mark from a report read from
+// disk. A report saved from Windows PowerShell 5.1 can carry a UTF-8 or UTF-16
+// one, which encoding/json rejects at the first byte.
+func decodeRemediationReport(reportPath string, raw []byte) ([]byte, error) {
+	data, err := textencoding.DecodeBOM(raw)
+	if err != nil {
+		return nil, newRemediationInputError("report_path %q cannot be decoded: %v", reportPath, err)
+	}
+	return data, nil
 }
 
 // resolveRemediationBasePath returns base_path as an absolute, symlink-free
@@ -603,7 +630,8 @@ func runRemediation(ctx context.Context, reportBytes []byte, req remediationRequ
 		// BasePath is set only for a report that came from the caller; a report
 		// generated in-process from the caller's own path is not the untrusted
 		// case BasePath guards against.
-		BasePath: req.basePath,
+		BasePath:     req.basePath,
+		SkipControls: req.skipControlIDs,
 	}
 	if req.selectControls {
 		fixInfo.IncludeControls = req.controlIDs
@@ -749,7 +777,7 @@ func runRemediation(ctx context.Context, reportBytes []byte, req remediationRequ
 		notEvaluated = coverage.NotEvaluatedControls
 		degraded = coverage.Degraded
 	}
-	unaddressed := unaddressedControls(req.controlIDs, reported, unfixed, notEvaluated)
+	unaddressed := unaddressedControls(filterSkippedControlIDs(req.controlIDs, req.skipControlIDs), reported, unfixed, notEvaluated)
 	unfixed = append(unfixed, unaddressed...)
 
 	if coverage == nil {
@@ -996,4 +1024,21 @@ func remediationEvidence(ac *resourcesresults.ResourceAssociatedControl) ([]reme
 		rules = append(rules, ev)
 	}
 	return rules, truncated
+}
+
+func filterSkippedControlIDs(include, skip []string) []string {
+	if len(include) == 0 || len(skip) == 0 {
+		return include
+	}
+	skipped := make(map[string]struct{}, len(skip))
+	for _, id := range skip {
+		skipped[normalizeControlID(id)] = struct{}{}
+	}
+	filtered := make([]string, 0, len(include))
+	for _, id := range include {
+		if _, found := skipped[normalizeControlID(id)]; !found {
+			filtered = append(filtered, id)
+		}
+	}
+	return filtered
 }

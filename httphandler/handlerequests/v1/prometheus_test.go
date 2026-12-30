@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,6 +51,22 @@ func TestGetPrometheusDefaultScanCommand(t *testing.T) {
 			frameworksParam:  "nsa, , mitre",
 			wantFrameworkIDs: []string{"nsa", "mitre"},
 		},
+		{
+			name:            "all keyword scans all frameworks",
+			frameworksParam: "all",
+			wantScanAll:     true,
+		},
+		{
+			name:             "all keyword in any case next to other frameworks scans all frameworks and the others",
+			frameworksParam:  "nsa, ALL ",
+			wantScanAll:      true,
+			wantFrameworkIDs: []string{"nsa"},
+		},
+		{
+			name:             "allcontrols is a framework name, not the all keyword",
+			frameworksParam:  "allcontrols",
+			wantFrameworkIDs: []string{"allcontrols"},
+		},
 	}
 
 	// KS_FORMAT is the REST API's default output format; the metrics scan
@@ -73,12 +88,45 @@ func TestGetPrometheusDefaultScanCommand(t *testing.T) {
 			assert.Equal(t, tt.wantScanAll, scanInfo.ScanAll)
 			assert.False(t, scanInfo.HostSensorEnabled.GetBool())
 			assert.Equal(t, getter.DefaultLocalStore, scanInfo.UseArtifactsFrom)
+			assert.True(t, scanInfo.ArtifactsFromCache)
 			assert.Len(t, policyIdentifiers, len(tt.wantFrameworkIDs))
 
 			for i, wantFrameworkID := range tt.wantFrameworkIDs {
 				assert.Equal(t, wantFrameworkID, policyIdentifiers[i].Identifier)
 			}
 		})
+	}
+}
+
+// TestMetrics_AllFrameworksKeyword checks that a scrape with frameworks=all
+// scans all frameworks instead of looking up a framework named "all".
+func TestMetrics_AllFrameworksKeyword(t *testing.T) {
+	withTempOutputDirs(t)
+
+	defer func(o scanner) { scanImpl = o }(scanImpl)
+	type scanTargets struct {
+		scanAll bool
+		ids     []cautils.PolicyIdentifier
+	}
+	got := make(chan scanTargets, 1)
+	scanImpl = func(_ context.Context, scanInfo *cautils.ScanInfo, ids []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+		got <- scanTargets{scanAll: scanInfo.ScanAll, ids: ids}
+		resolved, _ := printer.ResolveOutputFile(printer.PrometheusFormat, scanInfo.Output, "")
+		require.NoError(t, os.WriteFile(resolved, []byte("# metrics\n"), 0o600))
+		return nil, nil
+	}
+
+	h := NewHTTPHandler(false)
+	w := httptest.NewRecorder()
+	h.Metrics(w, httptest.NewRequest(http.MethodGet, "/v1/metrics?frameworks=all", nil))
+
+	require.Equal(t, http.StatusOK, w.Result().StatusCode)
+	select {
+	case targets := <-got:
+		assert.True(t, targets.scanAll, "frameworks=all must scan all frameworks")
+		assert.Empty(t, targets.ids, "frameworks=all must not look up a framework named all")
+	case <-time.After(5 * time.Second):
+		t.Fatal("scan was not invoked")
 	}
 }
 
@@ -195,23 +243,14 @@ func TestMetrics_ClientDisconnectSkipsQueuedScan(t *testing.T) {
 	})
 }
 
-func TestMetrics_UsesDecodedSkipPersistenceQueryParam(t *testing.T) {
-	tests := []struct {
-		name string
-		raw  string
-		want bool
-	}{
-		{name: "absent", raw: "", want: false},
-		{name: "lowercase true", raw: "true", want: true},
-		{name: "titlecase true", raw: "True", want: true},
-		{name: "numeric true", raw: "1", want: true},
-		{name: "lowercase false", raw: "false", want: false},
-		{name: "titlecase false", raw: "False", want: false},
-		{name: "numeric false", raw: "0", want: false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+func TestMetrics_ScrapeIsNeverPersisted(t *testing.T) {
+	for _, target := range []string{
+		"/v1/metrics",
+		"/v1/metrics?skipPersistence=false",
+		"/v1/metrics?skipPersistence=true",
+		"/v1/metrics?frameworks=nsa&skipPersistence=false",
+	} {
+		t.Run(target, func(t *testing.T) {
 			withTempOutputDirs(t)
 
 			defer func(o scanner) { scanImpl = o }(scanImpl)
@@ -224,10 +263,6 @@ func TestMetrics_UsesDecodedSkipPersistenceQueryParam(t *testing.T) {
 			}
 
 			h := NewHTTPHandler(false)
-			target := "/v1/metrics"
-			if tt.raw != "" {
-				target += "?skipPersistence=" + url.QueryEscape(tt.raw)
-			}
 			rq := httptest.NewRequest(http.MethodGet, target, nil)
 			w := httptest.NewRecorder()
 
@@ -236,7 +271,41 @@ func TestMetrics_UsesDecodedSkipPersistenceQueryParam(t *testing.T) {
 			require.Equal(t, http.StatusOK, w.Result().StatusCode)
 			select {
 			case got := <-gotSkipPersistence:
-				assert.Equal(t, tt.want, got)
+				assert.True(t, got, "a metrics scrape must never persist results")
+			case <-time.After(5 * time.Second):
+				t.Fatal("scan was not invoked")
+			}
+		})
+	}
+}
+
+func TestMetrics_FrameworkFilteredScrapeIsNotPersisted(t *testing.T) {
+	for _, target := range []string{
+		"/v1/metrics?frameworks=nsa",
+		"/v1/metrics?frameworks=nsa,mitre&skipPersistence=false",
+	} {
+		t.Run(target, func(t *testing.T) {
+			withTempOutputDirs(t)
+
+			defer func(o scanner) { scanImpl = o }(scanImpl)
+			gotSkipPersistence := make(chan bool, 1)
+			scanImpl = func(_ context.Context, scanInfo *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, skipPersistence bool) (*reporthandlingv2.PostureReport, error) {
+				gotSkipPersistence <- skipPersistence
+				resolved, _ := printer.ResolveOutputFile(printer.PrometheusFormat, scanInfo.Output, "")
+				require.NoError(t, os.WriteFile(resolved, []byte("# metrics\n"), 0o600))
+				return nil, nil
+			}
+
+			h := NewHTTPHandler(false)
+			rq := httptest.NewRequest(http.MethodGet, target, nil)
+			w := httptest.NewRecorder()
+
+			h.Metrics(w, rq)
+
+			require.Equal(t, http.StatusOK, w.Result().StatusCode)
+			select {
+			case got := <-gotSkipPersistence:
+				assert.True(t, got, "a scrape limited to a framework subset must not persist results")
 			case <-time.After(5 * time.Second):
 				t.Fatal("scan was not invoked")
 			}
@@ -693,4 +762,152 @@ func TestSplitAndTrim(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestMetrics_ContentTypeAndErrorResponses(t *testing.T) {
+	t.Run("200 OK sets Prometheus text Content-Type", func(t *testing.T) {
+		withTempOutputDirs(t)
+
+		defer func(o scanner) { scanImpl = o }(scanImpl)
+		scanImpl = func(_ context.Context, scanInfo *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+			resolved, _ := printer.ResolveOutputFile(printer.PrometheusFormat, scanInfo.Output, "")
+			if err := os.WriteFile(resolved, []byte("# HELP kubescape_score score\nkubescape_score 100\n"), 0o600); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+
+		h := NewHTTPHandler(false)
+		t.Cleanup(func() {
+			require.NoError(t, h.Shutdown(context.Background(), time.Second))
+		})
+
+		rq := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
+		w := httptest.NewRecorder()
+		h.Metrics(w, rq)
+
+		resp := w.Result()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "text/plain; version=0.0.4; charset=utf-8", resp.Header.Get("Content-Type"))
+		assert.Contains(t, w.Body.String(), "kubescape_score 100")
+	})
+
+	t.Run("500 scan error sets JSON Content-Type", func(t *testing.T) {
+		withTempOutputDirs(t)
+
+		defer func(o scanner) { scanImpl = o }(scanImpl)
+		scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+			return nil, fmt.Errorf("scan boom")
+		}
+
+		h := NewHTTPHandler(false)
+		t.Cleanup(func() {
+			require.NoError(t, h.Shutdown(context.Background(), time.Second))
+		})
+
+		rq := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
+		w := httptest.NewRecorder()
+		h.Metrics(w, rq)
+
+		resp := w.Result()
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	})
+
+	t.Run("500 missing metrics file sets JSON Content-Type", func(t *testing.T) {
+		withTempOutputDirs(t)
+
+		defer func(o scanner) { scanImpl = o }(scanImpl)
+		scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+			return &reporthandlingv2.PostureReport{}, nil
+		}
+
+		h := NewHTTPHandler(false)
+		t.Cleanup(func() {
+			require.NoError(t, h.Shutdown(context.Background(), time.Second))
+		})
+
+		rq := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
+		w := httptest.NewRecorder()
+		h.Metrics(w, rq)
+
+		resp := w.Result()
+		require.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	})
+}
+
+// TestMetrics_RejectedRequestsReturnJSON checks the errors written before a
+// metrics scan is admitted, which do not go through writeMetricsJSONError.
+func TestMetrics_RejectedRequestsReturnJSON(t *testing.T) {
+	tests := []struct {
+		name           string
+		target         string
+		prepare        func(h *HTTPHandler)
+		wantStatus     int
+		wantRetryAfter string
+		wantMessage    string
+	}{
+		{
+			name:        "malformed query",
+			target:      "/v1/metrics?unknown=1",
+			prepare:     func(*HTTPHandler) {},
+			wantStatus:  http.StatusBadRequest,
+			wantMessage: "failed to parse query params",
+		},
+		{
+			name:           "metrics scan in flight",
+			target:         "/v1/metrics",
+			prepare:        func(h *HTTPHandler) { h.metricsScanSlot <- struct{}{} },
+			wantStatus:     http.StatusTooManyRequests,
+			wantRetryAfter: "1",
+			wantMessage:    errMetricsScanInFlight.Error(),
+		},
+		{
+			name:           "shutting down",
+			target:         "/v1/metrics",
+			prepare:        func(h *HTTPHandler) { h.BeginShutdown() },
+			wantStatus:     http.StatusServiceUnavailable,
+			wantRetryAfter: "1",
+			wantMessage:    errShuttingDown.Error(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewHTTPHandler(false)
+			t.Cleanup(func() { assert.NoError(t, h.Shutdown(context.Background(), time.Second)) })
+			tt.prepare(h)
+			w := httptest.NewRecorder()
+
+			h.Metrics(w, httptest.NewRequest(http.MethodGet, tt.target, nil))
+
+			// Result holds the headers as sent, without any set after WriteHeader.
+			resp := w.Result()
+			assert.Equal(t, tt.wantStatus, resp.StatusCode)
+			assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+			assert.Equal(t, tt.wantRetryAfter, resp.Header.Get("Retry-After"))
+			response := decodeScanResponse(t, w)
+			assert.Equal(t, utilsapisv1.ErrorScanResponseType, response.Type)
+			assert.Contains(t, fmt.Sprint(response.Response), tt.wantMessage)
+		})
+	}
+}
+
+// Metrics does not set a JSON Content-Type up front like the other handlers,
+// so its panic response relies on recover to set it.
+func TestMetrics_PanicReturnsJSON(t *testing.T) {
+	h := &HTTPHandler{
+		// A nil state entry map makes admission panic.
+		state:              &serverState{},
+		metricsRequestChan: make(chan *scanRequestParams, 1),
+		metricsScanSlot:    make(chan struct{}, 1),
+	}
+	w := httptest.NewRecorder()
+
+	h.Metrics(w, httptest.NewRequest(http.MethodGet, "/v1/metrics", nil))
+
+	resp := w.Result()
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, decodeScanResponse(t, w).Type)
 }

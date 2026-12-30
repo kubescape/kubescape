@@ -8,17 +8,47 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/networkpolicy"
 	"github.com/mark3labs/mcp-go/mcp"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
 )
 
 var networkPolicyGVR = schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
 var namespaceGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "namespaces"}
 var podGVR = schema.GroupVersionResource{Group: "", Version: "v1", Resource: "pods"}
+
+func withLiveCNIPolicies(ctx context.Context, idx *networkpolicy.Index, client *k8sinterface.KubernetesApi, namespace string) *networkpolicy.Index {
+	if client == nil {
+		return idx.WithUnsupportedPolicies(networkpolicy.CollectUnsupportedPolicies(ctx, nil, nil, fmt.Errorf("kubernetes discovery client unavailable"), namespace))
+	}
+	var lists []*metav1.APIResourceList
+	var err error
+	if client.DiscoveryClient == nil {
+		err = fmt.Errorf("kubernetes discovery client unavailable")
+	} else {
+		_, lists, err = discovery.ToDiscoveryInterfaceWithContext(client.DiscoveryClient).ServerGroupsAndResourcesWithContext(ctx)
+	}
+	return idx.WithUnsupportedPolicies(networkpolicy.CollectUnsupportedPolicies(ctx, client.DynamicClient, lists, err, namespace))
+}
+
+func decisionSummary(d networkpolicy.Decision) map[string]any {
+	result := map[string]any{"verdict": d.Verdict.String(), "reason": d.Reason, "matched_policy": d.MatchedPolicy}
+	if d.Uncertainty.Code != "" {
+		result["uncertainty"] = uncertaintySummary(d.Uncertainty)
+	}
+	return result
+}
+
+func uncertaintySummary(u networkpolicy.Uncertainty) map[string]any {
+	return map[string]any{"code": u.Code, "providers": strings.Split(u.Providers, ",")}
+}
 
 // createNetworkReachabilityTools registers analyze_network_reachability, a
 // real reachability query (not a policy-existence check) answering whether
@@ -29,6 +59,8 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool(
 		"analyze_network_reachability",
 		mcp.WithDescription("Determine whether a specific source pod can reach a specific destination pod (optionally on a given port/protocol), by evaluating every NetworkPolicy in the cluster together -- not just whether a blocking policy exists. Reports allowed, denied, or unknown (when a rule cannot be resolved statically, e.g. a named container port or an IP-block peer, or when a pod on the host network is involved, which most network plugins do not apply NetworkPolicy to) with the specific policy responsible."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("source_namespace", mcp.Required(), mcp.Description("Namespace of the source pod")),
 		mcp.WithString("source_pod", mcp.Required(), mcp.Description("Name of the source pod")),
 		mcp.WithString("destination_namespace", mcp.Required(), mcp.Description("Namespace of the destination pod")),
@@ -38,9 +70,9 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		srcNS, toolErr := mcpRequiredStringArg(args, "source_namespace")
@@ -92,7 +124,7 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 			params.Set("protocol", string(port.Protocol))
 		}
 		return ksServer.doAnalysis(ctx, "analyze_network_reachability", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			k8sClient, err := ksServer.getDynamicK8sClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}
@@ -102,9 +134,14 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 			if err != nil {
 				return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list NetworkPolicy objects: %v", err), map[string]any{"resource_type": "NetworkPolicy"})
 			}
-			namespaceList, err := dynClient.Resource(namespaceGVR).List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return mcpToolError(classifyScanError(err), fmt.Sprintf("failed to list Namespace objects: %v", err), map[string]any{"resource_type": "Namespace"})
+			namespaceList, namespaceListErr := dynClient.Resource(namespaceGVR).List(ctx, metav1.ListOptions{})
+			if namespaceListErr != nil {
+				if !apierrors.IsForbidden(namespaceListErr) {
+					return mcpToolError(classifyScanError(namespaceListErr), fmt.Sprintf("failed to list Namespace objects: %v", namespaceListErr), map[string]any{"resource_type": "Namespace"})
+				}
+				// Leave namespaces uncollected so the matcher can distinguish
+				// unknown custom labels from labels known to be absent.
+				namespaceList = &unstructured.UnstructuredList{}
 			}
 			srcPodObj, err := dynClient.Resource(podGVR).Namespace(srcNS).Get(ctx, srcName, metav1.GetOptions{})
 			if err != nil {
@@ -128,6 +165,7 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 			policies, namespaces, decodeErrs := networkpolicy.FromResources(resources)
 
 			idx, indexErrs := networkpolicy.NewIndex(policies, namespaces)
+			idx = withLiveCNIPolicies(ctx, idx, k8sClient, "")
 			decodeErrs = append(decodeErrs, indexErrs...)
 
 			src := networkpolicy.EndpointFromResource(workloadinterface.NewWorkloadObj(srcPodObj.Object))
@@ -145,16 +183,11 @@ func createNetworkReachabilityTools(ksServer *KubescapeMcpserver) {
 
 			result := map[string]any{
 				"verdict": verdict.String(),
-				"egress": map[string]any{
-					"verdict":        egress.Verdict.String(),
-					"reason":         egress.Reason,
-					"matched_policy": egress.MatchedPolicy,
-				},
-				"ingress": map[string]any{
-					"verdict":        ingress.Verdict.String(),
-					"reason":         ingress.Reason,
-					"matched_policy": ingress.MatchedPolicy,
-				},
+				"egress":  decisionSummary(egress),
+				"ingress": decisionSummary(ingress),
+			}
+			if namespaceListErr != nil {
+				result["collection_warnings"] = []string{fmt.Sprintf("failed to list Namespace objects: %v", namespaceListErr)}
 			}
 			if len(decodeErrs) > 0 {
 				msgs := make([]string, len(decodeErrs))

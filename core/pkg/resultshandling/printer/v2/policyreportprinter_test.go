@@ -2,12 +2,16 @@ package printer
 
 import (
 	"context"
+	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
@@ -15,6 +19,7 @@ import (
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/yaml"
 )
@@ -275,7 +280,7 @@ func TestBuildPolicyReports_TimestampMatchesCRDSchema(t *testing.T) {
 		},
 	}
 
-	reports := buildPolicyReports(session)
+	reports := buildPolicyReports(session, nil)
 	require.Len(t, reports, 1)
 	require.NotEmpty(t, reports[0].Results)
 
@@ -297,6 +302,193 @@ func TestBuildPolicyReports_TimestampMatchesCRDSchema(t *testing.T) {
 	require.NotNil(t, decoded.Results[0].Timestamp.Nanos, "the CRD requires results[].timestamp.nanos")
 	assert.Equal(t, built.Unix(), *decoded.Results[0].Timestamp.Seconds)
 	assert.NotContains(t, string(encoded), built.Format(time.RFC3339), "an RFC 3339 string is rejected by the PolicyReport CRD")
+}
+
+func TestBuildPolicyReports_ManifestResourceScope(t *testing.T) {
+	tests := []struct {
+		name          string
+		target        reporthandlingv2.ScanningTarget
+		apiVersion    string
+		kind          string
+		namespace     string
+		wantNamespace string
+	}{
+		{name: "file", target: reporthandlingv2.File, apiVersion: "v1", kind: "Pod", wantNamespace: "default"},
+		{name: "directory", target: reporthandlingv2.Directory, apiVersion: "apps/v1", kind: "Deployment", wantNamespace: "default"},
+		{name: "local repository", target: reporthandlingv2.GitLocal, apiVersion: "v1", kind: "Service", wantNamespace: "default"},
+		{name: "remote repository", target: reporthandlingv2.Repo, apiVersion: "batch/v1", kind: "Job", wantNamespace: "default"},
+		{name: "explicit namespace", target: reporthandlingv2.File, apiVersion: "v1", kind: "Pod", namespace: "team-a", wantNamespace: "team-a"},
+		{name: "cluster-scoped kind", target: reporthandlingv2.File, apiVersion: "v1", kind: "Namespace"},
+		{name: "custom kind distinguished by group", target: reporthandlingv2.File, apiVersion: "example.org/v1", kind: "Pod"},
+		{name: "modern HPA", target: reporthandlingv2.File, apiVersion: "autoscaling/v2", kind: "HorizontalPodAutoscaler", wantNamespace: "default"},
+		{name: "kind newer than the kyaml schema", target: reporthandlingv2.File, apiVersion: "resource.k8s.io/v1", kind: "ResourceClaim", wantNamespace: "default"},
+		{name: "cluster-scoped kind newer than the kyaml schema", target: reporthandlingv2.File, apiVersion: "resource.k8s.io/v1", kind: "DeviceClass"},
+		{name: "live cluster", target: reporthandlingv2.Cluster, apiVersion: "v1", kind: "Pod"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metadata := map[string]any{"name": "demo"}
+			if tt.namespace != "" {
+				metadata["namespace"] = tt.namespace
+			}
+			workload := localworkload.NewLocalWorkload(map[string]any{
+				"apiVersion": tt.apiVersion,
+				"kind":       tt.kind,
+				"metadata":   metadata,
+			})
+			session := cautils.NewOPASessionObjMock()
+			session.Metadata.ScanMetadata.ScanningTarget = tt.target
+			session.AllResources["demo"] = workload
+			session.ResourcesResult["demo"] = resourcesresults.Result{
+				ResourceID: "demo",
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{ControlID: "C-0017", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+				},
+			}
+
+			wantKind := clusterPolicyReportKind
+			if tt.wantNamespace != "" {
+				wantKind = policyReportKind
+			}
+			reports := buildPolicyReports(session, nil)
+			require.Len(t, reports, 1)
+			assert.Equal(t, wantKind, reports[0].Kind)
+			assert.Equal(t, tt.wantNamespace, reports[0].Metadata.Namespace)
+			assert.Equal(t, 1, reports[0].Summary.Fail)
+			require.Len(t, reports[0].Results, 1)
+			assert.Equal(t, []policyReportResourceRef{{
+				APIVersion: tt.apiVersion,
+				Kind:       tt.kind,
+				Name:       "demo",
+				Namespace:  tt.wantNamespace,
+			}}, reports[0].Results[0].Resources)
+			assert.Equal(t, tt.namespace, workload.GetNamespace())
+		})
+	}
+}
+
+// TestPolicyReport_RBACSubjectInMissingNamespace asserts that an RBAC subject in a namespace the
+// cluster does not have is reported where its binding is, because the API server rejects a
+// PolicyReport in a missing namespace. A scan that does not know all namespaces must not move a
+// subject: its namespace can exist.
+func TestPolicyReport_RBACSubjectInMissingNamespace(t *testing.T) {
+	object := func(apiVersion, kind, namespace, name string) map[string]any {
+		metadata := map[string]any{"name": name}
+		if namespace != "" {
+			metadata["namespace"] = namespace
+		}
+		return map[string]any{"apiVersion": apiVersion, "kind": kind, "metadata": metadata}
+	}
+	const rbac = "rbac.authorization.k8s.io/v1"
+	clusterRoleBinding := object(rbac, "ClusterRoleBinding", "", "deployer")
+	roleBinding := object(rbac, "RoleBinding", "team-a", "deployer")
+	serviceAccount := map[string]any{"kind": "ServiceAccount", "name": "deployer", "namespace": "team-b"}
+	user := map[string]any{"kind": "User", "name": "jane"}
+
+	tests := []struct {
+		name          string
+		subject       map[string]any
+		binding       map[string]any
+		namespaces    []string // Namespaces the scan collected
+		labelFiltered bool
+		change        func(session *cautils.OPASessionObj)
+		wantNamespace string // "" is the ClusterPolicyReport
+	}{
+		{name: "missing namespace, ClusterRoleBinding", binding: clusterRoleBinding, namespaces: []string{"team-a"}, wantNamespace: ""},
+		{name: "missing namespace, RoleBinding", binding: roleBinding, namespaces: []string{"team-a"}, wantNamespace: "team-a"},
+		{name: "existing namespace, ClusterRoleBinding", binding: clusterRoleBinding, namespaces: []string{"team-a", "team-b"}, wantNamespace: "team-b"},
+		{name: "existing namespace, RoleBinding", binding: roleBinding, namespaces: []string{"team-a", "team-b"}, wantNamespace: "team-b"},
+		{name: "user without a namespace, RoleBinding", subject: user, binding: roleBinding, namespaces: []string{"team-a"}, wantNamespace: ""},
+		{name: "namespaces not listed", binding: clusterRoleBinding, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.ListedGVRs = map[string]bool{"rbac.authorization.k8s.io/v1/clusterrolebindings": true}
+		}},
+		{name: "namespaces listed with a rule field selector only", binding: clusterRoleBinding, namespaces: []string{"team-a"}, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.ListedGVRs[namespacesGVR] = false
+		}},
+		{name: "listing namespaces failed", binding: clusterRoleBinding, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.InfoMap = map[string]apis.StatusInfo{namespacesGVR: {InnerStatus: apis.StatusSkipped, InnerInfo: "forbidden"}}
+		}},
+		{name: "listing namespaces failed in part", binding: clusterRoleBinding, namespaces: []string{"team-a"}, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.PartialGVRFailures = []cautils.PartialGVRPull{{GVR: namespacesGVR, Error: "timeout"}}
+		}},
+		{name: "label selector", binding: clusterRoleBinding, namespaces: []string{"team-a"}, labelFiltered: true, wantNamespace: "team-b"},
+		{name: "scan of the missing namespace only", binding: clusterRoleBinding, wantNamespace: ""},
+		{name: "namespaces listed for the report only", binding: clusterRoleBinding, wantNamespace: "", change: func(session *cautils.OPASessionObj) {
+			session.ListedGVRs = map[string]bool{"rbac.authorization.k8s.io/v1/clusterrolebindings": true}
+			session.ClusterNamespaces = map[string]bool{"team-a": true}
+		}},
+		{name: "namespaces listed for the report only, existing namespace", binding: clusterRoleBinding, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.ListedGVRs = map[string]bool{"rbac.authorization.k8s.io/v1/clusterrolebindings": true}
+			session.ClusterNamespaces = map[string]bool{"team-a": true, "team-b": true}
+		}},
+		{name: "label selector, namespaces listed for the report", binding: roleBinding, labelFiltered: true, wantNamespace: "team-a", change: func(session *cautils.OPASessionObj) {
+			session.ClusterNamespaces = map[string]bool{"team-a": true}
+		}},
+		{name: "hidden or encrypted names, namespaces listed for the report", binding: clusterRoleBinding, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.SourcePathsAnonymized = true
+			session.ClusterNamespaces = map[string]bool{"team-a": true}
+		}},
+		{name: "single workload scan", binding: clusterRoleBinding, namespaces: []string{"team-a"}, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.SingleResourceScan = workloadinterface.NewWorkloadObj(object("v1", "Pod", "team-a", "web"))
+		}},
+		{name: "hidden or encrypted names", binding: clusterRoleBinding, namespaces: []string{"res-1"}, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.SourcePathsAnonymized = true
+		}},
+		{name: "manifest scan", binding: clusterRoleBinding, namespaces: []string{"team-a"}, wantNamespace: "team-b", change: func(session *cautils.OPASessionObj) {
+			session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.File
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			session := cautils.NewOPASessionObjMock()
+			session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+			session.ListedGVRs = map[string]bool{namespacesGVR: true}
+			for _, name := range tt.namespaces {
+				session.AllResources["namespace-"+name] = localworkload.NewLocalWorkload(object("v1", "Namespace", "", name))
+			}
+			subject := maps.Clone(serviceAccount)
+			if tt.subject != nil {
+				subject = maps.Clone(tt.subject)
+			}
+			want := []policyReportResourceRef{{Kind: subject["kind"].(string), Name: subject["name"].(string)}}
+			if namespace, ok := subject["namespace"].(string); ok {
+				want[0].Namespace = namespace
+			}
+			subject["relatedObjects"] = []any{tt.binding, object(rbac, "ClusterRole", "", "cluster-admin")}
+			session.AllResources["subject"] = objectsenvelopes.NewRegoResponseVectorObject(subject)
+			session.ResourcesResult["subject"] = resourcesresults.Result{
+				ResourceID: "subject",
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{ControlID: "C-0035", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+				},
+			}
+			if tt.change != nil {
+				tt.change(session)
+			}
+
+			output := filepath.Join(t.TempDir(), "report.yaml")
+			pp := NewPolicyReportPrinter()
+			pp.SetLabelFiltered(tt.labelFiltered)
+			require.NoError(t, pp.SetWriter(context.Background(), output))
+			require.NoError(t, pp.ActionPrint(context.Background(), session, nil))
+			require.NoError(t, pp.CloseWriter())
+			content, err := os.ReadFile(output)
+			require.NoError(t, err)
+			require.NotContains(t, string(content), "---", "one report only")
+			var report policyReport
+			require.NoError(t, yaml.UnmarshalStrict(content, &report))
+
+			wantKind := clusterPolicyReportKind
+			if tt.wantNamespace != "" {
+				wantKind = policyReportKind
+			}
+			assert.Equal(t, wantKind, report.Kind)
+			assert.Equal(t, tt.wantNamespace, report.Metadata.Namespace)
+			assert.Equal(t, policyReportSummary{Fail: 1}, report.Summary)
+			require.Len(t, report.Results, 1)
+			assert.Equal(t, want, report.Results[0].Resources, "the result still names the subject")
+		})
+	}
 }
 
 // TestBuildPolicyReports_SurfacesClusterSkippedControls asserts that cluster-wide skipped controls
@@ -325,7 +517,7 @@ func TestBuildPolicyReports_SurfacesClusterSkippedControls(t *testing.T) {
 		},
 	}
 
-	reports := buildPolicyReports(session)
+	reports := buildPolicyReports(session, nil)
 	require.Len(t, reports, 1, "must emit ClusterPolicyReport even without evaluated resources")
 	clusterReport := reports[0]
 	assert.Equal(t, clusterPolicyReportKind, clusterReport.Kind)
@@ -396,7 +588,7 @@ func TestBuildPolicyReports_NamespaceOnlyScanEmitsClusterReportForSkippedControl
 		},
 	}
 
-	reports := buildPolicyReports(session)
+	reports := buildPolicyReports(session, nil)
 	require.Len(t, reports, 2, "must emit ClusterPolicyReport (for cluster skipped control) and PolicyReport (for default namespace)")
 
 	// ClusterPolicyReport has namespace == "" which sorts before "default"
@@ -454,7 +646,7 @@ func TestBuildPolicyReports_DoesNotDuplicateEmittedClusterResourceControls(t *te
 		},
 	}
 
-	reports := buildPolicyReports(session)
+	reports := buildPolicyReports(session, nil)
 	require.Len(t, reports, 1)
 	clusterReport := reports[0]
 	assert.Equal(t, clusterPolicyReportKind, clusterReport.Kind)
@@ -536,7 +728,7 @@ func TestBuildPolicyReports_RetainsClusterVerdictAndEmitsSkippedControlOnTimeout
 				},
 			}
 
-			reports := buildPolicyReports(session)
+			reports := buildPolicyReports(session, nil)
 			require.Len(t, reports, 1)
 			clusterReport := reports[0]
 			assert.Equal(t, clusterPolicyReportKind, clusterReport.Kind)
@@ -586,7 +778,7 @@ func TestActionPrint_PolicyReport_NilWriterReturnsError(t *testing.T) {
 func TestBuildPolicyReports_NilSafety(t *testing.T) {
 	t.Run("nil session returns nil without panic", func(t *testing.T) {
 		require.NotPanics(t, func() {
-			reports := buildPolicyReports(nil)
+			reports := buildPolicyReports(nil, nil)
 			assert.Nil(t, reports)
 		})
 	})
@@ -596,7 +788,7 @@ func TestBuildPolicyReports_NilSafety(t *testing.T) {
 		session.Report.SummaryDetails.Controls = nil
 
 		require.NotPanics(t, func() {
-			reports := buildPolicyReports(session)
+			reports := buildPolicyReports(session, nil)
 			require.NotNil(t, reports)
 		})
 	})
@@ -626,4 +818,24 @@ func TestPolicyReport_NilReceiverSafety(t *testing.T) {
 		pp.Score(100)
 		pp.PrintNextSteps()
 	})
+}
+
+// The built-in scope table agrees with well-known kinds of both scopes.
+func TestBuiltinKindScopes(t *testing.T) {
+	scopes := builtinKindScopes()
+	for gk, want := range map[schema.GroupKind]bool{
+		{Kind: "Pod"}:                       true,
+		{Kind: "ConfigMap"}:                 true,
+		{Kind: "Namespace"}:                 false,
+		{Kind: "Node"}:                      false,
+		{Group: "apps", Kind: "Deployment"}: true,
+		{Group: "rbac.authorization.k8s.io", Kind: "Role"}:                         true,
+		{Group: "rbac.authorization.k8s.io", Kind: "ClusterRole"}:                  false,
+		{Group: "storage.k8s.io", Kind: "StorageClass"}:                            false,
+		{Group: "admissionregistration.k8s.io", Kind: "ValidatingAdmissionPolicy"}: false,
+	} {
+		got, found := scopes[gk]
+		assert.True(t, found, "%s missing", gk)
+		assert.Equal(t, want, got, "%s namespaced", gk)
+	}
 }

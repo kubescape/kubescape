@@ -77,8 +77,12 @@ type dependabotConfig struct {
 func repoRoot(t *testing.T) string {
 	t.Helper()
 
-	// internal/ghworkflows -> repository root
-	return filepath.Join(testutils.CurrentDir(), "..", "..")
+	// internal/ghworkflows -> repository root. Resolve symlinks so a checkout
+	// reached through one is still walked: WalkDir does not descend into a
+	// root that is a symlink.
+	root, err := filepath.EvalSymlinks(filepath.Join(testutils.CurrentDir(), "..", ".."))
+	require.NoError(t, err)
+	return root
 }
 
 func dependabotConfigPath(t *testing.T) string {

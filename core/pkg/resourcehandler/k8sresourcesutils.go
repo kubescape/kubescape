@@ -60,7 +60,7 @@ var (
 	// and collected together with the cloud resources (cautils.CloudResources).
 	MapResourceToApiGroupCloud = map[string][]string{
 		ClusterDescribe:         {"container.googleapis.com/v1", "eks.amazonaws.com/v1", "management.azure.com/v1"},
-		DescribeRepositories:    {"container.googleapis.com/v1", "eks.amazonaws.com/v1"}, //TODO - add azure when ensure-image-scanning-enabled-cloud supports ACR
+		DescribeRepositories:    {"container.googleapis.com/v1", "eks.amazonaws.com/v1", "management.azure.com/v1"},
 		ListEntitiesForPolicies: {"container.googleapis.com/v1", "eks.amazonaws.com/v1", "management.azure.com/v1"},
 		PolicyVersion:           {"eks.amazonaws.com/v1", "management.azure.com/v1"},
 		APIServerInfo:           {"apiserverinfo.kubescape.cloud/v1beta0"},
@@ -189,10 +189,19 @@ func isExternalResource(triplet string) bool {
 	return len(mapKSResourceToApiGroup(resource)) > 0
 }
 
-func insertControls(resource string, resourceToControl map[string][]string, control reporthandling.Control) {
-	ksResources := mapKSResourceToApiGroup(resource)
-	for _, ksResource := range ksResources {
+func insertControls(resource, apiGroup string, resourceToControl map[string][]string, control reporthandling.Control) {
+	// Cloud resources are served under the API group of each provider, and a
+	// rule collects only the groups it selects. Recording the groups it does
+	// not select would add a dependency that is never fetched, and
+	// BuildScanCoverage reads such a dependency as collected. Other resources
+	// keep resolving by name, because a rule may spell a Kubescape-served
+	// resource (host data) under a group of its own.
+	_, isCloudResource := MapResourceToApiGroupCloud[resource]
+	for _, ksResource := range mapKSResourceToApiGroup(resource) {
 		group, version := k8sinterface.SplitApiVersion(ksResource)
+		if isCloudResource && !apiGroupMatches(apiGroup, group) {
+			continue
+		}
 		r := k8sinterface.JoinResourceTriplets(group, version, resource)
 		if !slices.Contains(resourceToControl[r], control.ControlID) {
 			resourceToControl[r] = append(resourceToControl[r], control.ControlID)
@@ -257,6 +266,13 @@ func dynamicMatchSelects(match reporthandling.RuleMatchObjects, group, version, 
 		slices.ContainsFunc(match.Resources, func(r string) bool { return r == "*" || strings.EqualFold(r, resource) })
 }
 
+// apiGroupMatches reports whether an apiGroup selected by a rule covers group,
+// with the same rules the dynamic match evaluator uses: "*" matches any group
+// and "core" matches the empty group.
+func apiGroupMatches(apiGroup, group string) bool {
+	return apiGroup == "*" || apiGroup == group || (apiGroup == "core" && group == "")
+}
+
 func insertKSResourcesAndControls(k8sResources map[string]map[string]map[string]any, match reporthandling.RuleMatchObjects, resourceToControl map[string][]string, control reporthandling.Control) {
 	for _, apiGroup := range match.APIGroups {
 		if v, ok := k8sResources[apiGroup]; !ok || v == nil {
@@ -270,7 +286,7 @@ func insertKSResourcesAndControls(k8sResources map[string]map[string]map[string]
 				if _, ok := k8sResources[apiGroup][apiVersions][resource]; !ok {
 					k8sResources[apiGroup][apiVersions][resource] = nil
 				}
-				insertControls(resource, resourceToControl, control)
+				insertControls(resource, apiGroup, resourceToControl, control)
 			}
 		}
 	}

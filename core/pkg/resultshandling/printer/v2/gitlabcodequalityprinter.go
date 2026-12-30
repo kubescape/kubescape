@@ -87,9 +87,6 @@ func (cp *GitLabCodeQualityPrinter) ActionPrint(ctx context.Context, opaSessionO
 	if cp == nil {
 		return fmt.Errorf("failed to write gitlab-codequality results: printer is nil")
 	}
-	if err := printer.PrepareOutput(cp.writer); err != nil {
-		return err
-	}
 	if opaSessionObj == nil || opaSessionObj.Report == nil {
 		return fmt.Errorf("gitlab-codequality output is only supported for configuration scanning: image findings have no repository file to anchor to")
 	}
@@ -101,10 +98,14 @@ func (cp *GitLabCodeQualityPrinter) ActionPrint(ctx context.Context, opaSessionO
 	}
 
 	encoded, err := json.MarshalIndent(cp.collectIssues(ctx, opaSessionObj), "", "  ")
-	if err == nil {
-		_, err = cp.writer.Write(encoded)
-	}
 	if err != nil {
+		logger.L().Ctx(ctx).Error("failed to write results in GitLab Code Quality format", helpers.Error(err))
+		return fmt.Errorf("failed to write results in GitLab Code Quality format: %w", err)
+	}
+	if err := printer.PrepareOutput(cp.writer); err != nil {
+		return err
+	}
+	if _, err := cp.writer.Write(encoded); err != nil {
 		logger.L().Ctx(ctx).Error("failed to write results in GitLab Code Quality format", helpers.Error(err))
 		return fmt.Errorf("failed to write results in GitLab Code Quality format: %w", err)
 	}
@@ -123,7 +124,7 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 			continue
 		}
 
-		resourceSource := opaSessionObj.ResourceSource[resourceID]
+		resourceSource := reportedSource(opaSessionObj, resourceID)
 		relPath := resourceSource.RelativePath
 		if relPath == "" {
 			withoutFilePath++
@@ -137,15 +138,15 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
 		})
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, resource := range groupByManifest(failed) {
-		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab Code Quality")
 		res, _ := opaSessionObj.GetResource(resource.resourceID)
 
 		for _, toPin := range opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls {
@@ -161,8 +162,12 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 			}
 
 			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
-			line := codeQualityLine(opaSessionObj, locationResolver, &evidence, resource.resourceID)
-			issues = append(issues, toCodeQualityIssue(ctl, &evidence, res, resource.resourceID, resource.relPath, line, cp.showSecrets))
+			line := 1
+			if !resource.privateCheckout {
+				resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitLab Code Quality")
+				line = codeQualityLine(opaSessionObj, resolver, &evidence, resource.resourceID)
+			}
+			issues = append(issues, toCodeQualityIssue(ctl, &evidence, res, resource.resourceID, resource.relPath, line, cp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID)))
 		}
 	}
 
@@ -178,18 +183,18 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 	return issues
 }
 
-func toCodeQualityIssue(ctl reportsummary.IControlSummary, ac *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, resourceID, filePath string, line int, showSecrets bool) codeQualityIssue {
+func toCodeQualityIssue(ctl reportsummary.IControlSummary, ac *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, resourceID, filePath string, line int, showSecrets bool, preserved ...map[string]string) codeQualityIssue {
 	controlID := ctl.GetID()
 	description := fmt.Sprintf("%s %s", controlID, ctl.GetName())
 	if resource != nil {
-		description += fmt.Sprintf(" (%s/%s)", resource.GetKind(), resource.GetName())
+		description += fmt.Sprintf(" (%s/%s)", resource.GetKind(), resourceDisplayName(resource))
 	}
 
 	return codeQualityIssue{
 		Type:        gitLabCodeQualityIssueType,
 		CheckName:   controlID,
 		Description: description,
-		Content:     codeQualityContent{Body: codeQualityBody(ctl, ac, resource, showSecrets)},
+		Content:     codeQualityContent{Body: codeQualityBody(ctl, ac, resource, showSecrets, preserved...)},
 		Categories:  []string{gitLabCodeQualityCategory},
 		Severity:    codeQualitySeverity(ctl.GetScoreFactor()),
 		Fingerprint: codeQualityFingerprint(controlID, resource, resourceID, filePath),
@@ -216,6 +221,10 @@ func codeQualityFingerprint(controlID string, resource workloadinterface.IMetada
 	identity := resourceID
 	if resource != nil {
 		identity = apiGroup(resource.GetApiVersion()) + "/" + resource.GetKind() + "/" + resource.GetNamespace() + "/" + resource.GetName()
+		// an RBAC subject can be bound more than once in the same file
+		if binding, _, ok := rbacSubjectBinding(resource); ok {
+			identity += "/" + binding.GetKind() + "/" + binding.GetNamespace() + "/" + binding.GetName()
+		}
 	}
 	return gitLabVulnerabilityID(controlID, identity, filePath)
 }
@@ -230,21 +239,10 @@ func apiGroup(apiVersion string) string {
 }
 
 func codeQualityLine(opaSessionObj *cautils.OPASessionObj, resolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) int {
-	if location, ok := lookupFixLocation(opaSessionObj, resolver, ac, resourceID); ok {
-		return location.Line
-	}
-	if resolver == nil {
-		return 1
-	}
-	if docIndex, ok := getDocIndex(opaSessionObj, resourceID); ok {
-		if location, _ := resolver.ResolveLocation("kind", docIndex); location.Line > 0 {
-			return location.Line
-		}
-	}
-	return 1
+	return resolveFixLocation(opaSessionObj, resolver, ac, resourceID).Line
 }
 
-func codeQualityBody(ctl reportsummary.IControlSummary, ac *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, showSecrets bool) string {
+func codeQualityBody(ctl reportsummary.IControlSummary, ac *resourcesresults.ResourceAssociatedControl, resource workloadinterface.IMetadata, showSecrets bool, preserved ...map[string]string) string {
 	var sections []string
 	if d := strings.TrimSpace(ctl.GetDescription()); d != "" {
 		sections = append(sections, d)
@@ -253,7 +251,7 @@ func codeQualityBody(ctl reportsummary.IControlSummary, ac *resourcesresults.Res
 		sections = append(sections, "**Remediation:** "+r)
 	}
 	if resource != nil {
-		if paths := AssistedRemediationPathsWithCurrentValuesFiltered(ac, resource, showSecrets); len(paths) > 0 {
+		if paths := AssistedRemediationPathsWithCurrentValuesFiltered(ac, resource, showSecrets, preserved...); len(paths) > 0 {
 			sections = append(sections, "**Failed paths:**\n\n- `"+strings.Join(paths, "`\n- `")+"`")
 		}
 	}

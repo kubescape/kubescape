@@ -199,3 +199,42 @@ func TestPrintImageScanningSummary_KEVCount(t *testing.T) {
 		})
 	}
 }
+
+func TestImagePrinter_NilPackageAndSeverityEntriesDoNotPanic(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "pretty-nil-*")
+	require.NoError(t, err)
+	defer f.Close()
+
+	summary := &imageprinter.ImageScanSummary{
+		Images: []string{"nginx:latest"},
+		CVEs: []imageprinter.CVE{
+			{ID: "CVE-2026-0001", Severity: "Critical", Package: "openssl", Version: "3.0.0", Image: "nginx:latest"},
+		},
+		PackageScores: map[string]*imageprinter.PackageScore{
+			"openssl": {
+				Name:    "openssl",
+				Version: "3.0.0",
+				Score:   10,
+				MapSeverityToCVEsNumber: map[string]int{
+					"Critical": 1,
+				},
+			},
+			"nil-package": nil,
+		},
+		MapsSeverityToSummary: map[string]*imageprinter.SeveritySummary{
+			"Critical": {NumberOfCVEs: 1},
+			"High":     nil,
+		},
+	}
+
+	require.NotPanics(t, func() {
+		sortedPkgs := getSortPackageScores(summary.PackageScores)
+		assert.Equal(t, []string{"openssl"}, sortedPkgs)
+
+		sortedSevs := getSortedSeverityKeys(summary.MapsSeverityToSummary)
+		assert.Equal(t, []string{"Critical"}, sortedSevs)
+
+		ip := NewImagePrinter(f, false)
+		ip.PrintImageScanning(summary)
+	})
+}

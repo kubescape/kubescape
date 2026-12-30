@@ -75,7 +75,8 @@ func newClusterHandler(results []resourcesresults.Result, resources []reporthand
 		reportObj: &reporthandlingv2.PostureReport{
 			Metadata: reporthandlingv2.Metadata{
 				ScanMetadata: reporthandlingv2.ScanMetadata{
-					ScanningTarget: reporthandlingv2.Cluster,
+					ScanningTarget:   reporthandlingv2.Cluster,
+					KubescapeVersion: "v4.0.24",
 				},
 				// Required, not decoration: Cluster is the zero enum value, so
 				// the context is what distinguishes a real cluster scan from a
@@ -213,6 +214,22 @@ func TestResolveResourceSource_Cluster(t *testing.T) {
 		assert.Contains(t, src.skipReason, "redact container environment variables")
 	})
 
+	t.Run("a workload whose only configuration was envFrom is skipped", func(t *testing.T) {
+		// The scan removes envFrom and, with no env on the container, nothing
+		// else shows it was there. It leaves one entry with only the
+		// placeholder prefix, so the fix is declined instead of a manifest that
+		// drops the live envFrom when applied over a client-side apply.
+		res := clusterResource("Deployment", "envfrom-only")
+		containers := res.Object.(map[string]any)["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+		containers[0].(map[string]any)["envFrom"] = []any{
+			map[string]any{"prefix": "XXXXXX"},
+		}
+
+		src := h.resolveResourceSource(context.Background(), res)
+		assert.False(t, src.inMemory)
+		assert.Contains(t, src.skipReason, "redact container environment variables")
+	})
+
 	t.Run("a Secret is skipped", func(t *testing.T) {
 		res := &reporthandling.Resource{
 			ResourceID: "/v1/default/Secret/creds",
@@ -226,6 +243,67 @@ func TestResolveResourceSource_Cluster(t *testing.T) {
 		src := h.resolveResourceSource(context.Background(), res)
 		assert.False(t, src.inMemory)
 		assert.Contains(t, src.skipReason, "redact this resource's data")
+	})
+
+	t.Run("a workload with a redacted value outside env is skipped", func(t *testing.T) {
+		// The scan also masks secret-looking args, annotations, probe headers
+		// and URL passwords, often as part of a longer string. Observed on a
+		// kind cluster: after `fix | kubectl apply`, the real value of a
+		// Deployment's --db-password flag was replaced with XXXXXX and the
+		// app crash-looped with "login failed".
+		tests := []struct {
+			name   string
+			redact func(obj map[string]any)
+		}{
+			{
+				name: "secret flag in args",
+				redact: func(obj map[string]any) {
+					containers := obj["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					containers[0].(map[string]any)["args"] = []any{"--db-password=XXXXXX"}
+				},
+			},
+			{
+				name: "secret annotation on the pod template",
+				redact: func(obj map[string]any) {
+					template := obj["spec"].(map[string]any)["template"].(map[string]any)
+					template["metadata"] = map[string]any{
+						"annotations": map[string]any{"vault.hashicorp.com/agent-inject-secret-db": "XXXXXX"},
+					}
+				},
+			},
+			{
+				name: "password in the middle of a URL arg",
+				redact: func(obj map[string]any) {
+					containers := obj["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					containers[0].(map[string]any)["args"] = []any{"postgres://web:XXXXXX@db:5432/web"}
+				},
+			},
+			{
+				name: "secret probe header",
+				redact: func(obj map[string]any) {
+					containers := obj["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+					containers[0].(map[string]any)["readinessProbe"] = map[string]any{
+						"httpGet": map[string]any{
+							"path": "/",
+							"port": int64(80),
+							"httpHeaders": []any{
+								map[string]any{"name": "Authorization", "value": "XXXXXX"},
+							},
+						},
+					}
+				},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				res := clusterResource("Deployment", "app")
+				tt.redact(res.Object.(map[string]any))
+
+				src := h.resolveResourceSource(context.Background(), res)
+				assert.False(t, src.inMemory)
+				assert.Contains(t, src.skipReason, "scanner-redacted values")
+			})
+		}
 	})
 
 	t.Run("a workload without env is still patchable", func(t *testing.T) {
@@ -406,4 +484,58 @@ func TestPrepareResourcesToFix_FileScanUnchanged(t *testing.T) {
 	require.Len(t, toFix, 1)
 	assert.False(t, toFix[0].inMemory)
 	assert.Equal(t, manifest, toFix[0].FilePath, "the resolved manifest path must be unchanged")
+}
+
+func TestResolveClusterResourceSource_LegacyEnvFromReport(t *testing.T) {
+	// An envFrom-only workload as an old scan recorded it: no envFrom, no marker.
+	for _, version := range []string{"", "unknown", "v4.0.9", "v4.0.23"} {
+		t.Run(version, func(t *testing.T) {
+			handler := newClusterHandler(nil, nil)
+			handler.reportObj.Metadata.ScanMetadata.KubescapeVersion = version
+
+			src := handler.resolveClusterResourceSource(clusterResource("Deployment", "envfrom-only"))
+
+			assert.False(t, src.inMemory)
+			assert.Equal(t, envFromUnknown, src.skipReason)
+		})
+	}
+}
+
+func TestResolveClusterResourceSource_MarkedReport(t *testing.T) {
+	for _, version := range []string{"v4.0.24", "v4.0.24-rc.1", "v4.1.0"} {
+		t.Run(version, func(t *testing.T) {
+			handler := newClusterHandler(nil, nil)
+			handler.reportObj.Metadata.ScanMetadata.KubescapeVersion = version
+
+			src := handler.resolveClusterResourceSource(clusterResource("Deployment", "app"))
+
+			assert.True(t, src.inMemory, src.skipReason)
+		})
+	}
+}
+
+func TestEnvFromMayBeMissing_NoContainers(t *testing.T) {
+	assert.False(t, envFromMayBeMissing(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "Role",
+		"metadata":   map[string]any{"name": "r"},
+	}, ""))
+}
+
+// A PodTemplate keeps its containers at template.spec, not spec.template.spec.
+func TestPodTemplateContainersAreRead(t *testing.T) {
+	template := func(container map[string]any) map[string]any {
+		return map[string]any{
+			"apiVersion": "v1",
+			"kind":       "PodTemplate",
+			"metadata":   map[string]any{"name": "t", "namespace": "default"},
+			"template":   map[string]any{"spec": map[string]any{"containers": []any{container}}},
+		}
+	}
+
+	assert.True(t, envFromMayBeMissing(template(map[string]any{"name": "c"}), "v4.0.23"))
+	assert.NotEmpty(t, redactedContentReason(template(map[string]any{
+		"name": "c",
+		"env":  []any{map[string]any{"name": "A", "value": "b"}},
+	})))
 }

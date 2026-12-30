@@ -1,0 +1,29 @@
+per-context: CLI exits 0/0, 4 report pairs
+normalized unified diff: baseline/per-context/report.alpha.json head/per-context/report.alpha.json
+exit=0; baseline sha256=c776341aa10b2d46013f4a357da9784b3562b2bbf2040f3163aa2fba08bcadf4; head sha256=c776341aa10b2d46013f4a357da9784b3562b2bbf2040f3163aa2fba08bcadf4
+normalized unified diff: baseline/per-context/report.beta.json head/per-context/report.beta.json
+exit=0; baseline sha256=12f2beaf5a6aad775be7f01a1aa7ed755e94bc09ef58ee9e870033a07d38323e; head sha256=12f2beaf5a6aad775be7f01a1aa7ed755e94bc09ef58ee9e870033a07d38323e
+normalized unified diff: baseline/per-context/report.delta.json head/per-context/report.delta.json
+exit=0; baseline sha256=fd346e9a01d1d3e837ec9694a6df225a3049258ed2b58a326bd63375231495d2; head sha256=fd346e9a01d1d3e837ec9694a6df225a3049258ed2b58a326bd63375231495d2
+normalized unified diff: baseline/per-context/report.gamma.json head/per-context/report.gamma.json
+exit=0; baseline sha256=0cf282be560750084f23dd2ed137f17f3581bcdc01ee4195f69c1025b6158b7b; head sha256=0cf282be560750084f23dd2ed137f17f3581bcdc01ee4195f69c1025b6158b7b
+gate: CLI exits 1/1, 4 report pairs
+normalized unified diff: baseline/gate/report.alpha.json head/gate/report.alpha.json
+exit=0; baseline sha256=1e9cc0edadb09b6e1a462480a28e3754eae42b6b35166c34ad19b448b7a49255; head sha256=1e9cc0edadb09b6e1a462480a28e3754eae42b6b35166c34ad19b448b7a49255
+normalized unified diff: baseline/gate/report.beta.json head/gate/report.beta.json
+exit=0; baseline sha256=05c9e90dbb2420aeb2b826d0770df55ef686f2a97edb5aeefdc0ae77083b2ae0; head sha256=05c9e90dbb2420aeb2b826d0770df55ef686f2a97edb5aeefdc0ae77083b2ae0
+normalized unified diff: baseline/gate/report.delta.json head/gate/report.delta.json
+exit=0; baseline sha256=c7f973740dbde3375c54bc0a2a1c60a9cd7122b274ac7eaef0530b4a05375fe4; head sha256=c7f973740dbde3375c54bc0a2a1c60a9cd7122b274ac7eaef0530b4a05375fe4
+normalized unified diff: baseline/gate/report.gamma.json head/gate/report.gamma.json
+exit=0; baseline sha256=7c9ce897a469040e7db0a12821061f68815137f5f41406f1fb5d58e380613987; head sha256=7c9ce897a469040e7db0a12821061f68815137f5f41406f1fb5d58e380613987
+fleet-report: CLI exits 0/0, 5 report pairs
+normalized unified diff: baseline/fleet-report/fleet.json head/fleet-report/fleet.json
+exit=0; baseline sha256=7f86a7f5ea1616e3a0ae4ce17fdc391ef10eefb7233c243a89296597d7f11dbd; head sha256=7f86a7f5ea1616e3a0ae4ce17fdc391ef10eefb7233c243a89296597d7f11dbd
+normalized unified diff: baseline/fleet-report/report.alpha.json head/fleet-report/report.alpha.json
+exit=0; baseline sha256=c776341aa10b2d46013f4a357da9784b3562b2bbf2040f3163aa2fba08bcadf4; head sha256=c776341aa10b2d46013f4a357da9784b3562b2bbf2040f3163aa2fba08bcadf4
+normalized unified diff: baseline/fleet-report/report.beta.json head/fleet-report/report.beta.json
+exit=0; baseline sha256=12f2beaf5a6aad775be7f01a1aa7ed755e94bc09ef58ee9e870033a07d38323e; head sha256=12f2beaf5a6aad775be7f01a1aa7ed755e94bc09ef58ee9e870033a07d38323e
+normalized unified diff: baseline/fleet-report/report.delta.json head/fleet-report/report.delta.json
+exit=0; baseline sha256=fd346e9a01d1d3e837ec9694a6df225a3049258ed2b58a326bd63375231495d2; head sha256=fd346e9a01d1d3e837ec9694a6df225a3049258ed2b58a326bd63375231495d2
+normalized unified diff: baseline/fleet-report/report.gamma.json head/fleet-report/report.gamma.json
+exit=0; baseline sha256=0cf282be560750084f23dd2ed137f17f3581bcdc01ee4195f69c1025b6158b7b; head sha256=0cf282be560750084f23dd2ed137f17f3581bcdc01ee4195f69c1025b6158b7b

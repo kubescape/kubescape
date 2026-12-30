@@ -60,6 +60,10 @@ func decryptPodSpecs(node any, dek *ReportKey) error {
 			return err
 		}
 
+		if err := decryptVolumes(v, dek); err != nil {
+			return err
+		}
+
 		for _, child := range v {
 			if err := decryptPodSpecs(child, dek); err != nil {
 				return err
@@ -432,13 +436,18 @@ func decryptUnstructuredEnvFrom(container map[string]any, dek *ReportKey) error 
 // References that do not contain a name are left unchanged.
 
 func decryptUnstructuredReference(obj map[string]any, key string, dek *ReportKey) error {
+	return decryptUnstructuredNamedReference(obj, key, "name", dek)
+}
 
+// decryptUnstructuredNamedReference restores a named string field on an
+// unstructured Kubernetes reference map at obj[key][field].
+func decryptUnstructuredNamedReference(obj map[string]any, key, field string, dek *ReportKey) error {
 	ref, ok := obj[key].(map[string]any)
 	if !ok {
 		return nil
 	}
 
-	name, ok := ref["name"].(string)
+	name, ok := ref[field].(string)
 	if !ok || name == "" {
 		return nil
 	}
@@ -448,7 +457,7 @@ func decryptUnstructuredReference(obj map[string]any, key string, dek *ReportKey
 		return err
 	}
 
-	ref["name"] = decryptedName
+	ref[field] = decryptedName
 
 	return nil
 }
@@ -551,6 +560,122 @@ func decryptServiceAccountName(obj map[string]any, dek *ReportKey) error {
 		}
 
 		obj[key] = name
+	}
+
+	return nil
+}
+
+// decryptVolumes restores encrypted Secret, ConfigMap, PVC, CSI, and Projected
+// volume source references across both typed and unstructured pod specs.
+func decryptVolumes(obj map[string]any, dek *ReportKey) error {
+	rawVolumes, ok := obj["volumes"]
+	if !ok || rawVolumes == nil {
+		return nil
+	}
+
+	switch volumes := rawVolumes.(type) {
+	case []corev1.Volume:
+		if err := decryptTypedVolumes(volumes, dek); err != nil {
+			return err
+		}
+		obj["volumes"] = volumes
+	case []any:
+		for _, item := range volumes {
+			volume, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if err := decryptUnstructuredVolume(volume, dek); err != nil {
+				return err
+			}
+		}
+		obj["volumes"] = volumes
+	}
+
+	return nil
+}
+
+func decryptNonEmptyString(target *string, dek *ReportKey) error {
+	if target == nil || *target == "" {
+		return nil
+	}
+	decrypted, err := decryptIfEncrypted(*target, dek)
+	if err != nil {
+		return err
+	}
+	*target = decrypted
+	return nil
+}
+
+func decryptTypedVolumes(volumes []corev1.Volume, dek *ReportKey) error {
+	for i := range volumes {
+		v := &volumes[i]
+
+		var targets []*string
+		if v.Secret != nil {
+			targets = append(targets, &v.Secret.SecretName)
+		}
+		if v.ConfigMap != nil {
+			targets = append(targets, &v.ConfigMap.Name)
+		}
+		if v.PersistentVolumeClaim != nil {
+			targets = append(targets, &v.PersistentVolumeClaim.ClaimName)
+		}
+		if v.CSI != nil && v.CSI.NodePublishSecretRef != nil {
+			targets = append(targets, &v.CSI.NodePublishSecretRef.Name)
+		}
+		if v.Projected != nil {
+			for j := range v.Projected.Sources {
+				src := &v.Projected.Sources[j]
+				if src.Secret != nil {
+					targets = append(targets, &src.Secret.Name)
+				}
+				if src.ConfigMap != nil {
+					targets = append(targets, &src.ConfigMap.Name)
+				}
+			}
+		}
+
+		for _, target := range targets {
+			if err := decryptNonEmptyString(target, dek); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func decryptUnstructuredVolume(volume map[string]any, dek *ReportKey) error {
+	if err := decryptUnstructuredNamedReference(volume, "secret", "secretName", dek); err != nil {
+		return err
+	}
+	if err := decryptUnstructuredReference(volume, "configMap", dek); err != nil {
+		return err
+	}
+	if err := decryptUnstructuredNamedReference(volume, "persistentVolumeClaim", "claimName", dek); err != nil {
+		return err
+	}
+	if csi, ok := volume["csi"].(map[string]any); ok {
+		if err := decryptUnstructuredReference(csi, "nodePublishSecretRef", dek); err != nil {
+			return err
+		}
+	}
+	if projected, ok := volume["projected"].(map[string]any); ok {
+		if sources, ok := projected["sources"].([]any); ok {
+			for _, item := range sources {
+				source, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if err := decryptUnstructuredReference(source, "secret", dek); err != nil {
+					return err
+				}
+				if err := decryptUnstructuredReference(source, "configMap", dek); err != nil {
+					return err
+				}
+			}
+		}
 	}
 
 	return nil

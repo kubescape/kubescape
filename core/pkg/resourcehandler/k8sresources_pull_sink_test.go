@@ -249,9 +249,7 @@ func TestPullSingleResourceInto_SinkErrorStopsTheSelectorAndIsReported(t *testin
 	require.ErrorIs(t, err, sinkErr)
 }
 
-// Parent filtering happens before the sink, so a sink never stores an object
-// the eager collector would have dropped.
-func TestPullSingleResourceInto_FiltersOwnedWorkloadsBeforeTheSink(t *testing.T) {
+func TestPullSingleResourceInto_YieldsOwnedWorkloadsForComparison(t *testing.T) {
 	owned := sinkTestPod("owned-pod", "default")
 	owned.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "rs", UID: "1"}})
 
@@ -265,7 +263,7 @@ func TestPullSingleResourceInto_FiltersOwnedWorkloadsBeforeTheSink(t *testing.T)
 
 	require.NoError(t, err)
 	require.Empty(t, selectorErrs)
-	assert.Equal(t, []string{"bare-pod"}, collectNames(seen))
+	assert.Equal(t, []string{"bare-pod", "owned-pod"}, collectNames(seen))
 }
 
 // A cancelled scan reaches no sink at all: cancellation must not leave a
@@ -341,4 +339,31 @@ func collectMetadataNames(resources map[string]workloadinterface.IMetadata) []st
 	}
 	sort.Strings(names)
 	return names
+}
+
+func TestPullSingleResourceIntoRejectsNamespaceFiltersForUnknownCustomNamespaceScope(t *testing.T) {
+	gvr := schema.GroupVersionResource{Group: "tenant.example.com", Version: "v1", Resource: "namespaces"}
+	for _, tt := range []struct {
+		name     string
+		selector IFieldSelector
+	}{
+		{name: "include", selector: NewIncludeSelector("team-a")},
+		{name: "exclude", selector: NewExcludeSelector("team-b")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lister := newPagedLister(2).serve("", sinkTestPod("demo", "team-a"), sinkTestPod("other", "team-b"))
+			var collected []string
+			failures, err := lister.handler().pullSingleResourceInto(context.Background(), &gvr, "", "", tt.selector, nil, func(obj *unstructured.Unstructured) error {
+				collected = append(collected, obj.GetNamespace()+"/"+obj.GetName())
+				return nil
+			})
+
+			require.NoError(t, err)
+			assert.Empty(t, lister.recordedCalls(), "scope must be known before issuing a filtered LIST")
+			assert.Empty(t, collected)
+			require.Len(t, failures, 1)
+			assert.ErrorContains(t, failures[0].err, "unknown resource scope")
+			assert.Len(t, classifySelectorFailures("tenant.example.com/v1/namespaces", failures), 1)
+		})
+	}
 }

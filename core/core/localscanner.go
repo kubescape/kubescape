@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -55,6 +56,14 @@ func (ks *Kubescape) NewLocalScanner(base *cautils.ScanInfo, ids []cautils.Polic
 	own.MaxSeverity = ""
 	own.Local = true
 	own.NoClusterAccess = true
+	if trimmed := strings.TrimSpace(own.ControlsVersion); trimmed != "" {
+		if err := getter.ValidateReleaseTag(trimmed); err != nil {
+			return nil, fmt.Errorf("invalid ControlsVersion %q: %w", own.ControlsVersion, err)
+		}
+		own.ControlsVersion = trimmed
+	} else if own.ControlsVersion != "" {
+		return nil, fmt.Errorf("invalid ControlsVersion %q: %w", own.ControlsVersion, getter.ValidateReleaseTag(own.ControlsVersion))
+	}
 	if own.ReleasedPolicyStore == nil {
 		own.ReleasedPolicyStore = getter.NewDownloadReleasedPolicyWithVersion(own.ControlsVersion)
 	}
@@ -115,7 +124,14 @@ type ScanResult struct {
 // JSON is the report in the form ScanToReport returns. It is made once and the
 // same bytes are returned after that.
 func (r *ScanResult) JSON() ([]byte, error) {
+	if r == nil {
+		return nil, errors.New("scan result is nil")
+	}
 	r.once.Do(func() {
+		if r.finalize == nil {
+			r.jsonErr = errors.New("scan result cannot serialize JSON: missing finalizer")
+			return
+		}
 		report := r.finalize()
 		r.json, r.jsonErr = remediationverify.ReportJSON(report, &r.Coverage)
 		if r.jsonErr != nil {

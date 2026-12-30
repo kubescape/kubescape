@@ -1106,3 +1106,57 @@ func TestPrintImagesCommands_PercentVerbsPreserved(t *testing.T) {
 
 	assert.Contains(t, string(got), img, "image name must be printed literally, not evaluated as format string")
 }
+
+func TestGetSeverityToSummaryMap_NilAndCaseInsensitive(t *testing.T) {
+	summary := imageprinter.ImageScanSummary{
+		MapsSeverityToSummary: map[string]*imageprinter.SeveritySummary{
+			"high":    {NumberOfCVEs: 2, NumberOfFixableCVEs: 1},
+			"High":    {NumberOfCVEs: 3, NumberOfFixableCVEs: 2},
+			"low":     {NumberOfCVEs: 4, NumberOfFixableCVEs: 1},
+			"unknown": {NumberOfCVEs: 1, NumberOfFixableCVEs: 0},
+			"Medium":  nil,
+		},
+	}
+
+	nonVerbose := getSeverityToSummaryMap(summary, false)
+	require.Contains(t, nonVerbose, "High")
+	assert.Equal(t, 5, nonVerbose["High"].NumberOfCVEs)
+	assert.Equal(t, 3, nonVerbose["High"].NumberOfFixableCVEs)
+	require.Contains(t, nonVerbose, "Other")
+	assert.Equal(t, 5, nonVerbose["Other"].NumberOfCVEs)
+	assert.NotContains(t, nonVerbose, "low")
+	assert.NotContains(t, nonVerbose, "unknown")
+	assert.NotContains(t, nonVerbose, "high")
+
+	verbose := getSeverityToSummaryMap(summary, true)
+	require.Contains(t, verbose, "High")
+	assert.Equal(t, 5, verbose["High"].NumberOfCVEs)
+	require.Contains(t, verbose, "Low")
+	assert.Equal(t, 4, verbose["Low"].NumberOfCVEs)
+	require.Contains(t, verbose, "Unknown")
+	assert.Equal(t, 1, verbose["Unknown"].NumberOfCVEs)
+	require.Contains(t, verbose, "Medium")
+	assert.Equal(t, 0, verbose["Medium"].NumberOfCVEs)
+}
+
+func TestPrintImageScanningSummary_NoImagesHeader(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "image-scanning-summary-*.txt")
+	require.NoError(t, err)
+	defer f.Close()
+
+	summary := imageprinter.ImageScanSummary{
+		CVEs: []imageprinter.CVE{{ID: "CVE-2024-0001", Severity: "High"}},
+		MapsSeverityToSummary: map[string]*imageprinter.SeveritySummary{
+			"High": {NumberOfCVEs: 1},
+		},
+	}
+	printImageScanningSummary(f, summary, false)
+
+	_, err = f.Seek(0, io.SeekStart)
+	require.NoError(t, err)
+	got, err := io.ReadAll(f)
+	require.NoError(t, err)
+
+	assert.NotContains(t, string(got), "Images:")
+	assert.NotContains(t, string(got), "Image:")
+}

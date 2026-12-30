@@ -70,6 +70,10 @@ func getTopWorkloadsTitle(topWLsLen int) string {
 func getSeverityToSummaryMap(summary imageprinter.ImageScanSummary, verboseMode bool) map[string]*imageprinter.SeveritySummary {
 	tempMap := map[string]*imageprinter.SeveritySummary{}
 	for severity, severitySummary := range summary.MapsSeverityToSummary {
+		if severitySummary == nil {
+			continue
+		}
+		severity = canonicalSeverity(severity)
 		if !verboseMode {
 			if severity == "Low" || severity == "Negligible" || severity == "Unknown" {
 				severity = "Other"
@@ -178,7 +182,10 @@ func countKEV(cves []imageprinter.CVE) int {
 // getSortPackageScores returns a slice of package names sorted by score
 func getSortPackageScores(pkgScores map[string]*imageprinter.PackageScore) []string {
 	sortedSlice := make([]string, 0, len(pkgScores))
-	for pkgName := range pkgScores {
+	for pkgName, pkgScore := range pkgScores {
+		if pkgScore == nil {
+			continue
+		}
 		sortedSlice = append(sortedSlice, pkgName)
 	}
 
@@ -239,6 +246,9 @@ func printTopComponents(writer *os.File, summary imageprinter.ImageScanSummary) 
 
 	for i := 0; i < len(sortedPkgScores) && i < TopPackagesNumber; i++ {
 		topPkg := summary.PackageScores[sortedPkgScores[i]]
+		if topPkg == nil {
+			continue
+		}
 		output := fmt.Sprintf("%s (%s) -", topPkg.Name, topPkg.Version)
 
 		sortedCVEs := getSortedCVEsBySeverity(topPkg.MapSeverityToCVEsNumber)
@@ -263,7 +273,10 @@ func printTopComponents(writer *os.File, summary imageprinter.ImageScanSummary) 
 
 func getSortedSeverityKeys(mapSeverityTSummary map[string]*imageprinter.SeveritySummary) []string {
 	keys := make([]string, 0, len(mapSeverityTSummary))
-	for k := range mapSeverityTSummary {
+	for k, v := range mapSeverityTSummary {
+		if v == nil {
+			continue
+		}
 		keys = append(keys, k)
 	}
 	sort.Slice(keys, func(i, j int) bool {
@@ -306,11 +319,14 @@ func printImageScanningSummary(writer *os.File, summary imageprinter.ImageScanSu
 
 	if len(summary.Images) == 1 {
 		cautils.SimpleDisplay(writer, "Image: %s\n\n", summary.Images[0])
-	} else if len(summary.Images) < 4 {
+	} else if len(summary.Images) > 1 && len(summary.Images) < 4 {
 		cautils.SimpleDisplay(writer, "Images: %s\n\n", strings.Join(summary.Images, ", "))
 	}
 
 	for _, k := range keys {
+		if mapSeverityTSummary[k] == nil {
+			continue
+		}
 		cautils.StarDisplay(writer, "%d %s \n", mapSeverityTSummary[k].NumberOfCVEs, utils.GetColorForVulnerabilitySeverity(k)(k))
 	}
 

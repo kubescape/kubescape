@@ -118,3 +118,34 @@ func TestClassifyK8sAPIError(t *testing.T) {
 		require.Equal(t, code, classifyK8sAPIError(err))
 	}
 }
+
+func TestAdvancedTools_NilDynamicClientReturnsError(t *testing.T) {
+	ksServer := newTestMCPServerWithK8s(&k8sinterface.KubernetesApi{})
+
+	t.Run("scan_resource_slice", func(t *testing.T) {
+		require.NotPanics(t, func() {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "scan_resource_slice", map[string]any{
+				"resource_kind": "pods",
+			}))
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			require.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+		})
+	})
+
+	t.Run("dry_run_remediation", func(t *testing.T) {
+		require.NotPanics(t, func() {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "dry_run_remediation", map[string]any{
+				"resource_kind": "pods",
+				"resource_name": "app",
+				"namespace":     "default",
+				"patch_json":    `{"metadata":{"labels":{"a":"b"}}}`,
+			}))
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			require.Equal(t, ErrCodeK8sClientError, toolErr.Code)
+		})
+	})
+}

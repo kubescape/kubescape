@@ -16,6 +16,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	ksmetav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/moby/buildkit/client"
 	"github.com/project-copacetic/copacetic/pkg/types/unversioned"
 	log "github.com/sirupsen/logrus"
@@ -624,4 +625,394 @@ func TestPatch_NilParametersReturnsError(t *testing.T) {
 	assert.Error(t, err)
 	assert.EqualError(t, err, "uninitialized patch parameters")
 	assert.False(t, patched)
+}
+
+func TestBuildPatchExport_OCI_SecurityGuards(t *testing.T) {
+	t.Run("new file created with 0600 permissions", func(t *testing.T) {
+		outputPath := filepath.Join(t.TempDir(), "nested", "out.tar")
+		entry, pipeR, err := buildPatchExport("oci", outputPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		assert.Nil(t, pipeR)
+		require.NotNil(t, entry.Output)
+
+		w, err := entry.Output(nil)
+		require.NoError(t, err)
+		_, err = io.WriteString(w, "oci-tar-bytes")
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+
+		info, err := os.Lstat(outputPath)
+		require.NoError(t, err)
+		if runtime.GOOS != "windows" {
+			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "OCI export file must be owner-only 0600")
+		}
+	})
+
+	t.Run("pre-existing regular file is tightened and truncated", func(t *testing.T) {
+		outputPath := filepath.Join(t.TempDir(), "existing.tar")
+		require.NoError(t, os.WriteFile(outputPath, []byte("stale-content"), 0o600))
+		if runtime.GOOS != "windows" {
+			// #nosec G302 -- test fixture intentionally sets 0644 to verify permission tightening
+			require.NoError(t, os.Chmod(outputPath, 0o644))
+		}
+
+		entry, _, err := buildPatchExport("oci", outputPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, err := entry.Output(nil)
+		require.NoError(t, err)
+		_, err = io.WriteString(w, "new")
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+
+		info, err := os.Lstat(outputPath)
+		require.NoError(t, err)
+		if runtime.GOOS != "windows" {
+			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "existing OCI export file must be tightened to 0600")
+		}
+
+		data, err := os.ReadFile(outputPath)
+		require.NoError(t, err)
+		assert.Equal(t, "new", string(data))
+	})
+
+	t.Run("rejects live symlink without modifying target", func(t *testing.T) {
+		dir := t.TempDir()
+		sentinel := filepath.Join(dir, "sentinel.txt")
+		require.NoError(t, os.WriteFile(sentinel, []byte("preserve-me"), 0o600))
+
+		linkPath := filepath.Join(dir, "out.tar")
+		if err := os.Symlink(sentinel, linkPath); err != nil {
+			if isSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation not permitted on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+
+		entry, _, err := buildPatchExport("oci", linkPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, err := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.Error(t, err)
+
+		got, readErr := os.ReadFile(sentinel)
+		require.NoError(t, readErr)
+		assert.Equal(t, "preserve-me", string(got), "symlink target must remain untouched")
+	})
+
+	t.Run("rejects dangling symlink without creating target", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "should-not-exist.txt")
+		linkPath := filepath.Join(dir, "dangling.tar")
+		if err := os.Symlink(target, linkPath); err != nil {
+			if isSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation not permitted on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+
+		entry, _, err := buildPatchExport("oci", linkPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, err := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.Error(t, err)
+
+		_, statErr := os.Lstat(target)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "dangling symlink target must not be created")
+	})
+
+	t.Run("openExistingOCIExportNoFollow rejects symlink directly", func(t *testing.T) {
+		dir := t.TempDir()
+		sentinel := filepath.Join(dir, "sentinel.txt")
+		require.NoError(t, os.WriteFile(sentinel, []byte("preserve-me"), 0o600))
+
+		linkPath := filepath.Join(dir, "out.tar")
+		if err := os.Symlink(sentinel, linkPath); err != nil {
+			if isSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation not permitted on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+
+		f, err := openExistingOCIExportNoFollow(linkPath)
+		if f != nil {
+			_ = f.Close()
+		}
+		require.Error(t, err)
+
+		got, readErr := os.ReadFile(sentinel)
+		require.NoError(t, readErr)
+		assert.Equal(t, "preserve-me", string(got), "symlink target must remain untouched")
+	})
+
+	t.Run("rejects directory path", func(t *testing.T) {
+		dirPath := t.TempDir()
+		entry, _, err := buildPatchExport("oci", dirPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, err := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.Error(t, err)
+	})
+
+	t.Run("rejects transient symlink swap between pre-open Lstat and open", func(t *testing.T) {
+		dir := t.TempDir()
+		exportPath := filepath.Join(dir, "out.tar")
+		savedPath := filepath.Join(dir, "saved.tar")
+		require.NoError(t, os.WriteFile(exportPath, []byte("keep-original"), 0o600))
+		if runtime.GOOS != "windows" {
+			// #nosec G302 -- test fixture intentionally sets 0644 to verify preservation
+			require.NoError(t, os.Chmod(exportPath, 0o644))
+		}
+
+		var renameErr, symlinkErr error
+		origHook := beforeExistingOCIExportOpen
+		beforeExistingOCIExportOpen = func(p string) {
+			if p == exportPath {
+				renameErr = os.Rename(exportPath, savedPath)
+				if renameErr == nil {
+					symlinkErr = os.Symlink(savedPath, exportPath)
+				}
+			}
+		}
+		t.Cleanup(func() { beforeExistingOCIExportOpen = origHook })
+
+		entry, _, err := buildPatchExport("oci", exportPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, openErr := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.NoError(t, renameErr)
+		if symlinkErr != nil && isSymlinkPrivilegeError(symlinkErr) {
+			t.Skipf("symlink creation not permitted on this host: %v", symlinkErr)
+		}
+		require.NoError(t, symlinkErr)
+		require.Error(t, openErr)
+
+		got, readErr := os.ReadFile(savedPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep-original", string(got), "renamed target file must not be truncated via swapped symlink")
+
+		if runtime.GOOS != "windows" {
+			info, statErr := os.Lstat(savedPath)
+			require.NoError(t, statErr)
+			assert.Equal(t, os.FileMode(0o644), info.Mode().Perm(), "renamed target permissions must remain untouched")
+		}
+	})
+
+	t.Run("rejects transient regular-file replacement between pre-open inspection and open", func(t *testing.T) {
+		dir := t.TempDir()
+		exportPath := filepath.Join(dir, "out.tar")
+		replacementPath := filepath.Join(dir, "replacement.tar")
+		require.NoError(t, os.WriteFile(exportPath, []byte("original-content"), 0o600))
+		require.NoError(t, os.WriteFile(replacementPath, []byte("replacement-content"), 0o600))
+
+		var replaceErr error
+		origHook := beforeExistingOCIExportOpen
+		beforeExistingOCIExportOpen = func(p string) {
+			if p == exportPath {
+				replaceErr = os.Rename(replacementPath, exportPath)
+			}
+		}
+		t.Cleanup(func() { beforeExistingOCIExportOpen = origHook })
+
+		entry, _, err := buildPatchExport("oci", exportPath, "nginx:1.23-patched")
+		require.NoError(t, err)
+		w, openErr := entry.Output(nil)
+		if w != nil {
+			_ = w.Close()
+		}
+		require.NoError(t, replaceErr)
+		require.Error(t, openErr)
+
+		got, readErr := os.ReadFile(exportPath)
+		require.NoError(t, readErr)
+		assert.Equal(t, "replacement-content", string(got), "replaced target file must not be truncated")
+	})
+}
+
+func TestPatch_EarlyValidationRejectsInvalidOutputBeforeScan(t *testing.T) {
+	var scanInitCalled bool
+	origHook := onBeforePatchScanInit
+	onBeforePatchScanInit = func() {
+		scanInitCalled = true
+	}
+	t.Cleanup(func() { onBeforePatchScanInit = origHook })
+
+	reportModes := []struct {
+		name string
+		mode string
+	}{
+		{name: "default", mode: ""},
+		{name: "docker", mode: "docker"},
+		{name: "image", mode: "image"},
+	}
+
+	for _, rm := range reportModes {
+		t.Run("mode_"+rm.name+"/rejects multi-format output path collision before scanning or patching", func(t *testing.T) {
+			scanInitCalled = false
+			outputPath := filepath.Join(t.TempDir(), "report.json")
+			ks := NewKubescape(context.Background())
+
+			patched, err := ks.Patch(
+				&ksmetav1.PatchInfo{Image: "nginx:1.23", OutputMode: rm.mode},
+				&cautils.ScanInfo{
+					Format: printer.JsonFormat + "," + printer.GitLabSASTFormat,
+					Output: outputPath,
+				},
+			)
+
+			assert.False(t, patched)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "output path collision")
+			assert.False(t, scanInitCalled, "patch must not initialize scanner on output collision")
+			assert.NoFileExists(t, outputPath, "upfront validation must not create output files")
+		})
+
+		t.Run("mode_"+rm.name+"/rejects unsupported image scan format before scanning or patching", func(t *testing.T) {
+			scanInitCalled = false
+			ks := NewKubescape(context.Background())
+
+			patched, err := ks.Patch(
+				&ksmetav1.PatchInfo{Image: "nginx:1.23", OutputMode: rm.mode},
+				&cautils.ScanInfo{Format: printer.ExceptionsFormat},
+			)
+
+			assert.False(t, patched)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "not supported for image scanning")
+			assert.False(t, scanInitCalled, "patch must not initialize scanner for unsupported format")
+		})
+
+		t.Run("mode_"+rm.name+"/rejects output path aliasing input baseline before scanning or patching", func(t *testing.T) {
+			scanInitCalled = false
+			baselinePath := filepath.Join(t.TempDir(), "baseline.json")
+			original := []byte(`{"matches":[]}`)
+			require.NoError(t, os.WriteFile(baselinePath, original, 0o600))
+			ks := NewKubescape(context.Background())
+
+			patched, err := ks.Patch(
+				&ksmetav1.PatchInfo{Image: "nginx:1.23", OutputMode: rm.mode},
+				&cautils.ScanInfo{
+					Format:   printer.JsonFormat,
+					Output:   baselinePath,
+					Baseline: baselinePath,
+				},
+			)
+
+			assert.False(t, patched)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "would overwrite baseline report")
+			assert.False(t, scanInitCalled, "patch must not initialize scanner on unsafe output path")
+
+			got, readErr := os.ReadFile(baselinePath)
+			require.NoError(t, readErr)
+			assert.Equal(t, original, got, "existing baseline report must remain untouched")
+		})
+
+		t.Run("mode_"+rm.name+"/valid distinct multi-format output proceeds to scanner setup", func(t *testing.T) {
+			scanInitCalled = false
+			outputBase := filepath.Join(t.TempDir(), "report")
+			ks := NewKubescape(context.Background())
+
+			patched, err := ks.Patch(
+				&ksmetav1.PatchInfo{Image: "nginx:1.23", OutputMode: rm.mode},
+				&cautils.ScanInfo{
+					Format:     printer.JsonFormat + "," + printer.SARIFFormat,
+					Output:     outputBase,
+					ListingURL: "http://127.0.0.1/invalid\x7f",
+				},
+			)
+
+			assert.False(t, patched)
+			require.Error(t, err)
+			assert.True(t, scanInitCalled, "valid printer configuration should proceed past upfront validation")
+		})
+	}
+
+	// OCI and local exports return before re-scanning or creating report printers,
+	// so report-printer flags must not block those workflows.
+	exportOnlyModes := []struct {
+		mode       string
+		outputPath func(*testing.T) string
+	}{
+		{
+			mode:       "oci",
+			outputPath: func(t *testing.T) string { return filepath.Join(t.TempDir(), "patched.tar") },
+		},
+		{
+			mode:       "local",
+			outputPath: func(t *testing.T) string { return filepath.Join(t.TempDir(), "patched-rootfs") },
+		},
+	}
+
+	for _, em := range exportOnlyModes {
+		t.Run("mode_"+em.mode+"/skips printer validation when report is not rendered", func(t *testing.T) {
+			outputPath := em.outputPath(t)
+			collidingReport := filepath.Join(t.TempDir(), "report.json")
+			baselinePath := filepath.Join(t.TempDir(), "baseline.json")
+			originalBaseline := []byte(`{"matches":[]}`)
+			require.NoError(t, os.WriteFile(baselinePath, originalBaseline, 0o600))
+
+			cases := []struct {
+				name     string
+				scanInfo *cautils.ScanInfo
+			}{
+				{
+					name: "multi-format report path collision",
+					scanInfo: &cautils.ScanInfo{
+						Format:     printer.JsonFormat + "," + printer.GitLabSASTFormat,
+						Output:     collidingReport,
+						ListingURL: "http://127.0.0.1/invalid\x7f",
+					},
+				},
+				{
+					name: "unsupported image format",
+					scanInfo: &cautils.ScanInfo{
+						Format:     printer.ExceptionsFormat,
+						ListingURL: "http://127.0.0.1/invalid\x7f",
+					},
+				},
+				{
+					name: "baseline report aliasing output",
+					scanInfo: &cautils.ScanInfo{
+						Format:     printer.JsonFormat,
+						Output:     baselinePath,
+						Baseline:   baselinePath,
+						ListingURL: "http://127.0.0.1/invalid\x7f",
+					},
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					scanInitCalled = false
+					ks := NewKubescape(context.Background())
+
+					patched, err := ks.Patch(
+						&ksmetav1.PatchInfo{
+							Image:      "nginx:1.23",
+							OutputMode: em.mode,
+							OutputPath: outputPath,
+						},
+						tc.scanInfo,
+					)
+
+					assert.False(t, patched)
+					require.Error(t, err)
+					assert.True(t, scanInitCalled, "%s mode must skip unused printer validation and reach scanner setup", em.mode)
+				})
+			}
+
+			assert.NoFileExists(t, collidingReport)
+			got, readErr := os.ReadFile(baselinePath)
+			require.NoError(t, readErr)
+			assert.Equal(t, originalBaseline, got, "existing baseline report must remain untouched")
+		})
+	}
 }

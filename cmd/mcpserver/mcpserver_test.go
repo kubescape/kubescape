@@ -15,6 +15,8 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	spdxv1beta1 "github.com/kubescape/storage/pkg/generated/clientset/versioned/typed/softwarecomposition/v1beta1"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
 
 func TestParseVulnManifestURI(t *testing.T) {
@@ -650,6 +652,80 @@ func TestGetK8sClient_RetriesAfterTransientLoadFailure(t *testing.T) {
 	if !latch {
 		t.Fatal("expected the connectivity latch to be cleared to true on successful retry")
 	}
+}
+
+func TestGetK8sClient_NilNewK8sClientReturnsErrorAndAllowsRetry(t *testing.T) {
+	origLoadK8sConfig := loadK8sConfig
+	origSetConnectedToCluster := setConnectedToCluster
+	origNewK8sClient := newK8sClient
+	t.Cleanup(func() {
+		loadK8sConfig = origLoadK8sConfig
+		setConnectedToCluster = origSetConnectedToCluster
+		newK8sClient = origNewK8sClient
+	})
+
+	loadK8sConfig = func() error { return nil }
+	setConnectedToCluster = func(bool) {}
+
+	returnNil := true
+	fakeClient := &k8sinterface.KubernetesApi{}
+	newK8sClient = func() *k8sinterface.KubernetesApi {
+		if returnNil {
+			return nil
+		}
+		return fakeClient
+	}
+
+	ksServer := &KubescapeMcpserver{}
+	client, err := ksServer.getK8sClient()
+	require.ErrorContains(t, err, "kubernetes client initialization returned nil")
+	require.Nil(t, client)
+
+	returnNil = false
+	retried, err := ksServer.getK8sClient()
+	require.NoError(t, err)
+	require.Same(t, fakeClient, retried)
+}
+
+func TestGetDynamicClient_ReturnsErrorOnNilClientOrNilDynamicClient(t *testing.T) {
+	t.Run("nil KubernetesApi returned by getK8sClient returns error", func(t *testing.T) {
+		origLoadK8sConfig := loadK8sConfig
+		origSetConnectedToCluster := setConnectedToCluster
+		origNewK8sClient := newK8sClient
+		t.Cleanup(func() {
+			loadK8sConfig = origLoadK8sConfig
+			setConnectedToCluster = origSetConnectedToCluster
+			newK8sClient = origNewK8sClient
+		})
+
+		loadK8sConfig = func() error { return nil }
+		setConnectedToCluster = func(bool) {}
+		newK8sClient = func() *k8sinterface.KubernetesApi { return nil }
+
+		ksServer := &KubescapeMcpserver{}
+		dyn, err := ksServer.getDynamicClient()
+		require.ErrorContains(t, err, "kubernetes client initialization returned nil")
+		require.Nil(t, dyn)
+	})
+
+	t.Run("nil DynamicClient field returns error", func(t *testing.T) {
+		ksServer := &KubescapeMcpserver{
+			k8sClient: &k8sinterface.KubernetesApi{},
+		}
+		dyn, err := ksServer.getDynamicClient()
+		require.ErrorContains(t, err, "kubernetes dynamic client is nil")
+		require.Nil(t, dyn)
+	})
+
+	t.Run("initialized DynamicClient is returned", func(t *testing.T) {
+		wantDyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+		ksServer := &KubescapeMcpserver{
+			k8sClient: &k8sinterface.KubernetesApi{DynamicClient: wantDyn},
+		}
+		dyn, err := ksServer.getDynamicClient()
+		require.NoError(t, err)
+		require.Same(t, wantDyn, dyn)
+	})
 }
 
 func TestCallTool_ScanControls(t *testing.T) {

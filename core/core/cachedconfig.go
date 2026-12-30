@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 )
@@ -15,10 +16,21 @@ func (ks *Kubescape) SetCachedConfig(setConfig *metav1.SetConfig) error {
 	if setConfig == nil {
 		return errors.New("uninitialized set parameters")
 	}
-	tenant := cautils.GetTenantConfig(ks.Context(), "", "", "", "", nil)
+	tenant := cautils.NewLocalConfigFromCache()
+	if err := tenant.LoadError(); err != nil {
+		return err
+	}
 
 	if setConfig.Account != "" {
-		tenant.GetConfigObj().AccountID = setConfig.Account
+		configObj := tenant.GetConfigObj()
+		if configObj.AccountID != "" && configObj.AccountID != setConfig.Account &&
+			configObj.AccessKey != "" && setConfig.AccessKey == "" {
+			// The cached access key is bound to the previous account; keeping it
+			// would pair the new account ID with a credential that does not belong to it.
+			configObj.AccessKey = ""
+			logger.L().Warning(fmt.Sprintf("the cached access key belonged to the previous account %q and was removed; set the access key for account %q with 'kubescape config set accessKey <key>'", configObj.AccountID, setConfig.Account))
+		}
+		configObj.AccountID = setConfig.Account
 	}
 	if setConfig.AccessKey != "" {
 		tenant.GetConfigObj().AccessKey = setConfig.AccessKey
@@ -87,7 +99,7 @@ func (ks *Kubescape) ViewCachedConfig(viewConfig *metav1.ViewConfig) error {
 		return nil
 	}
 
-	outputFormat := viewConfig.OutputFormat
+	outputFormat := strings.ToLower(strings.TrimSpace(viewConfig.OutputFormat))
 	if outputFormat == "" {
 		outputFormat = "text"
 	}
@@ -98,12 +110,20 @@ func (ks *Kubescape) ViewCachedConfig(viewConfig *metav1.ViewConfig) error {
 	}
 
 	if viewConfig.Writer != nil {
+		// Text output with nothing set is empty, which looks like the command
+		// failed silently. JSON and YAML keep printing an empty object.
+		if outputFormat == "text" && len(strings.TrimSpace(string(formatted))) == 0 {
+			_, err = fmt.Fprintln(viewConfig.Writer, emptyCachedConfigMessage)
+			return err
+		}
 		_, err = fmt.Fprint(viewConfig.Writer, string(formatted))
 		return err
 	}
 
 	return nil
 }
+
+const emptyCachedConfigMessage = "No configuration values are set. Set one with 'kubescape config set', or pass --include-empty to list every key."
 
 func (ks *Kubescape) ValidateCachedConfig(validateConfig *metav1.ValidateConfig) error {
 	if validateConfig == nil {
@@ -137,17 +157,32 @@ func (ks *Kubescape) ValidateCachedConfig(validateConfig *metav1.ValidateConfig)
 }
 
 func (ks *Kubescape) DeleteCachedConfig(deleteConfig *metav1.DeleteConfig) error {
-	tenant := cautils.GetTenantConfig(ks.Context(), "", "", "", "", nil) // change k8sinterface
-
 	if deleteConfig == nil || len(deleteConfig.Keys) == 0 {
+		tenant := cautils.GetTenantConfig(ks.Context(), "", "", "", "", nil)
 		return tenant.DeleteCachedConfig(ks.Context())
 	}
 
-	configObj := tenant.GetConfigObj()
-	for _, key := range deleteConfig.Keys {
+	tenant := cautils.NewLocalConfigFromCache()
+	if err := tenant.LoadError(); err != nil {
+		return err
+	}
+	return deleteCachedConfigKeys(tenant.GetConfigObj(), deleteConfig.Keys, tenant.UpdateCachedConfig)
+}
+
+func deleteCachedConfigKeys(configObj *cautils.ConfigObj, keys []string, persist func() error) error {
+	var removedAccessKey bool
+	var removedAccountID string
+	for _, key := range keys {
 		normalizedKey := getNormalizedKey(key)
 		switch normalizedKey {
 		case "accountid":
+			if configObj.AccessKey != "" {
+				// The cached access key is bound to the deleted account; keeping it
+				// would pair it with the next account ID that gets configured.
+				removedAccessKey = true
+				removedAccountID = configObj.AccountID
+				configObj.AccessKey = ""
+			}
 			configObj.AccountID = ""
 		case "clustername":
 			configObj.ClusterName = ""
@@ -163,5 +198,11 @@ func (ks *Kubescape) DeleteCachedConfig(deleteConfig *metav1.DeleteConfig) error
 		}
 	}
 
-	return tenant.UpdateCachedConfig()
+	if err := persist(); err != nil {
+		return err
+	}
+	if removedAccessKey {
+		logger.L().Warning(fmt.Sprintf("the cached access key belonged to the deleted account %q and was removed", removedAccountID))
+	}
+	return nil
 }

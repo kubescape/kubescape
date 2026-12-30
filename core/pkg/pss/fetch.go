@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+	psaapi "k8s.io/pod-security-admission/api"
 )
 
 // WorkloadTarget maps a GVR to its corresponding Kind string, used by
@@ -123,6 +124,48 @@ func fetchWorkloadPages(ctx context.Context, client dynamic.Interface, namespace
 		options.Continue = next
 	}
 	return nil, fmt.Errorf("workload listing exceeded the %d-page safety limit", maxWorkloadListPages)
+}
+
+var namespaceTarget = WorkloadTarget{GVR: schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}, Kind: "Namespace"}
+
+func FetchNamespaceEnforceLevels(ctx context.Context, dynClient dynamic.Interface) (map[string]Level, error) {
+	levels, _, err := FetchNamespaceEnforceLevelsWithWarnings(ctx, dynClient)
+	return levels, err
+}
+
+// FetchNamespaceEnforceLevelsWithWarnings lists namespaces and parses their
+// pod-security.kubernetes.io/enforce labels. Unrecognized values fail closed to
+// Restricted (matching Kubernetes PolicyToEvaluate) and are reported as warnings.
+func FetchNamespaceEnforceLevelsWithWarnings(ctx context.Context, dynClient dynamic.Interface) (map[string]Level, []string, error) {
+	items, err := fetchWorkloadPages(ctx, dynClient, metav1.NamespaceAll, namespaceTarget)
+	if err != nil {
+		return nil, nil, &ListResourceError{GVR: namespaceTarget.GVR, Kind: namespaceTarget.Kind, Err: err}
+	}
+	levels := make(map[string]Level, len(items))
+	var warnings []string
+	for i := range items {
+		value, ok := items[i].GetLabels()[psaapi.EnforceLevelLabel]
+		if !ok {
+			continue
+		}
+		ns := items[i].GetName()
+		parsed, parseErr := psaapi.ParseLevel(value)
+		if parseErr != nil {
+			// Kubernetes PolicyToEvaluate fails closed to Restricted on invalid enforce labels.
+			levels[ns] = Restricted
+			warnings = append(warnings, fmt.Sprintf("namespace %q has invalid %s label %q (enforcing Restricted fail-closed): %v", ns, psaapi.EnforceLevelLabel, value, parseErr))
+			continue
+		}
+		level, ok := ParseLevel(string(parsed))
+		if !ok {
+			levels[ns] = Restricted
+			warnings = append(warnings, fmt.Sprintf("namespace %q has unrecognized %s level %q (enforcing Restricted fail-closed)", ns, psaapi.EnforceLevelLabel, parsed))
+			continue
+		}
+		levels[ns] = level
+	}
+	slices.Sort(warnings)
+	return levels, warnings, nil
 }
 
 // DeduplicateWorkloads filters workloads for namespace-wide scans, removing

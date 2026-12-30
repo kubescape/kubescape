@@ -3,11 +3,13 @@ package predict
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -509,6 +511,44 @@ func TestRunPSS_ClusterModeWithMock(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestPSSCmdRejectsMalformedWorkloadFilters(t *testing.T) {
+	for _, tc := range []struct{ name, filter string }{
+		{"missing kind", "/web"},
+		{"blank kind", "  / web"},
+		{"missing name", "Deployment/"},
+		{"blank name", "Deployment/  "},
+		{"extra slash", "Deployment/web/extra"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := getPSSCmd()
+			cmd.SilenceErrors = true
+			input := strings.NewReader(stdinManifests)
+			cmd.SetIn(input)
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetArgs([]string{"--workload", tc.filter, "--format", "json", "-"})
+
+			err := cmd.Execute()
+			assert.ErrorContains(t, err, "invalid --workload")
+			assert.Equal(t, len(stdinManifests), input.Len(), "validation must precede reading stdin")
+			assert.Zero(t, output.Len(), "invalid filters must not produce a report")
+		})
+	}
+}
+
+func TestPSSCmdRejectsMissingKindBeforeClusterLookup(t *testing.T) {
+	previous := fetchClusterWorkloadsFn
+	t.Cleanup(func() { fetchClusterWorkloadsFn = previous })
+	fetchClusterWorkloadsFn = func(context.Context, string, string) ([]unstructured.Unstructured, error) {
+		t.Fatal("invalid workload filter reached cluster lookup")
+		return nil, nil
+	}
+	cmd := getPSSCmd()
+	cmd.SilenceErrors = true
+	cmd.SetArgs([]string{"-n", "prod", "--workload", "/web"})
+	require.ErrorContains(t, cmd.Execute(), "invalid --workload")
+}
+
 func TestFilterWorkloads(t *testing.T) {
 	w1 := unstructured.Unstructured{Object: map[string]any{"kind": "Deployment", "metadata": map[string]any{"name": "api"}}}
 	w2 := unstructured.Unstructured{Object: map[string]any{"kind": "Pod", "metadata": map[string]any{"name": "api"}}}
@@ -545,6 +585,20 @@ func TestFilterWorkloads(t *testing.T) {
 	// Non-matching
 	filtered = filterWorkloads(workloads, "non-existent")
 	assert.Empty(t, filtered)
+
+	// kubectl short names and plurals select the same kind
+	for _, filter := range []string{"deploy/api", "deployments/api", "DEPLOY/api", " deployments / api "} {
+		filtered = filterWorkloads(workloads, filter)
+		require.Len(t, filtered, 1, filter)
+		assert.Equal(t, "Deployment", filtered[0].GetKind(), filter)
+		assert.Equal(t, "api", filtered[0].GetName(), filter)
+	}
+	filtered = filterWorkloads(workloads, "po/api")
+	require.Len(t, filtered, 1)
+	assert.Equal(t, "Pod", filtered[0].GetKind())
+
+	// An alias still has to name the right kind
+	assert.Empty(t, filterWorkloads(workloads, "sts/api"))
 }
 
 func TestPSSCmd_HonorsCommandOutputWriter(t *testing.T) {
@@ -669,4 +723,58 @@ spec:
 	data, err := os.ReadFile(outputPath)
 	require.NoError(t, err)
 	assert.Contains(t, string(data), `"test-pod"`)
+}
+
+func TestGetPredictCmd_FlagCompletions(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+		excluded []string
+	}{
+		{
+			name:     "format lists pss formats",
+			args:     []string{"__complete", "predict", "pss", "--format", ""},
+			expected: []string{"pretty-printer", "json", "table", "sarif", "junit"},
+			excluded: []string{"html", "pdf"},
+		},
+		{
+			name:     "format prefix j matches json and junit",
+			args:     []string{"__complete", "predict", "pss", "--format", "j"},
+			expected: []string{"json", "junit"},
+			excluded: []string{"sarif", "table"},
+		},
+		{
+			name:     "level lists PSS levels",
+			args:     []string{"__complete", "predict", "pss", "--level", ""},
+			expected: []string{"Privileged", "Baseline", "Restricted"},
+		},
+		{
+			name:     "level preserves lowercase prefix",
+			args:     []string{"__complete", "predict", "pss", "--level", "r"},
+			expected: []string{"restricted"},
+			excluded: []string{"Privileged", "Baseline"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := &cobra.Command{Use: "kubescape"}
+			root.AddCommand(GetPredictCmd())
+
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(io.Discard)
+			root.SetArgs(tt.args)
+			require.NoError(t, root.Execute())
+
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			for _, exp := range tt.expected {
+				assert.Contains(t, lines, exp)
+			}
+			for _, exc := range tt.excluded {
+				assert.NotContains(t, lines, exc)
+			}
+		})
+	}
 }

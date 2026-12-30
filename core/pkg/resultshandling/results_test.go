@@ -19,9 +19,11 @@ import (
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/notification"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	printerv2 "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2"
+	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
@@ -30,9 +32,25 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/yaml"
 )
 
 type DummyReporter struct{}
+
+type attackScenarioReceiver struct {
+	report *attackscenario.Report
+}
+
+func (r *attackScenarioReceiver) SetAttackScenarioReport(report attackscenario.Report) {
+	copy := report
+	r.report = &copy
+}
+func (*attackScenarioReceiver) PrintNextSteps() {}
+func (*attackScenarioReceiver) ActionPrint(context.Context, *cautils.OPASessionObj, []cautils.ImageScanData) error {
+	return nil
+}
+func (*attackScenarioReceiver) SetWriter(context.Context, string) error { return nil }
+func (*attackScenarioReceiver) Score(float32)                           {}
 
 func (dr *DummyReporter) Submit(_ context.Context, _ *cautils.OPASessionObj) error {
 	return nil
@@ -42,11 +60,13 @@ func (dr *DummyReporter) DisplayMessage()                         {}
 func (dr *DummyReporter) GetURL() string                          { return "" }
 
 type capturingReporter struct {
-	cves   []reportsummary.CVESummary
-	images []string
+	cves      []reportsummary.CVESummary
+	images    []string
+	submitted bool
 }
 
 func (r *capturingReporter) Submit(_ context.Context, data *cautils.OPASessionObj) error {
+	r.submitted = true
 	r.cves = append([]reportsummary.CVESummary(nil), data.Report.SummaryDetails.Vulnerabilities.CVESummary...)
 	r.images = append([]string(nil), data.Report.SummaryDetails.Vulnerabilities.Images...)
 	return nil
@@ -74,7 +94,9 @@ func (combinedScanVulnerabilityProvider) Close() error { return nil }
 type SpyPrinter struct {
 	ActionPrintCalls     int
 	ScoreCalls           int
+	CloseCalls           int
 	ActionPrintErr       error
+	CloseErr             error
 	PrintedImageScanData []cautils.ImageScanData
 }
 
@@ -87,6 +109,10 @@ func (sp *SpyPrinter) ActionPrint(_ context.Context, _ *cautils.OPASessionObj, i
 }
 func (sp *SpyPrinter) Score(_ float32) {
 	sp.ScoreCalls += 1
+}
+func (sp *SpyPrinter) CloseWriter() error {
+	sp.CloseCalls++
+	return sp.CloseErr
 }
 
 func TestResultsHandlerHandleResultsPrintsResultsToUI(t *testing.T) {
@@ -139,6 +165,51 @@ func TestResultsHandlerHandleResultsImageScanNilScanData(t *testing.T) {
 	assert.Equal(t, 1, outputPrinter.ActionPrintCalls)
 	// ...but the compliance score is skipped, as it requires ScanData.
 	assert.Equal(t, 0, outputPrinter.ScoreCalls)
+}
+
+// Partial results have no agreed artifact representation. HandleResults must
+// not publish them through printers (which would write an ordinary report and
+// scores with no completion marker), notify or submit as if the scan completed.
+func TestResultsHandlerPartialResultsAreNotPublished(t *testing.T) {
+	notifications := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		notifications++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+
+	reporter := &capturingReporter{}
+	uiPrinter := &SpyPrinter{}
+	outputPrinter := &SpyPrinter{}
+	jsonOut := filepath.Join(t.TempDir(), "report.json")
+	jsonPrinter := printerv2.NewJsonPrinter()
+	require.NoError(t, jsonPrinter.SetWriter(context.Background(), jsonOut))
+	handler := NewResultsHandler(reporter, []printer.IPrinter{outputPrinter, jsonPrinter}, uiPrinter)
+	handler.SetData(cautils.NewOPASessionObjMock())
+	partialErr := errors.New("evaluation interrupted")
+	handler.MarkPartial(partialErr)
+	require.True(t, handler.IsPartial())
+	require.ErrorIs(t, handler.GetScanError(), partialErr)
+
+	scanInfo := &cautils.ScanInfo{NotifyURLs: []string{server.URL}}
+	scanInfo.Submit.SetBool(true)
+	err := handler.HandleResults(context.Background(), scanInfo)
+
+	require.ErrorIs(t, err, partialErr)
+	assert.Contains(t, err.Error(), "scan results are partial; output was not written")
+	assert.Equal(t, 0, uiPrinter.ActionPrintCalls, "partial results must not be rendered")
+	assert.Equal(t, 0, outputPrinter.ActionPrintCalls, "partial results must not be rendered")
+	assert.Equal(t, 0, outputPrinter.ScoreCalls)
+	contents, readErr := os.ReadFile(jsonOut)
+	if readErr == nil {
+		assert.Empty(t, contents, "the rendered JSON artifact must not contain a complete-looking report")
+		assert.NotContains(t, string(contents), "complianceScore")
+		assert.NotContains(t, string(contents), "summaryDetails")
+	} else {
+		require.ErrorIs(t, readErr, os.ErrNotExist, "a partial scan must not leave a rendered JSON artifact")
+	}
+	assert.Equal(t, 0, notifications, "a partial summary must not be delivered as complete")
+	assert.False(t, reporter.submitted, "partial results must not be submitted as a complete report")
 }
 
 func TestResultsHandlerNotifyIsBestEffortAndDeliversOnlySummary(t *testing.T) {
@@ -342,9 +413,11 @@ func TestResultsHandlerImageOutputResolvesSeverityFromProvider(t *testing.T) {
 func TestResultsHandlerHandleResultsReturnsPrinterErrors(t *testing.T) {
 	uiErr := errors.New("ui print failed")
 	outputErr := errors.New("output print failed")
+	closeErr := errors.New("output close failed")
 	uiPrinter := &SpyPrinter{ActionPrintErr: uiErr}
-	outputPrinter := &SpyPrinter{ActionPrintErr: outputErr}
-	rh := NewResultsHandler(nil, []printer.IPrinter{outputPrinter}, uiPrinter)
+	failedPrinter := &SpyPrinter{ActionPrintErr: outputErr, CloseErr: closeErr}
+	successfulPrinter := &SpyPrinter{}
+	rh := NewResultsHandler(nil, []printer.IPrinter{failedPrinter, successfulPrinter}, uiPrinter)
 	rh.SetData(cautils.NewOPASessionObjMock())
 
 	err := rh.HandleResults(context.Background(), &cautils.ScanInfo{})
@@ -352,8 +425,14 @@ func TestResultsHandlerHandleResultsReturnsPrinterErrors(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, uiErr)
 	assert.ErrorIs(t, err, outputErr)
+	assert.ErrorIs(t, err, closeErr)
 	assert.Equal(t, 1, uiPrinter.ActionPrintCalls)
-	assert.Equal(t, 1, outputPrinter.ActionPrintCalls)
+	assert.Equal(t, 1, failedPrinter.ActionPrintCalls)
+	assert.Zero(t, failedPrinter.ScoreCalls, "a failed printer must not emit a score")
+	assert.Equal(t, 1, failedPrinter.CloseCalls)
+	assert.Equal(t, 1, successfulPrinter.ActionPrintCalls)
+	assert.Equal(t, 1, successfulPrinter.ScoreCalls)
+	assert.Equal(t, 1, successfulPrinter.CloseCalls)
 }
 
 func TestResultsHandlerHandleResultsPrintsBeforeReturningScanError(t *testing.T) {
@@ -658,10 +737,16 @@ func TestValidatePrinter(t *testing.T) {
 			expectErr:   nil,
 		},
 		{
-			name:      "github-actions format for image scan should return error",
+			name:      "github-actions format for image scan should not return error",
 			scanType:  cautils.ScanTypeImage,
 			format:    printer.GitHubActionsFormat,
-			expectErr: errors.New("format \"github-actions\" is not supported for image scanning"),
+			expectErr: nil,
+		},
+		{
+			name:      "gitlab-codequality format for image scan should return error",
+			scanType:  cautils.ScanTypeImage,
+			format:    printer.GitLabCodeQualityFormat,
+			expectErr: errors.New("format \"gitlab-codequality\" is not supported for image scanning"),
 		},
 		{
 			name:      "pdf format for cluster scan should not return error",
@@ -738,12 +823,119 @@ func TestNewPrinter_MarkdownFormat(t *testing.T) {
 	assert.True(t, ok, "NewPrinter(MarkdownFormat) must return a *MarkdownPrinter")
 }
 
+// TestNewPrinter_PolicyReportFormat asserts that the printer learns about --label-selector. The
+// selector also filters Namespaces, so a missing one does not prove that it was deleted.
+func TestNewPrinter_PolicyReportFormat(t *testing.T) {
+	tests := []struct {
+		name          string
+		labelSelector string
+		wantKind      string
+	}{
+		{name: "no label selector", wantKind: "ClusterPolicyReport"},
+		{name: "label selector", labelSelector: "app=web", wantKind: "PolicyReport"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			session := cautils.NewOPASessionObjMock()
+			session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+			session.ListedGVRs = map[string]bool{"/v1/namespaces": true}
+			session.AllResources["subject"] = objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
+				"kind": "ServiceAccount", "name": "deployer", "namespace": "team-b",
+				"relatedObjects": []any{map[string]any{
+					"apiVersion": "rbac.authorization.k8s.io/v1",
+					"kind":       "ClusterRoleBinding",
+					"metadata":   map[string]any{"name": "deployer"},
+				}},
+			})
+			session.ResourcesResult["subject"] = resourcesresults.Result{
+				ResourceID: "subject",
+				AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{ControlID: "C-0035", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+				},
+			}
+
+			output := filepath.Join(t.TempDir(), "report.yaml")
+			p := NewPrinter(context.TODO(), printer.PolicyReportFormat, &cautils.ScanInfo{LabelSelector: tt.labelSelector}, "")
+			require.NoError(t, p.SetWriter(context.TODO(), output))
+			require.NoError(t, p.ActionPrint(context.TODO(), session, nil))
+			require.NoError(t, ClosePrinter(p))
+			content, err := os.ReadFile(output)
+			require.NoError(t, err)
+			var report struct {
+				Kind string `json:"kind"`
+			}
+			require.NoError(t, yaml.Unmarshal(content, &report))
+			assert.Equal(t, tt.wantKind, report.Kind)
+		})
+	}
+}
+
 func TestNewPrinter_GitLabCodeQualityFormat(t *testing.T) {
 	scanInfo := &cautils.ScanInfo{Format: printer.GitLabCodeQualityFormat}
 	p := NewPrinter(context.TODO(), printer.GitLabCodeQualityFormat, scanInfo, "")
 	require.NotNil(t, p)
 	_, ok := p.(*printerv2.GitLabCodeQualityPrinter)
 	assert.True(t, ok, "NewPrinter(GitLabCodeQualityFormat) must return a *GitLabCodeQualityPrinter")
+}
+
+func TestNewPrinter_AttackScenarioView(t *testing.T) {
+	scanInfo := &cautils.ScanInfo{Format: printer.JsonFormat, View: string(cautils.AttackScenarioViewType)}
+	p := NewPrinter(context.TODO(), printer.JsonFormat, scanInfo, "")
+	require.IsType(t, &printerv2.AttackScenarioPrinter{}, p)
+}
+
+func TestPrepareAttackScenarioReportSharesOneReportAcrossRenderers(t *testing.T) {
+	ui := &attackScenarioReceiver{}
+	prettyFile := &attackScenarioReceiver{}
+	jsonFile := &attackScenarioReceiver{}
+	rh := NewResultsHandler(nil, []printer.IPrinter{prettyFile, jsonFile}, ui)
+	rh.ScanData = &cautils.OPASessionObj{}
+	scanInfo := &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)}
+
+	require.NoError(t, rh.PrepareAttackScenarioReport(scanInfo))
+	assert.Nil(t, ui.report, "pre-render evaluation must not touch a renderer")
+	assert.Nil(t, prettyFile.report, "pre-render evaluation must not touch a renderer")
+	assert.Nil(t, jsonFile.report, "pre-render evaluation must not touch a renderer")
+	require.NoError(t, rh.attachAttackScenarioReport(scanInfo))
+	require.NotNil(t, ui.report)
+	require.NotNil(t, prettyFile.report)
+	require.NotNil(t, jsonFile.report)
+	assert.Equal(t, ui.report, prettyFile.report)
+	assert.Equal(t, ui.report, jsonFile.report)
+	assert.Equal(t, attackscenario.Format, ui.report.Format)
+	assert.NotEmpty(t, ui.report.Results)
+	assert.False(t, ui.report.ExecutionVerified)
+}
+
+func TestHandleResultsClosesPrintersWhenAttackScenarioRendererIsMissing(t *testing.T) {
+	ui := &SpyPrinter{}
+	output := &SpyPrinter{}
+	rh := NewResultsHandler(nil, []printer.IPrinter{output}, ui)
+	rh.ScanData = &cautils.OPASessionObj{}
+	rh.attackScenarioReport = &attackscenario.Report{Format: attackscenario.Format}
+
+	err := rh.HandleResults(t.Context(), &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)})
+	require.ErrorContains(t, err, "no attack-scenario renderer is configured")
+	assert.Zero(t, ui.ActionPrintCalls)
+	assert.Zero(t, output.ActionPrintCalls)
+	assert.Equal(t, 1, ui.CloseCalls)
+	assert.Equal(t, 1, output.CloseCalls)
+}
+
+func TestAttackScenarioVerdictsDoNotChangeHandleResultsExitStatus(t *testing.T) {
+	ui := &attackScenarioReceiver{}
+	rh := NewResultsHandler(nil, nil, ui)
+	rh.ScanData = &cautils.OPASessionObj{}
+	rh.attackScenarioReport = &attackscenario.Report{
+		Format: attackscenario.Format,
+		Results: []attackscenario.Result{
+			{Scenario: "true-scenario", Verdict: attackscenario.True.String()},
+			{Scenario: "unknown-scenario", Verdict: attackscenario.Unknown.String()},
+		},
+		Summary: attackscenario.Summary{True: 1, Unknown: 1, Total: 2},
+	}
+
+	require.NoError(t, rh.HandleResults(t.Context(), &cautils.ScanInfo{View: string(cautils.AttackScenarioViewType)}))
 }
 
 func TestNewPrinter(t *testing.T) {
@@ -918,6 +1110,20 @@ func TestSetDataGetData(t *testing.T) {
 	rh.SetData(data)
 	assert.Equal(t, data, rh.GetData())
 	assert.Equal(t, float32(55.0), rh.GetComplianceScore())
+}
+
+func TestSetDataInvalidatesPreparedAttackScenarioReportOnlyForNewSession(t *testing.T) {
+	first := &cautils.OPASessionObj{}
+	second := &cautils.OPASessionObj{}
+	rh := NewResultsHandler(nil, nil, &SpyPrinter{})
+	rh.SetData(first)
+	prepared := &attackscenario.Report{Format: attackscenario.Format}
+	rh.attackScenarioReport = prepared
+
+	rh.SetData(first)
+	assert.Same(t, prepared, rh.attackScenarioReport, "same scan session should reuse its prepared report")
+	rh.SetData(second)
+	assert.Nil(t, rh.attackScenarioReport, "a different scan session must not reuse a stale report")
 }
 
 func TestToJson(t *testing.T) {
@@ -1262,6 +1468,53 @@ func TestHandleResults_RestoresReportAfterSeverityFilter(t *testing.T) {
 	assert.Len(t, rh.ScanData.ResourcesResult["resource-1"].AssociatedControls, 2, "AssociatedControls must be unfiltered after HandleResults")
 }
 
+func TestHandleResults_PdfNoControlsAfterSeverityFilter(t *testing.T) {
+	ctx := context.Background()
+	session := &cautils.OPASessionObj{
+		Report: &reporthandlingv2.PostureReport{
+			SummaryDetails: reportsummary.SummaryDetails{
+				Controls: reportsummary.ControlSummaries{
+					"C-LOW": {ControlID: "C-LOW", ScoreFactor: 1, StatusInfo: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+				},
+			},
+		},
+		ScanCoverage: cautils.ScanCoverage{
+			Degraded:          true,
+			EvaluatedControls: 1,
+			TotalControls:     2,
+			CoverageScore:     50,
+			NotEvaluatedControls: []cautils.NotEvaluatedControl{
+				{ControlID: "C-SKIPPED", Reason: "cronjobs API unavailable"},
+			},
+		},
+	}
+	outputPath := filepath.Join(t.TempDir(), "filtered.pdf")
+	p := printerv2.NewPdfPrinter()
+	require.NoError(t, p.SetWriter(ctx, outputPath))
+	t.Cleanup(func() { _ = p.CloseWriter() })
+	rh := &ResultsHandler{
+		ScanData:    session,
+		UiPrinter:   &SpyPrinter{},
+		PrinterObjs: []printer.IPrinter{p},
+		ImageScanData: []cautils.ImageScanData{
+			{Image: "combined:latest", Matches: match.NewMatches()},
+		},
+	}
+	require.NoError(t, rh.HandleResults(ctx, &cautils.ScanInfo{MinSeverity: "high"}))
+
+	raw, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	content := string(raw)
+	assert.Contains(t, content, "No matching posture controls")
+	assert.NotContains(t, content, "C-LOW")
+	assert.Contains(t, content, "Scan coverage")
+	assert.Contains(t, content, "Skipped controls")
+	assert.Contains(t, content, "C-SKIPPED")
+	assert.Contains(t, content, "cronjobs API unavailable")
+	assert.Contains(t, content, "Image scan: combined:latest")
+	assert.Contains(t, content, "No vulnerabilities found")
+}
+
 // TestHandleResults_ComputesVAPCoverage verifies the vapreconcile.BuildCoverage
 // wiring added alongside the existing BuildIndex/EnrichSummary call: a
 // control bound to a policy whose only binding is scoped to a namespace the
@@ -1604,4 +1857,33 @@ func TestWriteJsonAndToJson_NilReportReturnsError(t *testing.T) {
 	assert.Error(t, err)
 	assert.EqualError(t, err, "no data provided for JSON output")
 	assert.Nil(t, data)
+}
+
+func TestResultsHandler_NilReceiverSafety(t *testing.T) {
+	var nilRH *ResultsHandler
+
+	assert.NotPanics(t, func() {
+		assert.Equal(t, float32(0), nilRH.GetRiskScore())
+		assert.Equal(t, float32(0), nilRH.GetComplianceScore())
+		assert.Nil(t, nilRH.GetData())
+		assert.Nil(t, nilRH.GetPrinters())
+		assert.Nil(t, nilRH.GetReporter())
+		assert.Nil(t, nilRH.GetResults())
+
+		nilRH.SetData(&cautils.OPASessionObj{})
+		nilRH.SetScanError(errors.New("scan error"))
+
+		err := nilRH.WriteJson(io.Discard)
+		assert.Error(t, err)
+		assert.EqualError(t, err, "results handler is nil")
+
+		jsonBytes, err := nilRH.ToJson()
+		assert.Error(t, err)
+		assert.EqualError(t, err, "results handler is nil")
+		assert.Nil(t, jsonBytes)
+
+		err = nilRH.HandleResults(context.Background(), &cautils.ScanInfo{})
+		assert.Error(t, err)
+		assert.EqualError(t, err, "results handler is nil")
+	})
 }

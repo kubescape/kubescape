@@ -240,20 +240,31 @@ func TruncateName(name string, maxLen int) string {
 }
 
 func GetColorForVulnerabilitySeverity(severity string) func(...string) string {
+	return gchalk.WithAnsi256(vulnerabilitySeverityAnsi256(severity)).Bold
+}
+
+// GetColorForVulnerabilitySeverityWith is GetColorForVulnerabilitySeverity for
+// a builder with its own color level instead of gchalk's global level.
+func GetColorForVulnerabilitySeverityWith(b *gchalk.Builder, severity string) func(...string) string {
+	return b.WithAnsi256(vulnerabilitySeverityAnsi256(severity)).Bold
+}
+
+// vulnerabilitySeverityAnsi256 returns the 256-color code for a severity.
+func vulnerabilitySeverityAnsi256(severity string) uint8 {
 	switch strings.ToLower(strings.TrimSpace(severity)) {
 	case strings.ToLower(apis.SeverityCriticalString):
-		return gchalk.WithAnsi256(1).Bold
+		return 1
 	case strings.ToLower(apis.SeverityHighString):
-		return gchalk.WithAnsi256(196).Bold
+		return 196
 	case strings.ToLower(apis.SeverityMediumString):
-		return gchalk.WithAnsi256(166).Bold
+		return 166
 	case strings.ToLower(apis.SeverityLowString):
-		return gchalk.WithAnsi256(220).Bold
+		return 220
 	case strings.ToLower(apis.SeverityNegligibleString):
-		return gchalk.WithAnsi256(39).Bold
+		return 39
 	case strings.ToLower(apis.SeverityUnknownString):
-		return gchalk.WithAnsi256(30).Bold
+		return 30
 	default:
-		return gchalk.WithAnsi256(7).Bold
+		return 7
 	}
 }

@@ -637,3 +637,65 @@ func TestGCPAdaptor_FilterInjectionPrevention(t *testing.T) {
 		})
 	}
 }
+
+func TestGCPAdaptor_Login_InvalidRegistryAndStaleProjectID(t *testing.T) {
+	t.Run("rejects empty or whitespace host and project ID before creating client", func(t *testing.T) {
+		invalidRegistries := []struct {
+			name     string
+			registry string
+		}{
+			{name: "trailing slash empty project", registry: "us-docker.pkg.dev/"},
+			{name: "empty project segment", registry: "us-docker.pkg.dev//repo"},
+			{name: "whitespace project segment", registry: "us-docker.pkg.dev/   /repo"},
+			{name: "empty registry host", registry: "/my-project/repo"},
+		}
+
+		for _, tc := range invalidRegistries {
+			t.Run(tc.name, func(t *testing.T) {
+				adaptor := NewGCPAdaptor()
+				adaptor.projectID = "stale-project"
+				factoryCalled := false
+				adaptor.clientFactory = func(ctx context.Context) (*containeranalysis.Client, error) {
+					factoryCalled = true
+					return newFakeContainerAnalysisClient(t), nil
+				}
+				adaptor.apiFactory = func(c *containeranalysis.Client) GCPAPI {
+					return &mockGCPClient{}
+				}
+
+				err := adaptor.Login(context.Background(), tc.registry, RegistryCredentials{})
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "invalid gcp registry format")
+				assert.False(t, factoryCalled, "clientFactory should not be called for invalid registry %q", tc.registry)
+				assert.Empty(t, adaptor.projectID, "stale projectID must be cleared on failed login")
+			})
+		}
+	})
+
+	t.Run("failed probe clears projectID", func(t *testing.T) {
+		adaptor := NewGCPAdaptor()
+		adaptor.projectID = "old-project"
+		adaptor.clientFactory = func(ctx context.Context) (*containeranalysis.Client, error) {
+			return newFakeContainerAnalysisClient(t), nil
+		}
+		adaptor.apiFactory = func(c *containeranalysis.Client) GCPAPI {
+			return &mockGCPClient{mockErr: fmt.Errorf("permission denied")}
+		}
+
+		err := adaptor.Login(context.Background(), "us-docker.pkg.dev/new-project/repo", RegistryCredentials{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to authenticate or access gcp project new-project")
+		assert.Nil(t, adaptor.client)
+		assert.Nil(t, adaptor.owningClient)
+		assert.Empty(t, adaptor.projectID, "projectID must be cleared when identity probe fails")
+	})
+
+	t.Run("explicit credentials failure clears stale projectID", func(t *testing.T) {
+		adaptor := NewGCPAdaptor()
+		adaptor.projectID = "old-project"
+
+		err := adaptor.Login(context.Background(), "us-docker.pkg.dev/new-project/repo", RegistryCredentials{Token: "tok"})
+		require.Error(t, err)
+		assert.Empty(t, adaptor.projectID, "projectID must be cleared when explicit credentials are rejected")
+	})
+}

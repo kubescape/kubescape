@@ -88,14 +88,16 @@ func (idx *Index) peerMatches(peer networkingv1.NetworkPolicyPeer, policyNamespa
 	case peer.PodSelector != nil:
 		// A podSelector with no namespaceSelector only ever selects pods in
 		// the same namespace as the policy that declares it.
-		if candidate.Namespace != policyNamespace {
-			return false, true
-		}
 		podSel, err := metav1.LabelSelectorAsSelector(peer.PodSelector)
-		if err != nil {
+		if err != nil || !podSel.Matches(labels.Set(candidate.Labels)) {
 			return false, true
 		}
-		return podSel.Matches(labels.Set(candidate.Labels)), true
+		if candidate.Namespace == "" {
+			// The labels match, but the endpoint's namespace may or may not
+			// be the policy's own.
+			return false, false
+		}
+		return candidate.Namespace == policyNamespace, true
 
 	default:
 		// No selector or ipBlock at all. The API server rejects a peer like

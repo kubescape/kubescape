@@ -15,6 +15,8 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -189,6 +191,34 @@ func TestReadConfig(t *testing.T) {
 	assert.Equal(t, com.ClusterName, co.ClusterName)
 	assert.Equal(t, com.CloudReportURL, co.CloudReportURL)
 	assert.Equal(t, com.CloudAPIURL, co.CloudAPIURL)
+}
+
+func TestReadConfigDecodesByteOrderMark(t *testing.T) {
+	want := mockConfigObj()
+	plain, err := json.Marshal(want) // #nosec G117 -- test fixture; marshals a mock config object
+	assert.NoError(t, err)
+
+	utf16le, _, err := transform.Bytes(unicode.UTF16(unicode.LittleEndian, unicode.UseBOM).NewEncoder(), plain)
+	assert.NoError(t, err)
+	utf16be, _, err := transform.Bytes(unicode.UTF16(unicode.BigEndian, unicode.UseBOM).NewEncoder(), plain)
+	assert.NoError(t, err)
+
+	tests := map[string][]byte{
+		"utf-8 bom": append([]byte{0xEF, 0xBB, 0xBF}, plain...),
+		"utf-16 le": utf16le,
+		"utf-16 be": utf16be,
+		"no mark":   plain,
+	}
+	for name, data := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := &ConfigObj{}
+			assert.NoError(t, readConfig(data, got))
+			assert.Equal(t, want.AccountID, got.AccountID)
+			assert.Equal(t, want.ClusterName, got.ClusterName)
+			assert.Equal(t, want.CloudReportURL, got.CloudReportURL)
+			assert.Equal(t, want.CloudAPIURL, got.CloudAPIURL)
+		})
+	}
 }
 
 func TestAdoptClusterName(t *testing.T) {
@@ -693,6 +723,36 @@ func TestDeleteCachedConfig(t *testing.T) {
 				require.ErrorContains(t, err, "delete cached config")
 				assert.DirExists(t, ConfigFileFullPath())
 			})
+		})
+	}
+}
+
+func TestGenerateAccountIDRetriesAfterCacheWriteFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tenant ITenantConfig
+	}{
+		{"local", &LocalConfig{configObj: &ConfigObj{}}},
+		{"cluster", &ClusterConfig{configObj: &ConfigObj{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldStore := getter.DefaultLocalStore
+			getter.DefaultLocalStore = t.TempDir()
+			t.Cleanup(func() { getter.DefaultLocalStore = oldStore })
+			path := ConfigFileFullPath()
+			require.NoError(t, os.MkdirAll(path, 0700))
+
+			_, err := tc.tenant.GenerateAccountID()
+			require.Error(t, err)
+			require.True(t, tc.tenant.GetAccountID() == "", "failed cache write left an account ID in memory")
+
+			require.NoError(t, os.Remove(path))
+			id, err := tc.tenant.GenerateAccountID()
+			require.NoError(t, err)
+			require.NotEmpty(t, id)
+			require.Equal(t, id, tc.tenant.GetAccountID())
+			require.Equal(t, id, NewLocalConfigFromCache().GetAccountID())
+			t.Log("cache write failed without changing the account ID; retry persisted the generated ID")
 		})
 	}
 }

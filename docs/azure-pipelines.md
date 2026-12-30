@@ -42,7 +42,7 @@ Add a step to install the Kubescape CLI:
 
 ```yaml
 - script: |
-    curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     echo "##vso[task.prependpath]$HOME/.kubescape/bin"
   displayName: Install Kubescape
 ```
@@ -126,7 +126,7 @@ pool:
 
 steps:
   - script: |
-      curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+      script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
       echo "##vso[task.prependpath]$HOME/.kubescape/bin"
     displayName: Install Kubescape
 
@@ -205,7 +205,7 @@ This means the compliance score is below the `--compliance-threshold` value. Rev
 Kubescape scans the current directory by default. If your manifests are in a subdirectory, pass the path explicitly:
 
 ```bash
-kubescape scan ./manifests/ --compliance-threshold 80
+kubescape scan framework all ./manifests/ --compliance-threshold 80
 ```
 
 ### Artifact not published when scan fails

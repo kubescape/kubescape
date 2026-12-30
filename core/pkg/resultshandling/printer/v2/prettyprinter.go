@@ -46,6 +46,9 @@ type PrettyPrinter struct {
 	// kubeconfig is the file the scan was told to read with --kubeconfig, empty
 	// when it used the default.
 	kubeconfig string
+	// severityFilter names the --min-severity and --max-severity flags the
+	// report was filtered with, empty when it was not filtered.
+	severityFilter string
 }
 
 func NewPrettyPrinter(verboseMode bool, formatVersion string, attackTree bool, viewType cautils.ViewTypes, scanType cautils.ScanTypes, inputPatterns []string, clusterName string, showEvidence bool, showSecrets bool) *PrettyPrinter {
@@ -55,7 +58,7 @@ func NewPrettyPrinter(verboseMode bool, formatVersion string, attackTree bool, v
 		viewType:        viewType,
 		printAttackTree: attackTree,
 		scanType:        scanType,
-		inputPatterns:   inputPatterns,
+		inputPatterns:   cautils.DisplayInputs(inputPatterns),
 		clusterName:     clusterName,
 		showEvidence:    showEvidence,
 		showSecrets:     showSecrets,
@@ -71,6 +74,23 @@ func (pp *PrettyPrinter) SetKubeconfig(path string) {
 		return
 	}
 	pp.kubeconfig = path
+}
+
+// SetSeverityFilter tells the printer which --min-severity and --max-severity
+// values the report was filtered with, so a report the filter left without
+// controls is not taken for a scan that found no resources.
+func (pp *PrettyPrinter) SetSeverityFilter(minSeverity, maxSeverity string) {
+	if pp == nil {
+		return
+	}
+	var flags []string
+	if minSeverity != "" {
+		flags = append(flags, "--min-severity "+minSeverity)
+	}
+	if maxSeverity != "" {
+		flags = append(flags, "--max-severity "+maxSeverity)
+	}
+	pp.severityFilter = strings.Join(flags, " ")
 }
 
 // SetAnonymized tells the printer that the session was anonymized by --hide or
@@ -151,7 +171,7 @@ func (pp *PrettyPrinter) ActionPrint(_ context.Context, opaSessionObj *cautils.O
 
 		switch pp.viewType {
 		case cautils.ControlViewType:
-			pp.printResults(&opaSessionObj.Report.SummaryDetails, opaSessionObj.GetCatalog(), opaSessionObj.ResourcesResult, sortedControlIDs)
+			pp.printResults(&opaSessionObj.Report.SummaryDetails, opaSessionObj.GetCatalog(), opaSessionObj.ResourcesResult, sortedControlIDs, opaSessionObj.PreservedEvidenceValues)
 		case cautils.ResourceViewType:
 			// The resource table is the one place that already reads
 			// showEvidence (see generateResourceRows), so gating it on
@@ -167,7 +187,14 @@ func (pp *PrettyPrinter) ActionPrint(_ context.Context, opaSessionObj *cautils.O
 
 		pp.printOverview(opaSessionObj, pp.verboseMode)
 
-		pp.mainPrinter.PrintConfigurationsScanning(&opaSessionObj.Report.SummaryDetails, sortedControlIDs, opaSessionObj.TopWorkloadsByScore)
+		if pp.severityFilterLeftNoControls(opaSessionObj) {
+			// The summary would read "did not scan any resources" or "All
+			// controls passed" for a report that only lost its controls to
+			// the filter.
+			fmt.Fprintf(pp.writer, "\nKubescape scanned the resources, but no control is in the severity range set by %s, so there are no results to show. Run without the filter to see every control.\n", pp.severityFilter)
+		} else {
+			pp.mainPrinter.PrintConfigurationsScanning(&opaSessionObj.Report.SummaryDetails, sortedControlIDs, opaSessionObj.TopWorkloadsByScore)
+		}
 
 		pp.printScanCoverage(opaSessionObj.ScanCoverage)
 
@@ -185,6 +212,14 @@ func (pp *PrettyPrinter) ActionPrint(_ context.Context, opaSessionObj *cautils.O
 	}
 
 	return nil
+}
+
+// severityFilterLeftNoControls reports whether the severity filter removed
+// every control from a report that still has scanned resources.
+func (pp *PrettyPrinter) severityFilterLeftNoControls(opaSessionObj *cautils.OPASessionObj) bool {
+	return pp.severityFilter != "" &&
+		len(opaSessionObj.Report.SummaryDetails.Controls) == 0 &&
+		len(opaSessionObj.ResourcesResult) > 0
 }
 
 func (pp *PrettyPrinter) printOverview(opaSessionObj *cautils.OPASessionObj, printExtraLine bool) {
@@ -262,9 +297,13 @@ func (pp *PrettyPrinter) SetWriter(ctx context.Context, outputFile string) error
 func (pp *PrettyPrinter) Score(_ float32) {
 }
 
-func (pp *PrettyPrinter) printResults(summary *reportsummary.SummaryDetails, catalog cautils.ResourceCatalog, resourcesResult map[string]resourcesresults.Result, sortedControlIDs [][]string) {
+func (pp *PrettyPrinter) printResults(summary *reportsummary.SummaryDetails, catalog cautils.ResourceCatalog, resourcesResult map[string]resourcesresults.Result, sortedControlIDs [][]string, preservedValues ...map[string]map[string]string) {
 	if summary == nil {
 		return
+	}
+	var preserved map[string]map[string]string
+	if len(preservedValues) > 0 {
+		preserved = preservedValues[0]
 	}
 	for _, sortedControlID := range slices.Backward(sortedControlIDs) {
 		for _, c := range sortedControlID {
@@ -273,7 +312,7 @@ func (pp *PrettyPrinter) printResults(summary *reportsummary.SummaryDetails, cat
 				continue
 			}
 			pp.printTitle(controlSummary)
-			pp.printResources(summary, controlSummary, catalog, resourcesResult)
+			pp.printResources(summary, controlSummary, catalog, resourcesResult, preserved)
 			pp.printSummary(controlSummary)
 		}
 	}
@@ -331,7 +370,7 @@ func (prettyPrinter *PrettyPrinter) printTitle(controlSummary reportsummary.ICon
 	}
 }
 
-func (pp *PrettyPrinter) printResources(summary *reportsummary.SummaryDetails, controlSummary reportsummary.IControlSummary, catalog cautils.ResourceCatalog, resourcesResult map[string]resourcesresults.Result) {
+func (pp *PrettyPrinter) printResources(summary *reportsummary.SummaryDetails, controlSummary reportsummary.IControlSummary, catalog cautils.ResourceCatalog, resourcesResult map[string]resourcesresults.Result, preservedValues ...map[string]map[string]string) {
 	if controlSummary == nil {
 		return
 	}
@@ -342,7 +381,7 @@ func (pp *PrettyPrinter) printResources(summary *reportsummary.SummaryDetails, c
 	// then never consulted on this path, so `kubescape scan -E --view control`
 	// printed exactly what a bare scan printed.
 	if pp.verboseMode || pp.showEvidence {
-		attachAssistedRemediation(summary, workloadsSummary, controlSummary.GetID(), resourcesResult, pp.showSecrets, pp.showEvidence)
+		attachAssistedRemediation(summary, workloadsSummary, controlSummary.GetID(), resourcesResult, pp.showSecrets, pp.showEvidence, preservedValues...)
 	}
 
 	failedWorkloads := groupByNamespaceOrKind(workloadsSummary, workloadSummaryFailed)
@@ -376,15 +415,24 @@ func (pp *PrettyPrinter) printResources(summary *reportsummary.SummaryDetails, c
 // runs under --verbose as well as --show-evidence, and showEvidence is what
 // opts in to the extra detail: delete paths carry their current value only
 // then, so a bare --verbose prints what it always has.
-func attachAssistedRemediation(summary *reportsummary.SummaryDetails, workloads []WorkloadSummary, controlID string, resourcesResult map[string]resourcesresults.Result, showSecrets, showEvidence bool) {
+func attachAssistedRemediation(summary *reportsummary.SummaryDetails, workloads []WorkloadSummary, controlID string, resourcesResult map[string]resourcesresults.Result, showSecrets, showEvidence bool, preservedValues ...map[string]map[string]string) {
+	var preservedByID map[string]map[string]string
+	if len(preservedValues) > 0 {
+		preservedByID = preservedValues[0]
+	}
 	for i := range workloads {
 		workload := &workloads[i]
 		if workload.status != apis.StatusFailed {
 			continue
 		}
-		result, ok := resourcesResult[workload.resource.GetID()]
+		resID := workload.resource.GetID()
+		result, ok := resourcesResult[resID]
 		if !ok {
 			continue
+		}
+		var preserved map[string]string
+		if preservedByID != nil {
+			preserved = preservedByID[resID]
 		}
 		for j := range result.AssociatedControls {
 			if result.AssociatedControls[j].GetID() != controlID {
@@ -396,9 +444,9 @@ func attachAssistedRemediation(summary *reportsummary.SummaryDetails, workloads 
 			displayed := cautils.EvidenceControl(summary, result.AssociatedControls[j])
 			var paths []string
 			if showEvidence {
-				paths = evidencePathsWithCurrentValues(&displayed, workload.resource, showSecrets)
+				paths = evidencePathsWithCurrentValues(&displayed, workload.resource, showSecrets, preserved)
 			} else {
-				paths = AssistedRemediationPathsWithCurrentValuesFiltered(&displayed, workload.resource, showSecrets)
+				paths = AssistedRemediationPathsWithCurrentValuesFiltered(&displayed, workload.resource, showSecrets, preserved)
 			}
 			if len(paths) > 0 {
 				workload.assistedRemediation = strings.Join(paths, ", ")
@@ -429,7 +477,9 @@ func (pp *PrettyPrinter) printGroupedResource(indent string, title string, rsc [
 	resources := []string{}
 	for r := range rsc {
 		relatedObjectsStr := generateRelatedObjectsStr(rsc[r])
-		line := fmt.Sprintf("%s%s - %s %s", indent, rsc[r].resource.GetKind(), rsc[r].resource.GetName(), relatedObjectsStr)
+		// singleLine keeps manifest-controlled text on one line without
+		// trimming printable whitespace, which is part of the name.
+		line := fmt.Sprintf("%s%s - %s %s", indent, rsc[r].resource.GetKind(), singleLine(resourceDisplayName(rsc[r].resource)), relatedObjectsStr)
 		if rsc[r].assistedRemediation != "" {
 			line = strings.TrimRight(line, " ") + " " + rsc[r].assistedRemediation
 		}
@@ -480,7 +530,7 @@ func isPrintSeparatorType(scanType cautils.ScanTypes) bool {
 // failures caused controls to be skipped or partial data was collected.
 // Nothing is printed on a clean scan.
 func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
-	if len(coverage.FailedGVRPulls) == 0 && len(coverage.NotEvaluatedControls) == 0 && len(coverage.PartialGVRPulls) == 0 && len(coverage.PolicyDegradations) == 0 && len(coverage.VacuousFrameworks) == 0 && len(coverage.SkippedManifests) == 0 {
+	if len(coverage.FailedGVRPulls) == 0 && len(coverage.NotEvaluatedControls) == 0 && len(coverage.PartialGVRPulls) == 0 && len(coverage.PolicyDegradations) == 0 && len(coverage.VacuousFrameworks) == 0 && len(coverage.SkippedManifests) == 0 && len(coverage.MissingNamespaceControls) == 0 {
 		return
 	}
 
@@ -488,7 +538,7 @@ func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
 	fmt.Fprintf(pp.writer, "Scan Coverage Warning\n")
 	fmt.Fprintf(pp.writer, "%s\n", getSeparator("─"))
 
-	fmt.Fprintf(pp.writer, "\nScan coverage score: %d%% (%d/%d controls evaluated)\n", cautils.Float32ToIntFloor(coverage.CoverageScore), coverage.EvaluatedControls, coverage.TotalControls)
+	fmt.Fprintf(pp.writer, "\nScan coverage score: %d%% (%d/%d controls evaluated)\n", coverageScoreToInt(coverage.CoverageScore), coverage.EvaluatedControls, coverage.TotalControls)
 
 	if len(coverage.FailedGVRPulls) > 0 {
 		fmt.Fprintf(pp.writer, "\nThe following resource types could not be collected:\n")
@@ -505,6 +555,13 @@ func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
 			} else {
 				fmt.Fprintf(pp.writer, "  • %s (missing: %s)\n", c.ControlID, strings.Join(c.MissingGVRs, ", "))
 			}
+		}
+	}
+
+	if len(coverage.MissingNamespaceControls) > 0 {
+		fmt.Fprintf(pp.writer, "\nThe following controls could not fully evaluate CEL validations because Namespace data was missing:\n")
+		for _, id := range coverage.MissingNamespaceControls {
+			fmt.Fprintf(pp.writer, "  • %s\n", id)
 		}
 	}
 
@@ -532,11 +589,11 @@ func (pp *PrettyPrinter) printScanCoverage(coverage cautils.ScanCoverage) {
 	}
 
 	if len(coverage.SkippedManifests) > 0 {
-		fmt.Fprintf(pp.writer, "\nThe following manifest files could not be loaded and were not scanned:\n")
+		fmt.Fprintf(pp.writer, "\nThe following paths were not scanned:\n")
 		for _, s := range coverage.SkippedManifests {
 			fmt.Fprintf(pp.writer, "  • %s: %s\n", s.Path, s.Reason)
 		}
-		fmt.Fprintf(pp.writer, "\nControls were evaluated against incomplete input. Fix or exclude these files.\n")
+		fmt.Fprintf(pp.writer, "\nControls were evaluated against incomplete input. See the reason next to each path.\n")
 	}
 
 	if len(coverage.FailedGVRPulls) > 0 || len(coverage.PartialGVRPulls) > 0 {

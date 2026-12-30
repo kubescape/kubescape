@@ -23,7 +23,7 @@
     }
   ],
   "ruleDependencies": [],
-  "description": "determines which subjects can create pods, or create/update/patch pod controllers such as Deployments, DaemonSets and Jobs, in privileged namespaces, letting them attach a service account of their choosing to a pod they control and indirectly inherit its permissions",
+  "description": "determines which subjects can create pods or jobs, or create/update/patch pod controllers such as Deployments, DaemonSets and CronJobs, in privileged namespaces, letting them attach a service account of their choosing to a pod they control and indirectly inherit its permissions",
   "remediation": "Avoid granting create on pods or write access to pod controllers in kube-system and other privileged namespaces. Where a subject must manage workloads, confine it to an unprivileged namespace that contains no admin-equivalent service accounts.",
   "ruleQuery": "armo_builtins"
 }

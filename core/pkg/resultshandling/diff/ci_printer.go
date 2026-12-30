@@ -7,9 +7,13 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net/url"
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/xmlsafe"
 )
 
 const (
@@ -169,6 +173,8 @@ func markdownEscape(value string) string {
 	value = strings.ReplaceAll(value, "\\", "\\\\")
 	value = strings.ReplaceAll(value, "|", "\\|")
 	value = strings.ReplaceAll(value, "`", "'")
+	// Names and paths come from the scanned files: show them as text, not HTML.
+	value = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(value)
 	value = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(value)
 	value = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\t' {
@@ -244,56 +250,22 @@ type diffJUnitFailure struct {
 	Contents string `xml:",chardata"`
 }
 
-func isIllegalXMLChar(r rune) bool {
-	return (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xfffe || r == 0xffff
-}
-
-// xmlSanitize strips characters that are illegal in XML 1.0 documents:
-// (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0xfffe || r == 0xffff.
-// XML 1.0 permits U+007F (DEL) within the [#x20-#xD7FF] range, but forbids
-// non-whitespace C0 controls (< 0x20) and noncharacters U+FFFE / U+FFFF.
-// This prevents malformed XML output that breaks downstream CI/CD parsers (CWE-150).
-func xmlSanitize(s string) string {
-	if s == "" {
-		return s
-	}
-	hasIllegal := false
-	for _, r := range s {
-		if isIllegalXMLChar(r) {
-			hasIllegal = true
-			break
-		}
-	}
-	if !hasIllegal {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if isIllegalXMLChar(r) {
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
 func diffJUnitBucketSuite(id int, name string, changes []ControlChange) diffJUnitSuite {
 	testCases := make([]diffJUnitTestCase, 0, len(changes))
 	for _, change := range changes {
 		testCases = append(testCases, diffJUnitTestCase{
-			Classname: "kubescape.diff/" + xmlSanitize(change.ControlID),
-			Name:      xmlSanitize(junitCaseName(change)),
+			Classname: "kubescape.diff/" + xmlsafe.Sanitize(change.ControlID),
+			Name:      xmlsafe.Sanitize(junitCaseName(change)),
 			Failure: &diffJUnitFailure{
-				Type:     xmlSanitize(name),
-				Message:  xmlSanitize(findingTitle(name, change)),
-				Contents: xmlSanitize(findingDetails(change)),
+				Type:     xmlsafe.Sanitize(name),
+				Message:  xmlsafe.Sanitize(findingTitle(name, change)),
+				Contents: xmlsafe.Sanitize(findingDetails(change)),
 			},
 		})
 	}
 	return diffJUnitSuite{
 		ID:        id,
-		Name:      xmlSanitize("kubescape diff " + name),
+		Name:      xmlsafe.Sanitize("kubescape diff " + name),
 		Tests:     len(testCases),
 		Failures:  len(testCases),
 		TestCases: testCases,
@@ -440,13 +412,17 @@ func sarifResults(findings []ciFinding) []diffSARIFResult {
 	results := make([]diffSARIFResult, 0, len(findings))
 	for _, finding := range findings {
 		change := finding.Change
+		artifactURI := change.ResourceID
+		if sourcePath, ok := normalizeRepoRelativePath(change.SourcePath); ok {
+			artifactURI = (&url.URL{Path: sourcePath}).String()
+		}
 		results = append(results, diffSARIFResult{
 			RuleID:  change.ControlID,
 			Level:   sarifLevel(change.Severity),
 			Message: diffSARIFMessage{Text: findingTitle(finding.Kind, change) + "\n\n" + findingDetails(change)},
 			Locations: []diffSARIFLocation{{
 				PhysicalLocation: diffSARIFPhysicalLocation{
-					ArtifactLocation: diffSARIFArtifactLocation{URI: change.ResourceID},
+					ArtifactLocation: diffSARIFArtifactLocation{URI: artifactURI},
 					Region:           diffSARIFRegion{StartLine: 1},
 				},
 			}},
@@ -559,6 +535,27 @@ func gitLabVulnerabilities(findings []ciFinding) []diffGitLabVuln {
 	vulns := make([]diffGitLabVuln, 0, len(findings))
 	for _, finding := range findings {
 		change := finding.Change
+		controlID := emptyAsUnknown(change.ControlID)
+		location := diffGitLabLocation{File: change.ResourceID, StartLine: 1}
+		identifiers := []diffGitLabIdentifier{{
+			Type:  diffControlType,
+			Name:  controlID,
+			Value: controlID,
+			URL:   controlDocsURL(change.ControlID),
+		}}
+		if sourcePath, ok := normalizeRepoRelativePath(change.SourcePath); ok {
+			location.File = sourcePath
+			// GitLab SAST derives its vulnerability signature from report type,
+			// primary identifier (identifiers[0]), and location (file + lines).
+			// Prepend a resource-scoped primary identifier so distinct resources
+			// in the same manifest failing the same control do not collapse.
+			identifiers = append([]diffGitLabIdentifier{{
+				Type:  "kubescape_resource_control",
+				Name:  fmt.Sprintf("%s (%s)", controlID, change.ResourceID),
+				Value: fmt.Sprintf("%s:%s", controlID, change.ResourceID),
+				URL:   controlDocsURL(change.ControlID),
+			}}, identifiers...)
+		}
 		vulns = append(vulns, diffGitLabVuln{
 			ID:          stableFindingID(finding.Kind, change),
 			Category:    diffScanType,
@@ -567,14 +564,9 @@ func gitLabVulnerabilities(findings []ciFinding) []diffGitLabVuln {
 			Description: findingDetails(change),
 			Severity:    gitLabSeverity(change.Severity),
 			Scanner:     diffGitLabScannerRef{ID: diffScannerID, Name: diffToolName},
-			Location:    diffGitLabLocation{File: change.ResourceID, StartLine: 1},
-			Identifiers: []diffGitLabIdentifier{{
-				Type:  diffControlType,
-				Name:  emptyAsUnknown(change.ControlID),
-				Value: emptyAsUnknown(change.ControlID),
-				URL:   controlDocsURL(change.ControlID),
-			}},
-			Solution: diffSolution(finding.Kind, change),
+			Location:    location,
+			Identifiers: identifiers,
+			Solution:    diffSolution(finding.Kind, change),
 		})
 	}
 	return vulns
@@ -722,5 +714,5 @@ func controlDocsURL(controlID string) string {
 	if strings.TrimSpace(controlID) == "" {
 		return diffToolURI
 	}
-	return "https://hub.armosec.io/docs/" + strings.TrimSpace(controlID)
+	return cautils.GetControlLink(controlID)
 }

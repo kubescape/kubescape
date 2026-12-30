@@ -5,7 +5,6 @@ import rego.v1
 deny contains msga if {
 	verbs := ["escalate", "*"]
 	api_groups := ["rbac.authorization.k8s.io", "*"]
-	resources := ["roles", "clusterroles", "*"]
 	subjectVector := input[_]
 	role := subjectVector.relatedObjects[i]
 	rolebinding := subjectVector.relatedObjects[j]
@@ -14,11 +13,10 @@ deny contains msga if {
 	rolebinding.roleRef.kind == role.kind
 	rolebinding.roleRef.name == role.metadata.name
 	is_same_namespace(role, rolebinding)
+	resources := escalatable_resources(rolebinding)
 	rule := role.rules[p]
 
-	# a rule restricted to named roles/clusterroles cannot be used to escalate to an arbitrary role/clusterrole
-	# (an omitted or explicitly empty resourceNames list is unrestricted)
-	count(resource_names(rule)) == 0
+	names_a_role(rule)
 
 	subject := rolebinding.subjects[k]
 	is_same_subjects(subjectVector, subject)
@@ -56,6 +54,39 @@ is_same_namespace(role, rolebinding) if {
 is_same_namespace(role, rolebinding) if {
 	role.kind == "Role"
 	role.metadata.namespace == rolebinding.metadata.namespace
+}
+
+# The API server authorizes escalate with the namespace of the request, and a
+# ClusterRole is cluster scoped, so a ClusterRole write is checked with no
+# namespace. The authorizer only reads RoleBindings for a request in their own
+# namespace, so escalate on clusterroles granted through a RoleBinding allows
+# nothing. Through a RoleBinding only roles, or "*" which includes them, count.
+escalatable_resources(rolebinding) := ["roles", "clusterroles", "*"] if {
+	rolebinding.kind == "ClusterRoleBinding"
+} else := ["roles", "*"]
+
+# The escalate check runs when a Role or ClusterRole is created or updated with
+# rights the subject does not hold, and it is authorized with the name of the
+# role being written. An entry narrowed with resourceNames still lets the
+# subject put any rule into each role it names, so if the subject, or a
+# workload it controls, is bound to that role, it can grant itself anything.
+# resourceNames is matched literally, so "*" is not a wildcard and an entry
+# narrowed to it alone is treated as naming none, as the other rules here do.
+# A create is authorized with an empty request name, so "" matches the role
+# being created: with create, or the "*" verb that includes it, among the
+# verbs, the subject can escalate the role it creates and still grant itself
+# anything.
+names_a_role(rule) if count(resource_names(rule)) == 0
+
+names_a_role(rule) if {
+	some name in resource_names(rule)
+	not name in {"", "*"}
+}
+
+names_a_role(rule) if {
+	some name in resource_names(rule)
+	name == ""
+	rule.verbs[_] in {"create", "*"}
 }
 
 # A manifest meant for "kubectl apply -n" may leave out the namespace, and the

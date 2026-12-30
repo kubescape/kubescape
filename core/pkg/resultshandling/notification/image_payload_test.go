@@ -252,3 +252,56 @@ func TestMarshalImagePayload_SlackEscapesMentionLikePaths(t *testing.T) {
 		assert.Contains(t, payload.Blocks[1].Fields[0].Text, "&lt;!channel&gt;")
 	})
 }
+
+func TestMarshalImagePayload_NormalizesSeverityCase(t *testing.T) {
+	summary := &imageprinter.ImageScanSummary{
+		Images: []string{"nginx:1.25"},
+		MapsSeverityToSummary: map[string]*imageprinter.SeveritySummary{
+			"critical":   {NumberOfCVEs: 2, NumberOfFixableCVEs: 1},
+			"HIGH":       {NumberOfCVEs: 3, NumberOfFixableCVEs: 2},
+			" medium ":   {NumberOfCVEs: 4, NumberOfFixableCVEs: 1},
+			"low":        {NumberOfCVEs: 1, NumberOfFixableCVEs: 0},
+			"NEGLIGIBLE": {NumberOfCVEs: 5, NumberOfFixableCVEs: 0},
+		},
+	}
+
+	t.Run("slack", func(t *testing.T) {
+		raw, err := MarshalImagePayload("https://hooks.slack.com/services/T00/B00/X00", summary)
+		require.NoError(t, err)
+
+		var payload slackPayload
+		require.NoError(t, json.Unmarshal(raw, &payload))
+		assert.Contains(t, payload.Text, "15 vulnerabilities (2 Critical, 3 High, 4 fixable)")
+	})
+
+	t.Run("teams", func(t *testing.T) {
+		raw, err := MarshalImagePayload("https://outlook.office.com/webhook/test", summary)
+		require.NoError(t, err)
+
+		var payload teamsPayload
+		require.NoError(t, json.Unmarshal(raw, &payload))
+		require.Len(t, payload.Attachments, 1)
+		facts := payload.Attachments[0].Content.Body[1].Facts
+		factMap := make(map[string]string, len(facts))
+		for _, f := range facts {
+			factMap[f.Title] = f.Value
+		}
+		assert.Equal(t, "2", factMap["Critical"])
+		assert.Equal(t, "3", factMap["High"])
+		assert.Equal(t, "4", factMap["Medium"])
+		assert.Equal(t, "1", factMap["Low"])
+	})
+
+	t.Run("generic JSON", func(t *testing.T) {
+		raw, err := MarshalImagePayload("https://example.com/webhook", summary)
+		require.NoError(t, err)
+
+		var payload ImageNotificationSummary
+		require.NoError(t, json.Unmarshal(raw, &payload))
+		assert.Equal(t, 2, payload.SeverityCounts["Critical"])
+		assert.Equal(t, 3, payload.SeverityCounts["High"])
+		assert.Equal(t, 4, payload.SeverityCounts["Medium"])
+		assert.Equal(t, 1, payload.SeverityCounts["Low"])
+		assert.Equal(t, 5, payload.SeverityCounts["Negligible"])
+	})
+}

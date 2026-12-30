@@ -9,9 +9,12 @@ import (
 
 	"errors"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/k8s-interface/k8sinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	"github.com/kubescape/kubescape/v4/core/pkg/policyhandler"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -775,7 +778,32 @@ func TestListControlsConfig_CRDValuesUsed(t *testing.T) {
 	assert.Equal(t, []string{"8"}, entries[0].Values)
 }
 
-func TestListControlsConfig_CRDEmptyValuesUsed(t *testing.T) {
+// scanPolicyGetter serves the framework of a fakeControlsConfigGetter to the
+// policy loading of a scan as well.
+type scanPolicyGetter struct {
+	fakeControlsConfigGetter
+}
+
+func (f *scanPolicyGetter) GetFramework(string) (*reporthandling.Framework, error) {
+	return &f.frameworks[0], nil
+}
+
+// ShouldPersistPolicyArtifacts keeps the fixture out of the policy cache.
+func (f *scanPolicyGetter) ShouldPersistPolicyArtifacts() bool { return false }
+
+type noExceptionsGetter struct{}
+
+func (noExceptionsGetter) GetExceptions(context.Context, string) ([]armotypes.PostureExceptionPolicy, error) {
+	return nil, nil
+}
+
+// TestListControlsConfig_ShowsTheInputsAScanUses reads the same ControlInput
+// resource through the tool and through the policy loading of a scan that is
+// given this resource as its source. Such a scan treats a resource without any
+// input as unavailable and evaluates the controls with the bundled defaults, so
+// the tool has to list those instead of unset inputs. An input the resource
+// sets, also to nothing, is listed as it is.
+func TestListControlsConfig_ShowsTheInputsAScanUses(t *testing.T) {
 	origLoadK8sConfig := loadK8sConfig
 	origSetConnectedToCluster := setConnectedToCluster
 	t.Cleanup(func() {
@@ -785,33 +813,408 @@ func TestListControlsConfig_CRDEmptyValuesUsed(t *testing.T) {
 	loadK8sConfig = func() error { return errors.New("no kubeconfig in test") }
 	setConnectedToCluster = func(bool) {}
 
+	const key = "insecureCapabilities"
+	defaults, err := getter.DefaultControlInputs()
+	require.NoError(t, err)
+	require.NotEmpty(t, defaults[key])
+
+	tests := []struct {
+		name     string
+		resource map[string]any
+		scanned  map[string][]string
+	}{
+		{name: "empty controls", resource: map[string]any{"spec": map[string]any{"controls": map[string]any{}}}, scanned: defaults},
+		{name: "no controls", resource: map[string]any{"spec": map[string]any{}}, scanned: defaults},
+		{name: "no spec", resource: map[string]any{}, scanned: defaults},
+		{
+			name:     "the input is set",
+			resource: map[string]any{"spec": map[string]any{"controls": map[string]any{key: []any{"SETUID"}}}},
+			scanned:  map[string][]string{key: {"SETUID"}},
+		},
+		{
+			name:     "the input is set to nothing",
+			resource: map[string]any{"spec": map[string]any{"controls": map[string]any{key: []any{}}}},
+			scanned:  map[string][]string{key: {}},
+		},
+		{
+			name:     "only another input is set",
+			resource: map[string]any{"spec": map[string]any{"controls": map[string]any{"cpu_limit_max": []any{"2"}}}},
+			scanned:  map[string][]string{"cpu_limit_max": {"2"}},
+		},
+	}
+
 	controlInputGVR := schema.GroupVersionResource{
 		Group:    "kubescape.io",
 		Version:  "v1",
 		Resource: "controlinputs",
 	}
-	controlInputObj := &unstructured.Unstructured{
-		Object: map[string]any{
-			"apiVersion": "kubescape.io/v1",
-			"kind":       "ControlInput",
-			"metadata": map[string]any{
-				"name": "default",
-			},
-			"spec": map[string]any{
-				"controls": map[string]any{},
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			object := map[string]any{
+				"apiVersion": "kubescape.io/v1",
+				"kind":       "ControlInput",
+				"metadata":   map[string]any{"name": "default"},
+			}
+			for field, value := range tt.resource {
+				object[field] = value
+			}
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+				runtime.NewScheme(),
+				map[schema.GroupVersionResource]string{controlInputGVR: "ControlInputList"},
+				&unstructured.Unstructured{Object: object},
+			)
+
+			framework := reporthandling.Framework{Controls: []reporthandling.Control{{
+				ControlID: "C-0046",
+				Rules: []reporthandling.PolicyRule{{
+					ControlConfigInputs: []reporthandling.ControlConfigInputs{{
+						Path: "settings.postureControlInputs." + key,
+						Name: "Insecure capabilities",
+					}},
+				}},
+			}}}
+			framework.Name = "test"
+			policies := &scanPolicyGetter{fakeControlsConfigGetter{
+				frameworks: []reporthandling.Framework{framework},
+				// The resource exists, so the inputs of the policy source are not read.
+				controlInputs: map[string][]string{key: {"FROM_THE_POLICY_SOURCE"}},
+			}}
+
+			ks := &KubescapeMcpserver{
+				s:         server.NewMCPServer("test", "test"),
+				k8sClient: &k8sinterface.KubernetesApi{DynamicClient: dyn},
+			}
+			ks.startPolicyLoad(func() getter.IPolicyGetter { return policies })
+
+			data, err := ks.ListControlsConfig(context.Background(), "", "")
+			require.NoError(t, err)
+			t.Logf("list_controls_config: %s", data)
+			var entries []metav1.ControlConfigEntry
+			require.NoError(t, json.Unmarshal(data, &entries))
+
+			listed := map[string][]string{}
+			for _, entry := range entries {
+				listed[entry.Name] = entry.Values
+			}
+			// Declared by the control, so listed even when the resource does not set it.
+			assert.Contains(t, listed, key)
+
+			inputs, err := getter.NewCRDControlInputsWithClient(dyn)
+			require.NoError(t, err)
+			// A handler of its own: the shared one keeps the inputs of an earlier
+			// subtest when POLICIES_CACHE_TTL is set.
+			handler := policyhandler.NewRequestScopedPolicyHandler("")
+			defer handler.Close()
+			session, err := handler.CollectPolicies(context.Background(),
+				[]cautils.PolicyIdentifier{{Identifier: "test", Kind: "Framework"}},
+				&cautils.ScanInfo{},
+				&cautils.Getters{
+					PolicyGetter:         policies,
+					ExceptionsGetter:     noExceptionsGetter{},
+					ControlsInputsGetter: inputs,
+				})
+			require.NoError(t, err)
+			require.Equal(t, tt.scanned, session.RegoInputData.PostureControlInputs)
+			for name, values := range listed {
+				assert.ElementsMatch(t, tt.scanned[name], values, "the tool and a scan differ on %s", name)
+			}
+			for name := range tt.scanned {
+				assert.Contains(t, listed, name)
+			}
+		})
+	}
+}
+
+func TestListControlsConfig_CatalogControlIDResolution(t *testing.T) {
+	origLoadK8sConfig := loadK8sConfig
+	origSetConnectedToCluster := setConnectedToCluster
+	t.Cleanup(func() {
+		loadK8sConfig = origLoadK8sConfig
+		setConnectedToCluster = origSetConnectedToCluster
+	})
+	loadK8sConfig = func() error { return errors.New("no kubeconfig in test") }
+	setConnectedToCluster = func(bool) {}
+
+	catalog := &fakeControlsConfigGetter{
+		frameworksList: []string{"Custom"},
+		controlsList: []string{
+			"C-0016|Allowlist|Custom",
+			"C-013|Control 013|Custom",
+			"C-0013|Control 0013|Custom",
+		},
+		frameworks: []reporthandling.Framework{
+			{
+				PortalBase: armotypes.PortalBase{Name: "Custom"},
+				Controls: []reporthandling.Control{
+					{
+						PortalBase: armotypes.PortalBase{Name: "Allowlist"},
+						ControlID:  "C-0016",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.imageRepositoryAllowList",
+										Name:        "Allowed image repositories",
+										Description: "Repositories images may come from.",
+									},
+								},
+							},
+						},
+					},
+					{
+						PortalBase: armotypes.PortalBase{Name: "Control 013"},
+						ControlID:  "C-013",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.param013",
+										Name:        "param013",
+										Description: "Config input for C-013.",
+									},
+								},
+							},
+						},
+					},
+					{
+						PortalBase: armotypes.PortalBase{Name: "Control 0013"},
+						ControlID:  "C-0013",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.param0013",
+										Name:        "param0013",
+										Description: "Config input for C-0013.",
+									},
+								},
+							},
+						},
+					},
+				},
 			},
 		},
+		controlInputs: map[string][]string{
+			"imageRepositoryAllowList": {"docker.io"},
+			"param013":                 {"val-013"},
+			"param0013":                {"val-0013"},
+		},
 	}
+	ks := &KubescapeMcpserver{}
+	ks.startPolicyLoad(func() getter.IPolicyGetter { return catalog })
 
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
-		runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{controlInputGVR: "ControlInputList"},
-		controlInputObj,
-	)
+	t.Run("unambiguous padding aliases resolve to catalog control ID", func(t *testing.T) {
+		for _, alias := range []string{"C-16", "c-16", "C-016", "C-00016"} {
+			res, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": alias})
+			require.NoError(t, err, alias)
+			require.False(t, res.IsError, "alias %s: %s", alias, toolResultText(t, res))
+			var entries []metav1.ControlConfigEntry
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &entries))
+			require.Len(t, entries, 1, alias)
+			assert.Equal(t, "imageRepositoryAllowList", entries[0].Name, alias)
+		}
+	})
 
+	t.Run("distinct padded controls C-013 and C-0013 keep separate configs", func(t *testing.T) {
+		res013, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "C-013"})
+		require.NoError(t, err)
+		require.False(t, res013.IsError, toolResultText(t, res013))
+		var entries013 []metav1.ControlConfigEntry
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res013)), &entries013))
+		require.Len(t, entries013, 1)
+		assert.Equal(t, "param013", entries013[0].Name)
+
+		res0013, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "C-0013"})
+		require.NoError(t, err)
+		require.False(t, res0013.IsError, toolResultText(t, res0013))
+		var entries0013 []metav1.ControlConfigEntry
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res0013)), &entries0013))
+		require.Len(t, entries0013, 1)
+		assert.Equal(t, "param0013", entries0013[0].Name)
+	})
+
+	t.Run("ambiguous padding alias across C-013 and C-0013 returns INVALID_ARGUMENT", func(t *testing.T) {
+		res, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "C-13"})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		var te ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &te))
+		assert.Equal(t, ErrCodeInvalidArgument, te.Code)
+		assert.Equal(t, "control_id", te.Details["argument"])
+		assert.Contains(t, te.Message, "C-0013")
+		assert.Contains(t, te.Message, "C-013")
+	})
+
+	t.Run("unknown control ID returns empty list", func(t *testing.T) {
+		res, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "C-9999"})
+		require.NoError(t, err)
+		require.False(t, res.IsError, toolResultText(t, res))
+		var entries []metav1.ControlConfigEntry
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &entries))
+		assert.Empty(t, entries)
+	})
+}
+
+func TestListControlsConfig_MixedCaseDuplicateAliases(t *testing.T) {
+	origLoadK8sConfig := loadK8sConfig
+	origSetConnectedToCluster := setConnectedToCluster
+	t.Cleanup(func() {
+		loadK8sConfig = origLoadK8sConfig
+		setConnectedToCluster = origSetConnectedToCluster
+	})
+	loadK8sConfig = func() error { return errors.New("no kubeconfig in test") }
+	setConnectedToCluster = func(bool) {}
+
+	catalog := &fakeControlsConfigGetter{
+		frameworksList: []string{"FrameworkOne", "FrameworkTwo"},
+		controlsList: []string{
+			"c-0016|Allowlist Lower|FrameworkOne",
+			"C-0016|Allowlist Upper|FrameworkTwo",
+			"c-013|Control 013 Lower|FrameworkOne",
+			"C-013|Control 013 Upper|FrameworkTwo",
+			"C-0013|Control 0013|FrameworkTwo",
+		},
+		frameworks: []reporthandling.Framework{
+			{
+				PortalBase: armotypes.PortalBase{Name: "FrameworkOne"},
+				Controls: []reporthandling.Control{
+					{
+						PortalBase: armotypes.PortalBase{Name: "Allowlist Lower"},
+						ControlID:  "c-0016",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.imageRepositoryAllowList",
+										Name:        "Allowed image repositories",
+										Description: "Repositories images may come from.",
+									},
+								},
+							},
+						},
+					},
+					{
+						PortalBase: armotypes.PortalBase{Name: "Control 013 Lower"},
+						ControlID:  "c-013",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.param013",
+										Name:        "param013",
+										Description: "Config input for c-013.",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				PortalBase: armotypes.PortalBase{Name: "FrameworkTwo"},
+				Controls: []reporthandling.Control{
+					{
+						PortalBase: armotypes.PortalBase{Name: "Allowlist Upper"},
+						ControlID:  "C-0016",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.imageRepositoryAllowList",
+										Name:        "Allowed image repositories",
+										Description: "Repositories images may come from.",
+									},
+								},
+							},
+						},
+					},
+					{
+						PortalBase: armotypes.PortalBase{Name: "Control 013 Upper"},
+						ControlID:  "C-013",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.param013",
+										Name:        "param013",
+										Description: "Config input for C-013.",
+									},
+								},
+							},
+						},
+					},
+					{
+						PortalBase: armotypes.PortalBase{Name: "Control 0013"},
+						ControlID:  "C-0013",
+						Rules: []reporthandling.PolicyRule{
+							{
+								ControlConfigInputs: []reporthandling.ControlConfigInputs{
+									{
+										Path:        "settings.postureControlInputs.param0013",
+										Name:        "param0013",
+										Description: "Config input for C-0013.",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		controlInputs: map[string][]string{
+			"imageRepositoryAllowList": {"docker.io"},
+			"param013":                 {"val-013"},
+			"param0013":                {"val-0013"},
+		},
+	}
+	ks := &KubescapeMcpserver{}
+	ks.startPolicyLoad(func() getter.IPolicyGetter { return catalog })
+
+	t.Run("repeated mixed-case spellings collapse and resolve alias unambiguously", func(t *testing.T) {
+		for _, alias := range []string{"C-16", "c-16", "C-016", "C-00016", "C-0016", "c-0016"} {
+			res, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": alias})
+			require.NoError(t, err, alias)
+			require.False(t, res.IsError, "alias %s: %s", alias, toolResultText(t, res))
+			var entries []metav1.ControlConfigEntry
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &entries))
+			require.Len(t, entries, 1, alias)
+			assert.Equal(t, "imageRepositoryAllowList", entries[0].Name, alias)
+			assert.Equal(t, []string{"C-0016", "c-0016"}, entries[0].Controls, alias)
+		}
+	})
+
+	t.Run("distinct padded controls C-013 and C-0013 remain ambiguous on C-13 without duplicate case entries", func(t *testing.T) {
+		res, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "C-13"})
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		var te ToolError
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res)), &te))
+		assert.Equal(t, ErrCodeInvalidArgument, te.Code)
+		assert.Equal(t, []any{"C-0013", "C-013"}, te.Details["matches"])
+
+		res013, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "c-013"})
+		require.NoError(t, err)
+		require.False(t, res013.IsError, toolResultText(t, res013))
+		var entries013 []metav1.ControlConfigEntry
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res013)), &entries013))
+		require.Len(t, entries013, 1)
+		assert.Equal(t, "param013", entries013[0].Name)
+
+		res0013, err := ks.CallTool(context.Background(), "list_controls_config", map[string]any{"control_id": "C-0013"})
+		require.NoError(t, err)
+		require.False(t, res0013.IsError, toolResultText(t, res0013))
+		var entries0013 []metav1.ControlConfigEntry
+		require.NoError(t, json.Unmarshal([]byte(toolResultText(t, res0013)), &entries0013))
+		require.Len(t, entries0013, 1)
+		assert.Equal(t, "param0013", entries0013[0].Name)
+	})
+}
+
+func TestListControlsConfig_NilDynamicClientFallsBackToPolicyDefaults(t *testing.T) {
 	ks := &KubescapeMcpserver{
 		s:         server.NewMCPServer("test", "test"),
-		k8sClient: &k8sinterface.KubernetesApi{DynamicClient: dyn},
+		k8sClient: &k8sinterface.KubernetesApi{},
 	}
 	cfg := &fakeControlsConfigGetter{
 		frameworks: []reporthandling.Framework{
@@ -834,7 +1237,7 @@ func TestListControlsConfig_CRDEmptyValuesUsed(t *testing.T) {
 			},
 		},
 		controlInputs: map[string][]string{
-			"cpu_limit_max": {"2"}, // Should NOT be used when cluster CRD exists with empty controls
+			"cpu_limit_max": {"2"},
 		},
 	}
 	ks.startPolicyLoad(func() getter.IPolicyGetter { return cfg })
@@ -845,5 +1248,5 @@ func TestListControlsConfig_CRDEmptyValuesUsed(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &entries))
 	require.Len(t, entries, 1)
 	assert.Equal(t, "cpu_limit_max", entries[0].Name)
-	assert.Empty(t, entries[0].Values)
+	assert.Equal(t, []string{"2"}, entries[0].Values)
 }

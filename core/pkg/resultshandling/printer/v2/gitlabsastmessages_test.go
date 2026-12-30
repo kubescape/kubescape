@@ -275,9 +275,9 @@ func TestBoundGitLabMessage(t *testing.T) {
 
 func TestGitLabDisplayPath(t *testing.T) {
 	base := filepath.Join(string(filepath.Separator), "repo")
-	assert.Equal(t, "k8s/a.yaml", gitLabDisplayPath(filepath.Join(base, "k8s", "a.yaml"), base))
-	assert.Equal(t, "/other/a.yaml", gitLabDisplayPath(filepath.Join(string(filepath.Separator), "other", "a.yaml"), base))
-	assert.Equal(t, "/repo/a.yaml", gitLabDisplayPath(filepath.Join(base, "a.yaml"), ""))
+	assert.Equal(t, "k8s/a.yaml", skippedManifestDisplayPath(filepath.Join(base, "k8s", "a.yaml"), base))
+	assert.Equal(t, "/other/a.yaml", skippedManifestDisplayPath(filepath.Join(string(filepath.Separator), "other", "a.yaml"), base))
+	assert.Equal(t, "/repo/a.yaml", skippedManifestDisplayPath(filepath.Join(base, "a.yaml"), ""))
 
 	t.Run("a repository reached through a symlink", func(t *testing.T) {
 		// A repository scan's root comes from go-git with its symlinks resolved;
@@ -291,7 +291,7 @@ func TestGitLabDisplayPath(t *testing.T) {
 			t.Skipf("cannot create a symlink here: %v", err)
 		}
 
-		assert.Equal(t, "k8s/a.yaml", gitLabDisplayPath(filepath.Join(link, "k8s", "a.yaml"), repo),
+		assert.Equal(t, "k8s/a.yaml", skippedManifestDisplayPath(filepath.Join(link, "k8s", "a.yaml"), repo),
 			"the runner's path to the link must not reach the report")
 	})
 }
@@ -352,8 +352,8 @@ func TestGitLabSkipReason(t *testing.T) {
 		cautils.ErrFileTooLarge.Error() + `: "f" size 9`: "it exceeds the file size limit",
 		"anything else, maybe quoting a value":           "it could not be loaded",
 	} {
-		assert.Equal(t, want, gitLabSkipReason(reason, false), reason)
-		assert.Equal(t, reason, gitLabSkipReason(reason, true), "showSecrets keeps the loader's text")
+		assert.Equal(t, want, skippedManifestReason(reason, false), reason)
+		assert.Equal(t, reason, skippedManifestReason(reason, true), "showSecrets keeps the loader's text")
 	}
 }
 

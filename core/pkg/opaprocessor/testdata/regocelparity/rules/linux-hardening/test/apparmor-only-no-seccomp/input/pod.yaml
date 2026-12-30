@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: audit-pod-apparmor-only
+  annotations:
+    container.apparmor.security.beta.kubernetes.io/test-container: runtime/default
+  labels:
+    app: audit-pod
+spec:
+  containers:
+  - name: test-container
+    image: hashicorp/http-echo:0.2.3

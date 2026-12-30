@@ -1,12 +1,15 @@
 package fixhandler
 
 import (
+	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	idhelpers "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
@@ -41,12 +44,12 @@ var fsMutatingSyscalls = map[string]bool{
 	"mount": true,
 }
 
-// profileMarkedIncomplete reports whether the profile's annotations explicitly
+// ProfileMarkedIncomplete reports whether the profile's annotations explicitly
 // say it is still learning or was only partially observed. Missing annotations
 // are not treated as incomplete, which keeps unannotated profiles (for example
 // hand-written ones) on the pre-existing behavior. A completed/full profile is
 // not proof of complete coverage; it only means no such marker is present.
-func profileMarkedIncomplete(profile *storagev1beta1.ContainerProfile) bool {
+func ProfileMarkedIncomplete(profile *storagev1beta1.ContainerProfile) bool {
 	annotations := profile.GetAnnotations()
 	if status, ok := annotations[idhelpers.StatusMetadataKey]; ok && status != idhelpers.Completed {
 		return true
@@ -69,6 +72,7 @@ func hasFsMutatingSyscall(profile *storagev1beta1.ContainerProfile) bool {
 // FixSuggestion represents a suggested fix based on drift detection
 type FixSuggestion struct {
 	YamlExpression string
+	FixPath        armotypes.FixPath
 }
 
 // DetectProfileDrift analyzes a ContainerProfile against a manifest and returns a list of fixes
@@ -84,74 +88,48 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 		return fixes
 	}
 
-	var containersPath string
-	var containersList []interface{}
-
-	specRaw, ok := obj["spec"].(map[string]interface{})
-	if !ok {
-		return fixes
-	}
-
+	var podSpecPath string
 	switch strings.ToLower(workloadKind) {
 	case "pod":
-		containersPath = "spec.containers"
-		if cnts, ok := specRaw["containers"].([]interface{}); ok {
-			containersList = cnts
-		}
+		podSpecPath = "spec"
 	case "cronjob":
-		containersPath = "spec.jobTemplate.spec.template.spec.containers"
-		if jobTemplate, ok := specRaw["jobTemplate"].(map[string]interface{}); ok {
-			if jtspec, ok := jobTemplate["spec"].(map[string]interface{}); ok {
-				if template, ok := jtspec["template"].(map[string]interface{}); ok {
-					if tspec, ok := template["spec"].(map[string]interface{}); ok {
-						if cnts, ok := tspec["containers"].([]interface{}); ok {
-							containersList = cnts
-						}
-					}
-				}
-			}
-		}
+		podSpecPath = "spec.jobTemplate.spec.template.spec"
 	case "deployment", "daemonset", "statefulset", "replicaset", "job":
-		containersPath = "spec.template.spec.containers"
-		if template, ok := specRaw["template"].(map[string]interface{}); ok {
-			if tspec, ok := template["spec"].(map[string]interface{}); ok {
-				if cnts, ok := tspec["containers"].([]interface{}); ok {
-					containersList = cnts
-				}
-			}
-		}
+		podSpecPath = "spec.template.spec"
 	default:
 		return fixes
 	}
 
-	if len(containersList) == 0 {
-		return fixes
-	}
-
-	containerIndex := -1
-	var containerObj map[string]interface{}
-
-	if containerName != "" {
-		for i, c := range containersList {
-			if cmap, ok := c.(map[string]interface{}); ok {
-				if name, ok := cmap["name"].(string); ok && name == containerName {
-					containerIndex = i
-					containerObj = cmap
-					break
-				}
-			}
-		}
-		if containerIndex == -1 {
-			return fixes // containerName was specified but not found
-		}
-	} else {
-		// if containerName is empty and multiple containers exist, return no fixes to avoid silently patching wrong container
-		if len(containersList) > 1 {
+	podSpec := obj
+	for _, key := range strings.Split(podSpecPath, ".") {
+		var ok bool
+		podSpec, ok = podSpec[key].(map[string]interface{})
+		if !ok {
 			return fixes
 		}
-		containerIndex = 0
-		if cmap, ok := containersList[0].(map[string]interface{}); ok {
-			containerObj = cmap
+	}
+
+	containerList := "containers"
+	containerIndex := 0
+	var containerObj map[string]interface{}
+	if containerName == "" {
+		// An unnamed profile can only select the sole regular container.
+		containers, _ := podSpec[containerList].([]interface{})
+		if len(containers) != 1 {
+			return fixes
+		}
+		containerObj, _ = containers[0].(map[string]interface{})
+	} else {
+	findContainer:
+		for _, list := range []string{"containers", "initContainers"} {
+			containers, _ := podSpec[list].([]interface{})
+			for i, raw := range containers {
+				container, _ := raw.(map[string]interface{})
+				if container["name"] == containerName {
+					containerList, containerIndex, containerObj = list, i, container
+					break findContainer
+				}
+			}
 		}
 	}
 
@@ -162,13 +140,13 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 	// Both the read-only rootfs and the drop-ALL suggestions are inferred from
 	// something not having been observed, so they are withheld when the profile
 	// says its observations are not complete.
-	absenceEvidenceUsable := !profileMarkedIncomplete(profile)
+	absenceEvidenceUsable := !ProfileMarkedIncomplete(profile)
 	if !absenceEvidenceUsable {
 		logger.L().Debug("skipping absence-based profile drift suggestions: container profile is marked incomplete",
 			helpers.String("profile", profile.GetName()))
 	}
 
-	baseContextPath := fmt.Sprintf("%s[%d].securityContext", containersPath, containerIndex)
+	baseContextPath := fmt.Sprintf("%s.%s[%d].securityContext", podSpecPath, containerList, containerIndex)
 
 	// Check if readOnlyRootFilesystem is already set to true in the manifest
 	isReadOnlyManifest := false
@@ -195,8 +173,12 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 		}
 
 		if !hasWrite {
-			expr := FixPathToValidYamlExpression(baseContextPath+".readOnlyRootFilesystem", "true", documentIndexInYaml)
-			fixes = append(fixes, FixSuggestion{YamlExpression: expr})
+			path := baseContextPath + ".readOnlyRootFilesystem"
+			expr := FixPathToValidYamlExpression(path, "true", documentIndexInYaml)
+			fixes = append(fixes, FixSuggestion{
+				YamlExpression: expr,
+				FixPath:        armotypes.FixPath{Path: path, Value: "true"},
+			})
 		}
 	}
 
@@ -218,15 +200,15 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 
 	if len(profile.Spec.Capabilities) == 0 {
 		if absenceEvidenceUsable && !existingDrops["ALL"] {
-			var finalDrops []string
-			for k := range existingDrops {
-				finalDrops = append(finalDrops, "\""+k+"\"")
-			}
-			sort.Strings(finalDrops)
-			finalDrops = append(finalDrops, "\"ALL\"")
-			dropsValue := "[" + strings.Join(finalDrops, ",") + "]"
-			expr := FixPathToValidYamlExpression(baseContextPath+".capabilities.drop", dropsValue, documentIndexInYaml)
-			fixes = append(fixes, FixSuggestion{YamlExpression: expr})
+			finalDrops := slices.Sorted(maps.Keys(existingDrops))
+			finalDrops = append(finalDrops, "ALL")
+			dropsValue := capabilityDropList(finalDrops)
+			path := baseContextPath + ".capabilities.drop"
+			expr := FixPathToValidYamlExpression(path, dropsValue, documentIndexInYaml)
+			fixes = append(fixes, FixSuggestion{
+				YamlExpression: expr,
+				FixPath:        armotypes.FixPath{Path: path, Value: dropsValue},
+			})
 		}
 	} else if !existingDrops["ALL"] {
 		// A container that already drops ALL has nothing left to drop:
@@ -237,27 +219,33 @@ func DetectProfileDrift(manifest []byte, profile *storagev1beta1.ContainerProfil
 			exercised[cap] = true
 		}
 
-		var dropsToAdd []string
-		if !exercised["SYS_ADMIN"] && !existingDrops["SYS_ADMIN"] {
-			dropsToAdd = append(dropsToAdd, "\"SYS_ADMIN\"")
-			existingDrops["SYS_ADMIN"] = true
-		}
-		if !exercised["NET_ADMIN"] && !existingDrops["NET_ADMIN"] {
-			dropsToAdd = append(dropsToAdd, "\"NET_ADMIN\"")
-			existingDrops["NET_ADMIN"] = true
+		added := false
+		for _, c := range []string{"SYS_ADMIN", "NET_ADMIN"} {
+			if !exercised[c] && !existingDrops[c] {
+				existingDrops[c] = true
+				added = true
+			}
 		}
 
-		if len(dropsToAdd) > 0 {
-			var finalDrops []string
-			for k := range existingDrops {
-				finalDrops = append(finalDrops, "\""+k+"\"")
-			}
-			sort.Strings(finalDrops)
-			dropsValue := "[" + strings.Join(finalDrops, ",") + "]"
-			expr := FixPathToValidYamlExpression(baseContextPath+".capabilities.drop", dropsValue, documentIndexInYaml)
-			fixes = append(fixes, FixSuggestion{YamlExpression: expr})
+		if added {
+			dropsValue := capabilityDropList(slices.Sorted(maps.Keys(existingDrops)))
+			path := baseContextPath + ".capabilities.drop"
+			expr := FixPathToValidYamlExpression(path, dropsValue, documentIndexInYaml)
+			fixes = append(fixes, FixSuggestion{
+				YamlExpression: expr,
+				FixPath:        armotypes.FixPath{Path: path, Value: dropsValue},
+			})
 		}
 	}
 
 	return fixes
+}
+
+// capabilityDropList writes capability names as a JSON list, the value of a
+// capabilities.drop fix. json.Marshal quotes and escapes each name, so the
+// value stays one well-formed list whatever the names hold.
+func capabilityDropList(names []string) string {
+	// A []string always marshals.
+	b, _ := json.Marshal(names)
+	return string(b)
 }

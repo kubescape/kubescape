@@ -96,16 +96,17 @@ func createAdmissionPolicyBinding(arguments map[string]any) *mcp.CallToolResult 
 	for _, w := range result.Warnings {
 		warnings = append(warnings, w.String())
 	}
-	payload, err := jsonMarshal(createAdmissionPolicyBindingResponse{
+	resp := createAdmissionPolicyBindingResponse{
 		Policy:    result.PolicyName,
 		ControlID: result.ControlID,
 		Manifest:  result.Manifest,
 		Warnings:  warnings,
-	})
+	}
+	payload, err := jsonMarshal(resp)
 	if err != nil {
 		return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to marshal policy binding result: %v", err), nil)
 	}
-	return mcp.NewToolResultText(string(payload))
+	return mcp.NewToolResultStructured(resp, string(payload))
 }
 
 // mcpStringListArg reads an optional array-of-strings argument. A missing or

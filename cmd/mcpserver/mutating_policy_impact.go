@@ -36,6 +36,8 @@ func createMutatingAdmissionPolicyTools(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool(
 		"analyze_mutating_admission_policy_impact",
 		mcp.WithDescription("Determine which of the cluster's live MutatingAdmissionPolicy objects would mutate a specific resource on a given operation (default CREATE), and what each one's raw CEL mutation expression is. This surfaces implicit mutation that happens at admission time and never appears in the manifest a user applied -- it reports that a policy's mutation would run and what its expression is, it does not evaluate the expression to compute the resulting object. A match with determinable false is one that might apply rather than one that does: match_conditions lists the CEL gates the apiserver still evaluates on the request."),
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("namespace", mcp.Description("Namespace of the resource (omit for a cluster-scoped resource)")),
 		mcp.WithString("name", mcp.Required(), mcp.Description("Name of the resource")),
 		mcp.WithString("api_group", mcp.Description("API group of the resource (omit or empty for the core group, e.g. Pod/ConfigMap)")),
@@ -47,9 +49,9 @@ func createMutatingAdmissionPolicyTools(ksServer *KubescapeMcpserver) {
 	)
 
 	ksServer.s.AddTool(tool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok || args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 
 		name, toolErr := mcpRequiredStringArg(args, "name")
@@ -137,7 +139,7 @@ func createMutatingAdmissionPolicyTools(ksServer *KubescapeMcpserver) {
 			"cluster_scoped": {strconv.FormatBool(effectiveClusterScoped)},
 		}
 		return ksServer.doAnalysis(ctx, "analyze_mutating_admission_policy_impact", params, func(ctx context.Context) *mcp.CallToolResult {
-			k8sClient, err := ksServer.getK8sClient()
+			k8sClient, err := ksServer.getDynamicK8sClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
 			}

@@ -29,6 +29,16 @@ func runCmd(t *testing.T, args ...string) (string, error) {
 	return out.String(), err
 }
 
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		require.NoError(t, err)
+	}
+}
+
 func TestPolicyInit_ScaffoldsRuleThatPassesTest(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "no-privileged-containers")
 
@@ -41,6 +51,38 @@ func TestPolicyInit_ScaffoldsRuleThatPassesTest(t *testing.T) {
 	out, err = runCmd(t, "policy", "test", dir)
 	require.NoError(t, err)
 	assert.Contains(t, out, "2/2 cases passed")
+}
+
+func TestPolicyInit_ScaffoldsCELPolicyWithFindings(t *testing.T) {
+	for _, kind := range []string{"Deployment", "Pod", "CronJob", "DaemonSet", "StatefulSet", "Job"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "no-privileged-containers")
+			out, err := runCmd(t, "policy", "init", dir, "--language", "CEL", "--kind", kind)
+			require.NoError(t, err)
+			assert.Contains(t, out, "policy.yaml")
+			assert.NoFileExists(t, filepath.Join(dir, "raw.rego"))
+
+			flagged, err := os.ReadFile(filepath.Join(dir, "test", "flagged", "expected.json"))
+			require.NoError(t, err)
+			assert.Contains(t, string(flagged), "Containers must not run as privileged")
+			clean, err := os.ReadFile(filepath.Join(dir, "test", "clean", "expected.json"))
+			require.NoError(t, err)
+			assert.JSONEq(t, "[]", string(clean))
+
+			out, err = runCmd(t, "policy", "test", dir)
+			require.NoError(t, err)
+			assert.Contains(t, out, "2/2 cases passed")
+		})
+	}
+}
+
+func TestPolicyInit_RejectsChangingRuleLanguage(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "no-privileged-containers")
+	_, err := runCmd(t, "policy", "init", dir, "--language", "cel")
+	require.NoError(t, err)
+	_, err = runCmd(t, "policy", "init", dir, "--force")
+	require.ErrorContains(t, err, "different rule language")
+	assert.NoFileExists(t, filepath.Join(dir, "raw.rego"))
 }
 
 func TestPolicyInit_HonoursKindFlag(t *testing.T) {
@@ -136,6 +178,47 @@ func TestPolicyTestUpdate_RunRewritesOnlyMatchingCases(t *testing.T) {
 
 	_, err = runCmd(t, "policy", "test", dir, "--run", "/flagged$")
 	require.NoError(t, err)
+}
+
+func TestPolicyTestUpdate_RejectsSharedCaseBaseline(t *testing.T) {
+	root := t.TempDir()
+	ruleADir := filepath.Join(root, "rule-a")
+	ruleBDir := filepath.Join(root, "rule-b")
+	_, err := runCmd(t, "policy", "init", ruleADir)
+	require.NoError(t, err)
+	_, err = runCmd(t, "policy", "init", ruleBDir)
+	require.NoError(t, err)
+
+	aliasDir := filepath.Join(ruleADir, "test", "alias")
+	symlinkOrSkip(t, filepath.Join(ruleBDir, "test", "flagged"), aliasDir)
+
+	out, err := runCmd(t, "policy", "test", root, "--run", "^rule-a/alias$")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "PASS rule-a/alias")
+
+	raw, err := os.ReadFile(filepath.Join(ruleADir, "raw.rego"))
+	require.NoError(t, err)
+	changed := strings.Replace(string(raw), "runs as privileged", "runs as privileged (rule-a)", 1)
+	require.NotEqual(t, string(raw), changed)
+	require.NoError(t, os.WriteFile(filepath.Join(ruleADir, "raw.rego"), []byte(changed), 0o600)) //nolint:gosec // G703: test-only; the rule directory is created under t.TempDir()
+
+	baselinePath := filepath.Join(ruleBDir, "test", "flagged", "expected.json")
+	baseline, err := os.ReadFile(baselinePath)
+	require.NoError(t, err)
+
+	out, err = runCmd(t, "policy", "test", root, "--update", "--run", "^rule-a/alias$")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot update case rule-a/alias")
+	assert.Contains(t, err.Error(), "rule-b/flagged")
+	assert.NotContains(t, out, "UPDATED")
+
+	after, err := os.ReadFile(baselinePath)
+	require.NoError(t, err)
+	assert.Equal(t, string(baseline), string(after), "the unselected case baseline must not change")
+
+	out, err = runCmd(t, "policy", "test", root, "--update", "--run", "^rule-b/clean$")
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "UNCHANGED rule-b/clean")
 }
 
 func TestPolicyTest_RunWithoutMatchesReturnsError(t *testing.T) {
@@ -411,6 +494,59 @@ func TestPolicy_ArgumentErrorsPrintUsage(t *testing.T) {
 			out, err := runCmd(t, args...)
 			require.Error(t, err)
 			assert.Contains(t, out, "Usage:")
+		})
+	}
+}
+
+func TestGetPolicyCmd_FlagCompletions(t *testing.T) {
+	tests := []struct {
+		name     string
+		args     []string
+		expected []string
+		excluded []string
+	}{
+		{
+			name:     "init language lists rego and cel",
+			args:     []string{"__complete", "policy", "init", "--language", ""},
+			expected: []string{"rego", "cel"},
+		},
+		{
+			name:     "init language preserves uppercase prefix",
+			args:     []string{"__complete", "policy", "init", "--language", "C"},
+			expected: []string{"Cel"},
+			excluded: []string{"rego"},
+		},
+		{
+			name:     "init kind lists supported kinds",
+			args:     []string{"__complete", "policy", "init", "--kind", ""},
+			expected: []string{"Pod", "Deployment", "DaemonSet", "StatefulSet", "Job", "CronJob"},
+		},
+		{
+			name:     "init kind filters by prefix",
+			args:     []string{"__complete", "policy", "init", "--kind", "D"},
+			expected: []string{"DaemonSet", "Deployment"},
+			excluded: []string{"Pod", "Job"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := &cobra.Command{Use: "kubescape"}
+			root.AddCommand(GetPolicyCmd())
+
+			var output bytes.Buffer
+			root.SetOut(&output)
+			root.SetErr(&bytes.Buffer{})
+			root.SetArgs(tt.args)
+			require.NoError(t, root.Execute())
+
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			for _, exp := range tt.expected {
+				assert.Contains(t, lines, exp)
+			}
+			for _, exc := range tt.excluded {
+				assert.NotContains(t, lines, exc)
+			}
 		})
 	}
 }

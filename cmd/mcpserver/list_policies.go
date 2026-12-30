@@ -5,15 +5,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/core"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
+	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
+	"github.com/kubescape/kubescape/v4/core/pkg/remediationverify"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/maruel/natural"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
 )
 
 const (
@@ -55,8 +62,65 @@ func (ksServer *KubescapeMcpserver) ListFrameworks(ctx context.Context, search s
 	return json.Marshal(sorted)
 }
 
+// controlInputs serves control inputs that have already been read.
+type controlInputs map[string][]string
+
+func (c controlInputs) GetControlsInputs(context.Context, string) (map[string][]string, error) {
+	return c, nil
+}
+
+// clusterControlInputs reads the control inputs from the ControlInput resource
+// of the cluster. It returns nil when there is no such resource; the inputs
+// then come from the policy source.
+//
+// Listing the inputs and scanning the live cluster both use it, so that they
+// read the same source.
+func clusterControlInputs(ctx context.Context, client *k8sinterface.KubernetesApi) (controlInputs, error) {
+	if client.DynamicClient == nil {
+		return nil, nil
+	}
+	resource, err := getter.NewCRDControlInputsWithClient(client.DynamicClient)
+	if err != nil {
+		return nil, err
+	}
+	inputs, err := resource.GetControlsInputs(ctx, "")
+	// Without the permission, the API server answers "forbidden" even when the
+	// cluster does not have the CRD.
+	if isMissingCRDErr(err) || (apierrors.IsForbidden(err) && !mayHaveControlInputCRD(ctx, client)) {
+		return nil, nil
+	}
+	return inputs, err
+}
+
+// mayHaveControlInputCRD returns false only when the discovery API shows that
+// the cluster does not have the ControlInput CRD.
+func mayHaveControlInputCRD(ctx context.Context, client *k8sinterface.KubernetesApi) bool {
+	if client.DiscoveryClient == nil {
+		return true
+	}
+	served, err := discovery.ToDiscoveryInterfaceWithContext(client.DiscoveryClient).
+		ServerResourcesForGroupVersionWithContext(ctx, "kubescape.io/v1")
+	if err != nil {
+		return !apierrors.IsNotFound(err)
+	}
+	return slices.ContainsFunc(served.APIResources, func(resource k8smetav1.APIResource) bool {
+		return resource.Name == "controlinputs"
+	})
+}
+
+// controlsConfigEntry adds to a listed parameter whether its source sets it. A
+// parameter that is not set and one that is set to an empty list both have no
+// values, but a rule can treat them differently.
+type controlsConfigEntry struct {
+	metav1.ControlConfigEntry
+	SetBySource bool `json:"set_by_source"`
+}
+
 // ListControlsConfig lists configurable control parameters, their resolved
-// values, descriptions, and the security controls that consume them.
+// values, descriptions, and the security controls that consume them. The values
+// come from the source that scans of the live cluster use.
+// A source that sets no input at all is listed with the bundled defaults,
+// because a scan that reads this source falls back to them.
 // Optional controlID filters to entries affecting a specific control;
 // optional search filters across name, title, description, or control IDs.
 func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, search, controlID string) ([]byte, error) {
@@ -66,18 +130,10 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 	}
 
 	var values map[string][]string
-	if k8sClient, err := ksServer.getK8sClient(); err == nil && k8sClient != nil {
-		crdInputs, err := getter.NewCRDControlInputsWithClient(k8sClient.DynamicClient)
+	if client, err := ksServer.getDynamicK8sClient(); err == nil {
+		values, err = clusterControlInputs(ctx, client)
 		if err != nil {
 			return nil, err
-		}
-		crdValues, err := crdInputs.GetControlsInputs(ctx, "")
-		if err != nil {
-			if !isMissingCRDErr(err) {
-				return nil, err
-			}
-		} else {
-			values = crdValues
 		}
 	}
 	if values == nil {
@@ -89,13 +145,34 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 			values = v
 		}
 	}
-	if values == nil {
-		values = make(map[string][]string)
+	source := values
+	if len(values) == 0 {
+		// A scan that reads this source treats it as unavailable when it has no
+		// input at all, and evaluates the controls with the bundled defaults (see
+		// PolicyHandler.getControlInputs), so those are the values to list.
+		defaults, err := getter.DefaultControlInputs()
+		if err != nil {
+			return nil, fmt.Errorf("failed to load bundled default control inputs: %w", err)
+		}
+		values = defaults
+	}
+
+	values, err = getter.ApplyCosignPolicy(values)
+	if err != nil {
+		return nil, err
 	}
 
 	frameworks, err := pg.GetFrameworks()
 	if err != nil {
 		return nil, err
+	}
+
+	if strings.TrimSpace(controlID) != "" {
+		resolvedID, err := resolveControlsConfigID(controlID, frameworks)
+		if err != nil {
+			return nil, err
+		}
+		controlID = resolvedID
 	}
 
 	entries := core.BuildControlsConfigEntries(values, frameworks)
@@ -106,7 +183,17 @@ func (ksServer *KubescapeMcpserver) ListControlsConfig(ctx context.Context, sear
 		entries = filterControlsConfigBySearch(entries, search)
 	}
 
-	return json.Marshal(entries)
+	cosignPolicy := getter.CosignPolicyInputs()
+	listed := make([]controlsConfigEntry, 0, len(entries))
+	for _, entry := range entries {
+		// As in a scan, a parameter set to null is not set.
+		set := source[entry.Name] != nil
+		if slices.Contains(cosignPolicy, entry.Name) {
+			set = values[entry.Name] != nil // the operator's file is the source of this one
+		}
+		listed = append(listed, controlsConfigEntry{ControlConfigEntry: entry, SetBySource: set})
+	}
+	return json.Marshal(listed)
 }
 
 func isMissingCRDErr(err error) bool {
@@ -122,6 +209,68 @@ func isMissingCRDErr(err error) bool {
 	}
 	var noKindMatch *meta.NoKindMatchError
 	return errors.As(err, &noKindMatch)
+}
+
+type ambiguousControlAliasError struct {
+	input   string
+	matches []string
+}
+
+func (e *ambiguousControlAliasError) Error() string {
+	return fmt.Sprintf("control ID %q is ambiguous across catalog controls %s", e.input, strings.Join(e.matches, ", "))
+}
+
+// resolveControlsConfigID resolves controlID against the loaded frameworks,
+// preserving exact catalog padding when an exact match exists and otherwise
+// resolving a unique numeric padding alias (for example "C-1" -> "C-0001").
+// Case variants of the same padded ID across frameworks (such as "C-0016" and
+// "c-0016") identify the same control and are deduplicated, while ambiguous
+// aliases across distinct padded controls (such as "C-013" and "C-0013") are
+// rejected explicitly.
+func resolveControlsConfigID(controlID string, frameworks []reporthandling.Framework) (string, error) {
+	trimmed := strings.TrimSpace(controlID)
+	if trimmed == "" {
+		return "", nil
+	}
+	exactKey := remediationverify.NormalizeControlID(trimmed)
+	canonKey := fixhandler.NormalizeControlID(trimmed)
+
+	// Key alias candidates by their case-insensitive, padding-preserving
+	// identity so repeated mixed-case spellings across frameworks collapse to
+	// one control while distinct paddings remain ambiguous.
+	aliasByExact := make(map[string]string)
+	for i := range frameworks {
+		for j := range frameworks[i].Controls {
+			id := strings.TrimSpace(frameworks[i].Controls[j].ControlID)
+			if id == "" {
+				continue
+			}
+			idExact := remediationverify.NormalizeControlID(id)
+			if idExact == exactKey {
+				return id, nil
+			}
+			if fixhandler.NormalizeControlID(id) == canonKey {
+				if prev, exists := aliasByExact[idExact]; !exists || id < prev {
+					aliasByExact[idExact] = id
+				}
+			}
+		}
+	}
+
+	if len(aliasByExact) == 1 {
+		for _, id := range aliasByExact {
+			return id, nil
+		}
+	}
+	if len(aliasByExact) > 1 {
+		matches := make([]string, 0, len(aliasByExact))
+		for _, id := range aliasByExact {
+			matches = append(matches, id)
+		}
+		sort.Strings(matches)
+		return "", &ambiguousControlAliasError{input: trimmed, matches: matches}
+	}
+	return trimmed, nil
 }
 
 func filterControlsConfigByControlID(entries []metav1.ControlConfigEntry, controlID string) []metav1.ControlConfigEntry {

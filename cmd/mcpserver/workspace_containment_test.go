@@ -102,6 +102,12 @@ func TestWorkspaceContainment_FlagsAndEnv(t *testing.T) {
 	})
 }
 
+func TestMCPWorkspaceHelpMigration(t *testing.T) {
+	usage := GetMCPServerCmd().Flag("workspace").Usage
+	t.Log(usage)
+	require.Contains(t, usage, "drive-qualified absolute path on Windows")
+}
+
 func TestWorkspaceContainment_RunIaCScan(t *testing.T) {
 	tempWorkspace := t.TempDir()
 	manifestPath := filepath.Join(tempWorkspace, "deployment.yaml")

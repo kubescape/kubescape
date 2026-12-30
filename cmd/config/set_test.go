@@ -205,6 +205,16 @@ func TestParseSetArgs_CloudReportURL_EmptyHost(t *testing.T) {
 	assert.ErrorContains(t, err, "URL host must not be empty")
 }
 
+func TestParseSetArgs_CloudURLsRejectPortWithoutHost(t *testing.T) {
+	for _, key := range []string{"cloudAPIURL", "cloudReportURL"} {
+		t.Run(key, func(t *testing.T) {
+			setConfig, err := parseSetArgs([]string{key + "=https://:8443"})
+			assert.Nil(t, setConfig)
+			assert.ErrorContains(t, err, "URL host must not be empty")
+		})
+	}
+}
+
 func TestParseSetArgs_EmptyValue(t *testing.T) {
 	tests := []struct {
 		name string

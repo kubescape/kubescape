@@ -1,6 +1,7 @@
 package cautils
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -8,10 +9,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	giturl "github.com/kubescape/go-git-url"
 	"github.com/stretchr/testify/assert"
@@ -47,9 +51,68 @@ func TestIsGitRepoPublic(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.url, func(t *testing.T) {
-			assert.Equal(t, tt.want, isGitRepoPublic(tt.url))
+			got, err := isGitRepoPublic(context.Background(), tt.url)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestIsGitRepoPublicContextCancellation(t *testing.T) {
+	probeStarted := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(probeStarted)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	type probeResult struct {
+		public bool
+		err    error
+	}
+	resCh := make(chan probeResult, 1)
+	go func() {
+		public, err := isGitRepoPublic(ctx, server.URL+"/slow")
+		resCh <- probeResult{public: public, err: err}
+	}()
+
+	<-probeStarted
+	cancel()
+
+	res := <-resCh
+	assert.False(t, res.public)
+	assert.ErrorIs(t, res.err, context.Canceled)
+}
+
+func TestCloneRepoTokenFreeVisibilityProbeCancellation(t *testing.T) {
+	resetRepoWorkspaceState(t)
+	probeStarted := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(probeStarted)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+
+	var cloneCalls atomic.Int32
+	useFakeClone(t, func(path string, _ bool, options *git.CloneOptions) (*git.Repository, error) {
+		cloneCalls.Add(1)
+		return initializeCloneWorkspace(path, options)
+	})
+
+	gitURL, err := giturl.NewGitAPI("https://github.com/example/private-or-slow")
+	require.NoError(t, err)
+	gitURL.SetToken("")
+
+	// Override cloneURL by using a custom server URL? gitURL.GetHttpCloneURL() returns github.com,
+	// so test via isGitRepoPublic directly above; here verify pre-cancelled ctx on token-free clone
+	// returns context.Canceled rather than GITHUB_TOKEN is not present.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = cloneRepo(ctx, gitURL)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(0), cloneCalls.Load())
 }
 
 func TestGetProviderError(t *testing.T) {
@@ -90,11 +153,73 @@ func TestCloneRepo(t *testing.T) {
 	})
 	gitURL := authenticatedGitURL(t, "https://github.com/kubescape/kubescape/")
 
-	tempDir, err := cloneRepo(gitURL)
+	tempDir, err := cloneRepo(context.Background(), gitURL)
 
 	require.NoError(t, err)
 	assert.DirExists(t, tempDir)
 	require.NoError(t, ReleaseClonedRepo("https://github.com/kubescape/kubescape/"))
+}
+
+func TestCloneRepoContextCancellation(t *testing.T) {
+	resetRepoWorkspaceState(t)
+	var attemptedPath string
+	useFakeClone(t, func(path string, _ bool, _ *git.CloneOptions) (*git.Repository, error) {
+		attemptedPath = path
+		return nil, context.Canceled
+	})
+	gitURL := authenticatedGitURL(t, "https://github.com/kubescape/kubescape/")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tempDir, err := cloneRepo(ctx, gitURL)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, tempDir)
+	if attemptedPath != "" {
+		assert.NoDirExists(t, attemptedPath)
+	}
+	assert.Empty(t, GetClonedPath("https://github.com/kubescape/kubescape/"))
+}
+
+func TestCloneGitRepoContext(t *testing.T) {
+	resetRepoWorkspaceState(t)
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	useFakeClone(t, func(path string, _ bool, options *git.CloneOptions) (*git.Repository, error) {
+		return initializeCloneWorkspace(path, options)
+	})
+	rawURL := "https://github.com/kubescape/kubescape/"
+	path := rawURL
+
+	clonedDir, err := CloneGitRepoContext(context.Background(), &path)
+	require.NoError(t, err)
+	assert.DirExists(t, clonedDir)
+	assert.Equal(t, clonedDir, path)
+	require.NoError(t, ReleaseClonedRepo(rawURL))
+}
+
+func TestCloneGitRepoContextCancellation(t *testing.T) {
+	resetRepoWorkspaceState(t)
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	var attemptedPath string
+	useFakeClone(t, func(path string, _ bool, _ *git.CloneOptions) (*git.Repository, error) {
+		attemptedPath = path
+		return nil, context.Canceled
+	})
+	rawURL := "https://github.com/kubescape/kubescape/"
+	path := rawURL
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	clonedDir, err := CloneGitRepoContext(ctx, &path)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, clonedDir)
+	if attemptedPath != "" {
+		assert.NoDirExists(t, attemptedPath)
+	}
+	assert.Empty(t, GetClonedPath(rawURL))
 }
 func TestGetClonedPath(t *testing.T) {
 	testCases := []struct {
@@ -249,7 +374,7 @@ func TestCloneRepoShallowDepthOptions(t *testing.T) {
 			})
 
 			gitURL := authenticatedGitURL(t, tt.url)
-			tempDir, err := cloneRepo(gitURL, tt.depthOpt...)
+			tempDir, err := cloneRepo(context.Background(), gitURL, tt.depthOpt...)
 			require.NoError(t, err)
 			assert.DirExists(t, tempDir)
 
@@ -309,7 +434,7 @@ func TestCloneRepoCommitSHAFallback(t *testing.T) {
 			})
 
 			gitURL := authenticatedGitURL(t, u)
-			tempDir, err := cloneRepo(gitURL, 1) // requested depth 1 should fall back to 0 for commit SHA
+			tempDir, err := cloneRepo(context.Background(), gitURL, 1) // requested depth 1 should fall back to 0 for commit SHA
 			require.NoError(t, err)
 			assert.DirExists(t, tempDir)
 
@@ -327,6 +452,197 @@ func TestCloneRepoCommitSHAFallback(t *testing.T) {
 			require.NoError(t, ReleaseClonedRepo(u))
 		})
 	}
+}
+
+// A GitHub /tree/<ref> URL names a branch or a tag without saying which.
+func TestCloneRepoTagURL(t *testing.T) {
+	originDir := t.TempDir()
+	origin, err := git.PlainInit(originDir, false)
+	require.NoError(t, err)
+	worktree, err := origin.Worktree()
+	require.NoError(t, err)
+	signature := &object.Signature{Name: "test", Email: "test@example.com", When: time.Unix(1, 0)}
+	commit := func(name string) plumbing.Hash {
+		require.NoError(t, os.WriteFile(filepath.Join(originDir, name), []byte("kind: Pod\n"), 0o600))
+		_, err := worktree.Add(name)
+		require.NoError(t, err)
+		hash, err := worktree.Commit("add "+name, &git.CommitOptions{Author: signature, Committer: signature})
+		require.NoError(t, err)
+		return hash
+	}
+
+	released := commit("released.yaml")
+	_, err = origin.CreateTag("v1.0.0", released, nil)
+	require.NoError(t, err)
+	_, err = origin.CreateTag("v1.0.0-annotated", released, &git.CreateTagOptions{Tagger: signature, Message: "release"})
+	require.NoError(t, err)
+	_, err = origin.CreateTag("both", released, nil)
+	require.NoError(t, err)
+	tip := commit("tip.yaml")
+	require.NoError(t, origin.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("both"), tip)))
+
+	tests := []struct {
+		name string
+		ref  string
+		want plumbing.Hash
+	}{
+		{name: "lightweight tag", ref: "v1.0.0", want: released},
+		{name: "annotated tag", ref: "v1.0.0-annotated", want: released},
+		{name: "branch wins over a tag of the same name", ref: "both", want: tip},
+	}
+	for _, tt := range tests {
+		for _, depth := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, depth %d", tt.name, depth), func(t *testing.T) {
+				resetRepoWorkspaceState(t)
+				useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+					local := *options
+					local.URL, local.Auth = originDir, nil
+					return git.PlainClone(path, isBare, &local)
+				})
+
+				u := "https://github.com/kubescape/kubescape/tree/" + tt.ref
+				clonedDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, u), depth)
+				require.NoError(t, err)
+
+				// the scan reads the files and the commit metadata of the clone
+				assert.FileExists(t, filepath.Join(clonedDir, "released.yaml"))
+				if tt.want == released {
+					assert.NoFileExists(t, filepath.Join(clonedDir, "tip.yaml"))
+				}
+				localRepo, err := NewLocalGitRepository(clonedDir)
+				require.NoError(t, err)
+				lastCommit, err := localRepo.GetLastCommit()
+				require.NoError(t, err)
+				assert.Equal(t, tt.want.String(), lastCommit.SHA)
+
+				require.NoError(t, ReleaseClonedRepo(u, depth))
+				assert.NoDirExists(t, clonedDir)
+			})
+		}
+	}
+
+	t.Run("neither a branch nor a tag", func(t *testing.T) {
+		resetRepoWorkspaceState(t)
+		var workspace string
+		useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+			workspace = path
+			local := *options
+			local.URL, local.Auth = originDir, nil
+			return git.PlainClone(path, isBare, &local)
+		})
+
+		_, err := cloneRepo(context.Background(), authenticatedGitURL(t, "https://github.com/kubescape/kubescape/tree/missing"))
+		require.ErrorIs(t, err, git.NoMatchingRefSpecError{})
+		assert.ErrorContains(t, err, `no branch or tag "missing"`)
+		assert.NoDirExists(t, workspace)
+	})
+}
+
+// An Azure DevOps ?version=GT<tag> URL says that its ref is a tag.
+func TestCloneRepoAzureTagURL(t *testing.T) {
+	originDir := t.TempDir()
+	origin, err := git.PlainInit(originDir, false)
+	require.NoError(t, err)
+	worktree, err := origin.Worktree()
+	require.NoError(t, err)
+	signature := &object.Signature{Name: "test", Email: "test@example.com", When: time.Unix(1, 0)}
+	commit := func(name string) plumbing.Hash {
+		require.NoError(t, os.WriteFile(filepath.Join(originDir, name), []byte("kind: Pod\n"), 0o600))
+		_, err := worktree.Add(name)
+		require.NoError(t, err)
+		hash, err := worktree.Commit("add "+name, &git.CommitOptions{Author: signature, Committer: signature})
+		require.NoError(t, err)
+		return hash
+	}
+
+	released := commit("released.yaml")
+	_, err = origin.CreateTag("v1.0.0", released, nil)
+	require.NoError(t, err)
+	_, err = origin.CreateTag("both", released, nil)
+	require.NoError(t, err)
+	tip := commit("tip.yaml")
+	require.NoError(t, origin.Storer.SetReference(plumbing.NewHashReference(plumbing.NewBranchReferenceName("both"), tip)))
+
+	const repoURL = "https://dev.azure.com/kubescape/kubescape/_git/kubescape"
+	tests := []struct {
+		name  string
+		query string
+		want  plumbing.Hash
+	}{
+		{name: "tag", query: "?version=GTv1.0.0", want: released},
+		{name: "tag with the name of a branch", query: "?version=GTboth", want: released},
+		{name: "branch with the name of a tag", query: "?version=GBboth", want: tip},
+		{name: "default branch", query: "", want: tip},
+	}
+	for _, tt := range tests {
+		for _, depth := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, depth %d", tt.name, depth), func(t *testing.T) {
+				resetRepoWorkspaceState(t)
+				useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+					local := *options
+					local.URL, local.Auth = originDir, nil
+					return git.PlainClone(path, isBare, &local)
+				})
+
+				u := repoURL + tt.query
+				clonedDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, u), depth)
+				require.NoError(t, err)
+
+				localRepo, err := NewLocalGitRepository(clonedDir)
+				require.NoError(t, err)
+				lastCommit, err := localRepo.GetLastCommit()
+				require.NoError(t, err)
+				assert.Equal(t, tt.want.String(), lastCommit.SHA)
+				if tt.want == released {
+					assert.NoFileExists(t, filepath.Join(clonedDir, "tip.yaml"))
+				}
+
+				require.NoError(t, ReleaseClonedRepo(u, depth))
+				assert.NoDirExists(t, clonedDir)
+			})
+		}
+	}
+
+	t.Run("tag and default branch in separate workspaces", func(t *testing.T) {
+		resetRepoWorkspaceState(t)
+		useFakeClone(t, func(path string, isBare bool, options *git.CloneOptions) (*git.Repository, error) {
+			local := *options
+			local.URL, local.Auth = originDir, nil
+			return git.PlainClone(path, isBare, &local)
+		})
+
+		defaultDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, repoURL))
+		require.NoError(t, err)
+		tagURL := repoURL + "?version=GTv1.0.0"
+		tagDir, err := cloneRepo(context.Background(), authenticatedGitURL(t, tagURL))
+		require.NoError(t, err)
+
+		assert.NotEqual(t, defaultDir, tagDir)
+		assert.FileExists(t, filepath.Join(defaultDir, "tip.yaml"))
+		assert.NoFileExists(t, filepath.Join(tagDir, "tip.yaml"))
+		assert.Equal(t, tagDir, GetClonedPath(tagURL))
+
+		require.NoError(t, ReleaseClonedRepo(repoURL))
+		require.NoError(t, ReleaseClonedRepo(tagURL))
+	})
+}
+
+func TestRepoBaseKeyKeepsTagsApartFromBranches(t *testing.T) {
+	const repoURL = "https://dev.azure.com/kubescape/kubescape/_git/kubescape"
+	key := func(query string) string {
+		return repoBaseKey(authenticatedGitURL(t, repoURL+query))
+	}
+
+	tag := key("?version=GTv1.0.0")
+	assert.NotEqual(t, key("?version=GBrefs/tags/v1.0.0"), tag, "branch named after the tag's full ref")
+	assert.NotEqual(t, key("?version=GBv1.0.0"), tag, "branch with the tag's name")
+	assert.NotEqual(t, key(""), tag, "default branch")
+	assert.NotEqual(t, key("?version=GTv1.0.1"), tag, "another tag")
+
+	// The keys of branches and the default branch are unchanged.
+	cloneURL := authenticatedGitURL(t, repoURL).GetHttpCloneURL()
+	assert.Equal(t, hashRepoURL(cloneURL+"\x00refs/tags/v1.0.0"), key("?version=GBrefs/tags/v1.0.0"))
+	assert.Equal(t, hashRepoURL(cloneURL), key(""))
 }
 
 func TestRepoWorkspaceKeyIsolatesCommitSHAs(t *testing.T) {
@@ -365,12 +681,12 @@ func TestCloneRepo_DifferentDepthsDoNotReuseWorkspace(t *testing.T) {
 	gitURL := authenticatedGitURL(t, "https://github.com/kubescape/kubescape/")
 
 	// Clone 1: shallow depth 1
-	path1, err := cloneRepo(gitURL, 1)
+	path1, err := cloneRepo(context.Background(), gitURL, 1)
 	require.NoError(t, err)
 	assert.Equal(t, 1, cloneCalls)
 
 	// Clone 2: full history depth 0 - must execute a second clone, not reuse depth 1
-	path2, err := cloneRepo(gitURL, 0)
+	path2, err := cloneRepo(context.Background(), gitURL, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 2, cloneCalls, "different clone depths must not reuse the same workspace")
 	assert.NotEqual(t, path1, path2, "workspaces for different depths must have distinct directories")
@@ -476,4 +792,43 @@ func TestGetFileLastCommit_ShallowVsFullClone(t *testing.T) {
 		assert.Equal(t, commit2Hash.String(), commit2.SHA)
 		assert.Equal(t, "New Author", commit2.Author.Name)
 	})
+}
+
+func TestCloneRepoCommitSHAFallbackFetchCancellation(t *testing.T) {
+	resetRepoWorkspaceState(t)
+	fetchStarted := make(chan struct{})
+	var startOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startOnce.Do(func() { close(fetchStarted) })
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+
+	var attemptedPath string
+	useFakeCloneContext(t, func(_ context.Context, path string, _ bool, _ *git.CloneOptions) (*git.Repository, error) {
+		attemptedPath = path
+		return initializeCloneWorkspace(path, &git.CloneOptions{URL: server.URL})
+	})
+
+	const missingSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	commitURL := "https://github.com/kubescape/kubescape/commit/" + missingSHA
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := cloneRepo(ctx, authenticatedGitURL(t, commitURL))
+		errCh <- err
+	}()
+
+	<-fetchStarted
+	cancel()
+
+	err := <-errCh
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	require.Eventually(t, func() bool {
+		_, statErr := os.Stat(attemptedPath)
+		return os.IsNotExist(statErr)
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.Empty(t, GetClonedPath(commitURL))
 }
