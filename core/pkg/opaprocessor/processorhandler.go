@@ -6,11 +6,13 @@
 package opaprocessor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"runtime"
 	"slices"
 	"sort"
@@ -2003,13 +2005,46 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		return resources, attribution, fmt.Errorf("enumerator failed for namespace %q: %w", scope.name, err)
 	}
 
+	var candidates map[string][]workloadinterface.IMetadata
+	if len(opap.ResourceSource) > 0 && opap.SingleResourceScan == nil {
+		candidates = generatedManifestCandidates(inputResources, opap.ResourceSource)
+	}
 	inputResources = withManifests(opap.policyResources(enumeratedData), opap.policyResources(resolvedRoles))
+
+	// An enumerator may project away sourcePath just like the rule itself.
+	// Restore identity before building the scope or writing back to the catalog.
+	var ambiguousSelections []workloadinterface.IMetadata
+	if len(candidates) > 0 && ruleEnumeratorData(rule) != "" {
+		resolved := inputResources[:0]
+		for _, selected := range inputResources {
+			if group := candidates[selected.GetID()]; len(group) > 1 {
+				matches := matchingGeneratedManifests(selected, group)
+				if len(matches) != 1 {
+					if len(matches) == 0 {
+						matches = group
+					}
+					ambiguousSelections = append(ambiguousSelections, matches...)
+					continue
+				}
+				selected = matches[0]
+			}
+			resolved = append(resolved, selected)
+		}
+		inputResources = resolved
+	}
 
 	// enumeratedIDs scopes which failed resources get reported, without
 	// scoping what the rule evaluates against below (that stays
 	// evaluatedObjects, the full aggregated input, so a rule that joins
 	// across kinds still sees every kind it matched).
 	enumeratedIDs := enumeratedScope(rule, inputResources)
+	// An ambiguous selection cannot undo a definite one, regardless of
+	// enumerator order. Ambiguous rule failures are handled separately below.
+	for _, candidate := range ambiguousSelections {
+		if _, selected := enumeratedIDs[candidate.GetID()]; !selected {
+			opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, []workloadinterface.IMetadata{candidate}, errors.New("ambiguous generated manifest in enumerator result"))
+		}
+	}
 
 	var addedResources []workloadinterface.IMetadata
 	for _, inputResource := range inputResources {
@@ -2060,9 +2095,35 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	// Failed entries are pre-seeded with rule metadata so the loop below can
 	// find them and attach paths/status without losing Name/ControlConfigurations.
 	failedIDs := make(map[string]struct{})
-	for _, ruleResponse := range ruleResponses {
-		for _, failedResource := range opap.attributedFailedResources(ruleResponse, enumeratedIDs) {
+	failures := make([][]workloadinterface.IMetadata, len(ruleResponses))
+	for i, ruleResponse := range ruleResponses {
+		// Resolve a projected object's identity against all evaluated inputs
+		// before filtering by the IDs selected by the enumerator.
+		attributed := opap.attributedFailedResources(ruleResponse, nil)
+		failures[i] = attributed[:0]
+		for _, failedResource := range attributed {
+			if group := candidates[failedResource.GetID()]; len(group) > 1 {
+				matches := matchingGeneratedManifests(failedResource, group)
+				if len(matches) != 1 {
+					// A partial result can lose the source path. Never infer a pass
+					// for any candidate whose verdict is still unknown.
+					if len(matches) == 0 {
+						matches = group
+					}
+					for _, candidate := range matches {
+						if inEnumeratedScope(enumeratedIDs, candidate, candidate.GetID()) {
+							opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, []workloadinterface.IMetadata{candidate}, errors.New("ambiguous generated manifest in policy result"))
+						}
+					}
+					continue
+				}
+				failedResource = matches[0]
+			}
 			id := failedResource.GetID()
+			if !inEnumeratedScope(enumeratedIDs, failedResource, id) {
+				continue
+			}
+			failures[i] = append(failures[i], failedResource)
 			failedIDs[id] = struct{}{}
 			if _, exists := resources[id]; exists {
 				continue
@@ -2099,8 +2160,8 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	}
 
 	// ruleResponse to ruleResult
-	for _, ruleResponse := range ruleResponses {
-		for _, failedResource := range opap.attributedFailedResources(ruleResponse, enumeratedIDs) {
+	for i, ruleResponse := range ruleResponses {
+		for _, failedResource := range failures[i] {
 			var ruleResult *resourcesresults.ResourceAssociatedRule
 			if r, found := resources[failedResource.GetID()]; found {
 				ruleResult = r
@@ -2424,6 +2485,74 @@ func enumeratedScope(rule *reporthandling.PolicyRule, resources []workloadinterf
 		ids[r.GetID()] = struct{}{}
 	}
 	return ids
+}
+
+// A bulk manifest scan keeps the last generated object's bare ID and
+// disambiguates earlier ones with source paths. Index both forms together.
+func generatedManifestCandidates(inputs []workloadinterface.IMetadata, sources map[string]reporthandling.Source) map[string][]workloadinterface.IMetadata {
+	var groups map[string][]workloadinterface.IMetadata
+	for _, input := range inputs {
+		if input.GetName() != "" {
+			continue
+		}
+		metadata, _ := input.GetObject()["metadata"].(map[string]any)
+		if prefix, _ := metadata["generateName"].(string); prefix == "" {
+			continue
+		}
+		id := input.GetID()
+		if local, ok := input.(*localworkload.LocalWorkload); ok {
+			id = local.BaseObject.GetID()
+			if _, hasBareID := sources[id]; !hasBareID {
+				continue
+			}
+		}
+		if groups == nil {
+			groups = make(map[string][]workloadinterface.IMetadata)
+		}
+		groups[id] = append(groups[id], input)
+	}
+	return groups
+}
+
+// Compare only fields the policy returned. An omitted spec cannot distinguish
+// two Jobs that have the same metadata.
+func matchingGeneratedManifests(result workloadinterface.IMetadata, group []workloadinterface.IMetadata) []workloadinterface.IMetadata {
+	var matches []workloadinterface.IMetadata
+	for _, candidate := range group {
+		if matchesProjectedFields(result.GetObject(), candidate.GetObject()) {
+			matches = append(matches, candidate)
+		}
+	}
+	return matches
+}
+
+// Policies can project nested maps such as metadata without returning labels.
+// Keep absent keys distinct from explicit nulls and compare arrays as a whole.
+func matchesProjectedFields(projected, actual map[string]any) bool {
+	for key, value := range projected {
+		field, present := actual[key]
+		if !present {
+			return false
+		}
+		if nested, ok := value.(map[string]any); ok {
+			obj, ok := field.(map[string]any)
+			if !ok || !matchesProjectedFields(nested, obj) {
+				return false
+			}
+		} else if !reflect.DeepEqual(value, field) {
+			// Rego returns JSON numbers as float64, including inside arrays.
+			// Compare their JSON forms without rounding YAML integers to float64.
+			left, err := json.Marshal(value)
+			if err != nil {
+				return false
+			}
+			right, err := json.Marshal(field)
+			if err != nil || !bytes.Equal(left, right) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // policyResources restores the selected workload's manifest identity when
