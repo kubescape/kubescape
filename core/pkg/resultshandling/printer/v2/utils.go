@@ -605,7 +605,7 @@ func extractCVEs(matches match.Matches, image string, vexStatuses map[string]cau
 			cve.KEVKnown = true
 			cve.EPSS = highestEPSS(m.Vulnerability.Metadata.EPSS)
 		}
-		if vexStatus, ok := vexStatuses[cve.ID]; ok {
+		if vexStatus, ok := vexStatuses[cautils.VEXStatusKey(cve.ID)]; ok {
 			cve.VexStatus = vexStatus.Status
 			cve.VexJustification = vexStatus.Justification
 		}

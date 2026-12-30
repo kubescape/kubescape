@@ -178,7 +178,7 @@ function is not scanned, and is listed among the skipped manifests.
 | `--registry-mapping <from=to>` | Map internal registry hosts to reachable ones, as `host[:port]` without a scheme, e.g. `image-registry.openshift-image-registry.svc:5000=registry.company.com` | - |
 | `--min-severity <sev>` | Only show findings at or above this severity: `low`, `medium`, `high`, `critical`. Applies to posture controls and image vulnerabilities. Output-only — exit codes are computed on the full unfiltered report | - |
 | `--max-severity <sev>` | Only show findings at or below this severity. Applies to posture controls and image vulnerabilities. Output-only — exit codes are computed on the full unfiltered report | - |
-| `--severity-threshold <sev>` | Fail if findings at or above severity: `low`, `medium`, `high`, `critical`. Failed controls with unknown severity (missing base score) are treated as exceeding any threshold | - |
+| `--severity-threshold <sev>` | Fail if findings at or above severity: `low`, `medium`, `high`, `critical`. Failed controls with unknown severity (missing base score) are treated as exceeding any threshold. Also fails if a control at or above the severity could not be evaluated because a rule returned an error. An error in a CEL policy that only skips the affected resources does not trigger it (see [below](#rule-errors-and-the-gates)). Controls that timed out or whose resources could not be collected do not trigger it; use `--fail-coverage-below` for those | - |
 | `--fail-on-kev` | Fail image scans when any vulnerability is listed in the CISA Known Exploited Vulnerabilities catalog, whatever its severity. Requires `scan image`, `scan workload` or `--scan-images` — see [failing on exploitable vulnerabilities](image-scanning.md#failing-on-exploitable-vulnerabilities) | `false` |
 | `--epss-threshold <0..1>` | Fail image scans when any vulnerability's EPSS score is at or above this value. `0` disables the gate. Requires `scan image`, `scan workload` or `--scan-images`. Pair with `--max-db-age` and `--fail-on-stale-db` | `0` |
 | `--only-fixable` | With `--severity-threshold` on image scans, count only CVEs that have a fix available toward the pass/fail decision | `false` |
@@ -924,8 +924,11 @@ threshold — for example, a single silent failed GVR pull yields a score of 97.
 > meaning may now fail on scans that previously passed. Re-check your threshold
 > if you rely on this flag in CI.
 
+#### Rule errors and the gates
+
 A rule that fails to evaluate (for example a Rego rule that does not compile,
-or a CEL control with no policy in the embedded bundle) does not fail the scan.
+or a CEL control with no policy in the embedded bundle) does not fail the scan,
+unless `--severity-threshold` is set and its control is at or above that severity.
 Its control is reported as not evaluated, with the error as the reason, and
 the coverage score drops. To fail the run whenever any control could not be
 evaluated, pass `--fail-coverage-below 100`: the report is still written. This
@@ -935,6 +938,13 @@ validation that cannot run without Namespace data also keeps that control
 from counting as fully evaluated. Independent findings are still reported,
 and the JSON report lists the affected IDs in
 `scanCoverage.missingNamespaceControls`.
+
+This applies to errors that stop a whole control. An expression in a CEL policy
+that does not compile or exceeds its cost budget is recorded for each resource
+instead: the scan logs a warning and skips the resource for that control. By
+itself, such an error fails neither `--severity-threshold` nor
+`--fail-coverage-below 100`. Check the scan log for `CEL evaluation error` when
+you add a CEL policy with `--custom-rules`.
 
 ### Scan coverage reporting across output formats
 

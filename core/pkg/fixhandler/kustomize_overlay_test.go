@@ -1602,9 +1602,16 @@ spec:
 `
 	baseDeployPath := filepath.Join(baseDir, "deployment.yaml")
 	require.NoError(t, os.WriteFile(baseDeployPath, []byte(baseDeployment), 0600))
-	require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"), []byte("resources: [../../base]"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"), []byte(`resources: [../../base]
+patchesJson6902:
+  - target: {group: apps, version: v1, kind: Deployment, name: my-app}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0
+        value: {name: sidecar, image: busybox}
+`), 0600))
 
-	// Rendered resource includes an injected sidecar that is NOT in the origin manifest
+	// The sidecar is injected after the remediation and is NOT in the origin manifest
 	res := &reporthandling.Resource{
 		Object: map[string]interface{}{
 			"apiVersion": "apps/v1",
@@ -1654,7 +1661,7 @@ spec:
 	assert.Contains(t, err.Error(), "unsupported: cannot resolve container index for container \"sidecar\"")
 }
 
-func TestApplyKustomizeOverlay_PrecedingPatchesModifyContainersUnsupported(t *testing.T) {
+func TestApplyKustomizeOverlay_PrecedingPatchesModifyContainers(t *testing.T) {
 	tmpDir := t.TempDir()
 	baseDir := filepath.Join(tmpDir, "base")
 	overlayDir := filepath.Join(tmpDir, "overlays", "prod")
@@ -1743,9 +1750,13 @@ patches:
 		},
 	}
 
-	_, err := planOverlayChanges(overlayDir, fixes)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "preceding patches modify resource container layout before remediation")
+	// The remediation runs after that patch, so the rendered index is the right one.
+	plan, err := planOverlayChanges(overlayDir, fixes)
+	require.NoError(t, err)
+	require.Len(t, plan.patches, 1)
+	for _, patch := range plan.patches {
+		assert.Contains(t, patch.updatedContent, "/spec/template/spec/containers/1/securityContext")
+	}
 }
 
 func TestApplyKustomizeOverlay_DestinationConflictWithOrdinaryOutput(t *testing.T) {
@@ -2082,7 +2093,7 @@ func TestRemapContainerFixPath_UnreadableOriginWithContainerPatchesUnsupported(t
 
 	_, err := remapContainerFixPath(renderedObj, nil, fp, meta, "", overlayDir, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "origin manifest is unreadable")
+	assert.Contains(t, err.Error(), "after the remediation")
 }
 
 func TestAddPatchToKustomizationYAML_ReorderAnchoredAndTaggedStandaloneDash(t *testing.T) {
