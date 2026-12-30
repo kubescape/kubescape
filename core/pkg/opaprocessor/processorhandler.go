@@ -314,6 +314,7 @@ func (opap *OPAProcessor) ProcessRulesListener(ctx context.Context, progressList
 	// evaluation (recorded by markControlTimedOut and markControlErrored) are
 	// reflected in NotEvaluatedControls alongside any collection-phase failures
 	opap.ScanCoverage = cautils.BuildScanCoverage(opap.InfoMap, opap.ResourceToControlsMap, opap.notEvaluatedReasons(), opap.PartialGVRFailures, opap.PolicyDegradations, opap.SkippedManifests, opap.inScopeControlIDs())
+	opap.markFailedEvaluationsInCoverage()
 	opap.appendSkippedWholeClusterControlsToCoverage()
 	opap.ScanCoverage.MissingNamespaceControls = opap.missingNamespaceControlIDs()
 	opap.ScanCoverage.ComputeCoverageScore(len(opap.Report.SummaryDetails.Controls))
@@ -610,6 +611,7 @@ done:
 
 	// Rebuild scan coverage
 	opap.ScanCoverage = cautils.BuildScanCoverage(opap.InfoMap, opap.ResourceToControlsMap, opap.notEvaluatedReasons(), opap.PartialGVRFailures, opap.PolicyDegradations, opap.SkippedManifests, opap.inScopeControlIDs())
+	opap.markFailedEvaluationsInCoverage()
 	opap.appendSkippedWholeClusterControlsToCoverage()
 	opap.ScanCoverage.MissingNamespaceControls = opap.missingNamespaceControlIDs()
 	opap.ScanCoverage.ComputeCoverageScore(len(opap.Report.SummaryDetails.Controls))
@@ -2418,6 +2420,18 @@ func (opap *OPAProcessor) markControlErrored(control *reporthandling.Control, er
 		return
 	}
 	opap.ErroredControls[control.ControlID] = fmt.Sprintf("control evaluation failed: %s", err)
+}
+
+// markFailedEvaluationsInCoverage flags the not-evaluated controls that have an
+// evaluation error, so the severity gate can tell them from controls that were
+// skipped on purpose.
+func (opap *OPAProcessor) markFailedEvaluationsInCoverage() {
+	opap.mu.Lock()
+	defer opap.mu.Unlock()
+	for i := range opap.ScanCoverage.NotEvaluatedControls {
+		control := &opap.ScanCoverage.NotEvaluatedControls[i]
+		_, control.EvaluationFailed = opap.ErroredControls[control.ControlID]
+	}
 }
 
 // controlNotEvaluated reports whether a control already timed out or errored
