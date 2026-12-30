@@ -146,11 +146,11 @@ func (o *AnchoredOutput) OpenWriteOnly() (*os.File, error) {
 // Existing content remains untouched until all bytes have been written,
 // flushed, and closed successfully. A failure before the rename removes the
 // temporary file and leaves the prior destination in place. Replacing a
-// regular file preserves its permission bits and applicable access metadata
-// (such as POSIX ACLs on Linux, extended ACLs on macOS, or NTFS DACLs on
-// Windows), or fails explicitly without replacing the destination if that
-// metadata cannot be read or preserved; perm is used for a new path or when the
-// destination is a symlink that will itself be replaced.
+// regular file preserves its owner and group, permission bits and applicable
+// access metadata (such as POSIX ACLs on Linux, extended ACLs on macOS, or NTFS
+// DACLs on Windows), or fails explicitly without replacing the destination if
+// that metadata cannot be read or preserved; perm is used for a new path or
+// when the destination is a symlink that will itself be replaced.
 func (o *AnchoredOutput) WriteAtomically(data []byte, perm fs.FileMode) error {
 	return o.writeAtomically(data, perm, true)
 }
@@ -167,12 +167,13 @@ func (o *AnchoredOutput) WriteAtomicallyIfNotExists(data []byte, perm fs.FileMod
 func (o *AnchoredOutput) writeAtomically(data []byte, perm fs.FileMode, replaceExisting bool) (err error) {
 	mode := perm
 	var accessMeta *existingAccessMetadata
+	var ownership *existingOwnership
 	var existingRegular bool
 	if replaceExisting {
 		if info, statErr := o.root.Lstat(o.baseName); statErr == nil {
 			if info.Mode().IsRegular() {
 				var openedMode fs.FileMode
-				accessMeta, openedMode, existingRegular, err = o.readExistingAccessMetadata(info)
+				accessMeta, ownership, openedMode, existingRegular, err = o.readExistingAccessMetadata(info)
 				if err != nil {
 					return err
 				}
@@ -211,6 +212,16 @@ func (o *AnchoredOutput) writeAtomically(data []byte, perm fs.FileMode, replaceE
 	if err := temp.Sync(); err != nil {
 		return fmt.Errorf("flush temporary output for %q: %w", o.rawPath, err)
 	}
+	if existingRegular && ownership != nil {
+		if atomicWriteApplyOwnershipHook != nil {
+			if err := atomicWriteApplyOwnershipHook(); err != nil {
+				return fmt.Errorf("preserve ownership on %q: %w", o.rawPath, err)
+			}
+		}
+		if err := applyOwnership(temp, o.rawPath, ownership); err != nil {
+			return err
+		}
+	}
 	if err := prepareTempForModeAndMetadata(temp, o.rawPath, mode, existingRegular, accessMeta); err != nil {
 		return err
 	}
@@ -242,19 +253,20 @@ func (o *AnchoredOutput) writeAtomically(data []byte, perm fs.FileMode, replaceE
 	return nil
 }
 
-func (o *AnchoredOutput) readExistingAccessMetadata(lstatInfo fs.FileInfo) (*existingAccessMetadata, fs.FileMode, bool, error) {
+func (o *AnchoredOutput) readExistingAccessMetadata(lstatInfo fs.FileInfo) (*existingAccessMetadata, *existingOwnership, fs.FileMode, bool, error) {
 	if atomicWriteBeforeMetadataOpenHook != nil {
 		atomicWriteBeforeMetadataOpenHook()
 	}
 	f, openErr := openAnchoredReadOnlyNonBlock(o.root, o.baseName)
+	readable := openErr == nil
 	if openErr != nil && errors.Is(openErr, os.ErrPermission) {
 		f, openErr = openAnchoredWriteOnlyNonBlock(o.root, o.baseName)
 	}
 	if openErr != nil {
 		if errors.Is(openErr, os.ErrNotExist) {
-			return nil, 0, false, nil
+			return nil, nil, 0, false, nil
 		}
-		return nil, 0, false, fmt.Errorf("inspect access metadata for %q: %w", o.rawPath, openErr)
+		return nil, nil, 0, false, fmt.Errorf("inspect access metadata for %q: %w", o.rawPath, openErr)
 	}
 	defer func() {
 		_ = f.Close()
@@ -262,22 +274,38 @@ func (o *AnchoredOutput) readExistingAccessMetadata(lstatInfo fs.FileInfo) (*exi
 
 	openedInfo, statErr := f.Stat()
 	if statErr != nil {
-		return nil, 0, false, fmt.Errorf("inspect access metadata for %q: %w", o.rawPath, statErr)
+		return nil, nil, 0, false, fmt.Errorf("inspect access metadata for %q: %w", o.rawPath, statErr)
 	}
 	if !openedInfo.Mode().IsRegular() {
-		return nil, 0, false, fmt.Errorf("refusing to inspect non-regular destination %q", o.rawPath)
+		return nil, nil, 0, false, fmt.Errorf("refusing to inspect non-regular destination %q", o.rawPath)
+	}
+	if readable {
+		// Replacing a regular file used to require write permission on it.
+		// Check that permission without truncating the file so an atomic
+		// rename cannot bypass a read-only destination.
+		writeFile, writeErr := openAnchoredWriteOnlyNonBlock(o.root, o.baseName)
+		if writeErr != nil {
+			return nil, nil, 0, false, fmt.Errorf("inspect access metadata for %q: %w", o.rawPath, writeErr)
+		}
+		if closeErr := writeFile.Close(); closeErr != nil {
+			return nil, nil, 0, false, fmt.Errorf("inspect access metadata for %q: %w", o.rawPath, closeErr)
+		}
 	}
 	if !os.SameFile(lstatInfo, openedInfo) {
 		if latest, lerr := o.root.Lstat(o.baseName); lerr == nil && !latest.Mode().IsRegular() {
-			return nil, 0, false, nil
+			return nil, nil, 0, false, nil
 		}
 	}
 
 	meta, metaErr := readAccessMetadataFromFile(f, o.rawPath)
 	if metaErr != nil {
-		return nil, 0, false, metaErr
+		return nil, nil, 0, false, metaErr
 	}
-	return meta, openedInfo.Mode().Perm(), true, nil
+	ownership, ownershipErr := readOwnershipFromFile(f, openedInfo, o.rawPath)
+	if ownershipErr != nil {
+		return nil, nil, 0, false, ownershipErr
+	}
+	return meta, ownership, openedInfo.Mode().Perm(), true, nil
 }
 
 // Test-only hooks invoked inside WriteFileAtomically / writeAtomically to
@@ -286,6 +314,7 @@ var (
 	atomicWriteAfterOpenHook           func()
 	atomicWriteBeforeMetadataOpenHook  func()
 	atomicWriteBeforeCommitHook        func()
+	atomicWriteApplyOwnershipHook      func() error
 	atomicWriteApplyAccessMetadataHook func() error
 	atomicCommitAfterLinkHook          func()
 )
@@ -311,9 +340,9 @@ func linkAndRemoveTempInRoot(root *os.Root, tempName, targetName string) (publis
 // Intentional symlinks in the parent directory path (including symlink/..
 // traversals) are resolved when opening the directory handle. Existing content
 // remains untouched until all bytes have been written, flushed, and closed
-// successfully. Replacing a regular file preserves its permission bits; perm is
-// used for a new path or when the destination is a symlink that will itself be
-// replaced.
+// successfully. Replacing a regular file preserves its owner and group and
+// permission bits; perm is used for a new path or when the destination is a
+// symlink that will itself be replaced.
 func WriteFileAtomically(path string, data []byte, perm fs.FileMode) (err error) {
 	out, err := OpenAnchoredOutput(path)
 	if err != nil {
