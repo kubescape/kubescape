@@ -310,50 +310,94 @@ func redactURLPasswords(s string) string {
 	// the query component of each URL is touched, so path and fragment text
 	// (including an "&" that is part of a path) is preserved. The URL span
 	// stops at whitespace or quotes, which keeps the surrounding shell intact.
-	urlPattern := regexp.MustCompile(`(?i)https?://[^\s"']+`)
-	s = urlPattern.ReplaceAllStringFunc(s, func(rawURL string) string {
-		// Find the query separator only in the part before any fragment.
-		fragStart := len(rawURL)
-		if i := strings.Index(rawURL, "#"); i >= 0 {
-			fragStart = i
+	// Process each URL with context-aware boundaries. Quoted URLs may contain
+	// shell metacharacters; unquoted URLs stop at them so command separators
+	// are preserved.
+	var b strings.Builder
+	i := 0
+	lower := strings.ToLower(s)
+	schemeRe := regexp.MustCompile(`(?i)https?://`)
+	for {
+		loc := schemeRe.FindStringIndex(lower[i:])
+		if loc == nil {
+			b.WriteString(s[i:])
+			break
 		}
-		q := strings.Index(rawURL[:fragStart], "?")
-		if q < 0 {
-			return rawURL
+		startIdx := i + loc[0]
+		b.WriteString(s[i:startIdx])
+		// Determine whether the URL is quoted.
+		quoted := false
+		quoteChar := byte(0)
+		j := startIdx - 1
+		for j >= 0 && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
+			j--
 		}
-		rest := rawURL[q+1 : fragStart]
-		frag := ""
-		if fragStart < len(rawURL) {
-			frag = rawURL[fragStart:]
+		if j >= 0 && (s[j] == '\'' || s[j] == '"') {
+			quoted = true
+			quoteChar = s[j]
 		}
-		// rest now holds the query string without its leading "?" or fragment.
-		queryParamPattern := regexp.MustCompile(`(^|&)([^=&]+)=([^&]*)`)
-		newQuery := queryParamPattern.ReplaceAllStringFunc(rest, func(match string) string {
-			sub := queryParamPattern.FindStringSubmatch(match)
-			if len(sub) != 4 {
-				return match
+		endIdx := len(s)
+		if quoted {
+			// Find the closing quote.
+			k := strings.IndexByte(s[startIdx:], quoteChar)
+			if k >= 0 {
+				endIdx = startIdx + k
 			}
-			name := sub[2]
-			decoded := name
-			if d, err := url.QueryUnescape(name); err == nil {
-				decoded = d
+		} else {
+			for k := startIdx; k < len(s); k++ {
+				c := s[k]
+				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' {
+					endIdx = k
+					break
+				}
+				if c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>' || c == '`' {
+					endIdx = k
+					break
+				}
 			}
-			if !isSecretName(decoded) {
-				// The value may itself contain a URL carrying credentials, so
-				// redact it recursively. Values without "://" are unchanged.
-				return sub[1] + name + "=" + redactURLPasswords(sub[3])
-			}
-			// Preserve the original (possibly encoded) name and the leading
-			// separator, except for the implicit first parameter where the
-			// leading "?" is already part of the URL prefix.
-			if sub[1] == "" {
-				return name + "=" + redactedValue
-			}
-			return sub[1] + name + "=" + redactedValue
-		})
-		return rawURL[:q+1] + newQuery + frag
-	})
+		}
+		url := s[startIdx:endIdx]
+		b.WriteString(maskURLQuery(url))
+		i = endIdx
+	}
+	s = b.String()
 	return s
+}
+
+func maskURLQuery(rawURL string) string {
+	fragStart := len(rawURL)
+	if i := strings.Index(rawURL, "#"); i >= 0 {
+		fragStart = i
+	}
+	q := strings.Index(rawURL[:fragStart], "?")
+	if q < 0 {
+		return rawURL
+	}
+	rest := rawURL[q+1 : fragStart]
+	frag := ""
+	if fragStart < len(rawURL) {
+		frag = rawURL[fragStart:]
+	}
+	queryParamPattern := regexp.MustCompile(`(^|&)([^=&]+)=([^&]*)`)
+	newQuery := queryParamPattern.ReplaceAllStringFunc(rest, func(match string) string {
+		sub := queryParamPattern.FindStringSubmatch(match)
+		if len(sub) != 4 {
+			return match
+		}
+		name := sub[2]
+		decoded := name
+		if d, err := url.QueryUnescape(name); err == nil {
+			decoded = d
+		}
+		if !isSecretName(decoded) {
+			return sub[1] + name + "=" + redactURLPasswords(sub[3])
+		}
+		if sub[1] == "" {
+			return name + "=" + redactedValue
+		}
+		return sub[1] + name + "=" + redactedValue
+	})
+	return rawURL[:q+1] + newQuery + frag
 }
 
 // redactJSONSecrets masks the string value of each inline JSON pair whose key
