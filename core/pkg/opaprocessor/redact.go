@@ -2200,6 +2200,9 @@ func redactHereStringWord(word string, depth int) string {
 	if result, ok := applyHereStringRawEdits(word, parsed, edits); ok {
 		return result
 	}
+	if result, ok := applyHereStringMixedRawEdits(word, parsed, edits); ok {
+		return result
+	}
 	var b strings.Builder
 	last := 0
 	for _, edit := range edits {
@@ -2737,21 +2740,8 @@ func applyHereStringRawEdits(word string, parsed quotedShellWord, edits []hereSt
 		if rawStart < cursor || rawEnd > len(word) || rawStart >= rawEnd {
 			return "", false
 		}
-		var replacement string
-		switch context {
-		case 'a':
-			replacement = escapeANSICContent(edit.replacement)
-		case 0:
-			var ok bool
-			replacement, ok = escapeUnquotedShellContent(edit.replacement)
-			if !ok {
-				return "", false
-			}
-		case '"':
-			replacement = quoteDoubleQuotedContent(edit.replacement)
-		case '\'':
-			replacement = quoteSingleQuotedContent(edit.replacement)
-		default:
+		replacement, ok := encodeHereStringRawReplacement(context, edit.replacement)
+		if !ok {
 			return "", false
 		}
 		b.WriteString(word[cursor:rawStart])
@@ -2760,6 +2750,123 @@ func applyHereStringRawEdits(word string, parsed quotedShellWord, edits []hereSt
 	}
 	b.WriteString(word[cursor:])
 	return b.String(), true
+}
+
+// applyHereStringMixedRawEdits preserves raw unedited spans when an edit
+// crosses quote contexts, so escapes and expansion context remain unchanged.
+func applyHereStringMixedRawEdits(word string, parsed quotedShellWord, edits []hereStringTokenEdit) (string, bool) {
+	if len(parsed.contexts) != len(parsed.decoded) || len(parsed.rawStart) != len(parsed.decoded) || len(parsed.rawEnd) != len(parsed.decoded) {
+		return "", false
+	}
+	type rawPiece struct {
+		context byte
+		content string
+	}
+	var pieces []rawPiece
+	addPiece := func(context byte, content string) {
+		if content == "" {
+			return
+		}
+		if n := len(pieces); n > 0 && pieces[n-1].context == context {
+			pieces[n-1].content += content
+			return
+		}
+		pieces = append(pieces, rawPiece{context: context, content: content})
+	}
+	for _, edit := range edits {
+		if edit.start < 0 || edit.end > len(parsed.decoded) || edit.start >= edit.end {
+			return "", false
+		}
+	}
+	editIdx := 0
+	rawCursor := 0
+	addRawRange := func(context byte, start, end int) bool {
+		rawStart := parsed.rawStart[start]
+		rawEnd := parsed.rawEnd[end-1]
+		if rawStart < rawCursor || rawEnd > len(word) || rawStart >= rawEnd {
+			return false
+		}
+		rawCursor = rawEnd
+		addPiece(context, word[rawStart:rawEnd])
+		return true
+	}
+	for start := 0; start < len(parsed.decoded); {
+		context := parsed.contexts[start]
+		end := start + 1
+		for end < len(parsed.decoded) && parsed.contexts[end] == context {
+			end++
+		}
+		for pos := start; pos < end; {
+			for editIdx < len(edits) && edits[editIdx].end <= pos {
+				editIdx++
+			}
+			if editIdx < len(edits) && edits[editIdx].start < end && edits[editIdx].end > pos {
+				edit := edits[editIdx]
+				if edit.start > pos {
+					if !addRawRange(context, pos, edit.start) {
+						return "", false
+					}
+					pos = edit.start
+					continue
+				}
+				if edit.start >= start && edit.start < end {
+					replacement, ok := encodeHereStringRawReplacement(context, edit.replacement)
+					if !ok {
+						return "", false
+					}
+					addPiece(context, replacement)
+				}
+				if edit.end < end {
+					pos = edit.end
+				} else {
+					pos = end
+				}
+				continue
+			}
+			if !addRawRange(context, pos, end) {
+				return "", false
+			}
+			pos = end
+		}
+		start = end
+	}
+	var b strings.Builder
+	for _, piece := range pieces {
+		switch piece.context {
+		case 0:
+			b.WriteString(piece.content)
+		case '\'':
+			b.WriteByte('\'')
+			b.WriteString(piece.content)
+			b.WriteByte('\'')
+		case '"':
+			b.WriteByte('"')
+			b.WriteString(piece.content)
+			b.WriteByte('"')
+		case 'a':
+			b.WriteString("$'")
+			b.WriteString(piece.content)
+			b.WriteByte('\'')
+		default:
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
+func encodeHereStringRawReplacement(context byte, replacement string) (string, bool) {
+	switch context {
+	case 'a':
+		return escapeANSICContent(replacement), true
+	case 0:
+		return escapeUnquotedShellContent(replacement)
+	case '"':
+		return quoteDoubleQuotedContent(replacement), true
+	case '\'':
+		return quoteSingleQuotedContent(replacement), true
+	default:
+		return "", false
+	}
 }
 
 func escapeUnquotedShellContent(content string) (string, bool) {

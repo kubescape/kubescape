@@ -1761,6 +1761,7 @@ func TestRedactArg_ShellGroupEnd(t *testing.T) {
 		{"(docker login -p " + fake + ")<<<\"--password second $HOME\"", "(docker login -p XXXXXX)<<<\"--password XXXXXX $HOME\""},
 		{"(docker login -p " + fake + ")<<<\"--password second $(whoami)\"", "(docker login -p XXXXXX)<<<\"--password XXXXXX $(whoami)\""},
 		{"(docker login -p " + fake + ")<<<\"--password second \\$(whoami)\"' tail'", "(docker login -p XXXXXX)<<<\"--password XXXXXX \\$(whoami)\"' tail'"},
+		{"(cat)<<<\"--password sec\"'ret'\" \\$(whoami)\"", "(cat)<<<\"--password XXXXXX \\$(whoami)\""},
 		{"(docker login -p " + fake + ")<<<\"--password second $'unchanged'\"", "(docker login -p XXXXXX)<<<\"--password XXXXXX $'unchanged'\""},
 		{"(docker login -p " + fake + ")0<<<--password=" + fake, "(docker login -p XXXXXX)0<<<--password=XXXXXX"},
 		{"( (docker login -p " + fake + ")<<<'--password=second')", "( (docker login -p XXXXXX)<<<'--password=XXXXXX')"},
