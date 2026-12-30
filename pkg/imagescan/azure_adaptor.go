@@ -523,17 +523,24 @@ const (
 )
 
 var (
-	acrErrorJWTRegex   = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
-	acrErrorTokenRegex = regexp.MustCompile(`(?i)("?(?:access_token|refresh_token|id_token|client_secret|authorization|bearer)"?\s*[:=]\s*"?)([^\s",}&]+)`)
+	acrErrorJWTRegex    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
+	acrErrorTokenRegex  = regexp.MustCompile(`(?i)("?(?:access_token|refresh_token|id_token|client_secret|authorization|bearer)"?\s*[:=]\s*"?(?:bearer\s+)?)([^\s",}&]+)`)
+	acrErrorBearerRegex = regexp.MustCompile(`(?i)\b(bearer\s+)([^\s",}&]+)`)
 )
 
-// newACRKeychain returns an authn.Keychain that authenticates to Azure
-// Container Registry (*.azurecr.io/.cn/.us). It resolves to authn.Anonymous
-// - not an error - for any other registry or when no Azure credential is
-// available, so it's safe to compose with other keychains via
+// newACRKeychain returns an authn.Keychain (and authn.ContextKeychain) that
+// authenticates to Azure Container Registry (*.azurecr.io/.cn/.us). It resolves
+// to authn.Anonymous - not an error - for any other registry or when no Azure
+// credential is available, so it's safe to compose with other keychains via
 // authn.NewMultiKeychain without breaking non-ACR pulls.
+//
+// It intentionally does NOT wrap azureACRKeychain in authn.RefreshingKeychain:
+// azureACRKeychain already caches both credentials (per cloud) and exchanged
+// refresh tokens (per host) using the token's actual JWT exp (or
+// acrKeychainRefreshInterval when no exp is present). Wrapping it in a blind
+// 30-minute RefreshingKeychain would retain near-expiry tokens past their exp.
 func newACRKeychain() authn.Keychain {
-	return authn.RefreshingKeychain(&azureACRKeychain{
+	return &azureACRKeychain{
 		httpClient: &http.Client{
 			Timeout: acrExchangeTimeout,
 			// The exchange POST carries an AAD access token in its body,
@@ -550,7 +557,7 @@ func newACRKeychain() authn.Keychain {
 				ClientOptions: azcore.ClientOptions{Cloud: cloudConfig},
 			})
 		},
-	}, acrKeychainRefreshInterval)
+	}
 }
 
 // azureACRKeychain implements authn.Keychain and authn.ContextKeychain for
@@ -612,28 +619,54 @@ func (k *azureACRKeychain) getCredential(cloudConfig cloud.Configuration) (azcor
 
 func (k *azureACRKeychain) getCachedToken(registry string, now time.Time) (string, bool) {
 	k.tokenMu.RLock()
-	defer k.tokenMu.RUnlock()
 	if k.tokenCache == nil {
+		k.tokenMu.RUnlock()
 		return "", false
 	}
 	entry, ok := k.tokenCache[registry]
-	if !ok || !now.Before(entry.expiresAt) {
+	k.tokenMu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	if !now.Before(entry.expiresAt) {
+		k.tokenMu.Lock()
+		if cur, exists := k.tokenCache[registry]; exists && !now.Before(cur.expiresAt) {
+			delete(k.tokenCache, registry)
+		}
+		k.tokenMu.Unlock()
 		return "", false
 	}
 	return entry.token, true
 }
 
 func (k *azureACRKeychain) setCachedToken(registry, token string, now time.Time) {
-	expiresAt := now.Add(acrKeychainRefreshInterval)
+	var expiresAt time.Time
 	if exp, ok := expiryFromToken(token); ok {
-		if adjusted := exp.Add(-acrTokenExpirySkew); adjusted.After(now) {
-			expiresAt = adjusted
+		adjusted := exp.Add(-acrTokenExpirySkew)
+		if !adjusted.After(now) {
+			// Known expiry is already within the safety skew or past: do not cache
+			// it with the 30m fallback lifetime, and evict any stale entry.
+			k.tokenMu.Lock()
+			if k.tokenCache != nil {
+				delete(k.tokenCache, registry)
+			}
+			k.tokenMu.Unlock()
+			return
 		}
+		expiresAt = adjusted
+	} else {
+		expiresAt = now.Add(acrKeychainRefreshInterval)
 	}
 	k.tokenMu.Lock()
 	defer k.tokenMu.Unlock()
 	if k.tokenCache == nil {
 		k.tokenCache = make(map[string]cachedACRToken)
+	} else {
+		for host, entry := range k.tokenCache {
+			if !now.Before(entry.expiresAt) {
+				delete(k.tokenCache, host)
+			}
+		}
 	}
 	k.tokenCache[registry] = cachedACRToken{
 		token:     token,
@@ -708,7 +741,7 @@ func (k *azureACRKeychain) acrIdentityToken(ctx context.Context, registry string
 			return "", fmt.Errorf("no Azure Resource Manager audience configured for this cloud")
 		}
 
-		exchangeCtx, cancel := context.WithTimeout(ctx, acrExchangeTimeout)
+		exchangeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), acrExchangeTimeout)
 		defer cancel()
 
 		aadToken, err := cred.GetToken(exchangeCtx, policy.TokenRequestOptions{Scopes: []string{armConf.Audience + "/.default"}})
@@ -843,6 +876,7 @@ func sanitizeACRExchangeErrorBody(body []byte) string {
 	s = strings.Join(strings.Fields(s), " ")
 	s = acrErrorJWTRegex.ReplaceAllString(s, "[REDACTED_JWT]")
 	s = acrErrorTokenRegex.ReplaceAllString(s, "${1}[REDACTED]")
+	s = acrErrorBearerRegex.ReplaceAllString(s, "${1}[REDACTED]")
 	if len(s) > acrExchangeErrBodyLimit {
 		return s[:acrExchangeErrBodyLimit] + "... (truncated)"
 	}

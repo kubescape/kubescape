@@ -1372,12 +1372,107 @@ func TestSanitizeACRExchangeErrorBodyTruncatesAndRedacts(t *testing.T) {
 	jwt := fakeJWT(t, map[string]any{"sub": "test-subject"})
 	jwtSig := strings.Split(jwt, ".")[2]
 	tokVal := "dummy" + "Val99"
-	raw := fmt.Sprintf(`{"error":"bad_req","access_%s":"%s","note":"%s %s"}`, "token", tokVal, jwt, strings.Repeat("x", 400))
+	bearerVal := "opaque" + "Bearer88"
+	headerVal := "hdr" + "Bearer77"
+	raw := fmt.Sprintf(
+		`{"error":"bad_req","access_%s":"%s","authorization":"Bearer %s","note":"%s authorization: Bearer %s Bearer standalone%s %s"}`,
+		"token", tokVal, bearerVal, jwt, headerVal, tokVal, strings.Repeat("x", 400),
+	)
 	got := sanitizeACRExchangeErrorBody([]byte(raw))
 	assert.NotContains(t, got, tokVal)
+	assert.NotContains(t, got, bearerVal)
+	assert.NotContains(t, got, headerVal)
 	assert.NotContains(t, got, jwtSig)
 	assert.Contains(t, got, "[REDACTED]")
 	assert.Contains(t, got, "[REDACTED_JWT]")
 	assert.True(t, strings.HasSuffix(got, "... (truncated)"))
 	assert.LessOrEqual(t, len(got), acrExchangeErrBodyLimit+len("... (truncated)"))
+}
+
+func TestACRKeychainNearExpiryJWTIsNotCachedForFallbackInterval(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	k := &azureACRKeychain{
+		now: func() time.Time { return now },
+	}
+	for _, tc := range []struct {
+		name      string
+		delta     time.Duration
+		wantCache bool
+	}{
+		{name: "already expired", delta: -10 * time.Second, wantCache: false},
+		{name: "expires in 30s (within skew)", delta: 30 * time.Second, wantCache: false},
+		{name: "expires at exactly 1m skew", delta: time.Minute, wantCache: false},
+		{name: "expires in 61s (just outside skew)", delta: 61 * time.Second, wantCache: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tok := fakeJWT(t, map[string]any{"exp": now.Add(tc.delta).Unix()})
+			k.setCachedToken(tc.name+".azurecr.io", tok, now)
+			_, ok := k.getCachedToken(tc.name+".azurecr.io", now)
+			assert.Equal(t, tc.wantCache, ok)
+		})
+	}
+	// Expired entries are evicted when accessed after expiry.
+	soon := fakeJWT(t, map[string]any{"exp": now.Add(61 * time.Second).Unix()})
+	k.setCachedToken("evict.azurecr.io", soon, now)
+	_, ok := k.getCachedToken("evict.azurecr.io", now.Add(2*time.Second))
+	assert.False(t, ok)
+	k.tokenMu.RLock()
+	_, exists := k.tokenCache["evict.azurecr.io"]
+	k.tokenMu.RUnlock()
+	assert.False(t, exists, "expired entry must be deleted from tokenCache")
+}
+
+func TestNewACRKeychainImplementsContextKeychainDirectly(t *testing.T) {
+	kc := newACRKeychain()
+	_, ok := kc.(authn.ContextKeychain)
+	assert.True(t, ok, "newACRKeychain must expose authn.ContextKeychain without a blind 30m RefreshingKeychain wrapper")
+}
+
+func TestACRKeychainSingleflightLeaderCancelDoesNotFailFollower(t *testing.T) {
+	const registryHost = "leadercancel.azurecr.io"
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"refresh_token":"acr-shared-after-cancel"}`))
+	}))
+	defer server.Close()
+
+	stubCred := &stubTokenCredential{token: azcore.AccessToken{Token: "aad-tok", ExpiresOn: time.Now().Add(time.Hour)}}
+	k := &azureACRKeychain{
+		httpClient: newRedirectingClient(server.Listener.Addr().String()),
+		credProvider: func(cloud.Configuration) (azcore.TokenCredential, error) {
+			return stubCred, nil
+		},
+	}
+
+	ref, err := name.ParseReference(registryHost + "/team/app:v1")
+	require.NoError(t, err)
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, resolveErr := k.ResolveContext(leaderCtx, ref.Context())
+		leaderDone <- resolveErr
+	}()
+
+	<-entered
+	followerDone := make(chan authn.Authenticator, 1)
+	followerErr := make(chan error, 1)
+	go func() {
+		auth, resolveErr := k.ResolveContext(context.Background(), ref.Context())
+		followerErr <- resolveErr
+		followerDone <- auth
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancelLeader()
+	assert.ErrorIs(t, <-leaderDone, context.Canceled)
+
+	close(release)
+	require.NoError(t, <-followerErr)
+	assert.NotEqual(t, authn.Anonymous, <-followerDone, "follower with live ctx must still receive credentials when leader cancels")
 }
