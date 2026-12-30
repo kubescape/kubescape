@@ -9,12 +9,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/exposure"
 	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
 	"github.com/kubescape/kubescape/v4/core/pkg/vulnexposure"
 	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/mark3labs/mcp-go/mcp"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/dynamic"
 )
 
 const (
@@ -61,6 +64,7 @@ func createWhatToFixFirstTool(ksServer *KubescapeMcpserver) {
 		mcp.WithString("exposure", mcp.Description("Only rank workloads with these exposure values, comma-separated: external, open, unknown, isolated (optional)")),
 		mcp.WithBoolean("loaded_only", mcp.Description("Only count findings whose package is loaded at runtime; \"unknown\" is kept because it is not proof the package is unused (optional)")),
 		mcp.WithBoolean("fixable_only", mcp.Description("Only count findings with a fixed version (optional)")),
+		mcp.WithBoolean("include_controls", mcp.Description(includeControlsDescription)),
 		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("How many workloads to return, 1 to %d (default %d)", whatToFixFirstMaxLimit, whatToFixFirstDefaultLimit))),
 		mcp.WithNumber("top_findings", mcp.Description(fmt.Sprintf("How many findings to list per workload, 0 to %d (default %d). Counts always cover every finding.", whatToFixFirstMaxTopFindings, whatToFixFirstDefaultTopFindings))),
 	)
@@ -116,6 +120,10 @@ func (ksServer *KubescapeMcpserver) callWhatToFixFirst(ctx context.Context, args
 	if toolErr != nil {
 		return toolErr
 	}
+	includeControls, toolErr := mcpBoolArg(args, "include_controls")
+	if toolErr != nil {
+		return toolErr
+	}
 
 	params := url.Values{
 		"namespace":    {namespace},
@@ -126,8 +134,11 @@ func (ksServer *KubescapeMcpserver) callWhatToFixFirst(ctx context.Context, args
 		"limit":        {strconv.Itoa(limit)},
 		"top_findings": {strconv.Itoa(topFindings)},
 	}
+	if includeControls {
+		params.Set("include_controls", "true")
+	}
 	return ksServer.doAnalysis(ctx, "what_to_fix_first", params, func(ctx context.Context) *mcp.CallToolResult {
-		return ksServer.whatToFixFirst(ctx, namespace, minSeverity, rankingFilters{exposure: exposureFilter, loadedOnly: loadedOnly, fixableOnly: fixableOnly}, limit, topFindings)
+		return ksServer.whatToFixFirst(ctx, namespace, minSeverity, rankingFilters{exposure: exposureFilter, loadedOnly: loadedOnly, fixableOnly: fixableOnly, includeControls: includeControls}, limit, topFindings)
 	})
 }
 
@@ -210,7 +221,13 @@ type rankingFilters struct {
 	exposure    []string
 	loadedOnly  bool
 	fixableOnly bool
+	// includeControls adds the workloads' failing configuration controls
+	// to their findings (proposal section 7.12).
+	includeControls bool
 }
+
+const includeControlsDescription = "Also rank the workloads' failing configuration controls (for example C-0016, allow privilege escalation), read from the configuration scan summaries every install stores. " +
+	"A control is scored like a vulnerability, by its severity, as loaded and fixable, with the workload's exposure and blast radius; it has kind \"control\" and no package (optional, default false)"
 
 // keep reports whether a finding stays under loaded_only and fixable_only.
 // "unknown" stays under loaded_only: it is not proof the package is unused.
@@ -232,6 +249,9 @@ func (f rankingFilters) addTo(scope map[string]any) {
 	if f.fixableOnly {
 		scope["fixable_only"] = true
 	}
+	if f.includeControls {
+		scope["include_controls"] = true
+	}
 }
 
 // storedRanking is the ranking of the stored vulnerabilities in one scope.
@@ -252,6 +272,14 @@ type storedRanking struct {
 	// listed, if they could not: a workload known only through its summary
 	// is then missing from summaries.
 	summaryErr error
+	// controls is what the configuration scan summaries say
+	// (include_controls only), and configSummaryErr why they could not be
+	// listed, if they could not.
+	controls         *controlEvidence
+	configSummaryErr error
+	// staleControls says, for a workload whose configuration scan summary
+	// is older than the live object, why its controls are not ranked.
+	staleControls map[vulnexposure.Workload]string
 	// notes come from pairing the reports, warnings from the exposure and
 	// identity analyses.
 	notes, warnings []string
@@ -288,7 +316,23 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 		summaryNotes = append(summaryNotes, fmt.Sprintf("could not list VulnerabilityManifestSummary objects (%v), so workloads that have only their image's report are not ranked", summaryErr))
 	}
 	findingsByWorkload, notes := findingsFromManifests(manifests.Items, summaries, namespace, minSeverity)
-	out := &storedRanking{manifests: manifests.Items, summaries: summaries, filteredOut: map[vulnexposure.Workload]string{}, summaryErr: summaryErr, notes: append(summaryNotes, notes...)}
+	controls := &controlEvidence{known: map[vulnexposure.Workload]bool{}, accepted: map[vulnexposure.Workload]int{}}
+	var configSummaryErr error
+	if filters.includeControls {
+		// Configuration scan summaries are stored in the workload's own
+		// namespace, so a namespaced question lists only that namespace.
+		configSummaries, err := listConfigurationSummaries(ctx, ksClient.WorkloadConfigurationScanSummaries(namespace))
+		if err != nil {
+			configSummaryErr = err
+			summaryNotes = append(summaryNotes, fmt.Sprintf("could not list WorkloadConfigurationScanSummary objects (%v), so failing controls are not ranked", err))
+		} else {
+			controls = controlFindingsFromSummaries(configSummaries, namespace, minSeverity)
+			for w, fs := range controls.findings {
+				findingsByWorkload[w] = append(findingsByWorkload[w], fs...)
+			}
+		}
+	}
+	out := &storedRanking{manifests: manifests.Items, summaries: summaries, filteredOut: map[vulnexposure.Workload]string{}, summaryErr: summaryErr, controls: controls, configSummaryErr: configSummaryErr, staleControls: map[vulnexposure.Workload]string{}, notes: append(summaryNotes, notes...)}
 
 	// Filter findings before ranking, so counts, total and top_findings all
 	// describe what the caller asked to see. A workload left without findings
@@ -310,6 +354,7 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 		}
 	}
 	if len(findingsByWorkload) == 0 {
+		out.dropStaleControls(ctx, k8sClient.DynamicClient, findingsByWorkload)
 		return out, nil
 	}
 
@@ -326,6 +371,7 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 		return nil, toolErr
 	}
 	out.c = c
+	out.dropStaleControls(ctx, k8sClient.DynamicClient, findingsByWorkload)
 	externalUnknown := func(w vulnexposure.Workload) string {
 		switch {
 		case c.externalIncomplete:
@@ -339,7 +385,7 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 
 	inputs := make(map[vulnexposure.Workload]*prioritize.WorkloadInput, len(findingsByWorkload))
 	for _, f := range c.findings {
-		if _, done := inputs[f.Workload]; done {
+		if _, done := inputs[f.Workload]; done || len(findingsByWorkload[f.Workload]) == 0 {
 			continue
 		}
 		in := &prioritize.WorkloadInput{Workload: f.Workload, Findings: findingsByWorkload[f.Workload], Blast: prioritize.BlastUnknown, BlastWhy: "the RBAC analysis did not cover this workload"}
@@ -363,6 +409,19 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 	}
 	out.ranked = prioritize.Rank(list, prioritize.DefaultWeights(), topFindings)
 
+	// Only warn for failing controls that survived correlation and filtering.
+	var unverified []string
+	for _, item := range out.ranked {
+		w := item.Workload
+		if item.Counts.Controls > 0 && controls.scannedAt[w].IsZero() {
+			unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+		}
+	}
+	if len(unverified) > 0 {
+		sort.Strings(unverified)
+		out.notes = append(out.notes, "could not verify configuration scan freshness for failing controls: "+strings.Join(unverified, ", "))
+	}
+
 	for _, w := range c.unresolvedWorkloads {
 		out.warnings = append(out.warnings, fmt.Sprintf("workload %s/%s (%s): could not resolve its pod template live, so it is not ranked", w.Namespace, w.Kind, w.Name))
 	}
@@ -372,6 +431,71 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 		out.warnings = append(out.warnings, e.Error())
 	}
 	return out, nil
+}
+
+// dropStaleControls checks accepted counts even when there is nothing to rank.
+// Do not add these workloads to the exposure or identity analyses.
+func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.Interface, findingsByWorkload map[vulnexposure.Workload][]prioritize.Finding) {
+	var stale, unverified []string
+	for w := range r.controls.accepted {
+		if _, ok := r.controls.scannedAt[w]; !ok {
+			unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+		}
+	}
+	for w, scanned := range r.controls.scannedAt {
+		var obj map[string]any
+		if len(findingsByWorkload[w]) > 0 {
+			// Correlation already attempted this lookup, including failed GETs.
+			obj = r.c.workloadObjects[w]
+		} else if r.controls.accepted[w] > 0 {
+			if live, err := getWorkloadObject(ctx, client, w); err == nil {
+				obj = live.Object
+			}
+		} else {
+			continue
+		}
+		created, err := time.Parse(time.RFC3339, stringAt(obj, "metadata", "creationTimestamp"))
+		if err != nil {
+			// Keep only comparable timestamps for the post-ranking freshness check.
+			delete(r.controls.scannedAt, w)
+			if r.controls.accepted[w] > 0 {
+				unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+			}
+			continue
+		}
+		if !scanned.Before(created) {
+			continue
+		}
+		kept := findingsByWorkload[w][:0]
+		for _, f := range findingsByWorkload[w] {
+			if f.Kind != prioritize.FindingKindControl {
+				kept = append(kept, f)
+			}
+		}
+		if len(kept) == 0 {
+			delete(findingsByWorkload, w)
+		} else {
+			findingsByWorkload[w] = kept
+		}
+		delete(r.controls.accepted, w)
+		why := fmt.Sprintf("its configuration scan summary was written at %s, before the workload was created at %s, so it describes an earlier workload of the same name; a new configuration scan will update it", scanned.UTC().Format(time.RFC3339), created.UTC().Format(time.RFC3339))
+		r.staleControls[w] = why
+		stale = append(stale, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+	}
+	if len(unverified) > 0 {
+		sort.Strings(unverified)
+		r.notes = append(r.notes, "could not verify configuration scan freshness for these workloads; accepted_controls includes their unverified counts: "+strings.Join(unverified, ", "))
+	}
+	if len(stale) > 0 {
+		sort.Strings(stale)
+		r.notes = append(r.notes, fmt.Sprintf("the configuration scan summaries of %d workload(s) were written before the workload was created, so their controls are not ranked until a new scan: %s", len(stale), strings.Join(stale, ", ")))
+	}
+}
+
+// stringAt reads a string field of an unstructured object.
+func stringAt(obj map[string]any, fields ...string) string {
+	v, _, _ := unstructured.NestedString(obj, fields...)
+	return v
 }
 
 // findingFilterNames names the finding filters in use, for a message.
@@ -393,6 +517,9 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	warnings := append([]string(nil), r.notes...)
 
 	result := rankingPreamble(namespace, minSeverity, filters)
+	if filters.includeControls {
+		result["accepted_controls"] = r.controls.totalAccepted()
+	}
 	if r.c == nil {
 		result["counts"] = map[string]any{"workloads": 0, "by_exposure": map[string]int{}, "by_blast_radius": map[string]int{}}
 		result["total"], result["returned"], result["truncated"] = 0, 0, false

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"testing"
 
@@ -50,6 +51,12 @@ func TestReadRegistryAPIResponse(t *testing.T) {
 			limit:     64,
 			wantError: "connection reset",
 		},
+		{
+			name:   "max int64 limit reads body",
+			reader: strings.NewReader(`{"tags":["v1"]}`),
+			limit:  math.MaxInt64,
+			want:   `{"tags":["v1"]}`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -66,6 +73,17 @@ func TestReadRegistryAPIResponse(t *testing.T) {
 			assert.Equal(t, tt.want, string(got))
 		})
 	}
+}
+
+// TestReadRegistryAPIResponse_MaxInt64Limit pins that the one-byte lookahead
+// used to detect an oversized response does not overflow at math.MaxInt64 and
+// drop a valid non-empty body.
+func TestReadRegistryAPIResponse_MaxInt64Limit(t *testing.T) {
+	const payload = `{"tags":["v1"]}`
+	data, err := readRegistryAPIResponse(strings.NewReader(payload), math.MaxInt64)
+	t.Logf("readRegistryAPIResponse(%q, math.MaxInt64) -> data=%q err=%v", payload, string(data), err)
+	require.NoError(t, err)
+	assert.Equal(t, payload, string(data))
 }
 
 func TestProcessImages(t *testing.T) {

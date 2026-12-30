@@ -68,6 +68,10 @@ produced the attestation, and, when given, the cluster and policy release the
 report describes. It is signed with an Ed25519, ECDSA or RSA private key in PEM
 form. Nothing about the report file itself changes.
 
+Input files (report and signing key) must be regular files; directories, FIFOs,
+device nodes, and shell process substitutions (<(...)) are rejected. Keys are
+limited to 1 MiB.
+
 Use "kubescape verify" to check an attestation against the public key.`,
 		SilenceUsage: true,
 		Args:         cobra.ExactArgs(1),
@@ -136,7 +140,7 @@ Use "kubescape verify" to check an attestation against the public key.`,
 	cmd.Flags().StringVarP(&outPath, "out", "o", "", "Write the attestation here instead of <report>.att.json")
 	cmd.Flags().StringVar(&cluster, "cluster", "", "Cluster name the report describes (optional)")
 	cmd.Flags().StringVar(&policyVersion, "policy-version", "", "Policy release the report was evaluated against (optional)")
-	cmd.Flags().Int64Var(&maxReportSize, "max-report-size", attestation.DefaultMaxReportSize, "Maximum report size to read, in bytes")
+	cmd.Flags().Int64Var(&maxReportSize, "max-report-size", attestation.DefaultMaxReportSize, "Maximum report size to read, in bytes (regular file)")
 	return cmd
 }
 
@@ -159,7 +163,11 @@ func GetVerifyCommand() *cobra.Command {
 The command checks the DSSE signature with the given public key, then compares
 the report digest recorded in the statement with the file on disk. It exits
 non-zero when the attestation was not made by that key, when the statement is
-not a Kubescape posture statement, or when the report changed after signing.`,
+not a Kubescape posture statement, or when the report changed after signing.
+
+Input files (report, attestation, and public key) must be regular files;
+directories, FIFOs, device nodes, and shell process substitutions (<(...)) are
+rejected. Keys are limited to 1 MiB.`,
 		SilenceUsage: true,
 		Args:         cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -214,10 +222,10 @@ not a Kubescape posture statement, or when the report changed after signing.`,
 		},
 	}
 
-	cmd.Flags().StringVar(&attestationPath, "attestation", "", "Path to the attestation (default <report>.att.json)")
+	cmd.Flags().StringVar(&attestationPath, "attestation", "", "Path to the attestation (regular file; default <report>.att.json)")
 	cmd.Flags().StringVar(&keyPath, "key", "", "Path to a PEM public key or certificate (regular file, max 1 MiB)")
-	cmd.Flags().Int64Var(&maxReportSize, "max-report-size", attestation.DefaultMaxReportSize, "Maximum report size to read, in bytes")
-	cmd.Flags().Int64Var(&maxAttestationSize, "max-attestation-size", attestation.DefaultMaxAttestationSize, "Maximum attestation size to read, in bytes")
+	cmd.Flags().Int64Var(&maxReportSize, "max-report-size", attestation.DefaultMaxReportSize, "Maximum report size to read, in bytes (regular file)")
+	cmd.Flags().Int64Var(&maxAttestationSize, "max-attestation-size", attestation.DefaultMaxAttestationSize, "Maximum attestation size to read, in bytes (regular file)")
 	return cmd
 }
 

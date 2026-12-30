@@ -91,8 +91,11 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 	var f *os.File
 	outputFile = strings.TrimSpace(outputFile)
 	if outputFile != "" {
+		if err := rejectPredictOutputSymlinksBeforeCreate(outputFile); err != nil {
+			return err
+		}
 		if dir, _ := filepath.Split(outputFile); dir != "" {
-			if err := os.MkdirAll(dir, outputDirPerm); err != nil {
+			if err := createPSSOutputDir(dir); err != nil {
 				return fmt.Errorf("cannot create output directory %q: %w", dir, err)
 			}
 		}

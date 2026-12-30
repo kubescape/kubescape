@@ -176,7 +176,7 @@ type registryCredential struct {
 // compared field by field, so the result does not depend on the order the
 // workloads were visited in. Repeated credentials are kept only at their first
 // position.
-func orderRegistryCredentials(resolved []registryCredential) []imagescan.RegistryCredentials {
+func orderRegistryCredentials(resolved []registryCredential, preserveScope bool) []imagescan.RegistryCredentials {
 	sorted := slices.Clone(resolved)
 	slices.SortFunc(sorted, func(a, b registryCredential) int {
 		if c := strings.Compare(b.key, a.key); c != 0 {
@@ -195,6 +195,13 @@ func orderRegistryCredentials(resolved []registryCredential) []imagescan.Registr
 
 	ordered := make([]imagescan.RegistryCredentials, 0, len(sorted))
 	for _, r := range sorted {
+		// A mapped scan can combine different repositories on one host.
+		// Keep distinct scopes until the attempt selects its repository.
+		if preserveScope {
+			if i := strings.IndexByte(r.key, '/'); i >= 0 {
+				r.credentials.RepositoryPath = r.key[i:]
+			}
+		}
 		if !slices.Contains(ordered, r.credentials) {
 			ordered = append(ordered, r.credentials)
 		}
@@ -250,15 +257,8 @@ func (k registryKey) matches(domain, repository string) bool {
 	if keyPort != domainPort || len(keyLabels) != len(domainLabels) {
 		return false
 	}
-	if k.path != "" {
-		repoPath := "/" + repository
-		if strings.HasSuffix(k.path, "/") {
-			if !strings.HasPrefix(repoPath, k.path) {
-				return false
-			}
-		} else if repoPath != k.path && !strings.HasPrefix(repoPath, k.path+"/") {
-			return false
-		}
+	if !matchesRepository(k.path, repository) {
+		return false
 	}
 	for i, pattern := range keyLabels {
 		if matched, err := path.Match(pattern, domainLabels[i]); err != nil || !matched {
@@ -266,6 +266,17 @@ func (k registryKey) matches(domain, repository string) bool {
 		}
 	}
 	return true
+}
+
+func matchesRepository(scope, repository string) bool {
+	if scope == "" {
+		return true
+	}
+	path := "/" + repository
+	if strings.HasSuffix(scope, "/") {
+		return strings.HasPrefix(path, scope)
+	}
+	return path == scope || strings.HasPrefix(path, scope+"/")
 }
 
 func splitRegistryHost(hostport string) (labels []string, port string) {
@@ -288,7 +299,8 @@ func splitRegistryHost(hostport string) (labels []string, port string) {
 // kubelet, it orders the matching keys in reverse lexical order, so a key
 // scoped to a repository path comes before the bare registry host and a
 // literal host before a wildcard one. The order is deterministic even when
-// several keys match.
+// several keys match. An explicit username and password that auth overrides
+// are marked as a fallback, which credentialsForImage moves to the end.
 func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository string) []registryCredential {
 	keys := make([]registryKey, 0, len(auths))
 	for raw := range auths {
@@ -306,6 +318,7 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 	var matches []registryCredential
 	for _, key := range keys {
 		auth := auths[key.raw]
+		var overridden *imagescan.RegistryCredentials
 		creds := imagescan.RegistryCredentials{
 			// The scanner matches credentials to the registry an image is
 			// pulled from, so a wildcard key must not become the authority.
@@ -322,6 +335,13 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 			username, password, found := strings.Cut(string(decoded), ":")
 			if err == nil && found {
 				if strings.TrimSpace(username) != "" && strings.TrimSpace(password) != "" {
+					// The scanner ignores blank fields, so only a complete
+					// explicit pair is worth a retry.
+					if strings.TrimSpace(auth.Username) != "" && strings.TrimSpace(auth.Password) != "" {
+						explicit := creds
+						explicit.Fallback = true
+						overridden = &explicit
+					}
 					creds.Username = username
 					creds.Password = password
 				}
@@ -333,6 +353,9 @@ func extractCredsFromAuths(auths map[string]dockerAuthConfig, domain, repository
 		}
 		if creds.Token != "" || (creds.Username != "" && creds.Password != "") {
 			matches = append(matches, registryCredential{key: key.host + key.path, credentials: creds})
+		}
+		if overridden != nil {
+			matches = append(matches, registryCredential{key: key.host + key.path, credentials: *overridden})
 		}
 	}
 	return matches

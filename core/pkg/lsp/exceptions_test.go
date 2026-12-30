@@ -1799,6 +1799,67 @@ func TestCodeAction_ExcludeAction_OpenUTF16BufferSizeLimit(t *testing.T) {
 		assert.Empty(t, afterDidSaveResp["result"], "mismatched didSave must preserve conservative encoding bound for dirty open buffer")
 	})
 
+	t.Run("resolve preserves codeAction data", func(t *testing.T) {
+		dir := t.TempDir()
+		manifestPath := filepath.Join(dir, "pod.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte("kind: Pod\n"), 0o600))
+		exceptionsPath := filepath.Join(dir, "exceptions.json")
+
+		s := startSessionWithFixerAndOptions(t, func(_ context.Context, _ []string) (scanFindings, error) {
+			return scanFindings{
+				complete: true,
+				byFile:   map[string][]protocol.Diagnostic{manifestPath: {diag}},
+				findings: map[string][]fileFinding{manifestPath: {finding}},
+			}, nil
+		}, nil, Options{ExceptionsPath: exceptionsPath})
+		s.dir = dir
+		initRes := s.call("initialize", map[string]any{
+			"processId": nil,
+			"rootUri":   uriFromPath(dir),
+			"capabilities": map[string]any{
+				"textDocument": map[string]any{
+					"codeAction": map[string]any{
+						"dataSupport": true,
+						"resolveSupport": map[string]any{
+							"properties": []any{"edit"},
+						},
+					},
+				},
+				"workspace": map[string]any{
+					"workspaceEdit": map[string]any{
+						"documentChanges":    true,
+						"resourceOperations": []any{"create"},
+					},
+				},
+			},
+		})
+		require.Nil(t, initRes["error"])
+		s.notify("initialized", map[string]any{})
+
+		manifestURI := uriFromPath(manifestPath)
+		openDocText(s, manifestURI, 1, "kind: Pod\n")
+		s.notify("textDocument/didSave", map[string]any{"textDocument": map[string]any{"uri": manifestURI}})
+		_ = s.diagnostics()
+
+		resp := s.call("textDocument/codeAction", map[string]any{
+			"textDocument": map[string]any{"uri": manifestURI},
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 0, "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{diag}},
+		})
+		require.Nil(t, resp["error"])
+		results := resp["result"].([]any)
+		require.NotEmpty(t, results)
+		action := results[len(results)-1].(map[string]any)
+		data, ok := action["data"]
+		require.True(t, ok, "exclude action should carry data for resolve")
+
+		resolveResp := s.call("codeAction/resolve", action)
+		require.Nil(t, resolveResp["error"])
+		resolved := resolveResp["result"].(map[string]any)
+		require.NotNil(t, resolved["edit"])
+		assert.Equal(t, data, resolved["data"], "resolve must preserve existing properties such as data")
+	})
+
 	t.Run("bounds restored dirty buffer across encodings even when disk holds UTF-8", func(t *testing.T) {
 		origLimit := maxExceptionsFileBytes
 		t.Cleanup(func() { maxExceptionsFileBytes = origLimit })
@@ -2506,7 +2567,9 @@ func TestExceptionsFileTriggersRescan(t *testing.T) {
 		}
 
 		// 1. Retarget /q/current from /p/a to /p/b.
-		tmpLink := filepath.Join(qDir, "current.tmp")
+		// Stage outside the watched directory so a Create event cannot
+		// accidentally wake the watcher and mask a missed atomic replacement.
+		tmpLink := filepath.Join(t.TempDir(), "current.tmp")
 		require.NoError(t, os.Symlink(pDirB, tmpLink))
 		if err := os.Rename(tmpLink, currentLink); err != nil {
 			require.NoError(t, os.Remove(currentLink))
