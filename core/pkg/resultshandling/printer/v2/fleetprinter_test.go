@@ -142,6 +142,48 @@ func TestPrintFleetReportExplainsExclusions(t *testing.T) {
 		"the uncounted score and the floor it missed both have to be visible for the exclusion to be auditable")
 }
 
+// TestPrintFleetReportExplainsFractionalCoverageFloor pins that a floor keeps
+// its fractional precision and coverage never rounds up to make an exclusion
+// read as "70%, below the 70% floor".
+func TestPrintFleetReportExplainsFractionalCoverageFloor(t *testing.T) {
+	tests := []struct {
+		name     string
+		coverage float32
+		floor    float32
+		want     string
+	}{
+		{
+			name:     "fractional floor",
+			coverage: 66.2,
+			floor:    66.5,
+			want:     "prod was not counted: coverage was 66%, below the 66.5% floor, and it scored 80%",
+		},
+		{
+			name:     "coverage just below integer floor",
+			coverage: 69.99999,
+			floor:    70,
+			want:     "prod was not counted: coverage was 69.99999%, below the 70% floor, and it scored 80%",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := renderFleet(&fleet.FleetReport{
+				Compliance: fleet.ComplianceRollup{
+					ClustersTotal: 1,
+					MinCoverage:   tt.floor,
+					Excluded: []fleet.ExcludedCluster{{
+						ClusterID:       "prod",
+						Reason:          fleet.ExcludedLowCoverage,
+						Coverage:        scorePtr(tt.coverage),
+						ComplianceScore: scorePtr(80),
+					}},
+				},
+			})
+			assert.Contains(t, out, tt.want)
+		})
+	}
+}
+
 // TestPrintFleetReportOmitsTheFloorWhenThereIsNone covers a rollup carrying no
 // coverage floor, where naming one would invent a threshold nobody set. Zero
 // does not mean "a floor of zero", it means the run never applied one.

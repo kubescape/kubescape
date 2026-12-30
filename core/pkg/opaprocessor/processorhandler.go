@@ -591,6 +591,10 @@ done:
 		}
 	}
 
+	// Sort once, after every namespace and the whole-cluster pass, so identical
+	// scans produce identically ordered results.
+	sortAssociatedControls(opap.ResourcesResult)
+
 	// Once whole-cluster controls have completed, clean remaining projected resources.
 	if projectedBatch != nil {
 		for id, res := range projectedBatch.AllResources {
@@ -632,6 +636,9 @@ done:
 // Each scope gets the full ControlTimeout budget — the timeout is not shared
 // across scopes, so a control that completes in earlier scopes keeps its
 // accumulated results even if a later scope exceeds the budget.
+//
+// Workers finish in any order, so callers must call sortAssociatedControls after
+// the last scope. Sorting here would sort every earlier scope's results again.
 func (opap *OPAProcessor) processScope(ctx context.Context, policies *cautils.Policies, controlIDs []string, scope evaluationScope, progressListener IJobProgressNotificationClient) error {
 	var processErrs []error
 	var processErrsMu sync.Mutex
@@ -736,12 +743,6 @@ func (opap *OPAProcessor) processScope(ctx context.Context, policies *cautils.Po
 		}()
 	}
 	wg.Wait()
-
-	// Workers complete in scheduling order, so each resource's controls were
-	// appended in arbitrary sequence. Sort once, after all scopes and the
-	// whole-cluster pass have finished, so identical scans produce identically
-	// ordered results for every downstream consumer.
-	sortAssociatedControls(opap.ResourcesResult)
 
 	return errors.Join(processErrs...)
 }

@@ -77,6 +77,10 @@ type Subject struct {
 	// collected are different things.
 	Labels      map[string]string
 	LabelsKnown bool
+	// Ref is a value of the caller's choice, copied to the subject's
+	// WorkloadAnalysis. Subjects can share an apiVersion, kind, namespace and
+	// name, so those don't tell the caller which subject an outcome is for.
+	Ref int
 }
 
 // Input is everything Analyze needs.
@@ -106,6 +110,8 @@ type WorkloadAnalysis struct {
 	// available. When false, a namespaceSelector on a custom label can only be
 	// Indeterminate.
 	NamespaceLabelsKnown bool
+	// Ref is the Ref of the Subject this outcome is for.
+	Ref int
 	// Results has one entry per webhook, validating configurations first, then
 	// mutating, in the order of the configurations.
 	Results []Result
@@ -249,6 +255,7 @@ func Analyze(in Input) *Analysis {
 			Namespace:            s.Namespace,
 			Name:                 s.Name,
 			NamespaceLabelsKnown: nsKnown && s.Namespace != "",
+			Ref:                  s.Ref,
 			Results:              results,
 		})
 	}

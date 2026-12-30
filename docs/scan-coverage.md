@@ -106,6 +106,8 @@ When a scan is degraded, Kubescape surfaces a prominent warning indicator across
 
 ## Format-by-Format Behavior
 
+HTML, Markdown, Pretty Printer, Prometheus, and the terminal fleet summary display coverage as a whole percentage. They round down with a small tolerance for floating-point error near whole numbers. A score below 100% displays at most 99%. Coverage thresholds use the full calculated score.
+
 ### Summary Matrix
 
 | Output Format | Coverage Score | Degraded Indicator | Skipped Controls Listed | Skip Reasons Included | Gating Behavior |

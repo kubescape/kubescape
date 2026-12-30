@@ -368,7 +368,7 @@ func buildHTMLCoverageData(opaSessionObj *cautils.OPASessionObj) *HTMLCoverageDa
 		})
 	}
 	return &HTMLCoverageData{
-		Score:             cautils.ComplianceScoreToInt(coverage.CoverageScore),
+		Score:             coverageScoreToInt(coverage.CoverageScore),
 		EvaluatedControls: coverage.EvaluatedControls,
 		TotalControls:     coverage.TotalControls,
 		Degraded:          coverage.Degraded,

@@ -122,6 +122,10 @@ type OPASessionObj struct {
 	// request is made to populate it.
 	ImageScanPlatforms  map[string][]string                    `json:"-"`
 	CELNamespaceContext map[string]workloadinterface.IMetadata // supplemental Namespaces for CEL; not scanned resources
+	// ClusterNamespaces holds the names of all namespaces in the cluster, and whether
+	// each accepts new objects (see NamespaceAcceptsObjects). It is nil if they are not
+	// needed or the scan lists them as resources, empty if the list failed.
+	ClusterNamespaces map[string]bool `json:"-"`
 	// KindFilterContext holds the IDs of resources kept only so kind-filtered
 	// scans can still evaluate the objects a control joins on (ServiceAccounts,
 	// roles and bindings). They are never reported or counted.
