@@ -670,6 +670,9 @@ func (l *PathLocationResolver) FindDocumentIndex(kind, name, namespace string) (
 	l.identityOnce.Do(l.indexDocumentIdentities)
 	matched := -1
 	for _, candidate := range l.identities[[2]string{kind, name}] {
+		if len(candidate.items) > 0 {
+			continue
+		}
 		if namespace == "" || candidate.namespace == "" || candidate.namespace == namespace {
 			if matched != -1 {
 				return 0, false
@@ -683,9 +686,106 @@ func (l *PathLocationResolver) FindDocumentIndex(kind, name, namespace string) (
 	return matched, true
 }
 
+// FindWorkload is FindDocumentIndex for a workload that may also be an item of
+// a List or a YAML list: it returns where the one workload of the file
+// matching kind, name and optional namespace is. Items are known only to a
+// resolver made with IndexedByWorkload; without it, only whole documents are.
+// A workload that is both an item and a document, or two items, matches twice
+// and so not at all.
+func (l *PathLocationResolver) FindWorkload(kind, name, namespace string) (WorkloadDocument, bool) {
+	if len(l.yamlNodes) == 0 || kind == "" || name == "" {
+		return WorkloadDocument{}, false
+	}
+	l.identityOnce.Do(l.indexDocumentIdentities)
+	candidates := l.identities[[2]string{kind, name}]
+	matched := -1
+	for i, candidate := range candidates {
+		if namespace == "" || candidate.namespace == "" || candidate.namespace == namespace {
+			if matched != -1 {
+				return WorkloadDocument{}, false
+			}
+			matched = i
+		}
+	}
+	if matched == -1 {
+		return WorkloadDocument{}, false
+	}
+	return WorkloadDocument{Document: candidates[matched].index, Items: candidates[matched].items}, true
+}
+
+// RawWorkload is RawDocument for a workload FindWorkload returned.
+func (l *PathLocationResolver) RawWorkload(workload WorkloadDocument) (map[string]any, error) {
+	if len(workload.Items) == 0 {
+		return l.RawDocument(workload.Document)
+	}
+	if workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
+		return nil, fmt.Errorf("document index [%d] out of range [%d]", workload.Document, len(l.yamlNodes))
+	}
+	node := l.yamlNodes[workload.Document]
+	l.asReadMu.Lock()
+	if asRead, ok := l.asRead[workload.Document]; ok {
+		node = asRead
+	}
+	l.asReadMu.Unlock()
+	return decodeItem(node, workload.Items)
+}
+
+// decodeItem decodes the item that items leads to in document node, as
+// listItem follows them. The whole document is decoded, so that an item can
+// use an anchor another item defines.
+func decodeItem(node *yqlib.CandidateNode, items []int) (map[string]any, error) {
+	var value any
+	if err := decodeCandidateNode(node, &value); err != nil {
+		return nil, err
+	}
+	return itemOf(value, items)
+}
+
+// itemOf follows items in a decoded document, as listItem follows them in its
+// nodes.
+func itemOf(value any, items []int) (map[string]any, error) {
+	for _, i := range items {
+		if mapping, ok := value.(map[string]any); ok {
+			value = mapping["items"]
+		}
+		sequence, ok := value.([]any)
+		if !ok || i < 0 || i >= len(sequence) {
+			return nil, fmt.Errorf("the document has no item %v", items)
+		}
+		value = sequence[i]
+	}
+	item, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("item %v is not a mapping", items)
+	}
+	return item, nil
+}
+
+// ResolveWorkloadLocation is ResolveDocumentLocation for a workload FindWorkload
+// returned.
+func (l *PathLocationResolver) ResolveWorkloadLocation(path string, workload WorkloadDocument) (Location, error) {
+	if len(workload.Items) == 0 {
+		return l.ResolveDocumentLocation(path, workload.Document)
+	}
+	if workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
+		return Location{}, fmt.Errorf("document index [%d] out of range [%d]", workload.Document, len(l.yamlNodes))
+	}
+	l.keepAsRead(workload.Document)
+	item := listItem(l.yamlNodes[workload.Document], workload.Items)
+	if item == nil {
+		return Location{}, fmt.Errorf("document [%d] has no item %v", workload.Document, workload.Items)
+	}
+	location, _, err := l.resolveIn(path, item)
+	return location, err
+}
+
 type documentIdentity struct {
 	namespace string
 	index     int
+	// items leads from the document to the workload when it is an item of a
+	// List, as WorkloadDocument.Items does. FindDocumentIndex skips such
+	// identities.
+	items []int
 }
 
 func (l *PathLocationResolver) indexDocumentIdentities() {
@@ -703,6 +803,31 @@ func (l *PathLocationResolver) indexDocumentIdentities() {
 		}
 		key := [2]string{doc.Kind, doc.Metadata.Name}
 		l.identities[key] = append(l.identities[key], documentIdentity{namespace: doc.Metadata.Namespace, index: i})
+	}
+	// The items of a List are found where the scanner read its workloads. A
+	// List is decoded once for all of its items.
+	decoded := make(map[int]any)
+	for _, workload := range l.workloadDocuments {
+		if len(workload.Items) == 0 || workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
+			continue
+		}
+		document, ok := decoded[workload.Document]
+		if !ok {
+			if err := decodeCandidateNode(l.yamlNodes[workload.Document], &document); err != nil {
+				document = nil
+			}
+			decoded[workload.Document] = document
+		}
+		item, err := itemOf(document, workload.Items)
+		if err != nil {
+			continue
+		}
+		kind, _ := item["kind"].(string)
+		metadata, _ := item["metadata"].(map[string]any)
+		name, _ := metadata["name"].(string)
+		namespace, _ := metadata["namespace"].(string)
+		key := [2]string{kind, name}
+		l.identities[key] = append(l.identities[key], documentIdentity{namespace: namespace, index: workload.Document, items: workload.Items})
 	}
 }
 
