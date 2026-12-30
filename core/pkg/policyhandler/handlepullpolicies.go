@@ -247,11 +247,15 @@ func (policyHandler *PolicyHandler) getScanPolicies(ctx context.Context, policyI
 	}
 
 	policies, err := policyHandler.downloadScanPolicies(ctx, policyIdentifier, getters)
-	if err == nil && !isLocalPolicy {
-		policyHandler.cachedPolicies.Set(cachedPoliciesEntry{
-			identifiers: policyIdentifiersSlice,
-			frameworks:  policies,
-		})
+	if err == nil && !isLocalPolicy && policyHandler.cachedPolicies.enabled() {
+		if copied, copyErr := deepCopyPolicies(policies); copyErr == nil {
+			policyHandler.cachedPolicies.Set(cachedPoliciesEntry{
+				identifiers: policyIdentifiersSlice,
+				frameworks:  copied,
+			})
+		} else {
+			logger.L().Ctx(ctx).Warning("failed to clone policies for cache", helpers.Error(copyErr))
+		}
 	}
 
 	return policies, err
