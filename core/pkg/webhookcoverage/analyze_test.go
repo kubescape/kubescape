@@ -327,3 +327,41 @@ func BenchmarkAnalyze(b *testing.B) {
 		Analyze(Input{Collection: c, Subjects: subjects, NamespaceLabels: ns})
 	}
 }
+
+// Subjects that share an identity can have different labels, so each outcome
+// must say which subject it is for, after sorting and with other kinds between.
+func TestAnalyze_RefIdentifiesTheSubject(t *testing.T) {
+	hook := admissionregistrationv1.ValidatingWebhook{
+		Name:           "h.example",
+		ObjectSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"policy": "on"}},
+		Rules: []admissionregistrationv1.RuleWithOperations{{
+			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+			Rule:       admissionregistrationv1.Rule{APIGroups: []string{"apps"}, APIVersions: []string{"v1"}, Resources: []string{"deployments"}},
+		}},
+	}
+	subjects := []Subject{
+		deployment("n", "web", map[string]string{"policy": "off"}),
+		{APIVersion: "v1", Kind: "ConfigMap", Namespace: "n", Name: "web"},
+		deployment("n", "web", map[string]string{"policy": "on"}),
+		deployment("a", "web", nil),
+	}
+	for i := range subjects {
+		subjects[i].Ref = i
+	}
+	a := Analyze(Input{
+		Collection: collection([]admissionregistrationv1.ValidatingWebhookConfiguration{validating("v", hook)}, nil),
+		Subjects:   subjects,
+	})
+
+	require.Len(t, a.Workloads, 3)
+	var refs []int
+	for _, w := range a.Workloads {
+		refs = append(refs, w.Ref)
+		want := NotMatched
+		if subjects[w.Ref].Labels["policy"] == "on" {
+			want = Matched
+		}
+		assert.Equal(t, want, find(t, w, ValidatingWebhook, "v", "h.example").Verdict, "subject %d", w.Ref)
+	}
+	assert.Equal(t, []int{3, 0, 2}, refs)
+}
