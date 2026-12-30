@@ -217,6 +217,47 @@ func TestClassifyDegradedScanNeverResolves(t *testing.T) {
 	}
 }
 
+func TestClassifyReportJSONMissingNamespaceCoverage(t *testing.T) {
+	report := &reporthandlingv2.PostureReport{Results: []resourcesresults.Result{
+		result(resA, passed("C-0013"), failed("C-013")),
+		result(resB, failed("C-0013")),
+	}}
+	items := []Item{{resA, " c-0013 "}, {resA, " c-013 "}, {resB, "C-0013"}}
+
+	tests := []struct {
+		name         string
+		coverage     *cautils.ScanCoverage
+		wantDegraded bool
+		wantVerdict  string
+		wantReason   string
+	}{
+		{"complete coverage", complete(), false, VerdictResolved, ReasonControlPassed},
+		{"empty coverage", &cautils.ScanCoverage{MissingNamespaceControls: []string{}}, false, VerdictResolved, ReasonControlPassed},
+		{"no coverage", nil, true, VerdictUnverified, ReasonCoverageInsufficient},
+		{"missing namespace controls", &cautils.ScanCoverage{MissingNamespaceControls: []string{"C-0013"}}, true, VerdictUnverified, ReasonCoverageInsufficient},
+		{"missing namespace controls with degraded flag", &cautils.ScanCoverage{MissingNamespaceControls: []string{"C-0013"}, Degraded: true}, true, VerdictUnverified, ReasonCoverageInsufficient},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := ReportJSON(report, tt.coverage)
+			require.NoError(t, err)
+			resp, err := ClassifyReportJSON(raw, false, items)
+			require.NoError(t, err)
+			require.Len(t, resp.Results, len(items))
+
+			pass := resp.Results[0]
+			t.Logf("pass verdict=%s reason=%s degraded=%t", pass.Verdict, pass.Reason, resp.Degraded)
+			assert.Equal(t, tt.wantVerdict, pass.Verdict)
+			assert.Equal(t, tt.wantReason, pass.Reason)
+			assert.Equal(t, tt.wantDegraded, resp.Degraded)
+			for _, failure := range resp.Results[1:] {
+				assert.Equal(t, VerdictStillFailing, failure.Verdict, "control %s", failure.ControlID)
+				assert.Equal(t, ReasonControlFailed, failure.Reason, "control %s", failure.ControlID)
+			}
+		})
+	}
+}
+
 func TestClassifyKeepsInputOrderAndCounts(t *testing.T) {
 	results := []resourcesresults.Result{
 		result(resA, passed("C-0017")),

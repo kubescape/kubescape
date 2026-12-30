@@ -194,7 +194,8 @@ func Classify(report *reporthandlingv2.PostureReport, coverage *cautils.ScanCove
 	}
 	coverageComplete := coverage != nil && !scanDegraded && !coverage.Degraded &&
 		len(coverage.FailedGVRPulls) == 0 && len(coverage.PartialGVRPulls) == 0 &&
-		len(coverage.PolicyDegradations) == 0 && len(coverage.SkippedManifests) == 0
+		len(coverage.PolicyDegradations) == 0 && len(coverage.SkippedManifests) == 0 &&
+		len(coverage.MissingNamespaceControls) == 0
 
 	resp := Response{
 		Results:  make([]Result, 0, len(items)),
