@@ -2193,6 +2193,11 @@ func arithmeticEnds(s string) map[int]int {
 		if strings.HasPrefix(s[i:], "=~") {
 			return ends
 		}
+		// The parentheses up to arithmeticTo were counted without regard to a
+		// backslash or a backtick, so the arithmetic may end before it.
+		if i < arithmeticTo && (s[i] == '\\' || s[i] == '`') {
+			return ends
+		}
 		// In arithmetic *( multiplies a group. Anywhere else it starts a pattern.
 		if strings.IndexByte("@?*+!", s[i]) >= 0 && strings.HasPrefix(s[i+1:], "(") {
 			if commands > 0 {

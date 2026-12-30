@@ -1499,6 +1499,9 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		{"process substitutions in a pattern in a subshell", "( " + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "); ", true},
 		{"process substitutions in a pattern after a group in a subshell", "((echo a); " + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "); ", true},
 		{"process substitutions in a pattern in a command in arithmetic", "((1+$(" + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "))); ", true},
+		// The (( )) read before these ends at the \ or the backtick.
+		{"process substitutions in a pattern after an escaped parenthesis", `((0*(1)+1\(\()); ` + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "# )); ", true},
+		{"process substitutions in a pattern after a parenthesis in backticks", "((0*(1)+`#((`)); " + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "# )); ", true},
 		{"multiplied group in arithmetic in a subshell", "( " + strings.Repeat("((i<2*((n)+(1)))); ", 2) + "cat <(ls) ); " + strings.Repeat("((i<(n+1))); ", over), false},
 		{"multiplied group in arithmetic", strings.Repeat("((i<2*((n)+(1)))); cat <(ls); ", 2) + strings.Repeat("((i<(n+1))); ", over), false},
 		{"unclosed arithmetic", "((" + strings.Repeat("i<(n)+", over), true},
@@ -1530,6 +1533,14 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 			start := time.Now()
 			redactArg(script)
 			assert.Less(t, time.Since(start), 2*time.Second, "%.20s", unit)
+		}
+		// The end of each (( is at the end of the script.
+		for _, unit := range []string{"((0*(1)`", `((0*(1)\\`} {
+			n := maxRedactionInputBytes / (len(unit) + 2)
+			script := "cat <(ls); " + strings.Repeat(unit, n-1) + strings.Repeat("))", n-1)
+			start := time.Now()
+			redactArg(script)
+			assert.Less(t, time.Since(start), 2*time.Second, "%s", unit)
 		}
 	})
 }
