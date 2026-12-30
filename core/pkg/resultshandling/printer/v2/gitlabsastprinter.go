@@ -217,7 +217,10 @@ func (gp *GitLabSASTPrinter) printImageScan(imageScanData []cautils.ImageScanDat
 	index := make(map[finding]int)
 	cves := make(map[finding]imageprinter.CVE)
 	for _, data := range imageScanData {
-		for _, cve := range extractCVEs(data.Matches, data.Image, nil) {
+		for _, cve := range extractCVEs(data.Matches, data.Image, data.VexStatuses) {
+			if isVEXSuppressed(cve.VexStatus) {
+				continue
+			}
 			key := finding{data.Image, cve.Package, cve.Version, cve.ID, data.Platform}
 			idx, duplicate := index[key]
 			if duplicate {
