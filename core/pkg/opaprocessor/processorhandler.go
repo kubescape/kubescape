@@ -587,6 +587,7 @@ done:
 			return err
 		}
 		if err := opap.evaluateWholeClusterControls(ctx, opap.AllPolicies, wholeClusterControlIDs, projectedBatch, progressListener); err != nil {
+			sortAssociatedControls(opap.ResourcesResult)
 			return err
 		}
 	}
@@ -1255,7 +1256,6 @@ func (opap *OPAProcessor) verifyAndProcessWholeCluster(
 			opap.mu.Unlock()
 		}
 	}
-	sortAssociatedControls(opap.ResourcesResult)
 	return errors.Join(verifyErrs...)
 }
 
