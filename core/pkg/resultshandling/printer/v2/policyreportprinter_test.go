@@ -839,3 +839,95 @@ func TestBuiltinKindScopes(t *testing.T) {
 		assert.Equal(t, want, got, "%s namespaced", gk)
 	}
 }
+
+func TestPolicyReportTerminatingNamespace(t *testing.T) {
+	session := cautils.NewOPASessionObjMock()
+	session.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Cluster
+	session.ListedGVRs = map[string]bool{namespacesGVR: true}
+
+	activeNS := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Namespace",
+		"metadata":   map[string]any{"name": "team-a"},
+	}
+	terminatingPhaseNS := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Namespace",
+		"metadata":   map[string]any{"name": "stuck-team"},
+		"status":     map[string]any{"phase": "Terminating"},
+	}
+	terminatingTimestampNS := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Namespace",
+		"metadata": map[string]any{
+			"name":              "deleting-team",
+			"deletionTimestamp": "2026-12-30T00:00:00Z",
+		},
+	}
+
+	session.AllResources["ns-team-a"] = localworkload.NewLocalWorkload(activeNS)
+	session.AllResources["ns-stuck"] = localworkload.NewLocalWorkload(terminatingPhaseNS)
+	session.AllResources["ns-deleting"] = localworkload.NewLocalWorkload(terminatingTimestampNS)
+
+	const rbac = "rbac.authorization.k8s.io/v1"
+	crb := map[string]any{
+		"apiVersion": rbac,
+		"kind":       "ClusterRoleBinding",
+		"metadata":   map[string]any{"name": "deployer"},
+	}
+	role := map[string]any{
+		"apiVersion": rbac,
+		"kind":       "ClusterRole",
+		"metadata":   map[string]any{"name": "cluster-admin"},
+	}
+
+	for _, ns := range []string{"team-a", "stuck-team", "deleting-team"} {
+		id := "sa-" + ns
+		session.AllResources[id] = objectsenvelopes.NewRegoResponseVectorObject(map[string]any{
+			"kind": "ServiceAccount", "name": "deployer", "namespace": ns,
+			"relatedObjects": []any{crb, role},
+		})
+		session.ResourcesResult[id] = resourcesresults.Result{
+			ResourceID: id,
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				{ControlID: "C-0035", Status: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+			},
+		}
+	}
+
+	output := filepath.Join(t.TempDir(), "report.yaml")
+	pp := NewPolicyReportPrinter()
+	require.NoError(t, pp.SetWriter(context.Background(), output))
+	require.NoError(t, pp.ActionPrint(context.Background(), session, nil))
+	require.NoError(t, pp.CloseWriter())
+
+	content, err := os.ReadFile(output)
+	require.NoError(t, err)
+
+	gotBySubjectNS := map[string]string{}
+	for _, doc := range strings.Split(string(content), "\n---\n") {
+		var report struct {
+			Kind     string `json:"kind"`
+			Metadata struct {
+				Namespace string `json:"namespace"`
+			} `json:"metadata"`
+			Results []struct {
+				Resources []struct {
+					Namespace string `json:"namespace"`
+				} `json:"resources"`
+			} `json:"results"`
+		}
+		require.NoError(t, yaml.Unmarshal([]byte(doc), &report))
+		for _, res := range report.Results {
+			for _, ref := range res.Resources {
+				gotBySubjectNS[ref.Namespace] = report.Metadata.Namespace
+			}
+		}
+	}
+
+	assert.Equal(t, map[string]string{
+		"team-a":        "team-a",
+		"stuck-team":    "",
+		"deleting-team": "",
+	}, gotBySubjectNS)
+}

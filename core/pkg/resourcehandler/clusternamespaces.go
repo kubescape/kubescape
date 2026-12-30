@@ -38,15 +38,20 @@ func needsClusterNamespaces(scanInfo *cautils.ScanInfo, session *cautils.OPASess
 // names are no scan targets.
 func (k8sHandler *K8sResourceHandler) collectClusterNamespaces(ctx context.Context) map[string]struct{} {
 	names := map[string]struct{}{}
+	listed := 0
 	namespaced := false
 	failures, err := k8sHandler.pullSingleResourceInto(ctx, &schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}, "", "", &EmptySelector{}, &namespaced, func(namespace *unstructured.Unstructured) error {
+		listed++
+		if isTerminatingNamespace(namespace) {
+			return nil
+		}
 		names[namespace.GetName()] = struct{}{}
 		return nil
 	})
 	if err == nil && len(failures) > 0 {
 		err = failures[0].err
 	}
-	if err == nil && len(names) == 0 {
+	if err == nil && listed == 0 {
 		err = errors.New("the list is empty")
 	}
 	if err != nil {
@@ -54,4 +59,15 @@ func (k8sHandler *K8sResourceHandler) collectClusterNamespaces(ctx context.Conte
 		return map[string]struct{}{}
 	}
 	return names
+}
+
+func isTerminatingNamespace(namespace *unstructured.Unstructured) bool {
+	if namespace == nil {
+		return false
+	}
+	if namespace.GetDeletionTimestamp() != nil {
+		return true
+	}
+	phase, _, _ := unstructured.NestedString(namespace.Object, "status", "phase")
+	return phase == "Terminating"
 }

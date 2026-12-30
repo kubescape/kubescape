@@ -244,10 +244,16 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj, existing map[strin
 		}
 		namespace := ref.Namespace
 		if _, exists := existing[namespace]; existing != nil && namespace != "" && !exists {
-			// A binding can name a ServiceAccount in a namespace that was deleted. The API
-			// server rejects a PolicyReport there, so report the subject where its binding is.
+			// A binding can name a ServiceAccount in a namespace that was deleted or is terminating.
+			// The API server rejects a PolicyReport there, so report the subject where its binding is
+			// (or in ClusterPolicyReport if the binding's namespace is also unavailable).
 			if binding, _, isSubject := cautils.RBACSubjectBinding(resourceData); isSubject {
 				namespace = binding.GetNamespace()
+				if _, bindingNsExists := existing[namespace]; namespace != "" && !bindingNsExists {
+					namespace = ""
+				}
+			} else {
+				namespace = ""
 			}
 		}
 
@@ -447,12 +453,29 @@ func clusterNamespaces(opaSessionObj *cautils.OPASessionObj, labelFiltered bool)
 
 	namespaces := make(map[string]struct{})
 	opaSessionObj.GetCatalog().ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
-		if resource != nil && resource.GetApiVersion() == "v1" && resource.GetKind() == "Namespace" {
+		if resource != nil && resource.GetApiVersion() == "v1" && resource.GetKind() == "Namespace" && !isTerminatingNamespace(resource.GetObject()) {
 			namespaces[resource.GetName()] = struct{}{}
 		}
 		return true
 	})
 	return namespaces
+}
+
+func isTerminatingNamespace(obj map[string]any) bool {
+	if obj == nil {
+		return false
+	}
+	if meta, ok := obj["metadata"].(map[string]any); ok {
+		if ts, ok := meta["deletionTimestamp"].(string); ok && ts != "" {
+			return true
+		}
+	}
+	if status, ok := obj["status"].(map[string]any); ok {
+		if phase, ok := status["phase"].(string); ok && phase == "Terminating" {
+			return true
+		}
+	}
+	return false
 }
 
 func buildImagePolicyReports(imageScanData []cautils.ImageScanData, clusterName string, timestamp time.Time) []policyReport {
