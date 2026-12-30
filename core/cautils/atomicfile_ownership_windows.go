@@ -15,13 +15,14 @@ import (
 type existingOwnership struct {
 	sd    *windows.SECURITY_DESCRIPTOR
 	owner *windows.SID
+	group *windows.SID
 }
 
 func readOwnershipFromFile(f *os.File, _ fs.FileInfo, rawPath string) (*existingOwnership, error) {
 	sd, err := windows.GetSecurityInfo(
 		windows.Handle(f.Fd()),
 		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION,
+		windows.OWNER_SECURITY_INFORMATION|windows.GROUP_SECURITY_INFORMATION,
 	)
 	if err != nil {
 		if errors.Is(err, windows.ERROR_NOT_SUPPORTED) || errors.Is(err, windows.ERROR_INVALID_FUNCTION) {
@@ -36,41 +37,51 @@ func readOwnershipFromFile(f *os.File, _ fs.FileInfo, rawPath string) (*existing
 	if err != nil {
 		return nil, fmt.Errorf("read owner for %q: %w", rawPath, err)
 	}
-	if owner == nil {
+	group, _, err := sd.Group()
+	if err != nil {
+		return nil, fmt.Errorf("read group for %q: %w", rawPath, err)
+	}
+	if owner == nil && group == nil {
 		return nil, nil
 	}
-	return &existingOwnership{sd: sd, owner: owner}, nil
+	return &existingOwnership{sd: sd, owner: owner, group: group}, nil
 }
 
-func currentOwner(f *os.File) (*windows.SID, *windows.SECURITY_DESCRIPTOR, error) {
+func currentOwnership(f *os.File) (*windows.SID, *windows.SID, *windows.SECURITY_DESCRIPTOR, error) {
 	sd, err := windows.GetSecurityInfo(
 		windows.Handle(f.Fd()),
 		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION,
+		windows.OWNER_SECURITY_INFORMATION|windows.GROUP_SECURITY_INFORMATION,
 	)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if sd == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	owner, _, err := sd.Owner()
 	if err != nil {
-		return nil, sd, err
+		return nil, nil, sd, err
 	}
-	return owner, sd, nil
+	group, _, err := sd.Group()
+	if err != nil {
+		return nil, nil, sd, err
+	}
+	return owner, group, sd, nil
 }
 
 func applyOwnership(temp *os.File, rawPath string, ownership *existingOwnership) error {
-	if ownership == nil || ownership.owner == nil {
+	if ownership == nil || (ownership.owner == nil && ownership.group == nil) {
 		return nil
 	}
-	owner, currentSD, err := currentOwner(temp)
+	owner, group, currentSD, err := currentOwnership(temp)
 	if err != nil {
 		return fmt.Errorf("inspect temporary output ownership for %q: %w", rawPath, err)
 	}
-	if owner != nil && owner.Equals(ownership.owner) {
-		runtime.KeepAlive(currentSD)
+	ownerMatches := ownership.owner == nil || (owner != nil && owner.Equals(ownership.owner))
+	groupMatches := ownership.group == nil || (group != nil && group.Equals(ownership.group))
+	runtime.KeepAlive(currentSD)
+	if ownerMatches && groupMatches {
 		return nil
 	}
 
@@ -82,12 +93,22 @@ func applyOwnership(temp *os.File, rawPath string, ownership *existingOwnership)
 		_ = windows.CloseHandle(ownerHandle)
 	}()
 
+	var secInfo windows.SECURITY_INFORMATION
+	var setOwner, setGroup *windows.SID
+	if !ownerMatches {
+		secInfo |= windows.OWNER_SECURITY_INFORMATION
+		setOwner = ownership.owner
+	}
+	if !groupMatches {
+		secInfo |= windows.GROUP_SECURITY_INFORMATION
+		setGroup = ownership.group
+	}
 	setErr := windows.SetSecurityInfo(
 		ownerHandle,
 		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION,
-		ownership.owner,
-		nil,
+		secInfo,
+		setOwner,
+		setGroup,
 		nil,
 		nil,
 	)
