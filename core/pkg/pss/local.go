@@ -612,18 +612,19 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 // raw is not searched for elsewhere in doc: the same text in a comment, or
 // after other YAML, is not where the record is.
 func recordOffset(doc, raw []byte, searchFrom int) (offset, next int, verbatim bool) {
-	offset = searchFrom
-	if offset == 0 {
+	from := searchFrom
+	if from == 0 {
 		// A later document of a file can start with a byte order mark.
-		offset = len(doc) - len(bytes.TrimPrefix(doc, []byte("\uFEFF")))
+		from = len(doc) - len(bytes.TrimPrefix(doc, []byte("\uFEFF")))
 	}
+	offset = from
 	for offset < len(doc) && isJSONWhitespace(doc[offset]) {
 		offset++
 	}
 	if bytes.HasPrefix(doc[offset:], raw) {
 		return offset, offset + len(raw), true
 	}
-	offset = searchFrom + contentOffset(doc[searchFrom:])
+	offset = from + contentOffset(doc[from:])
 	if bytes.HasPrefix(doc[offset:], raw) {
 		return offset, offset + len(raw), true
 	}
