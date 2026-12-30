@@ -302,7 +302,7 @@ func redactWordAt(word string, depth int) string {
 // activeQuote reports the quote character that is open at position pos in s,
 // considering shell single and double quotes. It returns 0 when pos is not
 // inside a quoted region.
-func activeQuote(s string, pos int) byte {
+func activeQuote(s string, pos int, raw bool) byte {
 	var quote byte
 	for i := 0; i < pos && i < len(s); i++ {
 		c := s[i]
@@ -316,8 +316,14 @@ func activeQuote(s string, pos int) byte {
 			}
 			continue
 		}
-		if c == '\'' || c == '"' {
-			quote = c
+		if raw {
+			if c == '"' {
+				quote = c
+			}
+		} else {
+			if c == '\'' || c == '"' {
+				quote = c
+			}
 		}
 	}
 	return quote
@@ -358,7 +364,7 @@ func redactURLPasswordsMode(s string, raw bool, depth int) string {
 		b.WriteString(s[i:startIdx])
 		// Determine whether the URL is inside an active shell quote.
 		quoted := false
-		quoteChar := activeQuote(s, startIdx)
+		quoteChar := activeQuote(s, startIdx, raw)
 		if quoteChar != 0 {
 			quoted = true
 		}
@@ -379,6 +385,10 @@ func redactURLPasswordsMode(s string, raw bool, depth int) string {
 			}
 		} else if raw {
 			for k := startIdx; k < len(s); k++ {
+				if s[k] == '\\' && k+1 < len(s) {
+					k++
+					continue
+				}
 				c := s[k]
 				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' {
 					endIdx = k
@@ -387,6 +397,10 @@ func redactURLPasswordsMode(s string, raw bool, depth int) string {
 			}
 		} else {
 			for k := startIdx; k < len(s); k++ {
+				if s[k] == '\\' && k+1 < len(s) {
+					k++
+					continue
+				}
 				c := s[k]
 				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' {
 					endIdx = k
@@ -1799,7 +1813,10 @@ func (s *argState) redactToolArg(word string) string {
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
 	}
-	return redactArgAtMode(word, s.depth, true)
+	// Direct URL values use raw mode, but script-like arguments keep shell
+	// mode so command names and separators survive.
+	raw := strings.Contains(word, "://") && !strings.ContainsAny(word, " \t\n")
+	return redactArgAtMode(word, s.depth, raw)
 }
 
 func (s *argState) redactClientFlag(word string) (string, bool) {
