@@ -409,6 +409,19 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 	}
 	out.ranked = prioritize.Rank(list, prioritize.DefaultWeights(), topFindings)
 
+	// Only warn for failing controls that survived correlation and filtering.
+	var unverified []string
+	for _, item := range out.ranked {
+		w := item.Workload
+		if item.Counts.Controls > 0 && controls.scannedAt[w].IsZero() {
+			unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+		}
+	}
+	if len(unverified) > 0 {
+		sort.Strings(unverified)
+		out.notes = append(out.notes, "could not verify configuration scan freshness for failing controls: "+strings.Join(unverified, ", "))
+	}
+
 	for _, w := range c.unresolvedWorkloads {
 		out.warnings = append(out.warnings, fmt.Sprintf("workload %s/%s (%s): could not resolve its pod template live, so it is not ranked", w.Namespace, w.Kind, w.Name))
 	}
@@ -443,6 +456,8 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 		}
 		created, err := time.Parse(time.RFC3339, stringAt(obj, "metadata", "creationTimestamp"))
 		if err != nil {
+			// Keep only comparable timestamps for the post-ranking freshness check.
+			delete(r.controls.scannedAt, w)
 			if r.controls.accepted[w] > 0 {
 				unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
 			}

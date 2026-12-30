@@ -542,3 +542,65 @@ func TestAcceptedOnlyControlFreshness(t *testing.T) {
 		})
 	}
 }
+
+func TestFailingControlFreshness(t *testing.T) {
+	const fresh = "2026-07-01T00:00:00Z"
+	for _, tc := range []struct {
+		name, scanned                        string
+		mixed, noCreation, missing, filtered bool
+	}{
+		{name: "missing scan time"},
+		{name: "malformed scan time", scanned: "invalid"},
+		{name: "mixed controls", mixed: true},
+		{name: "unknown creation time", scanned: fresh, noCreation: true},
+		{name: "fresh", scanned: fresh},
+		{name: "unresolved", missing: true},
+		{name: "exposure filtered", filtered: true},
+	} {
+		for _, tool := range []string{"what_to_fix_first", "explain_workload_risk"} {
+			t.Run(tc.name+"/"+tool, func(t *testing.T) {
+				f, objects := newControlsFixture()
+				f.reports = nil
+				if !tc.mixed {
+					delete(f.configs[0].Spec.Controls, "C-0055")
+				}
+				if tc.scanned != "" {
+					f.configs[0].Annotations[reportCreatedAtAnnotation] = tc.scanned
+				}
+				if !tc.noCreation {
+					objects[1].(*unstructured.Unstructured).SetCreationTimestamp(metav1.NewTime(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)))
+				}
+				if tc.missing {
+					objects = objects[:1]
+				}
+				args := map[string]any{"namespace": "prod", "include_controls": true}
+				if tool == "explain_workload_risk" {
+					args["kind"], args["name"] = "Deployment", "api"
+				}
+				if tc.filtered {
+					args["exposure"] = "external"
+				}
+				result := f.call(t, tool, objects, args)
+				text := toolResultText(t, result)
+				require.False(t, result.IsError, text)
+				var out wtffOutput
+				require.NoError(t, json.Unmarshal([]byte(text), &out))
+				warnings := strings.Join(out.Warnings, "\n")
+				const note = "could not verify configuration scan freshness for failing controls: prod/api (Deployment)"
+				if tc.missing || tc.filtered {
+					require.NotContains(t, warnings, note)
+					require.Empty(t, out.Items)
+					return
+				}
+				require.Len(t, out.Items, 1)
+				require.Contains(t, text, "C-0016")
+				if tc.scanned == fresh && !tc.noCreation {
+					require.NotContains(t, warnings, note)
+				} else {
+					require.Contains(t, warnings, note)
+				}
+				require.Equal(t, tc.mixed, strings.Contains(warnings, "accepted_controls"))
+			})
+		}
+	}
+}
