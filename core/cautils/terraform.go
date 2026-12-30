@@ -379,20 +379,25 @@ func kubectlManifestObject(text string) (map[string]interface{}, error) {
 }
 
 // kubectlManifestFields is kubectlManifestObject for the value of a yaml_body.
-// If a part of the text is sensitive, every field of the object is.
+// If a part of the text is sensitive, every field of the object is, and an error
+// has no details, as the YAML parser can quote the text in it.
 func kubectlManifestFields(attr *hcl.Attribute, evalCtx *hcl.EvalContext, val cty.Value, sensitivity *terraformSensitivity) (map[string]interface{}, error) {
 	text, err := convert.Convert(val, cty.String)
 	if err == nil && text.IsNull() {
 		err = fmt.Errorf("it is null")
 	}
+	sensitive := sensitivity.value(attr.Expr, evalCtx, val).ContainsMarked()
 	var object map[string]interface{}
 	if err == nil {
 		object, err = kubectlManifestObject(text.AsString())
+		if err != nil && sensitive {
+			err = fmt.Errorf("it is not the YAML of one object, the details are left out because it has a sensitive value")
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %s: %w", attr.Range, attr.Name, err)
 	}
-	if sensitivity.value(attr.Expr, evalCtx, val).ContainsMarked() {
+	if sensitive {
 		markAllTerraformFields(object)
 	}
 	return object, nil

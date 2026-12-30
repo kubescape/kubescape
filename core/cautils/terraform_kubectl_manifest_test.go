@@ -3,6 +3,8 @@ package cautils
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -185,6 +187,32 @@ resource "kubectl_manifest" "open" {
 	assert.Equal(t, "value", terraformAnnotation(byName["hidden"], "a"))
 	assert.Equal(t, []string{"apiVersion", "kind", "metadata.annotations.a", "metadata.annotations.b", "metadata.name"}, fields["hidden"])
 	assert.Empty(t, fields["open"])
+}
+
+// The YAML parser names an unknown alias in its error, here a sensitive value.
+func TestLoadResourcesFromTerraform_KubectlManifestSensitiveParseError(t *testing.T) {
+	for _, sensitive := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sensitive %t", sensitive), func(t *testing.T) {
+			dir := resolvedTempDir(t)
+			writeTerraformFiles(t, dir, map[string]string{"main.tf": fmt.Sprintf(`
+variable "password" {
+  default   = "*pa55word"
+  sensitive = %t
+}
+
+resource "kubectl_manifest" "settings" {
+  yaml_body = "{apiVersion: v1, kind: Secret, metadata: {name: a}, stringData: {password: ${var.password}}}"
+}
+`, sensitive)})
+			logs := captureFilterWarnings(t)
+			_, skips, err := LoadResourcesFromTerraformFilteredWithSkips(context.Background(), dir, nil)
+			require.NoError(t, err)
+			assert.Equal(t, []SkippedManifest{{Path: dir, Reason: "1" + terraformInvalidResourcesReasonSuffix, Resources: []string{"kubectl_manifest.settings"}}}, skips)
+			output := logs()
+			assert.Contains(t, output, "main.tf:8,3")
+			assert.Equal(t, sensitive, !strings.Contains(output, "pa55word"), output)
+		})
+	}
 }
 
 // The provider and kubectl read 0400 as an octal number and, for a boolean
