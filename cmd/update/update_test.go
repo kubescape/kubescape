@@ -530,3 +530,66 @@ func TestIsLatestVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestGetUpdateCmd_CLIOutput_SourcePrereleaseAndNewerRunningVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		build    string
+		latest   string
+		wantText string
+		wantJSON UpdateInfo
+	}{
+		{
+			name:     "source prerelease with newer reported release",
+			build:    "v3.0.0-source",
+			latest:   "v3.1.0",
+			wantText: "Version v3.1.0 is available. Please refer to our installation documentation: https://kubescape.io/docs/install-cli/\n",
+			wantJSON: UpdateInfo{
+				LatestVersion:    "v3.1.0",
+				InstallationLink: installationLink,
+			},
+		},
+		{
+			name:     "running release newer than reported release",
+			build:    "v4.0.0",
+			latest:   "v3.9.0",
+			wantText: "Nothing to update: you are running the latest version\n",
+			wantJSON: UpdateInfo{
+				Message: "Nothing to update: you are running the latest version",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name+"/text", func(t *testing.T) {
+			withVersionCheckHandler(t, &stubVersionCheckHandler{latest: tt.latest})
+			withVersionGlobals(t, tt.build, "")
+
+			cmd := GetUpdateCmd(&stubKubescape{ctx: context.Background()})
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			cmd.SetArgs([]string{"--format", "text"})
+
+			require.NoError(t, cmd.Execute())
+			t.Logf("build=%s latest=%s format=text output=%q", tt.build, tt.latest, buf.String())
+			assert.Equal(t, tt.wantText, buf.String())
+		})
+
+		t.Run(tt.name+"/json", func(t *testing.T) {
+			withVersionCheckHandler(t, &stubVersionCheckHandler{latest: tt.latest})
+			withVersionGlobals(t, tt.build, "")
+
+			cmd := GetUpdateCmd(&stubKubescape{ctx: context.Background()})
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			cmd.SetArgs([]string{"--format", "json"})
+
+			require.NoError(t, cmd.Execute())
+			t.Logf("build=%s latest=%s format=json output=%s", tt.build, tt.latest, strings.TrimSpace(buf.String()))
+
+			var info UpdateInfo
+			require.NoError(t, json.Unmarshal(buf.Bytes(), &info))
+			assert.Equal(t, tt.wantJSON, info)
+		})
+	}
+}
