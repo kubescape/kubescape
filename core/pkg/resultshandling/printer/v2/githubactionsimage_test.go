@@ -100,31 +100,62 @@ func TestGitHubActionsPrinter_ImageScanMergesDuplicateMatches(t *testing.T) {
 	assert.Contains(t, summary, "| app:1.0 | 0 | 1 | 0 | 0 | 0 | 0 |")
 }
 
-func TestGitHubActionsPrinter_ImageScanDuplicateFixStatePrefersFixed(t *testing.T) {
+func TestGitHubActionsPrinter_ImageScanDuplicateFixStatePrecedence(t *testing.T) {
 	tests := []struct {
-		name        string
-		firstState  vulnerability.FixState
-		secondState vulnerability.FixState
+		name            string
+		firstState      vulnerability.FixState
+		secondState     vulnerability.FixState
+		wantState       vulnerability.FixState
+		wantAnnotation  string
+		wantFixedInCell string
 	}{
 		{
-			name:        "not-fixed then fixed",
-			firstState:  vulnerability.FixStateNotFixed,
-			secondState: vulnerability.FixStateFixed,
+			name:            "not-fixed then fixed",
+			firstState:      vulnerability.FixStateNotFixed,
+			secondState:     vulnerability.FixStateFixed,
+			wantState:       vulnerability.FixStateFixed,
+			wantAnnotation:  "Fix state: fixed; version not specified.",
+			wantFixedInCell: "fixed",
 		},
 		{
-			name:        "fixed then not-fixed",
-			firstState:  vulnerability.FixStateFixed,
-			secondState: vulnerability.FixStateNotFixed,
+			name:            "fixed then not-fixed",
+			firstState:      vulnerability.FixStateFixed,
+			secondState:     vulnerability.FixStateNotFixed,
+			wantState:       vulnerability.FixStateFixed,
+			wantAnnotation:  "Fix state: fixed; version not specified.",
+			wantFixedInCell: "fixed",
 		},
 		{
-			name:        "wont-fix then fixed",
-			firstState:  vulnerability.FixStateWontFix,
-			secondState: vulnerability.FixStateFixed,
+			name:            "wont-fix then fixed",
+			firstState:      vulnerability.FixStateWontFix,
+			secondState:     vulnerability.FixStateFixed,
+			wantState:       vulnerability.FixStateFixed,
+			wantAnnotation:  "Fix state: fixed; version not specified.",
+			wantFixedInCell: "fixed",
 		},
 		{
-			name:        "fixed then wont-fix",
-			firstState:  vulnerability.FixStateFixed,
-			secondState: vulnerability.FixStateWontFix,
+			name:            "fixed then wont-fix",
+			firstState:      vulnerability.FixStateFixed,
+			secondState:     vulnerability.FixStateWontFix,
+			wantState:       vulnerability.FixStateFixed,
+			wantAnnotation:  "Fix state: fixed; version not specified.",
+			wantFixedInCell: "fixed",
+		},
+		{
+			name:            "not-fixed then wont-fix",
+			firstState:      vulnerability.FixStateNotFixed,
+			secondState:     vulnerability.FixStateWontFix,
+			wantState:       vulnerability.FixStateWontFix,
+			wantAnnotation:  "Fix state: wont-fix.",
+			wantFixedInCell: "wont-fix",
+		},
+		{
+			name:            "wont-fix then not-fixed",
+			firstState:      vulnerability.FixStateWontFix,
+			secondState:     vulnerability.FixStateNotFixed,
+			wantState:       vulnerability.FixStateWontFix,
+			wantAnnotation:  "Fix state: wont-fix.",
+			wantFixedInCell: "wont-fix",
 		},
 	}
 
@@ -146,15 +177,19 @@ func TestGitHubActionsPrinter_ImageScanDuplicateFixStatePrefersFixed(t *testing.
 			require.Len(t, sortedMatches, 2)
 			assert.Equal(t, tt.firstState, sortedMatches[0].Vulnerability.Fix.State)
 			assert.Equal(t, tt.secondState, sortedMatches[1].Vulnerability.Fix.State)
+			assert.Empty(t, sortedMatches[0].Vulnerability.Fix.Versions)
+			assert.Empty(t, sortedMatches[1].Vulnerability.Fix.Versions)
 
 			annotations, summary := printGitHubActionsImageScan(t, []cautils.ImageScanData{{
 				Image:   "app:1.0",
 				Matches: matches,
 			}})
 
-			require.Len(t, errorLines(annotations), 1)
-			assert.Contains(t, annotations, "Fix state: fixed; version not specified.")
-			assert.Contains(t, summary, "| High | CVE-2026-5678 | openssl | 1.0.0 | fixed | - | app:1.0 |")
+			lines := errorLines(annotations)
+			require.Len(t, lines, 1)
+			assert.Contains(t, lines[0], "Fix state: "+string(tt.wantState))
+			assert.Contains(t, lines[0], tt.wantAnnotation)
+			assert.Contains(t, summary, "| High | CVE-2026-5678 | openssl | 1.0.0 | "+tt.wantFixedInCell+" | - | app:1.0 |")
 		})
 	}
 }

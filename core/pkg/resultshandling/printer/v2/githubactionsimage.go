@@ -145,10 +145,17 @@ func mergeDuplicateCVE(dst *imageprinter.CVE, src imageprinter.CVE) {
 		dst.Severity = src.Severity
 	}
 	dst.FixVersions = mergeFixVersions(dst.FixVersions, src.FixVersions)
-	if strings.EqualFold(
-		strings.TrimSpace(src.FixedState),
-		string(vulnerability.FixStateFixed),
-	) {
+	fixStatePriority := func(state string) int {
+		switch strings.ToLower(strings.TrimSpace(state)) {
+		case string(vulnerability.FixStateFixed):
+			return 2
+		case string(vulnerability.FixStateWontFix):
+			return 1
+		default:
+			return 0
+		}
+	}
+	if fixStatePriority(src.FixedState) > fixStatePriority(dst.FixedState) {
 		dst.FixedState = src.FixedState
 	}
 	dst.KEV = dst.KEV || src.KEV
