@@ -1502,6 +1502,21 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		// The (( )) read before these ends at the \ or the backtick.
 		{"process substitutions in a pattern after an escaped parenthesis", `((0*(1)+1\(\()); ` + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "# )); ", true},
 		{"process substitutions in a pattern after a parenthesis in backticks", "((0*(1)+`#((`)); " + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over) + "# )); ", true},
+		// The (( opens two groups of a condition here.
+		{"process substitutions in a condition", strings.Repeat("[[ ((-e <(ls))) ]]; ", over), true},
+		{"process substitutions in a condition at the limit", strings.Repeat("[[ ((-e <(ls))) ]]; ", maxRedactionSubstitutions), false},
+		{"process substitutions in a condition without a space", strings.Repeat("[[((-e <(ls))) ]]; ", over), true},
+		{"process substitutions in a condition on two lines", strings.Repeat("[\\\n[ ((-e <(ls))) ]]; ", over), true},
+		{"process substitutions in a condition in a substitution", "echo $(" + strings.Repeat("[[ ((-e <(ls))) ]]; ", over) + "); ", true},
+		{"process substitutions in a condition in backticks", "echo `" + strings.Repeat("[[ ((-e <(ls))) ]]; ", over) + "`; ", true},
+		{"process substitutions in a condition after a quoted end", strings.Repeat(`[[ x != " ]] " && ((-e <(ls))) ]]; `, over), true},
+		{"process substitutions in a condition after an escaped end", strings.Repeat(`[[ x != \ ]] && ((-e <(ls))) ]]; `, over), true},
+		{"process substitutions in a condition after an end in braces", strings.Repeat("[[ ${x# ]] } && ((-e <(ls))) ]]; ", over), true},
+		{"process substitutions in a condition after an end in brackets", strings.Repeat("[[ $[ x[0 ]] && ((-e <(ls))) ]]; ", over), true},
+		{"process substitutions in a condition after an end in a comment", strings.Repeat("[[ x && # ]] \n((-e <(ls))) ]]; ", over), true},
+		{"arithmetic after a condition", strings.Repeat("[[ -n ${x} && ( a || b ) ]] && ((i<(n+1))); ", over), false},
+		{"arithmetic expansion in a condition", strings.Repeat("[[ $((i<(n+1))) == 1 ]]; ", maxRedactionSubstitutions), false},
+		{"arithmetic after a character class", "tr [[:lower:]] x; " + strings.Repeat("((i<(n+1))); ", over), false},
 		{"multiplied group in arithmetic in a subshell", "( " + strings.Repeat("((i<2*((n)+(1)))); ", 2) + "cat <(ls) ); " + strings.Repeat("((i<(n+1))); ", over), false},
 		{"multiplied group in arithmetic", strings.Repeat("((i<2*((n)+(1)))); cat <(ls); ", 2) + strings.Repeat("((i<(n+1))); ", over), false},
 		{"unclosed arithmetic", "((" + strings.Repeat("i<(n)+", over), true},
@@ -1516,6 +1531,10 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 			}
 			got := redactArg(tc.script + secret)
 			assert.True(t, got == want, "got %d bytes, want %d, ending in %q", len(got), len(want), got[max(0, len(got)-60):])
+
+			argv := []string{"bash", "-c", tc.script + secret}
+			redactCommandLine(argv)
+			assert.True(t, argv[2] == want, "as a command line: got %d bytes, want %d", len(argv[2]), len(want))
 		})
 	}
 
@@ -1528,7 +1547,7 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 
 	t.Run("bounded work", func(t *testing.T) {
 		nested := strings.Repeat("$(", 20) + strings.Repeat("((i<(1)));", 6000) + strings.Repeat(")", 20)
-		for _, unit := range []string{nested, "((i<(1)));", "$((i<(1)));", "((", "((i<(", "((0*(1)<(1)));", "((*(<(", "((" + strings.Repeat("1<(", 120) + "1" + strings.Repeat(")", 120) + "));"} {
+		for _, unit := range []string{nested, "((i<(1)));", "$((i<(1)));", "((", "((i<(", "((0*(1)<(1)));", "((*(<(", "[[ ((", "[[ ((i<(1))) ]];", "[[ ${x", "((" + strings.Repeat("1<(", 120) + "1" + strings.Repeat(")", 120) + "));"} {
 			script := strings.Repeat(unit, maxRedactionInputBytes/len(unit))
 			start := time.Now()
 			redactArg(script)

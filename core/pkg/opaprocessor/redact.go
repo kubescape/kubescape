@@ -128,6 +128,8 @@ func redactionWithinLimits(s string, depth int) bool {
 		// arithmeticEnd is the index of the last ) of the (( )) being read.
 		arithmeticEnd int
 		comparison    bool
+		// conditional is set in a [[ ]], where (( opens two groups.
+		conditional bool
 	}
 	stack := []frame{{}}
 	substitutions := 0
@@ -151,7 +153,17 @@ func redactionWithinLimits(s string, depth int) bool {
 	for i := 0; i < len(s); i++ {
 		f := &stack[len(stack)-1]
 		c := s[i]
-		if c == '(' && f.quote == 0 && !f.comparison {
+		if f.quote == 0 && i >= f.arithmeticEnd {
+			switch {
+			case !f.conditional:
+				f.conditional = startsConditional(s, i)
+			case hidesConditionalEnd(s, i):
+				arithmetic = nil
+			case endsConditional(s, i):
+				f.conditional = false
+			}
+		}
+		if c == '(' && f.quote == 0 && !f.comparison && !f.conditional {
 			f.arithmeticEnd = max(f.arithmeticEnd, arithmetic[i])
 		}
 		if f.kind == '`' {
@@ -2244,6 +2256,40 @@ func arithmeticEnds(s string) map[int]int {
 		}
 	}
 	return ends
+}
+
+// startsConditional reports whether the [ at i starts a [[ command, unlike the
+// one of [[:alpha:]].
+func startsConditional(s string, i int) bool {
+	if s[i] != '[' {
+		return false
+	}
+	i++
+	for i < len(s) && isShellContinuation(s, i) {
+		i += 2
+	}
+	return i < len(s) && s[i] == '[' && (i+1 == len(s) || strings.IndexByte(" \t\n(\\", s[i+1]) >= 0)
+}
+
+// endsConditional reports whether the ] at i starts the ]] of a [[ ]].
+func endsConditional(s string, i int) bool {
+	return strings.HasPrefix(s[i:], "]]") && strings.IndexByte(" \t\n", s[i-1]) >= 0 && !escapedAt(s, i-1) &&
+		(i+2 == len(s) || strings.IndexByte(" \t\n;&|)`", s[i+2]) >= 0)
+}
+
+// hidesConditionalEnd reports whether a comment, a $[ ] or a ${ } starts at i
+// that can hold a ]] which doesn't end the [[ ]] around it.
+func hidesConditionalEnd(s string, i int) bool {
+	switch {
+	case s[i] == '#':
+		return strings.IndexByte(" \t\n", s[i-1]) >= 0
+	case strings.HasPrefix(s[i:], "$["):
+		return true
+	case strings.HasPrefix(s[i:], "${"):
+		end := strings.IndexAny(s[i+2:], "} \t\n\\\"'`$")
+		return end < 0 || s[i+2+end] != '}'
+	}
+	return false
 }
 
 // startsCommand reports whether the ( at i is that of a $( ) command.
