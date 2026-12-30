@@ -294,11 +294,35 @@ func redactWordAt(word string, depth int) string {
 			return name + "=" + redactArgAt(value, depth+1)
 		}
 	}
-	return redactSubstitutionsAt(redactURLPasswords(word), depth)
+	return redactSubstitutionsAt(redactURLPasswordsRaw(word), depth)
 }
 
 // redactURLPasswords masks URL passwords before any shell splitting, since a
 // password may contain ;, & or | that would otherwise break the URL apart.
+// activeQuote reports the quote character that is open at position pos in s,
+// considering shell single and double quotes. It returns 0 when pos is not
+// inside a quoted region.
+func activeQuote(s string, pos int) byte {
+	var quote byte
+	for i := 0; i < pos && i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if quote == '"' && c == '\\' && i+1 < pos {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+		}
+	}
+	return quote
+}
+
 func redactURLPasswords(s string) string {
 	return redactURLPasswordsMode(s, false, 0)
 }
@@ -332,23 +356,26 @@ func redactURLPasswordsMode(s string, raw bool, depth int) string {
 		}
 		startIdx := i + loc[0]
 		b.WriteString(s[i:startIdx])
-		// Determine whether the URL is quoted.
+		// Determine whether the URL is inside an active shell quote.
 		quoted := false
-		quoteChar := byte(0)
-		j := startIdx - 1
-		for j >= 0 && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
-			j--
-		}
-		if j >= 0 && (s[j] == '\'' || s[j] == '"') {
+		quoteChar := activeQuote(s, startIdx)
+		if quoteChar != 0 {
 			quoted = true
-			quoteChar = s[j]
 		}
 		endIdx := len(s)
 		if quoted {
-			// Find the closing quote.
-			k := strings.IndexByte(s[startIdx:], quoteChar)
-			if k >= 0 {
-				endIdx = startIdx + k
+			// Find the closing quote, respecting escapes in double quotes.
+			k := startIdx
+			for k < len(s) {
+				if quoteChar == '"' && s[k] == '\\' && k+1 < len(s) {
+					k += 2
+					continue
+				}
+				if s[k] == quoteChar {
+					endIdx = k
+					break
+				}
+				k++
 			}
 		} else if raw {
 			for k := startIdx; k < len(s); k++ {
@@ -1933,7 +1960,11 @@ func redactArgAt(arg string, depth int) string {
 	if !redactionWithinLimits(arg, depth) {
 		return redactedValue
 	}
-	arg = redactURLPasswords(arg)
+	if strings.ContainsAny(arg, shellSeparators) {
+		arg = redactURLPasswords(arg)
+	} else {
+		arg = redactURLPasswordsRaw(arg)
+	}
 	// A JSON arg, as in {"api_key": "x"}, is data, not a script, even with spaces.
 	if trimmed := strings.TrimLeft(arg, " \t\n"); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		arg = redactJSONSecrets(arg)
