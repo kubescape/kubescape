@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/kubescape/kubescape/v4/cmd/lsp"
 	"github.com/kubescape/kubescape/v4/cmd/mcpserver"
@@ -101,7 +103,11 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 				if err := run(ctx, &report, errOut, opts); err != nil {
 					return err
 				}
-				if err := os.WriteFile(opts.output, report.Bytes(), 0o600); err != nil {
+				target, err := validateOutputDestination(opts.output)
+				if err != nil {
+					return fmt.Errorf("write ranking report %q: %w", opts.output, err)
+				}
+				if err := cautils.WriteFileAtomically(target, report.Bytes(), 0o600); err != nil {
 					return fmt.Errorf("write ranking report %q: %w", opts.output, err)
 				}
 				return nil
@@ -129,6 +135,101 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table or json")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output file (default: stdout)")
 	return cmd
+}
+
+// validateOutputDestination resolves a final symlink to its target and keeps
+// the existing error contract for invalid output paths before the atomic writer
+// runs. WriteFileAtomically creates missing parent directories, while
+// prioritize requires the parent directory to already exist and reports an
+// invalid destination as a PathError on the output path itself.
+//
+// The symlink itself is left in place and its target is atomically replaced,
+// matching how writing to the output path behaved before atomic replacement.
+func validateOutputDestination(path string) (string, error) {
+	target, err := resolveFinalSymlinkTarget(path)
+	if err != nil {
+		return "", err
+	}
+
+	info, err := os.Lstat(target)
+	switch {
+	case err == nil:
+		if info.IsDir() {
+			return "", &os.PathError{Op: "open", Path: path, Err: syscall.EISDIR}
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("refusing to write to non-regular file %q", path)
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return "", outputPathError(path, err)
+	}
+
+	// filepath.Split preserves symlink/.. components, matching the atomic
+	// writer's parent resolution. filepath.Dir would clean them first.
+	parent, _ := filepath.Split(target)
+	if parent == "" {
+		parent = "."
+	}
+	parentInfo, parentErr := os.Stat(parent)
+	if parentErr != nil {
+		return "", outputPathError(path, parentErr)
+	}
+	if !parentInfo.IsDir() {
+		return "", &os.PathError{Op: "open", Path: path, Err: syscall.ENOTDIR}
+	}
+	return target, nil
+}
+
+// resolveFinalSymlinkTarget follows symlinks at the final path component,
+// including dangling links, so the atomic writer replaces the target while
+// leaving the link in place. Intermediate components are resolved by the OS.
+func resolveFinalSymlinkTarget(path string) (string, error) {
+	const maxSymlinkDepth = 40
+	current := path
+	seen := map[string]struct{}{}
+	followed := 0
+	for {
+		info, err := os.Lstat(current)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return current, nil
+			}
+			return "", outputPathError(path, err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			return current, nil
+		}
+		if _, repeated := seen[current]; repeated {
+			return "", outputPathError(path, syscall.ELOOP)
+		}
+		if followed >= maxSymlinkDepth {
+			return "", outputPathError(path, syscall.ELOOP)
+		}
+		seen[current] = struct{}{}
+		followed++
+
+		link, readErr := os.Readlink(current)
+		if readErr != nil {
+			return "", outputPathError(path, readErr)
+		}
+		if filepath.IsAbs(link) {
+			current = link
+			continue
+		}
+		parent, _ := filepath.Split(current)
+		if parent == "" {
+			parent = "." + string(os.PathSeparator)
+		}
+		current = parent + link
+	}
+}
+
+func outputPathError(path string, err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return &os.PathError{Op: "open", Path: path, Err: pathErr.Err}
+	}
+	return &os.PathError{Op: "open", Path: path, Err: err}
 }
 
 // arguments are the what_to_fix_first arguments for the flags that were set;

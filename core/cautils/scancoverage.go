@@ -173,6 +173,10 @@ type NotEvaluatedControl struct {
 	ControlID   string   `json:"controlID"`
 	MissingGVRs []string `json:"missingGVRs,omitempty"`
 	Reason      string   `json:"reason,omitempty"`
+	// EvaluationFailed is true when a rule of the control returned an error, as
+	// opposed to a control that was skipped or timed out. The severity gate
+	// uses it; reports carry the error in Reason.
+	EvaluationFailed bool `json:"-"`
 }
 
 // ReasonString returns the diagnostic reason why this control was not evaluated.

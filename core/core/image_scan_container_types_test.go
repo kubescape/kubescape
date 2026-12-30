@@ -543,7 +543,11 @@ func TestBuildWorkloadImageScanJobsRegistryMappingCredentials(t *testing.T) {
 		}, unscopedCLI, mapping)
 
 		require.Len(t, jobs, 1)
+		const mirror = "mirror.example.com/team/app:1"
+		unscopedCLI.TargetImage = mirror
 		assert.Equal(t, []imagescan.RegistryCredentials{origCreds, unscopedCLI}, jobs[0].RegistryCredentials)
+		assert.Equal(t, []string{"orig-user"}, registryUsers(credentialsForImage(mappedTarget, jobs[0].RegistryCredentials)))
+		assert.Equal(t, []string{"cli-user"}, registryUsers(credentialsForImage(mirror, jobs[0].RegistryCredentials)))
 	})
 
 	t.Run("Docker Hub authority aliases are recognized on mapped hosts", func(t *testing.T) {
@@ -589,14 +593,16 @@ func TestWorkloadRegistryMappingAndSecrets_SelectorNamedImages(t *testing.T) {
 	)
 	require.Empty(t, errs)
 	assert.Equal(t, []imagescan.RegistryCredentials{{
-		Authority: mirrorHost,
-		Username:  "registry-secret-user",
-		Password:  containerTypesPlaceholderPassword,
+		Authority:      mirrorHost,
+		RepositoryPath: "/library/registry",
+		Username:       "registry-secret-user",
+		Password:       containerTypesPlaceholderPassword,
 	}}, imageToCreds["registry:2"])
 	assert.Equal(t, []imagescan.RegistryCredentials{{
-		Authority: mirrorHost,
-		Username:  "docker-secret-user",
-		Password:  containerTypesPlaceholderPassword,
+		Authority:      mirrorHost,
+		RepositoryPath: "/library/docker",
+		Username:       "docker-secret-user",
+		Password:       containerTypesPlaceholderPassword,
 	}}, imageToCreds["docker:27-dind"])
 
 	cliMirrorCreds := imagescan.RegistryCredentials{

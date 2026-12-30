@@ -6,11 +6,13 @@
 package opaprocessor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"runtime"
 	"slices"
 	"sort"
@@ -25,6 +27,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/core/pkg/scancache"
 	"github.com/kubescape/kubescape/v4/core/pkg/score"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
@@ -311,6 +314,7 @@ func (opap *OPAProcessor) ProcessRulesListener(ctx context.Context, progressList
 	// evaluation (recorded by markControlTimedOut and markControlErrored) are
 	// reflected in NotEvaluatedControls alongside any collection-phase failures
 	opap.ScanCoverage = cautils.BuildScanCoverage(opap.InfoMap, opap.ResourceToControlsMap, opap.notEvaluatedReasons(), opap.PartialGVRFailures, opap.PolicyDegradations, opap.SkippedManifests, opap.inScopeControlIDs())
+	opap.markFailedEvaluationsInCoverage()
 	opap.appendSkippedWholeClusterControlsToCoverage()
 	opap.ScanCoverage.MissingNamespaceControls = opap.missingNamespaceControlIDs()
 	opap.ScanCoverage.ComputeCoverageScore(len(opap.Report.SummaryDetails.Controls))
@@ -607,6 +611,7 @@ done:
 
 	// Rebuild scan coverage
 	opap.ScanCoverage = cautils.BuildScanCoverage(opap.InfoMap, opap.ResourceToControlsMap, opap.notEvaluatedReasons(), opap.PartialGVRFailures, opap.PolicyDegradations, opap.SkippedManifests, opap.inScopeControlIDs())
+	opap.markFailedEvaluationsInCoverage()
 	opap.appendSkippedWholeClusterControlsToCoverage()
 	opap.ScanCoverage.MissingNamespaceControls = opap.missingNamespaceControlIDs()
 	opap.ScanCoverage.ComputeCoverageScore(len(opap.Report.SummaryDetails.Controls))
@@ -2013,13 +2018,46 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		return resources, attribution, fmt.Errorf("enumerator failed for namespace %q: %w", scope.name, err)
 	}
 
+	var candidates map[string][]workloadinterface.IMetadata
+	if len(opap.ResourceSource) > 0 && opap.SingleResourceScan == nil {
+		candidates = generatedManifestCandidates(inputResources, opap.ResourceSource)
+	}
 	inputResources = withManifests(opap.policyResources(enumeratedData), opap.policyResources(resolvedRoles))
+
+	// An enumerator may project away sourcePath just like the rule itself.
+	// Restore identity before building the scope or writing back to the catalog.
+	var ambiguousSelections []workloadinterface.IMetadata
+	if len(candidates) > 0 && ruleEnumeratorData(rule) != "" {
+		resolved := inputResources[:0]
+		for _, selected := range inputResources {
+			if group := candidates[selected.GetID()]; len(group) > 1 {
+				matches := matchingGeneratedManifests(selected, group)
+				if len(matches) != 1 {
+					if len(matches) == 0 {
+						matches = group
+					}
+					ambiguousSelections = append(ambiguousSelections, matches...)
+					continue
+				}
+				selected = matches[0]
+			}
+			resolved = append(resolved, selected)
+		}
+		inputResources = resolved
+	}
 
 	// enumeratedIDs scopes which failed resources get reported, without
 	// scoping what the rule evaluates against below (that stays
 	// evaluatedObjects, the full aggregated input, so a rule that joins
 	// across kinds still sees every kind it matched).
 	enumeratedIDs := enumeratedScope(rule, inputResources)
+	// An ambiguous selection cannot undo a definite one, regardless of
+	// enumerator order. Ambiguous rule failures are handled separately below.
+	for _, candidate := range ambiguousSelections {
+		if _, selected := enumeratedIDs[candidate.GetID()]; !selected {
+			opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, []workloadinterface.IMetadata{candidate}, errors.New("ambiguous generated manifest in enumerator result"))
+		}
+	}
 
 	var addedResources []workloadinterface.IMetadata
 	for _, inputResource := range inputResources {
@@ -2070,9 +2108,35 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	// Failed entries are pre-seeded with rule metadata so the loop below can
 	// find them and attach paths/status without losing Name/ControlConfigurations.
 	failedIDs := make(map[string]struct{})
-	for _, ruleResponse := range ruleResponses {
-		for _, failedResource := range opap.attributedFailedResources(ruleResponse, enumeratedIDs) {
+	failures := make([][]workloadinterface.IMetadata, len(ruleResponses))
+	for i, ruleResponse := range ruleResponses {
+		// Resolve a projected object's identity against all evaluated inputs
+		// before filtering by the IDs selected by the enumerator.
+		attributed := opap.attributedFailedResources(ruleResponse, nil)
+		failures[i] = attributed[:0]
+		for _, failedResource := range attributed {
+			if group := candidates[failedResource.GetID()]; len(group) > 1 {
+				matches := matchingGeneratedManifests(failedResource, group)
+				if len(matches) != 1 {
+					// A partial result can lose the source path. Never infer a pass
+					// for any candidate whose verdict is still unknown.
+					if len(matches) == 0 {
+						matches = group
+					}
+					for _, candidate := range matches {
+						if inEnumeratedScope(enumeratedIDs, candidate, candidate.GetID()) {
+							opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, []workloadinterface.IMetadata{candidate}, errors.New("ambiguous generated manifest in policy result"))
+						}
+					}
+					continue
+				}
+				failedResource = matches[0]
+			}
 			id := failedResource.GetID()
+			if !inEnumeratedScope(enumeratedIDs, failedResource, id) {
+				continue
+			}
+			failures[i] = append(failures[i], failedResource)
 			failedIDs[id] = struct{}{}
 			if _, exists := resources[id]; exists {
 				continue
@@ -2109,8 +2173,8 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	}
 
 	// ruleResponse to ruleResult
-	for _, ruleResponse := range ruleResponses {
-		for _, failedResource := range opap.attributedFailedResources(ruleResponse, enumeratedIDs) {
+	for i, ruleResponse := range ruleResponses {
+		for _, failedResource := range failures[i] {
 			var ruleResult *resourcesresults.ResourceAssociatedRule
 			if r, found := resources[failedResource.GetID()]; found {
 				ruleResult = r
@@ -2369,6 +2433,18 @@ func (opap *OPAProcessor) markControlErrored(control *reporthandling.Control, er
 	opap.ErroredControls[control.ControlID] = fmt.Sprintf("control evaluation failed: %s", err)
 }
 
+// markFailedEvaluationsInCoverage flags the not-evaluated controls that have an
+// evaluation error, so the severity gate can tell them from controls that were
+// skipped on purpose.
+func (opap *OPAProcessor) markFailedEvaluationsInCoverage() {
+	opap.mu.Lock()
+	defer opap.mu.Unlock()
+	for i := range opap.ScanCoverage.NotEvaluatedControls {
+		control := &opap.ScanCoverage.NotEvaluatedControls[i]
+		_, control.EvaluationFailed = opap.ErroredControls[control.ControlID]
+	}
+}
+
 // controlNotEvaluated reports whether a control already timed out or errored
 // in an earlier scope, so later scopes do not evaluate it again.
 func (opap *OPAProcessor) controlNotEvaluated(controlID string) bool {
@@ -2436,6 +2512,74 @@ func enumeratedScope(rule *reporthandling.PolicyRule, resources []workloadinterf
 	return ids
 }
 
+// A bulk manifest scan keeps the last generated object's bare ID and
+// disambiguates earlier ones with source paths. Index both forms together.
+func generatedManifestCandidates(inputs []workloadinterface.IMetadata, sources map[string]reporthandling.Source) map[string][]workloadinterface.IMetadata {
+	var groups map[string][]workloadinterface.IMetadata
+	for _, input := range inputs {
+		if input.GetName() != "" {
+			continue
+		}
+		metadata, _ := input.GetObject()["metadata"].(map[string]any)
+		if prefix, _ := metadata["generateName"].(string); prefix == "" {
+			continue
+		}
+		id := input.GetID()
+		if local, ok := input.(*localworkload.LocalWorkload); ok {
+			id = local.BaseObject.GetID()
+			if _, hasBareID := sources[id]; !hasBareID {
+				continue
+			}
+		}
+		if groups == nil {
+			groups = make(map[string][]workloadinterface.IMetadata)
+		}
+		groups[id] = append(groups[id], input)
+	}
+	return groups
+}
+
+// Compare only fields the policy returned. An omitted spec cannot distinguish
+// two Jobs that have the same metadata.
+func matchingGeneratedManifests(result workloadinterface.IMetadata, group []workloadinterface.IMetadata) []workloadinterface.IMetadata {
+	var matches []workloadinterface.IMetadata
+	for _, candidate := range group {
+		if matchesProjectedFields(result.GetObject(), candidate.GetObject()) {
+			matches = append(matches, candidate)
+		}
+	}
+	return matches
+}
+
+// Policies can project nested maps such as metadata without returning labels.
+// Keep absent keys distinct from explicit nulls and compare arrays as a whole.
+func matchesProjectedFields(projected, actual map[string]any) bool {
+	for key, value := range projected {
+		field, present := actual[key]
+		if !present {
+			return false
+		}
+		if nested, ok := value.(map[string]any); ok {
+			obj, ok := field.(map[string]any)
+			if !ok || !matchesProjectedFields(nested, obj) {
+				return false
+			}
+		} else if !reflect.DeepEqual(value, field) {
+			// Rego returns JSON numbers as float64, including inside arrays.
+			// Compare their JSON forms without rounding YAML integers to float64.
+			left, err := json.Marshal(value)
+			if err != nil {
+				return false
+			}
+			right, err := json.Marshal(field)
+			if err != nil || !bytes.Equal(left, right) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // policyResources restores the selected workload's manifest identity when
 // policy output uses the Kubernetes object without the loader's source path.
 func (opap *OPAProcessor) policyResources(objects []map[string]any) []workloadinterface.IMetadata {
@@ -2474,16 +2618,20 @@ func (opap *OPAProcessor) resolveSelectedManifest(resource workloadinterface.IMe
 	return resource
 }
 
-// appendPaths appends the failedPaths, fixPaths and fixCommand to the paths slice with the resourceID
+// appendPaths appends the deletePaths, reviewPaths, fixPaths and fixCommand to the
+// paths slice with the resourceID. Unquoted digit brackets that overflow int are
+// quoted as map keys at ingestion: rules that emit map keys as "data[%v]" still
+// produce paths that ParsePath accepts, while ParsePath itself stays strict.
 func appendPaths(paths []armotypes.PosturePaths, assistedRemediation reporthandling.AssistedRemediation, resourceID string) []armotypes.PosturePaths {
 
 	for _, deletePath := range assistedRemediation.DeletePaths {
-		paths = append(paths, armotypes.PosturePaths{ResourceID: resourceID, DeletePath: deletePath})
+		paths = append(paths, armotypes.PosturePaths{ResourceID: resourceID, DeletePath: pathparse.QuoteOverflowingDigits(deletePath)})
 	}
 	for _, reviewPath := range assistedRemediation.ReviewPaths {
-		paths = append(paths, armotypes.PosturePaths{ResourceID: resourceID, ReviewPath: reviewPath})
+		paths = append(paths, armotypes.PosturePaths{ResourceID: resourceID, ReviewPath: pathparse.QuoteOverflowingDigits(reviewPath)})
 	}
 	for _, fixPath := range assistedRemediation.FixPaths {
+		fixPath.Path = pathparse.QuoteOverflowingDigits(fixPath.Path)
 		paths = append(paths, armotypes.PosturePaths{ResourceID: resourceID, FixPath: fixPath})
 	}
 	if assistedRemediation.FixCommand != "" {

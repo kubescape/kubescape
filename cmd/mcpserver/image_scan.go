@@ -1005,7 +1005,7 @@ func buildImageScanResponse(data *cautils.ImageScanData, dbStatus *vulnerability
 
 		var vexStatus, vexJustification string
 		if data.VexStatuses != nil {
-			if vs, ok := data.VexStatuses[m.Vulnerability.ID]; ok {
+			if vs, ok := data.VexStatuses[cautils.VEXStatusKey(m.Vulnerability.ID)]; ok {
 				vexStatus = vs.Status
 				vexJustification = vs.Justification
 			}
