@@ -187,7 +187,8 @@ func resolveFinalSymlinkTarget(path string) (string, error) {
 	const maxSymlinkDepth = 40
 	current := path
 	seen := map[string]struct{}{}
-	for range maxSymlinkDepth {
+	followed := 0
+	for {
 		info, err := os.Lstat(current)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -201,7 +202,11 @@ func resolveFinalSymlinkTarget(path string) (string, error) {
 		if _, repeated := seen[current]; repeated {
 			return "", outputPathError(path, syscall.ELOOP)
 		}
+		if followed >= maxSymlinkDepth {
+			return "", outputPathError(path, syscall.ELOOP)
+		}
 		seen[current] = struct{}{}
+		followed++
 
 		link, readErr := os.Readlink(current)
 		if readErr != nil {
@@ -217,7 +222,6 @@ func resolveFinalSymlinkTarget(path string) (string, error) {
 		}
 		current = parent + link
 	}
-	return "", outputPathError(path, syscall.ELOOP)
 }
 
 func outputPathError(path string, err error) error {

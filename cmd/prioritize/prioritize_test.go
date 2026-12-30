@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -283,6 +284,59 @@ func TestOutputSymlinkLoopIsRefused(t *testing.T) {
 	info, statErr := os.Lstat(first)
 	require.NoError(t, statErr)
 	require.NotZero(t, info.Mode()&os.ModeSymlink)
+}
+
+func makeSymlinkChain(t *testing.T, dir, target string, links int) string {
+	t.Helper()
+	names := make([]string, links)
+	for i := range names {
+		names[i] = fmt.Sprintf("link-%02d", i)
+	}
+	for i, name := range names {
+		next := target
+		if i+1 < len(names) {
+			next = names[i+1]
+		}
+		require.NoError(t, os.Symlink(next, filepath.Join(dir, name)))
+	}
+	return filepath.Join(dir, names[0])
+}
+
+func TestOutputSymlinkDepthBoundary(t *testing.T) {
+	want, _, _, err := runCommand(t, sampleAnswer, nil, "--format", "json")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name    string
+		links   int
+		wantErr bool
+	}{
+		{name: "forty links updates target", links: 40},
+		{name: "forty-one links is refused", links: 41, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "target.json")
+			require.NoError(t, os.WriteFile(target, []byte("previous report"), 0o600))
+			link := makeSymlinkChain(t, dir, "target.json", tc.links)
+
+			_, _, _, err := runCommand(t, sampleAnswer, nil, "--format", "json", "-o", link)
+			if tc.wantErr {
+				require.ErrorIs(t, err, syscall.ELOOP)
+				report, readErr := os.ReadFile(target)
+				require.NoError(t, readErr)
+				require.Equal(t, "previous report", string(report), "a too-long chain must not touch the target")
+				return
+			}
+			require.NoError(t, err)
+
+			report, readErr := os.ReadFile(target)
+			require.NoError(t, readErr)
+			require.Equal(t, want, string(report))
+			info, statErr := os.Lstat(link)
+			require.NoError(t, statErr)
+			require.NotZero(t, info.Mode()&os.ModeSymlink, "the first link must remain in place")
+		})
+	}
 }
 
 func TestUnsupportedFormatIsRefused(t *testing.T) {
