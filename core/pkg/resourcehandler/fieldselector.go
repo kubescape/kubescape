@@ -193,14 +193,11 @@ func isNamespacedTarget(resource *schema.GroupVersionResource, namespaced *bool)
 
 func (es *ExcludeSelector) GetNamespacesSelectors(resource *schema.GroupVersionResource, namespaced *bool) []string {
 	fieldSelectors := ""
-	for n := range strings.SplitSeq(es.namespace, FieldSelectorsSeparator) {
-		n = strings.TrimSpace(n)
-		if n != "" {
-			if isCustomNamespaceResourceWithUnknownScope(resource, namespaced) {
-				return nil
-			}
-			fieldSelectors = combineFieldSelectors(fieldSelectors, getNamespacesSelectorWithOptionalScope(resource, n, FieldSelectorsNotEqualsOperator, namespaced))
+	for _, n := range splitNamespaces(es.namespace) {
+		if isCustomNamespaceResourceWithUnknownScope(resource, namespaced) {
+			return nil
 		}
+		fieldSelectors = combineFieldSelectors(fieldSelectors, getNamespacesSelectorWithOptionalScope(resource, n, FieldSelectorsNotEqualsOperator, namespaced))
 	}
 	return []string{fieldSelectors}
 
@@ -211,11 +208,7 @@ func (es *ExcludeSelector) GetNamespacesSelectors(resource *schema.GroupVersionR
 // that the requested namespace filter cannot be applied safely.
 func (is *IncludeSelector) GetNamespacesSelectors(resource *schema.GroupVersionResource, namespaced *bool) []string {
 	fieldSelectors := []string{}
-	for n := range strings.SplitSeq(is.namespace, FieldSelectorsSeparator) {
-		n = strings.TrimSpace(n)
-		if n == "" {
-			continue
-		}
+	for _, n := range splitNamespaces(is.namespace) {
 		if isCustomNamespaceResourceWithUnknownScope(resource, namespaced) {
 			return nil
 		}

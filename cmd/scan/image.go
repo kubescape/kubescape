@@ -20,6 +20,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/meta"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	resultsdiff "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
+	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 	"github.com/spf13/cobra"
 )
@@ -290,6 +291,12 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 					err = &registryListingError{err: err}
 					var incomplete *imagescan.GHCRIncompleteListingError
 					if !errors.As(err, &incomplete) {
+						if !listOnly && telemetry.Active() {
+							telemetry.RecordScan(ctx, telemetry.ScanOutcome{
+								Target:     string(cautils.ScanTypeImage),
+								Incomplete: true,
+							})
+						}
 						return err
 					}
 					listingErr = err
@@ -297,6 +304,12 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 				}
 				images = mergeEnumeratedImages(images, enumerated)
 				if len(images) == 0 && listingErr != nil {
+					if !listOnly && telemetry.Active() {
+						telemetry.RecordScan(ctx, telemetry.ScanOutcome{
+							Target:     string(cautils.ScanTypeImage),
+							Incomplete: true,
+						})
+					}
 					return listingErr
 				}
 			}
@@ -608,18 +621,21 @@ func splitHarborRegistryURL(raw string) (scheme, host string) {
 
 // validateHarborRegistryMapping rejects a mapping that would send Harbor images to a localhost, loopback, private or numeric IP address, where image pulls may use plain http.
 func validateHarborRegistryMapping(registryURL string, mapping map[string]string, allowHTTP bool) error {
-	if allowHTTP {
+	if allowHTTP || len(mapping) == 0 {
 		return nil
 	}
 	_, host := splitHarborRegistryURL(registryURL)
-	for from, to := range mapping {
-		if !strings.EqualFold(strings.TrimSpace(from), host) {
-			continue
-		}
-		toHost, _, _ := strings.Cut(strings.TrimSpace(to), "/")
-		if fallbackCapableHost(toHost) {
-			return fmt.Errorf("--registry-mapping %s=%s maps the Harbor registry to a localhost, loopback, private or numeric IP address, where image pulls may use plain http; map it to a DNS name, or add --allow-http-registry for a local or test Harbor", from, to)
-		}
+	lookupHost := host
+	if ref, err := reference.ParseNormalizedNamed(host + "/project/image"); err == nil {
+		lookupHost = reference.Domain(ref)
+	}
+	from, to, matched := imagescan.LookupRegistryMapping(mapping, lookupHost)
+	if !matched {
+		return nil
+	}
+	toHost, _, _ := strings.Cut(strings.TrimSpace(to), "/")
+	if fallbackCapableHost(toHost) {
+		return fmt.Errorf("--registry-mapping %s=%s maps the Harbor registry to a localhost, loopback, private or numeric IP address, where image pulls may use plain http; map it to a DNS name, or add --allow-http-registry for a local or test Harbor", from, to)
 	}
 	return nil
 }

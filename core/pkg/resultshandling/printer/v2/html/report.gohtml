@@ -14,6 +14,13 @@
     margin: auto;
     font-family: var(--font-family-sans);
   }
+  nav ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25em 1em;
+    list-style: none;
+    padding: 0;
+  }
   table {
     width: 100%;
     border-top: 0.1em solid black;
@@ -94,14 +101,65 @@
     float: right;
   }
   </style>
+  <style media="print">
+  body {
+    max-width: none;
+    margin: 0;
+    font-size: 10pt;
+  }
+  nav, body > br {
+    display: none;
+  }
+  h1, h2, h3 {
+    break-after: avoid;
+  }
+  h2, h3 {
+    margin: 0.75em 0 0.35em;
+  }
+  p {
+    margin: 0.4em 0;
+  }
+  thead {
+    display: table-header-group;
+    break-inside: avoid;
+  }
+  th, td, body > p, h3 {
+    overflow-wrap: anywhere;
+  }
+  td > p {
+    word-break: normal;
+    hyphens: none;
+  }
+  </style>
   </head>
   <body>
     <img class="logo" src="{{ .LogoDataURI }}">
     <h1>Kubescape Scan Report</h1>
-    {{ if and .OPASessionObj .OPASessionObj.Report }}
-    {{ with .OPASessionObj.Report.SummaryDetails }}
+    {{ $posture := and .OPASessionObj .OPASessionObj.Report }}
+    {{ if or $posture .ImageScanSummary }}
+    <nav aria-label="Report contents">
+      <ul>
+        {{ if $posture }}
+        {{ if $posture.SummaryDetails }}
+        <li><a href="#summary">Summary</a></li>
+        <li><a href="#details">Details</a></li>
+        {{ end }}
+        {{ if .CoverageData }}
+        <li><a href="#scan-coverage">Scan Coverage</a></li>
+        {{ end }}
+        <li><a href="#failed-resources">Failed Resources</a></li>
+        {{ end }}
+        {{ if .ImageScanSummary }}
+        <li><a href="#images-scanned">Images scanned</a></li>
+        <li><a href="#vulnerabilities">Vulnerabilities</a></li>
+        {{ end }}
+      </ul>
+    </nav>
+    {{ end }}
+    {{ if $posture }}
+    {{ with $posture.SummaryDetails }}
     <br>
-    <h2>Summary:</h2>
+    <h2 id="summary" tabindex="-1">Summary:</h2>
     <table>
       <thead>
         <tr>
@@ -119,7 +177,7 @@
       </tbody>
     </table>
     <br>
-    <h2>Details</h2>
+    <h2 id="details" tabindex="-1">Details</h2>
     <table>
       <thead>
       <tr>
@@ -146,7 +204,7 @@
     {{ end }}
     {{ if .CoverageData }}
     <br>
-    <h2>Scan Coverage</h2>
+    <h2 id="scan-coverage" tabindex="-1">Scan Coverage</h2>
     <p><strong>Coverage Score:</strong> {{ .CoverageData.Score }}%{{ if .CoverageData.Degraded }} ⚠️ Degraded{{ end }}</p>
     <p>Evaluated {{ .CoverageData.EvaluatedControls }} of {{ .CoverageData.TotalControls }} controls</p>
     {{ if .CoverageData.SkippedControls }}
@@ -171,15 +229,15 @@
     {{ end }}
     {{ end }}
     <br>
-    <h2>Failed Resources:</h2>
+    <h2 id="failed-resources" tabindex="-1">Failed Resources:</h2>
     <br>
     {{ $sortedResourceTableView := sortByNamespace .ResourceTableView }}
     {{ range $sortedResourceTableView }}
     {{ if .Resource }}
-    <h3>Name: {{ .Resource.GetName }}</h3>
+    <h3>Name: {{ resourceName .Resource }}</h3>
       <p>ApiVersion: {{ .Resource.GetApiVersion }}</p>
       <p>Kind: {{ .Resource.GetKind }}</p>
-      <p>Name: {{ .Resource.GetName }}</p>
+      <p>Name: {{ resourceName .Resource }}</p>
       <p>Namespace: {{ .Resource.GetNamespace }}</p>
     {{ else }}
     <h3>Name: Unknown Resource</h3>
@@ -208,10 +266,10 @@
     {{ end }}
     {{ if .ImageScanSummary }}
     <br>
-    <h2>Images scanned:</h2>
+    <h2 id="images-scanned" tabindex="-1">Images scanned:</h2>
     <p>{{ range .ImageScanSummary.Images }}{{ . }} {{ end }}</p>
     <br>
-    <h2>Vulnerabilities:</h2>
+    <h2 id="vulnerabilities" tabindex="-1">Vulnerabilities:</h2>
     <table class="imageTable">
       <thead>
       <tr>

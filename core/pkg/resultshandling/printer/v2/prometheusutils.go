@@ -504,7 +504,7 @@ func (m *Metrics) setComplianceScores(summaryDetails *reportsummary.SummaryDetai
 }
 
 func (m *Metrics) setCoverageScore(coverage cautils.ScanCoverage) {
-	m.coverage.coverageScore = cautils.Float32ToIntFloor(coverage.CoverageScore)
+	m.coverage.coverageScore = coverageScoreToInt(coverage.CoverageScore)
 }
 
 func (m *Metrics) setResourcesCountersFromCatalog(

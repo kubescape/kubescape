@@ -32,7 +32,7 @@ func newWorkload(t *testing.T, kind, name string) workloadinterface.IMetadata {
 }
 
 func TestBuildScanOutcomeNilSessionStillReportsTarget(t *testing.T) {
-	outcome := buildScanOutcome(nil, nil, &cautils.ScanInfo{ScanType: cautils.ScanTypeImage})
+	outcome := buildScanOutcome(nil, nil, &cautils.ScanInfo{ScanType: cautils.ScanTypeImage}, false)
 
 	assert.Equal(t, string(cautils.ScanTypeImage), outcome.Target)
 	assert.False(t, outcome.HasComplianceScore)
@@ -42,13 +42,13 @@ func TestBuildScanOutcomeNilSessionStillReportsTarget(t *testing.T) {
 
 func TestBuildScanOutcomeNilScanInfo(t *testing.T) {
 	assert.NotPanics(t, func() {
-		outcome := buildScanOutcome(nil, nil, nil)
+		outcome := buildScanOutcome(nil, nil, nil, false)
 		assert.Empty(t, outcome.Target)
 	})
 }
 
 func TestBuildScanOutcomeSessionWithoutReport(t *testing.T) {
-	outcome := buildScanOutcome(&cautils.OPASessionObj{}, nil, &cautils.ScanInfo{ScanType: cautils.ScanTypeCluster})
+	outcome := buildScanOutcome(&cautils.OPASessionObj{}, nil, &cautils.ScanInfo{ScanType: cautils.ScanTypeCluster}, false)
 
 	assert.Equal(t, string(cautils.ScanTypeCluster), outcome.Target)
 	assert.False(t, outcome.HasComplianceScore)
@@ -75,7 +75,7 @@ func TestBuildScanOutcomeExtractsControlsAndResources(t *testing.T) {
 		"C-0002": passed,
 	}
 
-	outcome := buildScanOutcome(session, nil, &cautils.ScanInfo{ScanType: cautils.ScanTypeCluster})
+	outcome := buildScanOutcome(session, nil, &cautils.ScanInfo{ScanType: cautils.ScanTypeCluster}, false)
 
 	assert.Equal(t, string(cautils.ScanTypeCluster), outcome.Target)
 	assert.True(t, outcome.HasComplianceScore)
@@ -91,7 +91,7 @@ func TestBuildScanOutcomeExtractsControlsAndResources(t *testing.T) {
 func TestBuildScanOutcomeZeroComplianceScoreIsReported(t *testing.T) {
 	session := &cautils.OPASessionObj{Report: &reporthandlingv2.PostureReport{}}
 
-	outcome := buildScanOutcome(session, nil, &cautils.ScanInfo{ScanType: cautils.ScanTypeCluster})
+	outcome := buildScanOutcome(session, nil, &cautils.ScanInfo{ScanType: cautils.ScanTypeCluster}, false)
 
 	// A scan that genuinely scored zero must be distinguishable from one that
 	// produced no posture score at all.
@@ -271,7 +271,7 @@ func TestBuildScanOutcomeRedactsWhenHideOrEncryptSet(t *testing.T) {
 		{name: "encrypt", scanInfo: &cautils.ScanInfo{EncryptionEnabled: true}, redacted: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			outcome := buildScanOutcome(nil, imageScanData, tt.scanInfo)
+			outcome := buildScanOutcome(nil, imageScanData, tt.scanInfo, false)
 
 			require.Len(t, outcome.Images, 1)
 			if tt.redacted {

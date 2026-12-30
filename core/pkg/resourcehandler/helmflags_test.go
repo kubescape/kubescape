@@ -90,3 +90,134 @@ func TestGetResourcesWarnsHelmFlagsWithoutChart(t *testing.T) {
 		})
 	}
 }
+
+func TestGetResourcesKustomizeHelmPrecedenceAndUnusedFlags(t *testing.T) {
+	installFakeHelm(t)
+
+	root := t.TempDir()
+	kustomizeDir := filepath.Join(root, "kustomize")
+	ownedChart := filepath.Join(kustomizeDir, "charts", "owned")
+	require.NoError(t, os.MkdirAll(filepath.Join(ownedChart, "templates"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(ownedChart, "Chart.yaml"), []byte("apiVersion: v2\nname: owned\nversion: 0.1.0\n"), 0o600))
+	// Both charts use the same `name` values key.
+	require.NoError(t, os.WriteFile(filepath.Join(ownedChart, "values.yaml"), []byte("name: owned-default\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(ownedChart, "templates", "configmap.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Values.name }}\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(kustomizeDir, "chart-generator.yaml"), []byte(`apiVersion: builtin
+kind: HelmChartInflationGenerator
+metadata:
+  name: owned
+name: owned
+releaseName: owned-default
+`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(kustomizeDir, "kustomization.yaml"), []byte(`apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+generators:
+  - chart-generator.yaml
+`), 0o600))
+
+	standaloneDir := filepath.Join(root, "standalone")
+	require.NoError(t, os.MkdirAll(filepath.Join(standaloneDir, "templates"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(standaloneDir, "Chart.yaml"), []byte("apiVersion: v2\nname: standalone\nversion: 0.1.0\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(standaloneDir, "values.yaml"), []byte("name: standalone-default\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(standaloneDir, "templates", "configmap.yaml"), []byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Values.name }}\n"), 0o600))
+
+	framework := *mockFramework("test-framework", []reporthandling.Control{
+		mockControl("test-control", []reporthandling.PolicyRule{
+			mockRule("test-rule", []reporthandling.RuleMatchObjects{{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"configmaps"}}}, ""),
+		}),
+	})
+
+	for _, tc := range []struct {
+		name           string
+		inputs         []string
+		scanInfo       cautils.ScanInfo
+		wantCounts     map[string]int
+		wantSourceType map[string]string
+		wantWarnings   []string
+	}{
+		{
+			name:     "same-key --set override applies to standalone chart and warns per Kustomize-owned chart",
+			inputs:   []string{root},
+			scanInfo: cautils.ScanInfo{HelmSetValues: []string{"name=override"}},
+			wantCounts: map[string]int{
+				"owned-default": 1,
+				"override":      1,
+			},
+			wantSourceType: map[string]string{
+				"owned-default": reporthandling.SourceTypeKustomizeDirectory,
+				"override":      reporthandling.SourceTypeHelmChart,
+			},
+			wantWarnings: []string{
+				"Helm flags do not apply to Kustomize-owned Helm chart (rendered independently via HelmChartInflationGenerator): --set",
+				ownedChart,
+				standaloneDir,
+			},
+		},
+		{
+			name:     "no Helm flags emits no precedence warning",
+			inputs:   []string{root},
+			scanInfo: cautils.ScanInfo{},
+			wantCounts: map[string]int{
+				"owned-default":      1,
+				"standalone-default": 1,
+			},
+			wantSourceType: map[string]string{
+				"owned-default":      reporthandling.SourceTypeKustomizeDirectory,
+				"standalone-default": reporthandling.SourceTypeHelmChart,
+			},
+		},
+		{
+			name:     "Kustomize-owned chart alone does not count as consuming standalone Helm flags",
+			inputs:   []string{kustomizeDir},
+			scanInfo: cautils.ScanInfo{HelmSetValues: []string{"name=override"}},
+			wantCounts: map[string]int{
+				"owned-default": 1,
+			},
+			wantSourceType: map[string]string{
+				"owned-default": reporthandling.SourceTypeKustomizeDirectory,
+			},
+			wantWarnings: []string{
+				"Helm flags do not apply to Kustomize-owned Helm chart (rendered independently via HelmChartInflationGenerator): --set",
+				ownedChart,
+				"Helm flags have no effect, as no Helm chart was rendered from the scan input: --set\n",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logFile, err := os.Create(filepath.Join(t.TempDir(), "log"))
+			require.NoError(t, err)
+			prev := logger.L().GetWriter()
+			logger.L().SetWriter(logFile)
+			t.Cleanup(func() { logger.L().SetWriter(prev); _ = logFile.Close() })
+
+			scanInfo := tc.scanInfo
+			scanInfo.InputPatterns = tc.inputs
+			session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, &scanInfo, nil)
+
+			_, allResources, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, &scanInfo)
+			require.NoError(t, err)
+
+			counts := map[string]int{}
+			sourceTypes := map[string]string{}
+			for id, r := range allResources {
+				counts[r.GetName()]++
+				sourceTypes[r.GetName()] = session.ResourceSource[id].FileType
+			}
+			assert.Equal(t, tc.wantCounts, counts)
+			for name, wantType := range tc.wantSourceType {
+				assert.Equal(t, wantType, sourceTypes[name], "unexpected source type for %s", name)
+			}
+
+			require.NoError(t, logFile.Sync())
+			out, err := os.ReadFile(logFile.Name())
+			require.NoError(t, err)
+			if len(tc.wantWarnings) > 0 {
+				for _, want := range tc.wantWarnings {
+					assert.Contains(t, string(out), want)
+				}
+			} else {
+				assert.NotContains(t, string(out), "Helm flags")
+			}
+		})
+	}
+}

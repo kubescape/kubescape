@@ -113,7 +113,7 @@ func TestPolicyToolsReturnBoundedErrorBeforeReadiness(t *testing.T) {
 
 	// executeScan must refuse rather than evaluate against an unloaded store.
 	// A file resource handler keeps the test away from any cluster.
-	_, _, err = executeScan(context.Background(), ks, scanRequest{
+	_, _, _, err = executeScan(context.Background(), ks, scanRequest{
 		label:       "test",
 		rsrcHandler: resourcehandler.NewFileResourceHandler(),
 	})
