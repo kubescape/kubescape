@@ -827,6 +827,9 @@ const (
 	// redact substrings inside the field (container command/args, probe/lifecycle
 	// exec.command, annotations, volumes[*].gitRepo.repository).
 	fieldRedactionPartial
+	// fieldRedactionCommand is a partially masked field that holds a command, so
+	// a shell may read its redirections (command, args, exec.command).
+	fieldRedactionCommand
 )
 
 func podSpecSegments(kind string) []string {
@@ -892,21 +895,21 @@ func fieldRedactionKindForSegments(kind string, segs []string) fieldRedactionKin
 		c := rel[2:]
 		switch {
 		case len(c) == 2 && (c[0] == "command" || c[0] == "args") && c[1] == "[]":
-			return fieldRedactionPartial
+			return fieldRedactionCommand
 		case len(c) == 3 && c[0] == "env" && c[1] == "[]" && c[2] == "value":
 			return fieldRedactionWholeOnly
 		case len(c) == 3 && c[0] == "envFrom" && c[1] == "[]" && c[2] == "prefix":
 			return fieldRedactionWholeOnly
 		case c[0] == "livenessProbe" || c[0] == "readinessProbe" || c[0] == "startupProbe":
 			if len(c) == 4 && c[1] == "exec" && c[2] == "command" && c[3] == "[]" {
-				return fieldRedactionPartial
+				return fieldRedactionCommand
 			}
 			if len(c) == 5 && c[1] == "httpGet" && c[2] == "httpHeaders" && c[3] == "[]" && c[4] == "value" {
 				return fieldRedactionWholeOnly
 			}
 		case c[0] == "lifecycle" && len(c) >= 2 && (c[1] == "postStart" || c[1] == "preStop"):
 			if len(c) == 5 && c[2] == "exec" && c[3] == "command" && c[4] == "[]" {
-				return fieldRedactionPartial
+				return fieldRedactionCommand
 			}
 			if len(c) == 6 && c[2] == "httpGet" && c[3] == "httpHeaders" && c[4] == "[]" && c[5] == "value" {
 				return fieldRedactionWholeOnly
@@ -920,8 +923,8 @@ func fieldRedactionKindForSegments(kind string, segs []string) fieldRedactionKin
 // opaprocessor.RedactForReport never masks require exact equality. For fields
 // that can be redacted, reportStringMatchesRendered reconciles redaction
 // differences across versions using the unredacted rendered value rawVal
-// without treating rendered placeholders as wildcards. A string whose input
-// is masked is rejected, since it may have changed. Never include either
+// without treating rendered placeholders as wildcards. A shell command whose
+// input is masked is rejected, since it may have changed. Never include either
 // side's values in errors.
 func compareReportResource(reportVal, renderedVal, rawVal interface{}, hasRaw, directArgv bool, resourceKind string, segs []string, path string) error {
 	switch rv := reportVal.(type) {
@@ -971,7 +974,8 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, hasRaw, d
 		}
 		return nil
 	case string:
-		if maskedInput.MatchString(rv) {
+		fieldKind := fieldRedactionKindForSegments(resourceKind, segs)
+		if fieldKind == fieldRedactionCommand && !directArgv && maskedInput.MatchString(rv) {
 			return fmt.Errorf("%s: %w", path, errMaskedInput)
 		}
 		renderedStr, isStr := renderedVal.(string)
@@ -980,7 +984,7 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, hasRaw, d
 			if hasRaw {
 				rawStr, hasRawStr = rawVal.(string)
 			}
-			if reportStringMatchesRendered(rv, renderedStr, rawStr, hasRawStr, directArgv, fieldRedactionKindForSegments(resourceKind, segs)) {
+			if reportStringMatchesRendered(rv, renderedStr, rawStr, hasRawStr, directArgv, fieldKind) {
 				return nil
 			}
 		}
@@ -1013,8 +1017,8 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, hasRaw, d
 // equality, a whole-value "XXXXXX" report marker, or an exact rawStr match
 // when this binary masked the value.
 //
-// For partially redactable fields (fieldRedactionPartial: command/args,
-// exec.command, annotations, gitRepo.repository):
+// For partially redactable fields (fieldRedactionCommand: command/args,
+// exec.command; fieldRedactionPartial: annotations, gitRepo.repository):
 //
 //  1. Old-report / new-fix: reportStr contains "XXXXXX" placeholders where the
 //     older scanner masked values that the newer fix binary keeps literally (or
