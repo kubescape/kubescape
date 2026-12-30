@@ -123,16 +123,27 @@ func TestParseLocalWorkloadSources_JSONInACommentAfterAFlowMapping(t *testing.T)
 }
 
 // A JSON document after a byte order mark is still found as written, after the
-// mark, which is three bytes and one UTF-16 code unit.
+// mark, which is three bytes and one UTF-16 code unit, also when a comment
+// comes between them.
 func TestParseLocalWorkloadSources_JSONAfterAByteOrderMark(t *testing.T) {
 	podJSON := compactJSON(t, sourcePod("a"))
-	path := filepath.Join(t.TempDir(), "bom.yaml")
-	require.NoError(t, os.WriteFile(path, []byte(sourcePod("z")+"---\n\uFEFF"+podJSON+"\n"), 0o600))
-	workloads, err := ParseLocalWorkloadSources([]string{path})
-	require.NoError(t, err)
-	require.Len(t, workloads, 2)
-	require.NotNil(t, workloads[1].Source)
-	assert.Equal(t, Source{File: path, Line: 10, Column: 4, UTF16Column: 2}, *workloads[1].Source)
+	for _, tc := range []struct {
+		name, doc           string
+		line, column, utf16 int
+	}{
+		{"JSON right after the mark", "\uFEFF" + podJSON + "\n", 10, 4, 2},
+		{"a comment after the mark", "\uFEFF# comment\n" + podJSON + "\n", 11, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "bom.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(sourcePod("z")+"---\n"+tc.doc), 0o600))
+			workloads, err := ParseLocalWorkloadSources([]string{path})
+			require.NoError(t, err)
+			require.Len(t, workloads, 2)
+			require.NotNil(t, workloads[1].Source)
+			assert.Equal(t, Source{File: path, Line: tc.line, Column: tc.column, UTF16Column: tc.utf16}, *workloads[1].Source)
+		})
+	}
 }
 
 // The decoder switches to YAML when a comment follows a JSON record, and reads
