@@ -47,7 +47,7 @@ func renderOverlay(t *testing.T, overlayDir string) map[string]interface{} {
 	m, err := krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(filesys.MakeFsOnDisk(), overlayDir)
 	require.NoError(t, err)
 	for _, res := range m.Resources() {
-		if name := res.GetName(); !strings.HasSuffix(name, "my-app") && name != "renamed" {
+		if name := res.GetName(); !strings.Contains(name, "my-app") && name != "renamed" {
 			continue
 		}
 		out, err := res.AsYAML()
@@ -1134,6 +1134,56 @@ func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T)
 				value = childAt(value, part)
 			}
 			assert.Equal(t, "true", fmt.Sprint(value)) // an annotation is text
+		})
+	}
+}
+
+// Kustomize applies replicas to every resource that has the name, or had it before a rename.
+func TestApplyKustomizeOverlay_ReplicasOfAnotherName(t *testing.T) {
+	const rename = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: replace, path: /metadata/name, value: renamed}\n"
+	const replicas = "replicas: [{name: %s, count: 7}]\n"
+	for _, tt := range []struct {
+		name, baseFields, overlayFields, entry string
+		written                                bool // by Kustomize, after the patches
+		refused                                bool
+	}{
+		{name: "the name", entry: "my-app", written: true, refused: true},
+		{name: "a part of the name", entry: "app"},
+		{name: "the start of the name", entry: "my"},
+		{name: "the start of the name, with a dot in the suffix", overlayFields: "nameSuffix: .p\n", entry: "my-a"},
+		{name: "the name before a prefix", overlayFields: "namePrefix: x-\n", entry: "my-app", written: true, refused: true},
+		{name: "the name with a prefix", overlayFields: "namePrefix: x-\n", entry: "x-my-app", written: true, refused: true},
+		{name: "a part of the name before a prefix", overlayFields: "namePrefix: x-\n", entry: "app"},
+		{name: "the name before a suffix", overlayFields: "nameSuffix: -v1\n", entry: "my-app", written: true, refused: true},
+		{name: "a part of the name before a suffix", overlayFields: "nameSuffix: -v1\n", entry: "app"},
+		{name: "the name before both prefixes", baseFields: "namePrefix: a-\n", overlayFields: "namePrefix: b-\n", entry: "my-app", written: true, refused: true},
+		{name: "the name between two prefixes", baseFields: "namePrefix: a-\n", overlayFields: "namePrefix: b-\n", entry: "a-my-app", written: true, refused: true},
+		{name: "the name between a suffix and a prefix", baseFields: "nameSuffix: -v1\n", overlayFields: "namePrefix: b-\n", entry: "my-app-v1", written: true, refused: true},
+		{name: "a part of the name before both prefixes", baseFields: "namePrefix: a-\n", overlayFields: "namePrefix: b-\n", entry: "app"},
+		{name: "the name before a patch", overlayFields: rename, entry: "my-app", written: true, refused: true},
+		{name: "the name before a patch of the base", baseFields: rename, entry: "my-app", written: true, refused: true},
+		{name: "a part of the name, with a field that is not read", overlayFields: "buildMetadata: [managedByLabel]\n", entry: "app", refused: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			other := "app" // Kustomize needs a resource for every entry
+			if !tt.written {
+				other = tt.entry
+			}
+			root, overlayDir := writeHardenedOverlay(t, "  - app.yaml\n"+tt.baseFields, tt.overlayFields+fmt.Sprintf(replicas, tt.entry))
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "app.yaml"),
+				[]byte(strings.Replace(overlayContainersBase, "name: my-app", "name: "+other, 1)), 0600))
+			require.Equal(t, tt.written, valueAt(renderOverlay(t, overlayDir), "spec.replicas") != nil)
+
+			fix := func() (int, []error) {
+				return fixOverlayValueFrom(t, root, overlayDir, "base/deployment.yaml", "spec.replicas", "3")
+			}
+			if tt.refused {
+				requireRefused(t, overlayDir, fix)
+				return
+			}
+			_, errs := fix()
+			require.Empty(t, errs)
+			assert.Equal(t, "3", fmt.Sprint(valueAt(renderOverlay(t, overlayDir), "spec.replicas")))
 		})
 	}
 }
