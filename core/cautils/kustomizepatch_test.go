@@ -800,6 +800,9 @@ func TestPatchMatchesPaths_Json6902IndexShift(t *testing.T) {
 		{op: "{op: remove, path: /spec/containers/0/ports/0}", path: "spec.containers[0].ports[1].hostPort", shifted: true},
 		{op: "{op: remove, path: /spec/containers/1/ports/0}", path: "spec.containers[0].ports[1].hostPort"},
 		{op: "{op: remove, path: /spec/containers/0/ports/0}", path: "spec.containers[0].image"},
+		{op: "{op: move, from: /spec/containers/-2/image, path: /spec/other}", path: "spec.containers[1].image", shifted: true},
+		{op: "{op: move, from: /spec/containers/-1/image, path: /spec/other}", path: "spec.containers[0].name"},
+		{op: "{op: move, from: /spec/initContainers/-1/image, path: /spec/other}", path: "spec.containers[0].image"},
 		// Appending or removing the last element shifts nothing.
 		{op: "{op: add, path: /spec/containers/-, value: x}", path: "spec.containers[0].image"},
 		{op: "{op: remove, path: /spec/containers/-1}", path: "spec.containers[0].image"},
@@ -859,4 +862,50 @@ func TestMatchYamlHeader_PaddedPatchNamespace(t *testing.T) {
 	}
 	assert.True(t, matchYamlHeader(header(" prod "), resource, "web"))
 	assert.False(t, matchYamlHeader(header("staging"), resource, "web"))
+}
+
+func TestTraceKustomizePatch_RemovedLabel(t *testing.T) {
+	for _, tt := range []struct{ name, late string }{
+		{"JSON 6902 move source", "- {op: move, from: /spec/template/metadata/labels/app.kubernetes.io~1name, path: /spec/template/metadata/labels/moved}\n"},
+		{"strategic merge null", "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: demo, namespace: a}\nspec: {template: {metadata: {labels: {app.kubernetes.io/name: null}}}}\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root, obj := renderKustomization(t, map[string]string{
+				"kustomization.yaml": "resources: [deployment.yaml]\npatches:\n- path: early.yaml\n  target: {kind: Deployment, name: demo}\n- path: late.yaml\n  target: {kind: Deployment, name: demo}\n",
+				"deployment.yaml":    "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: demo, namespace: a}\nspec: {template: {metadata: {labels: {app: demo}}}}\n",
+				"early.yaml":         "- {op: add, path: /spec/template/metadata/labels/app.kubernetes.io~1name, value: demo}\n",
+				"late.yaml":          tt.late,
+			}, ".", "a")
+			template := obj["spec"].(map[string]any)["template"].(map[string]any)
+			require.NotContains(t, template["metadata"].(map[string]any)["labels"], "app.kubernetes.io/name")
+			src := reporthandling.Source{Path: root, RelativePath: "deployment.yaml", FileType: reporthandling.SourceTypeKustomizeDirectory, KustomizeDirectoryName: root}
+			resource := localworkload.NewLocalWorkload(obj)
+			assert.Empty(t, TraceKustomizePatch(resource, []string{"spec.template.metadata.labels[app]"}, src))
+			assert.Equal(t, "late.yaml", TraceKustomizePatch(resource, []string{"spec.template.metadata.labels[app.kubernetes.io/name]"}, src))
+		})
+	}
+}
+
+func TestKustomizeMovePreservesIdentityOnlyWithinSpec(t *testing.T) {
+	assert.True(t, isPatchDocumentProvablySafe([]byte("- {op: move, from: /spec/paused, path: /spec/other}")))
+	assert.False(t, isPatchDocumentProvablySafe([]byte("- {op: move, from: /metadata/name, path: /spec/other}")))
+	assert.False(t, isPatchDocumentProvablySafe([]byte("- {op: move, from: /spec/other, path: /metadata/name}")))
+}
+
+func TestTraceKustomizePatch_NegativeMoveSource(t *testing.T) {
+	root, obj := renderKustomization(t, map[string]string{
+		"kustomization.yaml": "resources: [pod.yaml]\npatches:\n- path: unrelated.yaml\n  target: {kind: Pod, name: demo}\n- path: early.yaml\n  target: {kind: Pod, name: demo}\n- path: late.yaml\n  target: {kind: Pod, name: demo}\n",
+		"pod.yaml":           "apiVersion: v1\nkind: Pod\nmetadata: {name: demo, namespace: a}\nspec: {containers: [{name: app, image: nginx, securityContext: {}}]}\n",
+		"unrelated.yaml":     "- {op: add, path: /spec/restartPolicy, value: Always}\n",
+		"early.yaml":         "- {op: add, path: /spec/containers/0/securityContext/privileged, value: true}\n",
+		"late.yaml":          "- {op: move, from: /spec/containers/-1/securityContext/privileged, path: /spec/containers/0/securityContext/allowPrivilegeEscalation}\n",
+	}, ".", "a")
+	container := obj["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	security := container["securityContext"].(map[string]any)
+	require.NotContains(t, security, "privileged")
+	require.Equal(t, true, security["allowPrivilegeEscalation"])
+	src := reporthandling.Source{Path: root, RelativePath: "pod.yaml", FileType: reporthandling.SourceTypeKustomizeDirectory, KustomizeDirectoryName: root}
+	resource := localworkload.NewLocalWorkload(obj)
+	assert.Empty(t, TraceKustomizePatch(resource, []string{"spec.containers[0].securityContext.privileged"}, src))
+	assert.Equal(t, "late.yaml", TraceKustomizePatch(resource, []string{"spec.containers[0].securityContext.allowPrivilegeEscalation"}, src))
 }
