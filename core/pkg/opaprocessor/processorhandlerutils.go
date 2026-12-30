@@ -181,12 +181,12 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 
 		// first set exceptions (reuse the same exceptions processor)
 		if resource, ok := opap.GetResource(i); ok {
-			// Pass opap.Exceptions directly: opa-utils natively treats empty Resources
+			// Scope-less exceptions need no rewriting: opa-utils natively treats empty Resources
 			// as scope-less across both regular workloads and RegoResponseVector objects
 			// (without compiling unescaped resourceID regexes or breaking ObjectSelector).
 			t.SetExceptions(
 				resource,
-				opap.Exceptions,
+				narrowExceptions(processor, opap.Exceptions, resource, t.AssociatedControls, opap.clusterName),
 				opap.clusterName,
 				opap.AllPolicies.Controls, // update status depending on action required
 				resourcesresults.WithExceptionsProcessor(processor),
@@ -257,6 +257,50 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	if len(dropped) > 0 {
 		opap.dropResourceIDs(dropped)
 	}
+}
+
+// narrowExceptions drops the policies whose resources cannot match resource.
+// SetExceptions compares every policy it is given with the resource again for
+// each failed control, and most policies, such as the published ones for system
+// components, name other resources.
+func narrowExceptions(processor *exceptions.Processor, policies []armotypes.PostureExceptionPolicy, resource workloadinterface.IMetadata, controls []resourcesresults.ResourceAssociatedControl, clusterName string) []armotypes.PostureExceptionPolicy {
+	// SetExceptions leaves passed controls alone, so it needs no policies here.
+	if !slices.ContainsFunc(controls, func(control resourcesresults.ResourceAssociatedControl) bool {
+		return !control.GetStatus(nil).IsPassed()
+	}) {
+		return nil
+	}
+
+	// A containerName exception on an RBAC subject depends on the containers a
+	// finding's paths point at in any related object, which are not known here.
+	if len(policies) == 0 || objectsenvelopes.GetObjectType(resource.GetObject()) == objectsenvelopes.TypeRegoResponseVectorObject {
+		return policies
+	}
+
+	// Without a finding's paths, containerName is not compared with a container
+	// list that fails to decode, although a path can still resolve to a container
+	// in it. Leave such a resource to the check that knows the paths.
+	workload := workloadinterface.NewWorkloadObj(resource.GetObject())
+	if _, err := workload.GetContainers(); err != nil {
+		return policies
+	}
+	if _, err := workload.GetInitContainers(); err != nil {
+		return policies
+	}
+
+	var narrowed []armotypes.PostureExceptionPolicy
+	for i := range policies {
+		// One at a time: a policy is returned once per matching designator.
+		if len(processor.GetResourceExceptions(policies[i:i+1], resource, clusterName)) > 0 {
+			narrowed = append(narrowed, policies[i])
+		}
+	}
+	if len(narrowed) == 0 {
+		// SetExceptions also refreshes the control statuses, but does nothing
+		// for an empty list. Keep one policy, which is known not to match.
+		return policies[:1]
+	}
+	return narrowed
 }
 
 // untagExceptionAuditSources restores the original attributes on the active
