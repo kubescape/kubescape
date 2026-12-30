@@ -605,7 +605,9 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 // the records of a stream one after another with only whitespace between
 // them, so a record starts at the first other byte after the previous one.
 // A YAML document is converted to JSON first and decodes to a single record,
-// which is placed at the document's first line of content.
+// which is placed at the first line of content after the previous record:
+// the decoder can also switch to YAML after a JSON record. The record is
+// found as written there when it is JSON too.
 //
 // raw is not searched for elsewhere in doc: the same text in a comment, or
 // after other YAML, is not where the record is.
@@ -621,7 +623,11 @@ func recordOffset(doc, raw []byte, searchFrom int) (offset, next int, verbatim b
 	if bytes.HasPrefix(doc[offset:], raw) {
 		return offset, offset + len(raw), true
 	}
-	return contentOffset(doc), searchFrom, false
+	offset = searchFrom + contentOffset(doc[searchFrom:])
+	if bytes.HasPrefix(doc[offset:], raw) {
+		return offset, offset + len(raw), true
+	}
+	return offset, searchFrom, false
 }
 
 // isJSONWhitespace reports whether b is whitespace between JSON values.
