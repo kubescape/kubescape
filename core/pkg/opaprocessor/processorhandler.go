@@ -25,6 +25,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/core/pkg/scancache"
 	"github.com/kubescape/kubescape/v4/core/pkg/score"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
@@ -2463,16 +2464,20 @@ func (opap *OPAProcessor) resolveSelectedManifest(resource workloadinterface.IMe
 	return resource
 }
 
-// appendPaths appends the failedPaths, fixPaths and fixCommand to the paths slice with the resourceID
+// appendPaths appends the deletePaths, reviewPaths, fixPaths and fixCommand to the
+// paths slice with the resourceID. Unquoted digit brackets that overflow int are
+// quoted as map keys at ingestion: rules that emit map keys as "data[%v]" still
+// produce paths that ParsePath accepts, while ParsePath itself stays strict.
 func appendPaths(paths []armotypes.PosturePaths, assistedRemediation reporthandling.AssistedRemediation, resourceID string) []armotypes.PosturePaths {
 
 	for _, deletePath := range assistedRemediation.DeletePaths {
-		paths = append(paths, armotypes.PosturePaths{ResourceID: resourceID, DeletePath: deletePath})
+		paths = append(paths, armotypes.PosturePaths{ResourceID: resourceID, DeletePath: pathparse.QuoteOverflowingDigits(deletePath)})
 	}
 	for _, reviewPath := range assistedRemediation.ReviewPaths {
-		paths = append(paths, armotypes.PosturePaths{ResourceID: resourceID, ReviewPath: reviewPath})
+		paths = append(paths, armotypes.PosturePaths{ResourceID: resourceID, ReviewPath: pathparse.QuoteOverflowingDigits(reviewPath)})
 	}
 	for _, fixPath := range assistedRemediation.FixPaths {
+		fixPath.Path = pathparse.QuoteOverflowingDigits(fixPath.Path)
 		paths = append(paths, armotypes.PosturePaths{ResourceID: resourceID, FixPath: fixPath})
 	}
 	if assistedRemediation.FixCommand != "" {

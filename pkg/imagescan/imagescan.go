@@ -129,6 +129,14 @@ func hasHiddenDBURLUserinfo(rawURL string, u *url.URL) bool {
 }
 
 type RegistryCredentials struct {
+	// RepositoryPath is the normalized pull-secret path used when selecting
+	// credentials for a mapped scan. An empty path covers the whole registry.
+	RepositoryPath string `json:"-" yaml:"-"`
+
+	// TargetImage confines a CLI login to the one image without a named
+	// pull secret when the same authority matches both scan attempts.
+	TargetImage string `json:"-" yaml:"-"`
+
 	Authority string
 	Username  string
 	Password  string
