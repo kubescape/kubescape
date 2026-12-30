@@ -70,9 +70,10 @@ func asDeployments(rule *reporthandling.PolicyRule, objects []map[string]any) ([
 		if names[name] > 1 {
 			// A finding can name a workload without holding it. Another workload
 			// has the same name, so this one needs a name of its own. A slash
-			// can't be part of a real name.
+			// can't be part of a real name. No object has the text in any other
+			// field either, so where a response has it, it is this name.
 			unique := fmt.Sprintf("%s/template-%d/", name.name, i)
-			for names[workloadName{name.namespace, unique}] > 0 {
+			for slices.ContainsFunc(objects, func(object map[string]any) bool { return holdsText(object, unique) }) {
 				unique += "/"
 			}
 			metadata, _ := object["metadata"].(map[string]any)
@@ -92,6 +93,23 @@ func asDeployments(rule *reporthandling.PolicyRule, objects []map[string]any) ([
 		evaluated.names = strings.NewReplacer(renamed...)
 	}
 	return input, evaluated.restore
+}
+
+// holdsText reports whether text is part of a string in value.
+func holdsText(value any, text string) bool {
+	switch v := value.(type) {
+	case string:
+		return strings.Contains(v, text)
+	case map[string]any:
+		for key, field := range v {
+			if strings.Contains(key, text) || holdsText(field, text) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(v, func(item any) bool { return holdsText(item, text) })
+	}
+	return false
 }
 
 type workloadName struct{ namespace, name string }
