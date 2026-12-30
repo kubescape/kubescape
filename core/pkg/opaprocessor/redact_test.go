@@ -2431,3 +2431,26 @@ func TestRedactCommandLine_KeytoolNeedsACommand(t *testing.T) {
 	redactCommandLine(command, args)
 	assert.Equal(t, []string{"-keypass:file", "token=store"}, args)
 }
+
+// Secret-named URL query parameters are masked in the query component only;
+// paths, fragments and shell boundaries stay intact.
+func TestRedactURLQuerySecrets(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"https://api.example.com/data?token=" + fake + "&page=2", "https://api.example.com/data?token=XXXXXX&page=2"},
+		{"curl https://api.example.com/data?api_key=" + fake + "&page=2", "curl https://api.example.com/data?api_key=XXXXXX&page=2"},
+		{"https://api.example.com/data?token=" + fake + "#section", "https://api.example.com/data?token=XXXXXX#section"},
+		{"https://api.example.com/data?api%5Fkey=" + fake, "https://api.example.com/data?api%5Fkey=XXXXXX"},
+		{`curl "https://api.example.com/a&b?token=` + fake + `"`, `curl "https://api.example.com/a&b?token=XXXXXX"`},
+		{"https://api.example.com/data?x=1&y=2", "https://api.example.com/data?x=1&y=2"},
+		{"https://api.example.com/data#frag?token=" + fake, "https://api.example.com/data#frag?token=" + fake},
+		{`curl "https://api.example.com/data?token=` + fake + `&page=2"`, `curl "https://api.example.com/data?token=XXXXXX&page=2"`},
+		{"curl https://api.example.com/data?token=" + fake + " && echo done", "curl https://api.example.com/data?token=XXXXXX && echo done"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
