@@ -2011,6 +2011,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 
 	// An enumerator may project away sourcePath just like the rule itself.
 	// Restore identity before building the scope or writing back to the catalog.
+	var ambiguousSelections []workloadinterface.IMetadata
 	if len(candidates) > 0 && ruleEnumeratorData(rule) != "" {
 		resolved := inputResources[:0]
 		for _, selected := range inputResources {
@@ -2020,7 +2021,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 					if len(matches) == 0 {
 						matches = group
 					}
-					opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, matches, errors.New("ambiguous generated manifest in enumerator result"))
+					ambiguousSelections = append(ambiguousSelections, matches...)
 					continue
 				}
 				selected = matches[0]
@@ -2035,6 +2036,13 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	// evaluatedObjects, the full aggregated input, so a rule that joins
 	// across kinds still sees every kind it matched).
 	enumeratedIDs := enumeratedScope(rule, inputResources)
+	// An ambiguous selection cannot undo a definite one, regardless of
+	// enumerator order. Ambiguous rule failures are handled separately below.
+	for _, candidate := range ambiguousSelections {
+		if _, selected := enumeratedIDs[candidate.GetID()]; !selected {
+			opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, []workloadinterface.IMetadata{candidate}, errors.New("ambiguous generated manifest in enumerator result"))
+		}
+	}
 
 	var addedResources []workloadinterface.IMetadata
 	for _, inputResource := range inputResources {

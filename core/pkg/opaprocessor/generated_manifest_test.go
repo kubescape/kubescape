@@ -34,11 +34,13 @@ deny contains alert if {
 }`
 	projected := strings.Replace(selectFirst, "[job]", `[{"apiVersion": job.apiVersion, "kind": job.kind, "metadata": job.metadata}]`, 1)
 	for _, tc := range []struct {
-		name, prefix, enumerator string
-		field                    string
-		lastFails, cached        bool
-		firstStatus, lastStatus  apis.ScanningStatus
+		name, prefix, enumerator    string
+		field                       string
+		bothPass, lastFails, cached bool
+		firstStatus, lastStatus     apis.ScanningStatus
 	}{
+		{name: "definite and ambiguous selections", prefix: "migrate-", enumerator: selectFirst, bothPass: true, firstStatus: apis.StatusPassed, lastStatus: apis.StatusSkipped},
+		{name: "definite selection ambiguous failure", prefix: "migrate-", enumerator: selectFirst, firstStatus: apis.StatusSkipped, lastStatus: apis.StatusSkipped},
 		{name: "ambiguous enumerator", prefix: "migrate-", enumerator: projected, firstStatus: apis.StatusSkipped, lastStatus: apis.StatusSkipped},
 		{name: "projected enumerator", prefix: "seed-", enumerator: projected, firstStatus: apis.StatusFailed},
 		{name: "numeric projection", prefix: "seed-", field: "parallelism", firstStatus: apis.StatusFailed, lastStatus: apis.StatusPassed},
@@ -51,7 +53,7 @@ deny contains alert if {
 		{name: "non-enumerated last fails", prefix: "seed-", enumerator: selectFirst, lastFails: true, firstStatus: apis.StatusPassed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			first := localworkload.NewLocalWorkload(job("migrate-", !tc.lastFails))
+			first := localworkload.NewLocalWorkload(job("migrate-", !tc.bothPass && !tc.lastFails))
 			first.SetPath("manifest.yaml:0")
 			obj := job(tc.prefix, tc.lastFails)
 			if tc.lastFails {
