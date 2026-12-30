@@ -20,10 +20,6 @@ import (
 // in the manifest. The objects in the rule's response get their type back, and
 // nothing outside the evaluation sees the Deployment.
 
-// templateTypeKey holds the real type of a workload evaluated as a Deployment. It
-// is a top-level field, next to metadata and spec, which no rule reads.
-const templateTypeKey = "kubescape.io/template-type"
-
 // podTemplateObjects returns the objects in index with a Pod template that rule
 // checks although it doesn't name their kind.
 func podTemplateObjects(index resourceGroupIndex, rule *reporthandling.PolicyRule) []workloadinterface.IMetadata {
@@ -68,7 +64,6 @@ func asDeployments(rule *reporthandling.PolicyRule, objects []map[string]any) ([
 	for _, i := range templates {
 		object := objects[i]
 		deployment := maps.Clone(object)
-		deployment[templateTypeKey] = map[string]any{"apiVersion": object["apiVersion"], "kind": object["kind"]}
 		deployment["apiVersion"], deployment["kind"] = "apps/v1", "Deployment"
 
 		name := nameOf(object)
@@ -77,6 +72,9 @@ func asDeployments(rule *reporthandling.PolicyRule, objects []map[string]any) ([
 			// has the same name, so this one needs a name of its own. A slash
 			// can't be part of a real name.
 			unique := fmt.Sprintf("%s/template-%d/", name.name, i)
+			for names[workloadName{name.namespace, unique}] > 0 {
+				unique += "/"
+			}
 			metadata, _ := object["metadata"].(map[string]any)
 			metadata = maps.Clone(metadata)
 			if metadata == nil {
@@ -111,7 +109,9 @@ func nameIn(fields map[string]any) workloadName {
 
 // templateWorkloads undoes what asDeployments did to the workloads.
 type templateWorkloads struct {
-	// originals holds the workloads by the name the rule saw.
+	// originals holds the workloads by the name the rule saw. No Deployment of
+	// the manifests has one of these names, so the name is enough to recognize a
+	// workload in a response, whatever part of it the rule returns.
 	originals map[workloadName]map[string]any
 	// names replaces the unique names with the real ones. It is nil if there are none.
 	names *strings.Replacer
@@ -153,31 +153,38 @@ func (workloads templateWorkloads) restoreRemediation(remediation *reporthandlin
 	remediation.FixCommand = workloads.restoreString(remediation.FixCommand)
 }
 
-// restoreObject restores object, which can be a workload, an object of the rule's
-// own that names one, or anything that holds them.
+// restoreObject restores object, which can be a workload or a part of one, an
+// object of the rule's own that names one, or anything that holds them.
 func (workloads templateWorkloads) restoreObject(object map[string]any) {
-	if original, ok := object[templateTypeKey].(map[string]any); ok {
-		// Everything but the type and the name is as in the manifest.
-		object["apiVersion"], object["kind"] = original["apiVersion"], original["kind"]
-		delete(object, templateTypeKey)
-		if metadata, ok := object["metadata"].(map[string]any); ok {
-			if name, ok := metadata["name"].(string); ok {
-				metadata["name"] = workloads.restoreString(name)
-			}
-		}
-		return
-	}
 	// Some rules report an object of their own instead of the workload. It has
 	// the workload's kind, name and namespace.
-	if objectsenvelopes.IsTypeRegoResponseVector(object) && object["kind"] == "Deployment" {
-		if original, ok := workloads.originals[nameIn(object)]; ok {
-			object["kind"] = original["kind"]
-			if apiVersion, ok := object["apiVersion"]; !ok || apiVersion == "apps/v1" {
-				object["apiVersion"] = original["apiVersion"]
+	ownObject := objectsenvelopes.IsTypeRegoResponseVector(object)
+	name := nameOf(object)
+	if ownObject {
+		name = nameIn(object)
+	}
+	var original map[string]any
+	if apiVersion, ok := object["apiVersion"]; object["kind"] == "Deployment" && (!ok || apiVersion == "apps/v1") {
+		original = workloads.originals[name]
+	}
+	if original != nil {
+		object["apiVersion"], object["kind"] = original["apiVersion"], original["kind"]
+	}
+	if original != nil && !ownObject {
+		if metadata, ok := object["metadata"].(map[string]any); ok {
+			if real := nameOf(original).name; real != "" {
+				metadata["name"] = real
+			} else {
+				delete(metadata, "name")
 			}
 		}
 	}
 	for key, value := range object {
+		// The other fields of a workload are as in the manifest. A field that the
+		// manifest doesn't have was added by the rule.
+		if _, inManifest := original[key]; inManifest && !ownObject {
+			continue
+		}
 		object[key] = workloads.restoreValue(value)
 	}
 }

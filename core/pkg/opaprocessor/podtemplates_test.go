@@ -259,7 +259,6 @@ func TestPodTemplate_SyntheticFindingNamesTheRealKind(t *testing.T) {
 				opap := scanPodTemplates(t, podTemplateControl(rule, ""), reporthandlingv2.Directory, objects...)
 				report, err := json.Marshal([]any{opap.AllResources, opap.ResourcesResult})
 				require.NoError(t, err)
-				assert.NotContains(t, string(report), templateTypeKey)
 				assert.NotContains(t, string(report), "/template-")
 
 				var want, reported []string
@@ -360,6 +359,108 @@ func TestAsDeployments_RestoresNestedWorkloads(t *testing.T) {
 	got, err := json.Marshal(response[0].AlertObject.ExternalObjects)
 	require.NoError(t, err)
 	assert.JSONEq(t, string(want), string(got), "only the type and the name are restored")
+}
+
+// throughJSON returns value as a rule's response holds it, sharing nothing with
+// the input.
+func throughJSON(t *testing.T, value map[string]any) map[string]any {
+	t.Helper()
+	data, err := json.Marshal(value)
+	require.NoError(t, err)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	return decoded
+}
+
+func TestAsDeployments_RestoresAPartOfAWorkload(t *testing.T) {
+	rule := &podTemplateControl(privilegedRule, "").Rules[0]
+	rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout").GetObject()
+	part := func(object map[string]any) map[string]any {
+		return map[string]any{"apiVersion": object["apiVersion"], "kind": object["kind"], "metadata": object["metadata"]}
+	}
+	for name, deployment := range map[string]map[string]any{
+		"same name":  workloadManifest(t, "apps/v1", "Deployment").GetObject(),
+		"other name": {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": "other", "namespace": "prod"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			input, restore := asDeployments(rule, []map[string]any{deployment, rollout})
+			objects := []map[string]any{throughJSON(t, part(input[0])), throughJSON(t, part(input[1]))}
+			restore([]reporthandling.RuleResponse{{AlertObject: reporthandling.AlertObject{K8SApiObjects: objects}}})
+
+			assert.Equal(t, throughJSON(t, part(deployment)), objects[0], "a real Deployment is not changed")
+			assert.Equal(t, throughJSON(t, part(rollout)), objects[1])
+		})
+	}
+}
+
+func TestPodTemplate_RuleReturnsAPartOfTheWorkload(t *testing.T) {
+	rego := strings.Replace(privilegedRule, "[wl]", `[{"apiVersion": wl.apiVersion, "kind": wl.kind, "metadata": wl.metadata}]`, 1)
+	require.NotEqual(t, privilegedRule, rego)
+	// The ID of a workload from a file has the path of the file, which such a rule
+	// doesn't return. A workload from an in-memory manifest has no path.
+	inMemory := func(apiVersion, kind string) workloadinterface.IMetadata {
+		object := workloadManifest(t, apiVersion, kind).GetObject()
+		delete(object, localworkload.PathKey)
+		return workloadinterface.NewWorkloadObj(object)
+	}
+	rollout, deployment := inMemory("argoproj.io/v1alpha1", "Rollout"), inMemory("apps/v1", "Deployment")
+	opap := scanPodTemplates(t, podTemplateControl(rego, ""), reporthandlingv2.Directory, rollout, deployment)
+	for _, workload := range []workloadinterface.IMetadata{rollout, deployment} {
+		assert.Equal(t, apis.StatusFailed, podTemplateStatus(opap, workload.GetID()), workload.GetKind())
+	}
+}
+
+func TestAsDeployments_RestoresAWorkloadInsideAnother(t *testing.T) {
+	rule := &podTemplateControl(privilegedRule, "").Rules[0]
+	rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout").GetObject()
+	controller := workloadManifest(t, "v1", "ReplicationController").GetObject()
+	input, restore := asDeployments(rule, []map[string]any{rollout, controller})
+
+	outer := throughJSON(t, input[0])
+	outer["related"] = throughJSON(t, input[1])
+	restore([]reporthandling.RuleResponse{{AlertObject: reporthandling.AlertObject{K8SApiObjects: []map[string]any{outer}}}})
+
+	want := throughJSON(t, rollout)
+	want["related"] = throughJSON(t, controller)
+	assert.Equal(t, want, outer)
+}
+
+// Nothing in a manifest can pass for a converted workload.
+func TestPodTemplate_ManifestCannotChangeTheTypeOfADeployment(t *testing.T) {
+	rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout")
+	for name, forge := range map[string]func(map[string]any){
+		"marker": func(object map[string]any) {
+			object["kubescape.io/template-type"] = map[string]any{"apiVersion": "", "kind": ""}
+		},
+		"temporary name": func(object map[string]any) {
+			object["metadata"].(map[string]any)["name"] = "web/template-0/"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			plain, forged := workloadManifest(t, "apps/v1", "Deployment"), workloadManifest(t, "apps/v1", "Deployment").GetObject()
+			forged[localworkload.PathKey] = "forged.yaml:0"
+			forge(forged)
+			objects := []workloadinterface.IMetadata{rollout, plain, objectsenvelopes.NewObject(forged)}
+			opap := scanPodTemplates(t, podTemplateControl(privilegedRule, ""), reporthandlingv2.Directory, objects...)
+			for _, object := range objects {
+				assert.Equal(t, apis.StatusFailed, podTemplateStatus(opap, object.GetID()), object.GetID())
+			}
+		})
+	}
+}
+
+func TestAsDeployments_WorkloadsWithoutAName(t *testing.T) {
+	rule := &podTemplateControl(privilegedRule, "").Rules[0]
+	generated := func() map[string]any {
+		object := workloadManifest(t, "v1", "ReplicationController").GetObject()
+		object["metadata"] = map[string]any{"generateName": "web-", "namespace": "prod"}
+		return object
+	}
+	first, second := generated(), generated()
+	input, restore := asDeployments(rule, []map[string]any{first, second})
+	objects := []map[string]any{throughJSON(t, input[0]), throughJSON(t, input[1])}
+	restore([]reporthandling.RuleResponse{{AlertObject: reporthandling.AlertObject{K8SApiObjects: objects}}})
+	assert.Equal(t, []map[string]any{throughJSON(t, first), throughJSON(t, second)}, objects)
 }
 
 func TestRuleNamesObject_IrregularPlural(t *testing.T) {

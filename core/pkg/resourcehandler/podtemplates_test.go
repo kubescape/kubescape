@@ -106,6 +106,37 @@ spec: {template: {spec: {containers: [{name: app, image: "nginx:1.27"}]}}}
 	assert.Contains(t, allResources, ids[0])
 }
 
+// Two workloads with only a generateName have the same identity otherwise, and
+// the second one would take the place of the first.
+func TestManifestGetResources_PodTemplatesWithAGeneratedName(t *testing.T) {
+	const manifests = `apiVersion: v1
+kind: ReplicationController
+metadata: {generateName: web-, namespace: prod}
+spec: {template: {spec: {containers: [{name: app, image: "nginx:1.27"}]}}}
+---
+apiVersion: v1
+kind: ReplicationController
+metadata: {generateName: web-, namespace: prod}
+spec: {template: {spec: {containers: [{name: app, image: "nginx:1.27", securityContext: {privileged: true}}]}}}
+`
+	policies := []reporthandling.Framework{*mockFramework("test", []reporthandling.Control{
+		mockControl("test", []reporthandling.PolicyRule{mockRule("test", []reporthandling.RuleMatchObjects{
+			{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}},
+			{APIGroups: []string{"apps"}, APIVersions: []string{"v1"}, Resources: []string{"Deployment"}},
+		}, "")}),
+	})}
+	scanInfo := &cautils.ScanInfo{}
+	session := cautils.NewOPASessionObj(context.Background(), policies, nil, scanInfo, nil)
+	k8sResources, allResources, _, _, err := NewManifestResourceHandler([]byte(manifests)).GetResources(context.Background(), session, scanInfo)
+	require.NoError(t, err)
+	assert.Len(t, allResources, 2)
+	var ids []string
+	for _, group := range k8sResources {
+		ids = append(ids, group...)
+	}
+	assert.Len(t, ids, 2, "the rules must get both workloads")
+}
+
 func TestChecksPodTemplates_OnlyRulesThatRun(t *testing.T) {
 	rule := mockRule("test", []reporthandling.RuleMatchObjects{
 		{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}},
