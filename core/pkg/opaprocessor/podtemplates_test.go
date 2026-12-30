@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -237,6 +238,7 @@ func TestPodTemplate_SyntheticFindingNamesTheRealKind(t *testing.T) {
 	rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout")
 	deployment := workloadManifest(t, "apps/v1", "Deployment")
 	controller := workloadManifest(t, "v1", "ReplicationController")
+	legacy := workloadManifest(t, "extensions/v1beta1", "Deployment")
 	// As in the library, where the finding holds a Service and not the workload.
 	withoutWorkload := strings.Replace(vectorRule, `"relatedObjects": [wl]`, `"relatedObjects": []`, 1)
 
@@ -247,6 +249,7 @@ func TestPodTemplate_SyntheticFindingNamesTheRealKind(t *testing.T) {
 			{deployment, rollout},
 			{rollout, controller},
 			{rollout, controller, deployment},
+			{legacy, deployment},
 		} {
 			var kinds []string
 			for _, object := range objects {
@@ -261,14 +264,20 @@ func TestPodTemplate_SyntheticFindingNamesTheRealKind(t *testing.T) {
 
 				var want, reported []string
 				for _, object := range objects {
+					// A Deployment is reported as before. The type of the others is restored.
 					id := "/prod/" + object.GetKind() + "/web"
+					if object.GetKind() != "Deployment" || object.GetApiVersion() != "apps/v1" {
+						id = object.GetApiVersion() + id
+					}
 					if name == "holds the workload" {
-						id += "/" + object.GetID()
+						ids := []string{id, object.GetID()}
+						slices.Sort(ids)
+						id = strings.Join(ids, "/")
 					}
 					want = append(want, id)
 				}
 				for id, result := range opap.ResourcesResult {
-					if strings.HasPrefix(id, "/prod/") {
+					if _, manifest := opap.AllResources[id]; !manifest {
 						assert.Equal(t, apis.StatusFailed, result.GetStatus(nil).Status())
 						reported = append(reported, id)
 					}
@@ -325,6 +334,32 @@ func TestAsDeployments_RestoresTheNameEverywhere(t *testing.T) {
 	assert.Equal(t, "Deployment web", responses[0].AlertMessage)
 	assert.Equal(t, "Rollout", responses[0].RelatedObjects[0].Object["kind"])
 	assert.Equal(t, "argoproj.io/v1alpha1", responses[0].RelatedObjects[0].Object["apiVersion"])
+}
+
+func TestAsDeployments_RestoresNestedWorkloads(t *testing.T) {
+	rule := &podTemplateControl(privilegedRule, "").Rules[0]
+	manifest := func(apiVersion, kind string) map[string]any {
+		object := workloadManifest(t, apiVersion, kind).GetObject()
+		object["metadata"].(map[string]any)["annotations"] = map[string]any{"note": "web/template-1/"}
+		return object
+	}
+	deployment, rollout := manifest("apps/v1", "Deployment"), manifest("argoproj.io/v1alpha1", "Rollout")
+	input, restore := asDeployments(rule, []map[string]any{deployment, rollout})
+	require.Equal(t, "web/template-1/", nameOf(input[1]).name)
+
+	// The response is decoded from JSON, so it shares nothing with the input.
+	var held map[string]any
+	data, err := json.Marshal(map[string]any{"workloads": []any{input[1], map[string]any{"deep": input[1]}}})
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(data, &held))
+	response := []reporthandling.RuleResponse{{AlertObject: reporthandling.AlertObject{ExternalObjects: held}}}
+	restore(response)
+
+	want, err := json.Marshal(map[string]any{"workloads": []any{rollout, map[string]any{"deep": rollout}}})
+	require.NoError(t, err)
+	got, err := json.Marshal(response[0].AlertObject.ExternalObjects)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(want), string(got), "only the type and the name are restored")
 }
 
 func TestRuleNamesObject_IrregularPlural(t *testing.T) {

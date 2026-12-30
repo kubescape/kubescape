@@ -214,7 +214,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 			k8sResources[i] = append(k8sResources[i], ids...)
 		}
 	}
-	addPodTemplateWorkloads(sessionObj.Policies, excludedRulesMap, scanningScope, mappedResources, k8sResources, allResources)
+	addPodTemplateWorkloads(sessionObj.Policies, excludedRulesMap, scanningScope, selected, mappedResources, k8sResources, allResources)
 
 	logger.L().StopSuccess("Done accessing local objects")
 	skipControls, includeControls := sessionObj.SkipControls, sessionObj.IncludeControls

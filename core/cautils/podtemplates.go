@@ -3,6 +3,7 @@ package cautils
 import (
 	"strings"
 
+	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/opa-utils/reporthandling"
 )
 
@@ -42,6 +43,15 @@ func ChecksPodTemplates(rule *reporthandling.PolicyRule) bool {
 		ruleMatchesKind(rule, "apps", "v1", "Deployment") && ruleMatchesKind(rule, "", "v1", "Pod")
 }
 
+// RuleNamesObject reports whether rule matches the type of object itself. It then
+// gets the object as it is.
+func RuleNamesObject(rule *reporthandling.PolicyRule, object map[string]any) bool {
+	apiVersion, _ := object["apiVersion"].(string)
+	kind, _ := object["kind"].(string)
+	group, version := k8sinterface.SplitApiVersion(apiVersion)
+	return ruleMatchesKind(rule, group, version, kind)
+}
+
 func ruleMatchesKind(rule *reporthandling.PolicyRule, group, version, kind string) bool {
 	matches := func(values []string, accepted ...string) bool {
 		for _, value := range values {
@@ -57,9 +67,10 @@ func ruleMatchesKind(rule *reporthandling.PolicyRule, group, version, kind strin
 	if group == "" {
 		groups = append(groups, "core")
 	}
+	resources := ManifestResourceAliases(kind)
 	for i := range rule.Match {
 		match := &rule.Match[i]
-		if matches(match.APIGroups, groups...) && matches(match.APIVersions, version) && matches(match.Resources, kind, kind+"s") {
+		if matches(match.APIGroups, groups...) && matches(match.APIVersions, version) && matches(match.Resources, resources...) {
 			return true
 		}
 	}

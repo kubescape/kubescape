@@ -13,16 +13,14 @@ import (
 // of a workload of any kind and is evaluated in scanningScope.
 func checksPodTemplates(frameworks []reporthandling.Framework, excludedRules map[string]bool, scanningScope reporthandling.ScanningScopeType) bool {
 	warned := map[string]struct{}{}
-	for f := range frameworks {
-		for c := range frameworks[f].Controls {
-			control := &frameworks[f].Controls[c]
-			rules := control.Rules
-			for r := range rules {
+	for _, framework := range frameworks {
+		for _, control := range framework.Controls {
+			for _, rule := range control.Rules {
 				// As in Policies.Set, a rule in the map is excluded whatever its value.
-				if _, excluded := excludedRules[rules[r].Name]; excluded || !cautils.ChecksPodTemplates(&rules[r]) {
+				if _, excluded := excludedRules[rule.Name]; excluded || !cautils.ChecksPodTemplates(&rule) {
 					continue
 				}
-				if !cautils.ShouldSkipRuleWithWarned(*control, rules[r], scanningScope, warned) {
+				if !cautils.ShouldSkipRuleWithWarned(control, rule, scanningScope, warned) {
 					return true
 				}
 			}
@@ -32,8 +30,9 @@ func checksPodTemplates(frameworks []reporthandling.Framework, excludedRules map
 }
 
 // addPodTemplateWorkloads adds the loaded workloads whose kind no rule names, but
-// whose Pod template the rules check, to the resources to scan.
-func addPodTemplateWorkloads(frameworks []reporthandling.Framework, excludedRules map[string]bool, scanningScope reporthandling.ScanningScopeType, loaded map[string][]workloadinterface.IMetadata, k8sResources cautils.K8SResources, allResources map[string]workloadinterface.IMetadata) {
+// whose Pod template the rules check, to the resources to scan. In a scan of a
+// single resource that is at most selected, the resource itself.
+func addPodTemplateWorkloads(frameworks []reporthandling.Framework, excludedRules map[string]bool, scanningScope reporthandling.ScanningScopeType, selected workloadinterface.IMetadata, loaded map[string][]workloadinterface.IMetadata, k8sResources cautils.K8SResources, allResources map[string]workloadinterface.IMetadata) {
 	if !checksPodTemplates(frameworks, excludedRules, scanningScope) {
 		return
 	}
@@ -48,6 +47,9 @@ func addPodTemplateWorkloads(frameworks []reporthandling.Framework, excludedRule
 	for _, resourceType := range slices.Sorted(maps.Keys(loaded)) {
 		for _, workload := range loaded[resourceType] {
 			id := workload.GetID()
+			if selected != nil && id != selected.GetID() {
+				continue
+			}
 			if _, ok := added[id]; ok || !cautils.HasPodTemplate(workload.GetObject()) {
 				continue
 			}
@@ -62,7 +64,8 @@ func addPodTemplateWorkloads(frameworks []reporthandling.Framework, excludedRule
 // single resource. In files, that is a Deployment for a workload whose Pod
 // template the rule checks without naming its kind.
 func kindForRule(resource workloadinterface.IWorkload, rule *reporthandling.PolicyRule, scanningScope reporthandling.ScanningScopeType) string {
-	if scanningScope == reporthandling.ScopeFile && cautils.ChecksPodTemplates(rule) && cautils.HasPodTemplate(resource.GetObject()) {
+	if scanningScope == reporthandling.ScopeFile && cautils.ChecksPodTemplates(rule) &&
+		cautils.HasPodTemplate(resource.GetObject()) && !cautils.RuleNamesObject(rule, resource.GetObject()) {
 		return "Deployment"
 	}
 	return resource.GetKind()

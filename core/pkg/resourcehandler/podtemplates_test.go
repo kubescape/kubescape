@@ -128,10 +128,57 @@ func TestChecksPodTemplates_OnlyRulesThatRun(t *testing.T) {
 	assert.False(t, check(old, "", nil), "a rule for older versions of Kubescape")
 }
 
+// A scan of a single resource must not report a workload next to it.
+func TestGetResources_SelectedResourceLeavesOutOtherPodTemplates(t *testing.T) {
+	const manifests = `apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: prod}
+spec: {template: {spec: {containers: [{name: app, image: "nginx:1.27"}]}}}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata: {name: web, namespace: prod}
+spec: {template: {spec: {containers: [{name: app, image: "nginx:1.27"}]}}}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata: {name: other, namespace: prod}
+spec: {template: {spec: {containers: [{name: app, image: "nginx:1.27"}]}}}
+`
+	policies := []reporthandling.Framework{*mockFramework("test", []reporthandling.Control{
+		mockControl("test", []reporthandling.PolicyRule{mockRule("test", []reporthandling.RuleMatchObjects{
+			{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}},
+			{APIGroups: []string{"apps"}, APIVersions: []string{"v1"}, Resources: []string{"Deployment"}},
+		}, "")}),
+	})}
+	path := filepath.Join(t.TempDir(), "app.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(manifests), 0o600))
+
+	for name, handler := range map[string]IResourceHandler{"files": NewFileResourceHandler(), "in memory": NewManifestResourceHandler([]byte(manifests))} {
+		for _, selected := range [][2]string{{"apps/v1", "Deployment"}, {"argoproj.io/v1alpha1", "Rollout"}} {
+			t.Run(name+"/"+selected[1], func(t *testing.T) {
+				scanInfo := &cautils.ScanInfo{InputPatterns: []string{path}, ScanObject: scanObject(selected[0], selected[1], "prod", "web")}
+				session := cautils.NewOPASessionObj(context.Background(), policies, nil, scanInfo, nil)
+				k8sResources, allResources, _, _, err := handler.GetResources(context.Background(), session, scanInfo)
+				require.NoError(t, err)
+				scanned := map[string]struct{}{}
+				for _, group := range k8sResources {
+					for _, id := range group {
+						scanned[allResources[id].GetKind()+"/"+allResources[id].GetName()] = struct{}{}
+					}
+				}
+				assert.Equal(t, map[string]struct{}{selected[1] + "/web": {}}, scanned)
+			})
+		}
+	}
+}
+
 func TestKindForRule(t *testing.T) {
 	pods := reporthandling.RuleMatchObjects{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}}
 	deployments := reporthandling.RuleMatchObjects{APIGroups: []string{"apps"}, APIVersions: []string{"v1"}, Resources: []string{"Deployment"}}
 	podRule := mockRule("pods", []reporthandling.RuleMatchObjects{pods, deployments}, "")
+	rolloutRule := mockRule("rollouts", []reporthandling.RuleMatchObjects{pods, deployments,
+		{APIGroups: []string{"argoproj.io"}, APIVersions: []string{"*"}, Resources: []string{"rollouts"}}}, "")
 	deploymentRule := mockRule("deployments", []reporthandling.RuleMatchObjects{deployments}, "")
 	rollout := workloadinterface.NewWorkloadObj(map[string]any{
 		"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout",
@@ -140,5 +187,6 @@ func TestKindForRule(t *testing.T) {
 
 	assert.Equal(t, "Deployment", kindForRule(rollout, &podRule, reporthandling.ScopeFile))
 	assert.Equal(t, "Rollout", kindForRule(rollout, &deploymentRule, reporthandling.ScopeFile))
+	assert.Equal(t, "Rollout", kindForRule(rollout, &rolloutRule, reporthandling.ScopeFile), "the rule names the kind")
 	assert.Equal(t, "Rollout", kindForRule(rollout, &podRule, reporthandling.ScopeCluster), "its Pods are scanned")
 }
