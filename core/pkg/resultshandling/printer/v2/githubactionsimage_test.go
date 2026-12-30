@@ -10,6 +10,7 @@ import (
 
 	"github.com/anchore/grype/grype/match"
 	"github.com/anchore/grype/grype/vulnerability"
+	"github.com/anchore/syft/syft/file"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -97,6 +98,65 @@ func TestGitHubActionsPrinter_ImageScanMergesDuplicateMatches(t *testing.T) {
 	require.Len(t, lines, 1)
 	assert.Contains(t, lines[0], "Fixed in 3.3.2, 3.4.1.")
 	assert.Contains(t, summary, "| app:1.0 | 0 | 1 | 0 | 0 | 0 | 0 |")
+}
+
+func TestGitHubActionsPrinter_ImageScanDuplicateFixStatePrefersFixed(t *testing.T) {
+	tests := []struct {
+		name        string
+		firstState  vulnerability.FixState
+		secondState vulnerability.FixState
+	}{
+		{
+			name:        "not-fixed then fixed",
+			firstState:  vulnerability.FixStateNotFixed,
+			secondState: vulnerability.FixStateFixed,
+		},
+		{
+			name:        "fixed then not-fixed",
+			firstState:  vulnerability.FixStateFixed,
+			secondState: vulnerability.FixStateNotFixed,
+		},
+		{
+			name:        "wont-fix then fixed",
+			firstState:  vulnerability.FixStateWontFix,
+			secondState: vulnerability.FixStateFixed,
+		},
+		{
+			name:        "fixed then wont-fix",
+			firstState:  vulnerability.FixStateFixed,
+			secondState: vulnerability.FixStateWontFix,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first := containerScanningMatch("CVE-2026-5678", "High", "openssl", "a")
+			first.Vulnerability.Reference.Namespace = "namespace:first"
+			first.Vulnerability.Fix.State = tt.firstState
+			first.Package.Locations = file.NewLocationSet(file.NewLocation("/a"))
+
+			second := containerScanningMatch("CVE-2026-5678", "High", "openssl", "a")
+			second.Vulnerability.Reference.Namespace = "namespace:second"
+			second.Vulnerability.Fix.State = tt.secondState
+			second.Package.Locations = file.NewLocationSet(file.NewLocation("/b"))
+
+			matches := match.NewMatches(first, second)
+			require.Equal(t, 2, matches.Count(), "duplicate fixtures must both survive match deduplication")
+			sortedMatches := matches.Sorted()
+			require.Len(t, sortedMatches, 2)
+			assert.Equal(t, tt.firstState, sortedMatches[0].Vulnerability.Fix.State)
+			assert.Equal(t, tt.secondState, sortedMatches[1].Vulnerability.Fix.State)
+
+			annotations, summary := printGitHubActionsImageScan(t, []cautils.ImageScanData{{
+				Image:   "app:1.0",
+				Matches: matches,
+			}})
+
+			require.Len(t, errorLines(annotations), 1)
+			assert.Contains(t, annotations, "Fix state: fixed; version not specified.")
+			assert.Contains(t, summary, "| High | CVE-2026-5678 | openssl | 1.0.0 | fixed | - | app:1.0 |")
+		})
+	}
 }
 
 func TestGitHubActionsPrinter_ImageScanKeepsHighestRiskAcrossDuplicates(t *testing.T) {
@@ -297,7 +357,7 @@ func TestGitHubActionsPrinter_ImageScanPreservesFixState(t *testing.T) {
 			)
 
 			assert.Contains(t, annotations, tt.wantAnnotation)
-			assert.Contains(t, summary, tt.wantSummary)
+			assert.Contains(t, summary, "| High | CVE-2026-1234 | openssl | 1.0.0 | "+tt.wantSummary+" | - | app:1.0 |")
 		})
 	}
 }

@@ -145,6 +145,12 @@ func mergeDuplicateCVE(dst *imageprinter.CVE, src imageprinter.CVE) {
 		dst.Severity = src.Severity
 	}
 	dst.FixVersions = mergeFixVersions(dst.FixVersions, src.FixVersions)
+	if strings.EqualFold(
+		strings.TrimSpace(src.FixedState),
+		string(vulnerability.FixStateFixed),
+	) {
+		dst.FixedState = src.FixedState
+	}
 	dst.KEV = dst.KEV || src.KEV
 	dst.KEVKnown = dst.KEVKnown || src.KEVKnown
 	if epssScore(src.EPSS) > epssScore(dst.EPSS) {
