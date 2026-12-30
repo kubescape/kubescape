@@ -944,6 +944,11 @@ func (s *yamlSource) newline(at int) string {
 
 func (s *yamlSource) blockColumn(n *yaml.Node) int {
 	if n.Kind == yaml.SequenceNode {
+		if n.Style&yaml.FlowStyle == 0 && len(n.Content) > 0 {
+			if at, ok := s.dashOffset(n, n.Content[0]); ok {
+				return at - s.lineStart(at)
+			}
+		}
 		return n.Column - 1
 	}
 	if n.Kind == yaml.MappingNode && len(n.Content) > 0 {
@@ -1083,17 +1088,68 @@ func (s *yamlSource) lineStart(offset int) int {
 	return s.lines[sort.SearchInts(s.lines, offset+1)-1]
 }
 
+// leadingBlockDashes returns the byte offsets of consecutive leading YAML
+// block sequence indicators ("-") on line, stopping at comments or content.
+func leadingBlockDashes(line string) []int {
+	var dashes []int
+	for i := 0; i < len(line); i++ {
+		if line[i] == ' ' || line[i] == '\t' {
+			continue
+		}
+		if line[i] != '-' {
+			break
+		}
+		if i+1 == len(line) || line[i+1] == ' ' || line[i+1] == '\t' || lineBreakWidth(line[i+1:]) > 0 {
+			dashes = append(dashes, i)
+			continue
+		}
+		break
+	}
+	return dashes
+}
+
+// dashOffset returns the byte offset of the indicator ("-") introducing item
+// in block sequence parent. Scanning backwards avoids relying on
+// parent.Column, which points at the anchor or tag token rather than the
+// indicator column on anchored or tagged sequences.
+func (s *yamlSource) dashOffset(parent, item *yaml.Node) (int, bool) {
+	lineIdx := item.Line - 1
+	if lineIdx < 0 || lineIdx >= len(s.lines) {
+		return 0, false
+	}
+	pos := s.offset(item)
+	if pos >= s.lines[lineIdx] {
+		prefix := s.text[s.lines[lineIdx]:pos]
+		if strings.Contains(prefix, "-") && strings.Trim(prefix, " \t-") == "" {
+			// Use the rightmost indicator before item so nested items like
+			// "- - a" resolve to the inner sequence's dash.
+			return s.lines[lineIdx] + strings.LastIndexByte(prefix, '-'), true
+		}
+	}
+	minLine := max(parent.Line-1, 0)
+	for line := lineIdx - 1; line >= minLine; line-- {
+		lineStart := s.lines[line]
+		text := s.text[lineStart:s.lineEnd(lineStart)]
+		trimmed := strings.Trim(text, yamlBlanks)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if dashes := leadingBlockDashes(text); len(dashes) > 0 {
+			// On a compact nested line such as "- -", pick the rightmost
+			// indicator so inner items resolve to the inner sequence dash.
+			return lineStart + dashes[len(dashes)-1], true
+		}
+		break
+	}
+	return 0, false
+}
+
 // dash returns the offset of the indicator of an item of the block sequence
 // parent. The item itself can start on a later line, after comments, and an
 // empty item is reported right after its dash.
 func (s *yamlSource) dash(parent, item *yaml.Node) int {
-	for line := item.Line - 1; line >= parent.Line-1; line-- {
-		// The dashes of a sequence share a column, and only spaces or the dashes
-		// of outer sequences can come before one.
-		at := s.lines[line] + parent.Column - 1
-		if at < len(s.text) && s.text[at] == '-' && strings.Trim(s.text[s.lines[line]:at], " -") == "" {
-			return at
-		}
+	if at, ok := s.dashOffset(parent, item); ok {
+		return at
 	}
 	return s.offset(item)
 }

@@ -297,6 +297,12 @@ Several pieces hold this up:
   same rules using the field types from the client-go scheme. Custom resources are
   left as written, since their schema may declare a field nullable, and so are
   fields the Go type does not declare
+- resource quantities in built-in kinds have the text the apiserver gives them. It
+  rewrites `"1000m"` to `"1"`, `"1024Mi"` to `"1Gi"` and the number `0.5` to
+  `"500m"` before a policy runs, so a direct comparison such as
+  `limits.cpu == '1'` gives the same verdict offline. Custom resources keep the
+  text in the manifest, as they do at admission. Very large quantities are an
+  exception, see [Known gaps](#known-gaps)
 - file scans read manifests like kubectl. The loader parses YAML 1.2 (yaml.v3),
   where a bare `yes`, `no`, `on` or `off` is a string, while kubectl reads YAML 1.1
   and takes them as booleans. A document that fails the scheme check is parsed a
@@ -365,6 +371,21 @@ A known failure remains a failure; otherwise the resource is skipped. In both
 cases the affected control does not count as fully evaluated for scan coverage.
 Missing context does not trigger an admission denial under `failurePolicy: Fail`.
 Cluster-scoped resources still receive the apiserver's normal null binding.
+
+**Very large quantities keep their value.** The apiserver writes a quantity too
+large for any suffix as a much smaller one when it is spelled out in digits:
+`1000000000000000000000` becomes `"1"`. In exponent form, such as `1e+21`, it keeps
+its value. The engine keeps the text in the manifest instead, so `quantity()` sees
+the real size and a policy with an upper limit fails the resource. A cluster can
+still admit it, depending on how it is sent:
+
+| Written in the manifest | Policy sees with `kubectl apply` | Policy sees with a raw API request | Policy sees in a scan |
+| --- | --- | --- | --- |
+| the number `1000000000000000000000` | `1e+21` | `1` | `1000000000000000000000` |
+| the string `"1000000000000000000000"` | `1` | `1` | `1000000000000000000000` |
+
+`kubectl` rewrites the number to `1e+21` before sending it, which keeps the size.
+It sends the string unchanged.
 
 **Only CREATE is modelled.** A policy whose resource rules exclude CREATE is never
 matched offline.
