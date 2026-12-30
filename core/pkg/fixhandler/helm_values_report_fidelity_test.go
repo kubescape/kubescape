@@ -349,7 +349,7 @@ func TestWriteHelmValuesFile_MaskedInputOnlyInShellCommands(t *testing.T) {
 				require.NoError(t, err)
 				changed := strings.Replace(string(data), "  name: web\n", "  name: web\n  annotations:\n    "+field+"\n", 1)
 				require.NotEqual(t, string(data), changed)
-				require.NoError(t, os.WriteFile(path, []byte(changed), 0600))
+				require.NoError(t, os.WriteFile(path, []byte(changed), 0600)) // #nosec G703 -- the path is in the temporary folder of the test
 				return dir
 			}
 			resource := scanReportFromChart(t, chart(tt.scanned), opaprocessor.RedactForReport)
