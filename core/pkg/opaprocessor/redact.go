@@ -1282,13 +1282,15 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		optionValue := registryValue || runValue
 		if s.runOptions && !optionValue && !strings.HasPrefix(word, "-") {
 			// This word is the image.
+			var outer map[string]string
 			if len(s.valueClients) > 0 {
-				s.outerSeps = map[string]string{}
-				maps.Copy(s.outerSeps, s.userSeps)
+				outer = map[string]string{}
+				maps.Copy(outer, s.userSeps)
 			}
 			for _, client := range s.valueClients {
 				s.addUserClient(client)
 			}
+			s.outerSeps = outer
 			s.runOptions, s.valueClients = false, nil
 		} else if (name == "run" || name == "create") && s.registry && !s.registryOther && !optionValue {
 			s.runOptions = true
@@ -1665,6 +1667,10 @@ func (s *argState) addUserFlags(client userPasswordFlags) {
 	for _, flag := range client.flags {
 		if !strings.Contains(s.userSeps[flag], client.sep) {
 			s.userSeps[flag] += client.sep
+		}
+		// A client named after the image stays known in a nested run.
+		if s.outerSeps != nil && !strings.Contains(s.outerSeps[flag], client.sep) {
+			s.outerSeps[flag] += client.sep
 		}
 	}
 }
