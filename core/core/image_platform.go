@@ -346,7 +346,12 @@ func uniqueNodePlatforms(nodePlatforms map[string]string) []string {
 type platformConstraint struct {
 	operatingSystems map[string]struct{}
 	architectures    map[string]struct{}
-	invalid          bool
+	// ambiguous is set when an expression on a platform label does not
+	// enumerate the values it allows.
+	ambiguous bool
+	// unsatisfiable is set when the expressions leave no value for a platform
+	// label, so no Node can match.
+	unsatisfiable bool
 }
 
 func newPlatformConstraint() platformConstraint {
@@ -358,7 +363,8 @@ func newPlatformConstraint() platformConstraint {
 
 func (c platformConstraint) clone() platformConstraint {
 	cloned := newPlatformConstraint()
-	cloned.invalid = c.invalid
+	cloned.ambiguous = c.ambiguous
+	cloned.unsatisfiable = c.unsatisfiable
 	for value := range c.operatingSystems {
 		cloned.operatingSystems[value] = struct{}{}
 	}
@@ -386,7 +392,7 @@ func (c *platformConstraint) addAllowed(key string, values []string) {
 		}
 	}
 	if len(allowed) == 0 {
-		c.invalid = true
+		c.unsatisfiable = true
 		return
 	}
 
@@ -403,13 +409,13 @@ func (c *platformConstraint) addAllowed(key string, values []string) {
 		}
 	}
 	if len(target) == 0 {
-		c.invalid = true
+		c.unsatisfiable = true
 	}
 }
 
 func (c *platformConstraint) markAmbiguous(key string) {
 	if _, relevant := c.valuesForLabel(key); relevant {
-		c.invalid = true
+		c.ambiguous = true
 	}
 }
 
@@ -437,7 +443,7 @@ func platformsFromSchedulingConstraints(podSpec *corev1.PodSpec) []string {
 	for key, value := range podSpec.NodeSelector {
 		base.addExact(key, value)
 	}
-	if base.invalid {
+	if base.unsatisfiable {
 		return nil
 	}
 
@@ -470,7 +476,12 @@ requiredTerms:
 				constraint.markAmbiguous(expression.Key)
 			}
 		}
-		if constraint.invalid {
+		if constraint.unsatisfiable {
+			// Terms are ORed, so one that no Node can match does not limit
+			// the platforms the other terms allow.
+			continue
+		}
+		if constraint.ambiguous {
 			return nil
 		}
 		if len(constraint.operatingSystems) == 0 || len(constraint.architectures) == 0 {
@@ -487,6 +498,9 @@ requiredTerms:
 				platformSet[platform] = struct{}{}
 			}
 		}
+	}
+	if len(platformSet) == 0 {
+		return nil
 	}
 
 	platforms := make([]string, 0, len(platformSet))
