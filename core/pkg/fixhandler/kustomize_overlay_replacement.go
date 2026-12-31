@@ -46,7 +46,7 @@ func (t *replacementTarget) mayChange(path ...yamlPathPart) bool {
 // none of them patches the name, the earlier names are known: Kustomize then has only added
 // prefixes and suffixes to them.
 func (t *replacementTarget) mayHaveHadName(name string) bool {
-	if t.name == "" {
+	if t.name == "" || t.mayChange(yamlPathPart{key: "metadata"}, yamlPathPart{key: "name"}) {
 		return true
 	}
 	if t.sources == nil {

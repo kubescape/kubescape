@@ -122,6 +122,15 @@ func fixOverlayPathFrom(t *testing.T, root, overlayDir, relativePath, path strin
 
 func fixOverlayValueFrom(t *testing.T, root, overlayDir, relativePath, path, value string) (int, []error) {
 	t.Helper()
+	return fixOverlayValuesFrom(t, root, overlayDir, relativePath, map[string]string{path: value})
+}
+
+func fixOverlayValuesFrom(t *testing.T, root, overlayDir, relativePath string, values map[string]string) (int, []error) {
+	t.Helper()
+	expressions := make(map[string]armotypes.FixPath, len(values))
+	for path, value := range values {
+		expressions[path] = armotypes.FixPath{Path: path, Value: value}
+	}
 	rendered := renderOverlay(t, overlayDir)
 	handler := &FixHandler{localBasePath: root, reportObj: &reporthandlingv2.PostureReport{}}
 	return handler.ApplyChanges(context.Background(), []ResourceFixInfo{{
@@ -138,7 +147,7 @@ func fixOverlayValueFrom(t *testing.T, root, overlayDir, relativePath, path, val
 		kustomizeOverlayDir: overlayDir,
 		FilePath:            filepath.Join(overlayDir, "kustomization.yaml"),
 		reportedPath:        overlayDir,
-		YamlExpressions:     map[string]armotypes.FixPath{path: {Path: path, Value: value}},
+		YamlExpressions:     expressions,
 	}})
 }
 
@@ -1204,6 +1213,18 @@ func TestApplyKustomizeOverlay_ReplicasOfAnotherName(t *testing.T) {
 			assert.Equal(t, "3", fmt.Sprint(valueAt(renderOverlay(t, overlayDir), "spec.replicas")))
 		})
 	}
+}
+
+// A fix that renames the resource runs before the replicas, which then apply to the new name.
+func TestApplyKustomizeOverlay_ReplicasOfTheNameInTheFix(t *testing.T) {
+	root, overlayDir := writeHardenedOverlay(t, "  - app.yaml\n", "replicas: [{name: app, count: 7}]\n")
+	require.NoError(t, os.WriteFile(filepath.Join(root, "base", "app.yaml"), // Kustomize needs a resource for every entry
+		[]byte(strings.NewReplacer("name: my-app", "name: app", "kind: Deployment", "kind: StatefulSet").Replace(overlayContainersBase)), 0600))
+	require.Nil(t, valueAt(renderOverlay(t, overlayDir), "spec.replicas"))
+
+	requireRefused(t, overlayDir, func() (int, []error) {
+		return fixOverlayValuesFrom(t, root, overlayDir, "base/deployment.yaml", map[string]string{"metadata.name": "app", "spec.replicas": "3"})
+	})
 }
 
 // The fields of the overlay do not matter for a fix next to them if the base has the parent.
