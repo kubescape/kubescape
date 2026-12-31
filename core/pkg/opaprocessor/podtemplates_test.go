@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -344,7 +345,7 @@ func TestAsDeployments_RestoresNestedWorkloads(t *testing.T) {
 	}
 	deployment, rollout := manifest("apps/v1", "Deployment"), manifest("argoproj.io/v1alpha1", "Rollout")
 	input, restore := asDeployments(rule, []map[string]any{deployment, rollout})
-	require.Equal(t, "web/template-1//", nameOf(input[1]).name, "the manifests hold web/template-1/")
+	require.Equal(t, "web/template-2/", nameOf(input[1]).name, "the manifests hold web/template-1/")
 
 	// The response is decoded from JSON, so it shares nothing with the input.
 	var held map[string]any
@@ -447,6 +448,23 @@ func TestPodTemplate_ManifestCannotChangeTheTypeOfADeployment(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Text in a manifest can take many of the temporary names.
+func TestAsDeployments_ManyTemporaryNamesTaken(t *testing.T) {
+	rule := &podTemplateControl(privilegedRule, "").Rules[0]
+	deployment := workloadManifest(t, "apps/v1", "Deployment").GetObject()
+	rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout").GetObject()
+	controller := workloadManifest(t, "v1", "ReplicationController").GetObject()
+	var text strings.Builder
+	for i := range 1000 {
+		fmt.Fprintf(&text, "web/template-%d/ ", i)
+	}
+	deployment["metadata"].(map[string]any)["annotations"] = map[string]any{"text": text.String() + "/template-1001/template-1002/" + strings.Repeat("/", 1<<16)}
+
+	input, _ := asDeployments(rule, []map[string]any{deployment, rollout, controller})
+	assert.Equal(t, "web/template-1000/", nameOf(input[1]).name)
+	assert.Equal(t, "web/template-1003/", nameOf(input[2]).name)
 }
 
 func TestAsDeployments_WorkloadsWithoutAName(t *testing.T) {

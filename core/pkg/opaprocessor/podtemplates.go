@@ -1,9 +1,9 @@
 package opaprocessor
 
 import (
-	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
@@ -61,6 +61,8 @@ func asDeployments(rule *reporthandling.PolicyRule, objects []map[string]any) ([
 	input := slices.Clone(objects)
 	evaluated := templateWorkloads{originals: map[workloadName]map[string]any{}}
 	var renamed []string
+	var taken map[string]bool // the numbers no temporary name can have
+	number := 0
 	for _, i := range templates {
 		object := objects[i]
 		deployment := maps.Clone(object)
@@ -72,10 +74,16 @@ func asDeployments(rule *reporthandling.PolicyRule, objects []map[string]any) ([
 			// has the same name, so this one needs a name of its own. A slash
 			// can't be part of a real name. No object has the text in any other
 			// field either, so where a response has it, it is this name.
-			unique := fmt.Sprintf("%s/template-%d/", name.name, i)
-			for slices.ContainsFunc(objects, func(object map[string]any) bool { return holdsText(object, unique) }) {
-				unique += "/"
+			if taken == nil {
+				taken = map[string]bool{}
+				for _, object := range objects {
+					addTemplateNumbers(taken, object)
+				}
 			}
+			for number = max(number, i); taken[strconv.Itoa(number)]; number++ {
+			}
+			unique := name.name + templateMark + strconv.Itoa(number) + "/"
+			number++
 			metadata, _ := object["metadata"].(map[string]any)
 			metadata = maps.Clone(metadata)
 			if metadata == nil {
@@ -95,21 +103,30 @@ func asDeployments(rule *reporthandling.PolicyRule, objects []map[string]any) ([
 	return input, evaluated.restore
 }
 
-// holdsText reports whether text is part of a string in value.
-func holdsText(value any, text string) bool {
+const templateMark = "/template-"
+
+// addTemplateNumbers adds the numbers of all texts in value that look like the
+// end of a temporary name, such as /template-7/. It reads value once, however
+// many there are.
+func addTemplateNumbers(numbers map[string]bool, value any) {
 	switch v := value.(type) {
 	case string:
-		return strings.Contains(v, text)
+		for _, rest := range strings.Split(v, templateMark)[1:] {
+			// Without a slash the text ends here or, which counts, the next
+			// mark starts with it.
+			number, _, _ := strings.Cut(rest, "/")
+			numbers[number] = true
+		}
 	case map[string]any:
 		for key, field := range v {
-			if strings.Contains(key, text) || holdsText(field, text) {
-				return true
-			}
+			addTemplateNumbers(numbers, key)
+			addTemplateNumbers(numbers, field)
 		}
 	case []any:
-		return slices.ContainsFunc(v, func(item any) bool { return holdsText(item, text) })
+		for _, item := range v {
+			addTemplateNumbers(numbers, item)
+		}
 	}
-	return false
 }
 
 type workloadName struct{ namespace, name string }
