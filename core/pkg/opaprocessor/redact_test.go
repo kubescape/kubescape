@@ -1495,6 +1495,8 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		{"process substitutions after a double quoted brace", `echo ${x#"}"((}; ` + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		{"arithmetic after a single quoted literal", "echo '${x(}'; " + strings.Repeat("((i<(n+1))); ", over), false},
 		{"arithmetic after a single quote in double quotes", `echo "it's"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"arithmetic after an apostrophe in a substitution", `echo "$(echo "it's")"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in a substitution", `echo "$(echo "it's")"; echo @('a'"'"` + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"process substitutions after a brace in a substitution", "echo ${x#$(echo })((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		{"process substitutions after a brace in backticks", "echo ${x#`echo }`((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		// The (( groups a regex or a pattern here.

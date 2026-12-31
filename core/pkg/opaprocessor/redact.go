@@ -3523,6 +3523,12 @@ func arithmeticEnds(s string) map[int]int {
 	// The end of the arithmetic last found around a *( or the like.
 	arithmeticTo := -1
 	doubleQuoted := false
+	// Quote state and plain parentheses are local to each $( ) scope.
+	type quoteScope struct {
+		outerDouble bool
+		parens      int
+	}
+	var scopes []quoteScope
 	for i := 0; i < len(s); i++ {
 		if braces > 0 && strings.IndexByte("()\"'`", s[i]) >= 0 {
 			return ends
@@ -3568,11 +3574,26 @@ func arithmeticEnds(s string) map[int]int {
 			open, commands = open[:0], 0
 			i++
 		case '(':
+			command := startsCommand(s, i)
+			if command {
+				scopes = append(scopes, quoteScope{outerDouble: doubleQuoted})
+				doubleQuoted = false
+			} else if !doubleQuoted && len(scopes) > 0 {
+				scopes[len(scopes)-1].parens++
+			}
 			open = append(open, i)
-			if startsCommand(s, i) {
+			if command {
 				commands++
 			}
 		case ')':
+			if len(scopes) > 0 && !doubleQuoted {
+				if scopes[len(scopes)-1].parens == 0 {
+					doubleQuoted = scopes[len(scopes)-1].outerDouble
+					scopes = scopes[:len(scopes)-1]
+				} else {
+					scopes[len(scopes)-1].parens--
+				}
+			}
 			if len(open) == 0 {
 				continue
 			}
