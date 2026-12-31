@@ -305,6 +305,51 @@ func TestHarborListImages_InvalidInput(t *testing.T) {
 		require.ErrorContains(t, err, "harbor client not initialized")
 		assert.Nil(t, images)
 	})
+
+	t.Run("invalid project names send no requests", func(t *testing.T) {
+		for _, badProject := range []string{"..", ".", "proj/sub", "proj?x=1", "proj#f", "proj%2e%2e", strings.Repeat("a", 256)} {
+			api := &identityHarborAPI{}
+			a := &HarborAdaptor{host: "https://harbor.example", client: api}
+			images, err := a.ListImages(context.Background(), badProject)
+			require.ErrorContains(t, err, "invalid harbor project name", badProject)
+			assert.Nil(t, images)
+			assert.Empty(t, api.paths, badProject)
+		}
+	})
+
+	t.Run("invalid server host fails closed", func(t *testing.T) {
+		api := &identityHarborAPI{}
+		a := &HarborAdaptor{host: "https://harbor.example/sub", client: api}
+		images, err := a.ListImages(context.Background(), "proj")
+		require.ErrorContains(t, err, "invalid Harbor registry authority")
+		assert.Nil(t, images)
+		assert.Empty(t, api.paths)
+	})
+
+	t.Run("malformed server repository name fails closed", func(t *testing.T) {
+		for _, badRepo := range []string{"proj/..", "proj/team/../secret", "proj//app", "proj/app\nevil"} {
+			api := &mockHarborAPI{responses: map[string][]byte{
+				"/api/v2.0/projects/proj/repositories?page=1&page_size=100": []byte(fmt.Sprintf(`[{"name":%q}]`, badRepo)),
+			}}
+			a := &HarborAdaptor{host: "https://harbor.example", client: api}
+			images, err := a.ListImages(context.Background(), "proj")
+			require.ErrorContains(t, err, "invalid harbor repository returned by server", badRepo)
+			assert.Nil(t, images)
+		}
+	})
+
+	t.Run("malformed server tag name fails closed", func(t *testing.T) {
+		for _, badTag := range []string{"..", "v1/../../x", "v1\nevil", "v1:extra", strings.Repeat("a", 129)} {
+			api := &mockHarborAPI{responses: map[string][]byte{
+				"/api/v2.0/projects/proj/repositories?page=1&page_size=100":                             []byte(`[{"name":"proj/app"}]`),
+				"/api/v2.0/projects/proj/repositories/app/artifacts?with_tag=true&page=1&page_size=100": []byte(fmt.Sprintf(`[{"type":"IMAGE","tags":[{"name":%q}]}]`, badTag)),
+			}}
+			a := &HarborAdaptor{host: "https://harbor.example", client: api}
+			images, err := a.ListImages(context.Background(), "proj")
+			require.ErrorContains(t, err, "invalid harbor tag returned by server", badTag)
+			assert.Nil(t, images)
+		}
+	})
 }
 
 func TestHarborListImages_ReferencesUseHostAndPortWithoutScheme(t *testing.T) {

@@ -93,7 +93,8 @@ func TestHarborIdentity_ForeignAuthorityNeverMakesAPIRequests(t *testing.T) {
 func TestHarborIdentity_InvalidAuthorityDoesNotReachAPI(t *testing.T) {
 	for _, registry := range []string{
 		"https://robot:password@harbor.example", "https://harbor.example/other",
-		"harbor.example?token=test", "harbor.example#fragment", "ftp://harbor.example",
+		"harbor.example?token=test", "harbor.example?", "harbor.example#fragment",
+		"harbor.example#", "harbor.example:", "ftp://harbor.example",
 		"https://", "https://harbor.example:bad", "https://harbor.example/%zz",
 		"/harbor.example", "https://harbor.example//",
 	} {

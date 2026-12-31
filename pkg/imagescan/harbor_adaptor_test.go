@@ -208,6 +208,32 @@ func TestHarborAdaptor_Login_SecurityGuards(t *testing.T) {
 		}
 		assert.Zero(t, hits)
 	})
+	t.Run("rejects malformed registry hosts before network call", func(t *testing.T) {
+		var hits int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits++
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"with_chartmuseum": true}`))
+		}))
+		defer server.Close()
+
+		for _, badRegistry := range []string{
+			server.URL + "/subpath",
+			server.URL + "//",
+			server.URL + "?token=secret",
+			server.URL + "?",
+			server.URL + "#frag",
+			server.URL + "#",
+			"ftp://harbor.example",
+			"harbor.example:",
+			"harbor.example:bad",
+		} {
+			err := NewHarborAdaptor().Login(context.Background(), badRegistry, RegistryCredentials{})
+			require.ErrorContains(t, err, "invalid Harbor registry authority", badRegistry)
+			assert.NotContains(t, err.Error(), "secret")
+		}
+		assert.Zero(t, hits)
+	})
 }
 
 func TestExtractProjectAndRepo(t *testing.T) {
@@ -219,7 +245,23 @@ func TestExtractProjectAndRepo(t *testing.T) {
 	}{
 		{"myproject/myrepo", "myproject", "myrepo", false},
 		{"myproject/nested/repo", "myproject", "nested/repo", false},
+		{"team.alpha/sub--group/app__v1", "team.alpha", "sub--group/app__v1", false},
 		{"myrepo", "", "", true}, // Missing slash
+		{"/myrepo", "", "", true},
+		{"myproject/", "", "", true},
+		{"/", "", "", true},
+		{"../other", "", "", true},
+		{"./other", "", "", true},
+		{"myproject/..", "", "", true},
+		{"myproject/.", "", "", true},
+		{"myproject/team/../secret", "", "", true},
+		{"myproject//myrepo", "", "", true},
+		{"myproject/myrepo/", "", "", true},
+		{"myproject/myrepo?foo=bar", "", "", true},
+		{"myproject/myrepo#frag", "", "", true},
+		{"myproject/myrepo%2Fother", "", "", true},
+		{"MyProject/myrepo", "", "", true},
+		{"myproject/" + strings.Repeat("a", 246), "", "", true},
 	}
 
 	for _, tt := range tests {
@@ -688,6 +730,40 @@ func TestHarborAdaptor_GetImagesInformation(t *testing.T) {
 func TestHarborAdaptor_Destroy(t *testing.T) {
 	adaptor := NewHarborAdaptor()
 	assert.NoError(t, adaptor.Destroy())
+}
+
+func TestHarborAdaptor_RejectsInvalidIdentifiersBeforeAPIRequests(t *testing.T) {
+	api := &identityHarborAPI{}
+	a := &HarborAdaptor{host: "harbor.example", client: api}
+
+	badImages := []ContainerImageIdentifier{
+		{Registry: "harbor.example", Repository: "../other", Tag: "latest"},
+		{Registry: "harbor.example", Repository: "proj/..", Tag: "latest"},
+		{Registry: "harbor.example", Repository: "proj/team/../secret", Tag: "latest"},
+		{Registry: "harbor.example", Repository: "proj//app", Tag: "latest"},
+		{Registry: "harbor.example", Repository: "proj/app", Tag: ".."},
+		{Registry: "harbor.example", Repository: "proj/app", Tag: "v1/../../x"},
+		{Registry: "harbor.example", Repository: "proj/app", Tag: "   "},
+		{Registry: "harbor.example", Repository: "proj/app", Hash: "sha256:../secret"},
+		{Registry: "harbor.example", Repository: "proj/app", Hash: "sha256:"},
+		{Registry: "harbor.example", Repository: "proj/app", Hash: ".."},
+	}
+
+	statuses, err := a.GetImagesScanStatus(context.Background(), badImages)
+	require.Error(t, err)
+	require.Len(t, statuses, len(badImages))
+	for _, s := range statuses {
+		assert.False(t, s.IsScanAvailable)
+	}
+
+	reports, err := a.GetImagesVulnerabilities(context.Background(), badImages)
+	require.Error(t, err)
+	require.Len(t, reports, len(badImages))
+	for _, r := range reports {
+		assert.Empty(t, r.Vulnerabilities)
+	}
+
+	assert.Empty(t, api.paths)
 }
 
 func TestHarborAdaptor_LoginUsesHTTPClientOption(t *testing.T) {

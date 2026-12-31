@@ -126,6 +126,9 @@ func (a *HarborAdaptor) Login(ctx context.Context, registry string, credentials 
 	if err != nil {
 		return err
 	}
+	if _, err := harborRegistryAuthority(strings.TrimSpace(registry)); err != nil {
+		return err
+	}
 	if err := validateRegistryLoginSecurity(scheme, cleanHost, credentials, a.config.AllowInsecureHTTPCredentials, "WithHarborInsecureHTTPCredentials"); err != nil {
 		return err
 	}
@@ -170,11 +173,17 @@ func (a *HarborAdaptor) DescribeAdaptor() string {
 
 // extractProjectAndRepo splits the image repository string (e.g. myproject/myrepo) into project and repository parts
 func extractProjectAndRepo(repo string) (string, string, error) {
-	parts := strings.SplitN(repo, "/", 2)
-	if len(parts) != 2 {
+	project, name, ok := strings.Cut(repo, "/")
+	if !ok {
 		return "", "", fmt.Errorf("invalid harbor repository format: expected project/repository, got %s", repo)
 	}
-	return parts[0], parts[1], nil
+	if err := validateHarborProjectName(project); err != nil {
+		return "", "", err
+	}
+	if err := validateHarborRepositoryName(project, name); err != nil {
+		return "", "", err
+	}
+	return project, name, nil
 }
 
 // harborRepositoryPathSegment encodes a repository name for Harbor's v2 API.
@@ -210,6 +219,9 @@ func (a *HarborAdaptor) GetImagesScanStatus(ctx context.Context, imageIDs []Cont
 			return status, nil
 		}
 		if err := a.validateImageRegistry(imageID, host); err != nil {
+			return status, err
+		}
+		if err := validateHarborArtifactRef(ref, imageID.Hash != ""); err != nil {
 			return status, err
 		}
 
@@ -323,6 +335,9 @@ func (a *HarborAdaptor) GetImagesVulnerabilities(ctx context.Context, imageIDs [
 			return report, nil
 		}
 		if err := a.validateImageRegistry(imageID, host); err != nil {
+			return report, err
+		}
+		if err := validateHarborArtifactRef(ref, imageID.Hash != ""); err != nil {
 			return report, err
 		}
 

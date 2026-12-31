@@ -42,6 +42,9 @@ func (a *HarborAdaptor) ListImagesWithFilters(ctx context.Context, project strin
 	if err != nil {
 		return nil, err
 	}
+	if _, err := harborRegistryAuthority(host); err != nil {
+		return nil, err
+	}
 	_, cleanHost, err := parseRegistryHostAndScheme(host)
 	if err != nil {
 		return nil, err
@@ -52,6 +55,9 @@ func (a *HarborAdaptor) ListImagesWithFilters(ctx context.Context, project strin
 	project = strings.ToLower(strings.TrimSpace(project))
 	if project == "" {
 		return nil, errors.New("harbor project cannot be empty")
+	}
+	if err := validateHarborProjectName(project); err != nil {
+		return nil, err
 	}
 	escapedProject := url.PathEscape(project)
 
@@ -66,6 +72,9 @@ func (a *HarborAdaptor) ListImagesWithFilters(ctx context.Context, project strin
 		for _, r := range resp {
 			repo, ok := strings.CutPrefix(strings.TrimSpace(r.Name), project+"/")
 			if ok && repo != "" {
+				if err := validateHarborRepositoryName(project, repo); err != nil {
+					return 0, fmt.Errorf("invalid harbor repository returned by server: %w", err)
+				}
 				repos = append(repos, repo)
 			}
 		}
@@ -95,7 +104,13 @@ func (a *HarborAdaptor) ListImagesWithFilters(ctx context.Context, project strin
 				}
 				for _, t := range artifact.Tags {
 					tag := strings.TrimSpace(t.Name)
-					if tag == "" || !filters.MatchesTag(tag) {
+					if tag == "" {
+						continue
+					}
+					if err := validateHarborArtifactRef(tag, false); err != nil {
+						return 0, fmt.Errorf("invalid harbor tag returned by server: %w", err)
+					}
+					if !filters.MatchesTag(tag) {
 						continue
 					}
 					ref := fmt.Sprintf("%s/%s/%s:%s", cleanHost, project, repo, tag)
