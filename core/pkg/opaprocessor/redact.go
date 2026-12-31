@@ -3597,7 +3597,11 @@ func arithmeticEnds(s string) map[int]int {
 			wordStart = false
 		case '\\':
 			open, commands = open[:0], 0
-			if i+1 >= len(s) || s[i+1] != '\n' {
+			if len(scopes) > 0 && scopes[len(scopes)-1].backtick && scopes[len(scopes)-1].outerDouble &&
+				i+1 < len(s) && s[i+1] == '"' {
+				doubleQuoted = !doubleQuoted
+				wordStart = false
+			} else if i+1 >= len(s) || s[i+1] != '\n' {
 				wordStart = false
 			}
 			i++
@@ -3989,6 +3993,7 @@ func scanSubstitution(s string, i int) (int, bool) {
 // sh rules.
 func scanCommandSubstitution(s string, i int) int {
 	depth := 1
+	braces := 0
 	var quote byte
 	wordStart := true
 	for i += 2; i < len(s); i++ {
@@ -4009,11 +4014,17 @@ func scanCommandSubstitution(s string, i int) int {
 			} else if end, ok := scanSubstitution(s, i); ok {
 				i = end
 			}
-		case startsShellComment(s, i, wordStart):
+		case braces == 0 && startsShellComment(s, i, wordStart):
 			wordStart = true
 			for i+1 < len(s) && s[i+1] != '\n' {
 				i++
 			}
+		case c == '{' && i > 0 && s[i-1] == '$' && !escapedAt(s, i-1):
+			braces++
+			wordStart = false
+		case c == '}' && braces > 0:
+			braces--
+			wordStart = false
 		case c == '\'' || c == '"':
 			quote = c
 			wordStart = false

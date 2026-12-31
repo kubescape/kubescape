@@ -1023,6 +1023,9 @@ func TestRedactArg_ShellCommentWordBoundaries(t *testing.T) {
 		{"hash after an escaped space", "mysql $(echo a\\ #) -p" + fake + " app", "mysql $(echo a\\ #) -pXXXXXX app"},
 		{"hash after a backtick substitution", "mysql $(echo `:`#) -p" + fake + " app", "mysql $(echo `:`#) -pXXXXXX app"},
 		{"hash after a word character", "mysql $(echo :#) -p" + fake + " app", "mysql $(echo :#) -pXXXXXX app"},
+		{"hash after a parameter expansion space", "mysql -h $(echo ${h%% #*}) -p" + fake + " app", "mysql -h $(echo ${h%% #*}) -pXXXXXX app"},
+		{"hash after a parameter expansion default", "mysql $(echo ${v:- #}) -p" + fake + " app", "mysql $(echo ${v:- #}) -pXXXXXX app"},
+		{"hash in a nested substitution comment", "mysql $(echo ${v:-$(echo # don't\n:)}) -p" + fake + " app", "mysql $(echo ${v:-$(echo # don't\n:)}) -pXXXXXX app"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1520,6 +1523,8 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		{"process substitutions after an escaped dollar", `echo "\$(it's)"; echo @('a'"'"` + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"arithmetic after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
 		{"process substitutions after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in decoded backtick quotes", "echo \"a `echo \\\"it's\\\"` b\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in decoded backtick quotes", "echo \"a `echo \\\"it's\\\"` b\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"arithmetic after a backtick comment on the same line", "echo \"`# comment`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
 		{"process substitutions after a backtick comment on the same line", "echo \"`# comment`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"arithmetic after an apostrophe in a backtick comment", "echo \"`# don't\n:`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
