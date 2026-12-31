@@ -677,6 +677,9 @@ type argState struct {
 	// is the run's own.
 	runOptions   bool
 	valueClients []string
+	// outerSeps is userSeps without those clients. A run after the image starts
+	// a runtime of its own, where they do not apply.
+	outerSeps map[string]string
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
@@ -1279,12 +1282,19 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		optionValue := registryValue || runValue
 		if s.runOptions && !optionValue && !strings.HasPrefix(word, "-") {
 			// This word is the image.
+			if len(s.valueClients) > 0 {
+				s.outerSeps = map[string]string{}
+				maps.Copy(s.outerSeps, s.userSeps)
+			}
 			for _, client := range s.valueClients {
 				s.addUserClient(client)
 			}
 			s.runOptions, s.valueClients = false, nil
 		} else if (name == "run" || name == "create") && s.registry && !s.registryOther && !optionValue {
 			s.runOptions = true
+			if s.outerSeps != nil {
+				s.userSeps, s.outerSeps = s.outerSeps, nil
+			}
 		}
 
 		switch name {
