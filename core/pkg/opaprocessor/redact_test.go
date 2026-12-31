@@ -1501,6 +1501,10 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		{"process substitutions after an escaped dollar", `echo "\$(it's)"; echo @('a'"'"` + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"arithmetic after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
 		{"process substitutions after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in a backtick comment", "echo \"`# don't\n:`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in a backtick comment", "echo \"`# don't\n:`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in a substitution comment", "echo $(# don't\n:); " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in a substitution comment", "echo $(# don't\n:); echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"process substitutions after a brace in a substitution", "echo ${x#$(echo })((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		{"process substitutions after a brace in backticks", "echo ${x#`echo }`((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		// The (( groups a regex or a pattern here.

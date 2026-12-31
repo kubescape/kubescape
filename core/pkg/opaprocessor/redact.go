@@ -3503,6 +3503,11 @@ func arithmeticEnd(s string, i int) (int, bool) {
 	return 0, false
 }
 
+// startsShellComment reports whether s[i] starts a shell comment.
+func startsShellComment(s string, i int) bool {
+	return s[i] == '#' && (i == 0 || strings.IndexByte(" \t\n;&|()>`", s[i-1]) >= 0)
+}
+
 // arithmeticEnds is arithmeticEnd for every (( in s, in one pass. It maps the
 // index of the (( to the index of its last ). A (( with a backslash or a
 // backtick in it is left out, since counting its parentheses could then take
@@ -3533,6 +3538,13 @@ func arithmeticEnds(s string) map[int]int {
 	for i := 0; i < len(s); i++ {
 		if braces > 0 && strings.IndexByte("()\"'`", s[i]) >= 0 {
 			return ends
+		}
+		if !doubleQuoted && braces == 0 && startsShellComment(s, i) {
+			open, commands = open[:0], 0
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
 		}
 		if s[i] == '\'' && !doubleQuoted {
 			open, commands = open[:0], 0
@@ -3965,6 +3977,10 @@ func scanCommandSubstitution(s string, i int) int {
 				quote = 0
 			} else if end, ok := scanSubstitution(s, i); ok {
 				i = end
+			}
+		case startsShellComment(s, i):
+			for i+1 < len(s) && s[i+1] != '\n' {
+				i++
 			}
 		case c == '\'' || c == '"':
 			quote = c
