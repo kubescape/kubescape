@@ -220,7 +220,16 @@ func toCodeQualityIssue(ctl reportsummary.IControlSummary, ac *resourcesresults.
 func codeQualityFingerprint(controlID string, resource workloadinterface.IMetadata, resourceID, filePath string) string {
 	identity := resourceID
 	if resource != nil {
-		identity = apiGroup(resource.GetApiVersion()) + "/" + resource.GetKind() + "/" + resource.GetNamespace() + "/" + resource.GetName()
+		// A resource created from generateName has no name in its manifest, so
+		// its prefix stands in: without it, every such resource of a kind in a
+		// namespace and file shares one fingerprint, and GitLab shows one
+		// finding for all of them. A real name cannot contain "*". Two with
+		// the same prefix still share one, as two of the same name would.
+		name := resource.GetName()
+		if generateName := generateNameOf(resource); name == "" && generateName != "" {
+			name = generateName + "*"
+		}
+		identity = apiGroup(resource.GetApiVersion()) + "/" + resource.GetKind() + "/" + resource.GetNamespace() + "/" + name
 		// an RBAC subject can be bound more than once in the same file
 		if binding, _, ok := rbacSubjectBinding(resource); ok {
 			identity += "/" + binding.GetKind() + "/" + binding.GetNamespace() + "/" + binding.GetName()

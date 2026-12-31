@@ -21,15 +21,25 @@ func resourceDisplayName(resource workloadinterface.IMetadata) string {
 	if name := resource.GetName(); name != "" {
 		return name
 	}
+	generateName := generateNameOf(resource)
+	if generateName == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s*", singleLine(generateName))
+}
+
+// generateNameOf returns a resource's metadata.generateName, or "" if it has
+// none.
+func generateNameOf(resource workloadinterface.IMetadata) string {
+	if resource == nil {
+		return ""
+	}
 	metadata, ok := resource.GetObject()["metadata"].(map[string]any)
 	if !ok {
 		return ""
 	}
 	generateName, _ := metadata["generateName"].(string)
-	if generateName == "" {
-		return ""
-	}
-	return fmt.Sprintf("%s*", singleLine(generateName))
+	return generateName
 }
 
 // singleLine keeps a manifest-controlled label on one line and free of terminal
