@@ -226,27 +226,29 @@ func TestClassifyReportJSONMissingNamespaceCoverage(t *testing.T) {
 
 	tests := []struct {
 		name         string
-		coverage     *cautils.ScanCoverage
+		coverage     json.RawMessage
 		wantDegraded bool
 		wantVerdict  string
 		wantReason   string
 	}{
-		{"complete coverage", complete(), false, VerdictResolved, ReasonControlPassed},
-		{"empty coverage", &cautils.ScanCoverage{MissingNamespaceControls: []string{}}, false, VerdictResolved, ReasonControlPassed},
 		{"no coverage", nil, true, VerdictUnverified, ReasonCoverageInsufficient},
-		{"missing namespace controls", &cautils.ScanCoverage{MissingNamespaceControls: []string{"C-0013"}}, true, VerdictUnverified, ReasonCoverageInsufficient},
-		{"missing namespace controls with degraded flag", &cautils.ScanCoverage{MissingNamespaceControls: []string{"C-0013"}, Degraded: true}, true, VerdictUnverified, ReasonCoverageInsufficient},
+		{"empty namespace gaps", json.RawMessage(`{"missingNamespaceControls":[]}`), false, VerdictResolved, ReasonControlPassed},
+		{"namespace gap without aggregate flag", json.RawMessage(`{"missingNamespaceControls":["C-0013"]}`), true, VerdictUnverified, ReasonCoverageInsufficient},
+		{"namespace gap with false aggregate flag", json.RawMessage(`{"missingNamespaceControls":["C-0013"],"degraded":false}`), true, VerdictUnverified, ReasonCoverageInsufficient},
+		{"namespace gap with true aggregate flag", json.RawMessage(`{"missingNamespaceControls":["C-0013"],"degraded":true}`), true, VerdictUnverified, ReasonCoverageInsufficient},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			raw, err := ReportJSON(report, tt.coverage)
+			raw, err := json.Marshal(struct {
+				*reporthandlingv2.PostureReport
+				ScanCoverage json.RawMessage `json:"scanCoverage,omitempty"`
+			}{report, tt.coverage})
 			require.NoError(t, err)
 			resp, err := ClassifyReportJSON(raw, false, items)
 			require.NoError(t, err)
 			require.Len(t, resp.Results, len(items))
 
 			pass := resp.Results[0]
-			t.Logf("pass verdict=%s reason=%s degraded=%t", pass.Verdict, pass.Reason, resp.Degraded)
 			assert.Equal(t, tt.wantVerdict, pass.Verdict)
 			assert.Equal(t, tt.wantReason, pass.Reason)
 			assert.Equal(t, tt.wantDegraded, resp.Degraded)
