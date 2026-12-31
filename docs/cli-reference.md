@@ -1452,6 +1452,9 @@ A field stays in place, and its control is listed as unfixed, when:
 - The manifest changed since the scan, so that the field, its value or its container
   is no longer the scanned one. Re-scan it first.
 - It is part of a YAML anchor or alias.
+- Another setting needs it. A Windows HostProcess Pod is only valid with `hostNetwork`,
+  and a volume mount with `mountPropagation: Bidirectional` only in a `privileged`
+  container.
 - The resource comes from a cluster scan, a Kustomize overlay or a Helm chart.
 - The resource is not a built-in workload, such as a `Pod`, `Deployment` or
   `CronJob`. The schema of a custom resource can require the field.

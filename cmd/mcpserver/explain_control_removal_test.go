@@ -19,16 +19,24 @@ func TestExplainControl_AutoFixAvailableForARemovableField(t *testing.T) {
 	for name, test := range map[string]struct {
 		apiVersion, kind, path string
 		want                   bool
+		hostProcess            bool
 	}{
-		"removable field": {"apps/v1", "Deployment", "spec.template.spec.hostNetwork", true},
-		"other field":     {"apps/v1", "Deployment", "spec.template.spec.volumes[0]", false},
-		"custom resource": {"example.com/v1", "Sandbox", "spec.template.spec.hostNetwork", false},
+		"removable field":       {"apps/v1", "Deployment", "spec.template.spec.hostNetwork", true, false},
+		"field a setting needs": {"apps/v1", "Deployment", "spec.template.spec.hostNetwork", false, true},
+		"other field":           {"apps/v1", "Deployment", "spec.template.spec.volumes[0]", false, false},
+		"custom resource":       {"example.com/v1", "Sandbox", "spec.template.spec.hostNetwork", false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			res := remediationClusterResource(test.kind, "nginx", "default")
 			res.GetObject()["apiVersion"] = test.apiVersion
 			res.GetObject()["sourcePath"] = "deploy.yaml:0"
+			if test.hostProcess {
+				res.GetObject()["spec"] = map[string]any{"template": map[string]any{"spec": map[string]any{
+					"hostNetwork":     true,
+					"securityContext": map[string]any{"windowsOptions": map[string]any{"hostProcess": true}},
+				}}}
+			}
 			res.IMetadata = nil
 			res.ResourceID = res.GetID()
 			res.Source = &reporthandling.Source{FileType: reporthandling.SourceTypeYaml, Path: dir, RelativePath: "deploy.yaml"}

@@ -20,14 +20,17 @@ import (
 
 // removableField matches the delete paths fix acts on, below the Pod spec: pod
 // settings that grant access to the node, are optional, and are off when they
-// are left out. Removing one of them always leaves a manifest the API server
-// accepts.
+// are left out. Removing one of them leaves a manifest the API server accepts,
+// unless fieldNeeded finds a setting that depends on it. An index has one
+// spelling, so that two paths never stand for the same item.
 //
 // Rules also report delete paths that need a decision, and those stay manual.
 // Without a hostPath volume its volumeMounts are dangling, and without a
 // credential in env the application has no credential.
-var removableField = regexp.MustCompile(`^(?:host(?:PID|IPC|Network)|(?:containers|initContainers|ephemeralContainers)\[\d+\]\.` +
-	`(?:ports\[\d+\]\.hostPort|securityContext\.(?:privileged|capabilities\.add\[\d+\])))$`)
+var removableField = regexp.MustCompile(`^(?:host(?:PID|IPC|Network)|(?:containers|initContainers|ephemeralContainers)\[` + listIndex + `\]\.` +
+	`(?:ports\[` + listIndex + `\]\.hostPort|securityContext\.(?:privileged|capabilities\.add\[` + listIndex + `\])))$`)
+
+const listIndex = `(?:0|[1-9][0-9]*)`
 
 // podSpecPath returns the path of the Pod spec in object, ending in a dot. It is
 // empty for a type that is not a built-in workload: a custom resource can use
@@ -62,6 +65,7 @@ const removalPrefix = "del("
 var (
 	errFieldChanged     = errors.New("the field to remove is not in the manifest as it was scanned; re-scan and use the new report")
 	errFieldNotScanned  = errors.New("the scanned resource does not have the field to remove")
+	errFieldNeeded      = errors.New("another setting of the workload needs the field: Windows HostProcess needs hostNetwork, and Bidirectional mount propagation needs privileged")
 	errFieldNotEditable = errors.New("the field to remove cannot be edited in place, for example because it is part of a YAML anchor or alias")
 )
 
@@ -71,9 +75,59 @@ func CanRemoveField(resource *reporthandling.Resource, deletePath string) bool {
 	if resource == nil {
 		return false
 	}
-	prefix := podSpecPath(resource.GetObject())
+	object := resource.GetObject()
+	prefix := podSpecPath(object)
 	field, inPodSpec := strings.CutPrefix(deletePath, prefix)
-	return prefix != "" && inPodSpec && removableField.MatchString(field)
+	return prefix != "" && inPodSpec && removableField.MatchString(field) && !fieldNeeded(object, deletePath)
+}
+
+// fieldNeeded reports whether another setting in object is only valid together
+// with the removable field at path, so that the API server would reject the
+// workload without the field.
+func fieldNeeded(object any, path string) bool {
+	parts, err := parseYAMLPath(path)
+	if err != nil || len(parts) == 0 {
+		return false
+	}
+	switch parts[len(parts)-1].key {
+	case "hostNetwork":
+		podSpec, _ := valueAtPath(object, parts[:len(parts)-1])
+		return usesHostProcess(podSpec)
+	case "privileged":
+		// The path ends in securityContext.privileged, below the container.
+		container, _ := valueAtPath(object, parts[:len(parts)-2])
+		return slices.ContainsFunc(listField(container, "volumeMounts"), func(mount any) bool {
+			propagation, _ := valueAtKeys(mount, "mountPropagation")
+			return propagation == "Bidirectional"
+		})
+	}
+	return false
+}
+
+// usesHostProcess reports whether the Pod or one of its containers asks for a
+// Windows HostProcess container.
+func usesHostProcess(podSpec any) bool {
+	asksForIt := func(holder any) bool {
+		value, _ := valueAtKeys(holder, "securityContext", "windowsOptions", "hostProcess")
+		return sameValue(true, value)
+	}
+	return asksForIt(podSpec) || slices.ContainsFunc([]string{"containers", "initContainers", "ephemeralContainers"}, func(list string) bool {
+		return slices.ContainsFunc(listField(podSpec, list), asksForIt)
+	})
+}
+
+func listField(value any, key string) []any {
+	field, _ := valueAtKeys(value, key)
+	list, _ := field.([]any)
+	return list
+}
+
+func valueAtKeys(value any, keys ...string) (any, bool) {
+	path := make([]yamlPathPart, len(keys))
+	for i, key := range keys {
+		path[i].key = key
+	}
+	return valueAtPath(value, path)
 }
 
 // removalExpression builds the expression that removes the field at deletePath
@@ -174,6 +228,8 @@ func (h *FixHandler) planRemovals(ctx context.Context, rfi *ResourceFixInfo, res
 						case errors.Is(err, errFieldNotScanned):
 						case errors.Is(err, errFieldChanged):
 							outcome.skipped = errFieldChanged
+						case errors.Is(err, errFieldNeeded):
+							outcome.skipped = errFieldNeeded
 						default:
 							outcome.skipped = errFieldNotEditable
 						}
@@ -213,6 +269,9 @@ func (h *FixHandler) tryRemoval(ctx context.Context, rfi *ResourceFixInfo, path,
 	}
 	if !sameField(rfi.Resource.GetObject(), document, parts) {
 		return errFieldChanged
+	}
+	if fieldNeeded(document, path) {
+		return errFieldNeeded
 	}
 	if manifest.yaml == nil {
 		return nil
@@ -287,6 +346,9 @@ func verifyRemovals(fix ResourceFixInfo, document any) error {
 		}
 		if !sameField(fix.Resource.GetObject(), document, parts) {
 			return fmt.Errorf("%s: %w", path, errFieldChanged)
+		}
+		if fieldNeeded(document, path) {
+			return fmt.Errorf("%s: %w", path, errFieldNeeded)
 		}
 	}
 	return nil

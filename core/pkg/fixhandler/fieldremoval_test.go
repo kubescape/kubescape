@@ -588,3 +588,101 @@ func TestOrderExpressions(t *testing.T) {
 	})
 	assert.Equal(t, []string{"select(di==0).spec.b |= 1", "select(di==1).spec.a |= 1", remove("10"), remove("9"), remove("2")}, got)
 }
+
+const hostProcessPod = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+spec:
+  template:
+    spec:
+      hostPID: true
+      hostNetwork: true
+      containers:
+        - name: app
+          image: windows:1
+`
+
+const (
+	bidirectionalMount = "          securityContext:\n            privileged: true\n          volumeMounts:\n" +
+		"            - {name: data, mountPath: /data}\n            - {name: plugins, mountPath: /plugins, mountPropagation: Bidirectional}\n"
+	neededReason = "skipped: another setting of the workload needs the field: Windows HostProcess needs hostNetwork, and Bidirectional mount propagation needs privileged"
+)
+
+// The API server rejects a HostProcess Pod without hostNetwork, and a
+// Bidirectional mount in a container that is not privileged.
+func TestRemoval_FieldAnotherSettingNeedsIsKept(t *testing.T) {
+	const windows = "securityContext: {windowsOptions: {hostProcess: true}}\n"
+	for name, test := range map[string]struct {
+		manifest, path string
+		kept           bool
+	}{
+		"HostProcess Pod":            {strings.Replace(hostProcessPod, "      containers:\n", "      "+windows+"      containers:\n", 1), "hostNetwork", true},
+		"HostProcess container":      {hostProcessPod + "          " + windows, "hostNetwork", true},
+		"HostProcess init container": {hostProcessPod + "      initContainers:\n        - name: init\n          image: windows:1\n          " + windows, "hostNetwork", true},
+		"HostProcess as YAML 1.1":    {hostProcessPod + "          " + strings.Replace(windows, "true", "yes", 1), "hostNetwork", true},
+		"HostProcess off":            {hostProcessPod + "          " + strings.Replace(windows, "true", "false", 1), "hostNetwork", false},
+		"Bidirectional mount":        {hostProcessPod + bidirectionalMount, "containers[0].securityContext.privileged", true},
+		"other mount propagation":    {hostProcessPod + strings.Replace(bidirectionalMount, "Bidirectional", "HostToContainer", 1), "containers[0].securityContext.privileged", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, path := scannedManifest(t, "deploy.yaml", test.manifest,
+				failedControl("C-FIELD", "field", deleteRule(template+test.path)),
+				failedControl("C-0038", "Host PID/IPC privileges", deleteRule(template+"hostPID")))
+
+			fixed := fixManifest(t, h, path)
+			assert.NotContains(t, fixed, "hostPID", "the other removal is still made")
+			field := test.path[strings.LastIndex(test.path, ".")+1:] + ": true"
+			if !test.kept {
+				assert.NotContains(t, fixed, field)
+				assert.Empty(t, h.UnfixedControls())
+				return
+			}
+			assert.Contains(t, fixed, field)
+			require.Len(t, h.UnfixedControls(), 1)
+			assert.Equal(t, "C-FIELD", h.UnfixedControls()[0].ControlID)
+		})
+	}
+}
+
+// The setting can be added after the scan, or after the fixes were planned.
+func TestRemoval_FieldNeededSinceTheScanIsKept(t *testing.T) {
+	needed := hostProcessPod + "          securityContext: {windowsOptions: {hostProcess: true}}\n"
+	control := failedControl("C-0041", "HostNetwork access", deleteRule(template+"hostNetwork"))
+
+	t.Run("before planning", func(t *testing.T) {
+		h, path := scannedManifest(t, "deploy.yaml", hostProcessPod, control)
+		require.NoError(t, os.WriteFile(path, []byte(needed), 0o600))
+		assert.Equal(t, needed, fixManifest(t, h, path))
+		require.Len(t, h.UnfixedControls(), 1)
+		assert.Equal(t, neededReason, h.UnfixedControls()[0].Reason)
+	})
+	t.Run("after planning", func(t *testing.T) {
+		h, path := scannedManifest(t, "deploy.yaml", hostProcessPod, control)
+		planned := h.PrepareResourcesToFix(context.Background())
+		require.Len(t, planned, 1)
+		require.NoError(t, os.WriteFile(path, []byte(needed), 0o600))
+		_, errs := h.ApplyChanges(context.Background(), planned)
+		require.NotEmpty(t, errs)
+		assert.ErrorIs(t, errs[0], errFieldNeeded)
+		content, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Equal(t, needed, string(content))
+	})
+}
+
+// "[01]" and "[1]" are the same item. Planned as two removals, the second one
+// would take the item that moved up.
+func TestRemoval_OnlyOneSpellingOfAnIndex(t *testing.T) {
+	add := template + "containers[0].securityContext.capabilities.add"
+	h, path := scannedManifest(t, "deploy.yaml", nodeAccess,
+		failedControl("C-CUSTOM", "capabilities", deleteRule(add+"[00]", add+"[0]", add+"[01]")))
+	assert.Equal(t, strings.Replace(nodeAccess, "                - SYS_ADMIN\n", "", 1), fixManifest(t, h, path))
+
+	for _, field := range []string{"containers[00].ports[0].hostPort", "containers[0].ports[01].hostPort",
+		"initContainers[010].securityContext.privileged", "containers[0].securityContext.capabilities.add[00]"} {
+		assert.False(t, CanRemoveField(resourceOf("v1", "Pod"), "spec."+field), field)
+	}
+	assert.True(t, CanRemoveField(resourceOf("v1", "Pod"), "spec.containers[10].securityContext.capabilities.add[20]"))
+}
