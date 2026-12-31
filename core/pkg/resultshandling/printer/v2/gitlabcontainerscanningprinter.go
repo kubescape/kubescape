@@ -120,7 +120,10 @@ func (cp *GitLabContainerScanningPrinter) ActionPrint(ctx context.Context, _ *ca
 		data := &imageScanData[i]
 		image := normalizeImageRef(data.Image)
 		operatingSystem := imageOperatingSystem(data, cp.anonymized)
-		for _, cve := range extractCVEs(data.Matches, data.Image, nil) {
+		for _, cve := range extractCVEs(data.Matches, data.Image, data.VexStatuses) {
+			if isVEXSuppressed(cve.VexStatus) {
+				continue
+			}
 			vulnerability := toGitLabContainerVulnerability(image, data.Platform, operatingSystem, cve)
 			if idx, duplicate := seen[vulnerability.ID]; duplicate {
 				merged := mergedCVEs[vulnerability.ID]
