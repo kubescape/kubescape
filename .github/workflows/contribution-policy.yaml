@@ -34,9 +34,8 @@ jobs:
       pull-requests: write
       checks: write
     steps:
-      # Before activation, verify this pinned action commit is on kubescape/workflows main.
+      # Enable assignment-pilot only with the reviewed workflows/main SHA tested in kubevuln.
       # No checkout: contributor code is never executed by this privileged job.
       - uses: kubescape/workflows/.github/actions/contribution-policy@65085ee5b2cdaabab2ca82aa6d441539f6e67ea6
         with:
           start: ${{ vars.CONTRIBUTION_POLICY_START }}
-          assignment-pilot: 'true'

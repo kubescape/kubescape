@@ -1,6 +1,7 @@
 package ghworkflows
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -23,15 +24,11 @@ func TestContributionPolicyTrustBoundary(t *testing.T) {
 		Jobs map[string]struct {
 			If          string            `yaml:"if"`
 			Permissions map[string]string `yaml:"permissions"`
-			Steps       []struct {
-				Uses string            `yaml:"uses"`
-				Run  string            `yaml:"run"`
-				With map[string]string `yaml:"with"`
-			} `yaml:"steps"`
+			Steps       []map[string]any  `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
 	require.NoError(t, yaml.Unmarshal(content, &workflow))
-	require.Empty(t, workflow.Permissions)
+	require.Equal(t, map[string]string{}, workflow.Permissions)
 	require.Contains(t, workflow.On, "pull_request_target")
 	require.Contains(t, workflow.On, "issues")
 	require.Contains(t, workflow.On, "issue_comment")
@@ -39,17 +36,16 @@ func TestContributionPolicyTrustBoundary(t *testing.T) {
 	require.Equal(t, "contribution-policy", workflow.Concurrency.Group)
 	require.Equal(t, "max", workflow.Concurrency.Queue)
 	require.False(t, workflow.Concurrency.Cancel)
+	require.Len(t, workflow.Jobs, 1)
 	job := workflow.Jobs["policy"]
-	require.Contains(t, job.If, "vars.CONTRIBUTION_POLICY_START != ''")
+	require.Equal(t, "github.repository_owner == 'kubescape' && vars.CONTRIBUTION_POLICY_START != '' && "+
+		"(github.event_name != 'issue_comment' || github.event.comment.user.type != 'Bot')", strings.TrimSpace(job.If))
 	require.Equal(t, map[string]string{
 		"contents": "read", "issues": "write", "pull-requests": "write", "checks": "write",
 	}, job.Permissions)
-	require.Len(t, job.Steps, 1)
-	step := job.Steps[0]
-	require.Empty(t, step.Run, "privileged caller must not execute shell snippets")
-	require.Regexp(t, `^kubescape/workflows/\.github/actions/contribution-policy@[0-9a-f]{40}$`, step.Uses)
-	require.Equal(t, map[string]string{
-		"start":            "${{ vars.CONTRIBUTION_POLICY_START }}",
-		"assignment-pilot": "true",
-	}, step.With)
+	// Review the pin and inputs together. This revision only supports the default policy.
+	require.Equal(t, []map[string]any{{
+		"uses": "kubescape/workflows/.github/actions/contribution-policy@65085ee5b2cdaabab2ca82aa6d441539f6e67ea6",
+		"with": map[string]any{"start": "${{ vars.CONTRIBUTION_POLICY_START }}"},
+	}}, job.Steps)
 }

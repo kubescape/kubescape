@@ -20,13 +20,24 @@ A weekly run of `k8scveindex-feed.yaml` (and manual `workflow_dispatch`) checks 
 
 ### Issue triage and assignment
 
-Once maintainers set `CONTRIBUTION_POLICY_START`, anyone can use `/assign-me`
-or `/assign @user` after triage. Triagers and maintainers can assign themselves
-or others earlier. A successful assignment then removes `status: needs-triage`.
+`CONTRIBUTION_POLICY_START` enables the default policy. The assignment pilot
+requires a separate opt-in. After governance approval, pin the same reviewed
+`kubescape/workflows` commit validated in kubevuln and set
+`assignment-pilot: 'true'` on the action. Review the pin and inputs together
+in `TestContributionPolicyTrustBoundary`, including on Dependabot updates.
 
-The limits are five active issue assignments and five open PRs per contributor
+Before enabling the pilot, add `status: needs-triage` to older issues still
+awaiting review. The pilot treats unlabelled issues opened before the start
+date as ready for assignment.
+
+With the pilot enabled, anyone can use `/assign-me` or `/assign @user` after
+triage. Triagers and maintainers can assign themselves or others earlier.
+A successful assignment clears `status: needs-triage` unless triage has reopened.
+
+The pilot allows five active issue assignments and five open PRs per contributor
 in this repository. Drafts count. A sixth PR fails the **Contribution policy**
-check until a slot opens. The limit alone never closes a PR or cancels its CI.
+check until a slot opens. This blocks merging only if the check is required.
+The limit alone never closes a PR or cancels its CI.
 
 `contribution-policy.yaml` queues events in one repository-wide group so that
 assignment commands run in order. It calls a commit-pinned action without
@@ -56,7 +67,7 @@ The CI workflows group PR runs by ref. A new push cancels superseded runs
 for the same PR. Pushes to `master`, schedules and manual runs use
 `github.run_id` so each run keeps its own result. As discussed in #3020,
 CI runs for different PRs by the same author stay independent. The
-[contribution policy](#issue-triage-and-assignment) checks open PR counts
+[assignment pilot](#issue-triage-and-assignment) checks open PR counts
 separately.
 
 ## Release process
