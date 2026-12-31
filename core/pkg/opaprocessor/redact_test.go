@@ -1500,6 +1500,10 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		{"arithmetic comparisons after an apostrophe in double quotes", `echo "don't" '${x(}'; ` + strings.Repeat("((i<(n+1))); ", over), false},
 		{"arithmetic comparisons after a double-quoted brace with apostrophe", `echo "don't ${x(}"; ` + strings.Repeat("((i<(n+1))); ", over), true},
 		{"arithmetic comparisons after double-quoted command substitution with apostrophe", `echo "$(echo "'")"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"arithmetic comparisons after hash inside brace expansion", `echo ${x:- #}; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"arithmetic comparisons after escaped space before hash", `echo \ # ` + "\n" + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after case pattern inside command substitution", `echo "$(case x in a) echo ' ;; esac)"; ` + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over), true},
+		{"process substitutions after double-quoted backtick with quote", "echo \"`echo '\"`\"; " + strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over), true},
 		{"process substitutions in a regex after a comment with an apostrophe", "# '\n" + `[[ x =~ '((` + strings.Repeat("<(printf ok)", over) + `)) ]]`, true},
 		// The (( groups a regex or a pattern here.
 		{"process substitutions in a regex", strings.Repeat("[[ x =~ ((<(printf ok))) ]]; ", over), true},
