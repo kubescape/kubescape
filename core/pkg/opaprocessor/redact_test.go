@@ -1016,6 +1016,25 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 	}
 }
 
+func TestRedactArg_ShellCommentWordBoundaries(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{"hash after an escaped space", "mysql $(echo a\\ #) -p" + fake + " app", "mysql $(echo a\\ #) -pXXXXXX app"},
+		{"hash after a backtick substitution", "mysql $(echo `:`#) -p" + fake + " app", "mysql $(echo `:`#) -pXXXXXX app"},
+		{"hash after a word character", "mysql $(echo :#) -p" + fake + " app", "mysql $(echo :#) -pXXXXXX app"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+
+			argv := []string{"sh", "-c", tc.in}
+			redactCommandLine(argv)
+			assert.Equal(t, []string{"sh", "-c", tc.want}, argv)
+		})
+	}
+}
+
 func TestRedactArg_InlineJSON(t *testing.T) {
 	tests := []struct {
 		in, want string
@@ -1501,6 +1520,8 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		{"process substitutions after an escaped dollar", `echo "\$(it's)"; echo @('a'"'"` + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"arithmetic after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
 		{"process substitutions after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after a backtick comment on the same line", "echo \"`# comment`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after a backtick comment on the same line", "echo \"`# comment`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"arithmetic after an apostrophe in a backtick comment", "echo \"`# don't\n:`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
 		{"process substitutions after an apostrophe in a backtick comment", "echo \"`# don't\n:`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"arithmetic after an apostrophe in a substitution comment", "echo $(# don't\n:); " + strings.Repeat("((i<(n+1))); ", over), false},

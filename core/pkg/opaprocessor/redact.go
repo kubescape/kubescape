@@ -3503,9 +3503,10 @@ func arithmeticEnd(s string, i int) (int, bool) {
 	return 0, false
 }
 
-// startsShellComment reports whether s[i] starts a shell comment.
-func startsShellComment(s string, i int) bool {
-	return s[i] == '#' && (i == 0 || strings.IndexByte(" \t\n;&|()>`", s[i-1]) >= 0)
+// startsShellComment reports whether s[i] starts a shell comment, given
+// whether the scanner is at the start of an unquoted shell word.
+func startsShellComment(s string, i int, wordStart bool) bool {
+	return s[i] == '#' && wordStart
 }
 
 // arithmeticEnds is arithmeticEnd for every (( in s, in one pass. It maps the
@@ -3528,6 +3529,7 @@ func arithmeticEnds(s string) map[int]int {
 	// The end of the arithmetic last found around a *( or the like.
 	arithmeticTo := -1
 	doubleQuoted := false
+	wordStart := true
 	// Quote state and plain parentheses are local to each command substitution.
 	type quoteScope struct {
 		outerDouble bool
@@ -3539,10 +3541,17 @@ func arithmeticEnds(s string) map[int]int {
 		if braces > 0 && strings.IndexByte("()\"'`", s[i]) >= 0 {
 			return ends
 		}
-		if !doubleQuoted && braces == 0 && startsShellComment(s, i) {
+		if !doubleQuoted && braces == 0 && startsShellComment(s, i, wordStart) {
 			open, commands = open[:0], 0
-			for i < len(s) && s[i] != '\n' {
+			inBacktick := len(scopes) > 0 && scopes[len(scopes)-1].backtick
+			for i < len(s) && s[i] != '\n' && !(inBacktick && s[i] == '`' && !escapedAt(s, i)) {
 				i++
+			}
+			if i < len(s) && s[i] == '`' {
+				// Process the closing backtick that ends the substitution.
+				i--
+			} else {
+				wordStart = true
 			}
 			continue
 		}
@@ -3553,6 +3562,7 @@ func arithmeticEnds(s string) map[int]int {
 				break
 			}
 			i += next + 1
+			wordStart = false
 			continue
 		}
 		if strings.HasPrefix(s[i:], "=~") {
@@ -3581,10 +3591,15 @@ func arithmeticEnds(s string) map[int]int {
 			if i > 0 && s[i-1] == '$' {
 				braces++
 			}
+			wordStart = false
 		case '}':
 			braces = max(braces-1, 0)
+			wordStart = false
 		case '\\':
 			open, commands = open[:0], 0
+			if i+1 >= len(s) || s[i+1] != '\n' {
+				wordStart = false
+			}
 			i++
 		case '(':
 			command := startsCommand(s, i)
@@ -3598,15 +3613,19 @@ func arithmeticEnds(s string) map[int]int {
 			if command {
 				commands++
 			}
+			wordStart = true
 		case ')':
+			closedCommand := false
 			if len(scopes) > 0 && !doubleQuoted && !scopes[len(scopes)-1].backtick {
 				if scopes[len(scopes)-1].parens == 0 {
 					doubleQuoted = scopes[len(scopes)-1].outerDouble
 					scopes = scopes[:len(scopes)-1]
+					closedCommand = true
 				} else {
 					scopes[len(scopes)-1].parens--
 				}
 			}
+			wordStart = !closedCommand
 			if len(open) == 0 {
 				continue
 			}
@@ -3621,18 +3640,26 @@ func arithmeticEnds(s string) map[int]int {
 			lastOpen, lastClose = start, i
 		case '\n':
 			open, commands = open[:0], 0
+			wordStart = true
 		case '`':
 			open, commands = open[:0], 0
 			if len(scopes) > 0 && scopes[len(scopes)-1].backtick {
 				doubleQuoted = scopes[len(scopes)-1].outerDouble
 				scopes = scopes[:len(scopes)-1]
+				wordStart = false
 			} else {
 				scopes = append(scopes, quoteScope{outerDouble: doubleQuoted, backtick: true})
 				doubleQuoted = false
+				wordStart = true
 			}
 		case '"':
 			doubleQuoted = !doubleQuoted
 			open, commands = open[:0], 0
+			wordStart = false
+		case ' ', '\t', ';', '&', '|', '<', '>':
+			wordStart = true
+		default:
+			wordStart = false
 		}
 	}
 	return ends
@@ -3963,6 +3990,7 @@ func scanSubstitution(s string, i int) (int, bool) {
 func scanCommandSubstitution(s string, i int) int {
 	depth := 1
 	var quote byte
+	wordStart := true
 	for i += 2; i < len(s); i++ {
 		c := s[i]
 		switch {
@@ -3971,6 +3999,9 @@ func scanCommandSubstitution(s string, i int) int {
 				quote = 0
 			}
 		case c == '\\':
+			if i+1 >= len(s) || s[i+1] != '\n' {
+				wordStart = false
+			}
 			i++
 		case quote == '"':
 			if c == '"' {
@@ -3978,23 +4009,33 @@ func scanCommandSubstitution(s string, i int) int {
 			} else if end, ok := scanSubstitution(s, i); ok {
 				i = end
 			}
-		case startsShellComment(s, i):
+		case startsShellComment(s, i, wordStart):
+			wordStart = true
 			for i+1 < len(s) && s[i+1] != '\n' {
 				i++
 			}
 		case c == '\'' || c == '"':
 			quote = c
+			wordStart = false
 		case isProcessSubstitutionStart(s, i):
 			i = scanCommandSubstitution(s, i)
+			wordStart = false
 		case isSubstitutionStart(s, i):
 			i, _ = scanSubstitution(s, i)
+			wordStart = false
 		case c == '(':
 			depth++
+			wordStart = true
 		case c == ')':
 			depth--
 			if depth == 0 {
 				return i
 			}
+			wordStart = true
+		case strings.IndexByte(" \t\n;&|<>", c) >= 0:
+			wordStart = true
+		default:
+			wordStart = false
 		}
 	}
 	return len(s)
