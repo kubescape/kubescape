@@ -139,11 +139,12 @@ What this does not cover:
   finding is about.
 - The keys of maps and the number of elements in lists. They tell a map that is
   `null` or empty from one with keys.
-- Whether a value is text, in a field without a known type: text becomes `XXXXXX`
+- Whether a value is text, in a field without a known type, such as the fields of a
+  custom resource outside of its metadata and its pod template. Text becomes `XXXXXX`
   there, or `null` under `resources`, and everything else `null`. A `null` looks like
-  text only if its variable is declared `type = string` and it doesn't come from a
-  condition or `try()`. These are the fields of a custom resource outside of its
-  metadata and its pod template.
+  text only if its type is known to be a string, for example from
+  `type = map(string)`. It isn't known if the `type` of the variable is missing or has
+  `any` in it, or if the `null` comes from a condition, `try()` or `jsondecode()`.
 - A result of a condition, or a side of `&&` and `||`, that isn't used and fails
   because a value is `null`, if it has `coalesce()` or a `for` expression in it or
   takes a part out of an object: what is used instead is only shown for `null`.
