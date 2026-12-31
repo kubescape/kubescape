@@ -162,12 +162,12 @@ func TestGitHubActionsPrinter_ImageScanDuplicateFixStatePrecedence(t *testing.T)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			first := containerScanningMatch("CVE-2026-5678", "High", "openssl", "a")
-			first.Vulnerability.Reference.Namespace = "namespace:first"
+			first.Vulnerability.Namespace = "namespace:first"
 			first.Vulnerability.Fix.State = tt.firstState
 			first.Package.Locations = file.NewLocationSet(file.NewLocation("/a"))
 
 			second := containerScanningMatch("CVE-2026-5678", "High", "openssl", "a")
-			second.Vulnerability.Reference.Namespace = "namespace:second"
+			second.Vulnerability.Namespace = "namespace:second"
 			second.Vulnerability.Fix.State = tt.secondState
 			second.Package.Locations = file.NewLocationSet(file.NewLocation("/b"))
 
