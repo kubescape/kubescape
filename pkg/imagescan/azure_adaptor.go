@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
@@ -524,8 +525,8 @@ const (
 
 var (
 	acrErrorJWTRegex    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
-	acrErrorTokenRegex  = regexp.MustCompile(`(?i)((?:\\?")?(?:access_token|refresh_token|id_token|client_secret|authorization|bearer)(?:\\?")?\s*[:=]\s*(?:\\?")?(?:bearer\s+)?)([^\s"\\,}&]+)`)
-	acrErrorBearerRegex = regexp.MustCompile(`(?i)\b(bearer\s+)([^\s"\\,}&]+)`)
+	acrErrorTokenRegex  = regexp.MustCompile(`(?i)((?:\\?")?(?:access_token|refresh_token|id_token|client_secret|authorization|bearer)(?:\\?")?\s*[:=]\s*(?:\\?")?(?:bearer\s+)?)((?:\\[^"]|[^\s"\\,}&])+)`)
+	acrErrorBearerRegex = regexp.MustCompile(`(?i)\b(bearer\s+)((?:\\[^"]|[^\s"\\,}&])+)`)
 )
 
 // newACRKeychain returns an authn.Keychain (and authn.ContextKeychain) that
@@ -909,7 +910,11 @@ func sanitizeACRExchangeErrorBody(body []byte) string {
 	s = acrErrorTokenRegex.ReplaceAllString(s, "${1}[REDACTED]")
 	s = acrErrorBearerRegex.ReplaceAllString(s, "${1}[REDACTED]")
 	if len(s) > acrExchangeErrBodyLimit {
-		return s[:acrExchangeErrBodyLimit] + "... (truncated)"
+		cut := acrExchangeErrBodyLimit
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut] + "... (truncated)"
 	}
 	return s
 }

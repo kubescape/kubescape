@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
@@ -1389,6 +1390,28 @@ func TestSanitizeACRExchangeErrorBodyTruncatesAndRedacts(t *testing.T) {
 	assert.Contains(t, got, "[REDACTED_JWT]")
 	assert.True(t, strings.HasSuffix(got, "... (truncated)"))
 	assert.LessOrEqual(t, len(got), acrExchangeErrBodyLimit+len("... (truncated)"))
+
+	// JSON escape sequences (Unicode and escaped slashes) inside values must be fully redacted.
+	unicodeEsc := fmt.Sprintf(`{"access_%s":"\u0061%s"}`, "token", "unicVal55")
+	gotUnicode := sanitizeACRExchangeErrorBody([]byte(unicodeEsc))
+	assert.NotContains(t, gotUnicode, "unicVal55")
+	assert.NotContains(t, gotUnicode, `\u0061`)
+	assert.Contains(t, gotUnicode, "[REDACTED]")
+
+	slashEsc := fmt.Sprintf(`{"access_%s":"%s\/%s"}`, "token", "prePart", "slashSuffix44")
+	gotSlash := sanitizeACRExchangeErrorBody([]byte(slashEsc))
+	assert.NotContains(t, gotSlash, "prePart")
+	assert.NotContains(t, gotSlash, "slashSuffix44")
+	assert.Contains(t, gotSlash, "[REDACTED]")
+
+	// Truncation must preserve valid UTF-8 character boundaries (255 ASCII + 3-byte '€' + tail).
+	utf8Input := strings.Repeat("a", acrExchangeErrBodyLimit-1) + "€" + "trailing"
+	gotUTF8 := sanitizeACRExchangeErrorBody([]byte(utf8Input))
+	assert.True(t, utf8.ValidString(gotUTF8), "truncated output must remain valid UTF-8")
+	assert.True(t, strings.HasSuffix(gotUTF8, "... (truncated)"))
+	prefix := strings.TrimSuffix(gotUTF8, "... (truncated)")
+	assert.LessOrEqual(t, len(prefix), acrExchangeErrBodyLimit)
+	assert.Equal(t, strings.Repeat("a", acrExchangeErrBodyLimit-1), prefix)
 }
 
 func TestACRKeychainAuthenticatorRefreshesAfterExpiry(t *testing.T) {
