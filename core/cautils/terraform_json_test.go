@@ -491,3 +491,43 @@ func TestTerraformJSON_TofuFileTakesThePlaceOfTheSameSyntax(t *testing.T) {
 	assert.Contains(t, objects, "Namespace//tofu")
 	assert.Contains(t, objects, "Namespace//native")
 }
+
+// An empty array is no block, but an empty list for an argument that is a list.
+func TestTerraformJSON_EmptyArrays(t *testing.T) {
+	dir := resolvedTempDir(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.tf.json"), []byte(`{"resource": {"kubernetes_pod_v1": {"web": {
+		"metadata": {"name": "web"},
+		"spec": {"security_context": [], "volume": [], "container": [{"name": "web", "image": "nginx", "command": [], "port": []}]}
+	}}}}`), 0o600))
+	loaded, skips, _, err := LoadResourcesFromTerraformWithLocations(context.Background(), dir, nil)
+	require.NoError(t, err)
+	assert.Empty(t, skips)
+	require.Len(t, loaded, 1)
+	for _, workloads := range loaded {
+		require.Len(t, workloads, 1)
+		assert.Equal(t, map[string]any{"automountServiceAccountToken": true, "containers": []any{map[string]any{"name": "web", "image": "nginx", "command": []any{}}}}, workloads[0].GetObject()["spec"])
+	}
+}
+
+// Terraform ignores a file whose name starts with a dot.
+func TestTerraform_HiddenFilesAreIgnored(t *testing.T) {
+	namespace := func(name string) string {
+		return `{"resource": {"kubernetes_namespace_v1": {"` + name + `": {"metadata": {"name": "` + name + `"}}}}}`
+	}
+	dir := resolvedTempDir(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".draft.tf.json"), []byte(namespace("draft")), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".old.tf"), []byte("resource \"kubernetes_namespace_v1\" \"old\" {\n  metadata {\n    name = \"old\"\n  }\n}\n"), 0o600))
+	assert.False(t, isTerraformDirectory(dir))
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cdk.tf.json"), []byte(namespace("shop")), 0o600))
+	assert.True(t, isTerraformDirectory(dir))
+	for _, input := range []string{dir, filepath.Join(dir, "cdk.tf.json")} {
+		loaded, _, _, err := LoadResourcesFromTerraformWithLocations(context.Background(), input, nil)
+		require.NoError(t, err)
+		require.Len(t, loaded, 1)
+		for _, workloads := range loaded {
+			require.Len(t, workloads, 1)
+			assert.Equal(t, "shop", workloads[0].GetName())
+		}
+	}
+}

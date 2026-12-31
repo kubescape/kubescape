@@ -108,6 +108,37 @@ func terraformJSONMapArgument(resourceType, name string) bool {
 	return terraformJSONMapArguments[name]
 }
 
+// terraformJSONListArguments are the arguments of the kubernetes provider that
+// are lists of plain values. An empty array for any other name of a typed
+// resource means no blocks. If an argument is missing here, leaving its empty
+// list out makes no difference to Kubernetes.
+var terraformJSONListArguments = map[string]bool{
+	"access_modes":                true,
+	"add":                         true,
+	"admission_review_versions":   true,
+	"api_groups":                  true,
+	"api_versions":                true,
+	"args":                        true,
+	"command":                     true,
+	"drop":                        true,
+	"except":                      true,
+	"external_ips":                true,
+	"hostnames":                   true,
+	"hosts":                       true,
+	"load_balancer_source_ranges": true,
+	"mount_options":               true,
+	"nameservers":                 true,
+	"non_resource_urls":           true,
+	"operations":                  true,
+	"policy_types":                true,
+	"resource_names":              true,
+	"resources":                   true,
+	"searches":                    true,
+	"supplemental_groups":         true,
+	"values":                      true,
+	"verbs":                       true,
+}
+
 type terraformJSONConverter struct {
 	diags hcl.Diagnostics
 }
@@ -292,6 +323,8 @@ func (c *terraformJSONConverter) typedBody(value hcl.Expression, labels []string
 			})...)
 		case property.name != "for_each" && isTerraformJSONBlock(property.value) && !terraformJSONMapArgument(resourceType, property.name):
 			body.Blocks = append(body.Blocks, c.labeledBlocks(property, 0, nested)...)
+		case isTerraformJSONEmptyArray(property.value) && !terraformJSONListArguments[property.name]:
+			// No blocks of this type.
 		default:
 			c.setAttribute(body, property, c.expression(property.value))
 		}
@@ -332,6 +365,11 @@ func isTerraformJSONBlock(value hcl.Expression) bool {
 		}
 	}
 	return false
+}
+
+func isTerraformJSONEmptyArray(value hcl.Expression) bool {
+	items, diags := hcl.ExprList(value)
+	return !diags.HasErrors() && len(items) == 0
 }
 
 // expression converts a value. Strings, and the keys of objects, are templates.

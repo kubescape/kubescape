@@ -51,7 +51,7 @@ func isTerraformDirectory(path string) bool {
 		return false
 	}
 	for _, e := range entries {
-		if !e.IsDir() && IsTerraformFile(e.Name()) {
+		if !e.IsDir() && IsTerraformFile(e.Name()) && !isHiddenTerraformFile(e.Name()) {
 			return true
 		}
 	}
@@ -79,6 +79,12 @@ func terraformFileExtension(path string) string {
 	return ext
 }
 
+// isHiddenTerraformFile reports whether Terraform ignores a configuration file
+// because its name starts with a dot.
+func isHiddenTerraformFile(name string) bool {
+	return strings.HasPrefix(name, ".")
+}
+
 const terraformExtension = ".tf"
 
 // opentofuExtension is the extension of the files only OpenTofu reads. They
@@ -96,7 +102,7 @@ func terraformConfigurationEntries(dir, workspaceDir string, entries []os.DirEnt
 	var contained []os.DirEntry
 	tofu := map[string]bool{}
 	for _, entry := range entries {
-		if !IsTerraformFile(entry.Name()) {
+		if !IsTerraformFile(entry.Name()) || isHiddenTerraformFile(entry.Name()) {
 			continue
 		}
 		if f := filepath.Join(dir, entry.Name()); workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, f) {
