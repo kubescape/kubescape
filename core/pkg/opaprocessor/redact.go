@@ -294,47 +294,227 @@ func redactWordAt(word string, depth int) string {
 			return name + "=" + redactArgAtMode(value, depth+1, false)
 		}
 	}
+	if strings.Contains(word, "$(") || strings.ContainsRune(word, '`') ||
+		strings.Contains(word, "<(") || strings.Contains(word, ">(") {
+		return redactSubstitutionsAt(redactURLPasswords(word), depth)
+	}
 	return redactSubstitutionsAt(redactURLPasswordsRaw(word), depth)
+}
+
+func startsURLScheme(s string) bool {
+	i := 0
+	if i < len(s) && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z')) {
+		i++
+	} else {
+		return false
+	}
+	for i < len(s) {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-' {
+			i++
+			continue
+		}
+		break
+	}
+	return strings.HasPrefix(s[i:], "://")
 }
 
 // redactURLPasswords masks URL passwords before any shell splitting, since a
 // password may contain ;, & or | that would otherwise break the URL apart.
-// activeQuote reports the quote character that is open at position pos in s,
-// considering shell single and double quotes. It returns 0 when pos is not
-// inside a quoted region.
-func activeQuote(s string, pos int, raw bool) byte {
-	var quote byte
-	for i := 0; i < pos && i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			if quote == '"' && c == '\\' && i+1 < pos {
-				i++
-				continue
-			}
-			if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if raw {
-			if c == '"' {
-				quote = c
-			}
-		} else {
-			if c == '\'' || c == '"' {
-				quote = c
-			}
-		}
-	}
-	return quote
-}
-
 func redactURLPasswords(s string) string {
 	return redactURLPasswordsMode(s, false, 0)
 }
 
 func redactURLPasswordsRaw(s string) string {
 	return redactURLPasswordsMode(s, true, 0)
+}
+
+func isWordByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+// quoteFrame is one quoting scope: the top level, a command substitution, or a
+// backtick substitution. Inside "$(...)" quotes and parentheses belong to the
+// substitution, not to the enclosing double quote.
+type quoteFrame struct {
+	quote      byte
+	parenDepth int
+	backtick   bool
+}
+
+// shellQuoteContexts returns the active quote at each byte of s using POSIX
+// shell quoting rules, including nested command substitutions. Computing it
+// once keeps URL redaction linear in the input size.
+func shellQuoteContexts(s string) []byte {
+	ctx := make([]byte, len(s)+1)
+	stack := []quoteFrame{{}}
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		top := &stack[len(stack)-1]
+		ctx[i] = top.quote
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if top.backtick {
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '`' {
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		if top.quote == '\'' {
+			if c == '\'' {
+				top.quote = 0
+			}
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if top.quote == '"' {
+			if c == '"' {
+				top.quote = 0
+				continue
+			}
+			if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+				stack = append(stack, quoteFrame{parenDepth: 1})
+				i++
+				continue
+			}
+			if c == '`' {
+				stack = append(stack, quoteFrame{backtick: true})
+			}
+			continue
+		}
+		switch {
+		case c == '\'' || c == '"':
+			top.quote = c
+		case c == '`':
+			stack = append(stack, quoteFrame{backtick: true})
+		case c == '$' && i+1 < len(s) && s[i+1] == '(':
+			stack = append(stack, quoteFrame{parenDepth: 1})
+			i++
+		case top.parenDepth > 0 && c == '(':
+			top.parenDepth++
+		case top.parenDepth > 0 && c == ')':
+			top.parenDepth--
+			if top.parenDepth == 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	ctx[len(s)] = stack[len(stack)-1].quote
+	return ctx
+}
+
+// rawQuoteContexts returns the quote that encloses each byte of a raw value,
+// such as an annotation, a direct argument or a reference. An apostrophe
+// inside a word, as in "don't", is plain text, not an opening quote.
+func rawQuoteContexts(s string) []byte {
+	ctx := make([]byte, len(s)+1)
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ctx[i] = quote
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch quote {
+		case '"':
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				quote = 0
+			}
+		case '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		default:
+			switch {
+			case c == '"':
+				quote = '"'
+			case c == '\'' && (i == 0 || !isWordByte(s[i-1])):
+				quote = '\''
+			}
+		}
+	}
+	ctx[len(s)] = quote
+	return ctx
+}
+
+// urlSpanEnd returns the end of the URL that starts at start, given the quote
+// state at that position. It preserves shell boundaries: quoted URLs may
+// contain metacharacters, while unquoted URLs end at them. A quote that opens
+// inside an unquoted URL word extends the span to its closing quote.
+func urlSpanEnd(s string, start int, quote byte, raw bool) int {
+	if quote != 0 {
+		for k := start; k < len(s); k++ {
+			if quote == '"' && s[k] == '\\' && k+1 < len(s) {
+				k++
+				continue
+			}
+			if s[k] == quote {
+				return k
+			}
+		}
+		return len(s)
+	}
+	if raw {
+		for k := start; k < len(s); k++ {
+			if s[k] == '\\' && k+1 < len(s) {
+				k++
+				continue
+			}
+			c := s[k]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' {
+				return k
+			}
+		}
+		return len(s)
+	}
+	var local byte
+	for k := start; k < len(s); k++ {
+		c := s[k]
+		if local == '\'' {
+			if c == '\'' {
+				local = 0
+			}
+			continue
+		}
+		if local == '"' {
+			if c == '\\' && k+1 < len(s) {
+				k++
+				continue
+			}
+			if c == '"' {
+				local = 0
+			}
+			continue
+		}
+		if c == '\\' && k+1 < len(s) {
+			k++
+			continue
+		}
+		if c == '\'' || c == '"' {
+			local = c
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>' || c == '`' {
+			return k
+		}
+	}
+	return len(s)
 }
 
 func redactURLPasswordsMode(s string, raw bool, depth int) string {
@@ -346,14 +526,16 @@ func redactURLPasswordsMode(s string, raw bool, depth int) string {
 
 	// Mask the values of query parameters whose names look like secrets. Only
 	// the query component of each URL is touched, so path and fragment text
-	// (including an "&" that is part of a path) is preserved. The URL span
-	// stops at whitespace or quotes, which keeps the surrounding shell intact.
-	// Process each URL with context-aware boundaries. Quoted URLs may contain
-	// shell metacharacters; unquoted URLs stop at them so command separators
-	// are preserved.
+	// (including an "&" that is part of a path) is preserved.
+	var quoteAt []byte
+	if raw {
+		quoteAt = rawQuoteContexts(s)
+	} else {
+		quoteAt = shellQuoteContexts(s)
+	}
 	var b strings.Builder
 	i := 0
-	schemeRe := regexp.MustCompile(`(?i)https?://`)
+	schemeRe := regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://`)
 	for {
 		loc := schemeRe.FindStringIndex(s[i:])
 		if loc == nil {
@@ -362,62 +544,11 @@ func redactURLPasswordsMode(s string, raw bool, depth int) string {
 		}
 		startIdx := i + loc[0]
 		b.WriteString(s[i:startIdx])
-		// Determine whether the URL is inside an active shell quote.
-		quoted := false
-		quoteChar := activeQuote(s, startIdx, raw)
-		if quoteChar != 0 {
-			quoted = true
-		}
-		endIdx := len(s)
-		if quoted {
-			// Find the closing quote, respecting escapes in double quotes.
-			k := startIdx
-			for k < len(s) {
-				if quoteChar == '"' && s[k] == '\\' && k+1 < len(s) {
-					k += 2
-					continue
-				}
-				if s[k] == quoteChar {
-					endIdx = k
-					break
-				}
-				k++
-			}
-		} else if raw {
-			for k := startIdx; k < len(s); k++ {
-				if s[k] == '\\' && k+1 < len(s) {
-					k++
-					continue
-				}
-				c := s[k]
-				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' {
-					endIdx = k
-					break
-				}
-			}
-		} else {
-			for k := startIdx; k < len(s); k++ {
-				if s[k] == '\\' && k+1 < len(s) {
-					k++
-					continue
-				}
-				c := s[k]
-				if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' {
-					endIdx = k
-					break
-				}
-				if c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>' || c == '`' {
-					endIdx = k
-					break
-				}
-			}
-		}
-		url := s[startIdx:endIdx]
-		b.WriteString(maskURLQueryMode(url, raw, depth))
+		endIdx := urlSpanEnd(s, startIdx, quoteAt[startIdx], raw)
+		b.WriteString(maskURLQueryMode(s[startIdx:endIdx], raw, depth))
 		i = endIdx
 	}
-	s = b.String()
-	return s
+	return b.String()
 }
 
 func maskURLQueryMode(rawURL string, raw bool, depth int) string {
@@ -434,29 +565,56 @@ func maskURLQueryMode(rawURL string, raw bool, depth int) string {
 	if fragStart < len(rawURL) {
 		frag = rawURL[fragStart:]
 	}
-	queryParamPattern := regexp.MustCompile(`(^|&)([^=&]+)=([^&]*)`)
-	newQuery := queryParamPattern.ReplaceAllStringFunc(rest, func(match string) string {
-		sub := queryParamPattern.FindStringSubmatch(match)
-		if len(sub) != 4 {
-			return match
+	return rawURL[:q+1] + maskURLQueryParams(rest, raw, depth) + frag
+}
+
+// maskURLQueryParams masks secret-named query parameter values in one query
+// string. A shell-escaped separator such as \& keeps its backslash so the
+// surrounding command still reads the ampersand as literal text.
+func maskURLQueryParams(query string, raw bool, depth int) string {
+	var b strings.Builder
+	start := 0
+	for i := 0; i < len(query); i++ {
+		if query[i] != '&' {
+			continue
 		}
-		name := sub[2]
-		decoded := name
-		if d, err := url.QueryUnescape(name); err == nil {
-			decoded = d
+		backslashes := 0
+		for j := i - 1; j >= start && query[j] == '\\'; j-- {
+			backslashes++
 		}
-		if !isSecretName(decoded) {
-			if depth+1 > maxRedactionDepth {
-				return sub[1] + name + "=" + redactedValue
-			}
-			return sub[1] + name + "=" + redactURLPasswordsMode(sub[3], raw, depth+1)
+		sepStart := i
+		if backslashes%2 == 1 {
+			sepStart = i - 1
 		}
-		if sub[1] == "" {
-			return name + "=" + redactedValue
+		b.WriteString(maskURLQueryParam(query[start:sepStart], raw, depth))
+		b.WriteString(query[sepStart : i+1])
+		start = i + 1
+	}
+	b.WriteString(maskURLQueryParam(query[start:], raw, depth))
+	return b.String()
+}
+
+func maskURLQueryParam(param string, raw bool, depth int) string {
+	eq := strings.IndexByte(param, '=')
+	if eq <= 0 {
+		return param
+	}
+	name := param[:eq]
+	value := param[eq+1:]
+	decoded := name
+	if d, err := url.QueryUnescape(name); err == nil {
+		decoded = d
+	}
+	if isSecretName(decoded) {
+		if len(value) >= 2 && (value[0] == '\'' || value[0] == '"') && value[len(value)-1] == value[0] {
+			return name + "=" + value[:1] + redactedValue + value[len(value)-1:]
 		}
-		return sub[1] + name + "=" + redactedValue
-	})
-	return rawURL[:q+1] + newQuery + frag
+		return name + "=" + redactedValue
+	}
+	if depth+1 > maxRedactionDepth {
+		return name + "=" + redactedValue
+	}
+	return name + "=" + redactURLPasswordsMode(value, raw, depth+1)
 }
 
 // redactJSONSecrets masks the string value of each inline JSON pair whose key
@@ -1815,7 +1973,7 @@ func (s *argState) redactToolArg(word string) string {
 	}
 	// Direct URL values use raw mode, but script-like arguments keep shell
 	// mode so command names and separators survive.
-	raw := strings.Contains(word, "://") && !strings.ContainsAny(word, " \t\n")
+	raw := startsURLScheme(word) && !strings.ContainsAny(word, " \t\n")
 	return redactArgAtMode(word, s.depth, raw)
 }
 
