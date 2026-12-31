@@ -215,7 +215,7 @@ func (s *overlaySources) readFile(dir, path string) ([]byte, bool) {
 func unescapeYAML(data []byte) []byte {
 	return yamlEscape.ReplaceAllFunc(data, func(escape []byte) []byte {
 		code := bytes.TrimLeft(escape, `\`)
-		if char, err := strconv.ParseUint(string(code[1:]), 16, 32); err == nil {
+		if char, err := strconv.ParseInt(string(code[1:]), 16, 32); err == nil {
 			return []byte(string(rune(char)))
 		}
 		return nil // a line break
