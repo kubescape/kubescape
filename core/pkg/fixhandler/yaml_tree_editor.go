@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -943,6 +944,11 @@ func (s *yamlSource) newline(at int) string {
 
 func (s *yamlSource) blockColumn(n *yaml.Node) int {
 	if n.Kind == yaml.SequenceNode {
+		if n.Style&yaml.FlowStyle == 0 && len(n.Content) > 0 {
+			if at, ok := s.dashOffset(n, n.Content[0]); ok {
+				return at - s.lineStart(at)
+			}
+		}
 		return n.Column - 1
 	}
 	if n.Kind == yaml.MappingNode && len(n.Content) > 0 {
@@ -1077,6 +1083,83 @@ func endsInBlockScalar(n *yaml.Node) bool {
 	return lastBlockNode(n).Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0
 }
 
+// lineStart returns the offset of the line that holds offset.
+func (s *yamlSource) lineStart(offset int) int {
+	return s.lines[sort.SearchInts(s.lines, offset+1)-1]
+}
+
+// leadingBlockDashes returns the byte offsets of consecutive leading YAML
+// block sequence indicators ("-") on line, stopping at comments or content.
+func leadingBlockDashes(line string) []int {
+	var dashes []int
+	for i := 0; i < len(line); i++ {
+		if line[i] == ' ' || line[i] == '\t' {
+			continue
+		}
+		if line[i] != '-' {
+			break
+		}
+		if i+1 == len(line) || line[i+1] == ' ' || line[i+1] == '\t' || lineBreakWidth(line[i+1:]) > 0 {
+			dashes = append(dashes, i)
+			continue
+		}
+		break
+	}
+	return dashes
+}
+
+// dashOffset returns the byte offset of the indicator ("-") introducing item
+// in block sequence parent. Scanning backwards avoids relying on
+// parent.Column, which points at the anchor or tag token rather than the
+// indicator column on anchored or tagged sequences.
+func (s *yamlSource) dashOffset(parent, item *yaml.Node) (int, bool) {
+	lineIdx := item.Line - 1
+	if lineIdx < 0 || lineIdx >= len(s.lines) {
+		return 0, false
+	}
+	pos := s.offset(item)
+	if pos >= s.lines[lineIdx] {
+		prefix := s.text[s.lines[lineIdx]:pos]
+		if strings.Contains(prefix, "-") && strings.Trim(prefix, " \t-") == "" {
+			// Use the rightmost indicator before item so nested items like
+			// "- - a" resolve to the inner sequence's dash.
+			return s.lines[lineIdx] + strings.LastIndexByte(prefix, '-'), true
+		}
+	}
+	minLine := max(parent.Line-1, 0)
+	for line := lineIdx - 1; line >= minLine; line-- {
+		lineStart := s.lines[line]
+		text := s.text[lineStart:s.lineEnd(lineStart)]
+		trimmed := strings.Trim(text, yamlBlanks)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if dashes := leadingBlockDashes(text); len(dashes) > 0 {
+			// On a compact nested line such as "- -", pick the rightmost
+			// indicator so inner items resolve to the inner sequence dash.
+			return lineStart + dashes[len(dashes)-1], true
+		}
+		break
+	}
+	return 0, false
+}
+
+// dash returns the offset of the indicator of an item of the block sequence
+// parent. The item itself can start on a later line, after comments, and an
+// empty item is reported right after its dash.
+func (s *yamlSource) dash(parent, item *yaml.Node) int {
+	if at, ok := s.dashOffset(parent, item); ok {
+		return at
+	}
+	return s.offset(item)
+}
+
+// endsInKeptScalar reports whether n ends in a block scalar that keeps its
+// trailing line breaks.
+func (s *yamlSource) endsInKeptScalar(n *yaml.Node) bool {
+	return endsInBlockScalar(n) && strings.Contains(s.blockScalarHeader(s.tokenStart(s.offset(lastBlockNode(n)))), "+")
+}
+
 // quotesKeys reports whether the nearest mapping that holds n, or n itself,
 // double-quotes all its keys, as every mapping in a JSON manifest does. New
 // keys and strings are then double-quoted too, so the edit stays JSON.
@@ -1120,6 +1203,52 @@ func (s *yamlSource) entryIndent(n *yaml.Node) (string, bool) {
 	return prefix, strings.Trim(prefix, " \t") == ""
 }
 
+// entryBefore returns the entry whose text ends right before the entry of
+// parent at index, and the block collection that holds it. The first entry of a
+// nested sequence item follows an entry of the sequence around it.
+func (s *yamlSource) entryBefore(parent *yaml.Node, index int) (*yaml.Node, *yaml.Node) {
+	for index == 0 {
+		owner := s.parents[parent]
+		if owner == nil || owner.Kind != yaml.SequenceNode {
+			return nil, nil
+		}
+		index = slices.Index(owner.Content, parent)
+		parent = owner
+	}
+	return parent, parent.Content[index-1]
+}
+
+// detach returns where a removal that ends at the line at end has to stop, and
+// the edits to the comments after it, so that a block scalar before the removed
+// entry does not take in the lines after it.
+func (s *yamlSource) detach(parent *yaml.Node, index, end int) (int, []yamlSourceEdit) {
+	holder, before := s.entryBefore(parent, index)
+	if before == nil || !endsInBlockScalar(before) {
+		return end, nil
+	}
+	// The blank lines after a "|+" or ">+" scalar are part of its value, up to
+	// the first comment. A comment has to be indented less than the scalar.
+	var edits []yamlSourceEdit
+	kept := s.endsInKeptScalar(before)
+	column := s.blockColumn(holder)
+	for at := end; at < len(s.text); at = s.lineEnd(at) {
+		line := s.text[at:s.lineEnd(at)]
+		text := strings.TrimLeft(line, " \t")
+		if strings.TrimSpace(text) == "" {
+			if kept && len(edits) == 0 {
+				end = s.lineEnd(at)
+			}
+			continue
+		}
+		if text[0] != '#' {
+			break
+		}
+		width := len(line) - len(text)
+		edits = append(edits, yamlSourceEdit{at, at + width, strings.Repeat(" ", min(width, column))})
+	}
+	return end, edits
+}
+
 func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, error) {
 	n := parent.Content[index]
 	last := n
@@ -1137,6 +1266,15 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 		return nil, err
 	}
 	if parent.Style&yaml.FlowStyle != 0 {
+		if at := s.offset(parent); parent.Kind == yaml.MappingNode && !strings.HasPrefix(s.text[s.tokenStart(at):], "{") {
+			// The pair in "[a: b, c]" is a mapping without braces. The comma
+			// after it belongs to the sequence, which keeps an empty mapping. An
+			// empty value is reported in front of its colon.
+			if colon := s.skipBlank(end); strings.HasPrefix(s.text[colon:], ":") {
+				end = len(s.text) - len(strings.TrimLeft(s.text[colon+1:], " \t"))
+			}
+			return []yamlSourceEdit{{at, end, "{}"}}, nil
+		}
 		if index+stride < len(parent.Content) {
 			end = s.offset(parent.Content[index+stride])
 		} else if index > 0 {
@@ -1145,19 +1283,30 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 				return nil, err
 			}
 			start = previousEnd
+		} else if comma := s.skipBlank(end); strings.HasPrefix(s.text[comma:], ",") {
+			// A collection left empty cannot keep its trailing comma.
+			end = comma + 1
 		}
 	} else {
-		if index == 0 && parent.Kind == yaml.MappingNode && len(parent.Content) > stride {
-			lineStart := s.lines[n.Line-1]
+		if parent.Kind == yaml.SequenceNode {
+			start = s.dash(parent, n)
+		}
+		lineStart := s.lineStart(start)
+		if index == 0 && len(parent.Content) > stride {
 			prefix := s.text[lineStart:start]
-			if strings.TrimSpace(prefix) == "-" {
-				// The first key can share its line with a sequence indicator.
-				// Move that indicator to the next key, preserving comments between.
-				next := parent.Content[stride]
-				return []yamlSourceEdit{
-					{lineStart, s.afterLine(end), ""},
-					{s.lines[next.Line-1], s.offset(next), prefix},
-				}, nil
+			if strings.Contains(prefix, "-") && strings.Trim(prefix, " -") == "" {
+				// The first entry can share its line with the indicators of the
+				// sequences around it. Move those to the next entry, preserving
+				// comments between.
+				next := s.offset(parent.Content[stride])
+				if parent.Kind == yaml.SequenceNode {
+					next = s.dash(parent, parent.Content[stride])
+				}
+				end, comments := s.detach(parent, index, s.afterLine(end))
+				return append(comments,
+					yamlSourceEdit{lineStart, end, ""},
+					yamlSourceEdit{s.lineStart(next), next, prefix},
+				), nil
 			}
 		}
 		if len(parent.Content) == stride {
@@ -1185,13 +1334,15 @@ func (s *yamlSource) remove(parent *yaml.Node, index int) ([]yamlSourceEdit, err
 			}
 			return []yamlSourceEdit{{start, end, empty}}, nil
 		}
-		start = s.lines[n.Line-1]
-		end = s.afterLine(end)
+		start = lineStart
+		var comments []yamlSourceEdit
+		end, comments = s.detach(parent, index, s.afterLine(end))
 		// Keep the file's final-newline convention when removing its last item.
 		// The line break of a block scalar before it is part of that value.
 		if end == len(s.text) && !endsInLineBreak(s.text[:end]) && start > 0 && (index == 0 || !endsInBlockScalar(parent.Content[index-1])) {
 			start = len(trimLineBreak(s.text[:start]))
 		}
+		return append(comments, yamlSourceEdit{start, end, ""}), nil
 	}
 	return []yamlSourceEdit{{start, end, ""}}, nil
 }

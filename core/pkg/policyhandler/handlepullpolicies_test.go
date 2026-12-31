@@ -2,6 +2,7 @@ package policyhandler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1315,4 +1316,39 @@ func TestCollectPolicies_ExcludeCustomControlBeforePackageValidation(t *testing.
 			}
 		}
 	})
+}
+
+func TestCollectPoliciesCosignPolicyProvenance(t *testing.T) {
+	t.Setenv(PoliciesCacheTtlEnvVar, "1m")
+	handler := NewRequestScopedPolicyHandler("test-cluster")
+	defer handler.Close()
+	path := filepath.Join(t.TempDir(), "private-operator.json")
+	t.Setenv("KUBESCAPE_COSIGN_POLICY_FILE", path)
+	ordinary := &versionedGetter{version: "shared"}
+	scan := func(key string) *reporthandlingv2.ScanContractMetadata {
+		t.Helper()
+		raw := []byte(fmt.Sprintf(`{"trustedCosignPublicKeys":[%q]}`, key) + "\n")
+		require.NoError(t, os.WriteFile(path, raw, 0o600))
+		info := &cautils.ScanInfo{ScanContract: &reporthandlingv2.ScanContractMetadata{Contract: "ci"}}
+		getters := &cautils.Getters{
+			PolicyGetter:         &nonPersistentPolicyGetterMock{},
+			ControlsInputsGetter: ordinary,
+			ExceptionsGetter:     &versionedGetter{version: "exceptions"},
+		}
+		session, err := handler.CollectPolicies(context.Background(), []cautils.PolicyIdentifier{{Identifier: FrameworkName, Kind: apisv1.KindFramework}}, info, getters)
+		require.NoError(t, err)
+		require.Equal(t, []string{key}, session.RegoInputData.PostureControlInputs["trustedCosignPublicKeys"])
+		contract := session.Metadata.ScanMetadata.ScanContract
+		t.Logf("key=%s run=%s", key, contract.EffectiveRunDigest)
+		assert.Contains(t, contract.RunnerInputs, reporthandlingv2.ScanContractRunnerInput{
+			Role:   "cosignPolicy",
+			Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(raw)),
+		})
+		return contract
+	}
+	first := scan("first")
+	second := scan("second")
+	require.Equal(t, 1, ordinary.reads)
+	require.NotEqual(t, first.EffectiveRunDigest, second.EffectiveRunDigest)
+	require.Equal(t, first.EffectiveRunDigest, scan("first").EffectiveRunDigest)
 }

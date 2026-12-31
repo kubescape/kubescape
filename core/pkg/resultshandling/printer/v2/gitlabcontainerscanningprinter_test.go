@@ -467,3 +467,26 @@ func TestGitLabContainerScanningPrinter_AnonymizedRedactsDistroAndKeepsTag(t *te
 		assert.Equal(t, "alpine 3.20.1 (linux/amd64)", v.Location.OperatingSystem)
 	})
 }
+
+func TestGitLabContainerScanningPrinter_SuppressesVEXNotAffectedAndFixed(t *testing.T) {
+	report := printContainerScanning(t, []cautils.ImageScanData{{
+		Image:    "nginx:1.25",
+		Platform: "linux/amd64",
+		Matches: match.NewMatches(
+			containerScanningMatch("CVE-2026-0001", "Critical", "openssl", "3.0.0", "3.0.1"),
+			containerScanningMatch("CVE-2026-0002", "High", "zlib1g", "1.2.13", "1.2.14"),
+			containerScanningMatch("CVE-2026-0003", "Medium", "curl", "8.0.0", "8.0.1"),
+			containerScanningMatch("CVE-2026-0004", "Low", "bash", "5.2", "5.3"),
+		),
+		VexStatuses: map[string]cautils.VexStatus{
+			"CVE-2026-0001": {Status: "not_affected", Justification: "component_not_present"},
+			"CVE-2026-0002": {Status: "fixed"},
+			"CVE-2026-0003": {Status: "affected"},
+		},
+	}})
+
+	require.Len(t, report.Vulnerabilities, 2)
+	names := []string{report.Vulnerabilities[0].Name, report.Vulnerabilities[1].Name}
+	assert.Contains(t, names[0], "CVE-2026-0003")
+	assert.Contains(t, names[1], "CVE-2026-0004")
+}

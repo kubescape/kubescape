@@ -344,7 +344,8 @@ func TestFix_InvalidReportFile(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestFix_NoResourcesToFix(t *testing.T) {
+func reportWithoutFixes(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
 	report := &reporthandlingv2.PostureReport{
 		Metadata: reporthandlingv2.Metadata{
@@ -354,7 +355,11 @@ func TestFix_NoResourcesToFix(t *testing.T) {
 			},
 		},
 	}
-	reportPath := writeReportFile(t, dir, report)
+	return writeReportFile(t, dir, report)
+}
+
+func TestFix_NoResourcesToFix(t *testing.T) {
+	reportPath := reportWithoutFixes(t)
 
 	ks := &Kubescape{Ctx: context.Background()}
 	err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, NoConfirm: true})
@@ -1534,6 +1539,50 @@ func TestFix_OutputPostRendererWithoutKustomizeLogsWarning(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(postDir, "renderer.sh"))
 }
 
+func TestFix_OutputPostRendererNoFixes(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		renderer, dryRun bool
+	}{
+		{"requested", true, false},
+		{"dry run", true, true},
+		{"patches only", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := t.TempDir()
+			files := []string{"renderer.sh", "renderer.bat", "kustomization.yaml", "api-patch.yaml"}
+			for _, name := range files {
+				require.NoError(t, os.WriteFile(filepath.Join(output, name), []byte("old "+name), 0o600))
+			}
+			info := &metav1.FixInfo{
+				ReportFile:   reportWithoutFixes(t),
+				KustomizeDir: output,
+				DryRun:       tc.dryRun,
+				NoConfirm:    true,
+			}
+			if tc.renderer {
+				info.PostRendererDir = output
+			}
+			readLog := captureLoggerOutput(t)
+			ks := &Kubescape{Ctx: context.Background()}
+			require.NoError(t, ks.Fix(info))
+			logs := readLog()
+			assert.Contains(t, logs, noResourcesToFix)
+			assert.NotContains(t, logs, "Helm post-renderer script written")
+			if tc.renderer && !tc.dryRun {
+				assert.Contains(t, logs, "no new Kustomize patches or Helm post-renderer")
+				assert.Contains(t, logs, "without the old renderer")
+				assert.Contains(t, logs, "remove --post-renderer")
+			} else {
+				assert.NotContains(t, logs, "--output-post-renderer")
+			}
+			for _, name := range files {
+				assert.Equal(t, "old "+name, fileContent(t, filepath.Join(output, name)))
+			}
+		})
+	}
+}
+
 // TestFix_OutputPostRendererSuccess verifies that specifying both --output-kustomize
 // and --output-post-renderer successfully produces the Kustomize overlay and executable
 // post-renderer script with usage instructions.
@@ -1573,6 +1622,7 @@ func TestFix_OutputPostRendererSuccess(t *testing.T) {
 	logs := readLog()
 	assert.Contains(t, logs, "Kustomize patches written to")
 	assert.Contains(t, logs, "Helm post-renderer script written to")
+	assert.NotContains(t, logs, "remove --post-renderer")
 	assert.Contains(t, logs, "--post-renderer")
 }
 
@@ -1600,6 +1650,7 @@ func TestFix_OutputPostRendererSkippedWhenNoPatchesEmitted(t *testing.T) {
 
 	logs := readLog()
 	assert.Contains(t, logs, "--output-post-renderer: no Kustomize patches were emitted; skipping post-renderer script emission")
+	assert.Contains(t, logs, "without the old renderer")
 	assert.NoFileExists(t, filepath.Join(postDir, "renderer.sh"))
 	assert.NoFileExists(t, filepath.Join(postDir, "renderer.bat"))
 }

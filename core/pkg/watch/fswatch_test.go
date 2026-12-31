@@ -833,7 +833,7 @@ func TestFileWatcherRelevantFile(t *testing.T) {
 		{"kustomization.yaml", true},
 		{"Kustomization", true}, // the extensionless name kustomize accepts
 		// Terraform and Helm files a directory scan renders
-		{"main.tf", true}, {"terraform.tfvars", true}, {"prod.auto.tfvars", true},
+		{"main.tf", true}, {"main.tofu", true}, {"terraform.tfvars", true}, {"prod.auto.tfvars", true},
 		{"terraform.tfvars.json", true}, {"_helpers.tpl", true},
 		{"security.patch", true}, {"patch.diff", true},
 		{"main.tf.bak", false}, {".terraform.lock.hcl", false},

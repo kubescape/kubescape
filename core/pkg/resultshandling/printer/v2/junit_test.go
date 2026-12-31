@@ -523,6 +523,53 @@ func TestImageTestCasesIncludesKEVAndEPSS(t *testing.T) {
 	assert.Contains(t, cases[2].Failure.Contents, "\nKEV: unknown\nEPSS: N/A\n")
 }
 
+func TestImageTestCasesPreservesFixedState(t *testing.T) {
+	cases := imageTestCases([]imageprinter.CVE{
+		{
+			ID:          "CVE-2026-0001",
+			Severity:    "Critical",
+			Package:     "libc6",
+			Version:     "2.36-9",
+			Image:       "demo:latest",
+			FixedState:  "wont-fix",
+			FixVersions: nil,
+		},
+		{
+			ID:          "CVE-2026-0002",
+			Severity:    "High",
+			Package:     "openssl",
+			Version:     "3.0.0",
+			Image:       "demo:latest",
+			FixedState:  " fixed ",
+			FixVersions: nil,
+		},
+		{
+			ID:          "CVE-2026-0003",
+			Severity:    "Medium",
+			Package:     "zlib",
+			Version:     "1.2.11",
+			Image:       "demo:latest",
+			FixedState:  "fixed",
+			FixVersions: []string{"1.2.12", "1.2.13"},
+		},
+		{
+			ID:          "CVE-2026-0004",
+			Severity:    "Low",
+			Package:     "curl",
+			Version:     "8.0.0",
+			Image:       "demo:latest",
+			FixedState:  "not-fixed",
+			FixVersions: nil,
+		},
+	}, "")
+
+	require.Len(t, cases, 4)
+	assert.True(t, strings.HasSuffix(cases[0].Failure.Contents, "\nwont-fix"), "got: %s", cases[0].Failure.Contents)
+	assert.True(t, strings.HasSuffix(cases[1].Failure.Contents, "\nfixed"), "got: %s", cases[1].Failure.Contents)
+	assert.True(t, strings.HasSuffix(cases[2].Failure.Contents, "\nfixed in: 1.2.12, 1.2.13"), "got: %s", cases[2].Failure.Contents)
+	assert.True(t, strings.HasSuffix(cases[3].Failure.Contents, "\nno fix available"), "got: %s", cases[3].Failure.Contents)
+}
+
 // TestImageTestsSuitesReadsKEVAndEPSSFromMatches pins that the JUnit report
 // takes the exploitability data from the scan's matches.
 func TestImageTestsSuitesReadsKEVAndEPSSFromMatches(t *testing.T) {

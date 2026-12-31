@@ -114,7 +114,7 @@ func (prettyPrinter *PrettyPrinter) resourceTable(opaSessionObj *cautils.OPASess
 		}
 		fmt.Fprintf(prettyPrinter.writer, "ApiVersion: %s\n", sanitizeText(resource.GetApiVersion()))
 		fmt.Fprintf(prettyPrinter.writer, "Kind: %s\n", sanitizeText(resource.GetKind()))
-		fmt.Fprintf(prettyPrinter.writer, "Name: %s\n", sanitizeText(resource.GetName()))
+		fmt.Fprintf(prettyPrinter.writer, "Name: %s\n", sanitizeText(resourceDisplayName(resource)))
 		if resource.GetNamespace() != "" {
 			fmt.Fprintf(prettyPrinter.writer, "Namespace: %s\n", sanitizeText(resource.GetNamespace()))
 		}
@@ -266,12 +266,14 @@ func originFileLocator(opaSessionObj *cautils.OPASessionObj, resolver *locationr
 		return nil
 	}
 
-	docIndex, ok := resolver.FindDocumentIndex(resource.GetKind(), resource.GetName(), resource.GetNamespace())
+	// The resource may be an item of a List in that file rather than a
+	// document of its own.
+	workload, ok := resolver.FindWorkload(resource.GetApiVersion(), resource.GetKind(), resource.GetName(), resource.GetNamespace())
 	if !ok {
 		return nil
 	}
 
-	rawObj, err := resolver.RawDocument(docIndex)
+	rawObj, err := resolver.RawWorkload(workload)
 	if err != nil || rawObj == nil {
 		return nil
 	}
@@ -286,7 +288,7 @@ func originFileLocator(opaSessionObj *cautils.OPASessionObj, resolver *locationr
 		if !isFieldUncomposed(rawObj, renderedObj, path) {
 			return locationresolver.Location{}, false
 		}
-		location, err := resolver.ResolveDocumentLocation(path, docIndex)
+		location, err := resolver.ResolveWorkloadLocation(path, workload)
 		if err != nil || location.Line == 0 {
 			return locationresolver.Location{}, false
 		}

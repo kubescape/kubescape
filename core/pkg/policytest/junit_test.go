@@ -134,16 +134,77 @@ func TestJUnitReport_SanitizesIllegalXMLChars(t *testing.T) {
 	got := decodeJUnit(t, report)
 
 	require.Len(t, got.Suites, 1)
-	assert.Equal(t, "rulename", got.Suites[0].Name)
+	assert.Equal(t, "rule%00name", got.Suites[0].Name)
 	require.Len(t, got.Suites[0].Cases, 2)
-	assert.Equal(t, "casename", got.Suites[0].Cases[0].Name)
-	assert.Equal(t, "rulename", got.Suites[0].Cases[0].ClassName)
+	assert.Equal(t, "case%0Bname", got.Suites[0].Cases[0].Name)
+	assert.Equal(t, "rule%00name", got.Suites[0].Cases[0].ClassName)
 	require.NotNil(t, got.Suites[0].Cases[0].Failure)
 	assert.Equal(t, "diff[31mred[0m", got.Suites[0].Cases[0].Failure.Text)
-	assert.Equal(t, "errcase", got.Suites[0].Cases[1].Name)
+	assert.Equal(t, "err%01case", got.Suites[0].Cases[1].Name)
 	require.NotNil(t, got.Suites[0].Cases[1].Error)
 	assert.Equal(t, "baderror", got.Suites[0].Cases[1].Error.Message)
 	assert.Equal(t, "baderror", got.Suites[0].Cases[1].Error.Text)
+}
+
+func TestJUnitReport_PreservesInvalidUTF8AndWhitespaceFixtureIdentities(t *testing.T) {
+	names := []string{
+		"a\xff", "a\xfe", "a\ufffd",
+		"a\tb", "a\nb", "a\rb", "a b",
+	}
+	want := []string{
+		"a%FF", "a%FE", "a\ufffd",
+		"a\tb", "a\nb", "a\rb", "a b",
+	}
+	results := make([]CaseResult, 0, len(names))
+	for _, name := range names {
+		results = append(results, CaseResult{RuleName: name, CaseName: name, Passed: true})
+	}
+
+	report, err := JUnitReport(results)
+	require.NoError(t, err)
+	got := decodeJUnit(t, report)
+
+	require.Len(t, got.Suites, len(names))
+	for i, name := range want {
+		assert.Equal(t, name, got.Suites[i].Name)
+		require.Len(t, got.Suites[i].Cases, 1)
+		assert.Equal(t, name, got.Suites[i].Cases[0].Name)
+		assert.Equal(t, name, got.Suites[i].Cases[0].ClassName)
+	}
+}
+
+func TestJUnitReport_PreservesDistinctFixtureIdentities(t *testing.T) {
+	results := []CaseResult{
+		{RuleName: "rule", CaseName: "case", Passed: true},
+		{RuleName: "rule", CaseName: "ca\x01se", Diff: "second fixture failed"},
+		{RuleName: "rule", CaseName: "ca%01se", Passed: true},
+		{RuleName: "ru\x01le", CaseName: "case", Passed: true},
+	}
+
+	report, err := JUnitReport(results)
+	require.NoError(t, err)
+	got := decodeJUnit(t, report)
+
+	require.Len(t, got.Suites, 2)
+	assert.Equal(t, "rule", got.Suites[0].Name)
+	assert.Equal(t, "ru%01le", got.Suites[1].Name)
+
+	cases := got.Suites[0].Cases
+	require.Len(t, cases, 3)
+	assert.Equal(t, "case", cases[0].Name)
+	assert.Equal(t, "ca%01se", cases[1].Name)
+	assert.Equal(t, "ca%2501se", cases[2].Name)
+	assert.Nil(t, cases[0].Failure)
+	require.NotNil(t, cases[1].Failure)
+	assert.Equal(t, "second fixture failed", cases[1].Failure.Text)
+	assert.Nil(t, cases[2].Failure)
+	for _, c := range cases {
+		assert.Equal(t, "rule", c.ClassName)
+	}
+
+	require.Len(t, got.Suites[1].Cases, 1)
+	assert.Equal(t, "case", got.Suites[1].Cases[0].Name)
+	assert.Equal(t, "ru%01le", got.Suites[1].Cases[0].ClassName)
 }
 
 func TestRunRule_RecordsCaseDuration(t *testing.T) {

@@ -413,9 +413,11 @@ func TestResultsHandlerImageOutputResolvesSeverityFromProvider(t *testing.T) {
 func TestResultsHandlerHandleResultsReturnsPrinterErrors(t *testing.T) {
 	uiErr := errors.New("ui print failed")
 	outputErr := errors.New("output print failed")
+	closeErr := errors.New("output close failed")
 	uiPrinter := &SpyPrinter{ActionPrintErr: uiErr}
-	outputPrinter := &SpyPrinter{ActionPrintErr: outputErr}
-	rh := NewResultsHandler(nil, []printer.IPrinter{outputPrinter}, uiPrinter)
+	failedPrinter := &SpyPrinter{ActionPrintErr: outputErr, CloseErr: closeErr}
+	successfulPrinter := &SpyPrinter{}
+	rh := NewResultsHandler(nil, []printer.IPrinter{failedPrinter, successfulPrinter}, uiPrinter)
 	rh.SetData(cautils.NewOPASessionObjMock())
 
 	err := rh.HandleResults(context.Background(), &cautils.ScanInfo{})
@@ -423,8 +425,14 @@ func TestResultsHandlerHandleResultsReturnsPrinterErrors(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, uiErr)
 	assert.ErrorIs(t, err, outputErr)
+	assert.ErrorIs(t, err, closeErr)
 	assert.Equal(t, 1, uiPrinter.ActionPrintCalls)
-	assert.Equal(t, 1, outputPrinter.ActionPrintCalls)
+	assert.Equal(t, 1, failedPrinter.ActionPrintCalls)
+	assert.Zero(t, failedPrinter.ScoreCalls, "a failed printer must not emit a score")
+	assert.Equal(t, 1, failedPrinter.CloseCalls)
+	assert.Equal(t, 1, successfulPrinter.ActionPrintCalls)
+	assert.Equal(t, 1, successfulPrinter.ScoreCalls)
+	assert.Equal(t, 1, successfulPrinter.CloseCalls)
 }
 
 func TestResultsHandlerHandleResultsPrintsBeforeReturningScanError(t *testing.T) {
@@ -1458,6 +1466,53 @@ func TestHandleResults_RestoresReportAfterSeverityFilter(t *testing.T) {
 	// any caller reading rh.ScanData after HandleResults sees a consistent report.
 	assert.Len(t, rh.ScanData.Report.SummaryDetails.Controls, 3, "Controls must be unfiltered after HandleResults")
 	assert.Len(t, rh.ScanData.ResourcesResult["resource-1"].AssociatedControls, 2, "AssociatedControls must be unfiltered after HandleResults")
+}
+
+func TestHandleResults_PdfNoControlsAfterSeverityFilter(t *testing.T) {
+	ctx := context.Background()
+	session := &cautils.OPASessionObj{
+		Report: &reporthandlingv2.PostureReport{
+			SummaryDetails: reportsummary.SummaryDetails{
+				Controls: reportsummary.ControlSummaries{
+					"C-LOW": {ControlID: "C-LOW", ScoreFactor: 1, StatusInfo: apis.StatusInfo{InnerStatus: apis.StatusFailed}},
+				},
+			},
+		},
+		ScanCoverage: cautils.ScanCoverage{
+			Degraded:          true,
+			EvaluatedControls: 1,
+			TotalControls:     2,
+			CoverageScore:     50,
+			NotEvaluatedControls: []cautils.NotEvaluatedControl{
+				{ControlID: "C-SKIPPED", Reason: "cronjobs API unavailable"},
+			},
+		},
+	}
+	outputPath := filepath.Join(t.TempDir(), "filtered.pdf")
+	p := printerv2.NewPdfPrinter()
+	require.NoError(t, p.SetWriter(ctx, outputPath))
+	t.Cleanup(func() { _ = p.CloseWriter() })
+	rh := &ResultsHandler{
+		ScanData:    session,
+		UiPrinter:   &SpyPrinter{},
+		PrinterObjs: []printer.IPrinter{p},
+		ImageScanData: []cautils.ImageScanData{
+			{Image: "combined:latest", Matches: match.NewMatches()},
+		},
+	}
+	require.NoError(t, rh.HandleResults(ctx, &cautils.ScanInfo{MinSeverity: "high"}))
+
+	raw, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	content := string(raw)
+	assert.Contains(t, content, "No matching posture controls")
+	assert.NotContains(t, content, "C-LOW")
+	assert.Contains(t, content, "Scan coverage")
+	assert.Contains(t, content, "Skipped controls")
+	assert.Contains(t, content, "C-SKIPPED")
+	assert.Contains(t, content, "cronjobs API unavailable")
+	assert.Contains(t, content, "Image scan: combined:latest")
+	assert.Contains(t, content, "No vulnerabilities found")
 }
 
 // TestHandleResults_ComputesVAPCoverage verifies the vapreconcile.BuildCoverage

@@ -271,7 +271,7 @@ func mdWriteFailedSection(ctx context.Context, w io.Writer, controls []reportsum
 				namespace = mdEscapeCell(ns)
 			}
 			ew.printf("| %s | %s | %s |\n",
-				mdEscapeCell(res.GetName()),
+				mdEscapeCell(resourceDisplayName(res)),
 				mdEscapeCell(res.GetKind()),
 				namespace,
 			)
@@ -582,7 +582,7 @@ func mdWriteCoverageSection(w io.Writer, opaSessionObj *cautils.OPASessionObj) e
 	ew := &mdErrWriter{w: w}
 	ew.printf("## Scan Coverage\n\n")
 
-	score := cautils.ComplianceScoreToInt(coverage.CoverageScore)
+	score := coverageScoreToInt(coverage.CoverageScore)
 	degradedBadge := ""
 	if coverage.Degraded {
 		degradedBadge = " ⚠️ Degraded"

@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
+	"github.com/kubescape/opa-utils/reporthandling"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/kubescape/opa-utils/resources"
 	"github.com/stretchr/testify/assert"
@@ -216,6 +220,75 @@ func TestProcessWithStreaming_MatchesProcess(t *testing.T) {
 	// Resident resources must reach the session object for downstream stages.
 	assert.Len(t, opap.AllResources, len(allResources))
 	assert.Equal(t, k8sResources, opap.K8SResources)
+}
+
+// TestProcessWithStreaming_SortsResultsOnce checks that finishing a namespace
+// does not sort the results of earlier namespaces again. Doing so for every
+// namespace makes the work grow with namespaces times resources. It also checks
+// that every resource's controls are still sorted at the end.
+func TestProcessWithStreaming_SortsResultsOnce(t *testing.T) {
+	k8sResources, allResources := parityFixture()
+	sessionObj := cautils.NewOPASessionObjMock()
+	// The whole-cluster control runs last but sorts first by ID, so its results
+	// are in order only if the final sort runs after it.
+	wholeCluster := wholeClusterAggregatingControl()
+	wholeCluster.ControlID = "C-0000"
+	sessionObj.Policies = append(parityFrameworks(true), reporthandling.Framework{Controls: []reporthandling.Control{wholeCluster}})
+	sessionObj.Metadata.ContextMetadata.ClusterContextMetadata = &reporthandlingv2.ClusterMetadata{}
+	opap := NewOPAProcessor(sessionObj, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
+
+	// A threshold of 1 gives every namespace its own batch.
+	resident, batches := cautils.PartitionResources(len(allResources), k8sResources, nil, allResources, 1)
+	require.Greater(t, len(batches), 1, "fixture must have several namespaces")
+
+	batchChan := make(chan *cautils.ResourceBatch, len(batches)+1)
+	errChan := make(chan error)
+	close(errChan)
+	batchChan <- resident
+	for _, batch := range batches {
+		batchChan <- batch
+	}
+	close(batchChan)
+
+	controlIDs := func(resourceID string) []string {
+		var ids []string
+		for _, control := range opap.ResourcesResult[resourceID].AssociatedControls {
+			ids = append(ids, control.ControlID)
+		}
+		return ids
+	}
+
+	// Put one resource of the first namespace in descending order. Later
+	// namespaces do not evaluate it, so only a repeated sort can change it.
+	var watched string
+	var descending []string
+	resorted := 0
+	opap.onBatchProcessed = func(batch *cautils.ResourceBatch) {
+		if watched != "" {
+			if !slices.Equal(descending, controlIDs(watched)) {
+				resorted++
+			}
+			return
+		}
+		for id := range batch.AllResources {
+			if controls := opap.ResourcesResult[id].AssociatedControls; len(controls) > 1 {
+				slices.SortFunc(controls, func(a, b resourcesresults.ResourceAssociatedControl) int {
+					return strings.Compare(b.ControlID, a.ControlID)
+				})
+				watched, descending = id, controlIDs(id)
+				return
+			}
+		}
+	}
+
+	require.NoError(t, opap.ProcessWithStreaming(context.Background(), batchChan, errChan, cautils.NewProgressHandler(""), len(batches)))
+
+	require.Contains(t, controlIDs("/v1/ns-a/Pod/clean"), "C-0000", "the whole-cluster control must be evaluated")
+	require.NotEmpty(t, watched, "the first namespace must have a resource with several controls")
+	assert.Zero(t, resorted, "results of the first namespace were sorted again after a later namespace")
+	for id := range opap.ResourcesResult {
+		assert.True(t, slices.IsSorted(controlIDs(id)), "controls of %s are not sorted in the final results", id)
+	}
 }
 
 // TestResourceBatch_MemoryUsage verifies that namespace batches are partitioned

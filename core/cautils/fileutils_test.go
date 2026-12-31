@@ -1622,6 +1622,77 @@ func TestReadJsonFile(t *testing.T) {
 	}
 }
 
+// The JSON reader reports the same schema errors as the YAML reader, and still
+// returns the manifest so it is scanned.
+func TestReadJsonFileValidatesAgainstScheme(t *testing.T) {
+	const (
+		validPod        = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"valid-pod"},"spec":{"priority":1,"containers":[{"name":"c","image":"nginx"}]}}`
+		wrongFieldType  = `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"bad-deployment"},"spec":{"replicas":"not-a-number"}}`
+		misspelledKind  = `{"apiVersion":"apps/v1","kind":"Deplyment","metadata":{"name":"typo-deployment"}}`
+		customResource  = `{"apiVersion":"cert-manager.io/v1","kind":"Certificate","metadata":{"name":"tls-cert"},"spec":{"secretName":"tls-cert"}}`
+		structuralError = "structurally invalid"
+		kindError       = "is not a valid Kubernetes kind"
+	)
+	tests := []struct {
+		name           string
+		content        string
+		wantNames      []string
+		wantErrSubstrs []string
+	}{
+		{
+			name:      "valid Pod is accepted",
+			content:   validPod,
+			wantNames: []string{"valid-pod"},
+		},
+		{
+			name:      "custom resource is ignored",
+			content:   customResource,
+			wantNames: []string{"tls-cert"},
+		},
+		{
+			name:           "wrong field type is surfaced",
+			content:        wrongFieldType,
+			wantNames:      []string{"bad-deployment"},
+			wantErrSubstrs: []string{structuralError},
+		},
+		{
+			name:           "misspelled built-in kind is surfaced",
+			content:        misspelledKind,
+			wantNames:      []string{"typo-deployment"},
+			wantErrSubstrs: []string{kindError},
+		},
+		{
+			name:           "invalid array items are surfaced by index",
+			content:        "[" + validPod + "," + wrongFieldType + "," + misspelledKind + "]",
+			wantNames:      []string{"valid-pod", "bad-deployment", "typo-deployment"},
+			wantErrSubstrs: []string{"array item 1: ", structuralError, "array item 2: ", kindError},
+		},
+		{
+			name:           "invalid List item is surfaced",
+			content:        `{"apiVersion":"v1","kind":"List","items":[` + validPod + "," + wrongFieldType + "]}",
+			wantNames:      []string{"valid-pod", "bad-deployment"},
+			wantErrSubstrs: []string{"item 1: ", structuralError},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := readJsonFile([]byte(tt.content))
+			if len(tt.wantErrSubstrs) == 0 {
+				assert.NoError(t, err)
+			}
+			for _, want := range tt.wantErrSubstrs {
+				assert.ErrorContains(t, err, want)
+			}
+			var names []string
+			for _, workload := range got {
+				names = append(names, workload.GetName())
+			}
+			assert.Equal(t, tt.wantNames, names)
+		})
+	}
+}
+
 func TestReadFileExpandsKubernetesListEnvelopes(t *testing.T) {
 	tests := []struct {
 		name      string

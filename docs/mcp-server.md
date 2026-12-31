@@ -438,6 +438,10 @@ A workload's score is the score of its most urgent finding. Ties are broken by s
 
 Three filters narrow the answer to findings the caller can act on now. `loaded_only` keeps findings whose package is loaded (`yes`) and `unknown`, and drops `no`: a running profile is not proof the package is unused. `fixable_only` keeps findings with a fixed version. `exposure` keeps only workloads whose exposure is one of the given values. Findings are filtered before ranking and workloads after, so `counts`, `total` and `top_findings` all describe the filtered result, and a workload left without findings drops out. A filter that matches nothing is an empty, successful answer. `scope` lists the filters that were used.
 
+`include_controls: true` also ranks each workload's failing configuration controls (proposal section 7.12), read from the WorkloadConfigurationScanSummaries every install stores, so it works without continuous scanning. A failing control is a finding with `kind: "control"`, its control ID as `id` and no package. It is scored like a vulnerability: the control's severity, `loaded: yes` (the setting is part of the running workload), fixable (every control has a remediation), and the workload's own exposure and blast radius. `min_severity`, `loaded_only` and `fixable_only` apply to controls too. The workload's `findings.controls` says how many of `findings.total` are controls; `loaded` and `loaded_fixable` count vulnerabilities only. A workload with failing controls and no vulnerability report is ranked as well. A control that posture exceptions cover in every framework it was scanned with (status `passed` with subStatus `w/exceptions`, or status `excluded` in summaries from older scans) is accepted risk: it is not ranked, and the answer's `accepted_controls` gives how many there are in scope at or above `min_severity`. A control with status `failed` and subStatus `w/exceptions` is still ranked: an exception covers it in one framework while another framework still fails it. If the summaries cannot be listed, the vulnerabilities are ranked alone and `warnings` says so. A summary is matched to a workload by namespace, kind and name. If the scan that last wrote it (`kubescape.io/report-created-at`) ran before the live workload was created, the summary describes an earlier workload with the same name: its controls are not ranked or counted, and `warnings` names the workload until a new configuration scan updates the summary. Without `include_controls` the answer is unchanged and the summaries are not read.
+
+Both tools check freshness even when a workload contributes only accepted controls. If the scan time is available and ranking did not already read the workload, this requires one additional workload GET. If the scan time or the live workload's creation time is unavailable, the count is retained and `warnings` identifies the workloads whose counts could not be verified.
+
 Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked, or when a route mirrors requests to one of them from a backend in another namespace and the grant for that backend could not be checked, or when a Gateway API route to one of them has a route or listener hostname that is not valid as written. A workload with a confirmed external path is `external` in all of these cases.
 
 **Parameters:**
@@ -448,6 +452,7 @@ Exposure is `unknown`, with a `reason`, when a source of external exposure could
 | `exposure` | string | No | Only rank workloads with these exposure values, comma-separated: `external`, `open`, `unknown`, `isolated` |
 | `loaded_only` | boolean | No | Only count findings whose package is loaded; `unknown` is kept because it is not proof the package is unused |
 | `fixable_only` | boolean | No | Only count findings with a fixed version |
+| `include_controls` | boolean | No | Also rank the workloads' failing configuration controls (default `false`) |
 | `limit` | number | No | Workloads to return, 1 to 50 (default 10) |
 | `top_findings` | number | No | Findings to list per workload, 0 to 20 (default 3). The `findings` counts always cover every finding. |
 
@@ -458,6 +463,9 @@ When the ranking has more workloads than `limit`, `truncated` is `true` and `nar
 ```sh
 kubescape prioritize --namespace shop --min-severity Critical --loaded-only --fixable-only
 kubescape prioritize --exposure external,open --format json
+kubescape prioritize --format json -o report.json
+kubescape prioritize --output report.txt
+kubescape prioritize --fail-on-score 100
 ```
 
 | Flag | Tool parameter |
@@ -470,8 +478,11 @@ kubescape prioritize --exposure external,open --format json
 | `--limit` | `limit` |
 | `--top-findings` | `top_findings` |
 | `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
+| `--fail-on-score` | none: the command's own check, described below |
 
-The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Warnings go to standard error, so the table or JSON on standard output can be piped.
+The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Both formats go to standard output by default. Use `--output <path>` (`-o`) to save the report to a file. Warnings go to standard error, and JSON also includes them in its `warnings` field.
+
+`--fail-on-score <n>` is for CI pipelines. The command prints (or saves) the report as usual, then exits with code 1 if a ranked workload scores `n` or more, and says how many workloads do and which one scores highest. Workloads are ranked by score, so the check covers the workloads that `--limit` leaves out too, and the other flags (`--namespace`, `--min-severity`, `--loaded-only` and so on) decide which findings count. `n` is 1 to 130, the highest score a finding can get. The default, 0, turns the check off. An error in reading the reports exits with code 1 too, so the message tells the two cases apart.
 
 **Example response (shortened):**
 ```json
@@ -550,7 +561,7 @@ The response contains:
 - `score_breakdown`: the points of the workload's most urgent finding for each signal. They add up to `score`.
 - `exposure` and `blast_radius`, each with `via`, which names the objects that decided it (for example `LoadBalancer prod/web` or `ServiceAccount prod/api`).
 - `evidence.vulnerability_reports`: the stored reports that were read. `filtered` is the per-container report of loaded packages, `image` is the full image report it was paired with, and `not_filtered` is a workload report that is not filtered. When a container has no report of its own (relevancy is off, or its runtime profile is not ready yet), its `image` report has `via`, naming the `VulnerabilityManifestSummary` that links the workload to it, and `missing: true` if that report is not stored.
-- `findings.counts` and `findings.by_loaded`, which cover every finding, and `items`, which holds one page of findings with their scores, most urgent first.
+- `findings.counts` and `findings.by_loaded`, which cover every finding (`by_loaded` counts vulnerabilities only; with `include_controls`, `counts.controls` gives the failing controls), and `items`, which holds one page of findings with their scores, most urgent first.
 - `hardening`: for each container profile of the workload (at most 20), the changes `get_configuration_drift` suggests (for example `readOnlyRootFilesystem: true`). While a profile is not complete, a read-only root filesystem and dropping ALL capabilities are not suggested, the capabilities suggested for dropping are those the container has not used so far, and `note` says so.
 
 A workload that has stored reports but no rank returns `rank: null` and `not_ranked_because` (for example, none of its vulnerabilities reaches `min_severity`, a filter leaves it out, it no longer exists in the cluster, or the image report its summary names is not stored). A workload that no stored report or `VulnerabilityManifestSummary` names returns a `RESOURCE_NOT_FOUND` error.
@@ -568,6 +579,7 @@ Container profiles are found by the `kubescape.io/workload-kind` and `kubescape.
 | `exposure` | string | No | Rank only workloads with these exposure values, comma-separated: `external`, `open`, `unknown`, `isolated`, as in `what_to_fix_first` |
 | `loaded_only` | boolean | No | Count only findings whose package is loaded; `unknown` is kept, as in `what_to_fix_first` |
 | `fixable_only` | boolean | No | Count only findings with a fixed version, as in `what_to_fix_first` |
+| `include_controls` | boolean | No | Also rank failing configuration controls, as in `what_to_fix_first`. A workload known only from its configuration scan summary can then be explained too, and `accepted_controls` gives that workload's own count of controls an exception covers. If it is not ranked, `not_ranked_because` says why. |
 | `limit` | number | No | Findings to return, 1 to 200 (default 20) |
 | `offset` | number | No | Findings to skip. Pass the previous response's `next_offset` to get the next page. |
 
@@ -899,7 +911,22 @@ List the security controls with their IDs, names and the frameworks they belong 
 
 List configurable control parameters, their resolved values (from cluster CRDs or policy defaults), descriptions, and the security controls that consume them. Useful for discovering which settings govern a failed control (e.g. `C-0016`) or inspecting active configuration values.
 
-A source that sets no input at all, for example a `ControlInput` resource with empty `spec.controls`, is listed with the bundled defaults, because a scan that reads this source falls back to them. An input the source sets is listed as it is, also when it is set to an empty list.
+**Live scan trust boundary.** By default, even a read-only MCP server can use signature
+settings supplied by writers of the cluster's `default` `ControlInput`.
+For rules that consume those settings, these writers can select trusted
+signers, change transparency log requirements and direct Rekor lookups.
+Restrict writes to policy administrators and enforce outbound access controls
+where the server runs. To administer signature settings independently, set
+`KUBESCAPE_COSIGN_POLICY_FILE` in the server environment to an absolute path
+to an operator-managed JSON file. This applies to live and local posture
+scans and `list_controls_config`. A missing configured file stops the request.
+See [Who controls signature policy?](cli-reference.md#who-controls-signature-policy).
+
+A source that sets no input at all, for example a `ControlInput` resource with empty `spec.controls`, is listed with the bundled defaults, because a scan that reads this source falls back to them. An input the source sets is listed as it is, also when it is set to an empty list. `set_by_source` tells the two apart: it is `false` for a parameter the source does not set, also when `values` shows a bundled default. For the signature settings of a configured `KUBESCAPE_COSIGN_POLICY_FILE` it tells whether that file sets them.
+
+The listing shows the inputs at the time of the call. The source can change, or fail to answer, between a scan and the listing, so the listing is not evidence of what a scan used. The [`control_inputs`](#control-inputs-of-a-scan) field of the scan result is.
+
+Scans of the live cluster, such as `scan_controls`, use the same source: the `ControlInput` resource named `default` when the cluster has one, otherwise the policy source. Scans of local files, manifests and charts always use the policy source, so the listed values can differ from theirs when the cluster has a `ControlInput` resource. A scan that falls back to the bundled defaults, because its source sets no input at all, reports `degraded: true`. When the resource exists but cannot be read, for example because of missing RBAC permissions, or does not answer in time, this tool returns an error, while a scan uses the policy source and reports `degraded: true`.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -915,6 +942,7 @@ A source that sets no input at all, for example a `ControlInput` resource with e
 | `description` | string | Description of the configurable parameter and its effect |
 | `values` | array of strings | Current resolved values for the parameter |
 | `controls` | array of strings | Control IDs that evaluate this configuration parameter |
+| `set_by_source` | boolean | Whether the source sets this parameter. With empty `values`, `true` means an empty list and `false` means that the parameter is absent |
 
 **Example Response** (`control_id: "C-0016"`):
 ```json
@@ -924,7 +952,8 @@ A source that sets no input at all, for example a `ControlInput` resource with e
     "title": "Allowed image repositories",
     "description": "Repositories images may come from.",
     "values": ["docker.io", "quay.io"],
-    "controls": ["C-0016", "C-0048"]
+    "controls": ["C-0016", "C-0048"],
+    "set_by_source": true
   }
 ]
 ```
@@ -1108,6 +1137,37 @@ When `async` is `true` (or when a scan exceeds the short synchronous wait window
 The live scanning tools run on-demand scans against the cluster or local files.
 Live scan tools (`run_framework_security_scan`, `scan_controls`, `run_rbac_security_scan`, `run_network_security_scan`) support optional filtering parameters (`min_severity`, `max_severity`, `include_kinds`, `exclude_kinds`, `label_selector`, `exclude_namespaces`, `exclude_controls`), exception parameters (`honor_inline_exceptions`, `exceptions`), and an optional initial page size (`limit`). `scan_workload` supports severity filters (`min_severity`, `max_severity`), `exclude_controls`, exception parameters (`honor_inline_exceptions`, `exceptions`), and `limit` (resource kind, label selector, and namespace exclusion filters are not applicable to single-workload scans). Local scan tools (`scan_local_iac`, `scan_local_iac_controls`, `scan_manifest`) also support `honor_inline_exceptions` and `exceptions` (validated against `--workspace` when configured). Omitting `exclude_controls` or passing `null` leaves all controls eligible for the scan.
 Returned `failed_resources` are prioritized by severity rank descending (`Critical` > `High` > `Medium` > `Low`, with alphabetical resource ID as tie-breaker) before truncation. When more results remain, `truncated` is `true`, and `scan_id` and `next_offset` are returned. Subsequent pages should be fetched using `get_scan_results` with `scan_id` and `offset` set to `next_offset`.
+
+##### Control inputs of a scan
+
+Every scan of the live cluster returns a `control_inputs` object, which tells which control inputs that scan used. It is also on each page of `get_scan_results`. Scans of local files, manifests and charts leave it out.
+
+| Field | Description |
+| --- | --- |
+| `source` | `control_input` (the `ControlInput` resource named `default`), `policy_source` or `bundled_defaults` |
+| `fallbacks` | The sources the scan could not use, in the order it tried them, each with `source`, `reason` and `message`. Left out when there was no fallback |
+| `cosign_policy_file` | The inputs that the selected controls declare and that come from the file in `KUBESCAPE_COSIGN_POLICY_FILE`, not from `source`. An input that this file does not set is listed here and has no value. Left out when there is no such input |
+| `values` | The values from that source, or from the `KUBESCAPE_COSIGN_POLICY_FILE` for the inputs in `cosign_policy_file`, limited to the inputs that the selected controls declare. A control that did not run, for example after a timeout, or that found no resource to check, is included, so a value here does not mean that a rule read it. An input that is not set is left out; one set to an empty list is kept. An input whose value a control fixes itself is left out for that control |
+
+| `reason` | Meaning |
+| --- | --- |
+| `timeout` | The `ControlInput` resource could not be read in time |
+| `forbidden` | There is no permission to read the `ControlInput` resource |
+| `unreadable` | Reading the `ControlInput` resource failed in another way. The server log has the error |
+| `empty` | The `ControlInput` resource sets no input |
+| `unavailable` | The policy source sets no input, or its inputs could not be read. The server log has the error |
+
+A scan with a fallback also reports `degraded: true`, except `analyze_admission_webhook_coverage`, which has no such field.
+
+```json
+"control_inputs": {
+  "source": "policy_source",
+  "fallbacks": [
+    {"source": "control_input", "reason": "timeout", "message": "the ControlInput resource could not be read in time"}
+  ],
+  "values": {"insecureCapabilities": ["NET_RAW"]}
+}
+```
 
 ##### Vulnerability summary
 

@@ -298,6 +298,10 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	if err != nil {
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
 	}
+	// After the last list of bindings: a namespace created in between is not missing.
+	if needsClusterNamespaces(scanInfo, sessionObj) {
+		sessionObj.ClusterNamespaces = k8sHandler.collectClusterNamespaces(ctx)
+	}
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
 
 	setMapNamespaceToNumOfResources(ctx, allResources, sessionObj)
@@ -767,6 +771,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
 	}
 	resident.KindFilterContext = residentContext
+	// After the last list of bindings: a namespace created in between is not missing.
+	if needsClusterNamespaces(scanInfo, sessionObj) {
+		sessionObj.ClusterNamespaces = k8sHandler.collectClusterNamespaces(ctx)
+	}
 
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
 

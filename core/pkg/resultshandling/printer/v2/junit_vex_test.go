@@ -73,6 +73,22 @@ func TestJunitActionPrintImageScanVEXStatus(t *testing.T) {
 	}
 }
 
+func TestJunitActionPrintImageScanVEXMixedCaseID(t *testing.T) {
+	scan := cautils.ImageScanData{
+		Image:       "registry.example.com/team/app:1.0",
+		Matches:     match.NewMatches(policyReportImageMatch("cve-2024-1", "High", "curl")),
+		VexStatuses: map[string]cautils.VexStatus{"CVE-2024-1": {Status: "fixed"}},
+	}
+	report := printJunitImageReport(t, scan)
+	require.Len(t, report.Suites, 1)
+	require.Len(t, report.Suites[0].TestCases, 1)
+	tc := report.Suites[0].TestCases[0]
+	assert.Equal(t, "cve-2024-1 (curl) [1.0.0]", tc.Name)
+	assert.Nil(t, tc.Failure)
+	require.NotNil(t, tc.SkipMessage)
+	assert.Equal(t, "VEX status fixed", tc.SkipMessage.Message)
+}
+
 func printJunitImageReport(t *testing.T, scans ...cautils.ImageScanData) JUnitTestSuites {
 	t.Helper()
 	outputPath := filepath.Join(t.TempDir(), "images.xml")

@@ -590,7 +590,7 @@ func applyVEXStatus(cve *imageprinter.CVE, matchID string, vexStatuses map[strin
 		if id == "" {
 			continue
 		}
-		if vexStatus, ok := vexStatuses[id]; ok {
+		if vexStatus, ok := vexStatuses[cautils.VEXStatusKey(id)]; ok {
 			cve.VexStatus = vexStatus.Status
 			cve.VexJustification = vexStatus.Justification
 			return

@@ -3,8 +3,10 @@ package predict
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -276,6 +278,86 @@ func TestPSSUnreadableStdinDoesNotTouchPreviousReport(t *testing.T) {
 
 func rawJoinPath(parts ...string) string {
 	return strings.Join(parts, string(filepath.Separator))
+}
+
+func TestPSSOutputRejectsFinalSymlinkThroughMissingParentBeforeCreatingDirectories(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+	alias := filepath.Join(dir, "alias.yaml")
+	if err := os.Symlink(rawJoinPath("new", "..", "pod.yaml"), alias); err != nil {
+		if isPredictSymlinkPrivilegeError(err) {
+			t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+		}
+		require.NoError(t, err)
+	}
+	missing := filepath.Join(dir, "new")
+	output := rawJoinPath(missing, "..", "alias.yaml")
+
+	err := runPSS(context.Background(), &pssFlags{
+		level: "Privileged", format: "json", output: output,
+	}, []string{input})
+	require.ErrorContains(t, err, "would overwrite input manifest")
+	require.NotContains(t, err.Error(), "refusing to write output")
+
+	data, err := os.ReadFile(input)
+	require.NoError(t, err)
+	require.Equal(t, outputSafetyManifest, string(data))
+	_, err = os.Stat(missing)
+	require.True(t, os.IsNotExist(err), "rejected output must not create directories")
+}
+
+func TestPSSOutputAllowsAliasThroughMissingDirectoryThatWillBeCreated(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+	realDir := filepath.Join(dir, "real")
+	require.NoError(t, os.Mkdir(realDir, 0o750))
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(rawJoinPath("new", "..", "real"), alias); err != nil {
+		if isPredictSymlinkPrivilegeError(err) {
+			t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+		}
+		require.NoError(t, err)
+	}
+	missing := filepath.Join(dir, "new")
+	output := rawJoinPath(missing, "..", "alias", "report.json")
+
+	err := runPSS(context.Background(), &pssFlags{
+		level: "Privileged", format: "json", output: output,
+	}, []string{input})
+	require.NoError(t, err)
+
+	data, err := os.ReadFile(input)
+	require.NoError(t, err)
+	require.Equal(t, outputSafetyManifest, string(data))
+	require.Equal(t, 1, readJSONReport(t, filepath.Join(realDir, "report.json")).Summary.TotalWorkloads)
+	if runtime.GOOS != "windows" {
+		_, err = os.Stat(missing)
+		require.NoError(t, err, "successful write should leave the directory MkdirAll created")
+	}
+}
+
+func TestResolvePSSOutputPathBoundsSymlinkExpansions(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 19 {
+		link := filepath.Join(dir, fmt.Sprintf("l%d", i))
+		target := "new"
+		if i > 0 {
+			prev := fmt.Sprintf("l%d", i-1)
+			target = rawJoinPath(prev, "..", prev)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			if isPredictSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+	}
+	output := rawJoinPath(dir, "new", "..", "l18", "report.json")
+
+	_, err := resolvePSSOutputPath(output, false)
+	require.ErrorContains(t, err, "too many symbolic link expansions")
 }
 
 func TestPSSOutputRejectsAliasThroughMissingParent(t *testing.T) {

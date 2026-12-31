@@ -49,3 +49,48 @@ func TestPartialManifestLocationsAreUnreliable(t *testing.T) {
 	require.Len(t, workloads[path], 1)
 	require.Error(t, digests.Check(path, data))
 }
+
+// A schema error leaves no object of a JSON file out, so its bytes still vouch
+// for the document indices. Any omitted object keeps them unreliable.
+func TestSchemaErrorKeepsJSONManifestDigest(t *testing.T) {
+	const (
+		badReplicas = `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"bad"},"spec":{"replicas":"x"}}`
+		typoKind    = `{"apiVersion":"apps/v1","kind":"Deplyment","metadata":{"name":"typo"}}`
+		noKind      = `{"apiVersion":"v1","metadata":{"name":"no-kind"}}`
+	)
+	for _, tt := range []struct {
+		name      string
+		content   string
+		workloads int
+		complete  bool
+	}{
+		{"object", badReplicas, 1, true},
+		{"array", "[" + badReplicas + "," + typoKind + "]", 2, true},
+		{"nested array", "[[" + badReplicas + "]," + typoKind + "]", 2, true},
+		{"List", `{"apiVersion":"v1","kind":"List","items":[` + badReplicas + "," + typoKind + "]}", 2, true},
+		{"omitted array item", "[" + badReplicas + "," + noKind + "]", 1, false},
+		{"omitted List among schema errors", "[" + typoKind + `,{"apiVersion":"v1","kind":"List","items":[` + badReplicas + "," + noKind + "]}]", 1, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := writeManifestFixture(t, dir, "app.json", tt.content)
+			logs := captureFilterWarnings(t)
+			digests := ManifestDigests{}
+			workloads, skips, errs := digests.loadFiles(dir, []string{path})
+			require.Len(t, workloads[path], tt.workloads)
+			require.True(t, digests.Has(path))
+			require.ErrorIs(t, digests.Check(path, []byte(tt.content+"\n")), ErrManifestChanged, "stale bytes")
+			if tt.complete {
+				require.Empty(t, errs)
+				require.Empty(t, skips)
+				require.NoError(t, digests.Check(path, []byte(tt.content)))
+				require.Contains(t, logs(), "manifest does not match the Kubernetes schema")
+				return
+			}
+			require.Len(t, errs, 1)
+			require.Len(t, skips, 1)
+			require.Contains(t, skips[0].Reason, "not a valid Kubernetes object")
+			require.ErrorIs(t, digests.Check(path, []byte(tt.content)), ErrManifestChanged)
+		})
+	}
+}

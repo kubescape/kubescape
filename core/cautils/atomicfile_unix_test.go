@@ -95,3 +95,101 @@ func TestAnchoredOutput_WriteAtomicallyIfNotExists_CleanupFailureReportsPublishe
 		})
 	}
 }
+
+func TestWriteFileAtomically_PreservesExistingGroupOnUnix(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(path, []byte("initial report"), 0o600))
+	require.NoError(t, os.Chmod(path, 0o640))
+
+	origInfo, err := os.Stat(path)
+	require.NoError(t, err)
+	stat, ok := origInfo.Sys().(*syscall.Stat_t)
+	require.True(t, ok, "Unix file info must expose numeric ownership")
+
+	targetGID := -1
+	groups, err := os.Getgroups()
+	require.NoError(t, err)
+	for _, gid := range groups {
+		if gid != int(stat.Gid) {
+			targetGID = gid
+			break
+		}
+	}
+	if targetGID < 0 {
+		t.Skip("no alternate supplementary group available")
+	}
+	if err := os.Chown(path, -1, targetGID); err != nil {
+		t.Skipf("cannot change fixture group: %v", err)
+	}
+	origInfo, err = os.Stat(path)
+	require.NoError(t, err)
+	origStat, ok := origInfo.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	require.Equal(t, targetGID, int(origStat.Gid))
+
+	require.NoError(t, WriteFileAtomically(path, []byte("updated report"), 0o600))
+
+	newInfo, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.False(t, os.SameFile(origInfo, newInfo), "atomic replacement creates a new inode")
+	assert.Equal(t, os.FileMode(0o640), newInfo.Mode().Perm())
+	newStat, ok := newInfo.Sys().(*syscall.Stat_t)
+	require.True(t, ok)
+	assert.Equal(t, origStat.Uid, newStat.Uid, "replacement must preserve the owner")
+	assert.Equal(t, origStat.Gid, newStat.Gid, "replacement must preserve the group")
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "updated report", string(got))
+	assert.Empty(t, atomicTempFiles(t, path))
+}
+
+func TestWriteFileAtomically_OwnershipFailureLeavesDestinationIntactOnUnix(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	original := []byte("initial report")
+	require.NoError(t, os.WriteFile(path, original, 0o600))
+
+	origHook := atomicWriteApplyOwnershipHook
+	t.Cleanup(func() { atomicWriteApplyOwnershipHook = origHook })
+	atomicWriteApplyOwnershipHook = func() error {
+		return syscall.EPERM
+	}
+
+	err := WriteFileAtomically(path, []byte("updated report"), 0o600)
+	require.ErrorIs(t, err, syscall.EPERM)
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, original, got)
+	assert.Empty(t, atomicTempFiles(t, path))
+}
+
+func TestWriteFileAtomically_ReadOnlyDestinationIsRefusedOnUnix(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file write permissions")
+	}
+	dir := t.TempDir()
+	probe := filepath.Join(dir, ".probe")
+	require.NoError(t, os.WriteFile(probe, []byte("probe"), 0o400))
+	if f, err := os.OpenFile(probe, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Skip("file write permissions are not enforced for this user")
+	}
+
+	path := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(path, []byte("previous report"), 0o600))
+	require.NoError(t, os.Chmod(path, 0o400))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+	err := WriteFileAtomically(path, []byte("new report"), 0o600)
+	require.ErrorIs(t, err, os.ErrPermission)
+
+	got, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Equal(t, "previous report", string(got))
+	info, statErr := os.Stat(path)
+	require.NoError(t, statErr)
+	assert.Equal(t, os.FileMode(0o400), info.Mode().Perm())
+	assert.Empty(t, atomicTempFiles(t, path))
+}

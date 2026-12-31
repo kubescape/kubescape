@@ -67,8 +67,8 @@ resource "kubernetes_manifest" "cm" {
 	// kubernetes_manifest blocks are extracted before typed resources, and
 	// each count instance points at its shared resource block.
 	want := map[string]SourceLocation{
-		"ConfigMap/cm-0": {Line: 11, Column: 1},
-		"ConfigMap/cm-1": {Line: 11, Column: 1},
+		"ConfigMap/cm-0": {Line: 11, Column: 1, Instance: "[0]"},
+		"ConfigMap/cm-1": {Line: 11, Column: 1, Instance: "[1]"},
 		"Namespace/shop": {Line: 5, Column: 1},
 		"Deployment/web": {Line: 21, Column: 3},
 	}

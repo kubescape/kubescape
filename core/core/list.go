@@ -596,6 +596,11 @@ func controlsConfigEntries(ctx context.Context, configGetter getter.IControlsInp
 		}
 	}
 
+	values, err = getter.ApplyCosignPolicy(values)
+	if err != nil {
+		return nil, err
+	}
+
 	frameworks, err := policyGetter.GetFrameworks()
 	if err != nil {
 		return nil, err

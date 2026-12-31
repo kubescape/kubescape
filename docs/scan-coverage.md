@@ -94,6 +94,8 @@ When a scan is degraded, Kubescape surfaces a prominent warning indicator across
 
 ## Format-by-Format Behavior
 
+HTML, Markdown, Pretty Printer, Prometheus, and the terminal fleet summary display coverage as a whole percentage. They round down with a small tolerance for floating-point error near whole numbers. A score below 100% displays at most 99%. Coverage thresholds use the full calculated score.
+
 ### Summary Matrix
 
 | Output Format | Coverage Score | Degraded Indicator | Skipped Controls Listed | Skip Reasons Included | Gating Behavior |
@@ -369,6 +371,10 @@ Assuming full control evaluation and no other coverage penalties:
 Coverage is an aggregate measure of scan completeness, not the
 percentage of Terraform resources successfully scanned. A lower
 threshold may therefore allow scans with skipped resources.
+
+`kubectl_manifest` resources count in the same way. Before Kubescape read them,
+they were left out without a skipped-manifest entry, so a module that uses them
+with values Kubescape can't resolve can now have a lower coverage score.
 
 This migration applies to both Terraform file and directory scans.
 The coverage gate evaluates recorded coverage limitations; it does

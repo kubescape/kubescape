@@ -219,3 +219,56 @@ resource "kubernetes_manifest" "both" {
 	assert.Equal(t, []string{"kubernetes_manifest.invalid"}, skips[1].Resources)
 	assert.Contains(t, skips[1].Reason, "1 Terraform resource(s) not scanned because their manifest is not a valid Kubernetes object")
 }
+
+// A schema error does not leave the resource out: its workload is still scanned.
+func TestDecodeTerraformManifests_KeepsWorkloadWithSchemaError(t *testing.T) {
+	logs := captureFilterWarnings(t)
+	manifests, errs := decodeTerraformManifests("main.tf", []terraformManifest{{
+		resource: "kubernetes_manifest.app",
+		object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   map[string]any{"name": "app"},
+			"spec":       map[string]any{"replicas": "3"},
+		},
+	}})
+	assert.Empty(t, errs)
+	require.Len(t, manifests, 1)
+	require.Len(t, manifests[0].workloads, 1)
+	assert.Equal(t, "app", manifests[0].workloads[0].GetName())
+	logged := logs()
+	assert.Contains(t, logged, "kubernetes_manifest.app")
+	assert.Contains(t, logged, "structurally invalid")
+}
+
+// An empty list has no workloads, so a schema error in it must not be taken for
+// a conversion error, which would leave out the other instances as well.
+func TestDecodeTerraformManifests_KeepsSiblingOfEmptyListWithSchemaError(t *testing.T) {
+	logs := captureFilterWarnings(t)
+	manifests, errs := decodeTerraformManifests("main.tf", []terraformManifest{
+		{
+			resource: "kubernetes_manifest.app",
+			object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "valid"},
+			},
+		},
+		{
+			resource: "kubernetes_manifest.app",
+			object: map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMpList",
+				"items":      []any{},
+			},
+		},
+	})
+	assert.Empty(t, errs)
+	require.Len(t, manifests, 2)
+	require.Len(t, manifests[0].workloads, 1)
+	assert.Equal(t, "valid", manifests[0].workloads[0].GetName())
+	assert.Empty(t, manifests[1].workloads)
+	logged := logs()
+	assert.Contains(t, logged, "kubernetes_manifest.app")
+	assert.Contains(t, logged, "is not a valid Kubernetes kind")
+}

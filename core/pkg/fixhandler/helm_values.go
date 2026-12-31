@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -695,11 +696,23 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 	if !ok {
 		return fmt.Errorf("scan report resource is not an object; cannot verify the chart render matches the scan")
 	}
+	var rawObj map[string]interface{}
+	if reportRedactor != nil {
+		rawObj, err = jsonRoundTripMap(obj)
+		if err != nil {
+			return err
+		}
+	}
 	cleaned, err := asReportedResource(obj)
 	if err != nil {
 		return err
 	}
-	if err := compareReportResource(reportObj, cleaned, obj, "resource"); err != nil {
+	resourceKind, _ := reportObj["kind"].(string)
+	err = compareReportResource(reportObj, cleaned, rawObj, rawObj != nil, false, resourceKind, nil, "resource")
+	if errors.Is(err, errMaskedInput) {
+		return fmt.Errorf("cannot verify that the chart matches the scan report (%w)", err)
+	}
+	if err != nil {
 		return fmt.Errorf("the chart rendered with the Helm options supplied to fix does not match the scan report (%w); pass the scan's Helm values flags (--values, --set, --set-string, --set-file, --release-name, --release-namespace) so the override is verified against the same render", err)
 	}
 	return nil
@@ -711,12 +724,26 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 // SetReportRedactor.
 var reportRedactor func(map[string]interface{})
 
+const redactedPlaceholder = "XXXXXX"
+
 // SetReportRedactor installs the function the scan uses to clean a resource
 // before reporting it (opaprocessor.RedactForReport). verifyHelmRenderFidelity
 // applies it to the chart render, so the render is compared with the report as
 // the scan wrote it. Without it the raw render is compared.
 func SetReportRedactor(redact func(map[string]interface{})) {
 	reportRedactor = redact
+}
+
+func jsonRoundTripMap(obj map[string]interface{}) (map[string]interface{}, error) {
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
+	}
+	var normalized map[string]interface{}
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
+	}
+	return normalized, nil
 }
 
 // asReportedResource returns the rendered object as the scan would have
@@ -735,28 +762,179 @@ func asReportedResource(obj map[string]interface{}) (map[string]interface{}, err
 	// Keep the original render for exact comparisons with older reports.
 	obj = deepCopyMap(obj)
 	reportRedactor(obj)
-	raw, err := json.Marshal(obj)
-	if err != nil {
-		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
-	}
-	var reported map[string]interface{}
-	if err := json.Unmarshal(raw, &reported); err != nil {
-		return nil, fmt.Errorf("failed to prepare the rendered resource for comparison with the scan report: %w", err)
-	}
-	return reported, nil
+	return jsonRoundTripMap(obj)
 }
 
-// compareReportResource checks the fields recorded by the scan. A fully
-// masked value is unknown. For partially masked commands the surrounding
-// text must still match. Never include either side's values in errors.
-func compareReportResource(reportVal, renderedVal, rawVal interface{}, path string) error {
+// maskedInput matches a here-string whose whole text is masked, also with line
+// continuations in it, and a redirection masked in a heredoc body.
+var maskedInput = regexp.MustCompile(`<(?:\\\n)*<(?:\\\n)*<(?:\\\n|\s)*XXXXXX|XXXXXX[<>]XXXXXX`)
+
+// errMaskedInput is returned when the report does not show what a command reads.
+var errMaskedInput = errors.New("the input or a redirection of a command is masked in the report, so a change in it can't be seen")
+
+// directNonShellExecutables lists CLI executables whose argv elements are
+// passed directly to the program rather than evaluated as shell scripts.
+var directNonShellExecutables = map[string]struct{}{
+	"curl": {}, "wget": {}, "mysql": {}, "mysqldump": {}, "psql": {}, "pg_dump": {},
+	"redis-cli": {}, "mongosh": {}, "mongo": {}, "keytool": {}, "openssl": {},
+	"http": {}, "https": {}, "grpcurl": {},
+}
+
+// isDirectNonShellCommand reports whether reportMap and renderedMap share an
+// explicit non-empty "command" slice whose executable is a known non-shell CLI,
+// so its command/args elements are literal OS argv values rather than shell scripts.
+func isDirectNonShellCommand(reportMap, renderedMap map[string]interface{}) bool {
+	repCmd, ok1 := reportMap["command"].([]interface{})
+	renCmd, ok2 := renderedMap["command"].([]interface{})
+	if !ok1 || !ok2 || len(repCmd) == 0 || len(renCmd) == 0 {
+		return false
+	}
+	rep0, ok1 := repCmd[0].(string)
+	ren0, ok2 := renCmd[0].(string)
+	if !ok1 || !ok2 || rep0 == "" || rep0 != ren0 {
+		return false
+	}
+	base := rep0
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	_, known := directNonShellExecutables[strings.ToLower(base)]
+	return known
+}
+
+// maxPlaceholderMatchBytes caps the string length for placeholder matching,
+// maxPlaceholderMatchCount matches opaprocessor's 256-substitution cap, and
+// maxPlaceholderMatchWork bounds total DP cell visits ((len(middle)+1)*len(rem))
+// so many-placeholder inputs cannot exhaust CPU or memory; inputs above any
+// cap fail closed, matching master's exact-equality behavior.
+const (
+	maxPlaceholderMatchBytes = 1 << 20
+	maxPlaceholderMatchCount = 256
+	maxPlaceholderMatchWork  = 1 << 20
+)
+
+type fieldRedactionKind uint8
+
+const (
+	// fieldRedactionNone indicates opaprocessor.RedactForReport never masks this
+	// field (for example container image, name, labels, ports, etc.), so literal
+	// "XXXXXX" must match verbatim.
+	fieldRedactionNone fieldRedactionKind = iota
+	// fieldRedactionWholeOnly indicates opaprocessor.RedactForReport can only
+	// replace the entire value with "XXXXXX" (never partial substitution).
+	fieldRedactionWholeOnly
+	// fieldRedactionPartial indicates opaprocessor.RedactForReport can partially
+	// redact substrings inside the field (container command/args, probe/lifecycle
+	// exec.command, annotations, volumes[*].gitRepo.repository).
+	fieldRedactionPartial
+	// fieldRedactionCommand is a partially masked field that holds a command, so
+	// a shell may read its redirections (command, args, exec.command).
+	fieldRedactionCommand
+)
+
+func podSpecSegments(kind string) []string {
+	if kind == "PodTemplate" {
+		return []string{"template", "spec"}
+	}
+	return workloadinterface.PodSpec(kind)
+}
+
+func podMetadataSegments(kind string) []string {
+	if kind == "PodTemplate" {
+		return []string{"template", "metadata"}
+	}
+	return workloadinterface.PodMetadata(kind)
+}
+
+// fieldRedactionKindForSegments classifies whether opaprocessor.RedactForReport
+// can redact the string field at segs within a resource of the given kind.
+// Map keys occupy one segment each and slice elements are represented by "[]",
+// so dotted annotation/data keys remain a single segment.
+func fieldRedactionKindForSegments(kind string, segs []string) fieldRedactionKind {
+	if len(segs) == 3 && segs[0] == "metadata" && segs[1] == "annotations" {
+		return fieldRedactionPartial
+	}
+	switch kind {
+	case "Secret":
+		if len(segs) == 2 && (segs[0] == "data" || segs[0] == "stringData") {
+			return fieldRedactionWholeOnly
+		}
+		return fieldRedactionNone
+	case "ConfigMap":
+		if len(segs) == 2 && (segs[0] == "data" || segs[0] == "binaryData") {
+			return fieldRedactionWholeOnly
+		}
+		return fieldRedactionNone
+	}
+
+	if podMeta := podMetadataSegments(kind); len(podMeta) > 1 &&
+		len(segs) == len(podMeta)+2 &&
+		slices.Equal(segs[:len(podMeta)], podMeta) &&
+		segs[len(podMeta)] == "annotations" {
+		return fieldRedactionPartial
+	}
+
+	podSpec := podSpecSegments(kind)
+	if len(podSpec) == 0 || len(segs) <= len(podSpec) || !slices.Equal(segs[:len(podSpec)], podSpec) {
+		return fieldRedactionNone
+	}
+	rel := segs[len(podSpec):]
+	if len(rel) < 3 || rel[1] != "[]" {
+		return fieldRedactionNone
+	}
+
+	switch rel[0] {
+	case "volumes":
+		if len(rel) == 4 && rel[2] == "gitRepo" && rel[3] == "repository" {
+			return fieldRedactionPartial
+		}
+		if len(rel) == 5 && rel[2] == "flexVolume" && rel[3] == "options" {
+			return fieldRedactionWholeOnly
+		}
+	case "containers", "initContainers", "ephemeralContainers":
+		c := rel[2:]
+		switch {
+		case len(c) == 2 && (c[0] == "command" || c[0] == "args") && c[1] == "[]":
+			return fieldRedactionCommand
+		case len(c) == 3 && c[0] == "env" && c[1] == "[]" && c[2] == "value":
+			return fieldRedactionWholeOnly
+		case len(c) == 3 && c[0] == "envFrom" && c[1] == "[]" && c[2] == "prefix":
+			return fieldRedactionWholeOnly
+		case c[0] == "livenessProbe" || c[0] == "readinessProbe" || c[0] == "startupProbe":
+			if len(c) == 4 && c[1] == "exec" && c[2] == "command" && c[3] == "[]" {
+				return fieldRedactionCommand
+			}
+			if len(c) == 5 && c[1] == "httpGet" && c[2] == "httpHeaders" && c[3] == "[]" && c[4] == "value" {
+				return fieldRedactionWholeOnly
+			}
+		case c[0] == "lifecycle" && len(c) >= 2 && (c[1] == "postStart" || c[1] == "preStop"):
+			if len(c) == 5 && c[2] == "exec" && c[3] == "command" && c[4] == "[]" {
+				return fieldRedactionCommand
+			}
+			if len(c) == 6 && c[2] == "httpGet" && c[3] == "httpHeaders" && c[4] == "[]" && c[5] == "value" {
+				return fieldRedactionWholeOnly
+			}
+		}
+	}
+	return fieldRedactionNone
+}
+
+// compareReportResource checks the fields recorded by the scan. Fields that
+// opaprocessor.RedactForReport never masks require exact equality. For fields
+// that can be redacted, reportStringMatchesRendered reconciles redaction
+// differences across versions using the unredacted rendered value rawVal
+// without treating rendered placeholders as wildcards. A shell command whose
+// input is masked is rejected, since it may have changed. Never include either
+// side's values in errors.
+func compareReportResource(reportVal, renderedVal, rawVal interface{}, hasRaw, directArgv bool, resourceKind string, segs []string, path string) error {
 	switch rv := reportVal.(type) {
 	case map[string]interface{}:
 		renderedMap, ok := renderedVal.(map[string]interface{})
 		if !ok {
 			return fmt.Errorf("%s: report has an object, rendered value is %T", path, renderedVal)
 		}
-		rawMap, _ := rawVal.(map[string]interface{})
+		rawMap, rawIsMap := rawVal.(map[string]interface{})
+		containerDirectArgv := isDirectNonShellCommand(rv, renderedMap)
 		keys := make([]string, 0, len(rv))
 		for k := range rv {
 			keys = append(keys, k)
@@ -767,7 +945,13 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, path stri
 			if !exists {
 				return fmt.Errorf("%s.%s: present in report, missing from rendered chart", path, k)
 			}
-			if err := compareReportResource(rv[k], renderedChild, rawMap[k], path+"."+k); err != nil {
+			var rawChild interface{}
+			childHasRaw := false
+			if hasRaw && rawIsMap {
+				rawChild, childHasRaw = rawMap[k]
+			}
+			childDirectArgv := containerDirectArgv && (k == "command" || k == "args")
+			if err := compareReportResource(rv[k], renderedChild, rawChild, childHasRaw, childDirectArgv, resourceKind, append(segs, k), path+"."+k); err != nil {
 				return err
 			}
 		}
@@ -777,24 +961,34 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, path stri
 		if !ok || len(renderedSlice) != len(rv) {
 			return fmt.Errorf("%s: list length differs between report and rendered chart", path)
 		}
-		rawSlice, _ := rawVal.([]interface{})
+		rawSlice, rawIsSlice := rawVal.([]interface{})
+		rawAligned := hasRaw && rawIsSlice && len(rawSlice) == len(renderedSlice)
 		for i := range rv {
 			var rawChild interface{}
-			if i < len(rawSlice) {
+			if rawAligned {
 				rawChild = rawSlice[i]
 			}
-			if err := compareReportResource(rv[i], renderedSlice[i], rawChild, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			if err := compareReportResource(rv[i], renderedSlice[i], rawChild, rawAligned, directArgv, resourceKind, append(segs, "[]"), fmt.Sprintf("%s[%d]", path, i)); err != nil {
 				return err
 			}
 		}
 		return nil
 	case string:
-		if rv == "XXXXXX" || renderedValuesEqual(rv, renderedVal) {
-			return nil
+		fieldKind := fieldRedactionKindForSegments(resourceKind, segs)
+		if fieldKind == fieldRedactionCommand && !directArgv && maskedInput.MatchString(rv) {
+			return fmt.Errorf("%s: %w", path, errMaskedInput)
 		}
-		// An older scanner may have recorded a string that is now masked.
-		// Accept it only if it exactly matches the original chart string.
-		if masked, ok := renderedVal.(string); ok && strings.Contains(masked, "XXXXXX") && rawVal == rv {
+		renderedStr, isStr := renderedVal.(string)
+		if isStr {
+			rawStr, hasRawStr := "", false
+			if hasRaw {
+				rawStr, hasRawStr = rawVal.(string)
+			}
+			if reportStringMatchesRendered(rv, renderedStr, rawStr, hasRawStr, directArgv, fieldKind) {
+				return nil
+			}
+		}
+		if renderedValuesEqual(reportVal, renderedVal) {
 			return nil
 		}
 	case nil:
@@ -810,6 +1004,665 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, path stri
 		}
 	}
 	return fmt.Errorf("%s: value differs between report and rendered chart", path)
+}
+
+// reportStringMatchesRendered reports whether a string recorded in the scan
+// report matches the rendered chart string.
+//
+// Fields that opaprocessor.RedactForReport never masks (fieldRedactionNone)
+// must match verbatim so literal "XXXXXX" text in ordinary fields such as
+// container image or name is never treated as a placeholder.
+//
+// Whole-value redacted fields (fieldRedactionWholeOnly) only accept exact
+// equality, a whole-value "XXXXXX" report marker, or an exact rawStr match
+// when this binary masked the value.
+//
+// For partially redactable fields (fieldRedactionCommand: command/args,
+// exec.command; fieldRedactionPartial: annotations, gitRepo.repository):
+//
+//  1. Old-report / new-fix: reportStr contains "XXXXXX" placeholders where the
+//     older scanner masked values that the newer fix binary keeps literally (or
+//     masks more narrowly inside the same argument); every unmasked literal
+//     segment of reportStr must still match renderedStr in order, and every
+//     placeholder fill must remain within a single argument (rejecting added
+//     arguments such as "v2 --insecure", "XXXXXX --insecure", or unquoted
+//     shell expansions such as "${IFS}" in shell scripts, while keeping
+//     spaces/expansions inside quoted arguments, standalone Header: values,
+//     and direct-argv elements of known non-shell executables).
+//  2. New-report / stricter-fix: this binary's redactor modified rawStr to
+//     produce renderedStr containing "XXXXXX". Rather than treating a
+//     rendered-side placeholder as a wildcard, compare reportStr against the
+//     pre-redaction rendered string rawStr: verbatim when reportStr has no
+//     placeholders, or — when reportStr also contains placeholders — requiring
+//     that renderedStr is not collapsed to the whole-value placeholder "XXXXXX"
+//     (failing closed when the redactor hit its substitution or size cap), that
+//     renderedStr's unmasked segments match reportStr, and that reportStr's
+//     unmasked segments match rawStr (accounting for opaprocessor's
+//     `Header: XXXXXX` space normalization, quote stripping on git -c config
+//     headers, and quote placement on partially quoted user:pass credentials).
+func reportStringMatchesRendered(reportStr, renderedStr, rawStr string, hasRaw, directArgv bool, kind fieldRedactionKind) bool {
+	if renderedStr == reportStr {
+		return true
+	}
+	if kind == fieldRedactionNone {
+		return false
+	}
+	reportMasked := strings.Contains(reportStr, redactedPlaceholder)
+	renderedMasked := hasRaw && renderedStr != rawStr && strings.Contains(renderedStr, redactedPlaceholder)
+
+	if kind == fieldRedactionWholeOnly {
+		if reportStr == redactedPlaceholder {
+			return true
+		}
+		return renderedMasked && rawStr == reportStr
+	}
+
+	if !reportMasked {
+		return renderedMasked && rawStr == reportStr
+	}
+	if matchesRedactedTemplate(reportStr, renderedStr, true, false, directArgv) {
+		return true
+	}
+	// Fail closed when the rendered value collapsed to the whole-value
+	// placeholder "XXXXXX" (for example after hitting the redactor's
+	// 256-substitution or oversized-input limit), since it establishes no
+	// structural anchors to bound report placeholders in rawStr.
+	return renderedMasked &&
+		renderedStr != redactedPlaceholder &&
+		matchesRedactedTemplate(renderedStr, reportStr, true, false, directArgv) &&
+		matchesRedactedTemplate(reportStr, rawStr, false, true, directArgv)
+}
+
+// matchesRedactedTemplate reports whether candidate matches pattern when each
+// "XXXXXX" placeholder in pattern stands for a substring, while every literal
+// segment around and between placeholders must match in order.
+//
+// When forbidCrossArgPlaceholder is true (comparing two already-redacted
+// strings where pattern is not the whole-value placeholder "XXXXXX"), every
+// placeholder fill — whether unredacted or containing a narrower/literal
+// "XXXXXX" — must remain within a single argument (for shell strings,
+// respecting surrounding single/double quotes and nested command substitutions
+// while rejecting unquoted whitespace, shell separators, field-splitting
+// expansions such as "$VAR" / "${IFS}", and quote breakouts; for direct-argv
+// elements of known non-shell executables or standalone "Header: value"
+// arguments, allowing literal single-line argv text without CR/LF).
+//
+// When allowRedactorNormalization is true (matching a redacted report string
+// against the pre-redaction raw string), literal segments adjacent to a
+// placeholder tolerate opaprocessor's `Header: XXXXXX` space normalization,
+// shell quote removal around `git -c` header assignments, and quote relocation
+// around partially quoted `user:pass` credentials (such as `'alice':fake` ->
+// `'alice:XXXXXX'`).
+func matchesRedactedTemplate(pattern, candidate string, forbidCrossArgPlaceholder, allowRedactorNormalization, directArgv bool) bool {
+	if pattern == redactedPlaceholder {
+		return true
+	}
+	parts := strings.Split(pattern, redactedPlaceholder)
+	if len(parts) < 2 {
+		return pattern == candidate
+	}
+	if len(parts)-1 > maxPlaceholderMatchCount || len(candidate) > maxPlaceholderMatchBytes {
+		return false
+	}
+
+	if allowRedactorNormalization {
+		return matchesRawRedactedTemplate(parts, candidate)
+	}
+
+	if !strings.HasPrefix(candidate, parts[0]) {
+		return false
+	}
+	prefixLen := len(parts[0])
+	rem := candidate[prefixLen:]
+	last := parts[len(parts)-1]
+	if !strings.HasSuffix(rem, last) {
+		return false
+	}
+	rem = rem[:len(rem)-len(last)]
+
+	bareHeaderArg := len(parts) == 2 && last == "" && isStandaloneHeaderPrefix(parts[0])
+	middle := parts[1 : len(parts)-1]
+
+	if !forbidCrossArgPlaceholder || bareHeaderArg || directArgv {
+		if forbidCrossArgPlaceholder && strings.ContainsAny(rem, "\r\n") {
+			return false
+		}
+		for _, part := range middle {
+			idx := strings.Index(rem, part)
+			if idx < 0 {
+				return false
+			}
+			rem = rem[idx+len(part):]
+		}
+		return true
+	}
+
+	// Collapse adjacent empty middle segments (consecutive "XXXXXX" placeholders)
+	// and bound total DP work (stages * remLen <= maxPlaceholderMatchWork) before
+	// scanning or allocating.
+	nonEmptyMiddle := middle[:0]
+	totalMiddleLen := 0
+	for _, part := range middle {
+		if part == "" {
+			continue
+		}
+		nonEmptyMiddle = append(nonEmptyMiddle, part)
+		totalMiddleLen += len(part)
+	}
+	remLen := len(rem)
+	if totalMiddleLen > remLen {
+		return false
+	}
+	stages := len(nonEmptyMiddle) + 1
+	if remLen > 0 && stages > maxPlaceholderMatchWork/remLen {
+		return false
+	}
+
+	scan, ok := buildShellScan(candidate)
+	if !ok {
+		return false
+	}
+
+	// Preallocate DP buffers once (without arithmetic in make size arguments)
+	// and reuse them across all stages.
+	good := append(make([]bool, remLen), false)
+	canFinish := append(make([]bool, remLen), false)
+	nextGood := append(make([]int, remLen), 0)
+	unqReach := append(make([]bool, remLen), false)
+
+	good[remLen] = true
+	computeReachableFills(scan, candidate, prefixLen, remLen, good, nextGood, unqReach, canFinish)
+
+	for partIdx := len(nonEmptyMiddle) - 1; partIdx >= 0; partIdx-- {
+		part := nonEmptyMiddle[partIdx]
+		clear(good)
+		forEachOccurrence(rem, part, func(pos int) {
+			if canFinish[pos+len(part)] {
+				good[pos] = true
+			}
+		})
+		computeReachableFills(scan, candidate, prefixLen, remLen, good, nextGood, unqReach, canFinish)
+	}
+	return canFinish[0]
+}
+
+type rawBoundaryVariant struct {
+	seg        string
+	stripQuote byte // optional leading quote to trim from the immediately following segment
+}
+
+func stripQuoteSlot(q byte) int {
+	switch q {
+	case '\'':
+		return 1
+	case '"':
+		return 2
+	default:
+		return 0
+	}
+}
+
+func slotStripQuote(slot int) byte {
+	switch slot {
+	case 1:
+		return '\''
+	case 2:
+		return '"'
+	default:
+		return 0
+	}
+}
+
+// matchesRawRedactedTemplate matches the literal segments of a redacted report
+// string against the pre-redaction raw string, tolerating opaprocessor's
+// Header: XXXXXX space normalization, git -c quote stripping, and partially
+// quoted user:pass quote relocation. Because raw fills are unconstrained, only
+// the earliest reachable offset per strip-quote state needs to be tracked,
+// giving O(len(parts)*len(candidate)) worst-case time.
+func matchesRawRedactedTemplate(parts []string, candidate string) bool {
+	if len(candidate) > maxPlaceholderMatchBytes {
+		return false
+	}
+	if len(candidate) > 0 && len(parts) > maxPlaceholderMatchWork/len(candidate) {
+		return false
+	}
+	inf := len(candidate) + 1
+	bestOffset := [3]int{0, inf, inf}
+
+	for idx := 0; idx < len(parts)-1; idx++ {
+		nextBest := [3]int{inf, inf, inf}
+		for slot := 0; slot < 3; slot++ {
+			off := bestOffset[slot]
+			if off > len(candidate) {
+				continue
+			}
+			part := parts[idx]
+			if sq := slotStripQuote(slot); sq != 0 && len(part) > 0 && part[0] == sq {
+				part = part[1:]
+			}
+			for _, v := range rawBoundaryVariants(part, parts[idx+1]) {
+				var end int
+				if idx == 0 {
+					if !strings.HasPrefix(candidate, v.seg) {
+						continue
+					}
+					end = len(v.seg)
+				} else {
+					rel := strings.Index(candidate[off:], v.seg)
+					if rel < 0 {
+						continue
+					}
+					end = off + rel + len(v.seg)
+				}
+				nextSlot := stripQuoteSlot(v.stripQuote)
+				if end < nextBest[nextSlot] {
+					nextBest[nextSlot] = end
+				}
+			}
+		}
+		bestOffset = nextBest
+	}
+
+	last := parts[len(parts)-1]
+	for slot := 0; slot < 3; slot++ {
+		off := bestOffset[slot]
+		if off > len(candidate) {
+			continue
+		}
+		trimmed := last
+		if sq := slotStripQuote(slot); sq != 0 && len(trimmed) > 0 && trimmed[0] == sq {
+			trimmed = trimmed[1:]
+		}
+		if strings.HasSuffix(candidate[off:], trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+type shellQuoteState uint8
+
+const (
+	shellQuoteNone shellQuoteState = iota
+	shellQuoteSingle
+	shellQuoteDouble
+)
+
+type shellContext uint8
+
+const (
+	shellCtxUnquoted shellContext = iota
+	shellCtxSingle
+	shellCtxDouble
+	shellCtxCmdSubst // inside $( ... )
+	shellCtxBacktick // inside ` ... `
+	shellCtxParen    // nested ( ... )
+)
+
+// shellScan holds O(n)-precomputed lexical quote states and single-argument
+// fill transition boundaries for a candidate string.
+type shellScan struct {
+	quoteAt         []shellQuoteState // len n+1: active quote state at offset i
+	nextSingleQuote []int             // len n+1: smallest j >= i with s[j] == '\'', or n
+	dqValidEnd      []int             // len n+1: max end <= n valid for a double-quoted fill starting at i
+	unqNext         []int             // len n: next token boundary in unquoted mode, or -1 if invalid
+}
+
+func buildShellScan(s string) (shellScan, bool) {
+	n := len(s)
+	if n < 0 || n > maxPlaceholderMatchBytes {
+		return shellScan{}, false
+	}
+	quoteAt := append(make([]shellQuoteState, n), shellQuoteNone)
+	var stack []shellContext
+	currentQuote := func() shellQuoteState {
+		if len(stack) == 0 {
+			return shellQuoteNone
+		}
+		switch stack[len(stack)-1] {
+		case shellCtxSingle:
+			return shellQuoteSingle
+		case shellCtxDouble:
+			return shellQuoteDouble
+		default:
+			return shellQuoteNone
+		}
+	}
+
+	for i := 0; i < n; i++ {
+		q := currentQuote()
+		quoteAt[i] = q
+		top := shellCtxUnquoted
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		switch top {
+		case shellCtxSingle:
+			if s[i] == '\'' {
+				stack = stack[:len(stack)-1]
+			}
+		case shellCtxDouble:
+			switch s[i] {
+			case '\\':
+				if i+1 < n {
+					quoteAt[i+1] = q
+					i++
+				}
+			case '"':
+				stack = stack[:len(stack)-1]
+			case '$':
+				if i+1 < n && s[i+1] == '(' {
+					// Transition into nested command substitution so arguments
+					// inside "$( ... )" are evaluated in unquoted command context
+					// rather than inheriting the outer double quote.
+					quoteAt[i+1] = shellQuoteNone
+					stack = append(stack, shellCtxCmdSubst)
+					i++
+				}
+			case '`':
+				stack = append(stack, shellCtxBacktick)
+			}
+		default: // shellCtxUnquoted, shellCtxCmdSubst, shellCtxBacktick, shellCtxParen
+			switch s[i] {
+			case '\\':
+				if i+1 < n {
+					quoteAt[i+1] = q
+					i++
+				}
+			case '\'':
+				stack = append(stack, shellCtxSingle)
+			case '"':
+				stack = append(stack, shellCtxDouble)
+			case '$':
+				if i+1 < n && s[i+1] == '(' {
+					quoteAt[i+1] = shellQuoteNone
+					stack = append(stack, shellCtxCmdSubst)
+					i++
+				}
+			case '(':
+				stack = append(stack, shellCtxParen)
+			case ')':
+				if top == shellCtxCmdSubst || top == shellCtxParen {
+					stack = stack[:len(stack)-1]
+				}
+			case '`':
+				if top == shellCtxBacktick {
+					stack = stack[:len(stack)-1]
+				} else {
+					stack = append(stack, shellCtxBacktick)
+				}
+			}
+		}
+	}
+	quoteAt[n] = currentQuote()
+
+	nextSingleQuote := append(make([]int, n), n)
+	for i := n - 1; i >= 0; i-- {
+		if s[i] == '\'' {
+			nextSingleQuote[i] = i
+		} else {
+			nextSingleQuote[i] = nextSingleQuote[i+1]
+		}
+	}
+
+	dqValidEnd := append(make([]int, n), n)
+	for i := n - 1; i >= 0; i-- {
+		switch s[i] {
+		case '"', '`':
+			dqValidEnd[i] = i
+		case '$':
+			// Reject double-quoted command substitution "$(", and "$@" / "${@..."
+			// which can expand into multiple arguments; regular "$VAR" / "${IFS}"
+			// inside double quotes do not field-split.
+			if i+1 < n && (s[i+1] == '(' || s[i+1] == '@') {
+				dqValidEnd[i] = i + 1
+			} else if i+2 < n && s[i+1] == '{' && s[i+2] == '@' {
+				dqValidEnd[i] = i + 2
+			} else {
+				dqValidEnd[i] = dqValidEnd[i+1]
+			}
+		case '\\':
+			if i+1 < n {
+				dqValidEnd[i] = dqValidEnd[i+2]
+			} else {
+				dqValidEnd[i] = n
+			}
+		default:
+			dqValidEnd[i] = dqValidEnd[i+1]
+		}
+	}
+
+	unqNext := make([]int, n)
+	for i := 0; i < n; i++ {
+		switch s[i] {
+		// Reject unquoted whitespace, shell separators, and "$" parameter/command
+		// expansions (such as ${IFS} or $VAR) which undergo field splitting and
+		// can introduce extra arguments in a shell script.
+		case ' ', '\t', '\n', '\r', ';', '|', '&', '<', '>', '(', ')', '`', '$':
+			unqNext[i] = -1
+		case '\\':
+			if i+1 < n {
+				unqNext[i] = i + 2
+			} else {
+				unqNext[i] = n
+			}
+		case '\'':
+			if c := nextSingleQuote[i+1]; c < n {
+				unqNext[i] = c + 1
+			} else {
+				unqNext[i] = -1
+			}
+		case '"':
+			if c := dqValidEnd[i+1]; c < n && s[c] == '"' {
+				unqNext[i] = c + 1
+			} else {
+				unqNext[i] = -1
+			}
+		default:
+			unqNext[i] = i + 1
+		}
+	}
+
+	return shellScan{
+		quoteAt:         quoteAt,
+		nextSingleQuote: nextSingleQuote,
+		dqValidEnd:      dqValidEnd,
+		unqNext:         unqNext,
+	}, true
+}
+
+// computeReachableFills writes reachable[x] == true iff there exists pos >= x
+// (0 <= pos <= remLen) with good[pos] == true such that candidate[prefixLen+x :
+// prefixLen+pos] is a valid single-argument placeholder fill given the shell
+// quote state at prefixLen+x. Reuses caller-provided scratch slices in O(remLen)
+// time with zero allocations.
+func computeReachableFills(scan shellScan, candidate string, prefixLen, remLen int, good []bool, nextGood []int, unqReach, reachable []bool) {
+	next := remLen + 1
+	for x := remLen; x >= 0; x-- {
+		if good[x] {
+			next = x
+		}
+		nextGood[x] = next
+	}
+
+	clear(unqReach)
+	maxAbs := prefixLen + remLen
+	for x := remLen; x >= 0; x-- {
+		if good[x] {
+			unqReach[x] = true
+			continue
+		}
+		if x == remLen {
+			continue
+		}
+		abs := prefixLen + x
+		if candidate[abs] == '\\' && good[x+1] {
+			unqReach[x] = true
+			continue
+		}
+		if nxt := scan.unqNext[abs]; nxt >= 0 && nxt <= maxAbs {
+			unqReach[x] = unqReach[nxt-prefixLen]
+		}
+	}
+
+	for x := 0; x <= remLen; x++ {
+		abs := prefixLen + x
+		switch scan.quoteAt[abs] {
+		case shellQuoteSingle:
+			ng := nextGood[x]
+			reachable[x] = ng <= remLen && prefixLen+ng <= scan.nextSingleQuote[abs]
+		case shellQuoteDouble:
+			ng := nextGood[x]
+			reachable[x] = ng <= remLen && prefixLen+ng <= scan.dqValidEnd[abs]
+		default:
+			reachable[x] = unqReach[x]
+		}
+	}
+}
+
+// forEachOccurrence invokes fn(pos) for every start index pos where needle
+// occurs in haystack, using KMP to guarantee O(len(haystack)+len(needle)) time.
+func forEachOccurrence(haystack, needle string, fn func(pos int)) {
+	m := len(needle)
+	n := len(haystack)
+	if m == 0 {
+		for i := 0; i <= n; i++ {
+			fn(i)
+		}
+		return
+	}
+	if m > n {
+		return
+	}
+	if m == 1 {
+		b := needle[0]
+		for i := 0; i < n; i++ {
+			if haystack[i] == b {
+				fn(i)
+			}
+		}
+		return
+	}
+
+	lps := make([]int, m)
+	for i, length := 1, 0; i < m; {
+		if needle[i] == needle[length] {
+			length++
+			lps[i] = length
+			i++
+		} else if length > 0 {
+			length = lps[length-1]
+		} else {
+			lps[i] = 0
+			i++
+		}
+	}
+
+	for i, j := 0, 0; i < n; {
+		if haystack[i] == needle[j] {
+			i++
+			j++
+			if j == m {
+				fn(i - m)
+				j = lps[j-1]
+			}
+		} else if j > 0 {
+			j = lps[j-1]
+		} else {
+			i++
+		}
+	}
+}
+
+func isStandaloneHeaderPrefix(prefix string) bool {
+	if len(prefix) < 3 || !strings.HasSuffix(prefix, ": ") {
+		return false
+	}
+	for i := 0; i < len(prefix)-2; i++ {
+		if !isHeaderNameByte(prefix[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func rawBoundaryVariants(part, nextPart string) []rawBoundaryVariant {
+	base := trimRedactedHeaderSpace(part)
+	variants := []rawBoundaryVariant{{seg: base}}
+	if !strings.HasSuffix(base, ":") {
+		return variants
+	}
+	// Partially quoted user:pass credential (e.g. 'alice':fake redacted to
+	// 'alice:XXXXXX', moving the closing quote past the placeholder).
+	if len(nextPart) > 0 && (nextPart[0] == '\'' || nextPart[0] == '"') {
+		q := nextPart[0]
+		if qIdx := strings.LastIndexByte(base[:len(base)-1], q); qIdx >= 0 {
+			beforeQuoteOK := qIdx == 0 || isShellWordDelimiter(base[qIdx-1])
+			userPart := base[qIdx+1 : len(base)-1]
+			if beforeQuoteOK && len(userPart) > 0 && !strings.ContainsAny(userPart, " \t\r\n") {
+				variants = append(variants, rawBoundaryVariant{
+					seg:        base[:len(base)-1] + string(q) + ":",
+					stripQuote: q,
+				})
+			}
+		}
+	}
+	headerStart := len(base) - 1
+	for headerStart > 0 && isHeaderNameByte(base[headerStart-1]) {
+		headerStart--
+	}
+	if headerStart == len(base)-1 || headerStart == 0 || base[headerStart-1] != '=' {
+		return variants
+	}
+	eqIdx := headerStart - 1
+	variants = append(variants,
+		rawBoundaryVariant{seg: base[:eqIdx+1] + "'" + base[eqIdx+1:]},
+		rawBoundaryVariant{seg: base[:eqIdx+1] + `"` + base[eqIdx+1:]},
+	)
+	keyStart := gitConfigKeyStart(base[:eqIdx])
+	variants = append(variants,
+		rawBoundaryVariant{seg: base[:keyStart] + "'" + base[keyStart:]},
+		rawBoundaryVariant{seg: base[:keyStart] + `"` + base[keyStart:]},
+	)
+	return variants
+}
+
+func isShellWordDelimiter(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', ';', '|', '&', '=':
+		return true
+	}
+	return false
+}
+
+func gitConfigKeyStart(prefix string) int {
+	if idx := strings.LastIndex(prefix, "-c "); idx >= 0 {
+		i := idx + 2
+		for i < len(prefix) && (prefix[i] == ' ' || prefix[i] == '\t') {
+			i++
+		}
+		if i < len(prefix) {
+			return i
+		}
+	}
+	for i := len(prefix); i > 0; i-- {
+		switch prefix[i-1] {
+		case ' ', '\t', '\n', '\r', ';', '|', '&':
+			return i
+		}
+	}
+	return 0
+}
+
+func trimRedactedHeaderSpace(part string) string {
+	if len(part) >= 3 && strings.HasSuffix(part, ": ") && isHeaderNameByte(part[len(part)-3]) {
+		return part[:len(part)-1]
+	}
+	return part
+}
+
+func isHeaderNameByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
 }
 
 // errAmbiguousRenderedResource is returned by findRenderedResource when more

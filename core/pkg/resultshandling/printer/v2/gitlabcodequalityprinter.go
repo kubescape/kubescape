@@ -187,7 +187,7 @@ func toCodeQualityIssue(ctl reportsummary.IControlSummary, ac *resourcesresults.
 	controlID := ctl.GetID()
 	description := fmt.Sprintf("%s %s", controlID, ctl.GetName())
 	if resource != nil {
-		description += fmt.Sprintf(" (%s/%s)", resource.GetKind(), resource.GetName())
+		description += fmt.Sprintf(" (%s/%s)", resource.GetKind(), resourceDisplayName(resource))
 	}
 
 	return codeQualityIssue{

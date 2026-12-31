@@ -189,6 +189,15 @@ func validateImagePatchInfo(patchInfo *metav1.PatchInfo) error {
 	if patchInfo.Timeout <= 0 {
 		return fmt.Errorf("invalid --timeout %v: must be greater than 0", patchInfo.Timeout)
 	}
+	if patchInfo.Username != "" && strings.TrimSpace(patchInfo.Username) == "" {
+		return fmt.Errorf("registry username cannot be whitespace-only: %w", shared.ErrRegistryUsernamePassword)
+	}
+	if patchInfo.Password != "" && strings.TrimSpace(patchInfo.Password) == "" {
+		return fmt.Errorf("registry password cannot be whitespace-only: %w", shared.ErrRegistryUsernamePassword)
+	}
+	if err := shared.ValidateRegistryCredentials(patchInfo.Username, patchInfo.Password, "", ""); err != nil {
+		return err
+	}
 
 	patchInfo.OutputMode = strings.ToLower(strings.TrimSpace(patchInfo.OutputMode))
 

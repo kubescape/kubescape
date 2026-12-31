@@ -27,7 +27,7 @@ The best way to get started with Kubescape is to download it to the machine you 
 ## Install Kubescape
 
 ```bash
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 (We're a security product; please read the file before you run it!)

@@ -182,7 +182,7 @@ func (cp *CsvPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OP
 		var resName, resKind, resNamespace, resApiVersion string
 
 		if resourceData, ok := opaSessionObj.GetResource(resID); ok && resourceData != nil {
-			resName = resourceData.GetName()
+			resName = resourceDisplayName(resourceData)
 			resKind = resourceData.GetKind()
 			resNamespace = resourceData.GetNamespace()
 			resApiVersion = resourceData.GetApiVersion()

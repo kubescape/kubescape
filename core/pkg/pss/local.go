@@ -9,9 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -20,6 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sjson "k8s.io/apimachinery/pkg/util/json"
 	strictjson "sigs.k8s.io/json"
+
+	"gopkg.in/yaml.v3"
 )
 
 // supportedKinds maps each Kubernetes resource kind whose PodSpec can be
@@ -137,7 +141,8 @@ type Source struct {
 
 	// Line and Column are 1-based and point at the start of the YAML
 	// document or JSON value holding the workload. Column counts UTF-8 bytes.
-	// A workload taken from a List is located at the List.
+	// A workload taken from a List is located at its item, or at the List when
+	// the item cannot be told apart from another object (see listItemNodes).
 	Line   int
 	Column int
 
@@ -373,9 +378,14 @@ func isPSSSARIFReport(data []byte) bool {
 		!decodeSARIF(raw, &run) || run.Tool == nil || run.Tool.Driver == nil {
 		return false
 	}
+	if run.ColumnKind != nil {
+		var columnKind string
+		if json.Unmarshal(run.ColumnKind, &columnKind) != nil || columnKind != "utf16CodeUnits" {
+			return false
+		}
+	}
 	driver := run.Tool.Driver
-	return (run.ColumnKind == nil || string(run.ColumnKind) == `"utf16CodeUnits"`) &&
-		driver.Name == "kubescape" && driver.InformationURI == "https://kubescape.io" &&
+	return driver.Name == "kubescape" && driver.InformationURI == "https://kubescape.io" &&
 		pssSARIFEntries(driver.Rules, "id") && pssSARIFEntries(run.Results, "ruleId")
 }
 
@@ -515,7 +525,10 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 		searchFrom := 0
 		start := Source{File: file, Line: docLine, Column: 1, UTF16Column: 1}
 		location, previousOffset := start, 0
+		text := &documentText{doc: doc, start: start}
+		recordCount := 0
 		for recordIndex := 0; ; recordIndex++ {
+			recordCount = recordIndex
 			var raw json.RawMessage
 			if err := decoder.Decode(&raw); err == io.EOF {
 				break
@@ -526,9 +539,11 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 				continue
 			}
 			var src *Source
+			// verbatim is whether raw was found as written in doc, at offset.
+			var offset int
+			var verbatim bool
 			if file != "" {
-				var offset int
-				offset, searchFrom = recordOffset(doc, raw, searchFrom)
+				offset, searchFrom, verbatim = recordOffset(doc, raw, searchFrom)
 				// A fallback to the document's first content may move backwards.
 				if offset < previousOffset {
 					location, previousOffset = start, 0
@@ -559,33 +574,447 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 			}
 
 			if listKind, isList := listEnvelopeKind(u.Object); isList {
-				workloads, err := expandListEnvelope(&u, listKind)
+				// Each item is located at its own node in the record, where
+				// one can be found; otherwise at the List.
+				var listText *recordText
+				if src != nil {
+					listText = parseRecordText(text, raw, offset, verbatim)
+				}
+				var listNode *yaml.Node
+				if listText != nil {
+					listNode = listText.root
+				}
+				members, err := expandListEnvelope(&u, listKind, listNode)
 				if err != nil {
 					return nil, fmt.Errorf("document %d record %d in %s: %w", docIndex, recordIndex, source, err)
 				}
-				for _, w := range workloads {
-					results = append(results, LocalWorkload{Unstructured: w, Source: src})
+				for _, m := range members {
+					itemSrc := src
+					if m.node != nil {
+						if itemLocation, ok := listText.locationOf(m.node); ok {
+							itemSrc = &itemLocation
+						}
+					}
+					results = append(results, LocalWorkload{Unstructured: m.object, Source: itemSrc})
 				}
 			} else if isSupportedWorkload(&u) || embedsPodSpec(&u) {
 				results = append(results, LocalWorkload{Unstructured: u, Source: src})
 			}
+		}
+		if err := validateDocumentTail(doc, recordCount); err != nil {
+			errRecord, wrapped := err.(*documentRecordError)
+			if wrapped {
+				return nil, fmt.Errorf("decoding document %d record %d in %s: %w", docIndex, errRecord.record, source, errRecord.err)
+			}
+			return nil, fmt.Errorf("decoding document %d record %d in %s: %w", docIndex, recordCount, source, err)
 		}
 		docIndex++
 	}
 	return results, nil
 }
 
-// recordOffset returns the offset in doc of a record the decoder returned as
-// raw, and the offset to search for the next record from. A JSON record is
-// decoded verbatim, so it is found where it starts. A YAML document is
-// converted to JSON first and decodes to a single record, which is placed at
-// the document's first line of content.
-func recordOffset(doc, raw []byte, searchFrom int) (offset, next int) {
-	if i := bytes.Index(doc[searchFrom:], raw); i >= 0 {
-		offset = searchFrom + i
-		return offset, offset + len(raw)
+type documentRecordError struct {
+	record int
+	err    error
+}
+
+func (e *documentRecordError) Error() string { return e.err.Error() }
+func (e *documentRecordError) Unwrap() error { return e.err }
+
+// trimYAMLWhitespace skips leading ASCII spaces, tabs, and any YAML line break
+// recognized by lineBreakLen (CR LF, CR, LF, NEL, U+2028, U+2029).
+func trimYAMLWhitespace(data []byte) []byte {
+	for len(data) > 0 {
+		if data[0] == ' ' || data[0] == '\t' {
+			data = data[1:]
+			continue
+		}
+		if n := lineBreakLen(data); n > 0 {
+			data = data[n:]
+			continue
+		}
+		break
 	}
-	return contentOffset(doc), searchFrom
+	return data
+}
+
+// skipToLineBreak returns the slice immediately after the first YAML line
+// break (see lineBreakLen), or nil if no line break is present.
+func skipToLineBreak(data []byte) []byte {
+	for i := 0; i < len(data); i++ {
+		if n := lineBreakLen(data[i:]); n > 0 {
+			return data[i+n:]
+		}
+	}
+	return nil
+}
+
+// skipYAMLBlanksAndComments skips leading whitespace (including YAML line
+// breaks) and '#' comment lines.
+func skipYAMLBlanksAndComments(data []byte) []byte {
+	for len(data) > 0 {
+		trimmed := trimYAMLWhitespace(data)
+		if len(trimmed) == 0 || trimmed[0] != '#' {
+			return trimmed
+		}
+		data = skipToLineBreak(trimmed)
+	}
+	return nil
+}
+
+// isTrailingYAMLCommentOrDocEnd reports whether data (immediately after a
+// decoded JSON value) contains only whitespace (including YAML line breaks),
+// '#' comments, and one or more optional YAML document-end markers ("...")
+// starting at column 1.
+func isTrailingYAMLCommentOrDocEnd(data []byte) bool {
+	pos := data
+	atLineStart := false
+	for len(pos) > 0 {
+		if n := lineBreakLen(pos); n > 0 {
+			atLineStart = true
+			pos = pos[n:]
+			continue
+		}
+		switch pos[0] {
+		case ' ', '\t':
+			atLineStart = false
+			pos = pos[1:]
+		case '#':
+			pos = skipToLineBreak(pos)
+			atLineStart = true
+		default:
+			if atLineStart && bytes.HasPrefix(pos, []byte("...")) {
+				after := pos[3:]
+				if len(after) == 0 || after[0] == ' ' || after[0] == '\t' || lineBreakLen(after) > 0 {
+					pos = after
+					atLineStart = false
+					continue
+				}
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// validateDocumentTail guards against k8syaml.NewYAMLOrJSONDecoder switching
+// from JSON stream mode to YAML after 0 or 1 JSON records when it hits a '#'
+// comment and silently dropping subsequent root values. Pure JSON streams and
+// single JSON objects (even with valid JSON escapes such as "\/" or surrogate
+// pairs) followed only by whitespace, comments, or explicit YAML "..."
+// document-end markers are accepted without passing JSON syntax through yaml.v3.
+// A single JSON record followed by a '#' comment and one trailing document is
+// also accepted because the decoder returns both records without dropping any.
+func validateDocumentTail(doc []byte, fallbackRecord int) error {
+	return validateDocumentTailWithOffset(doc, fallbackRecord, 0, true)
+}
+
+func validateDocumentTailWithOffset(doc []byte, fallbackRecord, recordOffset int, allowCommentSwitch bool) error {
+	leading := skipYAMLBlanksAndComments(doc)
+	if len(leading) == 0 {
+		return nil
+	}
+	hasLeadingComment := len(trimYAMLWhitespace(doc)) != len(leading)
+	if leading[0] == '{' || leading[0] == '[' {
+		dec := json.NewDecoder(bytes.NewReader(leading))
+		var afterFirst int64
+		for rec := 0; ; rec++ {
+			var raw json.RawMessage
+			err := dec.Decode(&raw)
+			if err == io.EOF {
+				if hasLeadingComment && rec > 1 {
+					return &documentRecordError{
+						record: recordOffset + 1,
+						err:    fmt.Errorf("multiple JSON records after leading comment without '---' separator"),
+					}
+				}
+				return nil
+			}
+			if err != nil {
+				if rec == 0 {
+					// Not a JSON value (for example a YAML flow mapping with
+					// unquoted keys); fall back to single-document YAML check.
+					break
+				}
+				// If a single JSON value was followed only by whitespace,
+				// '#' comments, or explicit YAML document-end markers, keep
+				// the document valid (preserving JSON escapes like "\/" and
+				// surrogate pairs that yaml.v3 rejects).
+				rem := leading[afterFirst:]
+				if rec == 1 && isTrailingYAMLCommentOrDocEnd(rem) {
+					return nil
+				}
+				// When the first JSON record is followed by a '#' comment and
+				// exactly one trailing document, k8syaml.NewYAMLOrJSONDecoder
+				// switches to YAML and returns both records without dropping
+				// anything. Validate the post-comment tail as a single document
+				// so any further record that would be dropped still fails.
+				if rec == 1 && allowCommentSwitch && !hasLeadingComment {
+					if trimmedRem := trimYAMLWhitespace(rem); len(trimmedRem) > 0 && trimmedRem[0] == '#' {
+						return validateDocumentTailWithOffset(rem, fallbackRecord, 1, false)
+					}
+				}
+				return &documentRecordError{record: recordOffset + rec, err: err}
+			}
+			if rec == 0 {
+				afterFirst = dec.InputOffset()
+			}
+		}
+	}
+	if err := validateSingleYAMLDocument(doc); err != nil {
+		return &documentRecordError{record: fallbackRecord, err: err}
+	}
+	return nil
+}
+
+// validateSingleYAMLDocument ensures a non-JSON segment contains at most one
+// YAML document.
+func validateSingleYAMLDocument(doc []byte) error {
+	dec := yaml.NewDecoder(bytes.NewReader(doc))
+	var first yaml.Node
+	if err := dec.Decode(&first); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return err
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("multiple YAML documents without '---' separator")
+	}
+	return nil
+}
+
+// recordOffset returns the offset in doc of a record the decoder returned as
+// raw, the offset to search for the next record from, and whether raw was
+// found as written. A JSON record is decoded verbatim, and the decoder reads
+// the records of a stream one after another with only whitespace between
+// them, so a record starts at the first other byte after the previous one.
+// A YAML document is converted to JSON first and decodes to a single record,
+// which is placed at the first line of content after the previous record:
+// the decoder can also switch to YAML after a JSON record. The record is
+// found as written there when it is JSON too.
+//
+// raw is not searched for elsewhere in doc: the same text in a comment, or
+// after other YAML, is not where the record is.
+func recordOffset(doc, raw []byte, searchFrom int) (offset, next int, verbatim bool) {
+	from := searchFrom
+	if from == 0 {
+		// A later document of a file can start with a byte order mark.
+		from = len(doc) - len(bytes.TrimPrefix(doc, []byte("\uFEFF")))
+	}
+	offset = from
+	for offset < len(doc) && isJSONWhitespace(doc[offset]) {
+		offset++
+	}
+	if bytes.HasPrefix(doc[offset:], raw) {
+		return offset, offset + len(raw), true
+	}
+	offset = from + contentOffset(doc[from:])
+	if bytes.HasPrefix(doc[offset:], raw) {
+		return offset, offset + len(raw), true
+	}
+	return offset, searchFrom, false
+}
+
+// isJSONWhitespace reports whether b is whitespace between JSON values.
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// documentText is the text of a document, and finds the location in the file
+// of an offset in it. The records of a document share one, so that locating
+// the items of every List in a JSON stream reads the document once.
+type documentText struct {
+	// doc is the document, which starts at start in the file.
+	doc   []byte
+	start Source
+
+	// newlines is the offset in doc of each "\n", built on first use.
+	newlines []int
+	indexed  bool
+	// last is the most recently located offset, and lastSource its location,
+	// from which a later offset on the same line is found.
+	last       int
+	lastSource Source
+	located    bool
+}
+
+// locationOf returns the location in the file of offset in the document. Lines
+// are counted by "\n" only, as in the rest of the file. Source.advance then
+// counts the columns from the start of the line, or from the last offset
+// located, when that is earlier on the same line.
+func (d *documentText) locationOf(offset int) Source {
+	if !d.indexed {
+		d.indexed = true
+		for i, b := range d.doc {
+			if b == '\n' {
+				d.newlines = append(d.newlines, i)
+			}
+		}
+	}
+	before := sort.SearchInts(d.newlines, offset)
+	from := 0
+	if before > 0 {
+		from = d.newlines[before-1] + 1
+	}
+	location := d.start
+	location.Line += before
+	if d.located && from <= d.last && d.last <= offset {
+		location, from = d.lastSource, d.last
+	}
+	location.advance(d.doc[from:offset])
+	d.last, d.lastSource, d.located = offset, location, true
+	return location
+}
+
+// recordText is the text of one record of a document, parsed into YAML nodes
+// so that the objects inside it can be located.
+type recordText struct {
+	doc *documentText
+	// text is the record's text, and start its offset in doc.
+	text  []byte
+	start int
+	// root is the record's top-level node.
+	root *yaml.Node
+
+	// lineStarts[i] is the offset in text of column 1 of the parser's line
+	// i+1. It is built on first use, so that locating every item of a List
+	// reads the text once.
+	lineStarts []int
+	// last is the most recently located node's line, column and offset in
+	// text, from which the next node on the same line is found.
+	lastLine, lastColumn, lastOffset int
+}
+
+// parseRecordText parses the text of a record found at offset in doc. A record
+// found verbatim is a JSON value, which is also YAML, and is parsed on its own;
+// any other record is the whole YAML document. It returns nil when the text
+// does not parse, and the record's objects are then not located.
+func parseRecordText(doc *documentText, raw []byte, offset int, verbatim bool) *recordText {
+	r := &recordText{doc: doc, text: doc.doc}
+	if verbatim {
+		r.text, r.start = doc.doc[offset:offset+len(raw)], offset
+	}
+	var root yaml.Node
+	if err := yaml.Unmarshal(r.text, &root); err != nil {
+		return nil
+	}
+	if root.Kind != yaml.DocumentNode || len(root.Content) != 1 {
+		return nil
+	}
+	r.root = root.Content[0]
+	return r
+}
+
+// locationOf returns the location in the file of node, which is in r.root, and
+// whether node was found. The parser counts lines and columns from 1, and
+// columns in characters, so they are converted to a byte offset first.
+//
+// The parser ends a line at every YAML line break (see lineBreakLen), also
+// one inside a quoted string, and not only at "\n". Counting only "\n" here
+// would put an object that follows such a break on a later line, which can
+// be another object's.
+func (r *recordText) locationOf(node *yaml.Node) (Source, bool) {
+	if r.lineStarts == nil {
+		// The parser takes a byte order mark at the start of the text, which
+		// a later document of a file can have, as no column of its own.
+		first := 0
+		if bytes.HasPrefix(r.text, []byte("\uFEFF")) {
+			first = len("\uFEFF")
+		}
+		r.lineStarts = []int{first}
+		for i := first; i < len(r.text); {
+			if n := lineBreakLen(r.text[i:]); n > 0 {
+				i += n
+				r.lineStarts = append(r.lineStarts, i)
+			} else {
+				i++
+			}
+		}
+	}
+	if node.Line < 1 || node.Line > len(r.lineStarts) || node.Column < 1 {
+		return Source{}, false
+	}
+
+	// Walk to the node's column from the start of its line, or from the
+	// last node located, when that is earlier on the same line, as the
+	// items of a List on one line are.
+	at, offset := 1, r.lineStarts[node.Line-1]
+	if r.lastLine == node.Line && r.lastColumn <= node.Column {
+		at, offset = r.lastColumn, r.lastOffset
+	}
+	for ; at < node.Column; at++ {
+		if offset >= len(r.text) || lineBreakLen(r.text[offset:]) > 0 {
+			return Source{}, false
+		}
+		_, size := utf8.DecodeRune(r.text[offset:])
+		offset += size
+	}
+
+	r.lastLine, r.lastColumn, r.lastOffset = node.Line, node.Column, offset
+	return r.doc.locationOf(r.start + offset), true
+}
+
+// lineBreakLen returns the length of the line break text starts with, or 0.
+// These are the breaks the YAML parser counts lines by: CR LF, CR, LF, NEL,
+// and the Unicode line and paragraph separators.
+func lineBreakLen(text []byte) int {
+	switch {
+	case bytes.HasPrefix(text, []byte("\r\n")):
+		return 2
+	case len(text) > 0 && (text[0] == '\r' || text[0] == '\n'):
+		return 1
+	case bytes.HasPrefix(text, []byte("\u0085")):
+		return 2
+	case bytes.HasPrefix(text, []byte("\u2028")), bytes.HasPrefix(text, []byte("\u2029")):
+		return 3
+	}
+	return 0
+}
+
+// listItemNodes returns the node of each item of a List whose mapping node is
+// list, when the nodes are certain to be those items: the List writes
+// "items" once, as a sequence of count objects that are not aliases, and has
+// no alias key, "<<" merge key or "!!binary" key. An alias's position is that of the anchored
+// object, which is another item or not an item at all. Otherwise it returns
+// nil, or a nil entry for an item that cannot be located.
+func listItemNodes(list *yaml.Node, count int) []*yaml.Node {
+	if list == nil || list.Kind != yaml.MappingNode {
+		return nil
+	}
+	var items *yaml.Node
+	for i := 0; i+1 < len(list.Content); i += 2 {
+		key := list.Content[i]
+		if key.Kind == yaml.AliasNode || (key.Kind == yaml.ScalarNode && (key.Value == "<<" || key.ShortTag() == "!!binary")) {
+			// An alias key can stand for "items", as can the Base64 of a
+			// "!!binary" key, and a merge key can bring in items of its own.
+			// Each can replace the written items in the decoded List, so no
+			// item node is certain.
+			return nil
+		}
+		if key.Kind != yaml.ScalarNode || key.Value != "items" {
+			continue
+		}
+		if items != nil {
+			// Which of two "items" the decoder kept is not known here.
+			return nil
+		}
+		items = list.Content[i+1]
+	}
+	if items == nil || items.Kind != yaml.SequenceNode || len(items.Content) != count {
+		return nil
+	}
+	nodes := make([]*yaml.Node, count)
+	for i, item := range items.Content {
+		if item.Kind == yaml.MappingNode {
+			nodes[i] = item
+		}
+	}
+	return nodes
 }
 
 // contentOffset returns the offset of the first character of doc that is not
@@ -690,9 +1119,17 @@ func restoreTypedListItemTypeMeta(list *unstructured.UnstructuredList, listKind 
 	}
 }
 
+// listMember is an object taken from a List, and its node in the List's
+// YAML nodes, or nil when it was not located.
+type listMember struct {
+	object unstructured.Unstructured
+	node   *yaml.Node
+}
+
 // expandListEnvelope unpacks a Kubernetes List or typed-list envelope (e.g. PodList),
 // restoring item type metadata if omitted, and recursively unwrapping any nested lists.
-func expandListEnvelope(u *unstructured.Unstructured, listKind string) ([]unstructured.Unstructured, error) {
+// node is the List's mapping node, or nil when the List is not to be located.
+func expandListEnvelope(u *unstructured.Unstructured, listKind string, node *yaml.Node) ([]listMember, error) {
 	itemsRaw, ok := u.Object["items"]
 	if !ok || itemsRaw == nil {
 		return nil, fmt.Errorf("%s.items must be an array", listKind)
@@ -726,20 +1163,37 @@ func expandListEnvelope(u *unstructured.Unstructured, listKind string) ([]unstru
 
 	restoreTypedListItemTypeMeta(ulist, listKind)
 
-	var results []unstructured.Unstructured
+	// ToList keeps every item, in order, so item i is the i-th entry of items.
+	itemNodes := listItemNodes(node, len(items))
+	if len(ulist.Items) != len(items) {
+		itemNodes = nil
+	}
+
+	var results []listMember
 	for i := range ulist.Items {
 		item := ulist.Items[i]
 		if item.Object == nil {
 			return nil, fmt.Errorf("%s.items[%d] is not a Kubernetes object", listKind, i)
 		}
+		var itemNode *yaml.Node
+		if itemNodes != nil {
+			itemNode = itemNodes[i]
+		}
 		if nestedKind, isList := listEnvelopeKind(item.Object); isList {
-			nestedWorkloads, err := expandListEnvelope(&item, nestedKind)
+			nestedMembers, err := expandListEnvelope(&item, nestedKind, itemNode)
 			if err != nil {
 				return nil, fmt.Errorf("%s.items[%d]: %w", listKind, i, err)
 			}
-			results = append(results, nestedWorkloads...)
+			// An item of a nested List that was not located is located at
+			// the nested List, as near as is known.
+			for j := range nestedMembers {
+				if nestedMembers[j].node == nil {
+					nestedMembers[j].node = itemNode
+				}
+			}
+			results = append(results, nestedMembers...)
 		} else if isSupportedWorkload(&item) || embedsPodSpec(&item) {
-			results = append(results, item)
+			results = append(results, listMember{object: item, node: itemNode})
 		}
 	}
 	return results, nil

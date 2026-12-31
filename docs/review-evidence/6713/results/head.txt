@@ -1,0 +1,22 @@
+checkout: /tmp/wt-6713
+revision: cf3364b chore(opaprocessor): remove unused VerifyCommand
+
+=== 1. VerifyCommand must not exist in core/pkg/opaprocessor ===
+$ git grep -n 'VerifyCommand' -- core/pkg/opaprocessor
+exit=1
+RESULT: PASS - no definition or reference to VerifyCommand remains
+
+=== 2. Package builds without it ===
+$ go build ./core/pkg/opaprocessor/
+exit=0
+
+=== 3. Package vets without it ===
+$ go vet ./core/pkg/opaprocessor/
+exit=0
+
+=== 4. Package tests pass without it ===
+$ DOCKER_CONFIG=<empty dir> go test ./core/pkg/opaprocessor/
+ok  	github.com/kubescape/kubescape/v4/core/pkg/opaprocessor	45.492s
+exit=0
+
+RESULT: exit=0 (0 = passes, 1 = fails)
