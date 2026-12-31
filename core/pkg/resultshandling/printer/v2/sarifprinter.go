@@ -526,7 +526,8 @@ func intPointerValue(value *int) int {
 // resolves every path independently so each field that actually caused the failure can get its own
 // location instead of all sharing the fix location. Every ReviewPath is kept. A DeletePath or
 // FixPath is kept only when it resolves somewhere other than primary: the result's own location
-// already points there, so a related location would only repeat it. A Kustomize- or Helm-rendered
+// already points there, so a related location would only repeat it. A path owned by another
+// resource, such as a related object's, is left out. A Kustomize- or Helm-rendered
 // resource has no docIndex, so its paths are resolved in the file it came from, as the primary
 // location is, and only for fields that come straight from that file. A path that doesn't resolve
 // is omitted rather than defaulted to line 1 - a relatedLocation with a fabricated line number
@@ -558,6 +559,12 @@ func resolveRelatedLocations(opaSessionObj *cautils.OPASessionObj, locationResol
 			continue
 		}
 		for _, p := range ac.ResourceAssociatedRules[i].Paths {
+			// A rule can add the paths of a related object, with that object's
+			// ID. Resolved in this resource's document, they would point at the
+			// wrong object. An empty ID means the path is this resource's own.
+			if p.ResourceID != "" && p.ResourceID != resourceID {
+				continue
+			}
 			for _, path := range []string{p.ReviewPath, p.DeletePath, p.FixPath.Path} {
 				if path == "" {
 					continue

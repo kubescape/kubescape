@@ -2,6 +2,8 @@ package printer
 
 import (
 	"os"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
@@ -305,6 +307,7 @@ func TestResolveRelatedLocationsOfARenderedResource(t *testing.T) {
 		name        string
 		render      func(map[string]any)
 		paths       []armotypes.PosturePaths
+		owner       string // "self" or "other": who the second path's ResourceID names
 		wantPrimary int
 		wantRelated map[string]locationresolver.Location
 	}{
@@ -313,6 +316,20 @@ func TestResolveRelatedLocationsOfARenderedResource(t *testing.T) {
 			paths:       deletePathEntries(appPrivileged, initPrivileged),
 			wantPrimary: 18,
 			wantRelated: map[string]locationresolver.Location{initPrivileged: {Line: 13, Column: 23}},
+		},
+		{
+			name:        "second delete path naming the resource",
+			paths:       deletePathEntries(appPrivileged, initPrivileged),
+			owner:       "self",
+			wantPrimary: 18,
+			wantRelated: map[string]locationresolver.Location{initPrivileged: {Line: 13, Column: 23}},
+		},
+		{
+			name:        "second delete path of a related object",
+			paths:       deletePathEntries(appPrivileged, initPrivileged),
+			owner:       "other",
+			wantPrimary: 18,
+			wantRelated: nil,
 		},
 		{
 			name:        "second delete path, other order",
@@ -358,12 +375,19 @@ func TestResolveRelatedLocationsOfARenderedResource(t *testing.T) {
 					tt.render(rendered)
 				}
 				session, resolver, resourceID := originLocationSession(t, fileType, originTwoPrivilegedManifest, rendered)
+				paths := slices.Clone(tt.paths)
+				switch tt.owner {
+				case "self":
+					paths[1].ResourceID = resourceID
+				case "other":
+					paths[1].ResourceID = "/v1/default/Service/web"
+				}
 				control := &resourcesresults.ResourceAssociatedControl{
 					ControlID: "C-0057",
 					ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
 						Name:   "rule",
 						Status: apis.StatusFailed,
-						Paths:  tt.paths,
+						Paths:  paths,
 					}},
 				}
 				primary := resolveFixLocation(session, resolver, control, resourceID)
@@ -372,4 +396,101 @@ func TestResolveRelatedLocationsOfARenderedResource(t *testing.T) {
 			})
 		}
 	}
+}
+
+// relatedService is a Service that a rule reports as a related object of the
+// Pod in twoPrivilegedContainersPod.
+const relatedService = `apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  namespace: dev
+spec:
+  type: NodePort
+  selector:
+    app: a
+  ports:
+  - port: 80
+`
+
+// A rule can add the paths of a related object, with that object's ID, to the
+// finding's own rule (processorhandler.go). Resolved in the finding's
+// document, the Service's spec.type would fall back to the Pod's spec, and the
+// related location would send the reader to edit the wrong object.
+func TestSARIFPrinter_RelatedObjectPathsGetNoLocation(t *testing.T) {
+	tests := []struct {
+		name  string
+		files map[string]string
+	}{
+		{name: "Service in its own file", files: map[string]string{"pod.yaml": twoPrivilegedContainersPod, "svc.yaml": relatedService}},
+		{name: "Service in the Pod's file", files: map[string]string{"all.yaml": twoPrivilegedContainersPod + "---\n" + relatedService}},
+		{name: "Service before the Pod", files: map[string]string{"all.yaml": relatedService + "---\n" + twoPrivilegedContainersPod}},
+	}
+	for _, tt := range tests {
+		for _, ownID := range []bool{false, true} {
+			name := tt.name
+			if ownID {
+				name += ", own paths name the Pod"
+			}
+			t.Run(name, func(t *testing.T) {
+				origWD, err := os.Getwd()
+				require.NoError(t, err)
+				defer func() { _ = os.Chdir(origWD) }()
+				require.NoError(t, os.Chdir(t.TempDir()))
+
+				session := loadedFileScanSession(t, tt.files)
+				var podID, serviceID string
+				for id, w := range session.AllResources {
+					switch w.GetKind() {
+					case "Pod":
+						podID = id
+					case "Service":
+						serviceID = id
+					}
+				}
+				require.NotEmpty(t, podID)
+				require.NotEmpty(t, serviceID)
+				delete(session.ResourcesResult, serviceID)
+
+				own := ""
+				if ownID {
+					own = podID
+				}
+				result := session.ResourcesResult[podID]
+				result.AssociatedControls[0].ResourceAssociatedRules = []resourcesresults.ResourceAssociatedRule{{
+					Name:                "rule",
+					Status:              apis.StatusFailed,
+					RelatedResourcesIDs: []string{serviceID},
+					Paths: []armotypes.PosturePaths{
+						{ResourceID: own, FixPath: armotypes.FixPath{Path: secondPrivileged, Value: "false"}},
+						{ResourceID: own, FixPath: armotypes.FixPath{Path: initPrivileged, Value: "false"}},
+						{ResourceID: serviceID, DeletePath: "spec.type"},
+						{ResourceID: serviceID, FixPath: armotypes.FixPath{Path: "spec.type", Value: "ClusterIP"}},
+						{ResourceID: serviceID, ReviewPath: "spec.ports[0].port"},
+					},
+				}}
+				session.ResourcesResult[podID] = result
+
+				raw := renderSARIF(t, NewSARIFPrinter(false), session)
+				require.NoError(t, os.Chdir(origWD))
+				requireValidSARIF(t, raw)
+				results := parseSARIFResults(t, raw)
+				require.Len(t, results, 1)
+				related := map[string]int{}
+				for _, rel := range results[0].RelatedLocations {
+					related[*rel.Message.Text] = *rel.PhysicalLocation.Region.StartLine
+				}
+				assert.Equal(t, map[string]int{initPrivileged: 11 + podOffset(tt.files)}, related)
+			})
+		}
+	}
+}
+
+// podOffset is the number of lines before the Pod in its file: the Service
+// and the "---" after it, when the Service comes first.
+func podOffset(files map[string]string) int {
+	if strings.HasPrefix(files["all.yaml"], relatedService) {
+		return strings.Count(relatedService, "\n") + 1
+	}
+	return 0
 }
