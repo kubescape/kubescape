@@ -487,6 +487,8 @@ The table lists one row per workload and then its top findings, and says why a s
 
 `--fail-on-score <n>` is for CI pipelines. The command prints (or saves) the report as usual, then exits with code 1 if a ranked workload scores `n` or more, and says how many workloads do and which one scores highest. Workloads are ranked by score, so the check covers the workloads that `--limit` leaves out too, and the other flags (`--namespace`, `--min-severity`, `--loaded-only` and so on) decide which findings count. `n` is 1 to 130, the highest score a finding can get. The default, 0, turns the check off. An error in reading the reports exits with code 1 too, so the message tells the two cases apart.
 
+The JSON report and `what_to_fix_first` answer include `"incomplete": true` when a requested summary list could not be read, a referenced image report was missing, or a workload's live pod template could not be resolved. The warnings describe the gaps. With the gate enabled, a known threshold breach still takes precedence. Otherwise an incomplete ranking exits with code 1 and an inconclusive message after writing the report. With the gate disabled, these gaps remain warnings. Truncation by `--limit` and warnings about unknown exposure alone do not make the ranking incomplete.
+
 **Example response (shortened):**
 ```json
 {

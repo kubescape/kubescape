@@ -152,7 +152,7 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 	cmd.Flags().IntVar(&opts.topFindings, "top-findings", 0, "How many findings to list per workload, 0 to 20 (default 3)")
 	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table or json")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output file (default: stdout)")
-	cmd.Flags().IntVar(&opts.failOnScore, "fail-on-score", 0, fmt.Sprintf("Exit with code 1 when a ranked workload scores this much or more, 1 to %d (default 0: never)", maxScore(prioritize.DefaultWeights())))
+	cmd.Flags().IntVar(&opts.failOnScore, "fail-on-score", 0, fmt.Sprintf("Exit with code 1 if the ranking is incomplete or a workload scores at least this much (1 to %d, 0 disables the check)", maxScore(prioritize.DefaultWeights())))
 	return cmd
 }
 
@@ -333,7 +333,11 @@ func checkScore(answer []byte, failOnScore int) error {
 	if err := json.Unmarshal(answer, &result); err != nil {
 		return fmt.Errorf("could not read the ranking: %w", err)
 	}
+	// A known breach is conclusive even if other workloads are missing.
 	if len(result.Items) == 0 || result.Items[0].Score < failOnScore {
+		if result.Incomplete {
+			return &shared.ExitError{Code: 1, Err: fmt.Errorf("--fail-on-score %d is inconclusive because the ranking is incomplete", failOnScore)}
+		}
 		return nil
 	}
 	over := 0
