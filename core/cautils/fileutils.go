@@ -700,7 +700,7 @@ func listKustomizeDirs(basePath string, filter *PathFilter) ([]string, []error) 
 }
 
 // listTerraformDirs scans a given path (recursively) and returns the directories holding
-// Terraform (.tf or .tofu) files. A module nested below basePath (e.g. modules/<name>/) is found on
+// Terraform (.tf, .tofu or their .json variants) files. A module nested below basePath (e.g. modules/<name>/) is found on
 // its own the same way an overlay nested below a Kustomize root is, even when basePath itself
 // has no such files directly in it.
 func listTerraformDirs(basePath string, filter *PathFilter) ([]string, []error) {
@@ -3008,7 +3008,7 @@ func IsJson(filePath string) bool {
 func OutputCollisionFileFormat(filePath string) FileFormat {
 	ext := strings.ToLower(filepath.Ext(filePath))
 	switch {
-	case IsTerraformFile("main" + ext):
+	case IsTerraformFile(strings.ToLower(filepath.Base(filePath))):
 		return TerraformFileFormat
 	case ext == ".json" || IsJson(filePath):
 		return JSON_FILE_FORMAT

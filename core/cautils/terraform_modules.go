@@ -242,7 +242,7 @@ func terraformModuleCallers(dirs []string, workspaceDir string) map[string][]str
 			if err != nil {
 				continue
 			}
-			file, diags := parser.ParseHCL(content, f)
+			file, diags := parseTerraformFile(parser, content, f)
 			if diags.HasErrors() {
 				continue
 			}
