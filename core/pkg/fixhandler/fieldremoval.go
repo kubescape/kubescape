@@ -104,6 +104,24 @@ func fieldNeeded(object any, path string) bool {
 	return false
 }
 
+// fixNeedsField reports whether a planned edit can turn on a setting that needs
+// the removable field at path. The edits are made before the removals, so
+// fieldNeeded does not see the setting in the manifest yet. Which container the
+// edit is for is not compared: the field then stays, which is always safe.
+func fixNeedsField(fix plannedFix, path string) bool {
+	parts, err := parseYAMLPath(fix.Path)
+	if err != nil || len(parts) == 0 {
+		return false
+	}
+	switch parts[len(parts)-1].key {
+	case "hostProcess":
+		return strings.HasSuffix(path, ".hostNetwork") && !strings.EqualFold(strings.TrimSpace(fix.Value), "false")
+	case "mountPropagation":
+		return strings.HasSuffix(path, ".privileged") && strings.Contains(fix.Value, "Bidirectional")
+	}
+	return false
+}
+
 // usesHostProcess reports whether the Pod or one of its containers asks for a
 // Windows HostProcess container.
 func usesHostProcess(podSpec any) bool {
@@ -217,7 +235,13 @@ func (h *FixHandler) planRemovals(ctx context.Context, rfi *ResourceFixInfo, res
 				if expression == "" || (p.ResourceID != "" && p.ResourceID != resourceID) {
 					continue
 				}
-				if slices.ContainsFunc(written, func(fix plannedFix) bool { return yamlPathCovers(fix.Path, p.DeletePath) }) {
+				if slices.ContainsFunc(written, func(fix plannedFix) bool {
+					return yamlPathCovers(comparableFixPath(fix.Path), comparableFixPath(p.DeletePath))
+				}) {
+					continue
+				}
+				if slices.ContainsFunc(written, func(fix plannedFix) bool { return fixNeedsField(fix, p.DeletePath) }) {
+					outcome.skipped = errFieldNeeded
 					continue
 				}
 				if _, planned := rfi.YamlExpressions[expression]; !planned {

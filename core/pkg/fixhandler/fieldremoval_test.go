@@ -686,3 +686,48 @@ func TestRemoval_OnlyOneSpellingOfAnIndex(t *testing.T) {
 	}
 	assert.True(t, CanRemoveField(resourceOf("v1", "Pod"), "spec.containers[10].securityContext.capabilities.add[20]"))
 }
+
+// The edits of a plan are made before its removals, so an edit can turn on the
+// setting that needs a field, or write the field itself.
+func TestRemoval_FieldAPlannedFixNeedsIsKept(t *testing.T) {
+	write := func(path, value string) resourcesresults.ResourceAssociatedRule {
+		return resourcesresults.ResourceAssociatedRule{Name: "write", Status: apis.StatusFailed,
+			Paths: []armotypes.PosturePaths{{FixPath: armotypes.FixPath{Path: path, Value: value}}}}
+	}
+	manifest := hostProcessPod + strings.Replace(bidirectionalMount, "mountPropagation: Bidirectional", "readOnly: true", 1)
+	const container = template + "containers[0]."
+	for name, test := range map[string]struct {
+		fix, value, field string
+		kept              bool
+	}{
+		"HostProcess in the Pod":       {template + "securityContext.windowsOptions.hostProcess", "true", "hostNetwork", true},
+		"HostProcess in the container": {container + "securityContext.windowsOptions.hostProcess", "true", "hostNetwork", true},
+		"HostProcess, quoted":          {template + `securityContext.windowsOptions."hostProcess"`, "true", "hostNetwork", true},
+		"HostProcess off":              {template + "securityContext.windowsOptions.hostProcess", "false", "hostNetwork", false},
+		"Bidirectional":                {container + "volumeMounts[1].mountPropagation", "Bidirectional", "containers[0].securityContext.privileged", true},
+		"other mount propagation":      {container + "volumeMounts[1].mountPropagation", "HostToContainer", "containers[0].securityContext.privileged", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, path := scannedManifest(t, "deploy.yaml", manifest,
+				failedControl("C-FIELD", "field", deleteRule(template+test.field)),
+				failedControl("C-WRITE", "write", write(test.fix, test.value)))
+			fixed := fixManifest(t, h, path)
+			assert.Contains(t, fixed, test.value, "the edit is still made")
+			field := test.field[strings.LastIndex(test.field, ".")+1:] + ": true"
+			if !test.kept {
+				assert.NotContains(t, fixed, field)
+				return
+			}
+			assert.Contains(t, fixed, field)
+			require.Len(t, h.UnfixedControls(), 1)
+			assert.Equal(t, neededReason, h.UnfixedControls()[0].Reason)
+		})
+	}
+
+	t.Run("field written by a quoted path", func(t *testing.T) {
+		h, path := scannedManifest(t, "deploy.yaml", manifest,
+			failedControl("C-FIELD", "field", deleteRule(container+"securityContext.privileged")),
+			failedControl("C-WRITE", "write", write(container+`securityContext."privileged"`, "false")))
+		assert.Contains(t, fixManifest(t, h, path), "privileged: false")
+	})
+}
