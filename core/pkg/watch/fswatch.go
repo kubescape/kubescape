@@ -927,14 +927,14 @@ func isPatchFile(path string) bool {
 // isTerraformOrHelmFile reports whether a directory scan reads path besides
 // the manifests: a Terraform configuration (.tf, .tofu), the variable values it is
 // evaluated with (terraform.tfvars and *.auto.tfvars; any .tfvars counts, to
-// err towards yes), or a Helm template helper (_helpers.tpl and the like)
+// err towards yes), a template it renders (.tftpl), or a Helm template helper (_helpers.tpl and the like)
 // that the chart's templates include.
 func isTerraformOrHelmFile(path string) bool {
 	if cautils.IsTerraformFile(path) {
 		return true
 	}
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".tfvars", ".tpl":
+	case ".tfvars", ".tpl", ".tftpl":
 		return true
 	}
 	return false

@@ -1959,7 +1959,7 @@ func (c *terraformReferenceChecker) hasUnresolvableSelection(expr hcl.Expression
 		depth := 1
 		root := traversal.RootName()
 		scope := terraformVariableScope(root, evalCtx)
-		if (root == "var" || root == "local") && (scope == c.moduleCtx || (c.moduleCtx == nil && scope != nil && scope.Parent() == nil)) {
+		if (root == "var" || root == "local" || root == "path") && (scope == c.moduleCtx || (c.moduleCtx == nil && scope != nil && scope.Parent() == nil)) {
 			depth = 2
 		}
 		if len(reference) > depth {

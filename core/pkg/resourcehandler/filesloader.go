@@ -1155,6 +1155,52 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 // is set to true if a Helm chart was rendered. When standaloneCharts or
 // kustomizeOwnedCharts are not nil, they record the chart directories rendered
 // by standalone Helm vs. owned by Kustomize.
+// dropScannedManifests leaves out the Terraform workloads that are the object of
+// a manifest file the scan reads itself, as in yaml_body = file("app.yaml").
+// The one in the manifest file stays: it has the exact lines and can be fixed.
+func dropScannedManifests(terraform map[string][]workloadinterface.IMetadata, locations map[string]cautils.SourceLocation, manifests map[string][]workloadinterface.IMetadata, rendered func(string) bool) {
+	usesFiles := func(workload workloadinterface.IMetadata) bool {
+		local, ok := workload.(*localworkload.LocalWorkload)
+		return ok && locations[local.GetPath()].UsesFiles
+	}
+	var scanned map[string]bool
+	for source, workloads := range terraform {
+		if !slices.ContainsFunc(workloads, usesFiles) {
+			continue
+		}
+		if scanned == nil {
+			scanned = map[string]bool{}
+			for file, objects := range manifests {
+				if rendered(file) {
+					continue
+				}
+				for _, object := range objects {
+					scanned[objectContent(object)] = true
+				}
+			}
+			delete(scanned, "")
+		}
+		terraform[source] = slices.DeleteFunc(workloads, func(workload workloadinterface.IMetadata) bool {
+			return usesFiles(workload) && scanned[objectContent(workload)]
+		})
+		if len(terraform[source]) == 0 {
+			delete(terraform, source)
+		}
+	}
+}
+
+// objectContent returns the content of a workload without its place in a file,
+// and an empty string if it can't be encoded.
+func objectContent(workload workloadinterface.IMetadata) string {
+	object := maps.Clone(workload.GetObject())
+	delete(object, "sourcePath")
+	content, err := json.Marshal(object)
+	if err != nil {
+		return ""
+	}
+	return string(content)
+}
+
 func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, standaloneCharts, kustomizeOwnedCharts *[]string, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {
@@ -1278,6 +1324,7 @@ func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, 
 	if err != nil {
 		return "", nil, nil, allSkips, err
 	}
+	dropScannedManifests(terraformSourceToWorkloads, terraformPathLocations, sourceToWorkloads, kustomizeResult.OwnsPlainFile)
 	// merge Terraform-derived workloads, same pattern as the Kustomize block below
 	for source, ws := range terraformSourceToWorkloads {
 		workloads = append(workloads, ws...)

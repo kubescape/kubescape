@@ -22,7 +22,10 @@ type SourceLocation struct {
 	// the folder that is scanned. It is empty for a block without instances in
 	// a root module.
 	Instance string
-	tree     *terraformSourceNode
+	// UsesFiles is set for an object of a module whose expressions read files.
+	// The object can then be the one in a manifest that is scanned as well.
+	UsesFiles bool
+	tree      *terraformSourceNode
 	// sensitiveFields are the paths returned by SensitiveFields.
 	sensitiveFields [][]any
 }

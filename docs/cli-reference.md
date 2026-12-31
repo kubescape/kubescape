@@ -62,8 +62,20 @@ Kubescape scans these resources of a Terraform module:
   with one object as YAML text in `yaml_body`. An `override_namespace` replaces
   the namespace in the text.
 
-A resource that needs a value Kubescape can't resolve, such as a data source or a
-file read with `file()`, is not scanned and is listed among the skipped manifests.
+A resource that needs a value Kubescape can't resolve, such as a data source, is not
+scanned and is listed among the skipped manifests.
+
+Expressions can use `path.module` and `path.root`, and read files with `file()`,
+`fileexists()`, `filebase64()`, `templatefile()` and the hash functions such as
+`filesha256()`. A relative path starts at the folder of the root module, where
+Terraform is usually run. Only regular files up to 1 MiB that are in the scanned
+folder and not excluded are read, also through symlinks. A resource that needs
+another file is not scanned, as above. To include files next to a module, scan a
+folder that contains both.
+
+If the object of a `kubernetes_manifest` or `kubectl_manifest` is the same as in a
+manifest file of the scanned folder, for example because of
+`yaml_body = file("app.yaml")`, it is only reported for that file.
 
 #### Aggregated ClusterRoles in files
 

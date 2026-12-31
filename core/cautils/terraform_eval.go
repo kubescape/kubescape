@@ -422,14 +422,20 @@ func terraformValueSize(val cty.Value, budget int) int {
 	}
 }
 
-func newTerraformEvalContext(vars, locals map[string]cty.Value) *hcl.EvalContext {
-	return &hcl.EvalContext{
+// newTerraformEvalContext returns the context of a module. Without files, its
+// expressions can't use files.
+func newTerraformEvalContext(vars, locals map[string]cty.Value, files ...*terraformFiles) *hcl.EvalContext {
+	ctx := &hcl.EvalContext{
 		Variables: map[string]cty.Value{
 			"var":   cty.ObjectVal(vars),
 			"local": cty.ObjectVal(locals),
 		},
 		Functions: terraformFunctions,
 	}
+	for _, f := range files {
+		f.extend(ctx)
+	}
+	return ctx
 }
 
 func terraformVarFiles(dir string) []string {
@@ -525,7 +531,7 @@ func applyTerraformVarFiles(parser *hclparse.Parser, dir, workspaceDir string, d
 	return outsideFiles, errs
 }
 
-func resolveLocals(files []*hcl.File, vars map[string]cty.Value, sensitivity *terraformSensitivity) (map[string]cty.Value, map[string]hcl.Expression) {
+func resolveLocals(files []*hcl.File, vars map[string]cty.Value, sensitivity *terraformSensitivity, moduleFiles ...*terraformFiles) (map[string]cty.Value, map[string]hcl.Expression) {
 	pending := map[string]hcl.Expression{}
 	schema := &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{{Type: "locals"}}}
 	for _, file := range files {
@@ -553,7 +559,7 @@ func resolveLocals(files []*hcl.File, vars map[string]cty.Value, sensitivity *te
 		}
 		// Evaluate in a stable order so the locals kept under the budget are deterministic.
 		sort.Strings(ready)
-		evalCtx := newTerraformEvalContext(vars, resolved)
+		evalCtx := newTerraformEvalContext(vars, resolved, moduleFiles...)
 		sensitivity.bind(evalCtx)
 		for _, name := range ready {
 			if budget <= 0 {
