@@ -11,7 +11,10 @@ import (
 	"runtime"
 	"testing"
 
+	ksclientv1 "github.com/kubescape/backend/pkg/client/v1"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/httphandler/config"
 	utilsmetav1 "github.com/kubescape/opa-utils/httpserver/meta/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -258,4 +261,34 @@ func TestWriteScanErrorToFile_CreatesDirectoryWithRestrictivePermissions(t *test
 	require.NoError(t, err)
 	mode := info.Mode().Perm()
 	assert.Zerof(t, mode&0o027, "directory %s has mode %o, more permissive than 0750", nested, mode)
+}
+
+func TestSubmitsResults(t *testing.T) {
+	originalAccount, originalConnector := config.GetAccount(), getter.GetKSCloudAPIConnector()
+	t.Cleanup(func() {
+		config.SetAccount(originalAccount)
+		getter.SetKSCloudAPIConnector(originalConnector)
+	})
+
+	tests := []struct {
+		name      string
+		account   string
+		reportURL string
+		want      bool
+	}{
+		{name: "no account, no report receiver", want: false},
+		{name: "no account, report receiver", reportURL: "https://report.example.invalid", want: false},
+		{name: "account, no report receiver", account: "11111111-2222-3333-4444-555555555555", want: false},
+		{name: "account and report receiver", account: "11111111-2222-3333-4444-555555555555", reportURL: "https://report.example.invalid", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			connector, err := ksclientv1.NewKSCloudAPI("", tt.reportURL, tt.account, "")
+			require.NoError(t, err)
+			getter.SetKSCloudAPIConnector(connector)
+			config.SetAccount(tt.account)
+
+			assert.Equal(t, tt.want, submitsResults())
+		})
+	}
 }
