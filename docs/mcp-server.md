@@ -465,6 +465,7 @@ kubescape prioritize --namespace shop --min-severity Critical --loaded-only --fi
 kubescape prioritize --exposure external,open --format json
 kubescape prioritize --format json -o report.json
 kubescape prioritize --output report.txt
+kubescape prioritize --fail-on-score 100
 ```
 
 | Flag | Tool parameter |
@@ -477,8 +478,11 @@ kubescape prioritize --output report.txt
 | `--limit` | `limit` |
 | `--top-findings` | `top_findings` |
 | `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
+| `--fail-on-score` | none: the command's own check, described below |
 
 The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Both formats go to standard output by default. Use `--output <path>` (`-o`) to save the report to a file. Warnings go to standard error, and JSON also includes them in its `warnings` field.
+
+`--fail-on-score <n>` is for CI pipelines. The command prints (or saves) the report as usual, then exits with code 1 if a ranked workload scores `n` or more, and says how many workloads do and which one scores highest. Workloads are ranked by score, so the check covers the workloads that `--limit` leaves out too, and the other flags (`--namespace`, `--min-severity`, `--loaded-only` and so on) decide which findings count. `n` is 1 to 130, the highest score a finding can get. The default, 0, turns the check off. An error in reading the reports exits with code 1 too, so the message tells the two cases apart.
 
 **Example response (shortened):**
 ```json
