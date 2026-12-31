@@ -16,7 +16,9 @@ import (
 
 	"github.com/kubescape/kubescape/v4/cmd/lsp"
 	"github.com/kubescape/kubescape/v4/cmd/mcpserver"
+	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
 	"github.com/spf13/cobra"
 )
 
@@ -37,6 +39,9 @@ var prioritizeExample = fmt.Sprintf(`
 
   # Save workloads reachable from outside the cluster as JSON
   %[1]s prioritize --exposure external --format json --output report.json
+
+  # In a CI pipeline: exit with code 1 if any workload scores 100 or more
+  %[1]s prioritize --fail-on-score 100
 `, cautils.ExecName())
 
 // options are the command's flags.
@@ -50,6 +55,9 @@ type options struct {
 	topFindings int
 	format      string
 	output      string
+	// failOnScore makes the command fail when a workload scores this much
+	// or more; 0 turns it off.
+	failOnScore int
 	// limitSet and topFindingsSet say whether the flag was given, so that an
 	// unset flag leaves the tool's default and a value of 0 is still passed.
 	limitSet, topFindingsSet bool
@@ -87,6 +95,10 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 			if cmd.Flags().Changed("output") && strings.TrimSpace(opts.output) == "" {
 				return cmd.FlagErrorFunc()(cmd, errors.New("output file path cannot be empty"))
 			}
+			if max := maxScore(prioritize.DefaultWeights()); opts.failOnScore < 0 || opts.failOnScore > max {
+				err := fmt.Errorf("--fail-on-score must be between 1 and %d, the highest score a finding can get, or 0 to turn it off (got %d)", max, opts.failOnScore)
+				return cmd.FlagErrorFunc()(cmd, err)
+			}
 			opts.limitSet = cmd.Flags().Changed("limit")
 			opts.topFindingsSet = cmd.Flags().Changed("top-findings")
 			return nil
@@ -99,9 +111,13 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 			errOut := cmd.ErrOrStderr()
 			if opts.output != "" {
 				// Render first so a ranking or formatting error leaves the file untouched.
+				// A --fail-on-score failure still writes the report, so a
+				// pipeline that fails has the ranking that made it fail.
 				var report bytes.Buffer
-				if err := run(ctx, &report, errOut, opts); err != nil {
-					return err
+				runErr := run(ctx, &report, errOut, opts)
+				var scoreErr *shared.ExitError
+				if runErr != nil && !errors.As(runErr, &scoreErr) {
+					return runErr
 				}
 				target, err := validateOutputDestination(opts.output)
 				if err != nil {
@@ -110,7 +126,7 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 				if err := cautils.WriteFileAtomically(target, report.Bytes(), 0o600); err != nil {
 					return fmt.Errorf("write ranking report %q: %w", opts.output, err)
 				}
-				return nil
+				return runErr
 			}
 			out := cmd.OutOrStdout()
 			if out == os.Stdout {
@@ -134,6 +150,7 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 	cmd.Flags().IntVar(&opts.topFindings, "top-findings", 0, "How many findings to list per workload, 0 to 20 (default 3)")
 	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table or json")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output file (default: stdout)")
+	cmd.Flags().IntVar(&opts.failOnScore, "fail-on-score", 0, fmt.Sprintf("Exit with code 1 when a ranked workload scores this much or more, 1 to %d (default 0: never)", maxScore(prioritize.DefaultWeights())))
 	return cmd
 }
 
@@ -265,7 +282,15 @@ func run(ctx context.Context, out, errOut io.Writer, opts options) error {
 	if err != nil {
 		return err
 	}
-	if opts.format == formatJSON {
+	if err := write(answer, out, errOut, opts.format); err != nil {
+		return err
+	}
+	return checkScore(answer, opts.failOnScore)
+}
+
+// write prints the answer in the chosen format.
+func write(answer []byte, out, errOut io.Writer, format string) error {
+	if format == formatJSON {
 		var indented json.RawMessage
 		if err := json.Unmarshal(answer, &indented); err != nil {
 			return fmt.Errorf("could not read the ranking: %w", err)
@@ -290,6 +315,50 @@ func run(ctx context.Context, out, errOut io.Writer, opts options) error {
 		return fmt.Errorf("could not read the ranking: %w", err)
 	}
 	return result.writeTable(out, errOut)
+}
+
+// checkScore fails when the ranking's top workload scores failOnScore or
+// more. Workloads are ranked by score, so the first item has the highest
+// score of every ranked workload, also those --limit leaves out.
+func checkScore(answer []byte, failOnScore int) error {
+	if failOnScore == 0 {
+		return nil
+	}
+	var result ranking
+	if err := json.Unmarshal(answer, &result); err != nil {
+		return fmt.Errorf("could not read the ranking: %w", err)
+	}
+	if len(result.Items) == 0 || result.Items[0].Score < failOnScore {
+		return nil
+	}
+	over := 0
+	for _, item := range result.Items {
+		if item.Score >= failOnScore {
+			over++
+		}
+	}
+	count := fmt.Sprintf("%d workload(s)", over)
+	if over == len(result.Items) && result.Total > len(result.Items) {
+		// Every workload shown is over; some not shown may be too.
+		count = fmt.Sprintf("at least %d of %d workloads", over, result.Total)
+	}
+	top := result.Items[0]
+	return &shared.ExitError{Code: 1, Err: fmt.Errorf("%s score %d or more (--fail-on-score); the highest is %s/%s/%s with %d",
+		count, failOnScore, top.Workload.Namespace, top.Workload.Kind, top.Workload.Name, top.Score)}
+}
+
+// maxScore is the highest score a finding can get with the given points.
+func maxScore(w prioritize.Weights) int {
+	return highest(w.Severity) + highest(w.Loaded) + highest(w.Exposure) + highest(w.BlastRadius) + w.Fixable
+}
+
+// highest is the largest number of points in a signal's table.
+func highest[K comparable](points map[K]int) int {
+	m := 0
+	for _, p := range points {
+		m = max(m, p)
+	}
+	return m
 }
 
 // usageOnError prints the usage when the arguments are refused, which
