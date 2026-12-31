@@ -232,12 +232,10 @@ func terraformModuleCallers(dirs []string, workspaceDir string) map[string][]str
 		if err != nil {
 			continue
 		}
+		entries, _, _ = terraformConfigurationEntries(dir, workspaceDir, entries)
 		for _, entry := range entries {
 			f := filepath.Join(dir, entry.Name())
-			if entry.IsDir() || !IsTerraformFile(f) || isTerraformOverrideFile(f) {
-				continue
-			}
-			if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, f) {
+			if entry.IsDir() || isTerraformOverrideFile(f) {
 				continue
 			}
 			content, err := readTerraformFile(f)

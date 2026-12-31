@@ -549,7 +549,38 @@ func (op jsonPatchOp) effectOn(path string) (writes, shifts bool) {
 		return true, false
 	}
 	// A move also removes its source.
-	return false, strings.EqualFold(op.Op, "move") && shiftsPathIndex(splitJSONPointer(op.From), path, true)
+	if strings.EqualFold(op.Op, "move") {
+		from := splitJSONPointer(op.From)
+		if shiftsPathIndex(from, path, true) {
+			return false, true
+		}
+		if pointerMatchesPath(from, path) {
+			return true, false
+		}
+		return false, strings.Contains(op.From, "/-") && negativeMoveMayAffectPath(from, path)
+	}
+	return false, false
+}
+
+// Later patches can change list lengths. Try the finding's own indexes as
+// possible matches, but never credit a move based on a guessed index.
+func negativeMoveMayAffectPath(from []string, path string) bool {
+	segments, err := pathparse.ParsePath(path)
+	if err != nil {
+		return false
+	}
+	for _, seg := range segments {
+		if seg.Index < 0 {
+			continue
+		}
+		for i := 1; i < len(from); i++ {
+			index, err := strconv.Atoi(from[i])
+			if err == nil && index < 0 && from[i-1] == seg.Key {
+				from[i] = strconv.Itoa(seg.Index)
+			}
+		}
+	}
+	return pointerMatchesPath(from, path) || shiftsPathIndex(from, path, true)
 }
 
 // shiftsPathIndex reports whether removing or inserting the list element at
@@ -721,6 +752,10 @@ func walkObject(curr any, segments []pathparse.Segment, resource workloadinterfa
 		}
 		prefix := append(traversed, seg)
 		if seg.Index < 0 {
+			// A present final key also writes the path when null deletes it.
+			if len(segments) == 1 {
+				return true
+			}
 			return walkObject(subVal, segments[1:], resource, prefix)
 		}
 		subSlice, ok := subVal.([]any)

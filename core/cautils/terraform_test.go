@@ -176,6 +176,7 @@ func TestTerraformDirectory_GetWorkloads_TypedResource_MetaArgsAndNestedArrays(t
 
 func TestIsTerraformFile(t *testing.T) {
 	assert.True(t, IsTerraformFile("main.tf"))
+	assert.True(t, IsTerraformFile("main.tofu"))
 	assert.False(t, IsTerraformFile("main.yaml"))
 }
 

@@ -170,10 +170,20 @@ func (ks *Kubescape) DeleteCachedConfig(deleteConfig *metav1.DeleteConfig) error
 }
 
 func deleteCachedConfigKeys(configObj *cautils.ConfigObj, keys []string, persist func() error) error {
+	normalizedKeys := make([]string, len(keys))
+	for i, key := range keys {
+		normalizedKey := getNormalizedKey(key)
+		switch normalizedKey {
+		case "accountid", "clustername", "cloudreporturl", "cloudapiurl", "accesskey":
+			normalizedKeys[i] = normalizedKey
+		default:
+			return fmt.Errorf("unknown key: %s", key)
+		}
+	}
+
 	var removedAccessKey bool
 	var removedAccountID string
-	for _, key := range keys {
-		normalizedKey := getNormalizedKey(key)
+	for _, normalizedKey := range normalizedKeys {
 		switch normalizedKey {
 		case "accountid":
 			if configObj.AccessKey != "" {
@@ -193,8 +203,6 @@ func deleteCachedConfigKeys(configObj *cautils.ConfigObj, keys []string, persist
 			configObj.CloudAPIURL = ""
 		case "accesskey":
 			configObj.AccessKey = ""
-		default:
-			return fmt.Errorf("unknown key: %s", key)
 		}
 	}
 

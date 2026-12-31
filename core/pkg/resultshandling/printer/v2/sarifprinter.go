@@ -685,7 +685,7 @@ func addImageVEXStatuses(runs []*sarif.Run, matches []models.Match, statuses map
 	}
 	suppression := func(rule string) (cautils.VexStatus, bool) {
 		id := ids[rule]
-		status := statuses[id]
+		status := statuses[cautils.VEXStatusKey(id)]
 		return status, id != "" && (status.Status == "not_affected" || status.Status == "fixed")
 	}
 	for _, run := range runs {

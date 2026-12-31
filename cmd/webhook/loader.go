@@ -20,6 +20,8 @@ import (
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/webhookcoverage"
+	"github.com/kubescape/kubescape/v4/internal/textencoding"
+	"go.yaml.in/yaml/v2"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -147,7 +149,12 @@ func (p *localParsedInputs) toCollection() *webhookcoverage.Collection {
 }
 
 func (p *localParsedInputs) parseBytes(sourcePath string, data []byte, includeSubjects bool) error {
-	trimmed := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	// The decoder splits documents on "---" lines, which UTF-16 text doesn't
+	// contain, so everything after the first document would be dropped.
+	trimmed, err := textencoding.DecodeBOM(data)
+	if err != nil {
+		return fmt.Errorf("failed to parse %q: %w", sourcePath, err)
+	}
 	if len(bytes.TrimSpace(trimmed)) == 0 {
 		return nil
 	}
@@ -178,7 +185,36 @@ func (p *localParsedInputs) parseBytes(sourcePath string, data []byte, includeSu
 		}
 		docIdx++
 	}
+	if err := checkDocumentsReadInFull(string(trimmed)); err != nil {
+		return fmt.Errorf("failed to parse %q %w", sourcePath, err)
+	}
 	return nil
+}
+
+// checkDocumentsReadInFull returns an error if parseBytes' decoder leaves out a
+// part of s. It returns only the first value of a YAML document, without an
+// error for what follows, such as the later objects of a JSON stream that has a
+// comment in it. Workloads left out that way would pass every --fail-on-* gate.
+// It uses the decoder's YAML library: another one can fail where that reads the
+// first value, and then can't tell whether anything follows it.
+func checkDocumentsReadInFull(s string) error {
+	_, rest, line := leadingJSONObjects(s)
+	return eachYAMLDocument(rest, line, func(document string, start int) error {
+		decoder := yaml.NewDecoder(strings.NewReader(document))
+		for first := true; ; first = false {
+			var value any
+			err := decoder.Decode(&value)
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if !first {
+				return fmt.Errorf("(document on line %d): content after its first object was not read: separate the objects with \"---\" lines", start)
+			}
+			if err != nil {
+				return fmt.Errorf("(document on line %d): %w", start, err)
+			}
+		}
+	})
 }
 
 func (p *localParsedInputs) ingestObject(sourcePath string, line int, raw map[string]any, includeSubjects bool) error {
@@ -293,16 +329,27 @@ const manifestDecoderBufferSize = 4096
 
 // yamlDocumentStartLines returns a line for each document that parseBytes'
 // decoder, k8syaml.NewYAMLOrJSONDecoder, yields for s, so the Nth entry
-// belongs to the Nth Decode. It follows that decoder: input whose first
-// non-space byte is '{' is read as JSON objects with encoding/json, and if one
-// fails after at most one object, the decoder switches to YAML where that
-// object ended, past whitespace up to and including the first newline. YAML is
-// split with the same YAMLReader (see yamlReaderStartLines).
+// belongs to the Nth Decode.
 func yamlDocumentStartLines(s string) []int {
+	starts, rest, line := leadingJSONObjects(s)
+	// The error is a separator the decoder rejects as well.
+	_ = eachYAMLDocument(rest, line, func(_ string, start int) error {
+		starts = append(starts, start)
+		return nil
+	})
+	return starts
+}
+
+// leadingJSONObjects returns the line of each object parseBytes' decoder reads
+// from s as JSON, and the rest of s, which it reads as YAML, with the line it
+// starts on. It follows that decoder: input whose first non-space byte is '{'
+// is read as JSON objects with encoding/json, and if one fails after at most one
+// object, the decoder switches to YAML where that object ended, past whitespace
+// up to and including the first newline.
+func leadingJSONObjects(s string) (starts []int, rest string, line int) {
 	if !k8syaml.IsJSONBuffer([]byte(s[:min(len(s), manifestDecoderBufferSize)])) {
-		return yamlReaderStartLines(s, 1)
+		return nil, s, 1
 	}
-	var starts []int
 	decoder := json.NewDecoder(strings.NewReader(s))
 	lines := lineCounter{s: s, line: 1}
 	offset := 0
@@ -312,7 +359,7 @@ func yamlDocumentStartLines(s string) []int {
 		if err != nil {
 			if errors.Is(err, io.EOF) || len(starts) > 1 {
 				// The end of a JSON stream, or an error the decoder returns too.
-				return starts
+				return starts, "", 0
 			}
 			break
 		}
@@ -330,25 +377,26 @@ func yamlDocumentStartLines(s string) []int {
 			break
 		}
 	}
-	return append(starts, yamlReaderStartLines(s[offset:], lines.lineAt(offset))...)
+	return starts, s[offset:], lines.lineAt(offset)
 }
 
-// yamlReaderStartLines returns a line for each document that k8syaml's
-// YAMLReader yields for s, whose first line is line first. Every line the
-// reader reads goes into a document or is the separator that ends one, so a
-// document starts on the line after the previous one and its separator. The
-// line returned is the document's first line that isn't blank, a comment or a
-// separator, or its first line when it has none (it then decodes to an empty
-// document).
-func yamlReaderStartLines(s string, first int) []int {
+// eachYAMLDocument calls fn with each document that k8syaml's YAMLReader yields
+// for s, whose first line is line first, and the line it starts on, until fn
+// returns an error. Every line the reader reads goes into a document or is the
+// separator that ends one, so a document starts on the line after the previous
+// one and its separator. The line passed is the document's first line that isn't
+// blank, a comment or a separator, or its first line when it has none (it then
+// decodes to an empty document).
+func eachYAMLDocument(s string, first int, fn func(document string, start int) error) error {
 	reader := k8syaml.NewYAMLReader(bufio.NewReader(strings.NewReader(s)))
-	var starts []int
 	line := first
 	for {
 		document, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		if err != nil {
-			// io.EOF, or a separator the decoder rejects as well.
-			return starts
+			return err
 		}
 		lines := strings.SplitAfter(string(document), "\n")
 		if lines[len(lines)-1] == "" {
@@ -362,7 +410,9 @@ func yamlReaderStartLines(s string, first int) []int {
 				break
 			}
 		}
-		starts = append(starts, start)
+		if err := fn(string(document), start); err != nil {
+			return err
+		}
 		line += len(lines) + 1
 	}
 }

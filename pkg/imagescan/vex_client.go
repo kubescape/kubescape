@@ -302,9 +302,9 @@ func checkVEXMatches(matches match.Matches, statuses map[string]cautils.VexStatu
 		}
 		v := m.Vulnerability
 		id := v.ID
-		primary, ok := statuses[id]
+		primary, ok := statuses[cautils.VEXStatusKey(id)]
 		if v.Metadata != nil {
-			other, found := statuses[v.Metadata.ID]
+			other, found := statuses[cautils.VEXStatusKey(v.Metadata.ID)]
 			if ok && found && primary.Status != other.Status {
 				conflict = fmt.Errorf("conflicting VEX statuses for %s and %s", id, v.Metadata.ID)
 				continue
@@ -317,7 +317,7 @@ func checkVEXMatches(matches match.Matches, statuses map[string]cautils.VexStatu
 			continue
 		}
 		for _, ref := range v.RelatedVulnerabilities {
-			if other, ok := statuses[ref.ID]; ok && other.Status != primary.Status {
+			if other, ok := statuses[cautils.VEXStatusKey(ref.ID)]; ok && other.Status != primary.Status {
 				conflict = fmt.Errorf("conflicting VEX statuses for %s and %s", id, ref.ID)
 				break
 			}
@@ -330,6 +330,7 @@ func addVEXStatus(statuses map[string]cautils.VexStatus, id string, status vex.S
 	if strings.TrimSpace(id) == "" {
 		return errors.New("missing VEX vulnerability ID")
 	}
+	id = cautils.VEXStatusKey(id)
 	// Registry order is not a reliable indication of which assertion is newer.
 	if prev, ok := statuses[id]; ok {
 		if prev.Status != string(status) {
