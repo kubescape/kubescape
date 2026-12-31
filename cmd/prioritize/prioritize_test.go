@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/cmd/lsp"
+	"github.com/kubescape/kubescape/v4/cmd/shared"
+	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
 	"github.com/stretchr/testify/require"
 )
 
@@ -449,4 +451,88 @@ func TestUnexpectedArgumentPrintsUsage(t *testing.T) {
 	stdout, _, _, err := runCommand(t, sampleAnswer, nil, "extra")
 	require.Error(t, err)
 	require.Contains(t, stdout, "Usage:")
+}
+
+// answerWithScores is a ranking whose items have these scores, highest first,
+// out of total ranked workloads.
+func answerWithScores(total int, scores ...int) string {
+	items := make([]string, 0, len(scores))
+	for i, s := range scores {
+		items = append(items, fmt.Sprintf(`{"rank":%d,"score":%d,"workload":{"namespace":"shop","kind":"Deployment","name":"w%d"},"exposure":{"value":"open"},"blast_radius":{"value":"none"},"findings":{"total":1}}`, i+1, s, i+1))
+	}
+	return fmt.Sprintf(`{"scope":{"namespace":"all namespaces","min_severity":"High"},"total":%d,"returned":%d,"truncated":%t,"items":[%s]}`, total, len(scores), total > len(scores), strings.Join(items, ","))
+}
+
+func TestFailOnScore(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		answer  string
+		args    []string
+		wantErr string
+	}{
+		{"off by default", answerWithScores(1, 130), nil, ""},
+		{"below", answerWithScores(2, 99, 80), []string{"--fail-on-score", "100"}, ""},
+		{"equal fails", answerWithScores(2, 100, 80), []string{"--fail-on-score", "100"}, "1 workload(s) score 100 or more (--fail-on-score); the highest is shop/Deployment/w1 with 100"},
+		{"counts those shown", answerWithScores(3, 120, 105, 80), []string{"--fail-on-score", "100"}, "2 workload(s) score 100 or more"},
+		// --limit left workloads out, and every one shown is over: more may be.
+		{"at least when truncated", answerWithScores(9, 120, 105), []string{"--fail-on-score", "100", "--limit", "2"}, "at least 2 of 9 workloads score 100 or more"},
+		{"empty ranking passes", answerWithScores(0), []string{"--fail-on-score", "1"}, ""},
+		{"json fails the same", answerWithScores(1, 110), []string{"--fail-on-score", "100", "--format", "json"}, "1 workload(s) score 100 or more"},
+		{"lowest threshold", answerWithScores(1, 1), []string{"--fail-on-score", "1"}, "score 1 or more"},
+		{"highest threshold", answerWithScores(1, 130), []string{"--fail-on-score", "130"}, "score 130 or more"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, _, _, err := runCommand(t, tc.answer, nil, tc.args...)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Equal(t, 1, shared.ExitCode(err))
+			require.NotEmpty(t, stdout, "the answer is printed before the command fails")
+			require.NotContains(t, stdout, "Usage:", "a failed gate is not a mistake in the command line")
+		})
+	}
+}
+
+func TestFailOnScoreOutOfRangeIsRefused(t *testing.T) {
+	for _, v := range []string{"-1", "131", "999"} {
+		stdout, _, got, err := runCommand(t, sampleAnswer, nil, "--fail-on-score", v)
+		require.ErrorContains(t, err, "--fail-on-score must be between 1 and 130", v)
+		require.Contains(t, stdout, "Usage:")
+		require.Nil(t, got, "the cluster is not read for a bad flag")
+	}
+	_, _, _, err := runCommand(t, sampleAnswer, nil, "--fail-on-score", "high")
+	require.ErrorContains(t, err, "invalid argument")
+}
+
+// The flag is the command's own: it is not passed to the ranking.
+func TestFailOnScoreIsNotAToolArgument(t *testing.T) {
+	_, _, got, err := runCommand(t, answerWithScores(1, 10), nil, "--fail-on-score", "100")
+	require.NoError(t, err)
+	require.Empty(t, got)
+}
+
+func TestMaxScoreIsTheHighestPoints(t *testing.T) {
+	require.Equal(t, 40+30+25+25+10, maxScore(prioritize.DefaultWeights()))
+}
+
+// With --output, a workload over --fail-on-score still writes the report,
+// so the pipeline that fails keeps the ranking that made it fail.
+func TestFailOnScoreStillWritesTheOutputFile(t *testing.T) {
+	for _, format := range []string{"table", "json"} {
+		t.Run(format, func(t *testing.T) {
+			want, _, _, err := runCommand(t, sampleAnswer, nil, "--format", format)
+			require.NoError(t, err)
+
+			path := filepath.Join(t.TempDir(), "report")
+			stdout, _, _, err := runCommand(t, sampleAnswer, nil, "--format", format, "--fail-on-score", "100", "-o", path)
+			require.ErrorContains(t, err, "at least 1 of 2 workloads score 100 or more (--fail-on-score); the highest is shop/Deployment/web with 105")
+			require.Equal(t, 1, shared.ExitCode(err))
+			require.Empty(t, stdout)
+			report, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, want, string(report))
+		})
+	}
 }
