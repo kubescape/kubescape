@@ -91,7 +91,9 @@ func (loc SourceLocation) FieldOrAncestor(path string) (SourceLocation, bool) {
 	for i, part := range parts {
 		next := s.fields[part.Key]
 		if next == nil {
-			if part.Index >= 0 || i == 0 || s.partial {
+			// An index here or later in path names a list item that isn't
+			// written either.
+			if i == 0 || s.partial || slices.ContainsFunc(parts[i:], func(p pathparse.Segment) bool { return p.Index >= 0 }) {
 				return SourceLocation{}, false
 			}
 			return s.SourceLocation, true
