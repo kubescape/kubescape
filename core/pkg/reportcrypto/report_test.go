@@ -1273,6 +1273,8 @@ func TestHasReportCiphertextRejectsDamagedValuesAfterPlainText(t *testing.T) {
 		name string
 		tail string
 	}{
+		{"whitespace-prefixed padded fragment", " bm9uY2U="},
+		{"whitespace-prefixed padded fragment with body", " bm9uY2U=,YWJj]"},
 		{"space before the nonce", " " + nonce + "," + sealed + "]"},
 		{"line break before the nonce", "\r\n" + nonce + "," + sealed + "]"},
 		{"cut off before the bracket", " " + nonce + "," + sealed},
@@ -1329,6 +1331,11 @@ func TestHasReportCiphertextAcceptsUnrecognizableSpacedEnvelopes(t *testing.T) {
 func TestDecryptReportPreservesPlainTextMarkerWithPunctuation(t *testing.T) {
 	fixture := newEncryptedReportFixture(t, true, true)
 	for _, text := range []string{
+		"ENC[AES256_GCM, foo= bar",
+		"ENC[AES256_GCM, foo=,bar",
+		"ENC[AES256_GCM, key1= bar",
+		"ENC[AES256_GCM, sha256= abc",
+		"ENC[AES256_GCM, v1== v2",
 		"ENC[AES256_GCM,\nplain text, more",
 		"ENC[AES256_GCM, the padding symbol is =",
 		"ENC[AES256_GCM, plain text, more]",
@@ -1374,6 +1381,46 @@ func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
 		name  string
 		value string
 	}{
+		{
+			name:  "plain assignment",
+			value: "ENC[AES256_GCM, foo= bar",
+		},
+		{
+			name:  "assignment followed by comma",
+			value: "ENC[AES256_GCM, foo=,bar",
+		},
+		{
+			name:  "assignment containing digit",
+			value: "ENC[AES256_GCM, key1= bar",
+		},
+		{
+			name:  "digest assignment",
+			value: "ENC[AES256_GCM, sha256= abc",
+		},
+		{
+			name:  "version comparison",
+			value: "ENC[AES256_GCM, v1== v2",
+		},
+		{
+			name:  "plain marker mention",
+			value: "ENC[AES256_GCM, marker",
+		},
+		{
+			name:  "input output example",
+			value: "ENC[AES256_GCM, input/output example",
+		},
+		{
+			name:  "C++ example",
+			value: "ENC[AES256_GCM, C++ example",
+		},
+		{
+			name:  "plain text",
+			value: "ENC[AES256_GCM, plain text",
+		},
+		{
+			name:  "marker followed by whitespace",
+			value: "ENC[AES256_GCM, ",
+		},
 		{
 			name:  "SOPS string value",
 			value: sopsString,
@@ -1495,20 +1542,24 @@ func TestHasReportCiphertextAcceptsPlaintextAndSOPSValues(t *testing.T) {
 	}
 }
 
-func TestHasReportCiphertextTruncatedFragments(t *testing.T) {
-	for _, value := range []string{
-		"ENC[AES256_GCM, bm9uY2U=",
-	} {
-		assert.True(t, hasReportCiphertext(value), "%q", value)
-	}
+func TestDecryptReportRejectsWhitespacePrefixedPaddedFragments(t *testing.T) {
+	fixture := newEncryptedReportFixture(t, true, true)
 
 	for _, value := range []string{
-		"ENC[AES256_GCM, marker",
-		"ENC[AES256_GCM, input/output example",
-		"ENC[AES256_GCM, C++ example",
-		"ENC[AES256_GCM, plain text",
-		"ENC[AES256_GCM, ",
+		"ENC[AES256_GCM, bm9uY2U=",
+		"ENC[AES256_GCM, bm9uY2U=,YWJj]",
 	} {
-		assert.False(t, hasReportCiphertext(value), "%q", value)
+		t.Run(value, func(t *testing.T) {
+			report := decodeTestObject(t, fixture.data)
+			report["futureField"] = value
+
+			_, err := DecryptReport(
+				mustMarshalTestJSON(t, report),
+				[]byte(testMasterKey),
+			)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "encrypted value remains")
+		})
 	}
 }

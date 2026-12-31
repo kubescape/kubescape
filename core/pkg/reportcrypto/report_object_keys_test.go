@@ -12,6 +12,11 @@ func TestDecryptReportPreservesPlaintextObjectKeys(t *testing.T) {
 	fixture := newEncryptedReportFixture(t, true, true)
 
 	keys := []string{
+		"ENC[AES256_GCM, foo= bar",
+		"ENC[AES256_GCM, foo=,bar",
+		"ENC[AES256_GCM, key1= bar",
+		"ENC[AES256_GCM, sha256= abc",
+		"ENC[AES256_GCM, v1== v2",
 		"ordinary plaintext key",
 		"Plaintext containing ENC[AES256_GCM, marker",
 		"ENC[AES256_GCM,",
@@ -134,6 +139,7 @@ func TestDecryptReportRejectsCiphertextUnderPlaintextMarkerKey(t *testing.T) {
 	assert.Contains(t, err.Error(), "encrypted value remains")
 	assert.Contains(t, err.Error(), "encryptedValue")
 }
+
 func TestDecryptReportPreservesMarkerKeyWithSOPSValue(t *testing.T) {
 	fixture := newEncryptedReportFixture(t, true, true)
 
