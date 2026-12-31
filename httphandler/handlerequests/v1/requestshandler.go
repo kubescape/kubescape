@@ -332,6 +332,7 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		retainResults := false
 		if response.Type == utilsapisv1.ResultsV1ScanResponseType {
 			// populate the response with the report before it is deleted below
 			if res, err := readResultsFile(scanID); err != nil {
@@ -340,13 +341,14 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 					response.Response = scanFailed.Message
 				} else {
 					response.Response = err.Error()
+					retainResults = true
 				}
 			} else {
 				response.Response = res
 			}
 		}
 
-		if !scanRequestParams.scanQueryParams.KeepResults {
+		if !scanRequestParams.scanQueryParams.KeepResults && !retainResults {
 			// delete results after returning
 			logger.L().Debug("deleting results", helpers.String("ID", scanID))
 			_ = handler.state.clearBlockedResult(scanID, func() error {
