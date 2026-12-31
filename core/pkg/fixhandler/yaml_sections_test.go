@@ -100,3 +100,31 @@ func TestEditOneSectionMatchesWholeFile(t *testing.T) {
 		}
 	}
 }
+
+// TestLineBreakOfAddedLine adds a line after a last line without a line break.
+// It gets the line break that the rest of the file has by then, which an earlier
+// edit of another document can have changed.
+func TestLineBreakOfAddedLine(t *testing.T) {
+	const addLine = `select(di==1).y |= 2`
+	tests := []struct {
+		name, source, expression, want string
+	}{
+		{"CRLF in another document", "a: 1\r\nb: 2\n---\nx: 1", addLine, "a: 1\r\nb: 2\n---\nx: 1\r\ny: 2"},
+		{"only CRLF removed before", "a: 1\r\nb: 2\n---\nx: 1", `del(select(di==0).a) | ` + addLine, "b: 2\n---\nx: 1\ny: 2"},
+		{"one of two CRLF removed", "a: 1\r\nb: 2\r\n---\nx: 1", `del(select(di==0).a) | ` + addLine, "b: 2\r\n---\nx: 1\r\ny: 2"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prepared := PrepareYAML(tt.source)
+			// The second round must not see the edits of the first.
+			for range 2 {
+				got, err := prepared.Apply(t.Context(), tt.expression)
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, got)
+			}
+			whole, err := prepareUnsplit(tt.source).Apply(t.Context(), tt.expression)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, whole)
+		})
+	}
+}

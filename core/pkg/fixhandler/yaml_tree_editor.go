@@ -26,8 +26,9 @@ type yamlSource struct {
 	text    string
 	lines   []int
 	parents map[*yaml.Node]*yaml.Node
-	// crlf is set for a part of a file that has CRLF line breaks elsewhere.
-	crlf bool
+	// crlf reports whether the file has CRLF line breaks. It is only set if text
+	// is a section of the file.
+	crlf func() bool
 }
 
 // Apply preserves pipeline order. Each operation is resolved against a fresh
@@ -121,6 +122,21 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 		}
 	}
 	edited := make(map[int]yamlSection)
+	text := func(i int) string {
+		if section, ok := edited[i]; ok {
+			return section.text
+		}
+		return p.sections[i].text
+	}
+	// The sections as edited so far, since an edit can remove the last CRLF.
+	crlf := func() bool {
+		for i := range p.sections {
+			if strings.Contains(text(i), windowsNewline) {
+				return true
+			}
+		}
+		return false
+	}
 	for i, op := range ops {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -136,6 +152,7 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 		if !ok {
 			section = p.sections[at]
 		}
+		section.source.crlf = crlf
 		edits, err := section.source.walk(section.docs[document].Content[0], op.path, op)
 		if err != nil {
 			return "", fmt.Errorf("YAML edit %d in document %d: %w", i+1, op.document, err)
@@ -143,21 +160,20 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 		if len(edits) == 0 {
 			continue
 		}
-		text, err := applyYAMLSourceEdits(section.text, edits)
+		patched, err := applyYAMLSourceEdits(section.text, edits)
 		if err != nil {
 			return "", err
 		}
-		docs, err := decodeDocumentRoots(text)
+		docs, err := decodeDocumentRoots(patched)
 		if err != nil {
 			return "", fmt.Errorf("YAML edit %d produced invalid YAML: %w", i+1, err)
 		}
 		// The next section starts with a document marker, which needs its own line.
-		if len(p.sections) > 1 && (len(docs) != 1 || (at < len(p.sections)-1 && !strings.HasSuffix(text, "\n"))) {
+		if len(p.sections) > 1 && (len(docs) != 1 || (at < len(p.sections)-1 && !strings.HasSuffix(patched, "\n"))) {
 			return "", fmt.Errorf("YAML edit %d changed the documents of the file", i+1)
 		}
-		section.text, section.docs = text, docs
-		section.source = newYAMLSource(text, docs)
-		section.source.crlf = p.sections[at].source.crlf
+		section.text, section.docs = patched, docs
+		section.source = newYAMLSource(patched, docs)
 		edited[at] = section
 	}
 	if len(edited) == 0 {
@@ -166,11 +182,7 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 	var patched strings.Builder
 	patched.Grow(len(source))
 	for i := range p.sections {
-		if section, ok := edited[i]; ok {
-			patched.WriteString(section.text)
-		} else {
-			patched.WriteString(p.sections[i].text)
-		}
+		patched.WriteString(text(i))
 	}
 	return patched.String(), nil
 }
@@ -242,7 +254,6 @@ func (p *PreparedYAML) section(document int) (int, int) {
 		docs, err := decodeDocumentRoots(section.text)
 		if err == nil && len(docs) == 1 && len(docs[0].Content) == 1 && docs[0].Content[0].Line+section.line == root.Line {
 			section.docs, section.source = docs, newYAMLSource(section.text, docs)
-			section.source.crlf = strings.Contains(p.source, windowsNewline)
 			return at, 0
 		}
 		p.sections = []yamlSection{{text: p.source}}
@@ -1061,7 +1072,7 @@ func (s *yamlSource) newline(at int) string {
 	if end > 0 && s.text[end-1] == '\n' {
 		return "\n"
 	}
-	if s.crlf {
+	if s.crlf != nil && s.crlf() {
 		return windowsNewline
 	}
 	return determineNewlineSeparator(s.text)
