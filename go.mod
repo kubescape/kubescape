@@ -57,15 +57,15 @@ require (
 	github.com/json-iterator/go v1.1.12
 	github.com/jwalton/gchalk v1.3.0
 	github.com/klauspost/compress v1.20.5
-	github.com/kubescape/backend v0.0.54
+	github.com/kubescape/backend v0.0.60
 	github.com/kubescape/go-git-url v0.0.33
-	github.com/kubescape/go-logger v0.0.35
-	github.com/kubescape/k8s-interface v0.0.239
+	github.com/kubescape/go-logger v0.0.38
+	github.com/kubescape/k8s-interface v0.0.242
 	github.com/kubescape/opa-utils v0.0.322
 	github.com/kubescape/rbac-utils v0.0.22
 	github.com/kubescape/regolibrary/v2 v2.0.39
 	github.com/kubescape/sizing-checker v0.0.0-20250323151332-73a18561dc73
-	github.com/kubescape/storage v0.0.437-0.20261212085940-13e4be3d7315
+	github.com/kubescape/storage v0.0.452-0.20261222154442-cf1de457a8e7
 	github.com/kubescape/storage/pkg/apiauth v0.1.0
 	github.com/mark3labs/mcp-go v1.8.0
 	github.com/maruel/natural v1.3.0

@@ -319,7 +319,7 @@ func scan(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []c
 	if !skipPersistence {
 		store := storage.GetStorage()
 		// do not store results locally when we are sending them
-		if store != nil && config.GetAccount() == "" {
+		if store != nil && !submitsResults() {
 			pr := result.GetResults()
 
 			// StorePostureReportResults persists to the operator storage backend
@@ -342,6 +342,11 @@ func scan(ctx context.Context, scanInfo *cautils.ScanInfo, policyIdentifiers []c
 	}
 
 	return nil, nil
+}
+
+// submitsResults reports whether scan results go to a backend report receiver.
+func submitsResults() bool {
+	return config.GetAccount() != "" && getter.GetKSCloudAPIConnector().GetCloudReportURL() != ""
 }
 
 // sweepOrphanedPostureResultsEnv opts in to deleting the posture records of
