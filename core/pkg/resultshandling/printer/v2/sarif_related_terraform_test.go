@@ -94,6 +94,7 @@ func TestResolveRelatedLocationsOfATerraformResource(t *testing.T) {
 		sidecarEscalates = "spec.template.spec.containers[1].securityContext.allowPrivilegeEscalation"
 		sidecarPrivilege = "spec.template.spec.containers[1].securityContext.privileged"
 		thirdEscalates   = "spec.template.spec.containers[2].securityContext.allowPrivilegeEscalation"
+		sidecarMemory    = "spec.template.spec.containers[1].resources.limits.memory"
 		labelTier        = "spec.template.metadata.labels.tier"
 	)
 	fix := func(path string) armotypes.PosturePaths {
@@ -118,6 +119,9 @@ func TestResolveRelatedLocationsOfATerraformResource(t *testing.T) {
           content {
             name  = container.value
             image = "busybox"
+            resources {
+              limits = { cpu = "100m" }
+            }
           }
         }
       }
@@ -184,6 +188,12 @@ func TestResolveRelatedLocationsOfATerraformResource(t *testing.T) {
 			name:        "absent fix path in a container a dynamic block generated",
 			source:      dynamicContainers,
 			paths:       []armotypes.PosturePaths{fix(hostPID), fix(sidecarEscalates)},
+			wantPrimary: locationresolver.Location{Line: 14, Column: 9},
+		},
+		{
+			name:        "absent fix path in an object of a container a dynamic block generated",
+			source:      dynamicContainers,
+			paths:       []armotypes.PosturePaths{fix(hostPID), fix(sidecarMemory)},
 			wantPrimary: locationresolver.Location{Line: 14, Column: 9},
 		},
 		{

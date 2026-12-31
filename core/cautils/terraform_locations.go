@@ -176,6 +176,20 @@ func (s *terraformSourceNode) item(r hcl.Range) *terraformSourceNode {
 	return child
 }
 
+// setPartial marks s and every node below it as partial.
+func (s *terraformSourceNode) setPartial() {
+	if s == nil {
+		return
+	}
+	s.partial = true
+	for _, field := range s.fields {
+		field.setPartial()
+	}
+	for _, item := range s.items {
+		item.setPartial()
+	}
+}
+
 // Only literal containers have a source position for each child. A computed
 // expression still has a position for the attribute that contains it.
 func (s *terraformSourceNode) expression(expr hcl.Expression, ctx *hcl.EvalContext) {

@@ -289,3 +289,71 @@ func TestSourceLocation_FieldOrAncestor_IndexAfterAMissingField(t *testing.T) {
 		})
 	}
 }
+
+// The content of a dynamic block is the source of every block it generates, so
+// a field missing anywhere below it, in a literal object too, has no location
+// of its own. The same field in an ordinary block still gets its ancestor.
+func TestSourceLocation_FieldOrAncestor_ObjectInAGeneratedBlock(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "main.tf")
+	require.NoError(t, os.WriteFile(path, []byte(`resource "kubernetes_deployment_v1" "web" {
+  metadata {
+    name = "web"
+  }
+  spec {
+    template {
+      spec {
+        container {
+          name = "web"
+          resources {
+            limits = { cpu = "100m" }
+          }
+        }
+
+        dynamic "container" {
+          for_each = ["a", "b"]
+          content {
+            name = container.value
+            resources {
+              limits = { cpu = "100m" }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`), 0o600))
+	td := NewTerraformDirectory(dir)
+	workloads, errs := td.GetWorkloads(dir)
+	require.Empty(t, errs)
+	require.Len(t, workloads[path], 1)
+	lw, ok := workloads[path][0].(interface{ GetPath() string })
+	require.True(t, ok)
+	location, ok := td.SourceLocations()[lw.GetPath()]
+	require.True(t, ok)
+
+	const containers = "spec.template.spec.containers"
+	tests := []struct {
+		name   string
+		path   string
+		want   SourceLocation
+		wantOK bool
+	}{
+		{name: "missing key, ordinary block", path: containers + "[0].resources.limits.memory", want: SourceLocation{Line: 11, Column: 13}, wantOK: true},
+		{name: "missing key, first generated block", path: containers + "[1].resources.limits.memory"},
+		{name: "missing key, second generated block", path: containers + "[2].resources.limits.memory"},
+		{name: "missing attribute, generated block", path: containers + "[1].resources.requests.memory"},
+		{name: "written key, generated block", path: containers + "[1].resources.limits.cpu", want: SourceLocation{Line: 20, Column: 26}, wantOK: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := location.FieldOrAncestor(tt.path)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.want, got)
+			if exact, found := location.Field(tt.path); found {
+				assert.Equal(t, exact, got)
+			}
+		})
+	}
+}

@@ -861,7 +861,12 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 		}
 		key := attributeKeyFor(path, name)
 		out[key] = c.references.sensitivity.markFields(value, attr.Expr, evalCtx, val)
-		parent.field(key, attr.NameRange).expression(attr.Expr, evalCtx)
+		field := parent.field(key, attr.NameRange)
+		field.expression(attr.Expr, evalCtx)
+		if generated {
+			// Nor are the positions inside an attribute's literal objects.
+			field.setPartial()
+		}
 	}
 	if c.exhausted {
 		return out
