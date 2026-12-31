@@ -3503,6 +3503,11 @@ func arithmeticEnd(s string, i int) (int, bool) {
 	return 0, false
 }
 
+type arithCmdScope struct {
+	prevDouble bool
+	parenDepth int
+}
+
 // arithmeticEnds is arithmeticEnd for every (( in s, in one pass. It maps the
 // index of the (( to the index of its last ). A (( with a backslash or a
 // backtick in it is left out, since counting its parentheses could then take
@@ -3516,6 +3521,7 @@ func arithmeticEnds(s string) map[int]int {
 	}
 	ends := map[int]int{}
 	var open []int
+	var cmdScopes []arithCmdScope
 	// The last ( that was closed, and where.
 	lastOpen, lastClose := -1, -1
 	// The number of ${ being read, and of $( in open.
@@ -3549,6 +3555,13 @@ func arithmeticEnds(s string) map[int]int {
 			}
 		}
 		switch s[i] {
+		case '#':
+			if !inDoubleQuote && (i == 0 || strings.IndexByte(" \t\n;&|()", s[i-1]) >= 0) {
+				open, commands = open[:0], 0
+				for i+1 < len(s) && s[i+1] != '\n' {
+					i++
+				}
+			}
 		case '{':
 			if i > 0 && s[i-1] == '$' {
 				braces++
@@ -3562,8 +3575,22 @@ func arithmeticEnds(s string) map[int]int {
 			open = append(open, i)
 			if startsCommand(s, i) {
 				commands++
+				if !escapedAt(s, i-1) {
+					cmdScopes = append(cmdScopes, arithCmdScope{prevDouble: inDoubleQuote, parenDepth: 1})
+					inDoubleQuote = false
+				}
+			} else if len(cmdScopes) > 0 && !inDoubleQuote {
+				cmdScopes[len(cmdScopes)-1].parenDepth++
 			}
 		case ')':
+			if len(cmdScopes) > 0 && !inDoubleQuote {
+				top := &cmdScopes[len(cmdScopes)-1]
+				top.parenDepth--
+				if top.parenDepth == 0 {
+					inDoubleQuote = top.prevDouble
+					cmdScopes = cmdScopes[:len(cmdScopes)-1]
+				}
+			}
 			if len(open) == 0 {
 				continue
 			}
