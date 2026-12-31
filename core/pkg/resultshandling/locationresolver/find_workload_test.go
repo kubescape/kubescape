@@ -2,6 +2,7 @@ package locationresolver
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -323,4 +324,48 @@ func TestRawWorkloadWhileResolving(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// A templated apiVersion doesn't say what it renders to, so the namespace alone
+// tells such workloads apart. One written out still has to be the rendered one.
+func TestFindWorkloadAmongTemplatedAPIVersions(t *testing.T) {
+	deployment := func(apiVersion, namespace string) string {
+		return "apiVersion: " + apiVersion + "\nkind: Deployment\nmetadata:\n  name: demo\n  namespace: " + namespace + "\n"
+	}
+	item := func(apiVersion, namespace string) string {
+		return "apiVersion: v1\nkind: List\nitems:\n- apiVersion: " + apiVersion + "\n  kind: Deployment\n  metadata:\n    name: demo\n    namespace: " + namespace + "\n"
+	}
+	first, second := WorkloadDocument{Document: 0}, WorkloadDocument{Document: 1}
+	for _, templated := range []string{"{{ .Values.version }}", `"{{ .Values.version }}"`, `'{{ include "chart.version" . }}'`} {
+		tests := []struct {
+			name      string
+			documents []string
+			want      *WorkloadDocument
+		}{
+			{name: "both templated", documents: []string{deployment(templated, "prod"), deployment(templated, "dev")}, want: &first},
+			{name: "both templated, the other first", documents: []string{deployment(templated, "dev"), deployment(templated, "prod")}, want: &second},
+			{name: "the other one is written out", documents: []string{deployment("apps/v1", "dev"), deployment(templated, "prod")}, want: &second},
+			{name: "next to another apiVersion in the namespace", documents: []string{deployment("extensions/v1beta1", "prod"), deployment(templated, "prod")}, want: &second},
+			{name: "either could be in the namespace", documents: []string{deployment("apps/v1", "prod"), deployment(templated, "prod")}},
+			{name: "both templated in the namespace", documents: []string{deployment(templated, "prod"), deployment(templated, "prod")}},
+			{name: "neither is in the namespace", documents: []string{deployment(templated, "dev"), deployment(templated, "qa")}},
+		}
+		for _, tt := range tests {
+			t.Run(templated+" "+tt.name, func(t *testing.T) {
+				got, ok := newWorkloadResolverFor(t, strings.Join(tt.documents, "---\n")).FindWorkload("apps/v1", "Deployment", "demo", "prod")
+				if tt.want == nil {
+					assert.False(t, ok, "found %v", got)
+					return
+				}
+				require.True(t, ok)
+				assert.Equal(t, *tt.want, got)
+			})
+		}
+	}
+
+	t.Run("an item of a List", func(t *testing.T) {
+		got, ok := newWorkloadResolverFor(t, deployment("apps/v1", "dev")+"---\n"+item(`"{{ .Values.version }}"`, "prod")).FindWorkload("apps/v1", "Deployment", "demo", "prod")
+		require.True(t, ok)
+		assert.Equal(t, WorkloadDocument{Document: 1, Items: []int{0}}, got)
+	})
 }

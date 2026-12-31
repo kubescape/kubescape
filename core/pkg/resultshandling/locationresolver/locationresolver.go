@@ -699,9 +699,10 @@ func (l *PathLocationResolver) FindDocumentIndex(kind, name, namespace string) (
 // and the namespace itself is the match. A namespace transformer cannot have
 // moved another one there, as Kustomize refuses to build two resources with one
 // ID; an ID includes the apiVersion, so one of another apiVersion could have
-// been. When none has the namespace, the transformer that set it could have
-// moved any of them, so only a sole workload without a namespace matches. A
-// workload the file holds twice is not found.
+// been. A templated apiVersion could render to any, so it is not compared. When
+// none has the namespace, the transformer that set it could have moved any of
+// them, so only a sole workload without a namespace matches. A workload the file
+// holds twice is not found.
 func (l *PathLocationResolver) FindWorkload(apiVersion, kind, name, namespace string) (WorkloadDocument, bool) {
 	if len(l.yamlNodes) == 0 || kind == "" || name == "" {
 		return WorkloadDocument{}, false
@@ -718,7 +719,7 @@ func (l *PathLocationResolver) FindWorkload(apiVersion, kind, name, namespace st
 	var match WorkloadDocument
 	found := false
 	for _, candidate := range candidates {
-		if candidate.apiVersion != apiVersion || candidate.namespace != namespace {
+		if candidate.namespace != namespace || (!candidate.templatedVersion && candidate.apiVersion != apiVersion) {
 			continue
 		}
 		if found {
@@ -840,8 +841,11 @@ func (l *PathLocationResolver) ResolveWorkloadLocation(path string, workload Wor
 
 type documentIdentity struct {
 	apiVersion string
-	namespace  string
-	index      int
+	// templatedVersion is set when the apiVersion is a template action, and so
+	// unknown before it is rendered.
+	templatedVersion bool
+	namespace        string
+	index            int
 	// items leads from the document to the workload when it is an item of a
 	// List, as WorkloadDocument.Items does. FindDocumentIndex skips such
 	// identities.
@@ -864,10 +868,14 @@ func (l *PathLocationResolver) indexDocumentIdentities() {
 		if err := decodeCandidateNode(node, &doc); err != nil {
 			continue
 		}
-		var apiVersion string
-		_ = doc.APIVersion.Decode(&apiVersion)
+		apiVersion, templated := "", false
+		if !doc.APIVersion.IsZero() {
+			// An action without quotes reads as a mapping, not a string.
+			err := doc.APIVersion.Decode(&apiVersion)
+			templated = err != nil || strings.Contains(apiVersion, "{{")
+		}
 		key := [2]string{doc.Kind, doc.Metadata.Name}
-		l.identities[key] = append(l.identities[key], documentIdentity{apiVersion: apiVersion, namespace: doc.Metadata.Namespace, index: i})
+		l.identities[key] = append(l.identities[key], documentIdentity{apiVersion: apiVersion, templatedVersion: templated, namespace: doc.Metadata.Namespace, index: i})
 	}
 	// The items of a List are found where the scanner read its workloads.
 	for _, workload := range l.workloadDocuments {
@@ -888,7 +896,7 @@ func (l *PathLocationResolver) indexDocumentIdentities() {
 		name, _ := metadata["name"].(string)
 		namespace, _ := metadata["namespace"].(string)
 		key := [2]string{kind, name}
-		l.identities[key] = append(l.identities[key], documentIdentity{apiVersion: apiVersion, namespace: namespace, index: workload.Document, items: workload.Items})
+		l.identities[key] = append(l.identities[key], documentIdentity{apiVersion: apiVersion, templatedVersion: strings.Contains(apiVersion, "{{"), namespace: namespace, index: workload.Document, items: workload.Items})
 	}
 }
 
