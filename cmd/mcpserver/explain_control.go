@@ -585,7 +585,7 @@ func extractFailingResourcesWithMatcher(report *reporthandlingv2.PostureReport, 
 					if isFixableResource(report, rawRes) && p.FixPath.Path != "" && fixhandler.FixPathToValidYamlExpression(p.FixPath.Path, p.FixPath.Value, 0) != "" {
 						hasFixPath = true
 					}
-					if !fixhandler.IsClusterPostureReport(report) && isFixableResource(report, rawRes) && fixhandler.CanRemoveField(p.DeletePath) {
+					if !fixhandler.IsClusterPostureReport(report) && isFixableResource(report, rawRes) && fixhandler.CanRemoveField(rawRes, p.DeletePath) {
 						hasFixPath = true
 					}
 					for _, candidate := range []string{p.FailedPath, p.FixPath.Path, p.DeletePath, p.ReviewPath} {

@@ -14,19 +14,48 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 )
 
-// removableField matches the delete paths fix acts on: pod settings that grant
-// access to the node, are optional, and are off when they are left out. Removing
-// one of them always leaves a manifest the API server accepts.
+// removableField matches the delete paths fix acts on, below the Pod spec: pod
+// settings that grant access to the node, are optional, and are off when they
+// are left out. Removing one of them always leaves a manifest the API server
+// accepts.
 //
 // Rules also report delete paths that need a decision, and those stay manual.
 // Without a hostPath volume its volumeMounts are dangling, and without a
 // credential in env the application has no credential.
-var removableField = regexp.MustCompile(`^(?:spec|template\.spec|spec\.template\.spec|spec\.jobTemplate\.spec\.template\.spec)\.` +
-	`(?:host(?:PID|IPC|Network)|(?:containers|initContainers|ephemeralContainers)\[\d+\]\.` +
+var removableField = regexp.MustCompile(`^(?:host(?:PID|IPC|Network)|(?:containers|initContainers|ephemeralContainers)\[\d+\]\.` +
 	`(?:ports\[\d+\]\.hostPort|securityContext\.(?:privileged|capabilities\.add\[\d+\])))$`)
+
+// podSpecPath returns the path of the Pod spec in object, ending in a dot. It is
+// empty for a type that is not a built-in workload: a custom resource can use
+// the same path for a field of its own, which its schema may require.
+func podSpecPath(object map[string]any) string {
+	apiVersion, _ := object["apiVersion"].(string)
+	kind, _ := object["kind"].(string)
+	group, version, grouped := strings.Cut(apiVersion, "/")
+	if !grouped {
+		group, version = "", apiVersion
+	}
+	if version == "" {
+		return ""
+	}
+	switch group + "/" + kind {
+	case "/Pod":
+		return "spec."
+	case "/PodTemplate":
+		return "template.spec."
+	case "/ReplicationController", "batch/Job",
+		"apps/Deployment", "apps/StatefulSet", "apps/DaemonSet", "apps/ReplicaSet",
+		"extensions/Deployment", "extensions/DaemonSet", "extensions/ReplicaSet":
+		return "spec.template.spec."
+	case "batch/CronJob":
+		return "spec.jobTemplate.spec.template.spec."
+	}
+	return ""
+}
 
 const removalPrefix = "del("
 
@@ -37,16 +66,21 @@ var (
 )
 
 // CanRemoveField reports whether fix removes the field at a rule's delete path
-// from a manifest file.
-func CanRemoveField(deletePath string) bool {
-	return removableField.MatchString(deletePath)
+// from the manifest file of a resource.
+func CanRemoveField(resource *reporthandling.Resource, deletePath string) bool {
+	if resource == nil {
+		return false
+	}
+	prefix := podSpecPath(resource.GetObject())
+	field, inPodSpec := strings.CutPrefix(deletePath, prefix)
+	return prefix != "" && inPodSpec && removableField.MatchString(field)
 }
 
 // removalExpression builds the expression that removes the field at deletePath
-// from a document. It returns an empty string for a path fix does not act on,
+// from the document of a resource. It returns an empty string for a path fix does not act on,
 // so nothing else in a report can become part of an expression.
-func removalExpression(deletePath string, documentIndex int) string {
-	if !CanRemoveField(deletePath) {
+func removalExpression(resource *reporthandling.Resource, deletePath string, documentIndex int) string {
+	if !CanRemoveField(resource, deletePath) {
 		return ""
 	}
 	return fmt.Sprintf("%sselect(di==%d).%s)", removalPrefix, documentIndex, deletePath)
@@ -124,7 +158,7 @@ func (h *FixHandler) planRemovals(ctx context.Context, rfi *ResourceFixInfo, res
 				continue
 			}
 			for _, p := range rule.Paths {
-				expression := removalExpression(p.DeletePath, rfi.DocumentIndex)
+				expression := removalExpression(rfi.Resource, p.DeletePath, rfi.DocumentIndex)
 				// A path can belong to a related object instead.
 				if expression == "" || (p.ResourceID != "" && p.ResourceID != resourceID) {
 					continue

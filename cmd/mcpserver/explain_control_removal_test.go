@@ -16,19 +16,24 @@ import (
 
 func TestExplainControl_AutoFixAvailableForARemovableField(t *testing.T) {
 	ks := newExplainTestServer(t)
-	for path, want := range map[string]bool{
-		"spec.template.spec.hostNetwork": true,
-		"spec.template.spec.volumes[0]":  false,
+	for name, test := range map[string]struct {
+		apiVersion, kind, path string
+		want                   bool
+	}{
+		"removable field": {"apps/v1", "Deployment", "spec.template.spec.hostNetwork", true},
+		"other field":     {"apps/v1", "Deployment", "spec.template.spec.volumes[0]", false},
+		"custom resource": {"example.com/v1", "Sandbox", "spec.template.spec.hostNetwork", false},
 	} {
-		t.Run(path, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			res := remediationClusterResource("Deployment", "nginx", "default")
+			res := remediationClusterResource(test.kind, "nginx", "default")
+			res.GetObject()["apiVersion"] = test.apiVersion
 			res.GetObject()["sourcePath"] = "deploy.yaml:0"
 			res.IMetadata = nil
 			res.ResourceID = res.GetID()
 			res.Source = &reporthandling.Source{FileType: reporthandling.SourceTypeYaml, Path: dir, RelativePath: "deploy.yaml"}
 			ctrl := remediationFailedControl("C-0041", "HostNetwork access", resourcesresults.ResourceAssociatedRule{
-				Name: "host-network-access", Status: apis.StatusFailed, Paths: []armotypes.PosturePaths{{DeletePath: path}},
+				Name: "host-network-access", Status: apis.StatusFailed, Paths: []armotypes.PosturePaths{{DeletePath: test.path}},
 			})
 			report := remediationClusterReport([]resourcesresults.Result{remediationClusterResult(res, ctrl)}, res)
 			report.Metadata.ScanMetadata.ScanningTarget = reporthandlingv2.Directory
@@ -44,7 +49,7 @@ func TestExplainControl_AutoFixAvailableForARemovableField(t *testing.T) {
 
 			var resp explainControlResponse
 			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, callRes)), &resp))
-			assert.Equal(t, want, resp.AutoFixAvailable)
+			assert.Equal(t, test.want, resp.AutoFixAvailable)
 		})
 	}
 }

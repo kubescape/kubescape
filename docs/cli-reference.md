@@ -1453,6 +1453,8 @@ A field stays in place, and its control is listed as unfixed, when:
   is no longer the scanned one. Re-scan it first.
 - It is part of a YAML anchor or alias.
 - The resource comes from a cluster scan, a Kustomize overlay or a Helm chart.
+- The resource is not a built-in workload, such as a `Pod`, `Deployment` or
+  `CronJob`. The schema of a custom resource can require the field.
 
 ### Helm values export
 

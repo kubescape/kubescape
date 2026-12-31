@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/stretchr/testify/assert"
@@ -172,15 +173,63 @@ func TestRemoval_JSONManifest(t *testing.T) {
 	}
 }
 
-func TestRemoval_EveryPodLocation(t *testing.T) {
-	for _, prefix := range []string{"spec.", "template.spec.", "spec.template.spec.", "spec.jobTemplate.spec.template.spec."} {
-		for _, field := range []string{
-			"hostPID", "hostIPC", "hostNetwork", "containers[0].securityContext.privileged",
-			"initContainers[1].securityContext.capabilities.add[3]", "ephemeralContainers[0].ports[2].hostPort",
-		} {
-			assert.True(t, CanRemoveField(prefix+field), prefix+field)
+func resourceOf(apiVersion, kind string) *reporthandling.Resource {
+	return &reporthandling.Resource{Object: map[string]any{
+		"apiVersion": apiVersion, "kind": kind, "metadata": map[string]any{"name": "web"}, "spec": map[string]any{},
+	}}
+}
+
+func TestCanRemoveField_OnlyInThePodSpecOfAWorkload(t *testing.T) {
+	prefixes := []string{"spec.", "template.spec.", "spec.template.spec.", "spec.jobTemplate.spec.template.spec."}
+	for _, test := range []struct{ apiVersion, kind, prefix string }{
+		{"v1", "Pod", "spec."},
+		{"v1", "PodTemplate", "template.spec."},
+		{"v1", "ReplicationController", "spec.template.spec."},
+		{"apps/v1", "Deployment", "spec.template.spec."},
+		{"apps/v1", "StatefulSet", "spec.template.spec."},
+		{"apps/v1", "DaemonSet", "spec.template.spec."},
+		{"apps/v1", "ReplicaSet", "spec.template.spec."},
+		{"extensions/v1beta1", "Deployment", "spec.template.spec."},
+		{"batch/v1", "Job", "spec.template.spec."},
+		{"batch/v1beta1", "CronJob", "spec.jobTemplate.spec.template.spec."},
+		// A custom resource has a schema of its own, whatever its kind is called.
+		{"example.com/v1", "Sandbox", ""},
+		{"example.com/v1", "Pod", ""},
+		{"example.com/v1", "Deployment", ""},
+		{"argoproj.io/v1alpha1", "Rollout", ""},
+		{"v1", "Deployment", ""},
+		{"", "Pod", ""},
+		{"apps/", "Deployment", ""},
+	} {
+		for _, prefix := range prefixes {
+			for _, field := range []string{
+				"hostPID", "hostIPC", "hostNetwork", "containers[0].securityContext.privileged",
+				"initContainers[1].securityContext.capabilities.add[3]", "ephemeralContainers[0].ports[2].hostPort",
+			} {
+				assert.Equal(t, prefix == test.prefix, CanRemoveField(resourceOf(test.apiVersion, test.kind), prefix+field),
+					"%s %s %s", test.apiVersion, test.kind, prefix+field)
+			}
 		}
 	}
+	assert.False(t, CanRemoveField(nil, "spec.hostPID"))
+}
+
+// A custom control can report the field of a custom resource, which its schema
+// can require.
+func TestRemoval_CustomResourceStaysManual(t *testing.T) {
+	const sandbox = `apiVersion: example.com/v1
+kind: Sandbox
+metadata:
+  name: web
+  namespace: default
+spec:
+  hostPID: true
+`
+	h, path := scannedManifest(t, "sandbox.yaml", sandbox, failedControl("C-CUSTOM", "Sandbox", deleteRule("spec.hostPID")))
+	assert.Equal(t, sandbox, fixManifest(t, h, path))
+	assert.Zero(t, h.FixedControlsCount())
+	require.Len(t, h.UnfixedControls(), 1)
+	assert.Equal(t, noAutoFixReason, h.UnfixedControls()[0].Reason)
 }
 
 func TestRemoval_LeavesOtherDeletePathsManual(t *testing.T) {
@@ -200,8 +249,8 @@ func TestRemoval_LeavesOtherDeletePathsManual(t *testing.T) {
 		"spec.hostPID) | select(di==0).metadata.name |= strenv(HOME",
 		"spec.hostPID\n",
 	} {
-		assert.False(t, CanRemoveField(path), "%q", path)
-		assert.Empty(t, removalExpression(path, 0), "%q", path)
+		assert.False(t, CanRemoveField(resourceOf("v1", "Pod"), path), "%q", path)
+		assert.Empty(t, removalExpression(resourceOf("v1", "Pod"), path, 0), "%q", path)
 	}
 
 	h, path := scannedManifest(t, "deploy.yaml", nodeAccess,
@@ -532,7 +581,7 @@ func TestRemoval_ListedInThePreview(t *testing.T) {
 
 func TestOrderExpressions(t *testing.T) {
 	const caps = "spec.containers[0].securityContext.capabilities.add"
-	remove := func(index string) string { return removalExpression(caps+"["+index+"]", 0) }
+	remove := func(index string) string { return removalExpression(resourceOf("v1", "Pod"), caps+"["+index+"]", 0) }
 	got := fileFixExpressions([]ResourceFixInfo{
 		{YamlExpressions: map[string]armotypes.FixPath{remove("2"): {}, remove("10"): {}, "select(di==0).spec.b |= 1": {}}},
 		{YamlExpressions: map[string]armotypes.FixPath{remove("9"): {}, remove("10"): {}, "select(di==1).spec.a |= 1": {}}},
