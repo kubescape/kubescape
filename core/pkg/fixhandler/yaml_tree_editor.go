@@ -165,12 +165,14 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 			return "", err
 		}
 		docs, err := decodeDocumentRoots(patched)
+		// A section has to stay one document that ends with its line. If it does
+		// not, only the whole file shows what the edits do.
+		if len(p.sections) > 1 && (err != nil || len(docs) != 1 || (at < len(p.sections)-1 && !strings.HasSuffix(patched, "\n"))) {
+			p.joinSections()
+			return p.apply(ctx, expression, fixes)
+		}
 		if err != nil {
 			return "", fmt.Errorf("YAML edit %d produced invalid YAML: %w", i+1, err)
-		}
-		// The next section starts with a document marker, which needs its own line.
-		if len(p.sections) > 1 && (len(docs) != 1 || (at < len(p.sections)-1 && !strings.HasSuffix(patched, "\n"))) {
-			return "", fmt.Errorf("YAML edit %d changed the documents of the file", i+1)
 		}
 		section.text, section.docs = patched, docs
 		section.source = newYAMLSource(patched, docs)
@@ -240,6 +242,11 @@ func splitYAMLSections(text string) []yamlSection {
 	return append(sections, yamlSection{text: text[start:], line: line})
 }
 
+// joinSections makes this and later edits work on the whole source.
+func (p *PreparedYAML) joinSections() {
+	p.sections = []yamlSection{{text: p.source}}
+}
+
 // section returns the section that holds a document of the source, and the
 // index of the document in it. If the section does not read as that one
 // document, the source is not split at all.
@@ -256,7 +263,7 @@ func (p *PreparedYAML) section(document int) (int, int) {
 			section.docs, section.source = docs, newYAMLSource(section.text, docs)
 			return at, 0
 		}
-		p.sections = []yamlSection{{text: p.source}}
+		p.joinSections()
 	}
 	if whole := &p.sections[0]; whole.source == nil {
 		whole.docs, whole.source = p.docs, newYAMLSource(p.source, p.docs)

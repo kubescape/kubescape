@@ -128,3 +128,24 @@ func TestLineBreakOfAddedLine(t *testing.T) {
 		})
 	}
 }
+
+// TestEditThatLeavesAnotherLineBreakBeforeAMarker removes the last line of a
+// document, so that the line break before it is the one before the next "---".
+func TestEditThatLeavesAnotherLineBreakBeforeAMarker(t *testing.T) {
+	for name, lineBreak := range map[string]string{"CR": "\r", "next line": "\u0085", "line separator": "\u2028", "CRLF": "\r\n"} {
+		t.Run(name, func(t *testing.T) {
+			source := "a: 1" + lineBreak + "b: 2\n---\na: 1\nb: 2\n"
+			for _, expression := range []string{
+				`del(select(di==0).b)`,
+				`del(select(di==0).b) | select(di==0).c |= 3`,
+				`select(di==1).a |= 5 | del(select(di==0).b) | select(di==1).c |= 3`,
+			} {
+				want, err := prepareUnsplit(source).Apply(t.Context(), expression)
+				require.NoError(t, err)
+				got, err := PrepareYAML(source).Apply(t.Context(), expression)
+				require.NoError(t, err, expression)
+				assert.Equal(t, want, got, expression)
+			}
+		})
+	}
+}
