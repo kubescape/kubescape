@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -991,10 +992,13 @@ func TestScanImage_SyncEvictedAndOversizedOmitContinuation(t *testing.T) {
 	})
 
 	t.Run("synchronous oversized callScanImage returns first page with warning and no continuation", func(t *testing.T) {
-		const vulnCount = 300000
+		// A few long names pass the cache limit as well as many short ones, and a scan
+		// of many matches can outlast the grace period on a busy runner.
+		const vulnCount = 3000
+		packageName := strings.Repeat("a", 2*scanResultsMaxBytes/vulnCount)
 		testMatches := make([]match.Match, vulnCount)
 		for i := range testMatches {
-			testMatches[i] = makeTestMatch(fmt.Sprintf("CVE-2026-%06d", i), "High", "example-package-with-a-fairly-long-name-for-size", "1.2.3-ubuntu1", vulnerability.FixStateFixed, []string{"1.2.4-ubuntu1"}, false, 0)
+			testMatches[i] = makeTestMatch(fmt.Sprintf("CVE-2026-%06d", i), "High", packageName, "1.2.3-ubuntu1", vulnerability.FixStateFixed, []string{"1.2.4-ubuntu1"}, false, 0)
 		}
 		scanner := &fakeImageScanner{
 			data: &cautils.ImageScanData{
