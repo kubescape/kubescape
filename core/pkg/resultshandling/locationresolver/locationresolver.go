@@ -104,6 +104,9 @@ type PathLocationResolver struct {
 	// yamlNodes; RawDocument reads the copy to return the document as read.
 	asReadMu sync.Mutex
 	asRead   map[int]*yqlib.CandidateNode
+	// decoded holds, by document index, what decodeDocument returned, so that
+	// a List is not decoded again for each of its items. asReadMu guards it.
+	decoded map[int]decodedDocument
 }
 
 // Option configures a PathLocationResolver.
@@ -734,24 +737,67 @@ func (l *PathLocationResolver) RawWorkload(workload WorkloadDocument) (map[strin
 	if workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
 		return nil, fmt.Errorf("document index [%d] out of range [%d]", workload.Document, len(l.yamlNodes))
 	}
-	node := l.yamlNodes[workload.Document]
-	l.asReadMu.Lock()
-	if asRead, ok := l.asRead[workload.Document]; ok {
-		node = asRead
-	}
-	l.asReadMu.Unlock()
-	return decodeItem(node, workload.Items)
-}
-
-// decodeItem decodes the item that items leads to in document node, as
-// listItem follows them. The whole document is decoded, so that an item can
-// use an anchor another item defines.
-func decodeItem(node *yqlib.CandidateNode, items []int) (map[string]any, error) {
-	var value any
-	if err := decodeCandidateNode(node, &value); err != nil {
+	document, err := l.decodeDocument(workload.Document)
+	if err != nil {
 		return nil, err
 	}
-	return itemOf(value, items)
+	item, err := itemOf(document, workload.Items)
+	if err != nil {
+		return nil, err
+	}
+	return copyDecoded(item).(map[string]any), nil
+}
+
+type decodedDocument struct {
+	value any
+	err   error
+}
+
+// decodeDocument returns the document at docIndex decoded as it was read, as
+// RawDocument does, but decodes it only once. The whole document is decoded,
+// so that an item can use an anchor another item defines. Callers share the
+// result and must not change it.
+func (l *PathLocationResolver) decodeDocument(docIndex int) (any, error) {
+	l.asReadMu.Lock()
+	defer l.asReadMu.Unlock()
+	document, ok := l.decoded[docIndex]
+	if !ok {
+		node := l.yamlNodes[docIndex]
+		if asRead, ok := l.asRead[docIndex]; ok {
+			node = asRead
+		}
+		document.err = decodeCandidateNode(node, &document.value)
+		if l.decoded == nil {
+			l.decoded = make(map[int]decodedDocument)
+		}
+		l.decoded[docIndex] = document
+	}
+	return document.value, document.err
+}
+
+// copyDecoded returns a deep copy of a value decoded from YAML.
+func copyDecoded(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		copied := make(map[string]any, len(value))
+		for k, v := range value {
+			copied[k] = copyDecoded(v)
+		}
+		return copied
+	case map[any]any:
+		copied := make(map[any]any, len(value))
+		for k, v := range value {
+			copied[k] = copyDecoded(v)
+		}
+		return copied
+	case []any:
+		copied := make([]any, len(value))
+		for i, v := range value {
+			copied[i] = copyDecoded(v)
+		}
+		return copied
+	}
+	return value
 }
 
 // itemOf follows items in a decoded document, as listItem follows them in its
@@ -823,19 +869,14 @@ func (l *PathLocationResolver) indexDocumentIdentities() {
 		key := [2]string{doc.Kind, doc.Metadata.Name}
 		l.identities[key] = append(l.identities[key], documentIdentity{apiVersion: apiVersion, namespace: doc.Metadata.Namespace, index: i})
 	}
-	// The items of a List are found where the scanner read its workloads. A
-	// List is decoded once for all of its items.
-	decoded := make(map[int]any)
+	// The items of a List are found where the scanner read its workloads.
 	for _, workload := range l.workloadDocuments {
 		if len(workload.Items) == 0 || workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
 			continue
 		}
-		document, ok := decoded[workload.Document]
-		if !ok {
-			if err := decodeCandidateNode(l.yamlNodes[workload.Document], &document); err != nil {
-				document = nil
-			}
-			decoded[workload.Document] = document
+		document, err := l.decodeDocument(workload.Document)
+		if err != nil {
+			continue
 		}
 		item, err := itemOf(document, workload.Items)
 		if err != nil {

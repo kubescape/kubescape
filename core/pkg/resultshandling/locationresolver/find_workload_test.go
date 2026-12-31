@@ -2,6 +2,7 @@ package locationresolver
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -234,4 +235,92 @@ func TestFindWorkloadWithATemplatedAPIVersion(t *testing.T) {
 	assert.True(t, ok)
 	_, ok = resolver.FindWorkload("apps/v1", "Deployment", "demo", "")
 	assert.True(t, ok)
+}
+
+// anchoredItemsManifest has two Pods that share the containers of an anchor
+// the first one defines.
+const anchoredItemsManifest = `apiVersion: v1
+kind: List
+items:
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: a
+  spec: &spec
+    containers: &containers
+    - name: c
+      image: nginx:1
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: b
+  spec:
+    <<: *spec
+    hostNetwork: true
+- apiVersion: v1
+  kind: Pod
+  metadata:
+    name: c
+  spec:
+    containers: *containers
+`
+
+func rawWorkload(t *testing.T, resolver *PathLocationResolver, name string) map[string]any {
+	t.Helper()
+	workload, ok := resolver.FindWorkload("v1", "Pod", name, "")
+	require.True(t, ok)
+	raw, err := resolver.RawWorkload(workload)
+	require.NoError(t, err)
+	return raw
+}
+
+// The document is decoded once for all of its items, so an item is returned as
+// a copy: changing it changes neither a later read of it nor another item that
+// shares an anchor with it.
+func TestRawWorkloadReturnsACopy(t *testing.T) {
+	resolver := newWorkloadResolverFor(t, anchoredItemsManifest)
+	containers := []any{map[string]any{"name": "c", "image": "nginx:1"}}
+	want := map[string]map[string]any{
+		"a": {"containers": containers},
+		"b": {"containers": containers, "hostNetwork": true},
+		"c": {"containers": containers},
+	}
+
+	for _, changed := range []string{"a", "b", "c"} {
+		raw := rawWorkload(t, resolver, changed)
+		raw["kind"] = "changed"
+		raw["metadata"].(map[string]any)["name"] = "changed"
+		spec := raw["spec"].(map[string]any)
+		spec["containers"].([]any)[0].(map[string]any)["image"] = "changed"
+		spec["containers"].([]any)[0] = nil
+		spec["added"] = true
+
+		for name, spec := range want {
+			assert.Equal(t, map[string]any{
+				"apiVersion": "v1",
+				"kind":       "Pod",
+				"metadata":   map[string]any{"name": name},
+				"spec":       spec,
+			}, rawWorkload(t, resolver, name), "%s after a change to %s", name, changed)
+		}
+	}
+}
+
+// Items keep reading as they were written when paths are resolved in the
+// document, by several goroutines and before any item was read.
+func TestRawWorkloadWhileResolving(t *testing.T) {
+	resolver := newWorkloadResolverFor(t, anchoredItemsManifest)
+	_, err := resolver.ResolveWorkloadLocation("spec.securityContext.runAsNonRoot", WorkloadDocument{Document: 0, Items: []int{0}})
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			raw, err := resolver.RawWorkload(WorkloadDocument{Document: 0, Items: []int{0}})
+			assert.NoError(t, err)
+			assert.NotContains(t, raw["spec"], "securityContext")
+			raw["spec"] = nil
+		})
+	}
+	wg.Wait()
 }
