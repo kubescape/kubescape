@@ -492,3 +492,216 @@ func TestJSONStream_InvalidLaterKindCannotBecomeAnIgnoredRecord(t *testing.T) {
 		require.Nil(t, items)
 	}
 }
+
+func TestJSONStream_CommentBetweenRecordsFailsConsistently(t *testing.T) {
+	first := jsonRecord(t, streamPod("first", true))
+	second := jsonRecord(t, streamPod("second", true))
+	third := jsonRecord(t, streamPod("third", true))
+
+	invalid := []struct {
+		name       string
+		data       string
+		wantRecord string
+	}{
+		{
+			name:       "zero_records_before_comment",
+			data:       "# header comment\n" + first + "\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "leading_comment_crlf",
+			data:       "# header\r\n" + first + "\r\n" + second + "\r\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "leading_comment_cr_then_lf",
+			data:       "# header\r" + first + "\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "leading_comment_cr_only",
+			data:       "# header\r" + first + "\r" + second + "\r",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "leading_comment_nel",
+			data:       "# c\u0085" + first + "\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "leading_comment_line_sep",
+			data:       "# c\u2028" + first + "\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "leading_comment_para_sep",
+			data:       "# c\u2029" + first + "\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "one_record_before_comment",
+			data:       first + "\n# second and third pods below\n" + second + "\n" + third + "\n",
+			wantRecord: "document 0 record 2",
+		},
+		{
+			name:       "one_record_before_cr_comment",
+			data:       first + "\r# second and third below\r" + second + "\r" + third + "\r",
+			wantRecord: "document 0 record 2",
+		},
+		{
+			name:       "one_record_before_nel_comment",
+			data:       first + "\n# c\u0085" + second + "\u0085" + third + "\n",
+			wantRecord: "document 0 record 2",
+		},
+		{
+			name:       "one_record_before_line_sep_comment",
+			data:       first + "\n# c\u2028" + second + "\u2028" + third + "\n",
+			wantRecord: "document 0 record 2",
+		},
+		{
+			name:       "one_record_before_para_sep_comment",
+			data:       first + "\n# c\u2029" + second + "\u2029" + third + "\n",
+			wantRecord: "document 0 record 2",
+		},
+		{
+			name:       "two_records_before_comment",
+			data:       first + "\n" + second + "\n# third pod below\n" + third + "\n",
+			wantRecord: "document 0 record 2",
+		},
+		{
+			name:       "doc_end_marker_before_second_record",
+			data:       "# header\n" + first + "\n...\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "repeated_doc_end_markers_before_second_record",
+			data:       "# header\n" + first + "\n...\n...\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "doc_end_marker_with_comment_before_second_record",
+			data:       "# header\n" + first + "\n... # end\n" + second + "\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "two_doc_end_markers_on_same_line",
+			data:       "# header\n" + first + "\n... ...\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "second_doc_end_marker_indented",
+			data:       "# header\n" + first + "\n...\n  ...\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "doc_end_marker_with_suffix_text",
+			data:       "# header\n" + first + "\n...foo\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "doc_end_marker_on_same_line",
+			data:       "# header\n" + first + " ...\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "doc_end_marker_indented",
+			data:       "# header\n" + first + "\n  ...\n",
+			wantRecord: "document 0 record 1",
+		},
+		{
+			name:       "doc_end_marker_without_space_before_comment",
+			data:       "# header\n" + first + "\n...#end\n",
+			wantRecord: "document 0 record 1",
+		},
+	}
+
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.name+".yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.data), 0o600))
+			items, err := ParseLocalWorkloads([]string{path})
+			require.Error(t, err, "comment in JSON stream must not silently drop trailing records")
+			require.Nil(t, items)
+			require.Contains(t, err.Error(), path)
+			require.Contains(t, err.Error(), tc.wantRecord)
+		})
+	}
+
+	t.Run("single_json_object_with_trailing_comment_remains_valid_yaml", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			suffix string
+		}{
+			{name: "lf", suffix: "\n# trailing comment\n"},
+			{name: "nel", suffix: "\u0085# trailing\n"},
+			{name: "line_sep", suffix: "\u2028# trailing\n"},
+			{name: "para_sep", suffix: "\u2029# trailing\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), tc.name+".yaml")
+				require.NoError(t, os.WriteFile(path, []byte(first+tc.suffix), 0o600))
+				items, err := ParseLocalWorkloads([]string{path})
+				require.NoError(t, err)
+				require.Len(t, items, 1)
+				require.Equal(t, "first", items[0].GetName())
+			})
+		}
+	})
+
+	t.Run("single_json_object_with_explicit_end_marker_remains_valid", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			data string
+		}{
+			{name: "leading_comment_and_end_marker", data: "# header\n" + first + "\n...\n"},
+			{name: "repeated_end_markers", data: "# header\n" + first + "\n...\n...\n"},
+			{name: "repeated_end_markers_with_comments", data: "# header\n" + first + "\n... # first\n...\n# trailing\n"},
+			{name: "end_marker_with_inline_and_trailing_comments", data: "# header\n" + first + "\n... # end\n# trailing\n"},
+			{name: "cr_line_breaks_and_end_marker", data: "# header\r" + first + "\r...\r"},
+			{name: "leading_comment_and_end_marker_at_eof", data: "# header\n" + first + "\n..."},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), tc.name+".yaml")
+				require.NoError(t, os.WriteFile(path, []byte(tc.data), 0o600))
+				items, err := ParseLocalWorkloads([]string{path})
+				require.NoError(t, err)
+				require.Len(t, items, 1)
+				require.Equal(t, "first", items[0].GetName())
+			})
+		}
+	})
+
+	t.Run("single_json_object_with_escapes_and_trailing_comment", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			val  string
+			want string
+		}{
+			{name: "escaped_slash", val: `"a\/b"`, want: "a/b"},
+			{name: "surrogate_pair", val: `"\ud83d\ude00"`, want: "😀"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"escaped","annotations":{"k":` + tc.val + `}},"spec":{"containers":[{"name":"app","image":"nginx"}]}}` + "\n# trailing comment\n"
+				path := filepath.Join(t.TempDir(), tc.name+".yaml")
+				require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
+				items, err := ParseLocalWorkloads([]string{path})
+				require.NoError(t, err)
+				require.Len(t, items, 1)
+				require.Equal(t, tc.want, items[0].GetAnnotations()["k"])
+				for _, suffix := range []string{"\n# trailing comment\n", "\u0085# trailing\n", "\u2028# trailing\n", "\u2029# trailing\n", "\n...\n", "\n...\n...\n", "\n... # end\n"} {
+					require.NoError(t, validateDocumentTail([]byte(strings.Replace(raw, "\n# trailing comment\n", suffix, 1)), 0))
+				}
+			})
+		}
+	})
+
+	t.Run("yaml_flow_mapping_with_unquoted_keys_remains_valid", func(t *testing.T) {
+		raw := "{apiVersion: v1, kind: Pod, metadata: {name: flow}, spec: {containers: [{name: app, image: nginx}]}}\n# trailing comment\n"
+		path := filepath.Join(t.TempDir(), "flow.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(raw), 0o600))
+		items, err := ParseLocalWorkloads([]string{path})
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		require.Equal(t, "flow", items[0].GetName())
+	})
+}
