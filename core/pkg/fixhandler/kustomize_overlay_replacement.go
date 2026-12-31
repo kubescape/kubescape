@@ -166,11 +166,9 @@ func (s *overlaySources) readDir(dir string) bool {
 		entries, _ := value.([]interface{})
 		switch field {
 		case "namePrefix":
-			prefix, _ := value.(string)
-			s.prefixes = append(s.prefixes, prefix)
+			s.prefixes = append(s.prefixes, meta.NamePrefix) // typed: a date is a string here
 		case "nameSuffix":
-			suffix, _ := value.(string)
-			s.suffixes = append(s.suffixes, suffix)
+			s.suffixes = append(s.suffixes, meta.NameSuffix)
 		case "apiVersion", "kind", "metadata", "labels", "commonLabels", "commonAnnotations",
 			"images", "replicas", "replacements", "configMapGenerator", "secretGenerator", "generatorOptions":
 		case "namespace":

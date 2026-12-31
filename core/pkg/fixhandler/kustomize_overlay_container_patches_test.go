@@ -1173,6 +1173,8 @@ func TestApplyKustomizeOverlay_ReplicasOfAnotherName(t *testing.T) {
 		{name: "a part of the name before a prefix", overlayFields: "namePrefix: x-\n", entry: "app"},
 		{name: "the name before a suffix", overlayFields: "nameSuffix: -v1\n", entry: "my-app", written: true, refused: true},
 		{name: "a part of the name before a suffix", overlayFields: "nameSuffix: -v1\n", entry: "app"},
+		{name: "the name before a prefix that YAML reads as a date", overlayFields: "namePrefix: 2026-12-31\n", entry: "my-app", written: true, refused: true},
+		{name: "the name before a suffix that YAML reads as a date", overlayFields: "nameSuffix: 2026-12-31\n", entry: "my-app", written: true, refused: true},
 		{name: "the name before both prefixes", baseFields: "namePrefix: a-\n", overlayFields: "namePrefix: b-\n", entry: "my-app", written: true, refused: true},
 		{name: "the name between two prefixes", baseFields: "namePrefix: a-\n", overlayFields: "namePrefix: b-\n", entry: "a-my-app", written: true, refused: true},
 		{name: "the name between a suffix and a prefix", baseFields: "nameSuffix: -v1\n", overlayFields: "namePrefix: b-\n", entry: "my-app-v1", written: true, refused: true},
