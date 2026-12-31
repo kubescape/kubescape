@@ -20,7 +20,7 @@ func wholeFileRegions(before, after string) []fixRegion {
 // the whole file. Repeated lines let an edit move, as an added line can equal
 // its neighbors.
 func TestChangedRegionsMatchWholeFile(t *testing.T) {
-	random := rand.New(rand.NewPCG(1, 2))
+	random := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // G404: a fixed seed keeps this test reproducible.
 	lines := []string{"a: 1", "a: 1", "  a: 1", "- b", "", "---", "é: ü", "日本: 語", "c: true\r", "x: \"a+b%\t\""}
 	text := func(count int) string {
 		picked := make([]string, count)
