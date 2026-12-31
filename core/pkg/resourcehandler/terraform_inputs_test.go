@@ -328,7 +328,7 @@ resource "kubernetes_manifest" "web" {
 		session := loadTerraformPods(t, dir, inputs...)
 		require.Len(t, session.AllResources, 1, "%v", inputs)
 		for id := range session.AllResources {
-			assert.Equal(t, [][]any{{"metadata", "annotations", "config"}}, session.TerraformSourceLocations[id].SensitiveFields(), "%v", inputs)
+			assert.Equal(t, []cautils.SensitiveField{{Path: []any{"metadata", "annotations", "config"}, Text: true}}, session.TerraformSourceLocations[id].SensitiveFields(), "%v", inputs)
 		}
 	}
 }

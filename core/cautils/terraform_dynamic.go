@@ -19,6 +19,17 @@ type terraformBodyConverter struct {
 	remaining  int
 	exhausted  bool
 	references terraformReferenceChecker
+	// unset are the arguments of the current resource that are left out because
+	// a sensitive value in them is null.
+	unset []terraformUnsetField
+}
+
+// terraformUnsetField is the field key of object, a part of a manifest, that the
+// marked value val leaves unset.
+type terraformUnsetField struct {
+	object map[string]any
+	key    string
+	val    cty.Value
 }
 
 // reserve bounds the combined generated blocks and values, including nested

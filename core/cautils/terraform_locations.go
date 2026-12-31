@@ -27,8 +27,8 @@ type SourceLocation struct {
 	// a branch or commit. It is empty for a local input.
 	Repository string
 	tree       *terraformSourceNode
-	// sensitiveFields are the paths returned by SensitiveFields.
-	sensitiveFields [][]any
+	// sensitiveFields are the fields returned by SensitiveFields.
+	sensitiveFields []SensitiveField
 }
 
 // terraformSourceNode holds the resource header and the explicitly written
@@ -113,11 +113,25 @@ func (loc SourceLocation) FieldOrAncestor(path string) (SourceLocation, bool) {
 	return s.SourceLocation, true
 }
 
-// SensitiveFields returns the paths of the fields whose value comes from a
-// variable declared sensitive = true. A path consists of the keys of maps
-// (string) and the indexes of lists (int).
-func (loc SourceLocation) SensitiveFields() [][]any {
+// SensitiveField is a field whose value comes from a variable declared
+// sensitive = true.
+type SensitiveField struct {
+	// Path consists of the keys of maps (string) and the indexes of lists (int).
+	Path []any
+	// Text is set if the value is text, or a null in the place of text.
+	Text bool
+}
+
+// SensitiveFields returns the sensitive fields, also the ones that are null or
+// that Terraform leaves out because they are.
+func (loc SourceLocation) SensitiveFields() []SensitiveField {
 	return loc.sensitiveFields
+}
+
+// InList reports whether loc is the location of a List or an operator bundle. Its
+// items share it, and so the sensitive fields.
+func (loc SourceLocation) InList() bool {
+	return loc.tree == nil
 }
 
 // WithSensitiveFieldsOf returns loc with the sensitive fields of other as well,
@@ -238,8 +252,8 @@ type terraformManifest struct {
 	// are set by decodeTerraformManifests.
 	workloads []workloadinterface.IMetadata
 	source    *terraformSourceNode
-	// sensitiveFields are the paths in object whose value is sensitive.
-	sensitiveFields [][]any
+	// sensitiveFields are the fields of object whose value is sensitive.
+	sensitiveFields []SensitiveField
 	// incomplete is set when an attribute, count or for_each of the resource
 	// could not be resolved, so object is missing what Terraform would set.
 	// Such an object is not scanned: a missing field could hide a

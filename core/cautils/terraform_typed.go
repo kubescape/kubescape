@@ -852,14 +852,17 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			*c.errs = append(*c.errs, fmt.Errorf("%s: attribute %q contains unresolved references", path, name))
 			continue
 		}
+		key := attributeKeyFor(path, name)
 		value := attributeValueFor(path, name, ctyToGo(val))
 		if value == nil {
 			// Terraform treats an argument set to null as if it were not there,
 			// and so does the provider; leaving it in the manifest as null makes
 			// a rule read the field as set.
+			if marked := c.references.sensitivity.value(attr.Expr, evalCtx, val); marked.ContainsMarked() {
+				c.unset = append(c.unset, terraformUnsetField{out, key, marked})
+			}
 			continue
 		}
-		key := attributeKeyFor(path, name)
 		out[key] = c.references.sensitivity.markFields(value, attr.Expr, evalCtx, val)
 		field := parent.field(key, attr.NameRange)
 		field.expression(attr.Expr, evalCtx)
@@ -1168,6 +1171,19 @@ func typedResourceManifest(converter *terraformBodyConverter, block *hclsyntax.B
 		}
 	}
 	obj["metadata"] = meta
+	// A report without these fields, or with the provider's default in them, would
+	// tell that the sensitive value is null.
+	for _, field := range converter.unset {
+		switch value, set := field.object[field.key]; value.(type) {
+		case map[string]any, []any, terraformSensitiveValue:
+			// Another argument sets the same field, and has its own marks.
+		default:
+			sensitive := newTerraformSensitiveValue(value, field.val)
+			sensitive.unset = !set
+			field.object[field.key] = sensitive
+		}
+	}
+	converter.unset = nil
 	return obj
 }
 

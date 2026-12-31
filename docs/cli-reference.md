@@ -125,20 +125,32 @@ include its rules.
 Controls see the real value of a variable declared `sensitive = true`, but scan
 results do not carry it. Every field whose value comes from such a variable is
 overwritten, also when the value passes through locals, expressions, `for_each`,
-`dynamic` blocks or the inputs of a local module. Text becomes `XXXXXX`; a
-number, a boolean or a value under `resources` becomes `null`. As in Terraform,
-`nonsensitive()` declares that a value may be shown, and a value computed from a
-sensitive one, such as its hash, is sensitive too.
+`dynamic` blocks or the inputs of a local module. A field that can hold text
+becomes `XXXXXX`; a number, a boolean or a quantity such as a memory limit becomes
+`null`. What a field shows does not depend on the value, not even on whether it is
+`null`: an argument that Terraform leaves out because it is `null` is shown as if it
+had a value. As in Terraform, `nonsensitive()` declares that a value may be shown, and
+a value computed from a sensitive one, such as its hash, is sensitive too.
 
 What this does not cover:
 
 - The `apiVersion`, `kind`, name and namespace of a resource and the names of its
   containers and environment variables, which the results use to say what a
-  finding is about, and the keys of maps.
+  finding is about.
+- The keys of maps and the number of elements in lists. They tell a map that is
+  `null` or empty from one with keys.
+- Whether a value is text, in a field without a known type: text becomes `XXXXXX`
+  there and everything else `null`. A `null` looks like text only if its variable is
+  declared `type = string` and it doesn't come from a condition or `try()`. These are
+  the fields of a custom resource outside of its metadata and its pod template.
+- A result of a condition, or a side of `&&` and `||`, that isn't used and fails
+  because a value is `null`, if it has `coalesce()` or a `for` expression in it or
+  takes a part out of an object: what is used instead is only shown for `null`.
+- In a `List`, a container field that is `null`, `false`, 0 or empty: it is left out.
 - The names of the scanned images in the results of `--scan-images`.
 - What a finding says by itself. A failed control for privileged containers tells
   that `privileged` is `true`.
-- Evidence shown with `--show-secrets`.
+- Evidence shown with `--show-secrets`. With this flag, a sensitive `null` stays as it is.
 - Warnings in the scan log, which can quote a value if an expression fails.
 
 A manifest decoded from text that contains a sensitive value, for example with

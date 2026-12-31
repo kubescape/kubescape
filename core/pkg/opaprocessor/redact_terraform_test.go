@@ -67,23 +67,34 @@ resource "kubernetes_deployment_v1" "web" {
 // like any scanned resource, and the resource.
 func loadTerraformSession(t *testing.T, mainTF string) (*cautils.OPASessionObj, workloadinterface.IMetadata) {
 	t.Helper()
+	session, resources := loadTerraformResources(t, mainTF)
+	require.Len(t, resources, 1)
+	for _, res := range resources {
+		return session, res
+	}
+	return nil, nil
+}
+
+// loadTerraformResources is loadTerraformSession for several resources, by name.
+func loadTerraformResources(t *testing.T, mainTF string) (*cautils.OPASessionObj, map[string]workloadinterface.IMetadata) {
+	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.tf"), []byte(mainTF), 0o600))
 	workloads, _, locations, err := cautils.LoadResourcesFromTerraformWithLocations(context.Background(), dir, nil)
 	require.NoError(t, err)
-	require.Len(t, workloads, 1)
 
 	session := cautils.NewOPASessionObjMock()
 	session.TerraformSourceLocations = map[string]cautils.SourceLocation{}
-	var res workloadinterface.IMetadata
+	resources := map[string]workloadinterface.IMetadata{}
 	for _, list := range workloads {
-		require.Len(t, list, 1)
-		res = list[0]
-		session.TerraformSourceLocations[res.GetID()] = locations[res.(*localworkload.LocalWorkload).GetPath()]
+		for _, res := range list {
+			session.TerraformSourceLocations[res.GetID()] = locations[res.(*localworkload.LocalWorkload).GetPath()]
+			(&OPAProcessor{OPASessionObj: session}).cleanProcessedResource(res.GetID(), res)
+			session.SetResource(res)
+			resources[res.GetName()] = res
+		}
 	}
-	(&OPAProcessor{OPASessionObj: session}).cleanProcessedResource(res.GetID(), res)
-	session.SetResource(res)
-	return session, res
+	return session, resources
 }
 
 // objectAsJSON returns object as it is written to a report.
@@ -135,6 +146,191 @@ func TestRedactTerraformValues(t *testing.T) {
 	before := objectAsJSON(t, res.GetObject())
 	RedactTerraformValues(session)
 	assert.Equal(t, before, objectAsJSON(t, res.GetObject()), "masking twice must change nothing")
+}
+
+// What a masked resource looks like depends on the place of the sensitive fields, not
+// on their values, and least of all on whether they are null.
+func TestRedactTerraformValues_NullOrNot(t *testing.T) {
+	typed := func(podSpec, container string) string {
+		return `
+resource "kubernetes_pod_v1" "web" {
+  metadata { name = "web" }
+  spec {
+    ` + podSpec + `
+    container {
+      name = "c"
+      ` + container + `
+    }
+  }
+}`
+	}
+	manifest := func(apiVersion, kind, fields string) string {
+		if !strings.Contains(fields, "metadata = {") {
+			fields = `metadata = { name = "web" }, ` + fields
+		}
+		return `
+resource "kubernetes_manifest" "web" {
+  manifest = { apiVersion = "` + apiVersion + `", kind = "` + kind + `", ` + fields + ` }
+}`
+	}
+	path := func(path ...any) []any { return path }
+	container := func(field ...any) []any { return append(path("spec", "containers", 0), field...) }
+	tests := []struct {
+		name, variable, resource string
+		values                   []string
+		path                     []any
+		want                     any
+	}{
+		{"argument with text", `type = string`, typed("", `image = var.x`), []string{`"nginx"`, `null`}, container("image"), redactedValue},
+		{"argument with a number", `type = number`, typed("", `security_context { run_as_user = var.x }`), []string{`0`, `1000`, `null`}, container("securityContext", "runAsUser"), nil},
+		{"argument with a number as text", `type = string`, typed("", `security_context { run_as_user = var.x }`), []string{`"1000"`, `""`, `null`}, container("securityContext", "runAsUser"), nil},
+		{"argument with a boolean", `type = bool`, typed("", `stdin = var.x`), []string{`true`, `false`, `null`}, container("stdin"), nil},
+		{"argument with a default of the provider", `type = bool`, typed(`automount_service_account_token = var.x`, ""), []string{`true`, `false`, `null`}, path("spec", "automountServiceAccountToken"), nil},
+		{"quantity", `type = string`, typed("", `resources { limits = { memory = var.x } }`), []string{`"1Gi"`, `null`}, container("resources", "limits", "memory"), nil},
+		{"quantity of a volume", `type = string`, typed("volume {\n name = \"v\"\n empty_dir { size_limit = var.x }\n}", ""), []string{`"1Gi"`, `null`}, path("spec", "volumes", 0, "emptyDir", "sizeLimit"), nil},
+		{"list", `type = string`, typed("", `args = ["--config", var.x]`), []string{`"value"`, `null`}, container("args", 1), redactedValue},
+		{"number or text", ``, "resource \"kubernetes_service_v1\" \"web\" {\n metadata { name = \"web\" }\n spec {\n port {\n port = 80\n target_port = var.x\n }\n }\n}", []string{`"http"`, `8080`, `null`}, path("spec", "ports", 0, "targetPort"), redactedValue},
+		{"container of a manifest", ``, manifest("v1", "Pod", `spec = { containers = [{ name = "c", ports = [{ containerPort = var.x }] }] }`), []string{`8443`, `null`}, container("ports", 0, "containerPort"), nil},
+		{"bytes", `type = string`, manifest("admissionregistration.k8s.io/v1", "ValidatingWebhookConfiguration", `webhooks = [{ clientConfig = { caBundle = var.x } }]`), []string{`"dmFsdWU="`, `null`}, path("webhooks", 0, "clientConfig", "caBundle"), redactedValue},
+		{"text with the value", `type = string`, "resource \"kubectl_manifest\" \"web\" {\n yaml_body = \"apiVersion: v1\\nkind: Service\\nmetadata: {name: web}\\nspec: {clusterIP: ${var.x}}\"\n}", []string{`"value"`, `"null"`}, path("spec", "clusterIP"), redactedValue},
+		{"custom resource", `type = string`, manifest("example.com/v1", "Widget", `spec = { a = var.x }`), []string{`"value"`, `null`}, path("spec", "a"), redactedValue},
+		{"number of a custom resource", `type = number`, manifest("example.com/v1", "Widget", `spec = { a = var.x }`), []string{`3`, `null`}, path("spec", "a"), nil},
+		{"metadata of a custom resource", ``, manifest("example.com/v1", "Widget", `metadata = { name = "web", annotations = { a = var.x } }`), []string{`"value"`, `3`, `null`}, path("metadata", "annotations", "a"), redactedValue},
+		{"kind of an old version", `type = number`, "resource \"kubernetes_horizontal_pod_autoscaler_v2beta2\" \"web\" {\n metadata { name = \"web\" }\n spec { max_replicas = var.x }\n}", []string{`3`, `null`}, path("spec", "maxReplicas"), nil},
+		{"field of a custom resource with the name of a number elsewhere", `type = string`, manifest("example.com/v1", "Widget", `spec = { replicas = var.x }`), []string{`"auto"`, `null`}, path("spec", "replicas"), redactedValue},
+		{"quantity of a custom resource", ``, manifest("example.com/v1", "Widget", `spec = { resources = { memory = var.x } }`), []string{`"1Gi"`, `null`}, path("spec", "resources", "memory"), nil},
+		{"container of a custom resource", ``, manifest("example.com/v1", "Widget", `spec = { template = { spec = { containers = [{ name = "c", securityContext = { runAsUser = var.x } }] } } }`), []string{`1000`, `null`}, path("spec", "template", "spec", "containers", 0, "securityContext", "runAsUser"), nil},
+		{"text in a container of a custom resource", ``, manifest("example.com/v1", "Widget", `spec = { template = { spec = { containers = [{ name = "c", image = var.x }] } } }`), []string{`"nginx"`, `null`}, path("spec", "template", "spec", "containers", 0, "image"), redactedValue},
+		{"container of an unknown CronJob", ``, manifest("batch/v2alpha1", "CronJob", `spec = { jobTemplate = { spec = { template = { spec = { containers = [{ name = "c", securityContext = { runAsUser = var.x } }] } } } } }`), []string{`1000`, `null`}, path("spec", "jobTemplate", "spec", "template", "spec", "containers", 0, "securityContext", "runAsUser"), nil},
+		{"text in a container of an unknown CronJob", ``, manifest("batch/v2alpha1", "CronJob", `spec = { jobTemplate = { spec = { template = { spec = { containers = [{ name = "c", image = var.x }] } } } } }`), []string{`"nginx"`, `null`}, path("spec", "jobTemplate", "spec", "template", "spec", "containers", 0, "image"), redactedValue},
+		{"container of an unknown Pod", ``, manifest("example.com/v1", "Pod", `spec = { containers = [{ name = "c", securityContext = { runAsUser = var.x } }] }`), []string{`1000`, `null`}, container("securityContext", "runAsUser"), nil},
+		{"text in a container of an unknown Pod", ``, manifest("example.com/v1", "Pod", `spec = { containers = [{ name = "c", image = var.x }] }`), []string{`"nginx"`, `null`}, container("image"), redactedValue},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var first map[string]any
+			for i, value := range tt.values {
+				session, res := loadTerraformSession(t, "variable \"x\" {\n"+tt.variable+"\nsensitive = true\ndefault = "+value+"\n}\n"+tt.resource)
+				RedactTerraformValues(session)
+				object := objectAsJSON(t, res.GetObject())
+				delete(object, "sourcePath")
+
+				var got any = object
+				for _, step := range tt.path {
+					if i, ok := step.(int); ok {
+						require.Greater(t, len(got.([]any)), i)
+						got = got.([]any)[i]
+						continue
+					}
+					require.Contains(t, got, step, "with %s", value)
+					got = got.(map[string]any)[step.(string)]
+				}
+				assert.Equal(t, tt.want, got, "with %s", value)
+				if i == 0 {
+					first = object
+				}
+				assert.Equal(t, first, object, "with %s and with %s", value, tt.values[0])
+				if _, hasPodSpec := workloadinterface.InspectMap(object, workloadinterface.PodSpec(res.GetKind())...); hasPodSpec {
+					_, err := workloadinterface.NewWorkloadObj(object).GetPodSpec()
+					assert.NoError(t, err, "printers must be able to read the pod spec")
+				}
+			}
+		})
+	}
+}
+
+// With --show-secrets, evidence says that a field isn't set, so none may be made up.
+func TestRedactTerraformValues_NullWithShowSecrets(t *testing.T) {
+	for _, value := range []string{`"value"`, `null`} {
+		t.Run(value, func(t *testing.T) {
+			session, res := loadTerraformSession(t, `
+variable "x" {
+  type      = string
+  sensitive = true
+  default   = `+value+`
+}
+resource "kubernetes_pod_v1" "web" {
+  metadata {
+    name        = "web"
+    annotations = { a = var.x }
+  }
+  spec {
+    container {
+      name              = "c"
+      image_pull_policy = var.x
+    }
+  }
+}
+`)
+			before := objectAsJSON(t, res.GetObject())
+			session.ShowSecrets = true
+			RedactTerraformValues(session)
+			if value == "null" {
+				assert.Equal(t, before, objectAsJSON(t, res.GetObject()))
+				return
+			}
+			assert.Equal(t, map[string]any{"a": redactedValue}, res.GetObject()["metadata"].(map[string]any)["annotations"])
+			container := mustInspect(t, res, "spec", "containers").([]any)[0].(map[string]any)
+			assert.Equal(t, redactedValue, container["imagePullPolicy"])
+		})
+	}
+}
+
+// The keys of a map are not masked, so there is nothing to show for one that is null.
+// It must not become text, or the metadata can't be decoded.
+func TestRedactTerraformValues_NullMap(t *testing.T) {
+	for name, resource := range map[string]string{
+		"argument": `
+resource "kubernetes_pod_v1" "web" {
+  metadata {
+    name        = "web"
+    annotations = var.x
+  }
+  spec {
+    container { name = "c" }
+  }
+}`,
+		"custom resource": `
+resource "kubernetes_manifest" "web" {
+  manifest = { apiVersion = "example.com/v1", kind = "Widget", metadata = { name = "web", labels = var.x, creationTimestamp = var.x }, spec = { tolerations = var.x } }
+}`,
+		"pod template of a custom resource": `
+resource "kubernetes_manifest" "web" {
+  manifest = { apiVersion = "example.com/v1", kind = "Widget", metadata = { name = "web" }, spec = { template = { metadata = { labels = var.x } } } }
+}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			session, res := loadTerraformSession(t, "variable \"x\" {\n  sensitive = true\n  default = null\n}"+resource)
+			before := objectAsJSON(t, res.GetObject())
+			RedactTerraformValues(session)
+			assert.Equal(t, before, objectAsJSON(t, res.GetObject()))
+		})
+	}
+}
+
+// The items of a List share their sensitive fields. A field that is null in one item
+// must not change the others.
+func TestRedactTerraformValues_NullInAList(t *testing.T) {
+	session, resources := loadTerraformResources(t, `
+variable "x" {
+  sensitive = true
+  default   = null
+}
+resource "kubernetes_manifest" "list" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "List"
+    items = [
+      { apiVersion = "v1", kind = "Pod", metadata = { name = "one", annotations = { a = var.x }, labels = var.x, finalizers = var.x }, spec = { containers = [{ name = "c", image = var.x }] } },
+      { apiVersion = "v1", kind = "Pod", metadata = { name = "two", annotations = { b = "b" }, labels = { c = "c" }, finalizers = ["f"] }, spec = { containers = [{ name = "c" }] } },
+    ]
+  }
+}
+`)
+	before := objectAsJSON(t, resources["two"].GetObject())
+	RedactTerraformValues(session)
+	assert.Equal(t, before, objectAsJSON(t, resources["two"].GetObject()))
+	assert.Equal(t, map[string]any{"a": redactedValue}, resources["one"].GetObject()["metadata"].(map[string]any)["annotations"])
 }
 
 // A rule can copy a resource into the finding of another object.

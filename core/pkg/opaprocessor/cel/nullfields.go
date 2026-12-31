@@ -60,9 +60,7 @@ func normalizeNullFields(obj map[string]any) map[string]any {
 // normalizeNulls rewrites the nulls under v, a value decoded into type t, and
 // reports whether it changed anything.
 func normalizeNulls(v any, t reflect.Type) (any, bool) {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
+	t = indirect(t)
 	if t == quantityType {
 		return canonicalQuantity(v)
 	}
@@ -332,6 +330,39 @@ func builtinType(obj map[string]any) (reflect.Type, bool) {
 	t = reflect.PointerTo(t)
 	builtinTypes.Store(gvk, t)
 	return t, true
+}
+
+// FieldType returns the Go type that the field at path in obj is decoded into, or
+// nil if obj is no built-in kind or its type doesn't declare the field. A path
+// consists of the keys of maps (string) and the indexes of lists (int).
+func FieldType(obj map[string]any, path []any) reflect.Type {
+	t, ok := builtinType(obj)
+	if !ok {
+		return nil
+	}
+	for _, step := range path {
+		switch t = indirect(t); t.Kind() {
+		case reflect.Struct:
+			key, _ := step.(string)
+			field, known := jsonFieldsOf(t)[key]
+			if !known {
+				return nil
+			}
+			t = field.typ
+		case reflect.Map, reflect.Slice:
+			t = t.Elem()
+		default:
+			return nil
+		}
+	}
+	return indirect(t)
+}
+
+func indirect(t reflect.Type) reflect.Type {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t
 }
 
 var fieldsByType sync.Map // reflect.Type -> map[string]jsonField
