@@ -1471,7 +1471,7 @@ func TestMarkdownPrinter_ActionPrint_EncodesHTMLFromScannedResources(t *testing.
 	assert.Contains(t, out, "### Privileged &lt;i&gt;container&lt;/i&gt; — High (`C-0057`)")
 	assert.Contains(t, out, "| web&lt;img src=x&gt; | Pod | team&lt;b&gt;a&lt;/b&gt; |")
 	assert.Contains(t, out, "| a&amp;lt;b | ClusterRole | \\<cluster-scoped\\> |")
-	assert.Contains(t, out, "|  | Pod | \\<cluster-scoped\\> |")
+	assert.Contains(t, out, "|  | Pod |  |")
 	assert.Contains(t, out, "| /v1/default/Pod/gone&lt;script&gt; | — | — |")
 	for _, raw := range []string{"<img", "<b>", "<i>", "<script>", "a&lt;b |"} {
 		assert.NotContains(t, out, raw)
