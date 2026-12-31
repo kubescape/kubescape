@@ -875,8 +875,6 @@ func validateCallbackURL(rawURL string) (*url.URL, error) {
 		return nil, fmt.Errorf("callback URL must contain a host")
 	}
 	if _, err := callbackAllowlist(); err != nil {
-		// The detail holds the rejected entry, which can name an internal
-		// destination, so it is logged rather than returned to the submitter.
 		logger.L().Error("invalid callback allowlist", helpers.Error(err))
 		return nil, fmt.Errorf("scan completion callbacks are unavailable: %s is not configured correctly", callbackAllowlistEnv)
 	}
@@ -1054,43 +1052,92 @@ func isBlockedCallbackIP(ip net.IP) bool {
 	return false
 }
 
-// callbackAllowlist parses callbackAllowlistEnv into networks; bare IPs are
-// treated as single-host CIDRs. It returns nil when the env var is unset or empty,
-// and fails closed when configured with only whitespace or separators.
-func callbackAllowlist() ([]*net.IPNet, error) {
+// callbackAllowlist parses callbackAllowlistEnv into canonical IP prefixes;
+// bare IPs are treated as single-host prefixes and IPv4-mapped IPv6 entries are
+// unmapped to IPv4 so they cannot collapse into ::/32. It returns nil when the
+// env var is unset or empty, and fails closed when configured with only
+// whitespace or separators.
+func callbackAllowlist() ([]netip.Prefix, error) {
 	raw, ok := os.LookupEnv(callbackAllowlistEnv)
 	if !ok || raw == "" {
 		return nil, nil
 	}
-	var nets []*net.IPNet
-	for _, entry := range strings.Split(raw, ",") {
+	var prefixes []netip.Prefix
+	for i, entry := range strings.Split(raw, ",") {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
 		}
-		if !strings.Contains(entry, "/") {
-			if ip := net.ParseIP(entry); ip != nil && ip.To4() != nil {
-				entry += "/32"
-			} else {
-				entry += "/128"
+		var prefix netip.Prefix
+		if strings.Contains(entry, "/") {
+			p, err := parseCallbackAllowlistPrefix(entry)
+			if err != nil {
+				// ParsePrefix includes the input in its error. Logs can be exported over
+				// plain HTTP, so identify the field by its one-based position instead.
+				return nil, fmt.Errorf("invalid %s entry %d: expected an IP address or CIDR", callbackAllowlistEnv, i+1)
 			}
+			if p.Addr().Is4In6() {
+				if p.Bits() < 96 {
+					return nil, fmt.Errorf("invalid %s entry %d: IPv4-mapped IPv6 CIDR prefix length must be between 96 and 128", callbackAllowlistEnv, i+1)
+				}
+				prefix = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked()
+			} else {
+				prefix = p.Masked()
+			}
+		} else {
+			addr, err := netip.ParseAddr(entry)
+			if err != nil || addr.Zone() != "" {
+				// ParseAddr includes the input in its error. Logs can be exported over
+				// plain HTTP, so identify the field by its one-based position instead.
+				return nil, fmt.Errorf("invalid %s entry %d: expected an IP address or CIDR", callbackAllowlistEnv, i+1)
+			}
+			addr = addr.Unmap()
+			prefix = netip.PrefixFrom(addr, addr.BitLen())
 		}
-		_, n, err := net.ParseCIDR(entry)
-		if err != nil {
-			return nil, fmt.Errorf("invalid %s entry %q: %w", callbackAllowlistEnv, entry, err)
-		}
-		nets = append(nets, n)
+		prefixes = append(prefixes, prefix)
 	}
-	if len(nets) == 0 {
+	if len(prefixes) == 0 {
 		return nil, fmt.Errorf("invalid %s: must contain at least one CIDR or IP entry", callbackAllowlistEnv)
 	}
-	return nets, nil
+	return prefixes, nil
 }
 
-// allowlistContains reports whether ip is inside any of the given networks.
-func allowlistContains(nets []*net.IPNet, ip net.IP) bool {
-	for _, n := range nets {
-		if n.Contains(ip) {
+// parseCallbackAllowlistPrefix parses a CIDR entry with netip.ParsePrefix while
+// preserving net.ParseCIDR's acceptance of decimal prefix lengths with leading
+// zeros (for example, 203.0.113.0/024).
+func parseCallbackAllowlistPrefix(entry string) (netip.Prefix, error) {
+	ipPart, bitsPart, hasSlash := strings.Cut(entry, "/")
+	if !hasSlash {
+		return netip.Prefix{}, fmt.Errorf("missing prefix length")
+	}
+	if len(bitsPart) > 1 && bitsPart[0] == '0' && isAllASCIIDigits(bitsPart) {
+		bitsPart = strings.TrimLeft(bitsPart, "0")
+		if bitsPart == "" {
+			bitsPart = "0"
+		}
+		entry = ipPart + "/" + bitsPart
+	}
+	return netip.ParsePrefix(entry)
+}
+
+func isAllASCIIDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// allowlistContains reports whether ip is inside any of the given prefixes.
+func allowlistContains(prefixes []netip.Prefix, ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range prefixes {
+		if p.Contains(addr) {
 			return true
 		}
 	}

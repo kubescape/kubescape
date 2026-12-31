@@ -80,7 +80,8 @@ type JUnitTestCase struct {
 
 // JUnitSkipMessage contains the reason why a testcase was skipped.
 type JUnitSkipMessage struct {
-	Message string `xml:"message,attr"`
+	Message  string `xml:"message,attr"`
+	Contents string `xml:",chardata"`
 }
 
 // JUnitProperty represents a key/value pair used to define properties.
@@ -389,7 +390,7 @@ func frameworkContainsControl(results *cautils.OPASessionObj, fwName, controlID 
 }
 
 // imageTestsSuites builds a JUnitTestSuites document for an image scan, one testsuite
-// per scanned image and one failed testcase per CVE found in that image (#2782).
+// per scanned image and one testcase per CVE found in that image (#2782).
 func imageTestsSuites(imageScanData []cautils.ImageScanData) *JUnitTestSuites {
 	timestamp := iso8601Timestamp(time.Now())
 
@@ -400,8 +401,6 @@ func imageTestsSuites(imageScanData []cautils.ImageScanData) *JUnitTestSuites {
 		suite := JUnitTestSuite{
 			ID:        i,
 			Name:      xmlsafe.Sanitize(image),
-			Tests:     len(cves),
-			Failures:  len(cves),
 			Timestamp: timestamp,
 			TestCases: imageTestCases(cves, imageScanData[i].Platform),
 		}
@@ -412,6 +411,7 @@ func imageTestsSuites(imageScanData []cautils.ImageScanData) *JUnitTestSuites {
 			props = append(props, JUnitProperty{Name: "platform", Value: xmlsafe.Sanitize(imageScanData[i].Platform)})
 		}
 		suite.Properties = props
+		updateSuiteCounts(&suite)
 		suites = append(suites, suite)
 	}
 
@@ -441,13 +441,22 @@ func junitKEV(cve imageprinter.CVE) string {
 	}
 }
 
-// imageTestCases converts a set of CVEs into failed JUnit test cases, one per CVE.
+// imageTestCases converts a set of CVEs into JUnit test cases, one per CVE. A CVE
+// is a failure unless VEX rules it out, in which case it is skipped.
 func imageTestCases(cves []imageprinter.CVE, platform string) []JUnitTestCase {
 	testCases := make([]JUnitTestCase, 0, len(cves))
 	for _, cve := range cves {
+		var versions []string
+		for _, v := range cve.FixVersions {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				versions = append(versions, trimmed)
+			}
+		}
 		fixMsg := "no fix available"
-		if len(cve.FixVersions) > 0 {
-			fixMsg = fmt.Sprintf("fixed in: %s", strings.Join(cve.FixVersions, ", "))
+		if len(versions) > 0 {
+			fixMsg = fmt.Sprintf("fixed in: %s", strings.Join(versions, ", "))
+		} else if fixedIn := formatHTMLFixedIn(cve); fixedIn != "" {
+			fixMsg = fixedIn
 		}
 
 		contents := fmt.Sprintf("CVE: %s\nPackage: %s\nVersion: %s\nSeverity: %s\nKEV: %s\nEPSS: %s\n%s",
@@ -466,18 +475,36 @@ func imageTestCases(cves []imageprinter.CVE, platform string) []JUnitTestCase {
 		if cve.Version != "" {
 			name += " [" + xmlSanitizeID(cve.Version) + "]"
 		}
-		testCases = append(testCases, JUnitTestCase{
+		testCase := JUnitTestCase{
 			Classname: xmlsafe.Sanitize(cve.Image),
 			Name:      name,
-			Failure: &JUnitFailure{
+		}
+		if isVEXSuppressed(cve.VexStatus) {
+			testCase.SkipMessage = &JUnitSkipMessage{
+				Message:  xmlsafe.Sanitize(vexSkipMessage(cve)),
+				Contents: xmlsafe.Sanitize(contents),
+			}
+		} else {
+			testCase.Failure = &JUnitFailure{
 				Type:     "Vulnerability",
 				Message:  xmlsafe.Sanitize(fmt.Sprintf("%s severity vulnerability found in package %s", cve.Severity, cve.Package)),
 				Contents: xmlsafe.Sanitize(contents),
-			},
-		})
+			}
+		}
+		testCases = append(testCases, testCase)
 	}
 	return testCases
 }
+
+// vexSkipMessage explains why a CVE ruled out by VEX is not a failure.
+func vexSkipMessage(cve imageprinter.CVE) string {
+	msg := "VEX status " + normalizeVEXStatus(cve.VexStatus)
+	if cve.VexJustification != "" {
+		msg += ": " + cve.VexJustification
+	}
+	return msg
+}
+
 func testsCases(results *cautils.OPASessionObj, controls reportsummary.IControlsSummaries, classname string) []JUnitTestCase {
 	if controls == nil {
 		return nil
@@ -565,7 +592,7 @@ func resourceToString(resource workloadinterface.IMetadata, sourcePath string) s
 	if resource.GetNamespace() != "" {
 		s += fmt.Sprintf("namespace: %s", resource.GetNamespace()) + sep
 	}
-	s += fmt.Sprintf("name: %s", resource.GetName())
+	s += fmt.Sprintf("name: %s", resourceDisplayName(resource))
 	if sourcePath != "" {
 		s += sep + fmt.Sprintf("sourcePath: %s", sourcePath)
 	}

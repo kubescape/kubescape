@@ -425,6 +425,26 @@ func TestGitLabImageVulnerabilityID_UnspecifiedPlatformIsUnchanged(t *testing.T)
 		gitLabImageVulnerabilityID("docker.io/library/nginx:1.25", "zlib1g", "1.2.13", "CVE-2023-45853", ""))
 }
 
+// Images, packages and versions can all contain the "/" that joins the parts of an id.
+func TestGitLabImageVulnerabilityID_SlashInAPartDoesNotCollide(t *testing.T) {
+	type finding struct{ image, pkg, version string }
+
+	for name, pair := range map[string][2]finding{
+		"image and package":       {{"example.com/a", "b/c", "1.0"}, {"example.com/a/b", "c", "1.0"}},
+		"package and version":     {{"example.com/a", "b/c", "1.0"}, {"example.com/a", "b", "c/1.0"}},
+		"package already escaped": {{"example.com/a", "b/c", "1.0"}, {"example.com/a", "b%2Fc", "1.0"}},
+		"version already escaped": {{"example.com/a", "b", "c/1.0"}, {"example.com/a", "b", "c%2F1.0"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, platform := range []string{"", "linux/amd64"} {
+				first := gitLabImageVulnerabilityID(pair[0].image, pair[0].pkg, pair[0].version, "CVE-2026-0001", platform)
+				second := gitLabImageVulnerabilityID(pair[1].image, pair[1].pkg, pair[1].version, "CVE-2026-0001", platform)
+				assert.NotEqual(t, first, second, "platform %q", platform)
+			}
+		})
+	}
+}
+
 // TestGitLabImageVulnerability_PlatformIsPartOfIdentity checks the mapper passes the platform
 // through to the id. It reports the platform in the description, so without this the same CVE
 // on the same package and version across two platform scans of a multi-arch image produced one
@@ -472,6 +492,42 @@ func TestGitLabImageScan_PlatformVariantsGetDistinctIDs(t *testing.T) {
 		"two platform variants of one image must not share an id within a single report")
 }
 
+func TestGitLabSASTImageScan_SuppressesVEXNotAffectedAndFixed(t *testing.T) {
+	mkMatch := func(id, sev, pkg string) match.Match {
+		return match.Match{
+			Package: grypepkg.Package{ID: grypepkg.ID(pkg + "-1"), Name: pkg, Version: "1.0.0"},
+			Vulnerability: vulnerability.Vulnerability{
+				Metadata: &vulnerability.Metadata{ID: id, Severity: sev},
+			},
+		}
+	}
+
+	report := gitLabImageReportFor(t, []cautils.ImageScanData{{
+		Image:    "nginx:1.25",
+		Platform: "linux/amd64",
+		Matches: match.NewMatches(
+			mkMatch("CVE-2026-0001", "Critical", "openssl"),
+			mkMatch("CVE-2026-0002", "High", "zlib1g"),
+			mkMatch("CVE-2026-0003", "Medium", "curl"),
+			mkMatch("CVE-2026-0004", "Low", "bash"),
+		),
+		VexStatuses: map[string]cautils.VexStatus{
+			"CVE-2026-0001": {Status: "not_affected", Justification: "component_not_present"},
+			"CVE-2026-0002": {Status: "fixed"},
+			"CVE-2026-0003": {Status: "under_investigation"},
+		},
+	}})
+
+	require.Len(t, report.Vulnerabilities, 2)
+	assert.ElementsMatch(t, []string{
+		"CVE-2026-0003 in curl 1.0.0",
+		"CVE-2026-0004 in bash 1.0.0",
+	}, []string{
+		report.Vulnerabilities[0].Name,
+		report.Vulnerabilities[1].Name,
+	})
+}
+
 // gitLabImageReportFor runs the printer against image scan data and returns the decoded report
 func gitLabImageReportFor(t *testing.T, imageScanData []cautils.ImageScanData) gitLabSASTReport {
 	t.Helper()
@@ -493,6 +549,116 @@ func gitLabImageReportFor(t *testing.T, imageScanData []cautils.ImageScanData) g
 	var report gitLabSASTReport
 	require.NoError(t, json.Unmarshal(raw, &report))
 	return report
+}
+
+// Grype reports a package found at two locations of an image as two matches. They
+// share an id, so the report must hold one finding, carrying the higher severity
+// and every fix version whichever match comes first.
+func TestGitLabImageScan_MergesPackageFoundAtSeveralLocations(t *testing.T) {
+	at := func(pkgID, version, severity string, fixVersions ...string) match.Match {
+		return match.Match{
+			Package: grypepkg.Package{ID: grypepkg.ID(pkgID), Name: "stdlib", Version: version},
+			Vulnerability: vulnerability.Vulnerability{
+				Reference: vulnerability.Reference{ID: "CVE-2026-0001", Namespace: "namespace-" + pkgID},
+				Metadata:  &vulnerability.Metadata{ID: "CVE-2026-0001", Severity: severity},
+				Fix:       vulnerability.Fix{Versions: fixVersions, State: vulnerability.FixStateFixed},
+			},
+		}
+	}
+	const app, helper = "app-binary", "helper-binary"
+
+	for name, matches := range map[string]match.Matches{
+		"high first": match.NewMatches(at(app, "go1.22.0", "High", "1.22.5"), at(helper, "go1.22.0", "Low", "1.22.5", "1.23.1")),
+		"low first":  match.NewMatches(at(app, "go1.22.0", "Low", "1.22.5"), at(helper, "go1.22.0", "High", "1.22.5", "1.23.1")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, 2, matches.Count())
+			report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})
+			require.Len(t, report.Vulnerabilities, 1)
+			assert.Equal(t, "High", report.Vulnerabilities[0].Severity)
+			assert.Contains(t, report.Vulnerabilities[0].Description, "(severity: High)")
+			assert.Contains(t, report.Vulnerabilities[0].Description, "Fix available in version(s): 1.22.5, 1.23.1.")
+		})
+	}
+
+	t.Run("all fix versions first", func(t *testing.T) {
+		matches := match.NewMatches(at(app, "go1.22.0", "High", "1.22.4", "1.22.5"), at(helper, "go1.22.0", "High", "1.22.5"))
+		report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})
+		require.Len(t, report.Vulnerabilities, 1)
+		assert.Contains(t, report.Vulnerabilities[0].Description, "Fix available in version(s): 1.22.4, 1.22.5.")
+	})
+
+	for _, severities := range [][2]string{{"Unknown", "Negligible"}, {"Negligible", "Unknown"}} {
+		t.Run(severities[0]+" then "+severities[1], func(t *testing.T) {
+			matches := match.NewMatches(at(app, "go1.22.0", severities[0], "1.22.4"), at(helper, "go1.22.0", severities[1], "1.22.5"))
+			report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})
+			require.Len(t, report.Vulnerabilities, 1)
+			assert.Equal(t, "Info", report.Vulnerabilities[0].Severity)
+		})
+	}
+
+	for name, withSignals := range map[string]string{"KEV and EPSS on the first": app, "KEV and EPSS on the second": helper} {
+		t.Run(name, func(t *testing.T) {
+			first, second := at(app, "go1.22.0", "High", "1.22.5"), at(helper, "go1.22.0", "High", "1.22.5")
+			signals := first.Vulnerability.Metadata
+			if withSignals == helper {
+				signals = second.Vulnerability.Metadata
+			}
+			signals.KnownExploited = []vulnerability.KnownExploited{{CVE: "CVE-2026-0001"}}
+			signals.EPSS = []vulnerability.EPSS{{CVE: "CVE-2026-0001", EPSS: 0.639, Percentile: 0.99}}
+			report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: match.NewMatches(first, second)}})
+			require.Len(t, report.Vulnerabilities, 1)
+			details := report.Vulnerabilities[0].Details
+			assert.Equal(t, true, details["kev"].Value)
+			assert.Equal(t, "63.9% (99th)", details["epss"].Value)
+		})
+	}
+
+	t.Run("different versions stay apart", func(t *testing.T) {
+		matches := match.NewMatches(at(app, "go1.22.0", "High"), at(helper, "go1.21.0", "High"))
+		report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})
+		assert.Len(t, report.Vulnerabilities, 2)
+	})
+}
+
+// Image references and Go package names contain "/", the separator of the id's
+// parts. Findings that differ only in where it falls must not be merged or share an id.
+func TestGitLabImageScan_KeepsFindingsWithSlashesInTheirNamesApart(t *testing.T) {
+	scan := func(image, pkg, severity, fixVersion string) cautils.ImageScanData {
+		return cautils.ImageScanData{Image: image, Matches: match.NewMatches(match.Match{
+			Package: grypepkg.Package{ID: grypepkg.ID(pkg), Name: pkg, Version: "v1.0.0"},
+			Vulnerability: vulnerability.Vulnerability{
+				Reference: vulnerability.Reference{ID: "CVE-2026-0001", Namespace: "namespace"},
+				Metadata:  &vulnerability.Metadata{ID: "CVE-2026-0001", Severity: severity},
+				Fix:       vulnerability.Fix{Versions: []string{fixVersion}, State: vulnerability.FixStateFixed},
+			},
+		})}
+	}
+	first := scan("example.com/a", "b/c", "High", "v1.1.0")
+	second := scan("example.com/a/b", "c", "Low", "v1.2.0")
+
+	for name, data := range map[string][]cautils.ImageScanData{
+		"first image first":  {first, second},
+		"second image first": {second, first},
+	} {
+		t.Run(name, func(t *testing.T) {
+			report := gitLabImageReportFor(t, data)
+			require.Len(t, report.Vulnerabilities, 2)
+			byImage := map[string]gitLabVulnerability{}
+			for _, v := range report.Vulnerabilities {
+				byImage[v.Location.File] = v
+			}
+			a, b := byImage["example.com/a"], byImage["example.com/a/b"]
+			assert.NotEqual(t, a.ID, b.ID, "different findings must not share a published id")
+
+			assert.Equal(t, "b/c", a.Location.Dependency.Package.Name)
+			assert.Equal(t, "High", a.Severity)
+			assert.Contains(t, a.Description, "Fix available in version(s): v1.1.0.")
+			assert.Equal(t, "c", b.Location.Dependency.Package.Name)
+			assert.Equal(t, "Low", b.Severity)
+			assert.Contains(t, b.Description, "Fix available in version(s): v1.2.0.")
+		})
+	}
 }
 
 // TestGitLabImageScan_LocationHasFile guards against #2782's schema violation: the

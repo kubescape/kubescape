@@ -276,6 +276,8 @@ func TestParsePath_Malformed(t *testing.T) {
 		"metadata.lab els",               // space in a bare key
 		`metadata.labels\app`,            // backslash in a bare key
 		"metadata.labels[app foo]=value", // same, in the <path>=<value> form
+		"spec.containers[99999999999999999999999999999999].image", // unquoted numeric index overflows int
+		"[99999999999999999999999999999999].spec",                 // overflowing index with no key to qualify
 	} {
 		t.Run(path, func(t *testing.T) {
 			segments, err := ParsePath(path)
@@ -283,6 +285,146 @@ func TestParsePath_Malformed(t *testing.T) {
 			assert.Nil(t, segments)
 		})
 	}
+}
+
+// TestParsePath_OverflowingNumericIndex pins that an unquoted all-digit bracket
+// too long for an int is rejected as ErrMalformedPath rather than silently
+// becoming a map key. A quoted key with the same digits stays a valid map key.
+func TestParsePath_OverflowingNumericIndex(t *testing.T) {
+	const (
+		overflow = "99999999999999999999999999999999"
+		path     = "metadata.labels[" + overflow + "]"
+		quoted   = `metadata.labels['` + overflow + `']`
+	)
+	obj := map[string]any{
+		"metadata": map[string]any{
+			"labels": map[string]any{overflow: "wrong-key-value"},
+		},
+	}
+
+	value, ok := ExtractRawValue(obj, path)
+	t.Logf("ExtractRawValue(%q) -> value=%q ok=%t", path, value, ok)
+	segments, err := ParsePath(path)
+	t.Logf("ParsePath(%q) -> segments=%v err=%v", path, segments, err)
+	assert.False(t, ok, "overflowing numeric index must not resolve to a map key")
+	assert.Empty(t, value)
+	assert.ErrorIs(t, err, ErrMalformedPath)
+	assert.Nil(t, segments)
+
+	// The quoted spelling is how a rule names a literal all-digit key.
+	quotedSegments, quotedErr := ParsePath(quoted)
+	t.Logf("ParsePath(%q) -> segments=%v err=%v", quoted, quotedSegments, quotedErr)
+	assert.NoError(t, quotedErr)
+	assert.Equal(t, []Segment{seg("metadata", -1), seg("labels", -1), seg(overflow, -1)}, quotedSegments)
+}
+
+func TestQuoteOverflowingDigits(t *testing.T) {
+	const big = "12345678901234567890" // > math.MaxInt64 and > math.MaxInt32
+	cases := []struct {
+		name          string
+		path          string
+		want          string
+		stillRejected bool
+	}{
+		{
+			name: "overflowing ConfigMap key is quoted",
+			path: "data[" + big + "]",
+			want: "data['" + big + "']",
+		},
+		{
+			name: "in-range list index stays an index",
+			path: "spec.containers[0].image",
+			want: "spec.containers[0].image",
+		},
+		{
+			name: "in-range numeric bracket is unchanged even on a map key",
+			path: "data[12345]",
+			want: "data[12345]",
+		},
+		{
+			name: "list index kept alongside overflowing key",
+			path: "spec.containers[0].env[" + big + "].value",
+			want: "spec.containers[0].env['" + big + "'].value",
+		},
+		{
+			name: "already single-quoted key unchanged",
+			path: "data['" + big + "']",
+			want: "data['" + big + "']",
+		},
+		{
+			name: "already double-quoted key unchanged",
+			path: `data["` + big + `"]`,
+			want: `data["` + big + `"]`,
+		},
+		{
+			name: "value suffix preserved verbatim including brackets",
+			path: "spec.labels[" + big + "]=--value[99999999999999999999]=x",
+			want: "spec.labels['" + big + "']=--value[99999999999999999999]=x",
+		},
+		{
+			name: "equals inside quoted key is not a value separator",
+			path: "data['a=b'][" + big + "]",
+			want: "data['a=b']['" + big + "']",
+		},
+		{
+			name: "leading bracket overflow quoted",
+			path: "[" + big + "].spec",
+			want: "['" + big + "'].spec",
+		},
+		{
+			name:          "malformed unclosed overflowing bracket unchanged",
+			path:          "data[" + big,
+			want:          "data[" + big,
+			stillRejected: true,
+		},
+		{
+			name:          "malformed unclosed quote unchanged",
+			path:          "data['x][" + big + "]",
+			want:          "data['x][" + big + "]",
+			stillRejected: true,
+		},
+		{
+			name:          "malformed space inside bracket unchanged",
+			path:          "data[123 456][" + big + "]",
+			want:          "data[123 456][" + big + "]",
+			stillRejected: true,
+		},
+		{
+			name: "empty path unchanged",
+			path: "",
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := QuoteOverflowingDigits(tc.path)
+			assert.Equal(t, tc.want, got)
+			if tc.stillRejected {
+				_, err := ParsePath(got)
+				assert.ErrorIs(t, err, ErrMalformedPath)
+			}
+		})
+	}
+
+	// The normalized path parses to the exact segments master's parser produced
+	// for the unquoted spelling via its overflow-to-map-key fallback, and
+	// resolves the map entry.
+	obj := map[string]any{"data": map[string]any{big: "secret-value"}}
+	norm := QuoteOverflowingDigits("data[" + big + "]")
+	segments, err := ParsePath(norm)
+	require.NoError(t, err)
+	assert.Equal(t, []Segment{seg("data", -1), seg(big, -1)}, segments)
+	assert.Equal(t, big, segments[1].Key)
+	assert.Equal(t, -1, segments[1].Index)
+
+	val, ok := ExtractRawValue(obj, norm)
+	assert.True(t, ok)
+	assert.Equal(t, "secret-value", val)
+
+	// ParsePath itself stays strict on the raw unquoted path.
+	_, err = ParsePath("data[" + big + "]")
+	assert.ErrorIs(t, err, ErrMalformedPath)
 }
 
 // TestParsePath_Empty covers input with no path in it at all, which is not an

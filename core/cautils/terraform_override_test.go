@@ -1492,7 +1492,7 @@ locals {
 	assert.NotSame(t, body.Blocks[0], merged.Blocks[0])
 
 	// Evaluated, the later override wins.
-	locals, _ := resolveLocals(result.files, nil)
+	locals, _ := resolveLocals(result.files, nil, nil)
 	for name, want := range map[string]int64{"a": 2, "b": 3, "c": 3, "d": 1, "e": 2} {
 		got, _ := locals[name].AsBigFloat().Int64()
 		assert.Equal(t, want, got, name)

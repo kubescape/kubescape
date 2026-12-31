@@ -90,6 +90,14 @@ func TestCoverageHonorsPolicySelectors(t *testing.T) {
 			name:   "invalid object selector never grants coverage",
 			object: map[string]any{"matchLabels": map[string]any{"tier": int64(1)}}, resource: pod,
 		},
+		{
+			name:      "non-map namespace selector never grants coverage",
+			namespace: "env=prod", resource: pod,
+		},
+		{
+			name:   "non-map object selector never grants coverage",
+			object: []any{"tier=critical"}, resource: pod,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			policy := policyWithSelectors("policy", tc.namespace, tc.object)

@@ -51,7 +51,12 @@ type excludeCapabilities struct {
 	useDocChanges   bool
 	supportsCreate  bool
 	supportsResolve bool
+	// onRejected is told why no Exclude action is offered on a rejected file.
+	onRejected func(error)
 }
+
+// errExceptionsRejected marks a file that a scan would not load at all.
+var errExceptionsRejected = errors.New("the scan rejects this exceptions file")
 
 type excludeActionFinding struct {
 	ControlID         string `json:"controlID"`
@@ -118,10 +123,16 @@ type excludeTargetKey struct {
 }
 
 func excludeActionTitle(f fileFinding) string {
+	title := fmt.Sprintf("Kubescape: Exclude %s for %s/%s", f.ControlID, f.ResourceKind, f.ResourceName)
 	if f.ResourceNamespace != "" {
-		return fmt.Sprintf("Kubescape: Exclude %s for %s/%s (%s)", f.ControlID, f.ResourceKind, f.ResourceName, f.ResourceNamespace)
+		title += fmt.Sprintf(" (%s)", f.ResourceNamespace)
 	}
-	return fmt.Sprintf("Kubescape: Exclude %s for %s/%s", f.ControlID, f.ResourceKind, f.ResourceName)
+	if f.RBACSubject {
+		// The exception selects only the subject, so it hides the control's
+		// findings for that subject from all of its bindings.
+		title += " in every binding"
+	}
+	return title
 }
 
 func namespaceAttribute(kind, namespace, name string) string {
@@ -191,6 +202,9 @@ func buildExcludeCodeActions(
 
 	snap, err := loadExceptionsSnapshot(exceptionsPath, openDoc, caps.useDocChanges, caps.supportsCreate)
 	if err != nil {
+		if errors.Is(err, errExceptionsRejected) && caps.onRejected != nil {
+			caps.onRejected(err)
+		}
 		return nil
 	}
 	if snap.exists && (snap.version == nil || !caps.useDocChanges) {
@@ -333,6 +347,9 @@ func loadExceptionsSnapshot(
 	doc, err := prepareExceptionsDocument(origText, encoding, hasUTF8BOM)
 	if err != nil {
 		return exceptionsSnapshot{}, err
+	}
+	if doc.rejected != nil {
+		return exceptionsSnapshot{}, fmt.Errorf("%w: %w", errExceptionsRejected, doc.rejected)
 	}
 	return exceptionsSnapshot{
 		doc:       doc,
@@ -497,6 +514,7 @@ func probeExceptionsEncoding(exceptionsPath string) (encoding exceptionsEncoding
 // actions can each emit a small O(1) TextEdit without re-parsing, re-encoding,
 // or diffing the existing file body.
 type exceptionsDocument struct {
+	rejected             error // why a scan would not load the file
 	policies             []armotypes.PostureExceptionPolicy
 	usedNames            map[string]struct{}
 	emptyFile            bool
@@ -576,7 +594,9 @@ func prepareExceptionsDocument(origText string, encoding exceptionsEncoding, has
 			if err != nil {
 				return nil, err
 			}
-			doc.policies = parsed
+			// One invalid entry makes a scan drop the whole file, so an edit
+			// appended to it would exclude nothing: no action is offered.
+			doc.policies, doc.rejected = getter.ParseExceptions([]byte(trimmed))
 			doc.usedNames = make(map[string]struct{}, len(parsed))
 			for _, p := range parsed {
 				if p.Name != "" {
@@ -1330,8 +1350,26 @@ func watchExceptionsFileWithHooks(
 		return false
 	}
 
+	notify := func(path string) {
+		onChange()
+		if onMatchedEvent != nil {
+			onMatchedEvent(path, targetPath)
+		}
+	}
+
+	var linkCheck <-chan time.Time
 	for {
+		// On macOS, kqueue can miss a symlink replaced by a rename at
+		// the same path. Recheck only paths with symlink components.
+		if runtime.GOOS == "darwin" && len(symlinkAncestors) > 0 && linkCheck == nil {
+			linkCheck = time.After(time.Second)
+		}
 		select {
+		case <-linkCheck:
+			linkCheck = nil
+			if syncWatches() {
+				notify(cleanLink)
+			}
 		case <-ctx.Done():
 			return
 		case ev, ok := <-watcher.Events:
@@ -1345,10 +1383,7 @@ func watchExceptionsFileWithHooks(
 			matched := matchesFile(ev.Name) || matchesWatchedParentRemoval(ev)
 			newlyReady := syncWatches()
 			if matched || newlyReady {
-				onChange()
-				if onMatchedEvent != nil {
-					onMatchedEvent(ev.Name, targetPath)
-				}
+				notify(ev.Name)
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {

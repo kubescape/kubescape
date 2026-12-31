@@ -855,7 +855,7 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			continue
 		}
 		key := attributeKeyFor(path, name)
-		out[key] = value
+		out[key] = c.references.sensitivity.markFields(value, attr.Expr, evalCtx, val)
 		parent.field(key, attr.NameRange).expression(attr.Expr, evalCtx)
 	}
 	if c.exhausted {
@@ -1004,6 +1004,7 @@ func extractTypedResourceManifests(body hcl.Body, evalCtx *hcl.EvalContext, refe
 		}
 
 		path := block.Labels[0] + "." + block.Labels[1]
+		reference.sensitivity.startBlock()
 		instances, err := terraformResourceInstances(
 			syntaxAttribute(block.Body, "count"), syntaxAttribute(block.Body, "for_each"),
 			evalCtx, reference, path, reference.sourceSize(block.Body, block.Range().End.Byte-block.Range().Start.Byte))
@@ -1018,10 +1019,13 @@ func extractTypedResourceManifests(body hcl.Body, evalCtx *hcl.EvalContext, refe
 		var converted []terraformManifest
 		for _, instanceCtx := range instances {
 			source := newTerraformLocation(block.DefRange())
+			source.Instance = terraformInstanceKey(instanceCtx)
+			object := typedResourceManifest(&converter, block, gvk.apiVersion, gvk.kind, instanceCtx, path, source)
 			converted = append(converted, terraformManifest{
-				resource: path,
-				object:   typedResourceManifest(&converter, block, gvk.apiVersion, gvk.kind, instanceCtx, path, source),
-				source:   source,
+				resource:        path,
+				object:          object,
+				source:          source,
+				sensitiveFields: reference.sensitivity.takeFields(object),
 			})
 		}
 		for _, err := range resourceErrs {
@@ -1317,6 +1321,7 @@ type terraformReferenceChecker struct {
 	// sourceSizes holds the source size of resource bodies merged from
 	// override files, whose own source ranges cover only the base block.
 	sourceSizes map[*hclsyntax.Body]int
+	sensitivity *terraformSensitivity
 }
 
 // sourceSize is the source size in bytes of a resource block with the given

@@ -49,6 +49,16 @@ func TestApplyFixToJSONContentRewritesTheValue(t *testing.T) {
 	assert.Equal(t, false, securityContext["allowPrivilegeEscalation"])
 }
 
+func TestApplyFixToJSONContentPreservesTrailingBackslash(t *testing.T) {
+	value := `C:\new\`
+	expression := FixPathToValidYamlExpression("target", value, 0)
+	got, err := applyFixToJSONContent(context.Background(), `{"target":"old"}`, expression, nil)
+	require.NoError(t, err)
+	var decoded map[string]string
+	require.NoError(t, json.Unmarshal([]byte(got), &decoded))
+	require.Equal(t, value, decoded["target"])
+}
+
 func TestApplyFixToJSONContentAddsAMissingField(t *testing.T) {
 	fixed, err := applyFixToJSONContent(context.Background(), jsonDeployment,
 		`select(di==0) | .spec.template.spec.automountServiceAccountToken |= false`, nil)
@@ -183,9 +193,8 @@ func TestBuildPatchKeepsWhatTheFixDoesNotTouchInAJSONManifest(t *testing.T) {
 	assert.Equal(t, []string{`  "spec": {"containers": [{"name": "c", "image": "nginx:1.25"}]}`}, added)
 }
 
-// A field a fix adds can't be written into JSON in place, so the file is
-// re-encoded then, and stays JSON.
-func TestApplyFixToFileContentReEncodesAJSONManifestWhenAFixAddsAField(t *testing.T) {
+// A field a fix adds is written as JSON, so the file stays JSON.
+func TestApplyFixToFileContentKeepsAJSONManifestJSONWhenAFixAddsAField(t *testing.T) {
 	const expression = `select(di==0) | .spec.containers[0].securityContext.privileged |= false`
 	fixes := []ResourceFixInfo{{
 		Resource:        podResource("first"),

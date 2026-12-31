@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http/httptrace"
 	"os"
 	"slices"
@@ -296,6 +297,10 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	sessionObj.KindFilterContext, err = k8sHandler.collectRbacResources(allResources, scanInfo, sessionObj.KindFilterContext)
 	if err != nil {
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
+	}
+	// After the last list of bindings: a namespace created in between is not missing.
+	if needsClusterNamespaces(scanInfo, sessionObj) {
+		sessionObj.ClusterNamespaces = k8sHandler.collectClusterNamespaces(ctx)
 	}
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
 
@@ -766,6 +771,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
 	}
 	resident.KindFilterContext = residentContext
+	// After the last list of bindings: a namespace created in between is not missing.
+	if needsClusterNamespaces(scanInfo, sessionObj) {
+		sessionObj.ClusterNamespaces = k8sHandler.collectClusterNamespaces(ctx)
+	}
 
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
 
@@ -1839,7 +1848,7 @@ func (k8sHandler *K8sResourceHandler) pullWorkerNodesNumber(ctx context.Context)
 
 // namespacedResourcesToEstimate is the set of common namespaced GVRs used to
 // estimate cluster size. These cover the vast majority of resources in a
-// typical cluster and keep the estimate cheap (one limit=1 LIST per type).
+// typical cluster and keep the unfiltered estimate cheap (one limit=1 LIST per type).
 var namespacedResourcesToEstimate = []schema.GroupVersionResource{
 	{Group: "", Version: "v1", Resource: "pods"},
 	{Group: "", Version: "v1", Resource: "services"},
@@ -1858,63 +1867,98 @@ var namespacedResourcesToEstimate = []schema.GroupVersionResource{
 	{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "rolebindings"},
 }
 
-// EstimateClusterSize estimates the number of namespaced resources in the
-// cluster by issuing LIST requests (limit=1) to the API server and summing the
-// returned items and remainingItemCount from each response. A per-GVR failure
-// (type unavailable, or the service account lacking read access) is tolerated,
-// but if no representative type can be listed at all the estimate is useless —
-// returning (0, nil) would be indistinguishable from a genuinely small cluster
-// — so the function reports the failure and lets the caller fall back to
-// non-streaming.
+// EstimateClusterSize estimates the number of namespaced resources in the scan
+// scope using limit=1 LIST requests and remainingItemCount. A failed LIST is
+// tolerated unless no representative resource could be listed at all.
 func (k8sHandler *K8sResourceHandler) EstimateClusterSize(ctx context.Context, scanInfo *cautils.ScanInfo) (int, error) {
 	if k8sHandler.k8s == nil || k8sHandler.k8s.DynamicClient == nil {
 		return 0, fmt.Errorf("kubernetes client not available")
 	}
 
 	namespaces := splitNamespaces(scanInfo.IncludeNamespaces)
+	var excluded []string
+	if len(namespaces) == 0 {
+		namespaces = []string{metav1.NamespaceAll}
+		excluded = splitNamespaces(scanInfo.ExcludedNamespaces)
+	}
 
 	var total int
 	var ok int
 	for _, gvr := range namespacedResourcesToEstimate {
-		if len(namespaces) > 0 {
-			// Scope estimation to the included namespaces only.
-			for _, ns := range namespaces {
-				result, err := k8sHandler.k8s.DynamicClient.Resource(gvr).Namespace(ns).List(ctx, metav1.ListOptions{Limit: 1})
-				if err != nil {
-					logger.L().Ctx(ctx).Debug("estimate: LIST failed",
-						helpers.String("gvr", gvr.Resource),
-						helpers.String("namespace", ns),
-						helpers.Error(err))
-					continue
-				}
-				ok++
-				total += len(result.Items)
-				if rc := result.GetRemainingItemCount(); rc != nil {
-					total += int(*rc)
-				}
+		resource := k8sHandler.k8s.DynamicClient.Resource(gvr)
+		for _, ns := range namespaces {
+			if err := ctx.Err(); err != nil {
+				return 0, err
 			}
-		} else {
-			// No include filter: query across all namespaces.
-			result, err := k8sHandler.k8s.DynamicClient.Resource(gvr).Namespace("").List(ctx, metav1.ListOptions{Limit: 1})
+			result, err := resource.Namespace(ns).List(ctx, metav1.ListOptions{Limit: 1})
 			if err != nil {
 				logger.L().Ctx(ctx).Debug("estimate: LIST failed",
 					helpers.String("gvr", gvr.Resource),
+					helpers.String("namespace", ns),
 					helpers.Error(err))
 				continue
 			}
 			ok++
-			total += len(result.Items)
-			if rc := result.GetRemainingItemCount(); rc != nil {
-				total += int(*rc)
+			count, complete := estimateListCount(result)
+			if len(excluded) > 0 && complete && count > 0 {
+				count = subtractExcludedResourceCounts(ctx, resource, excluded, result.GetResourceVersion(), count)
 			}
+			total += min(count, math.MaxInt-total)
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if ok == 0 {
 		return 0, fmt.Errorf("no resource types could be listed for cluster size estimate")
 	}
 
 	return total, nil
+}
+
+// estimateListCount reports whether the page accounts for the entire list.
+func estimateListCount(list *unstructured.UnstructuredList) (int, bool) {
+	count := len(list.Items)
+	hasMore := list.GetContinue() != ""
+	remaining := list.GetRemainingItemCount()
+	if remaining == nil || *remaining < 0 {
+		return count, remaining == nil && !hasMore
+	}
+	if *remaining > int64(math.MaxInt-count) {
+		return math.MaxInt, false
+	}
+	return count + int(*remaining), (*remaining > 0) == hasMore
+}
+
+// Subtraction adds at most one limit=1 LIST per excluded namespace for this
+// resource type. Read the same snapshot and keep the original estimate if
+// any exclusion count cannot be established.
+func subtractExcludedResourceCounts(ctx context.Context, resource dynamic.NamespaceableResourceInterface, excluded []string, version string, count int) int {
+	if version == "" || version == "0" {
+		return count
+	}
+	opts := metav1.ListOptions{
+		Limit:                1,
+		ResourceVersion:      version,
+		ResourceVersionMatch: metav1.ResourceVersionMatchExact,
+	}
+	scopedCount := count
+	for _, ns := range excluded {
+		if ctx.Err() != nil {
+			return count
+		}
+		result, err := resource.Namespace(ns).List(ctx, opts)
+		if err != nil || result.GetResourceVersion() != version {
+			return count
+		}
+		excludedCount, complete := estimateListCount(result)
+		if !complete || excludedCount > scopedCount {
+			return count
+		}
+		scopedCount -= excludedCount
+	}
+	return scopedCount
 }
 
 func (k8sHandler *K8sResourceHandler) setCloudProvider(ctx context.Context) error {

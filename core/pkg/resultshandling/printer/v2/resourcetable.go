@@ -76,7 +76,7 @@ func failedResourcesInPrintOrder(opaSessionObj *cautils.OPASessionObj) []scanned
 
 		var absPath string
 		if relPath != "" {
-			absPath = filepath.Join(effectiveBasePath(resourceSource, basePath), relPath)
+			absPath = filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath)
 		}
 
 		failed = append(failed, scannedResource{
@@ -98,7 +98,7 @@ func (prettyPrinter *PrettyPrinter) resourceTable(opaSessionObj *cautils.OPASess
 		summary = &opaSessionObj.Report.SummaryDetails
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
 	for _, scanned := range failedResourcesInPrintOrder(opaSessionObj) {
 		resourceID := scanned.resourceID
 		result := opaSessionObj.ResourcesResult[resourceID]
@@ -114,7 +114,7 @@ func (prettyPrinter *PrettyPrinter) resourceTable(opaSessionObj *cautils.OPASess
 		}
 		fmt.Fprintf(prettyPrinter.writer, "ApiVersion: %s\n", sanitizeText(resource.GetApiVersion()))
 		fmt.Fprintf(prettyPrinter.writer, "Kind: %s\n", sanitizeText(resource.GetKind()))
-		fmt.Fprintf(prettyPrinter.writer, "Name: %s\n", sanitizeText(resource.GetName()))
+		fmt.Fprintf(prettyPrinter.writer, "Name: %s\n", sanitizeText(resourceDisplayName(resource)))
 		if resource.GetNamespace() != "" {
 			fmt.Fprintf(prettyPrinter.writer, "Namespace: %s\n", sanitizeText(resource.GetNamespace()))
 		}
@@ -195,7 +195,7 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 	}
 	docIndex, ok := getDocIndex(opaSessionObj, scanned.resourceID)
 	if ok {
-		resolver := caches.get(scanned.absPath).locationResolver(scanned.absPath, "evidence")
+		resolver := caches.forSource(scanned.absPath, reportedSource(opaSessionObj, scanned.resourceID)).locationResolver(scanned.absPath, "evidence")
 		if resolver == nil {
 			return nil
 		}
@@ -231,7 +231,7 @@ func (prettyPrinter *PrettyPrinter) pathLineResolver(opaSessionObj *cautils.OPAS
 		return nil
 	}
 
-	resolver := caches.get(scanned.absPath).locationResolver(scanned.absPath, "evidence")
+	resolver := caches.forSource(scanned.absPath, reportedSource(opaSessionObj, scanned.resourceID)).locationResolver(scanned.absPath, "evidence")
 	if resolver == nil {
 		return nil
 	}

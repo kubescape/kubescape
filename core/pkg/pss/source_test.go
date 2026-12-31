@@ -87,12 +87,12 @@ func TestParseLocalWorkloadSources_Positions(t *testing.T) {
 			want:    [][2]int{{1, 1}, {2, 1}},
 		},
 		{
-			name: "List items are located at the List",
+			name: "List items are located at their items",
 			file: "list.yaml",
 			content: sourcePod("a") + "---\n# a list\napiVersion: v1\nkind: List\nitems:\n" +
 				"- " + strings.ReplaceAll(strings.TrimSuffix(sourcePod("b"), "\n"), "\n", "\n  ") + "\n" +
 				"- " + strings.ReplaceAll(strings.TrimSuffix(sourcePod("c"), "\n"), "\n", "\n  ") + "\n",
-			want: [][2]int{{1, 1}, {11, 1}, {11, 1}},
+			want: [][2]int{{1, 1}, {14, 3}, {22, 3}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -121,8 +121,38 @@ func TestParseLocalWorkloadSources_Directory(t *testing.T) {
 	workloads, err := ParseLocalWorkloadSources([]string{dir})
 	require.NoError(t, err)
 	require.Len(t, workloads, 2)
-	assert.Equal(t, &Source{File: filepath.Join(dir, "a.yaml"), Line: 1, Column: 1}, workloads[0].Source)
-	assert.Equal(t, &Source{File: filepath.Join(dir, "b.yml"), Line: 2, Column: 1}, workloads[1].Source)
+	assert.Equal(t, &Source{File: filepath.Join(dir, "a.yaml"), Line: 1, Column: 1, UTF16Column: 1}, workloads[0].Source)
+	assert.Equal(t, &Source{File: filepath.Join(dir, "b.yml"), Line: 2, Column: 1, UTF16Column: 1}, workloads[1].Source)
+}
+
+func TestParseLocalWorkloadSources_UTF16ColumnsAcrossRecords(t *testing.T) {
+	first := streamPod("first", false)
+	first["metadata"].(map[string]any)["annotations"] = map[string]string{"example": "é中😀"}
+	unicodePod := jsonRecord(t, first)
+	asciiPod := jsonRecord(t, streamPod("ascii", false))
+	path := filepath.Join(t.TempDir(), "stream.json")
+	content := "\ufeff  " + unicodePod + " " + asciiPod + " " + asciiPod + "\r\n\t" + unicodePod + " " + asciiPod
+	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+
+	workloads, err := ParseLocalWorkloadSources([]string{path})
+	require.NoError(t, err)
+	require.Len(t, workloads, 5)
+
+	// é, 中 and 😀 take five more UTF-8 bytes than UTF-16 code units.
+	secondColumn := len(unicodePod) + 4
+	thirdColumn := secondColumn + len(asciiPod) + 1
+	lastColumn := len(unicodePod) + 3
+	want := []Source{
+		{File: path, Line: 1, Column: 3, UTF16Column: 3},
+		{File: path, Line: 1, Column: secondColumn, UTF16Column: secondColumn - 5},
+		{File: path, Line: 1, Column: thirdColumn, UTF16Column: thirdColumn - 5},
+		{File: path, Line: 2, Column: 2, UTF16Column: 2},
+		{File: path, Line: 2, Column: lastColumn, UTF16Column: lastColumn - 5},
+	}
+	for i, workload := range workloads {
+		require.NotNil(t, workload.Source)
+		assert.Equal(t, want[i], *workload.Source, "record %d", i+1)
+	}
 }
 
 func TestParseLocalWorkloadSourcesFromReader_NoSource(t *testing.T) {
@@ -148,8 +178,8 @@ func TestAggregateLocal_CarriesSource(t *testing.T) {
 	for _, r := range result.Results {
 		sources[r.Name] = r.Source
 	}
-	assert.Equal(t, &Source{File: path, Line: 1, Column: 1}, sources["good"])
-	assert.Equal(t, &Source{File: path, Line: 10, Column: 1}, sources["bad"])
+	assert.Equal(t, &Source{File: path, Line: 1, Column: 1, UTF16Column: 1}, sources["good"])
+	assert.Equal(t, &Source{File: path, Line: 10, Column: 1, UTF16Column: 1}, sources["bad"])
 
 	// Aggregate has no sources to carry.
 	for _, r := range Aggregate("", localWorkloadObjects(workloads), Baseline).Results {

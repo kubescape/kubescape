@@ -12,7 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 )
 
-// labelSelectorContextKinds lists, by API group and Kind, the objects a
+// evaluationContextKinds lists, by API group and Kind, the objects a
 // control joins on to decide a verdict about a workload, and which rarely
 // carry the workload's own labels: the RBAC objects behind its permissions
 // (C-0272) and the network policies that select its pods (C-0260).
@@ -21,7 +21,7 @@ import (
 // cluster-admin workload passed C-0272 and a workload covered by a
 // NetworkPolicy failed C-0260. The group is part of the key, so a custom
 // resource that reuses one of these names is still filtered.
-var labelSelectorContextKinds = map[groupName]struct{}{
+var evaluationContextKinds = map[groupName]struct{}{
 	{"", "serviceaccount"}:                              {},
 	{"rbac.authorization.k8s.io", "role"}:               {},
 	{"rbac.authorization.k8s.io", "clusterrole"}:        {},
@@ -48,10 +48,10 @@ var labelSelectorContextResources = map[groupName]struct{}{
 // groupName is an API group with a lower-case Kind or resource name.
 type groupName struct{ group, name string }
 
-// isLabelSelectorContextKind reports whether objects of kind in group are kept
-// as evaluation context when --label-selector does not match them.
-func isLabelSelectorContextKind(group, kind string) bool {
-	_, ok := labelSelectorContextKinds[groupName{group, strings.ToLower(kind)}]
+// isEvaluationContextKind reports whether the kind and API group identify
+// objects controls may need even when a scan filter excludes them.
+func isEvaluationContextKind(group, kind string) bool {
+	_, ok := evaluationContextKinds[groupName{group, strings.ToLower(kind)}]
 	return ok
 }
 
@@ -65,7 +65,7 @@ func labelSelectorForQuery(qr QueryableResource, labelSelector string) string {
 	}
 	group, _, resource := k8sinterface.StringToResourceGroup(qr.GroupVersionResourceTriplet)
 	if qr.Kind != "" {
-		if isLabelSelectorContextKind(group, qr.Kind) {
+		if isEvaluationContextKind(group, qr.Kind) {
 			return ""
 		}
 		return labelSelector
@@ -77,7 +77,7 @@ func labelSelectorForQuery(qr QueryableResource, labelSelector string) string {
 }
 
 // applyLabelSelectorContext adds to context the IDs of collected objects of a
-// context kind (see labelSelectorContextKinds) whose labels labelSelector does
+// context kind (see evaluationContextKinds) whose labels labelSelector does
 // not match. Controls still read them, but like kind-filter context they are
 // dropped from the results, the catalog and the namespace counts, so the
 // selector still decides what is reported. Objects the selector matches are
@@ -95,7 +95,7 @@ func applyLabelSelectorContext(allResources map[string]workloadinterface.IMetada
 	added := 0
 	for id, res := range allResources {
 		group, _ := k8sinterface.SplitApiVersion(res.GetApiVersion())
-		if !isLabelSelectorContextKind(group, res.GetKind()) {
+		if !isEvaluationContextKind(group, res.GetKind()) {
 			continue
 		}
 		if _, already := context[id]; already {

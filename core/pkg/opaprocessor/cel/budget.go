@@ -87,7 +87,13 @@ func (b *costBudget) reportDetails(details *cel.EvalDetails) error {
 	if *actual <= math.MaxInt64 {
 		cost = int64(*actual)
 	}
-	b.pending += cost
+	// Saturate instead of wrapping negative; a wrapped pending total would let
+	// charge bypass pending > b.remaining and overflow b.remaining.
+	if cost > math.MaxInt64-b.pending {
+		b.pending = math.MaxInt64
+	} else {
+		b.pending += cost
+	}
 	return nil
 }
 

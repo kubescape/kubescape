@@ -336,6 +336,15 @@ func restoreReport(sessionObj *cautils.OPASessionObj, snap reportSnapshot) {
 	sessionObj.NamespaceSummaries = snap.namespaceSummaries
 }
 
+// MarkIncomplete records a failure that makes coverage incomplete without
+// suppressing output for the results that were collected.
+func (rh *ResultsHandler) MarkIncomplete(err error) {
+	if rh == nil || err == nil {
+		return
+	}
+	rh.scanError = errors.Join(rh.scanError, err)
+}
+
 // HandleResults handles all necessary actions for the scan results
 func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.ScanInfo) (err error) {
 	if rh == nil {
@@ -347,7 +356,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	ctx, span := otel.Tracer(telemetry.TracerName).Start(ctx, "reporting")
 	defer func() {
 		if err != nil {
-			span.RecordError(err)
+			span.RecordError(telemetry.TraceError(err))
 		}
 		span.End()
 	}()
@@ -364,7 +373,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		if !telemetry.Active() {
 			return
 		}
-		telemetry.RecordScan(ctx, buildScanOutcome(rh.ScanData, rh.ImageScanData, scanInfo))
+		telemetry.RecordScan(ctx, buildScanOutcome(rh.ScanData, rh.ImageScanData, scanInfo, rh.partial || rh.scanError != nil))
 	}()
 
 	rh.PrepareVAPReport()
@@ -377,7 +386,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	// evaluator work.
 	if err := rh.attachAttackScenarioReport(scanInfo); err != nil {
 		closeErr := rh.closeConfiguredPrinters()
-		return errors.Join(err, closeErr)
+		return errors.Join(err, rh.scanError, closeErr)
 	}
 
 	if scanInfo.MinSeverity != "" || scanInfo.MaxSeverity != "" {
@@ -418,8 +427,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	for _, p := range rh.PrinterObjs {
 		if err := p.ActionPrint(ctx, rh.ScanData, filteredImageData); err != nil {
 			printErr = errors.Join(printErr, fmt.Errorf("output printer %T: %w", p, err))
-		}
-		if rh.ScanData != nil {
+		} else if rh.ScanData != nil {
 			p.Score(rh.GetComplianceScore())
 		}
 		if err := ClosePrinter(p); err != nil {
@@ -640,7 +648,11 @@ func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanI
 	case printer.GitLabCodeQualityFormat:
 		return printerv2.NewGitLabCodeQualityPrinter(scanInfo.ShowSecrets)
 	case printer.GitLabContainerScanningFormat:
-		return printerv2.NewGitLabContainerScanningPrinter()
+		gp := printerv2.NewGitLabContainerScanningPrinter()
+		if scanInfo != nil {
+			gp.SetAnonymized(scanInfo.Hide || scanInfo.EncryptionEnabled)
+		}
+		return gp
 	case printer.GitHubActionsFormat:
 		return printerv2.NewGitHubActionsPrinter()
 	case printer.CycloneDXFormat:
@@ -648,7 +660,11 @@ func NewPrinter(ctx context.Context, printFormat string, scanInfo *cautils.ScanI
 	case printer.SPDXFormat:
 		return printerv2.NewSPDXPrinter()
 	case printer.PolicyReportFormat:
-		return printerv2.NewPolicyReportPrinter()
+		pp := printerv2.NewPolicyReportPrinter()
+		if scanInfo != nil {
+			pp.SetLabelFiltered(scanInfo.LabelSelector != "")
+		}
+		return pp
 	case printer.ExceptionsFormat:
 		return printerv2.NewExceptionsPrinter()
 	default:

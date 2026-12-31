@@ -57,7 +57,7 @@ mkdir -p ~/.kubescape
 chmod 755 ~/.kubescape
 
 # Re-run the installation
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 ### Installation fails on Windows
@@ -174,7 +174,7 @@ curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh 
 3. Update Kubescape to get latest controls:
    ```bash
    # Re-run installation to get latest version
-   curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+   script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
    ```
 
 4. Download latest artifacts:
@@ -262,6 +262,8 @@ The selected platform is shown next to the image in scan summaries. See [multi-a
    If your registry uses bearer tokens, set `KUBESCAPE_REGISTRY_TOKEN` instead of username/password.
 
    For `kubescape scan --scan-images`, also pass `--registry-authority myregistry.io` so the credentials are only used for that registry.
+
+   When scanning a cluster, `--scan-images` also uses the workloads' image pull secrets. If an entry's `auth` holds a different login than its `username` and `password`, Kubescape tries `auth` first, as the kubelet does. The kubelet ignores the other login, but Kubescape tries it for the same registry after every other login has failed, including the ones you pass on the command line and your local Docker login. An image that scans this way may still fail to pull in the cluster, so make the fields agree.
 
    `kubescape patch` reads `KUBESCAPE_REGISTRY_USERNAME` / `KUBESCAPE_REGISTRY_PASSWORD` too (it has no token flag). Prefer them over `--password`, which is visible to other users on the host via `ps` and is written to your shell history:
 

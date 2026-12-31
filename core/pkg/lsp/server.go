@@ -36,6 +36,10 @@ const (
 // method is answered "method not found" by the embedded UnimplementedServer, and
 // no capability is advertised for it.
 type server struct {
+	// lastRejected is the exceptions-file error last shown to the user.
+	rejectedMu   sync.Mutex
+	lastRejected string
+
 	protocol.UnimplementedServer
 
 	scan           func(ctx context.Context, paths []string) (scanFindings, error)

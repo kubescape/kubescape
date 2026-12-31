@@ -51,6 +51,22 @@ func TestGetPrometheusDefaultScanCommand(t *testing.T) {
 			frameworksParam:  "nsa, , mitre",
 			wantFrameworkIDs: []string{"nsa", "mitre"},
 		},
+		{
+			name:            "all keyword scans all frameworks",
+			frameworksParam: "all",
+			wantScanAll:     true,
+		},
+		{
+			name:             "all keyword in any case next to other frameworks scans all frameworks and the others",
+			frameworksParam:  "nsa, ALL ",
+			wantScanAll:      true,
+			wantFrameworkIDs: []string{"nsa"},
+		},
+		{
+			name:             "allcontrols is a framework name, not the all keyword",
+			frameworksParam:  "allcontrols",
+			wantFrameworkIDs: []string{"allcontrols"},
+		},
 	}
 
 	// KS_FORMAT is the REST API's default output format; the metrics scan
@@ -79,6 +95,38 @@ func TestGetPrometheusDefaultScanCommand(t *testing.T) {
 				assert.Equal(t, wantFrameworkID, policyIdentifiers[i].Identifier)
 			}
 		})
+	}
+}
+
+// TestMetrics_AllFrameworksKeyword checks that a scrape with frameworks=all
+// scans all frameworks instead of looking up a framework named "all".
+func TestMetrics_AllFrameworksKeyword(t *testing.T) {
+	withTempOutputDirs(t)
+
+	defer func(o scanner) { scanImpl = o }(scanImpl)
+	type scanTargets struct {
+		scanAll bool
+		ids     []cautils.PolicyIdentifier
+	}
+	got := make(chan scanTargets, 1)
+	scanImpl = func(_ context.Context, scanInfo *cautils.ScanInfo, ids []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+		got <- scanTargets{scanAll: scanInfo.ScanAll, ids: ids}
+		resolved, _ := printer.ResolveOutputFile(printer.PrometheusFormat, scanInfo.Output, "")
+		require.NoError(t, os.WriteFile(resolved, []byte("# metrics\n"), 0o600))
+		return nil, nil
+	}
+
+	h := NewHTTPHandler(false)
+	w := httptest.NewRecorder()
+	h.Metrics(w, httptest.NewRequest(http.MethodGet, "/v1/metrics?frameworks=all", nil))
+
+	require.Equal(t, http.StatusOK, w.Result().StatusCode)
+	select {
+	case targets := <-got:
+		assert.True(t, targets.scanAll, "frameworks=all must scan all frameworks")
+		assert.Empty(t, targets.ids, "frameworks=all must not look up a framework named all")
+	case <-time.After(5 * time.Second):
+		t.Fatal("scan was not invoked")
 	}
 }
 

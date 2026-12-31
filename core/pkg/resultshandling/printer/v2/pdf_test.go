@@ -14,6 +14,7 @@ import (
 	grypepkg "github.com/anchore/grype/grype/pkg"
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer/v2/prettyprinter/tableprinter/imageprinter"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
@@ -170,6 +171,81 @@ func TestGetImageTableObjects_EmptyCVEs(t *testing.T) {
 	}
 }
 
+func TestGetImageTableObjects_PreservesFixedState(t *testing.T) {
+	pp := NewPdfPrinter()
+	rows, fixableCVEs := pp.getImageTableObjects([]imageprinter.CVE{
+		{
+			ID:          "CVE-2026-0001",
+			Severity:    "Critical",
+			Package:     "libc6",
+			Version:     "2.36-9",
+			FixedState:  "wont-fix",
+			FixVersions: nil,
+		},
+		{
+			ID:          "CVE-2026-0002",
+			Severity:    "High",
+			Package:     "openssl",
+			Version:     "3.0.0",
+			FixedState:  " fixed ",
+			FixVersions: nil,
+		},
+		{
+			ID:          "CVE-2026-0003",
+			Severity:    "Medium",
+			Package:     "zlib",
+			Version:     "1.2.11",
+			FixedState:  "fixed",
+			FixVersions: []string{"1.2.12"},
+		},
+		{
+			ID:          "CVE-2026-0004",
+			Severity:    "Low",
+			Package:     "curl",
+			Version:     "8.0.0",
+			FixedState:  "not-fixed",
+			FixVersions: nil,
+		},
+		{
+			ID:          "CVE-2026-0005",
+			Severity:    "Low",
+			Package:     "busybox",
+			Version:     "1.36.0",
+			FixedState:  "not-fixed",
+			FixVersions: []string{"  ", "\t"},
+		},
+	})
+
+	require.NotNil(t, rows)
+	require.Len(t, *rows, 5)
+	assert.Equal(t, 1, fixableCVEs)
+
+	cellText := func(rowIndex, colIndex int) string {
+		t.Helper()
+		cols := (*rows)[rowIndex].GetContent(rowIndex).GetColumns()
+		require.Greater(t, len(cols), colIndex)
+		children := cols[colIndex].GetStructure().GetNexts()
+		require.NotEmpty(t, children)
+		value, ok := children[0].GetData().Value.(string)
+		require.True(t, ok, "expected string cell value at row %d col %d, got %T", rowIndex, colIndex, children[0].GetData().Value)
+		return value
+	}
+
+	gotFixByCVE := make(map[string]string, len(*rows))
+	for i := range *rows {
+		gotFixByCVE[cellText(i, 1)] = cellText(i, 6)
+	}
+
+	expectedFixByCVE := map[string]string{
+		"CVE-2026-0001": "wont-fix",
+		"CVE-2026-0002": "fixed",
+		"CVE-2026-0003": "1.2.12",
+		"CVE-2026-0004": "no fix available",
+		"CVE-2026-0005": "no fix available",
+	}
+	assert.Equal(t, expectedFixByCVE, gotFixByCVE)
+}
+
 func TestGenerateImagePdf_NoVulnerabilities(t *testing.T) {
 	pp := NewPdfPrinter()
 	data := []cautils.ImageScanData{
@@ -268,6 +344,27 @@ func TestActionPrint_PdfCombinedWritesBothSections(t *testing.T) {
 	require.NotEmpty(t, raw)
 	assert.Contains(t, string(raw), "CVE-COMBINED")
 	assert.Contains(t, string(raw), "C-COMBINED")
+}
+
+func TestActionPrint_PdfNoPostureControls(t *testing.T) {
+	ctx := context.Background()
+	pp := NewPdfPrinter()
+	outputPath := filepath.Join(t.TempDir(), "empty-posture.pdf")
+	require.NoError(t, pp.SetWriter(ctx, outputPath))
+	t.Cleanup(func() { _ = pp.CloseWriter() })
+
+	session := &cautils.OPASessionObj{Report: &reporthandlingv2.PostureReport{}}
+	require.NoError(t, pp.ActionPrint(ctx, session, nil))
+	require.NoError(t, pp.CloseWriter())
+
+	raw, err := os.ReadFile(outputPath)
+	require.NoError(t, err)
+	content := string(raw)
+	assert.True(t, strings.HasPrefix(content, "%PDF-"))
+	assert.True(t, strings.HasSuffix(strings.TrimSpace(content), "%%EOF"))
+	assert.Contains(t, content, "Report date:")
+	assert.Contains(t, content, "No matching posture controls")
+	assert.Contains(t, content, "Resource summary")
 }
 
 // TestActionPrint_PdfMissingData checks that ActionPrint returns an error when neither posture nor image data is present.

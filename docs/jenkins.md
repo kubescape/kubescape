@@ -16,7 +16,7 @@ workflow.
 2. Add an **Execute shell** build step to install and scan:
 
 ```shell
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
 export PATH=$PATH:$HOME/.kubescape/bin
 kubescape scan . --format junit --output results.xml --exclude-namespaces kube-system,kube-public
 ```
@@ -35,7 +35,7 @@ pipeline {
         stage('Install and Scan Kubescape') {
             steps {
                 sh '''
-                    curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+                    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
                     export PATH=$PATH:$HOME/.kubescape/bin
                     kubescape scan . --format junit --output ${KUBESCAPE_RESULTS} --exclude-namespaces kube-system,kube-public
                 '''

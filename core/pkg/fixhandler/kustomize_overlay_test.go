@@ -1602,9 +1602,16 @@ spec:
 `
 	baseDeployPath := filepath.Join(baseDir, "deployment.yaml")
 	require.NoError(t, os.WriteFile(baseDeployPath, []byte(baseDeployment), 0600))
-	require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"), []byte("resources: [../../base]"), 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(overlayDir, "kustomization.yaml"), []byte(`resources: [../../base]
+patchesJson6902:
+  - target: {group: apps, version: v1, kind: Deployment, name: my-app}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0
+        value: {name: sidecar, image: busybox}
+`), 0600))
 
-	// Rendered resource includes an injected sidecar that is NOT in the origin manifest
+	// The sidecar is injected after the remediation and is NOT in the origin manifest
 	res := &reporthandling.Resource{
 		Object: map[string]interface{}{
 			"apiVersion": "apps/v1",
@@ -1654,7 +1661,7 @@ spec:
 	assert.Contains(t, err.Error(), "unsupported: cannot resolve container index for container \"sidecar\"")
 }
 
-func TestApplyKustomizeOverlay_PrecedingPatchesModifyContainersUnsupported(t *testing.T) {
+func TestApplyKustomizeOverlay_PrecedingPatchesModifyContainers(t *testing.T) {
 	tmpDir := t.TempDir()
 	baseDir := filepath.Join(tmpDir, "base")
 	overlayDir := filepath.Join(tmpDir, "overlays", "prod")
@@ -1743,9 +1750,13 @@ patches:
 		},
 	}
 
-	_, err := planOverlayChanges(overlayDir, fixes)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "preceding patches modify resource container layout before remediation")
+	// The remediation runs after that patch, so the rendered index is the right one.
+	plan, err := planOverlayChanges(overlayDir, fixes)
+	require.NoError(t, err)
+	require.Len(t, plan.patches, 1)
+	for _, patch := range plan.patches {
+		assert.Contains(t, patch.updatedContent, "/spec/template/spec/containers/1/securityContext")
+	}
 }
 
 func TestApplyKustomizeOverlay_DestinationConflictWithOrdinaryOutput(t *testing.T) {
@@ -2082,5 +2093,93 @@ func TestRemapContainerFixPath_UnreadableOriginWithContainerPatchesUnsupported(t
 
 	_, err := remapContainerFixPath(renderedObj, nil, fp, meta, "", overlayDir, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "origin manifest is unreadable")
+	assert.Contains(t, err.Error(), "after the remediation")
+}
+
+func TestAddPatchToKustomizationYAML_ReorderAnchoredAndTaggedStandaloneDash(t *testing.T) {
+	cases := []struct {
+		name           string
+		input          string
+		wantSubstring  string
+		wantAnchorName string
+	}{
+		{
+			name: "anchored sequence with standalone dash comment",
+			input: `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+patches: &p
+- # existing entry
+  path: first.yaml
+- path: second.yaml
+`,
+			wantSubstring:  "patches: &p",
+			wantAnchorName: "p",
+		},
+		{
+			name: "tagged sequence with indented standalone dash",
+			input: `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+patches: !!seq
+  - # existing entry
+    path: first.yaml
+  - path: second.yaml
+`,
+			wantSubstring: "patches: !!seq",
+		},
+		{
+			name: "anchored sequence with comment line between dash and mapping",
+			input: `apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+patches: &p
+  -
+    # keep parsing cleanly
+    path: first.yaml
+  - path: second.yaml
+`,
+			wantSubstring:  "patches: &p",
+			wantAnchorName: "p",
+		},
+	}
+
+	target := kustomizeTarget{Kind: "Deployment", Name: "web"}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := addPatchToKustomizationYAML(tc.input, "first.yaml", target)
+			require.NoError(t, err)
+
+			assert.Contains(t, out, tc.wantSubstring)
+
+			docs, err := decodeDocumentRoots(out)
+			require.NoError(t, err, "output:\n%s", out)
+			require.Len(t, docs, 1)
+
+			if tc.wantAnchorName != "" {
+				root := &docs[0]
+				if root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
+					root = root.Content[0]
+				}
+				var patchesNode *yaml.Node
+				for i := 0; i+1 < len(root.Content); i += 2 {
+					if root.Content[i].Value == "patches" {
+						patchesNode = root.Content[i+1]
+						break
+					}
+				}
+				require.NotNil(t, patchesNode, "got:\n%s", out)
+				assert.Equal(t, tc.wantAnchorName, patchesNode.Anchor, "got:\n%s", out)
+			}
+
+			var parsed struct {
+				Patches []map[string]interface{} `yaml:"patches"`
+			}
+			require.NoError(t, docs[0].Decode(&parsed))
+			require.Len(t, parsed.Patches, 2, "reordering must keep exactly two patch entries without leaving a null item; got:\n%s", out)
+			for i, entry := range parsed.Patches {
+				require.NotNil(t, entry, "patch entry %d must not be nil; got:\n%s", i, out)
+			}
+			assert.Equal(t, "second.yaml", parsed.Patches[0]["path"], "got:\n%s", out)
+			assert.Equal(t, "first.yaml", parsed.Patches[1]["path"], "got:\n%s", out)
+			t.Logf("after:\n%s", out)
+		})
+	}
 }

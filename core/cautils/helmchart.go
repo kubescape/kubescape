@@ -365,6 +365,12 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 				helpers.String("file", absPath), helpers.Error(staticErr))
 		}
 
+		// The YAML decoder does not split at "---apiVersion: v1". On the first line
+		// it reads a key, and the manifest is dropped without an error.
+		if static && joinedHelmSeparator.MatchString(renderedYaml) {
+			static = false
+		}
+
 		var wls []workloadinterface.IMetadata
 		// indexable[n] marks workload n of wls as safe to carry a ":<index>"
 		// suffix. The suffix has two consumers that number documents
@@ -422,7 +428,7 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 		}
 		if !static {
 			var e error
-			wls, e = ReadFile([]byte(renderedYaml), YAML_FILE_FORMAT)
+			wls, e = ReadFile(separateHelmDocuments([]byte(renderedYaml)), YAML_FILE_FORMAT)
 			if e != nil {
 				logger.L().Debug("failed to read rendered yaml file", helpers.String("file", path), helpers.Error(e))
 				errs = append(errs, fmt.Errorf("failed to parse rendered Helm template %q: %w", path, e))
@@ -451,6 +457,22 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 		}
 	}
 	return workloads, errs
+}
+
+// helmDocumentSeparator matches a separator line with content after the marker.
+var helmDocumentSeparator = regexp.MustCompile(`(?m)^---[ \t]*(\S)`)
+
+// joinedHelmSeparator matches a separator that only Helm recognizes: no white
+// space after the marker. "--- # comment" is valid YAML and does not match.
+var joinedHelmSeparator = regexp.MustCompile(`(?m)^---\S`)
+
+// separateHelmDocuments moves content that follows a "---" marker to its own
+// line. Helm splits a rendered template at every line that starts with "---",
+// whatever comes next (releaseutil.SplitManifests). YAML needs white space after
+// the marker and does not allow a mapping on its line. A template that trims the
+// newline, as "{{- end -}}" does, renders "---# comment" or "---apiVersion: v1".
+func separateHelmDocuments(rendered []byte) []byte {
+	return helmDocumentSeparator.ReplaceAll(rendered, []byte("---\n$1"))
 }
 
 // renderedDocument is one YAML document decoded from a rendered chart

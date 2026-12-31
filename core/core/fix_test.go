@@ -344,7 +344,8 @@ func TestFix_InvalidReportFile(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestFix_NoResourcesToFix(t *testing.T) {
+func reportWithoutFixes(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
 	report := &reporthandlingv2.PostureReport{
 		Metadata: reporthandlingv2.Metadata{
@@ -354,7 +355,11 @@ func TestFix_NoResourcesToFix(t *testing.T) {
 			},
 		},
 	}
-	reportPath := writeReportFile(t, dir, report)
+	return writeReportFile(t, dir, report)
+}
+
+func TestFix_NoResourcesToFix(t *testing.T) {
+	reportPath := reportWithoutFixes(t)
 
 	ks := &Kubescape{Ctx: context.Background()}
 	err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, NoConfirm: true})
@@ -1534,6 +1539,50 @@ func TestFix_OutputPostRendererWithoutKustomizeLogsWarning(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(postDir, "renderer.sh"))
 }
 
+func TestFix_OutputPostRendererNoFixes(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		renderer, dryRun bool
+	}{
+		{"requested", true, false},
+		{"dry run", true, true},
+		{"patches only", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := t.TempDir()
+			files := []string{"renderer.sh", "renderer.bat", "kustomization.yaml", "api-patch.yaml"}
+			for _, name := range files {
+				require.NoError(t, os.WriteFile(filepath.Join(output, name), []byte("old "+name), 0o600))
+			}
+			info := &metav1.FixInfo{
+				ReportFile:   reportWithoutFixes(t),
+				KustomizeDir: output,
+				DryRun:       tc.dryRun,
+				NoConfirm:    true,
+			}
+			if tc.renderer {
+				info.PostRendererDir = output
+			}
+			readLog := captureLoggerOutput(t)
+			ks := &Kubescape{Ctx: context.Background()}
+			require.NoError(t, ks.Fix(info))
+			logs := readLog()
+			assert.Contains(t, logs, noResourcesToFix)
+			assert.NotContains(t, logs, "Helm post-renderer script written")
+			if tc.renderer && !tc.dryRun {
+				assert.Contains(t, logs, "no new Kustomize patches or Helm post-renderer")
+				assert.Contains(t, logs, "without the old renderer")
+				assert.Contains(t, logs, "remove --post-renderer")
+			} else {
+				assert.NotContains(t, logs, "--output-post-renderer")
+			}
+			for _, name := range files {
+				assert.Equal(t, "old "+name, fileContent(t, filepath.Join(output, name)))
+			}
+		})
+	}
+}
+
 // TestFix_OutputPostRendererSuccess verifies that specifying both --output-kustomize
 // and --output-post-renderer successfully produces the Kustomize overlay and executable
 // post-renderer script with usage instructions.
@@ -1573,6 +1622,7 @@ func TestFix_OutputPostRendererSuccess(t *testing.T) {
 	logs := readLog()
 	assert.Contains(t, logs, "Kustomize patches written to")
 	assert.Contains(t, logs, "Helm post-renderer script written to")
+	assert.NotContains(t, logs, "remove --post-renderer")
 	assert.Contains(t, logs, "--post-renderer")
 }
 
@@ -1600,6 +1650,7 @@ func TestFix_OutputPostRendererSkippedWhenNoPatchesEmitted(t *testing.T) {
 
 	logs := readLog()
 	assert.Contains(t, logs, "--output-post-renderer: no Kustomize patches were emitted; skipping post-renderer script emission")
+	assert.Contains(t, logs, "without the old renderer")
 	assert.NoFileExists(t, filepath.Join(postDir, "renderer.sh"))
 	assert.NoFileExists(t, filepath.Join(postDir, "renderer.bat"))
 }
@@ -1841,6 +1892,13 @@ func TestFix_OutputKustomizeRefusesNonEmptyDirWithArbitraryFileWithoutNoConfirm(
 
 func buildClusterReport(t *testing.T, dir string) string {
 	t.Helper()
+	return buildClusterReportFrom(t, dir, "v4.0.24")
+}
+
+// buildClusterReportFrom writes a cluster report that names version as the
+// release which made it.
+func buildClusterReportFrom(t *testing.T, dir, version string) string {
+	t.Helper()
 
 	obj := map[string]any{
 		"apiVersion": "apps/v1",
@@ -1891,7 +1949,7 @@ func buildClusterReport(t *testing.T, dir string) string {
 
 	report := &reporthandlingv2.PostureReport{
 		Metadata: reporthandlingv2.Metadata{
-			ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Cluster},
+			ScanMetadata: reporthandlingv2.ScanMetadata{ScanningTarget: reporthandlingv2.Cluster, KubescapeVersion: version},
 			ContextMetadata: reporthandlingv2.ContextMetadata{
 				ClusterContextMetadata: &reporthandlingv2.ClusterMetadata{ContextName: "kind-kind"},
 			},
@@ -2219,4 +2277,220 @@ spec:
 	content, readErr := os.ReadFile(out)
 	require.NoError(t, readErr)
 	assert.Contains(t, string(content), "privileged: false")
+}
+
+func TestFix_LegacyClusterReportRefusesAUsedOutputDir(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildClusterReportFrom(t, dir, "v4.0.23")
+	outputDir := t.TempDir()
+	stale := filepath.Join(outputDir, "default_Deployment_nginx.yaml")
+	require.NoError(t, os.WriteFile(stale, []byte("stale"), 0600))
+
+	ks := NewKubescape(context.Background())
+	err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not empty")
+	assert.FileExists(t, stale)
+}
+
+func TestFix_LegacyClusterReportWritesNothing(t *testing.T) {
+	for _, noConfirm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noConfirm=%v", noConfirm), func(t *testing.T) {
+			dir := t.TempDir()
+			reportPath := buildClusterReportFrom(t, dir, "v4.0.23")
+			outputDir := filepath.Join(dir, "fixes")
+
+			ks := NewKubescape(context.Background())
+			require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir, NoConfirm: noConfirm}))
+
+			entries, err := os.ReadDir(outputDir)
+			require.NoError(t, err)
+			assert.Empty(t, entries)
+		})
+	}
+}
+
+func TestFix_OutputPatchRefusesALegacyClusterReport(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildClusterReportFrom(t, dir, "v4.0.23")
+	patchPath := filepath.Join(t.TempDir(), "remediation.patch")
+
+	ks := NewKubescape(context.Background())
+	err := ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputPatch: patchPath, NoConfirm: true})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--output-patch")
+	assert.NoFileExists(t, patchPath)
+}
+
+// A reused output directory can hold the manifest of a workload that this run
+// skips. The user must not be told to apply the whole directory then.
+func TestFix_ClusterOutputDirWithEarlierManifestsNamesOnlyThisRun(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := buildClusterReportFrom(t, dir, "v4.0.23")
+
+	// A Role has no containers, so a legacy report can still fix it.
+	raw, err := os.ReadFile(reportPath)
+	require.NoError(t, err)
+	var report reporthandlingv2.PostureReport
+	require.NoError(t, json.Unmarshal(raw, &report))
+	role := reporthandling.Resource{
+		ResourceID: "rbac.authorization.k8s.io/v1/default/Role/reader",
+		Object: map[string]any{
+			"apiVersion": "rbac.authorization.k8s.io/v1",
+			"kind":       "Role",
+			"metadata":   map[string]any{"name": "reader", "namespace": "default"},
+			"rules":      []any{map[string]any{"verbs": []any{"*"}}},
+		},
+	}
+	report.Results = append(report.Results, resourcesresults.Result{
+		ResourceID:  role.GetID(),
+		RawResource: &role,
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+			ControlID: "C-0187",
+			Name:      "Wildcard use in Roles",
+			Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:   "rule-wildcard",
+				Status: apis.StatusFailed,
+				Paths:  []armotypes.PosturePaths{{FixPath: armotypes.FixPath{Path: "rules[0].verbs[0]", Value: "get"}}},
+			}},
+		}},
+	})
+	report.Resources = append(report.Resources, role)
+	reportPath = writeReportFile(t, dir, &report)
+
+	outputDir := filepath.Join(dir, "fixes")
+	require.NoError(t, os.MkdirAll(outputDir, 0700))
+	stale := filepath.Join(outputDir, "earlier-deployment.yaml")
+	require.NoError(t, os.WriteFile(stale, []byte("kind: Deployment\n"), 0600))
+
+	logs := captureLoggerOutput(t)
+	ks := NewKubescape(context.Background())
+	require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir, NoConfirm: true}))
+
+	entries, err := os.ReadDir(outputDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 2, "only the Role is written beside the earlier file")
+	var written string
+	for _, entry := range entries {
+		if entry.Name() != filepath.Base(stale) {
+			written = filepath.Join(outputDir, entry.Name())
+		}
+	}
+
+	out := logs()
+	assert.Contains(t, out, "not from this run")
+	assert.Contains(t, out, filepath.Base(stale))
+	quote := "'"
+	if runtime.GOOS == "windows" {
+		quote = `"`
+	}
+	assert.Contains(t, out, "apply only those with: kubectl apply -f "+quote+written+quote)
+	assert.NotContains(t, out, "kubectl apply -f "+quote+outputDir+quote)
+}
+
+// local/link/.. is local once cleaned, but the system reads it as the parent of
+// the link's target. A stale manifest in the directory that is written to must
+// be seen either way.
+func TestFix_ClusterOutputDirThroughSymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows resolves .. before it follows links")
+	}
+	dir := t.TempDir()
+	reportPath := buildClusterReportFrom(t, dir, "v4.0.24")
+	local, actual := filepath.Join(dir, "local"), filepath.Join(dir, "actual")
+	require.NoError(t, os.MkdirAll(local, 0700))
+	require.NoError(t, os.MkdirAll(filepath.Join(actual, "sub"), 0700))
+	require.NoError(t, os.Symlink(filepath.Join(actual, "sub"), filepath.Join(local, "link")))
+	require.NoError(t, os.WriteFile(filepath.Join(local, "stale.yaml"), []byte("kind: Deployment\n"), 0600))
+	outputDir := local + "/link/.."
+
+	logs := captureLoggerOutput(t)
+	ks := NewKubescape(context.Background())
+	require.NoError(t, ks.Fix(&metav1.FixInfo{ReportFile: reportPath, OutputDir: outputDir, NoConfirm: true}))
+
+	entries, err := os.ReadDir(actual)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "nothing is written beside the link's target")
+	manifests, err := filepath.Glob(filepath.Join(local, "*.yaml"))
+	require.NoError(t, err)
+	require.Len(t, manifests, 2, "the patched manifest is written beside the stale one")
+
+	out := logs()
+	assert.Contains(t, out, "do not apply the whole directory: stale.yaml")
+	assert.Contains(t, out, "apply only those with: kubectl apply -f '"+local+"/")
+	assert.NotContains(t, out, "kubectl apply -f '"+local+"'")
+}
+
+// The printed command is meant to be copied, so the shell must read the
+// directory as one word.
+func TestFix_ClusterOutputDirApplyHintIsQuoted(t *testing.T) {
+	const fallback = "then apply that directory with kubectl"
+
+	tests := []struct {
+		name        string
+		outputDir   string
+		wantUnix    string
+		wantWindows string
+	}{
+		{
+			name:        "spaces",
+			outputDir:   "my fixes",
+			wantUnix:    "then apply with: kubectl apply -f 'my fixes'",
+			wantWindows: `then apply with: kubectl apply -f "my fixes"`,
+		},
+		{
+			name:        "apostrophe",
+			outputDir:   "my team's fixes",
+			wantUnix:    `then apply with: kubectl apply -f 'my team'\''s fixes'`,
+			wantWindows: `then apply with: kubectl apply -f "my team's fixes"`,
+		},
+		{
+			name:        "comma",
+			outputDir:   "my, fixes",
+			wantUnix:    fallback,
+			wantWindows: fallback,
+		},
+		{
+			name:        "dollar",
+			outputDir:   "my $fixes",
+			wantUnix:    "then apply with: kubectl apply -f 'my $fixes'",
+			wantWindows: fallback,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			reportPath := buildClusterReportFrom(t, dir, "v4.0.24")
+
+			// Use a controlled relative output path so the expected hint
+			// does not depend on characters in the system temporary root.
+			t.Chdir(dir)
+
+			logs := captureLoggerOutput(t)
+			ks := NewKubescape(context.Background())
+			require.NoError(t, ks.Fix(&metav1.FixInfo{
+				ReportFile: reportPath,
+				OutputDir:  tt.outputDir,
+				NoConfirm:  true,
+			}))
+
+			want := tt.wantUnix
+			if runtime.GOOS == "windows" {
+				want = tt.wantWindows
+			}
+
+			out := logs()
+			assert.Contains(t, out, want)
+
+			if want == fallback {
+				assert.NotContains(t, out, "then apply with: kubectl apply")
+			} else {
+				assert.NotContains(t, out, fallback)
+			}
+		})
+	}
 }

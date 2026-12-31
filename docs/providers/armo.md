@@ -8,9 +8,9 @@ Using ARMO Platform, you will save valuable time and make spot-on hardening deci
 
 1. Install Kubescape
     ```
-    curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+    script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
     ```
-    > Alternatively, you can [install Kubescape using package managers](../installation.md#installation)
+    > Alternatively, you can [install Kubescape using package managers](../installation.md#package-managers)
 
 2. Scan Kubescape with the `--server` flag
     ```

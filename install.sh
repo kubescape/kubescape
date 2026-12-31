@@ -1,6 +1,12 @@
 #!/bin/bash
 set -e
 
+{
+# The rest of this script is one group in braces. bash reads a group up to its
+# closing brace before it runs any of it. Piped in from curl, a download that
+# stops early is then a syntax error and nothing runs. Read line by line, bash
+# would run the part that arrived and exit 0 with the installation unfinished.
+
 reset_colors() {
     printf '\033[0m'
     if [ -t 2 ]; then
@@ -47,7 +53,7 @@ get_latest_version() {
     latest_release=$(curl -s "https://api.github.com/repos/kubescape/kubescape/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
     if [ -z "$latest_release" ]; then
         echo -e "\033[31mError: Failed to fetch latest release version" >&2
-        echo -e "\033[33mTo install a specific version, use: curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash -s -- -v <version>" >&2
+        echo -e "\033[33mTo install a specific version, use: script=\$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n \"\$script\" && bash -c \"\$script\" install.sh -v <version>" >&2
 	exit 1
     fi
     echo "$latest_release"
@@ -236,3 +242,4 @@ echo -e "\033[0;37;40m"
 echo -e "\033[0;37;32mFinished Installation.\n"
 $KUBESCAPE_EXEC version
 echo -e "\033[0;37;35m\nUsage: $ kubescape scan"
+}
