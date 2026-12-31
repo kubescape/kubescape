@@ -34,9 +34,14 @@ on:
     # embeds a copy of it matches "**.md". Neither was checked, and the template
     # drifted into a form that could not render at all while its own
     # documentation drifted into a different one.
+    #
+    # docs/goreleaser-e2e.md documents the post-build E2E hook script, which
+    # matches "**.sh" and is covered by ".github/**". The document matches
+    # "**.md" and needs its own entry.
     paths:
       - ".github/**"
       - "docs/README.md"
+      - "docs/goreleaser-e2e.md"
       - "docs/security/self-assessment.md"
       - "internal/ghworkflows/**"
       - "security-insights.yml"
@@ -71,6 +76,17 @@ jobs:
 
       - name: Validate workflow, Dependabot and security-insights configuration
         run: go test -v ./internal/ghworkflows/...
+
+      # go test above parses .goreleaser.yaml with a partial struct, so it only
+      # notices invalid YAML. goreleaser check validates the whole schema,
+      # including the builds[].hooks.post entry that runs the post-build E2E
+      # script, before a tag is cut.
+      - name: Validate GoReleaser configuration
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: latest
+          args: check
 
       # Runs cue vet on security-insights.yml with the schema for its
       # schema-version. Pinned to a commit after v1.0.0 because v1.0.0 calls

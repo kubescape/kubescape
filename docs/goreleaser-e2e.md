@@ -1,0 +1,99 @@
+# GoReleaser Post-Build E2E Hook
+
+Kubescape can run its smoke tests against the binary that GoReleaser builds. The hook is opt-in: a normal build does not run tests.
+
+## How the hook is wired
+
+The `cli` build in [`.goreleaser.yaml`](../.goreleaser.yaml) has a post-build hook:
+
+```yaml
+hooks:
+  post:
+    - cmd: sh .github/scripts/goreleaser-post-e2e.sh
+      env:
+        - GOOS={{ .Os }}
+        - GOARCH={{ .Arch }}
+```
+
+GoReleaser calls [`.github/scripts/goreleaser-post-e2e.sh`](../.github/scripts/goreleaser-post-e2e.sh) for each target in the build matrix and passes the target platform in `GOOS` and `GOARCH`.
+
+The release workflow ([`.github/workflows/02-release.yaml`](../.github/workflows/02-release.yaml)) sets `RUN_E2E: "true"` in the `Run GoReleaser` step, so every tagged release runs the smoke tests. Pull request builds leave `RUN_E2E` unset and skip them.
+
+## Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `RUN_E2E` | `false` | Set to `1`, `true`, `TRUE`, `yes`, `YES`, `y`, or `Y` to run the smoke tests. Any other value skips the hook with exit code 0. |
+| `E2E_FAIL_ON_ERROR` | `1` | Set to `1`, `true`, `TRUE`, `yes`, `YES`, `y`, or `Y` to make a failed smoke test or a missing prerequisite fail the build. Any other value logs the problem and exits 0. |
+| `GOOS` | Set by GoReleaser | The hook runs only for `linux`. Other operating systems skip it. |
+| `GOARCH` | Set by GoReleaser | The hook runs only for `amd64`. Other architectures skip it. |
+
+`GORELEASER_E2E_MODE`, described in [TODO_GORELEASER_E2E.md](TODO_GORELEASER_E2E.md), is a proposal and is not implemented. The current hook always runs `smoke_testing/init.py` when `RUN_E2E` is enabled.
+
+## What the script does
+
+1. Skips with exit code 0 unless `GOOS=linux` and `GOARCH=amd64`.
+2. Skips with exit code 0 unless `RUN_E2E` is enabled.
+3. Finds a file named `kubescape` under `dist/` whose path contains `linux_amd64`.
+4. Makes the file executable.
+5. Finds `python3` on `PATH`, or `python` if `python3` is absent.
+6. Checks that `smoke_testing/init.py` exists.
+7. Runs `python3 smoke_testing/init.py <artifact>` and streams the output to the GoReleaser log.
+
+When `E2E_FAIL_ON_ERROR` is enabled, the script exits non-zero for each failure:
+
+| Exit code | Cause |
+| --- | --- |
+| `1` | No `linux_amd64` `kubescape` artifact in `dist/` |
+| `2` | Neither `python3` nor `python` is on `PATH` |
+| `3` | `smoke_testing/init.py` is missing |
+| Other non-zero | The exit code from `smoke_testing/init.py` |
+
+When `E2E_FAIL_ON_ERROR` is disabled, the script logs each of these conditions and exits 0. The artifact, Python, and smoke runner checks still apply.
+
+In GitHub Actions, the script prints `::group::Smoke tests` and `::endgroup::` around the test output so the log stays readable.
+
+## Prerequisites
+
+- `python3` (or `python`) on `PATH`.
+- The `smoke_testing/init.py` runner in the repository.
+- A `linux_amd64` build of `kubescape` in `dist/`. `goreleaser build --snapshot --clean --single-target` builds for the host platform, so on a non-linux/amd64 host it does not produce this artifact.
+
+The release workflow passes these environment variables to the GoReleaser step, and the hook inherits them:
+
+- `KUBESCAPE_SKIP_UPDATE_CHECK=true`
+- `RELEASE`
+- `CLIENT`
+- Smoke-test settings: `CUSTOMER`, `USERNAME`, `PASSWORD`, `CLIENT_ID`, `SECRET_KEY`, `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`
+
+The workflow fills the secret values from GitHub Actions secrets. Do not print these values or put them in `.goreleaser.yaml`.
+
+## Run the hook locally
+
+Run a full GoReleaser snapshot with the smoke tests enabled:
+
+```bash
+RELEASE=v0.0.1 CLIENT=local RUN_E2E=true goreleaser release --snapshot --clean
+```
+
+Build the `cli` targets, then call the hook directly:
+
+```bash
+RELEASE=v0.0.1 CLIENT=local goreleaser build --snapshot --clean --id cli
+GOOS=linux GOARCH=amd64 RUN_E2E=true sh .github/scripts/goreleaser-post-e2e.sh
+```
+
+To let a failed smoke test pass the build, add `E2E_FAIL_ON_ERROR=0` to the command.
+
+To check only that the hook script has valid POSIX shell syntax, run:
+
+```bash
+sh -n .github/scripts/goreleaser-post-e2e.sh
+```
+
+## Validation in CI
+
+`repo-hygiene.yaml` validates this hook on every pull request that touches the workflow files, `.goreleaser.yaml`, or this document:
+
+- `goreleaser check` validates `.goreleaser.yaml`, including the post-build hook entry.
+- `go test -v ./internal/ghworkflows/...` runs `TestGoreleaserPostE2EHook` in `internal/ghworkflows/goreleasere2e_test.go`. The test checks that the `cli` build calls this script, that the script passes `sh -n`, and that this document and its index link exist and name the environment variables.
