@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/anchore/grype/grype/version"
 	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
@@ -634,4 +635,60 @@ func TestVersionNumbers(t *testing.T) {
 	require.Empty(t, versionNumbers(""))
 	require.Equal(t, 2, sharedNumbers(versionNumbers("1.26.11"), versionNumbers("1.26.10")))
 	require.Equal(t, 2, sharedNumbers(versionNumbers("1.05.0"), versionNumbers("1.5")), "05 and 5 are one number")
+}
+
+// A workload that runs the image but keeps only findings without a fixed
+// version (here under loaded_only, as CodeRabbit described) is listed in the
+// action with an unchanged score. Its findings are counted in not_fixable,
+// not in unresolved, and give no warning.
+func TestFixPlanKeepsAWorkloadWhoseFindingsHaveNoFix(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "api", "sha-1", false, "", debMatch("CVE-1", "High", "openssl", "3.0.11-1", "3.0.13-1")),
+		workloadReport("staging", "worker", "sha-1", false, "", debMatch("CVE-2", "High", "libbar", "2.0.0")),
+	}
+	objects := []runtime.Object{deploymentRunning("prod", "api", "app:1"), deploymentRunning("staging", "worker", "app:1")}
+	out := fixPlan(t, reports, objects, map[string]any{})
+	require.Equal(t, 1, out.Total)
+	a := out.Items[0]
+	require.Len(t, a.Workloads, 2)
+	var worker fixPlanWorkload
+	for _, w := range a.Workloads {
+		if w.Name == "worker" {
+			worker = w
+		}
+	}
+	require.Equal(t, []string{"app"}, worker.Containers)
+	require.NotZero(t, worker.ScoreBefore)
+	require.Equal(t, worker.ScoreBefore, worker.ScoreAfter)
+	require.Equal(t, 1, a.Clears.Findings)
+	require.Equal(t, 1, out.Counts.NotFixable)
+	require.Zero(t, out.Counts.Unresolved)
+	require.NotContains(t, strings.Join(out.Warnings, "\n"), "none that is an upgrade")
+}
+
+// An image whose findings all lack a fixed version is not an action, and is
+// not named as an image with no known upgrade: it has no fixed version.
+func TestFixPlanImageWithoutFixesIsNotAnAction(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{workloadReport("prod", "api", "sha-1", false, "", debMatch("CVE-2", "High", "libbar", "2.0.0"))}
+	out := fixPlan(t, reports, []runtime.Object{deploymentRunning("prod", "api", "app:1")}, map[string]any{})
+	require.Zero(t, out.Total)
+	require.Equal(t, 1, out.Counts.NotFixable)
+	require.NotContains(t, strings.Join(out.Warnings, "\n"), "none that is an upgrade")
+}
+
+// Many workloads with the same fixes give each version once to check: the
+// answer is the same as for one workload.
+func TestPickFixWithManyWorkloads(t *testing.T) {
+	var fs []fixPlanFinding
+	for range 1000 {
+		fixes, _ := fixesAbove([]string{"1.2.3"}, "1.2.4, 1.2.5", "go-module")
+		fs = append(fs, fixPlanFinding{fixes: fixes})
+	}
+	last, _ := fixesAbove([]string{"1.2.3"}, "1.3.0", "go-module")
+	fs = append(fs, fixPlanFinding{fixes: last})
+	start := time.Now()
+	v, ok := pickFix(fs)
+	t.Logf("pickFix over %d findings: %s", len(fs), time.Since(start))
+	require.True(t, ok)
+	require.Equal(t, "1.3.0", v.Raw)
 }

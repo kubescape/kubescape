@@ -258,16 +258,23 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 		}
 		for j := range rw.TopFindings {
 			f := &rw.TopFindings[j]
-			if !f.Fixable {
-				notFixable++
-				continue
-			}
 			where := fmt.Sprintf("%s/%s/%s (%s)", rw.Workload.Namespace, rw.Workload.Name, f.Container, rw.Workload.Kind)
 			live := ""
 			if obj != nil {
 				live, _ = profileTarget(obj, rw.Workload.Kind, f.Container)
 			}
 			target := resolveFixPlanImage(reportImage[fixPlanContainer{rw.Workload, f.Container}], live)
+			if !f.Fixable {
+				// No upgrade is known for it, but the container still runs
+				// the image: the workload is listed in the image's action,
+				// with the score the finding keeps. The warnings are for
+				// fixable findings only.
+				notFixable++
+				if target.image != "" && !target.conflict {
+					actionFor(actions, target).member(rw.Workload, f.Container, target)
+				}
+				continue
+			}
 			switch {
 			case target.image == "":
 				noImage = append(noImage, where)
@@ -280,34 +287,9 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 			case target.unverified:
 				unverified = append(unverified, where)
 			}
-			// The digest keeps apart two images that had the same tag at
-			// different times, as the ranking pairs reports by digest.
-			key := target.image + "\x00" + target.id
-			a := actions[key]
-			if a == nil {
-				a = &fixPlanAction{
-					Action: "upgrade_image", Image: target.image, ImageID: target.id,
-					findings:        map[[4]string][]fixPlanFinding{},
-					cleared:         map[vulnexposure.Workload]map[*prioritize.ScoredFinding]bool{},
-					touched:         map[vulnexposure.Workload]map[string]bool{},
-					runsNow:         map[vulnexposure.Workload]map[string]string{},
-					imageUnverified: map[vulnexposure.Workload]map[string]bool{},
-				}
-				actions[key] = a
-			}
+			a := actionFor(actions, target)
 			a.add(rw.Workload, f, searched.lookup(reportScopes[fixPlanContainer{rw.Workload, f.Container}], f.Finding))
-			if target.runsNow != "" {
-				if a.runsNow[rw.Workload] == nil {
-					a.runsNow[rw.Workload] = map[string]string{}
-				}
-				a.runsNow[rw.Workload][f.Container] = target.runsNow
-			}
-			if target.unverified {
-				if a.imageUnverified[rw.Workload] == nil {
-					a.imageUnverified[rw.Workload] = map[string]bool{}
-				}
-				a.imageUnverified[rw.Workload][f.Container] = true
-			}
+			a.member(rw.Workload, f.Container, target)
 		}
 	}
 
@@ -324,8 +306,11 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 		unresolved += a.unresolved
 		if a.Clears.Findings == 0 {
 			// No package of the image has a known upgrade: it is not an
-			// action, but it is not hidden either.
-			noUpgrade = append(noUpgrade, a.Image)
+			// action, but it is not hidden either. An image with no fixed
+			// version at all is counted in not_fixable instead.
+			if a.unresolved > 0 {
+				noUpgrade = append(noUpgrade, a.Image)
+			}
 			continue
 		}
 		list = append(list, a)
@@ -542,6 +527,47 @@ func repositoryOf(ref name.Reference) string {
 	return registry + "/" + ref.Context().RepositoryStr()
 }
 
+// actionFor gives the action of an image, made on first use. The digest keeps
+// apart two images that had the same tag at different times, as the ranking
+// pairs reports by digest.
+func actionFor(actions map[string]*fixPlanAction, target fixPlanTarget) *fixPlanAction {
+	key := target.image + "\x00" + target.id
+	a := actions[key]
+	if a == nil {
+		a = &fixPlanAction{
+			Action: "upgrade_image", Image: target.image, ImageID: target.id,
+			findings:        map[[4]string][]fixPlanFinding{},
+			cleared:         map[vulnexposure.Workload]map[*prioritize.ScoredFinding]bool{},
+			touched:         map[vulnexposure.Workload]map[string]bool{},
+			runsNow:         map[vulnexposure.Workload]map[string]string{},
+			imageUnverified: map[vulnexposure.Workload]map[string]bool{},
+		}
+		actions[key] = a
+	}
+	return a
+}
+
+// member records that a container of w runs the action's image, with what
+// the live workload says about it.
+func (a *fixPlanAction) member(w vulnexposure.Workload, container string, target fixPlanTarget) {
+	if a.touched[w] == nil {
+		a.touched[w] = map[string]bool{}
+	}
+	a.touched[w][container] = true
+	if target.runsNow != "" {
+		if a.runsNow[w] == nil {
+			a.runsNow[w] = map[string]string{}
+		}
+		a.runsNow[w][container] = target.runsNow
+	}
+	if target.unverified {
+		if a.imageUnverified[w] == nil {
+			a.imageUnverified[w] = map[string]bool{}
+		}
+		a.imageUnverified[w][container] = true
+	}
+}
+
 // sortFixPlanActions orders actions by score_cleared, then by the loaded
 // Critical and High findings they clear, then by all the findings they clear,
 // then by their worst severity and image, so the order is the same on every
@@ -582,10 +608,6 @@ func (a *fixPlanAction) add(w vulnexposure.Workload, f *prioritize.ScoredFinding
 	}
 	fixes, reason := fixesAbove(installed, f.FixedIn, f.Type)
 	a.findings[key] = append(a.findings[key], fixPlanFinding{workload: w, finding: f, fixes: fixes, reason: reason, matched: as})
-	if a.touched[w] == nil {
-		a.touched[w] = map[string]bool{}
-	}
-	a.touched[w][f.Container] = true
 }
 
 // findingMatchKey identifies a match within a report: its CVE and package.
@@ -740,9 +762,16 @@ func sharedNumbers(a, b []string) int {
 // compared. The highest fix of all always qualifies, so with comparable
 // versions there is one.
 func pickFix(findings []fixPlanFinding) (*version.Version, bool) {
+	// Workloads share findings of an image, so a version is a candidate once.
 	var candidates []*version.Version
+	seen := map[string]bool{}
 	for _, pf := range findings {
-		candidates = append(candidates, pf.fixes...)
+		for _, v := range pf.fixes {
+			if !seen[v.Raw] {
+				seen[v.Raw] = true
+				candidates = append(candidates, v)
+			}
+		}
 	}
 	var cmpErr error
 	slices.SortStableFunc(candidates, func(x, y *version.Version) int {
