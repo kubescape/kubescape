@@ -2387,6 +2387,11 @@ func TestRedactArg_AWSConfigureSet(t *testing.T) {
 		{"aws configure set 2> /dev/null aws_secret_access_key >>log " + fake + " <in", "aws configure set 2> /dev/null aws_secret_access_key >>log XXXXXX <in"},
 		{"aws configure set aws_secret_access_key >/dev/null 2>&1 " + fake + "; ./run now", "aws configure set aws_secret_access_key >/dev/null 2>&1 XXXXXX; ./run now"},
 		{"aws configure set aws_secret_access_key &>/dev/null " + fake, "aws configure set aws_secret_access_key &>/dev/null XXXXXX"},
+		{"aws configure set aws_secret_access_key >|/dev/null " + fake, "aws configure set aws_secret_access_key >|/dev/null XXXXXX"},
+		{"aws configure set aws_secret_access_key >| file " + fake, "aws configure set aws_secret_access_key >| file XXXXXX"},
+		{"aws configure set aws_secret_access_key 2>|file " + fake, "aws configure set aws_secret_access_key 2>|file XXXXXX"},
+		// A redirection joined to the value is not part of it.
+		{"aws configure set aws_secret_access_key " + fake + ">log", "aws configure set aws_secret_access_key XXXXXX>log"},
 		{"aws configure set aws_secret_access_key '2>/dev/null'", "aws configure set aws_secret_access_key XXXXXX"},
 		{"aws configure set aws_secret_access_key & ./run now", "aws configure set aws_secret_access_key & ./run now"},
 		// The value can read true or false.
