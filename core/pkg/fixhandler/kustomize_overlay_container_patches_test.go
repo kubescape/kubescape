@@ -1142,9 +1142,17 @@ func TestApplyKustomizeOverlay_FieldWrittenByKustomizeAfterPatches(t *testing.T)
 func TestApplyKustomizeOverlay_ReplicasOfAnotherName(t *testing.T) {
 	const rename = "patches:\n  - target: {kind: Deployment, name: my-app}\n    patch: |-\n      - {op: replace, path: /metadata/name, value: renamed}\n"
 	const replicas = "replicas: [{name: %s, count: 7}]\n"
+	remembered := func(domain string) string { // an earlier name that the manifest brings itself
+		var annotations string
+		for key, value := range map[string]string{"Names": "app", "Kinds": "Deployment", "Namespaces": "default"} {
+			annotations += "    ? \"" + domain + "/previous" + key + "\"\n    : " + value + "\n"
+		}
+		return "  annotations:\n" + annotations
+	}
 	for _, tt := range []struct {
 		name, baseFields, overlayFields, entry string
-		written                                bool // by Kustomize, after the patches
+		annotations                            string // of the manifest
+		written                                bool   // by Kustomize, after the patches
 		refused                                bool
 	}{
 		{name: "the name", entry: "my-app", written: true, refused: true},
@@ -1162,6 +1170,12 @@ func TestApplyKustomizeOverlay_ReplicasOfAnotherName(t *testing.T) {
 		{name: "a part of the name before both prefixes", baseFields: "namePrefix: a-\n", overlayFields: "namePrefix: b-\n", entry: "app"},
 		{name: "the name before a patch", overlayFields: rename, entry: "my-app", written: true, refused: true},
 		{name: "the name before a patch of the base", baseFields: rename, entry: "my-app", written: true, refused: true},
+		{name: "the name before, says the manifest", annotations: remembered("internal.config.kubernetes.io"), entry: "app", written: true, refused: true},
+		{name: "the name before, with an escaped letter", annotations: remembered(`internal.config.kubernetes.\u0069o`), entry: "app", written: true, refused: true},
+		{name: "the name before, with a short escape", annotations: remembered(`internal.config.kubernetes.\x69o`), entry: "app", written: true, refused: true},
+		{name: "the name before, with a long escape", annotations: remembered(`internal.config.kubernetes.\U00000069o`), entry: "app", written: true, refused: true},
+		{name: "the name before, over two lines", annotations: remembered("internal.config.\\\n      kubernetes.io"), entry: "app", written: true, refused: true},
+		{name: "a part of the name, with other escapes", annotations: "  annotations: {note: \"caf\\u00e9 \\x41\"}\n", entry: "app"},
 		{name: "a part of the name, with a field that is not read", overlayFields: "buildMetadata: [managedByLabel]\n", entry: "app", refused: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1172,6 +1186,10 @@ func TestApplyKustomizeOverlay_ReplicasOfAnotherName(t *testing.T) {
 			root, overlayDir := writeHardenedOverlay(t, "  - app.yaml\n"+tt.baseFields, tt.overlayFields+fmt.Sprintf(replicas, tt.entry))
 			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "app.yaml"),
 				[]byte(strings.Replace(overlayContainersBase, "name: my-app", "name: "+other, 1)), 0600))
+			manifest := filepath.Join(root, "base", "deployment.yaml")
+			content, err := os.ReadFile(manifest)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(manifest, []byte(strings.Replace(string(content), "metadata:\n", "metadata:\n"+tt.annotations, 1)), 0600))
 			require.Equal(t, tt.written, valueAt(renderOverlay(t, overlayDir), "spec.replicas") != nil)
 
 			fix := func() (int, []error) {
