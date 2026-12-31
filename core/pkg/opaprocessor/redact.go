@@ -3523,10 +3523,11 @@ func arithmeticEnds(s string) map[int]int {
 	// The end of the arithmetic last found around a *( or the like.
 	arithmeticTo := -1
 	doubleQuoted := false
-	// Quote state and plain parentheses are local to each $( ) scope.
+	// Quote state and plain parentheses are local to each command substitution.
 	type quoteScope struct {
 		outerDouble bool
 		parens      int
+		backtick    bool
 	}
 	var scopes []quoteScope
 	for i := 0; i < len(s); i++ {
@@ -3578,7 +3579,7 @@ func arithmeticEnds(s string) map[int]int {
 			if command {
 				scopes = append(scopes, quoteScope{outerDouble: doubleQuoted})
 				doubleQuoted = false
-			} else if !doubleQuoted && len(scopes) > 0 {
+			} else if !doubleQuoted && len(scopes) > 0 && !scopes[len(scopes)-1].backtick {
 				scopes[len(scopes)-1].parens++
 			}
 			open = append(open, i)
@@ -3586,7 +3587,7 @@ func arithmeticEnds(s string) map[int]int {
 				commands++
 			}
 		case ')':
-			if len(scopes) > 0 && !doubleQuoted {
+			if len(scopes) > 0 && !doubleQuoted && !scopes[len(scopes)-1].backtick {
 				if scopes[len(scopes)-1].parens == 0 {
 					doubleQuoted = scopes[len(scopes)-1].outerDouble
 					scopes = scopes[:len(scopes)-1]
@@ -3606,8 +3607,17 @@ func arithmeticEnds(s string) map[int]int {
 				ends[start] = i
 			}
 			lastOpen, lastClose = start, i
-		case '\n', '`':
+		case '\n':
 			open, commands = open[:0], 0
+		case '`':
+			open, commands = open[:0], 0
+			if len(scopes) > 0 && scopes[len(scopes)-1].backtick {
+				doubleQuoted = scopes[len(scopes)-1].outerDouble
+				scopes = scopes[:len(scopes)-1]
+			} else {
+				scopes = append(scopes, quoteScope{outerDouble: doubleQuoted, backtick: true})
+				doubleQuoted = false
+			}
 		case '"':
 			doubleQuoted = !doubleQuoted
 			open, commands = open[:0], 0
@@ -3652,7 +3662,7 @@ func hidesConditionalEnd(s string, i int) bool {
 
 // startsCommand reports whether the ( at i is that of a $( ) command.
 func startsCommand(s string, i int) bool {
-	return i > 0 && s[i-1] == '$' && !strings.HasPrefix(s[i+1:], "(")
+	return i > 0 && s[i-1] == '$' && !strings.HasPrefix(s[i+1:], "(") && !escapedAt(s, i-1)
 }
 
 // outerArithmeticEnd is arithmeticEnd for the outermost (( among the ( in open.

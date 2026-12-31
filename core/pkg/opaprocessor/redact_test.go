@@ -1497,6 +1497,10 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		{"arithmetic after a single quote in double quotes", `echo "it's"; ` + strings.Repeat("((i<(n+1))); ", over), false},
 		{"arithmetic after an apostrophe in a substitution", `echo "$(echo "it's")"; ` + strings.Repeat("((i<(n+1))); ", over), false},
 		{"process substitutions after an apostrophe in a substitution", `echo "$(echo "it's")"; echo @('a'"'"` + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an escaped dollar", `echo "\$(it's)"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an escaped dollar", `echo "\$(it's)"; echo @('a'"'"` + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"process substitutions after a brace in a substitution", "echo ${x#$(echo })((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		{"process substitutions after a brace in backticks", "echo ${x#`echo }`((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		// The (( groups a regex or a pattern here.
@@ -1655,6 +1659,19 @@ func TestRedactionLimitsFailClosed(t *testing.T) {
 
 		escaped := "`echo $(printf '%s' '\\`')`"
 		assert.Equal(t, escaped, redactArg(escaped))
+	})
+
+	t.Run("recursive password masking is preserved", func(t *testing.T) {
+		prefix := "echo \"\\$(it's)\"; echo \"`echo \"it's\"`\"; "
+		script := wrap(prefix+"mysql -p"+fake+" app", 3)
+		got := redactArg(script)
+		assert.NotContains(t, got, fake)
+		assert.Contains(t, got, "mysql -pXXXXXX app")
+
+		argv := []string{"bash", "-c", script}
+		redactCommandLine(argv)
+		assert.NotContains(t, argv[2], fake)
+		assert.Contains(t, argv[2], "mysql -pXXXXXX app")
 	})
 
 	t.Run("long assignment chain is bounded", func(t *testing.T) {
