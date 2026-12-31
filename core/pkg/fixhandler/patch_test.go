@@ -411,7 +411,7 @@ func TestCheckPatchDestination(t *testing.T) {
 	})
 	t.Run("a missing directory", func(t *testing.T) {
 		err := h.CheckPatchDestination(filepath.Join(t.TempDir(), "missing", "new.patch"), fixes, true)
-		require.Error(t, err)
+		require.ErrorIs(t, err, os.ErrNotExist)
 		assert.Contains(t, err.Error(), "cannot write the patch")
 	})
 	t.Run("a parent that is a file", func(t *testing.T) {
@@ -431,6 +431,29 @@ func TestCheckPatchDestination(t *testing.T) {
 	})
 	t.Run("an existing file is replaced with --no-confirm", func(t *testing.T) {
 		assert.NoError(t, h.CheckPatchDestination(existing, fixes, true))
+	})
+	t.Run("an unrelated symlink follows overwrite confirmation", func(t *testing.T) {
+		dir := t.TempDir()
+		target := writeManifest(t, dir, "target.patch", "original")
+		link := filepath.Join(dir, "link.patch")
+		symlinkOrSkip(t, target, link)
+
+		for _, tc := range []struct {
+			name      string
+			overwrite bool
+		}{
+			{name: "without --no-confirm"},
+			{name: "with --no-confirm", overwrite: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := h.CheckPatchDestination(link, fixes, tc.overwrite)
+				if tc.overwrite {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "--no-confirm")
+				}
+			})
+		}
 	})
 	t.Run("a scanned manifest is refused even with --no-confirm", func(t *testing.T) {
 		err := h.CheckPatchDestination(source, fixes, true)
