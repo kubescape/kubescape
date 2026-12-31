@@ -440,10 +440,6 @@ func TestSummarizeNormalizesMissingLabels(t *testing.T) {
 	assert.Equal(t, []ResourceCounter{{ResourceID: "unknown", Count: 1}}, got.TopResources)
 }
 
-// TestSummarizeSeverityLabelsAreCaseInsensitive verifies that severities that
-// differ only in case or padding ("High", "high", "CRITICAL", " critical ")
-// accumulate into the single lowercase bucket severityRank already compares
-// them by, instead of producing duplicate summary entries.
 func TestSummarizeSeverityLabelsAreCaseInsensitive(t *testing.T) {
 	cs := &ChangeSet{
 		New: []ControlChange{
@@ -501,14 +497,10 @@ func TestSummarizeSeverityLabelsAreCaseInsensitive(t *testing.T) {
 	}, got.Controls)
 }
 
-// TestSummarizeBackfillsControlMetadataInBuckets verifies that a per-bucket
-// control row inherits the control name and severity reported by a later
-// finding for the same control when the first finding was missing them, the
-// same backfill the control-level summary already applies.
 func TestSummarizeBackfillsControlMetadataInBuckets(t *testing.T) {
 	cs := &ChangeSet{
 		New: []ControlChange{
-			change("pod-a", "C-0001", "", ""),
+			change("pod-a", "C-0001", " \t ", "  "),
 			change("pod-b", "C-0001", "Forbidden registries", "High"),
 		},
 		Incomparable: []ControlChange{
@@ -543,10 +535,6 @@ func TestSummarizeBackfillsControlMetadataInBuckets(t *testing.T) {
 	}, got.TopControls)
 }
 
-// TestPrintSummaryFormatsNormalizeSeverityLabels verifies the summary-json,
-// summary-yaml and summary-csv outputs emit one merged, lowercase severity
-// bucket per severity, backfilled control metadata, and a normalized
-// threshold label.
 func TestPrintSummaryFormatsNormalizeSeverityLabels(t *testing.T) {
 	cs := &ChangeSet{
 		New: []ControlChange{

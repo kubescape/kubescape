@@ -354,9 +354,6 @@ func (b *bucketAccumulator) add(change ControlChange) {
 		}
 		b.controls[controlID] = control
 	} else {
-		// Backfill metadata the first finding for this control was missing,
-		// mirroring summaryAccumulator.control, so per-bucket control rows
-		// never lose the name or severity reported by a later finding.
 		if strings.TrimSpace(control.controlName) == "" {
 			control.controlName = change.ControlName
 		}
