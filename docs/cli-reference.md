@@ -1008,6 +1008,14 @@ jq -r '
   supply a missing key. Keep previously tracked findings open for review
   when their location key disappears. Its absence does not prove a fix.
 
+### PolicyReport results for generated names
+
+When a manifest has `metadata.generateName` but no `metadata.name`,
+`--format policyreport` records the prefix in `properties.generateName`
+and the scan resource ID in `properties.resourceID` on each result.
+Use the ID to distinguish manifests with the same prefix within a scan.
+The resource reference omits `name` because Kubernetes assigns it at creation.
+
 ### PolicyReport namespaces
 
 For manifest scans, `--format policyreport` uses the manifest's

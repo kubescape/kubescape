@@ -839,3 +839,67 @@ func TestBuiltinKindScopes(t *testing.T) {
 		assert.Equal(t, want, got, "%s namespaced", gk)
 	}
 }
+
+func TestBuildPolicyReports_GenerateName(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		target                 reporthandlingv2.ScanningTarget
+		explicit, secondPrefix string
+		wantProperties         bool
+	}{
+		{"different prefixes", reporthandlingv2.File, "", "seed-", true},
+		{"same prefix", reporthandlingv2.Directory, "", "migrate-", true},
+		{"explicit name", reporthandlingv2.File, "job", "seed-", false},
+		{"cluster", reporthandlingv2.Cluster, "", "seed-", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := cautils.NewOPASessionObjMock()
+			s.Metadata.ScanMetadata.ScanningTarget = tc.target
+			prefixes := map[string]string{}
+			var failedID string
+			for _, job := range []struct {
+				path, prefix string
+				status       apis.ScanningStatus
+			}{
+				{"jobs.yaml:0", "migrate-", apis.StatusFailed},
+				{"jobs.yaml:1", tc.secondPrefix, apis.StatusPassed},
+			} {
+				metadata := map[string]any{"namespace": "demo", "generateName": job.prefix}
+				if tc.explicit != "" {
+					metadata["name"] = tc.explicit
+				}
+				workload := localworkload.NewLocalWorkload(map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": metadata})
+				workload.SetPath(job.path)
+				id := workload.GetID()
+				prefixes[id] = job.prefix
+				if job.status == apis.StatusFailed {
+					failedID = id
+				}
+				s.AllResources[id] = workload
+				s.ResourcesResult[id] = resourcesresults.Result{ResourceID: id, AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+					{ControlID: "C-0017", Status: apis.StatusInfo{InnerStatus: job.status}},
+				}}
+			}
+			reports := buildPolicyReports(s, nil)
+			require.Len(t, reports, 1)
+			require.Len(t, reports[0].Results, 2)
+			assert.Equal(t, 1, reports[0].Summary.Fail)
+			assert.Equal(t, 1, reports[0].Summary.Pass)
+			for _, result := range reports[0].Results {
+				require.Len(t, result.Resources, 1)
+				assert.Equal(t, tc.explicit, result.Resources[0].Name)
+				assert.NotEmpty(t, result.Properties["controlURL"])
+				if !tc.wantProperties {
+					assert.NotContains(t, result.Properties, "resourceID")
+					assert.NotContains(t, result.Properties, "generateName")
+					continue
+				}
+				id := result.Properties["resourceID"]
+				require.Contains(t, prefixes, id)
+				assert.Equal(t, id == failedID, result.Result == policyReportResultFail)
+				assert.Equal(t, prefixes[id], result.Properties["generateName"])
+				delete(prefixes, id)
+			}
+		})
+	}
+}
