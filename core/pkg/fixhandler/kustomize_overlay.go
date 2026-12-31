@@ -1012,47 +1012,104 @@ func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp arm
 	return fp, nil
 }
 
-// laterPatchOps keeps execution order across patch entries. Kustomize can
+// laterPatchOps also filters the per-fix metadata so container remapping
+// and conflict detection see the same operations. Kustomize can
 // select a resource by its original or transformed name and namespace.
-func laterPatchOps(meta kustomizationMeta, target kustomizeTarget, rendered *reporthandling.Resource, dir string, root *os.Root) ([]kustomizePatchOp, error) {
-	var result []kustomizePatchOp
-	for _, raw := range meta.PatchesJson6902 {
+func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix ResourceFixInfo, knownOrigin bool, dir string, root *os.Root) ([]kustomizePatchOp, error) {
+	if len(meta.PatchesJson6902) == 0 {
+		return nil, nil
+	}
+	rendered := fix.Resource
+	// Work backwards: rendered metadata is reliable for an entry only if
+	// neither it nor a subsequent operation can change the selector inputs.
+	uncertain := len(meta.Transformers) > 0 || len(meta.Replacements) > 0
+	for _, fp := range fix.YamlExpressions {
+		if strings.HasPrefix(fp.Path, "metadata") {
+			uncertain = true
+		}
+	}
+	var groups [][]kustomizePatchOp
+	var retained []interface{}
+	for i := len(meta.PatchesJson6902) - 1; i >= 0; i-- {
+		raw := meta.PatchesJson6902[i]
 		entry, _ := raw.(map[string]interface{})
 		selector, _ := entry["target"].(map[string]interface{})
 		matches := func(key, value string) bool {
 			pattern, _ := selector[key].(string)
 			return pattern == "" || selectorPatternMatches("^(?:"+pattern+")$", value)
 		}
+		// An unresolved origin may have a prefix or suffix from a base.
+		// A shorter selector can still match the original resource name.
+		name, _ := selector["name"].(string)
+		possibleOriginal := !knownOrigin && (strings.ContainsAny(name, `^$\`) || selectorPatternMatches(name, target.Name))
 		if !matches("kind", target.Kind) || !matches("group", target.Group) || !matches("version", target.Version) ||
-			(!matches("name", target.Name) && !matches("name", rendered.GetName())) ||
+			(!possibleOriginal && !matches("name", target.Name) && !matches("name", rendered.GetName())) ||
 			(target.Namespace != "" && !matches("namespace", target.Namespace) && !matches("namespace", rendered.GetNamespace())) {
+			// Other planning checks also consider historical identities after
+			// renames. Only exclude proven label or annotation mismatches there.
+			retained = append(retained, raw)
 			continue
 		}
 		ops, ok := jsonPatchOps(entry, dir, root)
 		if !ok {
 			return nil, errors.New("unsupported: cannot inspect patchesJson6902 after the remediation")
 		}
-		result = append(result, ops...)
+		for _, op := range ops {
+			if op.Op != "test" && (op.Path == "" || op.Path == "/metadata" ||
+				strings.HasPrefix(op.Path, "/metadata/") || op.Op == "move" && strings.HasPrefix(op.From, "/metadata")) {
+				uncertain = true
+			}
+		}
+		labels, _ := selector["labelSelector"].(string)
+		annotations, _ := selector["annotationSelector"].(string)
+		if labels != "" || annotations != "" {
+			if uncertain || strings.Contains(annotations, "kubernetes.io") || strings.Contains(annotations, "k8s.io") {
+				return nil, errors.New("unsupported: cannot determine selector applicability after the remediation")
+			}
+			obj, err := kyaml.FromMap(rendered.GetObject())
+			if err != nil {
+				return nil, err
+			}
+			labelMatch, err := obj.MatchesLabelSelector(labels)
+			if err != nil {
+				return nil, err
+			}
+			annotationMatch, err := obj.MatchesAnnotationSelector(annotations)
+			if err != nil {
+				return nil, err
+			}
+			if !labelMatch || !annotationMatch {
+				continue
+			}
+		}
+		retained = append(retained, raw)
+		groups = append(groups, ops)
 	}
-	return result, nil
+	slices.Reverse(retained)
+	meta.PatchesJson6902 = retained
+	slices.Reverse(groups)
+	return slices.Concat(groups...), nil
 }
 
 // laterPatchConflict follows a fix from the generated patch through each
 // subsequent operation. An array insertion shifts the existing element,
 // whereas an object member with the same key is overwritten.
-func laterPatchConflict(fix string, ops []kustomizePatchOp) (string, error) {
+func laterPatchConflict(fix armotypes.FixPath, ops []kustomizePatchOp) (string, error) {
 	if len(ops) == 0 {
 		return "", nil
 	}
-	parts, err := parseYAMLPath(fix)
+	parts, err := parseYAMLPath(fix.Path)
 	if err != nil {
 		return "", err
 	}
-	pointer, err := fixPathToJSONPointer(fix)
+	pointer, err := fixPathToJSONPointer(fix.Path)
 	if err != nil {
 		return "", err
 	}
-	touches := func(p string) bool { return p == pointer || strings.HasPrefix(pointer, p+"/") }
+	_, listFix := parseFixValue(fix.Value).([]interface{})
+	touches := func(p string) bool {
+		return p == pointer || strings.HasPrefix(pointer, p+"/") || listFix && strings.HasPrefix(p, pointer+"/")
+	}
 	shift := func(p string, delta int) bool {
 		if !shiftsListElement(p, pointer) {
 			return false
@@ -1131,9 +1188,10 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 	// The patch is registered under the identity the resource has when patches
 	// run, which differs from the rendered one if the overlay renames it.
 	selfPatchName := overlayPatchFileName(fix.Resource)
+	originObj, _ := tryResolveOriginObject(fix, meta, sourceRoot)
 	var later []kustomizePatchOp
 	if target, err := resolveTargetIdentity(overlayDir, meta, fix, sourceRoot); err == nil {
-		later, err = laterPatchOps(meta, target, fix.Resource, overlayDir, sourceRoot)
+		later, err = laterPatchOps(&meta, target, fix, originObj != nil, overlayDir, sourceRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -1146,7 +1204,6 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 	// The remediation runs after the base and the overlay's own patches, so it
 	// sees the rendered resource unless something changes the resource later. The
 	// origin manifest shows none of those patches.
-	originObj, _ := tryResolveOriginObject(fix, meta, sourceRoot)
 	knownOrigin := originObj
 	if originObj != nil &&
 		(!changesAfterRemediation(meta, selectKind, selectName, selfPatchName) ||
@@ -1219,7 +1276,7 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 			!remediationAddsParent(remapped.Path, selfPatchName, overlayDir, sourceRoot) {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the origin manifest does not have the parent field, and the overlay modifies the resource after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
-		if conflict, err := laterPatchConflict(remapped.Path, later); err != nil {
+		if conflict, err := laterPatchConflict(remapped, later); err != nil {
 			return nil, err
 		} else if conflict != "" {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: patchesJson6902 changes %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), conflict)

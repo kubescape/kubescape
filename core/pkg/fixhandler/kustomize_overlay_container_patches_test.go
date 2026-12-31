@@ -1312,3 +1312,101 @@ patches:
 		})
 	}
 }
+
+func TestLaterOverlaySelectors(t *testing.T) {
+	const target = "group: apps, version: v1, kind: Deployment, name: my-app"
+	const remove = `  patch: |-
+    - op: remove
+      path: /spec/template/spec/containers/0/securityContext
+`
+	const insert = `  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0
+      value: {name: sidecar, image: busybox}
+`
+	for _, tc := range []struct {
+		name, selector        string
+		skippedInsert, refuse bool
+	}{
+		{"overlay source", "labelSelector: tier=db", false, false},
+		{"label misses", "labelSelector: tier=db", false, false},
+		{"annotation misses", "annotationSelector: owner=db", false, false},
+		{"both match", "labelSelector: tier=web, annotationSelector: owner=web", false, true},
+		{"skipped insertion", "labelSelector: tier=db", true, true},
+		{"skipped annotation insertion", "annotationSelector: owner=db", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := "patchesJson6902:\n- target: {" + target + ", " + tc.selector + "}\n"
+			if tc.skippedInsert {
+				fields += insert + "- target: {" + target + "}\n"
+			}
+			root, dir := writeOverlay(t, fields+remove, nil)
+			base := strings.Replace(overlayContainersBase, "  name: my-app", "  name: my-app\n  labels: {tier: web}\n  annotations: {owner: web}", 1)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+			apply := func() (int, []error) {
+				source := "base/deployment.yaml"
+				if tc.name == "overlay source" {
+					source = "overlays/prod"
+				}
+				count, errs := fixOverlayPathFrom(t, root, dir, source, "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+				app := overlayContainersByName(t, renderOverlay(t, dir))["app"]
+				ctx, _ := app["securityContext"].(map[string]interface{})
+				t.Logf("applied=%d errors=%d rendered readOnlyRootFilesystem=%v", count, len(errs), ctx["readOnlyRootFilesystem"])
+				if tc.refuse {
+					require.Zero(t, count)
+				} else {
+					require.Equal(t, true, ctx["readOnlyRootFilesystem"])
+				}
+				return count, errs
+			}
+			if tc.refuse {
+				requireRefused(t, dir, apply)
+				return
+			}
+			count, errs := apply()
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+		})
+	}
+}
+
+func TestLaterOverlayOriginalName(t *testing.T) {
+	root, dir := writeOverlay(t, `namePrefix: outer-
+patchesJson6902:
+- target: {group: apps, version: v1, kind: Deployment, name: my-app}
+  patch: |-
+    - op: remove
+      path: /spec/template/spec/securityContext
+`, nil)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "base", "kustomization.yaml"), []byte("namePrefix: base-\nresources: [deployment.yaml]\n"), 0600))
+	base := strings.Replace(overlayContainersBase, "      containers:", "      securityContext: {runAsNonRoot: false}\n      containers:", 1)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+	requireRefused(t, dir, func() (int, []error) {
+		return fixOverlayPathFrom(t, root, dir, "base/deployment.yaml", "spec.template.spec.securityContext.runAsNonRoot")
+	})
+}
+
+func TestLaterOverlayList(t *testing.T) {
+	for _, field := range []string{"drop", "add"} {
+		t.Run(field, func(t *testing.T) {
+			root, dir := writeOverlay(t, `patchesJson6902:
+- target: {group: apps, version: v1, kind: Deployment, name: my-app}
+  patch: |-
+    - op: remove
+      path: /spec/template/spec/containers/0/securityContext/capabilities/`+field+"/0\n", nil)
+			base := strings.Replace(overlayContainersBase, "runAsUser: 1000", "capabilities: {drop: [NET_RAW], add: [SYS_TIME]}", 1)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+			apply := func() (int, []error) {
+				return fixOverlayValueFrom(t, root, dir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.capabilities.drop", `["ALL"]`)
+			}
+			if field == "drop" {
+				requireRefused(t, dir, apply)
+				return
+			}
+			count, errs := apply()
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+			require.Equal(t, []interface{}{"ALL"}, valueAt(renderOverlay(t, dir), "spec.template.spec.containers[0].securityContext.capabilities.drop"))
+		})
+	}
+}
