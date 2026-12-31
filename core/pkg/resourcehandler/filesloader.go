@@ -1,6 +1,7 @@
 package resourcehandler
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"os"
 	"path"
 	"path/filepath"
@@ -1147,14 +1149,6 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	return getResourcesFromInputWithChartAccounting(ctx, path, helmValueOpts, pathFilter, cloneDepth, terraformLocations, helmRendered, nil, nil, digests, workspaceOpt...)
 }
 
-// getResourcesFromInputWithChartAccounting loads one scan input. It also returns the local root the
-// input's paths are reported against, or "" for a cloned remote repository, whose
-// temporary checkout must not leak into resource IDs. When terraformLocations
-// is not nil, it is filled with the Terraform resource block of each resource
-// converted from a .tf file, by resource ID. When helmRendered is not nil, it
-// is set to true if a Helm chart was rendered. When standaloneCharts or
-// kustomizeOwnedCharts are not nil, they record the chart directories rendered
-// by standalone Helm vs. owned by Kustomize.
 // dropScannedManifests leaves out the Terraform workloads that are the object of
 // a manifest file the scan reads itself, as in yaml_body = file("app.yaml").
 // The one in the manifest file stays: it has the exact lines and can be fixed.
@@ -1198,9 +1192,48 @@ func objectContent(workload workloadinterface.IMetadata) string {
 	if err != nil {
 		return ""
 	}
+	// Numbers can be written in different ways, such as 80 and 80.0.
+	decoder := json.NewDecoder(bytes.NewReader(content))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil {
+		return ""
+	}
+	if content, err = json.Marshal(withComparableNumbers(value)); err != nil {
+		return ""
+	}
 	return string(content)
 }
 
+// withComparableNumbers replaces each number in a decoded JSON value with its
+// exact binary form, which is short for any exponent.
+func withComparableNumbers(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		for key, item := range value {
+			value[key] = withComparableNumbers(item)
+		}
+	case []any:
+		for i, item := range value {
+			value[i] = withComparableNumbers(item)
+		}
+	case json.Number:
+		// The precision that Terraform's numbers have.
+		if number, _, err := big.ParseFloat(value.String(), 10, 512, big.ToNearestEven); err == nil {
+			return map[string]any{"number": number.Text('p', 0)}
+		}
+	}
+	return value
+}
+
+// getResourcesFromInputWithChartAccounting loads one scan input. It also returns the local root the
+// input's paths are reported against, or "" for a cloned remote repository, whose
+// temporary checkout must not leak into resource IDs. When terraformLocations
+// is not nil, it is filled with the Terraform resource block of each resource
+// converted from a .tf file, by resource ID. When helmRendered is not nil, it
+// is set to true if a Helm chart was rendered. When standaloneCharts or
+// kustomizeOwnedCharts are not nil, they record the chart directories rendered
+// by standalone Helm vs. owned by Kustomize.
 func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, helmValueOpts cautils.HelmValueOptions, pathFilter *cautils.PathFilter, cloneDepth int, terraformLocations map[string]cautils.SourceLocation, helmRendered *bool, standaloneCharts, kustomizeOwnedCharts *[]string, digests cautils.ManifestDigests, workspaceOpt ...string) (string, map[string]reporthandling.Source, []workloadinterface.IMetadata, []cautils.SkippedManifest, error) {
 	var workspaceDir string
 	if len(workspaceOpt) > 0 {

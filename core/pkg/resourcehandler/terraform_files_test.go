@@ -2,14 +2,30 @@ package resourcehandler
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestObjectContent_ComparesNumbersByValue(t *testing.T) {
+	content := func(port any) string {
+		return objectContent(workloadinterface.NewWorkloadObj(map[string]any{"apiVersion": "v1", "kind": "Pod", "port": port}))
+	}
+	for _, same := range []any{80.0, json.Number("80"), json.Number("80.0"), json.Number("8e1")} {
+		assert.Equal(t, content(80), content(same), "%v", same)
+	}
+	for _, other := range []any{81, "80", json.Number("80.5")} {
+		assert.NotEqual(t, content(80), content(other), "%v", other)
+	}
+	assert.NotEqual(t, content(json.Number("9007199254740993")), content(json.Number("9007199254740992")))
+	assert.Less(t, len(content(json.Number("1e500000000"))), 1000)
+}
 
 // The object of a manifest file that Terraform applies as it is, is reported
 // once, and one that Terraform changes is reported next to it.

@@ -42,6 +42,12 @@ func readTerraformFile(path string) ([]byte, error) {
 	return filesizelimit.ReadBoundedFile(path, ErrTerraformFileNotRegular, ErrTerraformFileTooLarge)
 }
 
+// IsTerraformDirectory reports whether path is a directory with configuration
+// files of Terraform or OpenTofu.
+func IsTerraformDirectory(path string) bool {
+	return isTerraformDirectory(path)
+}
+
 func isTerraformDirectory(path string) bool {
 	if !isDir(path) {
 		return false

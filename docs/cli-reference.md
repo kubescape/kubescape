@@ -253,6 +253,9 @@ findings before saying how many more there are.
   instead of the files that match it now: unquoted, a file added later is
   neither watched nor scanned. A kustomization or a Terraform file is watched
   through its directory, since it is rendered with the files around it.
+  Any file in the folder of a Terraform module counts, because expressions can
+  read it. From outside a module, `file()` and `templatefile()` inputs count if
+  they are named `.tftpl` or like a manifest.
 - A failed scan keeps the baseline and prints no comparison, including when
   every manifest is invalid. A successful but incomplete scan compares with an
   existing baseline without replacing it. An initial incomplete scan has no

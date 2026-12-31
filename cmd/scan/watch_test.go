@@ -1487,3 +1487,14 @@ func TestReloadingFilterRetainsRulesOnReadErrorAndRecovers(t *testing.T) {
 	require.NoError(t, os.Remove(ignoreFile))
 	assert.False(t, filter.Excluded(filepath.Join(dir, "other"), true))
 }
+
+func TestInTerraformModuleBelow(t *testing.T) {
+	root := t.TempDir()
+	module := filepath.Join(root, "deploy")
+	require.NoError(t, os.MkdirAll(filepath.Join(module, "files"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(module, "main.tf"), nil, 0o600))
+
+	assert.True(t, inTerraformModuleBelow(root, filepath.Join(module, "pod.tmpl")), "next to the module")
+	assert.True(t, inTerraformModuleBelow(root, filepath.Join(module, "files", "app.conf")), "in a folder of the module")
+	assert.False(t, inTerraformModuleBelow(root, filepath.Join(root, "app.conf")), "above the module")
+}

@@ -123,6 +123,13 @@ func inHelmChartBelow(root, path string) bool {
 	return inDirectoryBelow(root, path, isHelmChartDirectory)
 }
 
+// inTerraformModuleBelow reports whether path is in the directory of a Terraform
+// module, its own or one between it and root. Expressions of a module read files
+// next to it with file() and templatefile(), whatever their extension.
+func inTerraformModuleBelow(root, path string) bool {
+	return inDirectoryBelow(root, path, cautils.IsTerraformDirectory)
+}
+
 // isHelmChartDirectory is the chart check chart discovery uses.
 func isHelmChartDirectory(dir string) bool {
 	isChart, err := cautils.IsHelmDirectory(dir)
@@ -189,7 +196,7 @@ func watchSecurityScan(cmd *cobra.Command, ks interface{ Context() context.Conte
 		Roots:                      roots,
 		TrackKustomizeDependencies: true,
 		AcceptDependencies: func(root, path string) bool {
-			return isRenderedDirectory(root, scanInfo.InputPatterns) || inKustomizationBelow(root, path) || inHelmChartBelow(root, path)
+			return isRenderedDirectory(root, scanInfo.InputPatterns) || inKustomizationBelow(root, path) || inHelmChartBelow(root, path) || inTerraformModuleBelow(root, path)
 		},
 		Exclude: func(root string) (func(string, bool) bool, error) {
 			filter, err := newReloadingFilter(root, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)

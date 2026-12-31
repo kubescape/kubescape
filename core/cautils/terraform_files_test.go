@@ -42,7 +42,7 @@ func TestTerraformFiles_Functions(t *testing.T) {
 	writeModuleFiles(t, dir, map[string]string{
 		"app.conf":       "a=1\n",
 		"binary":         "\xff\x00",
-		"secret/token":   "hunter2",
+		"secret/token":   "classified",
 		"big":            strings.Repeat("x", maxTerraformFunctionSize+1),
 		"list.tftpl":     "%{ for p in ports ~}\n- ${p}\n%{ endfor ~}\n",
 		"value.tftpl":    "${ports}",
@@ -53,6 +53,10 @@ func TestTerraformFiles_Functions(t *testing.T) {
 		"scope.tftpl":    `${try(var.a, "fallback")}`,
 		"broken.tftpl":   "${",
 		"sub/module.txt": "sub",
+		"most":           strings.Repeat("x", 800_000),
+		"loops.tftpl":    "%{ for a in range(1000) }%{ for b in range(1000) }" + strings.Repeat("x", 1000) + "%{ endfor }%{ endfor }",
+		"hidden.tftpl":   `${try(join("", [for a in range(1000) : join("", [for b in range(1000) : "${a}${b}"])]), "fallback")}`,
+		"repeat.tftpl":   strings.Repeat("${ports}", 100_000),
 	})
 	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(dir), filepath.Base(dir)+".outside"), []byte("outside"), 0o600))
 	t.Cleanup(func() { _ = os.Remove(filepath.Join(filepath.Dir(dir), filepath.Base(dir)+".outside")) })
@@ -103,6 +107,11 @@ func TestTerraformFiles_Functions(t *testing.T) {
 		`templatefile("` + outside + `", {})`,
 		`templatefile("nested.tftpl", {})`,
 		`templatefile("unknown.tftpl", {})`,
+		`filebase64("most")`,
+		`templatefile("loops.tftpl", {})`,
+		`templatefile("hidden.tftpl", {})`,
+		`templatefile("repeat.tftpl", {ports = file("most")})`,
+		`fileexists("secret/missing")`,
 	} {
 		for _, wrapped := range []string{expression, `try(` + expression + `, "fallback")`} {
 			t.Run(wrapped, func(t *testing.T) {
@@ -126,18 +135,35 @@ func TestTerraformFiles_Functions(t *testing.T) {
 
 func TestTerraformFiles_SymlinkOutOfTheScan(t *testing.T) {
 	outside, dir := resolvedTempDir(t), resolvedTempDir(t)
-	writeModuleFiles(t, outside, map[string]string{"token": "hunter2"})
-	writeModuleFiles(t, dir, map[string]string{"app.conf": "a=1", "secret/token": "hunter2"})
-	for link, target := range map[string]string{"file": filepath.Join(outside, "token"), "folder": outside, "excluded": filepath.Join(dir, "secret", "token"), "inside": filepath.Join(dir, "app.conf")} {
+	writeModuleFiles(t, outside, map[string]string{"token": "classified"})
+	writeModuleFiles(t, dir, map[string]string{"app.conf": "a=1", "secret/token": "classified"})
+	for link, target := range map[string]string{"file": filepath.Join(outside, "token"), "folder": outside, "excluded": filepath.Join(dir, "secret", "token"), "alias": filepath.Join(dir, "secret"), "inside": filepath.Join(dir, "app.conf")} {
 		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
 			t.Skipf("symlinks are unavailable: %v", err)
 		}
 	}
-	for _, expression := range []string{`file("file")`, `file("folder/token")`, `fileexists("folder/token")`, `fileexists("folder/missing")`, `file("excluded")`} {
+	for _, expression := range []string{`file("file")`, `file("folder/token")`, `fileexists("folder/token")`, `fileexists("folder/missing")`, `file("excluded")`, `file("alias/token")`, `fileexists("alias/missing")`} {
 		_, unresolved, _ := evaluateWithFiles(t, dir, expression, nil)
 		assert.True(t, unresolved, expression)
 	}
 	val, _, diags := evaluateWithFiles(t, dir, `file("inside")`, nil)
+	require.False(t, diags.HasErrors(), diags)
+	assert.Equal(t, "a=1", val.AsString())
+}
+
+// The patterns also apply to the target of a link if the scan path is a link.
+func TestTerraformFiles_ScanPathIsASymlink(t *testing.T) {
+	dir := resolvedTempDir(t)
+	writeModuleFiles(t, dir, map[string]string{"real/app.conf": "a=1", "real/secret/token": "classified"})
+	for link, target := range map[string]string{"scan": filepath.Join(dir, "real"), "real/alias": filepath.Join(dir, "real", "secret", "token")} {
+		if err := os.Symlink(target, filepath.Join(dir, filepath.FromSlash(link))); err != nil {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+	}
+	scan := filepath.Join(dir, "scan")
+	_, unresolved, _ := evaluateWithFiles(t, scan, `file("alias")`, nil)
+	assert.True(t, unresolved)
+	val, _, diags := evaluateWithFiles(t, scan, `file("app.conf")`, nil)
 	require.False(t, diags.HasErrors(), diags)
 	assert.Equal(t, "a=1", val.AsString())
 }
@@ -251,8 +277,8 @@ func TestTerraformFiles_SensitiveTemplateVariable(t *testing.T) {
 	dir := resolvedTempDir(t)
 	writeModuleFiles(t, dir, map[string]string{
 		"main.tf": `
-variable "token" {
-  default   = "hunter2"
+variable "greeting" {
+  default   = "classified"
   sensitive = true
 }
 resource "kubernetes_config_map_v1" "web" {
@@ -260,7 +286,7 @@ resource "kubernetes_config_map_v1" "web" {
     name = "web"
   }
   data = {
-    token = templatefile("${path.module}/token.tftpl", { token = var.token })
+    token = templatefile("${path.module}/token.tftpl", { token = var.greeting })
     plain = file("${path.module}/plain.txt")
   }
 }
@@ -273,7 +299,7 @@ resource "kubernetes_config_map_v1" "web" {
 	require.Len(t, loaded, 1)
 	require.Len(t, locations, 1)
 	for _, workloads := range loaded {
-		assert.Equal(t, map[string]any{"token": "token=hunter2", "plain": "plain"}, workloads[0].GetObject()["data"])
+		assert.Equal(t, map[string]any{"token": "token=classified", "plain": "plain"}, workloads[0].GetObject()["data"])
 	}
 	for _, location := range locations {
 		assert.Equal(t, [][]any{{"data", "token"}}, location.SensitiveFields())
