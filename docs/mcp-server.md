@@ -506,7 +506,7 @@ jobs:
     steps:
       - name: Install Kubescape
         run: |
-          curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | bash
+          curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | bash -s
           echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
 
       - name: Write kubeconfig from secret
@@ -520,7 +520,7 @@ jobs:
         run: kubescape prioritize --fail-on-score 100
 ```
 
-Once `--format sarif` lands (#7855), the same job can also upload the ranking to code scanning. Run the command with `-o prioritize.sarif` instead, and add an upload step after it. `if: always()` on the upload step is what makes the report land even when the score check fails the run - the failure is the point of the gate, and the alerts are what explain it. Give the upload step its own `category` so its alerts do not replace the ones from `kubescape scan` in the same repository:
+Once `--format sarif` lands (#7855), the same job can also upload the ranking to code scanning. Run the command with `-o prioritize.sarif` instead, and add an upload step after it. `if: always()` on the upload step is what makes the report land even when the score check fails the run - the failure is the point of the gate, and the alerts are what explain it. Give the upload step its own `category` so its alerts do not replace the ones from `kubescape scan` in the same repository. The upload also needs `security-events: write` in the job permissions - add it to the block at the top of the job when you add the step:
 
 ```yaml
       - name: Upload SARIF to code scanning
