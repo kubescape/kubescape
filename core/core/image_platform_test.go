@@ -379,6 +379,28 @@ func TestPlatformsFromSchedulingConstraints(t *testing.T) {
 			want: []string{"linux/arm64"},
 		},
 		{
+			// A Node can carry the label with an empty value.
+			name: "OR term with an empty architecture value is ambiguous",
+			spec: &corev1.PodSpec{
+				NodeSelector: map[string]string{stableOSLabel: "linux"},
+				Affinity: requiredNodeAffinity(
+					nodeTerm(inRequirement(stableArchLabel, "")),
+					nodeTerm(inRequirement(stableArchLabel, "s390x")),
+				),
+			},
+		},
+		{
+			// A Node can carry different stable and beta label values.
+			name: "OR term with different stable and beta architectures is ambiguous",
+			spec: &corev1.PodSpec{
+				NodeSelector: map[string]string{stableOSLabel: "linux"},
+				Affinity: requiredNodeAffinity(
+					nodeTerm(inRequirement(stableArchLabel, "arm64"), inRequirement(betaArchLabel, "amd64")),
+					nodeTerm(inRequirement(stableArchLabel, "s390x")),
+				),
+			},
+		},
+		{
 			name: "ambiguous OR branch invalidates partial answer",
 			spec: &corev1.PodSpec{Affinity: requiredNodeAffinity(
 				nodeTerm(

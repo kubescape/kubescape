@@ -1,6 +1,7 @@
 package core
 
 import (
+	"maps"
 	"sort"
 	"strings"
 
@@ -346,11 +347,15 @@ func uniqueNodePlatforms(nodePlatforms map[string]string) []string {
 type platformConstraint struct {
 	operatingSystems map[string]struct{}
 	architectures    map[string]struct{}
-	// ambiguous is set when an expression on a platform label does not
-	// enumerate the values it allows.
+	// labelValues holds the values allowed for each platform label key. The
+	// stable and beta labels are kept apart because a Node can carry different
+	// values for them.
+	labelValues map[string]map[string]struct{}
+	// ambiguous is set when the expressions do not identify a platform, but a
+	// Node may still match them.
 	ambiguous bool
 	// unsatisfiable is set when the expressions leave no value for a platform
-	// label, so no Node can match.
+	// label key, so no Node can match.
 	unsatisfiable bool
 }
 
@@ -358,6 +363,7 @@ func newPlatformConstraint() platformConstraint {
 	return platformConstraint{
 		operatingSystems: make(map[string]struct{}),
 		architectures:    make(map[string]struct{}),
+		labelValues:      make(map[string]map[string]struct{}),
 	}
 }
 
@@ -370,6 +376,9 @@ func (c platformConstraint) clone() platformConstraint {
 	}
 	for value := range c.architectures {
 		cloned.architectures[value] = struct{}{}
+	}
+	for key, values := range c.labelValues {
+		cloned.labelValues[key] = maps.Clone(values)
 	}
 	return cloned
 }
@@ -384,6 +393,8 @@ func (c *platformConstraint) addAllowed(key string, values []string) {
 		return
 	}
 
+	c.restrictLabel(key, values)
+
 	allowed := make(map[string]struct{}, len(values))
 	for _, value := range values {
 		value = strings.TrimSpace(value)
@@ -392,7 +403,7 @@ func (c *platformConstraint) addAllowed(key string, values []string) {
 		}
 	}
 	if len(allowed) == 0 {
-		c.unsatisfiable = true
+		c.ambiguous = true
 		return
 	}
 
@@ -409,6 +420,22 @@ func (c *platformConstraint) addAllowed(key string, values []string) {
 		}
 	}
 	if len(target) == 0 {
+		c.ambiguous = true
+	}
+}
+
+// restrictLabel intersects the values allowed for one label key, and marks the
+// constraint unsatisfiable when none is left.
+func (c *platformConstraint) restrictLabel(key string, values []string) {
+	previous, restricted := c.labelValues[key]
+	allowed := make(map[string]struct{}, len(values))
+	for _, value := range values {
+		if _, ok := previous[value]; ok || !restricted {
+			allowed[value] = struct{}{}
+		}
+	}
+	c.labelValues[key] = allowed
+	if len(allowed) == 0 {
 		c.unsatisfiable = true
 	}
 }
@@ -443,7 +470,7 @@ func platformsFromSchedulingConstraints(podSpec *corev1.PodSpec) []string {
 	for key, value := range podSpec.NodeSelector {
 		base.addExact(key, value)
 	}
-	if base.unsatisfiable {
+	if base.unsatisfiable || base.ambiguous {
 		return nil
 	}
 
