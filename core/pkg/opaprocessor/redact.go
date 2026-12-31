@@ -3522,6 +3522,7 @@ func arithmeticEnds(s string) map[int]int {
 	braces, commands := 0, 0
 	// The end of the arithmetic last found around a *( or the like.
 	arithmeticTo := -1
+	inDoubleQuote := false
 	for i := 0; i < len(s); i++ {
 		if braces > 0 && strings.IndexByte("()\"'`", s[i]) >= 0 {
 			return ends
@@ -3575,7 +3576,20 @@ func arithmeticEnds(s string) map[int]int {
 				ends[start] = i
 			}
 			lastOpen, lastClose = start, i
-		case '\n', '"', '\'', '`':
+		case '"':
+			open, commands = open[:0], 0
+			inDoubleQuote = !inDoubleQuote
+		case '\'':
+			open, commands = open[:0], 0
+			if !inDoubleQuote {
+				ansiC := i > 0 && s[i-1] == '$' && !escapedAt(s, i-1)
+				for i++; i < len(s) && s[i] != '\''; i++ {
+					if ansiC && s[i] == '\\' && i+1 < len(s) {
+						i++
+					}
+				}
+			}
+		case '\n', '`':
 			open, commands = open[:0], 0
 		}
 	}
