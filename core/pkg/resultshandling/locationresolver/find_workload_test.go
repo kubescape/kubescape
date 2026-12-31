@@ -1,6 +1,7 @@
 package locationresolver
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -39,7 +40,7 @@ items:
 func TestFindWorkloadFindsAnItemOfAList(t *testing.T) {
 	resolver := newWorkloadResolverFor(t, findWorkloadManifest)
 
-	workload, ok := resolver.FindWorkload("Pod", "b", "prod")
+	workload, ok := resolver.FindWorkload("v1", "Pod", "b", "prod")
 	require.True(t, ok)
 	assert.Equal(t, WorkloadDocument{Document: 1, Items: []int{1}}, workload)
 
@@ -53,14 +54,14 @@ func TestFindWorkloadFindsAnItemOfAList(t *testing.T) {
 	assert.Equal(t, "Pod", raw["kind"])
 
 	// A document is still found as one.
-	workload, ok = resolver.FindWorkload("Pod", "a", "")
+	workload, ok = resolver.FindWorkload("v1", "Pod", "a", "")
 	require.True(t, ok)
 	assert.Equal(t, WorkloadDocument{Document: 0}, workload)
 	location, err = resolver.ResolveWorkloadLocation("spec.containers[0].name", workload)
 	require.NoError(t, err)
 	assert.Equal(t, 7, location.Line)
 
-	_, ok = resolver.FindWorkload("Pod", "b", "other")
+	_, ok = resolver.FindWorkload("v1", "Pod", "b", "other")
 	assert.False(t, ok, "another namespace")
 }
 
@@ -80,9 +81,9 @@ func TestFindDocumentIndexSkipsItemsOfAList(t *testing.T) {
 func TestFindWorkloadWithoutWorkloadIndex(t *testing.T) {
 	resolver := newResolverFor(t, findWorkloadManifest)
 
-	_, ok := resolver.FindWorkload("Pod", "b", "prod")
+	_, ok := resolver.FindWorkload("v1", "Pod", "b", "prod")
 	assert.False(t, ok)
-	workload, ok := resolver.FindWorkload("Pod", "a", "")
+	workload, ok := resolver.FindWorkload("v1", "Pod", "a", "")
 	require.True(t, ok)
 	assert.Equal(t, WorkloadDocument{Document: 0}, workload)
 }
@@ -95,7 +96,7 @@ func TestFindWorkloadOfAResourceTheFileHoldsTwice(t *testing.T) {
 		"two items":              "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Pod\n  metadata:\n    name: b\n- apiVersion: v1\n  kind: Pod\n  metadata:\n    name: b\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, ok := newWorkloadResolverFor(t, manifest).FindWorkload("Pod", "b", "")
+			_, ok := newWorkloadResolverFor(t, manifest).FindWorkload("v1", "Pod", "b", "")
 			assert.False(t, ok)
 		})
 	}
@@ -105,7 +106,7 @@ func TestFindWorkloadOfAResourceTheFileHoldsTwice(t *testing.T) {
 // resolving a field it lacks adds, as RawDocument does for a document.
 func TestRawWorkloadAfterResolvingAMissingPath(t *testing.T) {
 	resolver := newWorkloadResolverFor(t, findWorkloadManifest)
-	workload, ok := resolver.FindWorkload("Pod", "b", "prod")
+	workload, ok := resolver.FindWorkload("v1", "Pod", "b", "prod")
 	require.True(t, ok)
 	asRead, err := resolver.RawWorkload(workload)
 	require.NoError(t, err)
@@ -139,7 +140,7 @@ items:
     name: b
 `
 	resolver := newWorkloadResolverFor(t, manifest)
-	workload, ok := resolver.FindWorkload("Pod", "b", "")
+	workload, ok := resolver.FindWorkload("v1", "Pod", "b", "")
 	require.True(t, ok)
 	assert.Equal(t, WorkloadDocument{Document: 0, Items: []int{1}}, workload)
 
@@ -162,4 +163,75 @@ func TestWorkloadLookupOutOfRange(t *testing.T) {
 		_, err = resolver.ResolveWorkloadLocation("kind", workload)
 		assert.Error(t, err, "%v", workload)
 	}
+}
+
+// mixedWorkloads is a file with one Deployment demo as a document and one as an
+// item of a List. An empty namespace is left out.
+func mixedWorkloads(standaloneVersion, standaloneNamespace, itemVersion, itemNamespace string, listFirst bool) (manifest string, standalone, item WorkloadDocument) {
+	namespaceLine := func(indent, namespace string) string {
+		if namespace == "" {
+			return ""
+		}
+		return indent + "namespace: " + namespace + "\n"
+	}
+	document := "apiVersion: " + standaloneVersion + "\nkind: Deployment\nmetadata:\n  name: demo\n" + namespaceLine("  ", standaloneNamespace)
+	list := "apiVersion: v1\nkind: List\nitems:\n- apiVersion: " + itemVersion + "\n  kind: Deployment\n  metadata:\n    name: demo\n" + namespaceLine("    ", itemNamespace)
+	if listFirst {
+		return list + "---\n" + document, WorkloadDocument{Document: 1}, WorkloadDocument{Document: 0, Items: []int{0}}
+	}
+	return document + "---\n" + list, WorkloadDocument{Document: 0}, WorkloadDocument{Document: 1, Items: []int{0}}
+}
+
+func TestFindWorkloadAmongWorkloadsOfOneName(t *testing.T) {
+	const apps, extensions = "apps/v1", "extensions/v1beta1"
+	tests := []struct {
+		name                                  string
+		standaloneNamespace                   string
+		itemVersion, itemNamespace, namespace string
+		want                                  string
+	}{
+		{name: "standalone, item without a namespace", standaloneNamespace: "prod", itemVersion: apps, namespace: "prod", want: "standalone"},
+		{name: "standalone, item in default", standaloneNamespace: "prod", itemVersion: apps, itemNamespace: "default", namespace: "prod", want: "standalone"},
+		{name: "standalone, item in dev", standaloneNamespace: "prod", itemVersion: apps, itemNamespace: "dev", namespace: "prod", want: "standalone"},
+		{name: "item without a namespace", standaloneNamespace: "prod", itemVersion: apps, namespace: "", want: "item"},
+		{name: "item in default", standaloneNamespace: "prod", itemVersion: apps, itemNamespace: "default", namespace: "default", want: "item"},
+		{name: "item in dev, standalone without a namespace", itemVersion: apps, itemNamespace: "dev", namespace: "dev", want: "item"},
+		// Neither has the namespace, so a transformer set it, on either.
+		{name: "transformed, item without a namespace", standaloneNamespace: "prod", itemVersion: apps, namespace: "staging"},
+		{name: "transformed, standalone without a namespace", itemVersion: apps, itemNamespace: "dev", namespace: "staging"},
+		{name: "transformed, both in a namespace", standaloneNamespace: "prod", itemVersion: apps, itemNamespace: "dev", namespace: "staging"},
+		{name: "the file holds it twice", standaloneNamespace: "prod", itemVersion: apps, itemNamespace: "prod", namespace: "prod"},
+		// Kustomize builds these two with "namespace: prod", as their IDs differ,
+		// so the one that has the namespace itself may be the wrong one.
+		{name: "another apiVersion has the namespace", itemVersion: extensions, itemNamespace: "prod", namespace: "prod"},
+		{name: "another apiVersion lacks the namespace", standaloneNamespace: "prod", itemVersion: extensions, namespace: "prod", want: "standalone"},
+	}
+	for _, tt := range tests {
+		for _, listFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, List first %t", tt.name, listFirst), func(t *testing.T) {
+				manifest, standalone, item := mixedWorkloads(apps, tt.standaloneNamespace, tt.itemVersion, tt.itemNamespace, listFirst)
+				got, ok := newWorkloadResolverFor(t, manifest).FindWorkload(apps, "Deployment", "demo", tt.namespace)
+				switch tt.want {
+				case "standalone":
+					require.True(t, ok)
+					assert.Equal(t, standalone, got)
+				case "item":
+					require.True(t, ok)
+					assert.Equal(t, item, got)
+				default:
+					assert.False(t, ok, "found %v", got)
+				}
+			})
+		}
+	}
+}
+
+// An apiVersion that is no string, as a template action reads, must not hide
+// a document that is found by its kind and name.
+func TestFindWorkloadWithATemplatedAPIVersion(t *testing.T) {
+	resolver := newWorkloadResolverFor(t, "apiVersion: {{ .Values.version }}\nkind: Deployment\nmetadata:\n  name: demo\n")
+	_, ok := resolver.FindDocumentIndex("Deployment", "demo", "")
+	assert.True(t, ok)
+	_, ok = resolver.FindWorkload("apps/v1", "Deployment", "demo", "")
+	assert.True(t, ok)
 }

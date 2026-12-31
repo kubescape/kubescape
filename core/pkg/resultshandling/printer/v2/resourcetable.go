@@ -268,7 +268,7 @@ func originFileLocator(opaSessionObj *cautils.OPASessionObj, resolver *locationr
 
 	// The resource may be an item of a List in that file rather than a
 	// document of its own.
-	workload, ok := resolver.FindWorkload(resource.GetKind(), resource.GetName(), resource.GetNamespace())
+	workload, ok := resolver.FindWorkload(resource.GetApiVersion(), resource.GetKind(), resource.GetName(), resource.GetNamespace())
 	if !ok {
 		return nil
 	}

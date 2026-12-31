@@ -688,29 +688,42 @@ func (l *PathLocationResolver) FindDocumentIndex(kind, name, namespace string) (
 
 // FindWorkload is FindDocumentIndex for a workload that may also be an item of
 // a List or a YAML list: it returns where the one workload of the file
-// matching kind, name and optional namespace is. Items are known only to a
-// resolver made with IndexedByWorkload; without it, only whole documents are.
-// A workload that is both an item and a document, or two items, matches twice
-// and so not at all.
-func (l *PathLocationResolver) FindWorkload(kind, name, namespace string) (WorkloadDocument, bool) {
+// matching apiVersion, kind, name and optional namespace is. Items are known
+// only to a resolver made with IndexedByWorkload; without it, only whole
+// documents are.
+//
+// Of several workloads of that kind and name, the one that has the apiVersion
+// and the namespace itself is the match. A namespace transformer cannot have
+// moved another one there, as Kustomize refuses to build two resources with one
+// ID; an ID includes the apiVersion, so one of another apiVersion could have
+// been. When none has the namespace, the transformer that set it could have
+// moved any of them, so only a sole workload without a namespace matches. A
+// workload the file holds twice is not found.
+func (l *PathLocationResolver) FindWorkload(apiVersion, kind, name, namespace string) (WorkloadDocument, bool) {
 	if len(l.yamlNodes) == 0 || kind == "" || name == "" {
 		return WorkloadDocument{}, false
 	}
 	l.identityOnce.Do(l.indexDocumentIdentities)
 	candidates := l.identities[[2]string{kind, name}]
-	matched := -1
-	for i, candidate := range candidates {
-		if namespace == "" || candidate.namespace == "" || candidate.namespace == namespace {
-			if matched != -1 {
-				return WorkloadDocument{}, false
-			}
-			matched = i
+	if len(candidates) == 1 {
+		only := candidates[0]
+		if namespace != "" && only.namespace != "" && only.namespace != namespace {
+			return WorkloadDocument{}, false
 		}
+		return WorkloadDocument{Document: only.index, Items: only.items}, true
 	}
-	if matched == -1 {
-		return WorkloadDocument{}, false
+	var match WorkloadDocument
+	found := false
+	for _, candidate := range candidates {
+		if candidate.apiVersion != apiVersion || candidate.namespace != namespace {
+			continue
+		}
+		if found {
+			return WorkloadDocument{}, false
+		}
+		match, found = WorkloadDocument{Document: candidate.index, Items: candidate.items}, true
 	}
-	return WorkloadDocument{Document: candidates[matched].index, Items: candidates[matched].items}, true
+	return match, found
 }
 
 // RawWorkload is RawDocument for a workload FindWorkload returned.
@@ -780,8 +793,9 @@ func (l *PathLocationResolver) ResolveWorkloadLocation(path string, workload Wor
 }
 
 type documentIdentity struct {
-	namespace string
-	index     int
+	apiVersion string
+	namespace  string
+	index      int
 	// items leads from the document to the workload when it is an item of a
 	// List, as WorkloadDocument.Items does. FindDocumentIndex skips such
 	// identities.
@@ -792,8 +806,11 @@ func (l *PathLocationResolver) indexDocumentIdentities() {
 	l.identities = make(map[[2]string][]documentIdentity)
 	for i, node := range l.yamlNodes {
 		var doc struct {
-			Kind     string `yaml:"kind"`
-			Metadata struct {
+			// A node, so that a value that is not a string, as an unrendered
+			// template action is, does not hide the document.
+			APIVersion yaml.Node `yaml:"apiVersion"`
+			Kind       string    `yaml:"kind"`
+			Metadata   struct {
 				Name      string `yaml:"name"`
 				Namespace string `yaml:"namespace"`
 			} `yaml:"metadata"`
@@ -801,8 +818,10 @@ func (l *PathLocationResolver) indexDocumentIdentities() {
 		if err := decodeCandidateNode(node, &doc); err != nil {
 			continue
 		}
+		var apiVersion string
+		_ = doc.APIVersion.Decode(&apiVersion)
 		key := [2]string{doc.Kind, doc.Metadata.Name}
-		l.identities[key] = append(l.identities[key], documentIdentity{namespace: doc.Metadata.Namespace, index: i})
+		l.identities[key] = append(l.identities[key], documentIdentity{apiVersion: apiVersion, namespace: doc.Metadata.Namespace, index: i})
 	}
 	// The items of a List are found where the scanner read its workloads. A
 	// List is decoded once for all of its items.
@@ -822,12 +841,13 @@ func (l *PathLocationResolver) indexDocumentIdentities() {
 		if err != nil {
 			continue
 		}
+		apiVersion, _ := item["apiVersion"].(string)
 		kind, _ := item["kind"].(string)
 		metadata, _ := item["metadata"].(map[string]any)
 		name, _ := metadata["name"].(string)
 		namespace, _ := metadata["namespace"].(string)
 		key := [2]string{kind, name}
-		l.identities[key] = append(l.identities[key], documentIdentity{namespace: namespace, index: workload.Document, items: workload.Items})
+		l.identities[key] = append(l.identities[key], documentIdentity{apiVersion: apiVersion, namespace: namespace, index: workload.Document, items: workload.Items})
 	}
 }
 
