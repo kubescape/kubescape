@@ -1499,6 +1499,8 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		{"arithmetic comparisons after an ANSI-C single-quoted literal brace", `echo $'a\'${x(}'; ` + strings.Repeat("((i<(n+1))); ", over), false},
 		{"arithmetic comparisons after an apostrophe in double quotes", `echo "don't" '${x(}'; ` + strings.Repeat("((i<(n+1))); ", over), false},
 		{"arithmetic comparisons after a double-quoted brace with apostrophe", `echo "don't ${x(}"; ` + strings.Repeat("((i<(n+1))); ", over), true},
+		{"arithmetic comparisons after double-quoted command substitution with apostrophe", `echo "$(echo "'")"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions in a regex after a comment with an apostrophe", "# '\n" + `[[ x =~ '((` + strings.Repeat("<(printf ok)", over) + `)) ]]`, true},
 		// The (( groups a regex or a pattern here.
 		{"process substitutions in a regex", strings.Repeat("[[ x =~ ((<(printf ok))) ]]; ", over), true},
 		{"process substitutions in a pattern", strings.Repeat("[[ x == @((<(printf ok))) ]]; ", over), true},
