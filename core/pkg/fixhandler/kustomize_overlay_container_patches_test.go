@@ -1198,7 +1198,7 @@ func TestApplyKustomizeOverlay_ReplicasOfAnotherName(t *testing.T) {
 			manifest := filepath.Join(root, "base", "deployment.yaml")
 			content, err := os.ReadFile(manifest)
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(manifest, []byte(strings.Replace(string(content), "metadata:\n", "metadata:\n"+tt.annotations, 1)), 0600))
+			require.NoError(t, os.WriteFile(manifest, []byte(strings.Replace(string(content), "metadata:\n", "metadata:\n"+tt.annotations, 1)), 0600)) // #nosec G703 -- the path is in the temporary folder of the test
 			require.Equal(t, tt.written, valueAt(renderOverlay(t, overlayDir), "spec.replicas") != nil)
 
 			fix := func() (int, []error) {
