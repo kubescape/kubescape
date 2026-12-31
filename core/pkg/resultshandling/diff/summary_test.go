@@ -524,9 +524,9 @@ func TestSummarizeBackfillsControlMetadataInBuckets(t *testing.T) {
 			Buckets:     BucketSummary{New: 2},
 		},
 		{
-			ControlID:   "C-0002",
-			Severity:    "unknown",
-			Buckets:     BucketSummary{Incomparable: 1},
+			ControlID: "C-0002",
+			Severity:  "unknown",
+			Buckets:   BucketSummary{Incomparable: 1},
 		},
 	}, got.Controls)
 	assert.Equal(t, []ControlCounter{
