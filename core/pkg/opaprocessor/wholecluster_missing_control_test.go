@@ -712,4 +712,54 @@ deny[msga] {
 		assert.Equal(t, []string{"C-0013", "C-0050", "C-0300"}, idsBeforeUpdate, "AssociatedControls must be sorted before updateResults")
 		assert.Equal(t, []string{"C-0013", "C-0050", "C-0300"}, associatedIDs(opap))
 	})
+
+	t.Run("streaming verify early cancellation sorts results", func(t *testing.T) {
+		t.Setenv("LARGE_CLUSTER_SIZE", "1")
+		k8sResources, allResources := saTokenBindingFixture()
+		fw := reporthandling.Framework{
+			Controls: []reporthandling.Control{
+				perScopeControl("C-0300"),
+				saTokenBindingControl("C-0261"),
+				saTokenBindingControl("C-0267"),
+			},
+		}
+		sessionObj := cautils.NewOPASessionObjMock()
+		sessionObj.Policies = []reporthandling.Framework{fw}
+
+		opap := NewOPAProcessor(sessionObj, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
+		opap.SetWholeClusterPolicy(cautils.WholeClusterPolicyVerify)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		listener := &cancelOnControlProgress{target: "Control: C-0267", cancel: cancel}
+
+		resident, batches := cautils.PartitionResources(len(allResources), k8sResources, nil, allResources, 1)
+		require.GreaterOrEqual(t, len(batches), 2, "fixture must span multiple namespace batches")
+
+		batchChan := make(chan *cautils.ResourceBatch, len(batches)+1)
+		errChan := make(chan error, 1)
+		close(errChan)
+		batchChan <- resident
+		for _, batch := range batches {
+			batchChan <- batch
+		}
+		close(batchChan)
+
+		err := opap.ProcessWithStreaming(ctx, batchChan, errChan, listener, len(batches))
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, []string{"C-0261", "C-0300"}, associatedIDs(opap), "AssociatedControls must be sorted even when verify exits early on cancellation")
+	})
+}
+
+type cancelOnControlProgress struct {
+	target string
+	cancel context.CancelFunc
+}
+
+func (l *cancelOnControlProgress) Start(int) {}
+func (l *cancelOnControlProgress) Stop()     {}
+func (l *cancelOnControlProgress) ProgressJob(_ int, message string) {
+	if message == l.target {
+		l.cancel()
+	}
 }
