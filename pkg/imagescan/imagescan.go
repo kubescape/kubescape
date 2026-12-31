@@ -1396,7 +1396,7 @@ func shouldStopOnLocalImageProbeError(userInput string, probeErr error) bool {
 
 func isFileBackedScheme(scheme string) bool {
 	switch scheme {
-	case "file", "dir", "oci-dir", "local-directory", "oci-archive", "docker-archive", "singularity", "snap":
+	case "file", "local-file", "dir", "oci-dir", "local-directory", "oci-archive", "docker-archive", "singularity", "snap":
 		return true
 	default:
 		return false
@@ -1423,6 +1423,16 @@ func rejectNonRegularLocalTarget(p string) error {
 func (target *registryScan) provideWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
 	allTags, nonRegistrySources, nonRegistryWithSnap, nonRegistryPullSources, nonRegistryImageSources := syftSourceInfo()
 	if isExplicitGrypeLiteralInput(userInput) {
+		switch {
+		case strings.HasPrefix(userInput, "sbom:"):
+			if err := rejectNonRegularLocalTarget(strings.TrimPrefix(userInput, "sbom:")); err != nil {
+				return nil, pkg.Context{}, nil, err
+			}
+		case strings.HasPrefix(userInput, "purl:"):
+			if err := rejectNonRegularLocalTarget(strings.TrimPrefix(userInput, "purl:")); err != nil {
+				return nil, pkg.Context{}, nil, err
+			}
+		}
 		return pkg.Provide(userInput, getProviderConfigForTarget(userInput, RegistryCredentials{}, nonRegistrySources, options, nil))
 	}
 

@@ -31,18 +31,21 @@ func pathFromURIFor(uri string, windows bool) (string, error) {
 	if p == "" {
 		return "", errors.New("document URI has no path")
 	}
+	// Limit case folding to the ASCII spelling of localhost.
+	isLocalhost := len(u.Host) == len("localhost") && strings.EqualFold(u.Host, "localhost")
+	hasRemoteHost := u.Host != "" && !isLocalhost
 	if windows {
 		p = strings.ReplaceAll(p, "/", `\`)
 		// "\C:\dir" -> "C:\dir"
 		if len(p) >= 3 && p[0] == '\\' && p[2] == ':' && isASCIILetter(p[1]) {
 			p = p[1:]
 		}
-		if u.Host != "" && u.Host != "localhost" {
+		if hasRemoteHost {
 			p = `\\` + u.Host + p
 		}
 		return filepath.Clean(p), nil
 	}
-	if u.Host != "" && u.Host != "localhost" {
+	if hasRemoteHost {
 		return "", fmt.Errorf("document URI names a remote host %q", u.Host)
 	}
 	return path.Clean(p), nil
