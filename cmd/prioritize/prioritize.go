@@ -72,6 +72,10 @@ type options struct {
 // It is a variable so tests can run the command without a cluster.
 var ranker = mcpserver.WhatToFixFirst
 
+// everyFindingRanker is ranker with every workload and finding in the answer,
+// for the SARIF report.
+var everyFindingRanker = mcpserver.WhatToFixFirstEveryFinding
+
 // GetPrioritizeCmd returns the prioritize command.
 func GetPrioritizeCmd() *cobra.Command {
 	var opts options
@@ -106,6 +110,12 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 			}
 			opts.limitSet = cmd.Flags().Changed("limit")
 			opts.topFindingsSet = cmd.Flags().Changed("top-findings")
+			if opts.format == formatSARIF && (opts.limitSet || opts.topFindingsSet) {
+				// Code Scanning closes an alert that is missing from the next
+				// upload, so the report always holds the whole scope.
+				err := errors.New("--format sarif reports every finding in scope, so --limit and --top-findings do not apply; narrow it with --namespace, --min-severity, --exposure, --loaded-only or --fixable-only")
+				return cmd.FlagErrorFunc()(cmd, err)
+			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -287,7 +297,11 @@ func (o options) arguments() map[string]any {
 }
 
 func run(ctx context.Context, out, errOut io.Writer, opts options) error {
-	answer, err := ranker(ctx, opts.arguments())
+	rank := ranker
+	if opts.format == formatSARIF {
+		rank = everyFindingRanker
+	}
+	answer, err := rank(ctx, opts.arguments())
 	if err != nil {
 		return err
 	}

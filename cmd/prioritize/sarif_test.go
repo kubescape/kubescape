@@ -2,8 +2,10 @@ package prioritize
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -43,8 +45,9 @@ func sarifRun(t *testing.T, answer string, args ...string) (*sarif.Run, string, 
 
 func TestSARIFListsEachTopFindingWithItsWorkload(t *testing.T) {
 	run, _, stderr := sarifRun(t, sampleAnswer)
+	require.True(t, lastRankedEvery, "the report asks for every finding in scope")
 	require.Equal(t, "kubescape", run.Tool.Driver.Name)
-	require.Equal(t, "kubescape-prioritize/", *run.AutomationDetails.ID)
+	require.Equal(t, "kubescape-prioritize/namespace=all/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/", *run.AutomationDetails.ID)
 	require.Len(t, run.Results, 1)
 	r := run.Results[0]
 	require.Equal(t, "CVE-2024-1", *r.RuleID)
@@ -55,21 +58,24 @@ func TestSARIFListsEachTopFindingWithItsWorkload(t *testing.T) {
 	require.EqualValues(t, 105, r.Properties["score"])
 	require.EqualValues(t, 1, r.Properties["workload_rank"])
 	require.Equal(t, "3.0.2", r.Properties["fixed_in"])
-	require.NotEmpty(t, r.PartialFingerprints[sarifFingerprintKey])
+	fp := r.PartialFingerprints[sarifFingerprintKey].(string)
+	require.Len(t, fp, 64)
+	require.Equal(t, fp+":1", r.PartialFingerprints[sarifLineHashKey], "GitHub matches alerts on primaryLocationLineHash")
 
 	require.Len(t, run.Tool.Driver.Rules, 1)
 	require.Equal(t, "9.0", run.Tool.Driver.Rules[0].Properties["security-severity"])
+	require.Equal(t, "error", run.Tool.Driver.Rules[0].DefaultConfiguration.Level)
 
-	// The answer's warnings and the cut by --limit are in the report, and
-	// the warnings also go to standard error, as for the other formats.
+	// The answer's warnings are in the report, and also go to standard
+	// error, as for the other formats.
 	var notes []string
 	for _, n := range run.Invocations[0].ToolExecutionNotifications {
 		notes = append(notes, *n.Message.Text)
 	}
-	require.Equal(t, []string{"Services could not all be listed", "showing 1 of 2 workloads; narrow the question with --namespace, --min-severity, --exposure, --loaded-only or --fixable-only, or raise --limit"}, notes)
+	require.Equal(t, []string{"Services could not all be listed"}, notes)
 	require.Contains(t, stderr, "Services could not all be listed")
-	require.EqualValues(t, 2, run.Properties["total"])
-	require.Equal(t, true, run.Properties["truncated"])
+	require.EqualValues(t, 2, run.Properties["workloads"])
+	require.EqualValues(t, 1, run.Properties["results"])
 }
 
 const twoWorkloadsAnswer = `{
@@ -183,15 +189,97 @@ func TestSARIFInvalidRankingIsAnError(t *testing.T) {
 	require.ErrorContains(t, err, "could not read the ranking")
 }
 
-// Without listed findings the report has no results, and says why rather than
-// reading as a clean report.
-func TestSARIFZeroTopFindingsIsNotACleanReport(t *testing.T) {
+// The report always holds the whole scope: GitHub Code Scanning closes an
+// alert that is missing from the next upload, so a cut ranking would close
+// alerts of findings that are still there.
+func TestSARIFRefusesLimitAndTopFindings(t *testing.T) {
+	for _, args := range [][]string{{"--limit", "5"}, {"--top-findings", "0"}, {"--top-findings", "20", "--limit", "50"}} {
+		stdout, _, got, err := runCommand(t, sampleAnswer, nil, append([]string{"--format", "sarif"}, args...)...)
+		require.ErrorContains(t, err, "--format sarif reports every finding in scope, so --limit and --top-findings do not apply", args)
+		require.Contains(t, stdout, "Usage:")
+		require.Nil(t, got, "the cluster is not read for a bad flag")
+	}
+	// The other formats still take them, from the ranking they always used.
+	_, _, got, err := runCommand(t, sampleAnswer, nil, "--format", "json", "--limit", "5")
+	require.NoError(t, err)
+	require.False(t, lastRankedEvery)
+	require.Equal(t, 5, got["limit"])
+}
+
+// The filters are part of the category, so reports of two scopes keep their
+// own alerts; the flags are passed to the ranking as for the other formats.
+func TestSARIFCategoryNamesTheScope(t *testing.T) {
+	answer := strings.Replace(sampleAnswer, `"scope": {"namespace": "all namespaces", "min_severity": "High"}`,
+		`"scope": {"namespace": "shop", "min_severity": "Critical", "exposure": ["open", "external"], "loaded_only": true, "fixable_only": true}`, 1)
+	stdout, _, got, err := runCommand(t, answer, nil, "--format", "sarif", "-n", "shop", "--min-severity", "Critical", "--exposure", "open,external", "--loaded-only", "--fixable-only")
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"namespace": "shop", "min_severity": "Critical", "exposure": "open,external", "loaded_only": true, "fixable_only": true}, got)
+	var report sarif.Report
+	require.NoError(t, json.Unmarshal([]byte(stdout), &report))
+	require.Equal(t, "kubescape-prioritize/namespace=shop/min-severity=Critical/exposure=external,open/loaded-only=true/fixable-only=true/", *report.Runs[0].AutomationDetails.ID)
+}
+
+// Two successive uploads of the same findings, ranked differently (scores
+// and ranks moved, and the order of the workloads and findings changed), give
+// the same alerts: the same rule, location and primaryLocationLineHash for
+// each finding. The same CVE in two containers of one workload is two alerts.
+func TestSARIFSuccessiveRunsKeepEveryAlert(t *testing.T) {
+	type alert struct{ rule, uri, hash string }
+	alerts := func(answer string) map[alert]bool {
+		run, _, _ := sarifRun(t, answer)
+		out := map[alert]bool{}
+		for _, r := range run.Results {
+			hash, _ := r.PartialFingerprints[sarifLineHashKey].(string)
+			require.NotEmpty(t, hash, "every result gives the primaryLocationLineHash GitHub matches alerts on")
+			a := alert{*r.RuleID, *r.Locations[0].PhysicalLocation.ArtifactLocation.URI, hash}
+			require.False(t, out[a], "two results share an alert: %v", a)
+			out[a] = true
+		}
+		return out
+	}
+	first := alerts(twoWorkloadsAnswer)
+	require.Len(t, first, 4)
+
+	// The next run: the ClusterRole is now first, web's findings scored and
+	// ordered differently.
 	var answer map[string]any
-	require.NoError(t, json.Unmarshal([]byte(sampleAnswer), &answer))
-	answer["items"].([]any)[0].(map[string]any)["top_findings"] = []any{}
+	require.NoError(t, json.Unmarshal([]byte(twoWorkloadsAnswer), &answer))
+	items := answer["items"].([]any)
+	items[0], items[1] = items[1], items[0]
+	items[0].(map[string]any)["rank"], items[1].(map[string]any)["rank"] = 1, 2
+	findings := items[1].(map[string]any)["top_findings"].([]any)
+	slices.Reverse(findings)
+	for i, f := range findings {
+		f.(map[string]any)["score"] = 10 + i
+	}
 	raw, err := json.Marshal(answer)
 	require.NoError(t, err)
-	run, _, _ := sarifRun(t, string(raw), "--top-findings", "0")
-	require.Empty(t, run.Results)
-	require.Equal(t, "1 workload(s) are ranked, but no finding is listed (--top-findings 0), so the report has no results", *run.Invocations[0].ToolExecutionNotifications[1].Message.Text)
+	require.Equal(t, first, alerts(string(raw)))
+
+	webCVE := 0
+	for a := range first {
+		if a.rule == "CVE-1" && a.uri == "cluster/shop/deployment/web.yaml" {
+			webCVE++
+		}
+	}
+	require.Equal(t, 2, webCVE, "CVE-1 in the app and sidecar containers of web is two alerts")
+}
+
+// GitHub Code Scanning rejects a run with more than 25,000 results, so such a
+// report is an error, not a file that fails to upload.
+func TestSARIFTooManyResultsIsAnError(t *testing.T) {
+	findings := make([]string, 0, sarifMaxResults+1)
+	for i := range sarifMaxResults + 1 {
+		findings = append(findings, fmt.Sprintf(`{"id":"CVE-%d","package":"p","version":"1","severity":"High","score":70}`, i))
+	}
+	answer := `{"total":1,"items":[{"rank":1,"score":70,"workload":{"namespace":"shop","kind":"Deployment","name":"web"},"exposure":{"value":"open"},"blast_radius":{"value":"none"},"top_findings":[` + strings.Join(findings, ",") + `]}]}`
+	stdout, _, _, err := runCommand(t, answer, nil, "--format", "sarif")
+	require.ErrorContains(t, err, "the SARIF report would have 25001 results, more than the 25000 GitHub Code Scanning accepts in one run; narrow it with --namespace")
+	require.Empty(t, stdout)
+
+	// At the limit it is written.
+	answer = strings.Replace(answer, ","+findings[sarifMaxResults], "", 1)
+	stdout, _, _, err = runCommand(t, answer, nil, "--format", "sarif")
+	require.NoError(t, err)
+	require.Contains(t, stdout, `"results": 25000`)
 }

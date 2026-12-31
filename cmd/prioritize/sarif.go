@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/owenrumney/go-sarif/v2/sarif"
@@ -14,24 +15,42 @@ import (
 const (
 	sarifToolName    = "kubescape"
 	sarifToolInfoURI = "https://kubescape.io"
-	// sarifCategory keeps the ranking apart from scan results in GitHub
-	// Code Scanning, which replaces the alerts of one category per upload.
-	sarifCategory = "kubescape-prioritize/"
+	// sarifCategory starts the category, which keeps the ranking apart from
+	// scan results in GitHub Code Scanning, which replaces the alerts of one
+	// category per upload. The scope follows it (sarifCategoryFor).
+	sarifCategory = "kubescape-prioritize"
 	// sarifFingerprintKey names the fingerprint that identifies a finding of
-	// a workload across runs.
+	// a workload across runs, for SARIF readers that read it.
 	sarifFingerprintKey = "kubescapePrioritizeFinding/v1"
+	// sarifLineHashKey is the fingerprint GitHub Code Scanning matches
+	// alerts across uploads on. A workload is not a file, so no line hash
+	// can be computed from source; the finding's fingerprint is given
+	// instead, in the "<hash>:<occurrence>" form the upload action writes.
+	sarifLineHashKey = "primaryLocationLineHash"
+	// sarifMaxResults is the most results GitHub Code Scanning accepts in
+	// one run: it rejects a larger file.
+	sarifMaxResults = 25000
 )
 
 // writeSARIF writes the ranking as a SARIF 2.1.0 report: one result per
-// listed finding of each listed workload, in rank order, so --limit and
-// --top-findings decide what the report holds.
+// finding of each workload, in rank order. The ranking is the whole scope
+// (everyFindingRanker), because GitHub Code Scanning treats a result that is
+// missing from the next upload of the category as fixed: a finding that only
+// moved down the ranking would be closed.
 func (r ranking) writeSARIF(out io.Writer) error {
+	results := 0
+	for _, item := range r.Items {
+		results += len(item.TopFindings)
+	}
+	if results > sarifMaxResults {
+		return fmt.Errorf("the SARIF report would have %d results, more than the %d GitHub Code Scanning accepts in one run; narrow it with --namespace, --min-severity, --exposure, --loaded-only or --fixable-only", results, sarifMaxResults)
+	}
 	report, err := sarif.New(sarif.Version210)
 	if err != nil {
 		return err
 	}
 	run := sarif.NewRunWithInformationURI(sarifToolName, sarifToolInfoURI)
-	category := sarifCategory
+	category := r.sarifCategoryFor()
 	run.WithAutomationDetails(&sarif.RunAutomationDetails{ID: &category})
 
 	rules := map[string]*sarif.ReportingDescriptor{}
@@ -49,31 +68,44 @@ func (r ranking) writeSARIF(out io.Writer) error {
 		invocation.ToolExecutionNotifications = append(invocation.ToolExecutionNotifications, sarif.NewNotification().WithLevel("warning").WithMessage(sarif.NewTextMessage(msg)))
 	}
 	run.AddInvocations(invocation)
-	run.Properties = sarif.Properties{"total": r.Total, "returned": r.Returned, "truncated": r.Truncated}
+	run.Properties = sarif.Properties{"workloads": r.Total, "results": results}
 	report.AddRun(run)
 	return report.PrettyWrite(out)
 }
 
-// notices are the warnings of the answer and, when the ranking was cut by
-// --limit, how many workloads it left out.
+// notices are the warnings of the answer.
 func (r ranking) notices() []string {
 	var out []string
 	for _, w := range r.Warnings {
 		out = append(out, strings.TrimSpace(w))
 	}
-	listed := 0
-	for _, item := range r.Items {
-		listed += len(item.TopFindings)
-	}
-	if listed == 0 && len(r.Items) > 0 {
-		// A result is a finding, so a ranking without listed findings
-		// would read as a clean report.
-		out = append(out, fmt.Sprintf("%d workload(s) are ranked, but no finding is listed (--top-findings 0), so the report has no results", len(r.Items)))
-	}
-	if r.Truncated {
-		out = append(out, fmt.Sprintf("showing %d of %d workloads; narrow the question with --namespace, --min-severity, --exposure, --loaded-only or --fixable-only, or raise --limit", r.Returned, r.Total))
-	}
 	return out
+}
+
+// sarifCategoryFor is the category of the report: kubescape-prioritize and
+// the scope, one part per filter, with the defaults written out. Two reports
+// with different filters cover different findings, so each keeps its own
+// alerts: an upload for one namespace does not close the alerts of another.
+func (r ranking) sarifCategoryFor() string {
+	sc := r.Scope
+	exposure := "any"
+	if len(sc.Exposure) > 0 {
+		exposure = strings.Join(slices.Sorted(slices.Values(sc.Exposure)), ",")
+	}
+	namespace := sc.Namespace
+	if namespace == "" || namespace == "all namespaces" {
+		namespace = "all"
+	}
+	parts := []string{
+		sarifCategory,
+		"namespace=" + namespace,
+		"min-severity=" + sc.MinSeverity,
+		"exposure=" + exposure,
+		fmt.Sprintf("loaded-only=%t", sc.LoadedOnly),
+		fmt.Sprintf("fixable-only=%t", sc.FixableOnly),
+	}
+	// GitHub reads the category as everything before the last slash.
+	return strings.Join(parts, "/") + "/"
 }
 
 // ruleFor adds the rule of a finding's vulnerability or control once. A rule
@@ -84,10 +116,12 @@ func ruleFor(run *sarif.Run, rules map[string]*sarif.ReportingDescriptor, f rank
 	if !ok {
 		rule = run.AddRule(f.ID).WithShortDescription(sarif.NewMultiformatMessageString(f.ID))
 		rule.WithProperties(sarif.Properties{"security-severity": securitySeverity(""), "tags": []string{"security"}})
+		rule.WithDefaultConfiguration(sarif.NewReportingConfiguration().WithLevel(sarifLevel("")))
 		rules[f.ID] = rule
 	}
 	if current, _ := rule.Properties["security-severity"].(string); securitySeverity(f.Severity) > current {
 		rule.Properties["security-severity"] = securitySeverity(f.Severity)
+		rule.DefaultConfiguration.WithLevel(sarifLevel(f.Severity))
 	}
 }
 
@@ -128,7 +162,8 @@ func sarifResult(item rankItem, f rankFinding) *sarif.Result {
 	result.AddLocation(sarif.NewLocationWithPhysicalLocation(
 		sarif.NewPhysicalLocation().WithArtifactLocation(sarif.NewSimpleArtifactLocation(workloadURI(w.Namespace, w.Kind, w.Name)))).
 		WithLogicalLocations([]*sarif.LogicalLocation{sarif.NewLogicalLocation().WithFullyQualifiedName(workload).WithKind("resource")}))
-	result.PartialFingerprints = map[string]any{sarifFingerprintKey: findingFingerprint(item, f)}
+	fingerprint := findingFingerprint(item, f)
+	result.PartialFingerprints = map[string]any{sarifFingerprintKey: fingerprint, sarifLineHashKey: fingerprint + ":1"}
 	props := sarif.Properties{
 		"score":         f.Score,
 		"workload_rank": item.Rank,
@@ -198,7 +233,7 @@ func workloadURI(namespace, kind, name string) string {
 }
 
 // findingFingerprint identifies a finding of a workload whatever its score or
-// rank, so GitHub Code Scanning keeps one alert for it across runs. Every
+// rank, so an alert stays one alert across runs. Every
 // field that tells two findings apart is part of it: the same CVE can be in
 // two containers, or in two copies of a package with different PURLs.
 func findingFingerprint(item rankItem, f rankFinding) string {

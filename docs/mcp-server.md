@@ -490,13 +490,15 @@ The table lists one row per workload and then its top findings, and says why a s
 
 The JSON report and `what_to_fix_first` answer include `"incomplete": true` when a requested summary list could not be read, a referenced image report was missing, or a workload's live pod template could not be resolved. The warnings describe the gaps. With the gate enabled, a known threshold breach still takes precedence. Otherwise an incomplete ranking exits with code 1 and an inconclusive message after writing the report. With the gate disabled, these gaps remain warnings. Truncation by `--limit` and warnings about unknown exposure alone do not make the ranking incomplete.
 
-`--format sarif` writes a SARIF 2.1.0 report, for GitHub Code Scanning and other SARIF readers. Each finding listed for a workload is one result, so `--limit` and `--top-findings` decide what the report holds (`--top-findings 20` lists more per workload). In each result:
-- the rule is the CVE or control ID, with GitHub's `security-severity` and the level set from the severity as in grype's SARIF output (Critical 9.0, High 7.0, Medium 4.0, Low 1.0; error for Critical and High, warning for Medium, note otherwise);
+`--format sarif` writes a SARIF 2.1.0 report, for GitHub Code Scanning and other SARIF readers. Code Scanning treats an alert that is missing from the next upload of the same category as fixed, so the report always holds every finding in scope: every ranked workload and all of its findings, not the top of the ranking. `--limit` and `--top-findings` are refused with this format; narrow the scope with `--namespace`, `--min-severity`, `--exposure`, `--loaded-only` or `--fixable-only` instead. GitHub rejects a run with more than 25,000 results, so a larger report is an error that says how many results it would have. On a kind cluster with 28 ranked workloads, the default scope (High and above) is 17,326 results, 33 MB, 1.3 MB gzipped.
+
+In each result:
+- the rule is the CVE or control ID, with GitHub's `security-severity` and default level set from its highest severity as in grype's SARIF output (Critical 9.0, High 7.0, Medium 4.0, Low 1.0; error for Critical and High, warning for Medium, note otherwise); the result's own level is set from its finding's severity;
 - the location is `cluster/<namespace>/<kind>/<name>.yaml`, as in the SARIF of a cluster scan, because a workload is not a file and GitHub drops results without a location;
 - the message and the properties give the score, the workload's rank, and the signals;
-- a partial fingerprint names the finding (workload, container, CVE and package), not its score, so an alert stays one alert when the ranking moves.
+- the partial fingerprints identify the finding by its workload, container, ID, package, version, type and PURL, not its score or rank. GitHub matches alerts across uploads on `primaryLocationLineHash` and computes it from the source file when it is missing; a workload is not a file, so the report gives the finding's fingerprint there (as `<hash>:1`) and also as `kubescapePrioritizeFinding/v1` for other readers. The same CVE in two containers of one workload has two fingerprints, so it is two alerts.
 
-The warnings, and a note when `--limit` left workloads out, are the run's tool notifications. The category is `kubescape-prioritize/`, so an upload does not replace the alerts of `kubescape scan`.
+The warnings are the run's tool notifications. The category is `kubescape-prioritize/` followed by the scope, one part per filter with the defaults written out, for example `kubescape-prioritize/namespace=all/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/`. So an upload does not replace the alerts of `kubescape scan`, and reports of different scopes keep their own alerts.
 
 **Example response (shortened):**
 ```json
