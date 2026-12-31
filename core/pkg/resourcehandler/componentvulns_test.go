@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -375,5 +377,33 @@ func TestLoadComponentVulnSources_RedactsListingURLCredentials(t *testing.T) {
 		assert.NotContains(t, err.Error(), "dbCredValue99")
 		assert.NotContains(t, err.Error(), "Secret99")
 		assert.NotContains(t, err.Error(), "alice")
+	}
+}
+
+func TestLoadComponentVulnSources_CancelStopsTheDatabaseUpdate(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	mirror := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		cancel()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer mirror.Close()
+	defer close(release)
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := loadComponentVulnSources(ctx, &cautils.ScanInfo{ListingURL: mirror.URL + "/latest.json"})
+		result <- err
+	}()
+
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("still waiting for the mirror 10 seconds after the cancellation")
 	}
 }

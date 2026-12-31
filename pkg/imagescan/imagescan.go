@@ -218,11 +218,11 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 	shouldUpdate := !skipDBUpdate
 
 	return distribution.Config{
-			LatestURL:          finalURL,
-			RequireUpdateCheck: shouldUpdate && failOnStale,
-		}, installation.Config{
-			DBRootDir: dir,
-		}, shouldUpdate, nil
+		LatestURL:          finalURL,
+		RequireUpdateCheck: shouldUpdate && failOnStale,
+	}, installation.Config{
+		DBRootDir: dir,
+	}, shouldUpdate, nil
 }
 
 func getMatchers(useDefaultMatchers bool) []match.Matcher {
@@ -2093,18 +2093,20 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 // NewVulnerabilityDB loads the Grype vulnerability DB, after updating it when
 // update is set.
 func NewVulnerabilityDB(distCfg distribution.Config, installCfg installation.Config, update bool) (vulnerability.Provider, *vulnerability.ProviderStatus, error) {
-	if !update {
-		// Grype reads the custom CA bundle even when it does not update.
-		return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, false)
+	return loadVulnerabilityDB(context.Background(), distCfg, installCfg, update)
+}
+
+// loadVulnerabilityDB uses Grype's own client only for a listing that is not
+// fetched over HTTP, because that client can't be canceled and has no timeout.
+// It also reads the custom CA bundle without a limit, even without an update,
+// blocks on a FIFO, and can get another file than the one checked here.
+func loadVulnerabilityDB(ctx context.Context, distCfg distribution.Config, installCfg installation.Config, update bool) (vulnerability.Provider, *vulnerability.ProviderStatus, error) {
+	if !update || usesHTTP(distCfg.LatestURL) {
+		return NewVulnerabilityDBWithContext(ctx, distCfg, installCfg, update)
 	}
 	if distCfg.CACert != "" {
-		// Grype only takes the path of the bundle. It reads it without a limit,
-		// blocks on a FIFO, and can get another file than the one checked here.
-		if usesHTTP(distCfg.LatestURL) {
-			return NewVulnerabilityDBWithContext(context.Background(), distCfg, installCfg, true)
-		}
-		// Grype also takes a listing from a file or a bucket. The bundle is not
-		// used for those, but it still has to be valid.
+		// The bundle is not used for a listing from a file or a bucket, but it
+		// still has to be valid.
 		if _, err := readBoundedCACert(distCfg.CACert); err != nil {
 			return nil, nil, fmt.Errorf("unable to create distribution client: unable to configure root CAs for curator: %w", err)
 		}
@@ -2191,7 +2193,13 @@ func NewRemoteOnlyScanServiceWithContext(ctx context.Context, distCfg distributi
 }
 
 func NewScanServiceWithMatchersAndSources(distCfg distribution.Config, installCfg installation.Config, useDefaultMatchers bool, sources []string, shouldUpdate bool) (*Service, error) {
-	vp, status, err := NewVulnerabilityDB(distCfg, installCfg, shouldUpdate)
+	return NewScanServiceWithContext(context.Background(), distCfg, installCfg, useDefaultMatchers, sources, shouldUpdate)
+}
+
+// NewScanServiceWithContext is NewScanServiceWithMatchersAndSources with a ctx
+// that stops the download of the vulnerability DB.
+func NewScanServiceWithContext(ctx context.Context, distCfg distribution.Config, installCfg installation.Config, useDefaultMatchers bool, sources []string, shouldUpdate bool) (*Service, error) {
+	vp, status, err := loadVulnerabilityDB(ctx, distCfg, installCfg, shouldUpdate)
 	if err = validateDBLoad(err, status); err != nil {
 		return nil, wrapDBLoadError(err, shouldUpdate)
 	}

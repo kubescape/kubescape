@@ -1535,7 +1535,7 @@ func scanImages(scanType cautils.ScanTypes, scanData *cautils.OPASessionObj, ctx
 		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", safeURL, err))
 		return errors.Join(append(containerErrors, fmt.Errorf("invalid Grype database URL %q: %w", safeURL, err))...)
 	}
-	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
+	svc, err := imagescan.NewScanServiceWithContext(ctx, distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {
 		logger.L().StopError(fmt.Sprintf("Failed to initialize image scanner: %s", err))
 		return errors.Join(append(containerErrors, fmt.Errorf("failed to initialize image scanner: %w", err))...)
