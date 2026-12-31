@@ -22,7 +22,7 @@ scan_with_kubescape:
   image: alpine:latest
   script:
     - apk add --no-cache bash curl gcompat
-    - curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+    - script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     - export PATH=$PATH:$HOME/.kubescape/bin
     - kubescape scan . --format junit --output results.xml --exclude-namespaces kube-system,kube-public
   artifacts:
@@ -50,7 +50,7 @@ scan_with_kubescape:
   image: alpine:latest
   script:
     - apk add --no-cache bash curl gcompat
-    - curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+    - script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     - export PATH=$PATH:$HOME/.kubescape/bin
     - kubescape scan framework nsa . --format junit --output results.xml --compliance-threshold 80
   artifacts:
@@ -77,7 +77,7 @@ scan_nsa_framework:
   image: alpine:latest
   script:
     - apk add --no-cache bash curl gcompat
-    - curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+    - script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     - export PATH=$PATH:$HOME/.kubescape/bin
     - kubescape scan framework nsa . --format junit --output results.xml
   artifacts:
@@ -99,7 +99,7 @@ scan_code_quality:
   image: alpine:latest
   script:
     - apk add --no-cache bash curl gcompat
-    - curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+    - script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     - export PATH=$PATH:$HOME/.kubescape/bin
     - kubescape scan framework nsa . --format gitlab-codequality --output gl-code-quality-report.json
   artifacts:
@@ -128,7 +128,7 @@ scan_container:
     KUBESCAPE_REGISTRY_PASSWORD: $CI_REGISTRY_PASSWORD
   script:
     - apk add --no-cache bash curl gcompat
-    - curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+    - script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
     - export PATH=$PATH:$HOME/.kubescape/bin
     - kubescape scan image "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA" --format gitlab-container-scanning --output gl-container-scanning-report.json
   artifacts:
@@ -140,6 +140,29 @@ scan_container:
 The `KUBESCAPE_REGISTRY_USERNAME` and `KUBESCAPE_REGISTRY_PASSWORD` variables let Kubescape pull the image from the project's private container registry without putting the job token on the command line. The format also works with `kubescape scan --scan-images`, in which case it reports only the image vulnerabilities; write posture findings with `gitlab-sast` or `gitlab-codequality` from a separate scan. Grype's Negligible severity is reported as `Info`, an image without a detectable operating system is reported as `Unknown`, and each vulnerability keeps a stable identifier so dismissals carry over between pipelines. Each finding also lists whether the vulnerability is on the CISA Known Exploited Vulnerabilities catalog and its EPSS exploit probability in the vulnerability details, as do image findings in `gitlab-sast` reports, so the most likely exploited issues can be triaged first.
 
 When the same image is scanned for several platforms, each finding names its platform in the operating system field and in its description. GitLab's vulnerability report, though, tracks a container finding by the image name and the package, with the tag left out unless it is a version, and does not look at the operating system, so it merges the same vulnerability found in the `linux/amd64` and `linux/arm64` variants of one image into a single entry. Writing each platform to its own report keeps the per-platform results in the report files, but GitLab still shows them as one vulnerability.
+
+### Protected Image Identifiers and Recovery
+
+`--hide` and `--encrypt` are supported with `kubescape scan --scan-images --format gitlab-container-scanning`. `kubescape scan image` rejects both flags because a standalone image scan also carries packages and SBOM data that anonymization cannot rewrite.
+
+With `--hide` the image reference becomes a deterministic `img-<32-hex>` pseudonym; with `--encrypt` it becomes an `ENC[AES256_GCM,<nonce>,<ciphertext>]` value bound to that report's data key. Kubescape appends `:latest` to any untagged reference before writing `location.image`, including these protected references, so the report contains `img-<32-hex>:latest` or `ENC[AES256_GCM,...]:latest`. GitLab's container scanning parser drops a trailing suffix that is not version-like when it derives the image name, and combines that name with the package to fingerprint the finding. Keeping `:latest` leaves the full protected identifier as the image name instead of an empty component, so two protected images sharing the same package and advisory remain separate in GitLab alongside the existing normalization for ordinary untagged images. Do not remove `:latest` or move the protected identifier into the tag. Because `--encrypt` produces a new ciphertext for the same image on each scan and GitLab uses that ciphertext as the image name in the finding identity, unchanged vulnerabilities can appear as new across scans and dismissals may not carry over.
+
+- Under `--hide`, the pseudonym is deterministic (the same image gets the same `img-<32-hex>` in every report, and different images get different identifiers) and `kubescape decrypt` does not reverse it. However, `--hide` is not a confidentiality guarantee; use `--encrypt` if you require confidentiality. In protected scans (`--hide` or `--encrypt`), `location.operating_system` emits `Unknown` instead of the image's distribution string (while retaining platform when present); older releases emitted the raw distribution string (`VERSION_ID` or `VERSION_CODENAME`). Strip the trailing `:latest` from `location.image` and correlate findings with another report from the same scan, such as `summaryDetails.vulnerabilities.images` in the native JSON report, by matching the pseudonym.
+- Under `--encrypt`, the GitLab Container Scanning artifact does not include the native report's `metadata.encryptionMetadata`, so `kubescape decrypt` cannot decrypt the GitLab file directly. Generate the native JSON report in the same scan and keep it with the GitLab report:
+
+```bash
+KUBESCAPE_MASTER_KEY="$(cat master-key.txt)" KUBESCAPE_MASTER_KEY_HEX= \
+  kubescape scan --scan-images --encrypt \
+    --format json,gitlab-container-scanning \
+    --output reports/
+# reports/report.json and reports/gl-container-scanning-report.json share
+# one data key and binding.
+unset KUBESCAPE_MASTER_KEY_HEX; export KUBESCAPE_MASTER_KEY="$(cat master-key.txt)"
+private_dir="$(mktemp -d)"
+(umask 077 && kubescape decrypt reports/report.json > "$private_dir/decrypted-report.json")
+```
+
+The encrypted native report lists the ciphertext identifiers in `summaryDetails.vulnerabilities.images`, and the decrypted report lists the original image names at the same positions. Strip the trailing `:latest` from a GitLab `location.image` to match its entry in the encrypted native report, then read the original image from the same index in `"$private_dir/decrypted-report.json"`. A separate encrypted scan uses a different data key and cannot recover identifiers from the GitLab report, so emit both formats in one scan. Keep the decrypted native report and master key private; do not upload them to GitLab artifacts.
 
 ### Using Differential Reports (`kubescape diff`) Safely
 
@@ -157,7 +180,7 @@ Troubleshooting
 kubescape: command not found
 This occurs when the install script runs in one shell step and kubescape is invoked in another. The solution is to export the PATH in the same script step:
 script:
-  - curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+  - script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" || exit 1
   - export PATH=$PATH:$HOME/.kubescape/bin
   - kubescape scan . --format junit --output results.xml
     
@@ -173,6 +196,8 @@ If findings are missing the prefix, the scanned path is not inside a git worktre
 
 Findings reappear as new after upgrading
 A finding's identity is derived in part from the file path it was reported at. Releases that correct those paths therefore change the identity of the affected findings, and GitLab reports them as new once. Previously dismissed findings from affected scans have to be dismissed again on that first pipeline run; identities are stable across subsequent scans.
+
+For image scans, the `id` of a finding whose package name or version contains `/` or `%`, such as a Go module or a scoped npm package, changed once so that different findings no longer share an `id`. GitLab matches findings by their identifiers and location rather than by this field, so dismissals should carry over. Tools that read the report and key on `id` see those findings as new once.
 
 Some resources are missing from the report
 The GitLab SAST format can only anchor a finding to a file inside the repository, so resources with no file path, or with a path outside the repository root, are excluded. Kubescape logs a warning with the count when this happens. Cluster scans have no file paths at all, so Kubescape rejects this format for them. `--format sarif` and `--format json` both work for a cluster scan, but SARIF locations there are virtual resource identifiers, not repository files; scan the manifests to get findings on real file locations.

@@ -64,6 +64,12 @@ type Violation struct {
 	// "ephemeralContainer". Empty for pod-level checks.
 	ContainerType string
 
+	// Subject identifies the source element that caused the violation,
+	// scoped to Check, Container, and ContainerType. It excludes the offending
+	// value so that changing that value does not change a Code Quality
+	// fingerprint. Empty when a check has only one possible subject.
+	Subject string
+
 	// Description is a human-readable explanation including the offending
 	// value (e.g. "adds capability NET_RAW; Restricted requires
 	// dropping ALL").

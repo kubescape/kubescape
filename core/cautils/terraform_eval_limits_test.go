@@ -81,6 +81,16 @@ func TestBoundedTerraformFunctions_AllowOrdinaryCalls(t *testing.T) {
 		{"replace", []cty.Value{cty.StringVal("a1b22"), cty.StringVal("/([0-9]+)/"), cty.StringVal("<$1>")}, cty.StringVal("a<1>b<22>")},
 		{"split", []cty.Value{cty.StringVal(","), cty.StringVal("a,b")}, cty.ListVal([]cty.Value{cty.StringVal("a"), cty.StringVal("b")})},
 		{"regexall", []cty.Value{cty.StringVal("[0-9]"), cty.StringVal("a1b2")}, cty.ListVal([]cty.Value{cty.StringVal("1"), cty.StringVal("2")})},
+		{"md5", []cty.Value{cty.StringVal("hello world")}, cty.StringVal("5eb63bbbe01eeed093cb22bb8f5acdc3")},
+		{"sha1", []cty.Value{cty.StringVal("hello world")}, cty.StringVal("2aae6c35c94fcfb415dbe95f408b9ce91ee846ed")},
+		{"sha256", []cty.Value{cty.StringVal("hello world")}, cty.StringVal("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")},
+		{"sha512", []cty.Value{cty.StringVal("hello world")}, cty.StringVal("309ecc489c12d6eb4cc40f50c902f2b4d0ed77ee511a7c7a9bcd3ca86d4cd86f989dd35bc5ff499670da34255b45b0cfd830e81f605dcf7dc5542e93ae9cd76f")},
+		{"base64sha256", []cty.Value{cty.StringVal("hello world")}, cty.StringVal("uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=")},
+		{"base64sha512", []cty.Value{cty.StringVal("hello world")}, cty.StringVal("MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw==")},
+		{"sha256", []cty.Value{cty.NumberIntVal(42)}, cty.StringVal("73475cb40a568e8da8a045ced110137e159f890ac4da883b6b17dc651b3a8049")},
+		{"nonsensitive", []cty.Value{cty.TupleVal([]cty.Value{cty.StringVal("a"), cty.True})}, cty.TupleVal([]cty.Value{cty.StringVal("a"), cty.True})},
+		{"nonsensitive", []cty.Value{cty.NullVal(cty.String)}, cty.NullVal(cty.String)},
+		{"nonsensitive", []cty.Value{cty.NumberIntVal(42)}, cty.NumberIntVal(42)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.fn, func(t *testing.T) {

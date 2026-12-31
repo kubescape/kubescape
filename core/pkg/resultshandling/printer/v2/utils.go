@@ -290,7 +290,7 @@ func ConvertToPostureReportWithSeverityLabelsAndCoverageFromCatalog(report *repo
 
 	// only attach coverage when there is something to show
 	var scanCoverage *cautils.ScanCoverage
-	if coverage != nil && (len(coverage.FailedGVRPulls) > 0 || len(coverage.NotEvaluatedControls) > 0 || len(coverage.PartialGVRPulls) > 0 || len(coverage.PolicyDegradations) > 0 || len(coverage.VacuousFrameworks) > 0 || len(coverage.SkippedManifests) > 0) {
+	if coverage != nil && (len(coverage.FailedGVRPulls) > 0 || len(coverage.NotEvaluatedControls) > 0 || len(coverage.PartialGVRPulls) > 0 || len(coverage.PolicyDegradations) > 0 || len(coverage.VacuousFrameworks) > 0 || len(coverage.SkippedManifests) > 0 || len(coverage.MissingNamespaceControls) > 0) {
 		scanCoverage = coverage
 	}
 
@@ -572,10 +572,9 @@ func setPkgNameToScoreMap(cves []imageprinter.CVE, pkgScores map[string]*imagepr
 			}
 		}
 
-		severity := strings.TrimSpace(cve.Severity)
-		if severity != "" {
-			severity = canonicalSeverity(severity)
-		}
+		// Use the same bucket as setSeverityToSummaryMap, so a CVE with an
+		// empty or whitespace-only severity is counted under "Unknown".
+		severity := canonicalSeverity(cve.Severity)
 
 		pkgScores[key].MapSeverityToCVEsNumber[severity]++
 
@@ -606,13 +605,28 @@ func extractCVEs(matches match.Matches, image string, vexStatuses map[string]cau
 			cve.KEVKnown = true
 			cve.EPSS = highestEPSS(m.Vulnerability.Metadata.EPSS)
 		}
-		if vexStatus, ok := vexStatuses[cve.ID]; ok {
+		if vexStatus, ok := vexStatuses[cautils.VEXStatusKey(cve.ID)]; ok {
 			cve.VexStatus = vexStatus.Status
 			cve.VexJustification = vexStatus.Justification
 		}
 		CVEs = append(CVEs, cve)
 	}
 	return CVEs
+}
+
+func normalizeVEXStatus(status string) string {
+	return strings.ToLower(strings.TrimSpace(status))
+}
+
+// isVEXSuppressed reports whether a VEX status says the image is not exposed
+// to the vulnerability, so the finding must not be reported as a failure.
+func isVEXSuppressed(status string) bool {
+	switch normalizeVEXStatus(status) {
+	case "not_affected", "fixed":
+		return true
+	default:
+		return false
+	}
 }
 
 // highestEPSS returns the highest of a match's EPSS scores, or nil when it has

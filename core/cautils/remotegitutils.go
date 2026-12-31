@@ -60,8 +60,8 @@ func isCommitSHA(s string) bool {
 	return hexShaRegex.MatchString(s)
 }
 
-// extractCommitSHA extracts the target commit SHA from a giturl API object, if present.
-func extractCommitSHA(gitURL giturl.IGitAPI) string {
+// GitURLCommit extracts the target commit SHA from a giturl API object, if present.
+func GitURLCommit(gitURL giturl.IGitAPI) string {
 	if gitURL.GetBranchName() == "commit" && isCommitSHA(gitURL.GetPath()) {
 		return gitURL.GetPath()
 	}
@@ -91,7 +91,7 @@ func hashRepoURL(repoURL string) string {
 // repoBaseKey returns a hash key identifying the repository URL and branch, tag or commit SHA.
 func repoBaseKey(gitURL giturl.IGitAPI) string {
 	cloneURL := gitURL.GetHttpCloneURL()
-	if commitSHA := extractCommitSHA(gitURL); commitSHA != "" {
+	if commitSHA := GitURLCommit(gitURL); commitSHA != "" {
 		return hashRepoURL(cloneURL + "\x00" + commitSHA)
 	}
 	if gitURL.GetBranchName() == "" {
@@ -111,7 +111,7 @@ func repoWorkspaceKey(gitURL giturl.IGitAPI, depthOpt ...int) string {
 	if len(depthOpt) > 0 {
 		depth = depthOpt[0]
 	}
-	if extractCommitSHA(gitURL) != "" {
+	if GitURLCommit(gitURL) != "" {
 		depth = 0
 	} else if depth < 0 {
 		depth = DefaultGitCloneDepth
@@ -381,7 +381,7 @@ func cloneRepo(ctx context.Context, gitURL giturl.IGitAPI, depthOpt ...int) (str
 	})
 
 	cloneURL := gitURL.GetHttpCloneURL()
-	commitSHA := extractCommitSHA(gitURL)
+	commitSHA := GitURLCommit(gitURL)
 	effectiveDepth := depth
 	if commitSHA != "" {
 		effectiveDepth = 0

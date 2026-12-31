@@ -13,6 +13,7 @@ import (
 
 	"github.com/jedib0t/go-pretty/v6/table"
 	"github.com/jedib0t/go-pretty/v6/text"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
@@ -583,6 +584,19 @@ func listControlsConfig(ctx context.Context, listPolicies *metav1.ListPolicies) 
 // report, and without the policies every entry would be an orphan.
 func controlsConfigEntries(ctx context.Context, configGetter getter.IControlsInputsGetter, policyGetter getter.IPolicyGetter, clusterName string) ([]metav1.ControlConfigEntry, error) {
 	values, err := configGetter.GetControlsInputs(ctx, clusterName)
+	if err != nil {
+		return nil, err
+	}
+	if len(values) == 0 {
+		// A scan treats an empty configuration as unavailable and evaluates the
+		// controls with the bundled defaults (see PolicyHandler.getControlInputs).
+		logger.L().Ctx(ctx).Warning("the controls configuration is empty; showing the bundled default inputs, which a scan uses instead")
+		if values, err = getter.DefaultControlInputs(); err != nil {
+			return nil, fmt.Errorf("failed to load bundled default control inputs: %w", err)
+		}
+	}
+
+	values, err = getter.ApplyCosignPolicy(values)
 	if err != nil {
 		return nil, err
 	}

@@ -104,8 +104,11 @@ func TestAnalyzeLocalInputs_YAMLAndWebhookMatching(t *testing.T) {
 	require.Len(t, a.Workloads, 3)
 
 	// Verify source lines were recorded for workloads.
-	apiKey := subjectKey("apps/v1", "Deployment", "prod", "api")
-	assert.Equal(t, 15, report.Sources[apiKey].Line)
+	lines := map[string]int{}
+	for _, wl := range a.Workloads {
+		lines[wl.Kind+"/"+wl.Name] = report.source(wl).Line
+	}
+	assert.Equal(t, 15, lines["Deployment/api"])
 
 	// Verify verdicts by workload.
 	verdictOf := func(kind, name, wh string) webhookcoverage.Verdict {
@@ -346,13 +349,19 @@ metadata:
 `
 	p := newLocalParsedInputs()
 	require.NoError(t, p.parseBytes("app.yaml", []byte(manifest), true))
-	for key, want := range map[string]int{
-		subjectKey("apps/v1", "Deployment", "prod", "api"):   3,
-		subjectKey("apps/v1", "Deployment", "dev", "worker"): 10,
-		subjectKey("v1", "Pod", "dev", "job"):                26,
-	} {
-		assert.Equal(t, want, p.sources[key].Line, key)
+	lines := sourceLines(p)
+	for name, want := range map[string]int{"api": 3, "worker": 10, "job": 26} {
+		assert.Equal(t, want, lines[name], name)
 	}
+}
+
+// sourceLines returns the source line of each subject in p by name.
+func sourceLines(p *localParsedInputs) map[string]int {
+	lines := make(map[string]int, len(p.subjects))
+	for _, s := range p.subjects {
+		lines[s.Name] = p.sources[s.Ref].Line
+	}
+	return lines
 }
 
 func TestParseBytes_SeparatorOnlyDocumentKeepsLaterLines(t *testing.T) {
@@ -360,7 +369,7 @@ func TestParseBytes_SeparatorOnlyDocumentKeepsLaterLines(t *testing.T) {
 	// counts, so the Pod is the second document.
 	p := newLocalParsedInputs()
 	require.NoError(t, p.parseBytes("pod.yaml", []byte("--- # empty\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: example\n  namespace: default\n"), true))
-	assert.Equal(t, 3, p.sources[subjectKey("v1", "Pod", "default", "example")].Line)
+	assert.Equal(t, 3, sourceLines(p)["example"])
 }
 
 func TestParseBytes_JSONThenYAMLKeepsLaterLines(t *testing.T) {
@@ -369,7 +378,7 @@ func TestParseBytes_JSONThenYAMLKeepsLaterLines(t *testing.T) {
 	p := newLocalParsedInputs()
 	manifest := "{\"apiVersion\":\"v1\",\"kind\":\"Namespace\",\"metadata\":{\"name\":\"x\"}}\n---\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: p\n  namespace: x\n"
 	require.NoError(t, p.parseBytes("mixed.yaml", []byte(manifest), true))
-	assert.Equal(t, 4, p.sources[subjectKey("v1", "Pod", "x", "p")].Line)
+	assert.Equal(t, 4, sourceLines(p)["p"])
 }
 
 // Every combination of these fragments that the decoder reads must get one

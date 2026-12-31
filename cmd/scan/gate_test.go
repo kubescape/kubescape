@@ -54,13 +54,13 @@ func TestGateFailuresAreMarked(t *testing.T) {
 	}{
 		"severity threshold": {
 			err: enforceSeverityThresholds(&reportsummary.SummaryDetails{ResourcesSeverityCounters: reportsummary.SeverityCounters{CriticalSeverityCounter: 1}},
-				&cautils.ScanInfo{FailThresholdSeverity: apis.SeverityCriticalString}),
+				cautils.ScanCoverage{}, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityCriticalString}),
 			message: "compliance result exceeds severity threshold: Critical",
 		},
 		"severity threshold on unknown severity": {
 			err: enforceSeverityThresholds(&reportsummary.SummaryDetails{Controls: map[string]reportsummary.ControlSummary{
 				"C-0001": {StatusCounters: reportsummary.StatusCounters{FailedResources: 1}},
-			}}, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityLowString}),
+			}}, cautils.ScanCoverage{}, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityLowString}),
 			message: "compliance result exceeds severity threshold: Low (1 failed resource(s) with unknown severity)",
 		},
 		"image severity threshold": {
@@ -186,7 +186,7 @@ func TestComplianceThresholdMessageKeepsNearPerfectScoreBelowHundred(t *testing.
 
 // TestFailuresThatAreNotGates pins that a gate that could not be evaluated is not counted as a breach.
 func TestFailuresThatAreNotGates(t *testing.T) {
-	invalidSeverity := enforceSeverityThresholds(&reportsummary.SummaryDetails{}, &cautils.ScanInfo{FailThresholdSeverity: "bogus"})
+	invalidSeverity := enforceSeverityThresholds(&reportsummary.SummaryDetails{}, cautils.ScanCoverage{}, &cautils.ScanInfo{FailThresholdSeverity: "bogus"})
 	require.Error(t, invalidSeverity)
 	assert.False(t, isGateFailure(invalidSeverity))
 

@@ -113,3 +113,144 @@ func TestReadBoundedFileIn_Symlinks(t *testing.T) {
 		})
 	}
 }
+
+func TestReadBoundedFile_GrowthAfterOpen(t *testing.T) {
+	t.Setenv(MaxFileSizeEnvVar, "8")
+
+	tests := []struct {
+		name    string
+		append  string
+		want    string
+		wantErr error
+	}{
+		{
+			name:   "grows to exactly the limit",
+			append: "5678",
+			want:   "12345678",
+		},
+		{
+			name:    "grows beyond the limit",
+			append:  "56789",
+			wantErr: errTestTooLarge,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "file")
+			require.NoError(t, os.WriteFile(path, []byte("1234"), 0o600))
+
+			file, limit, err := OpenBoundedFile(
+				path, errTestNotRegular, errTestTooLarge,
+			)
+			require.NoError(t, err)
+			defer file.Close()
+			require.Equal(t, int64(8), limit)
+
+			writer, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+			require.NoError(t, err)
+
+			n, writeErr := writer.WriteString(tt.append)
+			closeErr := writer.Close()
+
+			require.NoError(t, writeErr)
+			require.NoError(t, closeErr)
+			require.Equal(t, len(tt.append), n)
+
+			got, err := readBounded(file, limit, path, errTestTooLarge)
+
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, tt.want, string(got))
+
+			if tt.wantErr != nil {
+				assert.Nil(t, got)
+			}
+		})
+	}
+}
+
+type revalidationTestFiles struct {
+	osFiles
+	beforeOpen func()
+	opened     *os.File
+}
+
+func (f *revalidationTestFiles) OpenFile(
+	name string, flag int, perm os.FileMode,
+) (*os.File, error) {
+	f.beforeOpen()
+
+	file, err := f.osFiles.OpenFile(name, flag, perm)
+	f.opened = file
+
+	return file, err
+}
+
+func TestOpenBoundedFile_RevalidatesDescriptor(t *testing.T) {
+	t.Setenv(MaxFileSizeEnvVar, "8")
+
+	tests := []struct {
+		name      string
+		directory bool
+		content   string
+		wantErr   error
+	}{
+		{
+			name:      "path replaced with directory",
+			directory: true,
+			wantErr:   errTestNotRegular,
+		},
+		{
+			name:    "path replaced with oversized file",
+			content: "123456789",
+			wantErr: errTestTooLarge,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "file")
+			replacement := filepath.Join(dir, "replacement")
+
+			require.NoError(t, os.WriteFile(
+				path, []byte("1234"), 0o600,
+			))
+
+			if tt.directory {
+				require.NoError(t, os.Mkdir(replacement, 0o700))
+			} else {
+				require.NoError(t, os.WriteFile(
+					replacement, []byte(tt.content), 0o600,
+				))
+			}
+
+			source := &revalidationTestFiles{
+				beforeOpen: func() {
+					require.NoError(t, os.Rename(
+						path, filepath.Join(dir, "original"),
+					))
+					require.NoError(t, os.Rename(replacement, path))
+				},
+			}
+
+			t.Cleanup(func() {
+				if source.opened != nil {
+					_ = source.opened.Close()
+				}
+			})
+
+			file, limit, err := openBoundedFile(
+				source, path, path,
+				errTestNotRegular, errTestTooLarge,
+			)
+
+			require.NotNil(t, source.opened)
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Nil(t, file)
+			assert.Zero(t, limit)
+
+			assert.ErrorIs(t, source.opened.Close(), os.ErrClosed)
+		})
+	}
+}

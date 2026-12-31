@@ -9,6 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/core"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.lsp.dev/protocol"
@@ -540,6 +546,89 @@ func TestAnIncompleteScanChangesNothing(t *testing.T) {
 	assert.Empty(t, h.barrier())
 }
 
+func TestSnapshotRefusalReplacesStaleDiagnostics(t *testing.T) {
+	var path string
+	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
+		if n == 1 {
+			return findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("stale")}}), nil
+		}
+		return findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("location unavailable"), diag("independently resolved")}}), nil
+	})
+	h := newHarness(t, scan, true)
+	path = h.file("pod.yaml")
+	h.save(path)
+	h.nextPublish()
+	h.save(path)
+	published := h.nextPublish()
+	require.Len(t, published.Diagnostics, 2)
+	assert.Equal(t, protocol.String("location unavailable"), published.Diagnostics[0].Message)
+	assert.Equal(t, protocol.String("independently resolved"), published.Diagnostics[1].Message)
+}
+
+func TestPartialManifestRefusalReplacesStaleDiagnostics(t *testing.T) {
+	var path string
+	var partial scanFindings
+	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
+		if n == 1 {
+			return findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("stale")}}), nil
+		}
+		return partial, nil
+	})
+	h := newHarness(t, scan, true)
+	path = h.file("pod.yaml")
+	h.save(path)
+	require.Equal(t, []string{"stale"}, messages(h.nextPublish()))
+
+	data := podManifest("web", false) + "---\napiVersion: [broken\n"
+	require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+	result, err := realScanner(t).Scan(context.Background(), core.LocalInput{Paths: []string{h.dir}})
+	require.NoError(t, err)
+	partial = findingsOf(result.Session, result.Coverage)
+	require.Contains(t, partial.unreliable, pathKey(path))
+	require.Len(t, partial.byFile[path], 1)
+	require.Contains(t, messageString(partial.byFile[path][0]), "scan snapshot is unavailable")
+	h.save(path)
+	published := h.nextPublish()
+	require.Equal(t, uriFromPath(path), string(published.URI))
+	require.Len(t, published.Diagnostics, 1)
+	assert.Contains(t, messageString(published.Diagnostics[0]), "scan snapshot is unavailable")
+}
+
+func TestRefusalDoesNotOverrideSkippedDifferentCaseFile(t *testing.T) {
+	scan := newFakeScan(func(int, []string) (scanFindings, error) { return findingsFor(true, nil), nil })
+	h := newHarness(t, scan, true)
+	path := h.file("pod.yaml")
+	other := filepath.Join(h.dir, "POD.yaml")
+	require.NoError(t, os.WriteFile(other, []byte("different manifest"), 0o600))
+	first, err := os.Stat(path)
+	require.NoError(t, err)
+	second, err := os.Stat(other)
+	require.NoError(t, err)
+	if os.SameFile(first, second) {
+		t.Skip("requires a case-sensitive filesystem")
+	}
+	d, ok := h.docs.get(path)
+	require.True(t, ok)
+	f := findingsFor(true, map[string][]protocol.Diagnostic{other: {diag("wrong file")}})
+	f.unreliable[pathKey(path)] = struct{}{}
+	f.refused = map[string]struct{}{other: {}}
+	h.c.apply(context.Background(), 0, f, map[string]docTarget{pathKey(path): {version: d.version, openID: d.openID}})
+	select {
+	case p := <-h.published:
+		t.Fatalf("published another file's refusal: %v", messages(p))
+	default:
+	}
+	f.refused = map[string]struct{}{path: {}}
+	f.byFile[path] = []protocol.Diagnostic{diag("own refusal")}
+	h.c.apply(context.Background(), 0, f, map[string]docTarget{pathKey(path): {version: d.version, openID: d.openID}})
+	select {
+	case p := <-h.published:
+		require.Equal(t, []string{"own refusal"}, messages(p))
+	default:
+		t.Fatal("the document's own refusal was not published")
+	}
+}
+
 func TestAnUnreadableManifestKeepsItsPreviousDiagnostics(t *testing.T) {
 	var path string
 	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
@@ -673,4 +762,203 @@ func TestCanonicalKeyFollowsSymlinks(t *testing.T) {
 		t.Skip("symlinks are not available:", err)
 	}
 	assert.Equal(t, canonicalKey(filepath.Join(target, "p.yaml")), canonicalKey(filepath.Join(link, "p.yaml")))
+}
+
+func TestRefusedSnapshotClearsUnresolvedNamespaceDiagnostics(t *testing.T) {
+	var path string
+	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
+		f := findingsOf(nil, cautils.ScanCoverage{TotalControls: 1})
+		if n == 1 {
+			f.byFile[path] = []protocol.Diagnostic{diag("old")}
+			f.findings[path] = []fileFinding{{ControlID: "C-1", ResourceID: "pod", Diagnostic: diag("old")}}
+		} else {
+			f.namespaceUnknown = map[resourceControl]bool{{resource: "pod", control: "C-1"}: true}
+			f.refused[canonical(path)] = struct{}{}
+			f.byFile[path] = []protocol.Diagnostic{diag("refused")}
+		}
+		return f, nil
+	})
+	h := newHarness(t, scan, true)
+	path = h.file("pod.yaml")
+	h.save(path)
+	require.Equal(t, []string{"old"}, messages(h.nextPublish()))
+	h.save(path)
+	require.Equal(t, []string{"refused"}, messages(h.nextPublish()))
+}
+
+func TestMissingNamespacePublishesConfirmedFindings(t *testing.T) {
+	var path string
+	scan := newFakeScan(func(n int, _ []string) (scanFindings, error) {
+		coverage := cautils.ScanCoverage{TotalControls: 3}
+		if n == 2 || n == 3 {
+			coverage.MissingNamespaceControls = []string{"C-1"}
+		}
+		f := findingsOf(nil, coverage)
+		add := func(control string) {
+			d := diag(control)
+			f.byFile[path] = append(f.byFile[path], d)
+			f.findings[path] = append(f.findings[path], fileFinding{ControlID: control, ResourceID: "pod", Diagnostic: d})
+		}
+		switch n {
+		case 1:
+			add("C-1")
+			add("C-2")
+		case 2, 3:
+			f.namespaceUnknown = map[resourceControl]bool{{resource: "pod", control: "C-1"}: true}
+			add("C-3")
+		}
+		return f, nil
+	})
+	h := newHarness(t, scan, true)
+	path = h.file("pod.yaml")
+	h.save(path)
+	require.Len(t, h.nextPublish().Diagnostics, 2)
+	for range 2 {
+		h.save(path)
+		assert.ElementsMatch(t, []protocol.Diagnostic{diag("C-1"), diag("C-3")}, h.nextPublish().Diagnostics)
+		d, ok := h.docs.get(path)
+		require.True(t, ok)
+		current, ok := h.c.findingsFor(path, d.openID, d.version)
+		require.True(t, ok)
+		require.Len(t, current, 1)
+		assert.Equal(t, "C-3", current[0].ControlID)
+	}
+	h.save(path)
+	assert.Empty(t, h.nextPublish().Diagnostics)
+}
+
+func TestMissingNamespaceRetainsOnlyUnresolvedResources(t *testing.T) {
+	for _, dirty := range []bool{false, true} {
+		name := "saved namespace"
+		if dirty {
+			name = "unsaved namespace"
+		}
+		t.Run(name, func(t *testing.T) {
+			// A now passes, B remains unknown and C no longer matches the binding.
+			// Neither Deployment document changed when the Namespace did.
+			scan := newFakeScan(func(n int, roots []string) (scanFindings, error) {
+				if n == 1 {
+					path := filepath.Join(roots[0], "deployments.yaml")
+					f := findingsOf(nil, cautils.ScanCoverage{TotalControls: 1})
+					for _, id := range []string{"A", "B", "C"} {
+						f.byFile[path] = append(f.byFile[path], diag(id))
+						f.findings[path] = append(f.findings[path], fileFinding{ResourceID: id, ControlID: "C-1", Diagnostic: diag(id)})
+					}
+					return f, nil
+				}
+				session := cautils.NewOPASessionObjMock()
+				for id, status := range map[string]apis.ScanningStatus{"A": apis.StatusPassed, "B": apis.StatusSkipped} {
+					session.ResourcesResult[id] = resourcesresults.Result{
+						ResourceID: id,
+						AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+							{ControlID: "C-1", Status: apis.StatusInfo{InnerStatus: status}},
+						},
+					}
+				}
+				return findingsOf(session, cautils.ScanCoverage{TotalControls: 1, MissingNamespaceControls: []string{"C-1"}}), nil
+			})
+			h := newHarness(t, scan, true)
+			h.c.scanOnChange = true
+			path := h.file("deployments.yaml")
+			ns := h.file("namespace.yaml")
+			h.save(path)
+			require.Len(t, h.nextPublish().Diagnostics, 3)
+			if dirty {
+				require.True(t, h.docs.changeWithText(ns, "kind: Namespace\nmetadata:\n  name: new\n", 2))
+			}
+			for range 2 {
+				if dirty {
+					d, _ := h.docs.get(ns)
+					h.c.changed(d)
+				} else {
+					h.save(ns)
+				}
+				assert.Equal(t, []protocol.Diagnostic{diag("B")}, h.nextPublish().Diagnostics)
+			}
+		})
+	}
+}
+
+func TestCaseDistinctFindingsAreSelectedForDocument(t *testing.T) {
+	h := newHarness(t, newFakeScan(func(int, []string) (scanFindings, error) { return findingsFor(true, nil), nil }), true)
+	path := h.file("pod.yaml")
+	other := filepath.Join(h.dir, "POD.yaml")
+	require.NoError(t, os.WriteFile(other, []byte("different"), 0600))
+	first, err := os.Stat(path)
+	require.NoError(t, err)
+	second, err := os.Stat(other)
+	require.NoError(t, err)
+	if os.SameFile(first, second) {
+		t.Skip("requires a case-sensitive filesystem")
+	}
+	d, ok := h.docs.get(path)
+	require.True(t, ok)
+	f := findingsFor(true, map[string][]protocol.Diagnostic{path: {diag("own")}, other: {diag("other")}})
+	for i := 0; i < 20; i++ {
+		h.c.apply(context.Background(), 0, f, map[string]docTarget{pathKey(path): {version: d.version, openID: d.openID}})
+		select {
+		case p := <-h.published:
+			require.Equal(t, []string{"own"}, messages(p))
+		default:
+			t.Fatal("missing diagnostics")
+		}
+	}
+}
+
+func TestSameManifestFileRecognizesHardLinks(t *testing.T) {
+	dir := t.TempDir()
+	original := filepath.Join(dir, "pod.yaml")
+	alias := filepath.Join(dir, "alias.yaml")
+	require.NoError(t, os.WriteFile(original, []byte("manifest"), 0600))
+	if err := os.Link(original, alias); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	require.NotEqual(t, canonical(original), canonical(alias))
+	require.True(t, sameManifestFile(original, alias))
+}
+
+func TestMissingNamespaceAcrossKustomizeOverlays(t *testing.T) {
+	scan := newFakeScan(func(n int, roots []string) (scanFindings, error) {
+		root := roots[0]
+		path := filepath.Join(root, "pod.yaml")
+		pod := localworkload.NewLocalWorkload(map[string]any{
+			"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "web"},
+		})
+		// Keep a noncanonical spelling on every OS. On Windows the
+		// runner's temporary directory can also use an 8.3 alias.
+		pod.SetPath(root + string(filepath.Separator) + ".")
+		session := cautils.NewOPASessionObjMock()
+		session.SetResource(pod)
+		coverage := cautils.ScanCoverage{TotalControls: 1, MissingNamespaceControls: []string{"C-1"}}
+		if n == 1 || n == 3 {
+			f := findingsOf(session, coverage)
+			d := diag("failure")
+			f.byFile[path] = []protocol.Diagnostic{d}
+			f.findings[path] = []fileFinding{buildFileFinding(d, &reportsummary.ControlSummary{ControlID: "C-1"}, pod, nil, 0, false)}
+			return f, nil
+		}
+		status := apis.StatusSkipped
+		if n == 4 {
+			status = apis.StatusPassed
+		}
+		session.ResourcesResult[pod.GetID()] = resourcesresults.Result{
+			ResourceID: pod.GetID(),
+			AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+				{ControlID: "C-1", Status: apis.StatusInfo{InnerStatus: status}},
+			},
+		}
+		return findingsOf(session, coverage), nil
+	})
+	h := newHarness(t, scan, true)
+	h.c.scanOnChange = true
+	pod := h.file("pod.yaml")
+	ns := h.file("ns.yaml")
+	h.save(pod)
+	require.Equal(t, []string{"failure"}, messages(h.nextPublish()))
+	require.True(t, h.docs.changeWithText(ns, "kind: Namespace\nmetadata:\n  name: new\n", 2))
+	d, _ := h.docs.get(ns)
+	for _, count := range []int{1, 1, 0} {
+		h.c.changed(d)
+		assert.Len(t, h.nextPublish().Diagnostics, count)
+	}
 }

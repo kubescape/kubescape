@@ -484,3 +484,113 @@ func TestGetUpdateCmd_UnsupportedFormatTable(t *testing.T) {
 		})
 	}
 }
+
+func TestIsDevelopmentBuild(t *testing.T) {
+	tests := []struct {
+		version string
+		want    bool
+	}{
+		{"", true},
+		{"dev", true},
+		{"v3.0.0-rc", true},
+		{"v3.0.0-rc.1", true},
+		{"3.0.0-rc.2", true},
+		{"v3.0.0-source", false},
+		{"v3.0.0-search", false},
+		{"v3.0.0-research", false},
+		{"v3.0.0+rc.build", false},
+		{"v3.0.0", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.version, func(t *testing.T) {
+			assert.Equal(t, tt.want, isDevelopmentBuild(tt.version))
+		})
+	}
+}
+
+func TestIsLatestVersion(t *testing.T) {
+	tests := []struct {
+		name        string
+		buildNumber string
+		latest      string
+		want        bool
+	}{
+		{"empty latest", "v3.0.0", "", true},
+		{"identical", "v3.0.0", "v3.0.0", true},
+		{"equal without v prefix", "3.0.0", "v3.0.0", true},
+		{"running newer than latest", "v4.0.0", "v3.9.0", true},
+		{"running newer without v prefix", "4.0.0", "v3.9.0", true},
+		{"running older than latest", "v3.0.0", "v3.1.0", false},
+		{"invalid current semver", "dev", "v3.1.0", false},
+		{"invalid latest semver", "v3.0.0", "not-a-version", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isLatestVersion(tt.buildNumber, tt.latest))
+		})
+	}
+}
+
+func TestGetUpdateCmd_CLIOutput_SourcePrereleaseAndNewerRunningVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		build    string
+		latest   string
+		wantText string
+		wantJSON UpdateInfo
+	}{
+		{
+			name:     "source prerelease with newer reported release",
+			build:    "v3.0.0-source",
+			latest:   "v3.1.0",
+			wantText: "Version v3.1.0 is available. Please refer to our installation documentation: https://kubescape.io/docs/install-cli/\n",
+			wantJSON: UpdateInfo{
+				LatestVersion:    "v3.1.0",
+				InstallationLink: installationLink,
+			},
+		},
+		{
+			name:     "running release newer than reported release",
+			build:    "v4.0.0",
+			latest:   "v3.9.0",
+			wantText: "Nothing to update: you are running the latest version\n",
+			wantJSON: UpdateInfo{
+				Message: "Nothing to update: you are running the latest version",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name+"/text", func(t *testing.T) {
+			t.Setenv("NO_COLOR", "1")
+			withVersionCheckHandler(t, &stubVersionCheckHandler{latest: tt.latest})
+			withVersionGlobals(t, tt.build, "")
+
+			cmd := GetUpdateCmd(&stubKubescape{ctx: context.Background()})
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			cmd.SetArgs([]string{"--format", "text"})
+
+			require.NoError(t, cmd.Execute())
+			t.Logf("build=%s latest=%s format=text output=%q", tt.build, tt.latest, buf.String())
+			assert.Equal(t, tt.wantText, buf.String())
+		})
+
+		t.Run(tt.name+"/json", func(t *testing.T) {
+			withVersionCheckHandler(t, &stubVersionCheckHandler{latest: tt.latest})
+			withVersionGlobals(t, tt.build, "")
+
+			cmd := GetUpdateCmd(&stubKubescape{ctx: context.Background()})
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			cmd.SetArgs([]string{"--format", "json"})
+
+			require.NoError(t, cmd.Execute())
+			t.Logf("build=%s latest=%s format=json output=%s", tt.build, tt.latest, strings.TrimSpace(buf.String()))
+
+			var info UpdateInfo
+			require.NoError(t, json.Unmarshal(buf.Bytes(), &info))
+			assert.Equal(t, tt.wantJSON, info)
+		})
+	}
+}

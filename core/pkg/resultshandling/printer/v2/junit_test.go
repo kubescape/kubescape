@@ -480,9 +480,12 @@ func TestImageTestCasesIncludesVEXDetails(t *testing.T) {
 	}, "")
 
 	require.Len(t, cases, 1)
-	require.NotNil(t, cases[0].Failure)
-	assert.Contains(t, cases[0].Failure.Contents, "VEX Status: not_affected")
-	assert.Contains(t, cases[0].Failure.Contents, "VEX Justification: component_not_present")
+	assert.Nil(t, cases[0].Failure)
+	require.NotNil(t, cases[0].SkipMessage)
+	assert.Equal(t, "VEX status not_affected: component_not_present", cases[0].SkipMessage.Message)
+	assert.Contains(t, cases[0].SkipMessage.Contents, "Severity: High")
+	assert.Contains(t, cases[0].SkipMessage.Contents, "VEX Status: not_affected")
+	assert.Contains(t, cases[0].SkipMessage.Contents, "VEX Justification: component_not_present")
 }
 
 func TestImageTestCasesIncludesKEVAndEPSS(t *testing.T) {
@@ -518,6 +521,53 @@ func TestImageTestCasesIncludesKEVAndEPSS(t *testing.T) {
 		cases[0].Failure.Contents)
 	assert.Contains(t, cases[1].Failure.Contents, "\nKEV: no\nEPSS: N/A\n")
 	assert.Contains(t, cases[2].Failure.Contents, "\nKEV: unknown\nEPSS: N/A\n")
+}
+
+func TestImageTestCasesPreservesFixedState(t *testing.T) {
+	cases := imageTestCases([]imageprinter.CVE{
+		{
+			ID:          "CVE-2026-0001",
+			Severity:    "Critical",
+			Package:     "libc6",
+			Version:     "2.36-9",
+			Image:       "demo:latest",
+			FixedState:  "wont-fix",
+			FixVersions: nil,
+		},
+		{
+			ID:          "CVE-2026-0002",
+			Severity:    "High",
+			Package:     "openssl",
+			Version:     "3.0.0",
+			Image:       "demo:latest",
+			FixedState:  " fixed ",
+			FixVersions: nil,
+		},
+		{
+			ID:          "CVE-2026-0003",
+			Severity:    "Medium",
+			Package:     "zlib",
+			Version:     "1.2.11",
+			Image:       "demo:latest",
+			FixedState:  "fixed",
+			FixVersions: []string{"1.2.12", "1.2.13"},
+		},
+		{
+			ID:          "CVE-2026-0004",
+			Severity:    "Low",
+			Package:     "curl",
+			Version:     "8.0.0",
+			Image:       "demo:latest",
+			FixedState:  "not-fixed",
+			FixVersions: nil,
+		},
+	}, "")
+
+	require.Len(t, cases, 4)
+	assert.True(t, strings.HasSuffix(cases[0].Failure.Contents, "\nwont-fix"), "got: %s", cases[0].Failure.Contents)
+	assert.True(t, strings.HasSuffix(cases[1].Failure.Contents, "\nfixed"), "got: %s", cases[1].Failure.Contents)
+	assert.True(t, strings.HasSuffix(cases[2].Failure.Contents, "\nfixed in: 1.2.12, 1.2.13"), "got: %s", cases[2].Failure.Contents)
+	assert.True(t, strings.HasSuffix(cases[3].Failure.Contents, "\nno fix available"), "got: %s", cases[3].Failure.Contents)
 }
 
 // TestImageTestsSuitesReadsKEVAndEPSSFromMatches pins that the JUnit report

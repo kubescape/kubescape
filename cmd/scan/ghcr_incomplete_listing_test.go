@@ -19,7 +19,7 @@ import (
 
 const ghcrVersionPageLimit = 10000
 
-// cappedGHCRPackage serves the GHCR package acme/app, whose tag latest is on
+// cappedGHCRPackage serves the GHCR package acme/payroll, whose tag latest is on
 // every version page up to the limit. It returns the number of pages read.
 func cappedGHCRPackage(t *testing.T) *atomic.Int32 {
 	t.Helper()
@@ -29,8 +29,8 @@ func cappedGHCRPackage(t *testing.T) *atomic.Int32 {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/orgs/acme/packages":
-			fmt.Fprint(w, `[{"name":"app"}]`)
-		case "/orgs/acme/packages/container/app/versions":
+			fmt.Fprint(w, `[{"name":"payroll"}]`)
+		case "/orgs/acme/packages/container/payroll/versions":
 			requests.Add(1)
 			page, err := strconv.Atoi(r.URL.Query().Get("page"))
 			if err != nil || page < 1 || page > ghcrVersionPageLimit {
@@ -67,7 +67,7 @@ func TestScanImageCmd_GHCRIncompleteListingListOnly(t *testing.T) {
 	err := cmd.Execute()
 	var incomplete *imagescan.GHCRIncompleteListingError
 	require.ErrorAs(t, err, &incomplete)
-	assert.Equal(t, "ghcr.io/acme/app:latest\n", out.String())
+	assert.Equal(t, "ghcr.io/acme/payroll:latest\n", out.String())
 	assert.Nil(t, ks.scanInfo, "nothing is scanned")
 }
 
@@ -91,7 +91,7 @@ func TestScanImageCmd_GHCRIncompleteListingNoMatchingTags(t *testing.T) {
 			err := cmd.Execute()
 			var incomplete *imagescan.GHCRIncompleteListingError
 			require.ErrorAs(t, err, &incomplete)
-			assert.Equal(t, []string{"acme/app"}, incomplete.Packages)
+			assert.Equal(t, []string{"acme/payroll"}, incomplete.Packages)
 			assert.Equal(t, int32(ghcrVersionPageLimit), requests.Load())
 			if !positional {
 				assert.Nil(t, ks.scanInfo)

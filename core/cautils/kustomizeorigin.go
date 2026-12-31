@@ -539,12 +539,18 @@ func isPatchDocumentProvablySafe(doc []byte) bool {
 				}
 			}
 			opName, _ := op["op"].(string)
+			from, _ := op["from"].(string)
 			switch opName {
 			case "add", "replace", "remove":
+				if from != "" {
+					return false
+				}
+			case "move":
+				// Both ends must stay under spec to preserve resource identity.
+				if !strings.HasPrefix(from, "/spec/") {
+					return false
+				}
 			default:
-				return false
-			}
-			if from, _ := op["from"].(string); from != "" {
 				return false
 			}
 			opPath, _ := op["path"].(string)

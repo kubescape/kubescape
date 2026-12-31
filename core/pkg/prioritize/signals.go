@@ -151,6 +151,9 @@ func sensitiveRules(rules []rbacgraph.ScopedRule) (clusterWide, namespaced []str
 				continue
 			}
 			for _, v := range s.verbs {
+				if r.Namespace != "" && s.resource == "clusterroles" && v != "bind" {
+					continue
+				}
 				if !matches(r.Rule.Verbs, v) || !namesGrantSignal(r.Rule.ResourceNames, s.resource, v) {
 					continue
 				}

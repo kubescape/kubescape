@@ -931,6 +931,9 @@ func (d *reportDecryptor) decryptScanCoverage() error {
 			return err
 		}
 	}
+	if err := d.decryptStringSliceField(coverage, "missingNamespaceControls", "scanCoverage.missingNamespaceControls", decryptIfEncrypted); err != nil {
+		return err
+	}
 	if err := d.decryptCoverageControls(coverage); err != nil {
 		return err
 	}
@@ -1214,7 +1217,9 @@ func isIrreversibleResourceID(id string) bool {
 // hasUsableWorkloadID guards against degenerate IDs such as "////" produced by
 // malformed or non-Kubernetes JSON objects. A RegoResponseVectorObject (for
 // example an RBAC User or Group) may omit apiVersion while still identifying
-// itself via kind, name, and relatedObjects.
+// itself via kind, name, and relatedObjects. A manifest that has only a
+// metadata.generateName is scanned with an empty name, and its ID is still
+// rebuilt: it ends in "/" like the ID the scan gave it.
 func hasUsableWorkloadID(workload workloadinterface.IMetadata) bool {
 	if workload == nil {
 		return false
@@ -1225,7 +1230,13 @@ func hasUsableWorkloadID(workload workloadinterface.IMetadata) bool {
 	}
 	return strings.TrimSpace(workload.GetApiVersion()) != "" &&
 		strings.TrimSpace(workload.GetKind()) != "" &&
-		strings.TrimSpace(workload.GetName()) != ""
+		(strings.TrimSpace(workload.GetName()) != "" || hasGenerateName(workload))
+}
+
+func hasGenerateName(workload workloadinterface.IMetadata) bool {
+	metadata, _ := workload.GetObject()["metadata"].(map[string]any)
+	generateName, _ := metadata["generateName"].(string)
+	return strings.TrimSpace(generateName) != ""
 }
 
 // isRBACSubject reports whether workload represents an RBAC User or Group subject
