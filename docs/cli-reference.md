@@ -2628,6 +2628,12 @@ root:
 }
 ```
 
+For Sigstore bundles backed by Rekor v1, `SIGSTORE_REKOR_PUBLIC_KEY` also
+overrides the trusted Rekor keys for the scanner process when transparency is
+required. Kubescape verifies the bundle's embedded log entry offline.
+`cosignRekorURL` applies to legacy online lookups. Fulcio and certificate
+transparency trust for bundles comes from the configured Sigstore trusted root.
+
 Keyless image signed by a GitHub Actions workflow. Keyless verification
 requires a loaded C-0236 rule that both declares `trustedCosignIdentities` and
 calls `cosign.verify_keyless` (`kubescape list controls-config` confirms only
