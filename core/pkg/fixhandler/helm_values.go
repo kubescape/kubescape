@@ -708,7 +708,11 @@ func verifyHelmRenderFidelity(s HelmFixSuggestion) error {
 		return err
 	}
 	resourceKind, _ := reportObj["kind"].(string)
-	if err := compareReportResource(reportObj, cleaned, rawObj, rawObj != nil, false, resourceKind, nil, "resource"); err != nil {
+	err = compareReportResource(reportObj, cleaned, rawObj, rawObj != nil, false, resourceKind, nil, "resource")
+	if errors.Is(err, errMaskedInput) {
+		return fmt.Errorf("cannot verify that the chart matches the scan report (%w)", err)
+	}
+	if err != nil {
 		return fmt.Errorf("the chart rendered with the Helm options supplied to fix does not match the scan report (%w); pass the scan's Helm values flags (--values, --set, --set-string, --set-file, --release-name, --release-namespace) so the override is verified against the same render", err)
 	}
 	return nil
@@ -760,6 +764,13 @@ func asReportedResource(obj map[string]interface{}) (map[string]interface{}, err
 	reportRedactor(obj)
 	return jsonRoundTripMap(obj)
 }
+
+// maskedInput matches a here-string whose whole text is masked, also with line
+// continuations in it, and a redirection masked in a heredoc body.
+var maskedInput = regexp.MustCompile(`<(?:\\\n)*<(?:\\\n)*<(?:\\\n|\s)*XXXXXX|XXXXXX[<>]XXXXXX`)
+
+// errMaskedInput is returned when the report does not show what a command reads.
+var errMaskedInput = errors.New("the input or a redirection of a command is masked in the report, so a change in it can't be seen")
 
 // directNonShellExecutables lists CLI executables whose argv elements are
 // passed directly to the program rather than evaluated as shell scripts.
@@ -816,6 +827,9 @@ const (
 	// redact substrings inside the field (container command/args, probe/lifecycle
 	// exec.command, annotations, volumes[*].gitRepo.repository).
 	fieldRedactionPartial
+	// fieldRedactionCommand is a partially masked field that holds a command, so
+	// a shell may read its redirections (command, args, exec.command).
+	fieldRedactionCommand
 )
 
 func podSpecSegments(kind string) []string {
@@ -881,21 +895,21 @@ func fieldRedactionKindForSegments(kind string, segs []string) fieldRedactionKin
 		c := rel[2:]
 		switch {
 		case len(c) == 2 && (c[0] == "command" || c[0] == "args") && c[1] == "[]":
-			return fieldRedactionPartial
+			return fieldRedactionCommand
 		case len(c) == 3 && c[0] == "env" && c[1] == "[]" && c[2] == "value":
 			return fieldRedactionWholeOnly
 		case len(c) == 3 && c[0] == "envFrom" && c[1] == "[]" && c[2] == "prefix":
 			return fieldRedactionWholeOnly
 		case c[0] == "livenessProbe" || c[0] == "readinessProbe" || c[0] == "startupProbe":
 			if len(c) == 4 && c[1] == "exec" && c[2] == "command" && c[3] == "[]" {
-				return fieldRedactionPartial
+				return fieldRedactionCommand
 			}
 			if len(c) == 5 && c[1] == "httpGet" && c[2] == "httpHeaders" && c[3] == "[]" && c[4] == "value" {
 				return fieldRedactionWholeOnly
 			}
 		case c[0] == "lifecycle" && len(c) >= 2 && (c[1] == "postStart" || c[1] == "preStop"):
 			if len(c) == 5 && c[2] == "exec" && c[3] == "command" && c[4] == "[]" {
-				return fieldRedactionPartial
+				return fieldRedactionCommand
 			}
 			if len(c) == 6 && c[2] == "httpGet" && c[3] == "httpHeaders" && c[4] == "[]" && c[5] == "value" {
 				return fieldRedactionWholeOnly
@@ -909,7 +923,8 @@ func fieldRedactionKindForSegments(kind string, segs []string) fieldRedactionKin
 // opaprocessor.RedactForReport never masks require exact equality. For fields
 // that can be redacted, reportStringMatchesRendered reconciles redaction
 // differences across versions using the unredacted rendered value rawVal
-// without treating rendered placeholders as wildcards. Never include either
+// without treating rendered placeholders as wildcards. A shell command whose
+// input is masked is rejected, since it may have changed. Never include either
 // side's values in errors.
 func compareReportResource(reportVal, renderedVal, rawVal interface{}, hasRaw, directArgv bool, resourceKind string, segs []string, path string) error {
 	switch rv := reportVal.(type) {
@@ -959,13 +974,17 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, hasRaw, d
 		}
 		return nil
 	case string:
+		fieldKind := fieldRedactionKindForSegments(resourceKind, segs)
+		if fieldKind == fieldRedactionCommand && !directArgv && maskedInput.MatchString(rv) {
+			return fmt.Errorf("%s: %w", path, errMaskedInput)
+		}
 		renderedStr, isStr := renderedVal.(string)
 		if isStr {
 			rawStr, hasRawStr := "", false
 			if hasRaw {
 				rawStr, hasRawStr = rawVal.(string)
 			}
-			if reportStringMatchesRendered(rv, renderedStr, rawStr, hasRawStr, directArgv, fieldRedactionKindForSegments(resourceKind, segs)) {
+			if reportStringMatchesRendered(rv, renderedStr, rawStr, hasRawStr, directArgv, fieldKind) {
 				return nil
 			}
 		}
@@ -998,8 +1017,8 @@ func compareReportResource(reportVal, renderedVal, rawVal interface{}, hasRaw, d
 // equality, a whole-value "XXXXXX" report marker, or an exact rawStr match
 // when this binary masked the value.
 //
-// For partially redactable fields (fieldRedactionPartial: command/args,
-// exec.command, annotations, gitRepo.repository):
+// For partially redactable fields (fieldRedactionCommand: command/args,
+// exec.command; fieldRedactionPartial: annotations, gitRepo.repository):
 //
 //  1. Old-report / new-fix: reportStr contains "XXXXXX" placeholders where the
 //     older scanner masked values that the newer fix binary keeps literally (or
