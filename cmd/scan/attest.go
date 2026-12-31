@@ -167,9 +167,9 @@ func attestScanReport(o scanAttestOptions, scanInfo *cautils.ScanInfo) error {
 	if err != nil {
 		return fmt.Errorf("--attest: failed to read the report %q: %w", reportPath, err)
 	}
-	keyPEM, err := os.ReadFile(o.keyPath)
+	keyPEM, err := attestcmd.ReadKeyFile(o.keyPath)
 	if err != nil {
-		return fmt.Errorf("--attest: failed to read private key %q: %w", o.keyPath, err)
+		return fmt.Errorf("--attest: %w", err)
 	}
 	signer, err := attestation.NewSignerFromPEM(keyPEM)
 	if err != nil {

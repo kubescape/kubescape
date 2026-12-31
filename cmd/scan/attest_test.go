@@ -255,3 +255,22 @@ func TestAttestScanReportDropsTheClusterNameWhenHidden(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, statement.Predicate.Cluster, "a hidden scan must not sign the raw cluster name")
 }
+
+func TestAttestScanReportRejectsOversizedKey(t *testing.T) {
+	dir := t.TempDir()
+	reportPath := filepath.Join(dir, "report.json")
+	require.NoError(t, os.WriteFile(reportPath, []byte(attestTestReport), 0o600))
+	oversizedKey := filepath.Join(dir, "oversized.pem")
+	require.NoError(t, os.WriteFile(oversizedKey, make([]byte, 1<<20+1), 0o600))
+
+	err := attestScanReport(scanAttestOptions{enabled: true, keyPath: oversizedKey}, scanInfoForAttest(reportPath, "json"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--attest:")
+	assert.Contains(t, err.Error(), "above the")
+
+	report, readErr := os.ReadFile(reportPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, attestTestReport, string(report), "the report must be unchanged")
+	_, statErr := os.Stat(attest.AttestationSidecarPath(reportPath))
+	assert.True(t, os.IsNotExist(statErr), "no sidecar may be written with an unreadable key")
+}

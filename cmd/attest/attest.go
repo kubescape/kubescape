@@ -88,7 +88,7 @@ Use "kubescape verify" to check an attestation against the public key.`,
 			if err != nil {
 				return err
 			}
-			keyPEM, err := readLimitedFile(keyPath, defaultMaxKeySize, "key", "")
+			keyPEM, err := ReadKeyFile(keyPath)
 			if err != nil {
 				return err
 			}
@@ -182,7 +182,7 @@ rejected. Keys are limited to 1 MiB.`,
 			if err := json.Unmarshal(envelopeJSON, &envelope); err != nil {
 				return fmt.Errorf("failed to decode attestation %q: %w", attPath, err)
 			}
-			keyPEM, err := readLimitedFile(keyPath, defaultMaxKeySize, "key", "")
+			keyPEM, err := ReadKeyFile(keyPath)
 			if err != nil {
 				return err
 			}
@@ -221,6 +221,12 @@ rejected. Keys are limited to 1 MiB.`,
 // example, report a size of zero and return more.
 func readReport(path string, limit int64) ([]byte, error) {
 	return readLimitedFile(path, limit, "report", "--max-report-size")
+}
+
+// ReadKeyFile reads a PEM key or certificate file, rejecting non-regular files
+// (directories, FIFOs, devices) and files above the 1 MiB key limit.
+func ReadKeyFile(path string) ([]byte, error) {
+	return readLimitedFile(path, defaultMaxKeySize, "key", "")
 }
 
 // readLimitedFile returns the bytes of a file, reading at most limit of them.
