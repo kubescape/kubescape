@@ -378,9 +378,14 @@ func isPSSSARIFReport(data []byte) bool {
 		!decodeSARIF(raw, &run) || run.Tool == nil || run.Tool.Driver == nil {
 		return false
 	}
+	if run.ColumnKind != nil {
+		var columnKind string
+		if json.Unmarshal(run.ColumnKind, &columnKind) != nil || columnKind != "utf16CodeUnits" {
+			return false
+		}
+	}
 	driver := run.Tool.Driver
-	return (run.ColumnKind == nil || string(run.ColumnKind) == `"utf16CodeUnits"`) &&
-		driver.Name == "kubescape" && driver.InformationURI == "https://kubescape.io" &&
+	return driver.Name == "kubescape" && driver.InformationURI == "https://kubescape.io" &&
 		pssSARIFEntries(driver.Rules, "id") && pssSARIFEntries(run.Results, "ruleId")
 }
 
@@ -601,15 +606,39 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 
 // recordOffset returns the offset in doc of a record the decoder returned as
 // raw, the offset to search for the next record from, and whether raw was
-// found as written. A JSON record is decoded verbatim, so it is found where
-// it starts. A YAML document is converted to JSON first and decodes to a
-// single record, which is placed at the document's first line of content.
+// found as written. A JSON record is decoded verbatim, and the decoder reads
+// the records of a stream one after another with only whitespace between
+// them, so a record starts at the first other byte after the previous one.
+// A YAML document is converted to JSON first and decodes to a single record,
+// which is placed at the first line of content after the previous record:
+// the decoder can also switch to YAML after a JSON record. The record is
+// found as written there when it is JSON too.
+//
+// raw is not searched for elsewhere in doc: the same text in a comment, or
+// after other YAML, is not where the record is.
 func recordOffset(doc, raw []byte, searchFrom int) (offset, next int, verbatim bool) {
-	if i := bytes.Index(doc[searchFrom:], raw); i >= 0 {
-		offset = searchFrom + i
+	from := searchFrom
+	if from == 0 {
+		// A later document of a file can start with a byte order mark.
+		from = len(doc) - len(bytes.TrimPrefix(doc, []byte("\uFEFF")))
+	}
+	offset = from
+	for offset < len(doc) && isJSONWhitespace(doc[offset]) {
+		offset++
+	}
+	if bytes.HasPrefix(doc[offset:], raw) {
 		return offset, offset + len(raw), true
 	}
-	return contentOffset(doc), searchFrom, false
+	offset = from + contentOffset(doc[from:])
+	if bytes.HasPrefix(doc[offset:], raw) {
+		return offset, offset + len(raw), true
+	}
+	return offset, searchFrom, false
+}
+
+// isJSONWhitespace reports whether b is whitespace between JSON values.
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
 // documentText is the text of a document, and finds the location in the file

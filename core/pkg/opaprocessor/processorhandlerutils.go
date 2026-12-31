@@ -175,6 +175,7 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	opap.Exceptions = filterExpiredExceptions(opap.Exceptions)
 
 	// set exceptions
+	index := newExceptionIndex(opap.Exceptions)
 	summarized := make([]*resourcesresults.Result, 0, len(opap.ResourcesResult))
 	for i := range opap.ResourcesResult {
 		t := opap.ResourcesResult[i]
@@ -186,7 +187,7 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 			// (without compiling unescaped resourceID regexes or breaking ObjectSelector).
 			t.SetExceptions(
 				resource,
-				narrowExceptions(processor, opap.Exceptions, resource, t.AssociatedControls, opap.clusterName),
+				narrowExceptions(processor, index.candidates(resource), resource, t.AssociatedControls, opap.clusterName),
 				opap.clusterName,
 				opap.AllPolicies.Controls, // update status depending on action required
 				resourcesresults.WithExceptionsProcessor(processor),
