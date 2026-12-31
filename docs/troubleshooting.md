@@ -285,7 +285,9 @@ The vulnerability database is updated automatically. To force an update, delete 
 | macOS | `~/Library/Caches/grypedb` |
 | Windows | `%LOCALAPPDATA%\cache\grypedb` |
 
-If `XDG_CACHE_HOME` is set to an absolute path, delete `grypedb` inside that directory instead.
+If `XDG_CACHE_HOME` is set to an absolute path, delete `grypedb` inside that directory instead. A value that starts with `~/` (Linux and macOS) or `%USERPROFILE%` (Windows) is expanded to your home directory first.
+
+On Windows, `%LOCALAPPDATA%` here means the Local AppData known folder. It differs from the environment variable only if one of them was changed.
 
 ```bash
 kubescape scan image nginx:latest
