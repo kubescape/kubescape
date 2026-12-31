@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/anchore/grype/grype/version"
 	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/require"
@@ -171,20 +172,30 @@ func TestFixPlanTieBreaksOnLoadedCriticalHigh(t *testing.T) {
 	require.Equal(t, []*fixPlanAction{b, a}, list)
 }
 
-func TestLowestFixAbove(t *testing.T) {
+func rawVersions(vs []*version.Version) []string {
+	out := make([]string, 0, len(vs))
+	for _, v := range vs {
+		out = append(out, v.Raw)
+	}
+	return out
+}
+
+func TestFixesAbove(t *testing.T) {
 	for _, tc := range []struct {
-		name, installed, fixedIn, pkgType, want string
+		name, installed, fixedIn, pkgType string
+		want                              []string
 	}{
-		{"one release line above", "3.0.11-1", "1.1.1w-0, 3.0.13-1", "deb", "3.0.13-1"},
-		{"lowest of several above", "3.0.11-1", "3.1.0-1, 3.0.13-1", "deb", "3.0.13-1"},
-		{"deb epoch", "1:1.2.13", "1:1.3", "deb", "1:1.3"},
-		{"apk", "1.36.1-r15", "1.36.1-r29", "apk", "1.36.1-r29"},
-		{"unknown type: fuzzy", "1.0", "1.10, 1.9", "binary", "1.9"},
+		{"one release line above", "3.0.11-1", "1.1.1w-0, 3.0.13-1", "deb", []string{"3.0.13-1"}},
+		{"several above, lowest first", "3.0.11-1", "3.1.0-1, 3.0.13-1", "deb", []string{"3.0.13-1", "3.1.0-1"}},
+		{"duplicates once", "1.0", "1.1, 1.1", "deb", []string{"1.1"}},
+		{"deb epoch", "1:1.2.13", "1:1.3", "deb", []string{"1:1.3"}},
+		{"apk", "1.36.1-r15", "1.36.1-r29", "apk", []string{"1.36.1-r29"}},
+		{"unknown type: fuzzy", "1.0", "1.10, 1.9", "binary", []string{"1.9", "1.10"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v, reason := lowestFixAbove([]string{tc.installed}, tc.fixedIn, tc.pkgType)
+			v, reason := fixesAbove([]string{tc.installed}, tc.fixedIn, tc.pkgType)
 			require.Empty(t, reason)
-			require.Equal(t, tc.want, v.Raw)
+			require.Equal(t, tc.want, rawVersions(v))
 		})
 	}
 	for _, tc := range []struct {
@@ -197,7 +208,7 @@ func TestLowestFixAbove(t *testing.T) {
 		{"not comparable", "1.0.0", "not a version", "go-module", unresolvedUncomparable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v, reason := lowestFixAbove([]string{tc.installed}, tc.fixedIn, tc.pkgType)
+			v, reason := fixesAbove([]string{tc.installed}, tc.fixedIn, tc.pkgType)
 			require.Nil(t, v)
 			require.Equal(t, tc.reason, reason)
 		})
@@ -472,11 +483,11 @@ func TestFixPlanComparesWithTheVersionGrypeMatched(t *testing.T) {
 }
 
 // A fix must be above every version grype matched the CVE on.
-func TestLowestFixAboveEveryMatchedVersion(t *testing.T) {
-	v, reason := lowestFixAbove([]string{"1.2.0", "1.4.0"}, "1.3.0, 1.5.0", "go-module")
+func TestFixesAboveEveryMatchedVersion(t *testing.T) {
+	v, reason := fixesAbove([]string{"1.2.0", "1.4.0"}, "1.3.0, 1.5.0", "go-module")
 	require.Empty(t, reason)
-	require.Equal(t, "1.5.0", v.Raw)
-	_, reason = lowestFixAbove([]string{"1.2.0", "1.6.0"}, "1.3.0, 1.5.0", "go-module")
+	require.Equal(t, []string{"1.5.0"}, rawVersions(v))
+	_, reason = fixesAbove([]string{"1.2.0", "1.6.0"}, "1.3.0, 1.5.0", "go-module")
 	require.Equal(t, unresolvedNoneAbove, reason)
 }
 
@@ -508,4 +519,119 @@ func TestFixPlanImageRegistryCase(t *testing.T) {
 	require.Equal(t, "ghcr.io/org/app:1", fixPlanImage("GHCR.io/org/app:1"))
 	require.Equal(t, "localhost:5000/app:1", fixPlanImage("LOCALHOST:5000/app:1"))
 	require.True(t, sameImage("INDEX.DOCKER.IO/library/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "nginx:1.25", "docker.io/library/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+}
+
+// pickFix takes the lowest version known to fix every finding of a package:
+// one of a finding's own fixes, one at or above all of them, or one on the
+// release line of its nearest fix below it.
+func TestPickFix(t *testing.T) {
+	finding := func(fixedIn string) fixPlanFinding {
+		fixes, reason := fixesAbove([]string{"1.2.3"}, fixedIn, "go-module")
+		require.Empty(t, reason)
+		return fixPlanFinding{fixes: fixes}
+	}
+	for _, tc := range []struct {
+		name  string
+		fixed []string
+		want  string
+	}{
+		{"one finding", []string{"1.2.5, 1.3.1"}, "1.2.5"},
+		{"the review case: 1.3.0 leaves A open on the 1.3 line", []string{"1.2.5, 1.3.1", "1.3.0"}, "1.3.1"},
+		{"a shared fix", []string{"1.2.5, 1.3.1", "1.2.5"}, "1.2.5"},
+		{"above every fix of each", []string{"1.2.5, 1.3.1", "1.4.0"}, "1.4.0"},
+		{"on a fixed release line", []string{"1.2.5, 1.3.1", "1.2.6"}, "1.2.6"},
+		{"the go stdlib case", []string{"1.26.10, 1.27.3", "1.26.11"}, "1.26.11"},
+		{"node: lines are majors", []string{"20.20.2, 22.22.2, 24.14.1", "22.23.5"}, "22.23.5"},
+		{"a line with no fix of its own", []string{"1.2.5, 1.4.1", "1.3.2"}, "1.4.1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fs []fixPlanFinding
+			for _, f := range tc.fixed {
+				fs = append(fs, finding(f))
+			}
+			v, ok := pickFix(fs)
+			require.True(t, ok)
+			require.Equal(t, tc.want, v.Raw)
+		})
+	}
+}
+
+// The review case end to end: CVE-A is fixed at 1.2.5 and 1.3.1, CVE-B at
+// 1.3.0. The plan names 1.3.1, the version that fixes both, and clears both.
+func TestFixPlanCombinedUpgradeFixesEveryCVE(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{workloadReport("prod", "api", "sha-api", false, "",
+		debMatch("CVE-A", "Critical", "libfoo", "1.2.3", "1.2.5", "1.3.1"),
+		debMatch("CVE-B", "High", "libfoo", "1.2.3", "1.3.0"),
+	)}
+	out := fixPlan(t, reports, []runtime.Object{deploymentRunning("prod", "api", "api:1")}, map[string]any{})
+	require.Equal(t, 1, out.Total)
+	a := out.Items[0]
+	require.Len(t, a.Packages, 1)
+	require.Equal(t, "1.3.1", a.Packages[0].FixVersion)
+	require.Equal(t, []string{"CVE-A", "CVE-B"}, a.Packages[0].CVEs)
+	require.Equal(t, 2, a.Clears.Findings)
+	require.Zero(t, out.Counts.Unresolved)
+	w := a.Workloads[0]
+	require.Zero(t, w.ScoreAfter, "both findings are cleared")
+	require.Equal(t, w.ScoreBefore, a.ScoreCleared)
+}
+
+// A workload that runs the image stays in the action when none of its
+// findings has a known upgrade: it is listed with an unchanged score.
+func TestFixPlanKeepsAWorkloadWithOnlyUnresolvedFindings(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "api", "sha-1", false, "", debMatch("CVE-1", "High", "openssl", "3.0.11-1", "3.0.13-1")),
+		workloadReport("staging", "worker", "sha-1", false, "", debMatch("CVE-2", "High", "libbar", "2.0.0", "1.0.0")),
+	}
+	objects := []runtime.Object{deploymentRunning("prod", "api", "app:1"), deploymentRunning("staging", "worker", "app:1")}
+	out := fixPlan(t, reports, objects, map[string]any{})
+	require.Equal(t, 1, out.Total)
+	a := out.Items[0]
+	require.Len(t, a.Workloads, 2)
+	var worker fixPlanWorkload
+	for _, w := range a.Workloads {
+		if w.Name == "worker" {
+			worker = w
+		}
+	}
+	require.Equal(t, "staging", worker.Namespace)
+	require.Equal(t, []string{"app"}, worker.Containers)
+	require.NotZero(t, worker.ScoreBefore)
+	require.Equal(t, worker.ScoreBefore, worker.ScoreAfter)
+	require.Equal(t, 1, a.Clears.Findings)
+	require.Equal(t, 1, out.Counts.Unresolved)
+}
+
+func TestFixesFindingByReleaseLine(t *testing.T) {
+	format := version.SemanticFormat
+	for _, tc := range []struct {
+		v, fixes string
+		want     bool
+	}{
+		{"1.3.0", "1.2.5, 1.3.1", false},               // the review case
+		{"1.26.11", "1.26.10, 1.27.3", true},           // go stdlib
+		{"22.23.5", "20.20.2, 22.22.2, 24.14.1", true}, // node: lines are majors
+		{"1.20.3", "1.19.23, 1.20.17, 1.21.12", false}, // vault on kind
+		{"1.3.2", "1.2.5, 1.4.1", false},               // as close to both: not known
+		{"1.2.0", "1.2.5, 1.3.1", false},               // below every fix
+		{"2.0.0", "1.2.5, 1.3.1", true},                // above every fix
+		{"1.3.1", "1.2.5, 1.3.1", true},                // a listed fix
+	} {
+		var fixes []*version.Version
+		for _, f := range strings.Split(tc.fixes, ", ") {
+			fixes = append(fixes, version.New(f, format))
+		}
+		got, err := fixesFinding(version.New(tc.v, format), fixes)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got, "%s with fixes %s", tc.v, tc.fixes)
+	}
+}
+
+func TestVersionNumbers(t *testing.T) {
+	require.Equal(t, []string{"1", "20", "4"}, versionNumbers("go1.20.4"))
+	require.Equal(t, []string{"3", "0", "11", "1"}, versionNumbers("1:3.0.11-1"))
+	require.Equal(t, []string{"3", "0", "22", "1", "12", "2"}, versionNumbers("3.0.22-1~deb12u2"))
+	require.Empty(t, versionNumbers(""))
+	require.Equal(t, 2, sharedNumbers(versionNumbers("1.26.11"), versionNumbers("1.26.10")))
+	require.Equal(t, 2, sharedNumbers(versionNumbers("1.05.0"), versionNumbers("1.5")), "05 and 5 are one number")
 }

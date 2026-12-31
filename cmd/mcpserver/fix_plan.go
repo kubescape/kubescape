@@ -36,7 +36,7 @@ const (
 const fixPlanNote = "Each action upgrades the packages of one image to versions that fix their vulnerabilities (Fix What Matters proposal, section 7.10). " +
 	"score_cleared adds up, over the workloads that run the image, the score of the most urgent finding the action clears in each (scores as in what_to_fix_first); " +
 	"actions are ordered by it, then by how many loaded Critical and High findings they clear, then by how many findings they clear. " +
-	"Each workload also gives its score now and after the action, which is that of its most urgent finding the action does not clear. fix_version is, of the lowest fixed versions above the installed one that each listed CVE needs, the highest; the installed version is the one grype matched the CVE on, which matched_as gives when it is another package, such as a Debian source package. " +
+	"Each workload also gives its score now and after the action, which is that of its most urgent finding the action does not clear. fix_version is the lowest version known to fix every listed CVE: for each CVE, one of its fixed versions above the installed one, a version at or above all of them, or a version on the release line of its nearest fix below it (it shares more leading numbers with that fix than with the nearest fix above it); a version on a line whose fix is still above it is not counted. A workload that runs the image but has nothing cleared is still listed, with score_after equal to score_before; the installed version is the one grype matched the CVE on, which matched_as gives when it is another package, such as a Debian source package. " +
 	"An action is a suggestion for a person to review: nothing is applied, and the image tag that contains the fixed packages is for the image's maintainer to provide. " +
 	"Findings without a fixed version are not in the plan; not_fixable counts them. " +
 	"A finding whose fixed versions are all at or below the installed one, or cannot be compared, has no known upgrade: it is not cleared, stays in score_after, and is listed under the action's unresolved; counts.unresolved counts them."
@@ -202,21 +202,21 @@ type fixPlanAction struct {
 	findings map[[4]string][]fixPlanFinding
 	// cleared holds, per workload, the findings the action clears.
 	cleared map[vulnexposure.Workload]map[*prioritize.ScoredFinding]bool
-	// touched holds the workloads the action names, also those it
-	// clears nothing in.
-	touched         map[vulnexposure.Workload]bool
+	// touched holds, per workload the action names, the containers that
+	// run the image, also those it clears nothing in.
+	touched         map[vulnexposure.Workload]map[string]bool
 	runsNow         map[vulnexposure.Workload]map[string]string
 	imageUnverified map[vulnexposure.Workload]map[string]bool
 	unresolved      int
 	worst           vulnexposure.Severity
 }
 
-// fixPlanFinding is one finding of an action, with the fixed version it
-// needs, when one above the installed version is known.
+// fixPlanFinding is one finding of an action, with its fixed versions above
+// the installed version, when any is known.
 type fixPlanFinding struct {
 	workload vulnexposure.Workload
 	finding  *prioritize.ScoredFinding
-	fix      *version.Version
+	fixes    []*version.Version
 	reason   string
 	matched  *matchedPackage
 }
@@ -289,7 +289,7 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 					Action: "upgrade_image", Image: target.image, ImageID: target.id,
 					findings:        map[[4]string][]fixPlanFinding{},
 					cleared:         map[vulnexposure.Workload]map[*prioritize.ScoredFinding]bool{},
-					touched:         map[vulnexposure.Workload]bool{},
+					touched:         map[vulnexposure.Workload]map[string]bool{},
 					runsNow:         map[vulnexposure.Workload]map[string]string{},
 					imageUnverified: map[vulnexposure.Workload]map[string]bool{},
 				}
@@ -580,9 +580,12 @@ func (a *fixPlanAction) add(w vulnexposure.Workload, f *prioritize.ScoredFinding
 			as = &matched[0]
 		}
 	}
-	fix, reason := lowestFixAbove(installed, f.FixedIn, f.Type)
-	a.findings[key] = append(a.findings[key], fixPlanFinding{workload: w, finding: f, fix: fix, reason: reason, matched: as})
-	a.touched[w] = true
+	fixes, reason := fixesAbove(installed, f.FixedIn, f.Type)
+	a.findings[key] = append(a.findings[key], fixPlanFinding{workload: w, finding: f, fixes: fixes, reason: reason, matched: as})
+	if a.touched[w] == nil {
+		a.touched[w] = map[string]bool{}
+	}
+	a.touched[w][f.Container] = true
 }
 
 // findingMatchKey identifies a match within a report: its CVE and package.
@@ -637,16 +640,15 @@ func (s searchedByScope) lookup(scopes []string, f prioritize.Finding) []matched
 	return out
 }
 
-// lowestFixAbove picks, from a finding's fixed versions (FixedIn joins them
-// with ", "), the lowest one above the installed version: a finding can list
-// fixes for several release lines, of which only those above the installed
-// version apply. Without one, it says why, and no version is used: a version
-// at or below the installed one is not an upgrade. With several installed
-// versions (the versions grype matched the CVE on), the fix must be above
-// each of them.
-func lowestFixAbove(installed []string, fixedIn, pkgType string) (*version.Version, string) {
+// fixesAbove gives a finding's fixed versions (FixedIn joins them with ", ")
+// that are above the installed version, lowest first: a finding can list
+// fixes for several release lines, and a version at or below the installed
+// one is not an upgrade. With several installed versions (the versions grype
+// matched the CVE on), a fix must be above each of them. Without one, it says
+// why.
+func fixesAbove(installed []string, fixedIn, pkgType string) ([]*version.Version, string) {
 	format := grypepkg.VersionFormat(grypepkg.Package{Type: syftpkg.Type(pkgType)})
-	var best *version.Version
+	var out []*version.Version
 fixes:
 	for _, raw := range strings.Split(fixedIn, ", ") {
 		if raw == "" {
@@ -662,34 +664,111 @@ fixes:
 				continue fixes
 			}
 		}
-		if best == nil {
-			best = v
-		} else if c, err := v.Compare(best); err != nil {
-			return nil, unresolvedUncomparable
-		} else if c < 0 {
-			best = v
-		}
+		out = append(out, v)
 	}
-	if best == nil {
+	if len(out) == 0 {
 		return nil, unresolvedNoneAbove
 	}
-	return best, ""
+	var cmpErr error
+	slices.SortStableFunc(out, func(x, y *version.Version) int {
+		c, err := x.Compare(y)
+		if err != nil {
+			cmpErr = err
+		}
+		return c
+	})
+	if cmpErr != nil {
+		return nil, unresolvedUncomparable
+	}
+	return slices.CompactFunc(out, func(x, y *version.Version) bool { return x.Raw == y.Raw }), ""
 }
 
-// highestFix is the highest of the versions, so one upgrade fixes every CVE
-// that needs one of them; ok is false when they cannot be compared.
-func highestFix(fixes []*version.Version) (*version.Version, bool) {
-	best := fixes[0]
-	for _, v := range fixes[1:] {
-		c, err := v.Compare(best)
+// fixesFinding tells whether upgrading to v is known to fix a finding whose
+// fixed versions above the installed one are fixes (lowest first), one per
+// release line. v fixes it when v is one of them, is at or above all of
+// them, or is on the release line of the nearest fix below it: v shares more
+// leading numbers with that fix than with the nearest fix above it. So with
+// fixes 1.26.10 and 1.27.3, 1.26.11 is fixed; with fixes 20.20.2, 22.22.2 and
+// 24.14.1, 22.23.5 is fixed (node's release lines are its major versions);
+// with fixes 1.2.5 and 1.3.1, 1.3.0 is not, since it is on the 1.3 line, which
+// 1.3.1 fixes. When v is as close to both, or its numbers cannot be read, it
+// is not known to be fixed.
+func fixesFinding(v *version.Version, fixes []*version.Version) (bool, error) {
+	var below, above *version.Version
+	for _, f := range fixes {
+		if f.Raw == v.Raw {
+			return true, nil
+		}
+		c, err := f.Compare(v)
 		if err != nil {
-			return nil, false
+			return false, err
 		}
 		if c > 0 {
-			best = v
+			above = f
+			break
 		}
+		below = f
 	}
-	return best, true
+	switch {
+	case above == nil:
+		return true, nil
+	case below == nil:
+		return false, nil
+	}
+	parts := versionNumbers(v.Raw)
+	return sharedNumbers(parts, versionNumbers(below.Raw)) > sharedNumbers(parts, versionNumbers(above.Raw)), nil
+}
+
+// versionNumbers gives the numbers of a version, in order, as versionReleaseLine
+// reads it (without a Debian epoch or a leading v or go): 3.0.22-1~deb12u2 is
+// 3 0 22 1 12 2.
+func versionNumbers(raw string) []string {
+	return strings.FieldsFunc(versionReleaseLine(raw), func(r rune) bool { return r < '0' || r > '9' })
+}
+
+// sharedNumbers counts the leading numbers two versions have in common.
+func sharedNumbers(a, b []string) int {
+	n := 0
+	for n < len(a) && n < len(b) && strings.TrimLeft(a[n], "0") == strings.TrimLeft(b[n], "0") {
+		n++
+	}
+	return n
+}
+
+// pickFix is the lowest of the findings' fixed versions that is known to fix
+// every one of them (fixesFinding); ok is false when the versions cannot be
+// compared. The highest fix of all always qualifies, so with comparable
+// versions there is one.
+func pickFix(findings []fixPlanFinding) (*version.Version, bool) {
+	var candidates []*version.Version
+	for _, pf := range findings {
+		candidates = append(candidates, pf.fixes...)
+	}
+	var cmpErr error
+	slices.SortStableFunc(candidates, func(x, y *version.Version) int {
+		c, err := x.Compare(y)
+		if err != nil {
+			cmpErr = err
+		}
+		return c
+	})
+	if cmpErr != nil {
+		return nil, false
+	}
+candidates:
+	for _, v := range candidates {
+		for _, pf := range findings {
+			ok, err := fixesFinding(v, pf.fixes)
+			if err != nil {
+				return nil, false
+			}
+			if !ok {
+				continue candidates
+			}
+		}
+		return v, true
+	}
+	return nil, false
 }
 
 // finish decides, per package, which findings a known upgrade clears, works
@@ -699,18 +778,16 @@ func (a *fixPlanAction) finish(byWorkload map[vulnexposure.Workload]*prioritize.
 	var packages []*fixPlanPackage
 	var unresolved []*fixPlanUnresolved
 	for key, fs := range a.findings {
-		var fixes []*version.Version
 		var resolved, left []fixPlanFinding
 		for _, pf := range fs {
-			if pf.fix != nil {
+			if len(pf.fixes) > 0 {
 				resolved = append(resolved, pf)
-				fixes = append(fixes, pf.fix)
 			} else {
 				left = append(left, pf)
 			}
 		}
 		if len(resolved) > 0 {
-			if best, ok := highestFix(fixes); ok {
+			if best, ok := pickFix(resolved); ok {
 				p := &fixPlanPackage{Name: key[0], Version: key[1], Type: key[2], PURL: key[3], FixVersion: best.Raw, MatchedAs: resolved[0].matched, cves: map[string]vulnexposure.Severity{}}
 				for _, pf := range resolved {
 					if pf.matched == nil || p.MatchedAs == nil || *pf.matched != *p.MatchedAs {
@@ -762,15 +839,13 @@ func (a *fixPlanAction) finish(byWorkload map[vulnexposure.Workload]*prioritize.
 	}
 
 	a.Clears.BySeverity = map[string]int{}
-	for w := range a.touched {
+	for w, runs := range a.touched {
 		cleared := a.cleared[w]
 		rw := byWorkload[w]
 		after, best := 0, 0
-		containers := map[string]bool{}
 		for j := range rw.TopFindings {
 			f := &rw.TopFindings[j]
 			if cleared[f] {
-				containers[f.Container] = true
 				best = max(best, f.Score)
 				sev := vulnexposure.ParseSeverity(f.Severity)
 				a.Clears.Findings++
@@ -785,10 +860,9 @@ func (a *fixPlanAction) finish(byWorkload map[vulnexposure.Workload]*prioritize.
 			}
 			after = max(after, f.Score)
 		}
-		if len(containers) == 0 {
-			// Nothing of this workload is cleared: it is not touched.
-			continue
-		}
+		// A workload that runs the image stays listed when nothing of it is
+		// cleared: its score_after then equals its score_before.
+		containers := runs
 		names := slices.Sorted(maps.Keys(containers))
 		var unverifiedNames []string
 		for c := range a.imageUnverified[w] {
