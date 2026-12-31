@@ -536,20 +536,28 @@ func resolveRelatedLocations(opaSessionObj *cautils.OPASessionObj, locationResol
 	if opaSessionObj == nil {
 		return nil
 	}
-	var locate func(path string) (locationresolver.Location, bool)
+	// fix is set for a FixPath, whose field a fix may add, so the source need
+	// not write it yet.
+	var locate func(path string, fix bool) (locationresolver.Location, bool)
 	if tf, ok := opaSessionObj.TerraformSourceLocations[resourceID]; ok {
-		locate = func(path string) (locationresolver.Location, bool) {
+		locate = func(path string, fix bool) (locationresolver.Location, bool) {
 			field, ok := tf.Field(path)
+			if !ok && fix {
+				// As in a manifest, an absent field gets its nearest ancestor.
+				field, ok = tf.FieldOrAncestor(path)
+			}
 			return locationresolver.Location{Line: field.Line, Column: field.Column}, ok
 		}
 	} else if locationResolver == nil {
 		return nil
 	} else if docIndex, ok := getDocIndex(opaSessionObj, resourceID); ok {
-		locate = func(path string) (locationresolver.Location, bool) {
+		locate = func(path string, _ bool) (locationresolver.Location, bool) {
 			location, err := locationResolver.ResolveLocation(path, docIndex)
 			return location, err == nil && location.Line > 0
 		}
-	} else if locate = originFileLocator(opaSessionObj, locationResolver, resourceID); locate == nil {
+	} else if origin := originFileLocator(opaSessionObj, locationResolver, resourceID); origin != nil {
+		locate = func(path string, _ bool) (locationresolver.Location, bool) { return origin(path) }
+	} else {
 		return nil
 	}
 
@@ -565,14 +573,18 @@ func resolveRelatedLocations(opaSessionObj *cautils.OPASessionObj, locationResol
 			if p.ResourceID != "" && p.ResourceID != resourceID {
 				continue
 			}
-			for _, path := range []string{p.ReviewPath, p.DeletePath, p.FixPath.Path} {
+			for _, candidate := range []struct {
+				path string
+				fix  bool
+			}{{p.ReviewPath, false}, {p.DeletePath, false}, {p.FixPath.Path, true}} {
+				path := candidate.path
 				if path == "" {
 					continue
 				}
 				if _, seen := locations[path]; seen {
 					continue
 				}
-				location, ok := locate(path)
+				location, ok := locate(path, candidate.fix)
 				if !ok || path != p.ReviewPath && location == primary {
 					continue
 				}
