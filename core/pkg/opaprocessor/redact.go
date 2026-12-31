@@ -3544,7 +3544,7 @@ func arithmeticEnds(s string) map[int]int {
 		if !doubleQuoted && braces == 0 && startsShellComment(s, i, wordStart) {
 			open, commands = open[:0], 0
 			inBacktick := len(scopes) > 0 && scopes[len(scopes)-1].backtick
-			for i < len(s) && s[i] != '\n' && !(inBacktick && s[i] == '`' && !escapedAt(s, i)) {
+			for i < len(s) && s[i] != '\n' && (!inBacktick || s[i] != '`' || escapedAt(s, i)) {
 				i++
 			}
 			if i < len(s) && s[i] == '`' {
