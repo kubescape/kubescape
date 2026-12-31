@@ -58,14 +58,19 @@ type rankSignal struct {
 }
 
 type rankFinding struct {
-	Kind     string `json:"kind"`
-	ID       string `json:"id"`
-	Package  string `json:"package"`
-	Version  string `json:"version"`
-	Severity string `json:"severity"`
-	Fixable  bool   `json:"fixable"`
-	FixedIn  string `json:"fixed_in"`
-	Loaded   string `json:"loaded"`
+	// Kind is "control" for a failing configuration control, and empty for
+	// a vulnerability.
+	Kind        string `json:"kind"`
+	ID          string `json:"id"`
+	Package     string `json:"package"`
+	Version     string `json:"version"`
+	PackageType string `json:"package_type"`
+	PURL        string `json:"purl"`
+	Container   string `json:"container"`
+	Severity    string `json:"severity"`
+	Fixable     bool   `json:"fixable"`
+	FixedIn     string `json:"fixed_in"`
+	Loaded      string `json:"loaded"`
 	// LoadedReason says why Loaded is unknown; it is empty otherwise.
 	LoadedReason string `json:"loaded_reason"`
 	Score        int    `json:"score"`

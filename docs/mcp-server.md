@@ -466,6 +466,7 @@ kubescape prioritize --exposure external,open --format json
 kubescape prioritize --format json -o report.json
 kubescape prioritize --output report.txt
 kubescape prioritize --fail-on-score 100
+kubescape prioritize --format sarif -o prioritize.sarif
 ```
 
 | Flag | Tool parameter |
@@ -478,7 +479,7 @@ kubescape prioritize --fail-on-score 100
 | `--include-controls` | `include_controls` |
 | `--limit` | `limit` |
 | `--top-findings` | `top_findings` |
-| `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
+| `--format`, `-f` | `table` (default), `json`, which prints the whole answer shown below, or `sarif` |
 | `--fail-on-score` | none: the command's own check, described below |
 
 With `--include-controls`, the findings total includes failing configuration controls. The table shows their count alongside the total and prints `control` in the package column for each control ID.
@@ -488,6 +489,14 @@ The table lists one row per workload and then its top findings, and says why a s
 `--fail-on-score <n>` is for CI pipelines. The command prints (or saves) the report as usual, then exits with code 1 if a ranked workload scores `n` or more, and says how many workloads do and which one scores highest. Workloads are ranked by score, so the check covers the workloads that `--limit` leaves out too, and the other flags (`--namespace`, `--min-severity`, `--loaded-only` and so on) decide which findings count. `n` is 1 to 130, the highest score a finding can get. The default, 0, turns the check off. An error in reading the reports exits with code 1 too, so the message tells the two cases apart.
 
 The JSON report and `what_to_fix_first` answer include `"incomplete": true` when a requested summary list could not be read, a referenced image report was missing, or a workload's live pod template could not be resolved. The warnings describe the gaps. With the gate enabled, a known threshold breach still takes precedence. Otherwise an incomplete ranking exits with code 1 and an inconclusive message after writing the report. With the gate disabled, these gaps remain warnings. Truncation by `--limit` and warnings about unknown exposure alone do not make the ranking incomplete.
+
+`--format sarif` writes a SARIF 2.1.0 report, for GitHub Code Scanning and other SARIF readers. Each finding listed for a workload is one result, so `--limit` and `--top-findings` decide what the report holds (`--top-findings 20` lists more per workload). In each result:
+- the rule is the CVE or control ID, with GitHub's `security-severity` and the level set from the severity as in grype's SARIF output (Critical 9.0, High 7.0, Medium 4.0, Low 1.0; error for Critical and High, warning for Medium, note otherwise);
+- the location is `cluster/<namespace>/<kind>/<name>.yaml`, as in the SARIF of a cluster scan, because a workload is not a file and GitHub drops results without a location;
+- the message and the properties give the score, the workload's rank, and the signals;
+- a partial fingerprint names the finding (workload, container, CVE and package), not its score, so an alert stays one alert when the ranking moves.
+
+The warnings, and a note when `--limit` left workloads out, are the run's tool notifications. The category is `kubescape-prioritize/`, so an upload does not replace the alerts of `kubescape scan`.
 
 **Example response (shortened):**
 ```json
