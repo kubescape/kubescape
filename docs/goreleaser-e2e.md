@@ -17,7 +17,7 @@ hooks:
 
 GoReleaser calls [`.github/scripts/goreleaser-post-e2e.sh`](../.github/scripts/goreleaser-post-e2e.sh) for each target in the build matrix and passes the target platform in `GOOS` and `GOARCH`.
 
-The release workflow ([`.github/workflows/02-release.yaml`](../.github/workflows/02-release.yaml)) sets `RUN_E2E: "true"` in the `Run GoReleaser` step, so every tagged release runs the smoke tests. Pull request builds leave `RUN_E2E` unset and skip them.
+The release workflow ([`.github/workflows/02-release.yaml`](../.github/workflows/02-release.yaml)) sets `RUN_E2E: "true"` in the `Run GoReleaser` step, so every tagged release runs the smoke tests. Pull request builds leave `RUN_E2E` unset and skip the hook. Code-change pull requests still run `smoke_testing/init.py` in the separate `Smoke Testing` step in [`.github/workflows/a-pr-scanner.yaml`](../.github/workflows/a-pr-scanner.yaml).
 
 ## Environment variables
 
@@ -47,7 +47,9 @@ When `E2E_FAIL_ON_ERROR` is enabled, the script exits non-zero for each failure:
 | `1` | No `linux_amd64` `kubescape` artifact in `dist/` |
 | `2` | Neither `python3` nor `python` is on `PATH` |
 | `3` | `smoke_testing/init.py` is missing |
-| Other non-zero | The exit code from `smoke_testing/init.py` |
+| Any non-zero | A smoke test failed. This includes `1`, `2`, and `3`. |
+
+The smoke runner can also exit with `1`, `2`, or `3`, so the code alone does not show the cause. Check the `[goreleaser-post-e2e]` lines in the hook log to tell the cause.
 
 When `E2E_FAIL_ON_ERROR` is disabled, the script logs each of these conditions and exits 0. The artifact, Python, and smoke runner checks still apply.
 
@@ -55,7 +57,7 @@ In GitHub Actions, the script prints `::group::Smoke tests` and `::endgroup::` a
 
 ## Prerequisites
 
-- `python3` (or `python`) on `PATH`.
+- `python3` 3.6 or later on `PATH`, or a `python` executable that is Python 3.6 or later. The script falls back to `python` when `python3` is absent and does not check its version. The smoke runner uses f-strings and type annotations, so Python 2 fails.
 - The `smoke_testing/init.py` runner in the repository.
 - A `linux_amd64` build of `kubescape` in `dist/`. `goreleaser build --snapshot --clean --single-target` builds for the host platform, so on a non-linux/amd64 host it does not produce this artifact.
 - A Linux/amd64 host, or emulation, to run the artifact. The script runs `smoke_testing/init.py` against the `linux_amd64` binary, so the local examples below need a host that can execute a Linux/amd64 binary. On a macOS or other non-Linux/amd64 host, use a Linux/amd64 container or other emulation.
