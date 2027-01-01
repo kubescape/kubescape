@@ -219,6 +219,8 @@ func TestApplyKustomizeOverlay_ReplacementOfAnotherResource(t *testing.T) {
 			files: map[string]string{"source.yaml": strings.Replace(replacementSource, "  name: source\n", "  name: source\n  labels:\n    to: prod\n", 1)}},
 		{name: "moved before, by its own annotations", overlay: sel("namespace: staging"), hit: true, refused: true,
 			base: strings.Replace(replacementBase, "owner: me", "internal.config.kubernetes.io/previousNames: my-app\n    internal.config.kubernetes.io/previousNamespaces: staging\n    internal.config.kubernetes.io/previousKinds: Deployment", 1)},
+		{name: "moved before, by escaped annotations", overlay: sel("namespace: staging"), hit: true, refused: true,
+			base: strings.Replace(replacementBase, "owner: me", `"internal.config.kubernetes.\u0069o/previousNames": my-app`+"\n"+`    "internal.config.kubernetes.\u0069o/previousNamespaces": staging`+"\n"+`    "internal.config.kubernetes.\u0069o/previousKinds": Deployment`, 1)},
 		{name: "a base patch for another field", overlay: sel("namespace: staging"),
 			files: map[string]string{baseKust: "resources: [deployment.yaml]\npatches:\n  - path: replicas.json\n    target: {kind: Deployment}\n", "../../base/replicas.json": `[{"op": "add", "path": "/spec/replicas", "value": 2}]`}},
 
