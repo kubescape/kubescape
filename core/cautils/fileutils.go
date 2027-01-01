@@ -2825,6 +2825,22 @@ func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterfac
 	return workloads, errors.Join(errs...)
 }
 
+// OpenShiftTemplateObjects returns the objects that a scan reads from an
+// OpenShift Template, in the same order. The template is decoded YAML, in which
+// it turns the keys into strings.
+func OpenShiftTemplateObjects(template map[string]any) []map[string]any {
+	converted, err := convertYamlToJson(template)
+	if err != nil {
+		return nil
+	}
+	workloads, _ := expandOpenShiftTemplate(converted.(map[string]any))
+	objects := make([]map[string]any, len(workloads))
+	for i, workload := range workloads {
+		objects[i] = workload.GetObject()
+	}
+	return objects
+}
+
 // expandOpenShiftTemplate reads the objects of an OpenShift Template. Unlike in
 // a List, one that can't be read doesn't keep the others from being scanned.
 func expandOpenShiftTemplate(obj map[string]any) ([]workloadinterface.IMetadata, error) {
@@ -2923,6 +2939,23 @@ func restoreTypedListItemTypeMeta(list *unstructured.UnstructuredList, listKind 
 			list.Items[i].SetAPIVersion(listAPIVersion)
 		}
 	}
+}
+
+// listItemWithTypeMeta returns an item of list with the fields that
+// restoreTypedListItemTypeMeta fills in.
+func listItemWithTypeMeta(list, item map[string]any) map[string]any {
+	listKind, _ := list["kind"].(string)
+	if listKind == string(workloadinterface.TypeListWorkloads) {
+		return item
+	}
+	item = maps.Clone(item)
+	if kind, _ := item["kind"].(string); kind == "" {
+		item["kind"] = strings.TrimSuffix(listKind, string(workloadinterface.TypeListWorkloads))
+	}
+	if apiVersion, _ := item["apiVersion"].(string); apiVersion == "" {
+		item["apiVersion"] = list["apiVersion"]
+	}
+	return item
 }
 
 func convertYamlToJson(i any) (any, error) {

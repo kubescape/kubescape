@@ -577,14 +577,17 @@ func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
 	itemFields := make([][][]any, len(items))
 	for _, field := range fieldsInEntries(items, "items", fields) {
 		if len(field) > 2 && field[0] == "items" {
-			i := field[1].(int)
-			itemFields[i] = append(itemFields[i], field[2:])
+			// The items of a List in a Template can be anything. If they aren't
+			// a list, it isn't read.
+			if i, ok := field[1].(int); ok && i < len(items) {
+				itemFields[i] = append(itemFields[i], field[2:])
+			}
 		}
 	}
 	var all [][]any
 	for i, item := range items {
 		if itemObject, ok := item.(map[string]any); ok {
-			all = append(all, terraformWorkloadFields(itemObject, itemFields[i])...)
+			all = append(all, terraformWorkloadFields(listItemWithTypeMeta(object, itemObject), itemFields[i])...)
 		}
 	}
 	return all

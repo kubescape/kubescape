@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"gopkg.in/yaml.v3"
@@ -384,15 +385,12 @@ func isListWrapperMap(obj map[string]any) bool {
 
 func collectListIdentities(obj map[string]any) []manifestIdentity {
 	if openshifttemplate.Is(obj) {
-		// Named as the scanner names them, with the parameters replaced.
-		objects, _ := openshifttemplate.Objects(obj)
-		var instantiated []any
-		for _, object := range objects {
-			if object.Object != nil {
-				instantiated = append(instantiated, object.Object)
-			}
+		// Those the scanner reads, with the parameters replaced.
+		var identities []manifestIdentity
+		for _, object := range cautils.OpenShiftTemplateObjects(obj) {
+			identities = append(identities, manifestIdentityOf(object))
 		}
-		return collectSequenceIdentities(instantiated)
+		return identities
 	}
 	items, _ := obj["items"].([]any)
 	listKind, _ := obj["kind"].(string)

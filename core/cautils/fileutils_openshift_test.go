@@ -3,6 +3,7 @@ package cautils
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -119,6 +120,26 @@ func TestTerraformWorkloadFields_OpenShiftTemplate(t *testing.T) {
 			{"objects", 0, "data", "d"},
 			{"objects", 1, "items", 0, "data", "plain"},
 		}))
+
+	// The items of a typed list can leave out what the list says.
+	for _, missing := range [][]string{nil, {"kind"}, {"apiVersion"}, {"kind", "apiVersion"}} {
+		item := maps.Clone(template)
+		for _, key := range missing {
+			delete(item, key)
+		}
+		list := map[string]any{"apiVersion": "v1", "kind": "TemplateList", "items": []any{item}}
+		assert.Equal(t, [][]any{{"data", "d"}}, terraformWorkloadFields(list, [][]any{{"items", 0, "objects", 0, "data", "d"}}), missing)
+		assert.Len(t, item, len(template)-len(missing), "the item is not changed")
+	}
+}
+
+// A List without a list of items is only reported when a Template holds it.
+func TestTerraformWorkloadFields_ItemsThatAreNoList(t *testing.T) {
+	var template map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(`{apiVersion: v1, kind: Template,
+  objects: [{apiVersion: v1, kind: List, items: {a: {x: y}}}, {apiVersion: v1, kind: Pod, spec: {hostPID: true}}]}`), &template))
+	assert.Equal(t, [][]any{{"spec", "hostPID"}},
+		terraformWorkloadFields(template, [][]any{{"objects", 0, "items", "a", "x"}, {"objects", 1, "spec", "hostPID"}}))
 }
 
 // A sensitive value can be a whole List or object. Its fields are sensitive then.
