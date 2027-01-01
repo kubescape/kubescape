@@ -1,11 +1,13 @@
 package printer
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/go-logger"
@@ -113,6 +115,39 @@ func (cp *GitLabCodeQualityPrinter) ActionPrint(ctx context.Context, opaSessionO
 	return nil
 }
 
+// generatedOrdinals counts all siblings, including those that pass or have
+// no findings. Use document order within each identity, never the absolute
+// document index in the fingerprint: unrelated documents can move.
+func generatedOrdinals(session *cautils.OPASessionObj) map[string]int {
+	type sibling struct {
+		id    string
+		index int
+	}
+	groups := make(map[string][]sibling)
+	for id, source := range session.ResourceSource {
+		res, _ := session.GetResource(id)
+		if !isGenerateNameOnly(res) {
+			continue
+		}
+		// The resource's position is the same for every control.
+		key := codeQualityFingerprint("", res, id, filepath.ToSlash(source.RelativePath))
+		index, _ := getDocIndex(session, id)
+		groups[key] = append(groups[key], sibling{id, index})
+	}
+
+	ordinals := make(map[string]int)
+	for _, group := range groups {
+		// Fall back to the resource ID when no distinct source index exists.
+		slices.SortFunc(group, func(a, b sibling) int {
+			return cmp.Or(cmp.Compare(a.index, b.index), strings.Compare(a.id, b.id))
+		})
+		for i, resource := range group {
+			ordinals[resource.id] = i + 1
+		}
+	}
+	return ordinals
+}
+
 func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessionObj *cautils.OPASessionObj) []codeQualityIssue {
 	issues := []codeQualityIssue{}
 	basePath := getBasePathFromMetadata(opaSessionObj)
@@ -146,9 +181,12 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 	}
 
 	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
-	generated := map[string]int{}
+	var ordinals map[string]int
 	for _, resource := range groupByManifest(failed) {
 		res, _ := opaSessionObj.GetResource(resource.resourceID)
+		if ordinals == nil && isGenerateNameOnly(res) {
+			ordinals = generatedOrdinals(opaSessionObj)
+		}
 
 		for _, toPin := range opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls {
 			ac := toPin
@@ -169,14 +207,8 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 				line = codeQualityLine(opaSessionObj, resolver, &evidence, resource.resourceID)
 			}
 			issue := toCodeQualityIssue(ctl, &evidence, res, resource.resourceID, resource.relPath, line, cp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID))
-			if isGenerateNameOnly(res) {
-				// Two of these with one prefix are two resources, and GitLab
-				// shows one finding per fingerprint. The first keeps its own,
-				// so adding another doesn't change it.
-				first := issue.Fingerprint
-				if generated[first]++; generated[first] > 1 {
-					issue.Fingerprint = gitLabVulnerabilityID(ctl.GetID(), fmt.Sprintf("%s#%d", first, generated[first]), resource.relPath)
-				}
+			if n := ordinals[resource.resourceID]; n > 1 {
+				issue.Fingerprint = gitLabVulnerabilityID(ctl.GetID(), fmt.Sprintf("%s#%d", issue.Fingerprint, n), resource.relPath)
 			}
 			issues = append(issues, issue)
 		}

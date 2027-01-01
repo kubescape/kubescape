@@ -169,6 +169,61 @@ func TestCodeQualityFingerprintsOfGenerateNameJobsAreUnique(t *testing.T) {
 	assert.Subset(t, fingerprints("migrate-", "seed-", "migrate-", "migrate-"), twice)
 }
 
+func TestCodeQualityFingerprintSurvivesSiblingFix(t *testing.T) {
+	failing := jobManifest("generateName: migrate-")
+	fixed := strings.Replace(failing, "privileged: true", "privileged: false", 1)
+	scan := func(t *testing.T, docs ...string) []codeQualityIssue {
+		t.Helper()
+		session := scanJobs(t, t.TempDir(), map[string]string{"jobs.yaml": strings.Join(docs, "---\n")}, nil)
+		issues := (&GitLabCodeQualityPrinter{}).collectIssues(t.Context(), session)
+		slices.SortFunc(issues, func(a, b codeQualityIssue) int { return a.Location.Lines.Begin - b.Location.Lines.Begin })
+		return issues
+	}
+
+	both := scan(t, failing, failing)
+	require.Len(t, both, 2)
+	require.Less(t, both[0].Location.Lines.Begin, both[1].Location.Lines.Begin)
+	require.NotEqual(t, both[0].Fingerprint, both[1].Fingerprint)
+
+	t.Run("same-prefix Job appended", func(t *testing.T) {
+		issues := scan(t, failing, failing, failing)
+		require.Len(t, issues, 3)
+		for i, original := range both {
+			require.Equal(t, original.Fingerprint, issues[i].Fingerprint)
+			require.NotEqual(t, original.Fingerprint, issues[2].Fingerprint)
+		}
+	})
+
+	t.Run("double-digit document indices", func(t *testing.T) {
+		docs := slices.Repeat([]string{failing}, 12)
+		before := scan(t, docs...)
+		// Shift every index by one. Text sorting would place 10 before 2.
+		seed := strings.Replace(fixed, "migrate-", "seed-", 1)
+		after := scan(t, append([]string{seed}, docs...)...)
+		require.Len(t, before, len(docs))
+		require.Len(t, after, len(docs))
+		for i, original := range before {
+			require.Equal(t, original.Fingerprint, after[i].Fingerprint, "Job %d", i+1)
+		}
+	})
+
+	for _, tt := range []struct {
+		name string
+		docs []string
+		want string
+	}{
+		{"first fixed", []string{fixed, failing}, both[1].Fingerprint},
+		{"second fixed", []string{failing, fixed}, both[0].Fingerprint},
+		{"unrelated document inserted", []string{strings.Replace(fixed, "migrate-", "seed-", 1), fixed, failing}, both[1].Fingerprint},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			issues := scan(t, tt.docs...)
+			require.Len(t, issues, 1)
+			require.Equal(t, tt.want, issues[0].Fingerprint)
+		})
+	}
+}
+
 // A baseline must not cover a Job that was not there when it was written.
 // Nothing in an exception tells two nameless Jobs apart: a document's index
 // changes when another is inserted, and a Helm template can give several of
