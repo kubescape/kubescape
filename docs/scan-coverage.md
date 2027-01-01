@@ -76,6 +76,18 @@ A 100% Coverage Score reflects the computed coverage of controls in scope and th
 
 For example, unsupported typed Kubernetes Terraform resources may be omitted without a recorded skipped-manifest entry or a corresponding coverage penalty.
 
+### Workloads in manifest files
+
+When you scan files, controls that check Pods also check every workload with a Pod template at `spec.template`, whatever its kind. This includes `ReplicationController`, `Deployment`, `DaemonSet` and `StatefulSet` in API versions that Kubernetes no longer serves, and custom resources such as an Argo `Rollout`, a Knative `Service`, an OpenShift `DeploymentConfig` or an OpenKruise `CloneSet`.
+
+Three groups are not checked this way:
+
+- Workloads with their Pod template in another place, such as a KEDA `ScaledJob` or a `JobSet`. A workload with its Pod at `spec.jobTemplate` or `spec.jobTargetRef`, such as a `ScaledJob`, is listed as a skipped manifest if no control names its kind. A `JobSet` is not listed.
+- Controls for Deployments alone, for example on the update strategy, and CEL controls. They check only the kinds they name.
+- An Argo `Rollout` with a `workloadRef`. It has no Pod template of its own, but the Deployment it refers to is checked.
+
+In a cluster scan, the Pods or ReplicaSets that these workloads create are checked instead.
+
 ---
 
 ## Degraded Scan Coverage

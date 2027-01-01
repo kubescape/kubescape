@@ -883,15 +883,26 @@ func newEvaluationScope(name string, batch *cautils.ResourceBatch, residentGroup
 // A namespace scope that matches nothing of its own contributes no input at
 // all: evaluating it would re-run the rule on the resident objects alone,
 // which the resident scope already did.
-func (scope evaluationScope) matchedObjects(rule *reporthandling.PolicyRule) []workloadinterface.IMetadata {
+//
+// In manifests it also matches the workloads whose Pod template the rule checks
+// (see podTemplateObjects).
+func (scope evaluationScope) matchedObjects(rule *reporthandling.PolicyRule, manifests bool) []workloadinterface.IMetadata {
+	match := func(index resourceGroupIndex) []workloadinterface.IMetadata {
+		objects := getKubernetesObjects(index, rule.Match)
+		if manifests {
+			objects = append(objects, podTemplateObjects(index, rule)...)
+		}
+		return objects
+	}
+
 	var objects []workloadinterface.IMetadata
 	if scope.ownBatch {
-		objects = getKubernetesObjects(scope.batchGroups, rule.Match)
+		objects = match(scope.batchGroups)
 		if len(objects) == 0 {
 			return nil
 		}
 	}
-	objects = append(objects, getKubernetesObjects(scope.residentGroups.k8s, rule.Match)...)
+	objects = append(objects, match(scope.residentGroups.k8s)...)
 	objects = append(objects, getKubernetesObjects(scope.residentGroups.external, rule.DynamicMatch)...)
 	return objects
 }
@@ -1918,7 +1929,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 
 	ruleRegoDependenciesData := opap.makeRegoDeps(rule.ControlConfigInputs, fixedControlInputs)
 
-	resourceToScan := scope.matchedObjects(rule)
+	resourceToScan := scope.matchedObjects(rule, opap.scansManifests())
 	if useCache {
 		collects, err := opap.collectsRules(ctx, rule, resourceToScan)
 		if err != nil {
@@ -2647,7 +2658,9 @@ func appendPaths(paths []armotypes.PosturePaths, assistedRemediation reporthandl
 func (opap *OPAProcessor) runOPAOnSingleRule(ctx context.Context, rule *reporthandling.PolicyRule, k8sObjects []map[string]any, getRuleData func(*reporthandling.PolicyRule) string, ruleRegoDependenciesData resources.RegoDependenciesData, controlID string) ([]reporthandling.RuleResponse, celOutcome, error) {
 	switch rule.RuleLanguage {
 	case reporthandling.RegoLanguage, reporthandling.RegoLanguage2:
-		responses, err := opap.runRegoOnK8s(ctx, rule, k8sObjects, getRuleData, ruleRegoDependenciesData, controlID)
+		input, restore := asDeployments(rule, k8sObjects)
+		responses, err := opap.runRegoOnK8s(ctx, rule, input, getRuleData, ruleRegoDependenciesData, controlID)
+		restore(responses)
 		return responses, celOutcome{}, err
 	case reporthandling.CELLanguage:
 		return opap.runCELOnK8s(ctx, rule, k8sObjects, getRuleData, controlID)

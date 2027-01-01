@@ -106,6 +106,7 @@ func (h *ManifestResourceHandler) GetResources(ctx context.Context, sessionObj *
 			k8sResources[i] = append(k8sResources[i], ids...)
 		}
 	}
+	addPodTemplateWorkloads(sessionObj.Policies, excludedRulesMap, scanningScope, selected, mappedResources, k8sResources, allResources)
 
 	logger.L().StopSuccess("Done accessing in-memory manifest objects")
 	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
