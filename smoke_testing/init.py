@@ -31,17 +31,3 @@ def run(**kwargs):
 if __name__ == "__main__":
     # the first argument should be the kubescape binary path
     run(kubescape_exec=smoke_utils.get_exec_from_args(sys.argv))
-
-'''
-Supported tests:
-1. Commands
-2. Version number
-3. E2E yaml scanning
-
-TODO:
-1. Test formats + output - DONE
-2. Test --compliance-threshold - DONE
-3. Test known supported FW - DONE
-4. Test FW list - DONE
-5. Test Controls list - DONE
-'''
