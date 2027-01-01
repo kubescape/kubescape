@@ -1264,6 +1264,18 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 				}
 			}
 
+			if profileMatches && resourceObj != nil {
+				// Without a container to compare, DetectProfileDrift returns nothing.
+				if image, note := ProfileTarget(resourceObj.GetObject(), workloadKind, containerName); note == "" {
+					if note = ProfileImageNote(containerProfile, image, nil); note != "" {
+						profileMatches = false
+						// The user passed the profile on purpose, so say why it fixes nothing here.
+						logger.L().Ctx(ctx).Warning(fmt.Sprintf("Skipping container profile %q for %s %q: %s. Manifests do not say which image is running, so only image names and pinned digests are compared, and a tag that was pushed again is not detected",
+							sanitizeForLog(containerProfile.GetName()), sanitizeForLog(workloadKind), sanitizeForLog(resourceObj.GetName()), sanitizeForLog(note)))
+					}
+				}
+			}
+
 			if profileMatches {
 				fixes := DetectProfileDrift(rawManifest, containerProfile, workloadKind, containerName, rfi.DocumentIndex)
 				for _, fix := range fixes {

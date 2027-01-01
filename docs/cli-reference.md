@@ -1765,6 +1765,12 @@ control, so nothing attributes them to a selected one — applying them anyway
 would edit the manifest for controls you excluded. Drop the selection flags to
 get profile drift remediation back; behaviour without them is unchanged.
 
+The profile is also skipped, with a warning that names both images, for a
+resource whose container runs another image than the one the profile was
+recorded for, or when the profile does not record its image. An image pinned by
+digest is compared by its digest, any other by its name; a manifest does not say
+which image is running, so a tag that was pushed again is not detected.
+
 A selection that matches nothing warns rather than fails, since a targeted
 control can legitimately have passed in that report:
 
