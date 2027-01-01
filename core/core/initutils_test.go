@@ -733,7 +733,7 @@ func TestSetSubmitBehavior(t *testing.T) {
 				isLocal:                 false,
 			},
 			want: false,
-		}, // TODO: Add test "If CloudReportURL is set"
+		},
 		{
 			name: "Test SetSubmitBehavior CloudReportURL is set, no AccountID",
 			args: args{
