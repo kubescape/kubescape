@@ -260,7 +260,7 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 			workloadPath := terraformWorkloadPath(src, offset+j)
 			// List items share the enclosing manifest's workload path.
 			location := manifest.source.SourceLocation
-			location.Instance = td.moduleInstance + location.Instance
+			location.Instance = td.moduleInstance + manifest.resource + location.Instance
 			if _, list, _ := listEnvelopeKind(manifest.object); !list {
 				location.tree = manifest.source
 			}

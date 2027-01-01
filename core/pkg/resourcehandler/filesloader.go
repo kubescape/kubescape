@@ -108,6 +108,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 					if gitURL, parseErr := giturl.NewGitAPI(scanInfo.InputPatterns[path]); parseErr == nil {
 						input.remote = gitRemoteName(gitURL)
 						sessionObj.CloneIdentities[input.cloneRoot] = logicalRemoteName(gitURL)
+						nameTerraformRepository(input.terraformLocations, gitURL)
 					}
 				}
 			}
@@ -545,6 +546,29 @@ func rekeyPlainManifests(input *loadedInput, prefix string, prefixes map[remoteM
 	input.sources = rebased
 }
 
+// nameTerraformRepository records the repository that the resources were cloned
+// from. It leaves out the branch or commit, so that a finding can be followed
+// from one commit to the next.
+func nameTerraformRepository(locations map[string]cautils.SourceLocation, gitURL giturl.IGitAPI) {
+	repository := gitRemoteName(gitURL).repository
+	for id, location := range locations {
+		location.Repository = repository
+		locations[id] = location
+	}
+}
+
+// longerInstance returns the longer address, or the first in order of two that are
+// equally long.
+func longerInstance(a, b string) string {
+	if len(a) != len(b) {
+		if len(a) > len(b) {
+			return a
+		}
+		return b
+	}
+	return min(a, b)
+}
+
 // separateTerraformRenders keeps the resources apart that several inputs render
 // from the same Terraform file with different values.
 //
@@ -604,11 +628,12 @@ func separateTerraformRenders(inputs []loadedInput) {
 			taken[id] = true
 			sources[id] = input.sources[render.id]
 			if hasLocation {
-				// Coalesced renders share one SARIF identity. Pick the smallest
-				// instance across inputs (the standalone root sorts first), while
-				// retaining sensitive fields from every render.
+				// Coalesced renders share one SARIF identity, whatever the order of
+				// the inputs. A module that is an input of its own too keeps the
+				// address with the call, the longer one, which it has without that
+				// input. Sensitive fields are retained from every render.
 				if previous, ok := earlierLocations[id]; ok {
-					location.Instance = min(previous.Instance, location.Instance)
+					location.Instance = longerInstance(previous.Instance, location.Instance)
 					location = location.WithSensitiveFieldsOf(previous)
 				}
 				locations[id] = location
@@ -757,7 +782,7 @@ func gitRemoteName(gitURL giturl.IGitAPI) remoteAnchor {
 		}
 	}
 	name := path.Join(host, owner, repo) + refMarker + ref
-	return remoteAnchor{legacy: name, qualified: name}
+	return remoteAnchor{legacy: name, qualified: name, repository: path.Join(host, owner, repo)}
 }
 
 // isPlainManifest reports whether source is a YAML or JSON file read as is,
