@@ -239,6 +239,22 @@ func TestParseFixed(t *testing.T) {
 	}, fixed)
 }
 
+func TestSection_InlineBoldHeaders(t *testing.T) {
+	content := "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Versions:** v1.30.1\n"
+	lines, ok := section(content, affectedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"- kubelet <= v1.30.0"}, lines)
+
+	withNote := "**Affected Versions:**\n- kubelet <= v1.30.0\n**Note:** some inline bold text\n- kubelet <= v1.31.0\n**Fixed Version:** v1.31.1\n"
+	lines, ok = section(withNote, affectedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{
+		"- kubelet <= v1.30.0",
+		"**Note:** some inline bold text",
+		"- kubelet <= v1.31.0",
+	}, lines)
+}
+
 func mustVersion(t *testing.T, s string) semver {
 	t.Helper()
 	v, full, err := parseVersion(s)

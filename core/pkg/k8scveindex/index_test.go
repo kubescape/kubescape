@@ -272,3 +272,19 @@ func TestApplicabilityString(t *testing.T) {
 	assert.Equal(t, "not-applicable", NotApplicable.String())
 	assert.Equal(t, "unattributed", Unattributed.String())
 }
+
+func TestLookup_InlineBoldFixedHeader(t *testing.T) {
+	const feed = `{
+		"_kubernetes_io": {"updated_at": "2026-10-01T00:00:00Z"},
+		"items": [
+			{
+				"id": "CVE-2026-9998",
+				"content_text": "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Versions:** v1.30.1\n"
+			}
+		]
+	}`
+	ix, err := Parse(strings.NewReader(feed))
+	require.NoError(t, err)
+	assert.Equal(t, Applicable, ix.Lookup("CVE-2026-9998", "kubelet", "1.30.0", "linux"))
+	assert.Equal(t, NotApplicable, ix.Lookup("CVE-2026-9998", "kubelet", "1.30.1", "linux"))
+}
