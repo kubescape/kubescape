@@ -34,7 +34,7 @@ kubescape scan [target] [flags]
 
 #### Terraform file scope
 
-A local `.tf` path and a Git link to that file both select its enclosing
+A local `.tf` or `.tf.json` path and a Git link to that file both select its enclosing
 Terraform module. Kubescape renders the other `.tf` files in the same directory
 and follows local module calls within the scan scope. For example, if
 `deploy/main.tf` calls `./web`, scanning `deploy/main.tf` can report resources
@@ -45,6 +45,10 @@ Terraform modules recursively, including `other/`.
 The `.tofu` files of OpenTofu are read like `.tf` files. When a directory has both
 `main.tf` and `main.tofu`, only `main.tofu` is scanned, since OpenTofu ignores
 `main.tf` then. The scan log has a warning for each `.tf` file left out this way.
+
+Files in the [JSON syntax](https://developer.hashicorp.com/terraform/language/syntax/json),
+`.tf.json` and `.tofu.json`, are read as well. A module can mix both syntaxes. This
+includes the `cdk.tf.json` files that `cdktf synth` writes to `cdktf.out/stacks/`.
 
 When comparing scans, keep the same target and check the source of each
 reported resource (`resources[].source.relativePath` in JSON v2) and any
