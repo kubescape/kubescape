@@ -267,7 +267,7 @@ func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terr
 		if err == nil {
 			manifests[i].workloads, err = ReadFile(data, JSON_FILE_FORMAT)
 		}
-		if err != nil && !onlySchemaErrors(err) {
+		if err != nil && !OnlySchemaErrors(err) {
 			resource := manifests[i].resource
 			invalid[resource] = true
 			errs = append(errs, &terraformResourceError{resource: resource, invalid: true,

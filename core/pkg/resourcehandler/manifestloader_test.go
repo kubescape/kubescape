@@ -107,3 +107,16 @@ func TestManifestResourceHandler_NonKubernetesYAML(t *testing.T) {
 	_, _, _, _, err := h.GetResources(context.Background(), session, scanInfo)
 	require.ErrorIs(t, err, ErrNoScannableResources)
 }
+
+// A value of a Template that isn't known doesn't keep the objects from a scan.
+func TestManifestResourceHandler_OpenShiftTemplateUnknownValue(t *testing.T) {
+	handler := NewManifestResourceHandler([]byte(`apiVersion: template.openshift.io/v1
+kind: Template
+parameters: [{name: COUNT, required: true}]
+objects:
+- {apiVersion: apps/v1, kind: Deployment, metadata: {name: web}, spec: {replicas: "${{COUNT}}"}}
+`))
+	_, resources, _, _, err := handler.GetResources(context.Background(), &cautils.OPASessionObj{}, &cautils.ScanInfo{})
+	require.NoError(t, err)
+	require.Len(t, resources, 1)
+}

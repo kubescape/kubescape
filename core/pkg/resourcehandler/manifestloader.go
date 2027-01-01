@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
@@ -39,7 +40,9 @@ func (h *ManifestResourceHandler) GetResources(ctx context.Context, sessionObj *
 
 	// Read workloads from in-memory YAML/JSON bytes
 	workloads, err := cautils.ReadFile(h.manifestContent, cautils.YAML_FILE_FORMAT)
-	if err != nil {
+	if cautils.OnlySchemaErrors(err) {
+		logger.L().Warning("manifest does not match the Kubernetes schema", helpers.Error(err))
+	} else if err != nil {
 		return nil, allResources, nil, nil, err
 	}
 	if len(workloads) == 0 {

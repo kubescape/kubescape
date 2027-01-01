@@ -1289,6 +1289,10 @@ func (kd *KustomizeDirectory) GetWorkloads(kustomizeDirectoryPath string) (map[s
 	errs := []error{}
 
 	wls, e := ReadFile(yml, YAML_FILE_FORMAT)
+	if OnlySchemaErrors(e) {
+		logger.L().Warning("rendered kustomization does not match the Kubernetes schema", helpers.String("path", kustomizeDirectoryPath), helpers.Error(e))
+		e = nil
+	}
 
 	if e != nil {
 		errs = append(errs, e)

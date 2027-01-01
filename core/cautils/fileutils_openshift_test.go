@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -118,6 +119,73 @@ func TestTerraformWorkloadFields_OpenShiftTemplate(t *testing.T) {
 			{"objects", 0, "data", "d"},
 			{"objects", 1, "items", 0, "data", "plain"},
 		}))
+}
+
+// A sensitive value can be a whole List or object. Its fields are sensitive then.
+func TestTerraformWorkloadFields_WholeItems(t *testing.T) {
+	var template map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(`{apiVersion: v1, kind: Template,
+  parameters: [{name: ITEMS, value: '[{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a", "annotations": {"x": "y"}}, "data": {"b": "c"}}]'}],
+  objects: [{apiVersion: v1, kind: List, items: "${{ITEMS}}"}, {apiVersion: v1, kind: Pod, spec: {}}]}`), &template))
+	want := [][]any{{"apiVersion"}, {"kind"}, {"metadata", "name"}, {"metadata", "annotations"}, {"data"}}
+	assert.ElementsMatch(t, want, terraformWorkloadFields(template, [][]any{{"parameters", 0, "value"}}))
+	assert.ElementsMatch(t, [][]any{{"apiVersion"}, {"kind"}, {"spec"}}, terraformWorkloadFields(template, [][]any{{"objects", 1}}))
+
+	var list map[string]any
+	require.NoError(t, yaml.Unmarshal([]byte(`{apiVersion: v1, kind: List, items: [{kind: Pod, spec: {}}, {kind: Secret, data: {}}]}`), &list))
+	assert.ElementsMatch(t, [][]any{{"kind"}, {"data"}}, terraformWorkloadFields(list, [][]any{{"items", 1}}))
+	assert.ElementsMatch(t, [][]any{{"kind"}, {"spec"}, {"kind"}, {"data"}}, terraformWorkloadFields(list, [][]any{{"items"}}))
+}
+
+// Every reader keeps the workloads next to a value that isn't known.
+func TestOpenShiftTemplateUnknownValue_IsAWarningEverywhere(t *testing.T) {
+	list := `apiVersion: v1
+kind: List
+items:
+- {apiVersion: v1, kind: Pod, metadata: {name: a}}
+- apiVersion: v1
+  kind: Template
+  metadata: {name: t}
+  parameters: [{name: COUNT, required: true}]
+  objects:
+  - {apiVersion: apps/v1, kind: Deployment, metadata: {name: b}, spec: {replicas: "${{COUNT}}"}}
+`
+	workloads, err := readYamlFile([]byte(list))
+	assert.True(t, OnlySchemaErrors(err), "%v", err)
+	assert.ErrorContains(t, err, "List.items[1]: ")
+	assert.Len(t, workloads, 2)
+	workloads, err = readYamlFile([]byte(list + "- {metadata: {name: none}}\n"))
+	assert.False(t, OnlySchemaErrors(err), "%v", err)
+	assert.Empty(t, workloads)
+
+	workloads, err = readYamlFile([]byte(list + "  - {metadata: {name: none}}\n"))
+	assert.False(t, OnlySchemaErrors(err), "%v", err)
+	assert.Len(t, workloads, 2, "the rest of the Template and the List")
+
+	chart := t.TempDir()
+	writeManifestFixture(t, chart, "Chart.yaml", "apiVersion: v2\nname: shop\nversion: 0.1.0\n")
+	require.NoError(t, os.MkdirAll(filepath.Join(chart, "templates"), 0o755))
+	writeManifestFixture(t, filepath.Join(chart, "templates"), "list.yaml", strings.ReplaceAll(list, "{{COUNT}}", `{{ "{{COUNT}}" }}`)) // for Helm to write it out
+	rendered, _, _, err := LoadResourcesFromHelmCharts(context.Background(), chart, HelmValueOptions{})
+	require.NoError(t, err)
+	assert.Len(t, rendered[filepath.Join(chart, "templates", "list.yaml")], 2)
+
+	kustomization := t.TempDir()
+	writeManifestFixture(t, kustomization, "kustomization.yaml", "resources: [template.yaml]\n")
+	writeManifestFixture(t, kustomization, "template.yaml", `apiVersion: template.openshift.io/v1
+kind: Template
+metadata: {name: t}
+parameters: [{name: COUNT, required: true}]
+objects:
+- {apiVersion: apps/v1, kind: Deployment, metadata: {name: b}, spec: {replicas: "${{COUNT}}"}}
+`)
+	built, _, err := LoadResourcesFromKustomizeDirectory(context.Background(), kustomization)
+	require.NoError(t, err)
+	count := 0
+	for _, ofFile := range built {
+		count += len(ofFile)
+	}
+	assert.Equal(t, 1, count)
 }
 
 // A value that isn't known is a warning, also for a file that is scanned on its

@@ -575,7 +575,7 @@ func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
 	}
 	items, _ := object["items"].([]any)
 	itemFields := make([][][]any, len(items))
-	for _, field := range fields {
+	for _, field := range fieldsInEntries(items, "items", fields) {
 		if len(field) > 2 && field[0] == "items" {
 			i := field[1].(int)
 			itemFields[i] = append(itemFields[i], field[2:])
@@ -590,6 +590,37 @@ func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
 	return all
 }
 
+// fieldsInEntries returns fields with each path that leads to the whole list at
+// key, or to a whole entry of it, replaced by paths in the entries. An entry is
+// an object, which keeps its identity, so these are its fields and the fields of
+// its metadata.
+func fieldsInEntries(entries []any, key string, fields [][]any) [][]any {
+	var expanded [][]any
+	for _, field := range fields {
+		if len(field) == 0 || len(field) > 2 || field[0] != key {
+			expanded = append(expanded, field)
+			continue
+		}
+		for i, entry := range entries {
+			if len(field) == 2 && field[1] != i {
+				continue
+			}
+			object, _ := entry.(map[string]any)
+			for name, value := range object {
+				metadata, ok := value.(map[string]any)
+				if name != "metadata" || !ok {
+					expanded = append(expanded, []any{key, i, name})
+					continue
+				}
+				for nested := range metadata {
+					expanded = append(expanded, []any{key, i, name, nested})
+				}
+			}
+		}
+	}
+	return expanded
+}
+
 // terraformTemplateFields is terraformWorkloadFields for an OpenShift Template.
 // Its objects also get the sensitive values of its parameters and labels, and
 // can be Lists or Templates themselves.
@@ -598,6 +629,8 @@ func terraformTemplateFields(template map[string]any, fields [][]any) [][]any {
 	if err != nil {
 		return nil
 	}
+	entries, _ := template[openshifttemplate.ObjectsField].([]any)
+	fields = fieldsInEntries(entries, openshifttemplate.ObjectsField, fields)
 	var all [][]any
 	for i, objectFields := range openshifttemplate.Fields(template, fields) {
 		if objects[i].Object != nil {
