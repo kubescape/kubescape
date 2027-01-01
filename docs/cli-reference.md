@@ -2636,6 +2636,16 @@ root:
 }
 ```
 
+When transparency is required, `SIGSTORE_REKOR_PUBLIC_KEY` replaces all Rekor
+logs from the Sigstore trusted root for bundle verification. While the variable
+is set, a bundle whose only log entry is in a Rekor v2 log fails to verify
+unless the PEM contains that log's key (only the first PEM block is read) and
+the Sigstore trusted root includes that log with that log ID, that ECDSA
+public key, and a base URL. Kubescape verifies the bundle's embedded log entry
+offline. `cosignRekorURL` applies to legacy online lookups. Fulcio and
+certificate transparency trust for bundles comes from the configured Sigstore
+trusted root.
+
 Keyless image signed by a GitHub Actions workflow. Keyless verification
 requires a loaded C-0236 rule that both declares `trustedCosignIdentities` and
 calls `cosign.verify_keyless` (`kubescape list controls-config` confirms only
