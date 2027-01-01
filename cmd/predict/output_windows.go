@@ -404,7 +404,7 @@ func openStagedPredictOutput(root *os.Root, name string) (*os.File, error) {
 		attrs.Length = uint32(unsafe.Sizeof(attrs))
 		var h windows.Handle
 		err := windows.NtCreateFile(
-			&h, windows.GENERIC_WRITE|windows.DELETE|windows.SYNCHRONIZE,
+			&h, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES|windows.DELETE|windows.SYNCHRONIZE,
 			&attrs, &windows.IO_STATUS_BLOCK{}, nil, windows.FILE_ATTRIBUTE_NORMAL,
 			0, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT,
 			0, 0,
