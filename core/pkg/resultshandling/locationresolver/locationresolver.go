@@ -393,9 +393,13 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 // ClusterServiceVersion, it also returns the section it is in, otherwise -1.
 func listItem(node *yqlib.CandidateNode, items []int) (*yqlib.CandidateNode, int) {
 	section := -1
+	kind, apiVersion := "", "" // of node, which an item of a typed list can leave out
 	for len(items) > 0 {
 		node = unalias(node)
-		if keys := installedListPath(node, items); keys != nil {
+		if node.Kind == yqlib.MappingNode {
+			kind, apiVersion = typeField(node, "kind", kind), typeField(node, "apiVersion", apiVersion)
+		}
+		if keys := installedListPath(node, kind, apiVersion, items); keys != nil {
 			for _, key := range keys {
 				if node = unalias(mappingValue(node, key)); node == nil || (node.Kind != yqlib.MappingNode && node.Kind != yqlib.SequenceNode) {
 					return nil, -1
@@ -405,6 +409,9 @@ func listItem(node *yqlib.CandidateNode, items []int) (*yqlib.CandidateNode, int
 		} else if node.Kind == yqlib.MappingNode {
 			if node = unalias(mappingValue(node, "items")); node == nil {
 				return nil, -1
+			}
+			if kind = strings.TrimSuffix(kind, "List"); kind == "" {
+				apiVersion = ""
 			}
 		}
 		i := items[0]
@@ -418,15 +425,20 @@ func listItem(node *yqlib.CandidateNode, items []int) (*yqlib.CandidateNode, int
 
 // installedListPath returns the keys that lead from a ClusterServiceVersion to
 // the list that items starts with the number of, or nil for any other node.
-func installedListPath(node *yqlib.CandidateNode, items []int) []string {
-	if node.Kind != yqlib.MappingNode || len(items) < 2 {
-		return nil
-	}
-	kind, apiVersion := unalias(mappingValue(node, "kind")), unalias(mappingValue(node, "apiVersion"))
-	if kind == nil || apiVersion == nil || !olmbundle.Is(map[string]any{"kind": kind.Value, "apiVersion": apiVersion.Value}) {
+func installedListPath(node *yqlib.CandidateNode, kind, apiVersion string, items []int) []string {
+	if node.Kind != yqlib.MappingNode || len(items) < 2 || !olmbundle.Is(map[string]any{"kind": kind, "apiVersion": apiVersion}) {
 		return nil
 	}
 	return olmbundle.SectionPath(items[0])
+}
+
+// typeField returns the kind or apiVersion of a mapping, or inherited if it has
+// none.
+func typeField(mapping *yqlib.CandidateNode, key, inherited string) string {
+	if value := unalias(mappingValue(mapping, key)); value != nil && value.Tag != "!!null" && value.Value != "" {
+		return value.Value
+	}
+	return inherited
 }
 
 // mappingValue returns the value of key in a mapping, or nil. As in YAML 1.1
