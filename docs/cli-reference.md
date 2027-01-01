@@ -1076,6 +1076,10 @@ automated report reconciliation is implemented (tracked in `#7607`), generate
 and apply the full scan's `--format policyreport` YAML, then prune obsolete
 reports explicitly after namespace or binding changes.
 
+For publishers, the [offline reconciliation example](../examples/policyreport/README.md)
+previews changes to owned reports for a declared set of controls. It requires
+complete cluster-wide coverage of those controls and does not modify the cluster.
+
 ### OpenTelemetry export
 
 `--otel-endpoint` sends the scan's traces and metrics to any OTLP collector.
