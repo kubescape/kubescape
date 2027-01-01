@@ -119,14 +119,26 @@ func listFromArtifacts(ctx context.Context, listPolicies *metav1.ListPolicies) (
 		return &metav1.ListResult{Names: naturalSortPolicies(names)}, nil
 	}
 
-	pipes, err := getter.NewLoadPolicy(policyPaths).ListControls()
+	controls, err := getter.NewLoadPolicy(policyPaths).ListControlInfos()
 	if err != nil {
 		return nil, err
 	}
-	if len(names) == 0 && len(pipes) == 0 {
+	if len(names) == 0 && len(controls) == 0 {
 		return nil, noArtifactPoliciesError(dir, "framework or control")
 	}
-	entries, err := listControlEntries(pipes, listPolicies.ControlFilters, func() []string { return names })
+	entries := make([]metav1.ControlListEntry, 0, len(controls))
+	for _, ctrl := range controls {
+		frameworks := ctrl.Frameworks
+		if frameworks == nil {
+			frameworks = []string{}
+		}
+		entries = append(entries, metav1.ControlListEntry{
+			ID:         ctrl.ID,
+			Name:       ctrl.Name,
+			Frameworks: frameworks,
+		})
+	}
+	entries, err = validateAndFilterControlEntries(entries, listPolicies.ControlFilters, func() []string { return names })
 	if err != nil {
 		return nil, err
 	}
@@ -248,6 +260,10 @@ func listControlEntries(pipes []string, filters metav1.ControlListFilters, frame
 	for _, pipe := range pipes {
 		entries = append(entries, parseControlEntry(pipe))
 	}
+	return validateAndFilterControlEntries(entries, filters, frameworkNames)
+}
+
+func validateAndFilterControlEntries(entries []metav1.ControlListEntry, filters metav1.ControlListFilters, frameworkNames func() []string) ([]metav1.ControlListEntry, error) {
 	if framework := strings.TrimSpace(filters.Framework); framework != "" {
 		if err := checkFrameworkKnown(framework, frameworkNames(), entries); err != nil {
 			return nil, err

@@ -125,6 +125,65 @@ func TestListFromArtifactsWithStandaloneControl(t *testing.T) {
 	require.ErrorContains(t, cmd.Execute(), "no usable framework")
 }
 
+func TestListFromArtifactsPreservesDelimitedNames(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "team-prod.json"),
+		[]byte(`{"name":"Team,Prod","controls":[{"controlID":"C-9102","name":"Check | verify"}]}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pipe.json"),
+		[]byte(`{"name":"Ops|Blue","controls":[{"controlID":"C-9103","name":"Pipe check"}]}`), 0o600))
+
+	t.Run("retains comma and pipe names", func(t *testing.T) {
+		cmd := GetListCmd(core.NewKubescape(context.Background()))
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"controls", "--use-artifacts-from", dir, "-f", "json"})
+		require.NoError(t, cmd.Execute())
+		assert.JSONEq(t, `[
+			{"id":"C-9102","name":"Check | verify","frameworks":["Team,Prod"]},
+			{"id":"C-9103","name":"Pipe check","frameworks":["Ops|Blue"]}
+		]`, out.String())
+	})
+
+	for _, filter := range []string{"Team,Prod", "team,prod"} {
+		t.Run("filters exact comma framework "+filter, func(t *testing.T) {
+			cmd := GetListCmd(core.NewKubescape(context.Background()))
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetArgs([]string{"controls", "--use-artifacts-from", dir, "--framework", filter, "-f", "json"})
+			require.NoError(t, cmd.Execute())
+			assert.JSONEq(t, `[{"id":"C-9102","name":"Check | verify","frameworks":["Team,Prod"]}]`, out.String())
+		})
+	}
+
+	t.Run("filters pipe framework", func(t *testing.T) {
+		cmd := GetListCmd(core.NewKubescape(context.Background()))
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"controls", "--use-artifacts-from", dir, "--framework", "Ops|Blue", "-f", "json"})
+		require.NoError(t, cmd.Execute())
+		assert.JSONEq(t, `[{"id":"C-9103","name":"Pipe check","frameworks":["Ops|Blue"]}]`, out.String())
+	})
+
+	t.Run("does not match split comma fragment", func(t *testing.T) {
+		cmd := GetListCmd(core.NewKubescape(context.Background()))
+		cmd.SilenceUsage, cmd.SilenceErrors = true, true
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"controls", "--use-artifacts-from", dir, "--framework", "Team", "-f", "json"})
+		require.ErrorContains(t, cmd.Execute(), `unknown framework "Team"; use one of: Ops|Blue, Team,Prod`)
+		assert.Empty(t, out.String())
+	})
+
+	t.Run("csv quotes comma framework name", func(t *testing.T) {
+		cmd := GetListCmd(core.NewKubescape(context.Background()))
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"controls", "--use-artifacts-from", dir, "--framework", "Team,Prod", "-f", "csv"})
+		require.NoError(t, cmd.Execute())
+		assert.Equal(t, "id,name,frameworks\nC-9102,Check | verify,\"Team,Prod\"\n", out.String())
+	})
+}
+
 func TestListFromArtifactsRejectsUnreadableDirectory(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.Chmod(dir, 0))

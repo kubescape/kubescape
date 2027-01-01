@@ -385,15 +385,18 @@ func decodeControlPolicy(data []byte) (reporthandling.Control, bool) {
 	return control, ok
 }
 
-// ListControls returns the list of controls in the format "id|name|frameworks".
-func (lp *LoadPolicy) ListControls() ([]string, error) {
-	type controlInfo struct {
-		id         string
-		name       string
-		frameworks []string
-	}
+// ControlInfo describes a control and its framework associations without
+// delimiter encoding.
+type ControlInfo struct {
+	ID         string
+	Name       string
+	Frameworks []string
+}
 
-	controlsMap := make(map[string]*controlInfo)
+// ListControlInfos returns controls from the local policy files without
+// delimiter encoding, preserving names that contain commas or pipes.
+func (lp *LoadPolicy) ListControlInfos() ([]ControlInfo, error) {
+	controlsMap := make(map[string]*ControlInfo)
 	var orderedIDs []string
 
 	for _, filePath := range lp.filePaths {
@@ -405,12 +408,12 @@ func (lp *LoadPolicy) ListControls() ([]string, error) {
 		if control, ok := decodeControlPolicy(buf); ok {
 			info, exists := controlsMap[control.ControlID]
 			if !exists {
-				info = &controlInfo{id: control.ControlID}
+				info = &ControlInfo{ID: control.ControlID, Frameworks: []string{}}
 				controlsMap[control.ControlID] = info
 				orderedIDs = append(orderedIDs, control.ControlID)
 			}
-			if info.name == "" {
-				info.name = control.Name
+			if info.Name == "" {
+				info.Name = control.Name
 			}
 			continue
 		}
@@ -422,35 +425,49 @@ func (lp *LoadPolicy) ListControls() ([]string, error) {
 			for _, ctrl := range framework.Controls {
 				info, exists := controlsMap[ctrl.ControlID]
 				if !exists {
-					info = &controlInfo{id: ctrl.ControlID}
+					info = &ControlInfo{ID: ctrl.ControlID, Frameworks: []string{}}
 					controlsMap[ctrl.ControlID] = info
 					orderedIDs = append(orderedIDs, ctrl.ControlID)
 				}
-				if info.name == "" {
-					info.name = ctrl.Name
+				if info.Name == "" {
+					info.Name = ctrl.Name
 				}
 				if !isAllControls {
 					found := false
-					for _, fw := range info.frameworks {
+					for _, fw := range info.Frameworks {
 						if strings.EqualFold(fw, framework.Name) {
 							found = true
 							break
 						}
 					}
 					if !found {
-						info.frameworks = append(info.frameworks, framework.Name)
+						info.Frameworks = append(info.Frameworks, framework.Name)
 					}
 				}
 			}
 		}
 	}
 
-	results := make([]string, 0, len(orderedIDs))
+	results := make([]ControlInfo, 0, len(orderedIDs))
 	for _, id := range orderedIDs {
 		info := controlsMap[id]
-		sort.Strings(info.frameworks)
-		entry := fmt.Sprintf("%s|%s|%s", info.id, info.name, strings.Join(info.frameworks, ", "))
-		results = append(results, entry)
+		sort.Strings(info.Frameworks)
+		results = append(results, *info)
+	}
+
+	return results, nil
+}
+
+// ListControls returns the list of controls in the format "id|name|frameworks".
+func (lp *LoadPolicy) ListControls() ([]string, error) {
+	controls, err := lp.ListControlInfos()
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]string, 0, len(controls))
+	for _, info := range controls {
+		results = append(results, fmt.Sprintf("%s|%s|%s", info.ID, info.Name, strings.Join(info.Frameworks, ", ")))
 	}
 
 	return results, nil
