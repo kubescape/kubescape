@@ -1,6 +1,7 @@
 package vap
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -31,7 +32,7 @@ func TestAgentRuntimePolicySetIsAvailableToVAPCommands(t *testing.T) {
 		listedByControl[policy.ControlID] = policy
 	}
 
-	deployed, err := deployLibrary("", 0)
+	deployed, err := deployLibrary(context.Background(), "", 0)
 	require.NoError(t, err)
 
 	for _, policy := range policies {
