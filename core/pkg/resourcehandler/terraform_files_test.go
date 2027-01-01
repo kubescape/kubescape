@@ -72,3 +72,30 @@ func TestTerraformObjectOfAScannedManifest(t *testing.T) {
 		})
 	}
 }
+
+// Which file of the module reads the manifest makes no difference, nor if the
+// files before it have been evaluated.
+func TestTerraformObjectOfAScannedManifest_OtherFileReadsIt(t *testing.T) {
+	for _, names := range [][2]string{{"a.tf", "b.tf"}, {"b.tf", "a.tf"}} {
+		written, read := names[0], names[1]
+		t.Run("written in "+written, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			for name, content := range map[string]string{
+				"app.yaml": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: shop\nspec:\n  containers:\n    - name: app\n      image: nginx\n",
+				written:    "resource \"kubernetes_manifest\" \"written\" {\n  manifest = {\n    apiVersion = \"v1\"\n    kind       = \"Pod\"\n    metadata   = { name = \"web\", namespace = \"shop\" }\n    spec       = { containers = [{ name = \"app\", image = \"nginx\" }] }\n  }\n}\n",
+				read:       "resource \"kubectl_manifest\" \"read\" {\n  yaml_body = file(\"${path.module}/app.yaml\")\n}\n",
+			} {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+			}
+
+			_, sources, workloads, skips, err := getResourcesFromInputWithChartAccounting(context.Background(), dir, cautils.HelmValueOptions{}, nil, 0, map[string]cautils.SourceLocation{}, nil, nil, nil, make(cautils.ManifestDigests))
+			require.NoError(t, err)
+			assert.Empty(t, skips)
+			assert.Len(t, workloads, 1)
+			for _, source := range sources {
+				assert.Equal(t, "app.yaml", filepath.Base(source.RelativePath))
+			}
+		})
+	}
+}

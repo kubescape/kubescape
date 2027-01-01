@@ -282,7 +282,6 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 			if _, list, _ := listEnvelopeKind(manifest.object); !list {
 				location.tree = manifest.source
 			}
-			location.UsesFiles = moduleFiles.used
 			location.sensitiveFields = terraformWorkloadFields(manifest.object, manifest.sensitiveFields)
 			td.sourceLocations[workloadPath] = location
 			for _, w := range manifest.workloads {
@@ -294,6 +293,11 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 				workloads[src] = append(workloads[src], lw)
 			}
 		}
+	}
+	// Any file of the module can be the first with an expression that reads one.
+	for workloadPath, location := range td.sourceLocations {
+		location.UsesFiles = moduleFiles.used
+		td.sourceLocations[workloadPath] = location
 	}
 	return workloads, errs
 }
