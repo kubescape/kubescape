@@ -1613,12 +1613,13 @@ func LoadResourcesFromFiles(ctx context.Context, input, rootPath string, rendere
 // files whose symlink targets resolve outside the workspace are skipped while preserving
 // processing for contained files.
 func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
-	return ManifestDigests(nil).LoadResourcesFromFilesFiltered(ctx, input, rootPath, renderedCharts, filter, workspaceOpt...)
+	return ManifestDigests(nil).LoadResourcesFromFilesFiltered(ctx, input, rootPath, renderedCharts, filter, nil, workspaceOpt...)
 }
 
 // LoadResourcesFromFilesFiltered records the bytes used to assign workload indices
-// as digests before releasing the file mappings.
-func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
+// as digests before releasing the file mappings. Files that owned reports as covered
+// by another loader are not read; a nil owned covers none.
+func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, owned func(path string) bool, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
 	// Kustomize renders these manifests. Walk the directory to report discovery errors.
 	if isKustomizeDirectory(input) {
 		files, errs := listFiles(input, filter)
@@ -1699,6 +1700,12 @@ func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Contex
 			manifestFiles = append(manifestFiles, f)
 		}
 		files = manifestFiles
+	}
+
+	// A covered file need not be a manifest, such as the data of a Kustomize
+	// generator, so parsing it here could report it as skipped.
+	if owned != nil {
+		files = slices.DeleteFunc(files, owned)
 	}
 
 	workloads, loadSkips, loadErrs := digests.loadFiles(rootPath, files)

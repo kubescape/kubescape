@@ -694,6 +694,29 @@ esac
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
+// A file that a build reads only as data need not be a manifest. One that no
+// build reads must still be reported.
+func TestGetResourcesFromPath_KustomizeGeneratorDataIsNotSkipped(t *testing.T) {
+	repoRoot := t.TempDir()
+	appDir := filepath.Join(repoRoot, "app")
+	require.NoError(t, os.MkdirAll(appDir, 0o750))
+	notAManifest := "apiVersion: v1\nsettings: {}\n"
+	for name, content := range map[string]string{
+		"kustomization.yaml": "configMapGenerator:\n- name: settings\n  files:\n  - config.yaml\n",
+		"config.yaml":        notAManifest,
+		"unreferenced.yaml":  notAManifest,
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(appDir, name), []byte(content), 0o600))
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), repoRoot, cautils.HelmValueOptions{}, nil)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	assert.Equal(t, "ConfigMap", workloads[0].GetKind())
+	require.Len(t, skips, 1)
+	assert.Equal(t, "unreferenced.yaml", filepath.Base(skips[0].Path))
+}
+
 func TestGetResourcesFromPath_RendersNestedKustomizeDirectoryWithPreciseOwnership(t *testing.T) {
 	repoRoot := t.TempDir()
 	appDir := filepath.Join(repoRoot, "app")
