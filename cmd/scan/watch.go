@@ -218,9 +218,6 @@ func watchSecurityScan(cmd *cobra.Command, ks interface{ Context() context.Conte
 		Roots:                      roots,
 		TrackKustomizeDependencies: true,
 		AcceptDependencies: func(root, path string) bool {
-			if isFileBehind(path, cmd.OutOrStdout(), cmd.ErrOrStderr()) {
-				return false
-			}
 			return isRenderedDirectory(root, scanInfo.InputPatterns) || inKustomizationBelow(root, path) || inHelmChartBelow(root, path) || inTerraformModuleBelow(root, path)
 		},
 		Exclude: func(root string) (func(string, bool) bool, error) {
@@ -386,6 +383,7 @@ func runWatch(ctx context.Context, cfg watchConfig) error {
 		watcher, err := watch.NewFileWatcher(ctx, root, watch.FileWatcherOptions{
 			AcceptDependencies: acceptDependencies,
 			Exclude:            exclude,
+			IsOutput:           func(path string) bool { return isFileBehind(path, cfg.Out, cfg.ErrOut) },
 			OnError:            func(err error) { fmt.Fprintf(errOut, "Warning: %v\n", err) },
 		})
 		if err != nil {

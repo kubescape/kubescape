@@ -51,6 +51,11 @@ type FileWatcherOptions struct {
 	// filter.Excluded.
 	Exclude func(path string, isDir bool) bool
 
+	// IsOutput, when set, reports whether path is a file that a scan writes to,
+	// such as its redirected log. A change to it never signals, whatever its name
+	// and whatever reads it: each scan would start the next one.
+	IsOutput func(path string) bool
+
 	// OnError, when set, receives problems that leave the watch working, such as
 	// a subdirectory that cannot be read. It is called on the watcher's own
 	// goroutine, so it must not block. Failures that leave the watch unable to
@@ -430,6 +435,9 @@ func (w *FileWatcher) refreshDirectFileAccess() bool {
 // Its error ends the watcher.
 func (w *FileWatcher) handle(event fsnotify.Event) error {
 	name := filepath.Clean(event.Name)
+	if w.opts.IsOutput != nil && w.opts.IsOutput(name) {
+		return nil
+	}
 	accessChanged := name == w.file && w.refreshDirectFileAccess()
 	if w.dependencyEvent(name, event) || (event.Op == fsnotify.Chmod && accessChanged) {
 		w.notify(name)

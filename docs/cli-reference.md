@@ -256,6 +256,9 @@ findings before saying how many more there are.
   Any file in the folder of a Terraform module counts, because expressions can
   read it. From outside a module, `file()` and `templatefile()` inputs count if
   they are named `.tftpl` or like a manifest.
+- The file that the output is redirected to, as in `--watch > watch.log`, never
+  starts a scan. A file that another program writes, such as `tee`, counts like
+  any other, so keep that one out of the watched directory.
 - A failed scan keeps the baseline and prints no comparison, including when
   every manifest is invalid. A successful but incomplete scan compares with an
   existing baseline without replacing it. An initial incomplete scan has no

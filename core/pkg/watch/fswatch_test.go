@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1511,4 +1512,41 @@ func TestNewFileWatcherChecksCancellationAfterFileAccess(t *testing.T) {
 		require.True(t, w.fileReadable)
 		require.Equal(t, []string{filepath.Dir(file)}, watched)
 	})
+}
+
+// A scan that writes to a file in the watched directory must not start the next
+// scan, whatever the file is named.
+func TestFileWatcherIgnoresOutput(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	outputs := []string{"watch.tftpl", "watch.yaml", "watch.json", "watch.tf", "watch.log"}
+	isOutput := func(path string) bool { return slices.Contains(outputs, filepath.Base(path)) }
+	_, rec := startWatcher(t, root, FileWatcherOptions{
+		AcceptDependencies: func(string) bool { return true },
+		IsOutput:           isOutput,
+	})
+	for _, name := range outputs {
+		write(t, filepath.Join(root, name), "scan\n")
+	}
+	input := filepath.Join(root, "user.tftpl")
+	write(t, input, "text")
+	rec.waitFor(t, "the input written after the outputs", func(path string) bool { return path == input })
+	assert.False(t, rec.has(isOutput), "%v", rec.all())
+}
+
+// A chart reads its whole directory, so its files signal by another way.
+func TestFileWatcherIgnoresOutputAmongDependencies(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	rec := newRecorder()
+	log := filepath.Join(root, "watch.log")
+	write(t, log, "scan\n")
+	w := &FileWatcher{root: root, changes: make(chan struct{}, 1), signalHook: rec.record,
+		dependencyDirs: dependencyDirectories{root: {chart: true}}}
+	require.NoError(t, w.handle(fsnotify.Event{Name: log, Op: fsnotify.Write}))
+	assert.Equal(t, []string{log}, rec.all(), "a dependency signals")
+
+	w.opts.IsOutput = func(path string) bool { return path == log }
+	require.NoError(t, w.handle(fsnotify.Event{Name: log, Op: fsnotify.Write}))
+	assert.Len(t, rec.all(), 1, "the output of the scan does not")
 }
