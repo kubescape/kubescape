@@ -11,6 +11,8 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -319,6 +321,70 @@ func Test_has_signature_WaiterOutlivesCancelledLookup(t *testing.T) {
 
 	assert.False(t, <-leader)
 	assert.True(t, <-waiter)
+}
+
+func Test_has_signature_WaiterStopsAtItsOwnDeadline(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var armed atomic.Bool
+	handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && armed.CompareAndSwap(true, false) {
+			close(started)
+			<-release
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	img := pushRandomImage(t, strings.TrimPrefix(server.URL, "http://")+"/test/deadline").String()
+	armed.Store(true)
+
+	cache := &signatureCache{}
+	leader := make(chan bool, 1)
+	go func() { leader <- has_signature(withSignatureCache(context.Background(), cache), img) }()
+	<-started
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	waiter := make(chan bool, 1)
+	go func() { waiter <- has_signature(withSignatureCache(ctx, cache), img) }()
+
+	select {
+	case signed := <-waiter:
+		assert.False(t, signed)
+	case <-time.After(5 * time.Second):
+		t.Error("the waiter is still blocked after its deadline")
+	}
+	close(release)
+	<-leader
+}
+
+func Test_has_signature_PrivateTagIsCached(t *testing.T) {
+	var private atomic.Bool
+	handler := registry.New(registry.Logger(log.New(io.Discard, "", 0)))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if user, password, _ := r.BasicAuth(); private.Load() && (user != "user" || password != "password") {
+			w.Header().Set("WWW-Authenticate", `Basic realm="test"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	host := strings.TrimPrefix(server.URL, "http://")
+	signed := pushRandomImage(t, host+"/test/private")
+	attachBundle(t, signed, signed, signer, nil, types.CosignSignPredicateType)
+	private.Store(true)
+
+	config := t.TempDir()
+	t.Setenv("DOCKER_CONFIG", config)
+	auth := fmt.Sprintf(`{"auths":{%q:{"username":"user","password":"password"}}}`, host)
+	require.NoError(t, os.WriteFile(filepath.Join(config, "config.json"), []byte(auth), 0o600))
+
+	cache := &signatureCache{}
+	assert.True(t, has_signature(withSignatureCache(context.Background(), cache), host+"/test/private:latest"))
+	cached, _ := cache.results.Load(signed.String())
+	assert.Equal(t, true, cached)
 }
 
 func Test_has_signature_ConcurrentLookupsAreShared(t *testing.T) {

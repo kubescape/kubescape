@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -50,7 +51,7 @@ func resolveDigest(ctx context.Context, img string) (string, error) {
 	if digest, ok := ref.(name.Digest); ok {
 		return digest.Name(), nil
 	}
-	descriptor, err := remote.Head(ref, remote.WithContext(ctx))
+	descriptor, err := remote.Head(ref, remote.WithContext(ctx), remote.WithAuthFromKeychain(authn.DefaultKeychain))
 	if err != nil {
 		return "", err
 	}
@@ -63,7 +64,7 @@ func (c *signatureCache) lookup(ctx context.Context, img string) bool {
 		if signed, ok := c.results.Load(img); ok {
 			return signed.(bool)
 		}
-		signed, err, shared := c.inflight.Do(img, func() (any, error) {
+		inflight := c.inflight.DoChan(img, func() (any, error) {
 			if signed, ok := c.results.Load(img); ok {
 				return signed, nil
 			}
@@ -73,12 +74,18 @@ func (c *signatureCache) lookup(ctx context.Context, img string) bool {
 			}
 			return signed, err
 		})
+		var result singleflight.Result
+		select {
+		case <-ctx.Done():
+			return false
+		case result = <-inflight:
+		}
 		// The shared lookup ran on another caller's context. Run it again if
 		// that context ended and ours did not.
-		if shared && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		if result.Shared && ctx.Err() == nil && (errors.Is(result.Err, context.Canceled) || errors.Is(result.Err, context.DeadlineExceeded)) {
 			continue
 		}
-		return signed.(bool)
+		return result.Val.(bool)
 	}
 }
 
