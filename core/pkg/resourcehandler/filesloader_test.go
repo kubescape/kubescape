@@ -1185,6 +1185,27 @@ func TestGetResourcesFromPathLoadsExplicitTerraformFile(t *testing.T) {
 	assert.Equal(t, "terraform-pod", workloads[0].GetName())
 }
 
+// A file input selects its directory, which must not stand in for a file that
+// isn't there.
+func TestGetResourcesFromPathTerraformFileInputMustExist(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFixture(t, dir, terraformPodFixture)
+
+	for _, input := range []string{"missing.tf", "missing.tf.json", "missing-*.tf"} {
+		t.Run(input, func(t *testing.T) {
+			_, workloads, _, err := getResourcesFromPath(context.Background(), filepath.Join(dir, input), cautils.HelmValueOptions{}, nil)
+			require.ErrorIs(t, err, cautils.ErrNoManifestFiles)
+			assert.Empty(t, workloads)
+		})
+	}
+
+	t.Run("matching glob", func(t *testing.T) {
+		_, workloads, _, err := getResourcesFromPath(context.Background(), filepath.Join(dir, "ma*.tf"), cautils.HelmValueOptions{}, nil)
+		require.NoError(t, err)
+		assert.Len(t, workloads, 1)
+	})
+}
+
 // Regression for issue-3348: the Terraform loader used to only inspect the
 // single directory it was pointed at, unlike the Helm/Kustomize loaders which
 // both discover their configs recursively. A module living below the scan
