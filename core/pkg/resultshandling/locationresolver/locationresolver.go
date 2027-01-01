@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
@@ -388,7 +389,11 @@ func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
 	for _, i := range items {
 		node = unalias(node)
 		if node.Kind == yqlib.MappingNode {
-			if node = unalias(mappingValue(node, "items")); node == nil {
+			field := "items"
+			if kind := unalias(mappingValue(node, "kind")); kind != nil && kind.Value == openshifttemplate.Kind {
+				field = openshifttemplate.ObjectsField
+			}
+			if node = unalias(mappingValue(node, field)); node == nil {
 				return nil
 			}
 		}
@@ -806,7 +811,11 @@ func copyDecoded(value any) any {
 func itemOf(value any, items []int) (map[string]any, error) {
 	for _, i := range items {
 		if mapping, ok := value.(map[string]any); ok {
-			value = mapping["items"]
+			if mapping["kind"] == openshifttemplate.Kind {
+				value = mapping[openshifttemplate.ObjectsField]
+			} else {
+				value = mapping["items"]
+			}
 		}
 		sequence, ok := value.([]any)
 		if !ok || i < 0 || i >= len(sequence) {

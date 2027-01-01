@@ -27,6 +27,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/helmprovenance"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
@@ -2130,8 +2131,9 @@ func listItemPaths(doc []byte) [][]int {
 	// so no path.
 	var objectPaths func(obj map[string]any, path []int) ([][]int, bool)
 	objectPaths = func(obj map[string]any, path []int) ([][]int, bool) {
-		workloads, err := manifestObjectToWorkloads(obj)
-		if err != nil || len(workloads) == 0 {
+		// A Template can hold workloads and also report an error.
+		workloads, _ := manifestObjectToWorkloads(obj)
+		if len(workloads) == 0 {
 			return nil, true
 		}
 		kind, isList, _ := listEnvelopeKind(obj)
@@ -2708,8 +2710,8 @@ func isNilEnvelope(o workloadinterface.IMetadata) bool {
 	}
 }
 
-// listEnvelopeKind recognizes the canonical List kind and typed list
-// envelopes such as PodList. A typed list has no resource identity of its own;
+// listEnvelopeKind recognizes the canonical List kind, typed list envelopes
+// such as PodList, and the OpenShift Template, whose objects are its items. A typed list has no resource identity of its own;
 // requiring that property prevents a normal named CR such as AllowList from
 // being classified as a list merely because its kind ends in "List".
 func listEnvelopeKind(obj map[string]any) (kind string, isList bool, err error) {
@@ -2721,7 +2723,7 @@ func listEnvelopeKind(obj map[string]any) (kind string, isList bool, err error) 
 	if !ok {
 		return "", false, fmt.Errorf("kind must be a string")
 	}
-	if kind == string(workloadinterface.TypeListWorkloads) {
+	if kind == string(workloadinterface.TypeListWorkloads) || openshifttemplate.Is(obj) {
 		return kind, true, nil
 	}
 	if !strings.HasSuffix(kind, string(workloadinterface.TypeListWorkloads)) || manifestHasIdentity(obj) {
@@ -2744,6 +2746,9 @@ func manifestHasIdentity(obj map[string]any) bool {
 }
 
 func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterface.IMetadata, error) {
+	if openshifttemplate.Is(obj) {
+		return expandOpenShiftTemplate(obj)
+	}
 	items, err := listEnvelopeItems(obj, listKind)
 	if err != nil {
 		return nil, err
@@ -2764,9 +2769,51 @@ func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterfac
 	return workloads, nil
 }
 
+// expandOpenShiftTemplate reads the objects of an OpenShift Template. Unlike in
+// a List, one that can't be read doesn't keep the others from being scanned.
+func expandOpenShiftTemplate(obj map[string]any) ([]workloadinterface.IMetadata, error) {
+	objects, err := openshifttemplate.Objects(obj)
+	if err != nil {
+		return nil, err
+	}
+	var workloads []workloadinterface.IMetadata
+	var errs []error
+	for i, object := range objects {
+		if object.Err != nil {
+			errs = append(errs, object.Err)
+		}
+		if object.Object == nil {
+			continue
+		}
+		read, err := manifestObjectToWorkloads(object.Object)
+		if err == nil && len(read) == 0 && !isEmptyEnvelope(object.Object) {
+			err = errors.New("not a Kubernetes object")
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s.%s[%d]: %w", openshifttemplate.Kind, openshifttemplate.ObjectsField, i, err))
+		}
+		workloads = append(workloads, read...)
+	}
+	return workloads, errors.Join(errs...)
+}
+
+// isEmptyEnvelope reports whether obj wraps other objects, and so may hold none.
+func isEmptyEnvelope(obj map[string]any) bool {
+	_, isList, err := listEnvelopeKind(obj)
+	return isList && err == nil
+}
+
 // listEnvelopeItems decodes the items of a List or typed list, in order, with
 // the kind and apiVersion a typed list's items inherit filled in.
 func listEnvelopeItems(obj map[string]any, listKind string) ([]map[string]any, error) {
+	if openshifttemplate.Is(obj) {
+		objects, err := openshifttemplate.Objects(obj)
+		items := make([]map[string]any, len(objects))
+		for i, object := range objects {
+			items[i] = object.Object
+		}
+		return items, err
+	}
 	if _, ok := obj["items"].([]any); !ok {
 		return nil, fmt.Errorf("%s.items must be an array", listKind)
 	}
@@ -2903,6 +2950,20 @@ var removedButRealKinds = map[schema.GroupKind]struct{}{
 // error path.
 func validateManifestAgainstScheme(obj map[string]any) error {
 	var errs []error
+	if openshifttemplate.Is(obj) {
+		// The objects are checked as they are instantiated. What keeps one from
+		// being read is reported where it is expanded.
+		objects, _ := openshifttemplate.Objects(obj)
+		for i, object := range objects {
+			if object.Object == nil || object.Err != nil {
+				continue
+			}
+			if err := validateManifestAgainstScheme(object.Object); err != nil {
+				errs = append(errs, fmt.Errorf("object %d: %w", i, err))
+			}
+		}
+		return errors.Join(errs...)
+	}
 	if err := validateSingleManifest(obj); err != nil {
 		errs = append(errs, err)
 	}

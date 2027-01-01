@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/ext/customdecode"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 )
@@ -569,6 +570,9 @@ func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
 	if _, isList, _ := listEnvelopeKind(object); !isList {
 		return fields
 	}
+	if openshifttemplate.Is(object) {
+		return terraformTemplateFields(object, fields)
+	}
 	items, _ := object["items"].([]any)
 	itemFields := make([][][]any, len(items))
 	for _, field := range fields {
@@ -583,5 +587,67 @@ func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
 			all = append(all, terraformWorkloadFields(itemObject, itemFields[i])...)
 		}
 	}
+	return all
+}
+
+// terraformTemplateFields is terraformWorkloadFields for an OpenShift Template.
+// Its objects also get the sensitive values of its parameters, wherever they
+// refer to them, and its labels.
+func terraformTemplateFields(template map[string]any, fields [][]any) [][]any {
+	parameters, _ := template["parameters"].([]any)
+	names := map[string]bool{}
+	var all [][]any
+	for _, field := range fields {
+		switch {
+		case len(field) == 0:
+		case len(field) > 2 && field[0] == openshifttemplate.ObjectsField:
+			all = append(all, field[2:])
+		case len(field) > 1 && field[0] == "parameters":
+			if i, ok := field[1].(int); ok && i < len(parameters) {
+				parameter, _ := parameters[i].(map[string]any)
+				if name, ok := parameter["name"].(string); ok {
+					names[name] = true
+				}
+			}
+		case field[0] == "parameters":
+			for _, item := range parameters {
+				parameter, _ := item.(map[string]any)
+				if name, ok := parameter["name"].(string); ok {
+					names[name] = true
+				}
+			}
+		case field[0] == "labels":
+			all = append(all, append([]any{"metadata"}, field...))
+		}
+	}
+	if len(names) == 0 {
+		return all
+	}
+	var find func(value any, path []any)
+	find = func(value any, path []any) {
+		switch v := value.(type) {
+		case string:
+			if openshifttemplate.ReferencesAny(v, names) {
+				all = append(all, slices.Clone(path))
+			}
+		case []any:
+			for i, item := range v {
+				find(item, append(path, i))
+			}
+		case map[string]any:
+			for key, item := range v {
+				if openshifttemplate.ReferencesAny(key, names) {
+					// The name of the field is sensitive, so all of the mapping is.
+					all = append(all, slices.Clone(path))
+				}
+				find(item, append(path, key))
+			}
+		}
+	}
+	objects, _ := template[openshifttemplate.ObjectsField].([]any)
+	for _, object := range objects {
+		find(object, nil)
+	}
+	find(template["labels"], []any{"metadata", "labels"})
 	return all
 }

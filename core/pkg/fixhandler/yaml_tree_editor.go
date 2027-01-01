@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"gopkg.in/yaml.v3"
 )
@@ -240,7 +241,7 @@ func sequenceHoldsManifest(items []any) bool {
 
 func isListWrapperMap(obj map[string]any) bool {
 	kind, _ := obj["kind"].(string)
-	if kind == "List" {
+	if kind == "List" || openshifttemplate.Is(obj) {
 		return true
 	}
 	if !strings.HasSuffix(kind, "List") {
@@ -253,6 +254,17 @@ func isListWrapperMap(obj map[string]any) bool {
 }
 
 func collectListIdentities(obj map[string]any) []manifestIdentity {
+	if openshifttemplate.Is(obj) {
+		// Named as the scanner names them, with the parameters replaced.
+		objects, _ := openshifttemplate.Objects(obj)
+		var instantiated []any
+		for _, object := range objects {
+			if object.Object != nil {
+				instantiated = append(instantiated, object.Object)
+			}
+		}
+		return collectSequenceIdentities(instantiated)
+	}
 	items, _ := obj["items"].([]any)
 	listKind, _ := obj["kind"].(string)
 	listAPIVersion, _ := obj["apiVersion"].(string)

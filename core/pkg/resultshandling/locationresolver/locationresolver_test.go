@@ -370,6 +370,8 @@ func TestResolveLocationInAList(t *testing.T) {
 		{name: "the second item of a List", content: "# comment\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n- " + pod("y", "  ") + "\n", workload: 1, wantLine: 24},
 		{name: "a List after another document", content: pod("a", "") + "\n---\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n", workload: 1, wantLine: 24},
 		{name: "a List in a List", content: "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: List\n  items:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 16},
+		{name: "an OpenShift Template", content: "apiVersion: template.openshift.io/v1\nkind: Template\nparameters:\n- {name: A, value: x}\nobjects:\n- " + pod("x", "  ") + "\n- " + pod("${A}", "  ") + "\n", workload: 1, wantLine: 25},
+		{name: "an OpenShift Template in a List", content: "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Template\n  objects:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 16},
 		{name: "a YAML list", content: "- replicaCount: 1\n- " + pod("x", "  ") + "\n", workload: 0, wantLine: 11},
 		{name: "items merged in after a List's own", content: "apiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n<<:\n  items:\n  - " + pod("y", "    ") + "\n", workload: 0, wantLine: 13},
 		{name: "a List merged from several mappings", content: "apiVersion: v1\nkind: List\n<<:\n- {}\n- items:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 15},
