@@ -42,7 +42,7 @@ func refreshPSSReport(path string, previous *pssOutputSnapshot, render func(io.W
 	}
 	defer func() { _ = root.Close() }()
 	staged := ".kubescape-" + rand.Text() + ".tmp"
-	temp, err := openNewPredictOutputFile(dir + staged)
+	temp, err := openStagedPredictOutput(root, staged)
 	if err != nil {
 		return fmt.Errorf("cannot stage output file %q: %w", path, err)
 	}

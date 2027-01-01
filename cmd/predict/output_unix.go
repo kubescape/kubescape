@@ -48,7 +48,15 @@ func verifyOpenedPredictOutputTarget(f *os.File, path string, expected predictOu
 }
 
 func openNewPredictOutputFile(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, outputFilePerm)
+	return createPredictFile(os.OpenFile, path)
+}
+
+func openStagedPredictOutput(root *os.Root, name string) (*os.File, error) {
+	return createPredictFile(root.OpenFile, name)
+}
+
+func createPredictFile(open func(string, int, os.FileMode) (*os.File, error), path string) (*os.File, error) {
+	f, err := open(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, outputFilePerm)
 	if err != nil {
 		return nil, err
 	}
