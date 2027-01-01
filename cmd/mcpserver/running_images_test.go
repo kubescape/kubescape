@@ -31,7 +31,7 @@ var (
 // imagePod is a pod of Deployment web.
 func imagePod(name, image, imageID string, phase corev1.PodPhase) *corev1.Pod {
 	return ownedBy("ReplicaSet", "web-5d8f", &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "prod", Labels: map[string]string{"app": "web", "pod-template-hash": "5d8f"}},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "prod", Labels: map[string]string{"app": "web"}},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: image}}},
 		Status: corev1.PodStatus{
 			Phase:             phase,
@@ -90,10 +90,15 @@ func TestGetConfigurationDrift_ProfileImage(t *testing.T) {
 			},
 		},
 		{
+			name: "tag was pushed again, pod of an adopted ReplicaSet", imageTag: tag, imageID: "nginx@" + imageDigestA, live: "nginx:1.27",
+			pods:      []runtime.Object{ownedBy("ReplicaSet", "legacy", imagePod("legacy", "nginx:1.27", "nginx@"+imageDigestB, corev1.PodRunning))},
+			wantError: []string{imageDigestA, imageDigestB},
+		},
+		{
 			name: "pods of another workload with the same labels do not count", imageTag: tag, imageID: "nginx@" + imageDigestA, live: "nginx:1.27",
 			pods: []runtime.Object{
 				ownedBy("Job", "debug", imagePod("debug", "nginx:1.27", "nginx@"+imageDigestB, corev1.PodRunning)),
-				ownedBy("ReplicaSet", "web-canary-5d8f", imagePod("canary", "nginx:1.27", "nginx@"+imageDigestB, corev1.PodRunning)),
+				ownedBy("StatefulSet", "web", imagePod("web-0", "nginx:1.27", "nginx@"+imageDigestB, corev1.PodRunning)),
 			},
 		},
 		{name: "pods cannot be listed", imageTag: tag, imageID: "nginx@" + imageDigestA, live: "nginx:1.27", podsUnavailable: true},

@@ -89,11 +89,12 @@ func runningImageIDs(obj map[string]any, kind, container, liveImage string, list
 	return ids, nil
 }
 
-// ownsPod says whether the workload controls the pod. The ReplicaSets of a
-// Deployment are not read: their names are the Deployment's name and the
-// pod-template-hash that their pods are labeled with.
+// ownsPod says whether the workload controls the pod. The pods of a
+// Deployment are controlled by its ReplicaSets, which are not read, so the
+// pods of any ReplicaSet the selector matches count. Two Deployments should
+// not have overlapping selectors, and if they do, an extra digest can only
+// lead to fewer suggestions.
 func ownsPod(obj map[string]any, kind string, pod *corev1.Pod) bool {
-	workload := unstructured.Unstructured{Object: obj}
 	owner := metav1.GetControllerOf(pod)
 	switch strings.ToLower(kind) {
 	case "pod":
@@ -101,8 +102,9 @@ func ownsPod(obj map[string]any, kind string, pod *corev1.Pod) bool {
 	case "cronjob": // podSelector already picks the pods of its own Jobs
 		return owner != nil && owner.Kind == "Job"
 	case "deployment":
-		return owner != nil && owner.Kind == "ReplicaSet" && owner.Name == workload.GetName()+"-"+pod.Labels["pod-template-hash"]
+		return owner != nil && owner.Kind == "ReplicaSet"
 	default:
+		workload := unstructured.Unstructured{Object: obj}
 		return owner != nil && owner.UID == workload.GetUID()
 	}
 }
