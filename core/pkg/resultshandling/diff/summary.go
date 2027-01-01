@@ -300,7 +300,7 @@ func (a *summaryAccumulator) bucket(name string) *bucketAccumulator {
 }
 
 func (a *summaryAccumulator) severity(value string) *severityAccumulator {
-	value = normalizedSummaryLabel(value)
+	value = severitySummaryLabel(normalizedSeverity(value))
 	if existing := a.severities[value]; existing != nil {
 		return existing
 	}
@@ -311,19 +311,20 @@ func (a *summaryAccumulator) severity(value string) *severityAccumulator {
 
 func (a *summaryAccumulator) control(change ControlChange) *controlAccumulator {
 	id := normalizedSummaryLabel(change.ControlID)
+	severity := normalizedSeverity(change.Severity)
 	if existing := a.controls[id]; existing != nil {
 		if existing.ControlName() == "" {
 			existing.controlName = change.ControlName
 		}
 		if existing.severity == "" {
-			existing.severity = change.Severity
+			existing.severity = severity
 		}
 		return existing
 	}
 	item := &controlAccumulator{
 		controlID:   id,
 		controlName: change.ControlName,
-		severity:    change.Severity,
+		severity:    severity,
 	}
 	a.controls[id] = item
 	return item
@@ -341,17 +342,24 @@ func (a *summaryAccumulator) resource(resourceID string) *resourceAccumulator {
 
 func (b *bucketAccumulator) add(change ControlChange) {
 	b.count++
-	severity := normalizedSummaryLabel(change.Severity)
-	b.severities[severity]++
+	severity := normalizedSeverity(change.Severity)
+	b.severities[severitySummaryLabel(severity)]++
 	controlID := normalizedSummaryLabel(change.ControlID)
 	control := b.controls[controlID]
 	if control == nil {
 		control = &controlCounterAccumulator{
 			controlID:   controlID,
 			controlName: change.ControlName,
-			severity:    change.Severity,
+			severity:    severity,
 		}
 		b.controls[controlID] = control
+	} else {
+		if strings.TrimSpace(control.controlName) == "" {
+			control.controlName = change.ControlName
+		}
+		if control.severity == "" {
+			control.severity = severity
+		}
 	}
 	control.count++
 	resourceID := normalizedSummaryLabel(change.ResourceID)
@@ -415,7 +423,7 @@ func (a *summaryAccumulator) controlSummaries() []ControlSummary {
 		out = append(out, ControlSummary{
 			ControlID:   item.controlID,
 			ControlName: item.controlName,
-			Severity:    item.severity,
+			Severity:    severitySummaryLabel(item.severity),
 			Buckets:     item.buckets,
 		})
 	}
@@ -504,7 +512,7 @@ func controlCounters(counts map[string]*controlCounterAccumulator) []ControlCoun
 		out = append(out, ControlCounter{
 			ControlID:   item.controlID,
 			ControlName: item.controlName,
-			Severity:    item.severity,
+			Severity:    severitySummaryLabel(item.severity),
 			Count:       item.count,
 		})
 	}
@@ -572,8 +580,19 @@ func normalizedSummaryLabel(value string) string {
 	return value
 }
 
+func normalizedSeverity(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+func severitySummaryLabel(value string) string {
+	if value == "" {
+		return "unknown"
+	}
+	return value
+}
+
 func thresholdLabel(value string) string {
-	value = strings.TrimSpace(value)
+	value = normalizedSeverity(value)
 	if value == "" {
 		return "all"
 	}
