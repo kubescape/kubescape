@@ -269,13 +269,6 @@ func isFlagValue(word string) bool {
 	return !flagPattern.MatchString(word) && !isBool(word)
 }
 
-// redactWord masks the secret part of a single argument: the value of a
-// secret NAME=value or --name=value, the value of an "Authorization: ..."
-// style header, and the password of a URL.
-func redactWord(word string) string {
-	return redactWordAt(word, 0)
-}
-
 func redactWordAt(word string, depth int) string {
 	if !redactionWithinLimits(word, depth) {
 		return redactedValue
