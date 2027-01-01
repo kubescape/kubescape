@@ -1443,6 +1443,34 @@ resource's fix path does not map reliably back to a template line. Resources
 from any other source are listed as unfixed with the reason. To generate machine-applicable
 Kustomize JSON 6902 patches for Helm-rendered resources, use `--output-kustomize`.
 
+### Removing fields
+
+Some findings are fixed by removing a field instead of setting one. `fix` removes
+these fields from a manifest file when a failed control asks for it:
+
+- `hostPID`, `hostIPC` and `hostNetwork`
+- `hostPort` of a container port
+- `privileged` of a container, if no other fix sets it to `false`
+- The flagged items of `capabilities.add`
+
+The preview lists them as `remove <path>`. A workload that needs one of them, such
+as a network plugin that runs with `hostNetwork`, stops working without it. Leave
+its control out with `--skip-controls`, for example `--skip-controls C-0041`.
+
+A field stays in place, and its control is listed as unfixed, when:
+
+- Removing it needs a decision. For example, a `hostPath` volume can't be removed
+  without the `volumeMounts` that use it.
+- The manifest changed since the scan, so that the field, its value or its container
+  is no longer the scanned one. Re-scan it first.
+- It is part of a YAML anchor or alias.
+- Another setting needs it. A Windows HostProcess Pod is only valid with `hostNetwork`,
+  and a volume mount with `mountPropagation: Bidirectional` only in a `privileged`
+  container.
+- The resource comes from a cluster scan, a Kustomize overlay or a Helm chart.
+- The resource is not a built-in workload, such as a `Pod`, `Deployment` or
+  `CronJob`. The schema of a custom resource can require the field.
+
 ### Helm values export
 
 `--output-helm-values <file>` writes the suggested `values.yaml` edits for a Helm chart

@@ -93,7 +93,7 @@ A path is resolved against the object it is attached to. For a finding that name
 ### Choosing the kind of path
 
 - The field is present and is what caused the failure, and the person should look at its value: `reviewPaths`.
-- The field is present and removing it is the remedy: `deletePaths`, as `host-network-access` does.
+- The field is present and removing it is the remedy: `deletePaths`, as `host-network-access` does. `kubescape fix` [removes some of these fields](cli-reference.md#removing-fields) from manifest files.
 - The field is missing and has to be added: `fixPaths` with the value the policy requires. The path will not exist in the manifest, and that is expected (see [absent fields](#absent-fields)).
 
 Do not rely on `failedPaths`. Many rules still emit it next to the paths above, which is harmless, but a path that appears only there produces no evidence.
