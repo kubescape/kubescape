@@ -42,6 +42,11 @@ func generateNameOf(resource workloadinterface.IMetadata) string {
 	return generateName
 }
 
+// isGenerateNameOnly reports whether resource has a generateName and no name.
+func isGenerateNameOnly(resource workloadinterface.IMetadata) bool {
+	return generateNameOf(resource) != "" && resource.GetName() == ""
+}
+
 // singleLine keeps a manifest-controlled label on one line and free of terminal
 // control characters, so it cannot fabricate report lines.
 func singleLine(name string) string {

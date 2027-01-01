@@ -146,6 +146,7 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 	}
 
 	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
+	generated := map[string]int{}
 	for _, resource := range groupByManifest(failed) {
 		res, _ := opaSessionObj.GetResource(resource.resourceID)
 
@@ -167,7 +168,17 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 				resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitLab Code Quality")
 				line = codeQualityLine(opaSessionObj, resolver, &evidence, resource.resourceID)
 			}
-			issues = append(issues, toCodeQualityIssue(ctl, &evidence, res, resource.resourceID, resource.relPath, line, cp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID)))
+			issue := toCodeQualityIssue(ctl, &evidence, res, resource.resourceID, resource.relPath, line, cp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID))
+			if isGenerateNameOnly(res) {
+				// Two of these with one prefix are two resources, and GitLab
+				// shows one finding per fingerprint. The first keeps its own,
+				// so adding another doesn't change it.
+				first := issue.Fingerprint
+				if generated[first]++; generated[first] > 1 {
+					issue.Fingerprint = gitLabVulnerabilityID(ctl.GetID(), fmt.Sprintf("%s#%d", first, generated[first]), resource.relPath)
+				}
+			}
+			issues = append(issues, issue)
 		}
 	}
 
@@ -224,10 +235,10 @@ func codeQualityFingerprint(controlID string, resource workloadinterface.IMetada
 		// its prefix stands in: without it, every such resource of a kind in a
 		// namespace and file shares one fingerprint, and GitLab shows one
 		// finding for all of them. A real name cannot contain "*". Two with
-		// the same prefix still share one, as two of the same name would.
+		// the same prefix get the same one here; collectIssues tells them apart.
 		name := resource.GetName()
-		if generateName := generateNameOf(resource); name == "" && generateName != "" {
-			name = generateName + "*"
+		if isGenerateNameOnly(resource) {
+			name = generateNameOf(resource) + "*"
 		}
 		identity = apiGroup(resource.GetApiVersion()) + "/" + resource.GetKind() + "/" + resource.GetNamespace() + "/" + name
 		// an RBAC subject can be bound more than once in the same file

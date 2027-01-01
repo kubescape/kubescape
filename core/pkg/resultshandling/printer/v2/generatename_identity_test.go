@@ -2,34 +2,126 @@ package printer
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
-	"github.com/armosec/armoapi-go/identifiers"
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor"
+	"github.com/kubescape/kubescape/v4/core/pkg/resourcehandler"
 	"github.com/kubescape/opa-utils/exceptions"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
+	"github.com/kubescape/opa-utils/resources"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// generatedJob is a Job as a file scan reads a manifest that only sets
-// generateName: the scan adds an empty name.
-func generatedJob(t *testing.T, generateName, path string) workloadinterface.IMetadata {
+// privilegedJobRule fails every Job whose first container is privileged.
+const privilegedJobRule = `package armo_builtins
+
+deny[msga] {
+	job := input[_]
+	job.kind == "Job"
+	job.spec.template.spec.containers[0].securityContext.privileged == true
+	path := "spec.template.spec.containers[0].securityContext.privileged"
+	msga := {
+		"alertMessage": "privileged Job",
+		"packagename": "armo_builtins",
+		"alertScore": 7,
+		"deletePaths": [path],
+		"failedPaths": [path],
+		"fixPaths": [],
+		"alertObject": {"k8sApiObjects": [job]},
+	}
+}
+`
+
+// jobManifest is a privileged Job with the given name field.
+func jobManifest(nameField string) string {
+	return `apiVersion: batch/v1
+kind: Job
+metadata:
+  ` + nameField + `
+  namespace: prod
+spec:
+  template:
+    spec:
+      containers:
+      - name: c
+        image: nginx:1.25
+        securityContext:
+          privileged: true
+`
+}
+
+// jobDocuments has a document for each generateName.
+func jobDocuments(generateNames ...string) string {
+	documents := make([]string, len(generateNames))
+	for i, generateName := range generateNames {
+		documents[i] = jobManifest("generateName: " + generateName)
+	}
+	return strings.Join(documents, "---\n")
+}
+
+// jobList has the same Jobs as items of a List.
+func jobList(generateNames ...string) string {
+	list := "apiVersion: v1\nkind: List\nitems:\n"
+	for _, generateName := range generateNames {
+		item := strings.ReplaceAll(strings.TrimSpace(jobManifest("generateName: "+generateName)), "\n", "\n  ")
+		list += "- " + item + "\n"
+	}
+	return list
+}
+
+// scanJobs scans files as they are in dir with privilegedJobRule, the way a
+// file scan does, and applies policies.
+func scanJobs(t *testing.T, dir string, files map[string]string, policies []armotypes.PostureExceptionPolicy) *cautils.OPASessionObj {
 	t.Helper()
-	object := map[string]any{
-		"apiVersion": "batch/v1",
-		"kind":       "Job",
-		"metadata":   map[string]any{"generateName": generateName, "name": "", "namespace": "prod"},
+	for name, content := range files {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	}
-	if path != "" {
-		object["sourcePath"] = path
+	rule := reporthandling.PolicyRule{
+		PortalBase:   armotypes.PortalBase{Name: "privileged-job"},
+		RuleLanguage: reporthandling.RegoLanguage,
+		Rule:         privilegedJobRule,
+		Match:        []reporthandling.RuleMatchObjects{{APIGroups: []string{"batch"}, APIVersions: []string{"v1"}, Resources: []string{"jobs"}}},
 	}
-	workload := workloadinterface.NewWorkloadObj(object)
-	require.NotNil(t, workload)
-	return workload
+	framework := reporthandling.Framework{
+		PortalBase: armotypes.PortalBase{Name: "test"},
+		Controls:   []reporthandling.Control{{ControlID: "C-0057", PortalBase: armotypes.PortalBase{Name: "Privileged container"}, BaseScore: 8, Rules: []reporthandling.PolicyRule{rule}}},
+	}
+	info := &cautils.ScanInfo{InputPatterns: []string{dir}}
+	session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, info, nil)
+	k8sResources, all, _, _, err := resourcehandler.NewFileResourceHandler().GetResources(context.Background(), session, info)
+	require.NoError(t, err)
+	session.K8SResources, session.AllResources = k8sResources, all
+	session.Exceptions = policies
+	processor := opaprocessor.NewOPAProcessor(session, resources.NewRegoDependenciesDataMock(), "", "", "", false, nil)
+	require.NoError(t, processor.ProcessRulesListener(context.Background(), nil))
+	return session
+}
+
+// failedJobs returns the display names of the Jobs that session reports as
+// failed, sorted.
+func failedJobs(session *cautils.OPASessionObj) []string {
+	names := []string{}
+	for id, result := range session.ResourcesResult {
+		if cautils.ResourceStatus(&session.Report.SummaryDetails, &result).IsFailed() {
+			resource, _ := session.GetResource(id)
+			names = append(names, resourceDisplayName(resource))
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 func TestCodeQualityFingerprintTellsGenerateNameResourcesApart(t *testing.T) {
@@ -54,47 +146,98 @@ func TestCodeQualityFingerprintTellsGenerateNameResourcesApart(t *testing.T) {
 		"a resource with a name is fingerprinted by its name")
 }
 
-func TestExceptionsBaselineCoversGenerateNameResources(t *testing.T) {
-	migrate := generatedJob(t, "migrate-", "jobs.yaml:0")
-	seed := generatedJob(t, "seed-", "jobs.yaml:1")
-	session := &cautils.OPASessionObj{
-		Report:       &reporthandlingv2.PostureReport{},
-		AllResources: map[string]workloadinterface.IMetadata{"migrate": migrate},
-		ResourcesResult: map[string]resourcesresults.Result{
-			"migrate": {AssociatedControls: []resourcesresults.ResourceAssociatedControl{failedControl("C-0057")}},
-		},
+// Two Jobs of one file never share a fingerprint, also when their generateName
+// is the same, and adding a Job keeps the fingerprints there were.
+func TestCodeQualityFingerprintsOfGenerateNameJobsAreUnique(t *testing.T) {
+	fingerprints := func(generateNames ...string) []string {
+		session := scanJobs(t, t.TempDir(), map[string]string{"jobs.yaml": jobDocuments(generateNames...)}, nil)
+		var got []string
+		for _, issue := range (&GitLabCodeQualityPrinter{}).collectIssues(context.Background(), session) {
+			got = append(got, issue.Fingerprint)
+		}
+		require.Len(t, got, len(generateNames))
+		slices.Sort(got)
+		assert.Len(t, slices.Compact(slices.Clone(got)), len(generateNames), "%v", generateNames)
+		return got
 	}
 
-	policies := buildExceptionPolicies(context.Background(), session)
-	require.Len(t, policies, 1)
-	require.Len(t, policies[0].Resources, 1)
-	assert.Equal(t, map[string]string{
-		identifiers.AttributeKind:      "Job",
-		identifiers.AttributeName:      "^$",
-		identifiers.AttributeNamespace: "prod",
-		identifiers.AttributePath:      `jobs\.yaml:0`,
-	}, policies[0].Resources[0].Attributes)
-
-	processor := exceptions.NewProcessor()
-	assert.NotEmpty(t, processor.GetResourceExceptions(policies, migrate, ""),
-		"the resource the exception was generated for must match")
-	assert.Empty(t, processor.GetResourceExceptions(policies, seed, ""),
-		"another document of the file must not be silenced")
-	named := exceptionsWorkloadFromFile(t, "Job", "prod", "migrate-x7k2p", "jobs.yaml:0")
-	assert.Empty(t, processor.GetResourceExceptions(policies, named, ""),
-		"a named resource in the same document must not be silenced")
+	migrate := fingerprints("migrate-")
+	assert.Subset(t, fingerprints("migrate-", "seed-"), migrate)
+	assert.Subset(t, fingerprints("seed-", "migrate-"), migrate, "a Job inserted before it")
+	twice := fingerprints("migrate-", "migrate-")
+	assert.Subset(t, twice, migrate)
+	assert.Subset(t, fingerprints("migrate-", "seed-", "migrate-", "migrate-"), twice)
 }
 
-// Without a source path, as from a cluster, nothing would tell such resources
-// apart, so they are still left out.
-func TestExceptionsBaselineSkipsGenerateNameResourcesWithoutAPath(t *testing.T) {
+// A baseline must not cover a Job that was not there when it was written.
+// Nothing in an exception tells two nameless Jobs apart: a document's index
+// changes when another is inserted, and a Helm template can give several of
+// them one path. So they are left out, and still reported.
+func TestExceptionsBaselineNeverCoversAnotherNamelessJob(t *testing.T) {
+	const (
+		chart  = "apiVersion: v2\nname: demo\nversion: 0.1.0\n"
+		values = "values.yaml"
+	)
+	ranged := "{{- range .Values.jobs }}\n---\n" + jobManifest("generateName: {{ . }}") + "{{- end }}\n"
+	tests := []struct {
+		name          string
+		before, after map[string]string
+		want          []string
+	}{
+		{"a document added after", map[string]string{"jobs.yaml": jobDocuments("migrate-")}, map[string]string{"jobs.yaml": jobDocuments("migrate-", "seed-")}, []string{"migrate-*", "seed-*"}},
+		{"a document inserted before", map[string]string{"jobs.yaml": jobDocuments("migrate-")}, map[string]string{"jobs.yaml": jobDocuments("seed-", "migrate-")}, []string{"migrate-*", "seed-*"}},
+		{"reordered, with one more", map[string]string{"jobs.yaml": jobDocuments("migrate-", "clean-")}, map[string]string{"jobs.yaml": jobDocuments("clean-", "seed-", "migrate-")}, []string{"clean-*", "migrate-*", "seed-*"}},
+		{"replaced", map[string]string{"jobs.yaml": jobDocuments("migrate-")}, map[string]string{"jobs.yaml": jobDocuments("seed-")}, []string{"seed-*"}},
+		{"an item inserted in a List", map[string]string{"jobs.yaml": jobList("migrate-")}, map[string]string{"jobs.yaml": jobList("seed-", "migrate-")}, []string{"migrate-*", "seed-*"}},
+		{"a Helm template with two documents", map[string]string{"Chart.yaml": chart, "templates/jobs.yaml": jobDocuments("migrate-")}, map[string]string{"templates/jobs.yaml": jobDocuments("seed-", "migrate-")}, []string{"migrate-*", "seed-*"}},
+		// The scan gives both Jobs of the range one ID and keeps the last.
+		{"a Helm range", map[string]string{"Chart.yaml": chart, values: "jobs: [migrate-]\n", "templates/jobs.yaml": ranged}, map[string]string{values: "jobs: [migrate-, seed-]\n"}, []string{"seed-*"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// A named Job in a file of its own shows that the baseline works.
+			named := "named.yaml"
+			if _, helm := tt.before["Chart.yaml"]; helm {
+				named = "templates/named.yaml"
+			}
+			tt.before[named] = jobManifest("name: backup")
+			dir := t.TempDir()
+
+			baseline := scanJobs(t, dir, tt.before, nil)
+			require.Contains(t, failedJobs(baseline), "backup")
+			require.Contains(t, failedJobs(baseline), "migrate-*")
+
+			policies := buildExceptionPolicies(context.Background(), baseline)
+			assert.Equal(t, tt.want, failedJobs(scanJobs(t, dir, tt.after, policies)))
+		})
+	}
+}
+
+// Kustomize gives everything it renders the overlay's path. It refuses to
+// render a resource without a name today, so this one is not from a scan.
+func TestExceptionsBaselineNeverCoversANamelessJobOfTheSameOverlay(t *testing.T) {
+	job := func(generateName string) *localworkload.LocalWorkload {
+		workload := localworkload.NewLocalWorkload(map[string]any{
+			"apiVersion": "batch/v1", "kind": "Job",
+			"metadata": map[string]any{"generateName": generateName, "namespace": "prod"},
+		})
+		workload.SetPath("/repo/overlay")
+		return workload
+	}
 	session := &cautils.OPASessionObj{
-		Report:       &reporthandlingv2.PostureReport{},
-		AllResources: map[string]workloadinterface.IMetadata{"migrate": generatedJob(t, "migrate-", "")},
+		Report: &reporthandlingv2.PostureReport{},
+		AllResources: map[string]workloadinterface.IMetadata{
+			"migrate": job("migrate-"),
+			"backup":  exceptionsWorkloadFromFile(t, "Job", "prod", "backup", "/repo/overlay"),
+		},
 		ResourcesResult: map[string]resourcesresults.Result{
 			"migrate": {AssociatedControls: []resourcesresults.ResourceAssociatedControl{failedControl("C-0057")}},
+			"backup":  {AssociatedControls: []resourcesresults.ResourceAssociatedControl{failedControl("C-0057")}},
 		},
 	}
-
-	assert.Empty(t, buildExceptionPolicies(context.Background(), session))
+	policies := buildExceptionPolicies(context.Background(), session)
+	require.Len(t, policies, 1)
+	processor := exceptions.NewProcessor()
+	assert.NotEmpty(t, processor.GetResourceExceptions(policies, session.AllResources["backup"], ""))
+	assert.Empty(t, processor.GetResourceExceptions(policies, job("seed-"), ""))
 }

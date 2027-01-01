@@ -32,10 +32,6 @@ const (
 	// processor skips the axis entirely and the policy then covers every
 	// namespace.
 	emptyNamespacePattern = "^$"
-	// emptyNamePattern pins a designator to a resource with no name, which a
-	// manifest that only sets metadata.generateName gives. An absent name
-	// attribute would match every name.
-	emptyNamePattern = "^$"
 
 	// namespaceKind is compared against the namespace axis by its own name, see
 	// namespaceAttribute.
@@ -231,11 +227,7 @@ func collectFailures(ctx context.Context, opaSessionObj *cautils.OPASessionObj) 
 			name:      resource.GetName(),
 			path:      sourcePath(resource),
 		}
-		// A manifest that only sets generateName has no name until the API
-		// server assigns one. Its source path, which holds the document's index
-		// in its file, still pins it to one object.
-		generated := key.name == "" && key.path != "" && generateNameOf(resource) != ""
-		if key.kind == "" || (key.name == "" && !generated) {
+		if key.kind == "" || key.name == "" {
 			if hasFailedControl(summary, result) {
 				logger.L().Ctx(ctx).Warning("skipping failed resource with no kind or name; its findings are not in the baseline",
 					helpers.String("resourceID", resourceID))
@@ -334,9 +326,6 @@ func designators(keys map[resourceKey]struct{}) []identifiers.PortalDesignator {
 		attributes := map[string]string{
 			identifiers.AttributeKind: regexp.QuoteMeta(key.kind),
 			identifiers.AttributeName: regexp.QuoteMeta(key.name),
-		}
-		if key.name == "" {
-			attributes[identifiers.AttributeName] = emptyNamePattern
 		}
 		attributes[identifiers.AttributeNamespace] = namespaceAttribute(key)
 		// A repository can declare the same object in several files, a kustomize
