@@ -145,7 +145,7 @@ func TestWindowsPredictLongPath_DanglingSymlinkParentDoesNotFallbackLexically(t 
 	require.Error(t, err)
 	assert.True(t, os.IsNotExist(err), "dangling symlink parent must fail instead of falling back lexically, got: %v", err)
 
-	_, err = openPredictOutputFile(outputPath)
+	_, err = openNewPredictOutputFile(outputPath)
 	require.Error(t, err)
 
 	err = writeOutput(sampleResult(), "json", outputPath, false)

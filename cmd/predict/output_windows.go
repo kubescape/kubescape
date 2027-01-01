@@ -186,6 +186,14 @@ func readPredictHandleIdentity(h windows.Handle, path string) (predictOutputTarg
 	}, nil
 }
 
+func statPredictOutput(path string) (os.FileInfo, error) {
+	resolved, err := windowsPredictLongPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return os.Stat(resolved)
+}
+
 func capturePredictOutputTarget(path string) (predictOutputTarget, bool, error) {
 	if err := rejectWindowsNamedStream(path); err != nil {
 		return predictOutputTarget{}, false, err
@@ -305,14 +313,6 @@ func predictOwnerOnlyDACLForSID(sid *windows.SID) (*windows.ACL, error) {
 		return nil, fmt.Errorf("build owner-only Windows DACL: %w", err)
 	}
 	return dacl, nil
-}
-
-func predictOwnerOnlyDACL() (*windows.ACL, error) {
-	tokenUser, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return nil, fmt.Errorf("resolve current Windows user SID: %w", err)
-	}
-	return predictOwnerOnlyDACLForSID(tokenUser.User.Sid)
 }
 
 func predictOwnerOnlySecurityDescriptor(pinner *runtime.Pinner) (*windows.SECURITY_DESCRIPTOR, *windows.ACL, *windows.Tokenuser, error) {
@@ -444,28 +444,6 @@ func openExistingPredictOutputNoFollow(path string) (*os.File, error) {
 		return nil, err
 	}
 	return os.NewFile(uintptr(h), path), nil
-}
-
-func restrictPredictOutputFile(f *os.File) error {
-	dacl, err := predictOwnerOnlyDACL()
-	if err != nil {
-		return err
-	}
-	err = windows.SetSecurityInfo(
-		windows.Handle(f.Fd()),
-		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
-		nil,
-		dacl,
-		nil,
-	)
-	runtime.KeepAlive(f)
-	runtime.KeepAlive(dacl)
-	if err != nil {
-		return fmt.Errorf("set owner-only Windows DACL: %w", err)
-	}
-	return nil
 }
 
 func isPredictSymlinkPrivilegeError(err error) bool {

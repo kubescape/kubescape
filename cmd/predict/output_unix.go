@@ -12,6 +12,10 @@ type predictOutputTarget struct {
 	info os.FileInfo
 }
 
+func statPredictOutput(path string) (os.FileInfo, error) {
+	return os.Stat(path)
+}
+
 func capturePredictOutputTarget(path string) (predictOutputTarget, bool, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -57,10 +61,6 @@ func openNewPredictOutputFile(path string) (*os.File, error) {
 
 func openExistingPredictOutputNoFollow(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, outputFilePerm)
-}
-
-func restrictPredictOutputFile(f *os.File) error {
-	return f.Chmod(outputFilePerm)
 }
 
 func isPredictSymlinkPrivilegeError(_ error) bool {

@@ -81,7 +81,7 @@ func TestValidatePSSOutput_RejectsInputBehindParentSymlinkAfterMissingDirectory(
 	require.NoError(t, os.WriteFile(input, []byte("keep me"), 0o600))
 	symlinkOrSkip(t, filepath.Join("store", "real"), filepath.Join(dir, "alias"))
 
-	err := validatePSSOutput(rawJoinPath(dir, "new", "..", "alias", "..", "pod.yaml"), []string{input}, nil)
+	_, err := validatePSSOutput(rawJoinPath(dir, "new", "..", "alias", "..", "pod.yaml"), []string{input}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "would overwrite input manifest")
 	assert.NoDirExists(t, filepath.Join(dir, "new"))
