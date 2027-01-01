@@ -944,11 +944,23 @@ and the JSON report lists the affected IDs in
 `scanCoverage.missingNamespaceControls`.
 
 This applies to errors that stop a whole control. An expression in a CEL policy
-that does not compile or exceeds its cost budget is recorded for each resource
-instead: the scan logs a warning and skips the resource for that control. By
-itself, such an error fails neither `--severity-threshold` nor
-`--fail-coverage-below 100`. Check the scan log for `CEL evaluation error` when
-you add a CEL policy with `--custom-rules`.
+that does not compile or exceeds its cost budget is handled for each resource
+instead, and the outcome depends on the rest of the policy:
+
+- A validation or match condition with such an error logs a warning and skips
+  the resource for that control. By itself, the skip fails neither
+  `--severity-threshold` nor `--fail-coverage-below 100`.
+- If another validation in the same policy is violated, the resource is reported
+  as failed rather than skipped, and that failure counts for
+  `--severity-threshold`.
+- A match condition that does not compile is ignored, without a warning, when
+  another match condition is false: the policy does not apply to the resource.
+- A `messageExpression` with such an error does not change the verdict. The
+  violation is reported with the static `message`, or a default one, and the
+  `messageExpression` error is not logged.
+
+Check the scan log for `CEL evaluation error` when you add a CEL policy with
+`--custom-rules`, but do not rely on it to catch every broken expression.
 
 ### Scan coverage reporting across output formats
 
