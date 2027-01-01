@@ -3007,7 +3007,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	if onBeforeImageScanServiceInit != nil {
 		onBeforeImageScanServiceInit()
 	}
-	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, imgScanInfo.UseDefaultMatchers, nil, shouldUpdate)
+	svc, err := imagescan.NewScanServiceWithContext(ctx, distCfg, installCfg, imgScanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {
 		logger.L().StopError(fmt.Sprintf("Failed to initialize image scanner: %s", err))
 		recordIncompleteImageScan(ctx, scanInfo)
