@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/zclconf/go-cty/cty"
@@ -234,10 +235,11 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 		}
 		for j, manifest := range manifests {
 			workloadPath := terraformWorkloadPath(src, offset+j)
-			// List items share the enclosing manifest's workload path.
+			// List items share the enclosing manifest's workload path, and so do
+			// the objects of a ClusterServiceVersion.
 			location := manifest.source.SourceLocation
 			location.Instance = td.moduleInstance + location.Instance
-			if _, list, _ := listEnvelopeKind(manifest.object); !list {
+			if _, list, _ := listEnvelopeKind(manifest.object); !list && !olmbundle.Is(manifest.object) {
 				location.tree = manifest.source
 			}
 			location.sensitiveFields = terraformWorkloadFields(manifest.object, manifest.sensitiveFields)

@@ -15,6 +15,7 @@ import (
 	"unicode/utf16"
 	"unicode/utf8"
 
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 
@@ -573,7 +574,7 @@ func parseDocuments(data []byte, source, file string) ([]LocalWorkload, error) {
 				return nil, fmt.Errorf("document %d record %d in %s: kind is required", docIndex, recordIndex, source)
 			}
 
-			if listKind, isList := listEnvelopeKind(u.Object); isList {
+			if listKind, isList := listEnvelopeKind(u.Object); isList || olmbundle.Is(u.Object) {
 				// Each item is located at its own node in the record, where
 				// one can be found; otherwise at the List.
 				var listText *recordText
@@ -983,28 +984,7 @@ func lineBreakLen(text []byte) int {
 // object, which is another item or not an item at all. Otherwise it returns
 // nil, or a nil entry for an item that cannot be located.
 func listItemNodes(list *yaml.Node, count int) []*yaml.Node {
-	if list == nil || list.Kind != yaml.MappingNode {
-		return nil
-	}
-	var items *yaml.Node
-	for i := 0; i+1 < len(list.Content); i += 2 {
-		key := list.Content[i]
-		if key.Kind == yaml.AliasNode || (key.Kind == yaml.ScalarNode && (key.Value == "<<" || key.ShortTag() == "!!binary")) {
-			// An alias key can stand for "items", as can the Base64 of a
-			// "!!binary" key, and a merge key can bring in items of its own.
-			// Each can replace the written items in the decoded List, so no
-			// item node is certain.
-			return nil
-		}
-		if key.Kind != yaml.ScalarNode || key.Value != "items" {
-			continue
-		}
-		if items != nil {
-			// Which of two "items" the decoder kept is not known here.
-			return nil
-		}
-		items = list.Content[i+1]
-	}
+	items := fieldNode(list, "items")
 	if items == nil || items.Kind != yaml.SequenceNode || len(items.Content) != count {
 		return nil
 	}
@@ -1015,6 +995,34 @@ func listItemNodes(list *yaml.Node, count int) []*yaml.Node {
 		}
 	}
 	return nodes
+}
+
+// fieldNode returns the node of a field in the mapping node list, when it is
+// certain to be the value the decoder read, or nil.
+func fieldNode(list *yaml.Node, field string) *yaml.Node {
+	if list == nil || list.Kind != yaml.MappingNode {
+		return nil
+	}
+	var items *yaml.Node
+	for i := 0; i+1 < len(list.Content); i += 2 {
+		key := list.Content[i]
+		if key.Kind == yaml.AliasNode || (key.Kind == yaml.ScalarNode && (key.Value == "<<" || key.ShortTag() == "!!binary")) {
+			// An alias key can stand for the field, as can the Base64 of a
+			// "!!binary" key, and a merge key can bring in items of its own.
+			// Each can replace the written field in the decoded object, so no
+			// node is certain.
+			return nil
+		}
+		if key.Kind != yaml.ScalarNode || key.Value != field {
+			continue
+		}
+		if items != nil {
+			// Which of two equal fields the decoder kept is not known here.
+			return nil
+		}
+		items = list.Content[i+1]
+	}
+	return items
 }
 
 // contentOffset returns the offset of the first character of doc that is not
@@ -1130,6 +1138,9 @@ type listMember struct {
 // restoring item type metadata if omitted, and recursively unwrapping any nested lists.
 // node is the List's mapping node, or nil when the List is not to be located.
 func expandListEnvelope(u *unstructured.Unstructured, listKind string, node *yaml.Node) ([]listMember, error) {
+	if olmbundle.Is(u.Object) {
+		return expandClusterServiceVersion(u, node)
+	}
 	itemsRaw, ok := u.Object["items"]
 	if !ok || itemsRaw == nil {
 		return nil, fmt.Errorf("%s.items must be an array", listKind)
@@ -1179,7 +1190,7 @@ func expandListEnvelope(u *unstructured.Unstructured, listKind string, node *yam
 		if itemNodes != nil {
 			itemNode = itemNodes[i]
 		}
-		if nestedKind, isList := listEnvelopeKind(item.Object); isList {
+		if nestedKind, isList := listEnvelopeKind(item.Object); isList || olmbundle.Is(item.Object) {
 			nestedMembers, err := expandListEnvelope(&item, nestedKind, itemNode)
 			if err != nil {
 				return nil, fmt.Errorf("%s.items[%d]: %w", listKind, i, err)
@@ -1195,6 +1206,34 @@ func expandListEnvelope(u *unstructured.Unstructured, listKind string, node *yam
 		} else if isSupportedWorkload(&item) || embedsPodSpec(&item) {
 			results = append(results, listMember{object: item, node: itemNode})
 		}
+	}
+	return results, nil
+}
+
+// expandClusterServiceVersion returns the Deployments that OLM creates for an
+// operator. node is the mapping node of the ClusterServiceVersion, or nil when
+// they are not to be located.
+func expandClusterServiceVersion(u *unstructured.Unstructured, node *yaml.Node) ([]listMember, error) {
+	objects, err := olmbundle.Objects(u.Object)
+	if err != nil {
+		return nil, err
+	}
+	var results []listMember
+	for _, object := range objects {
+		item := unstructured.Unstructured{Object: object.Object}
+		if !isSupportedWorkload(&item) {
+			continue
+		}
+		path, index := olmbundle.SectionPath(object.Position[0]), object.Position[1]
+		list := node
+		for _, key := range path[:len(path)-1] {
+			list = fieldNode(list, key)
+		}
+		member := listMember{object: item}
+		if entries := fieldNode(list, path[len(path)-1]); entries != nil && entries.Kind == yaml.SequenceNode && index < len(entries.Content) && entries.Content[index].Kind == yaml.MappingNode {
+			member.node = entries.Content[index]
+		}
+		results = append(results, member)
 	}
 	return results, nil
 }

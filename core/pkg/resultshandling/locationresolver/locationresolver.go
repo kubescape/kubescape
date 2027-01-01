@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
@@ -121,7 +122,9 @@ type WorkloadDocument = struct {
 	Document int
 	// Items leads from the document to a workload that is an item of a List
 	// or a YAML list: at each level, its index in the List's items or in the
-	// sequence. It is empty for a workload that is a whole document.
+	// sequence. For an object that a ClusterServiceVersion installs, the
+	// olmbundle.Object.Position of its entry follows. It is empty for a workload
+	// that is a whole document.
 	Items []int
 }
 
@@ -385,19 +388,40 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 // listItem follows items from a document to the item of a List or YAML list
 // it names, or returns nil if the document has no such item.
 func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
-	for _, i := range items {
+	for len(items) > 0 {
 		node = unalias(node)
-		if node.Kind == yqlib.MappingNode {
+		if keys := installedListPath(node, items); keys != nil {
+			for _, key := range keys {
+				if node = unalias(mappingValue(node, key)); node == nil || (node.Kind != yqlib.MappingNode && node.Kind != yqlib.SequenceNode) {
+					return nil
+				}
+			}
+			items = items[1:]
+		} else if node.Kind == yqlib.MappingNode {
 			if node = unalias(mappingValue(node, "items")); node == nil {
 				return nil
 			}
 		}
+		i := items[0]
 		if node.Kind != yqlib.SequenceNode || i < 0 || i >= len(node.Content) {
 			return nil
 		}
-		node = node.Content[i]
+		node, items = node.Content[i], items[1:]
 	}
 	return node
+}
+
+// installedListPath returns the keys that lead from a ClusterServiceVersion to
+// the list that items starts with the number of, or nil for any other node.
+func installedListPath(node *yqlib.CandidateNode, items []int) []string {
+	if node.Kind != yqlib.MappingNode || len(items) < 2 {
+		return nil
+	}
+	kind, apiVersion := unalias(mappingValue(node, "kind")), unalias(mappingValue(node, "apiVersion"))
+	if kind == nil || apiVersion == nil || !olmbundle.Is(map[string]any{"kind": kind.Value, "apiVersion": apiVersion.Value}) {
+		return nil
+	}
+	return olmbundle.SectionPath(items[0])
 }
 
 // mappingValue returns the value of key in a mapping, or nil. As in YAML 1.1
@@ -806,6 +830,9 @@ func copyDecoded(value any) any {
 func itemOf(value any, items []int) (map[string]any, error) {
 	for _, i := range items {
 		if mapping, ok := value.(map[string]any); ok {
+			if olmbundle.Is(mapping) {
+				return nil, errors.New("the object is not in the document as it is installed")
+			}
 			value = mapping["items"]
 		}
 		sequence, ok := value.([]any)
