@@ -18,6 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -27,15 +28,22 @@ var (
 	imageDigestB = "sha256:" + strings.Repeat("b", 64)
 )
 
+// imagePod is a pod of Deployment web.
 func imagePod(name, image, imageID string, phase corev1.PodPhase) *corev1.Pod {
-	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "prod", Labels: map[string]string{"app": "web", "job-name": "web-1"}},
+	return ownedBy("ReplicaSet", "web-5d8f", &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "prod", Labels: map[string]string{"app": "web", "pod-template-hash": "5d8f"}},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: image}}},
 		Status: corev1.PodStatus{
 			Phase:             phase,
 			ContainerStatuses: []corev1.ContainerStatus{{Name: "app", Image: image, ImageID: imageID}},
 		},
-	}
+	})
+}
+
+func ownedBy(kind, name string, pod *corev1.Pod) *corev1.Pod {
+	controller := true
+	pod.OwnerReferences = []metav1.OwnerReference{{Kind: kind, Name: name, UID: types.UID(name + "-uid"), Controller: &controller}}
+	return pod
 }
 
 func imageDeployment(image string) *appsv1.Deployment {
@@ -81,6 +89,13 @@ func TestGetConfigurationDrift_ProfileImage(t *testing.T) {
 				imagePod("done", "nginx:1.27", "nginx@"+imageDigestB, corev1.PodSucceeded),
 			},
 		},
+		{
+			name: "pods of another workload with the same labels do not count", imageTag: tag, imageID: "nginx@" + imageDigestA, live: "nginx:1.27",
+			pods: []runtime.Object{
+				ownedBy("Job", "debug", imagePod("debug", "nginx:1.27", "nginx@"+imageDigestB, corev1.PodRunning)),
+				ownedBy("ReplicaSet", "web-canary-5d8f", imagePod("canary", "nginx:1.27", "nginx@"+imageDigestB, corev1.PodRunning)),
+			},
+		},
 		{name: "pods cannot be listed", imageTag: tag, imageID: "nginx@" + imageDigestA, live: "nginx:1.27", podsUnavailable: true},
 	}
 	for _, tt := range tests {
@@ -123,18 +138,29 @@ func TestGetConfigurationDrift_ProfileImage(t *testing.T) {
 func TestRunningImageIDs_Selectors(t *testing.T) {
 	pod := imagePod("web-0", "nginx", "nginx@"+imageDigestA, corev1.PodRunning)
 	cronJob := &batchv1.CronJob{Status: batchv1.CronJobStatus{Active: []corev1.ObjectReference{{Name: "web-1"}, {Name: "web-2"}}}}
+	cronPod := ownedBy("Job", "web-1", pod.DeepCopy())
+	setPod := ownedBy("StatefulSet", "web", pod.DeepCopy())
+	set := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", UID: "web-uid"},
+		Spec:       appsv1.StatefulSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}},
+	}
+	otherSet := set.DeepCopy()
+	otherSet.UID = "other-uid"
 	noSelector := imageDeployment("nginx")
 	noSelector.Spec.Selector = &metav1.LabelSelector{}
 
 	for name, tt := range map[string]struct {
 		obj      any
 		kind     string
-		selector string // "" when no pods must be listed
+		pod      *corev1.Pod // pod when nil
+		selector string      // "" when no pods must be listed
 		want     []string
 	}{
 		"Pod":                        {obj: pod, kind: "pod", want: []string{"nginx@" + imageDigestA}},
 		"Deployment":                 {obj: imageDeployment("nginx"), kind: "Deployment", selector: "app=web", want: []string{"nginx@" + imageDigestA}},
-		"CronJob":                    {obj: cronJob, kind: "CronJob", selector: "job-name in (web-1,web-2)", want: []string{"nginx@" + imageDigestA}},
+		"CronJob":                    {obj: cronJob, kind: "CronJob", pod: cronPod, selector: "job-name in (web-1,web-2)", want: []string{"nginx@" + imageDigestA}},
+		"StatefulSet":                {obj: set, kind: "StatefulSet", pod: setPod, selector: "app=web", want: []string{"nginx@" + imageDigestA}},
+		"pod of another StatefulSet": {obj: otherSet, kind: "StatefulSet", pod: setPod, selector: "app=web"},
 		"CronJob with no active Job": {obj: &batchv1.CronJob{}, kind: "CronJob"},
 		"empty selector":             {obj: noSelector, kind: "Deployment"},
 	} {
@@ -146,6 +172,9 @@ func TestRunningImageIDs_Selectors(t *testing.T) {
 			var listed string
 			ids, err := runningImageIDs(obj, tt.kind, "", "nginx", func(selector string) ([]corev1.Pod, error) {
 				listed = selector
+				if tt.pod != nil {
+					return []corev1.Pod{*tt.pod}, nil
+				}
 				return []corev1.Pod{*pod}, nil
 			})
 			require.NoError(t, err)

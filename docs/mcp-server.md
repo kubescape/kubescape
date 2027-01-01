@@ -842,7 +842,7 @@ Compare a workload's container profile with the workload's manifest in the clust
 
 If the profile has `kubescape.io/workload-kind` or `kubescape.io/workload-name` labels that name a different workload than the arguments, the tool returns `INVALID_ARGUMENT`. A profile without these labels is compared with the named workload as given.
 
-The tool also returns `INVALID_ARGUMENT`, naming both images, when the profile was recorded for another image than the container runs now, or does not record its image. During a rollout, the profiles of the old and the new image can both be stored. Images are compared as in [`explain_workload_risk`](#explain_workload_risk): an image pinned by digest by its digest, any other by its name and by the digest its running pods report.
+The tool also returns `INVALID_ARGUMENT` when the profile was recorded for another image than the container runs now, naming both images, or when the profile does not record its image. During a rollout, the profiles of the old and the new image can both be stored. Images are compared as in [`explain_workload_risk`](#explain_workload_risk): an image pinned by digest by its digest, any other by its name and by the digest its running pods report.
 
 The profile's `kubescape.io/workload-container-name` label says which container it describes. Without that label, the tool can only compare a workload that has exactly one regular container. If no eligible container matches, the tool returns `null` without performing a comparison. It also returns `null` when a comparison produces no suggestions. `null` alone cannot distinguish these outcomes. A future structured response could report whether a comparison was performed alongside the list of suggestions.
 

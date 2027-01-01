@@ -46,7 +46,7 @@ func dynamicPodLister(ctx context.Context, client dynamic.Interface, namespace s
 // runningImageIDs returns the imageIDs the workload's running pods report for
 // a container (the only regular one when container is ""). Pods whose spec has
 // another image than liveImage are left out: they belong to an earlier pod
-// template.
+// template. So are pods of other workloads that the selector matches too.
 func runningImageIDs(obj map[string]any, kind, container, liveImage string, list podLister) ([]string, error) {
 	var pods []corev1.Pod
 	if strings.EqualFold(kind, "Pod") {
@@ -68,7 +68,7 @@ func runningImageIDs(obj map[string]any, kind, container, liveImage string, list
 	var ids []string
 	for i := range pods {
 		pod := &pods[i]
-		if pod.Status.Phase != corev1.PodRunning {
+		if pod.Status.Phase != corev1.PodRunning || !ownsPod(obj, kind, pod) {
 			continue
 		}
 		target := container
@@ -87,6 +87,24 @@ func runningImageIDs(obj map[string]any, kind, container, liveImage string, list
 		}
 	}
 	return ids, nil
+}
+
+// ownsPod says whether the workload controls the pod. The ReplicaSets of a
+// Deployment are not read: their names are the Deployment's name and the
+// pod-template-hash that their pods are labeled with.
+func ownsPod(obj map[string]any, kind string, pod *corev1.Pod) bool {
+	workload := unstructured.Unstructured{Object: obj}
+	owner := metav1.GetControllerOf(pod)
+	switch strings.ToLower(kind) {
+	case "pod":
+		return true
+	case "cronjob": // podSelector already picks the pods of its own Jobs
+		return owner != nil && owner.Kind == "Job"
+	case "deployment":
+		return owner != nil && owner.Kind == "ReplicaSet" && owner.Name == workload.GetName()+"-"+pod.Labels["pod-template-hash"]
+	default:
+		return owner != nil && owner.UID == workload.GetUID()
+	}
 }
 
 func podRunsImage(pod *corev1.Pod, container, image string) bool {
