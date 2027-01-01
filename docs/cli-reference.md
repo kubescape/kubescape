@@ -2499,6 +2499,30 @@ kubescape list <type> [flags]
 | `--format <format>` | Output format: `pretty-print`, `json`, `yaml`, `csv` | `pretty-print` |
 | `--framework <name>` | Only applies to `controls`. List the controls that belong to this framework (case-insensitive) | - |
 | `--search <text>` | Only applies to `controls`. Case-insensitive match against control ID, name or framework | - |
+| `--use-artifacts-from <dir>` | Read the local policy inventory. Applies to `frameworks` and `controls` | - |
+
+### Offline policy listing
+
+Download the bundle on a connected machine with `kubescape download artifacts --output ./artifacts`.
+Copy the directory to the offline machine and run:
+
+```bash
+kubescape list frameworks --use-artifacts-from ./artifacts
+kubescape list controls --use-artifacts-from ./artifacts
+kubescape list controls --use-artifacts-from ./artifacts --framework NSA
+kubescape list controls --use-artifacts-from ./artifacts --search container --format json
+kubescape scan --use-artifacts-from ./artifacts
+```
+
+Listing reads the selected directory only. Use `--format` as usual and combine
+`--framework` and `--search` for controls. The framework filter uses the local
+catalog. `--account`, `--access-key`, and `--server` are incompatible with offline listing.
+
+An unreadable directory, a file passed as the directory, or a directory with no
+usable policies for the target returns an error. Listing skips unrelated and
+invalid files in a mixed directory. A valid catalog with no matches returns an
+empty result. Standalone control files are included in `list controls`, and
+the synthetic `AllControls` descriptor does not add a framework association.
 
 ### Control configuration
 
