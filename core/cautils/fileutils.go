@@ -1064,6 +1064,16 @@ func (result KustomizeRenderResult) OwnsPlainFile(path string) bool {
 	return result.ownedSourcePathSet.containsAny(aliases)
 }
 
+// ReadsFile reports whether a successful build names path itself as an input.
+// OwnsPlainFile also covers what lies below an owned directory, such as one of
+// generators, where a file that no build reads must still be reported.
+func (result KustomizeRenderResult) ReadsFile(path string) bool {
+	return slices.ContainsFunc(pathAliases(path), func(alias string) bool {
+		_, ok := result.ownedSourcePathSet[alias]
+		return ok
+	})
+}
+
 // LoadResourcesFromKustomizeDirectories renders the Kustomize configuration at
 // basePath, or discovers and renders Kustomize configurations below basePath when
 // the input itself is not one. A broad scan treats invalid nested configurations
@@ -1617,9 +1627,9 @@ func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string,
 }
 
 // LoadResourcesFromFilesFiltered records the bytes used to assign workload indices
-// as digests before releasing the file mappings. Files that owned reports as covered
-// by another loader are not read; a nil owned covers none.
-func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, owned func(path string) bool, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
+// as digests before releasing the file mappings. Files that covered reports as read
+// by another loader are left out; a nil covered leaves out none.
+func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, covered func(path string) bool, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
 	// Kustomize renders these manifests. Walk the directory to report discovery errors.
 	if isKustomizeDirectory(input) {
 		files, errs := listFiles(input, filter)
@@ -1704,8 +1714,8 @@ func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Contex
 
 	// A covered file need not be a manifest, such as the data of a Kustomize
 	// generator, so parsing it here could report it as skipped.
-	if owned != nil {
-		files = slices.DeleteFunc(files, owned)
+	if covered != nil {
+		files = slices.DeleteFunc(files, covered)
 	}
 
 	workloads, loadSkips, loadErrs := digests.loadFiles(rootPath, files)

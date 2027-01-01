@@ -1249,10 +1249,7 @@ func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, 
 	if clonedRepo != "" {
 		manifestRoot = clonedRepo
 	}
-	// Kustomize can transform identity fields, so identity deduplication cannot
-	// reliably remove the corresponding raw input. Exclude only paths covered by
-	// successful builds; broken nested configurations retain their raw fallback.
-	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, manifestRoot, coveredChartDirectories, pathFilter, kustomizeResult.OwnsPlainFile, filesDir)
+	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, manifestRoot, coveredChartDirectories, pathFilter, kustomizeResult.ReadsFile, filesDir)
 	allSkips = append(allSkips, fileSkips...)
 	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
@@ -1335,6 +1332,17 @@ func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, 
 	// update workloads and workloadIDToSource
 	var warnIssued bool
 	for source, ws := range sourceToWorkloads {
+		// Kustomize can transform identity fields, so identity deduplication cannot
+		// reliably remove the corresponding raw input. Exclude only paths covered by
+		// successful builds; broken nested configurations retain their raw fallback.
+		if kustomizeResult.OwnsPlainFile(source) {
+			rel, err := cautils.RelativeToRoot(manifestRoot, source)
+			if err != nil {
+				rel = source
+			}
+			digests.Forget(filepath.Join(manifestRoot, rel))
+			continue
+		}
 		workloads = append(workloads, ws...)
 
 		relSource, err := cautils.RelativeToRoot(manifestRoot, source)
