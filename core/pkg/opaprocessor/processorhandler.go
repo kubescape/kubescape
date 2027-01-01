@@ -646,6 +646,8 @@ done:
 // Workers finish in any order, so callers must call sortAssociatedControls after
 // the last scope. Sorting here would sort every earlier scope's results again.
 func (opap *OPAProcessor) processScope(ctx context.Context, policies *cautils.Policies, controlIDs []string, scope evaluationScope, progressListener IJobProgressNotificationClient) error {
+	scope.aggregations = &aggregationCache{}
+
 	var processErrs []error
 	var processErrsMu sync.Mutex
 
@@ -839,6 +841,9 @@ type evaluationScope struct {
 	// whether a rule's results must not be stored at all, and the resulting
 	// candidate (see cacheWriteState). nil outside processControl.
 	cacheWrite *cacheWriteState
+	// aggregations shares aggregated rule inputs between the controls of the
+	// scope. nil outside processScope.
+	aggregations *aggregationCache
 }
 
 // residentIndex holds the resident batch indexed for matching. Every scope is
@@ -1972,12 +1977,15 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 			return resources, attribution, nil
 		}
 	}
-	inputResources, err := aggregateRuleInput(
-		ctx,
-		rule,
-		resourceToScan, // NOTE: this uses the initial snapshot of AllResources
-		opap.scansManifests(),
-	)
+	aggregations := scope.aggregations
+	if useCache {
+		// Cache hits were removed from the input, so it is not the whole selection.
+		aggregations = nil
+	}
+	inputResources, err := aggregations.get(ctx, rule, func() ([]workloadinterface.IMetadata, error) {
+		// NOTE: this uses the initial snapshot of AllResources
+		return aggregateRuleInput(ctx, rule, resourceToScan, opap.scansManifests())
+	})
 	if err != nil {
 		opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, resourceToScan, err)
 		return resources, attribution, fmt.Errorf("aggregator failed for namespace %q: %w", scope.name, err)
