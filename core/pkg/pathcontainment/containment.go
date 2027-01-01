@@ -105,6 +105,23 @@ func resolveExistingPath(p string, walk *linkWalk) (string, error) {
 		}
 		cur = filepath.Clean(filepath.VolumeName(wd) + string(filepath.Separator))
 		rest = p
+	} else if vol != "" {
+		// Drive-relative path such as C:sub on Windows; resolve against that drive's working directory.
+		driveWd, err := filepath.Abs(vol + ".")
+		if err != nil {
+			return "", fmt.Errorf("failed to resolve drive-relative path %q: %w", p, err)
+		}
+		var canonWd string
+		if walkLinkTargets {
+			canonWd, err = resolveExistingPath(driveWd, walk)
+		} else {
+			canonWd, err = filepath.EvalSymlinks(driveWd)
+		}
+		if err != nil {
+			return "", fmt.Errorf("failed to resolve symlinks for working directory %q: %w", driveWd, err)
+		}
+		cur = canonWd
+		rest = p[len(vol):]
 	} else {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -206,6 +223,32 @@ func resolveComponentsPreservingSymlinks(canonicalBase, target string, walk *lin
 
 	if filepath.IsAbs(target) {
 		cur = filepath.Clean(vol + string(filepath.Separator))
+		rest = target[len(vol):]
+	} else if vol == "" && len(target) > 0 && os.IsPathSeparator(target[0]) {
+		// Rooted on the current working directory's volume, such as \dir on Windows.
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("failed to get current working directory: %w", err)
+		}
+		cur = filepath.Clean(filepath.VolumeName(wd) + string(filepath.Separator))
+		rest = target
+	} else if vol != "" {
+		// Drive-relative path such as C:sub on Windows; resolve against that drive's working directory.
+		driveWd, err := filepath.Abs(vol + ".")
+		if err != nil {
+			return "", fmt.Errorf("failed to resolve drive-relative path %q: %w", target, err)
+		}
+		resolvedDriveWd, resolveErr := resolveExistingPath(driveWd, walk)
+		if resolveErr == nil {
+			cur = resolvedDriveWd
+		} else if (errors.Is(resolveErr, fs.ErrNotExist) || os.IsNotExist(resolveErr)) &&
+			!strings.EqualFold(filepath.VolumeName(driveWd), filepath.VolumeName(canonicalBase)) {
+			// Reject a nonexistent foreign drive before walking parent segments
+			// such as Z:..\secret.txt, which would otherwise fail with a stat error.
+			return "", fmt.Errorf("path %q escapes workspace root %q: %w", target, canonicalBase, ErrPathEscapesWorkspace)
+		} else {
+			return "", resolveErr
+		}
 		rest = target[len(vol):]
 	} else {
 		cur = canonicalBase
@@ -352,7 +395,11 @@ func linkTargetPath(next, target string) string {
 	switch {
 	case filepath.IsAbs(target):
 		return target
-	case filepath.VolumeName(target) == "" && target != "" && os.IsPathSeparator(target[0]):
+	case filepath.VolumeName(target) != "":
+		// Drive-relative target such as C:dir on Windows; resolveExistingPath
+		// resolves it against that drive's working directory.
+		return target
+	case target != "" && os.IsPathSeparator(target[0]):
 		// Rooted on the link's own volume, such as \dir on Windows.
 		return filepath.VolumeName(next) + target
 	default:
