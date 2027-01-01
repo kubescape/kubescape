@@ -147,6 +147,10 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 				return err
 			}
 			fleetInvocation = fleetCommandLine{cmd: cmd, args: args}
+			// An empty list otherwise means "flag not given" and scans the current context.
+			if len(scanInfo.KubeContexts) == 0 && commandFlagChanged(cmd, "kube-contexts") {
+				return errors.New("--kube-contexts needs at least one kube context")
+			}
 			if err := applyFleetConfig(cmd, &scanInfo, fleetConfigPath); err != nil {
 				return err
 			}
