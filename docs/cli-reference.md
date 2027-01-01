@@ -1772,6 +1772,11 @@ An image pinned by digest is compared by its digest, any other by its name; a
 manifest does not say which image is running, so a tag that was pushed again is
 not detected.
 
+The image is also checked in the manifest itself, or in what the Kustomize
+overlay renders. If it changed after the scan, the profile is skipped with a
+warning; if it changes before the fixes are written, that file or overlay is
+not changed. Scan again and use the new report.
+
 A selection that matches nothing warns rather than fails, since a targeted
 control can legitimately have passed in that report:
 

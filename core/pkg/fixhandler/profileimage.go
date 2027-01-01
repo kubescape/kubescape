@@ -1,6 +1,8 @@
 package fixhandler
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -8,6 +10,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 	idhelpers "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -19,6 +22,13 @@ import (
 // or, without that label, only when the workload has exactly one regular
 // container.
 func ProfileTarget(obj map[string]any, kind, container string) (image, note string) {
+	image, _, note = profileTarget(obj, kind, container)
+	return image, note
+}
+
+// profileTarget is ProfileTarget that also returns the path of the container's
+// image in obj.
+func profileTarget(obj map[string]any, kind, container string) (image, imagePath, note string) {
 	podSpecPath := []string{"spec", "template", "spec"}
 	switch strings.ToLower(kind) {
 	case "pod":
@@ -26,31 +36,31 @@ func ProfileTarget(obj map[string]any, kind, container string) (image, note stri
 	case "cronjob":
 		podSpecPath = []string{"spec", "jobTemplate", "spec", "template", "spec"}
 	}
-	names := map[string][]string{}
-	images := map[string]string{}
+	regular := 0
 	for _, list := range []string{"containers", "initContainers"} {
-		items, _, _ := unstructured.NestedFieldNoCopy(obj, append(append([]string(nil), podSpecPath...), list)...)
+		items, _, _ := unstructured.NestedFieldNoCopy(obj, append(slices.Clone(podSpecPath), list)...)
 		containers, _ := items.([]any)
-		for _, item := range containers {
-			if c, ok := item.(map[string]any); ok {
-				cname, _ := c["name"].(string)
-				names[list] = append(names[list], cname)
-				if _, seen := images[cname]; !seen {
-					images[cname], _ = c["image"].(string)
-				}
+		if list == "containers" {
+			regular = len(containers)
+		}
+		if container == "" && (list != "containers" || regular != 1) {
+			continue
+		}
+		for i, item := range containers {
+			c, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if cname, _ := c["name"].(string); container == "" || cname == container {
+				image, _ = c["image"].(string)
+				return image, fmt.Sprintf("%s.%s[%d].image", strings.Join(podSpecPath, "."), list, i), ""
 			}
 		}
 	}
 	if container == "" {
-		if n := len(names["containers"]); n != 1 {
-			return "", fmt.Sprintf("the profile does not name its container (no %s label) and the workload has %d containers, so it was not compared", idhelpers.ContainerNameMetadataKey, n)
-		}
-		return images[names["containers"][0]], ""
+		return "", "", fmt.Sprintf("the profile does not name its container (no %s label) and the workload has %d containers, so it was not compared", idhelpers.ContainerNameMetadataKey, regular)
 	}
-	if !slices.Contains(names["containers"], container) && !slices.Contains(names["initContainers"], container) {
-		return "", fmt.Sprintf("the profile is for container %q, which the workload does not have now (it may have changed since the profile was recorded), so it was not compared", container)
-	}
-	return images[container], ""
+	return "", "", fmt.Sprintf("the profile is for container %q, which the workload does not have now (it may have changed since the profile was recorded), so it was not compared", container)
 }
 
 // ProfileImageNote says why a profile's observations may not describe the
@@ -143,4 +153,78 @@ func normalizedImage(image string) string {
 		separator = "@"
 	}
 	return registry + "/" + ref.Context().RepositoryStr() + separator + ref.Identifier()
+}
+
+// errImageChanged says that the image a profile was checked against is not the
+// one in the manifest file, so the profile may describe another image.
+var errImageChanged = errors.New("the container image is not the one that was scanned, so the container profile may not describe it; re-scan and use the new report")
+
+// verifyProfileImage checks that the image a container profile was checked
+// against is still in the document its fixes are about to be applied to. The
+// report holds the scanned workload, and the file can have changed since.
+func verifyProfileImage(fix ResourceFixInfo, document any) error {
+	if fix.profileImagePath == "" {
+		return nil
+	}
+	parts, err := parseYAMLPath(fix.profileImagePath)
+	if err != nil {
+		return err
+	}
+	if !sameField(fix.Resource.GetObject(), document, parts) {
+		return fmt.Errorf("%s: %w", fix.profileImagePath, errImageChanged)
+	}
+	return nil
+}
+
+// checkProfileImageInFile is verifyProfileImage for the workload of rfi as its
+// files define it now, so that an outdated profile does not cost them their
+// other fixes. A cluster resource has no file: its fix is printed from the
+// scanned object.
+func (h *FixHandler) checkProfileImageInFile(ctx context.Context, rfi *ResourceFixInfo, manifests map[string]*removalManifest) error {
+	if rfi.inMemory || rfi.profileImagePath == "" {
+		return nil
+	}
+	if rfi.isKustomizeOverlay {
+		return checkProfileImageInOverlay(ctx, rfi)
+	}
+	manifest := h.currentManifest(rfi.FilePath, manifests)
+	if manifest.err != nil {
+		return manifest.err
+	}
+	document, err := manifest.document(rfi.DocumentIndex)
+	if err != nil {
+		return err
+	}
+	return verifyProfileImage(*rfi, document)
+}
+
+// checkProfileImageInOverlay renders the overlay of rfi again, as the scan did,
+// because its image can come from the base, a patch or images. Like a scan, it
+// does not fetch remote resources by default, so an overlay that needs them
+// cannot be checked.
+func checkProfileImageInOverlay(ctx context.Context, rfi *ResourceFixInfo) error {
+	rendered, _, err := cautils.LoadResourcesFromKustomizeDirectory(ctx, rfi.kustomizeOverlayDir)
+	if err != nil {
+		return fmt.Errorf("cannot check the image the overlay renders now: %w", err)
+	}
+	scanned := manifestIdentityOf(rfi.Resource.GetObject())
+	for _, workloads := range rendered {
+		for _, workload := range workloads {
+			if object := workload.GetObject(); manifestIdentityOf(object) == scanned {
+				return verifyProfileImage(*rfi, object)
+			}
+		}
+	}
+	return errors.New("the overlay does not render the scanned resource now; re-scan and use the new report")
+}
+
+// checkOverlayProfileImages repeats the check right before an overlay is
+// written. verifyFixTargets does the same for a manifest file.
+func (h *FixHandler) checkOverlayProfileImages(ctx context.Context, fixes []ResourceFixInfo) error {
+	for i := range fixes {
+		if err := h.checkProfileImageInFile(ctx, &fixes[i], nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	storagev1beta1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/stretchr/testify/require"
@@ -154,4 +155,160 @@ spec:
 			}
 		})
 	}
+}
+
+const profileImageManifest = `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo
+  namespace: default
+spec:
+  template:
+    spec:
+      containers:
+        - name: app
+          image: nginx:1.27
+`
+
+// profileFixHandler returns a handler for one scanned Deployment, with a failed
+// control and a container profile recorded for nginx:1.27.
+func profileFixHandler(t *testing.T, dir string, res *reporthandling.Resource) *FixHandler {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{"name": "profile", "labels": map[string]string{"kubescape.io/workload-container-name": "app"}},
+		"spec":     map[string]any{"imageTag": "docker.io/library/nginx:1.27"},
+	})
+	require.NoError(t, err)
+	profilePath := filepath.Join(t.TempDir(), "profile.json")
+	require.NoError(t, os.WriteFile(profilePath, raw, 0o600))
+
+	h := newHandlerForResources(dir, []resourcesresults.Result{{
+		ResourceID:  res.GetID(),
+		RawResource: res,
+		AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+			failedControl("C-0057", "Privileged container", failedRuleWithFix("spec.template.spec.containers[0].securityContext.privileged", "false")),
+		},
+	}}, nil, false)
+	h.fixInfo.ContainerProfilePath = profilePath
+	h.containerProfile, err = loadContainerProfile(profilePath, h.controls)
+	require.NoError(t, err)
+	return h
+}
+
+func plansProfileDrift(fixes []ResourceFixInfo) bool {
+	for _, fix := range fixes {
+		for expression := range fix.YamlExpressions {
+			if strings.Contains(expression, "readOnlyRootFilesystem") || strings.Contains(expression, "capabilities.drop") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// The report holds the workload as it was scanned. The file that gets the fixes
+// can name another image by then, which the profile says nothing about.
+func TestContainerProfileImageChangedAfterScan(t *testing.T) {
+	reordered := strings.Replace(profileImageManifest, "        - name: app\n", "        - name: proxy\n          image: envoy:1\n        - name: app\n", 1)
+	for name, tt := range map[string]struct {
+		file    string
+		content string
+		drift   bool
+	}{
+		"same image":            {"deploy.yaml", profileImageManifest, true},
+		"another field changed": {"deploy.yaml", strings.Replace(profileImageManifest, "spec:\n", "spec:\n  replicas: 3\n", 1), true},
+		"image changed":         {"deploy.yaml", strings.Replace(profileImageManifest, "nginx:1.27", "nginx:1.28", 1), false},
+		"container moved":       {"deploy.yaml", reordered, false},
+		"image changed in JSON": {"deploy.json", `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"demo","namespace":"default"},"spec":{"template":{"spec":{"containers":[{"name":"app","image":"nginx:1.28"}]}}}}`, false},
+		"same image in JSON":    {"deploy.json", `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"demo","namespace":"default"},"spec":{"template":{"spec":{"containers":[{"name":"app","image":"nginx:1.27"}]}}}}`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, tt.file)
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o600))
+			res := buildWorkloadResource(t, dir, tt.file, "demo", "app", 0)
+			containers := findContainersInObject(res.GetObject(), "containers")
+			containers[0].(map[string]any)["image"] = "nginx:1.27"
+			if strings.HasSuffix(tt.file, ".json") {
+				res.Source.FileType = reporthandling.SourceTypeJson
+			}
+			logged := captureHelmValuesLog(t)
+
+			h := profileFixHandler(t, dir, res)
+			fixes := h.PrepareResourcesToFix(context.Background())
+			require.Len(t, fixes, 1, "the control fix is still planned")
+			require.Equal(t, tt.drift, plansProfileDrift(fixes))
+			if !tt.drift {
+				require.Contains(t, logged(), errImageChanged.Error())
+			}
+		})
+	}
+}
+
+// The user confirms the planned fixes before they are written, so the file can
+// also change after planning.
+func TestContainerProfileImageChangedAfterPlanning(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "deploy.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(profileImageManifest), 0o600))
+	res := buildWorkloadResource(t, dir, "deploy.yaml", "demo", "app", 0)
+	findContainersInObject(res.GetObject(), "containers")[0].(map[string]any)["image"] = "nginx:1.27"
+
+	h := profileFixHandler(t, dir, res)
+	fixes := h.PrepareResourcesToFix(context.Background())
+	require.True(t, plansProfileDrift(fixes))
+
+	changed := strings.Replace(profileImageManifest, "nginx:1.27", "nginx:1.28", 1)
+	require.NoError(t, os.WriteFile(path, []byte(changed), 0o600))
+	_, errs := h.ApplyChanges(context.Background(), fixes)
+	require.Len(t, errs, 1)
+	require.ErrorIs(t, errs[0], errImageChanged)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, changed, string(got), "the file is not touched")
+}
+
+func TestContainerProfileImageChangedInOverlay(t *testing.T) {
+	const kustomization = "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - ../base\n"
+	setup := func(t *testing.T) (h *FixHandler, overlay string) {
+		dir := t.TempDir()
+		overlay = filepath.Join(dir, "overlay")
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "base"), 0o755))
+		require.NoError(t, os.MkdirAll(overlay, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "base", "deploy.yaml"), []byte(profileImageManifest), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "base", "kustomization.yaml"), []byte("resources:\n  - deploy.yaml\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(overlay, "kustomization.yaml"), []byte(kustomization), 0o600))
+		res := buildWorkloadResource(t, dir, "base/deploy.yaml", "demo", "app", 0)
+		findContainersInObject(res.GetObject(), "containers")[0].(map[string]any)["image"] = "nginx:1.27"
+		res.Source.FileType = reporthandling.SourceTypeKustomizeDirectory
+		res.Source.KustomizeDirectoryName = overlay
+		return profileFixHandler(t, dir, res), overlay
+	}
+	newImage := []byte(kustomization + "images:\n  - name: nginx\n    newTag: \"1.28\"\n")
+
+	t.Run("after the scan", func(t *testing.T) {
+		h, overlay := setup(t)
+		require.NoError(t, os.WriteFile(filepath.Join(overlay, "kustomization.yaml"), newImage, 0o600))
+		fixes := h.PrepareResourcesToFix(context.Background())
+		require.Len(t, fixes, 1, "the control fix is still planned")
+		require.False(t, plansProfileDrift(fixes))
+	})
+	t.Run("after planning", func(t *testing.T) {
+		h, overlay := setup(t)
+		fixes := h.PrepareResourcesToFix(context.Background())
+		require.True(t, plansProfileDrift(fixes))
+		require.NoError(t, os.WriteFile(filepath.Join(overlay, "kustomization.yaml"), newImage, 0o600))
+		_, errs := h.ApplyChanges(context.Background(), fixes)
+		require.Len(t, errs, 1)
+		require.ErrorIs(t, errs[0], errImageChanged)
+		require.NoDirExists(t, filepath.Join(overlay, "patches"))
+	})
+	t.Run("not at all", func(t *testing.T) {
+		h, overlay := setup(t)
+		fixes := h.PrepareResourcesToFix(context.Background())
+		require.True(t, plansProfileDrift(fixes))
+		_, errs := h.ApplyChanges(context.Background(), fixes)
+		require.Empty(t, errs)
+		require.DirExists(t, filepath.Join(overlay, "patches"))
+	})
 }

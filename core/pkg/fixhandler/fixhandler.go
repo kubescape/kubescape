@@ -1266,16 +1266,23 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 
 			if profileMatches && resourceObj != nil {
 				// Without a container to compare, DetectProfileDrift returns nothing.
-				if image, note := ProfileTarget(resourceObj.GetObject(), workloadKind, containerName); note == "" {
+				if image, imagePath, note := profileTarget(resourceObj.GetObject(), workloadKind, containerName); note == "" {
+					rfi.profileImagePath = imagePath
 					if note = ProfileImageNote(containerProfile, image, nil); note != "" {
+						note += ". Manifests do not say which image is running, so only image names and pinned digests are compared, and a tag that was pushed again is not detected"
+					} else if err := h.checkProfileImageInFile(ctx, &rfi, removalManifests); err != nil {
+						note = err.Error()
+					}
+					if note != "" {
 						profileMatches = false
 						// The user passed the profile on purpose, so say why it fixes nothing here.
-						logger.L().Ctx(ctx).Warning(fmt.Sprintf("Skipping container profile %q for %s %q: %s. Manifests do not say which image is running, so only image names and pinned digests are compared, and a tag that was pushed again is not detected",
+						logger.L().Ctx(ctx).Warning(fmt.Sprintf("Skipping container profile %q for %s %q: %s",
 							sanitizeForLog(containerProfile.GetName()), sanitizeForLog(workloadKind), sanitizeForLog(resourceObj.GetName()), sanitizeForLog(note)))
 					}
 				}
 			}
 
+			fromProfile := false
 			if profileMatches {
 				fixes := DetectProfileDrift(rawManifest, containerProfile, workloadKind, containerName, rfi.DocumentIndex)
 				for _, fix := range fixes {
@@ -1286,7 +1293,11 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 					}
 					fix = mergeDropElementWrites(rfi.YamlExpressions, fix, rfi.DocumentIndex)
 					rfi.YamlExpressions[fix.YamlExpression] = fix.FixPath
+					fromProfile = true
 				}
+			}
+			if !fromProfile {
+				rfi.profileImagePath = ""
 			}
 		}
 
@@ -1930,6 +1941,10 @@ func (h *FixHandler) ApplyChanges(ctx context.Context, resourcesToFix []Resource
 	overlayExecutions := make([]overlayExecution, 0, len(overlayDirs))
 	for _, dir := range overlayDirs {
 		fixes := overlayFixesByDir[dir]
+		if err := h.checkOverlayProfileImages(ctx, fixes); err != nil {
+			errors = append(errors, fmt.Errorf("failed to plan kustomize overlay fixes in %s: %w", dir, err))
+			continue
+		}
 		plan, err := planOverlayChanges(dir, fixes, h.sourceRoot)
 		if err != nil {
 			errors = append(errors, fmt.Errorf("failed to plan kustomize overlay fixes in %s: %w", dir, err))
