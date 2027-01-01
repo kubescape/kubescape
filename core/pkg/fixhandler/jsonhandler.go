@@ -46,7 +46,7 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 	allDocuments := list.New()
 	allDocuments.PushBackList(documents)
 
-	fixedNodes, err := yqlib.NewAllAtOnceEvaluator().EvaluateCandidateNodes(yamlExpression, allDocuments)
+	fixedNodes, err := evaluateJSONFixOperations(yamlExpression, allDocuments)
 	if err != nil {
 		return "", fmt.Errorf("error fixing JSON, %w", err)
 	}
@@ -69,6 +69,90 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 
 	encoded := preserveJSONIntegerLiterals(fixed.String(), fixedNodes, integerLiterals)
 	return layout.apply(encoded), nil
+}
+
+// evaluateJSONFixOperations validates each path against the current JSON
+// document before yq evaluates it. In particular, a mapping key must not
+// be reinterpreted as an index into a sequence by the fallback evaluator.
+func evaluateJSONFixOperations(expression string, documents *list.List) (*list.List, error) {
+	if strings.TrimSpace(expression) == "" {
+		return yqlib.NewAllAtOnceEvaluator().EvaluateCandidateNodes(expression, documents)
+	}
+
+	parts, err := splitYAMLPipeline(expression)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := 0; i < len(parts); i++ {
+		part := strings.TrimSpace(parts[i])
+
+		if separateDocumentSelector.MatchString(part) && i+1 < len(parts) &&
+			strings.HasPrefix(strings.TrimSpace(parts[i+1]), ".") {
+			i++
+			part += " | " + strings.TrimSpace(parts[i])
+		}
+
+		operations, err := parseYAMLOperations(part)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, operation := range operations {
+			for element := documents.Front(); element != nil; element = element.Next() {
+				node := element.Value.(*yqlib.CandidateNode)
+				if operation.document >= 0 && node.GetDocument() != uint(operation.document) {
+					continue
+				}
+				if err := validateJSONMappingPath(node, operation.path); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		documents, err = yqlib.NewAllAtOnceEvaluator().EvaluateCandidateNodes(part, documents)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return documents, nil
+}
+
+// validateJSONMappingPath rejects mapping-key operations on existing
+// sequences, including sequences reached through wildcard paths.
+func validateJSONMappingPath(node *yqlib.CandidateNode, path []yamlPathPart) error {
+	if node == nil || len(path) == 0 {
+		return nil
+	}
+
+	part := path[0]
+
+	if !part.sequence {
+		if node.Kind == yqlib.SequenceNode {
+			return fmt.Errorf("cannot apply mapping key %q to a JSON sequence; re-scan and use the new report", part.key)
+		}
+		return validateJSONMappingPath(mappingValue(node, part.key), path[1:])
+	}
+
+	if node.Kind != yqlib.SequenceNode {
+		return nil
+	}
+
+	if part.wildcard {
+		for _, child := range node.Content {
+			if err := validateJSONMappingPath(child, path[1:]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if part.index < 0 || part.index >= len(node.Content) {
+		return nil
+	}
+
+	return validateJSONMappingPath(node.Content[part.index], path[1:])
 }
 
 // jsonLayout is the whitespace a JSON manifest was written with: the indent

@@ -113,3 +113,98 @@ func TestFixPathToValidYamlExpression_OverflowDoesNotRewriteSequence(t *testing.
 		assert.Equal(t, input, got)
 	}
 }
+
+func TestJSONNumericMapKeyDoesNotRewriteSequence(t *testing.T) {
+	inputs := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "ordinary JSON",
+			content: `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first"},"spec":{"values":["old","untouched"]}}`,
+		},
+		{
+			name:    "JSON requiring escape fallback",
+			content: `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first","annotations":{"path":"a\/b"}},"spec":{"values":["old","untouched"]}}`,
+		},
+	}
+
+	paths := []struct {
+		name string
+		path string
+	}{
+		{"single_quoted", "spec.values['0']"},
+		{"double_quoted", `spec.values["0"]`},
+		{"normalized", `spec.values."0"`},
+		{"overflowing", "spec.values[12345678901234567890]"},
+	}
+
+	for _, input := range inputs {
+		for _, path := range paths {
+			t.Run(input.name+"/"+path.name, func(t *testing.T) {
+				expression := FixPathToValidYamlExpression(path.path, "updated", 0)
+				require.NotEmpty(t, expression)
+
+				got, err := applyFixToFileContent(
+					context.Background(),
+					"pod.json",
+					input.content,
+					fixesFor(expression),
+				)
+
+				t.Logf("expression: %s", expression)
+				t.Logf("result: %q, error: %v", got, err)
+
+				require.Error(t, err, "a mapping-key fix must not modify a JSON sequence")
+				assert.Empty(t, got, "a rejected edit must not return modified content")
+			})
+		}
+	}
+}
+
+func TestJSONNumericMapKeyPreservesValidFixes(t *testing.T) {
+	const prefix = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first","annotations":{"path":"a\/b"}},"spec":`
+
+	tests := []struct {
+		name  string
+		path  string
+		input string
+		want  string
+	}{
+		{
+			name:  "quoted numeric map key",
+			path:  "spec.values['0']",
+			input: prefix + `{"values":{"0":"old","keep":"untouched"}}}`,
+			want:  prefix + `{"values":{"0":"updated","keep":"untouched"}}}`,
+		},
+		{
+			name:  "ordinary array index",
+			path:  "spec.values[0]",
+			input: prefix + `{"values":["old","untouched"]}}`,
+			want:  prefix + `{"values":["updated","untouched"]}}`,
+		},
+		{
+			name:  "overflowing numeric map key",
+			path:  "spec.values[12345678901234567890]",
+			input: prefix + `{"values":{"12345678901234567890":"old","keep":"untouched"}}}`,
+			want:  prefix + `{"values":{"12345678901234567890":"updated","keep":"untouched"}}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			expression := FixPathToValidYamlExpression(tt.path, "updated", 0)
+			require.NotEmpty(t, expression)
+
+			got, err := applyFixToFileContent(
+				context.Background(), "pod.json", tt.input,
+				fixesFor(expression),
+			)
+
+			t.Logf("result: %s", got)
+
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, got)
+		})
+	}
+}
