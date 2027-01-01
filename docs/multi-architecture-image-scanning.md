@@ -142,7 +142,7 @@ spec:
           image: registry.example.com/team/api:v2
 ```
 
-Both variants are scanned. OR branches that do not fully constrain OS and architecture are evaluated against the observed Node platforms. Kubescape scans only observed platforms that satisfy the platform expressions in at least one required branch.
+Both variants are scanned. An OR branch is ignored when its `In` values and the node selector leave no possible value for one of the platform labels, because no Node can match it. OR branches that do not fully constrain OS and architecture are evaluated against the observed Node platforms. Kubescape scans only observed platforms that satisfy the platform expressions in at least one required branch.
 
 ## CI recommendations
 
