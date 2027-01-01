@@ -336,7 +336,7 @@ Kubescape provides the following guarantees across all scanning modes and output
 
 1. **Reason Preservation**: Whenever a control is skipped or not evaluated, the underlying diagnostic reason (missing GVR, configuration rule, exception, manual-review necessity) is never discarded. It is preserved and propagated to human-readable summaries and machine-readable outputs. For SARIF, individual skipped-control notifications in `toolExecutionNotifications` are emitted when the scan is degraded (`degraded == true`).
 2. **Transparent Coverage**: The coverage score accounts for unevaluated controls and recorded coverage penalties. A 100% score does not guarantee that every input was discovered or successfully rendered.
-3. **Cross-Format Consistency**: Document-style reports (Markdown, HTML, PDF) consistently surface incomplete evaluations. PDF and terminal output also explicitly report unexamined resource kinds.
+3. **Cross-Format Consistency**: Document-style reports (Markdown, HTML, PDF) consistently surface incomplete evaluations. PDF also explicitly reports unexamined resource kinds, and JSON and YAML list them under `scanCoverage.unexaminedKinds`.
 4. **Structured CI/CD Gating vs. Tabular Exports**: Machine-readable formats with aggregate metadata structures (JSON, JUnit XML, SARIF) provide explicit `coverageScore` and `degraded` indicators to support automated CI/CD gating and threshold enforcement. Tabular exports (CSV) provide row-level visibility into skipped controls and remediation reasons, but intentionally omit aggregate score and degradation flags and should not be used for aggregate coverage gating.
 
 ---

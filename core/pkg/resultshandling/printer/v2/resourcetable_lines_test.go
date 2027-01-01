@@ -628,7 +628,7 @@ func TestResourceTable_AbsentReviewAndDeletePathsMatchSARIF(t *testing.T) {
 	resolver, err := locationresolver.NewPathLocationResolver(filepath.Join(source.Path, source.RelativePath))
 	require.NoError(t, err)
 	control := session.ResourcesResult[allPathTypesResourceID].AssociatedControls[0]
-	sarif := resolveReviewPathLocations(session, resolver, &control, allPathTypesResourceID)
+	sarif := resolveRelatedLocations(session, resolver, &control, allPathTypesResourceID, locationresolver.Location{})
 	require.Contains(t, sarif, absentReview, "SARIF should report a related location for the absent review path")
 
 	// Both absent fields sit directly under the pod spec, whose first entry is
@@ -636,6 +636,8 @@ func TestResourceTable_AbsentReviewAndDeletePathsMatchSARIF(t *testing.T) {
 	assert.Equal(t, 8, sarif[absentReview].Line)
 	assert.Contains(t, outputLineWith(t, out, absentReview), fmt.Sprintf("(line %d)", sarif[absentReview].Line))
 	assert.Contains(t, outputLineWith(t, out, absentDelete), "(line 8)")
+	require.Contains(t, sarif, absentDelete, "SARIF should report a related location for the absent delete path")
+	assert.Equal(t, 8, sarif[absentDelete].Line)
 }
 
 // TestResourceTable_ManyControlsKeepOneLinePerPath covers a resource failing

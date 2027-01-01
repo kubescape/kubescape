@@ -475,10 +475,13 @@ kubescape prioritize --fail-on-score 100
 | `--exposure` | `exposure` (comma-separated) |
 | `--loaded-only` | `loaded_only` |
 | `--fixable-only` | `fixable_only` |
+| `--include-controls` | `include_controls` |
 | `--limit` | `limit` |
 | `--top-findings` | `top_findings` |
 | `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
 | `--fail-on-score` | none: the command's own check, described below |
+
+With `--include-controls`, the findings total includes failing configuration controls. The table shows their count alongside the total and prints `control` in the package column for each control ID.
 
 The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Both formats go to standard output by default. Use `--output <path>` (`-o`) to save the report to a file. Warnings go to standard error, and JSON also includes them in its `warnings` field.
 

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -144,6 +145,19 @@ func mergeDuplicateCVE(dst *imageprinter.CVE, src imageprinter.CVE) {
 		dst.Severity = src.Severity
 	}
 	dst.FixVersions = mergeFixVersions(dst.FixVersions, src.FixVersions)
+	fixStatePriority := func(state string) int {
+		switch strings.ToLower(strings.TrimSpace(state)) {
+		case string(vulnerability.FixStateFixed):
+			return 2
+		case string(vulnerability.FixStateWontFix):
+			return 1
+		default:
+			return 0
+		}
+	}
+	if fixStatePriority(src.FixedState) > fixStatePriority(dst.FixedState) {
+		dst.FixedState = src.FixedState
+	}
 	dst.KEV = dst.KEV || src.KEV
 	dst.KEVKnown = dst.KEVKnown || src.KEVKnown
 	if epssScore(src.EPSS) > epssScore(dst.EPSS) {
@@ -169,8 +183,31 @@ func (f ghImageFinding) title() string {
 	return fmt.Sprintf("%s in %s %s", f.cve.ID, f.cve.Package, f.cve.Version)
 }
 
+func (f ghImageFinding) fixedVersions() string {
+	var versions []string
+
+	for _, version := range f.cve.FixVersions {
+		if trimmed := strings.TrimSpace(version); trimmed != "" {
+			versions = append(versions, trimmed)
+		}
+	}
+
+	return strings.Join(versions, ", ")
+}
+
 func (f ghImageFinding) fixedIn() string {
-	return strings.Join(f.cve.FixVersions, ", ")
+	if versions := f.fixedVersions(); versions != "" {
+		return versions
+	}
+
+	switch strings.ToLower(strings.TrimSpace(f.cve.FixedState)) {
+	case strings.ToLower(string(vulnerability.FixStateFixed)):
+		return "fixed"
+	case strings.ToLower(string(vulnerability.FixStateWontFix)):
+		return "wont-fix"
+	default:
+		return ""
+	}
 }
 
 func (f ghImageFinding) exploitSignals() string {
@@ -186,15 +223,27 @@ func (f ghImageFinding) exploitSignals() string {
 
 func (f ghImageFinding) message() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s vulnerability %s in %s %s (image %s).", f.severity(), f.cve.ID, f.cve.Package, f.cve.Version, f.image)
-	if fixed := f.fixedIn(); fixed != "" {
-		fmt.Fprintf(&b, " Fixed in %s.", fixed)
+
+	fmt.Fprintf(&b, "%s vulnerability %s in %s %s (image %s).",
+		f.severity(), f.cve.ID, f.cve.Package, f.cve.Version, f.image)
+
+	if versions := f.fixedVersions(); versions != "" {
+		fmt.Fprintf(&b, " Fixed in %s.", versions)
 	} else {
-		b.WriteString(" No fix is available.")
+		switch strings.ToLower(strings.TrimSpace(f.cve.FixedState)) {
+		case strings.ToLower(string(vulnerability.FixStateFixed)):
+			b.WriteString(" Fix state: fixed; version not specified.")
+		case strings.ToLower(string(vulnerability.FixStateWontFix)):
+			b.WriteString(" Fix state: wont-fix.")
+		default:
+			b.WriteString(" No fix is available.")
+		}
 	}
+
 	if signals := f.exploitSignals(); signals != "" {
 		fmt.Fprintf(&b, " Exploit signals: %s.", signals)
 	}
+
 	return b.String()
 }
 

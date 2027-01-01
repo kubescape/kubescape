@@ -34,7 +34,7 @@ kubescape scan [target] [flags]
 
 #### Terraform file scope
 
-A local `.tf` path and a Git link to that file both select its enclosing
+A local `.tf` or `.tf.json` path and a Git link to that file both select its enclosing
 Terraform module. Kubescape renders the other `.tf` files in the same directory
 and follows local module calls within the scan scope. For example, if
 `deploy/main.tf` calls `./web`, scanning `deploy/main.tf` can report resources
@@ -45,6 +45,10 @@ Terraform modules recursively, including `other/`.
 The `.tofu` files of OpenTofu are read like `.tf` files. When a directory has both
 `main.tf` and `main.tofu`, only `main.tofu` is scanned, since OpenTofu ignores
 `main.tf` then. The scan log has a warning for each `.tf` file left out this way.
+
+Files in the [JSON syntax](https://developer.hashicorp.com/terraform/language/syntax/json),
+`.tf.json` and `.tofu.json`, are read as well. A module can mix both syntaxes. This
+includes the `cdk.tf.json` files that `cdktf synth` writes to `cdktf.out/stacks/`.
 
 When comparing scans, keep the same target and check the source of each
 reported resource (`resources[].source.relativePath` in JSON v2) and any
@@ -1008,6 +1012,14 @@ jq -r '
   supply a missing key. Keep previously tracked findings open for review
   when their location key disappears. Its absence does not prove a fix.
 
+### PolicyReport results for generated names
+
+When a manifest has `metadata.generateName` but no `metadata.name`,
+`--format policyreport` records the prefix in `properties.generateName`
+and the scan resource ID in `properties.resourceID` on each result.
+Use the ID to distinguish manifests with the same prefix within a scan.
+The resource reference omits `name` because Kubernetes assigns it at creation.
+
 ### PolicyReport namespaces
 
 For manifest scans, `--format policyreport` uses the manifest's
@@ -1430,6 +1442,34 @@ Helm charts are reported as suggestions rather than edited, because a rendered
 resource's fix path does not map reliably back to a template line. Resources
 from any other source are listed as unfixed with the reason. To generate machine-applicable
 Kustomize JSON 6902 patches for Helm-rendered resources, use `--output-kustomize`.
+
+### Removing fields
+
+Some findings are fixed by removing a field instead of setting one. `fix` removes
+these fields from a manifest file when a failed control asks for it:
+
+- `hostPID`, `hostIPC` and `hostNetwork`
+- `hostPort` of a container port
+- `privileged` of a container, if no other fix sets it to `false`
+- The flagged items of `capabilities.add`
+
+The preview lists them as `remove <path>`. A workload that needs one of them, such
+as a network plugin that runs with `hostNetwork`, stops working without it. Leave
+its control out with `--skip-controls`, for example `--skip-controls C-0041`.
+
+A field stays in place, and its control is listed as unfixed, when:
+
+- Removing it needs a decision. For example, a `hostPath` volume can't be removed
+  without the `volumeMounts` that use it.
+- The manifest changed since the scan, so that the field, its value or its container
+  is no longer the scanned one. Re-scan it first.
+- It is part of a YAML anchor or alias.
+- Another setting needs it. A Windows HostProcess Pod is only valid with `hostNetwork`,
+  and a volume mount with `mountPropagation: Bidirectional` only in a `privileged`
+  container.
+- The resource comes from a cluster scan, a Kustomize overlay or a Helm chart.
+- The resource is not a built-in workload, such as a `Pod`, `Deployment` or
+  `CronJob`. The schema of a custom resource can require the field.
 
 ### Helm values export
 
@@ -2627,6 +2667,16 @@ root:
   "cosignRekorURL": ["https://rekor.example.com"]
 }
 ```
+
+When transparency is required, `SIGSTORE_REKOR_PUBLIC_KEY` replaces all Rekor
+logs from the Sigstore trusted root for bundle verification. While the variable
+is set, a bundle whose only log entry is in a Rekor v2 log fails to verify
+unless the PEM contains that log's key (only the first PEM block is read) and
+the Sigstore trusted root includes that log with that log ID, that ECDSA
+public key, and a base URL. Kubescape verifies the bundle's embedded log entry
+offline. `cosignRekorURL` applies to legacy online lookups. Fulcio and
+certificate transparency trust for bundles comes from the configured Sigstore
+trusted root.
 
 Keyless image signed by a GitHub Actions workflow. Keyless verification
 requires a loaded C-0236 rule that both declares `trustedCosignIdentities` and

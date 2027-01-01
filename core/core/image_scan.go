@@ -3007,7 +3007,7 @@ func (ks *Kubescape) ScanImageContext(ctx context.Context, imgScanInfo *ksmetav1
 	if onBeforeImageScanServiceInit != nil {
 		onBeforeImageScanServiceInit()
 	}
-	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, imgScanInfo.UseDefaultMatchers, nil, shouldUpdate)
+	svc, err := imagescan.NewScanServiceWithContext(ctx, distCfg, installCfg, imgScanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {
 		logger.L().StopError(fmt.Sprintf("Failed to initialize image scanner: %s", err))
 		recordIncompleteImageScan(ctx, scanInfo)
@@ -3089,7 +3089,7 @@ func publishImageScanResultsWithError(ctx context.Context, resultsHandler *resul
 	allImagesScanned := scanErr == nil
 	if incompleteListing != nil {
 		// A report asked to be discarded stays discarded, not moved to the terminal.
-		if format, output := scanInfo.Format, scanInfo.Output; output != os.DevNull {
+		if format, output := scanInfo.Format, scanInfo.Output; strings.TrimSpace(output) != os.DevNull {
 			scanInfo.Format, scanInfo.Output = printer.PrettyFormat, ""
 			defer func() { scanInfo.Format, scanInfo.Output = format, output }()
 		}

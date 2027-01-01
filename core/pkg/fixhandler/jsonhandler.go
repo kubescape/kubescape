@@ -38,7 +38,7 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 		if err := json.Unmarshal(docJSON, &obj); err != nil {
 			return "", fmt.Errorf("expected a single resource in the JSON manifest; re-scan and use the new report")
 		}
-		if err := verifyFixTargets(fixes, []manifestDocument{{identity: manifestIdentityOf(obj)}}); err != nil {
+		if err := verifyFixTargets(fixes, []manifestDocument{{identity: manifestIdentityOf(obj), object: obj}}); err != nil {
 			return "", err
 		}
 	}
