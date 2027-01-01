@@ -1346,29 +1346,11 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 			// then the password: user deploy SECRET.
 			s.lftpUser = lftpCommandName
 		default:
-			s.curl = s.curl || name == "curl"
 			first := !s.started || afterWrapper
-			s.curlFirst = s.curlFirst || name == "curl" && first
 			if name == "kubectl" && first {
 				s.kubectl = kubectlSubcommand
 			}
-			s.lftp = s.lftp || name == "lftp"
-			if client, ok := userPasswordClients[name]; ok {
-				s.addUserFlags(client)
-			}
-			if pf, ok := clientPasswordFlags[name]; ok {
-				if s.passwordFlags == nil {
-					s.passwordFlags = map[string]bool{}
-				}
-				s.passwordFlags[pf.flag] = s.passwordFlags[pf.flag] || pf.attached
-				if pf.options != "" {
-					s.groupedFlags = append(s.groupedFlags, pf)
-				}
-			}
-			if _, ok := attachedPasswordTools[name]; ok {
-				s.mysql = true
-				s.mysqlFirst = s.mysqlFirst || !s.started || afterWrapper
-			}
+			s.nameClient(name, first)
 		}
 		s.otherClient = s.otherClient || isOtherClient(name)
 		// Another run option value, as in -e podman, does not replace a
@@ -1400,8 +1382,13 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		s.afterWrapper = wrapper && (!s.started || afterWrapper)
 	}
 	// --entrypoint=docker is an assignment, so it is read apart from names.
-	if value, ok := strings.CutPrefix(word, "--entrypoint="); ok && s.registry {
-		if _, client := registryClients[value[strings.LastIndex(value, "/")+1:]]; client {
+	if value, ok := strings.CutPrefix(word, "--entrypoint="); ok {
+		name := value[strings.LastIndex(value, "/")+1:]
+		if _, client := registryClients[name]; !client {
+			// Any other client reads its flags as after --entrypoint NAME.
+			s.nameClient(name, false)
+			s.otherClient = s.otherClient || isOtherClient(name)
+		} else if s.registry {
 			s.registryOther, s.valueClient, s.entrypoint = false, true, true
 		}
 	}
@@ -1679,6 +1666,30 @@ func lftpCommand(name string) (command string, ok bool) {
 		return name, false
 	}
 	return command, true
+}
+
+// nameClient records the client name stands for, which decides how the flags
+// after it are read. first reports that name is the command itself.
+func (s *argState) nameClient(name string, first bool) {
+	s.curl = s.curl || name == "curl"
+	s.curlFirst = s.curlFirst || name == "curl" && first
+	s.lftp = s.lftp || name == "lftp"
+	if client, ok := userPasswordClients[name]; ok {
+		s.addUserFlags(client)
+	}
+	if pf, ok := clientPasswordFlags[name]; ok {
+		if s.passwordFlags == nil {
+			s.passwordFlags = map[string]bool{}
+		}
+		s.passwordFlags[pf.flag] = s.passwordFlags[pf.flag] || pf.attached
+		if pf.options != "" {
+			s.groupedFlags = append(s.groupedFlags, pf)
+		}
+	}
+	if _, ok := attachedPasswordTools[name]; ok {
+		s.mysql = true
+		s.mysqlFirst = s.mysqlFirst || first
+	}
 }
 
 // addUserFlags records the user flags of a client named in the command.

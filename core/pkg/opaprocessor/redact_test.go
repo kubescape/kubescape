@@ -2893,3 +2893,37 @@ func TestRedactCommandLine_KeytoolNeedsACommand(t *testing.T) {
 	redactCommandLine(command, args)
 	assert.Equal(t, []string{"-keypass:file", "token=store"}, args)
 }
+
+func TestRedactCommandLine_EntrypointAssignmentClient(t *testing.T) {
+	for _, tc := range []struct{ in, want []string }{
+		{
+			[]string{"docker", "run", "--entrypoint=mysql", "img", "-p" + fake},
+			[]string{"docker", "run", "--entrypoint=mysql", "img", "-pXXXXXX"},
+		},
+		{
+			[]string{"sh", "-c", "docker run --rm --entrypoint=/usr/bin/mysql img -p" + fake},
+			[]string{"sh", "-c", "docker run --rm --entrypoint=/usr/bin/mysql img -pXXXXXX"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint=redis-cli", "redis", "-a", fake},
+			[]string{"docker", "run", "--entrypoint=redis-cli", "redis", "-a", "XXXXXX"},
+		},
+		{
+			[]string{"docker", "run", "--entrypoint=curl", "img", "-u", "ci:" + fake},
+			[]string{"docker", "run", "--entrypoint=curl", "img", "-u", "ci:XXXXXX"},
+		},
+		// A runner that is no registry client chooses its entrypoint too.
+		{
+			[]string{"nerdctl", "run", "--entrypoint=mysql", "img", "-p" + fake},
+			[]string{"nerdctl", "run", "--entrypoint=mysql", "img", "-pXXXXXX"},
+		},
+		// An entrypoint that takes no password leaves a port as written.
+		{
+			[]string{"docker", "run", "--entrypoint=nginx", "nginx", "-p8080:80"},
+			[]string{"docker", "run", "--entrypoint=nginx", "nginx", "-p8080:80"},
+		},
+	} {
+		redactCommandLine(tc.in)
+		assert.Equal(t, tc.want, tc.in)
+	}
+}
