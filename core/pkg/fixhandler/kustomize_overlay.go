@@ -1035,11 +1035,19 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 		}
 	}
 	for _, fp := range fix.YamlExpressions {
-		pointer, err := fixPathToJSONPointer(fp.Path)
+		// Wildcards are expanded later. Only the first two keys affect selectors.
+		parts, err := parseYAMLPath(fp.Path)
 		if err != nil {
 			return nil, err
 		}
-		markWrite(pointer)
+		if len(parts) == 0 || parts[0].key != "metadata" {
+			continue
+		}
+		if len(parts) == 1 {
+			markWrite("/metadata")
+		} else {
+			markWrite("/metadata/" + escapeJSONPointerToken(parts[1].key))
+		}
 	}
 	var groups [][]kustomizePatchOp
 	var retained []interface{}

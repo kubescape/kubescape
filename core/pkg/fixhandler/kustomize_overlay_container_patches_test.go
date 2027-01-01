@@ -1450,3 +1450,23 @@ func TestLaterOverlaySelectorWrites(t *testing.T) {
 		})
 	}
 }
+
+func TestLaterOverlayWildcardWithUnrelatedPatch(t *testing.T) {
+	root, dir := writeOverlay(t, `patchesJson6902:
+- target: {group: apps, version: v1, kind: Deployment, name: other}
+  patch: |-
+    - op: remove
+      path: /spec/template/spec/containers/0/securityContext
+`, nil)
+	base := overlayContainersBase + "        - name: sidecar\n          image: busybox\n"
+	require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+
+	count, errs := fixOverlayPathFrom(t, root, dir, "base/deployment.yaml", "spec.template.spec.containers[*].securityContext.readOnlyRootFilesystem")
+	require.Empty(t, errs)
+	require.Positive(t, count)
+	containers := overlayContainersByName(t, renderOverlay(t, dir))
+	for _, name := range []string{"app", "sidecar"} {
+		ctx, _ := containers[name]["securityContext"].(map[string]interface{})
+		require.Equal(t, true, ctx["readOnlyRootFilesystem"], name)
+	}
+}
