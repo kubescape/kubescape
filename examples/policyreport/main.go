@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"reflect"
 	"slices"
@@ -34,7 +35,18 @@ type report struct {
 		DeletionTimestamp *string           `json:"deletionTimestamp"`
 		Labels            map[string]string `json:"labels"`
 	} `json:"metadata"`
+	Source  string   `json:"source"`
 	Results []result `json:"results"`
+}
+
+// A v1beta1 result inherits the report source unless it overrides it.
+// Make it explicit when moving a result to a report with a different default.
+func (r report) withSource(row result) result {
+	if _, explicit := row["source"]; !explicit && row != nil && r.APIVersion == "wgpolicyk8s.io/v1beta1" && r.Source != "" {
+		row = maps.Clone(row)
+		row["source"] = r.Source
+	}
+	return row
 }
 
 type change struct {
@@ -52,7 +64,7 @@ func (r report) destination(cluster string) (destination, error) {
 	validScope := (r.Kind == "PolicyReport" && m.Namespace != "") ||
 		(r.Kind == "ClusterPolicyReport" && m.Namespace == "")
 	validVersion := r.APIVersion == "wgpolicyk8s.io/v1alpha2" || r.APIVersion == "wgpolicyk8s.io/v1beta1"
-	if !validScope || !validVersion || m.Name == "" || m.DeletionTimestamp != nil || r.Results == nil ||
+	if !validScope || !validVersion || m.Name == "" || m.DeletionTimestamp != nil ||
 		m.Labels["kubescape.io/cluster"] != cluster ||
 		m.Labels["app.kubernetes.io/managed-by"] != "kubescape" ||
 		m.Labels["kubescape.io/report-type"] != "" {
@@ -80,15 +92,21 @@ func plan(s snapshot) ([]change, error) {
 		if err != nil {
 			return nil, err
 		}
+		if r.Results == nil {
+			return nil, fmt.Errorf("missing scan results in %v", d)
+		}
 		if _, ok := desired[d]; ok {
 			return nil, fmt.Errorf("duplicate scan destination %v", d)
 		}
-		for _, row := range r.Results {
+		rows := make([]result, len(r.Results))
+		for i, row := range r.Results {
+			row = r.withSource(row)
 			if !covered(row) {
 				return nil, fmt.Errorf("undeclared result in %v", d)
 			}
+			rows[i] = row
 		}
-		desired[d] = r.Results
+		desired[d] = rows
 	}
 
 	owned := make(map[string]bool, len(s.OwnedUIDs))
@@ -118,8 +136,8 @@ func plan(s snapshot) ([]change, error) {
 		var current []result
 		next := make([]result, 0, len(r.Results))
 		for _, row := range r.Results {
-			if covered(row) {
-				current = append(current, row)
+			if effective := r.withSource(row); covered(effective) {
+				current = append(current, effective)
 			} else {
 				next = append(next, row)
 			}

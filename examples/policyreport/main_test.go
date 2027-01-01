@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
@@ -107,5 +108,50 @@ func TestUnchangedPartialScan(t *testing.T) {
 	changes, err := plan(s)
 	if err != nil || len(changes) != 0 {
 		t.Fatalf("unchanged controls must not reorder unrelated rows: %v, %v", changes, err)
+	}
+}
+
+func TestOmittedResults(t *testing.T) {
+	s := fixture()
+	s.Live[0].Results = nil
+	if changes, err := plan(s); err != nil || len(changes) != 0 {
+		t.Fatalf("empty live report: %v, %v", changes, err)
+	}
+	s.Scan = s.Live
+	if changes, err := plan(s); err == nil || changes != nil {
+		t.Fatalf("missing scan results must not authorize cleanup: %v, %v", changes, err)
+	}
+}
+
+func TestInheritedSource(t *testing.T) {
+	s := fixture()
+	live := &s.Live[0]
+	if err := json.Unmarshal([]byte(`{"source":"kubescape"}`), live); err != nil {
+		t.Fatal(err)
+	}
+	delete(live.Results[0], "source")
+	other := result{"source": "other", "policy": "C-0035", "result": "pass"}
+	live.Results = append(live.Results, other)
+	changes, err := plan(s)
+	if err != nil || len(changes) != 1 || !reflect.DeepEqual(changes[0].Results, []result{other}) {
+		t.Fatalf("expected only the explicit override to survive: %v, %v", changes, err)
+	}
+}
+
+func TestScanSourceSurvivesReplacement(t *testing.T) {
+	s := fixture()
+	scan := s.Live[0]
+	if err := json.Unmarshal([]byte(`{"source":"kubescape"}`), &scan); err != nil {
+		t.Fatal(err)
+	}
+	scan.Results = []result{{"policy": "C-0035", "result": "pass"}}
+	s.Scan = []report{scan}
+	changes, err := plan(s)
+	if err != nil || len(changes) != 1 || len(changes[0].Results) != 1 || changes[0].Results[0]["source"] != "kubescape" {
+		t.Fatalf("replacement must carry its source: %v, %v", changes, err)
+	}
+	s.Live[0].Results = changes[0].Results
+	if again, err := plan(s); err != nil || len(again) != 0 {
+		t.Fatalf("second pass: %v, %v", again, err)
 	}
 }

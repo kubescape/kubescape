@@ -48,13 +48,17 @@ with an error and emits no plan.
 
 ## Publisher responsibilities
 
-- Supply the complete `live` inventory of existing PolicyReports and
+- Supply the complete `live` inventory of posture PolicyReports and
   ClusterPolicyReports managed by this publisher, including old destinations.
+  Exclude image reports labeled `kubescape.io/report-type=image-vulnerabilities`.
   Keep `ownedUIDs` in a trusted record of prior publications. Inferring
   ownership from names, labels or the current live list defeats the check.
 - Use a single writer for the covered Kubescape controls on these objects.
   If multiple publishers overlap on the same control, separate their reports
   or track ownership outside the YAML. The example cannot distinguish them.
+- An omitted `results` field on a live report means it is empty. Each scan
+  report must include `results`. In v1beta1, a row without `source` inherits
+  the report's source. An explicit row source takes precedence.
 - Supply `scan` as the current report objects converted to JSON before applying
   them. Only set `completeClusterWide` for a successful, unfiltered scan with
   verified coverage of every declared control. Treat missing permissions,
