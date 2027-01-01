@@ -112,6 +112,27 @@ func TestLookupOpenEndedAcrossMajorVersions(t *testing.T) {
 	assert.Equal(t, Unattributed, ix.Lookup("CVE-2026-9999", "kube-apiserver", "2.0.0", "linux"))
 }
 
+func TestLookupInlineBoldFixedHeader(t *testing.T) {
+	const feedJSON = `{
+	  "_kubernetes_io": {"updated_at": "2026-10-01T00:00:00Z"},
+	  "items": [
+	    {
+	      "id": "CVE-2026-9998",
+	      "summary": "Inline bold fixed header test",
+	      "content_text": "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Versions:** v1.30.1\n"
+	    }
+	  ]
+	}`
+	ix, err := Parse(strings.NewReader(feedJSON))
+	require.NoError(t, err)
+
+	gotAffected := ix.Lookup("CVE-2026-9998", "kubelet", "1.30.0", "linux")
+	gotFixed := ix.Lookup("CVE-2026-9998", "kubelet", "1.30.1", "linux")
+	t.Logf("1.30.0=%s 1.30.1=%s", gotAffected, gotFixed)
+	assert.Equal(t, Applicable, gotAffected)
+	assert.Equal(t, NotApplicable, gotFixed)
+}
+
 func TestParseRejectsInvalidFeeds(t *testing.T) {
 	for name, body := range map[string]string{
 		"invalid json":   `{`,

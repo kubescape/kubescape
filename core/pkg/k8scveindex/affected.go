@@ -150,7 +150,7 @@ func section(content string, header *regexp.Regexp) ([]string, bool) {
 	var section []string
 	for _, l := range lines[start+1:] {
 		l = strings.TrimSpace(l)
-		if anyHeader.MatchString(l) {
+		if anyHeader.MatchString(l) || affectedHeader.MatchString(l) || fixedHeader.MatchString(l) {
 			break
 		}
 		if l != "" {
