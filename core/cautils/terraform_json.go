@@ -323,7 +323,7 @@ func (c *terraformJSONConverter) typedBody(value hcl.Expression, labels []string
 			})...)
 		case property.name != "for_each" && isTerraformJSONBlock(property.value) && !terraformJSONMapArgument(resourceType, property.name):
 			body.Blocks = append(body.Blocks, c.labeledBlocks(property, 0, nested)...)
-		case isTerraformJSONEmptyArray(property.value) && !terraformJSONListArguments[property.name]:
+		case isTerraformJSONEmptyArray(property.value) && !terraformJSONListArguments[property.name] && !resourceMetaAttributes[property.name]:
 			// No blocks of this type.
 		default:
 			c.setAttribute(body, property, c.expression(property.value))

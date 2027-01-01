@@ -531,3 +531,18 @@ func TestTerraform_HiddenFilesAreIgnored(t *testing.T) {
 		}
 	}
 }
+
+// count and for_each can't be an empty array, so it is not the same as no count.
+func TestTerraformJSON_EmptyArrayAsCountIsReported(t *testing.T) {
+	for _, argument := range []string{"count", "for_each"} {
+		t.Run(argument, func(t *testing.T) {
+			dir := resolvedTempDir(t)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "main.tf.json"), []byte(`{"resource": {"kubernetes_namespace_v1": {"shop": {"`+argument+`": [], "metadata": {"name": "shop"}}}}}`), 0o600))
+			loaded, skips, _, err := LoadResourcesFromTerraformWithLocations(context.Background(), dir, nil)
+			require.NoError(t, err)
+			assert.Empty(t, loaded)
+			require.Len(t, skips, 1)
+			assert.Equal(t, []string{"kubernetes_namespace_v1.shop"}, skips[0].Resources)
+		})
+	}
+}
