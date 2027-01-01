@@ -3611,6 +3611,23 @@ func arithmeticEnd(s string, i int) (int, bool) {
 	return 0, false
 }
 
+type arithCmdScope struct {
+	prevDouble bool
+	parenDepth int
+	hasCase    bool
+}
+
+func isShellWordAt(s string, i int, word string) bool {
+	if !strings.HasPrefix(s[i:], word) {
+		return false
+	}
+	if i > 0 && strings.IndexByte(" \t\n;&|()", s[i-1]) < 0 {
+		return false
+	}
+	end := i + len(word)
+	return end == len(s) || strings.IndexByte(" \t\n;&|()", s[end]) >= 0
+}
+
 // arithmeticEnds is arithmeticEnd for every (( in s, in one pass. It maps the
 // index of the (( to the index of its last ). A (( with a backslash or a
 // backtick in it is left out, since counting its parentheses could then take
@@ -3624,12 +3641,15 @@ func arithmeticEnds(s string) map[int]int {
 	}
 	ends := map[int]int{}
 	var open []int
+	var cmdScopes []arithCmdScope
 	// The last ( that was closed, and where.
 	lastOpen, lastClose := -1, -1
 	// The number of ${ being read, and of $( in open.
 	braces, commands := 0, 0
 	// The end of the arithmetic last found around a *( or the like.
 	arithmeticTo := -1
+	inDoubleQuote := false
+	inBacktick := false
 	for i := 0; i < len(s); i++ {
 		if braces > 0 && strings.IndexByte("()\"'`", s[i]) >= 0 {
 			return ends
@@ -3656,6 +3676,17 @@ func arithmeticEnds(s string) map[int]int {
 			}
 		}
 		switch s[i] {
+		case '#':
+			if braces == 0 && !inDoubleQuote && (i == 0 || (strings.IndexByte(" \t\n;&|()", s[i-1]) >= 0 && !escapedAt(s, i-1))) {
+				open, commands = open[:0], 0
+				for i+1 < len(s) && s[i+1] != '\n' {
+					i++
+				}
+			}
+		case 'c':
+			if len(cmdScopes) > 0 && !inDoubleQuote && isShellWordAt(s, i, "case") {
+				cmdScopes[len(cmdScopes)-1].hasCase = true
+			}
 		case '{':
 			if i > 0 && s[i-1] == '$' {
 				braces++
@@ -3669,8 +3700,25 @@ func arithmeticEnds(s string) map[int]int {
 			open = append(open, i)
 			if startsCommand(s, i) {
 				commands++
+				if !escapedAt(s, i-1) {
+					cmdScopes = append(cmdScopes, arithCmdScope{prevDouble: inDoubleQuote, parenDepth: 1})
+					inDoubleQuote = false
+				}
+			} else if len(cmdScopes) > 0 && !inDoubleQuote {
+				cmdScopes[len(cmdScopes)-1].parenDepth++
 			}
 		case ')':
+			if len(cmdScopes) > 0 && !inDoubleQuote {
+				top := &cmdScopes[len(cmdScopes)-1]
+				top.parenDepth--
+				if top.parenDepth == 0 {
+					if top.hasCase {
+						return ends
+					}
+					inDoubleQuote = top.prevDouble
+					cmdScopes = cmdScopes[:len(cmdScopes)-1]
+				}
+			}
 			if len(open) == 0 {
 				continue
 			}
@@ -3683,7 +3731,28 @@ func arithmeticEnds(s string) map[int]int {
 				ends[start] = i
 			}
 			lastOpen, lastClose = start, i
-		case '\n', '"', '\'', '`':
+		case '"':
+			open, commands = open[:0], 0
+			inDoubleQuote = !inDoubleQuote
+		case '\'':
+			open, commands = open[:0], 0
+			if !inDoubleQuote {
+				ansiC := i > 0 && s[i-1] == '$' && !escapedAt(s, i-1)
+				for i++; i < len(s) && s[i] != '\''; i++ {
+					if ansiC && s[i] == '\\' && i+1 < len(s) {
+						i++
+					}
+				}
+			}
+		case '\n':
+			open, commands = open[:0], 0
+		case '`':
+			// Backticks have their own quoting rules; bail out conservatively
+			// if double-quote state crosses a backtick boundary.
+			if inDoubleQuote || inBacktick {
+				return ends
+			}
+			inBacktick = true
 			open, commands = open[:0], 0
 		}
 	}
