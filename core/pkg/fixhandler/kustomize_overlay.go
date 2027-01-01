@@ -1022,11 +1022,24 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 	rendered := fix.Resource
 	// Work backwards: rendered metadata is reliable for an entry only if
 	// neither it nor a subsequent operation can change the selector inputs.
-	uncertain := len(meta.Transformers) > 0 || len(meta.Replacements) > 0
-	for _, fp := range fix.YamlExpressions {
-		if strings.HasPrefix(fp.Path, "metadata") {
-			uncertain = true
+	labelsUnknown := len(meta.Transformers) > 0 || len(meta.Replacements) > 0
+	annotationsUnknown := labelsUnknown
+	markWrite := func(pointer string) {
+		switch {
+		case pointer == "" || pointer == "/metadata":
+			labelsUnknown, annotationsUnknown = true, true
+		case pointer == "/metadata/labels" || strings.HasPrefix(pointer, "/metadata/labels/"):
+			labelsUnknown = true
+		case pointer == "/metadata/annotations" || strings.HasPrefix(pointer, "/metadata/annotations/"):
+			annotationsUnknown = true
 		}
+	}
+	for _, fp := range fix.YamlExpressions {
+		pointer, err := fixPathToJSONPointer(fp.Path)
+		if err != nil {
+			return nil, err
+		}
+		markWrite(pointer)
 	}
 	var groups [][]kustomizePatchOp
 	var retained []interface{}
@@ -1055,15 +1068,18 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 			return nil, errors.New("unsupported: cannot inspect patchesJson6902 after the remediation")
 		}
 		for _, op := range ops {
-			if op.Op != "test" && (op.Path == "" || op.Path == "/metadata" ||
-				strings.HasPrefix(op.Path, "/metadata/") || op.Op == "move" && strings.HasPrefix(op.From, "/metadata")) {
-				uncertain = true
+			if op.Op != "test" {
+				markWrite(op.Path)
+			}
+			if op.Op == "move" {
+				markWrite(op.From)
 			}
 		}
 		labels, _ := selector["labelSelector"].(string)
 		annotations, _ := selector["annotationSelector"].(string)
 		if labels != "" || annotations != "" {
-			if uncertain || strings.Contains(annotations, "kubernetes.io") || strings.Contains(annotations, "k8s.io") {
+			if (labels != "" && labelsUnknown) || (annotations != "" && annotationsUnknown) ||
+				strings.Contains(annotations, "kubernetes.io") || strings.Contains(annotations, "k8s.io") {
 				return nil, errors.New("unsupported: cannot determine selector applicability after the remediation")
 			}
 			obj, err := kyaml.FromMap(rendered.GetObject())

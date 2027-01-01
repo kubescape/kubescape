@@ -1410,3 +1410,43 @@ func TestLaterOverlayList(t *testing.T) {
 		})
 	}
 }
+
+func TestLaterOverlaySelectorWrites(t *testing.T) {
+	for _, tc := range []struct {
+		selector, field string
+		refuse          bool
+	}{
+		{"labelSelector: tier=web", "annotations", false},
+		{"annotationSelector: owner=web", "labels", false},
+		{"labelSelector: tier=web", "labels", true},
+		{"annotationSelector: owner=web", "annotations", true},
+	} {
+		t.Run(tc.selector+"/"+tc.field, func(t *testing.T) {
+			root, dir := writeOverlay(t, fmt.Sprintf(`patchesJson6902:
+- target: {group: apps, version: v1, kind: Deployment, name: my-app, %s}
+  patch: |-
+    - op: add
+      path: /metadata/%s
+      value: {patched: "yes"}
+`, tc.selector, tc.field), nil)
+			base := strings.Replace(overlayContainersBase, "  name: my-app", "  name: my-app\n  labels: {tier: web}\n  annotations: {owner: web}", 1)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+			apply := func() (int, []error) {
+				return fixOverlayPathFrom(t, root, dir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+			}
+			if tc.refuse {
+				requireRefused(t, dir, apply)
+				return
+			}
+			count, errs := apply()
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+			rendered := renderOverlay(t, dir)
+			metadata := rendered["metadata"].(map[string]interface{})
+			require.Equal(t, "yes", metadata[tc.field].(map[string]interface{})["patched"])
+			app := overlayContainersByName(t, rendered)["app"]
+			ctx, _ := app["securityContext"].(map[string]interface{})
+			require.Equal(t, true, ctx["readOnlyRootFilesystem"])
+		})
+	}
+}
