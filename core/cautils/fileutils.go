@@ -1525,6 +1525,19 @@ func terraformScanInput(basePath string) (string, error) {
 	return filepath.Abs(input)
 }
 
+// terraformFileInputExists reports whether a Terraform file input is on disk,
+// or for a glob whether it matches anything.
+func terraformFileInputExists(input string) bool {
+	if _, err := os.Stat(input); err == nil {
+		return true
+	}
+	if !hasGlobMeta(input) {
+		return false
+	}
+	matches, _ := ScanGlobCollisionPaths(input, nil)
+	return len(matches) > 0
+}
+
 // LoadResourcesFromTerraformWithLocations behaves like
 // LoadResourcesFromTerraformFilteredWithSkips, and also returns the start of
 // the resource block each workload was converted from, keyed by the
@@ -1542,6 +1555,11 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		}
 		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, basePath) {
 			return nil, nil, nil, fmt.Errorf("%w: Terraform file %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, basePath)
+		}
+		// Rendering the directory of an input that selects no file would pass off
+		// its other files as the scan of a mistyped or deleted one.
+		if !terraformFileInputExists(basePath) {
+			return nil, nil, nil, nil
 		}
 		// The file is rendered with the rest of its directory, and the local
 		// modules it calls are rendered through those calls, the same as when
