@@ -22,6 +22,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/helmprovenance"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"gopkg.in/yaml.v3"
 	helmchart "helm.sh/helm/v3/pkg/chart"
@@ -537,8 +538,8 @@ func renderedDocuments(renderedYaml []byte) ([]renderedDocument, error) {
 	return docs, nil
 }
 
-// isListEnvelope reports whether a single rendered document is a List or
-// typed-list wrapper, using the same classification readYamlFile applies when
+// isListEnvelope reports whether a single rendered document is a List, a
+// ClusterServiceVersion, which installs other objects, or a typed-list wrapper, using the same classification readYamlFile applies when
 // it decides to expand one. It is asked structurally rather than inferred
 // from how many workloads came out, because a one-item list produces exactly
 // one workload while still keeping that workload under items[0] instead of at
@@ -562,7 +563,7 @@ func isListEnvelope(doc []byte) bool {
 		return isSequence
 	}
 	_, isList, err := listEnvelopeKind(obj)
-	return isList || err != nil
+	return isList || err != nil || olmbundle.Is(obj)
 }
 
 var (

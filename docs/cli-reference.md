@@ -52,6 +52,30 @@ An object that can't be read is not scanned, and the manifest is listed among th
 skipped ones. The other objects of the Template are scanned, as is the rest of
 the Helm chart, Kustomize build or Terraform configuration it is in.
 
+#### Operator bundles
+
+Operators for the Operator Lifecycle Manager (OLM) are packaged with a
+`ClusterServiceVersion`, which holds the Deployments and the permissions of the
+operator. Kubescape scans the objects that OLM creates from its
+`spec.install.spec`:
+
+- A Deployment for each entry of `deployments`.
+- A Role and RoleBinding for each entry of `permissions`, and a ClusterRole and
+  ClusterRoleBinding for each entry of `clusterPermissions`. OLM adds a hash to
+  their names. In the report they are named after the operator and the service
+  account.
+
+The objects that have a namespace, and the service accounts in the bindings, are
+in the namespace of the `ClusterServiceVersion`. If it has none, they get
+`placeholder`, which bundles use by convention, because the operator is installed
+in the namespace of its subscription. The webhooks in
+`spec.webhookdefinitions` and the examples in annotations are not scanned.
+
+An entry that can't be read, such as a permission without `serviceAccountName`,
+is not scanned, and its manifest is listed among the skipped ones. The rest of
+the bundle is scanned, as is the rest of the Helm chart, Kustomize build or
+Terraform configuration it is in.
+
 #### Terraform file scope
 
 A local `.tf` or `.tf.json` path and a Git link to that file both select its enclosing
@@ -86,8 +110,20 @@ Kubescape scans these resources of a Terraform module:
   with one object as YAML text in `yaml_body`. An `override_namespace` replaces
   the namespace in the text.
 
-A resource that needs a value Kubescape can't resolve, such as a data source or a
-file read with `file()`, is not scanned and is listed among the skipped manifests.
+A resource that needs a value Kubescape can't resolve, such as a data source, is not
+scanned and is listed among the skipped manifests.
+
+Expressions can use `path.module` and `path.root`, and read files with `file()`,
+`fileexists()`, `filebase64()`, `templatefile()` and the hash functions such as
+`filesha256()`. A relative path starts at the folder of the root module, where
+Terraform is usually run. Only regular files up to 1 MiB that are in the scanned
+folder and not excluded are read, also through symlinks. A resource that needs
+another file is not scanned, as above. To include files next to a module, scan a
+folder that contains both.
+
+If a module reads files, and the object of one of its resources is the same as in a
+manifest file of the scanned folder, it is only reported for that file. An example
+is a `kubectl_manifest` with `yaml_body = file("app.yaml")`.
 
 #### Aggregated ClusterRoles in files
 
@@ -265,6 +301,12 @@ findings before saying how many more there are.
   instead of the files that match it now: unquoted, a file added later is
   neither watched nor scanned. A kustomization or a Terraform file is watched
   through its directory, since it is rendered with the files around it.
+  Any file in the folder of a Terraform module counts, because expressions can
+  read it. From outside a module, `file()` and `templatefile()` inputs count if
+  they are named `.tftpl` or like a manifest.
+- The file that the output is redirected to, as in `--watch > watch.log`, never
+  starts a scan. A file that another program writes, such as `tee`, counts like
+  any other, so keep that one out of the watched directory.
 - A failed scan keeps the baseline and prints no comparison, including when
   every manifest is invalid. A successful but incomplete scan compares with an
   existing baseline without replacing it. An initial incomplete scan has no
@@ -1450,8 +1492,10 @@ as one containing `\/`, is re-encoded instead, at the indentation it already
 used, so the formatting of lines no fix touches can change.
 
 A manifest that wraps several resources in one document, such as a `kind: List`
-or an OpenShift `Template`, is left alone in either format: the fix paths would resolve against
-the wrapper rather than the resources they belong to. Multi-document YAML is
+or an OpenShift `Template`, is left alone in either format: the fix paths would
+resolve against the wrapper rather than the resources they belong to. The same
+goes for fixes of the objects that a `ClusterServiceVersion` installs, while
+fixes of the `ClusterServiceVersion` itself are applied. Multi-document YAML is
 fixed normally, each document there being a resource in its own right.
 
 Before writing a file or a fixed copy, Kubescape checks that the scanned
@@ -2519,6 +2563,30 @@ kubescape list <type> [flags]
 | `--format <format>` | Output format: `pretty-print`, `json`, `yaml`, `csv` | `pretty-print` |
 | `--framework <name>` | Only applies to `controls`. List the controls that belong to this framework (case-insensitive) | - |
 | `--search <text>` | Only applies to `controls`. Case-insensitive match against control ID, name or framework | - |
+| `--use-artifacts-from <dir>` | Read the local policy inventory. Applies to `frameworks` and `controls` | - |
+
+### Offline policy listing
+
+Download the bundle on a connected machine with `kubescape download artifacts --output ./artifacts`.
+Copy the directory to the offline machine and run:
+
+```bash
+kubescape list frameworks --use-artifacts-from ./artifacts
+kubescape list controls --use-artifacts-from ./artifacts
+kubescape list controls --use-artifacts-from ./artifacts --framework NSA
+kubescape list controls --use-artifacts-from ./artifacts --search container --format json
+kubescape scan --use-artifacts-from ./artifacts
+```
+
+Listing reads the selected directory only. Use `--format` as usual and combine
+`--framework` and `--search` for controls. The framework filter uses the local
+catalog. `--account`, `--access-key`, and `--server` are incompatible with offline listing.
+
+An unreadable directory, a file passed as the directory, or a directory with no
+usable policies for the target returns an error. Listing skips unrelated and
+invalid files in a mixed directory. A valid catalog with no matches returns an
+empty result. Standalone control files are included in `list controls`, and
+the synthetic `AllControls` descriptor does not add a framework association.
 
 ### Control configuration
 

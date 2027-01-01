@@ -373,6 +373,9 @@ func TestResolveLocationInAList(t *testing.T) {
 		{name: "an OpenShift Template", content: "apiVersion: template.openshift.io/v1\nkind: Template\nparameters:\n- {name: A, value: x}\nobjects:\n- " + pod("x", "  ") + "\n- " + pod("${A}", "  ") + "\n", workload: 1, wantLine: 25},
 		{name: "an OpenShift Template without a kind in a TemplateList", content: "apiVersion: v1\nkind: TemplateList\nitems:\n- objects:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 14},
 		{name: "an OpenShift Template in a List", content: "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: Template\n  objects:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 16},
+		{name: "a Deployment of a ClusterServiceVersion", content: "apiVersion: operators.coreos.com/v1alpha1\nkind: ClusterServiceVersion\nmetadata:\n  name: x\nspec:\n  install:\n    spec:\n      deployments:\n      - name: a\n        spec: {}\n      - name: b\n        " + strings.ReplaceAll(pod("x", "        "), "apiVersion: v1", "other: v1") + "\n", workload: 2, wantLine: 21},
+		{name: "a ClusterServiceVersion in an OpenShift Template", content: "apiVersion: template.openshift.io/v1\nkind: Template\nobjects:\n- {apiVersion: v1, kind: Service, metadata: {name: a}}\n- apiVersion: operators.coreos.com/v1alpha1\n  kind: ClusterServiceVersion\n  spec:\n    install:\n      spec:\n        deployments:\n        - name: b\n          " + strings.ReplaceAll(pod("x", "          "), "apiVersion: v1", "other: v1") + "\n", workload: 2, wantLine: 21},
+		{name: "a ClusterServiceVersion in a List", content: "apiVersion: v1\nkind: List\nitems:\n- apiVersion: operators.coreos.com/v1alpha1\n  kind: ClusterServiceVersion\n  spec:\n    install:\n      spec:\n        deployments:\n        - name: b\n          " + strings.ReplaceAll(pod("x", "          "), "apiVersion: v1", "other: v1") + "\n", workload: 1, wantLine: 20},
 		{name: "a YAML list", content: "- replicaCount: 1\n- " + pod("x", "  ") + "\n", workload: 0, wantLine: 11},
 		{name: "items merged in after a List's own", content: "apiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n<<:\n  items:\n  - " + pod("y", "    ") + "\n", workload: 0, wantLine: 13},
 		{name: "a List merged from several mappings", content: "apiVersion: v1\nkind: List\n<<:\n- {}\n- items:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 15},
@@ -1183,4 +1186,40 @@ func TestResolveLocationInAMappingThatMergesItself(t *testing.T) {
 	location, err := resolver.ResolveDocumentLocation("spec.k", 0)
 	require.NoError(t, err)
 	assert.Equal(t, 6, location.Line)
+}
+
+// The name and labels of an object from a ClusterServiceVersion are written
+// under other keys there.
+func TestResolveLocation_ClusterServiceVersionFields(t *testing.T) {
+	resolver := newWorkloadResolverFor(t, `apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata:
+  name: shop
+spec:
+  install:
+    spec:
+      deployments:
+      - spec: {}
+        name: web
+        label:
+          app: web
+      clusterPermissions:
+      - rules:
+        - verbs: ["*"]
+        serviceAccountName: web
+`)
+	for _, tt := range []struct {
+		workload, wantLine int
+		path               string
+	}{
+		{1, 10, "metadata.name"},
+		{1, 12, "metadata.labels.app"},
+		{2, 15, "rules[0].verbs"},
+		{3, 16, "subjects[0].name"},
+	} {
+		location, precise, err := resolver.ResolveLocationWithPrecision(tt.path, tt.workload)
+		require.NoError(t, err)
+		assert.Equal(t, tt.wantLine, location.Line, tt.path)
+		assert.True(t, precise, tt.path)
+	}
 }

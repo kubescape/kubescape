@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
@@ -122,7 +123,9 @@ type WorkloadDocument = struct {
 	Document int
 	// Items leads from the document to a workload that is an item of a List
 	// or a YAML list: at each level, its index in the List's items or in the
-	// sequence. It is empty for a workload that is a whole document.
+	// sequence. For an object that a ClusterServiceVersion installs, the
+	// olmbundle.Object.Position of its entry follows. It is empty for a workload
+	// that is a whole document.
 	Items []int
 }
 
@@ -370,9 +373,12 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 			return Location{}, false, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
 		}
 		l.keepAsRead(workload.Document)
-		item := listItem(l.yamlNodes[workload.Document], workload.Items)
+		item, section := listItem(l.yamlNodes[workload.Document], workload.Items)
 		if item == nil {
 			return Location{}, false, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
+		}
+		if section >= 0 {
+			path = olmbundle.SourcePath(section, path)
 		}
 		return l.resolveIn(path, item)
 	}
@@ -384,12 +390,21 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 }
 
 // listItem follows items from a document to the item of a List or YAML list
-// it names, or returns nil if the document has no such item.
-func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
+// it names, or returns nil if the document has no such item. For an entry of a
+// ClusterServiceVersion, it also returns the section it is in, otherwise -1.
+func listItem(node *yqlib.CandidateNode, items []int) (*yqlib.CandidateNode, int) {
+	section := -1
 	kind := "" // of node, which an item of a typed list can leave out
-	for _, i := range items {
+	for len(items) > 0 {
 		node = unalias(node)
-		if node.Kind == yqlib.MappingNode {
+		if keys := installedListPath(node, items); keys != nil {
+			for _, key := range keys {
+				if node = unalias(mappingValue(node, key)); node == nil || (node.Kind != yqlib.MappingNode && node.Kind != yqlib.SequenceNode) {
+					return nil, -1
+				}
+			}
+			section, items = items[0], items[1:]
+		} else if node.Kind == yqlib.MappingNode {
 			field := "items"
 			kind = typeField(node, "kind", kind)
 			if kind == openshifttemplate.Kind {
@@ -397,15 +412,29 @@ func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
 			}
 			kind = strings.TrimSuffix(kind, "List")
 			if node = unalias(mappingValue(node, field)); node == nil {
-				return nil
+				return nil, -1
 			}
 		}
+		i := items[0]
 		if node.Kind != yqlib.SequenceNode || i < 0 || i >= len(node.Content) {
-			return nil
+			return nil, -1
 		}
-		node = node.Content[i]
+		node, items = node.Content[i], items[1:]
 	}
-	return node
+	return node, section
+}
+
+// installedListPath returns the keys that lead from a ClusterServiceVersion to
+// the list that items starts with the number of, or nil for any other node.
+func installedListPath(node *yqlib.CandidateNode, items []int) []string {
+	if node.Kind != yqlib.MappingNode || len(items) < 2 {
+		return nil
+	}
+	kind, apiVersion := unalias(mappingValue(node, "kind")), unalias(mappingValue(node, "apiVersion"))
+	if kind == nil || apiVersion == nil || !olmbundle.Is(map[string]any{"kind": kind.Value, "apiVersion": apiVersion.Value}) {
+		return nil
+	}
+	return olmbundle.SectionPath(items[0])
 }
 
 // typeField returns the kind or apiVersion of a mapping, or inherited if it has
@@ -823,6 +852,9 @@ func copyDecoded(value any) any {
 func itemOf(value any, items []int) (map[string]any, error) {
 	for _, i := range items {
 		if mapping, ok := value.(map[string]any); ok {
+			if olmbundle.Is(mapping) {
+				return nil, errors.New("the object is not in the document as it is installed")
+			}
 			if mapping["kind"] == openshifttemplate.Kind {
 				value = mapping[openshifttemplate.ObjectsField]
 			} else {
@@ -852,9 +884,12 @@ func (l *PathLocationResolver) ResolveWorkloadLocation(path string, workload Wor
 		return Location{}, fmt.Errorf("document index [%d] out of range [%d]", workload.Document, len(l.yamlNodes))
 	}
 	l.keepAsRead(workload.Document)
-	item := listItem(l.yamlNodes[workload.Document], workload.Items)
+	item, section := listItem(l.yamlNodes[workload.Document], workload.Items)
 	if item == nil {
 		return Location{}, fmt.Errorf("document [%d] has no item %v", workload.Document, workload.Items)
+	}
+	if section >= 0 {
+		path = olmbundle.SourcePath(section, path)
 	}
 	location, _, err := l.resolveIn(path, item)
 	return location, err

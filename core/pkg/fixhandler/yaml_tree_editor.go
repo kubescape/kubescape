@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"gopkg.in/yaml.v3"
@@ -333,6 +334,13 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 			if objectsenvelopes.NewObject(obj) != nil {
 				doc.identity = manifestIdentityOf(obj)
 				workloads = append(workloads, doc)
+				for _, id := range installedIdentities(obj) {
+					workloads = append(workloads, manifestDocument{
+						sourceIndex:    i,
+						identity:       id,
+						unsupportedErr: "unsupported YAML edit: resources installed by a ClusterServiceVersion",
+					})
+				}
 			}
 		}
 		nonempty = append(nonempty, doc)
@@ -439,7 +447,7 @@ func collectSequenceIdentities(items []any) []manifestIdentity {
 				continue
 			}
 			if objectsenvelopes.NewObject(v) != nil {
-				identities = append(identities, manifestIdentityOf(v))
+				identities = append(append(identities, manifestIdentityOf(v)), installedIdentities(v)...)
 			}
 		case map[any]any:
 			m := stringifyKeys(v)
@@ -451,11 +459,25 @@ func collectSequenceIdentities(items []any) []manifestIdentity {
 				continue
 			}
 			if objectsenvelopes.NewObject(m) != nil {
-				identities = append(identities, manifestIdentityOf(m))
+				identities = append(append(identities, manifestIdentityOf(m)), installedIdentities(m)...)
 			}
 		case []any:
 			identities = append(identities, collectSequenceIdentities(v)...)
 		}
+	}
+	return identities
+}
+
+// installedIdentities returns the identities of the objects that obj installs if
+// it is a ClusterServiceVersion. The scanner numbers them after obj.
+func installedIdentities(obj map[string]any) []manifestIdentity {
+	if !olmbundle.Is(obj) {
+		return nil
+	}
+	objects, _ := olmbundle.Objects(obj)
+	var identities []manifestIdentity
+	for _, object := range objects {
+		identities = append(identities, manifestIdentityOf(object.Object))
 	}
 	return identities
 }

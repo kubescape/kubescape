@@ -70,6 +70,7 @@ Welcome to the Kubescape documentation. This directory contains detailed guides 
 | [Security Self-Assessment](security/self-assessment.md) | Evidence-backed security assessment; currently incomplete pending maintainer review |
 | [Environment Dependencies Policy](environment-dependencies-policy.md) | Policy on external dependencies |
 | [Resource Streaming Implementation](STREAMING_IMPLEMENTATION.md) | How resource streaming bounds collection memory; documents KUBESCAPE_SPILL_DIR and KUBESCAPE_PARTITION_STORE |
+| [GoReleaser E2E Hook](goreleaser-e2e.md) | How the GoReleaser post-build hook runs smoke tests against release artifacts |
 
 ## 📁 Subdirectories
 
@@ -120,6 +121,7 @@ We welcome contributions to improve our documentation! Please see the [Contribut
 | [evidence-contract.md](evidence-contract.md) | ✅ Current | Evidence of Finding: path kinds, syntax, resolution and redaction for rule authors |
 | [security/self-assessment.md](security/self-assessment.md) | 🟡 Incomplete | Security self-assessment pending maintainer review |
 | [STREAMING_IMPLEMENTATION.md](STREAMING_IMPLEMENTATION.md) | ✅ Current | Streaming implementation details |
+| [goreleaser-e2e.md](goreleaser-e2e.md) | ✅ Current | GoReleaser post-build E2E hook |
 | [azure-pipelines.md](azure-pipelines.md) | ✅ Current | Azure Pipelines integration |
 | [circleci.md](circleci.md) | ✅ Current | CircleCI integration |
 | [github-code-scanning.md](github-code-scanning.md) | ✅ Current | GitHub Code Scanning integration |

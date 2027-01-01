@@ -646,6 +646,8 @@ done:
 // Workers finish in any order, so callers must call sortAssociatedControls after
 // the last scope. Sorting here would sort every earlier scope's results again.
 func (opap *OPAProcessor) processScope(ctx context.Context, policies *cautils.Policies, controlIDs []string, scope evaluationScope, progressListener IJobProgressNotificationClient) error {
+	scope.aggregations = &aggregationCache{}
+
 	var processErrs []error
 	var processErrsMu sync.Mutex
 
@@ -839,6 +841,9 @@ type evaluationScope struct {
 	// whether a rule's results must not be stored at all, and the resulting
 	// candidate (see cacheWriteState). nil outside processControl.
 	cacheWrite *cacheWriteState
+	// aggregations shares aggregated rule inputs between the controls of the
+	// scope. nil outside processScope.
+	aggregations *aggregationCache
 }
 
 // residentIndex holds the resident batch indexed for matching. Every scope is
@@ -878,15 +883,26 @@ func newEvaluationScope(name string, batch *cautils.ResourceBatch, residentGroup
 // A namespace scope that matches nothing of its own contributes no input at
 // all: evaluating it would re-run the rule on the resident objects alone,
 // which the resident scope already did.
-func (scope evaluationScope) matchedObjects(rule *reporthandling.PolicyRule) []workloadinterface.IMetadata {
+//
+// In manifests it also matches the workloads whose Pod template the rule checks
+// (see podTemplateObjects).
+func (scope evaluationScope) matchedObjects(rule *reporthandling.PolicyRule, manifests bool) []workloadinterface.IMetadata {
+	match := func(index resourceGroupIndex) []workloadinterface.IMetadata {
+		objects := getKubernetesObjects(index, rule.Match)
+		if manifests {
+			objects = append(objects, podTemplateObjects(index, rule)...)
+		}
+		return objects
+	}
+
 	var objects []workloadinterface.IMetadata
 	if scope.ownBatch {
-		objects = getKubernetesObjects(scope.batchGroups, rule.Match)
+		objects = match(scope.batchGroups)
 		if len(objects) == 0 {
 			return nil
 		}
 	}
-	objects = append(objects, getKubernetesObjects(scope.residentGroups.k8s, rule.Match)...)
+	objects = append(objects, match(scope.residentGroups.k8s)...)
 	objects = append(objects, getKubernetesObjects(scope.residentGroups.external, rule.DynamicMatch)...)
 	return objects
 }
@@ -1913,7 +1929,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 
 	ruleRegoDependenciesData := opap.makeRegoDeps(rule.ControlConfigInputs, fixedControlInputs)
 
-	resourceToScan := scope.matchedObjects(rule)
+	resourceToScan := scope.matchedObjects(rule, opap.scansManifests())
 	if useCache {
 		collects, err := opap.collectsRules(ctx, rule, resourceToScan)
 		if err != nil {
@@ -1972,12 +1988,15 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 			return resources, attribution, nil
 		}
 	}
-	inputResources, err := aggregateRuleInput(
-		ctx,
-		rule,
-		resourceToScan, // NOTE: this uses the initial snapshot of AllResources
-		opap.scansManifests(),
-	)
+	aggregations := scope.aggregations
+	if useCache {
+		// Cache hits were removed from the input, so it is not the whole selection.
+		aggregations = nil
+	}
+	inputResources, err := aggregations.get(ctx, rule, func() ([]workloadinterface.IMetadata, error) {
+		// NOTE: this uses the initial snapshot of AllResources
+		return aggregateRuleInput(ctx, rule, resourceToScan, opap.scansManifests())
+	})
 	if err != nil {
 		opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, resourceToScan, err)
 		return resources, attribution, fmt.Errorf("aggregator failed for namespace %q: %w", scope.name, err)
@@ -2639,7 +2658,9 @@ func appendPaths(paths []armotypes.PosturePaths, assistedRemediation reporthandl
 func (opap *OPAProcessor) runOPAOnSingleRule(ctx context.Context, rule *reporthandling.PolicyRule, k8sObjects []map[string]any, getRuleData func(*reporthandling.PolicyRule) string, ruleRegoDependenciesData resources.RegoDependenciesData, controlID string) ([]reporthandling.RuleResponse, celOutcome, error) {
 	switch rule.RuleLanguage {
 	case reporthandling.RegoLanguage, reporthandling.RegoLanguage2:
-		responses, err := opap.runRegoOnK8s(ctx, rule, k8sObjects, getRuleData, ruleRegoDependenciesData, controlID)
+		input, restore := asDeployments(rule, k8sObjects)
+		responses, err := opap.runRegoOnK8s(ctx, rule, input, getRuleData, ruleRegoDependenciesData, controlID)
+		restore(responses)
 		return responses, celOutcome{}, err
 	case reporthandling.CELLanguage:
 		return opap.runCELOnK8s(ctx, rule, k8sObjects, getRuleData, controlID)
@@ -3130,9 +3151,10 @@ func celParamRefForBinding(binding metav1unstructured.Unstructured) *admissionre
 	return ref
 }
 
-// celParamObjectFinder builds an index of all scanned objects by
-// apiVersion/kind/namespace/name and returns a lookup that ResolveParamObject
-// can use to find a binding's parameter object in the offline input.
+// celParamObjectFinder returns a lookup that ResolveParamObject can use to find
+// a binding's parameter object in the offline input. The first lookup builds an
+// index of all scanned objects by apiVersion/kind/namespace/name. Most policies
+// never look one up, and this runs for every CEL rule in every scope.
 func (opap *OPAProcessor) celParamObjectFinder() func(apiVersion, kind, namespace, name string) (map[string]any, bool) {
 	if opap.OPASessionObj == nil {
 		return func(apiVersion, kind, namespace, name string) (map[string]any, bool) { return nil, false }
@@ -3140,35 +3162,38 @@ func (opap *OPAProcessor) celParamObjectFinder() func(apiVersion, kind, namespac
 
 	// AllResources is grown concurrently mid-scan by other rules' aggregator
 	// write-back (processRuleOnScope, guarded by the catalog's RWMutex) while this rule's CEL
-	// evaluation snapshots it here. Without catalog synchronization this would be an
+	// evaluation snapshots it in the first lookup. Without catalog synchronization this would be an
 	// unsynchronized concurrent map read/write, which Go's runtime can turn
 	// into a process-wide crash (fatal error: concurrent map iteration and map
 	// write), not just a race-detector warning.
-	catalog := opap.GetCatalog()
-	idx := make(map[string]map[string]any, catalog.Len())
-	catalog.ForEach(func(_ string, res workloadinterface.IMetadata) bool {
-		if res != nil {
-			key := res.GetApiVersion() + "/" + res.GetKind() + "/" + res.GetNamespace() + "/" + res.GetName()
-			idx[key] = res.GetObject()
+	index := sync.OnceValue(func() map[string]map[string]any {
+		catalog := opap.GetCatalog()
+		idx := make(map[string]map[string]any, catalog.Len())
+		catalog.ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+			if res != nil {
+				key := res.GetApiVersion() + "/" + res.GetKind() + "/" + res.GetNamespace() + "/" + res.GetName()
+				idx[key] = res.GetObject()
+			}
+			return true
+		})
+
+		// Param objects collected from the cluster for binding paramRefs are not
+		// scanned resources, so they live outside the catalog. Index them the same
+		// way so ResolveParamObject finds a cluster-scoped object via the empty
+		// namespace candidate.
+		for i := range opap.VAPParamObjects {
+			obj := &opap.VAPParamObjects[i]
+			if obj.Object == nil {
+				continue
+			}
+			key := obj.GetAPIVersion() + "/" + obj.GetKind() + "/" + obj.GetNamespace() + "/" + obj.GetName()
+			idx[key] = obj.Object
 		}
-		return true
+		return idx
 	})
 
-	// Param objects collected from the cluster for binding paramRefs are not
-	// scanned resources, so they live outside the catalog. Index them the same
-	// way so ResolveParamObject finds a cluster-scoped object via the empty
-	// namespace candidate.
-	for i := range opap.VAPParamObjects {
-		obj := &opap.VAPParamObjects[i]
-		if obj.Object == nil {
-			continue
-		}
-		key := obj.GetAPIVersion() + "/" + obj.GetKind() + "/" + obj.GetNamespace() + "/" + obj.GetName()
-		idx[key] = obj.Object
-	}
-
 	return func(apiVersion, kind, namespace, name string) (map[string]any, bool) {
-		obj, ok := idx[apiVersion+"/"+kind+"/"+namespace+"/"+name]
+		obj, ok := index()[apiVersion+"/"+kind+"/"+namespace+"/"+name]
 		return obj, ok
 	}
 }

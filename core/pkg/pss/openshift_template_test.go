@@ -37,3 +37,27 @@ func TestParseLocalWorkloadSources_OpenShiftTemplateErrors(t *testing.T) {
 		assert.ErrorContains(t, err, want)
 	}
 }
+
+func TestParseLocalWorkloadSources_ClusterServiceVersionInATemplate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "template.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`apiVersion: template.openshift.io/v1
+kind: Template
+parameters: [{name: ROOT, value: "true"}]
+objects:
+- apiVersion: operators.coreos.com/v1alpha1
+  kind: ClusterServiceVersion
+  metadata: {name: shop.v1, namespace: placeholder}
+  spec:
+    install:
+      spec:
+        deployments:
+        - name: manager
+          spec: {template: {spec: {containers: [{name: a, image: nginx, securityContext: {privileged: "${{ROOT}}"}}]}}}
+`), 0o600))
+	workloads, err := ParseLocalWorkloadSources([]string{path})
+	require.NoError(t, err)
+	result := AggregateLocal("", workloads, Baseline)
+	require.Len(t, result.FailingResults(), 1)
+	assert.Equal(t, "manager", result.FailingResults()[0].Name)
+	assert.Equal(t, 12, result.FailingResults()[0].Source.Line)
+}

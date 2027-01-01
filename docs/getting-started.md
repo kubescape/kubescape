@@ -411,11 +411,16 @@ It is possible to run Kubescape offline!  Check out our [video tutorial](https:/
 
 2. Copy the downloaded artifacts to the offline system.
 
-3. Scan using the downloaded artifacts:
+3. Inspect the local frameworks and controls, then scan with the same artifacts:
 
    ```bash
+   kubescape list frameworks --use-artifacts-from path/to/local/dir
+   kubescape list controls --use-artifacts-from path/to/local/dir
+   kubescape list controls --use-artifacts-from path/to/local/dir --framework NSA --search container
    kubescape scan --use-artifacts-from path/to/local/dir
    ```
+
+   See [offline policy listing](cli-reference.md#offline-policy-listing) for the supported flags.
 
 ### Download a single artifact
 

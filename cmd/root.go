@@ -87,17 +87,27 @@ func getRootCmd(ks meta.IKubescape, ksVersion, ksCommit, ksDate string) *cobra.C
 			}
 			// list writes its result to stdout, where the structured logger writes too.
 			// The logger is chosen by the real stdout first, and then made with stderr.
-			if cmd.Name() == "list" && cmd.Parent() == cmd.Root() {
+			isList := cmd.Name() == "list" && cmd.Parent() == cmd.Root()
+			localList := isList && cmd.Flags().Changed("use-artifacts-from")
+			if localList && cmd.Root().PersistentFlags().Changed("server") {
+				return fmt.Errorf("--use-artifacts-from cannot be used with --server")
+			}
+			if isList {
 				resolveLoggerName()
 				originalStdout := os.Stdout
 				defer func() { os.Stdout = originalStdout }()
 				os.Stdout = os.Stderr
 			}
 			lsp.ClaimStdout(cmd)
-			k8sinterface.SetClusterContextName(rootInfo.KubeContext)
+			if !localList {
+				k8sinterface.SetClusterContextName(rootInfo.KubeContext)
+			}
 			initLogger()
 			if err := initLoggerLevel(cmd); err != nil {
 				return err
+			}
+			if localList {
+				return nil
 			}
 			initCacheDir(cmd)
 			ctx := cmd.Context()

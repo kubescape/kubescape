@@ -27,6 +27,7 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/helmprovenance"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
@@ -2095,7 +2096,8 @@ func hasGlobMeta(path string) bool {
 }
 
 // WorkloadDocument is where a workload read from a file is: the position of
-// its document, and in a List or a YAML list the path of its item. It is the
+// its document, and in a List, a YAML list or a ClusterServiceVersion the path
+// of its item. It is the
 // type locationresolver.WorkloadDocument names, which this package can't
 // import, and is described there.
 type WorkloadDocument = struct {
@@ -2180,10 +2182,19 @@ func listItemPaths(doc []byte) [][]int {
 	// so no path.
 	var objectPaths func(obj map[string]any, path []int) ([][]int, bool)
 	objectPaths = func(obj map[string]any, path []int) ([][]int, bool) {
-		// A Template can hold workloads and also report an error.
+		// A Template or ClusterServiceVersion can hold workloads and also report
+		// an error.
 		workloads, _ := manifestObjectToWorkloads(obj)
 		if len(workloads) == 0 {
 			return nil, true
+		}
+		if olmbundle.Is(obj) {
+			objects, _ := olmbundle.Objects(obj)
+			paths := [][]int{path}
+			for _, object := range objects {
+				paths = append(paths, append(slices.Clone(path), object.Position[:]...))
+			}
+			return paths, len(paths) == len(workloads)
 		}
 		kind, isList, _ := listEnvelopeKind(obj)
 		if !isList {
@@ -2670,7 +2681,12 @@ func manifestObjectToWorkloads(obj map[string]any) ([]workloadinterface.IMetadat
 		if path, found := nonFiniteNumberPath(obj); found {
 			return nil, fmt.Errorf("%s is not a finite number, which a Kubernetes object can't hold", path)
 		}
-		return []workloadinterface.IMetadata{o}, nil
+		workloads := []workloadinterface.IMetadata{o}
+		if olmbundle.Is(obj) {
+			installed, err := operatorWorkloads(obj)
+			return append(workloads, installed...), err
+		}
+		return workloads, nil
 	}
 
 	// Only surface as skipped when the document looks like an attempted
@@ -2683,6 +2699,23 @@ func manifestObjectToWorkloads(obj map[string]any) ([]workloadinterface.IMetadat
 		return nil, fmt.Errorf("not a valid Kubernetes object")
 	}
 	return nil, nil
+}
+
+// operatorWorkloads reads the objects that a ClusterServiceVersion installs. An
+// entry that can't be read doesn't keep the others from being scanned.
+func operatorWorkloads(csv map[string]any) ([]workloadinterface.IMetadata, error) {
+	objects, err := olmbundle.Objects(csv)
+	if err != nil {
+		err = &skippedEntryError{err: err}
+	}
+	var workloads []workloadinterface.IMetadata
+	for _, object := range objects {
+		trimManifestNamespace(object.Object)
+		if o := objectsenvelopes.NewObject(object.Object); !isNilEnvelope(o) {
+			workloads = append(workloads, o)
+		}
+	}
+	return workloads, err
 }
 
 // nonFiniteNumberPath returns the path of the first number in v, in key order,
@@ -2796,7 +2829,8 @@ func manifestHasIdentity(obj map[string]any) bool {
 }
 
 // expandListEnvelope reads the items of a List. One that can't be read fails the
-// List. One that is read in part, such as a Template, is only reported.
+// List. One that is read in part, such as a Template or ClusterServiceVersion,
+// is only reported.
 func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterface.IMetadata, error) {
 	if openshifttemplate.Is(obj) {
 		return expandOpenShiftTemplate(obj)
@@ -3065,6 +3099,16 @@ func validateManifestAgainstScheme(obj map[string]any) error {
 	// An items field is application data unless the object is a list envelope.
 	// Use the loader's classification so named custom resources such as AllowList
 	// are not treated as lists merely because of their kind's suffix.
+	if olmbundle.Is(obj) {
+		// An entry that can't be read is reported where its object is created.
+		// One that is read is scanned, whatever this finds.
+		objects, _ := olmbundle.Objects(obj)
+		for _, object := range objects {
+			if err := validateSingleManifest(object.Object); err != nil {
+				errs = append(errs, &manifestSchemaError{err: fmt.Errorf("%s[%d]: %w", strings.Join(olmbundle.SectionPath(object.Position[0]), "."), object.Position[1], err)})
+			}
+		}
+	}
 	if _, isList, _ := listEnvelopeKind(obj); !isList {
 		return errors.Join(errs...)
 	}
@@ -3081,8 +3125,9 @@ func validateManifestAgainstScheme(obj map[string]any) error {
 }
 
 // manifestSchemaError is what validateManifestAgainstScheme found in a JSON
-// manifest or in an object of an OpenShift Template, or a value in a Template
-// that isn't known. It leaves nothing out of the scan, unlike a conversion error.
+// manifest, in an object of an OpenShift Template or in an entry of a
+// ClusterServiceVersion, or a value in a Template that isn't known. It leaves
+// nothing out of the scan, unlike a conversion error.
 type manifestSchemaError struct{ err error }
 
 func (e *manifestSchemaError) Error() string { return e.err.Error() }

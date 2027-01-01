@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -834,7 +835,7 @@ func TestFileWatcherRelevantFile(t *testing.T) {
 		{"Kustomization", true}, // the extensionless name kustomize accepts
 		// Terraform and Helm files a directory scan renders
 		{"main.tf", true}, {"main.tofu", true}, {"terraform.tfvars", true}, {"prod.auto.tfvars", true},
-		{"terraform.tfvars.json", true}, {"_helpers.tpl", true},
+		{"terraform.tfvars.json", true}, {"_helpers.tpl", true}, {"agent.yaml.tftpl", true},
 		{"security.patch", true}, {"patch.diff", true},
 		{"main.tf.bak", false}, {".terraform.lock.hcl", false},
 		{"notes.txt", false}, {"deploy", false}, {"deploy.yaml.bak", false},
@@ -885,6 +886,32 @@ func TestFileWatcherRelevantFileFollowsKustomization(t *testing.T) {
 	assert.True(t, w.relevantFile(dependency), "the kustomization makes it a dependency")
 	require.NoError(t, os.Remove(kustomization))
 	assert.False(t, w.relevantFile(dependency), "removing the kustomization makes it irrelevant again")
+}
+
+// Whether a directory is rendered input is found once for all its files when it
+// is registered: a module can have thousands of them next to its configuration.
+func TestFileWatcherClassifiesADirectoryOnce(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for i := range 20 {
+		write(t, filepath.Join(root, fmt.Sprintf("%d.conf", i)), "a=1")
+		write(t, filepath.Join(root, "templates", fmt.Sprintf("%d.conf", i)), "a=1")
+	}
+	asked := map[string]int{}
+	w, err := newFileWatcher(root, FileWatcherOptions{AcceptDependencies: func(path string) bool {
+		asked[filepath.Dir(path)]++
+		return true
+	}})
+	require.NoError(t, err)
+	discardDeliveries(t, w)
+	defer w.fs.Close()
+	assert.Equal(t, map[string]int{w.root: 1, filepath.Join(w.root, "templates"): 1}, asked)
+	assert.Len(t, w.depFiles, 40, "each file is still known as a dependency")
+
+	// A change is judged by what the directory is at that time.
+	require.NoError(t, w.handle(fsnotify.Event{Name: filepath.Join(w.root, "0.conf"), Op: fsnotify.Write}))
+	assert.Equal(t, 2, asked[w.root])
+	assert.Len(t, w.changes, 1)
 }
 
 func TestFileWatcherBurstsLeaveOneSignalAndNeverBlock(t *testing.T) {
@@ -1511,4 +1538,41 @@ func TestNewFileWatcherChecksCancellationAfterFileAccess(t *testing.T) {
 		require.True(t, w.fileReadable)
 		require.Equal(t, []string{filepath.Dir(file)}, watched)
 	})
+}
+
+// A scan that writes to a file in the watched directory must not start the next
+// scan, whatever the file is named.
+func TestFileWatcherIgnoresOutput(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	outputs := []string{"watch.tftpl", "watch.yaml", "watch.json", "watch.tf", "watch.log"}
+	isOutput := func(path string) bool { return slices.Contains(outputs, filepath.Base(path)) }
+	_, rec := startWatcher(t, root, FileWatcherOptions{
+		AcceptDependencies: func(string) bool { return true },
+		IsOutput:           isOutput,
+	})
+	for _, name := range outputs {
+		write(t, filepath.Join(root, name), "scan\n")
+	}
+	input := filepath.Join(root, "user.tftpl")
+	write(t, input, "text")
+	rec.waitFor(t, "the input written after the outputs", func(path string) bool { return path == input })
+	assert.False(t, rec.has(isOutput), "%v", rec.all())
+}
+
+// A chart reads its whole directory, so its files signal by another way.
+func TestFileWatcherIgnoresOutputAmongDependencies(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	rec := newRecorder()
+	log := filepath.Join(root, "watch.log")
+	write(t, log, "scan\n")
+	w := &FileWatcher{root: root, changes: make(chan struct{}, 1), signalHook: rec.record,
+		dependencyDirs: dependencyDirectories{root: {chart: true}}}
+	require.NoError(t, w.handle(fsnotify.Event{Name: log, Op: fsnotify.Write}))
+	assert.Equal(t, []string{log}, rec.all(), "a dependency signals")
+
+	w.opts.IsOutput = func(path string) bool { return path == log }
+	require.NoError(t, w.handle(fsnotify.Event{Name: log, Op: fsnotify.Write}))
+	assert.Len(t, rec.all(), 1, "the output of the scan does not")
 }

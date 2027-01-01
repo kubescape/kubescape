@@ -112,3 +112,36 @@ objects:
 		assert.Equal(t, broken, err != nil, "%s: %v", replicas, err)
 	}
 }
+
+// A ClusterServiceVersion in a Template is followed by the objects it installs.
+func TestYAMLTreeEditor_ClusterServiceVersionInATemplate(t *testing.T) {
+	source := `apiVersion: template.openshift.io/v1
+kind: Template
+metadata: {name: shop}
+objects:
+- apiVersion: operators.coreos.com/v1alpha1
+  kind: ClusterServiceVersion
+  metadata: {name: shop.v1, namespace: placeholder}
+  spec: {install: {spec: {deployments: [{name: manager, spec: {}}, {spec: {}}]}}}
+- {apiVersion: v1, kind: Pod, metadata: {name: b}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: c}
+spec:
+  hostPID: true
+`
+	docs, err := decodeDocumentRoots(source)
+	require.NoError(t, err)
+	targets, err := yamlWorkloadDocuments(docs)
+	require.NoError(t, err)
+	var names []string
+	for _, target := range targets {
+		names = append(names, target.identity.name)
+	}
+	assert.Equal(t, []string{"shop.v1", "manager", "b", "c"}, names)
+
+	fixed, err := PrepareYAML(source).Apply(context.Background(), "select(di==3).spec.hostPID |= false")
+	require.NoError(t, err)
+	assert.Equal(t, source[:len(source)-len("true\n")]+"false\n", fixed)
+}

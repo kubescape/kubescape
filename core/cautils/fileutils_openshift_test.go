@@ -236,3 +236,29 @@ func TestLoadResourcesFromFiles_OpenShiftTemplateUnknownValue(t *testing.T) {
 	assert.Equal(t, path, skips[0].Path)
 	assert.Contains(t, skips[0].Reason, "Template.objects[1]: not a Kubernetes object")
 }
+
+// A ClusterServiceVersion in a Template is read with the objects it installs.
+func TestReadOpenShiftTemplate_ClusterServiceVersion(t *testing.T) {
+	source := []byte(`apiVersion: template.openshift.io/v1
+kind: Template
+parameters: [{name: COUNT, value: "2"}]
+objects:
+- apiVersion: operators.coreos.com/v1alpha1
+  kind: ClusterServiceVersion
+  metadata: {name: shop.v1, namespace: placeholder}
+  spec: {install: {spec: {deployments: [{name: manager, spec: {replicas: "${{COUNT}}"}}, {spec: {}}]}}}
+- {apiVersion: v1, kind: Service, metadata: {name: shop}}
+`)
+	workloads, err := ReadFile(source, YAML_FILE_FORMAT)
+	assert.ErrorContains(t, err, "Template.objects[0]: ClusterServiceVersion: spec.install.spec.deployments[1]: name is required")
+	assert.True(t, OnlySkippedEntries(err))
+	var names []string
+	for _, workload := range workloads {
+		names = append(names, workload.GetKind()+"/"+workload.GetName())
+	}
+	assert.Equal(t, []string{"ClusterServiceVersion/shop.v1", "Deployment/manager", "Service/shop"}, names)
+
+	var template map[string]any
+	require.NoError(t, yaml.Unmarshal(source, &template))
+	assert.Contains(t, terraformWorkloadFields(template, [][]any{{"parameters", 0, "value"}}), []any{"spec", "replicas"})
+}
