@@ -663,7 +663,7 @@ func incompatibleScopeReasons(base, head *scanReport) []string {
 	if baseContext.Cluster != nil && headContext.Cluster != nil && differentNonEmpty(baseContext.Cluster.ContextName, headContext.Cluster.ContextName) {
 		reasons = append(reasons, fmt.Sprintf("cluster contexts differ: base=%q head=%q", baseContext.Cluster.ContextName, headContext.Cluster.ContextName))
 	}
-	if baseContext.Repo != nil && headContext.Repo != nil {
+	if baseContext.Repo != nil && headContext.Repo != nil && !sameLocalPlaceholderKind(baseContext.Repo, headContext.Repo) {
 		baseIdentity, headIdentity := repositoryIdentity(baseContext.Repo), repositoryIdentity(headContext.Repo)
 		if differentNonEmpty(baseIdentity, headIdentity) {
 			reasons = append(reasons, fmt.Sprintf("repository identities differ: base=%q head=%q", baseIdentity, headIdentity))
@@ -709,6 +709,31 @@ func repositoryIdentity(repo *repoContext) string {
 		return strings.Trim(strings.ToLower(strings.TrimSpace(repo.Provider)+"/"+strings.TrimSpace(repo.Owner)+"/"+strings.TrimSpace(repo.Repo)), "/")
 	}
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(repo.RemoteURL)), ".git")
+}
+
+// localPlaceholderKind returns the kind of placeholder a scan outside a Git
+// repository records as its repository: "path@" for a directory, "file@" for a
+// single file, or "" when repo is not such a placeholder.
+func localPlaceholderKind(repo *repoContext) string {
+	if repo == nil || !strings.EqualFold(strings.TrimSpace(repo.Provider), "none") {
+		return ""
+	}
+	name := strings.TrimSpace(repo.Repo)
+	for _, kind := range []string{"path@", "file@"} {
+		if strings.HasPrefix(name, kind) {
+			return kind
+		}
+	}
+	return ""
+}
+
+// sameLocalPlaceholderKind reports whether both repositories are local scan
+// placeholders of the same kind. Their owner is the scanning host and their
+// name an absolute path. Both are recorded for submission and say where the scan
+// ran, not what it scanned, so they must not make two reports incomparable.
+func sameLocalPlaceholderKind(base, head *repoContext) bool {
+	kind := localPlaceholderKind(base)
+	return kind != "" && kind == localPlaceholderKind(head)
 }
 
 func controlDefinitelyOutOfScope(report *scanReport, controlID string) bool {
