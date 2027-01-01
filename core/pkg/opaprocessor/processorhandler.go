@@ -2033,20 +2033,23 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		return resources, attribution, fmt.Errorf("enumerator failed for namespace %q: %w", scope.name, err)
 	}
 
-	var candidates map[string][]workloadinterface.IMetadata
+	var candidates manifestCandidates
+	if opap.scansManifests() && opap.SingleResourceScan == nil && rule.RuleLanguage != reporthandling.CELLanguage {
+		candidates.inputs = inputResources
+	}
 	if len(opap.ResourceSource) > 0 && opap.SingleResourceScan == nil {
-		candidates = generatedManifestCandidates(inputResources, opap.ResourceSource)
+		candidates.generated = generatedManifestCandidates(inputResources, opap.ResourceSource)
 	}
 	inputResources = withManifests(opap.policyResources(enumeratedData), opap.policyResources(resolvedRoles))
 
 	// An enumerator may project away sourcePath just like the rule itself.
 	// Restore identity before building the scope or writing back to the catalog.
 	var ambiguousSelections []workloadinterface.IMetadata
-	if len(candidates) > 0 && ruleEnumeratorData(rule) != "" {
+	if (len(candidates.generated) > 0 || len(candidates.inputs) > 0) && ruleEnumeratorData(rule) != "" {
 		resolved := inputResources[:0]
 		for _, selected := range inputResources {
-			if group := candidates[selected.GetID()]; len(group) > 1 {
-				matches := matchingGeneratedManifests(selected, group)
+			if group := candidates.forResult(selected); len(group) > 0 {
+				matches := matchingManifests(selected, group)
 				if len(matches) != 1 {
 					if len(matches) == 0 {
 						matches = group
@@ -2070,7 +2073,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	// enumerator order. Ambiguous rule failures are handled separately below.
 	for _, candidate := range ambiguousSelections {
 		if _, selected := enumeratedIDs[candidate.GetID()]; !selected {
-			opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, []workloadinterface.IMetadata{candidate}, errors.New("ambiguous generated manifest in enumerator result"))
+			opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, []workloadinterface.IMetadata{candidate}, errors.New("ambiguous manifest in enumerator result"))
 		}
 	}
 
@@ -2130,8 +2133,8 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		attributed := opap.attributedFailedResources(ruleResponse, nil)
 		failures[i] = attributed[:0]
 		for _, failedResource := range attributed {
-			if group := candidates[failedResource.GetID()]; len(group) > 1 {
-				matches := matchingGeneratedManifests(failedResource, group)
+			if group := candidates.forResult(failedResource); len(group) > 0 {
+				matches := matchingManifests(failedResource, group)
 				if len(matches) != 1 {
 					// A partial result can lose the source path. Never infer a pass
 					// for any candidate whose verdict is still unknown.
@@ -2140,7 +2143,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 					}
 					for _, candidate := range matches {
 						if inEnumeratedScope(enumeratedIDs, candidate, candidate.GetID()) {
-							opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, []workloadinterface.IMetadata{candidate}, errors.New("ambiguous generated manifest in policy result"))
+							opap.markResourcesSkipped(resources, rule, ruleRegoDependenciesData, []workloadinterface.IMetadata{candidate}, errors.New("ambiguous manifest in policy result"))
 						}
 					}
 					continue
@@ -2527,6 +2530,51 @@ func enumeratedScope(rule *reporthandling.PolicyRule, resources []workloadinterf
 	return ids
 }
 
+type manifestCandidates struct {
+	inputs    []workloadinterface.IMetadata
+	generated map[string][]workloadinterface.IMetadata
+	named     map[string][]workloadinterface.IMetadata
+}
+
+// A metadata-only Rego response has the Kubernetes ID without the file path.
+// Index the evaluated inputs only when such a response occurs, before any
+// enumerator filtering. A path-bearing or synthetic response keeps its own ID.
+func (c *manifestCandidates) forResult(result workloadinterface.IMetadata) []workloadinterface.IMetadata {
+	if len(c.generated) > 0 {
+		if group := c.generated[result.GetID()]; len(group) > 1 {
+			return group
+		}
+	}
+	if len(c.inputs) == 0 {
+		return nil
+	}
+	switch result.(type) {
+	case *workloadinterface.Workload, *workloadinterface.BaseObject:
+	default:
+		return nil
+	}
+	obj := result.GetObject()
+	if len(obj) != 3 || obj["apiVersion"] == nil || obj["kind"] == nil || result.GetName() == "" {
+		return nil
+	}
+	if c.named == nil {
+		c.named = make(map[string][]workloadinterface.IMetadata)
+		for _, input := range c.inputs {
+			if local, ok := input.(*localworkload.LocalWorkload); ok {
+				id := local.BaseObject.GetID()
+				c.named[id] = append(c.named[id], local)
+			}
+		}
+		// An exact pathless input takes precedence over an inferred match.
+		for _, input := range c.inputs {
+			if _, local := input.(*localworkload.LocalWorkload); !local {
+				delete(c.named, input.GetID())
+			}
+		}
+	}
+	return c.named[result.GetID()]
+}
+
 // A bulk manifest scan keeps the last generated object's bare ID and
 // disambiguates earlier ones with source paths. Index both forms together.
 func generatedManifestCandidates(inputs []workloadinterface.IMetadata, sources map[string]reporthandling.Source) map[string][]workloadinterface.IMetadata {
@@ -2556,7 +2604,7 @@ func generatedManifestCandidates(inputs []workloadinterface.IMetadata, sources m
 
 // Compare only fields the policy returned. An omitted spec cannot distinguish
 // two Jobs that have the same metadata.
-func matchingGeneratedManifests(result workloadinterface.IMetadata, group []workloadinterface.IMetadata) []workloadinterface.IMetadata {
+func matchingManifests(result workloadinterface.IMetadata, group []workloadinterface.IMetadata) []workloadinterface.IMetadata {
 	var matches []workloadinterface.IMetadata
 	for _, candidate := range group {
 		if matchesProjectedFields(result.GetObject(), candidate.GetObject()) {
