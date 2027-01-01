@@ -259,6 +259,7 @@ var regoCELParityControls = []regoCELControl{
 	},
 	{controlID: "C-0056", rules: []string{"configured-liveness-probe"}},
 	{controlID: "C-0057", rules: []string{"rule-privilege-escalation"}},
+	{controlID: "C-0061", rules: []string{"pods-in-default-namespace"}},
 	{controlID: "C-0062", rules: []string{"sudo-in-container-entrypoint"}},
 	{controlID: "C-0073", rules: []string{"naked-pods"}},
 	{controlID: "C-0074", rules: []string{"containers-mounting-docker-socket"}},
