@@ -2,8 +2,11 @@ package fixhandler
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -39,4 +42,26 @@ spec:
 
 	_, err = PrepareYAML(source).Apply(context.Background(), "select(di==0).spec.hostPID |= false")
 	assert.ErrorContains(t, err, "resources inside a List wrapper")
+}
+
+// The scan reports the other objects of a chart with a Template object that
+// can't be read, so their values can be fixed too.
+func TestWriteHelmValuesFile_TemplateSkippedEntry(t *testing.T) {
+	chart, resource := writeHelmValuesTestChart(t)
+	template := filepath.Join(chart, "templates", "template.yaml")
+	require.NoError(t, os.WriteFile(template, []byte("{apiVersion: v1, kind: Template, objects: [{metadata: {name: none}}]}\n"), 0o600))
+	suggestion := HelmFixSuggestion{
+		ChartPath:   chart,
+		Resource:    resource,
+		ValuesPaths: []string{"securityContext.runAsNonRoot"},
+		FixPaths:    []armotypes.FixPath{{Path: "spec.template.spec.containers[0].securityContext.runAsNonRoot", Value: "true"}},
+	}
+	path := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{suggestion}, path, false))
+	values, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(values), "runAsNonRoot: true")
+
+	require.NoError(t, os.WriteFile(template, []byte("{apiVersion: v1, kind: Template, objects: none}\n"), 0o600))
+	require.Error(t, WriteHelmValuesFile([]HelmFixSuggestion{suggestion}, filepath.Join(t.TempDir(), "values.yaml"), false))
 }

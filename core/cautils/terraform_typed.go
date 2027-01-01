@@ -1049,7 +1049,10 @@ type terraformResourceError struct {
 	// invalid is set when the resource could be resolved, but isn't a
 	// Kubernetes object.
 	invalid bool
-	err     error
+	// entriesOnly is set when the resource is scanned, without entries of its
+	// object that can't be read.
+	entriesOnly bool
+	err         error
 }
 
 func (e *terraformResourceError) Error() string {
@@ -1060,7 +1063,7 @@ func (e *terraformResourceError) Unwrap() error {
 	return e.err
 }
 
-// onlyTerraformResourceErrors returns the resources errs left out, in order
+// onlyTerraformResourceErrors returns the resources errs are about, in order
 // and without repeats, when every error in errs is a *terraformResourceError,
 // so the rest of the configuration can still be scanned. ok is false when errs
 // is empty or holds any other error.
@@ -1073,8 +1076,8 @@ func onlyTerraformResourceErrors(errs []error) (resources []string, ok bool) {
 }
 
 // splitTerraformResourceErrors splits errs into the resources that were left
-// out, in order and without repeats, with the *terraformResourceError values
-// that name them, and every other error.
+// out as a whole or in part, in order and without repeats, with the
+// *terraformResourceError values that name them, and every other error.
 func splitTerraformResourceErrors(errs []error) (resources []string, resourceErrs, others []error) {
 	seen := map[string]bool{}
 	for _, err := range errs {
@@ -1111,6 +1114,16 @@ func terraformInvalidResourcesSkip(dir string, resources []string) SkippedManife
 	return SkippedManifest{
 		Path:      dir,
 		Reason:    fmt.Sprintf("%d%s", len(resources), terraformInvalidResourcesReasonSuffix),
+		Resources: resources,
+	}
+}
+
+// terraformSkippedEntriesSkip is terraformUnresolvedResourcesSkip for resources
+// that are scanned without some entries of their object.
+func terraformSkippedEntriesSkip(dir string, resources []string) SkippedManifest {
+	return SkippedManifest{
+		Path:      dir,
+		Reason:    fmt.Sprintf("%d%s", len(resources), terraformSkippedEntriesReasonSuffix),
 		Resources: resources,
 	}
 }

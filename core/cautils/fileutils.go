@@ -457,6 +457,7 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 			logHelmKubeVersion(ctx, chart)
 		}
 		wls, errs := chart.GetWorkloadsWithCapabilities(values, releaseOpts, capOpts)
+		entrySkips, errs := takeSkippedEntries(errs)
 		if len(errs) > 0 {
 			renderErr := fmt.Errorf("%w %q at %q: %w", ErrHelmRenderFailed, chart.GetName(), helmDir, errors.Join(errs...))
 			// The chart the user asked to scan fails the scan, as an explicit Kustomize
@@ -470,6 +471,11 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		}
 		renderedCharts = append(renderedCharts, helmDir)
 		successfulCharts = append(successfulCharts, chart)
+		for _, skip := range entrySkips {
+			if isHelmSourceContainedInAll(chartRoots, skip.Path) {
+				skips = append(skips, skip)
+			}
+		}
 		chartName := chart.GetName()
 		prov := chart.Provenance()
 		for k, v := range wls {
@@ -974,18 +980,18 @@ func mergeMaps(base, override map[string]any) map[string]any {
 // If the contents at given path is a Kustomize Directory, LoadResourcesFromKustomizeDirectory will
 // generate yaml files using "Kustomize" & renders a map of workloads from those yaml files
 func LoadResourcesFromKustomizeDirectory(ctx context.Context, basePath string) (map[string][]workloadinterface.IMetadata, string, error) {
-	workloads, directoryName, _, err := loadKustomizeDirectory(ctx, basePath)
+	workloads, directoryName, _, _, err := loadKustomizeDirectory(ctx, basePath)
 	return workloads, directoryName, err
 }
 
 // loadKustomizeDirectory is LoadResourcesFromKustomizeDirectory that also
 // returns, keyed by workload ID, the local file each rendered workload came from
-// where Kustomize could tell.
-func loadKustomizeDirectory(ctx context.Context, basePath string) (map[string][]workloadinterface.IMetadata, string, map[string]string, error) {
+// where Kustomize could tell, and the entries that were left out.
+func loadKustomizeDirectory(ctx context.Context, basePath string) (map[string][]workloadinterface.IMetadata, string, map[string]string, []SkippedManifest, error) {
 	isKustomizeDirectory := isKustomizeDirectory(basePath)
 	isKustomizeFile := IsKustomizeFile(basePath)
 	if ok := isKustomizeDirectory || isKustomizeFile; !ok {
-		return nil, "", nil, nil
+		return nil, "", nil, nil, nil
 	}
 
 	sourceToWorkloads := map[string][]workloadinterface.IMetadata{}
@@ -1006,6 +1012,7 @@ func loadKustomizeDirectory(ctx context.Context, basePath string) (map[string][]
 	wls, errs := kustomizeDirectory.GetWorkloads(newBasePath)
 	kustomizeDirectoryName := getKustomizeDirectoryName(newBasePath)
 
+	skips, errs := takeSkippedEntries(errs)
 	if len(errs) > 0 {
 		cause := errors.Join(errs...)
 		// Input edits can repair a build, but not the Helm installation.
@@ -1014,11 +1021,11 @@ func loadKustomizeDirectory(ctx context.Context, basePath string) (map[string][]
 		}
 		err := fmt.Errorf("failed to render Kustomize resources from %q: %w", newBasePath, cause)
 		logger.L().Ctx(ctx).Error("Rendering yaml from Kustomize failed", helpers.Error(err))
-		return nil, kustomizeDirectoryName, nil, err
+		return nil, kustomizeDirectoryName, nil, nil, err
 	}
 
 	maps.Copy(sourceToWorkloads, wls)
-	return sourceToWorkloads, kustomizeDirectoryName, kustomizeDirectory.OriginFiles(), nil
+	return sourceToWorkloads, kustomizeDirectoryName, kustomizeDirectory.OriginFiles(), skips, nil
 }
 
 // KustomizeRenderResult records the successful Kustomize renders and the input
@@ -1180,6 +1187,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 	seenRenderedContexts := map[kustomizationContext]struct{}{}
 	seenOwnedCharts := map[string]struct{}{}
 	seenOwnedCRDs := map[string]struct{}{}
+	var skippedEntries []SkippedManifest
 	for _, input := range kustomizeInputs {
 		directory := input
 		if IsKustomizeFile(input) {
@@ -1242,7 +1250,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 			}
 		}
 
-		workloads, _, originFiles, err := loadKustomizeDirectory(ctx, input)
+		workloads, _, originFiles, entrySkips, err := loadKustomizeDirectory(ctx, input)
 		if err != nil {
 			if explicitKustomizeInput {
 				return KustomizeRenderResult{}, err
@@ -1303,6 +1311,7 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 
 		maps.Copy(result.SourceToWorkloads, workloads)
 		maps.Copy(result.OriginFiles, originFiles)
+		skippedEntries = append(skippedEntries, entrySkips...)
 		appendUniquePaths(&result.OwnedSourcePaths, seenOwnedSourcePaths, ownership.SourcePaths...)
 		for _, context := range ownership.renderedContexts {
 			if _, seen := seenRenderedContexts[context]; seen {
@@ -1331,6 +1340,8 @@ func LoadResourcesFromKustomizeDirectoriesFiltered(ctx context.Context, basePath
 		context, err := kustomizationContextFor(kustomization)
 		return err == nil && result.renderedContext(kustomizationContext{canonical: context.canonical, loaderDir: context.loaderDir})
 	})
+	// Entries are missing from builds that succeeded.
+	result.Skipped = append(result.Skipped, skippedEntries...)
 
 	return result, nil
 }
@@ -1764,13 +1775,16 @@ func (digests ManifestDigests) loadFiles(rootPath string, filePaths []string) (m
 			}
 		}
 
-		if OnlySchemaErrors(e) {
+		if onlySchemaErrors(e) {
 			// Every object of the file was loaded, so it is not a skipped
 			// manifest and its document indices are complete.
 			logger.L().Warning("manifest does not match the Kubernetes schema", helpers.String("path", filePaths[i]), helpers.Error(e))
 			e = nil
 		}
-		if e != nil {
+		if OnlySkippedEntries(e) {
+			// Not in errs, which fail the scan of a file that is given by name.
+			skips = append(skips, ReportSkippedEntries(filePaths[i], e)...)
+		} else if e != nil {
 			errs = append(errs, fmt.Errorf("failed to parse %q: %w", filePaths[i], e))
 			skips = append(skips, SkippedManifest{Path: filePaths[i], Reason: "parse error: " + e.Error()})
 		}
@@ -2711,9 +2725,10 @@ func isNilEnvelope(o workloadinterface.IMetadata) bool {
 }
 
 // listEnvelopeKind recognizes the canonical List kind, typed list envelopes
-// such as PodList, and the OpenShift Template, whose objects are its items. A typed list has no resource identity of its own;
-// requiring that property prevents a normal named CR such as AllowList from
-// being classified as a list merely because its kind ends in "List".
+// such as PodList, and the OpenShift Template, whose objects are its items. A
+// typed list has no resource identity of its own; requiring that property
+// prevents a normal named CR such as AllowList from being classified as a list
+// merely because its kind ends in "List".
 func listEnvelopeKind(obj map[string]any) (kind string, isList bool, err error) {
 	kindValue, hasKind := obj["kind"]
 	if !hasKind {
@@ -2762,12 +2777,11 @@ func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterfac
 		normalized, normalizeErr := manifestObjectToWorkloads(item)
 		if normalizeErr != nil {
 			normalizeErr = fmt.Errorf("%s.items[%d]: %w", listKind, i, normalizeErr)
-			if len(normalized) == 0 {
+			if !OnlySkippedEntries(normalizeErr) {
 				return nil, normalizeErr
 			}
 			errs = append(errs, normalizeErr)
-		}
-		if len(normalized) == 0 {
+		} else if len(normalized) == 0 && !openshifttemplate.Is(item) {
 			return nil, fmt.Errorf("%s.items[%d] is not a Kubernetes object", listKind, i)
 		}
 		workloads = append(workloads, normalized...)
@@ -2786,22 +2800,22 @@ func expandOpenShiftTemplate(obj map[string]any) ([]workloadinterface.IMetadata,
 	var workloads []workloadinterface.IMetadata
 	var errs []error
 	for i, object := range objects {
-		if object.Err != nil {
-			err := object.Err
-			if errors.Is(err, openshifttemplate.ErrUnknownValue) {
-				// The object is scanned, so this is no more than a warning.
-				err = &manifestSchemaError{err: err}
-			}
-			errs = append(errs, err)
-		}
 		if object.Object == nil {
+			errs = append(errs, &skippedEntryError{err: object.Err})
 			continue
+		}
+		if object.Err != nil {
+			// The object is scanned, so this is no more than a warning.
+			errs = append(errs, &manifestSchemaError{err: object.Err})
 		}
 		read, err := manifestObjectToWorkloads(object.Object)
 		if err == nil && len(read) == 0 && !isEmptyEnvelope(object.Object) {
 			err = errors.New("not a Kubernetes object")
 		}
 		if err != nil {
+			if !onlySchemaErrors(err) {
+				err = &skippedEntryError{err: err}
+			}
 			errs = append(errs, fmt.Errorf("%s.%s[%d]: %w", openshifttemplate.Kind, openshifttemplate.ObjectsField, i, err))
 		}
 		workloads = append(workloads, read...)
@@ -2964,14 +2978,15 @@ func validateManifestAgainstScheme(obj map[string]any) error {
 	var errs []error
 	if openshifttemplate.Is(obj) {
 		// The objects are checked as they are instantiated. What keeps one from
-		// being read is reported where it is expanded.
+		// being read is reported where it is expanded. One that is read is
+		// scanned, whatever this finds.
 		objects, _ := openshifttemplate.Objects(obj)
 		for i, object := range objects {
 			if object.Object == nil || object.Err != nil {
 				continue
 			}
 			if err := validateManifestAgainstScheme(object.Object); err != nil {
-				errs = append(errs, fmt.Errorf("object %d: %w", i, err))
+				errs = append(errs, &manifestSchemaError{err: fmt.Errorf("object %d: %w", i, err)})
 			}
 		}
 		return errors.Join(errs...)
@@ -2998,25 +3013,20 @@ func validateManifestAgainstScheme(obj map[string]any) error {
 }
 
 // manifestSchemaError is what validateManifestAgainstScheme found in a JSON
-// manifest, or a value in an OpenShift Template that isn't known. It leaves
-// nothing out of the scan, unlike a conversion error.
+// manifest or in an object of an OpenShift Template, or a value in a Template
+// that isn't known. It leaves nothing out of the scan, unlike a conversion error.
 type manifestSchemaError struct{ err error }
 
 func (e *manifestSchemaError) Error() string { return e.err.Error() }
 func (e *manifestSchemaError) Unwrap() error { return e.err }
 
-// OnlySchemaErrors reports whether err, from ReadFile, holds only findings that
-// leave nothing out of the scan, so that it is no more than a warning. errors.As would also accept one joined with a conversion error.
-func OnlySchemaErrors(err error) bool {
-	switch e := err.(type) {
-	case *manifestSchemaError:
-		return true
-	case interface{ Unwrap() []error }:
-		return !slices.ContainsFunc(e.Unwrap(), func(err error) bool { return !OnlySchemaErrors(err) })
-	case interface{ Unwrap() error }:
-		return OnlySchemaErrors(e.Unwrap())
-	}
-	return false
+// onlySchemaErrors reports whether err holds manifestSchemaErrors and nothing
+// else. errors.As would also accept one joined with a conversion error.
+func onlySchemaErrors(err error) bool {
+	return everyError(err, func(err error) bool {
+		_, ok := err.(*manifestSchemaError)
+		return ok
+	})
 }
 
 // validateSingleManifest validates one document's own type metadata and

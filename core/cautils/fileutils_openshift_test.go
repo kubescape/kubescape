@@ -151,15 +151,16 @@ items:
   - {apiVersion: apps/v1, kind: Deployment, metadata: {name: b}, spec: {replicas: "${{COUNT}}"}}
 `
 	workloads, err := readYamlFile([]byte(list))
-	assert.True(t, OnlySchemaErrors(err), "%v", err)
+	assert.True(t, onlySchemaErrors(err), "%v", err)
 	assert.ErrorContains(t, err, "List.items[1]: ")
 	assert.Len(t, workloads, 2)
 	workloads, err = readYamlFile([]byte(list + "- {metadata: {name: none}}\n"))
-	assert.False(t, OnlySchemaErrors(err), "%v", err)
+	assert.False(t, OnlySkippedEntries(err), "%v", err)
 	assert.Empty(t, workloads)
 
 	workloads, err = readYamlFile([]byte(list + "  - {metadata: {name: none}}\n"))
-	assert.False(t, OnlySchemaErrors(err), "%v", err)
+	assert.False(t, onlySchemaErrors(err), "%v", err)
+	assert.True(t, OnlySkippedEntries(err), "%v", err)
 	assert.Len(t, workloads, 2, "the rest of the Template and the List")
 
 	chart := t.TempDir()
@@ -188,24 +189,29 @@ objects:
 	assert.Equal(t, 1, count)
 }
 
-// A value that isn't known is a warning, also for a file that is scanned on its
-// own, where an object that can't be read is an error.
+// A value that isn't known is a warning and leaves nothing out of the scan. An
+// object that can't be read is left out, and so is in the list of skipped
+// manifests. Neither fails a file that is scanned on its own.
 func TestLoadResourcesFromFiles_OpenShiftTemplateUnknownValue(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "template.yaml")
-	load := func(objects string) (int, error) {
+	load := func(objects string) (int, []SkippedManifest) {
 		require.NoError(t, os.WriteFile(path, []byte("apiVersion: v1\nkind: Template\nparameters: [{name: COUNT, required: true}]\nobjects:\n"+
 			"- {apiVersion: v1, kind: Pod, metadata: {name: a}}\n"+objects), 0o600))
-		workloads, _, err := LoadResourcesFromFiles(context.Background(), path, filepath.Dir(path), nil)
+		workloads, skips, err := LoadResourcesFromFiles(context.Background(), path, filepath.Dir(path), nil)
+		require.NoError(t, err)
 		count := 0
 		for _, ofFile := range workloads {
 			count += len(ofFile)
 		}
-		return count, err
+		return count, skips
 	}
-	count, err := load(`- {apiVersion: apps/v1, kind: Deployment, metadata: {name: b}, spec: {replicas: "${{COUNT}}"}}` + "\n")
-	require.NoError(t, err)
+	count, skips := load(`- {apiVersion: apps/v1, kind: Deployment, metadata: {name: b}, spec: {replicas: "${{COUNT}}"}}` + "\n")
 	assert.Equal(t, 2, count)
+	assert.Empty(t, skips)
 
-	_, err = load("- {metadata: {name: none}}\n")
-	assert.ErrorIs(t, err, ErrManifestsNotLoaded)
+	count, skips = load("- {metadata: {name: none}}\n")
+	assert.Equal(t, 1, count)
+	require.Len(t, skips, 1)
+	assert.Equal(t, path, skips[0].Path)
+	assert.Contains(t, skips[0].Reason, "Template.objects[1]: not a Kubernetes object")
 }

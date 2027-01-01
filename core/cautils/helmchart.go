@@ -429,11 +429,9 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 		if !static {
 			var e error
 			wls, e = ReadFile(separateHelmDocuments([]byte(renderedYaml)), YAML_FILE_FORMAT)
-			if OnlySchemaErrors(e) {
-				logger.L().Warning("rendered Helm template does not match the Kubernetes schema", helpers.String("file", path), helpers.Error(e))
-			} else if e != nil {
+			if e != nil {
 				logger.L().Debug("failed to read rendered yaml file", helpers.String("file", path), helpers.Error(e))
-				errs = append(errs, fmt.Errorf("failed to parse rendered Helm template %q: %w", path, e))
+				errs = append(errs, &renderedManifestError{path: absPath, message: fmt.Sprintf("failed to parse rendered Helm template %q: ", path), err: e})
 			}
 		}
 		if len(wls) == 0 {

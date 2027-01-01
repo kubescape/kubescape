@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -23,16 +24,20 @@ const Kind = "Template"
 // ObjectsField is the field of a Template that holds its objects.
 const ObjectsField = "objects"
 
-// maxSubstitutedBytes limits how much text the parameters of one Template can
-// add to its objects. A long value that is referenced many times would
-// otherwise use up the memory. It is a variable for the tests.
+// maxSubstitutedBytes limits how much the parameters and labels of one Template
+// can add to its objects. A long value that is referenced many times, or many
+// labels for many objects, would otherwise use up the memory. It is a variable
+// for the tests.
 var maxSubstitutedBytes = 64 << 20
+
+// labelBytes is what a label in an object counts for besides its text.
+const labelBytes = 64
 
 // ErrUnknownValue is the error of an object that was read, but has a field whose
 // value is only known once the Template is instantiated.
 var ErrUnknownValue = errors.New("no value is known")
 
-var errTooLarge = errors.New("the parameter values add too much text to the objects")
+var errTooLarge = errors.New("the parameter values and labels add too much to the objects")
 
 // The two reference forms, as OpenShift matches them. A "${{NAME}}" counts only
 // if it is the whole string, and stands for a value that isn't a string.
@@ -80,41 +85,49 @@ type parameter struct {
 //     a parameter stays.
 //
 // The Template isn't changed, and shares nothing that can change with the
-// result.
+// result. The same Template always gives the same objects and errors.
 func Objects(template map[string]any) ([]Object, error) {
+	objects, _, err := instantiate(template)
+	return objects, err
+}
+
+// instantiate is Objects, and also returns the names of the fields whose key has
+// references, by that key.
+func instantiate(template map[string]any) ([]Object, fieldNames, error) {
 	entries, ok := template[ObjectsField].([]any)
 	if !ok {
 		if template[ObjectsField] == nil {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, fmt.Errorf("%s.%s must be an array", Kind, ObjectsField)
+		return nil, nil, fmt.Errorf("%s.%s must be an array", Kind, ObjectsField)
 	}
 	parameters, err := readParameters(template["parameters"])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	s := &substitution{parameters: parameters, left: maxSubstitutedBytes}
+	s := &substitution{parameters: parameters, left: maxSubstitutedBytes, names: fieldNames{}}
 
-	var labels map[string]any
 	if template["labels"] != nil {
 		value, err := s.value(template["labels"])
 		if err != nil {
-			return nil, fmt.Errorf("%s.labels: %w", Kind, err)
+			return nil, nil, fmt.Errorf("%s.labels: %w", Kind, err)
 		}
-		if labels, ok = value.(map[string]any); !ok {
-			return nil, fmt.Errorf("%s.labels must be a mapping", Kind)
+		if s.labels, ok = value.(map[string]any); !ok {
+			return nil, nil, fmt.Errorf("%s.labels must be a mapping", Kind)
 		}
+		text, _ := json.Marshal(s.labels)
+		s.labelsSize = len(text) + labelBytes*len(s.labels)
 	}
 
 	objects := make([]Object, len(entries))
 	for i, entry := range entries {
-		object, err := s.object(entry, labels)
+		object, err := s.object(entry)
 		if err != nil {
 			err = fmt.Errorf("%s.%s[%d]: %w", Kind, ObjectsField, i, err)
 		}
 		objects[i] = Object{Object: object, Err: err}
 	}
-	return objects, nil
+	return objects, s.names, nil
 }
 
 func readParameters(value any) (map[string]parameter, error) {
@@ -159,13 +172,16 @@ func scalarText(value any) string {
 // substitution replaces the parameter references in the objects of a Template.
 type substitution struct {
 	parameters map[string]parameter
-	left       int // bytes that values may still add
+	labels     map[string]any
+	labelsSize int        // what labels add to an object
+	left       int        // what can still be added
+	names      fieldNames // of the fields read so far
 	// unknown has the parameters without a known value that stand for a whole
 	// value of the current object that isn't a string.
 	unknown []string
 }
 
-func (s *substitution) object(entry any, labels map[string]any) (map[string]any, error) {
+func (s *substitution) object(entry any) (map[string]any, error) {
 	original, ok := entry.(map[string]any)
 	if !ok {
 		return nil, errors.New("not a Kubernetes object")
@@ -182,7 +198,7 @@ func (s *substitution) object(entry any, labels map[string]any) (map[string]any,
 	if namespace, ok := originalMetadata["namespace"].(string); ok && !stringReference.MatchString(namespace) && !nonStringReference.MatchString(namespace) {
 		delete(metadata, "namespace")
 	}
-	if err := addLabels(object, labels); err != nil {
+	if err := s.addLabels(object); err != nil {
 		return nil, err
 	}
 	if len(s.unknown) > 0 {
@@ -193,9 +209,12 @@ func (s *substitution) object(entry any, labels map[string]any) (map[string]any,
 }
 
 // addLabels adds the labels of the Template, which win over those of the object.
-func addLabels(object, labels map[string]any) error {
-	if len(labels) == 0 {
+func (s *substitution) addLabels(object map[string]any) error {
+	if len(s.labels) == 0 {
 		return nil
+	}
+	if err := s.add(s.labelsSize); err != nil {
+		return err
 	}
 	if object["metadata"] == nil {
 		object["metadata"] = map[string]any{}
@@ -211,9 +230,7 @@ func addLabels(object, labels map[string]any) error {
 	if !ok {
 		return errors.New("metadata.labels must be a mapping")
 	}
-	for name, value := range labels {
-		own[name] = value
-	}
+	maps.Copy(own, s.labels)
 	return nil
 }
 
@@ -235,15 +252,21 @@ func (s *substitution) value(value any) (any, error) {
 		return items, nil
 	case map[string]any:
 		fields := make(map[string]any, len(v))
-		for key, item := range v {
+		// In order, since an object that can't be read has still used up a part
+		// of what the values may add, and how much decides about the next ones.
+		for _, key := range slices.Sorted(maps.Keys(v)) {
 			name, err := s.references(key)
 			if err != nil {
 				return nil, err
 			}
 			if _, exists := fields[name]; exists {
-				return nil, fmt.Errorf("two fields are named %q once the parameters are replaced", name)
+				// The name can have the value of a secret parameter in it.
+				return nil, errors.New("two fields have the same name once the parameters are replaced")
 			}
-			if fields[name], err = s.value(item); err != nil {
+			if name != key {
+				s.names[key] = name
+			}
+			if fields[name], err = s.value(v[key]); err != nil {
 				return nil, err
 			}
 		}
@@ -344,13 +367,14 @@ func goNumbers(value any) any {
 // Template are fields of every object. A path has the keys as they are in the
 // instantiated object. It is not empty.
 func Fields(template map[string]any, fields [][]any) [][][]any {
-	entries, _ := template[ObjectsField].([]any)
-	translated := make([][][]any, len(entries))
-	parameters, err := readParameters(template["parameters"])
+	// The keys come from the objects, so there is none that fits in an object
+	// and not in a path.
+	objects, keys, err := instantiate(template)
+	translated := make([][][]any, len(objects))
 	if err != nil {
 		return translated
 	}
-	s := &substitution{parameters: parameters, left: maxSubstitutedBytes}
+	entries, _ := template[ObjectsField].([]any)
 
 	names := map[string]bool{}
 	var labels [][]any
@@ -360,10 +384,10 @@ func Fields(template map[string]any, fields [][]any) [][][]any {
 		case len(field) == 0:
 		case field[0] == ObjectsField && len(field) > 2:
 			if i, ok := field[1].(int); ok && i < len(entries) {
-				translated[i] = append(translated[i], s.path(field[2:]))
+				translated[i] = append(translated[i], keys.path(field[2:]))
 			}
 		case field[0] == "labels":
-			labels = append(labels, s.path(append([]any{"metadata"}, field...)))
+			labels = append(labels, keys.path(append([]any{"metadata"}, field...)))
 		case field[0] == "parameters":
 			for i, item := range list {
 				if len(field) > 1 && field[1] != i {
@@ -376,9 +400,9 @@ func Fields(template map[string]any, fields [][]any) [][][]any {
 		}
 	}
 	if len(names) > 0 {
-		labels = append(labels, s.fieldsWith(template["labels"], []any{"metadata", "labels"}, names)...)
+		labels = append(labels, keys.fieldsWith(template["labels"], []any{"metadata", "labels"}, names)...)
 		for i, entry := range entries {
-			translated[i] = append(translated[i], s.fieldsWith(entry, nil, names)...)
+			translated[i] = append(translated[i], keys.fieldsWith(entry, nil, names)...)
 		}
 	}
 	for i := range translated {
@@ -387,15 +411,23 @@ func Fields(template map[string]any, fields [][]any) [][][]any {
 	return translated
 }
 
-// path returns a path with the references in its keys replaced.
-func (s *substitution) path(path []any) []any {
-	replaced := make([]any, len(path))
+// fieldNames has the names of fields in the instantiated objects by their key in
+// the Template, if that has references that were replaced.
+type fieldNames map[string]string
+
+func (n fieldNames) of(key string) string {
+	if name, ok := n[key]; ok {
+		return name
+	}
+	return key
+}
+
+// path returns a path with its keys replaced by the names of the fields.
+func (n fieldNames) path(path []any) []any {
+	replaced := slices.Clone(path)
 	for i, element := range path {
-		replaced[i] = element
 		if key, ok := element.(string); ok {
-			if name, err := s.references(key); err == nil {
-				replaced[i] = name
-			}
+			replaced[i] = n.of(key)
 		}
 	}
 	return replaced
@@ -403,7 +435,7 @@ func (s *substitution) path(path []any) []any {
 
 // fieldsWith returns the paths of the fields below value, which is at path,
 // that refer to one of the named parameters.
-func (s *substitution) fieldsWith(value any, path []any, names map[string]bool) [][]any {
+func (n fieldNames) fieldsWith(value any, path []any, names map[string]bool) [][]any {
 	var found [][]any
 	switch v := value.(type) {
 	case string:
@@ -412,17 +444,13 @@ func (s *substitution) fieldsWith(value any, path []any, names map[string]bool) 
 		}
 	case []any:
 		for i, item := range v {
-			found = append(found, s.fieldsWith(item, append(path, i), names)...)
+			found = append(found, n.fieldsWith(item, append(path, i), names)...)
 		}
 	case map[string]any:
 		for key, item := range v {
-			name, err := s.references(key)
-			if err != nil {
-				name = key
-			}
-			below := append(path, name)
+			below := append(path, n.of(key))
 			if !refersTo(key, names) {
-				found = append(found, s.fieldsWith(item, below, names)...)
+				found = append(found, n.fieldsWith(item, below, names)...)
 				continue
 			}
 			// The name of the field is sensitive, so the mapping it is in

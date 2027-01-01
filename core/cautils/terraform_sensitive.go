@@ -567,7 +567,7 @@ func (s *terraformSensitivity) takeFields(object map[string]any) [][]any {
 // workloads that are read from it. The items of a List share one location, so a
 // field that is sensitive in one of them counts as sensitive in all.
 func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
-	if _, isList, _ := listEnvelopeKind(object); !isList {
+	if _, isList, _ := listEnvelopeKind(object); !isList || len(fields) == 0 {
 		return fields
 	}
 	if openshifttemplate.Is(object) {

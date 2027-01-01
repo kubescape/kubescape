@@ -87,7 +87,7 @@ func TestObjects_KeysAndOriginal(t *testing.T) {
 
 	objects, err = Objects(read(t, `{parameters: [{name: A, value: x}], objects: [{data: {"${A}": 1, x: 2}}, {kind: Pod}]}`))
 	require.NoError(t, err)
-	assert.ErrorContains(t, objects[0].Err, `Template.objects[0]: two fields are named "x"`)
+	assert.EqualError(t, objects[0].Err, "Template.objects[0]: two fields have the same name once the parameters are replaced", "not the name, which can be a secret")
 	assert.Nil(t, objects[0].Object)
 	assert.NoError(t, objects[1].Err, "the other objects are read")
 }
@@ -151,9 +151,7 @@ func TestObjects_Invalid(t *testing.T) {
 }
 
 func TestObjects_SizeLimit(t *testing.T) {
-	original := maxSubstitutedBytes
-	t.Cleanup(func() { maxSubstitutedBytes = original })
-	maxSubstitutedBytes = 1000
+	t.Cleanup(SetMaxSubstitutedBytes(1000))
 	for _, reference := range []string{"${A}${A}", "${{A}}"} {
 		objects, err := Objects(map[string]any{
 			"parameters": []any{map[string]any{"name": "A", "value": strings.Repeat("x", 400)}},
@@ -162,6 +160,61 @@ func TestObjects_SizeLimit(t *testing.T) {
 		require.NoError(t, err)
 		assert.ErrorIs(t, objects[0].Err, errTooLarge)
 	}
+}
+
+// The labels are in every object, so they count as often.
+func TestObjects_LabelsSizeLimit(t *testing.T) {
+	t.Cleanup(SetMaxSubstitutedBytes(1000))
+	objects, err := Objects(map[string]any{
+		"labels":  map[string]any{"a": strings.Repeat("x", 300)},
+		"objects": []any{map[string]any{"b": 1}, map[string]any{"b": 2}, map[string]any{"b": 3}},
+	})
+	require.NoError(t, err)
+	assert.NoError(t, objects[0].Err)
+	assert.NoError(t, objects[1].Err)
+	assert.EqualError(t, objects[2].Err, "Template.objects[2]: the parameter values and labels add too much to the objects")
+}
+
+// Which objects are read must not depend on the order of a map: an object that
+// is too large has used up a part of the limit until that shows.
+func TestObjects_SizeLimitIsReproducible(t *testing.T) {
+	t.Cleanup(SetMaxSubstitutedBytes(1000))
+	template := map[string]any{
+		"parameters": []any{map[string]any{"name": "A", "value": strings.Repeat("x", 100)}, map[string]any{"name": "B", "value": strings.Repeat("y", 950)}},
+		"objects": []any{
+			map[string]any{"a": "${A}", "b": "${B}", "c": "${A}"},
+			map[string]any{"a": "${A}"},
+		},
+	}
+	want, err := Objects(template)
+	require.NoError(t, err)
+	assert.ErrorIs(t, want[0].Err, errTooLarge)
+	for range 50 {
+		objects, err := Objects(template)
+		require.NoError(t, err)
+		require.Equal(t, want, objects)
+	}
+}
+
+// Many fields below one key need its name once, as the object does.
+func TestFields_SizeLimit(t *testing.T) {
+	t.Cleanup(SetMaxSubstitutedBytes(250))
+	name := strings.Repeat("k", 100)
+	template := map[string]any{
+		"parameters": []any{map[string]any{"name": "KEY", "value": name}},
+		"objects":    []any{map[string]any{"spec": map[string]any{"${KEY}": []any{"a", "b", "c", "d", "e"}}}},
+	}
+	objects, err := Objects(template)
+	require.NoError(t, err)
+	require.NoError(t, objects[0].Err)
+	require.Contains(t, objects[0].Object["spec"], name)
+
+	var fields, want [][]any
+	for i := range 5 {
+		fields = append(fields, []any{"objects", 0, "spec", "${KEY}", i})
+		want = append(want, []any{"spec", name, i})
+	}
+	assert.Equal(t, [][][]any{want}, Fields(template, fields))
 }
 
 func TestFields(t *testing.T) {

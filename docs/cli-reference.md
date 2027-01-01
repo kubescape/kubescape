@@ -48,6 +48,10 @@ The objects of an OpenShift `Template` are scanned like those of a `List`, as
   `privileged: ${{PRIVILEGED}}`, the object is scanned, and a warning says which
   value isn't known.
 
+An object that can't be read is not scanned, and the manifest is listed among the
+skipped ones. The other objects of the Template are scanned, as is the rest of
+the Helm chart, Kustomize build or Terraform configuration it is in.
+
 #### Terraform file scope
 
 A local `.tf` path and a Git link to that file both select its enclosing
