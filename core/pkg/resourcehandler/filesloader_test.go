@@ -1938,6 +1938,53 @@ func TestGetResources_MultiInputPartialFailureRecoversValidManifests(t *testing.
 	assert.True(t, foundSkip, "broken chart must be recorded in SkippedManifests")
 }
 
+func TestGetResources_StdinHelmValuesReachEveryInput(t *testing.T) {
+	dir := t.TempDir()
+	var inputs []string
+	for _, name := range []string{"first", "second"} {
+		chartDir := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o750))
+		for file, content := range map[string]string{
+			"Chart.yaml":         "apiVersion: v2\nname: " + name + "\nversion: 0.1.0\n",
+			"values.yaml":        "image: default\n",
+			"templates/pod.yaml": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: " + name + "\nspec:\n  containers:\n  - name: c\n    image: {{ .Values.image }}\n",
+		} {
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, filepath.FromSlash(file)), []byte(content), 0o600))
+		}
+		inputs = append(inputs, chartDir)
+	}
+
+	values := filepath.Join(dir, "piped.yaml")
+	require.NoError(t, os.WriteFile(values, []byte("image: piped\n"), 0o600))
+	stdin, err := os.Open(values)
+	require.NoError(t, err)
+	originalStdin := os.Stdin
+	t.Cleanup(func() {
+		os.Stdin = originalStdin
+		_ = stdin.Close()
+	})
+	os.Stdin = stdin
+
+	match := reporthandling.RuleMatchObjects{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}}
+	framework := *mockFramework("test-framework", []reporthandling.Control{
+		mockControl("test-control", []reporthandling.PolicyRule{
+			mockRule("test-rule", []reporthandling.RuleMatchObjects{match}, ""),
+		}),
+	})
+	scanInfo := &cautils.ScanInfo{InputPatterns: inputs, HelmValueFiles: []string{"-"}}
+	session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, scanInfo, nil)
+
+	_, allResources, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+	require.NoError(t, err)
+
+	images := map[string]any{}
+	for _, resource := range allResources {
+		containers, _ := workloadinterface.InspectMap(resource.GetObject(), "spec", "containers")
+		images[resource.GetName()] = containers.([]any)[0].(map[string]any)["image"]
+	}
+	assert.Equal(t, map[string]any{"first": "piped", "second": "piped"}, images)
+}
+
 func TestGetResources_SingleBrokenInputFailsPromptly(t *testing.T) {
 	dir := t.TempDir()
 	brokenChartDir := filepath.Join(dir, "brokenchart")
