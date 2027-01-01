@@ -266,9 +266,13 @@ func (lc *LocalConfig) GetAccessKey() string {
 }
 
 func (lc *LocalConfig) GenerateAccountID() (string, error) {
+	previousID := lc.configObj.AccountID
 	lc.configObj.AccountID = uuid.NewString()
-	err := lc.UpdateCachedConfig()
-	return lc.configObj.AccountID, err
+	if err := lc.UpdateCachedConfig(); err != nil {
+		lc.configObj.AccountID = previousID
+		return "", err
+	}
+	return lc.configObj.AccountID, nil
 }
 
 func (lc *LocalConfig) DeleteCredentials() error {
@@ -585,9 +589,13 @@ func updateConfigFile(configObj *ConfigObj) error {
 }
 
 func (c *ClusterConfig) GenerateAccountID() (string, error) {
+	previousID := c.configObj.AccountID
 	c.configObj.AccountID = uuid.NewString()
-	err := c.UpdateCachedConfig()
-	return c.configObj.AccountID, err
+	if err := c.UpdateCachedConfig(); err != nil {
+		c.configObj.AccountID = previousID
+		return "", err
+	}
+	return c.configObj.AccountID, nil
 }
 
 func (c *ClusterConfig) DeleteCredentials() error {

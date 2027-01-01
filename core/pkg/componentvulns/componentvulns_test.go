@@ -191,6 +191,19 @@ func TestBuildIndexProblemsAreGaps(t *testing.T) {
 		assert.Contains(t, res.Gaps[0].Reason, "2026-10-01")
 	})
 
+	t.Run("stale index date uses UTC like resource metadata", func(t *testing.T) {
+		opts := testOptions(t, APIServerVulnerabilities)
+		opts.Index.Updated = time.Date(2026, 10, 2, 1, 0, 0, 0, time.FixedZone("UTC+5", 5*60*60))
+		opts.Now = opts.Index.Updated.Add(30 * 24 * time.Hour)
+		res, err := Build(inv, &fakeMatcher{advisories: kubernetesAdvisories()}, opts)
+		require.NoError(t, err)
+		require.Len(t, res.Resources, 1)
+		data := res.Resources[0].GetObject()["data"].(map[string]any)
+		assert.Equal(t, "2026-10-01", data["applicabilityIndexDate"])
+		require.Len(t, res.Gaps, 1)
+		assert.Contains(t, res.Gaps[0].Reason, "2026-10-01")
+	})
+
 	t.Run("missing index builds no Kubernetes resources", func(t *testing.T) {
 		opts := testOptions(t, APIServerVulnerabilities)
 		opts.Index = nil

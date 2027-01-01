@@ -212,3 +212,83 @@ func TestAttachAssistedRemediation_DeleteValuesOnlyWithShowEvidence(t *testing.T
 	assert.Equal(t, hostNetwork, render(false), "--verbose alone keeps the bare path")
 	assert.True(t, strings.HasSuffix(render(true), "(current: true)"), "--show-evidence adds the value")
 }
+
+func TestEvidencePathsWithCurrentValues_NormalizesResourceOnce(t *testing.T) {
+	t.Run("reuses normalized object across DeletePath and ReviewPath", func(t *testing.T) {
+		counted := &countingWorkload{IMetadata: deleteValuesDeployment()}
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0041",
+			Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:   "test-rule",
+				Status: apis.StatusFailed,
+				Paths: []armotypes.PosturePaths{
+					{
+						DeletePath: "spec.template.spec.hostNetwork",
+						ReviewPath: "spec.template.spec.containers[0].image",
+					},
+				},
+			}},
+		}
+
+		got := evidencePathsWithCurrentValues(ctrl, counted, false)
+		assert.Equal(t, 1, counted.getObjectCalls)
+		assert.Equal(t, []string{
+			"spec.template.spec.hostNetwork (current: true)",
+			"spec.template.spec.containers[0].image (current: nginx:1)",
+		}, got)
+	})
+
+	t.Run("skips normalization when DeletePath and ReviewPath are empty", func(t *testing.T) {
+		counted := &countingWorkload{IMetadata: deleteValuesDeployment()}
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0041",
+			Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:   "test-rule",
+				Status: apis.StatusFailed,
+				Paths: []armotypes.PosturePaths{
+					{
+						FixPath: armotypes.FixPath{Path: "spec.template.spec.hostNetwork", Value: "false"},
+					},
+				},
+			}},
+		}
+
+		got := evidencePathsWithCurrentValues(ctrl, counted, false)
+		assert.Equal(t, 0, counted.getObjectCalls)
+		assert.Equal(t, []string{"spec.template.spec.hostNetwork=false"}, got)
+	})
+
+	t.Run("does not re-fetch GetObject when object is nil", func(t *testing.T) {
+		nilObjResource := &mockResource{kind: "Deployment", name: "empty", obj: nil}
+		counted := &countingWorkload{IMetadata: nilObjResource}
+		ctrl := &resourcesresults.ResourceAssociatedControl{
+			ControlID: "C-0041",
+			Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{
+				Name:   "test-rule",
+				Status: apis.StatusFailed,
+				Paths: []armotypes.PosturePaths{
+					{
+						DeletePath: "spec.template.spec.hostNetwork",
+						ReviewPath: "spec.template.spec.containers[0].image",
+					},
+				},
+			}},
+		}
+
+		got := evidencePathsWithCurrentValues(ctrl, counted, false)
+		assert.Equal(t, 1, counted.getObjectCalls)
+		assert.Equal(t, []string{
+			"spec.template.spec.hostNetwork (current: <unresolved>)",
+			"spec.template.spec.containers[0].image (current: <unresolved>)",
+		}, got)
+	})
+
+	t.Run("handles nil resource", func(t *testing.T) {
+		ctrl := deletePathControl("spec.template.spec.hostNetwork")
+		got := evidencePathsWithCurrentValues(ctrl, nil, false)
+		assert.Equal(t, []string{"spec.template.spec.hostNetwork"}, got)
+	})
+}

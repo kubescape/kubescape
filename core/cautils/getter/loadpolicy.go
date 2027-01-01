@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -456,13 +458,58 @@ func (lp *LoadPolicy) GetExceptions(_ context.Context, _ /* clusterName */ strin
 		return nil, err
 	}
 
-	exception := make([]armotypes.PostureExceptionPolicy, 0, 300)
-	err = unmarshalPolicy(buf, &exception)
-	if err == nil {
-		lp.recordConsumedFile(filePath, buf)
+	exception, err := ParseExceptions(buf)
+	if err != nil {
+		return nil, err
+	}
+	lp.recordConsumedFile(filePath, buf)
+
+	return exception, nil
+}
+
+// ParseExceptions decodes an exceptions file and rejects it if any entry would
+// apply more widely than written: a misspelled key is otherwise ignored, and a
+// missing constraint covers everything. Skipping only that entry would let a
+// lower-precedence cluster exception take over the findings it matched.
+func ParseExceptions(buf []byte) ([]armotypes.PostureExceptionPolicy, error) {
+	var entries []stdjson.RawMessage
+	if err := unmarshalPolicy(buf, &entries); err != nil {
+		return nil, err
 	}
 
-	return exception, err
+	exceptions := make([]armotypes.PostureExceptionPolicy, 0, len(entries))
+	for i, entry := range entries {
+		// The fast decoder does not unescape field names, so it can lose a
+		// restriction: return the value decoded by the one that validates.
+		exception, err := checkException(entry)
+		if err != nil {
+			return nil, fmt.Errorf("invalid exception at index %d (name %q): %w", i, exception.Name, err)
+		}
+		exceptions = append(exceptions, exception)
+	}
+	return exceptions, nil
+}
+
+// checkException rejects an entry with an unknown field at any depth, or with
+// nothing that limits what it applies to. An empty posturePolicies element
+// matches every control, so it limits nothing.
+func checkException(entry []byte) (armotypes.PostureExceptionPolicy, error) {
+	var exception armotypes.PostureExceptionPolicy
+	if err := stdjson.Unmarshal(entry, &exception); err != nil {
+		return exception, err
+	}
+	decoder := stdjson.NewDecoder(bytes.NewReader(entry))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(new(armotypes.PostureExceptionPolicy)); err != nil {
+		return exception, err
+	}
+	selector := exception.ObjectSelector
+	if len(exception.Resources) == 0 &&
+		(len(exception.PosturePolicies) == 0 || slices.Contains(exception.PosturePolicies, armotypes.PosturePolicy{})) &&
+		(selector == nil || len(selector.MatchLabels) == 0 && len(selector.MatchExpressions) == 0) {
+		return exception, errors.New("no resources, posturePolicies or objectSelector")
+	}
+	return exception, nil
 }
 
 // GetControlsInputs retrieves the map of control configs.

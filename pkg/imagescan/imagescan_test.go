@@ -688,6 +688,27 @@ func TestMatchSeverity(t *testing.T) {
 	})
 }
 
+// TestMatchSeverity_TrimsEmbeddedMetadata pins that an embedded severity with
+// surrounding whitespace matches the package's trimming ParseSeverity wrapper,
+// including in the severity-exception filter.
+func TestMatchSeverity_TrimsEmbeddedMetadata(t *testing.T) {
+	const paddedSeverity = " Critical "
+	m := makeThresholdTestMatchWithMetadata("CVE-padded", paddedSeverity)
+
+	wrapperSeverity := ParseSeverity(paddedSeverity)
+	sev, unknown := MatchSeverity(m, nil)
+	filtered := filterMatchesBasedOnSeverity([]string{"Critical"}, match.NewMatches(m), nil)
+	kept := filtered.Sorted()
+	t.Logf("ParseSeverity(%q) -> %s", paddedSeverity, wrapperSeverity)
+	t.Logf("MatchSeverity(metadata.Severity=%q) -> severity=%s unknown=%t", paddedSeverity, sev, unknown)
+	t.Logf("filterMatchesBasedOnSeverity([\"Critical\"]) -> kept=%d", len(kept))
+
+	assert.Equal(t, vulnerability.CriticalSeverity, wrapperSeverity)
+	assert.Equal(t, wrapperSeverity, sev)
+	assert.False(t, unknown)
+	assert.Empty(t, kept, "a Critical severity exception must exclude a padded Critical match")
+}
+
 func TestValidateDBLoad(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1485,7 +1506,7 @@ func TestHTTPOnlyCredentialGuard(t *testing.T) {
 	defer bearerSrv.Close()
 
 	bearerHost := strings.TrimPrefix(bearerSrv.URL, "http://")
-	_, _, _, err = provideFromRegistryWithGuard(context.Background(), bearerHost+"/ns/img:v1", RegistryCredentials{}, ScanOptions{}, staticIdentityTokenKeychain{})
+	_, _, _, err = new(registryScan).provideFromRegistryWithGuard(context.Background(), bearerHost+"/ns/img:v1", RegistryCredentials{}, ScanOptions{}, staticIdentityTokenKeychain{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "plain http")
 	assert.False(t, sawRefreshToken.Load(), "plaintext HTTP bearer realm must never receive keychain IdentityToken refresh_token")
@@ -1622,12 +1643,12 @@ func TestRemovePackagesByOverlap(t *testing.T) {
 	assert.NotNil(t, filtered.Package(independentBin.ID()), "non-overlapping binary must be retained")
 }
 
-func buildAlpineMuslTestImage(t *testing.T) containerregistryV1.Image {
+func buildAlpinePkgTestImage(t *testing.T, pkgName, osName, arch string) containerregistryV1.Image {
 	t.Helper()
 
 	var tarBuf bytes.Buffer
 	tw := tar.NewWriter(&tarBuf)
-	apkInstalled := "P:musl\nV:1.2.4-r2\nA:x86_64\n\n"
+	apkInstalled := fmt.Sprintf("P:%s\nV:1.2.4-r2\nA:x86_64\n\n", pkgName)
 	require.NoError(t, tw.WriteHeader(&tar.Header{
 		Name: "lib/apk/db/installed",
 		Mode: 0o644,
@@ -1647,11 +1668,15 @@ func buildAlpineMuslTestImage(t *testing.T) containerregistryV1.Image {
 	require.NoError(t, err)
 	cf, err := img.ConfigFile()
 	require.NoError(t, err)
-	cf.OS = "linux"
-	cf.Architecture = "amd64"
+	cf.OS = osName
+	cf.Architecture = arch
 	img, err = mutate.ConfigFile(img, cf)
 	require.NoError(t, err)
 	return img
+}
+
+func buildAlpineMuslTestImage(t *testing.T) containerregistryV1.Image {
+	return buildAlpinePkgTestImage(t, "musl", "linux", "amd64")
 }
 
 func TestProvideFromRegistryWithGuard_LayeredImageAndPlatformMismatch(t *testing.T) {
@@ -1674,7 +1699,7 @@ func TestProvideFromRegistryWithGuard_LayeredImageAndPlatformMismatch(t *testing
 	require.NoError(t, remote.Write(parsedRef, img, remote.WithTransport(srv.Client().Transport)))
 
 	// 1. Scanning the layered image with matching platform succeeds and catalogs musl from the layer.
-	pkgs, _, sbomDoc, err := provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil)
+	pkgs, _, sbomDoc, err := new(registryScan).provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil)
 	require.NoError(t, err)
 	require.NotNil(t, sbomDoc)
 	require.NotEmpty(t, pkgs)
@@ -1688,7 +1713,7 @@ func TestProvideFromRegistryWithGuard_LayeredImageAndPlatformMismatch(t *testing
 	assert.True(t, foundMusl, "expected musl package to be cataloged from layered image")
 
 	// 2. Requesting linux/arm64 against a single linux/amd64 manifest must return ErrPlatformMismatch.
-	_, _, _, err = provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/arm64"}, nil)
+	_, _, _, err = new(registryScan).provideFromRegistryWithGuard(context.Background(), imageRef, RegistryCredentials{}, ScanOptions{Platform: "linux/arm64"}, nil)
 	var mismatchErr *image.ErrPlatformMismatch
 	require.ErrorAs(t, err, &mismatchErr)
 }
@@ -1962,10 +1987,9 @@ func TestScanWithOptions_MixedCaseImageHostUsesExplicitCredentials(t *testing.T)
 
 				kc := &recordingFallbackKeychain{}
 				svc := &Service{
-					vp:        stubVulnerabilityProvider{},
-					vexClient: NewVexClient(),
-					sources:   []string{"registry"},
-					keychain:  kc,
+					vp:       stubVulnerabilityProvider{},
+					sources:  []string{"registry"},
+					keychain: kc,
 				}
 				res, scanErr := svc.ScanWithOptions(
 					context.Background(),
@@ -2008,10 +2032,9 @@ func TestScanWithOptions_MixedCaseImageHostUsesExplicitCredentials(t *testing.T)
 
 			kc := &recordingFallbackKeychain{}
 			svc := &Service{
-				vp:        stubVulnerabilityProvider{},
-				vexClient: NewVexClient(),
-				sources:   nil,
-				keychain:  kc,
+				vp:       stubVulnerabilityProvider{},
+				sources:  nil,
+				keychain: kc,
 			}
 			res, scanErr := svc.ScanWithOptions(
 				context.Background(),
@@ -2063,10 +2086,9 @@ func TestScanWithOptions_MixedCaseImageHostUsesExplicitCredentials(t *testing.T)
 
 				kc := &recordingFallbackKeychain{}
 				svc := &Service{
-					vp:        stubVulnerabilityProvider{},
-					vexClient: NewVexClient(),
-					sources:   nil, // triggers pkg.Provide + getProviderConfigForTarget (stereoscope provider path)
-					keychain:  kc,
+					vp:       stubVulnerabilityProvider{},
+					sources:  nil, // triggers pkg.Provide + getProviderConfigForTarget (stereoscope provider path)
+					keychain: kc,
 				}
 				res, scanErr := svc.ScanWithOptions(
 					context.Background(),
@@ -2107,9 +2129,8 @@ func TestScanWithOptions_MixedCaseImageHostUsesExplicitCredentials(t *testing.T)
 		require.NoError(t, os.WriteFile(filepath.Join(trapDir, "installed"), []byte("P:local-dir-trap-pkg\nV:9.9.9\nA:x86_64\n\n"), 0o600))
 
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
+			vp:      stubVulnerabilityProvider{},
+			sources: nil,
 		}
 		_, bareErr := svc.ScanWithOptions(context.Background(), "Mirror.Invalid/team/app", RegistryCredentials{}, nil, nil, ScanOptions{})
 		require.Error(t, bareErr, "mixed-case host reference must not scan lowercase local directory mirror.invalid/team/app")
@@ -2139,10 +2160,9 @@ func TestScanWithOptions_MixedCaseImageHostUsesExplicitCredentials(t *testing.T)
 
 			kc := &recordingFallbackKeychain{}
 			authSvc := &Service{
-				vp:        stubVulnerabilityProvider{},
-				vexClient: NewVexClient(),
-				sources:   nil,
-				keychain:  kc,
+				vp:       stubVulnerabilityProvider{},
+				sources:  nil,
+				keychain: kc,
 			}
 			mixedRef := fmt.Sprintf("LocalHost:%s/team/app:V1-Beta", port)
 			res, scanErr := authSvc.ScanWithOptions(
@@ -2255,10 +2275,9 @@ func TestScanWithOptions_ProviderPathEnforcesHTTPOnlyCredentialGuard(t *testing.
 
 				kc := &recordingFallbackKeychain{}
 				svc := &Service{
-					vp:        stubVulnerabilityProvider{},
-					vexClient: NewVexClient(),
-					sources:   nil, // default provider path (Scan / CLI / cluster scans)
-					keychain:  kc,
+					vp:       stubVulnerabilityProvider{},
+					sources:  nil, // default provider path (Scan / CLI / cluster scans)
+					keychain: kc,
 				}
 				_, scanErr := svc.ScanWithOptions(
 					context.Background(),
@@ -2299,10 +2318,9 @@ func TestScanWithOptions_ProviderPathEnforcesHTTPOnlyCredentialGuard(t *testing.
 		host := strings.TrimPrefix(bearerSrv.URL, "http://")
 
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
-			keychain:  staticIdentityTokenKeychain{},
+			vp:       stubVulnerabilityProvider{},
+			sources:  nil,
+			keychain: staticIdentityTokenKeychain{},
 		}
 
 		// Explicit Username/Password credentials with https:///v2/ authority
@@ -2355,10 +2373,9 @@ func TestScanWithOptions_ProviderPathEnforcesHTTPOnlyCredentialGuard(t *testing.
 		t.Cleanup(func() { providerRegistryOptionsHook = prevHook })
 
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
-			keychain:  &recordingFallbackKeychain{},
+			vp:       stubVulnerabilityProvider{},
+			sources:  nil,
+			keychain: &recordingFallbackKeychain{},
 		}
 		_, err = svc.ScanWithOptions(
 			context.Background(),
@@ -2422,9 +2439,8 @@ func TestScanWithOptions_ProviderPathEnforcesHTTPOnlyCredentialGuard(t *testing.
 		require.NoError(t, os.WriteFile(filepath.Join(dbDir, "installed"), []byte("P:musl\nV:1.2.4-r2\nA:x86_64\n\n"), 0o600))
 
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
+			vp:      stubVulnerabilityProvider{},
+			sources: nil,
 		}
 
 		dirRes, err := svc.ScanWithOptions(context.Background(), "dir:"+tmpDir, RegistryCredentials{}, nil, nil, ScanOptions{})
@@ -2543,10 +2559,9 @@ func TestScanWithOptions_OCIModelGuardedTransport(t *testing.T) {
 
 		kc := &recordingFallbackKeychain{}
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
-			keychain:  kc,
+			vp:       stubVulnerabilityProvider{},
+			sources:  nil,
+			keychain: kc,
 		}
 
 		ref := fmt.Sprintf("oci-model:LocalHost:%s/org/model:v1", port)
@@ -2612,10 +2627,9 @@ func TestScanWithOptions_OCIModelGuardedTransport(t *testing.T) {
 		t.Cleanup(func() { registryBaseTransport = prevBase })
 
 		svc := &Service{
-			vp:        stubVulnerabilityProvider{},
-			vexClient: NewVexClient(),
-			sources:   nil,
-			keychain:  &recordingFallbackKeychain{},
+			vp:       stubVulnerabilityProvider{},
+			sources:  nil,
+			keychain: &recordingFallbackKeychain{},
 		}
 		_, err := svc.ScanWithOptions(
 			context.Background(),
@@ -2702,12 +2716,14 @@ func TestProvideFromRegistry_DefaultPlatformAndNonStandardManifest(t *testing.T)
 	host := strings.TrimPrefix(srv.URL, "https://")
 
 	// 1. Restricted path (provideFromRegistryWithGuard) preserves existing provider default (linux/amd64 index child works even on non-amd64 hosts).
-	pkgs, _, _, err := provideFromRegistryWithGuard(context.Background(), host+"/ns/index-amd64:v1", RegistryCredentials{}, ScanOptions{}, nil)
+	var target registryScan
+	pkgs, _, _, err := target.provideFromRegistryWithGuard(context.Background(), host+"/ns/index-amd64:v1", RegistryCredentials{}, ScanOptions{}, nil)
 	require.NoError(t, err)
+	require.Equal(t, host+"/ns/index-amd64@"+manifestDigest, target.digest, "VEX must describe the selected platform, not the index")
 	require.NotEmpty(t, pkgs)
 
 	// 2. Unrestricted provider path does not reject single-image manifests served with application/octet-stream when Platform == "".
-	pkgs, _, _, err = provideWithGuard(context.Background(), host+"/ns/octet-single:v1", RegistryCredentials{}, ScanOptions{}, nil)
+	pkgs, _, _, err = new(registryScan).provideWithGuard(context.Background(), host+"/ns/octet-single:v1", RegistryCredentials{}, ScanOptions{}, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, pkgs)
 }
@@ -2768,10 +2784,9 @@ func TestNormalizeRegistryReferenceForRemote_PreservesHostPortColons(t *testing.
 
 	kc := &recordingFallbackKeychain{}
 	svc := &Service{
-		vp:        stubVulnerabilityProvider{},
-		vexClient: NewVexClient(),
-		sources:   nil,
-		keychain:  kc,
+		vp:       stubVulnerabilityProvider{},
+		sources:  nil,
+		keychain: kc,
 	}
 
 	mixedSelectorRef := fmt.Sprintf("registry:Docker:%s/team/app:v1", localPort)
@@ -2859,10 +2874,9 @@ func TestScanWithOptions_BareAndRegistryOCIModelFallback(t *testing.T) {
 
 	kc := &recordingFallbackKeychain{}
 	svc := &Service{
-		vp:        stubVulnerabilityProvider{},
-		vexClient: NewVexClient(),
-		sources:   nil,
-		keychain:  kc,
+		vp:       stubVulnerabilityProvider{},
+		sources:  nil,
+		keychain: kc,
 	}
 	creds := RegistryCredentials{
 		Authority: fmt.Sprintf("https://LOCALHOST:%s/v2/", port),
@@ -3100,10 +3114,9 @@ func TestProvideWithGuard_ImageSelectorFallsBackPastNonImageFile(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
 	svc := &Service{
-		vp:        stubVulnerabilityProvider{},
-		vexClient: NewVexClient(),
-		sources:   nil,
-		keychain:  &recordingFallbackKeychain{},
+		vp:       stubVulnerabilityProvider{},
+		sources:  nil,
+		keychain: &recordingFallbackKeychain{},
 	}
 
 	mu.Lock()
@@ -3201,27 +3214,476 @@ func TestProvideRegistryImageWithGuard_Schema1IndependentPlatform(t *testing.T) 
 	host := strings.TrimPrefix(srv.URL, "https://")
 
 	// 1. Schema-1 without independent metadata succeeds when no platform is requested.
-	pkgs, _, _, err := provideRegistryImageWithGuard(context.Background(), host+"/schema1/no-meta:v1", RegistryCredentials{}, ScanOptions{}, nil, false, false)
+	pkgs, _, _, err := new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/no-meta:v1", RegistryCredentials{}, ScanOptions{}, nil, false, false)
 	require.NoError(t, err)
 	require.NotEmpty(t, pkgs)
 
 	// 2. Schema-1 without independent metadata does NOT certify a requested platform.
-	_, _, _, err = provideRegistryImageWithGuard(context.Background(), host+"/schema1/no-meta:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
+	_, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/no-meta:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
 	var platformErr *image.ErrPlatformMismatch
 	require.ErrorAs(t, err, &platformErr)
 
 	// 3. Schema-1 with independent linux/amd64 metadata succeeds for linux/amd64 and rejects linux/arm64 and linux/arm/v7.
-	pkgs, _, _, err = provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
+	pkgs, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
 	require.NoError(t, err)
 	require.NotEmpty(t, pkgs)
 
-	_, _, _, err = provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/arm64"}, nil, false, false)
+	_, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/arm64"}, nil, false, false)
 	require.ErrorAs(t, err, &platformErr)
 
-	_, _, _, err = provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/arm/v7"}, nil, false, false)
+	_, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/amd64:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/arm/v7"}, nil, false, false)
 	require.ErrorAs(t, err, &platformErr)
 
 	// 4. Schema-1 with conflicting top-level architecture vs v1Compatibility does not falsely match.
-	_, _, _, err = provideRegistryImageWithGuard(context.Background(), host+"/schema1/conflict:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
+	_, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), host+"/schema1/conflict:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
 	require.ErrorAs(t, err, &platformErr)
+
+	// 5. OCI index referencing a Schema-1 child does not decode the index itself as Schema-1.
+	amd64Digest, _, err := containerregistryV1.SHA256(bytes.NewReader(withAMD64Manifest))
+	require.NoError(t, err)
+	schema1IndexManifest, err := json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     string(containerregistryV1Types.OCIImageIndex),
+		"manifests": []map[string]any{
+			{
+				"mediaType": string(containerregistryV1Types.DockerManifestSchema1),
+				"digest":    amd64Digest.String(),
+				"size":      len(withAMD64Manifest),
+				"platform": map[string]string{
+					"os":           "linux",
+					"architecture": "amd64",
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	schema1IndexDigest, _, err := containerregistryV1.SHA256(bytes.NewReader(schema1IndexManifest))
+	require.NoError(t, err)
+	indexSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/":
+			w.WriteHeader(http.StatusOK)
+		case "/v2/schema1/index/manifests/v1":
+			w.Header().Set("Content-Type", string(containerregistryV1Types.OCIImageIndex))
+			w.Header().Set("Docker-Content-Digest", schema1IndexDigest.String())
+			_, _ = w.Write(schema1IndexManifest)
+		case "/v2/schema1/index/manifests/" + amd64Digest.String():
+			w.Header().Set("Content-Type", string(containerregistryV1Types.DockerManifestSchema1))
+			w.Header().Set("Docker-Content-Digest", amd64Digest.String())
+			_, _ = w.Write(withAMD64Manifest)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer indexSrv.Close()
+	registryBaseTransport = func() *http.Transport {
+		return indexSrv.Client().Transport.(*http.Transport).Clone()
+	}
+	indexHost := strings.TrimPrefix(indexSrv.URL, "https://")
+	_, _, _, err = new(registryScan).provideRegistryImageWithGuard(context.Background(), indexHost+"/schema1/index:v1", RegistryCredentials{}, ScanOptions{Platform: "linux/amd64"}, nil, false, false)
+	require.ErrorIs(t, err, remote.ErrSchema1)
+}
+
+func newOfflineTLSRegistryForHosts(t *testing.T, dnsNames []string, handler http.Handler) (*httptest.Server, *http.Transport) {
+	t.Helper()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: dnsNames[0]},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     dnsNames,
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	require.NoError(t, err)
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+	parsedCert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+
+	srv := httptest.NewUnstartedServer(handler)
+	srv.TLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	pool := x509.NewCertPool()
+	pool.AddCert(parsedCert)
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	targetAddr := srv.Listener.Addr().String()
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	transport.TLSClientConfig = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    pool,
+	}
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, targetAddr)
+	}
+	return srv, transport
+}
+
+func TestScanWithOptions_LiteralImageRefBypassesGrypeSelectors(t *testing.T) {
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+
+	regHandler := registry.New()
+	var mu sync.Mutex
+	var requestedPaths []string
+	_, transport := newOfflineTLSRegistryForHosts(t,
+		[]string{"index.docker.io", "registry-1.docker.io"},
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			requestedPaths = append(requestedPaths, r.URL.Path)
+			mu.Unlock()
+			regHandler.ServeHTTP(w, r)
+		}),
+	)
+
+	prevBase := registryBaseTransport
+	registryBaseTransport = func() *http.Transport { return transport.Clone() }
+	t.Cleanup(func() { registryBaseTransport = prevBase })
+
+	img := buildAlpineMuslTestImage(t)
+	for _, refStr := range []string{"index.docker.io/library/sbom:1.0", "index.docker.io/library/dir:dir1", "index.docker.io/library/registry:2"} {
+		parsedRef, err := name.ParseReference(refStr)
+		require.NoError(t, err)
+		require.NoError(t, remote.Write(parsedRef, img, remote.WithTransport(transport)))
+	}
+
+	const localCycloneDXSBOM = `{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "version": 1,
+  "components": [
+    {
+      "type": "library",
+      "name": "local-sbom-package",
+      "version": "9.9.9",
+      "purl": "pkg:golang/example.com/local-sbom-package@9.9.9"
+    }
+  ]
+}`
+
+	svc := &Service{
+		vp:      stubVulnerabilityProvider{},
+		sources: nil, // mirrors workload image scan Service (core/core/scan.go)
+	}
+
+	assertPkgNames := func(t *testing.T, data *cautils.ImageScanData) []string {
+		t.Helper()
+		names := make([]string, 0, len(data.Packages))
+		for _, p := range data.Packages {
+			names = append(names, p.Name)
+		}
+		return names
+	}
+
+	t.Run("missing local file fails in Grype selector mode but resolves registry image in literal mode", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(tmpDir))
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		mu.Lock()
+		requestedPaths = nil
+		mu.Unlock()
+
+		_, err = svc.ScanWithOptions(context.Background(), "sbom:1.0", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: false})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, os.ErrNotExist)
+		mu.Lock()
+		assert.Empty(t, requestedPaths, "non-literal sbom:1.0 must fail opening local file without hitting registry")
+		mu.Unlock()
+
+		res, err := svc.ScanWithOptions(context.Background(), "sbom:1.0", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, "sbom:1.0", res.Image)
+		assert.Contains(t, assertPkgNames(t, res), "musl")
+		mu.Lock()
+		assert.Contains(t, requestedPaths, "/v2/library/sbom/manifests/1.0")
+		mu.Unlock()
+	})
+
+	t.Run("existing local SBOM file hijacks selector mode but literal mode pulls OCI registry image", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		sbomFile := filepath.Join(tmpDir, "1.0")
+		require.NoError(t, os.WriteFile(sbomFile, []byte(localCycloneDXSBOM), 0o600))
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(tmpDir))
+		// Registered after t.TempDir() so LIFO cleanup restores WD and collects any
+		// unclosed *os.File opened by Grype's syftSBOMProvider before TempDir RemoveAll (Windows).
+		t.Cleanup(func() {
+			_ = os.Chdir(origWD)
+			for i := 0; i < 10; i++ {
+				runtime.GC()
+				if err := os.Remove(sbomFile); err == nil || errors.Is(err, os.ErrNotExist) {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+
+		mu.Lock()
+		requestedPaths = nil
+		mu.Unlock()
+
+		func() {
+			localRes, err := svc.ScanWithOptions(context.Background(), "sbom:1.0", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: false})
+			require.NoError(t, err)
+			assert.Contains(t, assertPkgNames(t, localRes), "local-sbom-package")
+		}()
+		runtime.GC()
+		mu.Lock()
+		assert.Empty(t, requestedPaths, "CLI selector sbom:1.0 must still read local SBOM file")
+		mu.Unlock()
+
+		literalRes, err := svc.ScanWithOptions(context.Background(), "sbom:1.0", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, err)
+		pkgNames := assertPkgNames(t, literalRes)
+		assert.Contains(t, pkgNames, "musl")
+		assert.NotContains(t, pkgNames, "local-sbom-package", "literal mode must never ingest local SBOM file 1.0")
+		mu.Lock()
+		assert.Contains(t, requestedPaths, "/v2/library/sbom/manifests/1.0")
+		mu.Unlock()
+	})
+
+	t.Run("existing local directory is ignored when scanning dir:dir1 in literal mode", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		apkDir := filepath.Join(tmpDir, "dir1", "lib", "apk", "db")
+		require.NoError(t, os.MkdirAll(apkDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(apkDir, "installed"), []byte("P:local-dir-pkg\nV:2.0.0\nA:x86_64\n\n"), 0o600))
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(tmpDir))
+		t.Cleanup(func() {
+			_ = os.Chdir(origWD)
+			runtime.GC()
+		})
+
+		mu.Lock()
+		requestedPaths = nil
+		mu.Unlock()
+
+		func() {
+			localRes, err := svc.ScanWithOptions(context.Background(), "dir:dir1", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: false})
+			require.NoError(t, err)
+			assert.Contains(t, assertPkgNames(t, localRes), "local-dir-pkg")
+		}()
+		runtime.GC()
+		mu.Lock()
+		assert.Empty(t, requestedPaths, "CLI selector dir:dir1 must scan local directory")
+		mu.Unlock()
+
+		literalRes, err := svc.ScanWithOptions(context.Background(), "dir:dir1", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, err)
+		pkgNames := assertPkgNames(t, literalRes)
+		assert.Contains(t, pkgNames, "musl")
+		assert.NotContains(t, pkgNames, "local-dir-pkg")
+		mu.Lock()
+		assert.Contains(t, requestedPaths, "/v2/library/dir/manifests/dir1")
+		mu.Unlock()
+	})
+
+	t.Run("sanitizeCredentialsForTransportWithMode scopes selector-named literal images cleanly", func(t *testing.T) {
+		quayCreds := RegistryCredentials{Authority: "https://quay.io", Username: "alice", Password: "placeholder-not-a-secret"}
+		dockerCreds := RegistryCredentials{Authority: "https://docker.io", Username: "alice", Password: "placeholder-not-a-secret"}
+
+		assert.Equal(t, RegistryCredentials{}, sanitizeCredentialsForTransportWithMode("sbom:1.0", quayCreds, true))
+		assert.Equal(t, RegistryCredentials{}, sanitizeCredentialsForTransportWithMode("registry:2", quayCreds, true))
+		assert.Equal(t, dockerCreds, sanitizeCredentialsForTransportWithMode("registry:2", dockerCreds, true))
+		assert.Equal(t, dockerCreds, sanitizeCredentialsForTransportWithMode("sbom:1.0", dockerCreds, true))
+
+		res, err := svc.ScanWithOptions(context.Background(), "registry:2", dockerCreds, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, err)
+		assert.Contains(t, assertPkgNames(t, res), "musl")
+	})
+}
+
+func TestProvideFromRegistryWithGuard_DefaultPlatformAndSchema1(t *testing.T) {
+	t.Setenv("DOCKER_CONFIG", t.TempDir())
+
+	nonHostArch := "arm64"
+	if runtime.GOARCH == "arm64" {
+		nonHostArch = "amd64"
+	}
+
+	regHandler := registry.New()
+	hostImg := buildAlpinePkgTestImage(t, "host-arch-pkg", "linux", runtime.GOARCH)
+	otherImg := buildAlpinePkgTestImage(t, "other-arch-pkg", "linux", nonHostArch)
+	singleNonHostImg := buildAlpinePkgTestImage(t, "single-nonhost-pkg", "linux", nonHostArch)
+
+	schema1Img := buildAlpineMuslTestImage(t)
+	layers, err := schema1Img.Layers()
+	require.NoError(t, err)
+	require.Len(t, layers, 1)
+	blobDigest, err := layers[0].Digest()
+	require.NoError(t, err)
+	blobRC, err := layers[0].Compressed()
+	require.NoError(t, err)
+	blobBytes, err := io.ReadAll(blobRC)
+	require.NoError(t, err)
+	require.NoError(t, blobRC.Close())
+
+	amd64CompatBytes, err := json.Marshal(map[string]string{"os": "linux", "architecture": "amd64"})
+	require.NoError(t, err)
+	schema1ManifestBytes, err := json.Marshal(map[string]any{
+		"schemaVersion": 1,
+		"name":          "ns/schema1",
+		"tag":           "v1",
+		"architecture":  "amd64",
+		"fsLayers":      []map[string]string{{"blobSum": blobDigest.String()}},
+		"history":       []map[string]string{{"v1Compatibility": string(amd64CompatBytes)}},
+	})
+	require.NoError(t, err)
+	schema1Hash, _, err := containerregistryV1.SHA256(bytes.NewReader(schema1ManifestBytes))
+	require.NoError(t, err)
+
+	_, transport := newOfflineTLSRegistryForHosts(t,
+		[]string{"offline.registry.local"},
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v2/ns/schema1/manifests/v1":
+				w.Header().Set("Content-Type", string(containerregistryV1Types.DockerManifestSchema1))
+				w.Header().Set("Docker-Content-Digest", schema1Hash.String())
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(schema1ManifestBytes)))
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(schema1ManifestBytes)
+				}
+				return
+			case "/v2/ns/schema1/blobs/" + blobDigest.String():
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Docker-Content-Digest", blobDigest.String())
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(blobBytes)))
+				if r.Method != http.MethodHead {
+					_, _ = w.Write(blobBytes)
+				}
+				return
+			}
+			regHandler.ServeHTTP(w, r)
+		}),
+	)
+
+	prevBase := registryBaseTransport
+	registryBaseTransport = func() *http.Transport { return transport.Clone() }
+	t.Cleanup(func() { registryBaseTransport = prevBase })
+
+	singleRef, err := name.ParseReference("offline.registry.local/ns/single:v1")
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(singleRef, singleNonHostImg, remote.WithTransport(transport)))
+
+	idx := mutate.IndexMediaType(empty.Index, containerregistryV1Types.OCIImageIndex)
+	idx = mutate.AppendManifests(idx,
+		mutate.IndexAddendum{
+			Add: otherImg,
+			Descriptor: containerregistryV1.Descriptor{
+				Platform: &containerregistryV1.Platform{OS: "linux", Architecture: nonHostArch},
+			},
+		},
+		mutate.IndexAddendum{
+			Add: hostImg,
+			Descriptor: containerregistryV1.Descriptor{
+				Platform: &containerregistryV1.Platform{OS: "linux", Architecture: runtime.GOARCH},
+			},
+		},
+	)
+	multiRef, err := name.ParseReference("offline.registry.local/ns/multi:v1")
+	require.NoError(t, err)
+	require.NoError(t, remote.WriteIndex(multiRef, idx, remote.WithTransport(transport)))
+
+	nonHostOnlyIdx := mutate.IndexMediaType(empty.Index, containerregistryV1Types.OCIImageIndex)
+	nonHostOnlyIdx = mutate.AppendManifests(nonHostOnlyIdx,
+		mutate.IndexAddendum{
+			Add: otherImg,
+			Descriptor: containerregistryV1.Descriptor{
+				Platform: &containerregistryV1.Platform{OS: "linux", Architecture: nonHostArch},
+			},
+		},
+	)
+	nonHostOnlyRef, err := name.ParseReference("offline.registry.local/ns/multi-nonhost:v1")
+	require.NoError(t, err)
+	require.NoError(t, remote.WriteIndex(nonHostOnlyRef, nonHostOnlyIdx, remote.WithTransport(transport)))
+
+	mislabeledIdx := mutate.IndexMediaType(empty.Index, containerregistryV1Types.OCIImageIndex)
+	mislabeledIdx = mutate.AppendManifests(mislabeledIdx,
+		mutate.IndexAddendum{
+			Add: otherImg,
+			Descriptor: containerregistryV1.Descriptor{
+				Platform: &containerregistryV1.Platform{OS: "linux", Architecture: runtime.GOARCH},
+			},
+		},
+	)
+	mislabeledRef, err := name.ParseReference("offline.registry.local/ns/mislabeled-multi:v1")
+	require.NoError(t, err)
+	require.NoError(t, remote.WriteIndex(mislabeledRef, mislabeledIdx, remote.WithTransport(transport)))
+
+	svc := &Service{
+		vp: stubVulnerabilityProvider{},
+	}
+
+	pkgNames := func(res *cautils.ImageScanData) []string {
+		out := make([]string, 0, len(res.Packages))
+		for _, p := range res.Packages {
+			out = append(out, p.Name)
+		}
+		return out
+	}
+
+	t.Run("multi-arch index defaults to linux/runtime.GOARCH when Platform is empty", func(t *testing.T) {
+		res, scanErr := svc.ScanWithOptions(context.Background(), "offline.registry.local/ns/multi:v1", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, scanErr)
+		names := pkgNames(res)
+		assert.Contains(t, names, "host-arch-pkg")
+		assert.NotContains(t, names, "other-arch-pkg")
+	})
+
+	t.Run("multi-arch index selects non-host simulated architecture including single-arch index when Platform is empty", func(t *testing.T) {
+		prevHostArch := hostArch
+		hostArch = func() string { return nonHostArch }
+		t.Cleanup(func() { hostArch = prevHostArch })
+
+		res, scanErr := svc.ScanWithOptions(context.Background(), "offline.registry.local/ns/multi:v1", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, scanErr)
+		names := pkgNames(res)
+		assert.Contains(t, names, "other-arch-pkg")
+		assert.NotContains(t, names, "host-arch-pkg")
+
+		resOnly, scanErrOnly := svc.ScanWithOptions(context.Background(), "offline.registry.local/ns/multi-nonhost:v1", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, scanErrOnly)
+		assert.Contains(t, pkgNames(resOnly), "other-arch-pkg")
+	})
+
+	t.Run("single-manifest non-host architecture does not trigger platform mismatch when Platform is empty", func(t *testing.T) {
+		res, scanErr := svc.ScanWithOptions(context.Background(), "offline.registry.local/ns/single:v1", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, scanErr)
+		assert.Contains(t, pkgNames(res), "single-nonhost-pkg")
+	})
+
+	t.Run("Docker schema1 manifest succeeds without and with matching explicit Platform and rejects mismatch", func(t *testing.T) {
+		resDefault, errDefault := svc.ScanWithOptions(context.Background(), "offline.registry.local/ns/schema1:v1", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.NoError(t, errDefault)
+		assert.Contains(t, pkgNames(resDefault), "musl")
+
+		resExplicit, errExplicit := svc.ScanWithOptions(context.Background(), "offline.registry.local/ns/schema1:v1", RegistryCredentials{}, nil, nil, ScanOptions{Platform: "linux/amd64", LiteralImageRef: true})
+		require.NoError(t, errExplicit)
+		assert.Contains(t, pkgNames(resExplicit), "musl")
+
+		var platformErr *image.ErrPlatformMismatch
+		_, errMismatch := svc.ScanWithOptions(context.Background(), "offline.registry.local/ns/schema1:v1", RegistryCredentials{}, nil, nil, ScanOptions{Platform: "linux/arm64", LiteralImageRef: true})
+		require.ErrorAs(t, errMismatch, &platformErr)
+	})
+
+	t.Run("multi-arch index rejects child manifest whose config mismatches host default platform when Platform is empty", func(t *testing.T) {
+		var platformErr *image.ErrPlatformMismatch
+		_, errMismatch := svc.ScanWithOptions(context.Background(), "offline.registry.local/ns/mislabeled-multi:v1", RegistryCredentials{}, nil, nil, ScanOptions{LiteralImageRef: true})
+		require.ErrorAs(t, errMismatch, &platformErr)
+	})
 }

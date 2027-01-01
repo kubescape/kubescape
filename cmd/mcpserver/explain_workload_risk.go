@@ -51,6 +51,7 @@ func createExplainWorkloadRiskTool(ksServer *KubescapeMcpserver) {
 		mcp.WithString("exposure", mcp.Description("Rank only workloads with these exposure values, comma-separated: external, open, unknown, isolated, as in what_to_fix_first (optional)")),
 		mcp.WithBoolean("loaded_only", mcp.Description("Count only findings whose package is loaded at runtime, or not known to be unused, as in what_to_fix_first (optional)")),
 		mcp.WithBoolean("fixable_only", mcp.Description("Count only findings with a fixed version, as in what_to_fix_first (optional)")),
+		mcp.WithBoolean("include_controls", mcp.Description(includeControlsDescription+", as in what_to_fix_first")),
 		mcp.WithNumber("limit", mcp.Description(fmt.Sprintf("How many findings to return, 1 to %d (default %d). Counts always cover every finding.", explainMaxLimit, explainDefaultLimit))),
 		mcp.WithNumber("offset", mcp.Description("How many findings to skip; pass the previous answer's next_offset (default 0)")),
 	)
@@ -111,7 +112,11 @@ func createExplainWorkloadRiskTool(ksServer *KubescapeMcpserver) {
 		if toolErr != nil {
 			return toolErr, nil
 		}
-		filters := rankingFilters{exposure: exposureFilter, loadedOnly: loadedOnly, fixableOnly: fixableOnly}
+		includeControls, toolErr := mcpBoolArg(args, "include_controls")
+		if toolErr != nil {
+			return toolErr, nil
+		}
+		filters := rankingFilters{exposure: exposureFilter, loadedOnly: loadedOnly, fixableOnly: fixableOnly, includeControls: includeControls}
 		limit, toolErr := boundedIntArg(args, "limit", explainDefaultLimit, 1, explainMaxLimit)
 		if toolErr != nil {
 			return toolErr, nil
@@ -136,6 +141,9 @@ func createExplainWorkloadRiskTool(ksServer *KubescapeMcpserver) {
 			"limit":        {strconv.Itoa(limit)},
 			"offset":       {strconv.Itoa(offset)},
 		}
+		if includeControls {
+			params.Set("include_controls", "true")
+		}
 		return ksServer.doAnalysis(ctx, "explain_workload_risk", params, func(ctx context.Context) *mcp.CallToolResult {
 			return ksServer.explainWorkloadRisk(ctx, w, minSeverity, rankAmong, filters, limit, offset)
 		}), nil
@@ -154,6 +162,20 @@ func (ksServer *KubescapeMcpserver) explainWorkloadRisk(ctx context.Context, wan
 	}
 
 	reports, w, found := workloadReports(r.manifests, r.summaries, want)
+	if !found && filters.includeControls {
+		// A workload with no vulnerability report is known from its
+		// configuration scan summary alone, ranked or not.
+		if cw, ok := r.controls.lookup(want); ok {
+			w, found, reports = cw, true, []explainReport{}
+		}
+	}
+	if !found && r.configSummaryErr != nil {
+		// The workload may be known only through a configuration scan
+		// summary that could not be read.
+		return mcpToolError(classifyScanError(r.configSummaryErr),
+			fmt.Sprintf("no stored vulnerability report names workload %s %s/%s, and WorkloadConfigurationScanSummary objects could not be listed (%v), so a workload known only through its configuration scan cannot be found", want.Kind, want.Namespace, want.Name, r.configSummaryErr),
+			map[string]any{"namespace": want.Namespace, "kind": want.Kind, "name": want.Name, "resource_type": "WorkloadConfigurationScanSummary"})
+	}
 	if !found && r.summaryErr != nil {
 		// The workload may be known only through a summary that could not
 		// be read: that is not proof it has no report.
@@ -174,6 +196,10 @@ func (ksServer *KubescapeMcpserver) explainWorkloadRisk(ctx context.Context, wan
 	result["workload"] = map[string]string{"namespace": w.Namespace, "kind": w.Kind, "name": w.Name}
 	result["evidence"] = map[string]any{"vulnerability_reports": reports}
 	warnings := append(append([]string(nil), r.notes...), r.warnings...)
+	if filters.includeControls {
+		// This workload's own count, not the scope's.
+		result["accepted_controls"] = r.controls.accepted[w]
+	}
 
 	var ranked *prioritize.RankedWorkload
 	for i := range r.ranked {
@@ -185,6 +211,13 @@ func (ksServer *KubescapeMcpserver) explainWorkloadRisk(ctx context.Context, wan
 	if ranked == nil {
 		// It has reports but is not ranked: say why, rather than guessing.
 		reason := belowSeverityReason(r, w, minSeverity)
+		if len(reports) == 0 {
+			// Known from its configuration scan summary alone.
+			reason = fmt.Sprintf("it has no stored vulnerability report, and none of its configuration controls fails at %s or above that no exception covers; lower min_severity to include less severe ones", minSeverity)
+		}
+		if why, ok := r.staleControls[w]; ok && len(reports) == 0 {
+			reason = why
+		}
 		if missing := missingSummaryImages(reports); len(missing) > 0 {
 			reason = fmt.Sprintf("the image report its VulnerabilityManifestSummary names is not stored (%s), so it has no findings to rank", strings.Join(missing, ", "))
 		}
@@ -224,7 +257,11 @@ func (ksServer *KubescapeMcpserver) explainWorkloadRisk(ctx context.Context, wan
 	result["blast_radius"] = ranked.BlastRadius
 	byLoaded := map[string]int{}
 	for _, f := range findings {
-		byLoaded[string(f.Loaded)]++
+		// A failing control is not a package, so it has no loaded state to
+		// count (counts.controls has it).
+		if f.Kind != prioritize.FindingKindControl {
+			byLoaded[string(f.Loaded)]++
+		}
 	}
 	result["findings"] = map[string]any{"counts": ranked.Counts, "by_loaded": byLoaded}
 
@@ -596,8 +633,11 @@ func normalizedImage(image string) string {
 // breakdownFinding names the finding the score comes from, with the fields
 // that tell it apart from other copies of the package.
 func breakdownFinding(f prioritize.Finding) map[string]string {
-	out := map[string]string{"id": f.ID, "package": f.Package}
-	for k, v := range map[string]string{"version": f.Version, "package_type": f.Type, "purl": f.PURL, "container": f.Container} {
+	out := map[string]string{"id": f.ID}
+	if f.Kind != prioritize.FindingKindControl {
+		out["package"] = f.Package
+	}
+	for k, v := range map[string]string{"kind": f.Kind, "version": f.Version, "package_type": f.Type, "purl": f.PURL, "container": f.Container} {
 		if v != "" {
 			out[k] = v
 		}

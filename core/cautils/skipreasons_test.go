@@ -20,6 +20,7 @@ func TestIsFixedSkipReason(t *testing.T) {
 		terraformModuleOutsideInputReason,
 		terraformUnresolvedResourcesSkip("main", []string{"kubernetes_pod.a"}).Reason,
 		terraformUnresolvedResourcesSkip("main", make([]string, 12)).Reason,
+		terraformInvalidResourcesSkip("main", make([]string, 12)).Reason,
 	} {
 		assert.True(t, IsFixedSkipReason(reason), reason)
 	}
@@ -33,6 +34,8 @@ func TestIsFixedSkipReason(t *testing.T) {
 		unrenderedHelmTemplateReason,
 		terraformUnresolvedResourcesReasonSuffix,
 		"many" + terraformUnresolvedResourcesReasonSuffix,
+		terraformInvalidResourcesReasonSuffix,
+		"many" + terraformInvalidResourcesReasonSuffix,
 		kustomizeNotInBuildReason + ": overlays/prod",
 	} {
 		assert.False(t, IsFixedSkipReason(reason), reason)

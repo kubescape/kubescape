@@ -66,7 +66,7 @@ type FileWatcherOptions struct {
 //
 // The watched input is either a directory, watched recursively, or one file.
 // For a directory, the files that signal are those a scan would load, by their
-// extension (.yaml, .yml, .json manifests, .tf and .tfvars Terraform files, and
+// extension (.yaml, .yml, .json manifests, .tf, .tofu and .tfvars Terraform files, and
 // .tpl Helm template helpers), less editors' lock files. For a single file,
 // that file signals whatever its extension, as does its sibling .kubescapeignore;
 // other siblings do not.
@@ -925,7 +925,7 @@ func isPatchFile(path string) bool {
 }
 
 // isTerraformOrHelmFile reports whether a directory scan reads path besides
-// the manifests: a Terraform configuration (.tf), the variable values it is
+// the manifests: a Terraform configuration (.tf, .tofu, .tf.json, .tofu.json), the variable values it is
 // evaluated with (terraform.tfvars and *.auto.tfvars; any .tfvars counts, to
 // err towards yes), or a Helm template helper (_helpers.tpl and the like)
 // that the chart's templates include.

@@ -104,16 +104,19 @@ func (c *terraformBodyConverter) blocks(body *hclsyntax.Body, evalCtx *hcl.EvalC
 			continue
 		}
 		c.reserve(count*terraformElementOverhead, path)
+		var children []*hcl.EvalContext
 		for it := values.ElementIterator(); it.Next(); {
 			key, value := it.Element()
 			childCtx := evalCtx.NewChild()
 			childCtx.Variables = map[string]cty.Value{
 				iterator: cty.ObjectVal(map[string]cty.Value{"key": key, "value": value}),
 			}
+			children = append(children, childCtx)
 			expanded := *content
 			expanded.Type = blockType
 			blocks = append(blocks, terraformBlock{Block: &expanded, evalCtx: childCtx, generated: true})
 		}
+		c.references.sensitivity.bindElements(each.Expr, evalCtx, values, iterator, children)
 	}
 	return blocks
 }

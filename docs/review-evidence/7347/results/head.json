@@ -1,0 +1,386 @@
+{
+  "clusterrolebinding_cluster_scope": {
+    "cluster_admin_equivalent": false,
+    "effective_access": {
+      "evaluation_truncated": false,
+      "grants": [
+        {
+          "applicability": "applicable",
+          "binding": {
+            "api_version": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "name": "cluster-reader"
+          },
+          "grant_source": "direct",
+          "matched_subjects": [
+            {
+              "kind": "User",
+              "name": "alice"
+            }
+          ],
+          "resolution_status": "resolved",
+          "resolved": true,
+          "role_ref": {
+            "kind": "ClusterRole",
+            "name": "cluster-reader",
+            "namespace": ""
+          },
+          "rules": [
+            {
+              "non_resource_urls": [
+                "/healthz"
+              ],
+              "verbs": [
+                "get"
+              ]
+            },
+            {
+              "api_groups": [
+                ""
+              ],
+              "resources": [
+                "nodes"
+              ],
+              "verbs": [
+                "get"
+              ]
+            }
+          ],
+          "scope": "cluster-wide",
+          "scope_kind": "cluster"
+        }
+      ],
+      "grants_truncated": false,
+      "inapplicable_permissions": [],
+      "output_truncated": false,
+      "permissions": [
+        {
+          "applicability": "applicable",
+          "evidence": [
+            {
+              "binding": {
+                "api_version": "rbac.authorization.k8s.io/v1",
+                "kind": "ClusterRoleBinding",
+                "name": "cluster-reader"
+              },
+              "grant_source": "direct",
+              "role_ref": {
+                "kind": "ClusterRole",
+                "name": "cluster-reader",
+                "namespace": ""
+              }
+            }
+          ],
+          "grant_source": "direct",
+          "rule": {
+            "non_resource_urls": [
+              "/healthz"
+            ],
+            "verbs": [
+              "get"
+            ]
+          },
+          "scope": "cluster-wide",
+          "scope_kind": "cluster",
+          "wildcard_api_groups": false,
+          "wildcard_resources": false,
+          "wildcard_verbs": false
+        },
+        {
+          "applicability": "applicable",
+          "evidence": [
+            {
+              "binding": {
+                "api_version": "rbac.authorization.k8s.io/v1",
+                "kind": "ClusterRoleBinding",
+                "name": "cluster-reader"
+              },
+              "grant_source": "direct",
+              "role_ref": {
+                "kind": "ClusterRole",
+                "name": "cluster-reader",
+                "namespace": ""
+              }
+            }
+          ],
+          "grant_source": "direct",
+          "rule": {
+            "api_groups": [
+              ""
+            ],
+            "resources": [
+              "nodes"
+            ],
+            "verbs": [
+              "get"
+            ]
+          },
+          "scope": "cluster-wide",
+          "scope_kind": "cluster",
+          "wildcard_api_groups": false,
+          "wildcard_resources": false,
+          "wildcard_verbs": false
+        }
+      ],
+      "permissions_truncated": false,
+      "returned_grants": 1,
+      "returned_inapplicable_permissions": 0,
+      "returned_permissions": 2,
+      "returned_unknown_permissions": 0,
+      "subject": "User alice",
+      "total_grants": 1,
+      "total_permissions": 2,
+      "truncation": {
+        "truncated": false
+      },
+      "unknown_permissions": [],
+      "unresolved_count": 0
+    },
+    "grants": [],
+    "reached": [],
+    "subject": "User alice",
+    "unbounded_findings": []
+  },
+  "mixed_rolebinding_to_clusterrole": {
+    "cluster_admin_equivalent": false,
+    "effective_access": {
+      "evaluation_truncated": false,
+      "grants": [
+        {
+          "applicability": "mixed",
+          "binding": {
+            "api_version": "rbac.authorization.k8s.io/v1",
+            "kind": "RoleBinding",
+            "name": "mixed",
+            "namespace": "prod"
+          },
+          "grant_source": "direct",
+          "matched_subjects": [
+            {
+              "kind": "ServiceAccount",
+              "name": "api",
+              "namespace": "prod"
+            }
+          ],
+          "resolution_status": "resolved",
+          "resolved": true,
+          "role_ref": {
+            "kind": "ClusterRole",
+            "name": "mixed",
+            "namespace": ""
+          },
+          "rules": [
+            {
+              "non_resource_urls": [
+                "/metrics"
+              ],
+              "verbs": [
+                "get"
+              ]
+            },
+            {
+              "api_groups": [
+                ""
+              ],
+              "resources": [
+                "nodes"
+              ],
+              "verbs": [
+                "get"
+              ]
+            },
+            {
+              "api_groups": [
+                "example.com"
+              ],
+              "resources": [
+                "widgets"
+              ],
+              "verbs": [
+                "get"
+              ]
+            },
+            {
+              "api_groups": [
+                "apps"
+              ],
+              "resources": [
+                "deployments"
+              ],
+              "verbs": [
+                "get"
+              ]
+            }
+          ],
+          "scope": "prod",
+          "scope_kind": "namespace"
+        }
+      ],
+      "grants_truncated": false,
+      "inapplicable_permissions": [
+        {
+          "applicability": "inapplicable",
+          "evidence": [
+            {
+              "binding": {
+                "api_version": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "name": "mixed",
+                "namespace": "prod"
+              },
+              "grant_source": "direct",
+              "role_ref": {
+                "kind": "ClusterRole",
+                "name": "mixed",
+                "namespace": ""
+              }
+            }
+          ],
+          "grant_source": "direct",
+          "rule": {
+            "non_resource_urls": [
+              "/metrics"
+            ],
+            "verbs": [
+              "get"
+            ]
+          },
+          "scope": "prod",
+          "scope_kind": "namespace",
+          "wildcard_api_groups": false,
+          "wildcard_resources": false,
+          "wildcard_verbs": false
+        },
+        {
+          "applicability": "inapplicable",
+          "evidence": [
+            {
+              "binding": {
+                "api_version": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "name": "mixed",
+                "namespace": "prod"
+              },
+              "grant_source": "direct",
+              "role_ref": {
+                "kind": "ClusterRole",
+                "name": "mixed",
+                "namespace": ""
+              }
+            }
+          ],
+          "grant_source": "direct",
+          "rule": {
+            "api_groups": [
+              ""
+            ],
+            "resources": [
+              "nodes"
+            ],
+            "verbs": [
+              "get"
+            ]
+          },
+          "scope": "prod",
+          "scope_kind": "namespace",
+          "wildcard_api_groups": false,
+          "wildcard_resources": false,
+          "wildcard_verbs": false
+        }
+      ],
+      "output_truncated": false,
+      "permissions": [
+        {
+          "applicability": "applicable",
+          "evidence": [
+            {
+              "binding": {
+                "api_version": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "name": "mixed",
+                "namespace": "prod"
+              },
+              "grant_source": "direct",
+              "role_ref": {
+                "kind": "ClusterRole",
+                "name": "mixed",
+                "namespace": ""
+              }
+            }
+          ],
+          "grant_source": "direct",
+          "rule": {
+            "api_groups": [
+              "apps"
+            ],
+            "resources": [
+              "deployments"
+            ],
+            "verbs": [
+              "get"
+            ]
+          },
+          "scope": "prod",
+          "scope_kind": "namespace",
+          "wildcard_api_groups": false,
+          "wildcard_resources": false,
+          "wildcard_verbs": false
+        }
+      ],
+      "permissions_truncated": false,
+      "returned_grants": 1,
+      "returned_inapplicable_permissions": 2,
+      "returned_permissions": 1,
+      "returned_unknown_permissions": 1,
+      "subject": "ServiceAccount prod/api",
+      "total_grants": 1,
+      "total_permissions": 1,
+      "truncation": {
+        "truncated": false
+      },
+      "unknown_permissions": [
+        {
+          "applicability": "unknown",
+          "evidence": [
+            {
+              "binding": {
+                "api_version": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "name": "mixed",
+                "namespace": "prod"
+              },
+              "grant_source": "direct",
+              "role_ref": {
+                "kind": "ClusterRole",
+                "name": "mixed",
+                "namespace": ""
+              }
+            }
+          ],
+          "grant_source": "direct",
+          "rule": {
+            "api_groups": [
+              "example.com"
+            ],
+            "resources": [
+              "widgets"
+            ],
+            "verbs": [
+              "get"
+            ]
+          },
+          "scope": "prod",
+          "scope_kind": "namespace",
+          "wildcard_api_groups": false,
+          "wildcard_resources": false,
+          "wildcard_verbs": false
+        }
+      ],
+      "unresolved_count": 0
+    },
+    "grants": [],
+    "reached": [],
+    "subject": "ServiceAccount prod/api",
+    "unbounded_findings": []
+  }
+}

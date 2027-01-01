@@ -61,6 +61,8 @@ type FixInfo struct {
 	// Helm-rendered resources into this file instead of only printing them.
 	// Only correlated fixes are written: a fix path that could not be
 	// correlated with a .Values key is printed, never guessed into the file.
+	// The file can be partial on success: a correlated value that could not be
+	// verified against the rendered chart is reported as a warning.
 	// Opt-in and off by default, so plain `kubescape fix` keeps its
 	// print-only behaviour for Helm sources.
 	//

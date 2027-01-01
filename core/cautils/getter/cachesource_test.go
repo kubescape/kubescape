@@ -20,21 +20,21 @@ func TestCacheSourceOf(t *testing.T) {
 	}
 	file := func(path string) string { return CacheSourceOf(NewLoadPolicy([]string{path})) }
 
-	a := writeFile("a.json", `[{"name":"a"}]`)
+	a := writeFile("a.json", `[{"name":"a","posturePolicies":[{"controlID":"C-0001"}]}]`)
 	sourceA := file(a)
 
 	t.Run("same contents at different paths", func(t *testing.T) {
 		// e.g. identical REST request bodies saved to different temporary files
-		assert.Equal(t, sourceA, file(writeFile("copy-of-a.json", `[{"name":"a"}]`)))
+		assert.Equal(t, sourceA, file(writeFile("copy-of-a.json", `[{"name":"a","posturePolicies":[{"controlID":"C-0001"}]}]`)))
 		assert.Equal(t, sourceA, file(filepath.Join(dir, ".", "a.json")))
 	})
 	t.Run("different contents at different paths", func(t *testing.T) {
-		assert.NotEqual(t, sourceA, file(writeFile("b.json", `[{"name":"b"}]`)))
+		assert.NotEqual(t, sourceA, file(writeFile("b.json", `[{"name":"b","posturePolicies":[{"controlID":"C-0001"}]}]`)))
 	})
 	t.Run("changed contents at the same path", func(t *testing.T) {
-		path := writeFile("changing.json", `[{"name":"before"}]`)
+		path := writeFile("changing.json", `[{"name":"before","posturePolicies":[{"controlID":"C-0001"}]}]`)
 		before := file(path)
-		writeFile("changing.json", `[{"name":"after"}]`)
+		writeFile("changing.json", `[{"name":"after","posturePolicies":[{"controlID":"C-0001"}]}]`)
 		assert.NotEqual(t, before, file(path))
 	})
 	t.Run("matches the consumed file digest", func(t *testing.T) {
@@ -77,7 +77,7 @@ func TestCacheSourceOf(t *testing.T) {
 		assert.NotEqual(t, withCRDs, merged(&exceptionsGetterStub{}, &exceptionsGetterStub{}))
 		// The file itself, read without the merge, is a different source.
 		assert.NotEqual(t, sourceA, withoutCRDs)
-		assert.NotEqual(t, file(writeFile("a.json+clusterExceptions=false", `[{"name":"a"}]`)), withoutCRDs)
+		assert.NotEqual(t, file(writeFile("a.json+clusterExceptions=false", `[{"name":"a","posturePolicies":[{"controlID":"C-0001"}]}]`)), withoutCRDs)
 	})
 	t.Run("nil getters", func(t *testing.T) {
 		assert.Equal(t, "<nil>", CacheSourceOf(nil))
@@ -120,7 +120,7 @@ func TestLoadedCacheSourceOf(t *testing.T) {
 		require.NoError(t, os.WriteFile(other, []byte(content), 0o600))
 		return CacheSourceOf(NewLoadPolicy([]string{other}))
 	}
-	const contentA, contentB = `[{"name":"a"}]`, `[{"name":"b"}]`
+	const contentA, contentB = `[{"name":"a","posturePolicies":[{"controlID":"C-0001"}]}]`, `[{"name":"b","posturePolicies":[{"controlID":"C-0001"}]}]`
 
 	t.Run("nothing loaded yet", func(t *testing.T) {
 		write(contentA)

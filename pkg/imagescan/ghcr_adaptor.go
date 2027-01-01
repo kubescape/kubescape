@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +24,22 @@ const (
 	maxGHCRPaginatedPackages = 10000
 	maxGHCRPaginationPages   = 10000
 )
+
+var errGHCRPaginationCeiling = fmt.Errorf("GHCR pagination exceeded %d pages", maxGHCRPaginationPages)
+
+// GHCRIncompleteListingError identifies packages whose version listings reached
+// the page limit. The image references returned with this error are incomplete.
+type GHCRIncompleteListingError struct {
+	Packages []string
+}
+
+func (e *GHCRIncompleteListingError) Error() string {
+	return fmt.Sprintf("GHCR image listing incomplete for %s: %v", strings.Join(e.Packages, ", "), errGHCRPaginationCeiling)
+}
+
+func (e *GHCRIncompleteListingError) Unwrap() error {
+	return errGHCRPaginationCeiling
+}
 
 // GHCRAdaptorConfig configures a GHCRAdaptor instance.
 type GHCRAdaptorConfig struct {
@@ -244,7 +261,7 @@ func fetchGHCRPages[T any](ctx context.Context, a *GHCRAdaptor, sess ghcrSession
 			return nil, errors.New(limitErrMsg)
 		}
 		if page >= maxGHCRPaginationPages {
-			return nil, fmt.Errorf("GHCR pagination exceeded %d pages", maxGHCRPaginationPages)
+			return all, errGHCRPaginationCeiling
 		}
 	}
 	return all, nil
@@ -412,7 +429,11 @@ func (a *GHCRAdaptor) ListPackageVersions(ctx context.Context, owner string, isO
 			return nil, err
 		}
 	}
-	return a.listPackageVersionsWithSession(ctx, sess, owner, isOrg, pkgName, useAuthUserRoute)
+	versions, err := a.listPackageVersionsWithSession(ctx, sess, owner, isOrg, pkgName, useAuthUserRoute)
+	if err != nil {
+		return nil, err
+	}
+	return versions, nil
 }
 
 func (a *GHCRAdaptor) listPackageVersionsWithSession(ctx context.Context, sess ghcrSession, owner string, isOrg bool, pkgName string, useAuthUserRoute bool) ([]GHCRPackageVersion, error) {
@@ -423,7 +444,7 @@ func (a *GHCRAdaptor) listPackageVersionsWithSession(ctx context.Context, sess g
 		scope = "orgs"
 	}
 	// GitHub's package-version API specifies per_page without a 10,000-item cap,
-	// so pagination stops only on a short page or when Link lacks rel="next".
+	// so pagination stops on a short page, when Link lacks rel="next", or at the page ceiling.
 	return fetchGHCRPages[GHCRPackageVersion](ctx, a, sess, 0, "", func(page int) string {
 		if useAuthUserRoute {
 			return fmt.Sprintf("/user/packages/container/%s/versions?per_page=%d&page=%d",
@@ -452,11 +473,14 @@ func (a *GHCRAdaptor) isAuthenticatedUserWithSession(ctx context.Context, sess g
 
 // ListImages enumerates all tagged container image references (e.g. ghcr.io/org/pkg:tag)
 // for the given organization or user, skipping untagged versions.
+// See ListImagesWithFilters for the partial result returned at the version page limit.
 func (a *GHCRAdaptor) ListImages(ctx context.Context, owner string, isOrg bool) ([]string, error) {
 	return a.ListImagesWithFilters(ctx, owner, isOrg, RegistryFilters{})
 }
 
 // ListImagesWithFilters enumerates tagged images matching the supplied filters.
+// If a package reaches the version page limit, it returns the discovered images
+// along with a GHCRIncompleteListingError.
 func (a *GHCRAdaptor) ListImagesWithFilters(ctx context.Context, owner string, isOrg bool, filters RegistryFilters) ([]string, error) {
 	if err := filters.Validate(); err != nil {
 		return nil, err
@@ -484,13 +508,17 @@ func (a *GHCRAdaptor) ListImagesWithFilters(ctx context.Context, owner string, i
 
 	seen := make(map[string]struct{})
 	var images []string
+	var incompletePackages []string
 	for _, pkg := range pkgs {
 		if !filters.MatchesPackage(pkg.Name) {
 			continue
 		}
 		versions, err := a.listPackageVersionsWithSession(ctx, sess, owner, isOrg, pkg.Name, useAuthUserRoute)
 		if err != nil {
-			return nil, err
+			if !errors.Is(err, errGHCRPaginationCeiling) {
+				return nil, err
+			}
+			incompletePackages = append(incompletePackages, owner+"/"+pkg.Name)
 		}
 		for _, ver := range versions {
 			for _, tag := range ver.Metadata.Container.Tags {
@@ -507,6 +535,10 @@ func (a *GHCRAdaptor) ListImagesWithFilters(ctx context.Context, owner string, i
 		}
 	}
 	sort.Strings(images)
+	if len(incompletePackages) > 0 {
+		sort.Strings(incompletePackages)
+		return images, &GHCRIncompleteListingError{Packages: slices.Compact(incompletePackages)}
+	}
 	return images, nil
 }
 

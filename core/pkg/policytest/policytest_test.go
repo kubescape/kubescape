@@ -6,14 +6,26 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		require.NoError(t, err)
+	}
+}
 
 func rulesRoot(t *testing.T) string {
 	t.Helper()
@@ -48,6 +60,29 @@ func TestDiscoverPath_DirectoryOfRules(t *testing.T) {
 	rules, err := DiscoverPath(rulesRoot(t))
 	require.NoError(t, err)
 	assert.Greater(t, len(rules), 1)
+}
+
+func TestDiscoverFollowsSymlinkedRuleAndCaseDirectories(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(t.TempDir(), "linked-rule")
+	require.NoError(t, os.MkdirAll(filepath.Join(target, "test", "real-case"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(target, ruledir.MetadataFileName), []byte(`{"name":"linked-rule","ruleLanguage":"Rego"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(target, ruledir.RegoFileName), []byte("package armo_builtins\n"), 0o600))
+
+	caseTarget := filepath.Join(t.TempDir(), "linked-case")
+	require.NoError(t, os.MkdirAll(filepath.Join(caseTarget, "input"), 0o750))
+	symlinkOrSkip(t, caseTarget, filepath.Join(target, "test", "linked-case"))
+	symlinkOrSkip(t, target, filepath.Join(root, "linked-rule"))
+
+	rules, err := Discover(root)
+
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	assert.Equal(t, "linked-rule", rules[0].Name)
+	assert.Equal(t, filepath.Join(root, "linked-rule"), rules[0].Dir)
+	require.Len(t, rules[0].Cases, 2)
+	assert.Equal(t, "linked-case", rules[0].Cases[0].Name)
+	assert.Equal(t, "real-case", rules[0].Cases[1].Name)
 }
 
 func TestFilterCases(t *testing.T) {

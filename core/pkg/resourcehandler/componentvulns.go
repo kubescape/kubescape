@@ -40,7 +40,7 @@ func loadComponentVulnSources(ctx context.Context, scanInfo *cautils.ScanInfo) (
 	if err != nil {
 		return componentVulnSources{}, fmt.Errorf("invalid Grype database URL %q: %w", imagescan.RedactDBURLCredentials(scanInfo.ListingURL), err)
 	}
-	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
+	svc, err := imagescan.NewScanServiceWithContext(ctx, distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {
 		return componentVulnSources{}, fmt.Errorf("failed to load vulnerability database: %w", err)
 	}

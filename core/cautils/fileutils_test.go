@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -1621,6 +1622,77 @@ func TestReadJsonFile(t *testing.T) {
 	}
 }
 
+// The JSON reader reports the same schema errors as the YAML reader, and still
+// returns the manifest so it is scanned.
+func TestReadJsonFileValidatesAgainstScheme(t *testing.T) {
+	const (
+		validPod        = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"valid-pod"},"spec":{"priority":1,"containers":[{"name":"c","image":"nginx"}]}}`
+		wrongFieldType  = `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"bad-deployment"},"spec":{"replicas":"not-a-number"}}`
+		misspelledKind  = `{"apiVersion":"apps/v1","kind":"Deplyment","metadata":{"name":"typo-deployment"}}`
+		customResource  = `{"apiVersion":"cert-manager.io/v1","kind":"Certificate","metadata":{"name":"tls-cert"},"spec":{"secretName":"tls-cert"}}`
+		structuralError = "structurally invalid"
+		kindError       = "is not a valid Kubernetes kind"
+	)
+	tests := []struct {
+		name           string
+		content        string
+		wantNames      []string
+		wantErrSubstrs []string
+	}{
+		{
+			name:      "valid Pod is accepted",
+			content:   validPod,
+			wantNames: []string{"valid-pod"},
+		},
+		{
+			name:      "custom resource is ignored",
+			content:   customResource,
+			wantNames: []string{"tls-cert"},
+		},
+		{
+			name:           "wrong field type is surfaced",
+			content:        wrongFieldType,
+			wantNames:      []string{"bad-deployment"},
+			wantErrSubstrs: []string{structuralError},
+		},
+		{
+			name:           "misspelled built-in kind is surfaced",
+			content:        misspelledKind,
+			wantNames:      []string{"typo-deployment"},
+			wantErrSubstrs: []string{kindError},
+		},
+		{
+			name:           "invalid array items are surfaced by index",
+			content:        "[" + validPod + "," + wrongFieldType + "," + misspelledKind + "]",
+			wantNames:      []string{"valid-pod", "bad-deployment", "typo-deployment"},
+			wantErrSubstrs: []string{"array item 1: ", structuralError, "array item 2: ", kindError},
+		},
+		{
+			name:           "invalid List item is surfaced",
+			content:        `{"apiVersion":"v1","kind":"List","items":[` + validPod + "," + wrongFieldType + "]}",
+			wantNames:      []string{"valid-pod", "bad-deployment"},
+			wantErrSubstrs: []string{"item 1: ", structuralError},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := readJsonFile([]byte(tt.content))
+			if len(tt.wantErrSubstrs) == 0 {
+				assert.NoError(t, err)
+			}
+			for _, want := range tt.wantErrSubstrs {
+				assert.ErrorContains(t, err, want)
+			}
+			var names []string
+			for _, workload := range got {
+				names = append(names, workload.GetName())
+			}
+			assert.Equal(t, tt.wantNames, names)
+		})
+	}
+}
+
 func TestReadFileExpandsKubernetesListEnvelopes(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -1919,7 +1991,8 @@ spec:
 }
 
 // WorkloadDocuments numbers documents as gopkg.in/yaml.v3 does, so a workload
-// after a document that yields none still names its own document.
+// after a document that yields none still names its own document, and gives a
+// workload of a List or a YAML list the path of its item.
 func TestWorkloadDocuments(t *testing.T) {
 	pod := func(name string) string {
 		return "apiVersion: v1\nkind: Pod\nmetadata:\n  name: " + name + "\nspec:\n  containers:\n  - name: c\n    image: nginx\n"
@@ -1928,17 +2001,21 @@ func TestWorkloadDocuments(t *testing.T) {
 	tests := []struct {
 		name    string
 		content string
-		want    []int
+		want    []WorkloadDocument
 	}{
-		{name: "one workload per document", content: pod("a") + "---\n" + pod("b"), want: []int{0, 1}},
-		{name: "an empty document", content: pod("a") + "---\n---\n" + pod("b"), want: []int{0, 2}},
-		{name: "a comment-only document", content: pod("a") + "---\n# disabled\n---\n" + pod("b"), want: []int{0, 2}},
-		{name: "a document that isn't a Kubernetes object", content: "replicaCount: 1\n---\n" + pod("a"), want: []int{1}},
-		{name: "a List", content: list + "---\n" + pod("a"), want: []int{-1, -1, 1}},
-		{name: "a YAML list", content: strings.TrimPrefix(list, "apiVersion: v1\nkind: List\nitems:\n") + "---\n" + pod("a"), want: []int{-1, -1, 1}},
+		{name: "one workload per document", content: pod("a") + "---\n" + pod("b"), want: documents(0, 1)},
+		{name: "an empty document", content: pod("a") + "---\n---\n" + pod("b"), want: documents(0, 2)},
+		{name: "a comment-only document", content: pod("a") + "---\n# disabled\n---\n" + pod("b"), want: documents(0, 2)},
+		{name: "a document that isn't a Kubernetes object", content: "replicaCount: 1\n---\n" + pod("a"), want: documents(1)},
+		{name: "a List", content: list + "---\n" + pod("a"), want: []WorkloadDocument{{Document: 0, Items: []int{0}}, {Document: 0, Items: []int{1}}, {Document: 1}}},
+		{name: "a YAML list", content: strings.TrimPrefix(list, "apiVersion: v1\nkind: List\nitems:\n") + "---\n" + pod("a"), want: []WorkloadDocument{{Document: 0, Items: []int{0}}, {Document: 0, Items: []int{1}}, {Document: 1}}},
+		{name: "a YAML list with an item that isn't a Kubernetes object", content: "- replicaCount: 1\n- " + strings.ReplaceAll(strings.TrimSuffix(pod("x"), "\n"), "\n", "\n  ") + "\n", want: []WorkloadDocument{{Document: 0, Items: []int{1}}}},
+		{name: "a List in a List", content: "apiVersion: v1\nkind: List\nitems:\n- " + strings.ReplaceAll(strings.TrimSuffix(list, "\n"), "\n", "\n  ") + "\n", want: []WorkloadDocument{{Document: 0, Items: []int{0, 0}}, {Document: 0, Items: []int{0, 1}}}},
+		{name: "a typed list whose items leave out their kind", content: "apiVersion: v1\nkind: PodList\nitems:\n- metadata:\n    name: x\n- metadata:\n    name: y\n", want: []WorkloadDocument{{Document: 0, Items: []int{0}}, {Document: 0, Items: []int{1}}}},
+		{name: "a YAML list after a List the loader rejects", content: "- apiVersion: v1\n  kind: List\n  items:\n  - " + strings.ReplaceAll(strings.TrimSuffix(pod("ghost"), "\n"), "\n", "\n    ") + "\n  - apiVersion: v1\n    kind: 42\n- apiVersion: v1\n  kind: PodList\n  items:\n  - apiVersion: v1\n    kind: null\n    metadata:\n      name: real\n", want: []WorkloadDocument{{Document: 0, Items: []int{1, 0}}}},
 		{name: "no workloads", content: "a: 1\n---\nb: 2\n", want: nil},
-		{name: "JSON objects one after another", content: streamPod("a") + "\n" + streamPod("b") + "\n", want: []int{0, 1}},
-		{name: "a JSON List among JSON objects", content: streamPod("a") + "\n" + `{"apiVersion":"v1","kind":"List","items":[` + streamPod("x") + "]}\n" + streamPod("b") + "\n", want: []int{0, -1, 2}},
+		{name: "JSON objects one after another", content: streamPod("a") + "\n" + streamPod("b") + "\n", want: documents(0, 1)},
+		{name: "a JSON List among JSON objects", content: streamPod("a") + "\n" + `{"apiVersion":"v1","kind":"List","items":[` + streamPod("x") + "]}\n" + streamPod("b") + "\n", want: []WorkloadDocument{{Document: 0}, {Document: 1, Items: []int{0}}, {Document: 2}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1958,6 +2035,15 @@ func TestWorkloadDocuments(t *testing.T) {
 	loneCR := "values: true\r---\rapiVersion: v1\rkind: Pod\rmetadata:\r  name: a\n---\napiVersion: v1\nkind: Pod\nmetadata:\n  name: b\n"
 	_, err := WorkloadDocuments([]byte(loneCR))
 	assert.ErrorContains(t, err, "the loader reads")
+}
+
+// documents is the mapping of workloads that are each a whole document.
+func documents(indexes ...int) []WorkloadDocument {
+	var documents []WorkloadDocument
+	for _, i := range indexes {
+		documents = append(documents, WorkloadDocument{Document: i})
+	}
+	return documents
 }
 
 func TestRelativeToRoot(t *testing.T) {
@@ -2172,4 +2258,94 @@ func TestReadFileYAMLReportsTruncatedSecondJSONObject(t *testing.T) {
 		assert.Equal(t, "first", objs[0].GetName())
 		assert.Equal(t, "second", objs[1].GetName())
 	})
+}
+
+// On Windows, the backslash before a dot in a value is a path separator (`..\`,
+// `\.certs`) and must reach the file lookup. Elsewhere `\.` is a Helm escape for
+// a dot. In a key it is an escape on every platform.
+func TestSetFileKeepsSeparatorBeforeDotOnWindows(t *testing.T) {
+	const (
+		anyOS   = ""
+		windows = "windows"
+		posix   = "posix"
+	)
+	currentOS := posix
+	if runtime.GOOS == "windows" {
+		currentOS = windows
+	}
+
+	tests := []struct {
+		name      string
+		onlyOn    string
+		input     string
+		protected string
+		paths     []string
+	}{
+		{
+			name:      "parent directory traversal",
+			onlyOn:    windows,
+			input:     `ca=..\..\certs\ca.pem`,
+			protected: `ca=..\\..\\certs\\ca.pem`,
+			paths:     []string{`..\..\certs\ca.pem`},
+		},
+		{
+			name:      "dot directory in an absolute path",
+			onlyOn:    windows,
+			input:     `ca=C:\repo\.certs\ca.pem`,
+			protected: `ca=C:\\repo\\.certs\\ca.pem`,
+			paths:     []string{`C:\repo\.certs\ca.pem`},
+		},
+		{
+			name:      "dot directories in a brace list",
+			onlyOn:    windows,
+			input:     `ca={..\a.pem,C:\repo\.certs\b.pem}`,
+			protected: `ca={..\\a.pem,C:\\repo\\.certs\\b.pem}`,
+			paths:     []string{`..\a.pem`, `C:\repo\.certs\b.pem`},
+		},
+		{
+			name:      "escaped dot in keys stays an escape next to Windows paths",
+			onlyOn:    windows,
+			input:     `tls\.crt=..\.certs\a.pem,tls\.key=..\.certs\b.pem`,
+			protected: `tls\.crt=..\\.certs\\a.pem,tls\.key=..\\.certs\\b.pem`,
+			paths:     []string{`..\.certs\a.pem`, `..\.certs\b.pem`},
+		},
+		{
+			name:      "escaped dot in a key",
+			onlyOn:    anyOS,
+			input:     `tls\.crt=certs/a.pem`,
+			protected: `tls\.crt=certs/a.pem`,
+			paths:     []string{`certs/a.pem`},
+		},
+		{
+			name:      "escaped dot in a value",
+			onlyOn:    posix,
+			input:     `ca=cert\.pem`,
+			protected: `ca=cert\.pem`,
+			paths:     []string{`cert.pem`},
+		},
+		{
+			name:      "escaped dots in a brace list",
+			onlyOn:    posix,
+			input:     `ca={a\.pem,b\.pem}`,
+			protected: `ca={a\.pem,b\.pem}`,
+			paths:     []string{`a.pem`, `b.pem`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.onlyOn != anyOS && tt.onlyOn != currentOS {
+				t.Skipf("only applies on %s", tt.onlyOn)
+			}
+
+			assert.Equal(t, tt.protected, ProtectHelmPathSeparators(tt.input))
+
+			var paths []string
+			require.NoError(t, ParseHelmFileValuePaths(tt.input, func(filePath string) error {
+				paths = append(paths, filePath)
+				return nil
+			}))
+			assert.Equal(t, tt.paths, paths)
+		})
+	}
 }

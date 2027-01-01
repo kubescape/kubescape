@@ -138,15 +138,16 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 		}
 
 		failed = append(failed, scannedResource{
-			resourceID: resourceID,
-			relPath:    filepath.ToSlash(relPath),
-			absPath:    filepath.Join(effectiveBasePath(resourceSource, basePath), relPath),
+			resourceID:      resourceID,
+			relPath:         filepath.ToSlash(relPath),
+			absPath:         filepath.Join(manifestRoot(opaSessionObj, resourceID, resourceSource, basePath), relPath),
+			privateCheckout: privateManifestRoot(opaSessionObj, resourceID, resourceSource) != "",
 		})
 	}
 
-	var caches manifestCache
+	caches := manifestCache{digests: opaSessionObj.ManifestDigests}
+	generated := map[string]int{}
 	for _, resource := range groupByManifest(failed) {
-		locationResolver := caches.get(resource.absPath).locationResolver(resource.absPath, "GitLab Code Quality")
 		res, _ := opaSessionObj.GetResource(resource.resourceID)
 
 		for _, toPin := range opaSessionObj.ResourcesResult[resource.resourceID].AssociatedControls {
@@ -162,8 +163,22 @@ func (cp *GitLabCodeQualityPrinter) collectIssues(ctx context.Context, opaSessio
 			}
 
 			evidence := cautils.EvidenceControl(&opaSessionObj.Report.SummaryDetails, ac)
-			line := codeQualityLine(opaSessionObj, locationResolver, &evidence, resource.resourceID)
-			issues = append(issues, toCodeQualityIssue(ctl, &evidence, res, resource.resourceID, resource.relPath, line, cp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID)))
+			line := 1
+			if !resource.privateCheckout {
+				resolver := caches.forSource(resource.absPath, reportedSource(opaSessionObj, resource.resourceID)).locationResolver(resource.absPath, "GitLab Code Quality")
+				line = codeQualityLine(opaSessionObj, resolver, &evidence, resource.resourceID)
+			}
+			issue := toCodeQualityIssue(ctl, &evidence, res, resource.resourceID, resource.relPath, line, cp.showSecrets, opaSessionObj.PreservedValuesForResource(resource.resourceID))
+			if isGenerateNameOnly(res) {
+				// Two of these with one prefix are two resources, and GitLab
+				// shows one finding per fingerprint. The first keeps its own,
+				// so adding another doesn't change it.
+				first := issue.Fingerprint
+				if generated[first]++; generated[first] > 1 {
+					issue.Fingerprint = gitLabVulnerabilityID(ctl.GetID(), fmt.Sprintf("%s#%d", first, generated[first]), resource.relPath)
+				}
+			}
+			issues = append(issues, issue)
 		}
 	}
 
@@ -183,7 +198,7 @@ func toCodeQualityIssue(ctl reportsummary.IControlSummary, ac *resourcesresults.
 	controlID := ctl.GetID()
 	description := fmt.Sprintf("%s %s", controlID, ctl.GetName())
 	if resource != nil {
-		description += fmt.Sprintf(" (%s/%s)", resource.GetKind(), resource.GetName())
+		description += fmt.Sprintf(" (%s/%s)", resource.GetKind(), resourceDisplayName(resource))
 	}
 
 	return codeQualityIssue{
@@ -216,7 +231,16 @@ func toCodeQualityIssue(ctl reportsummary.IControlSummary, ac *resourcesresults.
 func codeQualityFingerprint(controlID string, resource workloadinterface.IMetadata, resourceID, filePath string) string {
 	identity := resourceID
 	if resource != nil {
-		identity = apiGroup(resource.GetApiVersion()) + "/" + resource.GetKind() + "/" + resource.GetNamespace() + "/" + resource.GetName()
+		// A resource created from generateName has no name in its manifest, so
+		// its prefix stands in: without it, every such resource of a kind in a
+		// namespace and file shares one fingerprint, and GitLab shows one
+		// finding for all of them. A real name cannot contain "*". Two with
+		// the same prefix get the same one here; collectIssues tells them apart.
+		name := resource.GetName()
+		if isGenerateNameOnly(resource) {
+			name = generateNameOf(resource) + "*"
+		}
+		identity = apiGroup(resource.GetApiVersion()) + "/" + resource.GetKind() + "/" + resource.GetNamespace() + "/" + name
 		// an RBAC subject can be bound more than once in the same file
 		if binding, _, ok := rbacSubjectBinding(resource); ok {
 			identity += "/" + binding.GetKind() + "/" + binding.GetNamespace() + "/" + binding.GetName()

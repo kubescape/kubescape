@@ -120,9 +120,10 @@ func TestServeOpenAPISpec_MetricsEndpointContract(t *testing.T) {
 	assert.Contains(t, metricsPath.Get.Responses, "400")
 	assert.Contains(t, metricsPath.Get.Responses, "429")
 	assert.Contains(t, metricsPath.Get.Responses, "500")
+	assert.Contains(t, metricsPath.Get.Responses, "503")
 }
 
-func TestServeOpenAPISpec_MetricsErrorSchemasMatchPayloads(t *testing.T) {
+func TestServeOpenAPISpec_ErrorSchemasMatchPayloads(t *testing.T) {
 	type schemaProperty struct {
 		Type string   `yaml:"type"`
 		Enum []string `yaml:"enum"`
@@ -132,16 +133,19 @@ func TestServeOpenAPISpec_MetricsErrorSchemasMatchPayloads(t *testing.T) {
 		Required   []string                  `yaml:"required"`
 		Properties map[string]schemaProperty `yaml:"properties"`
 	}
+	type operation struct {
+		Responses map[string]struct {
+			Headers map[string]schemaProperty `yaml:"headers"`
+			Schema  struct {
+				Ref string `yaml:"$ref"`
+			} `yaml:"schema"`
+		} `yaml:"responses"`
+	}
 	var spec struct {
 		Definitions map[string]schemaDef `yaml:"definitions"`
 		Paths       map[string]struct {
-			Get struct {
-				Responses map[string]struct {
-					Schema struct {
-						Ref string `yaml:"$ref"`
-					} `yaml:"schema"`
-				} `yaml:"responses"`
-			} `yaml:"get"`
+			Get    operation `yaml:"get"`
+			Delete operation `yaml:"delete"`
 		} `yaml:"paths"`
 	}
 	require.NoError(t, yaml.Unmarshal(specJSONBytes, &spec))
@@ -151,13 +155,21 @@ func TestServeOpenAPISpec_MetricsErrorSchemasMatchPayloads(t *testing.T) {
 	require.True(t, ok, "spec must define Response")
 	assert.Equal(t, "object", scanResp.Properties["response"].Type)
 
+	deleteError := spec.Paths["/v1/results"].Delete.Responses["500"]
+	require.Equal(t, "#/definitions/ErrorResponse", deleteError.Schema.Ref)
+	assert.Equal(t, "string", spec.Definitions["ErrorResponse"].Properties["response"].Type)
+
 	representativePayloads := map[string]string{
 		"400": `{"id":"","response":"failed to parse query params, reason: schema: invalid path \"bad\"","type":"error"}`,
 		"429": `{"id":"","response":"metrics scan already in progress","type":"error"}`,
 		"500": `{"id":"d13791eb-19b1-4222-867b-9a7c1799cfac","response":"metrics scan returned empty response","type":"error"}`,
+		"503": `{"id":"","response":"server is shutting down","type":"error"}`,
 	}
 
 	metricsResponses := spec.Paths["/v1/metrics"].Get.Responses
+	for _, status := range []string{"429", "503"} {
+		assert.Equal(t, "integer", metricsResponses[status].Headers["Retry-After"].Type, "status %s must document Retry-After", status)
+	}
 	for status, payload := range representativePayloads {
 		t.Run("status_"+status, func(t *testing.T) {
 			respSpec, ok := metricsResponses[status]

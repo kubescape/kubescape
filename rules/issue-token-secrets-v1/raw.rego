@@ -68,9 +68,9 @@ deny contains msga if {
 # issue a token secret. When the role is enough on its own, that is every entry
 # over secrets. Otherwise it is the entries that form a bundle together with
 # another role the subject holds there: RBAC is additive, so create through one
-# binding and get through another is the same grant as both in one role. When some
-# other role is enough on its own, the finding for that role covers the subject
-# and this one is not reported beside it.
+# binding and get through another is the same grant as both in one role. Only roles
+# that are not enough on their own are combined: those that are get their own
+# finding, and the split grant has to stay visible once they are removed.
 reported_rules(_, role) := {p |
 	some p, rule in role.rules
 	targets_secrets(rule)
@@ -90,10 +90,11 @@ reported_rules(subjectVector, role) := {p |
 	some own_rule in role.rules
 	targets_secrets(own_rule)
 	roles := privileged_roles_held(subjectVector)
-	every other in roles {
+	held := {"rules": [rule |
+		some other in roles
 		not can_issue_token_secret(other)
-	}
-	held := {"rules": [rule | some other in roles; some rule in other.rules]}
+		some rule in other.rules
+	]}
 }
 
 # The aggregator emits one input element per (binding, role, subject) triple, so

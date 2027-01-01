@@ -212,6 +212,10 @@ type EscalationEdge struct {
 	// or contribute wildcard permissions to the closure.
 	ScopeUnknown bool
 
+	// claim is set when the edge depends on creating a binding under one of a
+	// few names; AnalyzeEscalation will not use one name for two grants.
+	claim *bindingClaim
+
 	// Target is the Role or ClusterRole an escalate-verb edge rewrites or a
 	// bind-verb edge binds, so a caller can tell which object an edge is
 	// about without parsing Detail. Nil on every other primitive.

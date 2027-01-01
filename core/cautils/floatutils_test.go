@@ -1,6 +1,7 @@
 package cautils
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -197,4 +198,36 @@ func TestFloat32ToIntFloor_Float32Precision(t *testing.T) {
 	assert.Equal(t, 53, Float32ToIntFloor(float32(53)/float32(100)*100))
 	assert.Equal(t, 59, Float32ToIntFloor(float32(59)/float32(100)*100))
 	assert.Equal(t, 53, Float32ToIntFloor(float32(106)/float32(200)*100))
+}
+
+func TestMeanScore(t *testing.T) {
+	scores := map[string]float32{}
+	ids := make([]string, 0, 60)
+	for i := 0; i < 60; i++ {
+		id := fmt.Sprintf("C-%04d", i)
+		ids = append(ids, id)
+		scores[id] = float32(i)*1.37 + float32(i%7)/3
+	}
+	score := func(id string) float32 { return scores[id] }
+
+	want := MeanScore(ids, score)
+	// Visit the IDs in a different order each time: the stride is coprime with
+	// the number of IDs, so every pass is a full permutation.
+	for _, stride := range []int{7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 49, 53, 59} {
+		permuted := make([]string, 0, len(ids))
+		for i := range ids {
+			permuted = append(permuted, ids[(i*stride)%len(ids)])
+		}
+		assert.Equal(t, want, MeanScore(permuted, score), "the order of the IDs must not change the mean (stride %d)", stride)
+	}
+	reversed := make([]string, 0, len(ids))
+	for i := len(ids) - 1; i >= 0; i-- {
+		reversed = append(reversed, ids[i])
+	}
+	assert.Equal(t, want, MeanScore(reversed, score))
+
+	assert.Equal(t, float32(0), MeanScore(nil, score))
+	assert.Equal(t, float32(50), MeanScore([]string{"a", "b"}, func(id string) float32 {
+		return map[string]float32{"a": 0, "b": 100}[id]
+	}))
 }

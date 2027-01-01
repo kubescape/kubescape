@@ -26,6 +26,7 @@ func TestSkippedManifestReason_FixedReasonsShownAsIs(t *testing.T) {
 		"Terraform module call limit reached; see scan logs for details",
 		"Terraform module source is outside the scan input; scan a folder that contains it to include it",
 		"3 Terraform resource(s) not scanned because they use values that can't be resolved, such as other resources, data sources or variables without a value; see scan logs for details",
+		"1 Terraform resource(s) not scanned because their manifest is not a valid Kubernetes object; see scan logs for details",
 	} {
 		assert.Equal(t, reason, skippedManifestReason(reason, false), reason)
 	}

@@ -173,7 +173,7 @@ func TestGetReleasedExceptionsGetterReportsCacheFallback(t *testing.T) {
 		getter.DefaultLocalStore = t.TempDir()
 		t.Cleanup(func() { getter.DefaultLocalStore = originalStore })
 
-		want := []armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: "cached-exception"}}}
+		want := []armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: "cached-exception"}, PosturePolicies: []armotypes.PosturePolicy{{ControlID: "C-0001"}}}}
 		require.NoError(t, getter.SaveInFile(want, getter.GetDefaultPath(cautils.LocalExceptionsFilename)))
 
 		got, fromCache, err := getReleasedExceptionsGetter(context.Background(), &releasedExceptionsGetterStub{fallback: true}, false)
@@ -476,6 +476,73 @@ func TestGetUIPrinterAttackScenarioFormattedStdoutIsSilent(t *testing.T) {
 		Output: filepath.Join(t.TempDir(), "report.json"),
 	}
 	assert.Equal(t, "*printer.AttackScenarioPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String())
+}
+
+func TestGetUIPrinterFormattedStdoutIsSilentAcrossViewsAndScanTypes(t *testing.T) {
+	previousLevel := logger.L().GetLevel()
+	t.Cleanup(func() { logger.L().SetLevel(previousLevel) })
+	logger.L().SetLevel(helpers.InfoLevel.String())
+
+	stdoutOutputs := []string{"", os.Stdout.Name(), "  " + os.Stdout.Name() + "  "}
+	formats := []string{"json", "sarif", "pretty-printer", "yaml"}
+	scanTypes := []cautils.ScanTypes{
+		cautils.ScanTypeCluster,
+		cautils.ScanTypeRepo,
+		cautils.ScanTypeImage,
+	}
+	views := []string{
+		"",
+		string(cautils.ResourceViewType),
+		string(cautils.ControlViewType),
+		string(cautils.AttackScenarioViewType),
+	}
+
+	for _, scanType := range scanTypes {
+		for _, view := range views {
+			for _, format := range formats {
+				for _, output := range stdoutOutputs {
+					scanInfo := &cautils.ScanInfo{
+						View:   view,
+						Format: format,
+						Output: output,
+					}
+					scanInfo.SetScanType(scanType)
+					assert.Equal(
+						t,
+						"*printer.SilentPrinter",
+						reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String(),
+						"expected SilentPrinter for scanType=%q view=%q format=%q output=%q",
+						scanType, view, format, output,
+					)
+				}
+			}
+		}
+	}
+
+	fileOutput := filepath.Join(t.TempDir(), "report.json")
+	for _, nonFileSink := range []string{fileOutput, "   "} {
+		for _, view := range []string{"", string(cautils.ResourceViewType), string(cautils.ControlViewType)} {
+			scanInfo := &cautils.ScanInfo{
+				View:   view,
+				Format: "json",
+				Output: nonFileSink,
+			}
+			assert.Equal(
+				t,
+				"*printer.PrettyPrinter",
+				reflect.TypeOf(GetUIPrinter(context.Background(), scanInfo, "test-cluster")).String(),
+				"expected PrettyPrinter for file output %q and view %q",
+				nonFileSink, view,
+			)
+		}
+	}
+
+	unformattedStdout := &cautils.ScanInfo{
+		View:   string(cautils.ResourceViewType),
+		Format: "",
+		Output: os.Stdout.Name(),
+	}
+	assert.Equal(t, "*printer.PrettyPrinter", reflect.TypeOf(GetUIPrinter(context.Background(), unformattedStdout, "test-cluster")).String())
 }
 
 func TestGetSensorHandler(t *testing.T) {
@@ -961,6 +1028,47 @@ func TestGetResourceHandlerWarnsLabelSelectorOnFileScan(t *testing.T) {
 				assert.Contains(t, readLog(), warning)
 			} else {
 				assert.NotContains(t, readLog(), "--label-selector")
+			}
+		})
+	}
+}
+
+func TestGetUIPrinterDiscardOutputIsSilent(t *testing.T) {
+	previousLevel := logger.L().GetLevel()
+	t.Cleanup(func() {
+		logger.L().SetLevel(previousLevel)
+	})
+
+	for _, level := range []helpers.Level{
+		helpers.InfoLevel,
+		helpers.WarningLevel,
+	} {
+		t.Run(level.String(), func(t *testing.T) {
+			logger.L().SetLevel(level.String())
+
+			for _, output := range []string{
+				os.DevNull,
+				"  " + os.DevNull + "  ",
+			} {
+				for _, format := range []string{"json", ""} {
+					scanInfo := &cautils.ScanInfo{
+						Format: format,
+						Output: output,
+					}
+					scanInfo.SetScanType(cautils.ScanTypeImage)
+
+					got := GetUIPrinter(
+						context.Background(), scanInfo, "",
+					)
+
+					assert.Equal(
+						t,
+						"*printer.SilentPrinter",
+						reflect.TypeOf(got).String(),
+						"expected silent UI for level=%q format=%q output=%q",
+						level.String(), format, output,
+					)
+				}
 			}
 		})
 	}

@@ -25,11 +25,15 @@ type workloadSource struct {
 
 type analysisReport struct {
 	Analysis *webhookcoverage.Analysis
-	Sources  map[string]workloadSource // key: "<apiVersion>|<kind>|<namespace>|<name>"
+	Sources  []workloadSource // indexed by WorkloadAnalysis.Ref; nil for a cluster
 }
 
-func subjectKey(apiVersion, kind, namespace, name string) string {
-	return apiVersion + "|" + kind + "|" + namespace + "|" + name
+// source returns where wl was read from. File is empty when that is not a file.
+func (r *analysisReport) source(wl webhookcoverage.WorkloadAnalysis) workloadSource {
+	if wl.Ref < 0 || wl.Ref >= len(r.Sources) {
+		return workloadSource{}
+	}
+	return r.Sources[wl.Ref]
 }
 
 func normalizeVerdictFilter(raw string) (webhookcoverage.Verdict, bool, error) {

@@ -41,6 +41,39 @@ func TestWriteWebhookOutput_UnresolvedIntermediateSymlink(t *testing.T) {
 		assert.ErrorContains(t, err, "whose target does not exist")
 	})
 
+	// #7082: a trailing separator or "." after the dangling symlink still makes
+	// MkdirAll walk through it, so these are refused before any mkdir as well.
+	for _, suffix := range []string{"/", "/."} {
+		t.Run("refused with trailing "+suffix, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			require.NoError(t, os.MkdirAll("real", 0o755))
+			if err := os.Symlink(filepath.Join(root, "real", "new"), "link"); err != nil {
+				t.Skipf("symlinks not supported: %v", err)
+			}
+
+			err := writeWebhookOutput(sampleReport(root), "json", "real/new/../../link"+suffix, false, nil, nil, nil)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, errUnresolvedOutputSymlink)
+
+			_, statErr := os.Lstat(filepath.Join(root, "real", "new"))
+			assert.ErrorIs(t, statErr, os.ErrNotExist, "the failed write must not leave real/new behind")
+		})
+	}
+
+	t.Run("final dangling symlink without a suffix keeps the existing refusal", func(t *testing.T) {
+		root := t.TempDir()
+		t.Chdir(root)
+		require.NoError(t, os.MkdirAll("real", 0o755))
+		if err := os.Symlink(filepath.Join(root, "real", "report.json"), "link"); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+		err := writeWebhookOutput(sampleReport(root), "json", "link", false, nil, nil, nil)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, errUnresolvedOutputSymlink)
+		assert.ErrorContains(t, err, "refusing to write through symlink")
+	})
+
 	t.Run("missing plain directories are still created", func(t *testing.T) {
 		root := t.TempDir()
 		t.Chdir(root)

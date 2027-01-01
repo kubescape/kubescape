@@ -323,7 +323,7 @@ func TestCancelledResultsAreRemovedBeforeScanStopsBeingBusy(t *testing.T) {
 	require.True(t, h.state.cancel(id))
 
 	got := make(chan *httptest.ResponseRecorder, 1)
-	final := h.state.finish(id, scanOutcomeSucceeded, "", func() {
+	final := h.state.finish(id, scanOutcomeSucceeded, "", func() error {
 		// Runs under the state lock, so read the map directly.
 		_, busy := h.state.statusID[id]
 		assert.True(t, busy, "results must be removed while the scan is still busy")
@@ -332,7 +332,7 @@ func TestCancelledResultsAreRemovedBeforeScanStopsBeingBusy(t *testing.T) {
 			h.GetResults(w, httptest.NewRequest(http.MethodGet, "/v1/results?id="+id, nil))
 			got <- w
 		}()
-		removeResultsFile(id)
+		return removeResultsFile(id)
 	})
 	assert.Equal(t, scanOutcomeCancelled, final.outcome)
 

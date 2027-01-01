@@ -144,6 +144,9 @@ func coverageOf(reportJSON []byte) (gaps, notes []string, err error) {
 		sort.Strings(ids)
 		gaps = append(gaps, fmt.Sprintf("%d control(s) were not evaluated: %s", n, strings.Join(ids, ", ")))
 	}
+	if ids := coverage.MissingNamespaceControls; len(ids) > 0 {
+		gaps = append(gaps, "namespace-dependent checks were skipped for: "+strings.Join(ids, ", "))
+	}
 	if n := len(coverage.PolicyDegradations); n > 0 {
 		components := make([]string, 0, n)
 		for _, degradation := range coverage.PolicyDegradations {

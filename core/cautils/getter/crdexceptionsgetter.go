@@ -296,8 +296,8 @@ func buildResourceDesignatorsWithNamespaceResolver(
 			if !ok {
 				return nil, fmt.Errorf("namespaceSelector has unexpected type")
 			}
-			labelSelector := metav1.LabelSelector{}
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(selectorMap, &labelSelector); err != nil {
+			labelSelector, err := decodeLabelSelector(selectorMap)
+			if err != nil {
 				return nil, fmt.Errorf("decode namespaceSelector: %w", err)
 			}
 			if resolveNamespaceSelector == nil {
@@ -401,14 +401,29 @@ func decodeObjectSelector(obj *unstructured.Unstructured) (*armotypes.LabelSelec
 	if !ok {
 		return nil, fmt.Errorf("objectSelector has unexpected type")
 	}
-	labelSelector := metav1.LabelSelector{}
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(selectorMap, &labelSelector); err != nil {
+	labelSelector, err := decodeLabelSelector(selectorMap)
+	if err != nil {
 		return nil, fmt.Errorf("decode objectSelector: %w", err)
 	}
 	if len(labelSelector.MatchLabels) == 0 && len(labelSelector.MatchExpressions) == 0 {
 		return nil, nil // empty selector: no label constraint
 	}
 	return toArmoLabelSelector(labelSelector), nil
+}
+
+// decodeLabelSelector decodes a selector read from spec.match and rejects fields that
+// metav1.LabelSelector does not have. The CRD schemas preserve unknown fields under
+// namespaceSelector and objectSelector, so the API server accepts a misspelled key such
+// as matchLabel. Dropping that key would leave an empty selector, and an empty selector
+// selects everything: every namespace for namespaceSelector, every workload in scope
+// for objectSelector. An exception written to be narrow must not widen on a typo, so
+// the object fails to convert instead and is skipped with a warning naming the field.
+func decodeLabelSelector(selectorMap map[string]any) (metav1.LabelSelector, error) {
+	labelSelector := metav1.LabelSelector{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructuredWithValidation(selectorMap, &labelSelector, true); err != nil {
+		return metav1.LabelSelector{}, err
+	}
+	return labelSelector, nil
 }
 
 // toArmoLabelSelector converts a metav1.LabelSelector to the armotypes.LabelSelector

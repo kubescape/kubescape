@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // podSpecPath is the path of a workload's pod spec. workloadinterface.PodSpec
@@ -23,6 +24,36 @@ func podMetadataPath(kind string) []string {
 		return []string{"template", "metadata"}
 	}
 	return workloadinterface.PodMetadata(kind)
+}
+
+// podTemplateMetadataPath is podMetadataPath restricted to Kubernetes workload
+// kinds that actually contain a Pod template in the matching API group. Arbitrary
+// resources may use spec.template for unrelated data, so callers must not treat
+// them as Pod templates.
+func podTemplateMetadataPath(apiVersion, kind string) ([]string, bool) {
+	gv, err := schema.ParseGroupVersion(apiVersion)
+	if err != nil || gv.Version == "" || !hasPodTemplate(kind, gv.Group) {
+		return nil, false
+	}
+	if kind == "PodTemplate" {
+		return []string{"template", "metadata"}, true
+	}
+	return workloadinterface.PodMetadata(kind), true
+}
+
+func hasPodTemplate(kind, group string) bool {
+	switch kind {
+	case "Deployment", "DaemonSet", "ReplicaSet":
+		return group == "apps" || group == "extensions"
+	case "StatefulSet":
+		return group == "apps"
+	case "Job", "CronJob":
+		return group == "batch"
+	case "ReplicationController", "PodTemplate":
+		return group == ""
+	default:
+		return false
+	}
 }
 
 // podContainers decodes the containers listed under field of a workload's

@@ -95,7 +95,7 @@ func (ks *Kubescape) Patch(patchInfo *ksmetav1.PatchInfo, scanInfo *cautils.Scan
 		logger.L().StopError(fmt.Sprintf("Invalid Grype database URL '%s': %v", imagescan.RedactDBURLCredentials(scanInfo.ListingURL), err))
 		return false, err
 	}
-	svc, err := imagescan.NewScanServiceWithMatchersAndSources(distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
+	svc, err := imagescan.NewScanServiceWithContext(ks.Context(), distCfg, installCfg, scanInfo.UseDefaultMatchers, nil, shouldUpdate)
 	if err != nil {
 		logger.L().StopError(fmt.Sprintf("Failed to initialize image scanner: %s", err))
 		return false, err
@@ -304,12 +304,17 @@ func copaPatch(ctx context.Context, timeout time.Duration, buildkitAddr, image, 
 	})
 }
 
+// runWithTimeoutGraceWorkerDone is an internal test seam called by the wrapper goroutine after its send on ch.
+var runWithTimeoutGraceWorkerDone = func() {}
+
 func runWithTimeoutGrace(ctx context.Context, timeout, gracePeriod time.Duration, fn func(context.Context) error) error {
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	ch := make(chan error, 1)
+	workerDone := runWithTimeoutGraceWorkerDone // read before go so a late goroutine never reads the global
 	go func() {
+		defer workerDone() // runs after the send below completes
 		ch <- fn(timeoutCtx)
 	}()
 

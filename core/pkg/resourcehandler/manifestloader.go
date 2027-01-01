@@ -8,6 +8,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"k8s.io/apimachinery/pkg/version"
 )
@@ -45,15 +46,30 @@ func (h *ManifestResourceHandler) GetResources(ctx context.Context, sessionObj *
 		return nil, allResources, nil, nil, ErrNoScannableResources
 	}
 
+	// The last object previously won an ID collision. Keep its existing ID
+	// and give earlier generated objects the same path identity as file scans.
+	for i := len(workloads) - 1; i >= 0; i-- {
+		wl := workloads[i]
+		if _, exists := allResources[wl.GetID()]; exists {
+			metadata, _ := wl.GetObject()["metadata"].(map[string]any)
+			prefix, _ := metadata["generateName"].(string)
+			if wl.GetName() != "" || prefix == "" {
+				continue
+			}
+			local := localworkload.NewLocalWorkload(wl.GetObject())
+			local.SetPath(fmt.Sprintf("manifest.yaml:%d", i))
+			workloads[i] = local
+		}
+		allResources[workloads[i].GetID()] = workloads[i]
+	}
 	mappedResources := map[string][]workloadinterface.IMetadata{}
 	addWorkloadsToResourcesMap(mappedResources, workloads)
 
 	if sessionObj.ResourceSource == nil {
 		sessionObj.ResourceSource = make(map[string]reporthandling.Source)
 	}
-	for _, wl := range workloads {
-		allResources[wl.GetID()] = wl
-		sessionObj.ResourceSource[wl.GetID()] = reporthandling.Source{
+	for id := range allResources {
+		sessionObj.ResourceSource[id] = reporthandling.Source{
 			RelativePath: "manifest.yaml",
 			Path:         "manifest.yaml",
 		}

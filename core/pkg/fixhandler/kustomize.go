@@ -651,14 +651,18 @@ func isEnvFromRedactionMarker(v interface{}) bool {
 // is visibly declined with an explanatory reason.
 // chartCacheKey builds an unambiguous cache key encoding the chart path and all Helm value options.
 func chartCacheKey(chartPath string, opts cautils.HelmValueOptions) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s",
+	// %q quotes each string and each slice element. It preserves boundaries and
+	// order, and formats both nil and empty slices as [].
+	return fmt.Sprintf("%q|%q|%q|%q|%q|%q|%q|%q|%q",
 		chartPath,
-		strings.Join(opts.ValueFiles, ","),
-		strings.Join(opts.Values, ","),
-		strings.Join(opts.StringValues, ","),
-		strings.Join(opts.FileValues, ","),
+		opts.ValueFiles,
+		opts.Values,
+		opts.StringValues,
+		opts.FileValues,
 		opts.ReleaseName,
 		opts.ReleaseNamespace,
+		opts.KubeVersion,
+		opts.APIVersions,
 	)
 }
 
@@ -1250,6 +1254,13 @@ func resolveBaseObject(s HelmFixSuggestion, chartCache map[string]map[string][]w
 			return nil, fmt.Sprintf("declined: %s", loadErr.Error())
 		}
 		return nil, "unproven report fidelity: scan reports redact container environment variables and remove envFrom without leaving placeholders; provide a verified unredacted rendered base or explicit fidelity provenance"
+	}
+
+	if s.Resource == nil {
+		return nil, "declined: nil resource"
+	}
+	if s.Resource.GetObject() == nil {
+		return nil, "declined: nil resource object"
 	}
 
 	// If the scan report comes from a scan (not an unredacted base or proven fidelity),
@@ -2048,6 +2059,16 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 
 		resKeyStr := fmt.Sprintf("%s/%s", s.Resource.GetKind(), s.Resource.GetName())
 
+		// A patch target without a name selects every object of its kind in
+		// the namespace, not just the one that was scanned.
+		if s.Resource.GetName() == "" {
+			result.SkippedResources = append(result.SkippedResources, KustomizeSkippedResource{
+				ResourceKey: resKeyStr,
+				Reason:      noNameSkipReason,
+			})
+			continue
+		}
+
 		baseObj, reason := resolveBaseObject(s, chartCache)
 		if reason != "" {
 			result.SkippedResources = append(result.SkippedResources, KustomizeSkippedResource{
@@ -2128,7 +2149,7 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 
 		// Expand any wildcard paths into concrete indices
 		var concreteFixPaths []armotypes.FixPath
-		for _, fp := range rg.fixPaths {
+		for _, fp := range dropWeakerPodSecurityLevels(rg.resource.GetKind(), rg.fixPaths) {
 			if fp.Path == "" {
 				continue
 			}
@@ -2172,7 +2193,8 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 			}
 		}
 
-		patchBytes, err := yaml.Marshal(ops)
+		cleanObj := stripServerManagedFields(rg.baseObj)
+		patchBytes, err := yaml.Marshal(guardedPatch(cleanObj, ops))
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to marshal patch for %s/%s: %w", rg.key.Kind, rg.key.Name, err)
 		}
@@ -2216,7 +2238,6 @@ func planKustomizePatches(suggestions []HelmFixSuggestion, dir string, sharedCac
 		}
 		registeredTargets = append(registeredTargets, currentRegistered)
 
-		cleanObj := stripServerManagedFields(rg.baseObj)
 		baseDocBytes, err := yaml.Marshal(cleanObj)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to marshal base document for %s/%s: %w", rg.key.Kind, rg.key.Name, err)

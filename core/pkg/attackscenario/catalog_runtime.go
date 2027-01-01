@@ -151,7 +151,7 @@ func (r *KubescapeRuntime) evaluateAnySubjectAllows(args map[string]any) FactRes
 					"resource": query.resource, "namespace": grant.namespace,
 				}})
 			}
-			if baseMatch && query.resourceName == "" && len(rule.ResourceNames) > 0 {
+			if ruleNameLimited(baseMatch, rule.ResourceNames, query.resourceName) {
 				nameLimited = true
 			}
 		}
@@ -1208,11 +1208,11 @@ func (r *KubescapeRuntime) evaluateGeneratedIdentity(_ map[string]any) FactResul
 		readsSecrets := false
 		for _, rule := range rules {
 			base, name := policyRuleAllows(rule.Rule.Verbs, rule.Rule.APIGroups, rule.Rule.Resources, rule.Rule.ResourceNames, "get", "", "secrets", "")
-			if base && (name || len(rule.Rule.ResourceNames) > 0) {
+			if base && (name || len(objectResourceNames(rule.Rule.ResourceNames)) > 0) {
 				readsSecrets = true
 				break
 			}
-			if base {
+			if ruleNameLimited(base, rule.Rule.ResourceNames, "") {
 				nameLimited = true
 			}
 		}
@@ -2344,7 +2344,7 @@ func (r *KubescapeRuntime) templateServiceAccountReadsSecrets(namespace string, 
 	}
 	for _, rule := range rules {
 		base, nameMatch := policyRuleAllows(rule.Rule.Verbs, rule.Rule.APIGroups, rule.Rule.Resources, rule.Rule.ResourceNames, "get", "", "secrets", "")
-		if base && (nameMatch || len(rule.Rule.ResourceNames) > 0) {
+		if base && (nameMatch || len(objectResourceNames(rule.Rule.ResourceNames)) > 0) {
 			return true, used, true
 		}
 	}

@@ -34,15 +34,18 @@ func buildCanonicalControlIDIndex(frameworks []reporthandling.Framework) map[str
 	index := make(map[string]map[string]struct{})
 	for _, fw := range frameworks {
 		for i := range fw.Controls {
-			id := strings.ToLower(strings.TrimSpace(fw.Controls[i].ControlID))
-			c, ok := canonicalControlIDToken(id)
-			if !ok {
-				continue
+			seenCanonical := ""
+			for _, id := range ControlIdentifiers(&fw.Controls[i]) {
+				c, ok := canonicalControlIDToken(id)
+				if !ok || c == seenCanonical {
+					continue
+				}
+				seenCanonical = c
+				if index[c] == nil {
+					index[c] = make(map[string]struct{})
+				}
+				index[c][id] = struct{}{}
 			}
-			if index[c] == nil {
-				index[c] = make(map[string]struct{})
-			}
-			index[c][id] = struct{}{}
 		}
 	}
 	return index

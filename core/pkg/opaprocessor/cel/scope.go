@@ -147,6 +147,11 @@ func resourceNames(obj map[string]any, gv schema.GroupVersion, kind string) []st
 	if plural, ok := annotatedPlural(obj); ok {
 		return []string{plural}
 	}
+	return guessedResourceNames(gv, kind)
+}
+
+// guessedResourceNames is resourceNames without the annotation.
+func guessedResourceNames(gv schema.GroupVersion, kind string) []string {
 	guessed, singular := meta.UnsafeGuessKindToResource(gv.WithKind(kind))
 	if guessed.Resource == singular.Resource {
 		return []string{guessed.Resource} // kind is already plural (Endpoints)
@@ -205,6 +210,13 @@ type scopedObject struct {
 	resources  []string
 	name       string
 	namespaced bool
+}
+
+// IsKnownNamespaced reports whether the scan can establish that the object
+// is namespaced, even when its manifest omits metadata.namespace.
+func IsKnownNamespaced(obj map[string]any) bool {
+	target, ok := newScopedObject(obj)
+	return ok && resolveObjectScope(obj, target) == scopeNamespaced
 }
 
 // newScopedObject reads the fields resource rules match on off obj. ok is false

@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -81,9 +82,12 @@ func newLimitOneListWithRemaining(n int64) *unstructured.UnstructuredList {
 }
 
 func TestEstimateClusterSize_CountsReturnedItems(t *testing.T) {
+	var requests int
 	mockClient := &gvrAwareDynamicClient{
-		listFunc: func(_ schema.GroupVersionResource, _ string, ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
-			assert.Equal(t, int64(1), opts.Limit)
+		listFunc: func(_ schema.GroupVersionResource, ns string, ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+			requests++
+			assert.Empty(t, ns)
+			assert.Equal(t, metav1.ListOptions{Limit: 1}, opts)
 			return newLimitOneList(), nil
 		},
 	}
@@ -92,8 +96,9 @@ func TestEstimateClusterSize_CountsReturnedItems(t *testing.T) {
 		k8s: &k8sinterface.KubernetesApi{DynamicClient: mockClient},
 	}
 
-	size, err := handler.EstimateClusterSize(context.Background(), &cautils.ScanInfo{})
+	size, err := handler.EstimateClusterSize(context.Background(), &cautils.ScanInfo{ExcludedNamespaces: " , , "})
 	require.NoError(t, err)
+	assert.Equal(t, len(namespacedResourcesToEstimate), requests)
 	assert.Equal(t, len(namespacedResourcesToEstimate), size,
 		"a returned page item must be counted even when remainingItemCount is absent")
 }
@@ -373,32 +378,190 @@ func TestEstimateClusterSize_NilRemainingItemCount(t *testing.T) {
 }
 
 func TestEstimateClusterSize_RespectsIncludeNamespaces(t *testing.T) {
-	var queriedNamespaces []string
-	mockClient := &gvrAwareDynamicClient{
-		listFunc: func(gvr schema.GroupVersionResource, ns string, ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
-			queriedNamespaces = append(queriedNamespaces, ns)
-			return newLimitOneListWithRemaining(10), nil
+	for _, excluded := range []string{"", "default,other"} {
+		var queriedNamespaces []string
+		mockClient := &gvrAwareDynamicClient{
+			listFunc: func(_ schema.GroupVersionResource, ns string, _ context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+				queriedNamespaces = append(queriedNamespaces, ns)
+				assert.Equal(t, metav1.ListOptions{Limit: 1}, opts)
+				return estimatePage(10), nil
+			},
+		}
+		handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: mockClient}}
+		size, err := handler.EstimateClusterSize(context.Background(), &cautils.ScanInfo{
+			IncludeNamespaces:  " default , kube-system, default ",
+			ExcludedNamespaces: excluded,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 330, size)
+		require.Len(t, queriedNamespaces, len(namespacedResourcesToEstimate)*2)
+		for i := 0; i < len(queriedNamespaces); i += 2 {
+			assert.Equal(t, []string{"default", "kube-system"}, queriedNamespaces[i:i+2])
+		}
+	}
+}
+
+func TestEstimateClusterSize_ExcludedNamespacesStreaming(t *testing.T) {
+	t.Setenv("LARGE_CLUSTER_SIZE", "2500")
+	var scopedRequests []string
+	client := &gvrAwareDynamicClient{
+		listFunc: func(gvr schema.GroupVersionResource, ns string, _ context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+			assert.Equal(t, int64(1), opts.Limit)
+			assert.Empty(t, opts.Continue)
+			assert.Empty(t, opts.FieldSelector)
+			if gvr.Resource != "pods" {
+				assert.Empty(t, ns, "empty cluster-wide lists need no subtraction")
+				return &unstructured.UnstructuredList{}, nil
+			}
+			var remaining int64
+			switch ns {
+			case "":
+				remaining = 3000 // 3001 overall, of which only 100 are in scope.
+			case "kube-system":
+				remaining = 1999
+			case "monitoring":
+				remaining = 900
+			default:
+				t.Fatalf("unexpected namespace %q", ns)
+			}
+			if ns != "" {
+				scopedRequests = append(scopedRequests, ns)
+				assert.Equal(t, "42", opts.ResourceVersion)
+				assert.Equal(t, metav1.ResourceVersionMatchExact, opts.ResourceVersionMatch)
+			}
+			return estimatePage(remaining), nil
 		},
 	}
+	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
 
-	handler := &K8sResourceHandler{
-		k8s: &k8sinterface.KubernetesApi{DynamicClient: mockClient},
-	}
-
-	scanInfo := &cautils.ScanInfo{IncludeNamespaces: "default,kube-system"}
-	size, err := handler.EstimateClusterSize(context.Background(), scanInfo)
+	overall, err := handler.EstimateClusterSize(context.Background(), &cautils.ScanInfo{})
 	require.NoError(t, err)
+	require.Equal(t, 3001, overall)
+	require.True(t, cautils.IsLargeCluster(overall))
+	require.Empty(t, scopedRequests)
 
-	// Each of the 15 GVRs should be queried once per namespace (2 namespaces).
-	assert.Equal(t, len(namespacedResourcesToEstimate)*2, len(queriedNamespaces),
-		"each GVR must be queried once per included namespace")
+	size, err := handler.EstimateClusterSize(context.Background(), &cautils.ScanInfo{
+		ExcludedNamespaces: " kube-system, monitoring, kube-system, ",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 100, size)
+	assert.False(t, cautils.IsLargeCluster(size), "automatic streaming must use the selected scan size")
+	assert.Equal(t, []string{"kube-system", "monitoring"}, scopedRequests)
+}
 
-	// Every queried namespace must be one of the included ones.
-	for _, ns := range queriedNamespaces {
-		assert.Contains(t, []string{"default", "kube-system"}, ns,
-			"queries must be scoped to included namespaces")
+func estimatePage(remaining int64) *unstructured.UnstructuredList {
+	list := newLimitOneListWithRemaining(remaining)
+	list.SetResourceVersion("42")
+	list.SetContinue("next")
+	return list
+}
+
+func TestEstimateClusterSize_ExcludedNamespacesConservativeFallback(t *testing.T) {
+	tests := []struct {
+		name          string
+		updateCluster func(*unstructured.UnstructuredList)
+		updateScoped  func(*unstructured.UnstructuredList)
+		denyScoped    bool
+		want          int
+		wantScoped    int
+	}{
+		{name: "forbidden scoped list", denyScoped: true, want: 11, wantScoped: 2},
+		{
+			name:         "missing scoped remainder",
+			updateScoped: func(list *unstructured.UnstructuredList) { list.SetRemainingItemCount(nil) },
+			want:         11, wantScoped: 2,
+		},
+		{
+			name:         "different snapshot",
+			updateScoped: func(list *unstructured.UnstructuredList) { list.SetResourceVersion("43") },
+			want:         11, wantScoped: 2,
+		},
+		{
+			name: "exclusions exceed cluster count",
+			updateScoped: func(list *unstructured.UnstructuredList) {
+				count := int64(10)
+				list.SetRemainingItemCount(&count)
+			},
+			want: 11, wantScoped: 2,
+		},
+		{
+			name:          "missing cluster remainder",
+			updateCluster: func(list *unstructured.UnstructuredList) { list.SetRemainingItemCount(nil) },
+			want:          1,
+		},
+		{
+			name:          "missing cluster snapshot",
+			updateCluster: func(list *unstructured.UnstructuredList) { list.SetResourceVersion("") },
+			want:          11,
+		},
+		{name: "all resources excluded", want: 0, wantScoped: 2},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var scoped int
+			client := &gvrAwareDynamicClient{
+				listFunc: func(gvr schema.GroupVersionResource, ns string, _ context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+					assert.Equal(t, int64(1), opts.Limit)
+					assert.Empty(t, opts.Continue)
+					if gvr.Resource != "pods" {
+						assert.Empty(t, ns, "a denied cluster-wide list must not cause scoped probes")
+						return nil, apierrors.NewForbidden(gvr.GroupResource(), "", errors.New("denied"))
+					}
+					switch ns {
+					case "":
+						list := estimatePage(10)
+						if tt.updateCluster != nil {
+							tt.updateCluster(list)
+						}
+						return list, nil
+					case "first":
+						scoped++
+						return estimatePage(6), nil
+					case "second":
+						scoped++
+						if tt.denyScoped {
+							return nil, apierrors.NewForbidden(gvr.GroupResource(), "", errors.New("denied"))
+						}
+						list := estimatePage(3)
+						if tt.updateScoped != nil {
+							tt.updateScoped(list)
+						}
+						return list, nil
+					default:
+						t.Fatalf("unexpected namespace %q", ns)
+						return nil, nil
+					}
+				},
+			}
+			handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
+			size, err := handler.EstimateClusterSize(context.Background(), &cautils.ScanInfo{
+				ExcludedNamespaces: "first,second",
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, size)
+			assert.Equal(t, tt.wantScoped, scoped)
+		})
+	}
+}
 
-	// 15 GVRs * 2 namespaces * (10 remaining + 1 returned) = 330
-	assert.Equal(t, 330, size)
+func TestEstimateClusterSize_ExcludedNamespacesCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var requests []string
+	client := &gvrAwareDynamicClient{
+		listFunc: func(_ schema.GroupVersionResource, ns string, requestCtx context.Context, _ metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+			require.Same(t, ctx, requestCtx)
+			requests = append(requests, ns)
+			if ns == "first" {
+				cancel()
+				return nil, requestCtx.Err()
+			}
+			return estimatePage(5), nil
+		},
+	}
+	handler := &K8sResourceHandler{k8s: &k8sinterface.KubernetesApi{DynamicClient: client}}
+	size, err := handler.EstimateClusterSize(ctx, &cautils.ScanInfo{ExcludedNamespaces: "first,second"})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, size)
+	assert.Equal(t, []string{"", "first"}, requests)
 }

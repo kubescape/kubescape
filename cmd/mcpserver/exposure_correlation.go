@@ -28,10 +28,9 @@ type exposureCorrelation struct {
 	// (Services, Ingresses, Gateway API routes) could not be read, so a
 	// workload with no path found is not known to be unexposed.
 	externalIncomplete bool
-	// externalUnclear marks workloads behind a cross-namespace Gateway API
-	// route whose ReferenceGrant could not be checked: a path may exist that
-	// is not in externalExposure.
-	externalUnclear map[vulnexposure.Workload]bool
+	// externalUnclear says, per workload, why a path may exist that is not in
+	// externalExposure.
+	externalUnclear map[vulnexposure.Workload]exposure.Uncertainty
 	// externalUnconfirmed holds, per StatefulSet with no live Pods, the
 	// paths in externalExposure that only one PodIndexLabel generation mode
 	// reaches: possible, not confirmed.

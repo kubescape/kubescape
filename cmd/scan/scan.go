@@ -111,6 +111,11 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 				return nil
 			}
 			if cmd.Name() == "image" {
+				if listOnly, err := cmd.Flags().GetBool("list-only"); err == nil && listOnly {
+					originalStdout := os.Stdout
+					defer func() { os.Stdout = originalStdout }()
+					os.Stdout = os.Stderr
+				}
 				if scanContractPath != "" || commandFlagChanged(cmd, "scan-contract") {
 					return fmt.Errorf("--scan-contract is supported for posture scans, not image scans")
 				}
@@ -142,6 +147,10 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 				return err
 			}
 			fleetInvocation = fleetCommandLine{cmd: cmd, args: args}
+			// An empty list otherwise means "flag not given" and scans the current context.
+			if len(scanInfo.KubeContexts) == 0 && commandFlagChanged(cmd, "kube-contexts") {
+				return errors.New("--kube-contexts needs at least one kube context")
+			}
 			if err := applyFleetConfig(cmd, &scanInfo, fleetConfigPath); err != nil {
 				return err
 			}
@@ -390,7 +399,7 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.EnableKustomizeRemote, "enable-kustomize-remote-resources", false, "Allow a Kustomize build during a scan to fetch the remote resources, bases, components and Helm chart repositories that the scanned configuration declares. Off by default because scanned input is untrusted. A Kustomization's Helm configHome is rejected even with this flag, since it can make Helm run a plugin from the scanned repository")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.LabelSelector, "label-selector", "", "Filter collected Kubernetes resources by label selector. Accepts any selector that kubectl -l supports, e.g: --label-selector app=nginx,env!=dev")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.Local, "keep-local", "", false, "If you do not want your Kubescape results reported to configured backend.")
-	scanCmd.PersistentFlags().StringVarP(&scanInfo.Output, "output", "o", "", "Output file. Print output to file and not stdout")
+	scanCmd.PersistentFlags().StringVarP(&scanInfo.Output, "output", "o", "", "Output file. Use /dev/null (Unix) or NUL (Windows) to discard both the report and scan UI. Diagnostic logging remains unchanged.")
 	scanCmd.PersistentFlags().StringArrayVar(&scanInfo.NotifyURLs, "notify", nil, "POST the scan summary to this webhook URL; Slack incoming webhooks use Block Kit and Microsoft Teams webhooks an Adaptive Card; repeat for multiple destinations")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.VerboseMode, "verbose", "v", false, "Display detailed results (all input resources in posture views; scenario bindings and steps in attack-scenario view)")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.ShowEvidence, "show-evidence", "E", false, "Show evidence paths with current field values for each failed control (pretty-printer only)")
@@ -635,7 +644,7 @@ func runSecurityScanGates(ctx context.Context, scanInfo *cautils.ScanInfo, ks me
 	}
 	if err := joinGateErrors(
 		complianceErr,
-		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, scanInfo),
+		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, results.GetData().ScanCoverage, scanInfo),
 		enforceCombinedImageGates(results, scanInfo),
 	); err != nil {
 		return results, err

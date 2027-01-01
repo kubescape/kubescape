@@ -165,6 +165,11 @@ func (s *server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 		useDocChanges:   s.useDocumentChanges(),
 		supportsCreate:  s.canCreateFiles(),
 		supportsResolve: s.canResolveCodeActionEdit(),
+		onRejected: func(err error) {
+			s.rejectedMu.Lock()
+			defer s.rejectedMu.Unlock()
+			coord.notifyOnce(ctx, &s.lastRejected, err, "Kubescape cannot add an exclusion until the exceptions file is fixed: ", "could not show the exceptions file warning")
+		},
 	}
 	useDocChanges := excludeCaps.useDocChanges
 

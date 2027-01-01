@@ -2,12 +2,16 @@ package score
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	cautils "github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/hostsensorutils"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
+	v2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewScoreWrapper(t *testing.T) {
@@ -130,4 +134,35 @@ func TestCalculateWithTelemetry_NilSessionObj(t *testing.T) {
 	err := scoreWrapper.CalculateWithTelemetry(context.Background(), EPostureReportV2, telemetryChan)
 	assert.Error(t, err)
 	assert.Equal(t, "uninitialized score wrapper", err.Error())
+}
+
+func TestStabilizeComplianceScores_SameResultOnEveryRun(t *testing.T) {
+	newReport := func() *cautils.OPASessionObj {
+		controls := reportsummary.ControlSummaries{}
+		for i := 0; i < 60; i++ {
+			id := fmt.Sprintf("C-%04d", i)
+			s := float32(i)*1.37 + float32(i%7)/3
+			controls[id] = reportsummary.ControlSummary{ControlID: id, ComplianceScore: &s}
+		}
+		obj := &cautils.OPASessionObj{Report: &v2.PostureReport{}}
+		obj.Report.SummaryDetails.Controls = controls
+		obj.Report.SummaryDetails.Frameworks = []reportsummary.FrameworkSummary{{Name: "fw", Controls: controls}}
+		return obj
+	}
+
+	first := newReport()
+	stabilizeComplianceScores(first)
+	want := first.Report.SummaryDetails.ComplianceScore
+	assert.NotZero(t, want)
+	assert.Equal(t, want, first.Report.SummaryDetails.Frameworks[0].ComplianceScore)
+
+	for i := 0; i < 200; i++ {
+		obj := newReport()
+		stabilizeComplianceScores(obj)
+		require.Equal(t, want, obj.Report.SummaryDetails.ComplianceScore)
+		require.Equal(t, want, obj.Report.SummaryDetails.Frameworks[0].ComplianceScore)
+	}
+
+	stabilizeComplianceScores(nil)
+	stabilizeComplianceScores(&cautils.OPASessionObj{})
 }

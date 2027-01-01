@@ -548,6 +548,24 @@ func TestComputeEvidence_BothFailedResolvedEvidenceHonorsHeadCoverageSafety(t *t
 	assert.Contains(t, changes.Incomparable[0].Reason, "not evaluated")
 }
 
+func TestComputeEvidence_MissingNamespaceAlongsideAnotherGap(t *testing.T) {
+	base := reportWithPath("$.spec.hostPID")
+	base.Results[0].AssociatedControls[0].Rules[0].Paths = append(
+		base.Results[0].AssociatedControls[0].Rules[0].Paths, evidencePath{ReviewPath: "$.spec.hostIPC"})
+	head := reportWithPath("$.spec.hostPID")
+	head.ScanCoverage = scanCoverage{
+		Degraded:                 true,
+		NotEvaluatedControls:     []notEvaluatedControl{{ControlID: "C-other"}},
+		MissingNamespaceControls: []string{testControl},
+	}
+
+	changes := computeReports(t, base, head)
+	assert.Empty(t, changes.Resolved)
+	require.Len(t, changes.Unchanged, 1)
+	require.Len(t, changes.Incomparable, 1)
+	assert.Contains(t, changes.Incomparable[0].Reason, "degraded scan coverage")
+}
+
 func TestComputeEvidence_BothFailedResolvedEvidenceHonorsRuleSubStatus(t *testing.T) {
 	base := reportWithPath("$.spec.hostPID")
 	base.Results[0].AssociatedControls[0].Rules[0].Paths = append(

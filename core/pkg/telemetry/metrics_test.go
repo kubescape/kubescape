@@ -298,3 +298,32 @@ func TestResetScanInstrumentsStopsRecording(t *testing.T) {
 
 	assert.NotContains(t, collect(t, reader), metricScanDuration)
 }
+
+func TestRecordScanExportsIncompleteCoverage(t *testing.T) {
+	reader := newTestMeterProvider(t)
+
+	RecordScan(context.Background(), ScanOutcome{
+		Target:     "image",
+		Incomplete: true,
+		Images: []ImageOutcome{
+			{
+				Image:      "nginx:1.25",
+				BySeverity: map[string]int64{"High": 2},
+			},
+		},
+	})
+
+	metrics := collect(t, reader)
+
+	incomplete, ok := metrics[metricIncompleteScans]
+	require.True(t, ok, "incomplete scan counter was not exported")
+	assert.Equal(t, int64(1), sumFor(t, incomplete, map[string]string{attrTarget: "image"}))
+
+	vulns, ok := metrics[metricImageVulns]
+	require.True(t, ok, "image vulnerabilities were not exported")
+	assert.Equal(t, int64(2), sumFor(t, vulns, map[string]string{
+		attrImage:      "nginx:1.25",
+		attrSeverity:   "high",
+		attrIncomplete: "true",
+	}))
+}

@@ -184,6 +184,7 @@ A workload's filtered report (`list_vulnerability_manifests` with `level: worklo
 | `include_details` | boolean | No | Add `description`, `cvss`, `urls`, `advisories` and `data_source` to each entry (default: `false`) |
 | `limit` | number | No | Entries per page, 1–500 (default: `100`) |
 | `offset` | number | No | Entries to skip; pass the previous `next_offset` (default: `0`) |
+| `object_version` | string | No | The `object_version` from a previous page. If the manifest changed since, for example after a rescan, the tool returns `OBJECT_CHANGED` instead of mixing versions; to restart, call again with `offset: 0` and omit `object_version`, then use the `object_version` returned by the new first page |
 
 **Example Response:**
 ```json
@@ -217,7 +218,7 @@ Successful responses include the shared [vulnerability summary](#vulnerability-s
 
 #### `list_vulnerability_matches_for_cve`
 
-Get detailed information about a specific CVE in a manifest, including affected packages and fix information.
+Get detailed information about a specific CVE in a manifest, including affected packages and fix information. Results come in pages, ordered by package (name, version, type, PURL) and then by vulnerability namespace and data source. The response includes `cve_id`, `total`, `returned`, `truncated`, `matches`, `next_offset` when more matches remain, and `object_version`.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -225,6 +226,9 @@ Get detailed information about a specific CVE in a manifest, including affected 
 | `namespace` | string | No | Namespace of the manifest (default: `"kubescape"`) |
 | `manifest_name` | string | Yes | Name of the manifest |
 | `cve_id` | string | Yes | CVE identifier (e.g., `"CVE-2023-12345"`) |
+| `limit` | number | No | Matches per page, 1–100 (default: `20`) |
+| `offset` | number | No | Matches to skip; pass the previous `next_offset` (default: `0`) |
+| `object_version` | string | No | The `object_version` from a previous page. If the manifest changed since, for example after a rescan, the tool returns `OBJECT_CHANGED` instead of mixing versions; to restart, call again with `offset: 0` and omit `object_version`, then use the `object_version` returned by the new first page |
 
 #### `analyze_vulnerability_exposure`
 
@@ -238,14 +242,25 @@ StatefulSets with at least one CVE meeting `min_severity` use the labels of live
 
 If no owned nonterminal Pods are present, analysis uses the pod template and generated identity labels. When NetworkPolicy exposure depends on Pod index generation, it reports the widest result with an uncertainty warning. Fallback external exposure keeps the union of paths with and without index generation and warns if those path sets differ. Observed Pod labels determine Service matches directly, without an index-generation warning.
 
+Results come in pages and carry `total`, `returned`, `truncated`, and `findings`; when `truncated` is `true`, `next_offset` is included for the next page. With `include_details`, each finding includes the CVE `description` when it is non-empty.
+
+Each new analysis recomputes findings from workloads, vulnerability reports, and exposure resources such as Services and NetworkPolicies. Pages do not share a snapshot. Changes between pages can cause a finding to appear twice or be skipped. Identical concurrent requests share one analysis. Because the server matches requests by `offset` as well as the other arguments, even a later page can reuse data read before a change.
+
+The response does not include an inventory version or snapshot identifier. Inventory changes may cause findings to be skipped or repeated even when `total` remains unchanged and no warnings are reported. Clients that require a consistent and complete traversal must establish inventory stability independently of the tool responses. Without such verification, the collected pages should be treated as best-effort results rather than a complete snapshot.
+
+Check warnings on every page for incomplete reads, such as unresolved workloads or missing reports. If reads are incomplete, resolve the failures before retrying. If resources changed or reads were incomplete, wait for the resources to stabilize. At every offset you may request, wait for all matching requests that started before stabilization to finish. Then restart at `offset: 0`. Keep the resources stable and use the same filters throughout.
+
 **Parameters:**
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `namespace` | string | No | Restrict to one namespace (default: cluster-wide) |
 | `min_severity` | string | No | Minimum severity: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `limit` | number | No | Findings per page, 1–500 (default: `100`) |
+| `offset` | number | No | Findings to skip; pass the previous `next_offset` (default: `0`) |
+| `include_details` | boolean | No | Add the CVE `description` to each finding (default: `false`) |
 | `include_identity` | boolean | No | Add the `identity` section described below (default `false`) |
 
-When `include_identity` is omitted, `null`, or `false`, the response is exactly what it was before the option existed: `findings` and, if there are any, `warnings`. A value that is not a boolean returns an `INVALID_ARGUMENT` error.
+When `include_identity` is omitted, `null`, or `false`, no identity keys are added: the response keeps its findings, paging fields, and warnings. A value that is not a boolean returns an `INVALID_ARGUMENT` error.
 
 ##### Identity context (`include_identity: true`)
 
@@ -423,7 +438,11 @@ A workload's score is the score of its most urgent finding. Ties are broken by s
 
 Three filters narrow the answer to findings the caller can act on now. `loaded_only` keeps findings whose package is loaded (`yes`) and `unknown`, and drops `no`: a running profile is not proof the package is unused. `fixable_only` keeps findings with a fixed version. `exposure` keeps only workloads whose exposure is one of the given values. Findings are filtered before ranking and workloads after, so `counts`, `total` and `top_findings` all describe the filtered result, and a workload left without findings drops out. A filter that matches nothing is an empty, successful answer. `scope` lists the filters that were used.
 
-Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked. A workload with a confirmed external path is `external` in both cases.
+`include_controls: true` also ranks each workload's failing configuration controls (proposal section 7.12), read from the WorkloadConfigurationScanSummaries every install stores, so it works without continuous scanning. A failing control is a finding with `kind: "control"`, its control ID as `id` and no package. It is scored like a vulnerability: the control's severity, `loaded: yes` (the setting is part of the running workload), fixable (every control has a remediation), and the workload's own exposure and blast radius. `min_severity`, `loaded_only` and `fixable_only` apply to controls too. The workload's `findings.controls` says how many of `findings.total` are controls; `loaded` and `loaded_fixable` count vulnerabilities only. A workload with failing controls and no vulnerability report is ranked as well. A control that posture exceptions cover in every framework it was scanned with (status `passed` with subStatus `w/exceptions`, or status `excluded` in summaries from older scans) is accepted risk: it is not ranked, and the answer's `accepted_controls` gives how many there are in scope at or above `min_severity`. A control with status `failed` and subStatus `w/exceptions` is still ranked: an exception covers it in one framework while another framework still fails it. If the summaries cannot be listed, the vulnerabilities are ranked alone and `warnings` says so. A summary is matched to a workload by namespace, kind and name. If the scan that last wrote it (`kubescape.io/report-created-at`) ran before the live workload was created, the summary describes an earlier workload with the same name: its controls are not ranked or counted, and `warnings` names the workload until a new configuration scan updates the summary. Without `include_controls` the answer is unchanged and the summaries are not read.
+
+Both tools check freshness even when a workload contributes only accepted controls. If the scan time is available and ranking did not already read the workload, this requires one additional workload GET. If the scan time or the live workload's creation time is unavailable, the count is retained and `warnings` identifies the workloads whose counts could not be verified.
+
+Exposure is `unknown`, with a `reason`, when a source of external exposure could not be read (for example, no permission to list Services), or when a Gateway API route in another namespace points at one of the workload's Services and its ReferenceGrant could not be checked, or when a route mirrors requests to one of them from a backend in another namespace and the grant for that backend could not be checked, or when a Gateway API route to one of them has a route or listener hostname that is not valid as written. A workload with a confirmed external path is `external` in all of these cases.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -433,10 +452,40 @@ Exposure is `unknown`, with a `reason`, when a source of external exposure could
 | `exposure` | string | No | Only rank workloads with these exposure values, comma-separated: `external`, `open`, `unknown`, `isolated` |
 | `loaded_only` | boolean | No | Only count findings whose package is loaded; `unknown` is kept because it is not proof the package is unused |
 | `fixable_only` | boolean | No | Only count findings with a fixed version |
+| `include_controls` | boolean | No | Also rank the workloads' failing configuration controls (default `false`) |
 | `limit` | number | No | Workloads to return, 1 to 50 (default 10) |
 | `top_findings` | number | No | Findings to list per workload, 0 to 20 (default 3). The `findings` counts always cover every finding. |
 
 When the ranking has more workloads than `limit`, `truncated` is `true` and `narrow_with` gives the number of workloads per namespace, so a client can ask about one namespace instead of raising `limit`.
+
+**From the command line:** `kubescape prioritize` gives the same answer as this tool, as a table or as JSON, without an MCP client. It reads the same stored reports, so it needs the same access to the cluster, and it never starts a scan.
+
+```sh
+kubescape prioritize --namespace shop --min-severity Critical --loaded-only --fixable-only
+kubescape prioritize --exposure external,open --format json
+kubescape prioritize --format json -o report.json
+kubescape prioritize --output report.txt
+kubescape prioritize --fail-on-score 100
+```
+
+| Flag | Tool parameter |
+|------|----------------|
+| `--namespace`, `-n` | `namespace` |
+| `--min-severity` | `min_severity` |
+| `--exposure` | `exposure` (comma-separated) |
+| `--loaded-only` | `loaded_only` |
+| `--fixable-only` | `fixable_only` |
+| `--include-controls` | `include_controls` |
+| `--limit` | `limit` |
+| `--top-findings` | `top_findings` |
+| `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
+| `--fail-on-score` | none: the command's own check, described below |
+
+With `--include-controls`, the findings total includes failing configuration controls. The table shows their count alongside the total and prints `control` in the package column for each control ID.
+
+The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Both formats go to standard output by default. Use `--output <path>` (`-o`) to save the report to a file. Warnings go to standard error, and JSON also includes them in its `warnings` field.
+
+`--fail-on-score <n>` is for CI pipelines. The command prints (or saves) the report as usual, then exits with code 1 if a ranked workload scores `n` or more, and says how many workloads do and which one scores highest. Workloads are ranked by score, so the check covers the workloads that `--limit` leaves out too, and the other flags (`--namespace`, `--min-severity`, `--loaded-only` and so on) decide which findings count. `n` is 1 to 130, the highest score a finding can get. The default, 0, turns the check off. An error in reading the reports exits with code 1 too, so the message tells the two cases apart.
 
 **Example response (shortened):**
 ```json
@@ -473,6 +522,9 @@ Find every workload whose stored vulnerability reports contain a given CVE, and 
 | `cve_id` | string | Yes | CVE identifier to search for (case-insensitive, e.g. `CVE-2023-24531`) |
 | `namespace` | string | No | Only return workloads in this namespace (default: cluster-wide) |
 | `limit` | number | No | Workloads to return, 1 to 50 (default 10) |
+| `offset` | number | No | Non-negative number of matching workloads to skip (default 0) |
+
+When `truncated` is true, pass `next_offset` as `offset` with the same filters. For example, if 52 workloads match in one namespace, `limit: 50` returns the first 50 and `next_offset: 50`. Adding `offset: 50` returns the last two. `total` and `loaded` count all matches. Each request reads current reports, so changes between calls can cause repeated or missing workloads.
 
 **Example response:**
 ```json
@@ -512,7 +564,7 @@ The response contains:
 - `score_breakdown`: the points of the workload's most urgent finding for each signal. They add up to `score`.
 - `exposure` and `blast_radius`, each with `via`, which names the objects that decided it (for example `LoadBalancer prod/web` or `ServiceAccount prod/api`).
 - `evidence.vulnerability_reports`: the stored reports that were read. `filtered` is the per-container report of loaded packages, `image` is the full image report it was paired with, and `not_filtered` is a workload report that is not filtered. When a container has no report of its own (relevancy is off, or its runtime profile is not ready yet), its `image` report has `via`, naming the `VulnerabilityManifestSummary` that links the workload to it, and `missing: true` if that report is not stored.
-- `findings.counts` and `findings.by_loaded`, which cover every finding, and `items`, which holds one page of findings with their scores, most urgent first.
+- `findings.counts` and `findings.by_loaded`, which cover every finding (`by_loaded` counts vulnerabilities only; with `include_controls`, `counts.controls` gives the failing controls), and `items`, which holds one page of findings with their scores, most urgent first.
 - `hardening`: for each container profile of the workload (at most 20), the changes `get_configuration_drift` suggests (for example `readOnlyRootFilesystem: true`). While a profile is not complete, a read-only root filesystem and dropping ALL capabilities are not suggested, the capabilities suggested for dropping are those the container has not used so far, and `note` says so.
 
 A workload that has stored reports but no rank returns `rank: null` and `not_ranked_because` (for example, none of its vulnerabilities reaches `min_severity`, a filter leaves it out, it no longer exists in the cluster, or the image report its summary names is not stored). A workload that no stored report or `VulnerabilityManifestSummary` names returns a `RESOURCE_NOT_FOUND` error.
@@ -530,6 +582,7 @@ Container profiles are found by the `kubescape.io/workload-kind` and `kubescape.
 | `exposure` | string | No | Rank only workloads with these exposure values, comma-separated: `external`, `open`, `unknown`, `isolated`, as in `what_to_fix_first` |
 | `loaded_only` | boolean | No | Count only findings whose package is loaded; `unknown` is kept, as in `what_to_fix_first` |
 | `fixable_only` | boolean | No | Count only findings with a fixed version, as in `what_to_fix_first` |
+| `include_controls` | boolean | No | Also rank failing configuration controls, as in `what_to_fix_first`. A workload known only from its configuration scan summary can then be explained too, and `accepted_controls` gives that workload's own count of controls an exception covers. If it is not ranked, `not_ranked_because` says why. |
 | `limit` | number | No | Findings to return, 1 to 200 (default 20) |
 | `offset` | number | No | Findings to skip. Pass the previous response's `next_offset` to get the next page. |
 
@@ -584,8 +637,11 @@ A finding whose PURL has no namespace (`pkg:maven/common@1`) cannot always be ti
 | `version` | string | No | Only this version or versions in the same release line, e.g. `3.0` matches `3.0.7` but `3.1` does not match `3.10.2`. A prefix that ends at a separator, like `3.0.`, also matches; a Debian epoch (`1:`) and a leading `v` or `go` are ignored, so `3.0` matches `1:3.0.11` and `0.17` matches `v0.17.0` |
 | `namespace` | string | No | Only search workloads in this namespace (default: cluster-wide) |
 | `limit` | number | No | Workload rows to return, 1 to 100 (default 20) |
+| `offset` | number | No | Non-negative number of matching rows to skip (default 0) |
 
-When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives the number of rows per namespace, so a client can ask about one namespace instead of raising `limit`. `narrow_with` is absent when a namespace was given or every row is in one namespace, because then there is nothing to narrow to.
+When `truncated` is true, pass `next_offset` as `offset` with the same filters to read the next page. Offsets count rows, so one workload can span pages. `counts` and `total` cover all matches. Each request reads current reports, so changes between calls can cause repeated or missing rows.
+
+On truncated pages, `narrow_with` gives the number of rows per namespace, so a client can ask about one namespace instead of raising `limit`. `narrow_with` is absent when a namespace was given or every row is in one namespace, because then there is nothing to narrow to.
 
 **Example response (shortened):**
 ```json
@@ -597,9 +653,6 @@ When more rows match than `limit`, `truncated` is `true` and `narrow_with` gives
     {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "grafana", "package": "libssl3", "version": "3.0.7", "loaded": "yes", "vulnerabilities": 4},
     {"namespace": "prod", "kind": "Deployment", "name": "grafana", "container": "sidecar", "package": "libssl3", "version": "3.0.7", "loaded": "no", "vulnerabilities": 4},
     {"namespace": "staging", "kind": "DaemonSet", "name": "agent", "container": "agent", "package": "openssl", "version": "3.0.2", "loaded": "yes", "vulnerabilities": 2}
-  ]
-}
-```
   ]
 }
 ```
@@ -861,6 +914,23 @@ List the security controls with their IDs, names and the frameworks they belong 
 
 List configurable control parameters, their resolved values (from cluster CRDs or policy defaults), descriptions, and the security controls that consume them. Useful for discovering which settings govern a failed control (e.g. `C-0016`) or inspecting active configuration values.
 
+**Live scan trust boundary.** By default, even a read-only MCP server can use signature
+settings supplied by writers of the cluster's `default` `ControlInput`.
+For rules that consume those settings, these writers can select trusted
+signers, change transparency log requirements and direct Rekor lookups.
+Restrict writes to policy administrators and enforce outbound access controls
+where the server runs. To administer signature settings independently, set
+`KUBESCAPE_COSIGN_POLICY_FILE` in the server environment to an absolute path
+to an operator-managed JSON file. This applies to live and local posture
+scans and `list_controls_config`. A missing configured file stops the request.
+See [Who controls signature policy?](cli-reference.md#who-controls-signature-policy).
+
+A source that sets no input at all, for example a `ControlInput` resource with empty `spec.controls`, is listed with the bundled defaults, because a scan that reads this source falls back to them. An input the source sets is listed as it is, also when it is set to an empty list. `set_by_source` tells the two apart: it is `false` for a parameter the source does not set, also when `values` shows a bundled default. For the signature settings of a configured `KUBESCAPE_COSIGN_POLICY_FILE` it tells whether that file sets them.
+
+The listing shows the inputs at the time of the call. The source can change, or fail to answer, between a scan and the listing, so the listing is not evidence of what a scan used. The [`control_inputs`](#control-inputs-of-a-scan) field of the scan result is.
+
+Scans of the live cluster, such as `scan_controls`, use the same source: the `ControlInput` resource named `default` when the cluster has one, otherwise the policy source. Scans of local files, manifests and charts always use the policy source, so the listed values can differ from theirs when the cluster has a `ControlInput` resource. A scan that falls back to the bundled defaults, because its source sets no input at all, reports `degraded: true`. When the resource exists but cannot be read, for example because of missing RBAC permissions, or does not answer in time, this tool returns an error, while a scan uses the policy source and reports `degraded: true`.
+
 **Parameters:**
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -875,6 +945,7 @@ List configurable control parameters, their resolved values (from cluster CRDs o
 | `description` | string | Description of the configurable parameter and its effect |
 | `values` | array of strings | Current resolved values for the parameter |
 | `controls` | array of strings | Control IDs that evaluate this configuration parameter |
+| `set_by_source` | boolean | Whether the source sets this parameter. With empty `values`, `true` means an empty list and `false` means that the parameter is absent |
 
 **Example Response** (`control_id: "C-0016"`):
 ```json
@@ -884,7 +955,8 @@ List configurable control parameters, their resolved values (from cluster CRDs o
     "title": "Allowed image repositories",
     "description": "Repositories images may come from.",
     "values": ["docker.io", "quay.io"],
-    "controls": ["C-0016", "C-0048"]
+    "controls": ["C-0016", "C-0048"],
+    "set_by_source": true
   }
 ]
 ```
@@ -1048,6 +1120,10 @@ Scan a Kubernetes YAML or JSON manifest string in memory for security misconfigu
 
 Run an on-demand container image vulnerability scan against a remote registry image without requiring a running Kubernetes cluster or the Kubescape Operator. Local filesystem paths and non-registry archive/SBOM/PURL/CPE inputs are rejected. Explicit registry credentials from server environment variables (`KUBESCAPE_REGISTRY_USERNAME`, `KUBESCAPE_REGISTRY_PASSWORD`, `KUBESCAPE_REGISTRY_TOKEN`) are only applied when bound to `KUBESCAPE_REGISTRY_AUTHORITY`; other registries use the Docker keychain or anonymous access. `KS_GRYPE_LISTING_URL` / `GRYPE_DB_LISTING_URL` can point to an air-gapped vulnerability DB mirror.
 
+During shared image scanner initialization, the mirror has up to 30 seconds to return `latest.json`. An earlier initialization deadline shortens that window. An individual scan can stop waiting without canceling the shared request. The entire listing body, including any bytes after the first JSON value, must fit in 4 MiB. The database archive has a separate download timeout and is exempt from this size limit.
+
+If the mirror check fails, Grype can still use a cached database. The server logs the update failure and reuses the initialized scanner. After repairing the mirror, restart the MCP server to retry the check on the next image scan. The scan's `degraded` flag reflects database age, so a recent cache can be used without setting that flag.
+
 When `async` is `true` (or when a scan exceeds the short synchronous wait window), `scan_image` returns `"status": "running"` with a `scan_id`. Pass that `scan_id` to `get_scan_results` with `offset` and `limit` to poll for completion and page through filtered vulnerabilities. Explicit `async: true` requests require an active MCP session (ownerless callers receive `INVALID_ARGUMENT` when `async` is `true`). If a scan result exceeds the 32 MiB result cache budget, `get_scan_results` returns summary totals and `pagination_warning` without vulnerability pages or `next_offset`; retry with a higher `min_severity` or with `only_fixable` enabled to narrow the result set.
 
 | Parameter | Type | Required | Description |
@@ -1064,6 +1140,37 @@ When `async` is `true` (or when a scan exceeds the short synchronous wait window
 The live scanning tools run on-demand scans against the cluster or local files.
 Live scan tools (`run_framework_security_scan`, `scan_controls`, `run_rbac_security_scan`, `run_network_security_scan`) support optional filtering parameters (`min_severity`, `max_severity`, `include_kinds`, `exclude_kinds`, `label_selector`, `exclude_namespaces`, `exclude_controls`), exception parameters (`honor_inline_exceptions`, `exceptions`), and an optional initial page size (`limit`). `scan_workload` supports severity filters (`min_severity`, `max_severity`), `exclude_controls`, exception parameters (`honor_inline_exceptions`, `exceptions`), and `limit` (resource kind, label selector, and namespace exclusion filters are not applicable to single-workload scans). Local scan tools (`scan_local_iac`, `scan_local_iac_controls`, `scan_manifest`) also support `honor_inline_exceptions` and `exceptions` (validated against `--workspace` when configured). Omitting `exclude_controls` or passing `null` leaves all controls eligible for the scan.
 Returned `failed_resources` are prioritized by severity rank descending (`Critical` > `High` > `Medium` > `Low`, with alphabetical resource ID as tie-breaker) before truncation. When more results remain, `truncated` is `true`, and `scan_id` and `next_offset` are returned. Subsequent pages should be fetched using `get_scan_results` with `scan_id` and `offset` set to `next_offset`.
+
+##### Control inputs of a scan
+
+Every scan of the live cluster returns a `control_inputs` object, which tells which control inputs that scan used. It is also on each page of `get_scan_results`. Scans of local files, manifests and charts leave it out.
+
+| Field | Description |
+| --- | --- |
+| `source` | `control_input` (the `ControlInput` resource named `default`), `policy_source` or `bundled_defaults` |
+| `fallbacks` | The sources the scan could not use, in the order it tried them, each with `source`, `reason` and `message`. Left out when there was no fallback |
+| `cosign_policy_file` | The inputs that the selected controls declare and that come from the file in `KUBESCAPE_COSIGN_POLICY_FILE`, not from `source`. An input that this file does not set is listed here and has no value. Left out when there is no such input |
+| `values` | The values from that source, or from the `KUBESCAPE_COSIGN_POLICY_FILE` for the inputs in `cosign_policy_file`, limited to the inputs that the selected controls declare. A control that did not run, for example after a timeout, or that found no resource to check, is included, so a value here does not mean that a rule read it. An input that is not set is left out; one set to an empty list is kept. An input whose value a control fixes itself is left out for that control |
+
+| `reason` | Meaning |
+| --- | --- |
+| `timeout` | The `ControlInput` resource could not be read in time |
+| `forbidden` | There is no permission to read the `ControlInput` resource |
+| `unreadable` | Reading the `ControlInput` resource failed in another way. The server log has the error |
+| `empty` | The `ControlInput` resource sets no input |
+| `unavailable` | The policy source sets no input, or its inputs could not be read. The server log has the error |
+
+A scan with a fallback also reports `degraded: true`, except `analyze_admission_webhook_coverage`, which has no such field.
+
+```json
+"control_inputs": {
+  "source": "policy_source",
+  "fallbacks": [
+    {"source": "control_input", "reason": "timeout", "message": "the ControlInput resource could not be read in time"}
+  ],
+  "values": {"insecureCapabilities": ["NET_RAW"]}
+}
+```
 
 ##### Vulnerability summary
 
@@ -1355,9 +1462,13 @@ The search has two stopping points, so the result is not always a full list:
 - It stops as soon as it confirms cluster-admin-equivalent power (`"cluster_admin_equivalent": true`); `reached` then lists only what was found up to that point.
 - It stops after 20,000 steps. The response then has a `truncated` field, and `"cluster_admin_equivalent": false` is not conclusive.
 
+A path can also depend on creating a binding under a specific name. If that name cannot be confirmed as available, because another step needs it or some bindings could not be read, the step is listed in `unbounded_findings` with `permissions_unconfirmed`. When cluster-admin could be reached if the name were available, the response has an `undecided` field, and `"cluster_admin_equivalent": false` is not conclusive.
+
 It also records one path to each identity it reaches: the first one it finds. Other routes to the same identity are not listed. For example, if Alice can impersonate Charlie both directly and through Bob, only one of these routes is shown, and removing it can leave the other one open.
 
 RBAC objects that could not be read are listed in `decode_warnings`.
+
+The response also includes an `effective_access` field with direct, scope-aware, evidence-backed RBAC access (`Subject -> Binding -> Role -> Scope -> Permissions`). It separates raw binding provenance (`grants`, including resolved role rules, `applicability`, and per-rule totals at `grants[].rules[].field_totals`) from permissions demonstrably usable at the binding scope (`permissions`), placing unusable namespace-bound rules (cluster-scoped resources such as `nodes`, namespace collection verbs, and `nonResourceURLs`) in `inapplicable_permissions` and unresolvable-scope rules (wildcards, non-built-in/CRD groups, truncated group/resource lists, or missing discovery metadata) in `unknown_permissions`. For a `RoleBinding` targeting the core `namespaces` resource, object-scoped verbs (`get`, `update`, `patch`, `delete`) on the binding's own namespace remain `applicable`, as does the legacy named `watch` on the Namespace itself. Collection operations and mismatched `resourceNames` are `inapplicable`, and `*` or unknown verbs are `unknown`. Default scope resolution is limited to immutable built-in Kubernetes API groups so cached CRD discovery cannot misclassify recreated custom resources. It preserves `direct` vs implicit Kubernetes `group` provenance (`system:serviceaccounts`, `system:serviceaccounts:<namespace>`, `system:authenticated`, `system:unauthenticated`), wildcard indicators (`wildcard_api_groups`, `wildcard_resources`, `wildcard_verbs`; `resourceNames: ["*"]` stays literal), and missing/invalid role refs (`resolved: false`, `resolution_status`). Both evaluation and output enforce shared bounds (`1000` bindings examined, `10000` binding subject entries examined, `100` grants, `1000` rules examined, `100` permission entries across all three buckets, `20` evidence refs per permission, `64` values per rule field, and `2000` total retained rule values) and honor request cancellation; incomplete results set `evaluation_truncated`, `output_truncated`, and `truncation: {truncated, reasons}`, report per-field raw pre-deduplication input lengths in `field_totals` / `truncated_field_totals` (captured in O(1) without scanning omitted values), and omit `total_grants`/`total_permissions` instead of claiming exact totals. `effective_access` is static analysis only: it does not infer external identity-provider or employee-directory relationships or evaluate admission controllers.
 
 **Parameters:**
 
@@ -1489,6 +1600,8 @@ Compare two already-produced Kubescape scan report files (JSON) and return what 
 | `head_report` | string | Yes | Path to the current/head Kubescape scan report JSON file |
 | `include_unchanged` | boolean | No | Also list the findings that are the same in both reports (default false). `counts` always gives the number of new, resolved, unchanged and incomparable findings |
 | `min_severity` | string | No | Minimum finding severity to include: `Critical`, `High`, `Medium`, `Low` |
+| `limit` | number | No | Maximum changes returned per bucket (new, resolved, incomparable, and unchanged when included). Default 100, maximum 500. `counts` always gives the full size of every bucket |
+| `offset` | number | No | Number of changes to skip in every bucket. Pass the previous response's `paging.next_offset` to get the next page. Default 0 |
 
 **Example use case:** "What changed between these two Kubescape reports?"
 

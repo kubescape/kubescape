@@ -726,3 +726,33 @@ func TestDeleteCachedConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateAccountIDRetriesAfterCacheWriteFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tenant ITenantConfig
+	}{
+		{"local", &LocalConfig{configObj: &ConfigObj{}}},
+		{"cluster", &ClusterConfig{configObj: &ConfigObj{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldStore := getter.DefaultLocalStore
+			getter.DefaultLocalStore = t.TempDir()
+			t.Cleanup(func() { getter.DefaultLocalStore = oldStore })
+			path := ConfigFileFullPath()
+			require.NoError(t, os.MkdirAll(path, 0700))
+
+			_, err := tc.tenant.GenerateAccountID()
+			require.Error(t, err)
+			require.True(t, tc.tenant.GetAccountID() == "", "failed cache write left an account ID in memory")
+
+			require.NoError(t, os.Remove(path))
+			id, err := tc.tenant.GenerateAccountID()
+			require.NoError(t, err)
+			require.NotEmpty(t, id)
+			require.Equal(t, id, tc.tenant.GetAccountID())
+			require.Equal(t, id, NewLocalConfigFromCache().GetAccountID())
+			t.Log("cache write failed without changing the account ID; retry persisted the generated ID")
+		})
+	}
+}

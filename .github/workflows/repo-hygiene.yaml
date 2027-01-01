@@ -35,13 +35,13 @@ on:
     # drifted into a form that could not render at all while its own
     # documentation drifted into a different one.
     #
-    # docs/goreleaser-e2e.md documents the post-build E2E hook script, which
-    # matches "**.sh" and is covered by ".github/**". The document matches
-    # "**.md" and needs its own entry.
+    # "**.md" is here because any document can show the command that downloads
+    # and runs install.sh. TestDocumentedInstallCommand runs that command from
+    # each of them.
     paths:
       - ".github/**"
+      - "**.md"
       - "docs/README.md"
-      - "docs/goreleaser-e2e.md"
       - "docs/security/self-assessment.md"
       - "internal/ghworkflows/**"
       - "security-insights.yml"

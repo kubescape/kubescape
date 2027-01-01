@@ -3,6 +3,9 @@ package getter
 import (
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
@@ -13,6 +16,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/text/encoding/unicode"
 )
+
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks are unavailable: %v", err)
+		}
+		require.NoError(t, err)
+	}
+}
 
 func TestLoadCustomRules_EmptyPath(t *testing.T) {
 	fw, err := LoadCustomRules("")
@@ -138,6 +151,70 @@ func TestLoadCustomRules_SingleRuleDirectoryPath(t *testing.T) {
 
 	require.Len(t, fw.Controls, 1)
 	assert.Equal(t, "custom-approve-csr-v1", fw.Controls[0].ControlID)
+}
+
+func TestLoadCustomRules_FromSymlinkedRuleDirectories(t *testing.T) {
+	dir := t.TempDir()
+
+	regoTarget := writeRuleDir(t, t.TempDir(), "linked-rego", rbacRuleMetadata)
+	symlinkOrSkip(t, regoTarget, filepath.Join(dir, "linked-rego"))
+
+	policyTarget := filepath.Join(t.TempDir(), "linked-policy")
+	require.NoError(t, os.MkdirAll(policyTarget, 0o750))
+	policy := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-host-network
+spec:
+  validations:
+    - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(policyTarget, ruledir.CELPolicyFileName), []byte(policy), 0o600))
+	symlinkOrSkip(t, policyTarget, filepath.Join(dir, "linked-policy"))
+
+	fw, err := LoadCustomRules(dir)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+
+	ids := make([]string, 0, len(fw.Controls))
+	for _, control := range fw.Controls {
+		ids = append(ids, control.ControlID)
+	}
+	assert.ElementsMatch(t, []string{"custom-linked-rego", "custom-disallow-host-network"}, ids)
+}
+
+func TestLoadCustomRules_RealCELDirectoryAndSymlinkLoadOnce(t *testing.T) {
+	dir := t.TempDir()
+	policyTarget := filepath.Join(dir, "real-policy")
+	require.NoError(t, os.MkdirAll(policyTarget, 0o750))
+	policy := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: disallow-host-network
+spec:
+  validations:
+    - expression: "!has(object.spec.hostNetwork) || !object.spec.hostNetwork"
+`
+	require.NoError(t, os.WriteFile(filepath.Join(policyTarget, ruledir.CELPolicyFileName), []byte(policy), 0o600))
+	symlinkOrSkip(t, policyTarget, filepath.Join(dir, "linked-policy"))
+
+	fw, err := LoadCustomRules(dir)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 1)
+	assert.Equal(t, "custom-disallow-host-network", fw.Controls[0].ControlID)
+}
+
+func TestLoadCustomRules_RealRegoDirectoryAndSymlinkLoadOnce(t *testing.T) {
+	dir := t.TempDir()
+	target := writeRuleDir(t, dir, "no-latest", rbacRuleMetadata)
+	symlinkOrSkip(t, target, filepath.Join(dir, "current"))
+
+	fw, err := LoadCustomRules(dir)
+	require.NoError(t, err)
+	require.NotNil(t, fw)
+	require.Len(t, fw.Controls, 1)
+	assert.Equal(t, "custom-no-latest", fw.Controls[0].ControlID)
 }
 
 func TestLoadCustomRules_MixedLayouts(t *testing.T) {
@@ -808,4 +885,74 @@ func TestLoadCustomRules_BaseScoreSurvivesByteOrderMark(t *testing.T) {
 			assert.Equal(t, source, fw.Controls[0].Rules[0].Rule)
 		})
 	}
+}
+
+func TestLoadCustomRules_PackageMustBeArmoBuiltins(t *testing.T) {
+	const body = `deny[{"alertMessage": msg}] { msg := "finding" }`
+
+	t.Run("a bare file in another package is rejected", func(t *testing.T) {
+		f := filepath.Join(t.TempDir(), "no-latest.rego")
+		require.NoError(t, os.WriteFile(f, []byte("package mycompany.rules\n\n"+body), 0o600))
+
+		_, err := LoadCustomRules(f)
+		require.Error(t, err)
+		// The error formats the path with %q, which escapes Windows backslashes.
+		assert.Contains(t, err.Error(), strconv.Quote(f))
+		assert.Contains(t, err.Error(), `package "mycompany.rules" is never evaluated`)
+		assert.Contains(t, err.Error(), "package armo_builtins")
+	})
+
+	t.Run("a rule directory in another package is rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		ruleDir := writeRuleDir(t, dir, "approve-csr-v1", rbacRuleMetadata)
+		require.NoError(t, os.WriteFile(filepath.Join(ruleDir, "raw.rego"), []byte("package other\n\n"+body), 0o600))
+
+		_, err := LoadCustomRules(dir)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), strconv.Quote(filepath.Join(ruleDir, "raw.rego")))
+		assert.Contains(t, err.Error(), `package "other" is never evaluated`)
+	})
+
+	// Both spellings of the language are run as Rego by the evaluator, so both
+	// must be checked; a CEL rule has no package and is left alone.
+	for _, language := range []string{"Rego", "rego"} {
+		t.Run("a rule directory with ruleLanguage "+language+" in another package is rejected", func(t *testing.T) {
+			dir := t.TempDir()
+			metadata := strings.Replace(rbacRuleMetadata, `"ruleLanguage": "Rego"`, `"ruleLanguage": "`+language+`"`, 1)
+			ruleDir := writeRuleDir(t, dir, "approve-csr-v1", metadata)
+			require.NoError(t, os.WriteFile(filepath.Join(ruleDir, "raw.rego"), []byte("package other\n\n"+body), 0o600))
+
+			_, err := LoadCustomRules(dir)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `package "other" is never evaluated`)
+		})
+	}
+
+	t.Run("a rule directory with ruleLanguage CEL is not checked for a Rego package", func(t *testing.T) {
+		dir := t.TempDir()
+		metadata := strings.Replace(rbacRuleMetadata, `"ruleLanguage": "Rego"`, `"ruleLanguage": "CEL"`, 1)
+		ruleDir := writeRuleDir(t, dir, "approve-csr-v1", metadata)
+		require.NoError(t, os.WriteFile(filepath.Join(ruleDir, "raw.rego"), []byte("package other\n\n"+body), 0o600))
+
+		_, err := LoadCustomRules(dir)
+		require.NoError(t, err)
+	})
+
+	t.Run("armo_builtins is accepted in v0 and v1 syntax", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "v0.rego"), []byte("package armo_builtins\n\n"+body), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "v1.rego"), []byte("package armo_builtins\n\nimport rego.v1\n\ndeny contains msga if {\n\tmsga := {\"alertMessage\": \"finding\"}\n}\n"), 0o600))
+
+		fw, err := LoadCustomRules(dir)
+		require.NoError(t, err)
+		assert.Len(t, fw.Controls, 2)
+	})
+
+	t.Run("a rule that does not parse is left to the evaluator", func(t *testing.T) {
+		f := filepath.Join(t.TempDir(), "broken.rego")
+		require.NoError(t, os.WriteFile(f, []byte("package mycompany.rules\n\ndeny[ {"), 0o600))
+
+		_, err := LoadCustomRules(f)
+		require.NoError(t, err)
+	})
 }

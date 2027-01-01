@@ -324,13 +324,18 @@ func formatScenarioBindings(bindings map[string]any) string {
 }
 
 func truncateUTF8(value string, maxBytes int) string {
-	if maxBytes <= 0 || len(value) <= maxBytes {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(value) <= maxBytes {
 		return value
 	}
 	const suffix = "…"
 	limit := maxBytes - len(suffix)
-	if limit <= 0 {
-		return suffix
+	if limit < 0 {
+		// A 1- or 2-byte budget cannot fit the suffix, and slicing a
+		// multi-byte rune must not leave invalid UTF-8 behind.
+		return strings.ToValidUTF8(value[:maxBytes], "")
 	}
 	for limit > 0 && !utf8.RuneStart(value[limit]) {
 		limit--

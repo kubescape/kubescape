@@ -106,8 +106,14 @@ func getFrameworkCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Comm
 				}
 				if slices.ContainsFunc(frameworks, getter.IsAllFrameworks) {
 					scanInfo.ScanAll = true
-					frameworks = getter.NativeFrameworks
-
+					// Keep the other names, so that a misspelled one is reported
+					// as not found instead of being dropped.
+					others := slices.DeleteFunc(frameworks, func(name string) bool {
+						return getter.IsAllFrameworks(name) || slices.ContainsFunc(getter.NativeFrameworks, func(native string) bool {
+							return strings.EqualFold(native, name)
+						})
+					})
+					frameworks = append(slices.Clone(getter.NativeFrameworks), others...)
 				}
 				cleanup, err := prepareScanLocalInput(cmd.InOrStdin(), args, scanInfo, scanLocalInputOptions{
 					FirstInputArg:    1,
@@ -119,7 +125,7 @@ func getFrameworkCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Comm
 				}
 				defer cleanup()
 				if len(scanInfo.InputPatterns) > 0 {
-					logger.L().Debug("List of input files", helpers.Interface("patterns", scanInfo.InputPatterns))
+					logger.L().Debug("List of input files", helpers.Interface("patterns", cautils.DisplayInputs(scanInfo.InputPatterns)))
 				}
 			}
 			scanInfo.SetScanType(cautils.ScanTypeFramework)
@@ -174,7 +180,7 @@ func runFrameworkScan(ctx context.Context, scanInfo *cautils.ScanInfo, ks meta.I
 
 	if err := joinGateErrors(
 		enforceComplianceThreshold(results.GetComplianceScore(), scanInfo),
-		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, scanInfo),
+		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, results.GetData().ScanCoverage, scanInfo),
 		enforceCombinedImageGates(results, scanInfo),
 	); err != nil {
 		return results, err
@@ -288,7 +294,7 @@ func countFailedResourcesWithUnbucketedSeverity(summaryDetails *reportsummary.Su
 // enforceSeverityThresholds ensures that the scan results are below the defined severity threshold
 //
 // The function returns an error if at least one failed control has a severity at or above the set severity threshold
-func enforceSeverityThresholds(summaryDetails *reportsummary.SummaryDetails, scanInfo *cautils.ScanInfo) error {
+func enforceSeverityThresholds(summaryDetails *reportsummary.SummaryDetails, coverage cautils.ScanCoverage, scanInfo *cautils.ScanInfo) error {
 	// If a severity threshold is not set, we don’t need to enforce it
 	if scanInfo.FailThresholdSeverity == "" {
 		return nil
@@ -308,7 +314,41 @@ func enforceSeverityThresholds(summaryDetails *reportsummary.SummaryDetails, sca
 		logger.L().Warning("failed resources with unknown severity counted toward the severity threshold", helpers.Int("failedResources", unbucketed))
 		return gateFailure(fmt.Errorf("compliance result exceeds severity threshold: %s (%d failed resource(s) with unknown severity)", scanInfo.FailThresholdSeverity, unbucketed))
 	}
+
+	// A control whose rule returned an error has no failed resources, whatever
+	// the resources hold, so passing it would report a check that never ran as
+	// a clean result.
+	if failed := controlsWithFailedEvaluation(summaryDetails, coverage, scanInfo.FailThresholdSeverity); len(failed) > 0 {
+		return gateFailure(fmt.Errorf("severity threshold %s cannot be verified: %d control(s) at or above it failed to evaluate: %s", scanInfo.FailThresholdSeverity, len(failed), strings.Join(failed, ", ")))
+	}
 	return nil
+}
+
+// controlsWithFailedEvaluation returns the IDs of the controls at or above
+// threshold whose evaluation returned an error. As for failed resources, a
+// control of unknown severity counts as above any threshold.
+func controlsWithFailedEvaluation(summaryDetails *reportsummary.SummaryDetails, coverage cautils.ScanCoverage, threshold string) []string {
+	severities := []string{
+		reporthandlingapis.SeverityLowString,
+		reporthandlingapis.SeverityMediumString,
+		reporthandlingapis.SeverityHighString,
+		reporthandlingapis.SeverityCriticalString,
+	}
+	rank := func(severity string) int {
+		return slices.IndexFunc(severities, func(s string) bool { return strings.EqualFold(s, strings.TrimSpace(severity)) })
+	}
+	var failed []string
+	for _, notEvaluated := range coverage.NotEvaluatedControls {
+		if !notEvaluated.EvaluationFailed {
+			continue
+		}
+		control := summaryDetails.Controls[notEvaluated.ControlID]
+		severity := rank(reporthandlingapis.ControlSeverityToString(control.GetScoreFactor()))
+		if severity < 0 || severity >= rank(threshold) {
+			failed = append(failed, notEvaluated.ControlID)
+		}
+	}
+	return failed
 }
 
 // validateFrameworkScanInfo validates the scan info struct for the `scan framework` command

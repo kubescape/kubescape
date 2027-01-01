@@ -332,6 +332,103 @@ func TestProcessWithStreaming_WholeClusterPolicies(t *testing.T) {
 	})
 }
 
+func TestWholeClusterSkipCoverage(t *testing.T) {
+	const (
+		skippedID = "C-0261"
+		gvr       = "rbac.authorization.k8s.io/v1/rolebindings"
+		pullError = "rolebindings list forbidden"
+	)
+
+	for _, mode := range []string{"eager", "streaming"} {
+		t.Run(mode, func(t *testing.T) {
+			control := saTokenBindingControl(skippedID)
+			control.Rules[0].Match = []reporthandling.RuleMatchObjects{
+				{APIGroups: []string{"rbac.authorization.k8s.io"}, APIVersions: []string{"v1"}, Resources: []string{"RoleBinding"}},
+			}
+			session := ruleErrorTestSession(control)
+			session.ResourceToControlsMap = map[string][]string{gvr: {skippedID}}
+			session.InfoMap[gvr] = apis.StatusInfo{InnerStatus: apis.StatusSkipped, InnerInfo: pullError}
+			pod := ruleErrorTestPod("app", "ns-a")
+
+			processor := NewOPAProcessor(session, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
+			processor.SetWholeClusterPolicy(cautils.WholeClusterPolicySkip)
+			ctx := context.Background()
+			if mode == "streaming" {
+				batches := make(chan *cautils.ResourceBatch, 2)
+				batches <- cautils.NewResourceBatch(cautils.ClusterScope)
+				batch := cautils.NewResourceBatch(pod.GetNamespace())
+				batch.K8SResources["/v1/pods"] = []string{pod.GetID()}
+				batch.AllResources[pod.GetID()] = pod
+				batches <- batch
+				close(batches)
+				errs := make(chan error)
+				close(errs)
+				require.NoError(t, processor.ProcessWithStreaming(ctx, batches, errs, nil, 1))
+			} else {
+				session.K8SResources["/v1/pods"] = []string{pod.GetID()}
+				session.AllResources[pod.GetID()] = pod
+				require.NoError(t, processor.ProcessRulesListener(ctx, nil))
+			}
+			require.Contains(t, processor.skippedWholeClusterControls, skippedID)
+
+			coverage := session.ScanCoverage
+			reportJSON, err := json.Marshal(coverage)
+			require.NoError(t, err)
+			t.Logf("scanCoverage=%s", reportJSON)
+
+			require.Contains(t, session.Report.SummaryDetails.Controls, goodControlID)
+			good := session.Report.SummaryDetails.Controls[goodControlID]
+			assert.True(t, good.GetStatus().IsFailed(), "the pod control must have evaluated")
+			require.Contains(t, session.Report.SummaryDetails.Controls, skippedID)
+			skipped := session.Report.SummaryDetails.Controls[skippedID]
+			status := skipped.GetStatus()
+			assert.True(t, status.IsSkipped())
+			assert.Equal(t, apis.SubStatusNotEvaluated, status.GetSubStatus())
+			assert.Equal(t, "missing: "+gvr, status.Info())
+
+			assert.Equal(t, 2, coverage.TotalControls)
+			assert.Equal(t, 1, coverage.EvaluatedControls)
+			assert.Equal(t, float32(50), coverage.CoverageScore)
+			assert.True(t, coverage.Degraded)
+			assert.Equal(t, []cautils.FailedGVRPull{{GVR: gvr, Error: pullError, Controls: []string{skippedID}}}, coverage.FailedGVRPulls)
+			assert.Equal(t, []cautils.NotEvaluatedControl{{ControlID: skippedID, MissingGVRs: []string{gvr}}}, coverage.NotEvaluatedControls)
+		})
+	}
+}
+
+func TestAppendSkippedWholeClusterControlsToCoverage_PreservesExistingEntry(t *testing.T) {
+	existing := cautils.NotEvaluatedControl{
+		ControlID:   "C-0266",
+		MissingGVRs: []string{"apps/v1/deployments"},
+		Reason:      "original evaluation diagnostic",
+	}
+	opap := &OPAProcessor{
+		OPASessionObj: cautils.NewOPASessionObjMock(),
+		skippedWholeClusterControls: map[string]string{
+			"C-0261": "skipped 261",
+			"C-0266": "skipped 266",
+			"C-0267": "out of scope",
+			"C-0272": "skipped 272",
+		},
+	}
+	opap.AllPolicies = &cautils.Policies{Controls: map[string]reporthandling.Control{
+		"C-0261": {},
+		"C-0266": {},
+		"C-0272": {},
+	}}
+	opap.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{existing}
+	want := []cautils.NotEvaluatedControl{
+		{ControlID: "C-0261", Reason: "skipped 261"},
+		existing,
+		{ControlID: "C-0272", Reason: "skipped 272"},
+	}
+
+	opap.appendSkippedWholeClusterControlsToCoverage()
+	assert.Equal(t, want, opap.ScanCoverage.NotEvaluatedControls)
+	opap.appendSkippedWholeClusterControlsToCoverage()
+	assert.Equal(t, want, opap.ScanCoverage.NotEvaluatedControls, "repeating the append must leave coverage unchanged")
+}
+
 func TestAppendSkippedWholeClusterControlsToCoverage_DeterministicOrder(t *testing.T) {
 	opap := &OPAProcessor{
 		OPASessionObj: cautils.NewOPASessionObjMock(),
@@ -557,4 +654,209 @@ func TestProcess_WholeClusterControl_NoMatchers_FailsClosed(t *testing.T) {
 		}
 		assert.True(t, found, "control without matchers must be in NotEvaluatedControls for streaming")
 	})
+}
+
+func TestAssociatedControlsOrdering_ConsolidatedSorting(t *testing.T) {
+	const podID = "/v1/ns-a/Pod/app"
+	const failEveryPodRule = `package armo_builtins
+deny[msga] {
+	pod := input[_]
+	pod.kind == "Pod"
+	msga := {
+		"alertMessage": "pod flagged",
+		"packagename": "armo_builtins",
+		"alertScore": 5,
+		"fixPaths": [],
+		"failedPaths": [],
+		"alertObject": {"k8sApiObjects": [pod]},
+	}
+}
+`
+	perScopeControl := func(id string) reporthandling.Control {
+		c := reporthandling.Control{ControlID: id}
+		c.Name = "per-scope " + id
+		c.Rules = []reporthandling.PolicyRule{
+			{
+				Name:         "rule-" + id,
+				Rule:         failEveryPodRule,
+				RuleLanguage: reporthandling.RegoLanguage,
+				Match: []reporthandling.RuleMatchObjects{
+					{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"Pod"}},
+				},
+			},
+		}
+		return c
+	}
+	associatedIDs := func(opap *OPAProcessor) []string {
+		res := opap.ResourcesResult[podID]
+		ids := make([]string, len(res.AssociatedControls))
+		for i, c := range res.AssociatedControls {
+			ids[i] = c.ControlID
+		}
+		return ids
+	}
+
+	buildFramework := func(includeWholeCluster bool) reporthandling.Framework {
+		controls := []reporthandling.Control{
+			perScopeControl("C-0300"),
+			perScopeControl("C-0013"),
+		}
+		if includeWholeCluster {
+			controls = append(controls, saTokenBindingControl("C-0261"))
+		} else {
+			controls = append(controls, perScopeControl("C-0050"))
+		}
+		return reporthandling.Framework{Controls: controls}
+	}
+
+	runStreaming := func(t *testing.T, fw reporthandling.Framework, policy cautils.WholeClusterExecutionPolicy, injectLateRoleBinding bool) (*OPAProcessor, []string) {
+		t.Helper()
+		t.Setenv("LARGE_CLUSTER_SIZE", "1")
+		k8sResources, allResources := saTokenBindingFixture()
+
+		var lateRB workloadinterface.IMetadata
+		if injectLateRoleBinding {
+			const rbGVR = "rbac.authorization.k8s.io/v1/rolebindings"
+			rbIDs := k8sResources[rbGVR]
+			require.Len(t, rbIDs, 1)
+			lateRB = allResources[rbIDs[0]]
+			delete(k8sResources, rbGVR)
+			delete(allResources, rbIDs[0])
+		}
+
+		sessionObj := cautils.NewOPASessionObjMock()
+		sessionObj.Policies = []reporthandling.Framework{fw}
+
+		opap := NewOPAProcessor(sessionObj, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
+		opap.SetWholeClusterPolicy(policy)
+
+		var idsBeforeUpdateResults []string
+		opap.onBatchProcessed = func(batch *cautils.ResourceBatch) {
+			if injectLateRoleBinding && lateRB != nil && batch.Scope == "ns-b" {
+				// Inject RoleBinding after projectedBatch was built for ns-b so
+				// fallbackScope sees it (failed) while projectedScope does not (passed).
+				opap.SetResource(lateRB)
+				opap.K8SResources["rbac.authorization.k8s.io/v1/rolebindings"] = append(
+					opap.K8SResources["rbac.authorization.k8s.io/v1/rolebindings"],
+					lateRB.GetID(),
+				)
+				lateRB = nil
+			}
+		}
+		opap.onWholeClusterProcessed = func(_ *cautils.ResourceBatch) {
+			idsBeforeUpdateResults = associatedIDs(opap)
+		}
+
+		resident, batches := cautils.PartitionResources(len(allResources), k8sResources, nil, allResources, 1)
+		require.GreaterOrEqual(t, len(batches), 2, "fixture must span multiple namespace batches")
+
+		batchChan := make(chan *cautils.ResourceBatch, len(batches)+1)
+		errChan := make(chan error, 1)
+		close(errChan)
+		batchChan <- resident
+		for _, batch := range batches {
+			batchChan <- batch
+		}
+		close(batchChan)
+
+		err := opap.ProcessWithStreaming(context.Background(), batchChan, errChan, cautils.NewProgressHandler(""), len(batches))
+		if injectLateRoleBinding {
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "C-0261")
+		} else {
+			require.NoError(t, err)
+		}
+		return opap, idsBeforeUpdateResults
+	}
+
+	t.Run("eager verify matching interleaved controls", func(t *testing.T) {
+		t.Setenv("LARGE_CLUSTER_SIZE", "1")
+		k8sResources, allResources := saTokenBindingFixture()
+		fw := buildFramework(true)
+		policies := convertFrameworksToPolicies([]reporthandling.Framework{fw}, nil, reporthandling.ScopeCluster)
+
+		sessionObj := cautils.NewOPASessionObjMock()
+		sessionObj.K8SResources = k8sResources
+		sessionObj.AllResources = allResources
+		opap := NewOPAProcessor(sessionObj, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
+		opap.AllPolicies = policies
+		opap.SetWholeClusterPolicy(cautils.WholeClusterPolicyVerify)
+
+		require.NoError(t, opap.Process(context.Background(), policies, nil))
+		assert.Equal(t, []string{"C-0013", "C-0261", "C-0300"}, associatedIDs(opap))
+	})
+
+	t.Run("streaming verify matching interleaved controls", func(t *testing.T) {
+		opap, idsBeforeUpdate := runStreaming(t, buildFramework(true), cautils.WholeClusterPolicyVerify, false)
+		assert.Equal(t, []string{"C-0013", "C-0261", "C-0300"}, idsBeforeUpdate, "AssociatedControls must be sorted before updateResults")
+		assert.Equal(t, []string{"C-0013", "C-0261", "C-0300"}, associatedIDs(opap))
+	})
+
+	t.Run("streaming verify parity mismatch sorts fallback results", func(t *testing.T) {
+		opap, _ := runStreaming(t, buildFramework(true), cautils.WholeClusterPolicyVerify, true)
+		assert.Equal(t, []string{"C-0013", "C-0261", "C-0300"}, associatedIDs(opap))
+		var wcStatus apis.ScanningStatus
+		for _, c := range opap.ResourcesResult[podID].AssociatedControls {
+			if c.ControlID == "C-0261" {
+				wcStatus = c.GetStatus(nil).Status()
+			}
+		}
+		assert.Equal(t, apis.StatusFailed, wcStatus, "fallback verdict must be merged on parity mismatch")
+	})
+
+	t.Run("streaming without whole-cluster controls", func(t *testing.T) {
+		opap, idsBeforeUpdate := runStreaming(t, buildFramework(false), cautils.WholeClusterPolicyProjected, false)
+		assert.Equal(t, []string{"C-0013", "C-0050", "C-0300"}, idsBeforeUpdate, "AssociatedControls must be sorted before updateResults")
+		assert.Equal(t, []string{"C-0013", "C-0050", "C-0300"}, associatedIDs(opap))
+	})
+
+	t.Run("streaming verify early cancellation sorts results", func(t *testing.T) {
+		t.Setenv("LARGE_CLUSTER_SIZE", "1")
+		k8sResources, allResources := saTokenBindingFixture()
+		fw := reporthandling.Framework{
+			Controls: []reporthandling.Control{
+				perScopeControl("C-0300"),
+				saTokenBindingControl("C-0261"),
+				saTokenBindingControl("C-0267"),
+			},
+		}
+		sessionObj := cautils.NewOPASessionObjMock()
+		sessionObj.Policies = []reporthandling.Framework{fw}
+
+		opap := NewOPAProcessor(sessionObj, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
+		opap.SetWholeClusterPolicy(cautils.WholeClusterPolicyVerify)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		listener := &cancelOnControlProgress{target: "Control: C-0267", cancel: cancel}
+
+		resident, batches := cautils.PartitionResources(len(allResources), k8sResources, nil, allResources, 1)
+		require.GreaterOrEqual(t, len(batches), 2, "fixture must span multiple namespace batches")
+
+		batchChan := make(chan *cautils.ResourceBatch, len(batches)+1)
+		errChan := make(chan error, 1)
+		close(errChan)
+		batchChan <- resident
+		for _, batch := range batches {
+			batchChan <- batch
+		}
+		close(batchChan)
+
+		err := opap.ProcessWithStreaming(ctx, batchChan, errChan, listener, len(batches))
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, []string{"C-0261", "C-0300"}, associatedIDs(opap), "AssociatedControls must be sorted even when verify exits early on cancellation")
+	})
+}
+
+type cancelOnControlProgress struct {
+	target string
+	cancel context.CancelFunc
+}
+
+func (l *cancelOnControlProgress) Start(int) {}
+func (l *cancelOnControlProgress) Stop()     {}
+func (l *cancelOnControlProgress) ProgressJob(_ int, message string) {
+	if message == l.target {
+		l.cancel()
+	}
 }

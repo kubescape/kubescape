@@ -3,6 +3,8 @@ package pss
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -1061,16 +1063,19 @@ func TestEvaluate_HostProbesAndLifecycle(t *testing.T) {
 		{
 			Check: "HostProbesAndLifecycle", Level: Baseline,
 			Container: ps.Containers[0].Name, ContainerType: "container",
+			Subject:     "livenessProbe.httpGet.host",
 			Description: `container "` + ps.Containers[0].Name + `" sets livenessProbe.httpGet.host to "169.254.169.254"; must be unset`,
 		},
 		{
 			Check: "HostProbesAndLifecycle", Level: Baseline,
 			Container: ps.Containers[0].Name, ContainerType: "container",
+			Subject:     "lifecycle.preStop.tcpSocket.host",
 			Description: `container "` + ps.Containers[0].Name + `" sets lifecycle.preStop.tcpSocket.host to "10.0.0.1"; must be unset`,
 		},
 		{
 			Check: "HostProbesAndLifecycle", Level: Baseline,
 			Container: "debug", ContainerType: "ephemeralContainer",
+			Subject:     "readinessProbe.tcpSocket.host",
 			Description: `ephemeralContainer "debug" sets readinessProbe.tcpSocket.host to "10.0.0.2"; must be unset`,
 		},
 	}
@@ -1131,4 +1136,120 @@ func TestEvaluate_UserNamespace(t *testing.T) {
 	if len(got) != 1 || got[0].Check != "ProcMount" || got[0].Level != Baseline {
 		t.Errorf("unmasked procMount: Evaluate(Baseline) = %+v, want one Baseline ProcMount violation", got)
 	}
+}
+
+func subjectsForCheck(violations []Violation, check string) []string {
+	var subjects []string
+	for _, v := range violations {
+		if v.Check == check {
+			subjects = append(subjects, v.Subject)
+		}
+	}
+	return subjects
+}
+
+func TestEvaluate_ViolationSubjectsIdentifySourceElements(t *testing.T) {
+	t.Run("host ports", func(t *testing.T) {
+		podWithPorts := func(ports ...corev1.ContainerPort) corev1.PodSpec {
+			return corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: ports}}}
+		}
+		http := corev1.ContainerPort{Name: "http", ContainerPort: 8080, HostPort: 80}
+		https := corev1.ContainerPort{Name: "https", ContainerPort: 8443, HostPort: 443}
+		metrics := corev1.ContainerPort{Name: "metrics", ContainerPort: 9090, HostPort: 9090}
+
+		baseline := subjectsForCheck(Evaluate(podWithPorts(http, https), Baseline), "HostPorts")
+		require.Equal(t, []string{"portName:http", "portName:https"}, baseline)
+
+		http.HostPort = 8080
+		https.HostPort = 8443
+		assert.Equal(t, baseline, subjectsForCheck(Evaluate(podWithPorts(http, https), Baseline), "HostPorts"))
+
+		assert.Equal(t, []string{"portName:https"}, subjectsForCheck(Evaluate(podWithPorts(https), Baseline), "HostPorts"))
+		assert.Equal(t, []string{"portName:https", "portName:http"}, subjectsForCheck(Evaluate(podWithPorts(https, http), Baseline), "HostPorts"))
+		assert.Equal(t, []string{"portName:https", "portName:metrics"}, subjectsForCheck(Evaluate(podWithPorts(https, metrics), Baseline), "HostPorts"))
+
+		unnamed := corev1.ContainerPort{ContainerPort: 9000, HostPort: 9000, Protocol: corev1.ProtocolTCP}
+		assert.Equal(t, []string{"port:9000/TCP"}, subjectsForCheck(Evaluate(podWithPorts(unnamed), Baseline), "HostPorts"))
+	})
+
+	t.Run("ambiguous unnamed host ports", func(t *testing.T) {
+		first := corev1.ContainerPort{ContainerPort: 8080, HostPort: 80, Protocol: corev1.ProtocolTCP}
+		second := corev1.ContainerPort{ContainerPort: 8080, HostPort: 443, Protocol: corev1.ProtocolTCP}
+		// Unnamed ports sharing containerPort and protocol have no
+		// value-independent discriminator. Their subjects stay independent of
+		// hostPort and sibling removal so surviving findings cannot rotate;
+		// the code quality exporter rejects colliding subjects explicitly.
+		want := []string{"port:8080/TCP", "port:8080/TCP"}
+
+		regular := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{first, second}}}}
+		assert.Equal(t, want, subjectsForCheck(Evaluate(regular, Baseline), "HostPorts"))
+
+		initPod := corev1.PodSpec{InitContainers: []corev1.Container{{Name: "setup", Ports: []corev1.ContainerPort{first, second}}}}
+		assert.Equal(t, want, subjectsForCheck(Evaluate(initPod, Baseline), "HostPorts"))
+
+		ephemeralPod := corev1.PodSpec{EphemeralContainers: []corev1.EphemeralContainer{{
+			EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "debugger", Ports: []corev1.ContainerPort{first, second}},
+		}}}
+		assert.Equal(t, want, subjectsForCheck(Evaluate(ephemeralPod, Baseline), "HostPorts"))
+
+		reordered := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{second, first}}}}
+		assert.Equal(t, want, subjectsForCheck(Evaluate(reordered, Baseline), "HostPorts"))
+
+		// Removing one sibling or changing its hostPort must not change the
+		// surviving violation's subject.
+		regular.Containers[0].Ports = []corev1.ContainerPort{
+			{ContainerPort: 8080, HostPort: 8080, Protocol: corev1.ProtocolTCP},
+			{ContainerPort: 8080, HostPort: 0, Protocol: corev1.ProtocolTCP},
+		}
+		assert.Equal(t, []string{"port:8080/TCP"}, subjectsForCheck(Evaluate(regular, Baseline), "HostPorts"))
+
+		// A uniquely identified unnamed port stays stable when its hostPort changes.
+		unique := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{
+			{ContainerPort: 9000, HostPort: 9000, Protocol: corev1.ProtocolTCP},
+		}}}}
+		baseline := subjectsForCheck(Evaluate(unique, Baseline), "HostPorts")
+		assert.Equal(t, []string{"port:9000/TCP"}, baseline)
+		unique.Containers[0].Ports[0].HostPort = 9001
+		assert.Equal(t, baseline, subjectsForCheck(Evaluate(unique, Baseline), "HostPorts"))
+
+		// Named ports remain value-independent even when sharing containerPort.
+		named := corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Ports: []corev1.ContainerPort{
+			{Name: "http", ContainerPort: 8080, HostPort: 80},
+			{Name: "https", ContainerPort: 8080, HostPort: 443},
+		}}}}
+		assert.Equal(t, []string{"portName:http", "portName:https"}, subjectsForCheck(Evaluate(named, Baseline), "HostPorts"))
+	})
+
+	t.Run("volumes", func(t *testing.T) {
+		volume := func(name, path string) corev1.Volume {
+			return corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{
+				HostPath: &corev1.HostPathVolumeSource{Path: path},
+			}}
+		}
+		data1 := volume("data1", "/var/data1")
+		data2 := volume("data2", "/var/data2")
+
+		pod := corev1.PodSpec{Containers: []corev1.Container{{Name: "web"}}, Volumes: []corev1.Volume{data1, data2}}
+		assert.Equal(t, []string{"volume:data1", "volume:data2"}, subjectsForCheck(Evaluate(pod, Baseline), "HostPath"))
+
+		pod.Volumes = []corev1.Volume{data2}
+		assert.Equal(t, []string{"volume:data2"}, subjectsForCheck(Evaluate(pod, Baseline), "HostPath"))
+
+		data1.HostPath.Path = "/var/renamed"
+		pod.Volumes = []corev1.Volume{data1}
+		assert.Equal(t, []string{"volume:data1"}, subjectsForCheck(Evaluate(pod, Baseline), "HostPath"))
+	})
+
+	t.Run("sysctls", func(t *testing.T) {
+		pod := podSpec(
+			withSysctl("net.ipv4.ip_forward", "1"),
+			withSysctl("kernel.msgmax", "65536"),
+		)
+		assert.Equal(t, []string{"sysctl:net.ipv4.ip_forward", "sysctl:kernel.msgmax"}, subjectsForCheck(Evaluate(pod, Baseline), "Sysctls"))
+	})
+
+	t.Run("capabilities", func(t *testing.T) {
+		pod := podSpec(withCapAdd("NET_RAW", "SYS_ADMIN"))
+		assert.Equal(t, []string{"capabilities.add:NET_RAW", "capabilities.add:SYS_ADMIN"}, subjectsForCheck(Evaluate(pod, Baseline), "Capabilities"))
+	})
 }

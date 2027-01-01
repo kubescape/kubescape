@@ -36,6 +36,10 @@ const (
 // method is answered "method not found" by the embedded UnimplementedServer, and
 // no capability is advertised for it.
 type server struct {
+	// lastRejected is the exceptions-file error last shown to the user.
+	rejectedMu   sync.Mutex
+	lastRejected string
+
 	protocol.UnimplementedServer
 
 	scan           func(ctx context.Context, paths []string) (scanFindings, error)
@@ -501,16 +505,17 @@ func (s *server) DidSave(_ context.Context, params *protocol.DidSaveTextDocument
 			_, savedMatchesDisk = s.docs.savedWithText(path, params.Text)
 		} else {
 			data, readErr := readBounded(path)
-			diskText := ""
-			diskOK := readErr == nil
-			if diskOK {
+			if readErr == nil {
 				if decoded, decErr := textencoding.DecodeUTF16(data); decErr == nil {
-					diskText = string(decoded)
+					_, _, savedMatchesDisk = s.docs.savedWithDiskCheck(path, string(decoded), true)
 				} else {
-					diskOK = false
+					// Disk holds undecodable bytes (for example UTF-32LE or invalid UTF-16);
+					// keep the open buffer dirty and preserve its unverified encoding state.
+					s.docs.markDirty(path)
 				}
+			} else {
+				_, _, savedMatchesDisk = s.docs.savedWithDiskCheck(path, "", false)
 			}
-			_, _, savedMatchesDisk = s.docs.savedWithDiskCheck(path, diskText, diskOK)
 		}
 		if savedMatchesDisk {
 			enc, utf8BOM, err := probeExceptionsEncoding(s.exceptionsPath)

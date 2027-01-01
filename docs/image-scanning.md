@@ -16,6 +16,26 @@ You can also specify a specific tag:
 kubescape scan image "nginx:1.27"
 ```
 
+## Verify image VEX attestations
+
+To trust vulnerability statements from a specific publisher, set
+`KUBESCAPE_VEX_PUBLIC_KEY` to the contents of its PEM-encoded Cosign public key.
+Obtain the key independently from the publisher. Scope it to the scan where
+you trust that publisher to mark vulnerabilities as fixed or not affected.
+
+```bash
+KUBESCAPE_VEX_PUBLIC_KEY="$(cat publisher.pub)" kubescape scan image registry.example.com/team/app:v1 --format csv
+```
+
+Without a key, Kubescape makes no attestation requests. For registry images,
+it checks Sigstore bundles and legacy Cosign attestations against the selected
+platform manifest digest using the image pull credentials. This is public-key
+verification only. It does not establish a keyless identity or require a
+transparency log. Local files and daemon images do not trigger lookups.
+
+See [image VEX output](image-vex-output.md) for supported documents and how
+the results appear.
+
 ## Advanced Usage
 
 ### Scanning Multiple Images
@@ -113,10 +133,15 @@ The machine-readable outputs carry the same data:
 - **SARIF:** each image result has a `kev` property (`true` or `false`) and,
   when the vulnerability has a score, `epss` and `epssPercentile`, both from 0
   to 1.
-- **JUnit:** each vulnerability's failure text has a `KEV: yes|no` line and an
+- **JUnit:** each vulnerability's failure or skipped text has a `KEV: yes|no` line and an
   `EPSS:` line in the table's format.
-- **Prometheus:** `kubescape_image_count_cve_kev` counts the KEV vulnerabilities
-  per image and severity, alongside `kubescape_image_count_cve`.
+- **Prometheus:** Image vulnerability gauges group findings by image and
+  severity, with a `platform` label when available. `kubescape_image_count_cve`
+  counts all findings in the report. `kubescape_image_count_cve_fixable` counts
+  findings for which the scanner reports an available fix, and
+  `kubescape_image_count_cve_kev` counts findings listed in CISA KEV. Both
+  image-only and combined posture and image reports include findings with VEX
+  status `not_affected` or `fixed` in these counts.
 
 Where a vulnerability maps to several CVEs, as a GHSA can, the highest of their
 EPSS scores is reported.

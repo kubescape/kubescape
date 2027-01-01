@@ -668,6 +668,79 @@ func TestScanImageCmd_HarborRejectsRegistryMappingToFallbackHost(t *testing.T) {
 	}
 }
 
+func TestScanImageCmd_HarborAliasRegistryMappingToPrivateMirror(t *testing.T) {
+	tests := []struct {
+		name        string
+		registryURL string
+		mappings    []string
+		allowHTTP   bool
+		wantErr     string
+	}{
+		{
+			name:        "index.docker.io alias mapping to loopback IP rejected for docker.io Harbor without --allow-http-registry",
+			registryURL: "https://docker.io",
+			mappings:    []string{"index.docker.io=127.0.0.1:5000"},
+			wantErr:     "--registry-mapping index.docker.io=127.0.0.1:5000 maps the Harbor registry",
+		},
+		{
+			name:        "registry-1.docker.io alias mapping to private IP rejected for docker.io Harbor without --allow-http-registry",
+			registryURL: "https://docker.io",
+			mappings:    []string{"registry-1.docker.io=10.0.0.5:443"},
+			wantErr:     "--registry-mapping registry-1.docker.io=10.0.0.5:443 maps the Harbor registry",
+		},
+		{
+			name:        "index.docker.io alias mapping to loopback IP rejected for registry-1.docker.io Harbor without --allow-http-registry",
+			registryURL: "https://registry-1.docker.io",
+			mappings:    []string{"index.docker.io=127.0.0.1:5000"},
+			wantErr:     "--registry-mapping index.docker.io=127.0.0.1:5000 maps the Harbor registry",
+		},
+		{
+			name:        "canonical docker.io mapping to DNS mirror takes precedence over private alias",
+			registryURL: "https://docker.io",
+			mappings:    []string{"docker.io=mirror.example.com", "index.docker.io=127.0.0.1:5000"},
+		},
+		{
+			name:        "index.docker.io alias mapping to loopback IP allowed when --allow-http-registry is set",
+			registryURL: "https://docker.io",
+			mappings:    []string{"index.docker.io=127.0.0.1:5000"},
+			allowHTTP:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			factoryCalls := routeHarborTo(t, newFakeHarborServer(t, http.StatusOK))
+
+			scanInfo := cautils.ScanInfo{}
+			mockKS := &mockScanImageKubescape{}
+			cmd := getImageCmd(mockKS, &scanInfo)
+			parentCmd := &cobra.Command{Use: "scan"}
+			parentCmd.PersistentFlags().StringToStringVar(&scanInfo.RegistryMapping, "registry-mapping", nil, "")
+			parentCmd.AddCommand(cmd)
+
+			args := []string{"image", "--registry", "harbor", "--registry-url", tt.registryURL, "--org", "hxia"}
+			for _, m := range tt.mappings {
+				args = append(args, "--registry-mapping", m)
+			}
+			if tt.allowHTTP {
+				args = append(args, "--allow-http-registry")
+			}
+			parentCmd.SetArgs(args)
+
+			err := parentCmd.Execute()
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				assert.Equal(t, 1, *factoryCalls)
+				require.NotNil(t, mockKS.gotInfo)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Equal(t, 0, *factoryCalls)
+			assert.Nil(t, mockKS.gotInfo)
+		})
+	}
+}
+
 func TestScanImageCmd_HarborAllowHTTPRegistry(t *testing.T) {
 	tests := []struct {
 		name      string

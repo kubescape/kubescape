@@ -123,8 +123,15 @@ jobs:
       - name: Test Windows core package suite
         run: go test -v -count=1 ./core/core
 
+      - name: Test Windows validate-contract output paths
+        run: go test -v -count=1 ./cmd/scan -run '^Test(ValidateContractCommandWritesOutputFile|WindowsValidateContractCommand.*)$'
+
       - name: Test Windows fleet report paths
-        run: go test -v -count=1 -timeout 4m ./cmd/scan -run '^(TestWindowsReportSpellings|TestResolvePath_WindowsRootedAndDriveRelativePaths|TestFleetScan_(RejectsWindowsRootedFleetReportBeforeScanning|WindowsRootedFleetReportWithFailedContextWritesNothing))$'
+        run: go test -v -count=1 -timeout 4m ./cmd/scan -run '^(TestWindowsReportSpellings|TestExistingFileTarget_DotDotAfterRegularFile|TestResolvePath_Windows(RootedAndDriveRelativePaths|DifferentDriveRelativePaths|RootedSymlinkTargets)|TestFleetScan_(RejectsWindows(Rooted|DifferentDriveAndRootedSymlink)FleetReport(BeforeScanning)?|WindowsRootedFleetReportWithFailedContextWritesNothing))$'
+        timeout-minutes: 5
+
+      - name: Test Windows policy test update
+        run: go test -v -count=1 -timeout 4m ./core/pkg/policytest
         timeout-minutes: 5
 
       - name: Test Windows policy getter
@@ -137,8 +144,11 @@ jobs:
       - name: Test Windows path containment
         run: go test -v -count=1 ./core/pkg/pathcontainment -run '^Test(ResolveContainedPath(_TableDriven|OtherCase|ShortNames|RejectsShortNamesOutsideTheBase|Junctions|RejectsJunctionsOutsideTheBase|BaseBehindAJunction|JunctionLoop|MixedLinkChains|BoundsRepeatedJunctionTargets|ReparsePointClassification|WorkingDirectoryJunction|LongPathJunction)|IsPathContainedJunctions|IsPathContained_DriveRootedPath|ExtendedLengthPath)$'
 
+      - name: Test Windows report path separators
+        run: go test -v -count=1 ./core/pkg/resultshandling/printer/v2 -run '^(Test(SARIF|GitHubActions|GitLabSAST)Printer_RelativePathUsesForwardSlashes|Test(JSON|YAML|FinalizeResults)(Printer)?_SourceRelativePathUsesForwardSlashes|Test(JUnit|CSV)Printer_SourcePathUsesForwardSlashes|TestPrometheusPrinter_PathLabelUsesForwardSlashes|TestPrettyPrinter_ResourceTableSourceUsesForwardSlashes|TestResourceTable_KustomizeRemovedFieldByOverlayOmitsLine|TestReportRelativePath)$'
+
       - name: Test Windows Terraform module source case, config output color, atomic output DACL, and scan input paths
-        run: go test -v -count=1 ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*|TestWriteFileAtomically_PreservesDACLOnWindows|TestScanInputResolvesWindowsRootedAndDriveRelativePaths)$'
+        run: go test -v -count=1 ./core/cautils -run '^(TestTerraformModuleCallWithSourceInOtherCase|TestFormatConfigOutputText_WindowsRedirectedStdout_.*|TestWriteFileAtomically_PreservesDACLOnWindows|TestScanInputResolvesWindowsRootedAndDriveRelativePaths|TestSetFileKeepsSeparatorBeforeDotOnWindows|TestTerraformDirectory_GetWorkloads|TestTerraformDirectory_GetWorkloads_TypedResource|TestTerraformDirectory_GetWorkloads_TypedResource_MetaArgsAndNestedArrays)$'
 
       - name: Test Windows fixhandler locks
         run: go test -v -count=1 ./core/pkg/fixhandler -run '^TestWindowsLock_'
@@ -152,3 +162,7 @@ jobs:
 
       - name: Test Windows terminal color and webhook coverage
         run: go test -v -count=1 ./internal/termcolor ./cmd/webhook
+
+      - name: Test Windows language server
+        run: go test -v -count=1 -timeout 5m ./core/pkg/lsp
+        timeout-minutes: 8

@@ -1,7 +1,12 @@
 package cautils
 
 import (
+	"crypto/md5"  // #nosec G501 -- Terraform's md5 function, not used for security
+	"crypto/sha1" // #nosec G505 -- Terraform's sha1 function, not used for security
+	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"os"
@@ -18,6 +23,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
+	ctyyaml "github.com/zclconf/go-cty-yaml"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 	"github.com/zclconf/go-cty/cty/function"
@@ -26,12 +32,19 @@ import (
 
 // unboundedTerraformFunctions are the functions available to Terraform expressions
 // before size limits are applied; see terraformFunctions.
+//
+// sensitive is left out on purpose: only the values of sensitive variables are
+// kept track of (see terraformSensitivity), so any other one in a field that
+// reports don't mask, such as an annotation, would be written to them in plain
+// text. A resource that uses it is reported as skipped.
 var unboundedTerraformFunctions = map[string]function.Function{
 	"abs":             stdlib.AbsoluteFunc,
 	"alltrue":         allTrueFunc,
 	"anytrue":         anyTrueFunc,
 	"base64decode":    base64DecodeFunc,
 	"base64encode":    base64EncodeFunc,
+	"base64sha256":    stringHashFunc(sha256.New, base64.StdEncoding.EncodeToString),
+	"base64sha512":    stringHashFunc(sha512.New, base64.StdEncoding.EncodeToString),
 	"can":             tryfunc.CanFunc,
 	"ceil":            stdlib.CeilFunc,
 	"chomp":           stdlib.ChompFunc,
@@ -61,7 +74,9 @@ var unboundedTerraformFunctions = map[string]function.Function{
 	"lower":           stdlib.LowerFunc,
 	"max":             stdlib.MaxFunc,
 	"merge":           stdlib.MergeFunc,
+	"md5":             stringHashFunc(md5.New, hex.EncodeToString),
 	"min":             stdlib.MinFunc,
+	"nonsensitive":    nonsensitiveFunc,
 	"one":             oneFunc,
 	"parseint":        stdlib.ParseIntFunc,
 	"pow":             stdlib.PowFunc,
@@ -73,6 +88,9 @@ var unboundedTerraformFunctions = map[string]function.Function{
 	"setintersection": stdlib.SetIntersectionFunc,
 	"setsubtract":     stdlib.SetSubtractFunc,
 	"setunion":        stdlib.SetUnionFunc,
+	"sha1":            stringHashFunc(sha1.New, hex.EncodeToString),
+	"sha256":          stringHashFunc(sha256.New, hex.EncodeToString),
+	"sha512":          stringHashFunc(sha512.New, hex.EncodeToString),
 	"signum":          stdlib.SignumFunc,
 	"slice":           stdlib.SliceFunc,
 	"sort":            stdlib.SortFunc,
@@ -96,6 +114,8 @@ var unboundedTerraformFunctions = map[string]function.Function{
 	"try":             tryfunc.TryFunc,
 	"upper":           stdlib.UpperFunc,
 	"values":          stdlib.ValuesFunc,
+	"yamldecode":      yamlDecodeFunc,
+	"yamlencode":      ctyyaml.YAMLEncodeFunc,
 	"zipmap":          stdlib.ZipmapFunc,
 }
 
@@ -130,6 +150,7 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 	}
 	var selectedVal cty.Value
 	var selectedIdx = -1
+	var marks []cty.ValueMarks
 	// Like Terraform, the result type unifies every argument's type, including
 	// the typed nulls and empty strings skipped before and after the selected value.
 	var types []cty.Type
@@ -139,8 +160,10 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 		if moreDiags.HasErrors() {
 			return cty.NilVal, moreDiags
 		}
+		v, argMarks := v.UnmarkDeep()
+		marks = append(marks, argMarks)
 		if !v.IsKnown() {
-			return v, nil
+			return v.WithMarks(marks...), nil
 		}
 		if ty := terraformCoalesceArgumentType(v); ty != cty.NilType {
 			types = append(types, ty)
@@ -183,7 +206,7 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 			if terraformValueSize(converted, maxTerraformFunctionSize) > maxTerraformFunctionSize {
 				return cty.NilVal, fmt.Errorf("coalesce: argument exceeds the size limit of %d bytes", maxTerraformFunctionSize)
 			}
-			return converted, nil
+			return converted.WithMarks(marks...), nil
 		}
 	}
 
@@ -191,7 +214,7 @@ func evaluateCoalesce(args []cty.Value) (cty.Value, error) {
 		return cty.NilVal, fmt.Errorf("coalesce: argument exceeds the size limit of %d bytes", maxTerraformFunctionSize)
 	}
 
-	return selectedVal, nil
+	return selectedVal.WithMarks(marks...), nil
 }
 
 // terraformCoalesceArgumentType returns the type an argument contributes to
@@ -332,6 +355,8 @@ type terraformVariable struct {
 	// value with the default, and rejects it when there is none
 	// (PrepareFinalInputVariableValue).
 	nonNullable bool
+	// sensitive is set by sensitive = true.
+	sensitive bool
 	// defaultVal is the converted default, cty.NilVal without one.
 	defaultVal cty.Value
 }
@@ -369,6 +394,7 @@ func (v terraformVariable) convert(val cty.Value) (cty.Value, error) {
 }
 
 func terraformValueSize(val cty.Value, budget int) int {
+	val, _ = val.Unmark()
 	if val.IsNull() || !val.IsKnown() {
 		return 1
 	}
@@ -425,12 +451,14 @@ func terraformVarFiles(dir string) []string {
 	return append(base, auto...)
 }
 
-func applyTerraformVarFiles(parser *hclparse.Parser, dir, workspaceDir string, declared map[string]terraformVariable, values map[string]cty.Value) []error {
-	var errs []error
+// applyTerraformVarFiles sets the values of the variable files in dir. It also
+// returns the files it left out because they lead out of workspaceDir.
+func applyTerraformVarFiles(parser *hclparse.Parser, dir, workspaceDir string, declared map[string]terraformVariable, values map[string]cty.Value) (outsideFiles []string, errs []error) {
 	setBy := map[string]string{} // variable → the file whose value is in effect
 	for _, f := range terraformVarFiles(dir) {
 		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, f) {
 			logger.L().Warning("Skipping Terraform variable file outside workspace root", helpers.String("path", f), helpers.String("workspace", workspaceDir))
+			outsideFiles = append(outsideFiles, f)
 			continue
 		}
 		content, err := readTerraformFile(f)
@@ -494,10 +522,10 @@ func applyTerraformVarFiles(parser *hclparse.Parser, dir, workspaceDir string, d
 		delete(values, name)
 		errs = append(errs, fmt.Errorf("%s: variable %q: the variable is not nullable and has no default, so it may not be set to null", setBy[name], name))
 	}
-	return errs
+	return outsideFiles, errs
 }
 
-func resolveLocals(files []*hcl.File, vars map[string]cty.Value) (map[string]cty.Value, map[string]hcl.Expression) {
+func resolveLocals(files []*hcl.File, vars map[string]cty.Value, sensitivity *terraformSensitivity) (map[string]cty.Value, map[string]hcl.Expression) {
 	pending := map[string]hcl.Expression{}
 	schema := &hcl.BodySchema{Blocks: []hcl.BlockHeaderSchema{{Type: "locals"}}}
 	for _, file := range files {
@@ -526,6 +554,7 @@ func resolveLocals(files []*hcl.File, vars map[string]cty.Value) (map[string]cty
 		// Evaluate in a stable order so the locals kept under the budget are deterministic.
 		sort.Strings(ready)
 		evalCtx := newTerraformEvalContext(vars, resolved)
+		sensitivity.bind(evalCtx)
 		for _, name := range ready {
 			if budget <= 0 {
 				logger.L().Warning("Skipping remaining Terraform locals: total size limit reached",
@@ -549,6 +578,7 @@ func resolveLocals(files []*hcl.File, vars map[string]cty.Value) (map[string]cty
 				continue
 			}
 			resolved[name] = val
+			sensitivity.setLocal(name, expr, evalCtx, val)
 		}
 	}
 	return resolved, localExpressions

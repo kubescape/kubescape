@@ -10,6 +10,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/locationresolver"
+	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/sergi/go-diff/diffmatchpatch"
 )
 
@@ -44,11 +45,18 @@ type readResult struct {
 // and every pass covers the whole file, so uncached the cost grew with resources
 // times controls times file size. Report generation only reads, so a repeat
 // lookup has the same answer. One cache per report.
+type manifestResolverKey struct {
+	path          string
+	checkSnapshot bool
+}
+
 type fixReportCache struct {
-	reads     map[string]readResult
-	resolvers map[string]*locationresolver.PathLocationResolver
-	regions   map[fixCacheKey][]fixRegion
-	prepared  map[string]*fixhandler.PreparedYAML
+	digests       cautils.ManifestDigests
+	checkSnapshot bool
+	reads         map[string]readResult
+	resolvers     map[manifestResolverKey]*locationresolver.PathLocationResolver
+	regions       map[fixCacheKey][]fixRegion
+	prepared      map[string]*fixhandler.PreparedYAML
 }
 
 // scannedResource is one failed resource paired with the manifest it came from.
@@ -62,6 +70,8 @@ type scannedResource struct {
 	absPath string
 	// isVirtual marks resources synthesized without a local manifest file (e.g. cluster scans).
 	isVirtual bool
+	// A private checkout is not bound to the checkout consuming the report.
+	privateCheckout bool
 }
 
 // groupByManifest orders failed resources so every resource of one manifest is
@@ -81,28 +91,41 @@ func groupByManifest(resources []scannedResource) []scannedResource {
 	return ordered
 }
 
-// manifestCache hands out one cache per manifest, dropping the previous one when
-// the walk reaches the next file, so only one manifest's decoded documents are
-// held at a time. Callers must visit a manifest's resources consecutively.
+// manifestCache keeps only the current file's work. Plain and rendered resources
+// can share a path but require different snapshot checks.
 type manifestCache struct {
-	path    string
-	current *fixReportCache
+	digests         cautils.ManifestDigests
+	path            string
+	plain, rendered *fixReportCache
 }
 
-func (m *manifestCache) get(path string) *fixReportCache {
-	if m.current == nil || m.path != path {
-		m.path = path
-		m.current = newFixReportCache()
+func (m *manifestCache) forSource(path string, source reporthandling.Source) *fixReportCache {
+	return m.get(path, cautils.IsPlainManifestSource(source) && m.digests.Has(path))
+}
+
+func (m *manifestCache) get(path string, checkSnapshot bool) *fixReportCache {
+	if m.path != path {
+		m.path, m.plain, m.rendered = path, nil, nil
 	}
-	return m.current
+	cache := &m.rendered
+	if checkSnapshot {
+		cache = &m.plain
+	}
+	if *cache == nil {
+		*cache = newFixReportCache()
+		(*cache).digests = m.digests
+		(*cache).checkSnapshot = checkSnapshot
+	}
+	return *cache
 }
 
 func newFixReportCache() *fixReportCache {
 	return &fixReportCache{
-		reads:     make(map[string]readResult),
-		resolvers: make(map[string]*locationresolver.PathLocationResolver),
-		regions:   make(map[fixCacheKey][]fixRegion),
-		prepared:  make(map[string]*fixhandler.PreparedYAML),
+		checkSnapshot: true,
+		reads:         make(map[string]readResult),
+		resolvers:     make(map[manifestResolverKey]*locationresolver.PathLocationResolver),
+		regions:       make(map[fixCacheKey][]fixRegion),
+		prepared:      make(map[string]*fixhandler.PreparedYAML),
 	}
 }
 
@@ -113,6 +136,11 @@ func (c *fixReportCache) fileString(path string) (string, error) {
 	}
 
 	content, err := fixhandler.GetFileString(path)
+	if err == nil && c.checkSnapshot {
+		if err = c.digests.Check(path, []byte(content)); err != nil {
+			content = ""
+		}
+	}
 	if err != nil {
 		logger.L().Debug("failed to access "+path, helpers.Error(err))
 	}
@@ -126,19 +154,31 @@ func (c *fixReportCache) fileString(path string) (string, error) {
 // only names the output format in the warning. A failure caches a nil resolver,
 // which resolveFixLocation already reads as "fall back to line 1".
 func (c *fixReportCache) locationResolver(path, format string) *locationresolver.PathLocationResolver {
+	return c.resolverFor(path, format, c.checkSnapshot)
+}
+
+func (c *fixReportCache) resolverFor(path, format string, checkSnapshot bool) *locationresolver.PathLocationResolver {
 	if cautils.IsTerraformFile(path) {
 		return nil
 	}
-	if resolver, ok := c.resolvers[path]; ok {
+	key := manifestResolverKey{path: path, checkSnapshot: checkSnapshot}
+	if resolver, ok := c.resolvers[key]; ok {
 		return resolver
 	}
 
-	resolver, err := locationresolver.NewPathLocationResolver(path, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
+	var resolver *locationresolver.PathLocationResolver
+	data, err := locationresolver.ReadManifest(path)
+	if err == nil && checkSnapshot {
+		err = c.digests.Check(path, data)
+	}
+	if err == nil {
+		resolver, err = locationresolver.NewPathLocationResolverFromBytes(path, data, locationresolver.IndexedByWorkload(cautils.WorkloadDocuments))
+	}
 	if err != nil {
 		logger.L().Warning("failed to create location resolver, "+format+" locations will default to line 1", helpers.Error(err))
 		resolver = nil
 	}
-	c.resolvers[path] = resolver
+	c.resolvers[key] = resolver
 	return resolver
 }
 
@@ -173,6 +213,64 @@ func (c *fixReportCache) computeFixRegions(ctx context.Context, path, expression
 		return nil
 	}
 
+	return changedRegions(fileAsString, fixedYamlString)
+}
+
+// changedRegions returns the regions of before that differ in after. It only
+// compares the lines around the change, as a fix changes one document of a file
+// that can hold hundreds.
+//
+// The regions are those of a comparison of the whole text. The comparison sets
+// aside the text that both sides start and end with, and then moves an edit only
+// over a neighboring equal text that is not longer than the edit. So on each side
+// there has to be more equal text than was changed, or all there is.
+func changedRegions(before, after string) []fixRegion {
+	prefix := commonPrefix(before, after)
+	suffix := commonSuffix(before[prefix:], after[prefix:])
+	margin := max(len(before), len(after)) - prefix - suffix + 1
+
+	// Whole lines, so that columns stay the same and no character is split.
+	start := strings.LastIndexByte(before[:max(prefix-margin, 0)], '\n') + 1
+	end := len(before)
+	if from := len(before) - suffix + margin; from < end {
+		if next := strings.IndexByte(before[from:], '\n'); next >= 0 {
+			end = from + next + 1
+		}
+	}
+
+	part := before[start:end]
 	dmp := diffmatchpatch.New()
-	return diffRegions(dmp, dmp.DiffMain(fileAsString, fixedYamlString, false), fileAsString)
+	regions := diffRegions(dmp, dmp.DiffMain(part, after[start:len(after)-(len(before)-end)], false), part)
+	line := strings.Count(before[:start], "\n")
+	for i := range regions {
+		regions[i].startLine += line
+		regions[i].endLine += line
+	}
+	return regions
+}
+
+// compareBlock is how much text is compared at once, which is much faster than
+// by byte.
+const compareBlock = 1024
+
+func commonPrefix(a, b string) int {
+	n, i := min(len(a), len(b)), 0
+	for i+compareBlock <= n && a[i:i+compareBlock] == b[i:i+compareBlock] {
+		i += compareBlock
+	}
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+func commonSuffix(a, b string) int {
+	n, i := min(len(a), len(b)), 0
+	for i+compareBlock <= n && a[len(a)-i-compareBlock:len(a)-i] == b[len(b)-i-compareBlock:len(b)-i] {
+		i += compareBlock
+	}
+	for i < n && a[len(a)-i-1] == b[len(b)-i-1] {
+		i++
+	}
+	return i
 }

@@ -910,3 +910,25 @@ func TestDeleteCachedConfig_ReportsRemovalOnlyAfterPersist(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteCachedConfigKeysDoesNotMutateOnUnknownKey(t *testing.T) {
+	configObj := &cautils.ConfigObj{
+		AccountID:           "11111111-1111-1111-1111-111111111111",
+		AccessKey:           "secret-key",
+		ClusterName:         "my-cluster",
+		ExplicitClusterName: true,
+		CloudAPIURL:         "https://api.example.com",
+		CloudReportURL:      "https://report.example.com",
+	}
+	original := *configObj
+	persistCalled := false
+
+	err := deleteCachedConfigKeys(configObj, []string{"accountID", "clusterName", "unknownKey"}, func() error {
+		persistCalled = true
+		return nil
+	})
+
+	require.EqualError(t, err, "unknown key: unknownKey")
+	require.False(t, persistCalled)
+	require.Equal(t, original, *configObj)
+}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/labels"
@@ -129,7 +130,7 @@ func TraceKustomizePatch(resource workloadinterface.IMetadata, paths []string, s
 	// the resource has had. An entry that may name it decides the count.
 	// Names a nested base gave it between its origin and this overlay are
 	// never recorded, so a nested input only rules entries out by count.
-	if slices.ContainsFunc(cleanPaths, func(p string) bool { return pathMatches(p, "spec.replicas") }) {
+	if slices.ContainsFunc(cleanPaths, func(p string) bool { return pointerMatchesPath([]string{"spec", "replicas"}, p) }) {
 		spec, _ := resource.GetObject()["spec"].(map[string]any)
 		names := []string{orgName, originalName, kustomization.NamePrefix + originalName, resource.GetName()}
 		for _, r := range kustomization.Replicas {
@@ -150,7 +151,7 @@ func TraceKustomizePatch(resource workloadinterface.IMetadata, paths []string, s
 		if err != nil {
 			return ""
 		}
-		matched, maybe := false, false
+		matched, shifted, maybe := false, false, false
 		for _, doc := range docs {
 			if len(docs) > 1 {
 				// Kustomize reads JSON operations from the first document only.
@@ -164,22 +165,23 @@ func TraceKustomizePatch(resource workloadinterface.IMetadata, paths []string, s
 				identityKnown = false
 				metadataKnown = false
 			}
-			match, err := patchMatchesPaths(doc, patch.Target, resource, originalName, cleanPaths)
+			match, shift, err := patchMatchesPaths(doc, patch.Target, resource, originalName, cleanPaths)
 			if err != nil {
 				return ""
 			}
 			if !match && patch.Target == nil && orgName != originalName {
 				// Merge patches select by any name the resource has had.
-				match, _ = patchMatchesPaths(doc, nil, resource, orgName, cleanPaths)
+				match, _, _ = patchMatchesPaths(doc, nil, resource, orgName, cleanPaths)
 			}
 			if !match && hiddenOrigin && patch.Target == nil {
 				// It may name an original identity we cannot see.
-				anyName, _ := patchMatchesPaths(doc, nil, resource, "", cleanPaths)
+				anyName, _, _ := patchMatchesPaths(doc, nil, resource, "", cleanPaths)
 				maybe = maybe || anyName
 			}
 			matched = matched || match
+			shifted = shifted || shift
 		}
-		if !matched {
+		if !matched && !shifted {
 			if maybe {
 				return ""
 			}
@@ -220,6 +222,11 @@ func TraceKustomizePatch(resource workloadinterface.IMetadata, paths []string, s
 		if matchKustomizeTarget(target, selection, originalName) ||
 			(target != nil && orgName != originalName && matchKustomizeTarget(target, selection, orgName)) ||
 			(i >= beforeTransformers && matchKustomizeTarget(target, selection, resource.GetName())) {
+			if !matched {
+				// The patch moved the element to this index, so neither it nor
+				// an earlier patch to the same index is known to have written it.
+				return ""
+			}
 			return formatRelativePatchPath(source.Path, path)
 		}
 		if hiddenOrigin && target != nil {
@@ -378,7 +385,9 @@ func directPatchInput(resources []string, source reporthandling.Source, rendered
 }
 
 // CleanFindingPath extracts the raw dot-notation field path from an evidence entry,
-// stripping current value markers, container names, line numbers, or assignment values.
+// stripping current value markers, container names, line numbers, or assignment values,
+// and one optional leading dot. A path with more than one leading dot is malformed and
+// yields "", since parsing the result would strip the next dot too.
 func CleanFindingPath(p string) string {
 	p = strings.TrimSpace(p)
 	if strings.HasPrefix(p, "@ ") {
@@ -390,10 +399,11 @@ func CleanFindingPath(p string) string {
 	if idx := strings.Index(p, " ("); idx >= 0 {
 		p = p[:idx]
 	}
-	if idx := strings.Index(p, "="); idx >= 0 {
-		p = p[:idx]
+	p = strings.TrimSpace(pathparse.TruncateAtValueSeparator(p))
+	if strings.HasPrefix(p, ".") {
+		return ""
 	}
-	return strings.TrimSpace(p)
+	return p
 }
 
 func getMetadataMap(resource workloadinterface.IMetadata, key string) map[string]string {
@@ -476,97 +486,220 @@ func matchYamlHeader(yamlObj map[string]any, resource workloadinterface.IMetadat
 	return true
 }
 
-func patchMatchesPaths(patchData []byte, target *types.Selector, resource workloadinterface.IMetadata, name string, cleanPaths []string) (bool, error) {
-	var ops []struct {
-		Op   string `json:"op" yaml:"op"`
-		Path string `json:"path" yaml:"path"`
-	}
+// jsonPatchOp is the part of a JSON 6902 operation that says where it applies.
+type jsonPatchOp struct {
+	Op   string `json:"op" yaml:"op"`
+	Path string `json:"path" yaml:"path"`
+	From string `json:"from" yaml:"from"`
+}
+
+// patchMatchesPaths reports whether a patch document writes any of the finding
+// paths. If it writes none of them, shifted reports whether it instead moved a
+// different list element to an index one of them goes through.
+func patchMatchesPaths(patchData []byte, target *types.Selector, resource workloadinterface.IMetadata, name string, cleanPaths []string) (matched, shifted bool, err error) {
+	var ops []jsonPatchOp
 	if err := yaml.Unmarshal(patchData, &ops); err == nil && len(ops) > 0 && ops[0].Path != "" {
-		for _, op := range ops {
-			if strings.EqualFold(op.Op, "test") {
-				continue
-			}
-			jsonPath := jsonPointerToDotPath(op.Path)
-			for _, cp := range cleanPaths {
-				if pathMatches(jsonPath, cp) {
-					return true, nil
+		for _, cp := range cleanPaths {
+			// The last operation to affect a path decides it.
+			for _, op := range slices.Backward(ops) {
+				writes, shifts := op.effectOn(cp)
+				if writes {
+					return true, false, nil
+				}
+				if shifts {
+					shifted = true
+					break
 				}
 			}
 		}
-		return false, nil
+		return false, shifted, nil
 	}
 
 	var obj map[string]any
 	if err := yaml.Unmarshal(patchData, &obj); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if target == nil && !matchYamlHeader(obj, resource, name) {
-		return false, nil
+		return false, false, nil
 	}
 	for _, cp := range cleanPaths {
 		if yamlDefinesField(obj, cp, resource) {
-			return true, nil
+			return true, false, nil
 		}
 	}
-	return false, nil
+	return false, false, nil
 }
 
-func jsonPointerToDotPath(ptr string) string {
-	ptr = strings.TrimPrefix(ptr, "/")
-	if ptr == "" {
-		return ""
+// effectOn reports whether the operation writes the value at a finding path, or
+// shifts a different list element to an index the path goes through.
+func (op jsonPatchOp) effectOn(path string) (writes, shifts bool) {
+	pointer := splitJSONPointer(op.Path)
+	switch strings.ToLower(op.Op) {
+	case "test":
+		return false, false
+	case "remove":
+		shifts = shiftsPathIndex(pointer, path, true)
+	case "add", "copy", "move":
+		shifts = shiftsPathIndex(pointer, path, false)
 	}
-	segments := strings.Split(ptr, "/")
-	var parts []string
-	for _, seg := range segments {
-		seg = strings.ReplaceAll(seg, "~1", "/")
-		seg = strings.ReplaceAll(seg, "~0", "~")
-		if _, err := strconv.Atoi(seg); err == nil && len(parts) > 0 {
-			parts[len(parts)-1] = fmt.Sprintf("%s[%s]", parts[len(parts)-1], seg)
-		} else {
-			parts = append(parts, seg)
+	if shifts {
+		return false, true
+	}
+	if pointerMatchesPath(pointer, path) {
+		return true, false
+	}
+	// A move also removes its source.
+	if strings.EqualFold(op.Op, "move") {
+		from := splitJSONPointer(op.From)
+		if shiftsPathIndex(from, path, true) {
+			return false, true
 		}
+		if pointerMatchesPath(from, path) {
+			return true, false
+		}
+		return false, strings.Contains(op.From, "/-") && negativeMoveMayAffectPath(from, path)
 	}
-	return strings.Join(parts, ".")
+	return false, false
 }
 
-func pathMatches(a, b string) bool {
-	if a == "" || b == "" {
+// Later patches can change list lengths. Try the finding's own indexes as
+// possible matches, but never credit a move based on a guessed index.
+func negativeMoveMayAffectPath(from []string, path string) bool {
+	segments, err := pathparse.ParsePath(path)
+	if err != nil {
 		return false
 	}
-	if a == b {
-		return true
+	for _, seg := range segments {
+		if seg.Index < 0 {
+			continue
+		}
+		for i := 1; i < len(from); i++ {
+			index, err := strconv.Atoi(from[i])
+			if err == nil && index < 0 && from[i-1] == seg.Key {
+				from[i] = strconv.Itoa(seg.Index)
+			}
+		}
 	}
-	normA := strings.ReplaceAll(a, "[0]", "")
-	normB := strings.ReplaceAll(b, "[0]", "")
-	if normA == normB {
-		return true
+	return pointerMatchesPath(from, path) || shiftsPathIndex(from, path, true)
+}
+
+// shiftsPathIndex reports whether removing or inserting the list element at
+// pointer changes which element a list index in path refers to. Removing an
+// element shifts its own index and those after it. An inserted element is itself
+// at its index, so only those after it shift.
+func shiftsPathIndex(pointer []string, path string, remove bool) bool {
+	segments, err := pathparse.ParsePath(path)
+	if err != nil || len(pointer) == 0 {
+		return false
 	}
-	if strings.HasSuffix(a, "."+b) || strings.HasSuffix(b, "."+a) {
-		return true
+	list := pointer[:len(pointer)-1]
+	// Not a number: a map key, or "-", which appends and shifts nothing.
+	index, err := strconv.Atoi(pointer[len(pointer)-1])
+	if err != nil {
+		return false
+	}
+	var prefix []string
+	for _, seg := range segments {
+		prefix = append(prefix, seg.Key)
+		if seg.Index < 0 {
+			continue
+		}
+		if hasSuffix(list, prefix) {
+			// Kustomize counts negative indexes from the end: -1 is the last
+			// element, and any other may be before this one.
+			return index != -1 && (index < seg.Index || (remove && index == seg.Index))
+		}
+		prefix = append(prefix, strconv.Itoa(seg.Index))
 	}
 	return false
 }
 
-func yamlDefinesField(obj map[string]any, dotPath string, resource workloadinterface.IMetadata) bool {
-	if len(obj) == 0 || dotPath == "" {
+// splitJSONPointer splits a JSON pointer into its decoded segments. A numeric
+// segment stays as written: the pointer alone does not say whether it is a list
+// index or a map key.
+func splitJSONPointer(ptr string) []string {
+	ptr = strings.TrimPrefix(ptr, "/")
+	if ptr == "" {
+		return nil
+	}
+	parts := strings.Split(ptr, "/")
+	for i, seg := range parts {
+		parts[i] = strings.ReplaceAll(strings.ReplaceAll(seg, "~1", "/"), "~0", "~")
+	}
+	return parts
+}
+
+// pointerMatchesPath reports whether a decoded JSON pointer and a finding path
+// are equal, or one ends with the other. An indexed path segment stands for two
+// pointer segments, its key and its index, and is never split by a suffix. A
+// pointer to a map or list that encloses the finding also matches, since writing
+// it writes the finding too. A malformed path matches nothing.
+func pointerMatchesPath(pointer []string, path string) bool {
+	segments, err := pathparse.ParsePath(path)
+	if err != nil || len(segments) == 0 || len(pointer) == 0 {
 		return false
 	}
-	tokens := splitDotPath(dotPath)
-	if len(tokens) == 0 {
-		return false
-	}
-	if walkObject(obj, tokens, resource, nil) {
-		return true
-	}
-	if len(tokens) >= 3 && tokens[0] == "spec" && tokens[1] == "template" && tokens[2] == "spec" {
-		shorter := append([]string{"spec"}, tokens[3:]...)
-		if walkObject(obj, shorter, resource, []string{"spec", "template"}) {
+	var suffix []string
+	for _, seg := range slices.Backward(segments) {
+		if seg.Index >= 0 {
+			suffix = slices.Insert(suffix, 0, seg.Key, strconv.Itoa(seg.Index))
+		} else {
+			suffix = slices.Insert(suffix, 0, seg.Key)
+		}
+		if slices.Equal(pointer, suffix) {
 			return true
 		}
 	}
-	if len(tokens) >= 2 && tokens[0] == "spec" && tokens[1] != "template" {
-		longer := append([]string{"spec", "template", "spec"}, tokens[1:]...)
+	if hasSuffix(pointer, suffix) {
+		return true
+	}
+	// Enclosing values are compared from the start of the path: a shorter
+	// suffix such as metadata.labels could belong to another object. Until the
+	// path enters a list, the pointer must be equal to the prefix, because a key
+	// such as spec also ends pointers to other objects.
+	var prefix []string
+	inList := false
+	for _, seg := range segments {
+		prefix = append(prefix, seg.Key)
+		inList = inList || seg.Index >= 0
+		if slices.Equal(pointer, prefix) || (inList && hasSuffix(pointer, prefix)) {
+			return true
+		}
+		if seg.Index >= 0 {
+			prefix = append(prefix, strconv.Itoa(seg.Index))
+			if hasSuffix(pointer, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasSuffix(s, suffix []string) bool {
+	return len(s) >= len(suffix) && slices.Equal(s[len(s)-len(suffix):], suffix)
+}
+
+func yamlDefinesField(obj map[string]any, dotPath string, resource workloadinterface.IMetadata) bool {
+	if len(obj) == 0 {
+		return false
+	}
+	segments, err := pathparse.ParsePath(dotPath)
+	if err != nil || len(segments) == 0 {
+		return false
+	}
+	if walkObject(obj, segments, resource, nil) {
+		return true
+	}
+	spec := pathparse.Segment{Key: "spec", Index: -1}
+	template := pathparse.Segment{Key: "template", Index: -1}
+	if len(segments) >= 3 && segments[0] == spec && segments[1] == template && segments[2] == spec {
+		shorter := append([]pathparse.Segment{spec}, segments[3:]...)
+		if walkObject(obj, shorter, resource, []pathparse.Segment{spec, template}) {
+			return true
+		}
+	}
+	if len(segments) >= 2 && segments[0] == spec && segments[1] != template {
+		longer := append([]pathparse.Segment{spec, template, spec}, segments[1:]...)
 		if walkObject(obj, longer, resource, nil) {
 			return true
 		}
@@ -574,49 +707,25 @@ func yamlDefinesField(obj map[string]any, dotPath string, resource workloadinter
 	return false
 }
 
-func splitDotPath(p string) []string {
-	parts := strings.Split(p, ".")
-	var tokens []string
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			tokens = append(tokens, part)
-		}
-	}
-	return tokens
-}
-
-func getRenderedElementName(resource workloadinterface.IMetadata, prefixTokens []string) string {
+// getRenderedElementName returns the name of the rendered object at prefix, or
+// "" if there is none.
+func getRenderedElementName(resource workloadinterface.IMetadata, prefix []pathparse.Segment) string {
 	if resource == nil {
 		return ""
 	}
 	var curr any = resource.GetObject()
-	for _, tok := range prefixTokens {
-		if curr == nil {
+	for _, seg := range prefix {
+		m, ok := curr.(map[string]any)
+		if !ok {
 			return ""
 		}
-		if idx := strings.Index(tok, "["); idx >= 0 && strings.HasSuffix(tok, "]") {
-			fieldName := tok[:idx]
-			m, ok := curr.(map[string]any)
-			if !ok {
+		curr = m[seg.Key]
+		if seg.Index >= 0 {
+			arr, ok := curr.([]any)
+			if !ok || seg.Index >= len(arr) {
 				return ""
 			}
-			arr, ok := m[fieldName].([]any)
-			if !ok {
-				return ""
-			}
-			indexStr := tok[idx+1 : len(tok)-1]
-			i, err := strconv.Atoi(indexStr)
-			if err != nil || i < 0 || i >= len(arr) {
-				return ""
-			}
-			curr = arr[i]
-		} else {
-			m, ok := curr.(map[string]any)
-			if !ok {
-				return ""
-			}
-			curr = m[tok]
+			curr = arr[seg.Index]
 		}
 	}
 	if elemMap, ok := curr.(map[string]any); ok {
@@ -627,78 +736,49 @@ func getRenderedElementName(resource workloadinterface.IMetadata, prefixTokens [
 	return ""
 }
 
-func walkObject(curr any, tokens []string, resource workloadinterface.IMetadata, traversed []string) bool {
-	if len(tokens) == 0 {
+// walkObject reports whether a merge patch value defines the field at segments.
+// Only a segment with an index selects a list element; a key that merely looks
+// indexed, such as 'foo[1]', is looked up as written.
+func walkObject(curr any, segments []pathparse.Segment, resource workloadinterface.IMetadata, traversed []pathparse.Segment) bool {
+	if len(segments) == 0 {
 		return curr != nil
 	}
-	token := tokens[0]
+	seg := segments[0]
 	switch val := curr.(type) {
 	case map[string]any:
-		if idx := strings.Index(token, "["); idx >= 0 && strings.HasSuffix(token, "]") {
-			fieldName := token[:idx]
-			subVal, ok := val[fieldName]
-			if !ok {
-				return false
-			}
-			indexStr := token[idx+1 : len(token)-1]
-			arrIndex, err := strconv.Atoi(indexStr)
-			if err != nil {
-				return false
-			}
-			prefix := append(traversed, token)
-			targetName := getRenderedElementName(resource, prefix)
-			if subSlice, ok := subVal.([]any); ok {
-				if targetName != "" {
-					for _, item := range subSlice {
-						if itemMap, ok := item.(map[string]any); ok {
-							if n, ok := itemMap["name"].(string); ok && n == targetName {
-								return walkObject(item, tokens[1:], resource, prefix)
-							}
-						}
-					}
-					return false
-				}
-				if arrIndex >= 0 && arrIndex < len(subSlice) {
-					return walkObject(subSlice[arrIndex], tokens[1:], resource, prefix)
-				}
-				return false
-			}
-			return false
-		}
-		subVal, ok := val[token]
+		subVal, ok := val[seg.Key]
 		if !ok {
 			return false
 		}
-		return walkObject(subVal, tokens[1:], resource, append(traversed, token))
-	case []any:
-		if strings.HasPrefix(token, "[") && strings.HasSuffix(token, "]") {
-			indexStr := token[1 : len(token)-1]
-			arrIndex, err := strconv.Atoi(indexStr)
-			if err != nil {
-				return false
+		prefix := append(traversed, seg)
+		if seg.Index < 0 {
+			// A present final key also writes the path when null deletes it.
+			if len(segments) == 1 {
+				return true
 			}
-			targetName := getRenderedElementName(resource, traversed)
-			if targetName != "" {
-				for _, item := range val {
-					if itemMap, ok := item.(map[string]any); ok {
-						if n, ok := itemMap["name"].(string); ok && n == targetName {
-							return walkObject(item, tokens[1:], resource, traversed)
-						}
+			return walkObject(subVal, segments[1:], resource, prefix)
+		}
+		subSlice, ok := subVal.([]any)
+		if !ok {
+			return false
+		}
+		if targetName := getRenderedElementName(resource, prefix); targetName != "" {
+			for _, item := range subSlice {
+				if itemMap, ok := item.(map[string]any); ok {
+					if n, ok := itemMap["name"].(string); ok && n == targetName {
+						return walkObject(item, segments[1:], resource, prefix)
 					}
 				}
-				return false
-			}
-			if arrIndex >= 0 && arrIndex < len(val) {
-				return walkObject(val[arrIndex], tokens[1:], resource, traversed)
 			}
 			return false
 		}
+		return seg.Index < len(subSlice) && walkObject(subSlice[seg.Index], segments[1:], resource, prefix)
+	case []any:
 		for _, item := range val {
-			if walkObject(item, tokens, resource, traversed) {
+			if walkObject(item, segments, resource, traversed) {
 				return true
 			}
 		}
-		return false
 	}
 	return false
 }

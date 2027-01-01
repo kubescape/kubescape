@@ -76,6 +76,7 @@ func checkHostNamespaces(podSpec corev1.PodSpec) []Violation {
 		violations = append(violations, Violation{
 			Check:       "HostNetwork",
 			Level:       Baseline,
+			Subject:     "hostNetwork",
 			Description: "pod has hostNetwork enabled",
 		})
 	}
@@ -83,6 +84,7 @@ func checkHostNamespaces(podSpec corev1.PodSpec) []Violation {
 		violations = append(violations, Violation{
 			Check:       "HostPID",
 			Level:       Baseline,
+			Subject:     "hostPID",
 			Description: "pod has hostPID enabled",
 		})
 	}
@@ -90,6 +92,7 @@ func checkHostNamespaces(podSpec corev1.PodSpec) []Violation {
 		violations = append(violations, Violation{
 			Check:       "HostIPC",
 			Level:       Baseline,
+			Subject:     "hostIPC",
 			Description: "pod has hostIPC enabled",
 		})
 	}
@@ -98,6 +101,7 @@ func checkHostNamespaces(podSpec corev1.PodSpec) []Violation {
 		violations = append(violations, Violation{
 			Check:       "HostProcess",
 			Level:       Baseline,
+			Subject:     "securityContext.windowsOptions.hostProcess",
 			Description: "pod sets windowsOptions.hostProcess to true",
 		})
 	}
@@ -115,11 +119,23 @@ func checkHostProcess(c corev1.Container, containerType string) []Violation {
 				Level:         Baseline,
 				Container:     c.Name,
 				ContainerType: containerType,
+				Subject:       "securityContext.windowsOptions.hostProcess",
 				Description:   fmt.Sprintf("%s %q sets windowsOptions.hostProcess to true", containerType, c.Name),
 			},
 		}
 	}
 	return nil
+}
+
+func containerPortSubject(p corev1.ContainerPort) string {
+	if p.Name != "" {
+		return "portName:" + p.Name
+	}
+	protocol := p.Protocol
+	if protocol == "" {
+		protocol = corev1.ProtocolTCP
+	}
+	return fmt.Sprintf("port:%d/%s", p.ContainerPort, protocol)
 }
 
 // checkHostPorts implements PSS Baseline §HostPorts.
@@ -128,35 +144,34 @@ func checkHostPorts(podSpec corev1.PodSpec) []Violation {
 	var violations []Violation
 	checkPorts := func(containers []corev1.Container, kind string) {
 		for _, c := range containers {
-			for _, p := range c.Ports {
-				if p.HostPort > 0 {
-					violations = append(violations, Violation{
-						Check:         "HostPorts",
-						Level:         Baseline,
-						Container:     c.Name,
-						ContainerType: kind,
-						Description:   fmt.Sprintf("%s %q binds hostPort %d", kind, c.Name, p.HostPort),
-					})
-				}
-			}
+			violations = append(violations, checkContainerHostPorts(c, kind)...)
 		}
 	}
 
 	checkPorts(podSpec.Containers, "container")
 	checkPorts(podSpec.InitContainers, "initContainer")
+	ephemeral := make([]corev1.Container, 0, len(podSpec.EphemeralContainers))
 	for _, ec := range podSpec.EphemeralContainers {
-		c := ephemeralToContainer(ec)
-		for _, p := range c.Ports {
-			if p.HostPort > 0 {
-				violations = append(violations, Violation{
-					Check:         "HostPorts",
-					Level:         Baseline,
-					Container:     c.Name,
-					ContainerType: "ephemeralContainer",
-					Description:   fmt.Sprintf("ephemeralContainer %q binds hostPort %d", c.Name, p.HostPort),
-				})
-			}
+		ephemeral = append(ephemeral, ephemeralToContainer(ec))
+	}
+	checkPorts(ephemeral, "ephemeralContainer")
+	return violations
+}
+
+func checkContainerHostPorts(c corev1.Container, containerType string) []Violation {
+	var violations []Violation
+	for _, p := range c.Ports {
+		if p.HostPort <= 0 {
+			continue
 		}
+		violations = append(violations, Violation{
+			Check:         "HostPorts",
+			Level:         Baseline,
+			Container:     c.Name,
+			ContainerType: containerType,
+			Subject:       containerPortSubject(p),
+			Description:   fmt.Sprintf("%s %q binds hostPort %d", containerType, c.Name, p.HostPort),
+		})
 	}
 	return violations
 }
@@ -171,6 +186,7 @@ func checkVolumes(podSpec corev1.PodSpec) []Violation {
 			violations = append(violations, Violation{
 				Check:       "HostPath",
 				Level:       Baseline,
+				Subject:     "volume:" + vol.Name,
 				Description: fmt.Sprintf("pod uses hostPath volume %q", vol.Name),
 			})
 		}
@@ -179,6 +195,7 @@ func checkVolumes(podSpec corev1.PodSpec) []Violation {
 			violations = append(violations, Violation{
 				Check:       "Volumes",
 				Level:       Restricted,
+				Subject:     "volume:" + vol.Name,
 				Description: fmt.Sprintf("volume %q uses type %q; Restricted allows only: %s", vol.Name, volType, restrictedVolumeTypesList),
 			})
 		}
@@ -198,6 +215,7 @@ func checkSysctls(podSpec corev1.PodSpec) []Violation {
 			violations = append(violations, Violation{
 				Check:       "Sysctls",
 				Level:       Baseline,
+				Subject:     "sysctl:" + s.Name,
 				Description: fmt.Sprintf("sysctl %q is not in the allowed safe sysctls set", s.Name),
 			})
 		}
@@ -215,6 +233,7 @@ func checkPrivileged(c corev1.Container, containerType string) []Violation {
 				Level:         Baseline,
 				Container:     c.Name,
 				ContainerType: containerType,
+				Subject:       "securityContext.privileged",
 				Description:   fmt.Sprintf("%s %q is privileged", containerType, c.Name),
 			},
 		}
@@ -235,6 +254,7 @@ func checkCapabilities(c corev1.Container, containerType string) []Violation {
 			Level:         Restricted,
 			Container:     c.Name,
 			ContainerType: containerType,
+			Subject:       "securityContext.capabilities",
 			Description:   fmt.Sprintf("%s %q must drop ALL capabilities; securityContext.capabilities is unset", containerType, c.Name),
 		})
 		return violations
@@ -248,6 +268,7 @@ func checkCapabilities(c corev1.Container, containerType string) []Violation {
 				Level:         Baseline,
 				Container:     c.Name,
 				ContainerType: containerType,
+				Subject:       "capabilities.add:" + string(cap),
 				Description:   fmt.Sprintf("%s %q adds capability %s; not in Baseline allowed set", containerType, c.Name, cap),
 			})
 		}
@@ -267,6 +288,7 @@ func checkCapabilities(c corev1.Container, containerType string) []Violation {
 			Level:         Restricted,
 			Container:     c.Name,
 			ContainerType: containerType,
+			Subject:       "capabilities.drop",
 			Description:   fmt.Sprintf("%s %q capabilities.drop must include ALL", containerType, c.Name),
 		})
 	}
@@ -279,6 +301,7 @@ func checkCapabilities(c corev1.Container, containerType string) []Violation {
 				Level:         Restricted,
 				Container:     c.Name,
 				ContainerType: containerType,
+				Subject:       "capabilities.add:" + string(cap),
 				Description:   fmt.Sprintf("%s %q adds capability %s; Restricted only allows NET_BIND_SERVICE", containerType, c.Name, cap),
 			})
 		}
@@ -302,6 +325,7 @@ func checkProcMount(podSpec corev1.PodSpec, c corev1.Container, containerType st
 				Level:         level,
 				Container:     c.Name,
 				ContainerType: containerType,
+				Subject:       "securityContext.procMount",
 				Description:   fmt.Sprintf("%s %q sets procMount %q; must be Default or unset", containerType, c.Name, *c.SecurityContext.ProcMount),
 			},
 		}
@@ -320,6 +344,7 @@ func checkPodSELinux(podSpec corev1.PodSpec) []Violation {
 		violations = append(violations, Violation{
 			Check:       "SELinuxOptions",
 			Level:       Baseline,
+			Subject:     "securityContext.seLinuxOptions.user",
 			Description: fmt.Sprintf("pod sets custom SELinux user %q; must be unset", opt.User),
 		})
 	}
@@ -327,6 +352,7 @@ func checkPodSELinux(podSpec corev1.PodSpec) []Violation {
 		violations = append(violations, Violation{
 			Check:       "SELinuxOptions",
 			Level:       Baseline,
+			Subject:     "securityContext.seLinuxOptions.role",
 			Description: fmt.Sprintf("pod sets custom SELinux role %q; must be unset", opt.Role),
 		})
 	}
@@ -334,6 +360,7 @@ func checkPodSELinux(podSpec corev1.PodSpec) []Violation {
 		violations = append(violations, Violation{
 			Check:       "SELinuxOptions",
 			Level:       Baseline,
+			Subject:     "securityContext.seLinuxOptions.type",
 			Description: fmt.Sprintf("pod sets custom SELinux type %q; not in allowed set", opt.Type),
 		})
 	}
@@ -353,6 +380,7 @@ func checkSELinux(c corev1.Container, containerType string) []Violation {
 			Level:         Baseline,
 			Container:     c.Name,
 			ContainerType: containerType,
+			Subject:       "securityContext.seLinuxOptions.user",
 			Description:   fmt.Sprintf("%s %q sets custom SELinux user %q; must be unset", containerType, c.Name, opt.User),
 		})
 	}
@@ -362,6 +390,7 @@ func checkSELinux(c corev1.Container, containerType string) []Violation {
 			Level:         Baseline,
 			Container:     c.Name,
 			ContainerType: containerType,
+			Subject:       "securityContext.seLinuxOptions.role",
 			Description:   fmt.Sprintf("%s %q sets custom SELinux role %q; must be unset", containerType, c.Name, opt.Role),
 		})
 	}
@@ -371,6 +400,7 @@ func checkSELinux(c corev1.Container, containerType string) []Violation {
 			Level:         Baseline,
 			Container:     c.Name,
 			ContainerType: containerType,
+			Subject:       "securityContext.seLinuxOptions.type",
 			Description:   fmt.Sprintf("%s %q sets custom SELinux type %q; not in allowed set", containerType, c.Name, opt.Type),
 		})
 	}
@@ -392,6 +422,7 @@ func checkPodSeccompProfile(podSpec corev1.PodSpec) []Violation {
 		{
 			Check:       "SeccompProfile",
 			Level:       Baseline,
+			Subject:     "securityContext.seccompProfile.type",
 			Description: "pod seccomp profile must be RuntimeDefault or Localhost",
 		},
 	}
@@ -417,6 +448,7 @@ func checkSeccompProfile(podSpec corev1.PodSpec, c corev1.Container, containerTy
 			Level:         Baseline,
 			Container:     c.Name,
 			ContainerType: containerType,
+			Subject:       "securityContext.seccompProfile.type",
 			Description:   fmt.Sprintf("%s %q has seccomp profile %q", containerType, c.Name, effectiveProfile.Type),
 		})
 	}
@@ -427,6 +459,7 @@ func checkSeccompProfile(podSpec corev1.PodSpec, c corev1.Container, containerTy
 			Level:         Restricted,
 			Container:     c.Name,
 			ContainerType: containerType,
+			Subject:       "securityContext.seccompProfile.type",
 			Description:   fmt.Sprintf("%s %q seccomp profile must be RuntimeDefault or Localhost", containerType, c.Name),
 		})
 	}
@@ -446,6 +479,7 @@ func checkPodAppArmorProfile(podSpec corev1.PodSpec) []Violation {
 		{
 			Check:       "AppArmorProfile",
 			Level:       Baseline,
+			Subject:     "securityContext.appArmorProfile.type",
 			Description: fmt.Sprintf("pod has AppArmor profile %q", podSpec.SecurityContext.AppArmorProfile.Type),
 		},
 	}
@@ -469,6 +503,7 @@ func checkAppArmorProfile(podSpec corev1.PodSpec, c corev1.Container, containerT
 			Level:         Baseline,
 			Container:     c.Name,
 			ContainerType: containerType,
+			Subject:       "securityContext.appArmorProfile.type",
 			Description:   fmt.Sprintf("%s %q has AppArmor profile %q", containerType, c.Name, effectiveProfile.Type),
 		})
 	}
@@ -531,6 +566,7 @@ func checkHostProbesAndLifecycle(c corev1.Container, containerType string) []Vio
 			Level:         Baseline,
 			Container:     c.Name,
 			ContainerType: containerType,
+			Subject:       field + ".host",
 			Description:   fmt.Sprintf("%s %q sets %s.host to %q; must be unset", containerType, c.Name, field, host),
 		})
 	}
@@ -555,6 +591,7 @@ func checkAllowPrivilegeEscalation(c corev1.Container, containerType string) []V
 				Level:         Restricted,
 				Container:     c.Name,
 				ContainerType: containerType,
+				Subject:       "securityContext.allowPrivilegeEscalation",
 				Description:   fmt.Sprintf("%s %q allowPrivilegeEscalation must be false", containerType, c.Name),
 			},
 		}
@@ -587,6 +624,7 @@ func checkRunAsNonRoot(podSpec corev1.PodSpec, c corev1.Container, containerType
 				Level:         Restricted,
 				Container:     c.Name,
 				ContainerType: containerType,
+				Subject:       "securityContext.runAsNonRoot",
 				Description:   fmt.Sprintf("%s %q must set runAsNonRoot to true", containerType, c.Name),
 			},
 		}
@@ -619,6 +657,7 @@ func checkRunAsUser(podSpec corev1.PodSpec, c corev1.Container, containerType st
 				Level:         Restricted,
 				Container:     c.Name,
 				ContainerType: containerType,
+				Subject:       "securityContext.runAsUser",
 				Description:   fmt.Sprintf("%s %q runAsUser must not be 0", containerType, c.Name),
 			},
 		}
@@ -651,6 +690,7 @@ func checkLegacyAppArmor(annotations map[string]string) []Violation {
 					Level:         Baseline,
 					Container:     containerName,
 					ContainerType: containerType,
+					Subject:       "annotation:" + k,
 					Description: fmt.Sprintf("%s %q has forbidden legacy AppArmor profile %q; allowed values are empty, %q, or %q",
 						containerType, containerName, v, corev1.DeprecatedAppArmorBetaProfileRuntimeDefault, corev1.DeprecatedAppArmorBetaProfileNamePrefix+"*"),
 				})

@@ -159,7 +159,7 @@ func TestSummarizeAppliesThresholdToRegressionBucketsOnly(t *testing.T) {
 	assert.Equal(t, 2, got.Buckets["new"].Count)
 	assert.Equal(t, []ControlCounter{
 		{ControlID: "C-0003", ControlName: "High", Severity: "high", Count: 1},
-		{ControlID: "C-0004", ControlName: "Unknown", Count: 1},
+		{ControlID: "C-0004", ControlName: "Unknown", Severity: "unknown", Count: 1},
 	}, got.Buckets["new"].Controls)
 	assert.Equal(t, 1, got.Buckets["resolved"].Count)
 	assert.Equal(t, 1, got.Buckets["unchanged"].Count)
@@ -167,7 +167,7 @@ func TestSummarizeAppliesThresholdToRegressionBucketsOnly(t *testing.T) {
 	assert.Equal(t, []ControlCounter{
 		{ControlID: "C-0008", ControlName: "Critical incomparable", Severity: "critical", Count: 1},
 		{ControlID: "C-0003", ControlName: "High", Severity: "high", Count: 1},
-		{ControlID: "C-0004", ControlName: "Unknown", Count: 1},
+		{ControlID: "C-0004", ControlName: "Unknown", Severity: "unknown", Count: 1},
 	}, got.TopControls)
 }
 
@@ -195,7 +195,7 @@ func TestTopRegressionControlsSortByCountSeverityAndID(t *testing.T) {
 		{ControlID: "C-0001", ControlName: "Critical two", Severity: "critical", Count: 2},
 		{ControlID: "C-0002", ControlName: "High one", Severity: "high", Count: 2},
 		{ControlID: "C-0003", ControlName: "Medium two", Severity: "medium", Count: 2},
-		{ControlID: "C-0004", ControlName: "Unknown one", Count: 1},
+		{ControlID: "C-0004", ControlName: "Unknown one", Severity: "unknown", Count: 1},
 	}, got.TopControls)
 }
 
@@ -434,10 +434,180 @@ func TestSummarizeNormalizesMissingLabels(t *testing.T) {
 	got := Summarize(cs, "")
 
 	assert.Equal(t, []SeveritySummary{{Severity: "unknown", Buckets: BucketSummary{New: 1}}}, got.Severities)
-	assert.Equal(t, []ControlSummary{{ControlID: "unknown", ControlName: "Missing identifiers", Buckets: BucketSummary{New: 1}}}, got.Controls)
+	assert.Equal(t, []ControlSummary{{ControlID: "unknown", ControlName: "Missing identifiers", Severity: "unknown", Buckets: BucketSummary{New: 1}}}, got.Controls)
 	assert.Equal(t, []ResourceSummary{{ResourceID: "unknown", Buckets: BucketSummary{New: 1}}}, got.Resources)
-	assert.Equal(t, []ControlCounter{{ControlID: "unknown", ControlName: "Missing identifiers", Count: 1}}, got.TopControls)
+	assert.Equal(t, []ControlCounter{{ControlID: "unknown", ControlName: "Missing identifiers", Severity: "unknown", Count: 1}}, got.TopControls)
 	assert.Equal(t, []ResourceCounter{{ResourceID: "unknown", Count: 1}}, got.TopResources)
+}
+
+func TestSummarizeSeverityLabelsAreCaseInsensitive(t *testing.T) {
+	cs := &ChangeSet{
+		New: []ControlChange{
+			change("pod-a", "C-0001", "Forbidden registries", "High"),
+			change("pod-b", "C-0001", "Forbidden registries", "high"),
+			change("pod-c", "C-0002", "Privileged containers", "CRITICAL"),
+		},
+		Incomparable: []ControlChange{
+			change("pod-d", "C-0003", "HostPath mount", " critical "),
+			change("pod-e", "C-0004", "Capabilities", ""),
+		},
+	}
+
+	got := Summarize(cs, " HIGH ")
+
+	assert.Equal(t, "high", got.Threshold)
+	assert.Equal(t, []SeverityCounter{
+		{Severity: "critical", Count: 1},
+		{Severity: "high", Count: 2},
+	}, got.Buckets["new"].Severities)
+	assert.Equal(t, []SeverityCounter{
+		{Severity: "critical", Count: 1},
+		{Severity: "unknown", Count: 1},
+	}, got.Buckets["incomparable"].Severities)
+	assert.Equal(t, []SeveritySummary{
+		{Severity: "critical", Buckets: BucketSummary{New: 1, Incomparable: 1}},
+		{Severity: "high", Buckets: BucketSummary{New: 2}},
+		{Severity: "unknown", Buckets: BucketSummary{Incomparable: 1}},
+	}, got.Severities)
+	assert.Equal(t, []ControlSummary{
+		{
+			ControlID:   "C-0001",
+			ControlName: "Forbidden registries",
+			Severity:    "high",
+			Buckets:     BucketSummary{New: 2},
+		},
+		{
+			ControlID:   "C-0002",
+			ControlName: "Privileged containers",
+			Severity:    "critical",
+			Buckets:     BucketSummary{New: 1},
+		},
+		{
+			ControlID:   "C-0003",
+			ControlName: "HostPath mount",
+			Severity:    "critical",
+			Buckets:     BucketSummary{Incomparable: 1},
+		},
+		{
+			ControlID:   "C-0004",
+			ControlName: "Capabilities",
+			Severity:    "unknown",
+			Buckets:     BucketSummary{Incomparable: 1},
+		},
+	}, got.Controls)
+}
+
+func TestSummarizeBackfillsControlMetadataInBuckets(t *testing.T) {
+	cs := &ChangeSet{
+		New: []ControlChange{
+			change("pod-a", "C-0001", " \t ", "  "),
+			change("pod-b", "C-0001", "Forbidden registries", "High"),
+		},
+		Incomparable: []ControlChange{
+			change("pod-c", "C-0002", "", ""),
+		},
+	}
+
+	got := Summarize(cs, "")
+
+	assert.Equal(t, []ControlCounter{
+		{ControlID: "C-0001", ControlName: "Forbidden registries", Severity: "high", Count: 2},
+	}, got.Buckets["new"].Controls)
+	assert.Equal(t, []ControlCounter{
+		{ControlID: "C-0002", Severity: "unknown", Count: 1},
+	}, got.Buckets["incomparable"].Controls)
+	assert.Equal(t, []ControlSummary{
+		{
+			ControlID:   "C-0001",
+			ControlName: "Forbidden registries",
+			Severity:    "high",
+			Buckets:     BucketSummary{New: 2},
+		},
+		{
+			ControlID: "C-0002",
+			Severity:  "unknown",
+			Buckets:   BucketSummary{Incomparable: 1},
+		},
+	}, got.Controls)
+	assert.Equal(t, []ControlCounter{
+		{ControlID: "C-0001", ControlName: "Forbidden registries", Severity: "high", Count: 2},
+		{ControlID: "C-0002", Severity: "unknown", Count: 1},
+	}, got.TopControls)
+}
+
+func TestPrintSummaryFormatsNormalizeSeverityLabels(t *testing.T) {
+	cs := &ChangeSet{
+		New: []ControlChange{
+			change("pod-a", "C-0001", "", "High"),
+			change("pod-b", "C-0001", "Forbidden registries", "high"),
+			change("pod-c", "C-0002", "Privileged containers", "CRITICAL"),
+		},
+	}
+	wantSeverities := []SeveritySummary{
+		{Severity: "critical", Buckets: BucketSummary{New: 1}},
+		{Severity: "high", Buckets: BucketSummary{New: 2}},
+	}
+	wantBucketControls := []ControlCounter{
+		{ControlID: "C-0001", ControlName: "Forbidden registries", Severity: "high", Count: 2},
+		{ControlID: "C-0002", ControlName: "Privileged containers", Severity: "critical", Count: 1},
+	}
+
+	t.Run("summary-json", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, PrintSummaryJSON(&out, cs, "HIGH"))
+
+		var decoded Summary
+		require.NoError(t, json.Unmarshal(out.Bytes(), &decoded))
+		assert.Equal(t, "high", decoded.Threshold)
+		assert.Equal(t, wantSeverities, decoded.Severities)
+		assert.Equal(t, wantBucketControls, decoded.Buckets["new"].Controls)
+		assert.Equal(t, []ControlSummary{
+			{
+				ControlID:   "C-0001",
+				ControlName: "Forbidden registries",
+				Severity:    "high",
+				Buckets:     BucketSummary{New: 2},
+			},
+			{
+				ControlID:   "C-0002",
+				ControlName: "Privileged containers",
+				Severity:    "critical",
+				Buckets:     BucketSummary{New: 1},
+			},
+		}, decoded.Controls)
+	})
+
+	t.Run("summary-yaml", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, PrintSummaryYAML(&out, cs, " HIGH "))
+
+		var decoded Summary
+		require.NoError(t, yaml.Unmarshal(out.Bytes(), &decoded))
+		assert.Equal(t, "high", decoded.Threshold)
+		assert.Equal(t, wantSeverities, decoded.Severities)
+		assert.Equal(t, wantBucketControls, decoded.Buckets["new"].Controls)
+	})
+
+	t.Run("summary-csv", func(t *testing.T) {
+		var out bytes.Buffer
+		require.NoError(t, PrintSummaryCSV(&out, cs, "HIGH"))
+
+		records, err := csv.NewReader(strings.NewReader(out.String())).ReadAll()
+		require.NoError(t, err)
+		assert.Contains(t, records, []string{"metadata", "threshold", "", "", "", "", "", "high"})
+		assert.Contains(t, records, []string{"bucket_severity", "", "new", "critical", "", "", "", "1"})
+		assert.Contains(t, records, []string{"bucket_severity", "", "new", "high", "", "", "", "2"})
+		assert.Contains(t, records, []string{"bucket_control", "", "new", "high", "C-0001", "Forbidden registries", "", "2"})
+		assert.Contains(t, records, []string{"bucket_control", "", "new", "critical", "C-0002", "Privileged containers", "", "1"})
+		assert.Contains(t, records, []string{"control", "", "new", "high", "C-0001", "Forbidden registries", "", "2"})
+		assert.Contains(t, records, []string{"top_control", "", "regressions", "high", "C-0001", "Forbidden registries", "", "2"})
+		for _, row := range records {
+			for _, cell := range row {
+				assert.NotEqual(t, "High", cell, "summary CSV must not emit mixed-case severity labels")
+				assert.NotEqual(t, "CRITICAL", cell, "summary CSV must not emit mixed-case severity labels")
+			}
+		}
+	})
 }
 
 func change(resourceID, controlID, controlName, severity string) ControlChange {

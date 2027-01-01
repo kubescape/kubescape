@@ -710,3 +710,14 @@ func TestBuildScanCoverage_ScopedToActiveControls(t *testing.T) {
 		assert.False(t, coverage.Degraded)
 	})
 }
+
+func TestCoverageCountsMissingNamespaceControlOnce(t *testing.T) {
+	coverage := ScanCoverage{
+		NotEvaluatedControls:     []NotEvaluatedControl{{ControlID: "C-1"}},
+		MissingNamespaceControls: []string{"C-1", "C-2", "C-2"},
+	}
+	coverage.ComputeCoverageScore(4)
+	assert.Equal(t, 2, coverage.EvaluatedControls)
+	assert.Equal(t, float32(50), coverage.CoverageScore)
+	assert.True(t, coverage.Degraded)
+}

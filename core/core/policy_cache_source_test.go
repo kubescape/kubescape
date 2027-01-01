@@ -46,7 +46,7 @@ func TestPolicyCacheSourceIsolation(t *testing.T) {
 		return path
 	}
 	exceptionFile := func(name, exceptionName string) string {
-		b, err := json.Marshal([]armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: exceptionName}}})
+		b, err := json.Marshal([]armotypes.PostureExceptionPolicy{{PortalBase: armotypes.PortalBase{Name: exceptionName}, PosturePolicies: []armotypes.PosturePolicy{{ControlID: "C-0002"}}}})
 		require.NoError(t, err)
 		return writeFile(name, string(b))
 	}

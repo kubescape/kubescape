@@ -20,6 +20,7 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/html"
 )
 
 func TestNewHtmlPrinter(t *testing.T) {
@@ -247,8 +248,9 @@ func TestHtmlPrinter_ActionPrint_CombinedPostureAndImageScan(t *testing.T) {
 	htmlContent := string(content)
 
 	assert.Contains(t, htmlContent, "<h1>Kubescape Scan Report</h1>")
-	assert.Contains(t, htmlContent, "<h2>Images scanned:</h2>")
+	assert.Contains(t, htmlContent, `<h2 id="images-scanned" tabindex="-1">Images scanned:</h2>`)
 	assert.Contains(t, htmlContent, "registry.example.com/combined-html:v1")
+	assertHTMLReportContents(t, htmlContent, "summary", "details", "failed-resources", "images-scanned", "vulnerabilities")
 }
 
 func TestHtmlPrinter_ActionPrint_ImageScanShowsKEVAndEPSS(t *testing.T) {
@@ -337,11 +339,12 @@ func TestHtmlPrinter_ActionPrint_CoverageSectionPresent(t *testing.T) {
 	assert.NoError(t, err)
 	htmlContent := string(content)
 
-	assert.Contains(t, htmlContent, "<h2>Scan Coverage</h2>")
+	assert.Contains(t, htmlContent, `<h2 id="scan-coverage" tabindex="-1">Scan Coverage</h2>`)
 	assert.Contains(t, htmlContent, "Coverage Score:</strong> 85% ⚠️ Degraded")
 	assert.Contains(t, htmlContent, "Evaluated 17 of 20 controls")
 	assert.Contains(t, htmlContent, "<td>C-0099</td>")
 	assert.Contains(t, htmlContent, "<td>missing: apps/v1/daemonsets</td>")
+	assertHTMLReportContents(t, htmlContent, "summary", "details", "scan-coverage", "failed-resources")
 }
 
 func TestHtmlPrinter_ActionPrint_CoverageSectionOmittedWhenPerfect(t *testing.T) {
@@ -366,7 +369,8 @@ func TestHtmlPrinter_ActionPrint_CoverageSectionOmittedWhenPerfect(t *testing.T)
 	assert.NoError(t, err)
 	htmlContent := string(content)
 
-	assert.NotContains(t, htmlContent, "<h2>Scan Coverage</h2>")
+	assert.NotContains(t, htmlContent, "Scan Coverage")
+	assertHTMLReportContents(t, htmlContent, "summary", "details", "failed-resources")
 }
 
 func TestHtmlPrinter_ActionPrint_CoverageSkippedControlTable(t *testing.T) {
@@ -404,7 +408,7 @@ func TestHtmlPrinter_ActionPrint_CoverageSkippedControlTable(t *testing.T) {
 	assert.NoError(t, err)
 	htmlContent := string(content)
 
-	assert.Contains(t, htmlContent, "<h2>Scan Coverage</h2>")
+	assert.Contains(t, htmlContent, `<h2 id="scan-coverage" tabindex="-1">Scan Coverage</h2>`)
 	assert.Contains(t, htmlContent, "<td>C-0070</td>")
 	assert.Contains(t, htmlContent, "<td>Host IPC</td>")
 	assert.Contains(t, htmlContent, "<td>irrelevant: no matching resources in cluster</td>")
@@ -472,6 +476,7 @@ func TestHtmlPrinter_ActionPrint_NilReport(t *testing.T) {
 
 	hp := NewHtmlPrinter(false)
 	require.NoError(t, hp.SetWriter(ctx, out))
+	t.Cleanup(func() { _ = hp.CloseWriter() })
 
 	session := &cautils.OPASessionObj{Report: nil}
 	assert.NotPanics(t, func() {
@@ -504,6 +509,7 @@ func TestHtmlPrinter_ActionPrint_NilReport_FallbackToImageScan(t *testing.T) {
 	assert.Contains(t, htmlContent, "Vulnerabilities:")
 	assert.Contains(t, htmlContent, "CVE-KEPT")
 	assert.NotContains(t, htmlContent, "Summary:")
+	assertHTMLReportContents(t, htmlContent, "images-scanned", "vulnerabilities")
 }
 
 // TestHtmlPrinter_ActionPrint_ValidHTMLTableStructure ensures that rendered HTML reports
@@ -577,6 +583,94 @@ func TestHtmlPrinter_ActionPrint_ValidHTMLTableStructure(t *testing.T) {
 
 	// Ensure no stray </div> in failed resources section
 	assert.NotContains(t, htmlContent, "</div>")
+	assert.Contains(t, htmlContent, `<td class="controlNameCell">Test Control 1</td>`)
+	assert.Contains(t, htmlContent, "<h3>Name: test-pod</h3>")
+	assertHTMLReportContents(t, htmlContent, "summary", "details", "scan-coverage", "failed-resources", "images-scanned", "vulnerabilities")
+}
+
+func assertHTMLReportContents(t *testing.T, report string, sections ...string) {
+	t.Helper()
+	doc, err := html.Parse(strings.NewReader(report))
+	require.NoError(t, err)
+
+	var nav *html.Node
+	var headingIDs []string
+	targets := make(map[string]*html.Node)
+	for node := range doc.Descendants() {
+		if node.Type != html.ElementNode {
+			continue
+		}
+		if id := htmlReportAttr(node, "id"); id != "" {
+			require.NotContains(t, targets, id, "duplicate ID")
+			targets[id] = node
+		}
+		switch node.Data {
+		case "nav":
+			require.Nil(t, nav, "only one navigation landmark is expected")
+			nav = node
+		case "h2":
+			require.NotNil(t, nav, "navigation should precede the report sections")
+			headingIDs = append(headingIDs, htmlReportAttr(node, "id"))
+		}
+	}
+	assert.Equal(t, sections, headingIDs, "section order")
+	require.NotNil(t, nav)
+	assert.Equal(t, "Report contents", htmlReportAttr(nav, "aria-label"))
+
+	var hrefs []string
+	for node := range nav.Descendants() {
+		if node.Type != html.ElementNode || node.Data != "a" {
+			continue
+		}
+		href := htmlReportAttr(node, "href")
+		id, ok := strings.CutPrefix(href, "#")
+		require.True(t, ok, "expected an in-page link, got %q", href)
+		hrefs = append(hrefs, id)
+		target := targets[id]
+		require.NotNil(t, target, "missing target for %q", href)
+		require.Equal(t, "h2", target.Data)
+		assert.Equal(t, "-1", htmlReportAttr(target, "tabindex"))
+		require.NotNil(t, node.FirstChild, "missing link text for %q", href)
+		require.NotNil(t, target.FirstChild, "missing heading text for %q", href)
+		assert.Equal(t, strings.TrimSuffix(target.FirstChild.Data, ":"), node.FirstChild.Data)
+	}
+	assert.Equal(t, sections, hrefs, "navigation order")
+}
+
+func htmlReportAttr(node *html.Node, key string) string {
+	for _, attr := range node.Attr {
+		if attr.Key == key {
+			return attr.Val
+		}
+	}
+	return ""
+}
+
+func TestHtmlPrinter_Render_EmptyReportAndPrintStyles(t *testing.T) {
+	var buf strings.Builder
+	require.NoError(t, newHTMLReportTemplate().Execute(&buf, HTMLReportingCtx{}))
+	doc, err := html.Parse(strings.NewReader(buf.String()))
+	require.NoError(t, err)
+
+	var printStyles *html.Node
+	for node := range doc.Descendants() {
+		if node.Type != html.ElementNode {
+			continue
+		}
+		assert.NotEqual(t, "nav", node.Data, "an empty report should have no contents")
+		assert.NotEqual(t, "h2", node.Data, "an empty report should have no sections")
+		if node.Data == "style" && htmlReportAttr(node, "media") == "print" {
+			require.Nil(t, printStyles)
+			assert.Equal(t, "head", node.Parent.Data)
+			printStyles = node
+		}
+	}
+	require.NotNil(t, printStyles)
+	require.NotNil(t, printStyles.FirstChild)
+	css := printStyles.FirstChild.Data
+	assert.Regexp(t, `nav[^{}]*\{\s*display:\s*none;`, css)
+	assert.Regexp(t, `thead\s*\{\s*display:\s*table-header-group;`, css)
+	assert.Contains(t, css, "overflow-wrap: anywhere")
 }
 
 func TestHtmlPrinter_ResourceTable_NilSafety(t *testing.T) {

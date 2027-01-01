@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -96,11 +97,6 @@ func TestUpdateConfigEmptyFieldsFromCredentialsSecret_PropagatesContextValues(t 
 func TestUpdateConfigEmptyFields_ContextCancellationUnblocksSlowAPIServer(t *testing.T) {
 	// Simulates an unreachable API server: the request hangs until the caller's
 	// context is cancelled. With context.Background() this never returns.
-	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		<-req.Context().Done()
-		return nil, req.Context().Err()
-	})
-
 	testCases := []struct {
 		name string
 		call func(*ClusterConfig, context.Context) error
@@ -117,17 +113,25 @@ func TestUpdateConfigEmptyFields_ContextCancellationUnblocksSlowAPIServer(t *tes
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				close(started)
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			})
 			c := newTestClusterConfig(t, rt)
 
 			ctx, cancel := context.WithCancel(context.Background())
-			go func() {
-				time.Sleep(50 * time.Millisecond)
-				cancel()
-			}()
 			defer cancel()
 
 			done := make(chan error, 1)
 			go func() { done <- tc.call(c, ctx) }()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request did not reach the test transport")
+			}
+			cancel()
 
 			select {
 			case err := <-done:
@@ -143,6 +147,11 @@ func TestUpdateConfigEmptyFields_ContextCancellationUnblocksSlowAPIServer(t *tes
 }
 
 func TestUpdateConfigEmptyFields_ContextTimeoutIsRespected(t *testing.T) {
+	synctest.Test(t, checkClusterConfigContextTimeout)
+}
+
+func checkClusterConfigContextTimeout(t *testing.T) {
+	t.Helper()
 	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		<-req.Context().Done()
 		return nil, req.Context().Err()

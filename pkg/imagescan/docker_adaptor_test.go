@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -347,19 +348,26 @@ func TestDockerAdaptor_HugeRetryAfterIsCappedNotIgnored(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	adaptor := NewDockerAdaptor(
-		WithDockerAPIBaseURL(srv.URL),
-		WithDockerInsecureHTTPCredentials(),
-		WithDockerMaxRetries(2),
-		WithDockerRetryBackoff(time.Millisecond),
-	)
-	require.NoError(t, adaptor.Login(context.Background(), "docker.io", RegistryCredentials{Token: "dckr_pat_" + t.Name()}))
+	transport := srv.Client().Transport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
+	defer transport.CloseIdleConnections()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	_, err := adaptor.ListRepositories(ctx, "ns")
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Equal(t, int32(1), attempts.Load(), "the server asked the client to back off, so no retry should have been sent yet")
+	synctest.Test(t, func(t *testing.T) {
+		adaptor := NewDockerAdaptor(
+			WithDockerHTTPClient(&http.Client{Transport: transport}),
+			WithDockerAPIBaseURL(srv.URL),
+			WithDockerInsecureHTTPCredentials(),
+			WithDockerMaxRetries(2),
+			WithDockerRetryBackoff(time.Millisecond),
+		)
+		require.NoError(t, adaptor.Login(context.Background(), "docker.io", RegistryCredentials{Token: "dckr_pat_" + t.Name()}))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		_, err := adaptor.ListRepositories(ctx, "ns")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, int32(1), attempts.Load(), "the server asked the client to back off, so no retry should have been sent yet")
+	})
 }
 
 func TestDockerAdaptor_RetryAfterDoesNotDoubleSleep(t *testing.T) {
@@ -377,23 +385,30 @@ func TestDockerAdaptor_RetryAfterDoesNotDoubleSleep(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	adaptor := NewDockerAdaptor(
-		WithDockerAPIBaseURL(srv.URL),
-		WithDockerInsecureHTTPCredentials(),
-		WithDockerMaxRetries(1),
-		WithDockerRetryBackoff(3*time.Second),
-	)
-	require.NoError(t, adaptor.Login(context.Background(), "docker.io", RegistryCredentials{Token: "dckr_pat_" + t.Name()}))
+	transport := srv.Client().Transport.(*http.Transport).Clone()
+	transport.DisableKeepAlives = true
+	defer transport.CloseIdleConnections()
 
-	start := time.Now()
-	repos, err := adaptor.ListRepositories(context.Background(), "ns")
-	elapsed := time.Since(start)
+	synctest.Test(t, func(t *testing.T) {
+		adaptor := NewDockerAdaptor(
+			WithDockerHTTPClient(&http.Client{Transport: transport}),
+			WithDockerAPIBaseURL(srv.URL),
+			WithDockerInsecureHTTPCredentials(),
+			WithDockerMaxRetries(1),
+			WithDockerRetryBackoff(3*time.Second),
+		)
+		require.NoError(t, adaptor.Login(context.Background(), "docker.io", RegistryCredentials{Token: "dckr_pat_" + t.Name()}))
 
-	require.NoError(t, err)
-	require.Len(t, repos, 1)
-	assert.Equal(t, int32(2), attempts.Load())
-	assert.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
-	assert.Less(t, elapsed, 2500*time.Millisecond, "Retry-After sleep must not be followed by exponential RetryBackoff sleep")
+		start := time.Now()
+		repos, err := adaptor.ListRepositories(context.Background(), "ns")
+		elapsed := time.Since(start)
+
+		require.NoError(t, err)
+		require.Len(t, repos, 1)
+		assert.Equal(t, int32(2), attempts.Load())
+		assert.GreaterOrEqual(t, elapsed, 900*time.Millisecond)
+		assert.Less(t, elapsed, 2500*time.Millisecond, "Retry-After sleep must not be followed by exponential RetryBackoff sleep")
+	})
 }
 
 func TestDockerAdaptor_PaginationGuards(t *testing.T) {

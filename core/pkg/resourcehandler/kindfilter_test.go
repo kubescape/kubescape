@@ -339,10 +339,10 @@ func TestApplyKindFilter_KeepsRBACContext(t *testing.T) {
 	allResources := map[string]workloadinterface.IMetadata{
 		"id-deploy":    makeResource("Deployment"),
 		"id-sa":        makeResource("ServiceAccount"),
-		"id-role":      makeResource("Role"),
-		"id-cluster":   makeResource("ClusterRole"),
-		"id-rb":        makeResource("RoleBinding"),
-		"id-clusterrb": makeResource("ClusterRoleBinding"),
+		"id-role":      labelledObject("rbac.authorization.k8s.io/v1", "Role", "default", "test-Role", nil),
+		"id-cluster":   labelledObject("rbac.authorization.k8s.io/v1", "ClusterRole", "", "test-ClusterRole", nil),
+		"id-rb":        labelledObject("rbac.authorization.k8s.io/v1", "RoleBinding", "default", "test-RoleBinding", nil),
+		"id-clusterrb": labelledObject("rbac.authorization.k8s.io/v1", "ClusterRoleBinding", "", "test-ClusterRoleBinding", nil),
 		"id-configmap": makeResource("ConfigMap"),
 	}
 	k8s := cautils.K8SResources{

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
@@ -20,6 +21,10 @@ import (
 )
 
 func TestPullSingleResource_RateLimit429RetrySuccess(t *testing.T) {
+	synctest.Test(t, testPullSingleResourceRetrySuccess)
+}
+
+func testPullSingleResourceRetrySuccess(t *testing.T) {
 	var attempts atomic.Int32
 	mockClient := &mockDynamicClient{
 		listFunc: func(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
@@ -199,42 +204,46 @@ func TestPullResources_ConfigurableParallelism(t *testing.T) {
 	})
 
 	t.Run("enforces concurrency limit during pullResources", func(t *testing.T) {
-		var activeConcurrency atomic.Int32
-		var maxObservedConcurrency atomic.Int32
-
-		mockClient := &mockDynamicClient{
-			listFunc: func(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
-				current := activeConcurrency.Add(1)
-				for {
-					oldMax := maxObservedConcurrency.Load()
-					if current <= oldMax || maxObservedConcurrency.CompareAndSwap(oldMax, current) {
-						break
-					}
-				}
-				time.Sleep(20 * time.Millisecond)
-				activeConcurrency.Add(-1)
-				return &unstructured.UnstructuredList{}, nil
-			},
-		}
-
-		handler := &K8sResourceHandler{
-			k8s: &k8sinterface.KubernetesApi{
-				DynamicClient: mockClient,
-			},
-		}
-		handler.SetMaxParallelResourcePulls(2)
-
-		qrs := make(QueryableResources)
-		for i := 0; i < 6; i++ {
-			triplet := "//v1/configmaps"
-			key := triplet + fmt.Sprintf("/sel-%d", i)
-			qrs[key] = QueryableResource{
-				GroupVersionResourceTriplet: triplet,
-				FieldSelectors:              fmt.Sprintf("metadata.name=cm-%d", i),
-			}
-		}
-
-		_, _, _ = handler.pullResources(context.Background(), qrs, &EmptySelector{}, "")
-		assert.LessOrEqual(t, maxObservedConcurrency.Load(), int32(2), "concurrency must not exceed configured limit of 2")
+		synctest.Test(t, testPullResourcesConcurrencyLimit)
 	})
+}
+
+func testPullResourcesConcurrencyLimit(t *testing.T) {
+	var activeConcurrency atomic.Int32
+	var maxObservedConcurrency atomic.Int32
+
+	mockClient := &mockDynamicClient{
+		listFunc: func(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+			current := activeConcurrency.Add(1)
+			for {
+				oldMax := maxObservedConcurrency.Load()
+				if current <= oldMax || maxObservedConcurrency.CompareAndSwap(oldMax, current) {
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+			activeConcurrency.Add(-1)
+			return &unstructured.UnstructuredList{}, nil
+		},
+	}
+
+	handler := &K8sResourceHandler{
+		k8s: &k8sinterface.KubernetesApi{
+			DynamicClient: mockClient,
+		},
+	}
+	handler.SetMaxParallelResourcePulls(2)
+
+	qrs := make(QueryableResources)
+	for i := 0; i < 6; i++ {
+		triplet := "//v1/configmaps"
+		key := triplet + fmt.Sprintf("/sel-%d", i)
+		qrs[key] = QueryableResource{
+			GroupVersionResourceTriplet: triplet,
+			FieldSelectors:              fmt.Sprintf("metadata.name=cm-%d", i),
+		}
+	}
+
+	_, _, _ = handler.pullResources(context.Background(), qrs, &EmptySelector{}, "")
+	assert.LessOrEqual(t, maxObservedConcurrency.Load(), int32(2), "concurrency must not exceed configured limit of 2")
 }

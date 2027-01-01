@@ -1,6 +1,7 @@
 package printer
 
 import (
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -289,7 +290,7 @@ func ConvertToPostureReportWithSeverityLabelsAndCoverageFromCatalog(report *repo
 
 	// only attach coverage when there is something to show
 	var scanCoverage *cautils.ScanCoverage
-	if coverage != nil && (len(coverage.FailedGVRPulls) > 0 || len(coverage.NotEvaluatedControls) > 0 || len(coverage.PartialGVRPulls) > 0 || len(coverage.PolicyDegradations) > 0 || len(coverage.VacuousFrameworks) > 0 || len(coverage.SkippedManifests) > 0) {
+	if coverage != nil && (len(coverage.FailedGVRPulls) > 0 || len(coverage.NotEvaluatedControls) > 0 || len(coverage.PartialGVRPulls) > 0 || len(coverage.PolicyDegradations) > 0 || len(coverage.VacuousFrameworks) > 0 || len(coverage.SkippedManifests) > 0 || len(coverage.MissingNamespaceControls) > 0 || len(coverage.UnexaminedKinds) > 0) {
 		scanCoverage = coverage
 	}
 
@@ -344,13 +345,17 @@ func extractResourceLabelsFromCatalog(catalog cautils.ResourceCatalog, labelsToC
 }
 
 func extractResourceLabelsForResource(resource workloadinterface.IMetadata, labelsToCopy []string) map[string]string {
-	// IMetadata doesn't have GetLabels, need to cast to IBasicWorkload
-	basicWorkload, ok := resource.(workloadinterface.IBasicWorkload)
-	if !ok {
-		return nil
+	var labels map[string]string
+	// IMetadata doesn't have GetLabels. Cluster resources implement
+	// IBasicWorkload, but resources loaded from files, Helm charts and Kustomize
+	// directories are LocalWorkloads, which do not, so read them from the object.
+	if basicWorkload, ok := resource.(workloadinterface.IBasicWorkload); ok {
+		labels = basicWorkload.GetLabels()
+	} else if resource != nil {
+		if object := resource.GetObject(); object != nil {
+			labels = workloadinterface.NewWorkloadObj(object).GetLabels()
+		}
 	}
-
-	labels := basicWorkload.GetLabels()
 	if labels == nil {
 		return nil
 	}
@@ -441,10 +446,9 @@ func finalizeResults(results []resourcesresults.Result, resourcesResult map[stri
 	for index, resourceID := range resourceIDs {
 		results[index] = resourcesResult[resourceID]
 
-		// Deterministic per-resource layout: AssociatedControls arrive in
-		// whatever order concurrent evaluation appended them (or however a
-		// session built outside the processor assembled them), so sort by
-		// ControlID before the report leaves this function.
+		// Sort a copy so output is deterministic and the session keeps its
+		// original control order.
+		results[index].AssociatedControls = slices.Clone(results[index].AssociatedControls)
 		slices.SortFunc(results[index].AssociatedControls, func(a, b resourcesresults.ResourceAssociatedControl) int {
 			return strings.Compare(a.ControlID, b.ControlID)
 		})
@@ -501,6 +505,7 @@ func finalizeResourcesFromCatalog(results []resourcesresults.Result, catalog cau
 		if obj, ok := catalog.Get(results[i].ResourceID); ok && obj != nil {
 			resource := *reporthandling.NewResourceIMetadata(obj)
 			if r, ok := resourcesSource[results[i].ResourceID]; ok {
+				r = reportSource(r)
 				resource.SetSource(&r)
 			}
 			resources = append(resources, resource)
@@ -555,25 +560,21 @@ func pkgScoreKey(name, version string) string {
 	return escape(name) + "@" + escape(version)
 }
 
-func setPkgNameToScoreMap(matches match.Matches, pkgScores map[string]*imageprinter.PackageScore) {
-	for _, m := range matches.Sorted() {
-		key := pkgScoreKey(m.Package.Name, m.Package.Version)
+func setPkgNameToScoreMap(cves []imageprinter.CVE, pkgScores map[string]*imageprinter.PackageScore) {
+	for _, cve := range cves {
+		key := pkgScoreKey(cve.Package, cve.Version)
 
 		if _, ok := pkgScores[key]; !ok {
 			pkgScores[key] = &imageprinter.PackageScore{
-				Version:                 m.Package.Version,
-				Name:                    m.Package.Name,
+				Version:                 cve.Version,
+				Name:                    cve.Package,
 				MapSeverityToCVEsNumber: make(map[string]int, 0),
 			}
 		}
 
-		severity := ""
-		if m.Vulnerability.Metadata != nil {
-			severity = strings.TrimSpace(m.Vulnerability.Metadata.Severity)
-		}
-		if severity != "" {
-			severity = canonicalSeverity(severity)
-		}
+		// Use the same bucket as setSeverityToSummaryMap, so a CVE with an
+		// empty or whitespace-only severity is counted under "Unknown".
+		severity := canonicalSeverity(cve.Severity)
 
 		pkgScores[key].MapSeverityToCVEsNumber[severity]++
 
@@ -583,6 +584,9 @@ func setPkgNameToScoreMap(matches match.Matches, pkgScores map[string]*imageprin
 
 func extractCVEs(matches match.Matches, image string, vexStatuses map[string]cautils.VexStatus) []imageprinter.CVE {
 	var CVEs []imageprinter.CVE
+	if n := matches.Count(); n > 0 {
+		CVEs = make([]imageprinter.CVE, 0, n)
+	}
 	for _, m := range matches.Sorted() {
 		cve := imageprinter.CVE{
 			ID:          m.Vulnerability.ID,
@@ -601,13 +605,28 @@ func extractCVEs(matches match.Matches, image string, vexStatuses map[string]cau
 			cve.KEVKnown = true
 			cve.EPSS = highestEPSS(m.Vulnerability.Metadata.EPSS)
 		}
-		if vexStatus, ok := vexStatuses[cve.ID]; ok {
+		if vexStatus, ok := vexStatuses[cautils.VEXStatusKey(cve.ID)]; ok {
 			cve.VexStatus = vexStatus.Status
 			cve.VexJustification = vexStatus.Justification
 		}
 		CVEs = append(CVEs, cve)
 	}
 	return CVEs
+}
+
+func normalizeVEXStatus(status string) string {
+	return strings.ToLower(strings.TrimSpace(status))
+}
+
+// isVEXSuppressed reports whether a VEX status says the image is not exposed
+// to the vulnerability, so the finding must not be reported as a failure.
+func isVEXSuppressed(status string) bool {
+	switch normalizeVEXStatus(status) {
+	case "not_affected", "fixed":
+		return true
+	default:
+		return false
+	}
 }
 
 // highestEPSS returns the highest of a match's EPSS scores, or nil when it has
@@ -646,8 +665,12 @@ func buildMachineImageScanSummary(imageScanData []cautils.ImageScanData) *imagep
 }
 
 func buildImageScanSummaryWithTarget(imageScanData []cautils.ImageScanData, includePlatform bool) *imageprinter.ImageScanSummary {
+	totalMatches := 0
+	for i := range imageScanData {
+		totalMatches += imageScanData[i].Matches.Count()
+	}
 	imageScanSummary := &imageprinter.ImageScanSummary{
-		CVEs:                  []imageprinter.CVE{},
+		CVEs:                  make([]imageprinter.CVE, 0, totalMatches),
 		PackageScores:         map[string]*imageprinter.PackageScore{},
 		MapsSeverityToSummary: map[string]*imageprinter.SeveritySummary{},
 	}
@@ -670,20 +693,43 @@ func buildImageScanSummaryWithTarget(imageScanData []cautils.ImageScanData, incl
 		cves := extractCVEs(imageScanData[i].Matches, image, imageScanData[i].VexStatuses)
 		imageScanSummary.CVEs = append(imageScanSummary.CVEs, cves...)
 
-		setPkgNameToScoreMap(imageScanData[i].Matches, imageScanSummary.PackageScores)
-
+		// Both summaries can use the extracted rows without sorting Grype matches again.
+		setPkgNameToScoreMap(cves, imageScanSummary.PackageScores)
 		setSeverityToSummaryMap(cves, imageScanSummary.MapsSeverityToSummary)
 	}
 
 	return imageScanSummary
 }
 
-// BestSourcePath returns the best available source path from a Source entry.
-// RelativePath is preferred because it is repo-relative and more portable;
-// Path is used as a fallback when RelativePath is empty.
+// BestSourcePath returns the best available source path from a Source entry,
+// as a report shows it. RelativePath is preferred because it is repo-relative
+// and more portable, and it is written with "/" separators (see
+// reportRelativePath); Path is used as a fallback when RelativePath is empty.
 func BestSourcePath(src reporthandling.Source) string {
 	if src.RelativePath != "" {
-		return src.RelativePath
+		return reportRelativePath(src.RelativePath)
 	}
 	return src.Path
+}
+
+// reportRelativePath returns a scan-root-relative path the way every report
+// format writes it: with "/" separators on every OS, as the SARIF, GitHub
+// Actions and GitLab printers already do. The scan records the path with the
+// OS separator (filepath.Rel), so on Windows "k8s/prod/deploy.yaml" would
+// otherwise reach the report as "k8s\prod\deploy.yaml", and the same
+// repository would produce different reports on Windows and Linux. Absolute
+// paths name a file on the machine that ran the scan and are left as they
+// are. This is for output only: manifests are still read from the native path.
+func reportRelativePath(p string) string {
+	if p == "" || filepath.IsAbs(p) || filepath.VolumeName(p) != "" {
+		return p
+	}
+	return filepath.ToSlash(p)
+}
+
+// reportSource returns a copy of src with its relative path in report form
+// (see reportRelativePath), for the source a report writes next to a resource.
+func reportSource(src reporthandling.Source) reporthandling.Source {
+	src.RelativePath = reportRelativePath(src.RelativePath)
+	return src
 }

@@ -276,7 +276,8 @@ func (ksServer *KubescapeMcpserver) doScanChan(ctx context.Context, key string, 
 // with the same key join one execution, each caller can stop waiting on its
 // own, and the execution's context is cancelled once no caller is left. When
 // limited is true the execution first takes a scan-semaphore slot; analysis
-// tools pass false so cheap read-only requests never queue behind scans.
+// tools pass false so cheap read-only requests never queue behind scans, and
+// scan_image does because it takes its slot later, in runImageScan.
 func (ksServer *KubescapeMcpserver) doSharedChan(ctx context.Context, key string, limited bool, scanFunc func(context.Context) (interface{}, error)) (interface{}, error) {
 	ksServer.scanCtxMu.Lock()
 	if ksServer.scanCtxs == nil {
@@ -434,18 +435,33 @@ func (ksServer *KubescapeMcpserver) getDynamicClient() (dynamic.Interface, error
 	return k8sClient.DynamicClient, nil
 }
 
+// mcpObjectArgs validates that raw tool arguments are either omitted/nil or a
+// JSON object. A non-null value of any other JSON shape is a client error:
+// silently treating it as an empty object could discard scope filters and
+// unintentionally widen a query.
+func mcpObjectArgs(raw any) (map[string]any, *mcp.CallToolResult) {
+	if raw == nil {
+		return map[string]any{}, nil
+	}
+	args, ok := raw.(map[string]any)
+	if !ok {
+		return nil, mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil)
+	}
+	if args == nil {
+		return map[string]any{}, nil
+	}
+	return args, nil
+}
+
 // toolHandler binds a registered tool to its declared name and normalizes an
 // omitted arguments object. A non-null value of any other JSON shape is a
 // client error: silently treating it as an empty object could discard scope
 // filters and unintentionally widen a query.
 func (ksServer *KubescapeMcpserver) toolHandler(name string) server.ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		args, ok := request.Params.Arguments.(map[string]any)
-		if !ok && request.Params.Arguments != nil {
-			return mcpToolError(ErrCodeInvalidArgument, "arguments must be a JSON object", nil), nil
-		}
-		if args == nil {
-			args = map[string]any{}
+		args, toolErr := mcpObjectArgs(request.Params.Arguments)
+		if toolErr != nil {
+			return toolErr, nil
 		}
 		res, err := ksServer.CallTool(ctx, name, args)
 		if err != nil {
@@ -1703,7 +1719,7 @@ func createPolicyListingTools(ksServer *KubescapeMcpserver) {
 	)
 	listControlsConfigTool := mcp.NewTool(
 		"list_controls_config",
-		mcp.WithDescription("List configurable control parameters, their resolved values, descriptions, and the security controls that consume them. Pass control_id to inspect parameters affecting a specific control, or search to filter by keyword."),
+		mcp.WithDescription("List configurable control parameters, their resolved values, descriptions, and the security controls that consume them. When the configuration source sets no input at all, the bundled defaults are listed, because a scan that reads this source falls back to them. set_by_source tells a parameter that the source does not set from one it sets to an empty list. The values are the inputs at the time of this call, from the source that scans of the live cluster use; they are not evidence of what an earlier scan used. For that, read control_inputs in the scan result. Scans of local files do not read the ControlInput resource of the cluster. Pass control_id to inspect parameters affecting a specific control, or search to filter by keyword."),
 		mcp.WithReadOnlyHintAnnotation(true),
 		mcp.WithDestructiveHintAnnotation(false),
 		mcp.WithString("control_id",

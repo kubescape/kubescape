@@ -91,8 +91,11 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 	var f *os.File
 	outputFile = strings.TrimSpace(outputFile)
 	if outputFile != "" {
+		if err := rejectPredictOutputSymlinksBeforeCreate(outputFile); err != nil {
+			return err
+		}
 		if dir, _ := filepath.Split(outputFile); dir != "" {
-			if err := os.MkdirAll(dir, outputDirPerm); err != nil {
+			if err := createPSSOutputDir(dir); err != nil {
 				return fmt.Errorf("cannot create output directory %q: %w", dir, err)
 			}
 		}
@@ -323,6 +326,7 @@ func writeTable(w io.Writer, result pss.NamespaceResult, verbose bool) error {
 
 // escapeMarkdownCell escapes characters that could break Markdown table cells or inject HTML.
 func escapeMarkdownCell(s string) string {
+	s = printer.StripWorkflowControls(s)
 	r := strings.NewReplacer(
 		`\`, `\\`,
 		`|`, `\|`,
@@ -558,8 +562,9 @@ type sarifReport struct {
 }
 
 type sarifRun struct {
-	Tool    sarifTool     `json:"tool"`
-	Results []sarifResult `json:"results"`
+	Tool       sarifTool     `json:"tool"`
+	Results    []sarifResult `json:"results"`
+	ColumnKind string        `json:"columnKind,omitempty"`
 }
 
 type sarifTool struct {
@@ -612,7 +617,7 @@ type sarifArtifactLocation struct {
 
 type sarifRegion struct {
 	StartLine   int `json:"startLine"`
-	StartColumn int `json:"startColumn"`
+	StartColumn int `json:"startColumn,omitempty"`
 }
 
 type sarifLogicalLocation struct {
@@ -661,11 +666,13 @@ func writeSARIF(w io.Writer, result pss.NamespaceResult) error {
 	// Several workloads often share a file, and each URI looks up the file's
 	// git worktree, so a file's URI is computed once.
 	artifactURIs := make(map[string]string)
+	columnKind := ""
 	for _, r := range result.FailingResults() {
 		// GitHub Code Scanning rejects a result without a physical location,
 		// so a workload read from a manifest file is located in that file too.
 		var physicalLocation *sarifPhysicalLocation
 		if r.Source != nil {
+			columnKind = "utf16CodeUnits"
 			uri, ok := artifactURIs[r.Source.File]
 			if !ok {
 				uri = sarifArtifactURI(r.Source.File)
@@ -673,7 +680,7 @@ func writeSARIF(w io.Writer, result pss.NamespaceResult) error {
 			}
 			physicalLocation = &sarifPhysicalLocation{
 				ArtifactLocation: sarifArtifactLocation{URI: uri},
-				Region:           sarifRegion{StartLine: r.Source.Line, StartColumn: r.Source.Column},
+				Region:           sarifRegion{StartLine: r.Source.Line, StartColumn: max(r.Source.UTF16Column, 0)},
 			}
 		}
 		for _, v := range r.Violations {
@@ -717,7 +724,8 @@ func writeSARIF(w io.Writer, result pss.NamespaceResult) error {
 					Rules:   rules,
 				},
 			},
-			Results: results,
+			Results:    results,
+			ColumnKind: columnKind,
 		}},
 	}
 
@@ -911,7 +919,7 @@ func resultScope(result pss.NamespaceResult) string {
 	case result.AllNamespaces:
 		return "(all namespaces)"
 	case result.Namespace != "":
-		return result.Namespace
+		return printer.StripWorkflowControls(result.Namespace)
 	default:
 		return "(local files)"
 	}

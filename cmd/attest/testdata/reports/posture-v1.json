@@ -1,0 +1,744 @@
+{
+  "name": "NSA",
+  "controlReports": [
+    {
+      "guid": "",
+      "id": "C-0002",
+      "controlID": "C-0002",
+      "name": "Exec into container",
+      "ruleReports": [],
+      "remediation": "It is recommended to prohibit “kubectl exec” command in production environments. It is also recommended not to use subjects with this permission for daily cluster operations.",
+      "description": "Attackers with relevant permissions can run malicious commands in the context of legitimate containers in the cluster using “kubectl exec” command. This control determines which subjects have permissions to use this command.",
+      "score": 0,
+      "baseScore": 5,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0005",
+      "controlID": "C-0005",
+      "name": "API server insecure port is enabled",
+      "ruleReports": [],
+      "remediation": "Set the insecure-port flag of the API server to zero.",
+      "description": "Kubernetes control plane API is running with non-secure port enabled which allows attackers to gain unprotected access to the cluster.",
+      "score": 0,
+      "baseScore": 9,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0009",
+      "controlID": "C-0009",
+      "name": "Resource limits",
+      "ruleReports": [
+        {
+          "name": "resource-policies",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": [
+            {
+              "alertMessage": "",
+              "failedPaths": null,
+              "reviewPaths": null,
+              "deletePaths": null,
+              "fixPaths": [
+                {
+                  "path": "spec.containers[0].resources.limits.cpu",
+                  "value": "YOUR_VALUE"
+                },
+                {
+                  "path": "spec.containers[0].resources.limits.memory",
+                  "value": "YOUR_VALUE"
+                }
+              ],
+              "ruleStatus": "failed",
+              "packagename": "",
+              "alertScore": 0,
+              "alertObject": {
+                "k8sApiObjects": [
+                  {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                      "name": "attest-fixture",
+                      "namespace": "fixtures"
+                    },
+                    "sourcePath": "pod.yaml:0"
+                  }
+                ]
+              },
+              "rulename": "resource-policies"
+            }
+          ],
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 1,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "Define LimitRange and Resource Limits in the namespace or in the deployment/POD yamls.",
+      "description": "CPU and memory resources should have a limit set for every container or a namespace to prevent resource exhaustion. This control identifies all the Pods without resource limit definitions by checking their yaml definition file as well as their namespace LimitRange objects. It is also recommended to use ResourceQuota object to restrict overall namespace resources, but this is not verified by this control.",
+      "score": 100,
+      "baseScore": 7,
+      "totalResources": 1,
+      "failedResources": 1,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0012",
+      "controlID": "C-0012",
+      "name": "Applications credentials in configuration files",
+      "ruleReports": [
+        {
+          "name": "rule-credentials-in-env-var",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": null,
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 0,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "Use Kubernetes secrets or Key Management Systems to store credentials.",
+      "description": "Attackers who have access to configuration files can steal the stored secrets and use them. This control checks if ConfigMaps or pod specifications have sensitive information in their configuration.",
+      "score": 0,
+      "baseScore": 8,
+      "totalResources": 1,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0013",
+      "controlID": "C-0013",
+      "name": "Non-root containers",
+      "ruleReports": [
+        {
+          "name": "non-root-containers",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": [
+            {
+              "alertMessage": "",
+              "failedPaths": null,
+              "reviewPaths": null,
+              "deletePaths": null,
+              "fixPaths": [
+                {
+                  "path": "spec.containers[0].securityContext.runAsNonRoot",
+                  "value": "true"
+                },
+                {
+                  "path": "spec.containers[0].securityContext.allowPrivilegeEscalation",
+                  "value": "false"
+                }
+              ],
+              "ruleStatus": "failed",
+              "packagename": "",
+              "alertScore": 0,
+              "alertObject": {
+                "k8sApiObjects": [
+                  {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                      "name": "attest-fixture",
+                      "namespace": "fixtures"
+                    },
+                    "sourcePath": "pod.yaml:0"
+                  }
+                ]
+              },
+              "rulename": "non-root-containers"
+            }
+          ],
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 1,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "If your application does not need root privileges, make sure to define the runAsUser or runAsGroup under the PodSecurityContext and use user ID 1000 or higher. Do not turn on allowPrivlegeEscalation bit and make sure runAsNonRoot is true.",
+      "description": "Potential attackers may gain access to a container and leverage its existing privileges to conduct an attack. Therefore, it is not recommended to deploy containers with root privileges unless it is absolutely necessary. This control identifies all the Pods running as root or can escalate to root.",
+      "score": 100,
+      "baseScore": 6,
+      "totalResources": 1,
+      "failedResources": 1,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0016",
+      "controlID": "C-0016",
+      "name": "Allow privilege escalation",
+      "ruleReports": [
+        {
+          "name": "rule-allow-privilege-escalation",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": [
+            {
+              "alertMessage": "",
+              "failedPaths": null,
+              "reviewPaths": null,
+              "deletePaths": null,
+              "fixPaths": [
+                {
+                  "path": "spec.containers[0].securityContext.allowPrivilegeEscalation",
+                  "value": "false"
+                }
+              ],
+              "ruleStatus": "failed",
+              "packagename": "",
+              "alertScore": 0,
+              "alertObject": {
+                "k8sApiObjects": [
+                  {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                      "name": "attest-fixture",
+                      "namespace": "fixtures"
+                    },
+                    "sourcePath": "pod.yaml:0"
+                  }
+                ]
+              },
+              "rulename": "rule-allow-privilege-escalation"
+            }
+          ],
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 1,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "If your application does not need it, make sure the allowPrivilegeEscalation field of the securityContext is set to false.",
+      "description": "Attackers may gain access to a container and uplift its privilege to enable excessive capabilities.",
+      "score": 100,
+      "baseScore": 6,
+      "totalResources": 1,
+      "failedResources": 1,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0017",
+      "controlID": "C-0017",
+      "name": "Immutable container filesystem",
+      "ruleReports": [
+        {
+          "name": "immutable-container-filesystem",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": [
+            {
+              "alertMessage": "",
+              "failedPaths": null,
+              "reviewPaths": null,
+              "deletePaths": null,
+              "fixPaths": [
+                {
+                  "path": "spec.containers[0].securityContext.readOnlyRootFilesystem",
+                  "value": "true"
+                }
+              ],
+              "ruleStatus": "failed",
+              "packagename": "",
+              "alertScore": 0,
+              "alertObject": {
+                "k8sApiObjects": [
+                  {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                      "name": "attest-fixture",
+                      "namespace": "fixtures"
+                    },
+                    "sourcePath": "pod.yaml:0"
+                  }
+                ]
+              },
+              "rulename": "immutable-container-filesystem"
+            }
+          ],
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 1,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "Set the filesystem of the container to read-only when possible (POD securityContext, readOnlyRootFilesystem: true). If containers application needs to write into the filesystem, it is recommended to mount secondary filesystems for specific directories where application require write access.",
+      "description": "Mutable container filesystem can be abused to inject malicious code or data into containers. Use immutable (read-only) filesystem to limit potential attacks.",
+      "score": 100,
+      "baseScore": 3,
+      "totalResources": 1,
+      "failedResources": 1,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0030",
+      "controlID": "C-0030",
+      "name": "Ingress and Egress blocked",
+      "ruleReports": [
+        {
+          "name": "ingress-and-egress-blocked",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": [
+            {
+              "alertMessage": "",
+              "failedPaths": null,
+              "reviewPaths": null,
+              "deletePaths": null,
+              "fixPaths": null,
+              "ruleStatus": "failed",
+              "packagename": "",
+              "alertScore": 0,
+              "alertObject": {
+                "k8sApiObjects": [
+                  {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                      "name": "attest-fixture",
+                      "namespace": "fixtures"
+                    },
+                    "sourcePath": "pod.yaml:0"
+                  }
+                ]
+              },
+              "rulename": "ingress-and-egress-blocked"
+            }
+          ],
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 1,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "Define a network policy that restricts ingress and egress connections.",
+      "description": "Disable Ingress and Egress traffic on all pods wherever possible. It is recommended to define restrictive network policy on all new PODs, and then enable sources/destinations that this POD must communicate with.",
+      "score": 100,
+      "baseScore": 6,
+      "totalResources": 1,
+      "failedResources": 1,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0034",
+      "controlID": "C-0034",
+      "name": "Automatic mapping of service account",
+      "ruleReports": [
+        {
+          "name": "automount-service-account",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": null,
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 0,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "Disable automatic mounting of service account tokens to PODs either at the service account level or at the individual POD level, by specifying the automountServiceAccountToken: false. Note that POD level takes precedence.",
+      "description": "Potential attacker may gain access to a POD and steal its service account token. Therefore, it is recommended to disable automatic mapping of the service account tokens in service account configuration and enable it only for PODs that need to use them.",
+      "score": 0,
+      "baseScore": 6,
+      "totalResources": 1,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0035",
+      "controlID": "C-0035",
+      "name": "Cluster-admin binding",
+      "ruleReports": [],
+      "remediation": "You should apply least privilege principle. Make sure cluster admin permissions are granted only when it is absolutely necessary. Don't use subjects with such high permissions for daily operations.",
+      "description": "Attackers who have cluster admin permissions (can perform any action on any resource), can take advantage of their privileges for malicious activities. This control determines which subjects have cluster admin permissions.",
+      "score": 0,
+      "baseScore": 6,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0038",
+      "controlID": "C-0038",
+      "name": "Host PID/IPC privileges",
+      "ruleReports": [
+        {
+          "name": "host-pid-ipc-privileges",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": null,
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 0,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "Remove hostPID and hostIPC from the yaml file(s) privileges unless they are absolutely necessary.",
+      "description": "Containers should be isolated from the host machine as much as possible. The hostPID and hostIPC fields in deployment yaml may allow cross-container influence and may expose the host itself to potentially malicious or destructive actions. This control identifies all PODs using hostPID or hostIPC privileges.",
+      "score": 0,
+      "baseScore": 7,
+      "totalResources": 1,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0041",
+      "controlID": "C-0041",
+      "name": "HostNetwork access",
+      "ruleReports": [
+        {
+          "name": "host-network-access",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": null,
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 0,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "Only connect PODs to host network when it is necessary. If not, set the hostNetwork field of the pod spec to false, or completely remove it (false is the default). Whitelist only those PODs that must have access to host network by design.",
+      "description": "Potential attackers may gain access to a POD and inherit access to the entire host network. For example, in AWS case, they will have access to the entire VPC. This control identifies all the PODs with host network access enabled.",
+      "score": 0,
+      "baseScore": 7,
+      "totalResources": 1,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0044",
+      "controlID": "C-0044",
+      "name": "Container hostPort",
+      "ruleReports": [
+        {
+          "name": "container-hostPort",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": null,
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 0,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "Avoid usage of hostPort unless it is absolutely necessary, in which case define appropriate exception. Use NodePort / ClusterIP instead.",
+      "description": "Configuring hostPort requires a particular port number. If two objects specify the same HostPort, they could not be deployed to the same node. It may prevent the second object from starting, even if Kubernetes will try reschedule it on another node, provided there are available nodes with sufficient amount of resources. Also, if the number of replicas of such workload is higher than the number of nodes, the deployment will consistently fail.",
+      "score": 0,
+      "baseScore": 4,
+      "totalResources": 1,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0046",
+      "controlID": "C-0046",
+      "name": "Insecure capabilities",
+      "ruleReports": [
+        {
+          "name": "insecure-capabilities",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": null,
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 0,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "Remove all insecure capabilities which are not necessary for the container.",
+      "description": "Giving insecure or excessive capabilities to a container can increase the impact of the container compromise. This control identifies all the PODs with dangerous capabilities (see documentation pages for details).",
+      "score": 0,
+      "baseScore": 7,
+      "totalResources": 1,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0054",
+      "controlID": "C-0054",
+      "name": "Cluster internal networking",
+      "ruleReports": [],
+      "remediation": "Define Kubernetes network policies or use alternative products to protect cluster network.",
+      "description": "If no network policy is defined, attackers who gain access to a container may use it to move laterally in the cluster. This control lists namespaces in which no network policy is defined.",
+      "score": 0,
+      "baseScore": 4,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0055",
+      "controlID": "C-0055",
+      "name": "Linux hardening",
+      "ruleReports": [
+        {
+          "name": "linux-hardening",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": [
+            {
+              "alertMessage": "",
+              "failedPaths": null,
+              "reviewPaths": null,
+              "deletePaths": null,
+              "fixPaths": [
+                {
+                  "path": "spec.containers[0].securityContext.seccompProfile",
+                  "value": "YOUR_VALUE"
+                },
+                {
+                  "path": "spec.containers[0].securityContext.seLinuxOptions",
+                  "value": "YOUR_VALUE"
+                },
+                {
+                  "path": "spec.containers[0].securityContext.capabilities.drop[0]",
+                  "value": "YOUR_VALUE"
+                }
+              ],
+              "ruleStatus": "failed",
+              "packagename": "",
+              "alertScore": 0,
+              "alertObject": {
+                "k8sApiObjects": [
+                  {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                      "name": "attest-fixture",
+                      "namespace": "fixtures"
+                    },
+                    "sourcePath": "pod.yaml:0"
+                  }
+                ]
+              },
+              "rulename": "linux-hardening"
+            }
+          ],
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 1,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "You can use AppArmor, Seccomp, SELinux and Linux Capabilities mechanisms to restrict containers abilities to utilize unwanted privileges.",
+      "description": "Containers may be given more privileges than they actually need. This can increase the potential impact of a container compromise.",
+      "score": 100,
+      "baseScore": 4,
+      "totalResources": 1,
+      "failedResources": 1,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0057",
+      "controlID": "C-0057",
+      "name": "Privileged container",
+      "ruleReports": [
+        {
+          "name": "rule-privilege-escalation",
+          "remediation": "",
+          "ruleStatus": {
+            "status": "success",
+            "message": ""
+          },
+          "ruleResponses": null,
+          "listInputIDs": [
+            "path=2282957127/api=/v1/fixtures/Pod/attest-fixture"
+          ],
+          "totalResources": 1,
+          "failedResources": 0,
+          "warningResources": 0
+        }
+      ],
+      "remediation": "Remove privileged capabilities by setting the securityContext.privileged to false. If you must deploy a Pod as privileged, add other restriction to it, such as network policy, Seccomp etc and still remove all unnecessary capabilities. Use the exception mechanism to remove unnecessary notifications.",
+      "description": "Potential attackers may gain access to privileged containers and inherit access to the host resources. Therefore, it is not recommended to deploy privileged containers unless it is absolutely necessary. This control identifies all the privileged Pods.",
+      "score": 0,
+      "baseScore": 8,
+      "totalResources": 1,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0058",
+      "controlID": "C-0058",
+      "name": "CVE-2021-25741 - Using symlink for arbitrary host file system access.",
+      "ruleReports": [],
+      "remediation": "To mitigate this vulnerability without upgrading kubelet, you can disable the VolumeSubpath feature gate on kubelet and kube-apiserver, or remove any existing Pods using subPath or subPathExpr feature.",
+      "description": "A user may be able to create a container with subPath or subPathExpr volume mounts to access files & directories anywhere on the host filesystem. Following Kubernetes versions are affected: v1.22.0 - v1.22.1, v1.21.0 - v1.21.4, v1.20.0 - v1.20.10, version v1.19.14 and lower. This control checks the vulnerable versions and the actual usage of the subPath feature in all Pods in the cluster. If you want to learn more about the CVE, please refer to the CVE link: https://nvd.nist.gov/vuln/detail/CVE-2021-25741",
+      "score": 0,
+      "baseScore": 6,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0059",
+      "controlID": "C-0059",
+      "name": "CVE-2021-25742-nginx-ingress-snippet-annotation-vulnerability",
+      "ruleReports": [],
+      "remediation": "To mitigate this vulnerability: 1. Upgrade to a version that allows mitigation (>= v0.49.1 or >= v1.0.1), 2. Set allow-snippet-annotations to false in your ingress-nginx ConfigMap based on how you deploy ingress-nginx",
+      "description": "Security issue in ingress-nginx where a user that can create or update ingress objects can use the custom snippets feature to obtain all secrets in the cluster (see more at https://github.com/kubernetes/ingress-nginx/issues/7837)",
+      "score": 0,
+      "baseScore": 8,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0066",
+      "controlID": "C-0066",
+      "name": "Secret/ETCD encryption enabled",
+      "ruleReports": [],
+      "remediation": "Turn on the etcd encryption in your cluster, for more see the vendor documentation.",
+      "description": "All Kubernetes Secrets are stored primarily in etcd therefore it is important to encrypt it.",
+      "score": 0,
+      "baseScore": 6,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0067",
+      "controlID": "C-0067",
+      "name": "Audit logs enabled",
+      "ruleReports": [],
+      "remediation": "Turn on audit logging for your cluster. Look at the vendor guidelines for more details",
+      "description": "Audit logging is an important security feature in Kubernetes, it enables the operator to track requests to the cluster. It is important to use it so the operator has a record of events happened in Kubernetes",
+      "score": 0,
+      "baseScore": 5,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0068",
+      "controlID": "C-0068",
+      "name": "PSP enabled",
+      "ruleReports": [],
+      "remediation": "Turn Pod Security Policies on in your cluster, if you use other admission controllers to control the behavior that PSP controls, exclude this control from your scans",
+      "description": "PSP enable fine-grained authorization of pod creation and it is important to enable it",
+      "score": 0,
+      "baseScore": 1,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0069",
+      "controlID": "C-0069",
+      "name": "Disable anonymous access to Kubelet service",
+      "ruleReports": [],
+      "remediation": "Start the kubelet with the --anonymous-auth=false flag.",
+      "description": "By default, requests to the kubelet's HTTPS endpoint that are not rejected by other configured authentication methods are treated as anonymous requests, and given a username of system:anonymous and a group of system:unauthenticated.",
+      "score": 0,
+      "baseScore": 10,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    },
+    {
+      "guid": "",
+      "id": "C-0070",
+      "controlID": "C-0070",
+      "name": "Enforce Kubelet client TLS authentication",
+      "ruleReports": [],
+      "remediation": "Start the kubelet with the --client-ca-file flag, providing a CA bundle to verify client certificates with.",
+      "description": "Kubelets are the node level orchestrator in Kubernetes control plane. They are publishing service port 10250 where they accept commands from API server. Operator must make sure that only API server is allowed to submit commands to Kubelet. This is done through client certificate verification, must configure Kubelet with client CA file to use for this purpose.",
+      "score": 0,
+      "baseScore": 9,
+      "totalResources": 0,
+      "failedResources": 0,
+      "warningResources": 0
+    }
+  ],
+  "score": 40.50633,
+  "totalResources": 1,
+  "failedResources": 1,
+  "warningResources": 0
+}

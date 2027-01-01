@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -36,6 +37,10 @@ func receiveWithin[T any](t *testing.T, ch <-chan T, event string) T {
 }
 
 func TestDoScanChan_Deduplication(t *testing.T) {
+	synctest.Test(t, testDoScanChanDeduplication)
+}
+
+func testDoScanChanDeduplication(t *testing.T) {
 	ksServer := &KubescapeMcpserver{}
 	var runCount int
 	var mu sync.Mutex
@@ -79,6 +84,10 @@ func TestDoScanChan_Deduplication(t *testing.T) {
 }
 
 func TestDoScanChan_Cancellation(t *testing.T) {
+	synctest.Test(t, testDoScanChanCancellation)
+}
+
+func testDoScanChanCancellation(t *testing.T) {
 	ksServer := &KubescapeMcpserver{}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -175,6 +184,10 @@ func TestDoScanChan_NewCallerDoesNotInheritCanceledGeneration(t *testing.T) {
 }
 
 func TestDoScanChan_ConcurrencyLimit(t *testing.T) {
+	synctest.Test(t, testDoScanChanConcurrencyLimit)
+}
+
+func testDoScanChanConcurrencyLimit(t *testing.T) {
 	ksServer := &KubescapeMcpserver{}
 
 	var activeScans int
@@ -216,8 +229,8 @@ func TestDoScanChan_ConcurrencyLimit(t *testing.T) {
 	<-scanStarted
 	<-scanStarted
 
-	// At this point, the third scan should be blocked by the semaphore
-	time.Sleep(100 * time.Millisecond)
+	// Let all callers reach a blocked state before checking the semaphore.
+	synctest.Wait()
 
 	mu.Lock()
 	assert.Equal(t, 2, activeScans) // Only 2 should be active

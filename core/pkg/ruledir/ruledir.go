@@ -129,19 +129,42 @@ func Load(dir string) (Rule, bool, error) {
 }
 
 // Discover returns the rule directories among root's immediate children,
-// ordered by name so callers produce stable output.
+// ordered by name so callers produce stable output. A directory reachable both
+// directly and through a symlink is returned once; the direct directory wins so
+// its name, and any control ID derived from it, does not change when a link is
+// added beside it.
 func Discover(root string) ([]Rule, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, fmt.Errorf("read %q: %w", root, err)
 	}
 
-	var rules []Rule
+	var direct, linked []os.DirEntry
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !EntryIsDir(root, entry) {
 			continue
 		}
-		rule, ok, err := Load(filepath.Join(root, entry.Name()))
+		if entry.IsDir() {
+			direct = append(direct, entry)
+		} else {
+			linked = append(linked, entry)
+		}
+	}
+
+	var rules []Rule
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range append(direct, linked...) {
+		entryPath := filepath.Join(root, entry.Name())
+		resolved, err := filepath.EvalSymlinks(entryPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve rule %q: %w", entry.Name(), err)
+		}
+		if _, duplicate := seen[resolved]; duplicate {
+			continue
+		}
+		seen[resolved] = struct{}{}
+
+		rule, ok, err := Load(entryPath)
 		if err != nil {
 			return nil, fmt.Errorf("rule %q: %w", entry.Name(), err)
 		}
@@ -152,6 +175,19 @@ func Discover(root string) ([]Rule, error) {
 
 	sort.Slice(rules, func(i, j int) bool { return rules[i].Name < rules[j].Name })
 	return rules, nil
+}
+
+// EntryIsDir reports whether entry is a directory or a symlink to one.
+// DirEntry.IsDir does not follow symlinks.
+func EntryIsDir(root string, entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return true
+	}
+	if entry.Type()&os.ModeSymlink == 0 {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(root, entry.Name()))
+	return err == nil && info.IsDir()
 }
 
 // DiscoverPath resolves path to rule directories, accepting either a single

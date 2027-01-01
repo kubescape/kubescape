@@ -65,8 +65,15 @@ Example: kubescape policy test ./my-rules/require-team-label`,
 }
 
 func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) error {
-	rules, err := discoverRules(path, pattern)
+	allRules, err := discoverRuleDirs(path)
 	if err != nil {
+		return err
+	}
+	rules, err := selectRules(allRules, path, pattern)
+	if err != nil {
+		return err
+	}
+	if err := policytest.CheckUpdateDestinations(allRules, rules); err != nil {
 		return err
 	}
 
@@ -148,9 +155,9 @@ func runPolicyUpdate(cmd *cobra.Command, path string, pattern *regexp.Regexp) er
 	return nil
 }
 
-// discoverRules finds the rules under path and, when pattern is set, narrows
-// them to the cases it selects.
-func discoverRules(path string, pattern *regexp.Regexp) ([]policytest.RuleUnderTest, error) {
+// discoverRuleDirs finds the rules under path without applying --run, so
+// update can compare every selected case against all discovered case baselines.
+func discoverRuleDirs(path string) ([]policytest.RuleUnderTest, error) {
 	rules, err := policytest.DiscoverPath(path)
 	if err != nil {
 		return nil, fmt.Errorf("discover rules: %w", err)
@@ -158,6 +165,11 @@ func discoverRules(path string, pattern *regexp.Regexp) ([]policytest.RuleUnderT
 	if len(rules) == 0 {
 		return nil, fmt.Errorf("no rule directories (raw.rego + rule.metadata.json, or policy.yaml) found under %q", path)
 	}
+	return rules, nil
+}
+
+// selectRules narrows discovered rules to the cases matched by pattern.
+func selectRules(rules []policytest.RuleUnderTest, path string, pattern *regexp.Regexp) ([]policytest.RuleUnderTest, error) {
 	if pattern != nil {
 		rules = policytest.FilterCases(rules, pattern)
 		if len(rules) == 0 {
@@ -172,6 +184,16 @@ func discoverRules(path string, pattern *regexp.Regexp) ([]policytest.RuleUnderT
 		}
 	}
 	return nil, fmt.Errorf("no test cases found under %q", path)
+}
+
+// discoverRules finds the rules under path and, when pattern is set, narrows
+// them to the cases it selects.
+func discoverRules(path string, pattern *regexp.Regexp) ([]policytest.RuleUnderTest, error) {
+	rules, err := discoverRuleDirs(path)
+	if err != nil {
+		return nil, err
+	}
+	return selectRules(rules, path, pattern)
 }
 
 func runPolicyTest(cmd *cobra.Command, path string, pattern *regexp.Regexp, junitReport string) error {

@@ -40,9 +40,22 @@ func TestGetControlLink_EmptyControlID(t *testing.T) {
 	}
 }
 
+// Controls added after the first documentation pages link to their own page.
+func TestGetControlLink_PublishedPages(t *testing.T) {
+	for controlID, expectedURL := range map[string]string{
+		"C-0285": "https://kubescape.io/docs/controls/c-0285/",
+		"C-0306": "https://kubescape.io/docs/controls/c-0306/",
+		"C-0327": "https://kubescape.io/docs/controls/c-0327/",
+	} {
+		if result := GetControlLink(controlID); result != expectedURL {
+			t.Errorf("GetControlLink(%q) = %q; want %q", controlID, result, expectedURL)
+		}
+	}
+}
+
 // Returns the control library index for controls that do not have a kubescape.io page yet.
 func TestGetControlLink_ControlWithoutPageFallsBackToIndex(t *testing.T) {
-	controlID := "C-0306"
+	controlID := "C-0323"
 	expectedURL := "https://kubescape.io/docs/controls/"
 
 	result := GetControlLink(controlID)

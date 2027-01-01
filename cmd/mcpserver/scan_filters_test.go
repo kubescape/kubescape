@@ -450,7 +450,7 @@ func TestScanFilterArgs_Exceptions(t *testing.T) {
 	t.Run("loadExceptionsFile reads through workspace root and rejects malformed JSON", func(t *testing.T) {
 		workspace := t.TempDir()
 		validFile := filepath.Join(workspace, "valid.json")
-		require.NoError(t, os.WriteFile(validFile, []byte(`[{"name":"allow-test"}]`), 0o600))
+		require.NoError(t, os.WriteFile(validFile, []byte(`[{"name":"allow-test","posturePolicies":[{"controlID":"C-0001"}]}]`), 0o600))
 
 		badFile := filepath.Join(workspace, "bad.json")
 		require.NoError(t, os.WriteFile(badFile, []byte(`{not-valid-json`), 0o600))
@@ -470,7 +470,7 @@ func TestScanFilterArgs_Exceptions(t *testing.T) {
 
 		// UTF-8 BOM is stripped cleanly.
 		utf8BOMFile := filepath.Join(workspace, "utf8-bom.json")
-		require.NoError(t, os.WriteFile(utf8BOMFile, append([]byte("\xef\xbb\xbf"), []byte(`[{"name":"utf8-bom-exc"}]`)...), 0o600))
+		require.NoError(t, os.WriteFile(utf8BOMFile, append([]byte("\xef\xbb\xbf"), []byte(`[{"name":"utf8-bom-exc","posturePolicies":[{"controlID":"C-0001"}]}]`)...), 0o600))
 		g, err = ksServer.loadExceptionsFile(utf8BOMFile)
 		require.NoError(t, err)
 		got, err = g.GetExceptions(context.Background(), "")

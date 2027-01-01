@@ -9,4 +9,8 @@ type ImageScanInfo struct {
 	Platform           string
 	Exceptions         string
 	UseDefaultMatchers bool
+	// IncompleteListing is set when a registry listing stopped early, so Images
+	// is not everything that was asked for. No report or notification is
+	// written for such a run, and it is returned after the findings are shown.
+	IncompleteListing error
 }

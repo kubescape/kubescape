@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/cautils"
@@ -150,8 +151,8 @@ deny[{"alertMessage": msg}] { msg := "root user found" }`), 0o600))
 	control.StatusCounters = reportsummary.StatusCounters{FailedResources: 1}
 	summaryDetails.Controls["custom-no-root"] = control
 
-	assert.NoError(t, enforceSeverityThresholds(summaryDetails, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityCriticalString}))
-	assert.NoError(t, enforceSeverityThresholds(summaryDetails, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityHighString}))
+	assert.NoError(t, enforceSeverityThresholds(summaryDetails, cautils.ScanCoverage{}, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityCriticalString}))
+	assert.NoError(t, enforceSeverityThresholds(summaryDetails, cautils.ScanCoverage{}, &cautils.ScanInfo{FailThresholdSeverity: apis.SeverityHighString}))
 
 	// The rule's severity is still enforceable: it lands in the Medium bucket,
 	// not in the unbucketed one the gate fails closed on.
@@ -222,4 +223,18 @@ func TestGetFrameworkCmd_AllKeywordIgnoresCase(t *testing.T) {
 			assert.Equal(t, getter.NativeFrameworks, identifiers)
 		})
 	}
+}
+
+func TestGetFrameworkCmd_AllKeywordKeepsOtherNames(t *testing.T) {
+	ks := &frameworkSelectionKubescape{}
+	cmd := getFrameworkCmd(ks, &cautils.ScanInfo{})
+
+	err := cmd.RunE(cmd, []string{"all,NSA,bogus"})
+
+	require.ErrorIs(t, err, errFrameworkSelectionCaptured)
+	identifiers := make([]string, 0, len(ks.policies))
+	for _, policy := range ks.policies {
+		identifiers = append(identifiers, policy.Identifier)
+	}
+	assert.Equal(t, append(slices.Clone(getter.NativeFrameworks), "bogus"), identifiers)
 }

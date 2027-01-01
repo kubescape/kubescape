@@ -17,17 +17,16 @@ import (
 )
 
 // isTerraformOverrideFile reports whether path names a Terraform override
-// file: override.tf or *_override.tf, matched as Terraform does on the file
+// file: override.tf or *_override.tf, or one of these names with another
+// extension of a configuration file, matched as Terraform does on the file
 // name without its extension. Terraform ignores hidden files before it looks
-// for override files, so a name starting with a dot is never one. Terraform
-// also accepts .tf.json override files, which, like other .tf.json files, are
-// not read here.
+// for override files, so a name starting with a dot is never one.
 func isTerraformOverrideFile(path string) bool {
 	name := filepath.Base(path)
-	if strings.HasPrefix(name, ".") || filepath.Ext(name) != ".tf" {
+	if strings.HasPrefix(name, ".") || !IsTerraformFile(name) {
 		return false
 	}
-	base := strings.TrimSuffix(name, ".tf")
+	base := strings.TrimSuffix(name, terraformFileExtension(name))
 	return base == "override" || strings.HasSuffix(base, "_override")
 }
 
@@ -170,7 +169,7 @@ func applyTerraformOverrides(primary, overrides []*hcl.File) (terraformOverrideR
 //     default is first converted to it, as Terraform does when decoding it;
 //   - a type replaces the type constraint, but the optional attribute defaults
 //     stay those of the primary declaration: Terraform's merge keeps them;
-//   - nullable replaces nullable;
+//   - nullable replaces nullable, and sensitive replaces sensitive;
 //   - the default in effect is then converted to the type constraint in effect.
 //
 // Other variable arguments and blocks, such as validation, are not merged by
@@ -221,6 +220,9 @@ func applyTerraformVariableOverrides(overrides []*hclsyntax.Block, defaults map[
 			if nonNullable, ok := terraformVariableNonNullable(attr.AsHCLAttribute()); ok {
 				variable.nonNullable = nonNullable
 			}
+		}
+		if attr, ok := attrs["sensitive"]; ok {
+			variable.sensitive = terraformVariableSensitive(attr.AsHCLAttribute())
 		}
 		if attr, ok := attrs["default"]; ok {
 			var diags hcl.Diagnostics

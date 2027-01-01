@@ -354,15 +354,19 @@ func TestRunWithTimeoutGrace(t *testing.T) {
 		}
 	})
 
-	t.Run("grace expiry returns on stalled worker and buffered channel lets worker exit", func(t *testing.T) {
+	// Not parallel: overrides the package-level runWithTimeoutGraceWorkerDone hook.
+	t.Run("grace expiry returns on stalled worker and buffered channel lets wrapper goroutine exit", func(t *testing.T) {
 		started := make(chan struct{})
 		releaseWorker := make(chan struct{})
-		workerExited := make(chan struct{})
+		wrapperExited := make(chan struct{})
+
+		origWorkerDone := runWithTimeoutGraceWorkerDone
+		t.Cleanup(func() { runWithTimeoutGraceWorkerDone = origWorkerDone })
+		runWithTimeoutGraceWorkerDone = func() { close(wrapperExited) }
 
 		err := runWithTimeoutGrace(context.Background(), 10*time.Millisecond, 20*time.Millisecond, func(ctx context.Context) error {
 			close(started)
 			<-releaseWorker
-			close(workerExited)
 			return errors.New("late worker error")
 		})
 		<-started
@@ -370,11 +374,12 @@ func TestRunWithTimeoutGrace(t *testing.T) {
 		assert.Contains(t, err.Error(), "patch exceeded timeout")
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
 
+		// The hook runs after the wrapper's send on ch, so the goroutine can no longer block.
 		close(releaseWorker)
 		select {
-		case <-workerExited:
+		case <-wrapperExited:
 		case <-time.After(2 * time.Second):
-			t.Fatal("stalled worker did not exit after grace expiry")
+			t.Fatal("wrapper goroutine did not exit after grace expiry (blocked sending result?)")
 		}
 	})
 }

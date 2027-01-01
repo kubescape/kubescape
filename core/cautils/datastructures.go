@@ -3,7 +3,9 @@ package cautils
 import (
 	"context"
 	"reflect"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +37,22 @@ type ExternalResources map[string][]string
 type VexStatus struct {
 	Status        string
 	Justification string
+}
+
+var vexCVEID = regexp.MustCompile(`(?i)^cve-[0-9]{4}-[0-9]+$`)
+
+// VEXStatusKey normalizes CVE references for storage and lookup only.
+// Other identifiers can be case-sensitive URIs, so preserve them verbatim.
+func VEXStatusKey(id string) string {
+	trimmed := strings.TrimSpace(id)
+	// Most scanner IDs already have the canonical prefix.
+	if len(trimmed) == len(id) && strings.HasPrefix(id, "CVE-") {
+		return id
+	}
+	if vexCVEID.MatchString(trimmed) {
+		return strings.ToUpper(trimmed)
+	}
+	return id
 }
 
 type ImageScanData struct {
@@ -122,6 +140,10 @@ type OPASessionObj struct {
 	// request is made to populate it.
 	ImageScanPlatforms  map[string][]string                    `json:"-"`
 	CELNamespaceContext map[string]workloadinterface.IMetadata // supplemental Namespaces for CEL; not scanned resources
+	// ClusterNamespaces holds the names of all namespaces in the cluster, and whether
+	// each accepts new objects (see NamespaceAcceptsObjects). It is nil if they are not
+	// needed or the scan lists them as resources, empty if the list failed.
+	ClusterNamespaces map[string]bool `json:"-"`
 	// KindFilterContext holds the IDs of resources kept only so kind-filtered
 	// scans can still evaluate the objects a control joins on (ServiceAccounts,
 	// roles and bindings). They are never reported or counted.
@@ -131,9 +153,19 @@ type OPASessionObj struct {
 	ControllerCandidates map[string]string                  `json:"-"`
 	ResourcesResult      map[string]resourcesresults.Result // resources scan results, map[<resource ID>]<resource result>
 	ResourceSource       map[string]reporthandling.Source   // resources sources, map[<resource ID>]<resource result>
-	// TerraformSourceLocations maps each resource ID to its Terraform block
-	// and the source positions of fields written in that file. It is
-	// per scan, so scans in one process don't share or overwrite locations.
+	CloneRoots           map[string]string                  `json:"-"` // private checkout roots by final resource ID
+	CloneIdentities      map[string]string                  `json:"-"` // stable logical repository and ref by private checkout root
+	ManifestDigests      ManifestDigests                    `json:"-"`
+	// LegacyAzureResourceIDs records the pre-qualification ID of rekeyed manifests.
+	LegacyAzureResourceIDs map[string]string `json:"-"`
+	// AzureManifestIDs identifies a workload by project and file across document index changes.
+	AzureManifestIDs           map[string]string `json:"-"`
+	AzureRefManifestIDs        map[string]string `json:"-"`
+	AzureManifestIDsAnonymized bool              `json:"-"` // Both manifest maps use pseudonyms for keys and values.
+	// TerraformSourceLocations maps each resource ID to its Terraform block,
+	// the source positions of fields written in that file and the fields with
+	// sensitive values. It is per scan, so scans in one process don't share or
+	// overwrite locations.
 	TerraformSourceLocations map[string]SourceLocation
 	ResourcesPrioritized     map[string]prioritization.PrioritizedResource // resources prioritization information, map[<resource ID>]<prioritized resource>
 	ResourceAttackTracks     map[string][]v1alpha1.IAttackTrack            // resources attack tracks, map[<resource ID>][]<attack track> -- a resource can be implicated by more than one attack track at once, each contributing to its score

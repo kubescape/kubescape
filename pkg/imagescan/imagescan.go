@@ -17,6 +17,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -24,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/adrg/xdg"
@@ -60,10 +62,13 @@ import (
 	containerregistryV1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/layout"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	containerregistryV1Types "github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/hashicorp/go-cleanhttp"
 	"github.com/hashicorp/go-getter"
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/wagoodman/go-progress"
 )
 
@@ -124,10 +129,26 @@ func hasHiddenDBURLUserinfo(rawURL string, u *url.URL) bool {
 }
 
 type RegistryCredentials struct {
+	// RepositoryPath is the normalized pull-secret path used when selecting
+	// credentials for a mapped scan. An empty path covers the whole registry.
+	RepositoryPath string `json:"-" yaml:"-"`
+
+	// TargetImage confines a CLI login to the one image without a named
+	// pull secret when the same authority matches both scan attempts.
+	TargetImage string `json:"-" yaml:"-"`
+
 	Authority string
 	Username  string
 	Password  string
 	Token     string
+
+	// FromServiceAccount marks a pull secret that the workload does not name
+	// itself. Such a credential does not replace the ones the user passed.
+	FromServiceAccount bool
+
+	// Fallback marks a login that the kubelet would not use. It is only tried
+	// after every other login, including the keychain, has failed.
+	Fallback bool
 }
 
 func (c RegistryCredentials) hasAuthenticator() bool {
@@ -197,11 +218,11 @@ func NewDefaultDBConfig(grypeURL string, skipDBUpdate bool, failOnStale bool) (d
 	shouldUpdate := !skipDBUpdate
 
 	return distribution.Config{
-			LatestURL:          finalURL,
-			RequireUpdateCheck: shouldUpdate && failOnStale,
-		}, installation.Config{
-			DBRootDir: dir,
-		}, shouldUpdate, nil
+		LatestURL:          finalURL,
+		RequireUpdateCheck: shouldUpdate && failOnStale,
+	}, installation.Config{
+		DBRootDir: dir,
+	}, shouldUpdate, nil
 }
 
 func getMatchers(useDefaultMatchers bool) []match.Matcher {
@@ -382,7 +403,15 @@ func (t *httpsOnlyAuthTransport) RoundTrip(req *http.Request) (*http.Response, e
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	return base.RoundTrip(req)
+	resp, err := base.RoundTrip(req)
+	// The registry client reads only the first referrers page. Reject
+	// redirects here too, before a new path can hide a paginated index.
+	if err == nil && strings.HasSuffix(path.Dir(req.URL.Path), "/referrers") &&
+		((resp.StatusCode >= 300 && resp.StatusCode < 400) || len(resp.Header.Values("Link")) > 0) {
+		_ = resp.Body.Close()
+		return nil, errors.New("incomplete registry referrers listing")
+	}
+	return resp, err
 }
 
 func rejectPlainHTTPCredentials(req *http.Request) error {
@@ -598,6 +627,10 @@ func normalizeDockerHubRegistry(registry string) string {
 }
 
 func sanitizeCredentialsForTransport(userInput string, creds RegistryCredentials) RegistryCredentials {
+	return sanitizeCredentialsForTransportWithMode(userInput, creds, false)
+}
+
+func sanitizeCredentialsForTransportWithMode(userInput string, creds RegistryCredentials, literalImageRef bool) RegistryCredentials {
 	if !creds.hasAuthenticator() {
 		return creds
 	}
@@ -606,10 +639,16 @@ func sanitizeCredentialsForTransport(userInput string, creds RegistryCredentials
 		logger.L().Warning("refusing to send registry credentials over plain http", helpers.String("authority", trimmed.Authority))
 		return RegistryCredentials{}
 	}
-	normalizedInput := normalizeImageRefRegistryHost(userInput)
-	_, parseTarget, isLocal := peelOptionalRegistrySelector(strings.TrimSpace(normalizedInput))
-	if isLocal {
-		return creds
+	var parseTarget string
+	if literalImageRef {
+		parseTarget = normalizeRegistryReferenceForRemote(userInput)
+	} else {
+		normalizedInput := normalizeImageRefRegistryHost(userInput)
+		var isLocal bool
+		_, parseTarget, isLocal = peelOptionalRegistrySelector(strings.TrimSpace(normalizedInput))
+		if isLocal {
+			return creds
+		}
 	}
 	ref, err := name.ParseReference(strings.TrimSpace(parseTarget))
 	if err != nil {
@@ -714,7 +753,6 @@ func getProviderConfigForTarget(userInput string, creds RegistryCredentials, sou
 type Service struct {
 	useDefaultMatchers bool
 	vp                 vulnerability.Provider
-	vexClient          VexClient
 	// sources specifies allowed provider sources (nil = all providers).
 	// Used by MCP server to restrict scans to remote registry providers.
 	sources []string
@@ -920,14 +958,25 @@ func packagesFromSyftSBOM(srcDesc source.Description, s *sbom.SBOM) ([]pkg.Packa
 	}, s, nil
 }
 
+// registryScan records the exact platform manifest and authenticated transport
+// used for this scan. Local sources never populate it.
+type registryScan struct {
+	digest string
+	opts   []remote.Option
+}
+
+var hostArch = func() string {
+	return runtime.GOARCH
+}
+
 // provideFromRegistryWithGuard pulls a remote registry image using a
 // scanner-owned httpsOnlyAuthTransport (without mutating http.DefaultTransport)
 // and catalogs packages via Syft with full context cancellation support.
-func provideFromRegistryWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
-	return provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, false, false)
+func (target *registryScan) provideFromRegistryWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
+	return target.provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, false, false)
 }
 
-func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain, useHostDefaultPlatform, allowModelFallback bool) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
+func (target *registryScan) provideRegistryImageWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain, useHostDefaultPlatform, allowModelFallback bool) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
 	normalizedInput := normalizeRegistryReferenceForRemote(userInput)
 	ref, err := name.ParseReference(strings.TrimSpace(normalizedInput))
 	if err != nil {
@@ -944,7 +993,7 @@ func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds 
 	indexSelectPlatform := requiredPlatform
 	if indexSelectPlatform == nil && useHostDefaultPlatform {
 		indexSelectPlatform = &image.Platform{
-			Architecture: runtime.GOARCH,
+			Architecture: hostArch(),
 			OS:           "linux",
 		}
 	}
@@ -973,7 +1022,8 @@ func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds 
 
 	isSchema1 := false
 	v1Img, err := descriptor.Image()
-	if errors.Is(err, remote.ErrSchema1) {
+	if errors.Is(err, remote.ErrSchema1) &&
+		(descriptor.MediaType == containerregistryV1Types.DockerManifestSchema1 || descriptor.MediaType == containerregistryV1Types.DockerManifestSchema1Signed) {
 		isSchema1 = true
 		descriptor.Platform = nil
 		v1Img, err = descriptor.Schema1()
@@ -981,7 +1031,7 @@ func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds 
 	if err != nil {
 		return nil, pkg.Context{}, nil, err
 	}
-	if requiredPlatform != nil {
+	if effectivePlatform != nil {
 		var givenOS, givenArch, givenVariant string
 		if isSchema1 {
 			givenOS, givenArch, givenVariant = schema1IndependentPlatform(descriptor.Manifest)
@@ -992,7 +1042,7 @@ func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds 
 			}
 			givenOS, givenArch, givenVariant = cfgFile.OS, cfgFile.Architecture, cfgFile.Variant
 		}
-		if err := validateRequestedPlatform(requiredPlatform, givenOS, givenArch, givenVariant); err != nil {
+		if err := validateRequestedPlatform(effectivePlatform, givenOS, givenArch, givenVariant); err != nil {
 			return nil, pkg.Context{}, nil, err
 		}
 	}
@@ -1042,6 +1092,11 @@ func provideRegistryImageWithGuard(ctx context.Context, userInput string, creds 
 		return nil, pkg.Context{}, nil, errors.New("no SBOM provided")
 	}
 
+	// Do not resolve the mutable tag again when looking up attestations.
+	if digest, digestErr := v1Img.Digest(); digestErr == nil {
+		target.digest = ref.Context().Digest(digest.String()).String()
+		target.opts = remoteOpts
+	}
 	return packagesFromSyftSBOM(src.Describe(), s)
 }
 
@@ -1260,7 +1315,7 @@ func expandHomePath(p string) string {
 func hasExistingLocalRegularFile(userInput string) bool {
 	expanded := expandHomePath(userInput)
 	info, err := os.Stat(expanded)
-	return err == nil && !info.IsDir()
+	return err == nil && info.Mode().IsRegular()
 }
 
 func isExplicitGrypeLiteralInput(userInput string) bool {
@@ -1272,18 +1327,26 @@ func isExplicitGrypeLiteralInput(userInput string) bool {
 }
 
 func isRecognizedImageArchiveFile(path string) bool {
+	preInfo, err := os.Stat(path)
+	if err != nil || !preInfo.Mode().IsRegular() {
+		return false
+	}
 	lower := strings.ToLower(path)
 	if strings.HasSuffix(lower, ".tar") || strings.HasSuffix(lower, ".tar.gz") ||
 		strings.HasSuffix(lower, ".tgz") || strings.HasSuffix(lower, ".sif") {
 		return true
 	}
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}
 	defer func() {
 		_ = f.Close()
 	}()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
 
 	header := make([]byte, 512)
 	n, _ := io.ReadFull(f, header)
@@ -1325,7 +1388,31 @@ func shouldStopOnLocalImageProbeError(userInput string, probeErr error) bool {
 		_, err := layout.FromPath(expanded)
 		return err == nil
 	}
+	if !info.Mode().IsRegular() {
+		return false
+	}
 	return isRecognizedImageArchiveFile(expanded)
+}
+
+func isFileBackedScheme(scheme string) bool {
+	switch scheme {
+	case "file", "local-file", "dir", "oci-dir", "local-directory", "oci-archive", "docker-archive", "singularity", "snap":
+		return true
+	default:
+		return false
+	}
+}
+
+func rejectNonRegularLocalTarget(p string) error {
+	expanded := expandHomePath(p)
+	info, err := os.Stat(expanded)
+	if err != nil {
+		return nil
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return fmt.Errorf("local image path %q is not a regular file or directory", p)
+	}
+	return nil
 }
 
 // provideWithGuard resolves PURL, CPE, SBOM, local file/archive/directory, and
@@ -1333,24 +1420,37 @@ func shouldStopOnLocalImageProbeError(userInput string, probeErr error) bool {
 // all OCI registry and OCI model pulls through transport-guarded providers so
 // every HTTP request (including redirects and token exchanges) enforces
 // httpsOnlyAuthTransport.
-func provideWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
+func (target *registryScan) provideWithGuard(ctx context.Context, userInput string, creds RegistryCredentials, options ScanOptions, keychain authn.Keychain) ([]pkg.Package, pkg.Context, *sbom.SBOM, error) {
 	allTags, nonRegistrySources, nonRegistryWithSnap, nonRegistryPullSources, nonRegistryImageSources := syftSourceInfo()
 	if isExplicitGrypeLiteralInput(userInput) {
+		switch {
+		case strings.HasPrefix(userInput, "sbom:"):
+			if err := rejectNonRegularLocalTarget(strings.TrimPrefix(userInput, "sbom:")); err != nil {
+				return nil, pkg.Context{}, nil, err
+			}
+		case strings.HasPrefix(userInput, "purl:"):
+			if err := rejectNonRegularLocalTarget(strings.TrimPrefix(userInput, "purl:")); err != nil {
+				return nil, pkg.Context{}, nil, err
+			}
+		}
 		return pkg.Provide(userInput, getProviderConfigForTarget(userInput, RegistryCredentials{}, nonRegistrySources, options, nil))
 	}
 
 	schemeSource, strippedInput := stereoscope.ExtractSchemeSource(userInput, allTags...)
 	switch schemeSource {
 	case image.OciRegistrySource:
-		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
+		return target.provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
 	case stereoscope.RegistryTag:
-		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, true)
+		return target.provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, true)
 	case stereoscope.PullTag:
 		if packages, pkgContext, syftSBOM, err := pkg.Provide(strippedInput, getProviderConfigForTarget(strippedInput, RegistryCredentials{}, nonRegistryPullSources, options, nil)); err == nil {
 			return packages, pkgContext, syftSBOM, nil
 		}
-		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
+		return target.provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
 	case stereoscopesource.ImageTag:
+		if err := rejectNonRegularLocalTarget(strippedInput); err != nil {
+			return nil, pkg.Context{}, nil, err
+		}
 		packages, pkgContext, syftSBOM, err := pkg.Provide(strippedInput, getProviderConfigForTarget(strippedInput, RegistryCredentials{}, nonRegistryImageSources, options, nil))
 		if err == nil {
 			return packages, pkgContext, syftSBOM, nil
@@ -1358,10 +1458,13 @@ func provideWithGuard(ctx context.Context, userInput string, creds RegistryCrede
 		if shouldStopOnLocalImageProbeError(strippedInput, err) {
 			return nil, pkg.Context{}, nil, err
 		}
-		return provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
+		return target.provideRegistryImageWithGuard(ctx, strippedInput, creds, options, keychain, true, false)
 	case "oci-model":
 		return provideOCIModelFromRegistryWithGuard(ctx, strippedInput, creds, options, keychain)
 	case "":
+		if err := rejectNonRegularLocalTarget(userInput); err != nil {
+			return nil, pkg.Context{}, nil, err
+		}
 		sources := nonRegistrySources
 		if hasExistingLocalRegularFile(userInput) {
 			sources = nonRegistryWithSnap
@@ -1379,8 +1482,13 @@ func provideWithGuard(ctx context.Context, userInput string, creds RegistryCrede
 		if _, statErr := os.Stat(userInput); statErr == nil {
 			return nil, pkg.Context{}, nil, err
 		}
-		return provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, true, true)
+		return target.provideRegistryImageWithGuard(ctx, userInput, creds, options, keychain, true, true)
 	default:
+		if isFileBackedScheme(schemeSource) {
+			if err := rejectNonRegularLocalTarget(strippedInput); err != nil {
+				return nil, pkg.Context{}, nil, err
+			}
+		}
 		// Explicit non-registry scheme (e.g., dir:, file:, docker:, podman:,
 		// docker-archive:, oci-archive:, oci-dir:, snap:, containers-storage:).
 		return pkg.Provide(strippedInput, getProviderConfigForTarget(strippedInput, creds, []string{schemeSource}, options, keychain))
@@ -1396,17 +1504,20 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 		return nil, err
 	}
 	options.Platform = platform
-	creds = sanitizeCredentialsForTransport(userInput, creds)
+	creds = sanitizeCredentialsForTransportWithMode(userInput, creds, options.LiteralImageRef)
 
 	var (
 		packages   []pkg.Package
 		pkgContext pkg.Context
 		syftSBOM   *sbom.SBOM
 	)
+	var target registryScan
 	if len(s.sources) > 0 {
-		packages, pkgContext, syftSBOM, err = provideFromRegistryWithGuard(ctx, userInput, creds, options, s.keychain)
+		packages, pkgContext, syftSBOM, err = target.provideFromRegistryWithGuard(ctx, userInput, creds, options, s.keychain)
+	} else if options.LiteralImageRef {
+		packages, pkgContext, syftSBOM, err = target.provideRegistryImageWithGuard(ctx, userInput, creds, options, s.keychain, true, true)
 	} else {
-		packages, pkgContext, syftSBOM, err = provideWithGuard(ctx, userInput, creds, options, s.keychain)
+		packages, pkgContext, syftSBOM, err = target.provideWithGuard(ctx, userInput, creds, options, s.keychain)
 	}
 	if err != nil {
 		return nil, err
@@ -1417,10 +1528,20 @@ func (s *Service) ScanWithOptions(ctx context.Context, userInput string, creds R
 		return nil, err
 	}
 
-	vexStatuses, err := s.vexClient.GetVexStatuses(ctx, userInput)
-	if err != nil {
-		// Log error but continue scanning
-		logger.L().Warning("Failed to fetch VEX statuses", helpers.Error(err))
+	var vexStatuses map[string]cautils.VexStatus
+	if target.digest != "" {
+		vexStatuses, err = newVexClient(target.opts).GetVexStatuses(ctx, target.digest)
+		if err == nil {
+			err = checkVEXMatches(filteredMatches, vexStatuses)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// An optional attestation failure must never hide scan results.
+			vexStatuses = nil
+			logger.L().Warning("Failed to fetch VEX statuses", helpers.Error(err))
+		}
 	}
 
 	pb := cautils.ImageScanData{
@@ -1472,10 +1593,11 @@ func applyDBFreshness(pb *cautils.ImageScanData, status *vulnerability.ProviderS
 // nil, errored, or also reports Unknown. Callers implementing a severity
 // threshold must treat unknown as exceeding (fail closed): an indeterminate
 // CVE must not silently pass. Negligible is a determinate severity and is
-// never reported as unknown.
+// never reported as unknown. Surrounding whitespace in metadata is trimmed via
+// ParseSeverity to match shared.ValidateSeverity.
 func MatchSeverity(m match.Match, vp vulnerability.Provider) (vulnerability.Severity, bool) {
 	metadata := m.Vulnerability.Metadata
-	if metadata == nil || vulnerability.ParseSeverity(metadata.Severity) == vulnerability.UnknownSeverity {
+	if metadata == nil || ParseSeverity(metadata.Severity) == vulnerability.UnknownSeverity {
 		if vp == nil {
 			return vulnerability.UnknownSeverity, true
 		}
@@ -1489,7 +1611,7 @@ func MatchSeverity(m match.Match, vp vulnerability.Provider) (vulnerability.Seve
 	if metadata == nil {
 		return vulnerability.UnknownSeverity, true
 	}
-	severity := vulnerability.ParseSeverity(metadata.Severity)
+	severity := ParseSeverity(metadata.Severity)
 	return severity, severity == vulnerability.UnknownSeverity
 }
 
@@ -1571,15 +1693,29 @@ type ctxDistributionClient struct {
 }
 
 func newCtxDistributionClient(ctx context.Context, cfg distribution.Config) (distribution.Client, error) {
-	inner, err := distribution.NewClient(cfg)
+	// A mirror can send a complete JSON value and never finish the response.
+	if cfg.CheckTimeout <= 0 {
+		cfg.CheckTimeout = distribution.DefaultConfig().CheckTimeout
+	}
+	var caPEM []byte
+	if cfg.CACert != "" {
+		var err error
+		caPEM, err = readBoundedCACert(cfg.CACert)
+		if err != nil {
+			return nil, fmt.Errorf("unable to configure root CAs for curator: %w", err)
+		}
+	}
+	innerCfg := cfg
+	innerCfg.CACert = ""
+	inner, err := distribution.NewClient(innerCfg)
 	if err != nil {
 		return nil, err
 	}
-	latestClient, err := buildDBHTTPClient(cfg.CACert, cfg.CheckTimeout)
+	latestClient, err := buildDBHTTPClientWithPEM(cfg.CACert, caPEM, cfg.CheckTimeout)
 	if err != nil {
 		return nil, err
 	}
-	dbClient, err := buildDBHTTPClient(cfg.CACert, cfg.UpdateTimeout)
+	dbClient, err := buildDBHTTPClientWithPEM(cfg.CACert, caPEM, cfg.UpdateTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -1596,13 +1732,23 @@ func newCtxDistributionClient(ctx context.Context, cfg distribution.Config) (dis
 }
 
 func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	var caPEM []byte
 	if caCertPath != "" {
-		rootCAs := x509.NewCertPool()
-		pemBytes, err := os.ReadFile(caCertPath)
+		var err error
+		caPEM, err = readBoundedCACert(caCertPath)
 		if err != nil {
 			return nil, fmt.Errorf("unable to configure root CAs for curator: %w", err)
 		}
+	}
+	return buildDBHTTPClientWithPEM(caCertPath, caPEM, timeout)
+}
+
+func buildDBHTTPClientWithPEM(caCertPath string, pemBytes []byte, timeout time.Duration) (*http.Client, error) {
+	// As in Grype, this does not depend on http.DefaultTransport, which a Go
+	// caller can replace with a RoundTripper of another type.
+	transport := cleanhttp.DefaultTransport()
+	if caCertPath != "" {
+		rootCAs := x509.NewCertPool()
 		rootCAs.AppendCertsFromPEM(pemBytes)
 		transport.TLSClientConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
@@ -1613,6 +1759,44 @@ func buildDBHTTPClient(caCertPath string, timeout time.Duration) (*http.Client, 
 		Timeout:   timeout,
 		Transport: redirectCheckTransport{transport},
 	}, nil
+}
+
+// readBoundedCACert reads a custom CA bundle without lexical path cleaning so
+// symlinked parent components (e.g. link/../ca.pem) resolve via the kernel,
+// while still enforcing regular-file checks, O_NONBLOCK, and GetMaxFileSize.
+func readBoundedCACert(caCertPath string) ([]byte, error) {
+	info, err := os.Stat(caCertPath)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("CA certificate path is not a regular file: %s", caCertPath)
+	}
+	file, err := os.OpenFile(caCertPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	info, err = file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("CA certificate path is not a regular file: %s", caCertPath)
+	}
+	limit := filesizelimit.GetMaxFileSize()
+	if info.Size() > limit {
+		return nil, fmt.Errorf("CA certificate file exceeds maximum allowed size (%d bytes): %s", limit, caCertPath)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("CA certificate file exceeds maximum allowed size (%d bytes): %s", limit, caCertPath)
+	}
+	return data, nil
 }
 
 // redirectCheckTransport rejects a redirect whose Location is not a valid URL,
@@ -1752,13 +1936,17 @@ func (c *ctxDistributionClient) latestURL() string {
 	return u
 }
 
+func (c *ctxDistributionClient) userAgent() string {
+	return fmt.Sprintf("%s %s", c.cfg.ID.Name, c.cfg.ID.Version)
+}
+
 func (c *ctxDistributionClient) Latest() (*distribution.LatestDocument, error) {
 	req, err := http.NewRequestWithContext(c.ctx, http.MethodGet, c.latestURL(), nil)
 	if err != nil {
 		return nil, err
 	}
 	if c.cfg.ID.Name != "" {
-		req.Header.Set("User-Agent", fmt.Sprintf("%s %s", c.cfg.ID.Name, c.cfg.ID.Version))
+		req.Header.Set("User-Agent", c.userAgent())
 	}
 	resp, err := c.latestClient.Do(req)
 	if err != nil {
@@ -1770,7 +1958,23 @@ func (c *ctxDistributionClient) Latest() (*distribution.LatestDocument, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("unable to download listing: unexpected HTTP status %d", resp.StatusCode)
 	}
-	return distribution.NewLatestFromReader(resp.Body)
+
+	// Grype decodes only the first JSON value. Count its read-ahead and any
+	// remaining bytes together, allowing one extra byte to distinguish an
+	// exact fit from an oversized listing without buffering the whole body.
+	const maxLatestListingBytes = 4 << 20 // 4 MiB
+	body := &io.LimitedReader{R: resp.Body, N: maxLatestListingBytes + 1}
+	doc, err := distribution.NewLatestFromReader(body)
+	if err == nil {
+		_, err = io.Copy(io.Discard, body)
+	}
+	if body.N == 0 {
+		return nil, fmt.Errorf("response exceeds maximum allowed size of %d bytes", maxLatestListingBytes)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return doc, nil
 }
 
 func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*distribution.Archive, error) {
@@ -1786,20 +1990,73 @@ func (c *ctxDistributionClient) IsUpdateAvailable(current *v6.Description) (*dis
 	if latestDoc == nil {
 		return nil, nil
 	}
-	if current == nil || latestDoc.Built.After(current.Built.Time) {
-		archive := latestDoc.Archive
-		return &archive, nil
+	switch latestDoc.Status {
+	case distribution.StatusDeprecated:
+		logger.L().Warning("this version of Kubescape will soon stop receiving vulnerability database updates, please update Kubescape")
+	case distribution.StatusEndOfLife:
+		logger.L().Warning("this version of Kubescape is no longer receiving vulnerability database updates, please update Kubescape")
 	}
-	return nil, nil
+	if !supersedesDB(latestDoc.Description, current) {
+		return nil, nil
+	}
+	archive := latestDoc.Archive
+	return &archive, nil
+}
+
+// supersedesDB reports whether candidate should replace the current database. As
+// in Grype, any candidate is better than no database, and one with another schema
+// model is not an update, because this version can't read it.
+func supersedesDB(candidate v6.Description, current *v6.Description) bool {
+	if current == nil {
+		return true
+	}
+	if !current.SchemaVersion.Valid() || !candidate.SchemaVersion.Valid() {
+		logger.L().Warning("skipping the vulnerability database update: the schema version is missing")
+		return false
+	}
+	if candidate.SchemaVersion.Model != current.SchemaVersion.Model {
+		logger.L().Warning("skipping the vulnerability database update: it has a different schema",
+			helpers.Int("current", current.SchemaVersion.Model), helpers.Int("available", candidate.SchemaVersion.Model))
+		return false
+	}
+	return candidate.Built.After(current.Built.Time)
 }
 
 func (c *ctxDistributionClient) ResolveArchiveURL(archive distribution.Archive) (string, error) {
 	return c.inner.ResolveArchiveURL(archive)
 }
 
+// maxUnpackedDBBytes is Grype's limit for the unpacked database.
+const maxUnpackedDBBytes = 5 * stereoscopeFile.GB
+
+// isArchiveURL reports whether go-getter unpacks the file at archiveURL with one
+// of decompressors. Like go-getter, it looks at the extension only when the
+// archive parameter, which the listing URL can set, does not name a format or
+// turn unpacking off.
+func isArchiveURL(archiveURL string, decompressors map[string]getter.Decompressor) bool {
+	u, err := url.Parse(archiveURL)
+	if err != nil {
+		return false
+	}
+	if format := u.Query().Get("archive"); format != "" {
+		return decompressors[format] != nil
+	}
+	for extension := range decompressors {
+		if strings.HasSuffix(u.Path, "."+extension) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgress *progress.Manual) (string, error) {
 	if downloadProgress != nil {
 		defer downloadProgress.SetCompleted()
+	}
+	decompressors := getter.LimitedDecompressors(0, maxUnpackedDBBytes)
+	// go-getter treats any other file as a page that names the real source.
+	if !isArchiveURL(archiveURL, decompressors) {
+		return "", errors.New("unable to download db: non-archive sources are not supported")
 	}
 	if err := os.MkdirAll(dest, 0o700); err != nil {
 		return "", fmt.Errorf("unable to create db download root dir: %w", err)
@@ -1812,6 +2069,9 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 		Client:      c.dbClient,
 		ReadTimeout: c.cfg.UpdateTimeout,
 	}
+	if c.cfg.ID.Name != "" {
+		httpGetter.Header = http.Header{"User-Agent": []string{c.userAgent()}}
+	}
 	client := &getter.Client{
 		Ctx: c.ctx,
 		Src: archiveURL,
@@ -1821,6 +2081,7 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 			"https": httpGetter,
 			"http":  httpGetter,
 		},
+		Decompressors: decompressors,
 	}
 	if err := client.Get(); err != nil {
 		_ = os.RemoveAll(tempDir)
@@ -1829,16 +2090,51 @@ func (c *ctxDistributionClient) Download(archiveURL, dest string, downloadProgre
 	return tempDir, nil
 }
 
+// NewVulnerabilityDB loads the Grype vulnerability DB, after updating it when
+// update is set.
 func NewVulnerabilityDB(distCfg distribution.Config, installCfg installation.Config, update bool) (vulnerability.Provider, *vulnerability.ProviderStatus, error) {
+	return loadVulnerabilityDB(context.Background(), distCfg, installCfg, update)
+}
+
+// loadVulnerabilityDB uses Grype's own client only for a listing that is not
+// fetched over HTTP, because that client can't be canceled and has no timeout.
+// It also reads the custom CA bundle without a limit, even without an update,
+// blocks on a FIFO, and can get another file than the one checked here.
+func loadVulnerabilityDB(ctx context.Context, distCfg distribution.Config, installCfg installation.Config, update bool) (vulnerability.Provider, *vulnerability.ProviderStatus, error) {
+	if !update || usesHTTP(distCfg.LatestURL) {
+		return NewVulnerabilityDBWithContext(ctx, distCfg, installCfg, update)
+	}
+	if distCfg.CACert != "" {
+		// The bundle is not used for a listing from a file or a bucket, but it
+		// still has to be valid.
+		if _, err := readBoundedCACert(distCfg.CACert); err != nil {
+			return nil, nil, fmt.Errorf("unable to create distribution client: unable to configure root CAs for curator: %w", err)
+		}
+		distCfg.CACert = ""
+	}
 	return grype.LoadVulnerabilityDB(distCfg, installCfg, update)
 }
 
+// usesHTTP reports whether the listing at listingURL is fetched over HTTP. A URL
+// that can't be parsed counts as one, so that its error does not show it.
+func usesHTTP(listingURL string) bool {
+	u, err := url.Parse(listingURL)
+	return err != nil || u.Scheme == "http" || u.Scheme == "https"
+}
+
 // NewVulnerabilityDBWithContext loads the Grype vulnerability DB while binding
-// listing and archive fetches to ctx so stalled mirrors abort promptly.
+// listing and archive fetches to ctx so stalled mirrors abort promptly. Without
+// update it only reads the local database: distCfg is not used, so a custom CA
+// bundle that can't be read does not prevent offline use.
 func NewVulnerabilityDBWithContext(ctx context.Context, distCfg distribution.Config, installCfg installation.Config, update bool) (vulnerability.Provider, *vulnerability.ProviderStatus, error) {
-	client, err := newCtxDistributionClient(ctx, distCfg)
-	if err != nil {
-		return nil, nil, fmt.Errorf("unable to create distribution client: %w", err)
+	// The curator only uses its client to update or import a database.
+	var client distribution.Client
+	if update {
+		var err error
+		client, err = newCtxDistributionClient(ctx, distCfg)
+		if err != nil {
+			return nil, nil, fmt.Errorf("unable to create distribution client: %w", err)
+		}
 	}
 	c, err := installation.NewCurator(installCfg, client)
 	if err != nil {
@@ -1891,14 +2187,19 @@ func NewRemoteOnlyScanServiceWithContext(ctx context.Context, distCfg distributi
 		vp:                 vp,
 		dbStatus:           status,
 		useDefaultMatchers: true,
-		vexClient:          NewVexClient(),
 		sources:            []string{"registry"},
 		keychain:           newRegistryKeychain(),
 	}, nil
 }
 
 func NewScanServiceWithMatchersAndSources(distCfg distribution.Config, installCfg installation.Config, useDefaultMatchers bool, sources []string, shouldUpdate bool) (*Service, error) {
-	vp, status, err := NewVulnerabilityDB(distCfg, installCfg, shouldUpdate)
+	return NewScanServiceWithContext(context.Background(), distCfg, installCfg, useDefaultMatchers, sources, shouldUpdate)
+}
+
+// NewScanServiceWithContext is NewScanServiceWithMatchersAndSources with a ctx
+// that stops the download of the vulnerability DB.
+func NewScanServiceWithContext(ctx context.Context, distCfg distribution.Config, installCfg installation.Config, useDefaultMatchers bool, sources []string, shouldUpdate bool) (*Service, error) {
+	vp, status, err := loadVulnerabilityDB(ctx, distCfg, installCfg, shouldUpdate)
 	if err = validateDBLoad(err, status); err != nil {
 		return nil, wrapDBLoadError(err, shouldUpdate)
 	}
@@ -1906,10 +2207,19 @@ func NewScanServiceWithMatchersAndSources(distCfg distribution.Config, installCf
 		vp:                 vp,
 		dbStatus:           status,
 		useDefaultMatchers: useDefaultMatchers,
-		vexClient:          NewVexClient(),
 		sources:            sources,
 		keychain:           newRegistryKeychain(),
 	}, nil
+}
+
+// NewScanServiceWithVulnerabilityProvider creates a Service backed by a caller-supplied
+// vulnerability provider while wiring the registry keychain.
+func NewScanServiceWithVulnerabilityProvider(vp vulnerability.Provider, useDefaultMatchers bool) *Service {
+	return &Service{
+		vp:                 vp,
+		useDefaultMatchers: useDefaultMatchers,
+		keychain:           newRegistryKeychain(),
+	}
 }
 
 // wrapDBLoadError adds a hint when the database update was skipped and the

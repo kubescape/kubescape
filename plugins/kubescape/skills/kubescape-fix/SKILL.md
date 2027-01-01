@@ -85,7 +85,7 @@ Re-scans after applying to check that selected remediations cleared their findin
 
 ## Important behaviors
 
-- YAML keeps comments/layout for in-place edits; JSON is re-encoded at existing indentation.
+- YAML and JSON are edited in place, keeping comments/layout; a JSON file the editor cannot edit in place (e.g. one containing `\/`) is re-encoded at existing indentation, so its formatting can change.
 - `kind: List` wrappers are left alone; multi-document YAML is fixed per document.
 - Identity must still match the report (apiVersion/kind/namespace/name); otherwise the file is skipped — re-scan first.
 - Non-interactive stdin (no TTY) skips the confirm prompt and applies nothing unless `--no-confirm`.

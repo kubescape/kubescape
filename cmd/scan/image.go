@@ -2,8 +2,10 @@ package scan
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"slices"
@@ -12,11 +14,13 @@ import (
 
 	"github.com/distribution/reference"
 	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/kubescape/go-logger"
 	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/meta"
 	metav1 "github.com/kubescape/kubescape/v4/core/meta/datastructures/v1"
 	resultsdiff "github.com/kubescape/kubescape/v4/core/pkg/resultshandling/diff"
+	"github.com/kubescape/kubescape/v4/core/pkg/telemetry"
 	"github.com/kubescape/kubescape/v4/pkg/imagescan"
 	"github.com/spf13/cobra"
 )
@@ -61,17 +65,32 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 	var registryProvider, registryOrg, registryUser, registryURL string
 	var registryFilters imagescan.RegistryFilters
 	var allowHTTPRegistry bool
+	var listOnly bool
 	cmd := &cobra.Command{
 		Use:     "image <image>:<tag> [<image>:<tag>...] [flags]",
 		Short:   "Scan one or more images for vulnerabilities",
 		Example: imageExample,
 		Args: func(cmd *cobra.Command, args []string) error {
+			if listOnly {
+				scanInfo.Format = strings.ToLower(strings.TrimSpace(scanInfo.Format))
+				if err := validateRegistryListOnly(cmd, args, registryProvider, scanInfo.Format); err != nil {
+					return err
+				}
+			}
 			if err := validateRegistryFilters(registryProvider, registryFilters); err != nil {
 				return err
 			}
 			return validateImageCmdInputs(args, registryProvider, registryOrg, registryUser, registryURL, allowHTTPRegistry)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			listOutput := cmd.OutOrStdout()
+
+			if listOnly {
+				originalStdout := os.Stdout
+				defer func() { os.Stdout = originalStdout }()
+				os.Stdout = os.Stderr
+			}
+
 			if ks == nil {
 				return errors.New("uninitialized kubescape interface")
 			}
@@ -88,6 +107,9 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 
 			// Validate the effective command mode, before the core image scanner runs.
 			scanInfo.SetScanType(cautils.ScanTypeImage)
+			if scanInfo.Submit.GetBool() || commandFlagChanged(cmd, "submit") {
+				return fmt.Errorf("--submit is not supported for image scans: image scan results are not uploaded to Kubescape SaaS")
+			}
 			if err := shared.ValidateCommonScanFlags(cmd, scanInfo, shared.ImageScanFormats); err != nil {
 				return err
 			}
@@ -217,6 +239,12 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			if commandFlagChanged(cmd, "contract-allow") {
 				return fmt.Errorf("--contract-allow is supported for posture scans, not image scans")
 			}
+			if len(scanInfo.UseFrom) > 0 || commandFlagChanged(cmd, "use-from") {
+				return fmt.Errorf("--use-from is not supported for image scans: an image scan evaluates vulnerabilities, not posture policies")
+			}
+			if scanInfo.UseDefault || commandFlagChanged(cmd, "use-default") {
+				return fmt.Errorf("--use-default is not supported for image scans: an image scan evaluates vulnerabilities, not posture policies")
+			}
 			if err := shared.ValidateImageScanAnonymization(scanInfo); err != nil {
 				return err
 			}
@@ -256,12 +284,38 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			cmd.SilenceUsage = true
 
 			images := normalizeImageArgs(args)
+			var listingErr error
 			if strings.TrimSpace(registryProvider) != "" {
 				enumerated, err := enumerateRegistryImages(ctx, registryProvider, registryOrg, registryUser, registryURL, allowHTTPRegistry, credentials, registryFilters)
 				if err != nil {
-					return err
+					err = &registryListingError{err: err}
+					var incomplete *imagescan.GHCRIncompleteListingError
+					if !errors.As(err, &incomplete) {
+						if !listOnly && telemetry.Active() {
+							telemetry.RecordScan(ctx, telemetry.ScanOutcome{
+								Target:     string(cautils.ScanTypeImage),
+								Incomplete: true,
+							})
+						}
+						return err
+					}
+					listingErr = err
+					logger.L().Warning(incomplete.Error())
 				}
 				images = mergeEnumeratedImages(images, enumerated)
+				if len(images) == 0 && listingErr != nil {
+					if !listOnly && telemetry.Active() {
+						telemetry.RecordScan(ctx, telemetry.ScanOutcome{
+							Target:     string(cautils.ScanTypeImage),
+							Incomplete: true,
+						})
+					}
+					return listingErr
+				}
+			}
+
+			if listOnly {
+				return errors.Join(writeRegistryImageList(listOutput, scanInfo.Format, images), listingErr)
 			}
 
 			imgScanInfo := &metav1.ImageScanInfo{
@@ -273,6 +327,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 				Token:              credentials.Token,
 				Exceptions:         scanInfo.UseExceptions,
 				UseDefaultMatchers: scanInfo.UseDefaultMatchers,
+				IncompleteListing:  listingErr,
 			}
 			if isGHCRProvider(registryProvider) && imgScanInfo.Token != "" && imgScanInfo.Username == "" && imgScanInfo.Password == "" {
 				imgScanInfo.Username = "oauth2"
@@ -282,6 +337,9 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 			scanInfo.InputPatterns = images
 
 			exceedsSeverityThreshold, err := ks.ScanImageContext(ctx, imgScanInfo, scanInfo)
+			if listingErr != nil && !errors.Is(err, listingErr) {
+				err = errors.Join(err, listingErr)
+			}
 			if !exceedsSeverityThreshold {
 				return err
 			}
@@ -299,6 +357,7 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 	cmd.PersistentFlags().StringVarP(&scanInfo.RegistryUsername, "username", "u", "", "Username for registry login")
 	cmd.PersistentFlags().StringVarP(&scanInfo.RegistryPassword, "password", "p", "", "Password for registry login")
 	cmd.PersistentFlags().StringVar(&scanInfo.ImagePlatform, "platform", "", "OCI platform to scan, for example linux/amd64 or linux/arm64/v8")
+	cmd.Flags().BoolVar(&listOnly, "list-only", false, "List discovered registry images without vulnerability scanning (supports plain text and JSON)")
 	cmd.Flags().StringVar(&registryProvider, "registry", "", "Container registry provider to enumerate images from (e.g. ghcr)")
 	cmd.Flags().StringVar(&registryOrg, "org", "", "Organization or namespace to enumerate when --registry is set")
 	cmd.Flags().StringVar(&registryUser, "user", "", "User account to enumerate when --registry is set")
@@ -309,6 +368,70 @@ func getImageCmd(ks meta.IKubescape, scanInfo *cautils.ScanInfo) *cobra.Command 
 
 	return cmd
 }
+func validateRegistryListOnly(cmd *cobra.Command, args []string, provider, format string) error {
+	if strings.TrimSpace(provider) == "" {
+		return errors.New("--list-only requires --registry")
+	}
+
+	if len(args) != 0 {
+		return errors.New("--list-only cannot be combined with positional image arguments")
+	}
+
+	switch format {
+	case "", "pretty-printer", "json":
+	default:
+		return fmt.Errorf("--list-only does not support format %q; use the default text output or json", format)
+	}
+
+	for _, flag := range []string{
+		"output",
+		"platform",
+		"image-scan-concurrency",
+		"severity-threshold",
+		"only-fixable",
+		"fail-on-kev",
+		"epss-threshold",
+		"min-severity",
+		"max-severity",
+		"notify",
+		"use-default-matchers",
+		"audit-exceptions",
+		"baseline",
+		"baseline-fail-on-new",
+		"baseline-severity-threshold",
+		"exceptions",
+		"skip-db-update",
+		"fail-on-stale-db",
+		"max-db-age",
+		"grype-db-url",
+		"registry-mapping",
+		"format-version",
+	} {
+		if commandFlagChanged(cmd, flag) {
+			return fmt.Errorf("--%s is not supported with --list-only", flag)
+		}
+	}
+
+	return nil
+}
+
+func writeRegistryImageList(out io.Writer, format string, images []string) error {
+	slices.Sort(images)
+	images = slices.Compact(images)
+
+	if format == "json" {
+		return json.NewEncoder(out).Encode(images)
+	}
+
+	for _, image := range images {
+		if _, err := fmt.Fprintln(out, image); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 func validateRegistryFilters(provider string, filters imagescan.RegistryFilters) error {
 	if strings.TrimSpace(provider) == "" &&
 		(filters.Package != "" || filters.Tag != "") {
@@ -498,18 +621,21 @@ func splitHarborRegistryURL(raw string) (scheme, host string) {
 
 // validateHarborRegistryMapping rejects a mapping that would send Harbor images to a localhost, loopback, private or numeric IP address, where image pulls may use plain http.
 func validateHarborRegistryMapping(registryURL string, mapping map[string]string, allowHTTP bool) error {
-	if allowHTTP {
+	if allowHTTP || len(mapping) == 0 {
 		return nil
 	}
 	_, host := splitHarborRegistryURL(registryURL)
-	for from, to := range mapping {
-		if !strings.EqualFold(strings.TrimSpace(from), host) {
-			continue
-		}
-		toHost, _, _ := strings.Cut(strings.TrimSpace(to), "/")
-		if fallbackCapableHost(toHost) {
-			return fmt.Errorf("--registry-mapping %s=%s maps the Harbor registry to a localhost, loopback, private or numeric IP address, where image pulls may use plain http; map it to a DNS name, or add --allow-http-registry for a local or test Harbor", from, to)
-		}
+	lookupHost := host
+	if ref, err := reference.ParseNormalizedNamed(host + "/project/image"); err == nil {
+		lookupHost = reference.Domain(ref)
+	}
+	from, to, matched := imagescan.LookupRegistryMapping(mapping, lookupHost)
+	if !matched {
+		return nil
+	}
+	toHost, _, _ := strings.Cut(strings.TrimSpace(to), "/")
+	if fallbackCapableHost(toHost) {
+		return fmt.Errorf("--registry-mapping %s=%s maps the Harbor registry to a localhost, loopback, private or numeric IP address, where image pulls may use plain http; map it to a DNS name, or add --allow-http-registry for a local or test Harbor", from, to)
 	}
 	return nil
 }
@@ -579,7 +705,7 @@ func enumerateRegistryImages(ctx context.Context, provider, org, user, registryU
 		}
 		images, err := adaptor.ListImagesWithFilters(ctx, owner, isOrg, filters)
 		if err != nil {
-			return nil, err
+			return images, err
 		}
 		if len(images) == 0 {
 			if filters.Package != "" || filters.Tag != "" {

@@ -511,6 +511,44 @@ func TestRunPSS_ClusterModeWithMock(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestPSSCmdRejectsMalformedWorkloadFilters(t *testing.T) {
+	for _, tc := range []struct{ name, filter string }{
+		{"missing kind", "/web"},
+		{"blank kind", "  / web"},
+		{"missing name", "Deployment/"},
+		{"blank name", "Deployment/  "},
+		{"extra slash", "Deployment/web/extra"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := getPSSCmd()
+			cmd.SilenceErrors = true
+			input := strings.NewReader(stdinManifests)
+			cmd.SetIn(input)
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetArgs([]string{"--workload", tc.filter, "--format", "json", "-"})
+
+			err := cmd.Execute()
+			assert.ErrorContains(t, err, "invalid --workload")
+			assert.Equal(t, len(stdinManifests), input.Len(), "validation must precede reading stdin")
+			assert.Zero(t, output.Len(), "invalid filters must not produce a report")
+		})
+	}
+}
+
+func TestPSSCmdRejectsMissingKindBeforeClusterLookup(t *testing.T) {
+	previous := fetchClusterWorkloadsFn
+	t.Cleanup(func() { fetchClusterWorkloadsFn = previous })
+	fetchClusterWorkloadsFn = func(context.Context, string, string) ([]unstructured.Unstructured, error) {
+		t.Fatal("invalid workload filter reached cluster lookup")
+		return nil, nil
+	}
+	cmd := getPSSCmd()
+	cmd.SilenceErrors = true
+	cmd.SetArgs([]string{"-n", "prod", "--workload", "/web"})
+	require.ErrorContains(t, cmd.Execute(), "invalid --workload")
+}
+
 func TestFilterWorkloads(t *testing.T) {
 	w1 := unstructured.Unstructured{Object: map[string]any{"kind": "Deployment", "metadata": map[string]any{"name": "api"}}}
 	w2 := unstructured.Unstructured{Object: map[string]any{"kind": "Pod", "metadata": map[string]any{"name": "api"}}}

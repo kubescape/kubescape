@@ -24,6 +24,7 @@ func TestIsPodSpecBlockPath(t *testing.T) {
 		{"kubernetes_deployment_v1.web.spec.template.spec", true},
 		{"kubernetes_stateful_set_v1.db.spec.template.spec", true},
 		{"kubernetes_daemonset.agent.spec.template.spec", true},
+		{"kubernetes_replication_controller_v1.web.spec.template.spec", true},
 		{"kubernetes_job_v1.migrate.spec.template.spec", true},
 		{"kubernetes_cron_job_v1.backup.spec.job_template.spec.template.spec", true},
 		{"kubernetes_deployment_v1.web.spec", false},
@@ -110,6 +111,19 @@ resource "kubernetes_daemon_set_v1" "daemonset" {
   }
 }
 
+resource "kubernetes_replication_controller_v1" "replicationcontroller" {
+  spec {
+    template {
+      spec {
+        container {
+          name  = "web"
+          image = "nginx"
+        }
+      }
+    }
+  }
+}
+
 resource "kubernetes_job_v1" "job" {
   spec {
     template {
@@ -159,8 +173,9 @@ func TestExtractTypedResourcesDefaultsAutomountServiceAccountToken(t *testing.T)
 		"Deployment/deployment":   {"spec", "template", "spec"},
 		"StatefulSet/statefulset": {"spec", "template", "spec"},
 		"DaemonSet/daemonset":     {"spec", "template", "spec"},
-		"Job/job":                 {"spec", "template", "spec"},
-		"CronJob/cronjob":         {"spec", "jobTemplate", "spec", "template", "spec"},
+		"ReplicationController/replicationcontroller": {"spec", "template", "spec"},
+		"Job/job":         {"spec", "template", "spec"},
+		"CronJob/cronjob": {"spec", "jobTemplate", "spec", "template", "spec"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Contains(t, byName, name)

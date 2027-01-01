@@ -117,16 +117,34 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 	if err != nil {
 		return cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier), err
 	}
+	if controlInputs == nil {
+		controlInputs = map[string][]string{}
+	}
+	// An operator policy error must stop the scan, not trigger the normal
+	// control-input fallback to bundled defaults.
+	controlInputs, digest, err := getter.ApplyCosignPolicyWithDigest(controlInputs)
+	if err != nil {
+		return cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier), err
+	}
+	// Session creation finalizes the run digest. Never record the operator's path.
+	cautils.RecordCachedScanContractRunnerInput(scanInfo, reporthandlingv2.ScanContractRunnerInput{
+		Role: "cosignPolicy", Digest: digest,
+	})
 	opaSessionObj := cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier)
 
-	// load user-authored custom rules, if any
+	// load user-authored custom rules, if any; defer Rego package validation
+	// until after --exclude-controls so an explicitly excluded custom control
+	// does not block the rest of the scan.
+	var loadedCustom *getter.LoadedCustomRules
+	customIdx := -1
 	if scanInfo != nil && scanInfo.CustomRules != "" {
-		customFramework, err := getter.LoadCustomRules(scanInfo.CustomRules)
+		loadedCustom, err = getter.LoadCustomRulesDeferred(scanInfo.CustomRules)
 		if err != nil {
 			return opaSessionObj, err
 		}
-		if customFramework != nil {
-			policies = append(policies, *customFramework)
+		if loadedCustom != nil && loadedCustom.Framework != nil {
+			customIdx = len(policies)
+			policies = append(policies, *loadedCustom.Framework)
 		}
 	}
 
@@ -143,11 +161,14 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 		policies = result.policies
 	}
 
+	if loadedCustom != nil && customIdx >= 0 && customIdx < len(policies) {
+		if err := loadedCustom.ValidatePackages(policies[customIdx]); err != nil {
+			return opaSessionObj, err
+		}
+	}
+
 	opaSessionObj.Policies = policies
 	opaSessionObj.Exceptions = exceptions
-	if controlInputs == nil {
-		controlInputs = map[string][]string{}
-	}
 	opaSessionObj.RegoInputData.PostureControlInputs = controlInputs
 	opaSessionObj.PolicyDegradations = degradations
 
@@ -226,11 +247,15 @@ func (policyHandler *PolicyHandler) getScanPolicies(ctx context.Context, policyI
 	}
 
 	policies, err := policyHandler.downloadScanPolicies(ctx, policyIdentifier, getters)
-	if err == nil && !isLocalPolicy {
-		policyHandler.cachedPolicies.Set(cachedPoliciesEntry{
-			identifiers: policyIdentifiersSlice,
-			frameworks:  policies,
-		})
+	if err == nil && !isLocalPolicy && policyHandler.cachedPolicies.enabled() {
+		if copied, copyErr := deepCopyPolicies(policies); copyErr == nil {
+			policyHandler.cachedPolicies.Set(cachedPoliciesEntry{
+				identifiers: policyIdentifiersSlice,
+				frameworks:  copied,
+			})
+		} else {
+			logger.L().Ctx(ctx).Warning("failed to clone policies for cache", helpers.Error(copyErr))
+		}
 	}
 
 	return policies, err

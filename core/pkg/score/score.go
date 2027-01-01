@@ -9,6 +9,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/hostsensorutils"
+	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/score"
 )
 
@@ -42,7 +43,9 @@ func (su *ScoreWrapper) Calculate(reportVersion PostureReportVersion) error {
 		if su.opaSessionObj.Report == nil {
 			return errors.New("nil posture report")
 		}
-		return su.scoreUtil.SetPostureReportComplianceScores(su.opaSessionObj.Report)
+		err := su.scoreUtil.SetPostureReportComplianceScores(su.opaSessionObj.Report)
+		stabilizeComplianceScores(su.opaSessionObj)
+		return err
 	}
 
 	return fmt.Errorf("unsupported score calculator")
@@ -80,5 +83,31 @@ func NewScoreWrapper(opaSessionObj *cautils.OPASessionObj) *ScoreWrapper {
 	return &ScoreWrapper{
 		scoreUtil:     score.NewScore(opaSessionObj.AllResources),
 		opaSessionObj: opaSessionObj,
+	}
+}
+
+// stabilizeComplianceScores recomputes the overall and per-framework compliance
+// scores from the per-control scores, which opa-utils has just set. opa-utils
+// adds those scores in map iteration order, which changes the float32 rounding
+// from run to run, so the same scan could score 49.999996 once and 50 the next
+// and flip a --compliance-threshold gate. Adding them in a fixed order does not.
+func stabilizeComplianceScores(obj *cautils.OPASessionObj) {
+	if obj == nil || obj.Report == nil {
+		return
+	}
+	summary := &obj.Report.SummaryDetails
+	mean := func(controls reportsummary.ControlSummaries) float32 {
+		ids := make([]string, 0, len(controls))
+		for id := range controls {
+			ids = append(ids, id)
+		}
+		return cautils.MeanScore(ids, func(id string) float32 {
+			ctrl := controls[id]
+			return ctrl.GetComplianceScore()
+		})
+	}
+	summary.ComplianceScore = mean(summary.Controls)
+	for i := range summary.Frameworks {
+		summary.Frameworks[i].ComplianceScore = mean(summary.Frameworks[i].Controls)
 	}
 }

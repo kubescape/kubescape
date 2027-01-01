@@ -106,6 +106,7 @@ func (ix *Index) Lookup(cve, component, version, operatingSystem string) Applica
 	default:
 		return Unattributed
 	}
+	component = strings.ToLower(strings.TrimSpace(component))
 	matched, openEnded := false, false
 	for _, r := range e.affected[component] {
 		if r.contains(v) {
@@ -125,17 +126,16 @@ func (ix *Index) Lookup(cve, component, version, operatingSystem string) Applica
 // advisory, so it is left unattributed.
 func (e *entry) reconcileFixes(component string, v semver, openEnded bool) Applicability {
 	fixes := e.fixed[component]
-	newest := -1
-	for _, f := range fixes {
-		if f.major != v.major {
-			continue
-		}
-		if f.minor == v.minor && v.patch >= f.patch {
+	var newest semver
+	for i, f := range fixes {
+		if f.major == v.major && f.minor == v.minor && v.patch >= f.patch {
 			return NotApplicable
 		}
-		newest = max(newest, f.minor)
+		if i == 0 || f.major > newest.major || (f.major == newest.major && f.minor > newest.minor) {
+			newest = f
+		}
 	}
-	if openEnded && len(fixes) > 0 && v.minor > newest {
+	if openEnded && len(fixes) > 0 && (v.major > newest.major || (v.major == newest.major && v.minor > newest.minor)) {
 		return Unattributed
 	}
 	return Applicable

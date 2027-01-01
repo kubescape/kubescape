@@ -40,6 +40,8 @@ func TestDecodeUTF16Invalid(t *testing.T) {
 		{name: "high surrogate before a letter", in: []byte{0xFF, 0xFE, 0x00, 0xD8, 'a', 0}},
 		{name: "low surrogate alone", in: []byte{0xFF, 0xFE, 0x00, 0xDC}},
 		{name: "big endian high surrogate alone", in: []byte{0xFE, 0xFF, 0xD8, 0x00}},
+		{name: "UTF-32LE BOM only", in: []byte{0xFF, 0xFE, 0x00, 0x00}},
+		{name: "UTF-32LE text", in: []byte{0xFF, 0xFE, 0x00, 0x00, 'a', 0, 0, 0}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := DecodeUTF16(tt.in)
@@ -73,6 +75,9 @@ func TestDecodeBOM(t *testing.T) {
 func TestDecodeBOMInvalidUTF16(t *testing.T) {
 	_, err := DecodeBOM([]byte{0xFF, 0xFE, '{', 0, '}'})
 	assert.ErrorIs(t, err, ErrInvalidUTF16)
+
+	_, err = DecodeBOM([]byte{0xFF, 0xFE, 0x00, 0x00, '{', 0, 0, 0})
+	assert.ErrorIs(t, err, ErrInvalidUTF16)
 }
 
 func TestEncodeLike(t *testing.T) {
@@ -104,6 +109,7 @@ func TestEncodeLike(t *testing.T) {
 		{"UTF-8 mark", []byte{0xEF, 0xBB, 0xBF, 'a'}},
 		{"empty", nil},
 		{"half a UTF-16 mark", []byte{0xFF}},
+		{"UTF-32LE mark", []byte{0xFF, 0xFE, 0x00, 0x00, 'a', 0, 0, 0}},
 	} {
 		t.Run("unchanged for "+tc.name, func(t *testing.T) {
 			encoded, err := EncodeLike(text, tc.original)

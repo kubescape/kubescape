@@ -59,6 +59,7 @@ func terraformCountInstances(count *hcl.Attribute, evalCtx *hcl.EvalContext, ref
 			"index": cty.NumberIntVal(i),
 		}))
 	}
+	references.sensitivity.bindCount(evalCtx, instances)
 	return instances, nil
 }
 
@@ -90,6 +91,7 @@ func terraformForEachInstances(forEach *hcl.Attribute, evalCtx *hcl.EvalContext,
 			"value": element,
 		}))
 	}
+	references.sensitivity.bindElements(forEach.Expr, evalCtx, value, "each", instances)
 	return instances, nil
 }
 
@@ -121,6 +123,19 @@ func checkTerraformInstanceCount(n int64, sourceSize int, path string) error {
 		return fmt.Errorf("%s: count or for_each expansion exceeds the size limit of %d bytes", path, maxTerraformLocalSize)
 	}
 	return nil
+}
+
+// terraformInstanceKey returns the key of the instance that ctx evaluates, as
+// Terraform writes it in an address, such as [0] or ["blue"]. It is empty for a
+// block without count or for_each.
+func terraformInstanceKey(ctx *hcl.EvalContext) string {
+	if count, ok := ctx.Variables["count"]; ok {
+		return "[" + count.GetAttr("index").AsBigFloat().String() + "]"
+	}
+	if each, ok := ctx.Variables["each"]; ok {
+		return fmt.Sprintf("[%q]", each.GetAttr("key").AsString())
+	}
+	return ""
 }
 
 func terraformInstanceContext(evalCtx *hcl.EvalContext, name string, attributes map[string]cty.Value) *hcl.EvalContext {

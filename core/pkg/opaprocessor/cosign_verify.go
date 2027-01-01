@@ -3,23 +3,26 @@ package opaprocessor
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/secure-systems-lab/go-securesystemslib/dsse"
 	"github.com/sigstore/cosign/v3/cmd/cosign/cli/fulcio"
-	"github.com/sigstore/cosign/v3/cmd/cosign/cli/options"
 	"github.com/sigstore/cosign/v3/cmd/cosign/cli/rekor"
 	"github.com/sigstore/cosign/v3/cmd/cosign/cli/sign"
 	"github.com/sigstore/cosign/v3/pkg/cosign"
+	"github.com/sigstore/cosign/v3/pkg/cosign/env"
 	"github.com/sigstore/cosign/v3/pkg/cosign/pkcs11key"
 	"github.com/sigstore/cosign/v3/pkg/oci"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
@@ -27,34 +30,6 @@ import (
 	"github.com/sigstore/cosign/v3/pkg/types"
 	"github.com/sigstore/sigstore-go/pkg/root"
 )
-
-// VerifyCommand verifies a signature on a supplied container image
-type VerifyCommand struct {
-	options.RegistryOptions
-	Annotations                  sigs.AnnotationsMap
-	CertChain                    string
-	CertEmail                    string
-	CertOidcProvider             string
-	CertIdentity                 string
-	CertOidcIssuer               string
-	CertGithubWorkflowTrigger    string
-	CertGithubWorkflowSha        string
-	CertGithubWorkflowName       string
-	KeyRef                       string
-	CertGithubWorkflowRef        string
-	SignatureRef                 string
-	CertRef                      string
-	CertGithubWorkflowRepository string
-	Attachment                   string
-	Slot                         string
-	Output                       string
-	RekorURL                     string
-	HashAlgorithm                crypto.Hash
-	Sk                           bool
-	CheckClaims                  bool
-	LocalImage                   bool
-	EnforceSCT                   bool
-}
 
 // cosignRequireTransparencyLogInput is the posture control input that decides
 // whether cosign.verify requires a transparency log (Rekor) entry. Setting it
@@ -200,6 +175,54 @@ func (c *trustedRootCache) get() (root.TrustedMaterial, error) {
 	return c.tm, nil
 }
 
+type rekorKeyOverride struct {
+	root.TrustedMaterial
+	logs map[string]*root.TransparencyLog
+}
+
+func (o *rekorKeyOverride) RekorLogs() map[string]*root.TransparencyLog {
+	return o.logs
+}
+
+// bundleRekorKey applies the same PEM override as legacy verification. It
+// replaces only the Rekor logs in the trusted material.
+func bundleRekorKey(ctx context.Context, trustedRoot root.TrustedMaterial) (root.TrustedMaterial, error) {
+	keys, err := cosign.GetRekorPubs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	logs := make(map[string]*root.TransparencyLog, len(keys.Keys))
+	trustedLogs := trustedRoot.RekorLogs()
+	for id, key := range keys.Keys {
+		publicKey, ok := key.PubKey.(*ecdsa.PublicKey)
+		if !ok {
+			return nil, fmt.Errorf("expected an ECDSA public key for Rekor v1, got %T", key.PubKey)
+		}
+		if log, ok := trustedLogs[id]; ok {
+			if !publicKey.Equal(log.PublicKey) {
+				return nil, fmt.Errorf("configured Rekor key conflicts with the trusted root for log %s", id)
+			}
+			// Keep validity bounds and checkpoint origin from the trusted root.
+			logs[id] = log
+			continue
+		}
+		logID, err := hex.DecodeString(id)
+		if err != nil {
+			return nil, fmt.Errorf("decoding Rekor log ID: %w", err)
+		}
+		logs[id] = &root.TransparencyLog{
+			ID:                logID,
+			PublicKey:         publicKey,
+			HashFunc:          crypto.SHA256,
+			SignatureHashFunc: crypto.SHA256,
+			// A legacy PEM has no start date, but sigstore-go requires
+			// a nonzero start time to verify a Rekor v1 entry timestamp.
+			ValidityPeriodStart: time.Unix(0, 0),
+		}
+	}
+	return &rekorKeyOverride{TrustedMaterial: trustedRoot, logs: logs}, nil
+}
+
 // verifyImageSignatures verifies img with co, whether it was signed in the
 // Sigstore bundle format that `cosign sign` writes by default since v3, or in
 // the legacy format. Bundles are tried first when the image has any; as they
@@ -253,6 +276,13 @@ func verifySigstoreBundles(ctx context.Context, ref name.Reference, co *cosign.C
 	}
 	if err := ctx.Err(); err != nil {
 		return false, fmt.Errorf("context canceled before signature verification: %w", err)
+	}
+	if !co.IgnoreTlog && env.Getenv(env.VariableSigstoreRekorPublicKey) != "" {
+		trustedRoot, err := bundleRekorKey(ctx, co.TrustedMaterial)
+		if err != nil {
+			return false, fmt.Errorf("loading %s for Sigstore bundle verification: %w", env.VariableSigstoreRekorPublicKey, err)
+		}
+		co.TrustedMaterial = trustedRoot
 	}
 
 	if co.SigVerifier != nil {

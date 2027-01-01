@@ -2,9 +2,11 @@ package cautils
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
@@ -14,7 +16,15 @@ import (
 type SourceLocation struct {
 	Line   int
 	Column int
-	tree   *terraformSourceNode
+	// Instance tells the objects of one resource block apart: the module calls
+	// that lead to it, with their count or for_each keys, and the key of the
+	// resource itself. It does not depend on other resources or calls, nor on
+	// the folder that is scanned. It is empty for a block without instances in
+	// a root module.
+	Instance string
+	tree     *terraformSourceNode
+	// sensitiveFields are the paths returned by SensitiveFields.
+	sensitiveFields [][]any
 }
 
 // terraformSourceNode holds the resource header and the explicitly written
@@ -24,6 +34,11 @@ type terraformSourceNode struct {
 	file   string
 	fields map[string]*terraformSourceNode
 	items  []*terraformSourceNode
+	// partial is set when the node may hold fields the tree doesn't have: a
+	// computed value, an object key that isn't known, a block that a dynamic
+	// block generated, or a field written in another file. FieldOrAncestor
+	// doesn't stop at such a node.
+	partial bool
 }
 
 func newTerraformLocation(r hcl.Range) *terraformSourceNode {
@@ -58,12 +73,85 @@ func (loc SourceLocation) Field(path string) (SourceLocation, bool) {
 	return s.SourceLocation, true
 }
 
+// FieldOrAncestor resolves path like Field and, for a field that the source
+// doesn't write, such as one a fix would add, returns the nearest written
+// ancestor below the resource block instead. It returns false rather than an
+// ancestor when an index in path isn't written, so it never gives another list
+// item's location, and when that ancestor may hold fields the tree doesn't
+// have.
+func (loc SourceLocation) FieldOrAncestor(path string) (SourceLocation, bool) {
+	s := loc.tree
+	if s == nil {
+		return SourceLocation{}, false
+	}
+	parts, err := pathparse.ParsePath(path)
+	if err != nil || len(parts) == 0 {
+		return SourceLocation{}, false
+	}
+	for i, part := range parts {
+		next := s.fields[part.Key]
+		if next == nil {
+			// An index here or later in path names a list item that isn't
+			// written either.
+			if i == 0 || s.partial || slices.ContainsFunc(parts[i:], func(p pathparse.Segment) bool { return p.Index >= 0 }) {
+				return SourceLocation{}, false
+			}
+			return s.SourceLocation, true
+		}
+		if part.Index >= 0 {
+			if part.Index >= len(next.items) || next.items[part.Index] == nil {
+				return SourceLocation{}, false
+			}
+			next = next.items[part.Index]
+		}
+		s = next
+	}
+	return s.SourceLocation, true
+}
+
+// SensitiveFields returns the paths of the fields whose value comes from a
+// variable declared sensitive = true. A path consists of the keys of maps
+// (string) and the indexes of lists (int).
+func (loc SourceLocation) SensitiveFields() [][]any {
+	return loc.sensitiveFields
+}
+
+// WithSensitiveFieldsOf returns loc with the sensitive fields of other as well,
+// for a resource that was found twice.
+func (loc SourceLocation) WithSensitiveFieldsOf(other SourceLocation) SourceLocation {
+	loc.sensitiveFields = slices.Concat(loc.sensitiveFields, other.sensitiveFields)
+	return loc
+}
+
+// Positions returns the position of the block and of every field written in it,
+// as a value for json.Marshal. Locations with the same positions resolve every
+// rule path to the same place.
+func (loc SourceLocation) Positions() any {
+	return []any{loc.Line, loc.Column, loc.tree.positions()}
+}
+
+func (s *terraformSourceNode) positions() any {
+	if s == nil {
+		return nil
+	}
+	fields := make(map[string]any, len(s.fields))
+	for key, field := range s.fields {
+		fields[key] = field.positions()
+	}
+	items := make([]any, len(s.items))
+	for i, item := range s.items {
+		items[i] = item.positions()
+	}
+	return []any{s.Line, s.Column, fields, items}
+}
+
 func (s *terraformSourceNode) field(key string, r hcl.Range) *terraformSourceNode {
 	if s == nil {
 		return nil
 	}
 	if r.Filename != s.file {
 		delete(s.fields, key)
+		s.partial = true
 		return nil
 	}
 	if s.fields == nil {
@@ -81,15 +169,35 @@ func (s *terraformSourceNode) item(r hcl.Range) *terraformSourceNode {
 	var child *terraformSourceNode
 	if r.Filename == s.file {
 		child = newTerraformLocation(r)
+	} else {
+		s.partial = true
 	}
 	s.items = append(s.items, child)
 	return child
 }
 
+// setPartial marks s and every node below it as partial.
+func (s *terraformSourceNode) setPartial() {
+	if s == nil {
+		return
+	}
+	s.partial = true
+	for _, field := range s.fields {
+		field.setPartial()
+	}
+	for _, item := range s.items {
+		item.setPartial()
+	}
+}
+
 // Only literal containers have a source position for each child. A computed
 // expression still has a position for the attribute that contains it.
 func (s *terraformSourceNode) expression(expr hcl.Expression, ctx *hcl.EvalContext) {
-	if s == nil || expr.Range().Filename != s.file {
+	if s == nil {
+		return
+	}
+	if expr.Range().Filename != s.file {
+		s.partial = true
 		return
 	}
 	switch e := unwrapParentheses(expr).(type) {
@@ -97,10 +205,12 @@ func (s *terraformSourceNode) expression(expr hcl.Expression, ctx *hcl.EvalConte
 		for _, item := range e.Items {
 			key, diags := item.KeyExpr.Value(ctx)
 			if diags.HasErrors() || !key.IsKnown() || key.IsNull() {
+				s.partial = true
 				continue
 			}
 			key, err := convert.Convert(key, cty.String)
 			if err != nil {
+				s.partial = true
 				continue
 			}
 			s.field(key.AsString(), item.KeyExpr.Range()).expression(item.ValueExpr, ctx)
@@ -109,14 +219,23 @@ func (s *terraformSourceNode) expression(expr hcl.Expression, ctx *hcl.EvalConte
 		for _, elem := range e.Exprs {
 			s.item(elem.Range()).expression(elem, ctx)
 		}
+	default:
+		s.partial = true
 	}
 }
 
 // terraformManifest is a Kubernetes object converted from a Terraform
 // resource block, with the source range of that block.
 type terraformManifest struct {
-	object map[string]interface{}
-	source *terraformSourceNode
+	// resource is the resource's address, such as kubernetes_manifest.web.
+	resource string
+	object   map[string]interface{}
+	// workloads are the Kubernetes objects in object, several for a List. They
+	// are set by decodeTerraformManifests.
+	workloads []workloadinterface.IMetadata
+	source    *terraformSourceNode
+	// sensitiveFields are the paths in object whose value is sensitive.
+	sensitiveFields [][]any
 	// incomplete is set when an attribute, count or for_each of the resource
 	// could not be resolved, so object is missing what Terraform would set.
 	// Such an object is not scanned: a missing field could hide a

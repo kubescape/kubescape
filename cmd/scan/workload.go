@@ -190,7 +190,7 @@ func runWorkloadScan(ctx context.Context, scanInfo *cautils.ScanInfo, ks meta.IK
 
 	if err := joinGateErrors(
 		enforceComplianceThreshold(results.GetComplianceScore(), scanInfo),
-		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, scanInfo),
+		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, results.GetData().ScanCoverage, scanInfo),
 		enforceCombinedImageGates(results, scanInfo),
 	); err != nil {
 		return results, err

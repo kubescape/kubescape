@@ -73,7 +73,7 @@ _Please [star ⭐](https://github.com/kubescape/kubescape/stargazers) the repo i
 ### 1. Install Kubescape
 
 ```sh
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 > 💡 See [Installation](#-installation) for more options (Homebrew, Krew, Windows, etc.)
@@ -107,7 +107,7 @@ Kubescape provides a detailed security posture overview including:
 ### One-Line Install (Linux/macOS)
 
 ```bash
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 ### Package Managers
@@ -398,7 +398,7 @@ kubescape vap deploy-library | kubectl apply -f -
 # Create a policy binding
 kubescape vap create-policy-binding \
   --name my-policy-binding \
-  --policy c-0016 \
+  --control C-0016 \
   --namespace my-namespace | kubectl apply -f -
 ```
 

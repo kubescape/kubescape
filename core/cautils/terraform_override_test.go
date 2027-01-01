@@ -83,8 +83,8 @@ func TestIsTerraformOverrideFile(t *testing.T) {
 		"override_main.tf":                false,
 		"web-override.tf":                 false,
 		"weboverride.tf":                  false,
-		"override.tf.json":                false, // .tf.json is not read
-		"web_override.tf.json":            false,
+		"override.tf.json":                true,
+		"web_override.tf.json":            true,
 		"override.tfvars":                 false,
 		"override.tf.bak":                 false,
 		filepath.Join("override", "x.tf"): false,
@@ -778,12 +778,10 @@ func TestLoadResourcesFromTerraform_UnmatchedOverride(t *testing.T) {
 			message:  `there is no kubernetes_manifest resource named "missing"`,
 		},
 		{
-			// The base declaration is in a .tf.json file, which is not read,
-			// so the override matches nothing; the independent Pod in
-			// main.tf must still be scanned.
-			name:     "variable declared in a .tf.json file",
-			override: "variable \"replicas\" {\n  default = 3\n}\n",
-			message:  `there is no variable named "replicas"`,
+			// The independent Pod in main.tf must still be scanned.
+			name:     "variable",
+			override: "variable \"missing\" {\n  default = 3\n}\n",
+			message:  `there is no variable named "missing"`,
 		},
 	}
 	for _, tt := range tests {
@@ -1492,7 +1490,7 @@ locals {
 	assert.NotSame(t, body.Blocks[0], merged.Blocks[0])
 
 	// Evaluated, the later override wins.
-	locals, _ := resolveLocals(result.files, nil)
+	locals, _ := resolveLocals(result.files, nil, nil)
 	for name, want := range map[string]int64{"a": 2, "b": 3, "c": 3, "d": 1, "e": 2} {
 		got, _ := locals[name].AsBigFloat().Int64()
 		assert.Equal(t, want, got, name)

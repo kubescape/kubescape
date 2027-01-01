@@ -3,6 +3,7 @@ package configurationprinter
 import (
 	"testing"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 )
 
@@ -85,6 +86,27 @@ func TestRepoScan_GenerateTableNextSteps(t *testing.T) {
 			},
 			inputPatterns:     []string{"file.yaml", "file2.yaml"},
 			expectedNextSteps: "$ kubescape scan control ctrl1 file.yaml,file2.yaml -v",
+		},
+		{
+			name: "repository link with a hidden part",
+			controlSummary: reportsummary.ControlSummary{
+				ControlID: "ctrl1",
+			},
+			inputPatterns: cautils.DisplayInputs([]string{
+				"file.yaml",
+				"https://gitlab.example.com:8443/kubescape/repo?user=a@b&token=dummy",
+			}),
+			expectedNextSteps: "",
+		},
+		{
+			name: "repository link with a scoped folder",
+			controlSummary: reportsummary.ControlSummary{
+				ControlID: "ctrl1",
+			},
+			inputPatterns: cautils.DisplayInputs([]string{
+				"https://gitlab.example.com:8443/kubescape/repo/-/tree/main/packages/@scope/a",
+			}),
+			expectedNextSteps: "$ kubescape scan control ctrl1 https://gitlab.example.com:8443/kubescape/repo/-/tree/main/packages/@scope/a -v",
 		},
 	}
 

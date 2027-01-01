@@ -117,7 +117,7 @@ func Build(inv clustercomponents.Inventory, m Matcher, opts Options) (Result, er
 		case opts.Index == nil:
 			res.Gaps = append(res.Gaps, Gap{Kind: k, Selector: ClusterSelector, Reason: "Kubernetes CVE applicability index not available"})
 		case opts.Index.Stale(opts.Now, opts.IndexMaxAge, opts.DBBuilt):
-			res.Gaps = append(res.Gaps, Gap{Kind: k, Selector: ClusterSelector, Reason: fmt.Sprintf("Kubernetes CVE applicability index from %s is stale", opts.Index.Updated.Format(time.DateOnly))})
+			res.Gaps = append(res.Gaps, Gap{Kind: k, Selector: ClusterSelector, Reason: fmt.Sprintf("Kubernetes CVE applicability index from %s is stale", opts.Index.Updated.UTC().Format(time.DateOnly))})
 		}
 	}
 

@@ -410,7 +410,7 @@ func TestSetPkgNameToScoreMap(t *testing.T) {
 					Score:   0,
 					Version: "1.2.3",
 					MapSeverityToCVEsNumber: map[string]int{
-						"": 1,
+						"Unknown": 1,
 					},
 				},
 			},
@@ -780,7 +780,7 @@ func TestSetPkgNameToScoreMap(t *testing.T) {
 				tt.originalMap = make(map[string]*imageprinter.PackageScore)
 			}
 
-			setPkgNameToScoreMap(tt.matches, tt.originalMap)
+			setPkgNameToScoreMap(extractCVEs(tt.matches, "", nil), tt.originalMap)
 			if len(tt.originalMap) == 0 {
 				assert.Equal(t, tt.want, tt.originalMap)
 				return
@@ -846,7 +846,7 @@ func TestSetPkgNameToScoreMap_NoCollisionWithoutSeparator(t *testing.T) {
 	}...)
 
 	pkgScores := make(map[string]*imageprinter.PackageScore)
-	setPkgNameToScoreMap(matches, pkgScores)
+	setPkgNameToScoreMap(extractCVEs(matches, "", nil), pkgScores)
 
 	require.Len(t, pkgScores, 2, "both packages must have their own entry, not collide into one")
 
@@ -893,7 +893,7 @@ func TestSetPkgNameToScoreMap_NoCollisionWithAtInNameOrVersion(t *testing.T) {
 	}...)
 
 	pkgScores := make(map[string]*imageprinter.PackageScore)
-	setPkgNameToScoreMap(matches, pkgScores)
+	setPkgNameToScoreMap(extractCVEs(matches, "", nil), pkgScores)
 
 	require.Len(t, pkgScores, 2, "both packages must have their own entry, not collide into one")
 
@@ -1355,6 +1355,39 @@ func TestConvertToPostureReport_VacuousFrameworksOnlyCoverageAttached(t *testing
 	assert.Equal(t, []string{"istio-security"}, decoded.ScanCoverage.VacuousFrameworks)
 }
 
+// TestConvertToPostureReport_UnexaminedKindsOnlyCoverageAttached verifies that
+// a ScanCoverage whose only gap is UnexaminedKinds is still attached to the
+// serialized report. Every selected control evaluated cleanly here, which is
+// the case UnexaminedKinds exists to qualify.
+func TestConvertToPostureReport_UnexaminedKindsOnlyCoverageAttached(t *testing.T) {
+	unexamined := []cautils.UnexaminedKind{
+		{GroupVersionResource: "gateway.networking.k8s.io/v1/httproutes", Kind: "HTTPRoute"},
+	}
+	coverage := &cautils.ScanCoverage{
+		CoverageScore:     100,
+		EvaluatedControls: 1,
+		TotalControls:     1,
+		UnexaminedKinds:   unexamined,
+	}
+
+	result := ConvertToPostureReportWithSeverityLabelsAndCoverage(
+		minimalPostureReport(),
+		nil, nil, coverage,
+	)
+	require.NotNil(t, result)
+	require.NotNil(t, result.ScanCoverage, "ScanCoverage must be attached when UnexaminedKinds is non-empty")
+
+	raw, err := json.Marshal(result)
+	require.NoError(t, err)
+	var decoded struct {
+		ScanCoverage struct {
+			UnexaminedKinds []cautils.UnexaminedKind `json:"unexaminedKinds"`
+		} `json:"scanCoverage"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	assert.Equal(t, unexamined, decoded.ScanCoverage.UnexaminedKinds)
+}
+
 // TestFinalizeResults_SetsGenerationTimeWhenZero is the regression test for
 // kubescape/kubescape#2325: JSON reports were emitting
 // "generationTime":"0001-01-01T00:00:00Z" because nothing on the scan path
@@ -1511,7 +1544,8 @@ func TestFinalizeResults_SortsAssociatedControlsByControlID(t *testing.T) {
 
 	// Insert controls in deliberately shuffled order, mirroring whatever order
 	// concurrent evaluation workers happened to complete in.
-	for _, controlID := range []string{"C-0009", "C-0001", "C-0005", "C-0012", "C-0002"} {
+	inputOrder := []string{"C-0009", "C-0001", "C-0005", "C-0012", "C-0002"}
+	for _, controlID := range inputOrder {
 		result.AssociatedControls = append(result.AssociatedControls,
 			resourcesresults.ResourceAssociatedControl{ControlID: controlID})
 	}
@@ -1528,6 +1562,9 @@ func TestFinalizeResults_SortsAssociatedControlsByControlID(t *testing.T) {
 			got = append(got, control.ControlID)
 		}
 		require.Equalf(t, want, got, "associated controls iteration %d", i)
+		for j, control := range session.ResourcesResult[resource.GetID()].AssociatedControls {
+			require.Equal(t, inputOrder[j], control.ControlID, "session order changed during report finalization")
+		}
 	}
 }
 
@@ -1860,6 +1897,80 @@ func BenchmarkEnrichResultWithSeverity_TypedContainers(b *testing.B) {
 	}
 }
 
+func TestSetPkgNameToScoreMap_EmptySeverityMatchesSummaryBucket(t *testing.T) {
+	cves := []imageprinter.CVE{
+		{ID: "CVE-2026-0001", Package: "openssl", Version: "3.0.1", Severity: ""},
+		{ID: "CVE-2026-0002", Package: "openssl", Version: "3.0.1", Severity: "   "},
+		{ID: "CVE-2026-0003", Package: "openssl", Version: "3.0.1", Severity: "unknown"},
+		{ID: "CVE-2026-0004", Package: "openssl", Version: "3.0.1", Severity: "High"},
+	}
+
+	severitySummary := map[string]*imageprinter.SeveritySummary{}
+	setSeverityToSummaryMap(cves, severitySummary)
+	pkgScores := map[string]*imageprinter.PackageScore{}
+	setPkgNameToScoreMap(cves, pkgScores)
+
+	got := pkgScores[pkgScoreKey("openssl", "3.0.1")]
+	require.NotNil(t, got)
+	assert.Equal(t, map[string]int{"Unknown": 3, "High": 1}, got.MapSeverityToCVEsNumber)
+	assert.NotContains(t, got.MapSeverityToCVEsNumber, "")
+	for sev, summary := range severitySummary {
+		assert.Equal(t, summary.NumberOfCVEs, got.MapSeverityToCVEsNumber[sev], "severity %q", sev)
+	}
+	assert.Equal(t, utils.ImageSeverityToInt("High")+3*utils.ImageSeverityToInt("Unknown"), got.Score)
+}
+
+// TestJsonReportPackageScoresEmptySeverity writes a JSON report with the
+// JsonPrinter for matches whose severity is empty, whitespace-only or missing,
+// and logs the report's packageScores and severity summary.
+func TestJsonReportPackageScoresEmptySeverity(t *testing.T) {
+	matches := match.NewMatches(
+		match.Match{
+			Package:       pkg.Package{ID: "1", Name: "openssl", Version: "3.0.1"},
+			Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "CVE-2026-0001"}, Metadata: &vulnerability.Metadata{Severity: ""}},
+		},
+		match.Match{
+			Package:       pkg.Package{ID: "2", Name: "openssl", Version: "3.0.1"},
+			Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "CVE-2026-0002"}, Metadata: &vulnerability.Metadata{Severity: "   "}},
+		},
+		match.Match{
+			Package:       pkg.Package{ID: "3", Name: "openssl", Version: "3.0.1"},
+			Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "CVE-2026-0003"}},
+		},
+		match.Match{
+			Package:       pkg.Package{ID: "4", Name: "openssl", Version: "3.0.1"},
+			Vulnerability: vulnerability.Vulnerability{Reference: vulnerability.Reference{ID: "CVE-2026-0004"}, Metadata: &vulnerability.Metadata{Severity: "High"}},
+		},
+	)
+
+	tmp, err := os.CreateTemp(t.TempDir(), "report-*.json")
+	require.NoError(t, err)
+	defer tmp.Close()
+	jp := NewJsonPrinter()
+	jp.writer = tmp
+	require.NoError(t, jp.ActionPrint(context.Background(), cautils.NewOPASessionObjMock(), []cautils.ImageScanData{{
+		Image:    "example/app:1.0",
+		Platform: "linux/amd64",
+		Matches:  matches,
+	}}))
+
+	raw, err := os.ReadFile(tmp.Name())
+	require.NoError(t, err)
+	var doc PostureReportWithSeverity
+	require.NoError(t, json.Unmarshal(raw, &doc))
+
+	scores, err := json.MarshalIndent(doc.SummaryDetails.Vulnerabilities.PackageScores, "", "  ")
+	require.NoError(t, err)
+	t.Logf("generated JSON report summaryDetails.vulnerabilities.packageScores:\n%s", scores)
+	summary, err := json.MarshalIndent(doc.SummaryDetails.Vulnerabilities.MapsSeverityToSummary, "", "  ")
+	require.NoError(t, err)
+	t.Logf("generated JSON report summaryDetails.vulnerabilities.mapsSeverityToSummary:\n%s", summary)
+
+	pkgSummary := doc.SummaryDetails.Vulnerabilities.PackageScores["openssl@3.0.1"]
+	require.NotNil(t, pkgSummary)
+	assert.Equal(t, map[string]int{"High": 1, "Unknown": 3}, pkgSummary.MapSeverityToCVEsNumber)
+}
+
 func TestSetPkgNameToScoreMap_CanonicalizesSeverityKeys(t *testing.T) {
 	matches := match.NewMatches(
 		match.Match{
@@ -1877,7 +1988,7 @@ func TestSetPkgNameToScoreMap_CanonicalizesSeverityKeys(t *testing.T) {
 	)
 
 	pkgScores := map[string]*imageprinter.PackageScore{}
-	setPkgNameToScoreMap(matches, pkgScores)
+	setPkgNameToScoreMap(extractCVEs(matches, "", nil), pkgScores)
 
 	got := pkgScores["openssl@3.0.0"]
 	require.NotNil(t, got)
