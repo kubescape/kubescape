@@ -4305,7 +4305,14 @@ func redactTerraformResource(res workloadinterface.IMetadata, locations map[stri
 	// The containers are Kubernetes types here, see removePodData.
 	normalized := pathparse.NormalizeForPathExtraction(object)
 	for _, field := range fields {
-		if !isNameField(field) {
+		if metadata, ok := normalized["metadata"].(map[string]any); ok && len(field) == 1 && field[0] == "metadata" {
+			// The name and namespace stay, as if each field was named.
+			for key := range metadata {
+				if key != "name" && key != "namespace" {
+					redactField(normalized, []any{"metadata", key}, false)
+				}
+			}
+		} else if !isNameField(field) {
 			redactField(normalized, field, slices.Contains(field, "resources"))
 		}
 	}

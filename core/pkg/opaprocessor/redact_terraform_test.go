@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,6 +136,42 @@ func TestRedactTerraformValues(t *testing.T) {
 	before := objectAsJSON(t, res.GetObject())
 	RedactTerraformValues(session)
 	assert.Equal(t, before, objectAsJSON(t, res.GetObject()), "masking twice must change nothing")
+}
+
+// A sensitive value can be the whole metadata, also of an object that a
+// sensitive Template parameter writes.
+func TestRedactTerraformValues_WholeMetadata(t *testing.T) {
+	for name, manifest := range map[string]string{
+		"metadata": `{
+    apiVersion = "v1"
+    kind       = "ConfigMap"
+    metadata   = var.hidden
+  }`,
+		"Template": `{
+    apiVersion = "v1"
+    kind       = "Template"
+    parameters = [{ name = "META", value = jsonencode(var.hidden) }]
+    objects    = [{ apiVersion = "v1", kind = "ConfigMap", metadata = "$${{META}}" }]
+  }`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			session, res := loadTerraformSession(t, `
+variable "hidden" {
+  sensitive = true
+  default   = { name = "web", namespace = "shop", annotations = { config = "plain-text" } }
+}
+resource "kubernetes_manifest" "web" {
+  manifest = `+manifest+`
+}
+`)
+			id := res.GetID()
+			RedactTerraformValues(session)
+			assert.Equal(t, id, res.GetID())
+			assert.Equal(t, "web", res.GetName())
+			assert.Equal(t, "shop", res.GetNamespace())
+			assert.NotContains(t, fmt.Sprint(res.GetObject()), "plain-text")
+		})
+	}
 }
 
 // A rule can copy a resource into the finding of another object.
