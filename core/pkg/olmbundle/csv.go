@@ -72,6 +72,15 @@ func SectionPath(section int) []string {
 // OLM adds a hash to the name of a role. Here it is the name of the operator
 // and of the service account, with a number if there are several for one.
 func Objects(csv map[string]any) ([]Object, error) {
+	return objectsOf(csv, sections)
+}
+
+// Deployments returns the Deployments among Objects, and reports only them.
+func Deployments(csv map[string]any) ([]Object, error) {
+	return objectsOf(csv, sections[:deployments+1])
+}
+
+func objectsOf(csv map[string]any, sections []string) ([]Object, error) {
 	strategy := csv
 	for i, key := range strategyPath {
 		value := strategy[key]
@@ -230,6 +239,21 @@ func Fields(fields [][]any) [][]any {
 		}
 	}
 	return translated
+}
+
+// SourcePath translates the path of a field in an object, such as
+// "metadata.labels.app", to its path in the entry that the object is from.
+func SourcePath(section int, path string) string {
+	renamed := [][2]string{{"metadata.name", "serviceAccountName"}, {"subjects[0].name", "serviceAccountName"}}
+	if section == deployments {
+		renamed = [][2]string{{"metadata.name", "name"}, {"metadata.labels", "label"}}
+	}
+	for _, names := range renamed {
+		if rest, ok := strings.CutPrefix(path, names[0]); ok && (rest == "" || rest[0] == '.' || rest[0] == '[') {
+			return names[1] + rest
+		}
+	}
+	return path
 }
 
 // holdsEntry reports whether field is an entry of the list at path, the list, or

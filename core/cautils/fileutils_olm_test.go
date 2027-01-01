@@ -86,6 +86,26 @@ spec:
 	assert.NotContains(t, err.Error(), "deployments[2]")
 }
 
+// An entry that can't be read leaves out nothing else, also in a List.
+func TestReadClusterServiceVersion_InvalidInAList(t *testing.T) {
+	list := []byte(`apiVersion: v1
+kind: List
+items:
+- {apiVersion: v1, kind: Pod, metadata: {name: pod}}
+- apiVersion: operators.coreos.com/v1alpha1
+  kind: ClusterServiceVersion
+  metadata: {name: shop}
+  spec: {install: {spec: {deployments: [{spec: {}}, {name: web, spec: {}}]}}}
+`)
+	workloads, err := readYamlFile(list)
+	assert.ErrorContains(t, err, "List.items[1]: ClusterServiceVersion: spec.install.spec.deployments[0]: name is required")
+	assert.Equal(t, []string{"Pod/pod", "ClusterServiceVersion/shop", "Deployment/web"}, kindsAndNames(workloads))
+
+	documents, err := WorkloadDocuments(list)
+	require.NoError(t, err)
+	assert.Equal(t, []WorkloadDocument{{Items: []int{0}}, {Items: []int{1}}, {Items: []int{1, 0, 1}}}, documents)
+}
+
 func TestWorkloadDocuments_ClusterServiceVersion(t *testing.T) {
 	documents, err := WorkloadDocuments([]byte("replicaCount: 1\n---\n" + clusterServiceVersion + "---\n{apiVersion: v1, kind: Namespace, metadata: {name: x}}\n"))
 	require.NoError(t, err)

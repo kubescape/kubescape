@@ -150,6 +150,33 @@ func TestFields_WholeEntries(t *testing.T) {
 	assert.ElementsMatch(t, append(append(deployment, role...), role...), Fields([][]any{{"spec", "install"}}))
 }
 
+func TestSourcePath(t *testing.T) {
+	for _, tt := range []struct {
+		section    int
+		path, want string
+	}{
+		{0, "metadata.name", "name"},
+		{0, "metadata.labels", "label"},
+		{0, "metadata.labels.app", "label.app"},
+		{0, "metadata.labels[app]", "label[app]"},
+		{0, "metadata.namespace", "metadata.namespace"},
+		{0, "spec.replicas", "spec.replicas"},
+		{1, "metadata.name", "serviceAccountName"},
+		{2, "subjects[0].name", "serviceAccountName"},
+		{2, "rules[0].verbs", "rules[0].verbs"},
+	} {
+		assert.Equal(t, tt.want, SourcePath(tt.section, tt.path), tt.path)
+	}
+}
+
+func TestDeployments(t *testing.T) {
+	objects, err := Deployments(read(t, `{spec: {install: {spec: {deployments: [{name: a, spec: {}}], permissions: [{rules: []}]}}}}`))
+	require.NoError(t, err, "a permission that can't be read is no concern")
+	require.Len(t, objects, 1)
+	_, err = Deployments(read(t, `{spec: {install: {spec: {deployments: [{spec: {}}]}}}}`))
+	assert.ErrorContains(t, err, "deployments[0]: name is required")
+}
+
 func TestSectionPath(t *testing.T) {
 	assert.Equal(t, []string{"spec", "install", "spec", "permissions"}, SectionPath(1))
 	assert.Nil(t, SectionPath(3))

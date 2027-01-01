@@ -1214,7 +1214,7 @@ func expandListEnvelope(u *unstructured.Unstructured, listKind string, node *yam
 // operator. node is the mapping node of the ClusterServiceVersion, or nil when
 // they are not to be located.
 func expandClusterServiceVersion(u *unstructured.Unstructured, node *yaml.Node) ([]listMember, error) {
-	objects, err := olmbundle.Objects(u.Object)
+	objects, err := olmbundle.Deployments(u.Object)
 	if err != nil {
 		return nil, err
 	}

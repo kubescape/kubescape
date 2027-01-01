@@ -372,9 +372,12 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 			return Location{}, false, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
 		}
 		l.keepAsRead(workload.Document)
-		item := listItem(l.yamlNodes[workload.Document], workload.Items)
+		item, section := listItem(l.yamlNodes[workload.Document], workload.Items)
 		if item == nil {
 			return Location{}, false, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
+		}
+		if section >= 0 {
+			path = olmbundle.SourcePath(section, path)
 		}
 		return l.resolveIn(path, item)
 	}
@@ -386,29 +389,31 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 }
 
 // listItem follows items from a document to the item of a List or YAML list
-// it names, or returns nil if the document has no such item.
-func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
+// it names, or returns nil if the document has no such item. For an entry of a
+// ClusterServiceVersion, it also returns the section it is in, otherwise -1.
+func listItem(node *yqlib.CandidateNode, items []int) (*yqlib.CandidateNode, int) {
+	section := -1
 	for len(items) > 0 {
 		node = unalias(node)
 		if keys := installedListPath(node, items); keys != nil {
 			for _, key := range keys {
 				if node = unalias(mappingValue(node, key)); node == nil || (node.Kind != yqlib.MappingNode && node.Kind != yqlib.SequenceNode) {
-					return nil
+					return nil, -1
 				}
 			}
-			items = items[1:]
+			section, items = items[0], items[1:]
 		} else if node.Kind == yqlib.MappingNode {
 			if node = unalias(mappingValue(node, "items")); node == nil {
-				return nil
+				return nil, -1
 			}
 		}
 		i := items[0]
 		if node.Kind != yqlib.SequenceNode || i < 0 || i >= len(node.Content) {
-			return nil
+			return nil, -1
 		}
 		node, items = node.Content[i], items[1:]
 	}
-	return node
+	return node, section
 }
 
 // installedListPath returns the keys that lead from a ClusterServiceVersion to
@@ -858,9 +863,12 @@ func (l *PathLocationResolver) ResolveWorkloadLocation(path string, workload Wor
 		return Location{}, fmt.Errorf("document index [%d] out of range [%d]", workload.Document, len(l.yamlNodes))
 	}
 	l.keepAsRead(workload.Document)
-	item := listItem(l.yamlNodes[workload.Document], workload.Items)
+	item, section := listItem(l.yamlNodes[workload.Document], workload.Items)
 	if item == nil {
 		return Location{}, fmt.Errorf("document [%d] has no item %v", workload.Document, workload.Items)
+	}
+	if section >= 0 {
+		path = olmbundle.SourcePath(section, path)
 	}
 	location, _, err := l.resolveIn(path, item)
 	return location, err

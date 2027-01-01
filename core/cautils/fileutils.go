@@ -2773,6 +2773,9 @@ func manifestHasIdentity(obj map[string]any) bool {
 	return false
 }
 
+// expandListEnvelope reads the items of a List. One that can't be read fails the
+// List. One that is read in part, such as a ClusterServiceVersion, is only
+// reported.
 func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterface.IMetadata, error) {
 	items, err := listEnvelopeItems(obj, listKind)
 	if err != nil {
@@ -2780,10 +2783,15 @@ func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterfac
 	}
 
 	workloads := make([]workloadinterface.IMetadata, 0, len(items))
+	var errs []error
 	for i, item := range items {
 		normalized, normalizeErr := manifestObjectToWorkloads(item)
 		if normalizeErr != nil {
-			return nil, fmt.Errorf("%s.items[%d]: %w", listKind, i, normalizeErr)
+			normalizeErr = fmt.Errorf("%s.items[%d]: %w", listKind, i, normalizeErr)
+			if len(normalized) == 0 {
+				return nil, normalizeErr
+			}
+			errs = append(errs, normalizeErr)
 		}
 		if len(normalized) == 0 {
 			return nil, fmt.Errorf("%s.items[%d] is not a Kubernetes object", listKind, i)
@@ -2791,7 +2799,7 @@ func expandListEnvelope(obj map[string]any, listKind string) ([]workloadinterfac
 		workloads = append(workloads, normalized...)
 	}
 
-	return workloads, nil
+	return workloads, errors.Join(errs...)
 }
 
 // listEnvelopeItems decodes the items of a List or typed list, in order, with

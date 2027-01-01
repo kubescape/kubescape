@@ -1183,3 +1183,39 @@ func TestResolveLocationInAMappingThatMergesItself(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 6, location.Line)
 }
+
+// The name and labels of an object from a ClusterServiceVersion are written
+// under other keys there.
+func TestResolveLocation_ClusterServiceVersionFields(t *testing.T) {
+	resolver := newWorkloadResolverFor(t, `apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata:
+  name: shop
+spec:
+  install:
+    spec:
+      deployments:
+      - spec: {}
+        name: web
+        label:
+          app: web
+      clusterPermissions:
+      - rules:
+        - verbs: ["*"]
+        serviceAccountName: web
+`)
+	for _, tt := range []struct {
+		workload, wantLine int
+		path               string
+	}{
+		{1, 10, "metadata.name"},
+		{1, 12, "metadata.labels.app"},
+		{2, 15, "rules[0].verbs"},
+		{3, 16, "subjects[0].name"},
+	} {
+		location, precise, err := resolver.ResolveLocationWithPrecision(tt.path, tt.workload)
+		require.NoError(t, err)
+		assert.Equal(t, tt.wantLine, location.Line, tt.path)
+		assert.True(t, precise, tt.path)
+	}
+}
