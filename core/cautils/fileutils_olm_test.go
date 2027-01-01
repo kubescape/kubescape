@@ -130,7 +130,19 @@ func TestTerraformWorkloadFields_ClusterServiceVersion(t *testing.T) {
 	var object map[string]any
 	require.NoError(t, yaml.Unmarshal([]byte(clusterServiceVersion), &object))
 	field := []any{"spec", "install", "spec", "deployments", 0, "spec", "template", "spec", "containers", 0, "image"}
-	assert.Equal(t, [][]any{field, {"spec", "template", "spec", "containers", 0, "image"}}, terraformWorkloadFields(object, [][]any{field}))
+	want := [][]any{field, {"spec", "template", "spec", "containers", 0, "image"}}
+	assert.Equal(t, want, terraformWorkloadFields(object, [][]any{field}))
+
+	// The items of a typed list can leave out what the list says.
+	for _, missing := range [][]string{nil, {"kind"}, {"apiVersion"}, {"kind", "apiVersion"}} {
+		item := maps.Clone(object)
+		for _, key := range missing {
+			delete(item, key)
+		}
+		list := map[string]any{"apiVersion": object["apiVersion"], "kind": "ClusterServiceVersionList", "items": []any{item}}
+		assert.Equal(t, want, terraformWorkloadFields(list, [][]any{append([]any{"items", 0}, field...)}), missing)
+		assert.Len(t, item, len(object)-len(missing), "the item is not changed")
+	}
 }
 
 // partlyReadableCSV installs a privileged Deployment, and has a permission that

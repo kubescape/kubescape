@@ -2907,6 +2907,23 @@ func restoreTypedListItemTypeMeta(list *unstructured.UnstructuredList, listKind 
 	}
 }
 
+// listItemWithTypeMeta returns an item of list with the fields that
+// restoreTypedListItemTypeMeta fills in.
+func listItemWithTypeMeta(list, item map[string]any) map[string]any {
+	listKind, _ := list["kind"].(string)
+	if listKind == string(workloadinterface.TypeListWorkloads) {
+		return item
+	}
+	item = maps.Clone(item)
+	if kind, _ := item["kind"].(string); kind == "" {
+		item["kind"] = strings.TrimSuffix(listKind, string(workloadinterface.TypeListWorkloads))
+	}
+	if apiVersion, _ := item["apiVersion"].(string); apiVersion == "" {
+		item["apiVersion"] = list["apiVersion"]
+	}
+	return item
+}
+
 func convertYamlToJson(i any) (any, error) {
 	switch x := i.(type) {
 	case map[any]any:
