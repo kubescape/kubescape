@@ -373,6 +373,18 @@ func (lp *LoadPolicy) ListFrameworks() ([]string, error) {
 	return frameworkNames, nil
 }
 
+// IsControlPolicy reports whether data contains a standalone control descriptor.
+func IsControlPolicy(data []byte) bool {
+	_, ok := decodeControlPolicy(data)
+	return ok
+}
+
+func decodeControlPolicy(data []byte) (reporthandling.Control, bool) {
+	var control reporthandling.Control
+	ok := unmarshalPolicy(data, &control) == nil && control.ControlID != ""
+	return control, ok
+}
+
 // ListControls returns the list of controls in the format "id|name|frameworks".
 func (lp *LoadPolicy) ListControls() ([]string, error) {
 	type controlInfo struct {
@@ -390,9 +402,7 @@ func (lp *LoadPolicy) ListControls() ([]string, error) {
 			continue
 		}
 
-		// check if the file is a control descriptor: a ControlID field is populated.
-		var control reporthandling.Control
-		if err = unmarshalPolicy(buf, &control); err == nil && control.ControlID != "" {
+		if control, ok := decodeControlPolicy(buf); ok {
 			info, exists := controlsMap[control.ControlID]
 			if !exists {
 				info = &controlInfo{id: control.ControlID}

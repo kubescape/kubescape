@@ -27,6 +27,9 @@ var (
   # List controls in a framework, optionally narrowed by text
   %[1]s list controls --framework NSA --search container
 
+  # List controls from a downloaded artifact directory
+  %[1]s list controls --use-artifacts-from ./artifacts --framework NSA
+
   # Show the configurable inputs a scan evaluates controls against
   %[1]s list controls-config
 
@@ -107,11 +110,16 @@ func GetListCmd(ks meta.IKubescape) *cobra.Command {
 				return errors.New("uninitialized kubescape interface")
 			}
 
+			listPolicies.Target = normalizeListTarget(args[0])
+			if cmd.Flags().Changed("use-artifacts-from") {
+				if err := validateArtifactsFlag(cmd, &listPolicies); err != nil {
+					return err
+				}
+			}
 			if err := flagValidationList(&listPolicies); err != nil {
 				return err
 			}
 
-			listPolicies.Target = normalizeListTarget(args[0])
 			if err := validateControlListFilters(listPolicies.Target, listPolicies.ControlFilters); err != nil {
 				return err
 			}
@@ -138,6 +146,8 @@ func GetListCmd(ks meta.IKubescape) *cobra.Command {
 			return completeWithCasePrefix(core.ListSupportFormats(), toComplete), cobra.ShellCompDirectiveNoFileComp
 		},
 	)
+	listCmd.PersistentFlags().StringVar(&listPolicies.UseArtifactsFrom, "use-artifacts-from", "", "List frameworks or controls from this local artifact directory")
+	_ = listCmd.MarkFlagDirname("use-artifacts-from")
 	listCmd.PersistentFlags().StringVar(&listPolicies.ControlsInputs, "controls-config", "", "Path to a controls-config file, to show the inputs a scan would use with it. Only applies to 'controls-config'")
 	listCmd.PersistentFlags().StringVar(&listPolicies.ControlFilters.Framework, "framework", "", "Only applies to 'controls'. Return controls that belong to this framework")
 	listCmd.PersistentFlags().StringVar(&listPolicies.ControlFilters.Search, "search", "", "Only applies to 'controls'. Case-insensitive match against control ID, name, or framework")
@@ -194,6 +204,25 @@ func validateControlListFilters(target string, filters v1.ControlListFilters) er
 func validateControlsConfigFlag(target string, controlsInputs string) error {
 	if strings.TrimSpace(controlsInputs) != "" && target != "controls-config" {
 		return fmt.Errorf("--controls-config can only be used with 'list controls-config'")
+	}
+	return nil
+}
+
+func validateArtifactsFlag(cmd *cobra.Command, listPolicies *v1.ListPolicies) error {
+	listPolicies.UseArtifactsFrom = strings.TrimSpace(listPolicies.UseArtifactsFrom)
+	if listPolicies.UseArtifactsFrom == "" {
+		return errors.New("--use-artifacts-from needs a directory path")
+	}
+	if listPolicies.Target != "controls" && listPolicies.Target != "frameworks" {
+		return errors.New("--use-artifacts-from can only be used with 'list frameworks' or 'list controls'")
+	}
+	if cmd.Flags().Changed("controls-config") {
+		return errors.New("--controls-config can only be used with 'list controls-config'")
+	}
+	for _, flag := range []string{"account", "access-key"} {
+		if cmd.Flags().Changed(flag) {
+			return fmt.Errorf("--use-artifacts-from cannot be used with --%s", flag)
+		}
 	}
 	return nil
 }
