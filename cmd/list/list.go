@@ -209,8 +209,7 @@ func validateControlsConfigFlag(target string, controlsInputs string) error {
 }
 
 func validateArtifactsFlag(cmd *cobra.Command, listPolicies *v1.ListPolicies) error {
-	listPolicies.UseArtifactsFrom = strings.TrimSpace(listPolicies.UseArtifactsFrom)
-	if listPolicies.UseArtifactsFrom == "" {
+	if strings.TrimSpace(listPolicies.UseArtifactsFrom) == "" {
 		return errors.New("--use-artifacts-from needs a directory path")
 	}
 	if listPolicies.Target != "controls" && listPolicies.Target != "frameworks" {

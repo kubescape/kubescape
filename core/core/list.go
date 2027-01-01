@@ -98,8 +98,8 @@ func listFromArtifacts(ctx context.Context, listPolicies *metav1.ListPolicies) (
 	if listPolicies.AccountID != "" || listPolicies.AccessKey != "" {
 		return nil, errors.New("--use-artifacts-from cannot be used with account credentials")
 	}
-	dir := strings.TrimSpace(listPolicies.UseArtifactsFrom)
-	if dir == "" {
+	dir := listPolicies.UseArtifactsFrom
+	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("--use-artifacts-from needs a directory path")
 	}
 	frameworkPaths, policyPaths, err := cautils.ArtifactPolicyPaths(ctx, dir)

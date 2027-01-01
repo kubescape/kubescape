@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/kubescape/kubescape/v4/core/core"
@@ -182,6 +183,60 @@ func TestListFromArtifactsPreservesDelimitedNames(t *testing.T) {
 		require.NoError(t, cmd.Execute())
 		assert.Equal(t, "id,name,frameworks\nC-9102,Check | verify,\"Team,Prod\"\n", out.String())
 	})
+}
+
+func TestListFromArtifactsPreservesDirectoryWhitespace(t *testing.T) {
+	cases := []struct {
+		name        string
+		trimmedName string
+		spacedName  string
+		skipWindows bool
+	}{
+		{name: "leading space", trimmedName: "artifacts", spacedName: " artifacts"},
+		{name: "trailing space", trimmedName: "artifacts", spacedName: "artifacts ", skipWindows: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipWindows && runtime.GOOS == "windows" {
+				t.Skip("Windows strips trailing spaces from directory names")
+			}
+
+			parent := t.TempDir()
+			trimmedDir := filepath.Join(parent, tc.trimmedName)
+			spacedDir := filepath.Join(parent, tc.spacedName)
+			require.NoError(t, os.Mkdir(trimmedDir, 0o700))
+			require.NoError(t, os.Mkdir(spacedDir, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(trimmedDir, "trimmed.json"),
+				[]byte(`{"name":"TrimmedBundle","controls":[{"controlID":"C-9201","name":"Trimmed control"}]}`), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(spacedDir, "spaced.json"),
+				[]byte(`{"name":"SpacedBundle","controls":[{"controlID":"C-9202","name":"Spaced control"}]}`), 0o600))
+
+			cmd := GetListCmd(core.NewKubescape(context.Background()))
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetArgs([]string{"controls", "--use-artifacts-from", spacedDir, "-f", "json"})
+			require.NoError(t, cmd.Execute())
+			assert.JSONEq(t, `[{"id":"C-9202","name":"Spaced control","frameworks":["SpacedBundle"]}]`, out.String())
+
+			cmd = GetListCmd(core.NewKubescape(context.Background()))
+			out.Reset()
+			cmd.SetOut(&out)
+			cmd.SetArgs([]string{"frameworks", "--use-artifacts-from", spacedDir, "-f", "json"})
+			require.NoError(t, cmd.Execute())
+			assert.JSONEq(t, `["SpacedBundle"]`, out.String())
+
+			// Removing the spaced directory must fail instead of falling back to the trimmed sibling.
+			require.NoError(t, os.RemoveAll(spacedDir))
+			cmd = GetListCmd(core.NewKubescape(context.Background()))
+			cmd.SilenceUsage, cmd.SilenceErrors = true, true
+			out.Reset()
+			cmd.SetOut(&out)
+			cmd.SetArgs([]string{"frameworks", "--use-artifacts-from", spacedDir, "-f", "json"})
+			require.ErrorContains(t, cmd.Execute(), "failed to read files from directory")
+			assert.Empty(t, out.String())
+		})
+	}
 }
 
 func TestListFromArtifactsRejectsUnreadableDirectory(t *testing.T) {

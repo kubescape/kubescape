@@ -72,7 +72,7 @@ func TestGetListCmd_UseArtifactsFrom(t *testing.T) {
 	require.NoError(t, listCmd.Execute())
 	require.NotNil(t, recorder.received)
 	assert.Equal(t, "controls", recorder.received.Target)
-	assert.Equal(t, "./artifacts", recorder.received.UseArtifactsFrom)
+	assert.Equal(t, " ./artifacts ", recorder.received.UseArtifactsFrom)
 }
 
 func TestGetListCmd_ControlFilterFlags(t *testing.T) {
