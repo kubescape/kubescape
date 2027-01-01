@@ -134,10 +134,10 @@ func (sp *SARIFPrinter) addRule(scanRun *sarif.Run, control reportsummary.IContr
 }
 
 // createResult builds one finding without retaining it in a run.
-// reviewPathLocations, when non-empty, adds one relatedLocation per resolved ReviewPath so each
-// field that actually caused the failure gets its own precise location in the manifest, distinct
-// from the single primary location (which points at the fix, not necessarily at every failed field).
-func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, relPath, uri string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl, resourceID string, resource workloadinterface.IMetadata, reviewPathLocations map[string]locationresolver.Location, prioritized *prioritization.PrioritizedResource, preserved ...map[string]string) *sarif.Result {
+// relatedLocations, when non-empty, adds one relatedLocation per resolved path so each field
+// that actually caused the failure gets its own location in the manifest, distinct from the single
+// primary location (which points at the first fix, not at every failed field).
+func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, relPath, uri string, location locationresolver.Location, ac *resourcesresults.ResourceAssociatedControl, resourceID string, resource workloadinterface.IMetadata, relatedLocations map[string]locationresolver.Location, prioritized *prioritization.PrioritizedResource, preserved ...map[string]string) *sarif.Result {
 	msg := ctl.GetDescription()
 	if resource != nil {
 		if paths := AssistedRemediationPathsWithCurrentValuesFiltered(ac, resource, sp.showSecrets, preserved...); len(paths) > 0 {
@@ -174,13 +174,13 @@ func (sp *SARIFPrinter) createResult(ctl reportsummary.IControlSummary, relPath,
 
 	// Sort for deterministic output - map iteration order is randomized and this feeds
 	// directly into the written SARIF file.
-	paths := make([]string, 0, len(reviewPathLocations))
-	for p := range reviewPathLocations {
+	paths := make([]string, 0, len(relatedLocations))
+	for p := range relatedLocations {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
 	for _, p := range paths {
-		loc := reviewPathLocations[p]
+		loc := relatedLocations[p]
 		result.AddRelatedLocation(
 			sarif.NewLocation().
 				WithMessage(sarif.NewTextMessage(p)).
@@ -520,28 +520,45 @@ func intPointerValue(value *int) int {
 	return *value
 }
 
-// resolveReviewPathLocations resolves each of ac's ReviewPaths to its location in the source
+// resolveRelatedLocations resolves the paths of ac's failed rules to their locations in the source
 // manifest, using the same locationResolver already built for the fix location. Unlike
 // resolveFixLocation, which returns one location for the highest-priority remediation path, this
-// resolves every ReviewPath independently so each field that actually caused the failure can get
-// its own precise location instead of all sharing the fix location. A path that doesn't resolve
-// (unknown docIndex, or ResolveLocation finding nothing) is omitted rather than defaulted to line
-// 1 - a relatedLocation with a fabricated line number would be worse than no relatedLocation at all.
-func resolveReviewPathLocations(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string) map[string]locationresolver.Location {
+// resolves every path independently so each field that actually caused the failure can get its own
+// location instead of all sharing the fix location. Every ReviewPath is kept. A DeletePath or
+// FixPath is kept only when it resolves somewhere other than primary: the result's own location
+// already points there, so a related location would only repeat it. A path owned by another
+// resource, such as a related object's, is left out. A Kustomize- or Helm-rendered
+// resource has no docIndex, so its paths are resolved in the file it came from, as the primary
+// location is, and only for fields that come straight from that file. A path that doesn't resolve
+// is omitted rather than defaulted to line 1 - a relatedLocation with a fabricated line number
+// would be worse than no relatedLocation at all.
+func resolveRelatedLocations(opaSessionObj *cautils.OPASessionObj, locationResolver *locationresolver.PathLocationResolver, ac *resourcesresults.ResourceAssociatedControl, resourceID string, primary locationresolver.Location) map[string]locationresolver.Location {
 	if opaSessionObj == nil {
 		return nil
 	}
-	tf, terraform := opaSessionObj.TerraformSourceLocations[resourceID]
-	var docIndex int
-	if !terraform {
-		if locationResolver == nil {
-			return nil
+	// fix is set for a FixPath, whose field a fix may add, so the source need
+	// not write it yet.
+	var locate func(path string, fix bool) (locationresolver.Location, bool)
+	if tf, ok := opaSessionObj.TerraformSourceLocations[resourceID]; ok {
+		locate = func(path string, fix bool) (locationresolver.Location, bool) {
+			field, ok := tf.Field(path)
+			if !ok && fix {
+				// As in a manifest, an absent field gets its nearest ancestor.
+				field, ok = tf.FieldOrAncestor(path)
+			}
+			return locationresolver.Location{Line: field.Line, Column: field.Column}, ok
 		}
-		var ok bool
-		docIndex, ok = getDocIndex(opaSessionObj, resourceID)
-		if !ok {
-			return nil
+	} else if locationResolver == nil {
+		return nil
+	} else if docIndex, ok := getDocIndex(opaSessionObj, resourceID); ok {
+		locate = func(path string, _ bool) (locationresolver.Location, bool) {
+			location, err := locationResolver.ResolveLocation(path, docIndex)
+			return location, err == nil && location.Line > 0
 		}
+	} else if origin := originFileLocator(opaSessionObj, locationResolver, resourceID); origin != nil {
+		locate = func(path string, _ bool) (locationresolver.Location, bool) { return origin(path) }
+	} else {
+		return nil
 	}
 
 	var locations map[string]locationresolver.Location
@@ -550,30 +567,32 @@ func resolveReviewPathLocations(opaSessionObj *cautils.OPASessionObj, locationRe
 			continue
 		}
 		for _, p := range ac.ResourceAssociatedRules[i].Paths {
-			if p.ReviewPath == "" {
+			// A rule can add the paths of a related object, with that object's
+			// ID. Resolved in this resource's document, they would point at the
+			// wrong object. An empty ID means the path is this resource's own.
+			if p.ResourceID != "" && p.ResourceID != resourceID {
 				continue
 			}
-			if _, seen := locations[p.ReviewPath]; seen {
-				continue
-			}
-			var location locationresolver.Location
-			if terraform {
-				field, ok := tf.Field(p.ReviewPath)
-				if !ok {
+			for _, candidate := range []struct {
+				path string
+				fix  bool
+			}{{p.ReviewPath, false}, {p.DeletePath, false}, {p.FixPath.Path, true}} {
+				path := candidate.path
+				if path == "" {
 					continue
 				}
-				location = locationresolver.Location{Line: field.Line, Column: field.Column}
-			} else {
-				var err error
-				location, err = locationResolver.ResolveLocation(p.ReviewPath, docIndex)
-				if err != nil || location.Line == 0 {
+				if _, seen := locations[path]; seen {
 					continue
 				}
+				location, ok := locate(path, candidate.fix)
+				if !ok || path != p.ReviewPath && location == primary {
+					continue
+				}
+				if locations == nil {
+					locations = make(map[string]locationresolver.Location)
+				}
+				locations[path] = location
 			}
-			if locations == nil {
-				locations = make(map[string]locationresolver.Location)
-			}
-			locations[p.ReviewPath] = location
 		}
 	}
 	return locations
@@ -876,10 +895,10 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 	}
 	location := locationresolver.Location{Line: 1, Column: 1}
 	var precise bool
-	var reviewPathLocations map[string]locationresolver.Location
+	var relatedLocations map[string]locationresolver.Location
 	if !resource.privateCheckout {
 		location, precise = resolveFixLocationWithPrecision(opaSessionObj, locationResolver, &ac, resource.resourceID)
-		reviewPathLocations = resolveReviewPathLocations(opaSessionObj, locationResolver, &ac, resource.resourceID)
+		relatedLocations = resolveRelatedLocations(opaSessionObj, locationResolver, &ac, resource.resourceID, location)
 	}
 	rsrc, _ := opaSessionObj.GetResource(resource.resourceID)
 	var prioritized *prioritization.PrioritizedResource
@@ -893,7 +912,7 @@ func (sp *SARIFPrinter) configurationResult(ctx context.Context, opaSessionObj *
 	if !resource.isVirtual {
 		uri = sarifFileURI(resource.relPath)
 	}
-	r := sp.createResult(ctl, resource.relPath, uri, location, &ac, resource.resourceID, rsrc, reviewPathLocations, prioritized, opaSessionObj.PreservedValuesForResource(resource.resourceID))
+	r := sp.createResult(ctl, resource.relPath, uri, location, &ac, resource.resourceID, rsrc, relatedLocations, prioritized, opaSessionObj.PreservedValuesForResource(resource.resourceID))
 	snapshot := !resource.isVirtual && cautils.IsPlainManifestSource(reportedSource(opaSessionObj, resource.resourceID)) && opaSessionObj.ManifestDigests.Has(resource.absPath)
 	if snapshot {
 		// Preserve the existing location-based fingerprint for precise results.

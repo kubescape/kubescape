@@ -252,12 +252,13 @@ func readManifest(source string) (string, error) {
 	return string(bytes), nil
 }
 
-// CheckPatchDestination refuses a patch file that could not be written without
-// harm, before any work is done: a directory or other special file, a file that
-// exists when overwrite is false, a scanned manifest, or the report being
-// fixed. The last two would destroy an input, which exporting exists to avoid.
+const patchExport = "patch"
+
+// CheckPatchDestination refuses directories, other special files, and paths
+// that name a scanned manifest or the input report. Overwrite permits replacing
+// an existing regular file or symlink. WritePatch replaces the symlink itself.
 func (h *FixHandler) CheckPatchDestination(destination string, resourcesToFix []ResourceFixInfo, overwrite bool) error {
-	return h.checkExportDestination(destination, resourcesToFix, overwrite, true, "patch")
+	return h.checkExportDestination(destination, resourcesToFix, overwrite, true, patchExport)
 }
 
 // CheckHelmValuesDestination applies the same input protection to the
@@ -368,6 +369,8 @@ func (h *FixHandler) checkExportDestination(destination string, resourcesToFix [
 		return fmt.Errorf("cannot write the %s: %w", what, err)
 	case existing.IsDir():
 		return fmt.Errorf("cannot write the %s: %q is a directory", what, destination)
+	case what == patchExport && !existing.Mode().IsRegular() && existing.Mode()&os.ModeSymlink == 0:
+		return fmt.Errorf("cannot write the %s: %q is not a regular file", what, destination)
 	case !overwrite:
 		return fmt.Errorf("%q already exists; pass --no-confirm to replace it", destination)
 	}
