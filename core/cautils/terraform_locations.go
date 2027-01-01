@@ -16,16 +16,17 @@ import (
 type SourceLocation struct {
 	Line   int
 	Column int
-	// Instance tells the objects of one resource block apart: the module calls
-	// that lead to it, with their count or for_each keys, and the key of the
-	// resource itself. It does not depend on other resources or calls, nor on
-	// the folder that is scanned. It is empty for a block without instances in
-	// a root module.
+	// Instance is the address of the resource: the module calls that lead to
+	// it, its type and name, and the count or for_each keys of each. It does not
+	// depend on other resources or calls, nor on the folder that is scanned.
 	Instance string
 	// UsesFiles is set for an object of a module whose expressions read files.
 	// The object can then be the one in a manifest that is scanned as well.
 	UsesFiles bool
-	tree      *terraformSourceNode
+	// Repository names the remote repository the file was cloned from, without
+	// a branch or commit. It is empty for a local input.
+	Repository string
+	tree       *terraformSourceNode
 	// sensitiveFields are the paths returned by SensitiveFields.
 	sensitiveFields [][]any
 }
@@ -37,6 +38,11 @@ type terraformSourceNode struct {
 	file   string
 	fields map[string]*terraformSourceNode
 	items  []*terraformSourceNode
+	// partial is set when the node may hold fields the tree doesn't have: a
+	// computed value, an object key that isn't known, a block that a dynamic
+	// block generated, or a field written in another file. FieldOrAncestor
+	// doesn't stop at such a node.
+	partial bool
 }
 
 func newTerraformLocation(r hcl.Range) *terraformSourceNode {
@@ -67,6 +73,42 @@ func (loc SourceLocation) Field(path string) (SourceLocation, bool) {
 				return SourceLocation{}, false
 			}
 		}
+	}
+	return s.SourceLocation, true
+}
+
+// FieldOrAncestor resolves path like Field and, for a field that the source
+// doesn't write, such as one a fix would add, returns the nearest written
+// ancestor below the resource block instead. It returns false rather than an
+// ancestor when an index in path isn't written, so it never gives another list
+// item's location, and when that ancestor may hold fields the tree doesn't
+// have.
+func (loc SourceLocation) FieldOrAncestor(path string) (SourceLocation, bool) {
+	s := loc.tree
+	if s == nil {
+		return SourceLocation{}, false
+	}
+	parts, err := pathparse.ParsePath(path)
+	if err != nil || len(parts) == 0 {
+		return SourceLocation{}, false
+	}
+	for i, part := range parts {
+		next := s.fields[part.Key]
+		if next == nil {
+			// An index here or later in path names a list item that isn't
+			// written either.
+			if i == 0 || s.partial || slices.ContainsFunc(parts[i:], func(p pathparse.Segment) bool { return p.Index >= 0 }) {
+				return SourceLocation{}, false
+			}
+			return s.SourceLocation, true
+		}
+		if part.Index >= 0 {
+			if part.Index >= len(next.items) || next.items[part.Index] == nil {
+				return SourceLocation{}, false
+			}
+			next = next.items[part.Index]
+		}
+		s = next
 	}
 	return s.SourceLocation, true
 }
@@ -113,6 +155,7 @@ func (s *terraformSourceNode) field(key string, r hcl.Range) *terraformSourceNod
 	}
 	if r.Filename != s.file {
 		delete(s.fields, key)
+		s.partial = true
 		return nil
 	}
 	if s.fields == nil {
@@ -130,15 +173,35 @@ func (s *terraformSourceNode) item(r hcl.Range) *terraformSourceNode {
 	var child *terraformSourceNode
 	if r.Filename == s.file {
 		child = newTerraformLocation(r)
+	} else {
+		s.partial = true
 	}
 	s.items = append(s.items, child)
 	return child
 }
 
+// setPartial marks s and every node below it as partial.
+func (s *terraformSourceNode) setPartial() {
+	if s == nil {
+		return
+	}
+	s.partial = true
+	for _, field := range s.fields {
+		field.setPartial()
+	}
+	for _, item := range s.items {
+		item.setPartial()
+	}
+}
+
 // Only literal containers have a source position for each child. A computed
 // expression still has a position for the attribute that contains it.
 func (s *terraformSourceNode) expression(expr hcl.Expression, ctx *hcl.EvalContext) {
-	if s == nil || expr.Range().Filename != s.file {
+	if s == nil {
+		return
+	}
+	if expr.Range().Filename != s.file {
+		s.partial = true
 		return
 	}
 	switch e := unwrapParentheses(expr).(type) {
@@ -146,10 +209,12 @@ func (s *terraformSourceNode) expression(expr hcl.Expression, ctx *hcl.EvalConte
 		for _, item := range e.Items {
 			key, diags := item.KeyExpr.Value(ctx)
 			if diags.HasErrors() || !key.IsKnown() || key.IsNull() {
+				s.partial = true
 				continue
 			}
 			key, err := convert.Convert(key, cty.String)
 			if err != nil {
+				s.partial = true
 				continue
 			}
 			s.field(key.AsString(), item.KeyExpr.Range()).expression(item.ValueExpr, ctx)
@@ -158,6 +223,8 @@ func (s *terraformSourceNode) expression(expr hcl.Expression, ctx *hcl.EvalConte
 		for _, elem := range e.Exprs {
 			s.item(elem.Range()).expression(elem, ctx)
 		}
+	default:
+		s.partial = true
 	}
 }
 

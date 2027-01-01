@@ -129,6 +129,9 @@ func (ks *Kubescape) ValidateCachedConfig(validateConfig *metav1.ValidateConfig)
 	if validateConfig == nil {
 		validateConfig = &metav1.ValidateConfig{}
 	}
+	if err := cautils.NewLocalConfigFromCache().LoadError(); err != nil {
+		return err
+	}
 	tenant := cautils.GetTenantConfig(ks.Context(), "", "", "", "", getKubernetesApi()) // change k8sinterface
 	if err := cautils.ValidateConfigProfile(cautils.ConfigValidationProfile(validateConfig.Profile)); err != nil {
 		return err

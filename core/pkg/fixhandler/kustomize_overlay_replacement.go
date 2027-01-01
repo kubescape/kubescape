@@ -3,6 +3,7 @@ package fixhandler
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -177,7 +178,53 @@ func (s *overlaySources) readFile(dir, path string) ([]byte, bool) {
 	data, err := readOverlayFile(path, dir, s.root)
 	s.addComments(string(data))
 	// Comments in UTF-16 are not found, and a manifest can bring old names itself.
-	return data, err == nil && !bytes.Contains(data, []byte{0}) && !bytes.Contains(data, []byte("internal.config.kubernetes.io"))
+	return data, err == nil && !bytes.Contains(data, []byte{0}) && !containsInternalConfigKey(data)
+}
+
+// containsInternalConfigKey reports whether data mentions the annotation
+// domain, either literally or through YAML escapes. It reports true when an
+// escaped document cannot be decoded, so callers stay conservative.
+func containsInternalConfigKey(data []byte) bool {
+	const domain = "internal.config.kubernetes.io"
+	if bytes.Contains(data, []byte(domain)) {
+		return true
+	}
+	if !bytes.ContainsRune(data, '\\') {
+		return false
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	for {
+		var doc yaml.Node
+		err := dec.Decode(&doc)
+		if err == io.EOF {
+			return false
+		}
+		if err != nil {
+			return true
+		}
+		if nodeContainsString(&doc, domain, map[*yaml.Node]bool{}) {
+			return true
+		}
+	}
+}
+
+func nodeContainsString(node *yaml.Node, needle string, seen map[*yaml.Node]bool) bool {
+	if node == nil || seen[node] {
+		return false
+	}
+	seen[node] = true
+	if strings.Contains(node.Value, needle) {
+		return true
+	}
+	if nodeContainsString(node.Alias, needle, seen) {
+		return true
+	}
+	for _, child := range node.Content {
+		if nodeContainsString(child, needle, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *overlaySources) addComments(content string) {

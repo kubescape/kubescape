@@ -536,3 +536,69 @@ func TestFailOnScoreStillWritesTheOutputFile(t *testing.T) {
 		})
 	}
 }
+
+func TestIncludeControls(t *testing.T) {
+	const answer = `{
+		"scope":{"include_controls":true}, "total":1, "returned":1,
+		"items":[{
+			"workload":{"namespace":"shop","kind":"Deployment","name":"web"},
+			"findings":{"total":7,"controls":3},
+			"top_findings":[
+				{"kind":"control","id":"C-0004","severity":"High","loaded":"yes","fixable":true,"score":85},
+				{"id":"CVE-2024-1","package":"openssl","version":"3.0.1","severity":"High","score":70}
+			]
+		}]
+	}`
+	stdout, _, args, err := runCommand(t, answer, nil, "--include-controls")
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"include_controls": true}, args)
+	require.Contains(t, stdout, "7 (controls: 3)")
+	require.Contains(t, strings.Join(strings.Fields(stdout), " "), "85 C-0004 High control yes yes")
+	require.Contains(t, stdout, "openssl 3.0.1")
+
+	stdout, _, _, err = runCommand(t, answer, nil, "--include-controls", "--format", "json")
+	require.NoError(t, err)
+	require.JSONEq(t, answer, stdout)
+
+	stdout, _, args, err = runCommand(t, sampleAnswer, nil, "--include-controls=false")
+	require.NoError(t, err)
+	require.NotContains(t, args, "include_controls")
+	require.NotContains(t, stdout, "controls:")
+}
+
+func TestEmptyRankingWithControls(t *testing.T) {
+	stdout, _, _, err := runCommand(t, `{"scope":{"namespace":"shop","include_controls":true},"items":[]}`, nil, "--include-controls")
+	require.NoError(t, err)
+	require.Equal(t, "No workloads in namespace shop match the ranking filters.\n", stdout)
+}
+
+func TestFailOnScoreIncomplete(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		answer    string
+		threshold string
+		want      string
+	}{
+		{"empty", `{"incomplete":true,"items":[]}`, "100", "inconclusive"},
+		{"below", `{"incomplete":true,"items":[{"score":90}]}`, "100", "inconclusive"},
+		{"threshold reached", `{"incomplete":true,"items":[{"score":100}]}`, "100", "score 100 or more"},
+		{"disabled", `{"incomplete":true,"items":[]}`, "0", ""},
+		{"unrelated warning", `{"warnings":["Services could not all be listed"],"items":[]}`, "100", ""},
+		{"complete", answerWithScores(1, 90), "100", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "ranking.json")
+			_, _, _, err := runCommand(t, tc.answer, nil, "--fail-on-score", tc.threshold, "--format", "json", "--output", path)
+			report, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			require.JSONEq(t, tc.answer, string(report))
+			t.Logf("exit=%d report saved=true error=%v", shared.ExitCode(err), err)
+			if tc.want == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.want)
+			require.Equal(t, 1, shared.ExitCode(err))
+		})
+	}
+}

@@ -62,29 +62,72 @@ func TestPublishImageScanResults_IncompleteListing(t *testing.T) {
 	}
 }
 
-// --output /dev/null throws the report away. A partial scan must not print it
-// to stdout instead, where CI would keep it.
-func TestPublishImageScanResults_IncompleteListingKeepsDiscardedOutput(t *testing.T) {
-	level := logger.L().GetLevel()
-	require.NoError(t, logger.L().SetLevel(helpers.WarningLevel.String()))
-	t.Cleanup(func() { _ = logger.L().SetLevel(level) })
-
-	stdout, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = stdout.Close() })
-	prev := os.Stdout
-	os.Stdout = stdout
-	t.Cleanup(func() { os.Stdout = prev })
+// An explicit discard sink suppresses both the report and the scan UI,
+// regardless of listing completeness or logging level.
+func TestPublishImageScanResults_DiscardedOutput(t *testing.T) {
+	previousLevel := logger.L().GetLevel()
+	t.Cleanup(func() {
+		_ = logger.L().SetLevel(previousLevel)
+	})
 
 	incomplete := errors.New("GHCR image listing incomplete")
-	scanInfo := &cautils.ScanInfo{Format: printer.JsonFormat, Output: os.DevNull}
 
-	published, err := publishImageScanResults(context.Background(), imageScanResults("nginx:1.27"), scanInfo, true, incomplete)
-	os.Stdout = prev
+	for _, tc := range []struct {
+		name    string
+		listing error
+		output  string
+	}{
+		{"complete", nil, os.DevNull},
+		{"incomplete", incomplete, os.DevNull},
+		{"complete_padded", nil, "  " + os.DevNull + "  "},
+		{"incomplete_padded", incomplete, "  " + os.DevNull + "  "},
+	} {
+		for _, level := range []helpers.Level{
+			helpers.InfoLevel,
+			helpers.WarningLevel,
+		} {
+			t.Run(tc.name+"/"+level.String(), func(t *testing.T) {
+				require.NoError(t, logger.L().SetLevel(level.String()))
 
-	require.True(t, published)
-	assert.ErrorIs(t, err, incomplete)
-	out, err := os.ReadFile(stdout.Name())
-	require.NoError(t, err)
-	assert.Empty(t, string(out))
+				stdout, err := os.Create(
+					filepath.Join(t.TempDir(), "stdout"),
+				)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = stdout.Close() })
+
+				previousStdout := os.Stdout
+				os.Stdout = stdout
+				t.Cleanup(func() {
+					os.Stdout = previousStdout
+				})
+
+				scanInfo := &cautils.ScanInfo{
+					Format: printer.JsonFormat,
+					Output: tc.output,
+				}
+
+				published, err := publishImageScanResults(
+					context.Background(),
+					imageScanResults("nginx:1.27"),
+					scanInfo,
+					true,
+					tc.listing,
+				)
+
+				os.Stdout = previousStdout
+
+				require.True(t, published)
+				require.ErrorIs(t, err, tc.listing)
+
+				assert.Equal(t, printer.JsonFormat, scanInfo.Format)
+				assert.Equal(t, tc.output, scanInfo.Output)
+
+				out, err := os.ReadFile(stdout.Name())
+				require.NoError(t, err)
+
+				assert.Empty(t, string(out),
+					"discard sink must not publish findings to stdout")
+			})
+		}
+	}
 }

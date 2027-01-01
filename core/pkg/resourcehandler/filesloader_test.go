@@ -694,6 +694,58 @@ esac
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
+// A file that a build reads only as data need not be a manifest. One that no
+// build reads must still be reported.
+func TestGetResourcesFromPath_KustomizeGeneratorDataIsNotSkipped(t *testing.T) {
+	repoRoot := t.TempDir()
+	appDir := filepath.Join(repoRoot, "app")
+	require.NoError(t, os.MkdirAll(appDir, 0o750))
+	notAManifest := "apiVersion: v1\nsettings: {}\n"
+	for name, content := range map[string]string{
+		"kustomization.yaml": "configMapGenerator:\n- name: settings\n  files:\n  - config.yaml\n",
+		"config.yaml":        notAManifest,
+		"unreferenced.yaml":  notAManifest,
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(appDir, name), []byte(content), 0o600))
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), repoRoot, cautils.HelmValueOptions{}, nil)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	assert.Equal(t, "ConfigMap", workloads[0].GetKind())
+	require.Len(t, skips, 1)
+	assert.Equal(t, "unreferenced.yaml", filepath.Base(skips[0].Path))
+}
+
+// A build reads only some files of a generator or transformer directory. The
+// others must still be reported.
+func TestGetResourcesFromPath_ReportsUnusedFileInKustomizePluginDirectory(t *testing.T) {
+	for field, plugin := range map[string]string{
+		"generators":   "apiVersion: builtin\nkind: ConfigMapGenerator\nmetadata: {name: made}\nliterals: [a=b]\n",
+		"transformers": "apiVersion: builtin\nkind: PrefixTransformer\nmetadata: {name: prefix}\nprefix: x-\nfieldSpecs: [{path: metadata/name}]\n",
+	} {
+		t.Run(field, func(t *testing.T) {
+			repoRoot := t.TempDir()
+			pluginDir := filepath.Join(repoRoot, "app", "plugins")
+			require.NoError(t, os.MkdirAll(pluginDir, 0o750))
+			for path, content := range map[string]string{
+				filepath.Join(repoRoot, "app", "kustomization.yaml"): "resources: [cm.yaml]\n" + field + ": [plugins]\n",
+				filepath.Join(repoRoot, "app", "cm.yaml"):            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app}\n",
+				filepath.Join(pluginDir, "kustomization.yaml"):       "resources: [plugin.yaml]\n",
+				filepath.Join(pluginDir, "plugin.yaml"):              plugin,
+				filepath.Join(pluginDir, "unreferenced.yaml"):        "apiVersion: v1\nsettings: {}\n",
+			} {
+				require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+			}
+
+			_, _, skips, err := getResourcesFromPath(context.Background(), repoRoot, cautils.HelmValueOptions{}, nil)
+			require.NoError(t, err)
+			require.Len(t, skips, 1)
+			assert.Equal(t, "unreferenced.yaml", filepath.Base(skips[0].Path))
+		})
+	}
+}
+
 func TestGetResourcesFromPath_RendersNestedKustomizeDirectoryWithPreciseOwnership(t *testing.T) {
 	repoRoot := t.TempDir()
 	appDir := filepath.Join(repoRoot, "app")
@@ -1183,6 +1235,27 @@ func TestGetResourcesFromPathLoadsExplicitTerraformFile(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, workloads, 1)
 	assert.Equal(t, "terraform-pod", workloads[0].GetName())
+}
+
+// A file input selects its directory, which must not stand in for a file that
+// isn't there.
+func TestGetResourcesFromPathTerraformFileInputMustExist(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFixture(t, dir, terraformPodFixture)
+
+	for _, input := range []string{"missing.tf", "missing.tf.json", "missing-*.tf"} {
+		t.Run(input, func(t *testing.T) {
+			_, workloads, _, err := getResourcesFromPath(context.Background(), filepath.Join(dir, input), cautils.HelmValueOptions{}, nil)
+			require.ErrorIs(t, err, cautils.ErrNoManifestFiles)
+			assert.Empty(t, workloads)
+		})
+	}
+
+	t.Run("matching glob", func(t *testing.T) {
+		_, workloads, _, err := getResourcesFromPath(context.Background(), filepath.Join(dir, "ma*.tf"), cautils.HelmValueOptions{}, nil)
+		require.NoError(t, err)
+		assert.Len(t, workloads, 1)
+	})
 }
 
 // Regression for issue-3348: the Terraform loader used to only inspect the
@@ -1865,6 +1938,53 @@ func TestGetResources_MultiInputPartialFailureRecoversValidManifests(t *testing.
 	assert.True(t, foundSkip, "broken chart must be recorded in SkippedManifests")
 }
 
+func TestGetResources_StdinHelmValuesReachEveryInput(t *testing.T) {
+	dir := t.TempDir()
+	var inputs []string
+	for _, name := range []string{"first", "second"} {
+		chartDir := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o750))
+		for file, content := range map[string]string{
+			"Chart.yaml":         "apiVersion: v2\nname: " + name + "\nversion: 0.1.0\n",
+			"values.yaml":        "image: default\n",
+			"templates/pod.yaml": "apiVersion: v1\nkind: Pod\nmetadata:\n  name: " + name + "\nspec:\n  containers:\n  - name: c\n    image: {{ .Values.image }}\n",
+		} {
+			require.NoError(t, os.WriteFile(filepath.Join(chartDir, filepath.FromSlash(file)), []byte(content), 0o600))
+		}
+		inputs = append(inputs, chartDir)
+	}
+
+	values := filepath.Join(dir, "piped.yaml")
+	require.NoError(t, os.WriteFile(values, []byte("image: piped\n"), 0o600))
+	stdin, err := os.Open(values)
+	require.NoError(t, err)
+	originalStdin := os.Stdin
+	t.Cleanup(func() {
+		os.Stdin = originalStdin
+		_ = stdin.Close()
+	})
+	os.Stdin = stdin
+
+	match := reporthandling.RuleMatchObjects{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}}
+	framework := *mockFramework("test-framework", []reporthandling.Control{
+		mockControl("test-control", []reporthandling.PolicyRule{
+			mockRule("test-rule", []reporthandling.RuleMatchObjects{match}, ""),
+		}),
+	})
+	scanInfo := &cautils.ScanInfo{InputPatterns: inputs, HelmValueFiles: []string{"-"}}
+	session := cautils.NewOPASessionObj(context.Background(), []reporthandling.Framework{framework}, nil, scanInfo, nil)
+
+	_, allResources, _, _, err := NewFileResourceHandler().GetResources(context.Background(), session, scanInfo)
+	require.NoError(t, err)
+
+	images := map[string]any{}
+	for _, resource := range allResources {
+		containers, _ := workloadinterface.InspectMap(resource.GetObject(), "spec", "containers")
+		images[resource.GetName()] = containers.([]any)[0].(map[string]any)["image"]
+	}
+	assert.Equal(t, map[string]any{"first": "piped", "second": "piped"}, images)
+}
+
 func TestGetResources_SingleBrokenInputFailsPromptly(t *testing.T) {
 	dir := t.TempDir()
 	brokenChartDir := filepath.Join(dir, "brokenchart")
@@ -2406,5 +2526,28 @@ func TestLogicalRemoteNamePreservesExistingAnchors(t *testing.T) {
 		gitURL, err := giturl.NewGitAPI(input)
 		require.NoError(t, err)
 		assert.Equal(t, gitRemoteName(gitURL).legacy, logicalRemoteName(gitURL), input)
+	}
+}
+
+// A branch, a tag and a commit of one repository must give one name, or the
+// same finding gets another SARIF fingerprint.
+func TestNameTerraformRepositoryLeavesOutTheRef(t *testing.T) {
+	const sha = "0123456789012345678901234567890123456789"
+	azureRefs := []string{"", "?version=GBmain", "?version=GTv1", "?version=GC" + sha}
+	for _, repository := range []struct {
+		url, want string
+		refs      []string
+	}{
+		{url: "https://dev.azure.com/o/p/_git/r", want: "dev.azure.com/o~p/r", refs: azureRefs},
+		{url: "https://dev.azure.com/o/p/_git/r@one", want: "dev.azure.com/o~p/r%40one", refs: azureRefs},
+		{url: "https://github.com/o/r", want: "github.com/o/r", refs: []string{"", "/tree/main", "/tree/v1", "/commit/" + sha}},
+	} {
+		for _, ref := range repository.refs {
+			gitURL, err := giturl.NewGitAPI(repository.url + ref)
+			require.NoError(t, err)
+			locations := map[string]cautils.SourceLocation{"id": {}}
+			nameTerraformRepository(locations, gitURL)
+			assert.Equal(t, repository.want, locations["id"].Repository, repository.url+ref)
+		}
 	}
 }

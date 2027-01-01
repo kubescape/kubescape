@@ -61,6 +61,7 @@ type options struct {
 	// limitSet and topFindingsSet say whether the flag was given, so that an
 	// unset flag leaves the tool's default and a value of 0 is still passed.
 	limitSet, topFindingsSet bool
+	includeControls          bool
 }
 
 // ranker produces the JSON answer for the given what_to_fix_first arguments.
@@ -73,7 +74,7 @@ func GetPrioritizeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "prioritize",
 		Short: "Rank the stored vulnerabilities by what makes them urgent",
-		Long: `Rank the workloads of the cluster by their most urgent vulnerability, using the vulnerability reports Kubescape has already stored. It is read-only and never starts a scan.
+		Long: `Rank workloads by their most urgent vulnerability or, with --include-controls, failing configuration control, using reports Kubescape has already stored. It is read-only and never starts a scan.
 
 Each finding is scored on severity, whether its package is loaded at runtime, how exposed the workload is, how much its ServiceAccount can do, and whether a fix exists. A signal that cannot be determined is reported as unknown, never as safe. The ranking is a prioritisation aid, not proof that a vulnerability is exploitable.
 
@@ -142,15 +143,16 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 		return err
 	})
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "", "Only rank workloads in this namespace (default: the whole cluster)")
-	cmd.Flags().StringVar(&opts.minSeverity, "min-severity", "", "Lowest vulnerability severity to consider: Critical, High, Medium, Low, Negligible (default High)")
+	cmd.Flags().StringVar(&opts.minSeverity, "min-severity", "", "Lowest finding severity to consider: Critical, High, Medium, Low, Negligible (default High)")
 	cmd.Flags().StringSliceVar(&opts.exposure, "exposure", nil, "Only rank workloads with these exposure values: external, open, unknown, isolated (comma-separated)")
 	cmd.Flags().BoolVar(&opts.loadedOnly, "loaded-only", false, "Only count findings whose package is loaded at runtime (a package whose state is unknown is kept)")
 	cmd.Flags().BoolVar(&opts.fixableOnly, "fixable-only", false, "Only count findings with a fixed version")
+	cmd.Flags().BoolVar(&opts.includeControls, "include-controls", false, "Also rank failing configuration controls, scored as loaded and fixable")
 	cmd.Flags().IntVar(&opts.limit, "limit", 0, "How many workloads to show, 1 to 50 (default 10)")
 	cmd.Flags().IntVar(&opts.topFindings, "top-findings", 0, "How many findings to list per workload, 0 to 20 (default 3)")
 	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table or json")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output file (default: stdout)")
-	cmd.Flags().IntVar(&opts.failOnScore, "fail-on-score", 0, fmt.Sprintf("Exit with code 1 when a ranked workload scores this much or more, 1 to %d (default 0: never)", maxScore(prioritize.DefaultWeights())))
+	cmd.Flags().IntVar(&opts.failOnScore, "fail-on-score", 0, fmt.Sprintf("Exit with code 1 if the ranking is incomplete or a workload scores at least this much (1 to %d, 0 disables the check)", maxScore(prioritize.DefaultWeights())))
 	return cmd
 }
 
@@ -268,6 +270,9 @@ func (o options) arguments() map[string]any {
 	if o.fixableOnly {
 		args["fixable_only"] = true
 	}
+	if o.includeControls {
+		args["include_controls"] = true
+	}
 	if o.limitSet {
 		args["limit"] = o.limit
 	}
@@ -328,7 +333,11 @@ func checkScore(answer []byte, failOnScore int) error {
 	if err := json.Unmarshal(answer, &result); err != nil {
 		return fmt.Errorf("could not read the ranking: %w", err)
 	}
+	// A known breach is conclusive even if other workloads are missing.
 	if len(result.Items) == 0 || result.Items[0].Score < failOnScore {
+		if result.Incomplete {
+			return &shared.ExitError{Code: 1, Err: fmt.Errorf("--fail-on-score %d is inconclusive because the ranking is incomplete", failOnScore)}
+		}
 		return nil
 	}
 	over := 0
