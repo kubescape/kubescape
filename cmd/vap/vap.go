@@ -1,6 +1,7 @@
 package vap
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -97,7 +98,7 @@ func getDeployLibraryCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			content, err := deployLibrary(fromRelease, timeout)
+			content, err := deployLibrary(cmd.Context(), fromRelease, timeout)
 			if err != nil {
 				return err
 			}
@@ -426,9 +427,9 @@ func resolvePolicyName(policyName, controlID string) (string, error) {
 // against. Downloading a release instead is an explicit opt-in via
 // --from-release; it can serve a library this binary knows nothing about, so
 // it is never the silent default (issue #2507).
-func deployLibrary(fromRelease string, timeout time.Duration) (string, error) {
+func deployLibrary(ctx context.Context, fromRelease string, timeout time.Duration) (string, error) {
 	if fromRelease != "" {
-		return downloadLibrary(fromRelease, timeout)
+		return downloadLibrary(ctx, fromRelease, timeout)
 	}
 	return cel.EmbeddedLibraryYAML()
 }
@@ -452,7 +453,7 @@ func validateReleaseTag(tag string) error {
 // concatenates them into a single multi-document YAML stream. The tag is
 // always explicit — downloading whatever "latest" points at would reintroduce
 // the skew deployLibrary's embedded default exists to prevent.
-func downloadLibrary(tag string, timeout time.Duration) (string, error) {
+func downloadLibrary(ctx context.Context, tag string, timeout time.Duration) (string, error) {
 	if err := validateReleaseTag(tag); err != nil {
 		return "", err
 	}
@@ -462,7 +463,7 @@ func downloadLibrary(tag string, timeout time.Duration) (string, error) {
 	parts := make([]string, 0, len(libraryReleaseFiles))
 	for _, file := range libraryReleaseFiles {
 		url := fmt.Sprintf("https://github.com/kubescape/cel-admission-library/releases/download/%s/%s", tag, file)
-		content, err := downloadFileToString(url, timeout)
+		content, err := downloadFileToString(ctx, url, timeout)
 		if err != nil {
 			return "", fmt.Errorf("download %s from release %s: %w", file, tag, err)
 		}
@@ -479,11 +480,15 @@ const maxCELPolicyDownloadBytes = 10 * 1024 * 1024
 
 var errDownloadBodyTooLarge = errors.New("downloaded file exceeds maximum size limit")
 
-func downloadFileToString(url string, timeout time.Duration) (string, error) {
+func downloadFileToString(ctx context.Context, url string, timeout time.Duration) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
 	client := &http.Client{
 		Timeout: timeout,
 	}
-	response, err := client.Get(url)
+	response, err := client.Do(req)
 	if err != nil {
 		return "", err // Return an empty string and the error if the request fails
 	}
