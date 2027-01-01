@@ -176,19 +176,24 @@ func TestObjects_LabelsSizeLimit(t *testing.T) {
 }
 
 // Which objects are read must not depend on the order of a map: an object that
-// is too large has used up a part of the limit until that shows.
+// can't be read, here because it has the field "n" twice, has used up a part of
+// the limit until that shows.
 func TestObjects_SizeLimitIsReproducible(t *testing.T) {
 	t.Cleanup(SetMaxSubstitutedBytes(1000))
 	template := map[string]any{
-		"parameters": []any{map[string]any{"name": "A", "value": strings.Repeat("x", 100)}, map[string]any{"name": "B", "value": strings.Repeat("y", 950)}},
+		"parameters": []any{
+			map[string]any{"name": "NAME", "value": "n"},
+			map[string]any{"name": "SMALL", "value": strings.Repeat("x", 100)},
+			map[string]any{"name": "LARGE", "value": strings.Repeat("y", 950)},
+		},
 		"objects": []any{
-			map[string]any{"a": "${A}", "b": "${B}", "c": "${A}"},
-			map[string]any{"a": "${A}"},
+			map[string]any{"${NAME}": "1", "large": "${LARGE}", "n": "2"},
+			map[string]any{"small": "${SMALL}"},
 		},
 	}
 	want, err := Objects(template)
 	require.NoError(t, err)
-	assert.ErrorIs(t, want[0].Err, errTooLarge)
+	assert.Error(t, want[0].Err)
 	for range 50 {
 		objects, err := Objects(template)
 		require.NoError(t, err)

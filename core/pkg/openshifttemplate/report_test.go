@@ -20,16 +20,16 @@ import (
 
 // Sensitive values are masked in the report when their fields are below one key
 // with a parameter, also when its name fits into the object but would not fit
-// once for each of them.
+// once for each of them. They are not values of env, which are always masked.
 func TestReport_SensitiveFieldsBelowOneParameterizedKey(t *testing.T) {
-	t.Cleanup(openshifttemplate.SetMaxSubstitutedBytes(3 * len("containers")))
+	t.Cleanup(openshifttemplate.SetMaxSubstitutedBytes(3 * len("settings")))
 
-	var variables, env strings.Builder
+	var variables, settings strings.Builder
 	var values []string
 	for i := range 8 {
 		values = append(values, fmt.Sprintf("value-of-variable-%d", i))
 		fmt.Fprintf(&variables, "variable \"v%d\" {\n  default   = %q\n  sensitive = true\n}\n", i, values[i])
-		fmt.Fprintf(&env, "{ name = \"ENV_%d\", value = var.v%d }, ", i, i)
+		fmt.Fprintf(&settings, "field%d = var.v%d\n", i, i)
 	}
 	report := scanTerraform(t, variables.String()+`
 resource "kubernetes_manifest" "shop" {
@@ -37,25 +37,23 @@ resource "kubernetes_manifest" "shop" {
     apiVersion = "template.openshift.io/v1"
     kind       = "Template"
     metadata   = { name = "shop" }
-    parameters = [{ name = "FIELD", value = "containers" }]
+    parameters = [{ name = "FIELD", value = "settings" }]
     objects = [{
       apiVersion = "v1"
       kind       = "Pod"
       metadata   = { name = "web" }
       spec = {
-        "$${FIELD}" = [{
-          name            = "web"
-          image           = "nginx"
-          securityContext = { privileged = true }
-          env             = [`+env.String()+`]
-        }]
+        containers  = [{ name = "web", image = "nginx", securityContext = { privileged = true } }]
+        "$${FIELD}" = {
+          `+settings.String()+`
+        }
       }
     }]
   }
 }
 `)
 	assert.Contains(t, report, `"status":"failed"`, "the object is scanned")
-	assert.Contains(t, report, "ENV_7")
+	assert.Contains(t, report, `"settings":{"field0":`)
 	for _, value := range values {
 		assert.NotContains(t, report, value)
 	}
