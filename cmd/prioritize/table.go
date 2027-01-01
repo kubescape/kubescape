@@ -13,7 +13,8 @@ import (
 // ranking is the part of the what_to_fix_first answer the table shows. The
 // JSON format prints the whole answer.
 type ranking struct {
-	Scope struct {
+	Incomplete bool `json:"incomplete"`
+	Scope      struct {
 		IncludeControls bool     `json:"include_controls"`
 		Namespace       string   `json:"namespace"`
 		MinSeverity     string   `json:"min_severity"`

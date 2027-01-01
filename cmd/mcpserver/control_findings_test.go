@@ -318,6 +318,7 @@ func TestWhatToFixFirstIncludeControlsSummariesUnreadable(t *testing.T) {
 	require.Equal(t, "web", out.Items[0].Workload.Name)
 	require.NotEmpty(t, out.Warnings)
 	require.Contains(t, strings.Join(out.Warnings, "\n"), "failing controls are not ranked")
+	require.True(t, out.Incomplete)
 }
 
 func TestWhatToFixFirstIncludeControlsMustBeBoolean(t *testing.T) {
