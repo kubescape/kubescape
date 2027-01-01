@@ -185,6 +185,28 @@ func TestCodeQualityFingerprintSurvivesSiblingFix(t *testing.T) {
 	require.Less(t, both[0].Location.Lines.Begin, both[1].Location.Lines.Begin)
 	require.NotEqual(t, both[0].Fingerprint, both[1].Fingerprint)
 
+	t.Run("same-prefix Job appended", func(t *testing.T) {
+		issues := scan(t, failing, failing, failing)
+		require.Len(t, issues, 3)
+		for i, original := range both {
+			require.Equal(t, original.Fingerprint, issues[i].Fingerprint)
+			require.NotEqual(t, original.Fingerprint, issues[2].Fingerprint)
+		}
+	})
+
+	t.Run("double-digit document indices", func(t *testing.T) {
+		docs := slices.Repeat([]string{failing}, 12)
+		before := scan(t, docs...)
+		// Shift every index by one. Text sorting would place 10 before 2.
+		seed := strings.Replace(fixed, "migrate-", "seed-", 1)
+		after := scan(t, append([]string{seed}, docs...)...)
+		require.Len(t, before, len(docs))
+		require.Len(t, after, len(docs))
+		for i, original := range before {
+			require.Equal(t, original.Fingerprint, after[i].Fingerprint, "Job %d", i+1)
+		}
+	})
+
 	for _, tt := range []struct {
 		name string
 		docs []string
