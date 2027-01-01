@@ -610,6 +610,23 @@ func TestPrintSummaryFormatsNormalizeSeverityLabels(t *testing.T) {
 	})
 }
 
+func TestSummarizeBackfillsTopRegressionControlWhitespaceNameAcrossBuckets(t *testing.T) {
+	cs := &ChangeSet{
+		New: []ControlChange{
+			change("pod-a", "C-0001", " \t ", "High"),
+		},
+		Incomparable: []ControlChange{
+			change("pod-b", "C-0001", "Forbidden registries", "High"),
+		},
+	}
+
+	got := Summarize(cs, "")
+
+	assert.Equal(t, []ControlCounter{
+		{ControlID: "C-0001", ControlName: "Forbidden registries", Severity: "high", Count: 2},
+	}, got.TopControls)
+}
+
 func change(resourceID, controlID, controlName, severity string) ControlChange {
 	return ControlChange{
 		ResourceID:   resourceID,
