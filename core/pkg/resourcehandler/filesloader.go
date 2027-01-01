@@ -70,6 +70,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	helmRendered := false
 	var standaloneCharts []string
 	var kustomizeOwnedCharts []string
+	helmValueOpts := helmValueOptionsFromScanInfo(scanInfo).WithValuesMergedOnce()
 	for path := range scanInfo.InputPatterns {
 		var input loadedInput
 		digests := make(cautils.ManifestDigests)
@@ -80,7 +81,6 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		var inputKustomizeOwnedCharts []string
 
 		cloneDepth := scanInfo.EffectiveGitCloneDepth()
-		helmValueOpts := helmValueOptionsFromScanInfo(scanInfo)
 		err := cautils.CheckInputURL(scanInfo.InputPatterns[path])
 		if err == nil && scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
 			// A chart-and-file input names one workload, leaving nothing to narrow.
