@@ -914,6 +914,7 @@ func helmValueOptionsFromScanInfo(scanInfo *cautils.ScanInfo) cautils.HelmValueO
 		return cautils.HelmValueOptions{}
 	}
 	return cautils.HelmValueOptions{
+		Stdin:            scanInfo.HelmStdin,
 		ValueFiles:       scanInfo.HelmValueFiles,
 		Values:           scanInfo.HelmSetValues,
 		StringValues:     scanInfo.HelmSetStringValues,

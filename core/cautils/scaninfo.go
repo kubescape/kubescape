@@ -253,6 +253,9 @@ type ScanInfo struct {
 	FleetChildStatusOnly      bool                        // internal: send only completion status and attempts to the parent
 	WholeClusterPolicy        WholeClusterExecutionPolicy // Execution policy for whole-cluster controls (projected, fallback, skip, verify)
 	GitCloneDepth             *int                        // Clone depth for remote Git repository scans (default: 0 for full commit history; set > 0 e.g. 1 for shallow tip-only clone; nil defaults to 0)
+
+	// HelmStdin is shared only by scans in one watch session.
+	HelmStdin *HelmStdinCache `json:"-" yaml:"-"`
 }
 
 type WholeClusterExecutionPolicy string
