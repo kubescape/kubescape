@@ -42,6 +42,12 @@ func readTerraformFile(path string) ([]byte, error) {
 	return filesizelimit.ReadBoundedFile(path, ErrTerraformFileNotRegular, ErrTerraformFileTooLarge)
 }
 
+// IsTerraformDirectory reports whether path is a directory with configuration
+// files of Terraform or OpenTofu.
+func IsTerraformDirectory(path string) bool {
+	return isTerraformDirectory(path)
+}
+
 func isTerraformDirectory(path string) bool {
 	if !isDir(path) {
 		return false
@@ -147,6 +153,14 @@ type TerraformDirectory struct {
 	// indexOffsets continue the workload index of each file across renders
 	// of the same module, so every call keeps its own workload paths.
 	indexOffsets map[string]int
+	// rootDir is the directory of the root module that leads to this one. It is
+	// empty for a root module.
+	rootDir string
+	// input is the folder that the files expressions read must be in. It is
+	// empty when that is this directory.
+	input string
+	// filter has the scan's exclusions.
+	filter *PathFilter
 }
 
 func NewTerraformDirectory(path string, workspaceOpt ...string) *TerraformDirectory {
@@ -228,11 +242,15 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 		errs = append(errs, varFileErrs...)
 	}
 	sensitivity := newTerraformSensitivity(declared, varDefaults, td.moduleInputs)
-	locals, localExpressions := resolveLocals(files, varDefaults, sensitivity)
-	evalCtx := newTerraformEvalContext(varDefaults, locals)
+	moduleFiles := td.files(path)
+	locals, localExpressions := resolveLocals(files, varDefaults, sensitivity, moduleFiles)
+	evalCtx := newTerraformEvalContext(varDefaults, locals, moduleFiles)
 	sensitivity.bind(evalCtx)
 	references := terraformReferenceChecker{localExpressions: localExpressions, moduleCtx: evalCtx, declaredVariables: declared, sourceSizes: merged.sourceSizes, sensitivity: sensitivity}
 	td.moduleCalls = collectTerraformModuleCalls(files, path, evalCtx, references)
+	for i := range td.moduleCalls {
+		td.moduleCalls[i].inputs.usesFiles = moduleFiles.used
+	}
 
 	workloads := map[string][]workloadinterface.IMetadata{}
 	for i, file := range files {
@@ -276,7 +294,30 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 			}
 		}
 	}
+	// Any file of the module can be the first with an expression that reads one.
+	for workloadPath, location := range td.sourceLocations {
+		location.UsesFiles = moduleFiles.used
+		td.sourceLocations[workloadPath] = location
+	}
 	return workloads, errs
+}
+
+// files returns the files that the expressions of the module in dir can read.
+func (td *TerraformDirectory) files(dir string) *terraformFiles {
+	rootDir, input := td.rootDir, td.input
+	if rootDir == "" {
+		rootDir = dir
+	}
+	if input == "" {
+		input = dir
+	}
+	roots := []string{input}
+	if td.workspaceDir != "" {
+		roots = append(roots, td.workspaceDir)
+	}
+	files := newTerraformFiles(rootDir, dir, roots, td.filter)
+	files.used = td.moduleInputs != nil && td.moduleInputs.usesFiles
+	return files
 }
 
 // decodeTerraformManifests reads the Kubernetes objects of the manifests from

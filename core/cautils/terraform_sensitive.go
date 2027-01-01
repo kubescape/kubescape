@@ -137,7 +137,11 @@ func terraformMarkDefaults(val, unknown cty.Value) cty.Value {
 func (s *terraformSensitivity) bind(ctx *hcl.EvalContext) {
 	if s != nil {
 		marked := newTerraformEvalContext(s.vars, s.locals)
-		marked.Functions = s.functions
+		if path, ok := ctx.Variables["path"]; ok {
+			marked.Variables["path"] = path
+		}
+		marked.Functions = maps.Clone(ctx.Functions)
+		maps.Copy(marked.Functions, s.functions)
 		s.refersToMarked = map[*hclsyntax.ScopeTraversalExpr]bool{}
 		s.module = ctx
 		s.contexts = map[*hcl.EvalContext]*hcl.EvalContext{ctx: marked}
@@ -298,11 +302,12 @@ func (s *terraformSensitivity) setLocal(name string, expr hcl.Expression, ctx *h
 	}
 }
 
-// newFunctions returns the functions for contexts with marked values. The
+// newFunctions returns the functions that contexts with marked values have in
+// the place of the usual ones. The
 // results of try and can tell whether an expression fails, which can depend on
 // the content of a sensitive value, but HCL's versions don't mark them for it.
 func (s *terraformSensitivity) newFunctions() map[string]function.Function {
-	functions := maps.Clone(terraformFunctions)
+	functions := map[string]function.Function{}
 	functions["try"] = function.New(&function.Spec{
 		VarParam: &function.Parameter{Name: "expressions", Type: customdecode.ExpressionClosureType},
 		Type:     function.StaticReturnType(cty.DynamicPseudoType),

@@ -20,6 +20,9 @@ type SourceLocation struct {
 	// it, its type and name, and the count or for_each keys of each. It does not
 	// depend on other resources or calls, nor on the folder that is scanned.
 	Instance string
+	// UsesFiles is set for an object of a module whose expressions read files.
+	// The object can then be the one in a manifest that is scanned as well.
+	UsesFiles bool
 	// Repository names the remote repository the file was cloned from, without
 	// a branch or commit. It is empty for a local input.
 	Repository string

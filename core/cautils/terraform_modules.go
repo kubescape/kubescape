@@ -54,6 +54,9 @@ type terraformModuleInputs struct {
 	// sensitive holds the values with sensitive parts once more, with those
 	// parts marked.
 	sensitive map[string]cty.Value
+	// usesFiles is set when the caller read files, whose content can be in
+	// the values.
+	usesFiles bool
 }
 
 // terraformModuleCall is one instance of a module block with a local source.
@@ -513,6 +516,7 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 	}
 	td := NewTerraformDirectory(dir, l.workspaceDir)
 	td.indexOffsets = l.indexOffsets
+	td.input, td.filter = l.input, l.filter
 	wls, dirErrs := td.GetWorkloads(dir)
 	l.reportOutsideFiles(td.outsideFiles)
 	maps.Copy(l.locations, td.SourceLocations())
@@ -657,6 +661,7 @@ func (l *terraformModuleLoad) renderModuleCalls(calls []terraformModuleCall, sta
 		td.moduleInputs = &inputs
 		td.moduleInstance = caller + terraformModuleInstance(call, stack[len(stack)-1])
 		td.indexOffsets = l.indexOffsets
+		td.rootDir, td.input, td.filter = stack[0], l.input, l.filter
 		wls, errs := td.GetWorkloads(call.dir)
 		l.reportOutsideFiles(td.outsideFiles)
 		if _, ok := onlyTerraformResourceErrors(errs); ok {

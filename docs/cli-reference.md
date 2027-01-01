@@ -66,8 +66,20 @@ Kubescape scans these resources of a Terraform module:
   with one object as YAML text in `yaml_body`. An `override_namespace` replaces
   the namespace in the text.
 
-A resource that needs a value Kubescape can't resolve, such as a data source or a
-file read with `file()`, is not scanned and is listed among the skipped manifests.
+A resource that needs a value Kubescape can't resolve, such as a data source, is not
+scanned and is listed among the skipped manifests.
+
+Expressions can use `path.module` and `path.root`, and read files with `file()`,
+`fileexists()`, `filebase64()`, `templatefile()` and the hash functions such as
+`filesha256()`. A relative path starts at the folder of the root module, where
+Terraform is usually run. Only regular files up to 1 MiB that are in the scanned
+folder and not excluded are read, also through symlinks. A resource that needs
+another file is not scanned, as above. To include files next to a module, scan a
+folder that contains both.
+
+If a module reads files, and the object of one of its resources is the same as in a
+manifest file of the scanned folder, it is only reported for that file. An example
+is a `kubectl_manifest` with `yaml_body = file("app.yaml")`.
 
 #### Aggregated ClusterRoles in files
 
@@ -245,6 +257,12 @@ findings before saying how many more there are.
   instead of the files that match it now: unquoted, a file added later is
   neither watched nor scanned. A kustomization or a Terraform file is watched
   through its directory, since it is rendered with the files around it.
+  Any file in the folder of a Terraform module counts, because expressions can
+  read it. From outside a module, `file()` and `templatefile()` inputs count if
+  they are named `.tftpl` or like a manifest.
+- The file that the output is redirected to, as in `--watch > watch.log`, never
+  starts a scan. A file that another program writes, such as `tee`, counts like
+  any other, so keep that one out of the watched directory.
 - A failed scan keeps the baseline and prints no comparison, including when
   every manifest is invalid. A successful but incomplete scan compares with an
   existing baseline without replacing it. An initial incomplete scan has no

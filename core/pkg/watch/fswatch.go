@@ -40,7 +40,9 @@ type FileWatcherOptions struct {
 	// and generator inputs), because a render reads the directory it is in,
 	// keeping editor-file and path exclusions. It is called as files change
 	// rather than once, so a directory that becomes, or stops being, one a
-	// render reads is classified as it is when the change is seen.
+	// render reads is classified as it is when the change is seen. The answer
+	// must be the same for all files of a directory: it is asked for one of them
+	// when a directory is registered.
 	AcceptDependencies func(path string) bool
 
 	// Exclude, when set, reports whether a path is kept out of the watch. It is
@@ -50,6 +52,11 @@ type FileWatcherOptions struct {
 	// so a scan's --exclude-path patterns and .kubescapeignore can be passed as
 	// filter.Excluded.
 	Exclude func(path string, isDir bool) bool
+
+	// IsOutput, when set, reports whether path is a file that a scan writes to,
+	// such as its redirected log. A change to it never signals, whatever its name
+	// and whatever reads it: each scan would start the next one.
+	IsOutput func(path string) bool
 
 	// OnError, when set, receives problems that leave the watch working, such as
 	// a subdirectory that cannot be read. It is called on the watcher's own
@@ -430,6 +437,9 @@ func (w *FileWatcher) refreshDirectFileAccess() bool {
 // Its error ends the watcher.
 func (w *FileWatcher) handle(event fsnotify.Event) error {
 	name := filepath.Clean(event.Name)
+	if w.opts.IsOutput != nil && w.opts.IsOutput(name) {
+		return nil
+	}
 	accessChanged := name == w.file && w.refreshDirectFileAccess()
 	if w.dependencyEvent(name, event) || (event.Op == fsnotify.Chmod && accessChanged) {
 		w.notify(name)
@@ -727,6 +737,14 @@ func (w *FileWatcher) registerTreeContext(ctx context.Context, dir string, isRoo
 		}
 		return false, nil
 	}
+	// The answer can take a read of every directory from here up to the root.
+	var asked, accepted bool
+	acceptsDependencies := func(path string) bool {
+		if !asked {
+			asked, accepted = true, w.acceptsDependencies(path)
+		}
+		return accepted
+	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -743,7 +761,7 @@ func (w *FileWatcher) registerTreeContext(ctx context.Context, dir string, isRoo
 			found = found || sub
 			continue
 		}
-		if w.relevantFile(path) {
+		if w.relevantFileIn(path, acceptsDependencies) {
 			found = true
 		}
 	}
@@ -846,14 +864,21 @@ func (w *FileWatcher) skipDir(path string) bool {
 // directory watches (AcceptDependencies), dependency files are accepted
 // regardless of extension while preserving editor-file and path exclusions.
 func (w *FileWatcher) relevantFile(path string) bool {
+	return w.relevantFileIn(path, w.acceptsDependencies)
+}
+
+func (w *FileWatcher) acceptsDependencies(path string) bool {
+	return w.opts.AcceptDependencies != nil && w.opts.AcceptDependencies(path)
+}
+
+// relevantFileIn is relevantFile for a directory whose acceptsDependencies may
+// be known already.
+func (w *FileWatcher) relevantFileIn(path string, acceptsDependencies func(path string) bool) bool {
 	if isEditorOrTempFile(path) {
 		return false
 	}
 	if !cautils.IsYaml(path) && !cautils.IsJson(path) && !cautils.IsKustomizeFile(path) && !isTerraformOrHelmFile(path) && !isPatchFile(path) {
-		if w.opts.AcceptDependencies == nil || !w.opts.AcceptDependencies(path) {
-			return false
-		}
-		if !w.mayBeDependency(path) {
+		if !acceptsDependencies(path) || !w.mayBeDependency(path) {
 			return false
 		}
 	}
@@ -927,14 +952,14 @@ func isPatchFile(path string) bool {
 // isTerraformOrHelmFile reports whether a directory scan reads path besides
 // the manifests: a Terraform configuration (.tf, .tofu, .tf.json, .tofu.json), the variable values it is
 // evaluated with (terraform.tfvars and *.auto.tfvars; any .tfvars counts, to
-// err towards yes), or a Helm template helper (_helpers.tpl and the like)
+// err towards yes), a template it renders (.tftpl), or a Helm template helper (_helpers.tpl and the like)
 // that the chart's templates include.
 func isTerraformOrHelmFile(path string) bool {
 	if cautils.IsTerraformFile(path) {
 		return true
 	}
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".tfvars", ".tpl":
+	case ".tfvars", ".tpl", ".tftpl":
 		return true
 	}
 	return false

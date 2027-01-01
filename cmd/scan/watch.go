@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -123,6 +124,34 @@ func inHelmChartBelow(root, path string) bool {
 	return inDirectoryBelow(root, path, isHelmChartDirectory)
 }
 
+// isFileBehind reports whether path is the file that one of outputs writes to,
+// as in "--watch > watch.log". Each scan writes to it, so that a log next to the
+// manifests would start the next scan. A link is not followed: its target can be
+// on another host, and writing to the target doesn't change the link.
+func isFileBehind(path string, outputs ...io.Writer) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	for _, output := range outputs {
+		file, ok := output.(*os.File)
+		if !ok {
+			continue
+		}
+		if written, err := file.Stat(); err == nil && os.SameFile(info, written) {
+			return true
+		}
+	}
+	return false
+}
+
+// inTerraformModuleBelow reports whether path is in the directory of a Terraform
+// module, its own or one between it and root. Expressions of a module read files
+// next to it with file() and templatefile(), whatever their extension.
+func inTerraformModuleBelow(root, path string) bool {
+	return inDirectoryBelow(root, path, cautils.IsTerraformDirectory)
+}
+
 // isHelmChartDirectory is the chart check chart discovery uses.
 func isHelmChartDirectory(dir string) bool {
 	isChart, err := cautils.IsHelmDirectory(dir)
@@ -189,7 +218,7 @@ func watchSecurityScan(cmd *cobra.Command, ks interface{ Context() context.Conte
 		Roots:                      roots,
 		TrackKustomizeDependencies: true,
 		AcceptDependencies: func(root, path string) bool {
-			return isRenderedDirectory(root, scanInfo.InputPatterns) || inKustomizationBelow(root, path) || inHelmChartBelow(root, path)
+			return isRenderedDirectory(root, scanInfo.InputPatterns) || inKustomizationBelow(root, path) || inHelmChartBelow(root, path) || inTerraformModuleBelow(root, path)
 		},
 		Exclude: func(root string) (func(string, bool) bool, error) {
 			filter, err := newReloadingFilter(root, scanInfo.ExcludePaths, !scanInfo.NoIgnoreFile)
@@ -354,6 +383,7 @@ func runWatch(ctx context.Context, cfg watchConfig) error {
 		watcher, err := watch.NewFileWatcher(ctx, root, watch.FileWatcherOptions{
 			AcceptDependencies: acceptDependencies,
 			Exclude:            exclude,
+			IsOutput:           func(path string) bool { return isFileBehind(path, cfg.Out, cfg.ErrOut) },
 			OnError:            func(err error) { fmt.Fprintf(errOut, "Warning: %v\n", err) },
 		})
 		if err != nil {
