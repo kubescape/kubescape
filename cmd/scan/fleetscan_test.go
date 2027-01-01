@@ -2198,3 +2198,25 @@ func TestFleetScan_HonorsFleetReportWriter(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEmpty(t, buf.String(), "fleet report summary must be written to fleetReportWriter")
 }
+
+// TestScanRejectsEmptyKubeContexts pins that an explicitly empty
+// --kube-contexts stops the command. It used to be read as "flag not given",
+// so a script whose context list came out empty scanned the current cluster.
+func TestScanRejectsEmptyKubeContexts(t *testing.T) {
+	output := filepath.Join(t.TempDir(), "report.json")
+	tests := map[string][]string{
+		"security view":     {"--kube-contexts="},
+		"framework":         {"framework", "nsa", "--kube-contexts=", "--output=" + output},
+		"control":           {"control", "C-0001", "--kube-contexts=", "--output=" + output},
+		"workload":          {"workload", "Deployment/web", "--kube-contexts=", "--output=" + output},
+		"with fleet report": {"framework", "nsa", "--kube-contexts=", "--output=" + output, "--fleet-report=" + output + ".fleet"},
+	}
+	for name, args := range tests {
+		t.Run(name, func(t *testing.T) {
+			seen, err := runScan(t, args...)
+
+			require.EqualError(t, err, "--kube-contexts needs at least one kube context")
+			assert.Empty(t, seen, "nothing may be scanned")
+		})
+	}
+}

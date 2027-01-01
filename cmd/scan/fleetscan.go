@@ -48,6 +48,10 @@ import (
 // PersistentPreRunE, not the command it's defined on), so cmd.Name()
 // reliably reports which one that is.
 func validateKubeContextsSupported(cmd *cobra.Command, scanInfo *cautils.ScanInfo) error {
+	// An empty list otherwise means "flag not given" and scans the current context.
+	if len(scanInfo.KubeContexts) == 0 && commandFlagChanged(cmd, "kube-contexts") {
+		return errors.New("--kube-contexts needs at least one kube context")
+	}
 	if err := validateFleetReportValue(scanInfo.FleetReport); err != nil {
 		return err
 	}
