@@ -332,15 +332,22 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 		}
 	}
 
-	helmDirectories, discoveryErrs := listHelmChartDirs(basePath, filter, chartRoots...)
-	for _, err := range discoveryErrs {
-		logger.L().Ctx(ctx).Warning("Skipping path while discovering Helm charts", helpers.Error(err))
-	}
 	// A Chart.yaml that leads out of chartRoots is not read: the chart is
 	// rejected below, like any other file of it that does.
 	explicitHelmInput := helmChartFileEscapes(chartRoots, basePath)
 	if !explicitHelmInput {
-		explicitHelmInput, _ = IsHelmDirectory(basePath)
+		var err error
+		explicitHelmInput, err = IsHelmDirectory(basePath)
+		// A directory without a Chart.yaml is not a chart. One whose Chart.yaml
+		// is invalid is a chart that cannot be loaded, and its templates must
+		// not be scanned as plain manifests instead.
+		if err != nil && hasHelmChartFile(basePath) {
+			return nil, nil, nil, nil, fmt.Errorf("%w at %q: %w", ErrHelmLoadFailed, basePath, err)
+		}
+	}
+	helmDirectories, discoveryErrs := listHelmChartDirs(basePath, filter, chartRoots...)
+	for _, err := range discoveryErrs {
+		logger.L().Ctx(ctx).Warning("Skipping path while discovering Helm charts", helpers.Error(err))
 	}
 	if explicitHelmInput && !isPathContainedInAll(chartRoots, basePath) {
 		return nil, nil, nil, nil, fmt.Errorf("%w: Helm chart directory %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, basePath)
@@ -616,6 +623,16 @@ func helmChartFileEscapes(roots []string, dir string) bool {
 		return false
 	}
 	return leadsOutOfAny(roots, chartFile)
+}
+
+// hasHelmChartFile reports whether dir is a directory with a Chart.yaml, valid
+// or not. As in chart discovery, a link that leads to no file is no Chart.yaml.
+func hasHelmChartFile(dir string) bool {
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, "Chart.yaml"))
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // logHelmKubeVersion says which Kubernetes version chart is rendered for when --kube-version is

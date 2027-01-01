@@ -383,6 +383,48 @@ func TestHelmChartLoadFailureFailsLoad(t *testing.T) {
 	assert.Contains(t, err.Error(), loadErr.Error(), "the error carries the cause")
 }
 
+func TestInvalidHelmChartFileFailsLoad(t *testing.T) {
+	for name, chartFile := range map[string]string{
+		"invalid YAML": "apiVersion: v2\nname: [unterminated\n",
+		"no name":      "apiVersion: v2\nversion: 0.1.0\n",
+		"empty":        "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeManifestFixture(t, dir, "Chart.yaml", chartFile)
+			_, chartErr := IsHelmDirectory(dir)
+			require.Error(t, chartErr)
+
+			_, _, _, err := LoadResourcesFromHelmCharts(context.Background(), dir, HelmValueOptions{})
+
+			require.ErrorIs(t, err, ErrHelmLoadFailed)
+			assert.Contains(t, err.Error(), strconv.Quote(dir), "the error names the chart")
+			assert.Contains(t, err.Error(), chartErr.Error(), "the error carries the cause")
+		})
+	}
+}
+
+func TestInvalidHelmChartFileOutsideScannedChartDoesNotFailLoad(t *testing.T) {
+	dir := t.TempDir()
+	chartDir := filepath.Join(dir, "chart")
+	require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o700))
+	writeManifestFixture(t, chartDir, "Chart.yaml", "apiVersion: v2\nname: [unterminated\n")
+	pod := writeManifestFixture(t, chartDir, filepath.Join("templates", "pod.yaml"), validPodManifest)
+
+	for name, input := range map[string]string{
+		"parent directory":   dir,
+		"template directory": filepath.Join(chartDir, "templates"),
+		"template file":      pod,
+		"chart file":         filepath.Join(chartDir, "Chart.yaml"),
+		"glob":               filepath.Join(chartDir, "*"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, _, err := LoadResourcesFromHelmCharts(context.Background(), input, HelmValueOptions{})
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestNestedHelmChartLoadFailureIsSkipped(t *testing.T) {
 	dir := t.TempDir()
 	chartDir := filepath.Join(dir, "chart")
