@@ -3130,9 +3130,10 @@ func celParamRefForBinding(binding metav1unstructured.Unstructured) *admissionre
 	return ref
 }
 
-// celParamObjectFinder builds an index of all scanned objects by
-// apiVersion/kind/namespace/name and returns a lookup that ResolveParamObject
-// can use to find a binding's parameter object in the offline input.
+// celParamObjectFinder returns a lookup that ResolveParamObject can use to find
+// a binding's parameter object in the offline input. The first lookup builds an
+// index of all scanned objects by apiVersion/kind/namespace/name. Most policies
+// never look one up, and this runs for every CEL rule in every scope.
 func (opap *OPAProcessor) celParamObjectFinder() func(apiVersion, kind, namespace, name string) (map[string]any, bool) {
 	if opap.OPASessionObj == nil {
 		return func(apiVersion, kind, namespace, name string) (map[string]any, bool) { return nil, false }
@@ -3140,35 +3141,38 @@ func (opap *OPAProcessor) celParamObjectFinder() func(apiVersion, kind, namespac
 
 	// AllResources is grown concurrently mid-scan by other rules' aggregator
 	// write-back (processRuleOnScope, guarded by the catalog's RWMutex) while this rule's CEL
-	// evaluation snapshots it here. Without catalog synchronization this would be an
+	// evaluation snapshots it in the first lookup. Without catalog synchronization this would be an
 	// unsynchronized concurrent map read/write, which Go's runtime can turn
 	// into a process-wide crash (fatal error: concurrent map iteration and map
 	// write), not just a race-detector warning.
-	catalog := opap.GetCatalog()
-	idx := make(map[string]map[string]any, catalog.Len())
-	catalog.ForEach(func(_ string, res workloadinterface.IMetadata) bool {
-		if res != nil {
-			key := res.GetApiVersion() + "/" + res.GetKind() + "/" + res.GetNamespace() + "/" + res.GetName()
-			idx[key] = res.GetObject()
+	index := sync.OnceValue(func() map[string]map[string]any {
+		catalog := opap.GetCatalog()
+		idx := make(map[string]map[string]any, catalog.Len())
+		catalog.ForEach(func(_ string, res workloadinterface.IMetadata) bool {
+			if res != nil {
+				key := res.GetApiVersion() + "/" + res.GetKind() + "/" + res.GetNamespace() + "/" + res.GetName()
+				idx[key] = res.GetObject()
+			}
+			return true
+		})
+
+		// Param objects collected from the cluster for binding paramRefs are not
+		// scanned resources, so they live outside the catalog. Index them the same
+		// way so ResolveParamObject finds a cluster-scoped object via the empty
+		// namespace candidate.
+		for i := range opap.VAPParamObjects {
+			obj := &opap.VAPParamObjects[i]
+			if obj.Object == nil {
+				continue
+			}
+			key := obj.GetAPIVersion() + "/" + obj.GetKind() + "/" + obj.GetNamespace() + "/" + obj.GetName()
+			idx[key] = obj.Object
 		}
-		return true
+		return idx
 	})
 
-	// Param objects collected from the cluster for binding paramRefs are not
-	// scanned resources, so they live outside the catalog. Index them the same
-	// way so ResolveParamObject finds a cluster-scoped object via the empty
-	// namespace candidate.
-	for i := range opap.VAPParamObjects {
-		obj := &opap.VAPParamObjects[i]
-		if obj.Object == nil {
-			continue
-		}
-		key := obj.GetAPIVersion() + "/" + obj.GetKind() + "/" + obj.GetNamespace() + "/" + obj.GetName()
-		idx[key] = obj.Object
-	}
-
 	return func(apiVersion, kind, namespace, name string) (map[string]any, bool) {
-		obj, ok := idx[apiVersion+"/"+kind+"/"+namespace+"/"+name]
+		obj, ok := index()[apiVersion+"/"+kind+"/"+namespace+"/"+name]
 		return obj, ok
 	}
 }
