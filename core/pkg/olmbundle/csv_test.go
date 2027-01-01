@@ -137,10 +137,17 @@ func TestFields(t *testing.T) {
 		strategy("permissions", 0, "rules", 0, "verbs"),
 		strategy("clusterPermissions", 0, "serviceAccountName"),
 		strategy("deployments", 1, "other"),
-		strategy("deployments", 1),
 		{"spec", "description"},
 		{},
 	}))
+}
+
+func TestFields_WholeEntries(t *testing.T) {
+	deployment := [][]any{{"metadata", "name"}, {"metadata", "labels"}, {"spec"}}
+	role := [][]any{{"rules"}, {"subjects", 0, "name"}}
+	assert.Equal(t, deployment, Fields([][]any{{"spec", "install", "spec", "deployments", 1}}))
+	assert.Equal(t, role, Fields([][]any{{"spec", "install", "spec", "permissions"}}))
+	assert.ElementsMatch(t, append(append(deployment, role...), role...), Fields([][]any{{"spec", "install"}}))
 }
 
 func TestSectionPath(t *testing.T) {

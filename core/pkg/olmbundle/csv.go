@@ -215,12 +215,14 @@ func (b *builder) metadata(name string, namespaced bool) map[string]any {
 
 // Fields translates paths of fields in a ClusterServiceVersion to paths in the
 // objects that Objects returns for it. Fields that aren't part of one are left
-// out.
+// out. A field that holds whole entries stands for all that is taken from them.
 func Fields(fields [][]any) [][]any {
 	var translated [][]any
 	for _, field := range fields {
 		for section := range sections {
-			if rest, ok := below(field, SectionPath(section)); ok {
+			if holdsEntry(field, SectionPath(section)) {
+				translated = append(translated, entryFields(section)...)
+			} else if rest, ok := below(field, SectionPath(section)); ok {
 				if path := objectPath(section, rest); path != nil {
 					translated = append(translated, path)
 				}
@@ -228,6 +230,28 @@ func Fields(fields [][]any) [][]any {
 		}
 	}
 	return translated
+}
+
+// holdsEntry reports whether field is an entry of the list at path, the list, or
+// something that the list is in.
+func holdsEntry(field []any, path []string) bool {
+	if len(field) == 0 || len(field) > len(path)+1 {
+		return false
+	}
+	for i, key := range path[:min(len(field), len(path))] {
+		if field[i] != key {
+			return false
+		}
+	}
+	return true
+}
+
+// entryFields returns the fields of the objects that hold values of an entry.
+func entryFields(section int) [][]any {
+	if section == deployments {
+		return [][]any{{"metadata", "name"}, {"metadata", "labels"}, {"spec"}}
+	}
+	return [][]any{{"rules"}, {"subjects", 0, "name"}}
 }
 
 // below returns the part of field that is inside an entry of the list at path.
