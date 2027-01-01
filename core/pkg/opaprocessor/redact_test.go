@@ -1016,6 +1016,28 @@ func TestRedactArg_CommonCredentialForms(t *testing.T) {
 	}
 }
 
+func TestRedactArg_ShellCommentWordBoundaries(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{"hash after an escaped space", "mysql $(echo a\\ #) -p" + fake + " app", "mysql $(echo a\\ #) -pXXXXXX app"},
+		{"hash after a backtick substitution", "mysql $(echo `:`#) -p" + fake + " app", "mysql $(echo `:`#) -pXXXXXX app"},
+		{"hash after a word character", "mysql $(echo :#) -p" + fake + " app", "mysql $(echo :#) -pXXXXXX app"},
+		{"hash after a parameter expansion space", "mysql -h $(echo ${h%% #*}) -p" + fake + " app", "mysql -h $(echo ${h%% #*}) -pXXXXXX app"},
+		{"hash after a parameter expansion default", "mysql $(echo ${v:- #}) -p" + fake + " app", "mysql $(echo ${v:- #}) -pXXXXXX app"},
+		{"hash in a nested substitution comment", "mysql $(echo ${v:-$(echo # don't\n:)}) -p" + fake + " app", "mysql $(echo ${v:-$(echo # don't\n:)}) -pXXXXXX app"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+
+			argv := []string{"sh", "-c", tc.in}
+			redactCommandLine(argv)
+			assert.Equal(t, []string{"sh", "-c", tc.want}, argv)
+		})
+	}
+}
+
 func TestRedactArg_InlineJSON(t *testing.T) {
 	tests := []struct {
 		in, want string
@@ -1493,6 +1515,22 @@ func TestRedactionLimits_ArithmeticComparisons(t *testing.T) {
 		// The quoted or substituted } does not end the ${.
 		{"process substitutions after a single quoted brace", "echo ${x#'}'((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		{"process substitutions after a double quoted brace", `echo ${x#"}"((}; ` + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
+		{"arithmetic after a single quoted literal", "echo '${x(}'; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"arithmetic after a single quote in double quotes", `echo "it's"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"arithmetic after an apostrophe in a substitution", `echo "$(echo "it's")"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in a substitution", `echo "$(echo "it's")"; echo @('a'"'"` + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an escaped dollar", `echo "\$(it's)"; ` + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an escaped dollar", `echo "\$(it's)"; echo @('a'"'"` + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in backticks", "echo \"`echo \"it's\"`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in decoded backtick quotes", "echo \"a `echo \\\"it's\\\"` b\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in decoded backtick quotes", "echo \"a `echo \\\"it's\\\"` b\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after a backtick comment on the same line", "echo \"`# comment`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after a backtick comment on the same line", "echo \"`# comment`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in a backtick comment", "echo \"`# don't\n:`\"; " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in a backtick comment", "echo \"`# don't\n:`\"; echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
+		{"arithmetic after an apostrophe in a substitution comment", "echo $(# don't\n:); " + strings.Repeat("((i<(n+1))); ", over), false},
+		{"process substitutions after an apostrophe in a substitution comment", "echo $(# don't\n:); echo @('a'\"'\"`" + strings.Repeat("((<(printf ok)))", over) + "); ", true},
 		{"process substitutions after a brace in a substitution", "echo ${x#$(echo })((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		{"process substitutions after a brace in backticks", "echo ${x#`echo }`((}; " + strings.Repeat("cat <(ls); ", over) + "# )); ", true},
 		// The (( groups a regex or a pattern here.
@@ -1651,6 +1689,19 @@ func TestRedactionLimitsFailClosed(t *testing.T) {
 
 		escaped := "`echo $(printf '%s' '\\`')`"
 		assert.Equal(t, escaped, redactArg(escaped))
+	})
+
+	t.Run("recursive password masking is preserved", func(t *testing.T) {
+		prefix := "echo \"\\$(it's)\"; echo \"`echo \"it's\"`\"; "
+		script := wrap(prefix+"mysql -p"+fake+" app", 3)
+		got := redactArg(script)
+		assert.NotContains(t, got, fake)
+		assert.Contains(t, got, "mysql -pXXXXXX app")
+
+		argv := []string{"bash", "-c", script}
+		redactCommandLine(argv)
+		assert.NotContains(t, argv[2], fake)
+		assert.Contains(t, argv[2], "mysql -pXXXXXX app")
 	})
 
 	t.Run("long assignment chain is bounded", func(t *testing.T) {
@@ -2355,6 +2406,86 @@ func TestRedactCommandLine_RegistryLoginPassword(t *testing.T) {
 		redactCommandLine(tc.in)
 		assert.Equal(t, tc.want, tc.in)
 	}
+}
+
+func TestRedactArg_AWSConfigureSet(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"aws configure set aws_secret_access_key " + fake + " && aws s3 ls", "aws configure set aws_secret_access_key XXXXXX && aws s3 ls"},
+		{"aws configure set aws_session_token '" + fake + "'", "aws configure set aws_session_token XXXXXX"},
+		{"aws configure set profile.ci.aws_secret_access_key " + fake, "aws configure set profile.ci.aws_secret_access_key XXXXXX"},
+		// Options can come between the words.
+		{"aws configure set aws_secret_access_key " + fake + " --profile ci", "aws configure set aws_secret_access_key XXXXXX --profile ci"},
+		{"aws configure set --profile ci aws_secret_access_key " + fake, "aws configure set --profile ci aws_secret_access_key XXXXXX"},
+		{"aws configure set aws_secret_access_key --profile ci " + fake, "aws configure set aws_secret_access_key --profile ci XXXXXX"},
+		{"aws configure set aws_secret_access_key --profile=ci --debug " + fake, "aws configure set aws_secret_access_key --profile=ci --debug XXXXXX"},
+		{"aws --region us-east-1 configure --profile ci set aws_secret_access_key " + fake, "aws --region us-east-1 configure --profile ci set aws_secret_access_key XXXXXX"},
+		{"aws --profile configure configure set aws_secret_access_key " + fake, "aws --profile configure configure set aws_secret_access_key XXXXXX"},
+		{"aws configure set --profile token aws_secret_access_key " + fake, "aws configure set --profile token aws_secret_access_key XXXXXX"},
+		// The CLI also takes a short form of an option, and quotes change nothing.
+		{"aws configure set --prof ci aws_secret_access_key " + fake, "aws configure set --prof ci aws_secret_access_key XXXXXX"},
+		{"aws configure set aws_secret_access_key --reg us-east-1 " + fake, "aws configure set aws_secret_access_key --reg us-east-1 XXXXXX"},
+		{"aws configure set aws_secret_access_key '--profile' ci " + fake, "aws configure set aws_secret_access_key '--profile' ci XXXXXX"},
+		{"aws configure set aws_secret_access_key '--profile=ci' '" + fake + "'", "aws configure set aws_secret_access_key '--profile=ci' XXXXXX"},
+		// After -- the value can look like an option.
+		{"aws configure set aws_secret_access_key -- --" + fake + " --profile ci", "aws configure set aws_secret_access_key -- XXXXXX --profile ci"},
+		{"aws configure set aws_secret_access_key --profile ci -- --profile", "aws configure set aws_secret_access_key --profile ci -- XXXXXX"},
+		{"aws configure set -- aws_secret_access_key --" + fake, "aws configure set -- aws_secret_access_key XXXXXX"},
+		{"aws configure set -- aws_secret_access_key --profile", "aws configure set -- aws_secret_access_key XXXXXX"},
+		// Quoted options of the CLI are kept too.
+		{"aws configure set aws_secret_access_key '--no-verify-ssl' --no-pag " + fake, "aws configure set aws_secret_access_key '--no-verify-ssl' --no-pag XXXXXX"},
+		// A redirection is not the value.
+		{"aws configure set aws_secret_access_key 2>/dev/null " + fake, "aws configure set aws_secret_access_key 2>/dev/null XXXXXX"},
+		{"aws configure set 2> /dev/null aws_secret_access_key >>log " + fake + " <in", "aws configure set 2> /dev/null aws_secret_access_key >>log XXXXXX <in"},
+		{"aws configure set aws_secret_access_key >/dev/null 2>&1 " + fake + "; ./run now", "aws configure set aws_secret_access_key >/dev/null 2>&1 XXXXXX; ./run now"},
+		{"aws configure set aws_secret_access_key &>/dev/null " + fake, "aws configure set aws_secret_access_key &>/dev/null XXXXXX"},
+		{"aws configure set aws_secret_access_key >|/dev/null " + fake, "aws configure set aws_secret_access_key >|/dev/null XXXXXX"},
+		{"aws configure set aws_secret_access_key >| file " + fake, "aws configure set aws_secret_access_key >| file XXXXXX"},
+		{"aws configure set aws_secret_access_key 2>|file " + fake, "aws configure set aws_secret_access_key 2>|file XXXXXX"},
+		// A redirection joined to the value is not part of it.
+		{"aws configure set aws_secret_access_key " + fake + ">log", "aws configure set aws_secret_access_key XXXXXX>log"},
+		{"aws configure set aws_secret_access_key '2>/dev/null'", "aws configure set aws_secret_access_key XXXXXX"},
+		{"aws configure set aws_secret_access_key & ./run now", "aws configure set aws_secret_access_key & ./run now"},
+		// The value can read true or false.
+		{"aws configure set aws_session_token true", "aws configure set aws_session_token XXXXXX"},
+		{"aws configure set aws_session_token --debug 'false' --profile ci", "aws configure set aws_session_token --debug XXXXXX --profile ci"},
+		// A password another flag asks to mask is masked even if it looks like an AWS option.
+		{"redis-server --logfile configure --rename-command set token --require" + "pass '--profile=ci'", "redis-server --logfile configure --rename-command set token --require" + "pass XXXXXX"},
+		// Settings that are not secrets, and other commands, stay.
+		{"aws configure set cli_follow_urlparam false", "aws configure set cli_follow_urlparam false"},
+		{"aws configure set region us-east-1", "aws configure set region us-east-1"},
+		{"aws configure set region us-east-1 && echo token next", "aws configure set region us-east-1 && echo token next"},
+		{"aws configure set web_identity_token_file /var/run/token", "aws configure set web_identity_token_file /var/run/token"},
+		{"aws configure get aws_secret_access_key --profile ci", "aws configure get aws_secret_access_key --profile ci"},
+		{"aws configure set aws_secret_access_key; ./run now", "aws configure set aws_secret_access_key; ./run now"},
+		{"./configure --prefix=/usr && set token next", "./configure --prefix=/usr && set token next"},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+
+	// aws is the image's entrypoint.
+	argv := []string{"configure", "set", "aws_session_token", fake, "--profile", "ci"}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"configure", "set", "aws_session_token", "XXXXXX", "--profile", "ci"}, argv)
+
+	for _, value := range []string{"true", "false"} {
+		argv = []string{"aws", "configure", "set", "aws_session_token", value}
+		redactCommandLine(argv)
+		assert.Equal(t, []string{"aws", "configure", "set", "aws_session_token", "XXXXXX"}, argv)
+	}
+
+	argv = []string{"configure", "set", "--", "aws_session_token", "--" + fake}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"configure", "set", "--", "aws_session_token", "XXXXXX"}, argv)
+
+	argv = []string{"configure", "set", "aws_session_token", "--password=" + fake, fake}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"configure", "set", "aws_session_token", "--password=XXXXXX", "XXXXXX"}, argv)
+
+	argv = []string{"configure", "set", "--prof", "ci", "aws_session_token", "--", "--" + fake}
+	redactCommandLine(argv)
+	assert.Equal(t, []string{"configure", "set", "--prof", "ci", "aws_session_token", "--", "XXXXXX"}, argv)
 }
 
 func TestRemoveData_RedactsVolumeSecrets(t *testing.T) {

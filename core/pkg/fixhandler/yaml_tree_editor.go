@@ -27,6 +27,9 @@ type yamlSource struct {
 	text    string
 	lines   []int
 	parents map[*yaml.Node]*yaml.Node
+	// crlf reports whether the file has CRLF line breaks. It is only set if text
+	// is a section of the file.
+	crlf func() bool
 }
 
 // Apply preserves pipeline order. Each operation is resolved against a fresh
@@ -59,12 +62,14 @@ type PreparedYAML struct {
 	targets    []manifestDocument
 	targetsErr error
 	targetsSet bool
+	// sections splits source, so that an edit only reads its own document.
+	sections []yamlSection
 }
 
 // PrepareYAML decodes source for later calls to Apply.
 func PrepareYAML(source string) *PreparedYAML {
 	docs, err := decodeDocumentRoots(source)
-	return &PreparedYAML{source: source, docs: docs, docsErr: err}
+	return &PreparedYAML{source: source, docs: docs, docsErr: err, sections: splitYAMLSections(source)}
 }
 
 // Apply is YAMLTreeEditor.Apply on the prepared source.
@@ -111,6 +116,28 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 		}
 	}
 	ops = expanded
+	// Find the section of every edit first: this can join the sections again.
+	for _, op := range ops {
+		if op.document < len(targets) && targets[op.document].unsupportedErr == "" {
+			p.section(targets[op.document].sourceIndex)
+		}
+	}
+	edited := make(map[int]yamlSection)
+	text := func(i int) string {
+		if section, ok := edited[i]; ok {
+			return section.text
+		}
+		return p.sections[i].text
+	}
+	// The sections as edited so far, since an edit can remove the last CRLF.
+	crlf := func() bool {
+		for i := range p.sections {
+			if strings.Contains(text(i), windowsNewline) {
+				return true
+			}
+		}
+		return false
+	}
 	for i, op := range ops {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -121,27 +148,128 @@ func (p *PreparedYAML) apply(ctx context.Context, expression string, fixes []Res
 		if targets[op.document].unsupportedErr != "" {
 			return "", fmt.Errorf("%s", targets[op.document].unsupportedErr)
 		}
-		s := newYAMLSource(source, docs)
-		root := docs[targets[op.document].sourceIndex].Content[0]
-		edits, err := s.walk(root, op.path, op)
+		at, document := p.section(targets[op.document].sourceIndex)
+		section, ok := edited[at]
+		if !ok {
+			section = p.sections[at]
+		}
+		section.source.crlf = crlf
+		edits, err := section.source.walk(section.docs[document].Content[0], op.path, op)
 		if err != nil {
 			return "", fmt.Errorf("YAML edit %d in document %d: %w", i+1, op.document, err)
 		}
-		sort.Slice(edits, func(i, j int) bool { return edits[i].start > edits[j].start })
-		last := len(source)
-		for _, edit := range edits {
-			if edit.start < 0 || edit.end < edit.start || edit.end > last {
-				return "", fmt.Errorf("overlapping or invalid YAML source edits")
-			}
-			source = source[:edit.start] + edit.text + source[edit.end:]
-			last = edit.start
+		if len(edits) == 0 {
+			continue
 		}
-		docs, err = decodeDocumentRoots(source)
+		patched, err := applyYAMLSourceEdits(section.text, edits)
+		if err != nil {
+			return "", err
+		}
+		docs, err := decodeDocumentRoots(patched)
+		// A section has to stay one document that ends with its line. If it does
+		// not, only the whole file shows what the edits do.
+		if len(p.sections) > 1 && (err != nil || len(docs) != 1 || (at < len(p.sections)-1 && !strings.HasSuffix(patched, "\n"))) {
+			p.joinSections()
+			return p.apply(ctx, expression, fixes)
+		}
 		if err != nil {
 			return "", fmt.Errorf("YAML edit %d produced invalid YAML: %w", i+1, err)
 		}
+		section.text, section.docs = patched, docs
+		section.source = newYAMLSource(patched, docs)
+		edited[at] = section
+	}
+	if len(edited) == 0 {
+		return source, nil
+	}
+	var patched strings.Builder
+	patched.Grow(len(source))
+	for i := range p.sections {
+		patched.WriteString(text(i))
+	}
+	return patched.String(), nil
+}
+
+func applyYAMLSourceEdits(source string, edits []yamlSourceEdit) (string, error) {
+	sort.Slice(edits, func(i, j int) bool { return edits[i].start > edits[j].start })
+	last := len(source)
+	for _, edit := range edits {
+		if edit.start < 0 || edit.end < edit.start || edit.end > last {
+			return "", fmt.Errorf("overlapping or invalid YAML source edits")
+		}
+		source = source[:edit.start] + edit.text + source[edit.end:]
+		last = edit.start
 	}
 	return source, nil
+}
+
+// yamlSection is a part of a source that starts with a document marker, or the
+// whole source.
+type yamlSection struct {
+	text string
+	// line is the number of lines before the section.
+	line int
+	// docs and source are set when an edit first needs the section.
+	docs   []yaml.Node
+	source *yamlSource
+}
+
+// splitYAMLSections splits text before each "---" line. Such a line always
+// starts a document, also in a scalar. A file with directives or "..." lines is
+// not split, as those say something about the document next to them.
+func splitYAMLSections(text string) []yamlSection {
+	whole := []yamlSection{{text: text}}
+	if strings.HasPrefix(text, "%") || strings.Contains(text, "\n%") || strings.Contains(text, "\n...") {
+		return whole
+	}
+	var sections []yamlSection
+	start, line := 0, 0
+	for at := 0; ; {
+		next := strings.Index(text[at:], "\n---")
+		if next < 0 {
+			break
+		}
+		at += next + 1
+		if !isDocumentMarker(strings.TrimRight(text[at:yamlLineEnd(text, at)], yamlLineBreaks)) {
+			continue
+		}
+		sections = append(sections, yamlSection{text: text[start:at], line: line})
+		line += len(yamlLineStarts(text[start:at])) - 1
+		start = at
+	}
+	if start == 0 {
+		return whole
+	}
+	return append(sections, yamlSection{text: text[start:], line: line})
+}
+
+// joinSections makes this and later edits work on the whole source.
+func (p *PreparedYAML) joinSections() {
+	p.sections = []yamlSection{{text: p.source}}
+}
+
+// section returns the section that holds a document of the source, and the
+// index of the document in it. If the section does not read as that one
+// document, the source is not split at all.
+func (p *PreparedYAML) section(document int) (int, int) {
+	if len(p.sections) > 1 {
+		root := p.docs[document].Content[0]
+		at := sort.Search(len(p.sections), func(i int) bool { return p.sections[i].line >= root.Line }) - 1
+		section := &p.sections[at]
+		if section.source != nil {
+			return at, 0
+		}
+		docs, err := decodeDocumentRoots(section.text)
+		if err == nil && len(docs) == 1 && len(docs[0].Content) == 1 && docs[0].Content[0].Line+section.line == root.Line {
+			section.docs, section.source = docs, newYAMLSource(section.text, docs)
+			return at, 0
+		}
+		p.joinSections()
+	}
+	if whole := &p.sections[0]; whole.source == nil {
+		whole.docs, whole.source = p.docs, newYAMLSource(p.source, p.docs)
+	}
+	return 0, document
 }
 
 // Scanner paths index the workloads produced by a file, not empty documents.
@@ -200,6 +328,7 @@ func yamlWorkloadDocuments(docs []yaml.Node) ([]manifestDocument, error) {
 				}
 				continue
 			}
+			doc.object = obj
 			if objectsenvelopes.NewObject(obj) != nil {
 				doc.identity = manifestIdentityOf(obj)
 				workloads = append(workloads, doc)
@@ -343,11 +472,17 @@ func stringifyKeys(m map[any]any) map[string]any {
 	return out
 }
 
-func newYAMLSource(text string, docs []yaml.Node) *yamlSource {
-	s := &yamlSource{text: text, lines: []int{0}, parents: make(map[*yaml.Node]*yaml.Node)}
-	for at := s.lineEnd(0); at > s.lines[len(s.lines)-1] && endsInLineBreak(text[:at]); at = s.lineEnd(at) {
-		s.lines = append(s.lines, at)
+// yamlLineStarts returns the offset of each line of text.
+func yamlLineStarts(text string) []int {
+	lines := []int{0}
+	for at := yamlLineEnd(text, 0); at > lines[len(lines)-1] && endsInLineBreak(text[:at]); at = yamlLineEnd(text, at) {
+		lines = append(lines, at)
 	}
+	return lines
+}
+
+func newYAMLSource(text string, docs []yaml.Node) *yamlSource {
+	s := &yamlSource{text: text, lines: yamlLineStarts(text), parents: make(map[*yaml.Node]*yaml.Node)}
 	var visit func(*yaml.Node)
 	visit = func(n *yaml.Node) {
 		for _, c := range n.Content {
@@ -405,13 +540,19 @@ func endsInLineBreak(text string) bool {
 	return width > 0 && strings.ContainsRune(yamlLineBreaks, ch)
 }
 
+// yamlLineEnd returns the offset after the line break that ends the line of
+// text at offset.
+func yamlLineEnd(text string, offset int) int {
+	width := strings.IndexAny(text[offset:], yamlLineBreaks)
+	if width < 0 {
+		return len(text)
+	}
+	return offset + width + lineBreakWidth(text[offset+width:])
+}
+
 // lineEnd returns the offset after the line break that ends the line at offset.
 func (s *yamlSource) lineEnd(offset int) int {
-	width := strings.IndexAny(s.text[offset:], yamlLineBreaks)
-	if width < 0 {
-		return len(s.text)
-	}
-	return offset + width + lineBreakWidth(s.text[offset+width:])
+	return yamlLineEnd(s.text, offset)
 }
 
 func (s *yamlSource) afterLine(end int) int {
@@ -950,6 +1091,9 @@ func (s *yamlSource) newline(at int) string {
 	}
 	if end > 0 && s.text[end-1] == '\n' {
 		return "\n"
+	}
+	if s.crlf != nil && s.crlf() {
+		return windowsNewline
 	}
 	return determineNewlineSeparator(s.text)
 }

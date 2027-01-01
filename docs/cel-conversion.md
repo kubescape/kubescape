@@ -157,7 +157,7 @@ individual control.
 
 | Outcome | Count | Controls |
 |---|---|---|
-| converted, agrees | 40 | C-0004, C-0009, C-0016, C-0017, C-0018, C-0020, C-0026, C-0038, C-0041, C-0045, C-0046, C-0048, C-0050, C-0056, C-0057, C-0062, C-0073, C-0074, C-0076, C-0077, C-0207, C-0212, C-0231, C-0234, C-0262, C-0263, C-0268, C-0269, C-0270, C-0271, C-0275, C-0276, C-0292, C-0295, C-0296, C-0297, C-0309, C-0311, C-0312, C-0314 |
+| converted, agrees | 41 | C-0004, C-0009, C-0016, C-0017, C-0018, C-0020, C-0026, C-0038, C-0041, C-0045, C-0046, C-0048, C-0050, C-0056, C-0057, C-0061, C-0062, C-0073, C-0074, C-0076, C-0077, C-0207, C-0212, C-0231, C-0234, C-0262, C-0263, C-0268, C-0269, C-0270, C-0271, C-0275, C-0276, C-0292, C-0295, C-0296, C-0297, C-0309, C-0311, C-0312, C-0314 |
 | converted, gap | 8 | C-0001, C-0012, C-0013, C-0055, C-0075, C-0078, C-0210, C-0313 |
 | converted, divergence | 12 | C-0034, C-0042, C-0044, C-0193, C-0194, C-0195, C-0197, C-0202, C-0203, C-0204, C-0225, C-0280 |
 | converted, not provable | 1 | C-0081 (no regolibrary rule tests; needs hand-written fixtures as its own change) |
@@ -198,7 +198,7 @@ Notes on the non-agreeing rows (full text is in the harness entries):
 
 Controls not listed have no recorded parity evidence in this log. That is
 not the same as having no CEL policy: the vendored bundle already ships
-policies for controls this harness does not cover (for example C-0061 and
+policies for controls this harness does not cover (for example
 C-0198–C-0201), which need a harness entry — not a new policy — to be
 proven. Controls with neither a policy nor a log row are the remaining
 backlog, and [#2002](https://github.com/kubescape/kubescape/issues/2002)
