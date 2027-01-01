@@ -24,7 +24,7 @@ The release workflow ([`.github/workflows/02-release.yaml`](../.github/workflows
 | Variable | Default | Description |
 | --- | --- | --- |
 | `RUN_E2E` | `false` | Set to `1`, `true`, `TRUE`, `yes`, `YES`, `y`, or `Y` to run the smoke tests. Any other value skips the hook with exit code 0. |
-| `E2E_FAIL_ON_ERROR` | `1` | Set to `1`, `true`, `TRUE`, `yes`, `YES`, `y`, or `Y` to make a failed smoke test or a missing prerequisite fail the build. Any other value logs the problem and exits 0. |
+| `E2E_FAIL_ON_ERROR` | `1` | Set to `1`, `true`, `TRUE`, `yes`, `YES`, `y`, or `Y` to make a failed smoke test or a missing prerequisite fail the build. An empty value uses the default `1` and does not disable failures. Any other non-empty value, such as `0` or `false`, logs the problem and exits 0. |
 | `GOOS` | Set by GoReleaser | The hook runs only for `linux`. Other operating systems skip it. |
 | `GOARCH` | Set by GoReleaser | The hook runs only for `amd64`. Other architectures skip it. |
 
@@ -58,6 +58,7 @@ In GitHub Actions, the script prints `::group::Smoke tests` and `::endgroup::` a
 - `python3` (or `python`) on `PATH`.
 - The `smoke_testing/init.py` runner in the repository.
 - A `linux_amd64` build of `kubescape` in `dist/`. `goreleaser build --snapshot --clean --single-target` builds for the host platform, so on a non-linux/amd64 host it does not produce this artifact.
+- A Linux/amd64 host, or emulation, to run the artifact. The script runs `smoke_testing/init.py` against the `linux_amd64` binary, so the local examples below need a host that can execute a Linux/amd64 binary. On a macOS or other non-Linux/amd64 host, use a Linux/amd64 container or other emulation.
 
 The release workflow passes these environment variables to the GoReleaser step, and the hook inherits them:
 
@@ -73,15 +74,17 @@ The workflow fills the secret values from GitHub Actions secrets. Do not print t
 Run a full GoReleaser snapshot with the smoke tests enabled:
 
 ```bash
-RELEASE=v0.0.1 CLIENT=local RUN_E2E=true goreleaser release --snapshot --clean
+CLIENT=local RUN_E2E=true goreleaser release --snapshot --clean
 ```
 
 Build the `cli` targets, then call the hook directly:
 
 ```bash
-RELEASE=v0.0.1 CLIENT=local goreleaser build --snapshot --clean --id cli
+CLIENT=local goreleaser build --snapshot --clean --id cli
 GOOS=linux GOARCH=amd64 RUN_E2E=true sh .github/scripts/goreleaser-post-e2e.sh
 ```
+
+These examples do not set `RELEASE`, so `smoke_testing/test_version.py` only checks that the binary reports a version. If you want it to compare the output with an expected version, set `RELEASE` to the tag that GoReleaser embedded in the artifact (the value of `{{ .Tag }}` in the GoReleaser log). Set it on the same command that runs the smoke tests. A different value fails the comparison.
 
 To let a failed smoke test pass the build, add `E2E_FAIL_ON_ERROR=0` to the command.
 

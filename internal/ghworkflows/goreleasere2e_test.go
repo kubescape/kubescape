@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -147,11 +148,19 @@ func TestGoreleaserPostE2EHook(t *testing.T) {
 	})
 
 	t.Run("release workflow enables the hook", func(t *testing.T) {
-		content, ok := workflowFiles(t)[releaseWorkflowName]
-		require.Truef(t, ok, "%s is missing; the release hook guard needs updating to follow it", releaseWorkflowName)
+		var found bool
+		for _, step := range releaseSteps(t) {
+			if !strings.HasPrefix(step.Uses, goreleaserAction) {
+				continue
+			}
+			found = true
 
-		assert.Containsf(t, string(content), `RUN_E2E: "true"`,
-			"%s must enable the post-build E2E hook; tagged releases would otherwise skip the smoke tests",
-			releaseWorkflowName)
+			assert.Equalf(t, "true", step.Env["RUN_E2E"],
+				"%s's %q step must set `RUN_E2E: \"true\"` in its `env:`; tagged releases would otherwise skip the smoke tests",
+				releaseWorkflowName, step.Name)
+		}
+
+		require.Truef(t, found, "%s has no step using %s; the release hook guard needs updating to follow it",
+			releaseWorkflowName, goreleaserAction)
 	})
 }

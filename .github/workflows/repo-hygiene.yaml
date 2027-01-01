@@ -38,10 +38,15 @@ on:
     # "**.md" is here because any document can show the command that downloads
     # and runs install.sh. TestDocumentedInstallCommand runs that command from
     # each of them.
+    #
+    # docs/goreleaser-e2e.md is guarded by TestGoreleaserPostE2EHook. It is
+    # listed explicitly because pathCoveredBy in releasesigning_test.go matches
+    # exact paths and "<dir>/**" patterns only, not "**.md".
     paths:
       - ".github/**"
       - "**.md"
       - "docs/README.md"
+      - "docs/goreleaser-e2e.md"
       - "docs/security/self-assessment.md"
       - "internal/ghworkflows/**"
       - "security-insights.yml"
