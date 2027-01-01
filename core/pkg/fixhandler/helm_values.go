@@ -369,8 +369,9 @@ func renderChartWithOverrides(s HelmFixSuggestion, overrides map[string]string) 
 		s.HelmValueOptions.ReleaseOptions(),
 		s.HelmValueOptions.CapabilityOptions(),
 	)
-	if len(errs) > 0 {
-		return nil, errs[0]
+	// As in a scan, an entry that can't be read doesn't fail the chart.
+	if i := slices.IndexFunc(errs, func(err error) bool { return !cautils.OnlySkippedEntries(err) }); i >= 0 {
+		return nil, errs[i]
 	}
 	return sourceToWorkloads, nil
 }

@@ -468,18 +468,22 @@ func (l *terraformModuleLoad) reportOutsideFiles(files []string) {
 }
 
 // reportResourcesLeftOut logs and records the resources of the configuration in
-// dir that errs left out, once for the ones that can't be resolved and once for
-// the ones that are no Kubernetes object. module is the name of the call that
+// dir that errs left out, once for the ones that can't be resolved, once for the
+// ones that are no Kubernetes object and once for the ones that are scanned
+// without some entries of their object. module is the name of the call that
 // rendered dir, empty for a root module: another call to the same module can
 // pass values that leave out nothing. Every call that leaves out resources has
 // its own entry, because each entry lowers the coverage score.
 func (l *terraformModuleLoad) reportResourcesLeftOut(dir, module string, errs []error) {
-	var unresolvedErrs, invalidErrs []error
+	var unresolvedErrs, invalidErrs, entryErrs []error
 	for _, err := range errs {
 		var resourceErr *terraformResourceError
-		if errors.As(err, &resourceErr) && resourceErr.invalid {
+		switch isResource := errors.As(err, &resourceErr); {
+		case isResource && resourceErr.invalid:
 			invalidErrs = append(invalidErrs, err)
-		} else {
+		case isResource && resourceErr.entriesOnly:
+			entryErrs = append(entryErrs, err)
+		default:
 			unresolvedErrs = append(unresolvedErrs, err)
 		}
 	}
@@ -495,6 +499,16 @@ func (l *terraformModuleLoad) reportResourcesLeftOut(dir, module string, errs []
 		invalid = slices.DeleteFunc(invalid, func(resource string) bool { return slices.Contains(unresolved, resource) })
 		if len(invalid) > 0 {
 			l.skips = append(l.skips, terraformInvalidResourcesSkip(dir, invalid))
+		}
+	}
+	inPart, _, _ := splitTerraformResourceErrors(entryErrs)
+	if len(inPart) > 0 {
+		logTerraformResourcesLeftOut(l.ctx, "Scanning Terraform resources without the entries of their manifest that can't be read", dir, module, inPart, entryErrs)
+		inPart = slices.DeleteFunc(inPart, func(resource string) bool {
+			return slices.Contains(unresolved, resource) || slices.Contains(invalid, resource)
+		})
+		if len(inPart) > 0 {
+			l.skips = append(l.skips, terraformSkippedEntriesSkip(dir, inPart))
 		}
 	}
 }
@@ -518,8 +532,8 @@ func (l *terraformModuleLoad) renderRoot(dir string, explicit bool) error {
 	maps.Copy(l.locations, td.SourceLocations())
 	if _, ok := onlyTerraformResourceErrors(dirErrs); ok {
 		// Only the resources that use values the scan can't resolve, or that
-		// are no Kubernetes object, were left out; the rest of the
-		// configuration is scanned.
+		// are no Kubernetes object, and entries of others were left out; the
+		// rest of the configuration is scanned.
 		l.reportResourcesLeftOut(dir, "", dirErrs)
 		dirErrs = nil
 	}

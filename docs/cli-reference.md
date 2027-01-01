@@ -50,6 +50,11 @@ they get `placeholder`, which bundles use by convention, because the operator is
 installed in the namespace of its subscription. The webhooks in
 `spec.webhookdefinitions` and the examples in annotations are not scanned.
 
+An entry that can't be read, such as a permission without `serviceAccountName`,
+is not scanned, and its manifest is listed among the skipped ones. The rest of
+the bundle is scanned, as is the rest of the Helm chart, Kustomize build or
+Terraform configuration it is in.
+
 #### Terraform file scope
 
 A local `.tf` path and a Git link to that file both select its enclosing

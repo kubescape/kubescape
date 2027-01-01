@@ -2,8 +2,11 @@ package fixhandler
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -57,4 +60,30 @@ spec:
 		"apiVersion": "operators.coreos.com/v1alpha1", "kind": "ClusterServiceVersion", "metadata": map[string]any{"name": "a"},
 		"spec": map[string]any{"install": map[string]any{"spec": map[string]any{"deployments": []any{map[string]any{"name": "b", "spec": map[string]any{}}}}}},
 	}}), 2)
+}
+
+// The scan reports the other objects of a chart with a ClusterServiceVersion
+// entry that can't be read, so their values can be fixed too.
+func TestWriteHelmValuesFile_SkippedEntry(t *testing.T) {
+	chart, resource := writeHelmValuesTestChart(t)
+	template := filepath.Join(chart, "templates", "operator.yaml")
+	require.NoError(t, os.WriteFile(template, []byte(`apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata: {name: shop.v1}
+spec: {install: {spec: {deployments: [{spec: {}}]}}}
+`), 0o600))
+	suggestion := HelmFixSuggestion{
+		ChartPath:   chart,
+		Resource:    resource,
+		ValuesPaths: []string{"securityContext.runAsNonRoot"},
+		FixPaths:    []armotypes.FixPath{{Path: "spec.template.spec.containers[0].securityContext.runAsNonRoot", Value: "true"}},
+	}
+	path := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, WriteHelmValuesFile([]HelmFixSuggestion{suggestion}, path, false))
+	values, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Contains(t, string(values), "runAsNonRoot: true")
+
+	require.NoError(t, os.WriteFile(template, []byte("{apiVersion: v1, kind: List, items: none}\n"), 0o600))
+	require.Error(t, WriteHelmValuesFile([]HelmFixSuggestion{suggestion}, filepath.Join(t.TempDir(), "values.yaml"), false))
 }

@@ -432,7 +432,7 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 			wls, e = ReadFile(separateHelmDocuments([]byte(renderedYaml)), YAML_FILE_FORMAT)
 			if e != nil {
 				logger.L().Debug("failed to read rendered yaml file", helpers.String("file", path), helpers.Error(e))
-				errs = append(errs, fmt.Errorf("failed to parse rendered Helm template %q: %w", path, e))
+				errs = append(errs, &renderedManifestError{path: absPath, message: fmt.Sprintf("failed to parse rendered Helm template %q: ", path), err: e})
 			}
 		}
 		if len(wls) == 0 {
