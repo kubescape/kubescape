@@ -161,6 +161,10 @@ func ReportJSON(report *reporthandlingv2.PostureReport, coverage *cautils.ScanCo
 // which is wider than the coverage's because it includes rule-processing
 // failures.
 //
+// Fresh Kubescape scans set scanCoverage.degraded when Namespace data is
+// missing. Report consumers may retain missingNamespaceControls while omitting
+// the aggregate flag. The explicit coverage gap still prevents a resolution.
+//
 // A report that cannot be parsed is returned as an error; it is never turned
 // into verdicts.
 func ClassifyReportJSON(reportJSON []byte, scanDegraded bool, items []Item) (Response, error) {
@@ -194,7 +198,8 @@ func Classify(report *reporthandlingv2.PostureReport, coverage *cautils.ScanCove
 	}
 	coverageComplete := coverage != nil && !scanDegraded && !coverage.Degraded &&
 		len(coverage.FailedGVRPulls) == 0 && len(coverage.PartialGVRPulls) == 0 &&
-		len(coverage.PolicyDegradations) == 0 && len(coverage.SkippedManifests) == 0
+		len(coverage.PolicyDegradations) == 0 && len(coverage.SkippedManifests) == 0 &&
+		len(coverage.MissingNamespaceControls) == 0
 
 	resp := Response{
 		Results:  make([]Result, 0, len(items)),
