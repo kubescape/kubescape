@@ -18,6 +18,10 @@ const (
 	// terraformInvalidResourcesReasonSuffix does the same for
 	// terraformInvalidResourcesSkip.
 	terraformInvalidResourcesReasonSuffix = " Terraform resource(s) not scanned because their manifest is not a valid Kubernetes object; see scan logs for details"
+
+	// terraformSkippedEntriesReasonSuffix does the same for
+	// terraformSkippedEntriesSkip.
+	terraformSkippedEntriesReasonSuffix = " Terraform resource(s) scanned in part because entries of their manifest can't be read; see scan logs for details"
 )
 
 // IsFixedSkipReason reports whether reason is one of the loader's own fixed
@@ -31,9 +35,10 @@ func IsFixedSkipReason(reason string) bool {
 		terraformModuleOutsideInputReason:
 		return true
 	}
-	count, ok := strings.CutSuffix(reason, terraformUnresolvedResourcesReasonSuffix)
-	if !ok {
-		count, ok = strings.CutSuffix(reason, terraformInvalidResourcesReasonSuffix)
+	for _, suffix := range []string{terraformUnresolvedResourcesReasonSuffix, terraformInvalidResourcesReasonSuffix, terraformSkippedEntriesReasonSuffix} {
+		if count, ok := strings.CutSuffix(reason, suffix); ok {
+			return count != "" && strings.Trim(count, "0123456789") == ""
+		}
 	}
-	return ok && count != "" && strings.Trim(count, "0123456789") == ""
+	return false
 }

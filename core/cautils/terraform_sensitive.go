@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/ext/customdecode"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 )
@@ -571,6 +572,9 @@ func (s *terraformSensitivity) takeFields(object map[string]any) [][]any {
 // workloads that are read from it. The items of a List share one location, so a
 // field that is sensitive in one of them counts as sensitive in all.
 func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
+	if olmbundle.Is(object) {
+		return append(slices.Clone(fields), olmbundle.Fields(fields)...)
+	}
 	if _, isList, _ := listEnvelopeKind(object); !isList {
 		return fields
 	}
@@ -585,7 +589,7 @@ func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
 	var all [][]any
 	for i, item := range items {
 		if itemObject, ok := item.(map[string]any); ok {
-			all = append(all, terraformWorkloadFields(itemObject, itemFields[i])...)
+			all = append(all, terraformWorkloadFields(listItemWithTypeMeta(object, itemObject), itemFields[i])...)
 		}
 	}
 	return all

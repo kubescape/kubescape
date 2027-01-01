@@ -32,6 +32,30 @@ kubescape scan [target] [flags]
 - Path: Scans local YAML files, Helm charts, Kustomize directories, or Terraform modules
 - URL: Scans a Git repository or a folder or file in it
 
+#### Operator bundles
+
+Operators for the Operator Lifecycle Manager (OLM) are packaged with a
+`ClusterServiceVersion`, which holds the Deployments and the permissions of the
+operator. Kubescape scans the objects that OLM creates from its
+`spec.install.spec`:
+
+- A Deployment for each entry of `deployments`.
+- A Role and RoleBinding for each entry of `permissions`, and a ClusterRole and
+  ClusterRoleBinding for each entry of `clusterPermissions`. OLM adds a hash to
+  their names. In the report they are named after the operator and the service
+  account.
+
+The objects that have a namespace, and the service accounts in the bindings, are
+in the namespace of the `ClusterServiceVersion`. If it has none, they get
+`placeholder`, which bundles use by convention, because the operator is installed
+in the namespace of its subscription. The webhooks in
+`spec.webhookdefinitions` and the examples in annotations are not scanned.
+
+An entry that can't be read, such as a permission without `serviceAccountName`,
+is not scanned, and its manifest is listed among the skipped ones. The rest of
+the bundle is scanned, as is the rest of the Helm chart, Kustomize build or
+Terraform configuration it is in.
+
 #### Terraform file scope
 
 A local `.tf` or `.tf.json` path and a Git link to that file both select its enclosing
@@ -1447,10 +1471,12 @@ file's own syntax. A JSON manifest that the editor cannot edit in place, such
 as one containing `\/`, is re-encoded instead, at the indentation it already
 used, so the formatting of lines no fix touches can change.
 
-A manifest that wraps several resources in one document, `kind: List` being the
-usual case, is left alone in either format: the fix paths would resolve against
-the wrapper rather than the resources they belong to. Multi-document YAML is
-fixed normally, each document there being a resource in its own right.
+A manifest that wraps several resources in one document, such as a `kind: List`,
+is left alone in either format: the fix paths would resolve against the wrapper
+rather than the resources they belong to. The same goes for fixes of the objects
+that a `ClusterServiceVersion` installs, while fixes of the
+`ClusterServiceVersion` itself are applied. Multi-document YAML is fixed
+normally, each document there being a resource in its own right.
 
 Before writing a file or a fixed copy, Kubescape checks that the scanned
 resource still has the same API version, kind, namespace and name at the

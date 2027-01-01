@@ -107,3 +107,23 @@ func TestManifestResourceHandler_NonKubernetesYAML(t *testing.T) {
 	_, _, _, _, err := h.GetResources(context.Background(), session, scanInfo)
 	require.ErrorIs(t, err, ErrNoScannableResources)
 }
+
+// An entry of a ClusterServiceVersion that can't be read doesn't keep the other
+// objects from being scanned, and is recorded.
+func TestManifestResourceHandler_SkippedEntry(t *testing.T) {
+	session := cautils.NewOPASessionObjMock()
+	_, resources, _, _, err := NewManifestResourceHandler([]byte(samplePodYAML+`---
+apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata: {name: shop.v1}
+spec: {install: {spec: {deployments: [{name: manager, spec: {}}, {spec: {}}]}}}
+`)).GetResources(context.Background(), session, &cautils.ScanInfo{})
+	require.NoError(t, err)
+	require.Len(t, resources, 3)
+	require.Len(t, session.SkippedManifests, 1)
+	require.Equal(t, "manifest.yaml", session.SkippedManifests[0].Path)
+	require.Contains(t, session.SkippedManifests[0].Reason, "spec.install.spec.deployments[1]: name is required")
+
+	_, _, _, _, err = NewManifestResourceHandler([]byte(samplePodYAML+"---\n{apiVersion: v1, kind: List, items: none}\n")).GetResources(context.Background(), session, &cautils.ScanInfo{})
+	require.Error(t, err)
+}

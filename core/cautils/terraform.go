@@ -16,6 +16,7 @@ import (
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/zclconf/go-cty/cty"
@@ -276,10 +277,11 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 		}
 		for j, manifest := range manifests {
 			workloadPath := terraformWorkloadPath(src, offset+j)
-			// List items share the enclosing manifest's workload path.
+			// List items share the enclosing manifest's workload path, and so do
+			// the objects of a ClusterServiceVersion.
 			location := manifest.source.SourceLocation
 			location.Instance = td.moduleInstance + manifest.resource + location.Instance
-			if _, list, _ := listEnvelopeKind(manifest.object); !list {
+			if _, list, _ := listEnvelopeKind(manifest.object); !list && !olmbundle.Is(manifest.object) {
 				location.tree = manifest.source
 			}
 			location.sensitiveFields = terraformWorkloadFields(manifest.object, manifest.sensitiveFields)
@@ -323,7 +325,8 @@ func (td *TerraformDirectory) files(dir string) *terraformFiles {
 // decodeTerraformManifests reads the Kubernetes objects of the manifests from
 // the file src. A resource with a manifest that isn't one, such as a List whose
 // items are no array, is left out with all its instances and returned as an
-// error, like a resource that can't be resolved.
+// error, like a resource that can't be resolved. Entries of an object that can't
+// be read are returned as an error too, but the rest of the object is kept.
 func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terraformManifest, []error) {
 	var errs []error
 	invalid := map[string]bool{}
@@ -332,15 +335,20 @@ func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terr
 		if err == nil {
 			manifests[i].workloads, err = ReadFile(data, JSON_FILE_FORMAT)
 		}
-		if err != nil && !onlySchemaErrors(err) {
-			resource := manifests[i].resource
+		resource := manifests[i].resource
+		switch {
+		case err == nil:
+		case onlySchemaErrors(err):
+			// A schema error leaves nothing out of the scan, even when the
+			// manifest is an empty list and so has no workloads.
+			logger.L().Warning("Terraform manifest does not match the Kubernetes schema", helpers.String("resource", resource), helpers.Error(err))
+		case OnlySkippedEntries(err):
+			errs = append(errs, &terraformResourceError{resource: resource, entriesOnly: true,
+				err: fmt.Errorf("%s: entries of %s can't be read: %w", src, resource, err)})
+		default:
 			invalid[resource] = true
 			errs = append(errs, &terraformResourceError{resource: resource, invalid: true,
 				err: fmt.Errorf("%s: %s is not a valid Kubernetes object: %w", src, resource, err)})
-		} else if err != nil {
-			// A schema error leaves nothing out of the scan, even when the
-			// manifest is an empty list and so has no workloads.
-			logger.L().Warning("Terraform manifest does not match the Kubernetes schema", helpers.String("resource", manifests[i].resource), helpers.Error(err))
 		}
 	}
 	return slices.DeleteFunc(manifests, func(manifest terraformManifest) bool { return invalid[manifest.resource] }), errs

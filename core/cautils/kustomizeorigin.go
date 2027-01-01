@@ -694,7 +694,7 @@ func wrapperOriginFiles(newKustomizer func() *krusty.Kustomizer, directory strin
 		return nil
 	}
 	annotated, err := ReadFile(rendered, YAML_FILE_FORMAT)
-	if err != nil || len(annotated) != len(plain) {
+	if (err != nil && !OnlySkippedEntries(err)) || len(annotated) != len(plain) {
 		return nil
 	}
 	files := make([]string, len(annotated))
