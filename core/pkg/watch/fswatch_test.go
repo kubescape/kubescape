@@ -888,6 +888,32 @@ func TestFileWatcherRelevantFileFollowsKustomization(t *testing.T) {
 	assert.False(t, w.relevantFile(dependency), "removing the kustomization makes it irrelevant again")
 }
 
+// Whether a directory is rendered input is found once for all its files when it
+// is registered: a module can have thousands of them next to its configuration.
+func TestFileWatcherClassifiesADirectoryOnce(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for i := range 20 {
+		write(t, filepath.Join(root, fmt.Sprintf("%d.conf", i)), "a=1")
+		write(t, filepath.Join(root, "templates", fmt.Sprintf("%d.conf", i)), "a=1")
+	}
+	asked := map[string]int{}
+	w, err := newFileWatcher(root, FileWatcherOptions{AcceptDependencies: func(path string) bool {
+		asked[filepath.Dir(path)]++
+		return true
+	}})
+	require.NoError(t, err)
+	discardDeliveries(t, w)
+	defer w.fs.Close()
+	assert.Equal(t, map[string]int{w.root: 1, filepath.Join(w.root, "templates"): 1}, asked)
+	assert.Len(t, w.depFiles, 40, "each file is still known as a dependency")
+
+	// A change is judged by what the directory is at that time.
+	require.NoError(t, w.handle(fsnotify.Event{Name: filepath.Join(w.root, "0.conf"), Op: fsnotify.Write}))
+	assert.Equal(t, 2, asked[w.root])
+	assert.Len(t, w.changes, 1)
+}
+
 func TestFileWatcherBurstsLeaveOneSignalAndNeverBlock(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()

@@ -40,7 +40,9 @@ type FileWatcherOptions struct {
 	// and generator inputs), because a render reads the directory it is in,
 	// keeping editor-file and path exclusions. It is called as files change
 	// rather than once, so a directory that becomes, or stops being, one a
-	// render reads is classified as it is when the change is seen.
+	// render reads is classified as it is when the change is seen. The answer
+	// must be the same for all files of a directory: it is asked for one of them
+	// when a directory is registered.
 	AcceptDependencies func(path string) bool
 
 	// Exclude, when set, reports whether a path is kept out of the watch. It is
@@ -735,6 +737,14 @@ func (w *FileWatcher) registerTreeContext(ctx context.Context, dir string, isRoo
 		}
 		return false, nil
 	}
+	// The answer can take a read of every directory from here up to the root.
+	var asked, accepted bool
+	acceptsDependencies := func(path string) bool {
+		if !asked {
+			asked, accepted = true, w.acceptsDependencies(path)
+		}
+		return accepted
+	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -751,7 +761,7 @@ func (w *FileWatcher) registerTreeContext(ctx context.Context, dir string, isRoo
 			found = found || sub
 			continue
 		}
-		if w.relevantFile(path) {
+		if w.relevantFileIn(path, acceptsDependencies) {
 			found = true
 		}
 	}
@@ -854,14 +864,21 @@ func (w *FileWatcher) skipDir(path string) bool {
 // directory watches (AcceptDependencies), dependency files are accepted
 // regardless of extension while preserving editor-file and path exclusions.
 func (w *FileWatcher) relevantFile(path string) bool {
+	return w.relevantFileIn(path, w.acceptsDependencies)
+}
+
+func (w *FileWatcher) acceptsDependencies(path string) bool {
+	return w.opts.AcceptDependencies != nil && w.opts.AcceptDependencies(path)
+}
+
+// relevantFileIn is relevantFile for a directory whose acceptsDependencies may
+// be known already.
+func (w *FileWatcher) relevantFileIn(path string, acceptsDependencies func(path string) bool) bool {
 	if isEditorOrTempFile(path) {
 		return false
 	}
 	if !cautils.IsYaml(path) && !cautils.IsJson(path) && !cautils.IsKustomizeFile(path) && !isTerraformOrHelmFile(path) && !isPatchFile(path) {
-		if w.opts.AcceptDependencies == nil || !w.opts.AcceptDependencies(path) {
-			return false
-		}
-		if !w.mayBeDependency(path) {
+		if !acceptsDependencies(path) || !w.mayBeDependency(path) {
 			return false
 		}
 	}
