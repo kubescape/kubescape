@@ -2210,6 +2210,7 @@ func TestScanRejectsEmptyKubeContexts(t *testing.T) {
 		"control":           {"control", "C-0001", "--kube-contexts=", "--output=" + output},
 		"workload":          {"workload", "Deployment/web", "--kube-contexts=", "--output=" + output},
 		"with fleet report": {"framework", "nsa", "--kube-contexts=", "--output=" + output, "--fleet-report=" + output + ".fleet"},
+		"with fleet config": {"framework", "nsa", "--kube-contexts=", "--fleet-config=" + writeFleetConfig(t, "  contexts: [prod]\n  output: "+output+"\n")},
 	}
 	for name, args := range tests {
 		t.Run(name, func(t *testing.T) {
