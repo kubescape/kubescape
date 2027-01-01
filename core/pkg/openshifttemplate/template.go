@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -26,6 +27,10 @@ const ObjectsField = "objects"
 // add to its objects. A long value that is referenced many times would
 // otherwise use up the memory. It is a variable for the tests.
 var maxSubstitutedBytes = 64 << 20
+
+// ErrUnknownValue is the error of an object that was read, but has a field whose
+// value is only known once the Template is instantiated.
+var ErrUnknownValue = errors.New("no value is known")
 
 var errTooLarge = errors.New("the parameter values add too much text to the objects")
 
@@ -174,7 +179,7 @@ func (s *substitution) object(entry any, labels map[string]any) (map[string]any,
 
 	originalMetadata, _ := original["metadata"].(map[string]any)
 	metadata, _ := object["metadata"].(map[string]any)
-	if namespace, ok := originalMetadata["namespace"].(string); ok && !stringReference.MatchString(namespace) {
+	if namespace, ok := originalMetadata["namespace"].(string); ok && !stringReference.MatchString(namespace) && !nonStringReference.MatchString(namespace) {
 		delete(metadata, "namespace")
 	}
 	if err := addLabels(object, labels); err != nil {
@@ -182,7 +187,7 @@ func (s *substitution) object(entry any, labels map[string]any) (map[string]any,
 	}
 	if len(s.unknown) > 0 {
 		// The object is still read. Only what depends on these fields isn't.
-		return object, fmt.Errorf("no value is known for %s", strings.Join(s.unknown, ", "))
+		return object, fmt.Errorf("%w for %s", ErrUnknownValue, strings.Join(s.unknown, ", "))
 	}
 	return object, nil
 }
@@ -333,9 +338,108 @@ func goNumbers(value any) any {
 	return value
 }
 
-// ReferencesAny reports whether a string or key of a Template refers to one of
-// the named parameters.
-func ReferencesAny(text string, names map[string]bool) bool {
+// Fields translates fields, paths in template, to paths in the objects that
+// Objects returns for it, in the same order. A field that gets its value from a
+// parameter is included if the parameter is in fields, and the labels of the
+// Template are fields of every object. A path has the keys as they are in the
+// instantiated object. It is not empty.
+func Fields(template map[string]any, fields [][]any) [][][]any {
+	entries, _ := template[ObjectsField].([]any)
+	translated := make([][][]any, len(entries))
+	parameters, err := readParameters(template["parameters"])
+	if err != nil {
+		return translated
+	}
+	s := &substitution{parameters: parameters, left: maxSubstitutedBytes}
+
+	names := map[string]bool{}
+	var labels [][]any
+	list, _ := template["parameters"].([]any)
+	for _, field := range fields {
+		switch {
+		case len(field) == 0:
+		case field[0] == ObjectsField && len(field) > 2:
+			if i, ok := field[1].(int); ok && i < len(entries) {
+				translated[i] = append(translated[i], s.path(field[2:]))
+			}
+		case field[0] == "labels":
+			labels = append(labels, s.path(append([]any{"metadata"}, field...)))
+		case field[0] == "parameters":
+			for i, item := range list {
+				if len(field) > 1 && field[1] != i {
+					continue
+				}
+				parameter, _ := item.(map[string]any)
+				name, _ := parameter["name"].(string)
+				names[name] = true
+			}
+		}
+	}
+	if len(names) > 0 {
+		labels = append(labels, s.fieldsWith(template["labels"], []any{"metadata", "labels"}, names)...)
+		for i, entry := range entries {
+			translated[i] = append(translated[i], s.fieldsWith(entry, nil, names)...)
+		}
+	}
+	for i := range translated {
+		translated[i] = append(translated[i], labels...)
+	}
+	return translated
+}
+
+// path returns a path with the references in its keys replaced.
+func (s *substitution) path(path []any) []any {
+	replaced := make([]any, len(path))
+	for i, element := range path {
+		replaced[i] = element
+		if key, ok := element.(string); ok {
+			if name, err := s.references(key); err == nil {
+				replaced[i] = name
+			}
+		}
+	}
+	return replaced
+}
+
+// fieldsWith returns the paths of the fields below value, which is at path,
+// that refer to one of the named parameters.
+func (s *substitution) fieldsWith(value any, path []any, names map[string]bool) [][]any {
+	var found [][]any
+	switch v := value.(type) {
+	case string:
+		if refersTo(v, names) && len(path) > 0 {
+			found = append(found, slices.Clone(path))
+		}
+	case []any:
+		for i, item := range v {
+			found = append(found, s.fieldsWith(item, append(path, i), names)...)
+		}
+	case map[string]any:
+		for key, item := range v {
+			name, err := s.references(key)
+			if err != nil {
+				name = key
+			}
+			below := append(path, name)
+			if !refersTo(key, names) {
+				found = append(found, s.fieldsWith(item, below, names)...)
+				continue
+			}
+			// The name of the field is sensitive, so the mapping it is in
+			// is taken. An object as a whole can't, so there it is the
+			// value of the field.
+			if len(path) > 0 {
+				found = append(found, slices.Clone(path))
+			} else {
+				found = append(found, slices.Clone(below))
+			}
+		}
+	}
+	return found
+}
+
+// refersTo reports whether a string or key refers to one of the parameters.
+func refersTo(text string, names map[string]bool) bool {
 	if match := nonStringReference.FindStringSubmatch(text); match != nil {
 		return names[match[1]]
 	}

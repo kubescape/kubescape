@@ -591,63 +591,18 @@ func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
 }
 
 // terraformTemplateFields is terraformWorkloadFields for an OpenShift Template.
-// Its objects also get the sensitive values of its parameters, wherever they
-// refer to them, and its labels.
+// Its objects also get the sensitive values of its parameters and labels, and
+// can be Lists or Templates themselves.
 func terraformTemplateFields(template map[string]any, fields [][]any) [][]any {
-	parameters, _ := template["parameters"].([]any)
-	names := map[string]bool{}
+	objects, err := openshifttemplate.Objects(template)
+	if err != nil {
+		return nil
+	}
 	var all [][]any
-	for _, field := range fields {
-		switch {
-		case len(field) == 0:
-		case len(field) > 2 && field[0] == openshifttemplate.ObjectsField:
-			all = append(all, field[2:])
-		case len(field) > 1 && field[0] == "parameters":
-			if i, ok := field[1].(int); ok && i < len(parameters) {
-				parameter, _ := parameters[i].(map[string]any)
-				if name, ok := parameter["name"].(string); ok {
-					names[name] = true
-				}
-			}
-		case field[0] == "parameters":
-			for _, item := range parameters {
-				parameter, _ := item.(map[string]any)
-				if name, ok := parameter["name"].(string); ok {
-					names[name] = true
-				}
-			}
-		case field[0] == "labels":
-			all = append(all, append([]any{"metadata"}, field...))
+	for i, objectFields := range openshifttemplate.Fields(template, fields) {
+		if objects[i].Object != nil {
+			all = append(all, terraformWorkloadFields(objects[i].Object, objectFields)...)
 		}
 	}
-	if len(names) == 0 {
-		return all
-	}
-	var find func(value any, path []any)
-	find = func(value any, path []any) {
-		switch v := value.(type) {
-		case string:
-			if openshifttemplate.ReferencesAny(v, names) {
-				all = append(all, slices.Clone(path))
-			}
-		case []any:
-			for i, item := range v {
-				find(item, append(path, i))
-			}
-		case map[string]any:
-			for key, item := range v {
-				if openshifttemplate.ReferencesAny(key, names) {
-					// The name of the field is sensitive, so all of the mapping is.
-					all = append(all, slices.Clone(path))
-				}
-				find(item, append(path, key))
-			}
-		}
-	}
-	objects, _ := template[openshifttemplate.ObjectsField].([]any)
-	for _, object := range objects {
-		find(object, nil)
-	}
-	find(template["labels"], []any{"metadata", "labels"})
 	return all
 }

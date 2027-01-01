@@ -96,6 +96,7 @@ func TestObjects_UnknownValueIsReported(t *testing.T) {
 	objects, err := Objects(read(t, `{parameters: [{name: ROOT, required: true}], objects: [{kind: Pod, spec: {privileged: "${{ROOT}}"}}]}`))
 	require.NoError(t, err)
 	assert.EqualError(t, objects[0].Err, "Template.objects[0]: no value is known for ${{ROOT}}")
+	assert.ErrorIs(t, objects[0].Err, ErrUnknownValue)
 	assert.Equal(t, "Pod", objects[0].Object["kind"], "the object is still read")
 }
 
@@ -106,11 +107,13 @@ objects:
 - {metadata: {name: a, namespace: written-out}}
 - {metadata: {name: b, namespace: "${NS}"}}
 - {metadata: {name: c}}
+- {metadata: {name: d, namespace: "${{NS}}"}}
 `))
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"name": "a"}, objects[0].Object["metadata"])
 	assert.Equal(t, map[string]any{"name": "b", "namespace": "team"}, objects[1].Object["metadata"])
 	assert.Equal(t, map[string]any{"name": "c"}, objects[2].Object["metadata"])
+	assert.Equal(t, map[string]any{"name": "d", "namespace": "team"}, objects[3].Object["metadata"])
 }
 
 func TestObjects_Labels(t *testing.T) {
@@ -161,9 +164,24 @@ func TestObjects_SizeLimit(t *testing.T) {
 	}
 }
 
-func TestReferencesAny(t *testing.T) {
-	names := map[string]bool{"A": true}
-	assert.True(t, ReferencesAny("x-${A}", names))
-	assert.True(t, ReferencesAny("${{A}}", names))
-	assert.False(t, ReferencesAny("${B} $A", names))
+func TestFields(t *testing.T) {
+	template := read(t, `
+parameters:
+- {name: SECRET, value: secret}
+- {name: KEY, value: test}
+- {name: FIELD, value: data}
+labels: {"${KEY}": "${SECRET}", tier: web}
+objects:
+- {data: {"${KEY}": "${SECRET}", b: "x-${SECRET}", c: "${KEY}"}, list: [a, "${{SECRET}}"]}
+- {"${FIELD}": {test: plain}, spec: {"${FIELD}": 1}}
+`)
+	labels := []any{"metadata", "labels", "test"}
+	fields := Fields(template, [][]any{{"parameters", 0, "value"}})
+	require.Len(t, fields, 2)
+	assert.ElementsMatch(t, [][]any{{"data", "test"}, {"data", "b"}, {"list", 1}, labels}, fields[0])
+	assert.ElementsMatch(t, [][]any{labels}, fields[1])
+
+	fields = Fields(template, [][]any{{"parameters", 2, "value"}, {"objects", 0, "data", "${KEY}"}, {"labels", "tier"}, {"objects", 0}, {}})
+	assert.ElementsMatch(t, [][]any{{"data", "test"}, {"metadata", "labels", "tier"}}, fields[0])
+	assert.ElementsMatch(t, [][]any{{"data"}, {"spec"}, {"metadata", "labels", "tier"}}, fields[1], "no path is empty")
 }

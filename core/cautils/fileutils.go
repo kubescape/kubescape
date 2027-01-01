@@ -2780,7 +2780,12 @@ func expandOpenShiftTemplate(obj map[string]any) ([]workloadinterface.IMetadata,
 	var errs []error
 	for i, object := range objects {
 		if object.Err != nil {
-			errs = append(errs, object.Err)
+			err := object.Err
+			if errors.Is(err, openshifttemplate.ErrUnknownValue) {
+				// The object is scanned, so this is no more than a warning.
+				err = &manifestSchemaError{err: err}
+			}
+			errs = append(errs, err)
 		}
 		if object.Object == nil {
 			continue
@@ -2986,7 +2991,7 @@ func validateManifestAgainstScheme(obj map[string]any) error {
 }
 
 // manifestSchemaError is what validateManifestAgainstScheme found in a JSON
-// manifest. It leaves nothing out of the scan, unlike a conversion error.
+// manifest, or a value in an OpenShift Template that isn't known. It leaves nothing out of the scan, unlike a conversion error.
 type manifestSchemaError struct{ err error }
 
 func (e *manifestSchemaError) Error() string { return e.err.Error() }

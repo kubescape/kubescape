@@ -1,7 +1,10 @@
 package cautils
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -106,12 +109,35 @@ func TestWorkloadDocuments_OpenShiftTemplate(t *testing.T) {
 func TestTerraformWorkloadFields_OpenShiftTemplate(t *testing.T) {
 	var template map[string]any
 	require.NoError(t, yaml.Unmarshal([]byte(`{apiVersion: v1, kind: Template, parameters: [{name: A, value: x}, {name: B, value: y}],
-  labels: {team: "${B}"}, objects: [{kind: Secret, stringData: {a: "${A}", b: "${B}", "${B}": c, d: e}, list: ["${{B}}"]}]}`), &template))
-	fields := terraformWorkloadFields(template, [][]any{
-		{"parameters", 1, "value"},
-		{"objects", 0, "stringData", "d"},
-	})
-	assert.ElementsMatch(t, [][]any{
-		{"stringData", "d"}, {"stringData", "b"}, {"stringData"}, {"list", 0}, {"metadata", "labels", "team"},
-	}, fields)
+  objects: [
+    {apiVersion: v1, kind: ConfigMap, data: {"${A}": "${B}", d: e}},
+    {apiVersion: v1, kind: List, items: [{apiVersion: v1, kind: ConfigMap, data: {nested: "${B}", plain: f}}]}]}`), &template))
+	assert.ElementsMatch(t, [][]any{{"data", "x"}, {"data", "d"}, {"data", "nested"}, {"data", "plain"}},
+		terraformWorkloadFields(template, [][]any{
+			{"parameters", 1, "value"},
+			{"objects", 0, "data", "d"},
+			{"objects", 1, "items", 0, "data", "plain"},
+		}))
+}
+
+// A value that isn't known is a warning, also for a file that is scanned on its
+// own, where an object that can't be read is an error.
+func TestLoadResourcesFromFiles_OpenShiftTemplateUnknownValue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "template.yaml")
+	load := func(objects string) (int, error) {
+		require.NoError(t, os.WriteFile(path, []byte("apiVersion: v1\nkind: Template\nparameters: [{name: COUNT, required: true}]\nobjects:\n"+
+			"- {apiVersion: v1, kind: Pod, metadata: {name: a}}\n"+objects), 0o600))
+		workloads, _, err := LoadResourcesFromFiles(context.Background(), path, filepath.Dir(path), nil)
+		count := 0
+		for _, ofFile := range workloads {
+			count += len(ofFile)
+		}
+		return count, err
+	}
+	count, err := load(`- {apiVersion: apps/v1, kind: Deployment, metadata: {name: b}, spec: {replicas: "${{COUNT}}"}}` + "\n")
+	require.NoError(t, err)
+	assert.Equal(t, 2, count)
+
+	_, err = load("- {metadata: {name: none}}\n")
+	assert.ErrorIs(t, err, ErrManifestsNotLoaded)
 }
