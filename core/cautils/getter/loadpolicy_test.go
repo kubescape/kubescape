@@ -272,6 +272,32 @@ func TestLoadPolicy(t *testing.T) {
 	})
 
 	t.Run("with ListControls", func(t *testing.T) {
+		t.Run("skips controls with blank IDs", func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			write := func(name, data string) string {
+				path := filepath.Join(dir, name)
+				require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+				return path
+			}
+			empty := write("empty.json", `{"name":"test","controls":[{}]}`)
+			standalone := write("standalone.json", `{"controlID":"  ","name":"Invalid"}`)
+			got, err := NewLoadPolicy([]string{empty, standalone}).ListControls()
+			require.NoError(t, err)
+			assert.Empty(t, got)
+
+			mixed := write("mixed.json", `{"name":"NSA","controls":[
+				{"controlID":"C-0002","name":"Second"},
+				{}, {"controlID":"","name":"Empty"}, {"controlID":" \t "},
+				{"controlID":"C-0001","name":"First"}
+			]}`)
+			other := write("other.json", `{"name":"MITRE","controls":[{"controlID":"C-0002","name":"Second"}]}`)
+			got, err = NewLoadPolicy([]string{mixed, other}).ListControls()
+			require.NoError(t, err)
+			require.Equal(t, []string{"C-0002|Second|MITRE, NSA", "C-0001|First|NSA"}, got)
+		})
+
 		t.Run("should return controls", func(t *testing.T) {
 			t.Parallel()
 
