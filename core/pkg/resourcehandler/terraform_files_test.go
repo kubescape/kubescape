@@ -20,7 +20,7 @@ func TestObjectContent_ComparesNumbersByValue(t *testing.T) {
 	for _, same := range []any{80.0, json.Number("80"), json.Number("80.0"), json.Number("8e1")} {
 		assert.Equal(t, content(80), content(same), "%v", same)
 	}
-	for _, other := range []any{81, "80", json.Number("80.5")} {
+	for _, other := range []any{81, "80", "0x.ap+7", "number:0x.ap+7", map[string]any{"number": "0x.ap+7"}, json.Number("80.5")} {
 		assert.NotEqual(t, content(80), content(other), "%v", other)
 	}
 	assert.NotEqual(t, content(json.Number("9007199254740993")), content(json.Number("9007199254740992")))

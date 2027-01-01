@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -123,6 +124,26 @@ func inHelmChartBelow(root, path string) bool {
 	return inDirectoryBelow(root, path, isHelmChartDirectory)
 }
 
+// isFileBehind reports whether path is the file that one of outputs writes to,
+// as in "--watch > watch.log". Each scan writes to it, so that a log next to the
+// manifests would start the next scan.
+func isFileBehind(path string, outputs ...io.Writer) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	for _, output := range outputs {
+		file, ok := output.(*os.File)
+		if !ok {
+			continue
+		}
+		if written, err := file.Stat(); err == nil && os.SameFile(info, written) {
+			return true
+		}
+	}
+	return false
+}
+
 // inTerraformModuleBelow reports whether path is in the directory of a Terraform
 // module, its own or one between it and root. Expressions of a module read files
 // next to it with file() and templatefile(), whatever their extension.
@@ -196,6 +217,9 @@ func watchSecurityScan(cmd *cobra.Command, ks interface{ Context() context.Conte
 		Roots:                      roots,
 		TrackKustomizeDependencies: true,
 		AcceptDependencies: func(root, path string) bool {
+			if isFileBehind(path, cmd.OutOrStdout(), cmd.ErrOrStderr()) {
+				return false
+			}
 			return isRenderedDirectory(root, scanInfo.InputPatterns) || inKustomizationBelow(root, path) || inHelmChartBelow(root, path) || inTerraformModuleBelow(root, path)
 		},
 		Exclude: func(root string) (func(string, bool) bool, error) {

@@ -1199,29 +1199,32 @@ func objectContent(workload workloadinterface.IMetadata) string {
 	if decoder.Decode(&value) != nil {
 		return ""
 	}
-	if content, err = json.Marshal(withComparableNumbers(value)); err != nil {
+	if content, err = json.Marshal(comparableValue(value)); err != nil {
 		return ""
 	}
 	return string(content)
 }
 
-// withComparableNumbers replaces each number in a decoded JSON value with its
-// exact binary form, which is short for any exponent.
-func withComparableNumbers(value any) any {
+// comparableValue replaces each number in a decoded JSON value with its exact
+// binary form, which is short for any exponent. Text gets a prefix, so that it
+// is never the same as a number.
+func comparableValue(value any) any {
 	switch value := value.(type) {
 	case map[string]any:
 		for key, item := range value {
-			value[key] = withComparableNumbers(item)
+			value[key] = comparableValue(item)
 		}
 	case []any:
 		for i, item := range value {
-			value[i] = withComparableNumbers(item)
+			value[i] = comparableValue(item)
 		}
 	case json.Number:
 		// The precision that Terraform's numbers have.
 		if number, _, err := big.ParseFloat(value.String(), 10, 512, big.ToNearestEven); err == nil {
-			return map[string]any{"number": number.Text('p', 0)}
+			return "number:" + number.Text('p', 0)
 		}
+	case string:
+		return "text:" + value
 	}
 	return value
 }

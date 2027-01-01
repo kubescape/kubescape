@@ -53,6 +53,8 @@ func ResolveContainedPath(baseDir, target string) (string, error) {
 		return "", err
 	}
 
+	walk.volume = filepath.VolumeName(canonicalBase)
+
 	// Resolve target component by component to ensure symlinks are evaluated
 	// before any parent ("..") directory traversal occurs.
 	resolvedTarget, err := resolveComponentsPreservingSymlinks(canonicalBase, target, walk)
@@ -275,6 +277,11 @@ const maxLinks = 255
 type linkWalk struct {
 	remaining int // links that may still be followed
 	depth     int // links being resolved inside one another
+	// volume is the volume of the base while a target in it is resolved. A link
+	// to a share on another host leads out of the base, and is refused before
+	// anything there is looked at: Windows would connect to the host and can
+	// send it the login of the user.
+	volume string
 }
 
 func newLinkWalk() *linkWalk {
@@ -332,8 +339,12 @@ func resolveLink(next string, fi os.FileInfo, walk *linkWalk) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve %s %q: %w", kind, next, err)
 	}
+	destination := linkTargetPath(next, target)
+	if volume := filepath.VolumeName(destination); walk.volume != "" && len(volume) > 2 && !strings.EqualFold(filepath.Clean(volume), filepath.Clean(walk.volume)) && !isLocalVolume(volume) {
+		return "", fmt.Errorf("%w: %s %q leads to another host", ErrPathEscapesWorkspace, kind, next)
+	}
 	walk.depth++
-	resolved, err := resolveExistingPath(linkTargetPath(next, target), walk)
+	resolved, err := resolveExistingPath(destination, walk)
 	walk.depth--
 	if err != nil {
 		if walk.depth > 0 {
@@ -343,6 +354,14 @@ func resolveLink(next string, fi os.FileInfo, walk *linkWalk) (string, error) {
 		return "", fmt.Errorf("failed to resolve %s %q: %w", kind, next, err)
 	}
 	return resolved, nil
+}
+
+// isLocalVolume reports whether a volume name longer than a drive letter is one
+// of this computer, such as \\?\C: or \\?\Volume{...}, and not a share.
+func isLocalVolume(volume string) bool {
+	volume = strings.ReplaceAll(volume, "/", `\`)
+	device, ok := strings.CutPrefix(volume, `\\?\`)
+	return ok && !strings.HasPrefix(strings.ToUpper(device), "UNC")
 }
 
 // linkTargetPath returns the target read from the link at next as a path to
@@ -386,6 +405,7 @@ func IsPathContained(base, target string) bool {
 	if err != nil {
 		return false
 	}
+	walk.volume = filepath.VolumeName(resolvedBase)
 	resolvedTarget, err := resolveExistingPath(target, walk)
 	if err != nil {
 		return false

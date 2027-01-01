@@ -73,9 +73,9 @@ folder and not excluded are read, also through symlinks. A resource that needs
 another file is not scanned, as above. To include files next to a module, scan a
 folder that contains both.
 
-If the object of a `kubernetes_manifest` or `kubectl_manifest` is the same as in a
-manifest file of the scanned folder, for example because of
-`yaml_body = file("app.yaml")`, it is only reported for that file.
+If a module reads files, and the object of one of its resources is the same as in a
+manifest file of the scanned folder, it is only reported for that file. An example
+is a `kubectl_manifest` with `yaml_body = file("app.yaml")`.
 
 #### Aggregated ClusterRoles in files
 

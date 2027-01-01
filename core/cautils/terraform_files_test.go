@@ -56,6 +56,8 @@ func TestTerraformFiles_Functions(t *testing.T) {
 		"most":           strings.Repeat("x", 800_000),
 		"loops.tftpl":    "%{ for a in range(1000) }%{ for b in range(1000) }" + strings.Repeat("x", 1000) + "%{ endfor }%{ endfor }",
 		"hidden.tftpl":   `${try(join("", [for a in range(1000) : join("", [for b in range(1000) : "${a}${b}"])]), "fallback")}`,
+		"number.tftpl":   "x${1e500000000}y",
+		"failing.tftpl":  `${try([for a in range(1000) : [for b in range(1000) : [for c in range(1000) : file("missing")]]], [])}`,
 		"repeat.tftpl":   strings.Repeat("${ports}", 100_000),
 	})
 	require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(dir), filepath.Base(dir)+".outside"), []byte("outside"), 0o600))
@@ -110,6 +112,8 @@ func TestTerraformFiles_Functions(t *testing.T) {
 		`filebase64("most")`,
 		`templatefile("loops.tftpl", {})`,
 		`templatefile("hidden.tftpl", {})`,
+		`templatefile("number.tftpl", {})`,
+		`templatefile("failing.tftpl", {})`,
 		`templatefile("repeat.tftpl", {ports = file("most")})`,
 		`fileexists("secret/missing")`,
 	} {
@@ -278,7 +282,7 @@ func TestTerraformFiles_SensitiveTemplateVariable(t *testing.T) {
 	writeModuleFiles(t, dir, map[string]string{
 		"main.tf": `
 variable "greeting" {
-  default   = "classified"
+  default   = "hello"
   sensitive = true
 }
 resource "kubernetes_config_map_v1" "web" {
@@ -299,7 +303,7 @@ resource "kubernetes_config_map_v1" "web" {
 	require.Len(t, loaded, 1)
 	require.Len(t, locations, 1)
 	for _, workloads := range loaded {
-		assert.Equal(t, map[string]any{"token": "token=classified", "plain": "plain"}, workloads[0].GetObject()["data"])
+		assert.Equal(t, map[string]any{"token": "token=hello", "plain": "plain"}, workloads[0].GetObject()["data"])
 	}
 	for _, location := range locations {
 		assert.Equal(t, [][]any{{"data", "token"}}, location.SensitiveFields())

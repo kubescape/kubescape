@@ -1498,3 +1498,16 @@ func TestInTerraformModuleBelow(t *testing.T) {
 	assert.True(t, inTerraformModuleBelow(root, filepath.Join(module, "files", "app.conf")), "in a folder of the module")
 	assert.False(t, inTerraformModuleBelow(root, filepath.Join(root, "app.conf")), "above the module")
 }
+
+func TestIsFileBehind(t *testing.T) {
+	dir := t.TempDir()
+	log, err := os.Create(filepath.Join(dir, "watch.log"))
+	require.NoError(t, err)
+	defer log.Close()
+	input := filepath.Join(dir, "app.log")
+	require.NoError(t, os.WriteFile(input, nil, 0o600))
+
+	assert.True(t, isFileBehind(log.Name(), &bytes.Buffer{}, log))
+	assert.False(t, isFileBehind(input, &bytes.Buffer{}, log), "another file")
+	assert.False(t, isFileBehind(filepath.Join(dir, "removed.log"), log), "a file that is gone")
+}

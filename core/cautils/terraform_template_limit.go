@@ -11,9 +11,15 @@ import (
 // this is more than the result may have.
 const maxTerraformTemplateWork = 8 * maxTerraformFunctionSize
 
+// maxTerraformTemplateFailures is how many parts of a template may fail while it
+// is rendered. A loop goes on after a part failed, and "try" hides the failures.
+// A failure produces nothing but can take long, as reading a file does.
+const maxTerraformTemplateFailures = 500
+
 // terraformTemplateBudget is what is left for one rendering of a template.
 type terraformTemplateBudget struct {
 	left     int
+	failures int
 	exceeded bool
 }
 
@@ -52,7 +58,8 @@ func limitTerraformTemplate(template hclsyntax.Expression, work int) *terraformT
 	for _, e := range texts {
 		for i, part := range e.Parts {
 			// HCL looks for a template that is only a literal.
-			if _, literal := part.(*hclsyntax.LiteralValueExpr); !literal {
+			// A number has to be counted before it is written out in full.
+			if literal, ok := part.(*hclsyntax.LiteralValueExpr); !ok || literal.Val.Type() != cty.String {
 				e.Parts[i] = limited(part)
 			}
 		}
@@ -71,6 +78,8 @@ func (e limitedTerraformExpr) Value(ctx *hcl.EvalContext) (cty.Value, hcl.Diagno
 	if !e.budget.exceeded {
 		val, diags := e.Expression.Value(ctx)
 		if diags.HasErrors() {
+			e.budget.failures++
+			e.budget.exceeded = e.budget.exceeded || e.budget.failures >= maxTerraformTemplateFailures
 			return val, diags
 		}
 		e.budget.left -= terraformElementOverhead + terraformValueSize(val, max(e.budget.left, 0))

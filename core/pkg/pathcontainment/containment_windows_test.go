@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -480,4 +481,29 @@ func TestIsPathContained_DriveRootedPath(t *testing.T) {
 
 	assert.True(t, IsPathContained(base, driveRootedInside))
 	assert.False(t, IsPathContained(base, driveRootedOutside))
+}
+
+// Looking at a share makes Windows connect to its host, so a link to one is
+// refused by its target. 192.0.2.1 is reserved for documentation.
+func TestContainment_LinkToAnotherHostIsNotFollowed(t *testing.T) {
+	workspace, _, _ := junctionTree(t)
+	original := readlink
+	t.Cleanup(func() { readlink = original })
+	for _, target := range []string{`\\192.0.2.1\share\payload`, `\\?\UNC\192.0.2.1\share\payload`, `//192.0.2.1/share/payload`} {
+		t.Run(target, func(t *testing.T) {
+			readlink = func(string) (string, error) { return target, nil }
+			start := time.Now()
+			_, err := ResolveContainedPath(workspace, filepath.Join("app-link", "values.yaml"))
+			assert.ErrorIs(t, err, ErrPathEscapesWorkspace)
+			assert.ErrorContains(t, err, "another host")
+			assert.False(t, IsPathContained(workspace, filepath.Join(workspace, "app-link")))
+			assert.Less(t, time.Since(start), 2*time.Second)
+		})
+	}
+}
+
+func TestIsLocalVolume(t *testing.T) {
+	for volume, want := range map[string]bool{`\\?\C:`: true, `\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}`: true, `\\?\UNC\host\share`: false, `\\host\share`: false, `//host/share`: false} {
+		assert.Equal(t, want, isLocalVolume(volume), volume)
+	}
 }
