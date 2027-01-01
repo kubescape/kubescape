@@ -1982,7 +1982,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 		// Cache hits were removed from the input, so it is not the whole selection.
 		aggregations = nil
 	}
-	inputResources, err := aggregations.get(rule, func() ([]workloadinterface.IMetadata, error) {
+	inputResources, err := aggregations.get(ctx, rule, func() ([]workloadinterface.IMetadata, error) {
 		// NOTE: this uses the initial snapshot of AllResources
 		return aggregateRuleInput(ctx, rule, resourceToScan, opap.scansManifests())
 	})

@@ -1,6 +1,7 @@
 package opaprocessor
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
 
@@ -19,15 +20,18 @@ type aggregationCache struct {
 }
 
 type aggregationEntry struct {
-	mu        sync.Mutex
+	// turn holds one token while a rule aggregates or reads the entry. Unlike a
+	// mutex, waiting for it can stop when the control of the waiter times out.
+	turn      chan struct{}
 	done      bool
 	resources []workloadinterface.IMetadata
 }
 
 // get returns the aggregated input of rule, calling aggregate unless a rule with
 // the same selection already did. An error is returned but not kept, because it
-// can be the timeout of a single control. Callers must not modify the result.
-func (c *aggregationCache) get(rule *reporthandling.PolicyRule, aggregate func() ([]workloadinterface.IMetadata, error)) ([]workloadinterface.IMetadata, error) {
+// can be the timeout of a single control. A control stops waiting for another
+// one when its own ctx ends. Callers must not modify the result.
+func (c *aggregationCache) get(ctx context.Context, rule *reporthandling.PolicyRule, aggregate func() ([]workloadinterface.IMetadata, error)) ([]workloadinterface.IMetadata, error) {
 	if c == nil || rule.Attributes["resourcesAggregator"] == nil {
 		return aggregate()
 	}
@@ -39,7 +43,7 @@ func (c *aggregationCache) get(rule *reporthandling.PolicyRule, aggregate func()
 	c.mu.Lock()
 	entry, ok := c.entries[string(key)]
 	if !ok {
-		entry = &aggregationEntry{}
+		entry = &aggregationEntry{turn: make(chan struct{}, 1)}
 		if c.entries == nil {
 			c.entries = make(map[string]*aggregationEntry)
 		}
@@ -47,8 +51,16 @@ func (c *aggregationCache) get(rule *reporthandling.PolicyRule, aggregate func()
 	}
 	c.mu.Unlock()
 
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
+	select {
+	case entry.turn <- struct{}{}:
+		defer func() { <-entry.turn }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	// Both cases can be ready at once, and select then picks either.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if entry.done {
 		return entry.resources, nil
 	}
