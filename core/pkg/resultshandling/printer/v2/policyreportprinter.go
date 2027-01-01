@@ -237,6 +237,13 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj, existing map[strin
 			Namespace:  resourceData.GetNamespace(),
 			Name:       resourceData.GetName(),
 		}
+		// A generated manifest has no assigned Kubernetes name. Keep the
+		// prefix and scan ID in properties so repeated prefixes remain distinct.
+		var prefix string
+		if manifestScan && ref.Name == "" {
+			metadata, _ := resourceData.GetObject()["metadata"].(map[string]any)
+			prefix, _ = metadata["generateName"].(string)
+		}
 		if manifestScan && ref.Namespace == "" {
 			// A manifest can omit its namespace without changing the kind's scope.
 			if namespaced, _ := isNamespaceScopedKind(ref.APIVersion, ref.Kind); namespaced {
@@ -282,18 +289,21 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj, existing map[strin
 				}
 			}
 
+			properties := map[string]string{"controlURL": cautils.GetControlLink(ac.GetID())}
+			if prefix != "" {
+				properties["generateName"] = prefix
+				properties["resourceID"] = resourceID
+			}
 			byNamespace[namespace] = append(byNamespace[namespace], policyReportResult{
-				Source:    policyReportSource,
-				Policy:    ac.GetID(),
-				Rule:      ac.GetName(),
-				Severity:  mapPolicyReportSeverity(severity),
-				Result:    policyResult,
-				Message:   message,
-				Timestamp: resultTimestamp,
-				Resources: []policyReportResourceRef{ref},
-				Properties: map[string]string{
-					"controlURL": cautils.GetControlLink(ac.GetID()),
-				},
+				Source:     policyReportSource,
+				Policy:     ac.GetID(),
+				Rule:       ac.GetName(),
+				Severity:   mapPolicyReportSeverity(severity),
+				Result:     policyResult,
+				Message:    message,
+				Timestamp:  resultTimestamp,
+				Resources:  []policyReportResourceRef{ref},
+				Properties: properties,
 			})
 
 			if namespace == "" {

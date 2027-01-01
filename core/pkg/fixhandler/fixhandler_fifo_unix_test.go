@@ -101,3 +101,23 @@ func TestBuildPatch_FIFOWithoutWriterIsRejectedPromptly(t *testing.T) {
 		t.Fatal("BuildPatch blocked on a FIFO with no writer")
 	}
 }
+
+func TestCheckPatchDestination_FIFO(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "output.patch")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+
+	h := patchHandler(dir, "")
+	for _, tc := range []struct {
+		name      string
+		overwrite bool
+	}{
+		{name: "without --no-confirm"},
+		{name: "with --no-confirm", overwrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := h.CheckPatchDestination(fifo, nil, tc.overwrite)
+			require.ErrorContains(t, err, "is not a regular file")
+		})
+	}
+}

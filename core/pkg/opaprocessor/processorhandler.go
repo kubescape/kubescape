@@ -996,14 +996,21 @@ func (opap *OPAProcessor) inScopeControlIDs() map[string]struct{} {
 }
 
 // appendSkippedWholeClusterControlsToCoverage appends skipped whole-cluster controls
-// to opap.ScanCoverage.NotEvaluatedControls in deterministic, sorted order by ControlID.
+// that are not already recorded, keeping coverage sorted by ControlID.
 func (opap *OPAProcessor) appendSkippedWholeClusterControlsToCoverage() {
 	if opap.OPASessionObj == nil || len(opap.skippedWholeClusterControls) == 0 {
 		return
 	}
+	recorded := make(map[string]struct{}, len(opap.ScanCoverage.NotEvaluatedControls))
+	for _, control := range opap.ScanCoverage.NotEvaluatedControls {
+		recorded[control.ControlID] = struct{}{}
+	}
 	inScope := opap.inScopeControlIDs()
 	sortedIDs := make([]string, 0, len(opap.skippedWholeClusterControls))
 	for id := range opap.skippedWholeClusterControls {
+		if _, ok := recorded[id]; ok {
+			continue
+		}
 		if inScope != nil {
 			if _, ok := inScope[id]; !ok {
 				continue
