@@ -489,7 +489,7 @@ func TestContainment_LinkToAnotherHostIsNotFollowed(t *testing.T) {
 	workspace, _, _ := junctionTree(t)
 	original := readlink
 	t.Cleanup(func() { readlink = original })
-	for _, target := range []string{`\\192.0.2.1\share\payload`, `\\?\UNC\192.0.2.1\share\payload`, `//192.0.2.1/share/payload`} {
+	for _, target := range []string{`\\192.0.2.1\share\payload`, `\\?\UNC\192.0.2.1\share\payload`, `//192.0.2.1/share/payload`, `\\?\GLOBALROOT\Device\Mup\192.0.2.1\share\payload`} {
 		t.Run(target, func(t *testing.T) {
 			readlink = func(string) (string, error) { return target, nil }
 			start := time.Now()
@@ -503,7 +503,7 @@ func TestContainment_LinkToAnotherHostIsNotFollowed(t *testing.T) {
 }
 
 func TestIsLocalVolume(t *testing.T) {
-	for volume, want := range map[string]bool{`\\?\C:`: true, `\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}`: true, `\\?\UNC\host\share`: false, `\\host\share`: false, `//host/share`: false} {
+	for volume, want := range map[string]bool{`\\?\C:`: true, `\\?\c:`: true, `\\?\GLOBALROOT`: false, `\\?\1:`: false, `\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}`: true, `\\?\UNC\host\share`: false, `\\host\share`: false, `//host/share`: false} {
 		assert.Equal(t, want, isLocalVolume(volume), volume)
 	}
 }

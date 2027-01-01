@@ -357,11 +357,16 @@ func resolveLink(next string, fi os.FileInfo, walk *linkWalk) (string, error) {
 }
 
 // isLocalVolume reports whether a volume name longer than a drive letter is one
-// of this computer, such as \\?\C: or \\?\Volume{...}, and not a share.
+// of this computer: \\?\C: or \\?\Volume{...}. Other names can lead to a share,
+// such as \\?\UNC or \\?\GLOBALROOT, which reaches every device.
 func isLocalVolume(volume string) bool {
-	volume = strings.ReplaceAll(volume, "/", `\`)
+	volume = strings.ToUpper(strings.ReplaceAll(volume, "/", `\`))
 	device, ok := strings.CutPrefix(volume, `\\?\`)
-	return ok && !strings.HasPrefix(strings.ToUpper(device), "UNC")
+	if !ok {
+		return false
+	}
+	isDrive := len(device) == 2 && device[0] >= 'A' && device[0] <= 'Z' && device[1] == ':'
+	return isDrive || strings.HasPrefix(device, "VOLUME{")
 }
 
 // linkTargetPath returns the target read from the link at next as a path to

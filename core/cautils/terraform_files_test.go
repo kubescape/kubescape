@@ -290,23 +290,23 @@ resource "kubernetes_config_map_v1" "web" {
     name = "web"
   }
   data = {
-    token = templatefile("${path.module}/token.tftpl", { token = var.greeting })
+    message = templatefile("${path.module}/message.tftpl", { message = var.greeting })
     plain = file("${path.module}/plain.txt")
   }
 }
 `,
-		"token.tftpl": "token=${token}",
-		"plain.txt":   "plain",
+		"message.tftpl": "message=${message}",
+		"plain.txt":     "plain",
 	})
 	loaded, _, locations, err := LoadResourcesFromTerraformWithLocations(context.Background(), dir, nil)
 	require.NoError(t, err)
 	require.Len(t, loaded, 1)
 	require.Len(t, locations, 1)
 	for _, workloads := range loaded {
-		assert.Equal(t, map[string]any{"token": "token=hello", "plain": "plain"}, workloads[0].GetObject()["data"])
+		assert.Equal(t, map[string]any{"message": "message=hello", "plain": "plain"}, workloads[0].GetObject()["data"])
 	}
 	for _, location := range locations {
-		assert.Equal(t, [][]any{{"data", "token"}}, location.SensitiveFields())
+		assert.Equal(t, [][]any{{"data", "message"}}, location.SensitiveFields())
 		assert.True(t, location.UsesFiles)
 	}
 }

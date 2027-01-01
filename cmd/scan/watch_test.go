@@ -1510,4 +1510,12 @@ func TestIsFileBehind(t *testing.T) {
 	assert.True(t, isFileBehind(log.Name(), &bytes.Buffer{}, log))
 	assert.False(t, isFileBehind(input, &bytes.Buffer{}, log), "another file")
 	assert.False(t, isFileBehind(filepath.Join(dir, "removed.log"), log), "a file that is gone")
+
+	t.Run("a link is not followed", func(t *testing.T) {
+		link := filepath.Join(dir, "latest.log")
+		if err := os.Symlink(log.Name(), link); err != nil {
+			t.Skipf("no symlinks here: %v", err)
+		}
+		assert.False(t, isFileBehind(link, log))
+	})
 }

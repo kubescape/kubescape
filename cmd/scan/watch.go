@@ -126,10 +126,11 @@ func inHelmChartBelow(root, path string) bool {
 
 // isFileBehind reports whether path is the file that one of outputs writes to,
 // as in "--watch > watch.log". Each scan writes to it, so that a log next to the
-// manifests would start the next scan.
+// manifests would start the next scan. A link is not followed: its target can be
+// on another host, and writing to the target doesn't change the link.
 func isFileBehind(path string, outputs ...io.Writer) bool {
-	info, err := os.Stat(path)
-	if err != nil {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
 	for _, output := range outputs {
