@@ -824,6 +824,11 @@ func hclBodyToMap(body *hclsyntax.Body, evalCtx *hcl.EvalContext, errs *[]error,
 
 func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.EvalContext, path string, resource, generated bool, parent *terraformSourceNode) map[string]interface{} {
 	out := map[string]interface{}{}
+	if generated && parent != nil {
+		// The content block of a dynamic block is the source of every block it
+		// generates, so its position isn't this block's alone.
+		parent.partial = true
+	}
 
 	for name, attr := range body.Attributes {
 		if c.exhausted {
@@ -856,7 +861,12 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 		}
 		key := attributeKeyFor(path, name)
 		out[key] = c.references.sensitivity.markFields(value, attr.Expr, evalCtx, val)
-		parent.field(key, attr.NameRange).expression(attr.Expr, evalCtx)
+		field := parent.field(key, attr.NameRange)
+		field.expression(attr.Expr, evalCtx)
+		if generated {
+			// Nor are the positions inside an attribute's literal objects.
+			field.setPartial()
+		}
 	}
 	if c.exhausted {
 		return out

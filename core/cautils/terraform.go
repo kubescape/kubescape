@@ -52,7 +52,7 @@ func isTerraformDirectory(path string) bool {
 		return false
 	}
 	for _, e := range entries {
-		if !e.IsDir() && IsTerraformFile(e.Name()) {
+		if !e.IsDir() && IsTerraformFile(e.Name()) && !isHiddenTerraformFile(e.Name()) {
 			return true
 		}
 	}
@@ -60,11 +60,33 @@ func isTerraformDirectory(path string) bool {
 }
 
 // IsTerraformFile reports whether path is a configuration file of Terraform
-// (.tf) or of OpenTofu, which reads .tofu files as well.
+// (.tf or .tf.json) or of OpenTofu, which reads .tofu and .tofu.json files as
+// well.
 func IsTerraformFile(path string) bool {
-	ext := filepath.Ext(path)
-	return ext == ".tf" || ext == opentofuExtension
+	return terraformFileExtension(path) != ""
 }
+
+// terraformFileExtension returns the extension of a configuration file, such
+// as .tf or .tf.json, and an empty string for any other file.
+func terraformFileExtension(path string) string {
+	name, syntax := strings.CutSuffix(path, terraformJSONSuffix)
+	ext := filepath.Ext(name)
+	if ext != terraformExtension && ext != opentofuExtension {
+		return ""
+	}
+	if syntax {
+		ext += terraformJSONSuffix
+	}
+	return ext
+}
+
+// isHiddenTerraformFile reports whether Terraform ignores a configuration file
+// because its name starts with a dot.
+func isHiddenTerraformFile(name string) bool {
+	return strings.HasPrefix(name, ".")
+}
+
+const terraformExtension = ".tf"
 
 // opentofuExtension is the extension of the files only OpenTofu reads. They
 // have the same syntax as .tf files.
@@ -73,14 +95,15 @@ const opentofuExtension = ".tofu"
 // terraformConfigurationEntries returns the entries of directory dir that are
 // configuration files, the paths of the ones that lead out of workspaceDir
 // (when it is set), and the names of the .tf files left out. Like OpenTofu, it
-// leaves out main.tf when there is a main.tofu, which takes its place. A
+// leaves out main.tf when there is a main.tofu, which takes its place, and
+// main.tf.json when there is a main.tofu.json. A
 // main.tofu that leads out of the workspace is not read, so it doesn't take
 // the place of main.tf.
 func terraformConfigurationEntries(dir, workspaceDir string, entries []os.DirEntry) (files []os.DirEntry, outside, replaced []string) {
 	var contained []os.DirEntry
 	tofu := map[string]bool{}
 	for _, entry := range entries {
-		if !IsTerraformFile(entry.Name()) {
+		if !IsTerraformFile(entry.Name()) || isHiddenTerraformFile(entry.Name()) {
 			continue
 		}
 		if f := filepath.Join(dir, entry.Name()); workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, f) {
@@ -88,12 +111,13 @@ func terraformConfigurationEntries(dir, workspaceDir string, entries []os.DirEnt
 			continue
 		}
 		contained = append(contained, entry)
-		if base, ok := strings.CutSuffix(entry.Name(), opentofuExtension); ok && !entry.IsDir() {
-			tofu[base] = true
+		if strings.HasPrefix(terraformFileExtension(entry.Name()), opentofuExtension) && !entry.IsDir() {
+			tofu[entry.Name()] = true
 		}
 	}
 	for _, entry := range contained {
-		if base, ok := strings.CutSuffix(entry.Name(), ".tf"); ok && tofu[base] {
+		ext := terraformFileExtension(entry.Name())
+		if syntax, ok := strings.CutPrefix(ext, terraformExtension); ok && tofu[strings.TrimSuffix(entry.Name(), ext)+opentofuExtension+syntax] {
 			replaced = append(replaced, entry.Name())
 			continue
 		}
@@ -160,7 +184,7 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 	for _, name := range replaced {
 		logger.L().Warning("Skipping Terraform file because OpenTofu reads the .tofu file with the same name instead", helpers.String("path", filepath.Join(path, name)))
 	}
-	// Override files (override.tf, *_override.tf) are merged into the primary
+	// Override files (override.tf, *_override.tf and the like) are merged into the primary
 	// files rather than read as configuration of their own, as in Terraform.
 	// os.ReadDir lists entries sorted by name, the order Terraform applies
 	// override files in.
@@ -174,7 +198,7 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 			errs = append(errs, fmt.Errorf("reading %s: %w", f, readErr))
 			continue
 		}
-		file, diags := parser.ParseHCL(content, f)
+		file, diags := parseTerraformFile(parser, content, f)
 		if diags.HasErrors() {
 			errs = append(errs, fmt.Errorf("parsing %s: %w", f, diags))
 			continue
@@ -238,7 +262,7 @@ func (td *TerraformDirectory) GetWorkloads(path string) (map[string][]workloadin
 			// List items share the enclosing manifest's workload path, and so do
 			// the objects of a ClusterServiceVersion.
 			location := manifest.source.SourceLocation
-			location.Instance = td.moduleInstance + location.Instance
+			location.Instance = td.moduleInstance + manifest.resource + location.Instance
 			if _, list, _ := listEnvelopeKind(manifest.object); !list && !olmbundle.Is(manifest.object) {
 				location.tree = manifest.source
 			}

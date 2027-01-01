@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +16,9 @@ import (
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/open-policy-agent/opa/v1/ast"
+	"github.com/open-policy-agent/opa/v1/rego"
+	"github.com/open-policy-agent/opa/v1/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -209,8 +214,33 @@ func TestScanControls_ReportsTheInputsOfARuleThatDidNotRun(t *testing.T) {
 	require.JSONEq(t, `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"],"sensitiveKeyNames":["password"]}}`, reportedControlInputs(t, text))
 }
 
-// endlessRulePolicy is an idleRulePolicy whose first rule does not finish, so
-// that a scan with a deadline never starts the second one.
+const testRuleStartedBuiltin = "kubescape_test_mark_rule_started"
+
+var (
+	testRuleStartedOnce sync.Once
+	onTestRuleStarted   atomic.Pointer[func()]
+)
+
+func registerTestRuleStartedBuiltin() {
+	testRuleStartedOnce.Do(func() {
+		rego.RegisterBuiltin1(
+			&rego.Function{
+				Name: testRuleStartedBuiltin,
+				Decl: types.NewFunction(types.Args(types.B), types.B),
+			},
+			func(_ rego.BuiltinContext, a *ast.Term) (*ast.Term, error) {
+				if fn := onTestRuleStarted.Load(); fn != nil {
+					(*fn)()
+				}
+				return a, nil
+			},
+		)
+	})
+}
+
+// endlessRulePolicy is an idleRulePolicy whose first rule notifies when
+// evaluation starts and does not finish before cancellation, so that the
+// second rule never runs.
 type endlessRulePolicy struct {
 	idleRulePolicy
 }
@@ -219,37 +249,65 @@ func (p endlessRulePolicy) GetControl(id string) (*reporthandling.Control, error
 	control, err := p.idleRulePolicy.GetControl(id)
 	if err == nil {
 		control.Rules[1].Match = control.Rules[0].Match
-		control.Rules[0].Rule = `package armo_builtins
+		control.Rules[0].Rule = fmt.Sprintf(`package armo_builtins
 
 deny[msga] {
+	%s(true)
 	numbers.range(1, 100000)[a]
 	numbers.range(1, 100000)[b]
 	a + b < 0
 	msga := {}
-}`
+}`, testRuleStartedBuiltin)
 	}
 	return control, err
 }
 
-// The deadline passes during the first rule. The input of the second one is
-// still listed, and the scan is marked as degraded.
+// A real timer-driven deadline expires only after the first rule enters
+// evaluation: the rule-start builtin blocks until timeoutCtx.Done() closes.
+// If slow policy/resource setup consumes the deadline before rule entry, the
+// test retries with a doubled timeout rather than flaking.
+// The input of the second rule is still listed, and the scan is marked as
+// degraded.
 func TestScanControls_ReportsTheInputsOfARuleAfterATimeout(t *testing.T) {
+	registerTestRuleStartedBuiltin()
+	t.Cleanup(func() { onTestRuleStarted.Store(nil) })
+
 	policy := newPolicySource("NET_RAW")
 	policy.inputs["sensitiveKeyNames"] = []string{"password"}
 	ksServer := &KubescapeMcpserver{
 		policyGetter: endlessRulePolicy{idleRulePolicy{policy}},
 		k8sClient:    newFakeLiveCluster(t, deploymentWithCapability("net-raw", "NET_RAW")),
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
 
-	// Without the tool handler, which gives up when this deadline passes. The
-	// time limit of the scan itself leaves partial results in the same way.
-	result, err := ksServer.ScanControls(ctx, "", []string{"C-0046"})
-	require.NoError(t, err)
-	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded, "the first rule must run until the deadline")
-	assert.Contains(t, string(result), `"degraded":true`)
-	require.JSONEq(t, `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"],"sensitiveKeyNames":["password"]}}`, reportedControlInputs(t, string(result)))
+	const maxTimeout = 16 * time.Second
+	for timeout := 250 * time.Millisecond; ; timeout *= 2 {
+		timeoutCtx, cancel := context.WithTimeout(t.Context(), timeout)
+		var ruleStarted atomic.Bool
+		callback := func() {
+			if timeoutCtx.Err() == nil {
+				ruleStarted.Store(true)
+			}
+			<-timeoutCtx.Done()
+		}
+		onTestRuleStarted.Store(&callback)
+
+		// Without the tool handler, which gives up when this deadline passes. The
+		// time limit of the scan itself leaves partial results in the same way.
+		result, err := ksServer.ScanControls(timeoutCtx, "", []string{"C-0046"})
+		ctxErr := timeoutCtx.Err()
+		onTestRuleStarted.Store(nil)
+		cancel()
+
+		if !ruleStarted.Load() && errors.Is(ctxErr, context.DeadlineExceeded) && timeout < maxTimeout {
+			continue
+		}
+		require.NoError(t, err)
+		require.True(t, ruleStarted.Load(), "the first rule must enter evaluation before deadline expiration")
+		require.ErrorIs(t, ctxErr, context.DeadlineExceeded, "the first rule must run until the deadline")
+		assert.Contains(t, string(result), `"degraded":true`)
+		require.JSONEq(t, `{"source":"policy_source","values":{"insecureCapabilities":["NET_RAW"],"sensitiveKeyNames":["password"]}}`, reportedControlInputs(t, string(result)))
+		return
+	}
 }
 
 // The listing reads the cluster again, so it can show other inputs than the

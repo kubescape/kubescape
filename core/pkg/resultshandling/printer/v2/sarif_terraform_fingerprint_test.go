@@ -252,7 +252,7 @@ func TestTerraformFingerprintOfRBACSubject(t *testing.T) {
 				{Name: "rule", Status: apis.StatusFailed, RelatedResourcesIDs: related},
 			},
 		}
-		return sarifTerraformFingerprints{}.add(session, "C-0035", subject.GetID(), relPath, location, &control)
+		return newSARIFTerraformIDs(session).fingerprint(session, "C-0035", subject.GetID(), relPath, location, &control)
 	}
 
 	want, ok := fingerprint("0", "1", true)

@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -17,16 +18,24 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/resources"
 	"github.com/secure-systems-lab/go-securesystemslib/dsse"
+	"github.com/sigstore/cosign/v3/pkg/cosign"
 	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	"github.com/sigstore/cosign/v3/pkg/types"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	protodsse "github.com/sigstore/protobuf-specs/gen/pb-go/dsse"
+	protorekor "github.com/sigstore/protobuf-specs/gen/pb-go/rekor/v1"
 	"github.com/sigstore/sigstore-go/pkg/root"
+	"github.com/sigstore/sigstore-go/pkg/testing/ca"
+	"github.com/sigstore/sigstore-go/pkg/tlog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -97,6 +106,133 @@ func writeBundle(t *testing.T, img name.Digest, bundle *protobundle.Bundle) {
 	data, err := protojson.MarshalOptions{EmitDefaultValues: true}.Marshal(bundle)
 	require.NoError(t, err)
 	require.NoError(t, ociremote.WriteAttestationNewBundleFormat(img, data, types.CosignSignPredicateType))
+}
+
+func TestVerify_SigstoreBundleRekor(t *testing.T) {
+	const rekorKeyEnv = "SIGSTORE_REKOR_PUBLIC_KEY"
+	fulcio := trustedFakeFulcio(t)
+	defaultLog, err := ca.NewVirtualSigstore()
+	require.NoError(t, err)
+	privateLog, err := ca.NewVirtualSigstore()
+	require.NoError(t, err)
+	defaultRoot, err := root.NewTrustedRoot(root.TrustedRootMediaType01, nil, nil, nil, defaultLog.RekorLogs())
+	require.NoError(t, err)
+	useTrustedRoot(t, root.TrustedMaterialCollection{fulcio.trustedRoot(t), defaultRoot})
+
+	server := httptest.NewServer(registry.New(registry.Logger(log.New(io.Discard, "", 0))))
+	t.Cleanup(server.Close)
+	repo := strings.TrimPrefix(server.URL, "http://") + "/test/rekor"
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	cert := fulcio.issue(t, signer, testIdentity, testIssuer, true)
+	makeLoggedBundle := func(log *ca.VirtualSigstore, subject name.Digest) *protobundle.Bundle {
+		t.Helper()
+		bundle := newSignedBundle(t, subject, signer, cert, types.CosignSignPredicateType)
+		signed := bundle.GetDsseEnvelope()
+		sig := signed.Signatures[0].Sig
+		envelope := &dsse.Envelope{
+			PayloadType: signed.PayloadType,
+			Payload:     base64.StdEncoding.EncodeToString(signed.Payload),
+			Signatures:  []dsse.Signature{{Sig: base64.StdEncoding.EncodeToString(sig)}},
+		}
+		entry, err := log.GenerateTlogEntry(cert, envelope, sig, time.Now().Unix(), true)
+		require.NoError(t, err)
+		record := entry.TransparencyLogEntry()
+		// GenerateTlogEntry returns an in-memory Rekor entry. Populate the
+		// fields required to serialize its proof and signed timestamp.
+		record.KindVersion = &protorekor.KindVersion{Kind: "dsse", Version: "0.0.1"}
+		set, err := log.RekorSignPayload(tlog.RekorPayload{
+			Body:           entry.Body(),
+			IntegratedTime: record.IntegratedTime,
+			LogIndex:       record.LogIndex,
+			LogID:          hex.EncodeToString(record.LogId.KeyId),
+		})
+		require.NoError(t, err)
+		record.InclusionPromise = &protorekor.InclusionPromise{SignedEntryTimestamp: set}
+		bundle.VerificationMaterial.TlogEntries = []*protorekor.TransparencyLogEntry{record}
+		return bundle
+	}
+	writeLogKey := func(log *ca.VirtualSigstore) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "rekor.pub")
+		for _, entry := range log.RekorLogs() {
+			pub, ok := entry.PublicKey.(*ecdsa.PublicKey)
+			require.True(t, ok)
+			require.NoError(t, os.WriteFile(path, publicKeyPEM(t, pub), 0o600))
+		}
+		return path
+	}
+	publicImage := pushRandomImage(t, repo)
+	writeBundle(t, publicImage, makeLoggedBundle(defaultLog, publicImage))
+	privateImage := pushRandomImage(t, repo)
+	writeBundle(t, privateImage, makeLoggedBundle(privateLog, privateImage))
+	wrongDigest := pushRandomImage(t, repo)
+	writeBundle(t, wrongDigest, makeLoggedBundle(privateLog, privateImage))
+	badProof := pushRandomImage(t, repo)
+	bundle := makeLoggedBundle(privateLog, badProof)
+	bundle.VerificationMaterial.TlogEntries[0].InclusionProof.RootHash[0] ^= 1
+	writeBundle(t, badProof, bundle)
+	publicKey, privateKey := writeLogKey(defaultLog), writeLogKey(privateLog)
+	missingKey := filepath.Join(t.TempDir(), "missing.pub")
+	rekor, requests, _ := fakeRekor(t, nil)
+	trustedIdentity := testIssuer + " " + testIdentity
+
+	tests := []struct {
+		name, key, url, identity, wantErr string
+		image                             name.Digest
+	}{
+		{name: "default trust", image: publicImage, identity: trustedIdentity},
+		{name: "private log with configured key", image: privateImage, key: privateKey, url: rekor.URL, identity: trustedIdentity},
+		{name: "private log with URL only", image: privateImage, url: rekor.URL, identity: trustedIdentity, wantErr: "not enough verified log entries"},
+		{name: "private log with wrong key", image: privateImage, key: publicKey, url: rekor.URL, identity: trustedIdentity, wantErr: "not enough verified log entries"},
+		{name: "private log with unreadable key", image: privateImage, key: missingKey, url: rekor.URL, identity: trustedIdentity, wantErr: rekorKeyEnv},
+		{name: "private log with damaged inclusion proof", image: badProof, key: privateKey, url: rekor.URL, identity: trustedIdentity, wantErr: "failed to verify log inclusion"},
+		{name: "private log with wrong digest", image: wrongDigest, key: privateKey, url: rekor.URL, identity: trustedIdentity, wantErr: "provided artifact digest does not match"},
+		{name: "private log with wrong identity", image: privateImage, key: privateKey, url: rekor.URL, identity: testIssuer + " ^someone-else$", wantErr: "expected SAN value to match regex"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(rekorKeyEnv, tt.key)
+			ctx := withCosignPolicy(context.Background(), map[string][]string{
+				cosignRekorURLInput:          {tt.url},
+				trustedCosignIdentitiesInput: {tt.identity},
+			})
+			var ok bool
+			var err error
+			if tt.key == "" {
+				// Exercise the bundle path directly so the legacy fallback does
+				// not fetch TUF keys while testing the default root.
+				ok, err = verifySigstoreBundles(ctx, tt.image, &cosign.CheckOpts{Identities: cosignPolicyFrom(ctx).identities})
+			} else {
+				ok, err = verifyKeyless(ctx, tt.image.String())
+			}
+			t.Logf("verified=%t, error=%v", ok, err)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				assert.True(t, ok)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.False(t, ok)
+		})
+	}
+	t.Run("C-0236 with private Rekor", func(t *testing.T) {
+		t.Setenv(rekorKeyEnv, privateKey)
+		rule := verifyImageSignatureRule(t, trustedKeysInput, requireTlogInput, rekorURLInput, trustedIdentitiesInput)
+		rule.Rule = verifyImageSignatureKeylessRego
+		session := cautils.NewOPASessionObjMock()
+		session.RegoInputData.PostureControlInputs = map[string][]string{
+			"trustedCosignPublicKeys":    {},
+			cosignRekorURLInput:          {rekor.URL},
+			trustedCosignIdentitiesInput: {trustedIdentity},
+		}
+		proc := NewOPAProcessor(session, &resources.RegoDependenciesData{}, "", "", "", false, nil)
+		findings, err := proc.EvaluateRule(context.Background(), rule, []workloadinterface.IMetadata{podWithImage(privateImage)}, "C-0236")
+		require.NoError(t, err)
+		t.Logf("C-0236 findings=%d", len(findings))
+		assert.Empty(t, findings)
+	})
+	assert.Empty(t, *requests, "bundle verification must not query the configured Rekor endpoint")
 }
 
 // TestVerify_SigstoreBundle covers images signed in the Sigstore bundle

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
@@ -1105,6 +1106,9 @@ type HelmValueOptions struct {
 	ReleaseNamespace string
 	KubeVersion      string   // --kube-version
 	APIVersions      []string // --api-versions
+
+	// mergedValues, set by WithValuesMergedOnce, replaces the merge in MergeValues.
+	mergedValues func() (map[string]any, error)
 }
 
 // IsEmpty reports whether no Helm value overrides, release identity or capabilities have been set.
@@ -1143,7 +1147,19 @@ func protectHelmFileValues(values []string) []string {
 // merger (the same code path used by `helm install -f ... --set ...`). The resulting
 // map is the final user-supplied values that should be merged over the chart defaults.
 func (o HelmValueOptions) MergeValues() (map[string]any, error) {
+	if o.mergedValues != nil {
+		return o.mergedValues()
+	}
 	return mergeBoundedHelmValues(o, os.Stdin)
+}
+
+// WithValuesMergedOnce returns options whose MergeValues reads the value sources
+// on the first call and gives the same result on later ones. A scan of several
+// inputs needs it for values piped in with "-": stdin can be read only once, so
+// every input after the first would be rendered without them.
+func (o HelmValueOptions) WithValuesMergedOnce() HelmValueOptions {
+	o.mergedValues = sync.OnceValues(o.MergeValues)
+	return o
 }
 
 // ReleaseOptions returns the Helm ReleaseOptions for use with chartutil.ToRenderValues.

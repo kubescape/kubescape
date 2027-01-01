@@ -213,6 +213,64 @@ func (c *fixReportCache) computeFixRegions(ctx context.Context, path, expression
 		return nil
 	}
 
+	return changedRegions(fileAsString, fixedYamlString)
+}
+
+// changedRegions returns the regions of before that differ in after. It only
+// compares the lines around the change, as a fix changes one document of a file
+// that can hold hundreds.
+//
+// The regions are those of a comparison of the whole text. The comparison sets
+// aside the text that both sides start and end with, and then moves an edit only
+// over a neighboring equal text that is not longer than the edit. So on each side
+// there has to be more equal text than was changed, or all there is.
+func changedRegions(before, after string) []fixRegion {
+	prefix := commonPrefix(before, after)
+	suffix := commonSuffix(before[prefix:], after[prefix:])
+	margin := max(len(before), len(after)) - prefix - suffix + 1
+
+	// Whole lines, so that columns stay the same and no character is split.
+	start := strings.LastIndexByte(before[:max(prefix-margin, 0)], '\n') + 1
+	end := len(before)
+	if from := len(before) - suffix + margin; from < end {
+		if next := strings.IndexByte(before[from:], '\n'); next >= 0 {
+			end = from + next + 1
+		}
+	}
+
+	part := before[start:end]
 	dmp := diffmatchpatch.New()
-	return diffRegions(dmp, dmp.DiffMain(fileAsString, fixedYamlString, false), fileAsString)
+	regions := diffRegions(dmp, dmp.DiffMain(part, after[start:len(after)-(len(before)-end)], false), part)
+	line := strings.Count(before[:start], "\n")
+	for i := range regions {
+		regions[i].startLine += line
+		regions[i].endLine += line
+	}
+	return regions
+}
+
+// compareBlock is how much text is compared at once, which is much faster than
+// by byte.
+const compareBlock = 1024
+
+func commonPrefix(a, b string) int {
+	n, i := min(len(a), len(b)), 0
+	for i+compareBlock <= n && a[i:i+compareBlock] == b[i:i+compareBlock] {
+		i += compareBlock
+	}
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
+}
+
+func commonSuffix(a, b string) int {
+	n, i := min(len(a), len(b)), 0
+	for i+compareBlock <= n && a[len(a)-i-compareBlock:len(a)-i] == b[len(b)-i-compareBlock:len(b)-i] {
+		i += compareBlock
+	}
+	for i < n && a[len(a)-i-1] == b[len(b)-i-1] {
+		i++
+	}
+	return i
 }

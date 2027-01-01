@@ -707,7 +707,7 @@ func listKustomizeDirs(basePath string, filter *PathFilter) ([]string, []error) 
 }
 
 // listTerraformDirs scans a given path (recursively) and returns the directories holding
-// Terraform (.tf or .tofu) files. A module nested below basePath (e.g. modules/<name>/) is found on
+// Terraform (.tf, .tofu or their .json variants) files. A module nested below basePath (e.g. modules/<name>/) is found on
 // its own the same way an overlay nested below a Kustomize root is, even when basePath itself
 // has no such files directly in it.
 func listTerraformDirs(basePath string, filter *PathFilter) ([]string, []error) {
@@ -1070,6 +1070,16 @@ func (result KustomizeRenderResult) OwnsPlainFile(path string) bool {
 			result.ownedSourcePathSet.containsAny(aliases)
 	}
 	return result.ownedSourcePathSet.containsAny(aliases)
+}
+
+// ReadsFile reports whether a successful build names path itself as an input.
+// OwnsPlainFile also covers what lies below an owned directory, such as one of
+// generators, where a file that no build reads must still be reported.
+func (result KustomizeRenderResult) ReadsFile(path string) bool {
+	return slices.ContainsFunc(pathAliases(path), func(alias string) bool {
+		_, ok := result.ownedSourcePathSet[alias]
+		return ok
+	})
 }
 
 // LoadResourcesFromKustomizeDirectories renders the Kustomize configuration at
@@ -1537,6 +1547,19 @@ func terraformScanInput(basePath string) (string, error) {
 	return filepath.Abs(input)
 }
 
+// terraformFileInputExists reports whether a Terraform file input is on disk,
+// or for a glob whether it matches anything.
+func terraformFileInputExists(input string) bool {
+	if _, err := os.Stat(input); err == nil {
+		return true
+	}
+	if !hasGlobMeta(input) {
+		return false
+	}
+	matches, _ := ScanGlobCollisionPaths(input, nil)
+	return len(matches) > 0
+}
+
 // LoadResourcesFromTerraformWithLocations behaves like
 // LoadResourcesFromTerraformFilteredWithSkips, and also returns the start of
 // the resource block each workload was converted from, keyed by the
@@ -1554,6 +1577,11 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		}
 		if workspaceDir != "" && !pathcontainment.IsPathContained(workspaceDir, basePath) {
 			return nil, nil, nil, fmt.Errorf("%w: Terraform file %q outside workspace root", pathcontainment.ErrPathEscapesWorkspace, basePath)
+		}
+		// Rendering the directory of an input that selects no file would pass off
+		// its other files as the scan of a mistyped or deleted one.
+		if !terraformFileInputExists(basePath) {
+			return nil, nil, nil, nil
 		}
 		// The file is rendered with the rest of its directory, and the local
 		// modules it calls are rendered through those calls, the same as when
@@ -1625,12 +1653,13 @@ func LoadResourcesFromFiles(ctx context.Context, input, rootPath string, rendere
 // files whose symlink targets resolve outside the workspace are skipped while preserving
 // processing for contained files.
 func LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
-	return ManifestDigests(nil).LoadResourcesFromFilesFiltered(ctx, input, rootPath, renderedCharts, filter, workspaceOpt...)
+	return ManifestDigests(nil).LoadResourcesFromFilesFiltered(ctx, input, rootPath, renderedCharts, filter, nil, workspaceOpt...)
 }
 
 // LoadResourcesFromFilesFiltered records the bytes used to assign workload indices
-// as digests before releasing the file mappings.
-func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
+// as digests before releasing the file mappings. Files that covered reports as read
+// by another loader are left out; a nil covered leaves out none.
+func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Context, input, rootPath string, renderedCharts []string, filter *PathFilter, covered func(path string) bool, workspaceOpt ...string) (map[string][]workloadinterface.IMetadata, []SkippedManifest, error) {
 	// Kustomize renders these manifests. Walk the directory to report discovery errors.
 	if isKustomizeDirectory(input) {
 		files, errs := listFiles(input, filter)
@@ -1711,6 +1740,12 @@ func (digests ManifestDigests) LoadResourcesFromFilesFiltered(ctx context.Contex
 			manifestFiles = append(manifestFiles, f)
 		}
 		files = manifestFiles
+	}
+
+	// A covered file need not be a manifest, such as the data of a Kustomize
+	// generator, so parsing it here could report it as skipped.
+	if covered != nil {
+		files = slices.DeleteFunc(files, covered)
 	}
 
 	workloads, loadSkips, loadErrs := digests.loadFiles(rootPath, files)
@@ -3069,7 +3104,7 @@ func IsJson(filePath string) bool {
 func OutputCollisionFileFormat(filePath string) FileFormat {
 	ext := strings.ToLower(filepath.Ext(filePath))
 	switch {
-	case IsTerraformFile("main" + ext):
+	case IsTerraformFile(strings.ToLower(filepath.Base(filePath))):
 		return TerraformFileFormat
 	case ext == ".json" || IsJson(filePath):
 		return JSON_FILE_FORMAT

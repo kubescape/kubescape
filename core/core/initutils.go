@@ -545,7 +545,8 @@ func GetUIPrinter(ctx context.Context, scanInfo *cautils.ScanInfo, clusterName s
 	var p printer.IPrinter
 	formattedStdout := scanInfo.Format != "" &&
 		(scanInfo.Output == "" || strings.TrimSpace(scanInfo.Output) == os.Stdout.Name())
-	if helpers.ToLevel(logger.L().GetLevel()) >= helpers.WarningLevel || formattedStdout {
+	discardOutput := strings.TrimSpace(scanInfo.Output) == os.DevNull
+	if helpers.ToLevel(logger.L().GetLevel()) >= helpers.WarningLevel || formattedStdout || discardOutput {
 		p = &printerv2.SilentPrinter{}
 	} else {
 		if scanInfo.View == string(cautils.AttackScenarioViewType) {
