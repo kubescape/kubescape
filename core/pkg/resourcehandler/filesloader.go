@@ -1249,7 +1249,7 @@ func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, 
 	if clonedRepo != "" {
 		manifestRoot = clonedRepo
 	}
-	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, manifestRoot, coveredChartDirectories, pathFilter, filesDir)
+	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, manifestRoot, coveredChartDirectories, pathFilter, kustomizeResult.ReadsFile, filesDir)
 	allSkips = append(allSkips, fileSkips...)
 	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)

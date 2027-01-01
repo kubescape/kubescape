@@ -694,6 +694,58 @@ esac
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
+// A file that a build reads only as data need not be a manifest. One that no
+// build reads must still be reported.
+func TestGetResourcesFromPath_KustomizeGeneratorDataIsNotSkipped(t *testing.T) {
+	repoRoot := t.TempDir()
+	appDir := filepath.Join(repoRoot, "app")
+	require.NoError(t, os.MkdirAll(appDir, 0o750))
+	notAManifest := "apiVersion: v1\nsettings: {}\n"
+	for name, content := range map[string]string{
+		"kustomization.yaml": "configMapGenerator:\n- name: settings\n  files:\n  - config.yaml\n",
+		"config.yaml":        notAManifest,
+		"unreferenced.yaml":  notAManifest,
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(appDir, name), []byte(content), 0o600))
+	}
+
+	_, workloads, skips, err := getResourcesFromPath(context.Background(), repoRoot, cautils.HelmValueOptions{}, nil)
+	require.NoError(t, err)
+	require.Len(t, workloads, 1)
+	assert.Equal(t, "ConfigMap", workloads[0].GetKind())
+	require.Len(t, skips, 1)
+	assert.Equal(t, "unreferenced.yaml", filepath.Base(skips[0].Path))
+}
+
+// A build reads only some files of a generator or transformer directory. The
+// others must still be reported.
+func TestGetResourcesFromPath_ReportsUnusedFileInKustomizePluginDirectory(t *testing.T) {
+	for field, plugin := range map[string]string{
+		"generators":   "apiVersion: builtin\nkind: ConfigMapGenerator\nmetadata: {name: made}\nliterals: [a=b]\n",
+		"transformers": "apiVersion: builtin\nkind: PrefixTransformer\nmetadata: {name: prefix}\nprefix: x-\nfieldSpecs: [{path: metadata/name}]\n",
+	} {
+		t.Run(field, func(t *testing.T) {
+			repoRoot := t.TempDir()
+			pluginDir := filepath.Join(repoRoot, "app", "plugins")
+			require.NoError(t, os.MkdirAll(pluginDir, 0o750))
+			for path, content := range map[string]string{
+				filepath.Join(repoRoot, "app", "kustomization.yaml"): "resources: [cm.yaml]\n" + field + ": [plugins]\n",
+				filepath.Join(repoRoot, "app", "cm.yaml"):            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: app}\n",
+				filepath.Join(pluginDir, "kustomization.yaml"):       "resources: [plugin.yaml]\n",
+				filepath.Join(pluginDir, "plugin.yaml"):              plugin,
+				filepath.Join(pluginDir, "unreferenced.yaml"):        "apiVersion: v1\nsettings: {}\n",
+			} {
+				require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+			}
+
+			_, _, skips, err := getResourcesFromPath(context.Background(), repoRoot, cautils.HelmValueOptions{}, nil)
+			require.NoError(t, err)
+			require.Len(t, skips, 1)
+			assert.Equal(t, "unreferenced.yaml", filepath.Base(skips[0].Path))
+		})
+	}
+}
+
 func TestGetResourcesFromPath_RendersNestedKustomizeDirectoryWithPreciseOwnership(t *testing.T) {
 	repoRoot := t.TempDir()
 	appDir := filepath.Join(repoRoot, "app")
