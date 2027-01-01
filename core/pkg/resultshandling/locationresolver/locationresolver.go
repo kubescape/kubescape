@@ -386,13 +386,16 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 // listItem follows items from a document to the item of a List or YAML list
 // it names, or returns nil if the document has no such item.
 func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
+	kind := "" // of node, which an item of a typed list can leave out
 	for _, i := range items {
 		node = unalias(node)
 		if node.Kind == yqlib.MappingNode {
 			field := "items"
-			if kind := unalias(mappingValue(node, "kind")); kind != nil && kind.Value == openshifttemplate.Kind {
-				field = openshifttemplate.ObjectsField
+			kind = typeField(node, "kind", kind)
+			if kind == openshifttemplate.Kind {
+				field, kind = openshifttemplate.ObjectsField, ""
 			}
+			kind = strings.TrimSuffix(kind, "List")
 			if node = unalias(mappingValue(node, field)); node == nil {
 				return nil
 			}
@@ -403,6 +406,15 @@ func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
 		node = node.Content[i]
 	}
 	return node
+}
+
+// typeField returns the kind or apiVersion of a mapping, or inherited if it has
+// none.
+func typeField(mapping *yqlib.CandidateNode, key, inherited string) string {
+	if value := unalias(mappingValue(mapping, key)); value != nil && value.Tag != "!!null" && value.Value != "" {
+		return value.Value
+	}
+	return inherited
 }
 
 // mappingValue returns the value of key in a mapping, or nil. As in YAML 1.1

@@ -2,6 +2,7 @@ package openshifttemplate
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -173,6 +174,33 @@ func TestObjects_LabelsSizeLimit(t *testing.T) {
 	assert.NoError(t, objects[0].Err)
 	assert.NoError(t, objects[1].Err)
 	assert.EqualError(t, objects[2].Err, "Template.objects[2]: the parameter values and labels add too much to the objects")
+}
+
+// A JSON value takes many times the memory of its text once it is decoded.
+func TestObjects_DecodedValuesCountTowardsTheLimit(t *testing.T) {
+	t.Cleanup(SetMaxSubstitutedBytes(10_000))
+	for _, tt := range []struct {
+		value string
+		fit   int
+	}{
+		{"[" + strings.Repeat("0,", 49) + "0]", 3},     // 101 bytes of text, and 50 values
+		{"[" + strings.Repeat("{},", 9) + "{}]", 1},    // 31 bytes of text, and 10 objects
+		{`["` + strings.Repeat(`[{,\"`, 50) + `"]`, 5}, // one string
+		{strings.Repeat("x,", 50), 5},                  // not JSON
+	} {
+		objects, err := Objects(map[string]any{
+			"parameters": []any{map[string]any{"name": "VALUE", "value": tt.value}},
+			"objects":    slices.Repeat([]any{map[string]any{"field": "${{VALUE}}"}}, 5),
+		})
+		require.NoError(t, err)
+		for i, object := range objects {
+			if i < tt.fit {
+				assert.NoError(t, object.Err, "%.20s in object %d", tt.value, i)
+			} else {
+				assert.ErrorIs(t, object.Err, errTooLarge, "%.20s in object %d", tt.value, i)
+			}
+		}
+	}
 }
 
 // Which objects are read must not depend on the order of a map: an object that

@@ -33,6 +33,13 @@ var maxSubstitutedBytes = 64 << 20
 // labelBytes is what a label in an object counts for besides its text.
 const labelBytes = 64
 
+// What a value and an object in a JSON parameter count for besides their text.
+// Once decoded, an item of a list takes up to 42 bytes, and {"a":0} about 350.
+const (
+	valueBytes  = 64
+	objectBytes = 384
+)
+
 // ErrUnknownValue is the error of an object that was read, but has a field whose
 // value is only known once the Template is instantiated.
 var ErrUnknownValue = errors.New("no value is known")
@@ -296,6 +303,9 @@ func (s *substitution) text(text string) (any, error) {
 	if !json.Valid([]byte(parameter.value)) {
 		return parameter.value, nil
 	}
+	if err := s.addDecoded(parameter.value); err != nil {
+		return nil, err
+	}
 	decoder := json.NewDecoder(bytes.NewReader([]byte(parameter.value)))
 	decoder.UseNumber()
 	var value any
@@ -327,6 +337,32 @@ func (s *substitution) references(text string) (string, error) {
 	}
 	b.WriteString(text[last:])
 	return b.String(), nil
+}
+
+// addDecoded adds what a valid JSON text takes once it is decoded, besides the
+// text. It doesn't decode it, since that could already be too much: each value
+// but the first follows a bracket or a comma.
+func (s *substitution) addDecoded(text string) error {
+	inString := false
+	for i := 0; i < len(text); i++ {
+		size := 0
+		switch c := text[i]; {
+		case c == '"':
+			inString = !inString
+		case inString:
+			if c == '\\' {
+				i++
+			}
+		case c == '{':
+			size = objectBytes + valueBytes
+		case c == '[', c == ',':
+			size = valueBytes
+		}
+		if err := s.add(size); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *substitution) add(size int) error {
