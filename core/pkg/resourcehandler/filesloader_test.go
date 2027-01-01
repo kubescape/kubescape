@@ -2408,3 +2408,26 @@ func TestLogicalRemoteNamePreservesExistingAnchors(t *testing.T) {
 		assert.Equal(t, gitRemoteName(gitURL).legacy, logicalRemoteName(gitURL), input)
 	}
 }
+
+// A branch, a tag and a commit of one repository must give one name, or the
+// same finding gets another SARIF fingerprint.
+func TestNameTerraformRepositoryLeavesOutTheRef(t *testing.T) {
+	const sha = "0123456789012345678901234567890123456789"
+	azureRefs := []string{"", "?version=GBmain", "?version=GTv1", "?version=GC" + sha}
+	for _, repository := range []struct {
+		url, want string
+		refs      []string
+	}{
+		{url: "https://dev.azure.com/o/p/_git/r", want: "dev.azure.com/o~p/r", refs: azureRefs},
+		{url: "https://dev.azure.com/o/p/_git/r@one", want: "dev.azure.com/o~p/r%40one", refs: azureRefs},
+		{url: "https://github.com/o/r", want: "github.com/o/r", refs: []string{"", "/tree/main", "/tree/v1", "/commit/" + sha}},
+	} {
+		for _, ref := range repository.refs {
+			gitURL, err := giturl.NewGitAPI(repository.url + ref)
+			require.NoError(t, err)
+			locations := map[string]cautils.SourceLocation{"id": {}}
+			nameTerraformRepository(locations, gitURL)
+			assert.Equal(t, repository.want, locations["id"].Repository, repository.url+ref)
+		}
+	}
+}

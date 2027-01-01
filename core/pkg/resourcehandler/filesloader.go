@@ -550,7 +550,7 @@ func rekeyPlainManifests(input *loadedInput, prefix string, prefixes map[remoteM
 // from. It leaves out the branch or commit, so that a finding can be followed
 // from one commit to the next.
 func nameTerraformRepository(locations map[string]cautils.SourceLocation, gitURL giturl.IGitAPI) {
-	repository, _, _ := strings.Cut(logicalRemoteName(gitURL), "@")
+	repository := gitRemoteName(gitURL).repository
 	for id, location := range locations {
 		location.Repository = repository
 		locations[id] = location
@@ -782,7 +782,7 @@ func gitRemoteName(gitURL giturl.IGitAPI) remoteAnchor {
 		}
 	}
 	name := path.Join(host, owner, repo) + refMarker + ref
-	return remoteAnchor{legacy: name, qualified: name}
+	return remoteAnchor{legacy: name, qualified: name, repository: path.Join(host, owner, repo)}
 }
 
 // isPlainManifest reports whether source is a YAML or JSON file read as is,
