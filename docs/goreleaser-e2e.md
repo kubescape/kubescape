@@ -76,8 +76,10 @@ The workflow fills the secret values from GitHub Actions secrets. Do not print t
 Run a full GoReleaser snapshot with the smoke tests enabled:
 
 ```bash
-CLIENT=local RUN_E2E=true goreleaser release --snapshot --clean
+CLIENT=local RUN_E2E=true goreleaser release --snapshot --clean --skip=sign,sbom,docker
 ```
+
+This example skips the signing, SBOM, and Docker stages. Without `--skip=sign,sbom,docker`, a snapshot also runs those stages and needs `cosign`, `syft`, and Docker. Keyless `cosign` signing can also ask for an interactive login.
 
 Build the `cli` targets, then call the hook directly:
 
@@ -85,6 +87,8 @@ Build the `cli` targets, then call the hook directly:
 CLIENT=local goreleaser build --snapshot --clean --id cli
 GOOS=linux GOARCH=amd64 RUN_E2E=true sh .github/scripts/goreleaser-post-e2e.sh
 ```
+
+The smoke tests write scan reports in the current directory, such as `results.json`. A file with the same name is replaced. Back up such files, or run the examples in a disposable checkout.
 
 These examples do not set `RELEASE`, so `smoke_testing/test_version.py` only checks that the binary reports a version. If you want it to compare the output with an expected version, set `RELEASE` to the tag that GoReleaser embedded in the artifact (the value of `{{ .Tag }}` in the GoReleaser log). Set it on the same command that runs the smoke tests. A different value fails the comparison.
 
