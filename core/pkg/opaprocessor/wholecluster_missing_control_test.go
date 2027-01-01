@@ -332,6 +332,103 @@ func TestProcessWithStreaming_WholeClusterPolicies(t *testing.T) {
 	})
 }
 
+func TestWholeClusterSkipCoverage(t *testing.T) {
+	const (
+		skippedID = "C-0261"
+		gvr       = "rbac.authorization.k8s.io/v1/rolebindings"
+		pullError = "rolebindings list forbidden"
+	)
+
+	for _, mode := range []string{"eager", "streaming"} {
+		t.Run(mode, func(t *testing.T) {
+			control := saTokenBindingControl(skippedID)
+			control.Rules[0].Match = []reporthandling.RuleMatchObjects{
+				{APIGroups: []string{"rbac.authorization.k8s.io"}, APIVersions: []string{"v1"}, Resources: []string{"RoleBinding"}},
+			}
+			session := ruleErrorTestSession(control)
+			session.ResourceToControlsMap = map[string][]string{gvr: {skippedID}}
+			session.InfoMap[gvr] = apis.StatusInfo{InnerStatus: apis.StatusSkipped, InnerInfo: pullError}
+			pod := ruleErrorTestPod("app", "ns-a")
+
+			processor := NewOPAProcessor(session, resources.NewRegoDependenciesDataMock(), "test", "", "", false, nil)
+			processor.SetWholeClusterPolicy(cautils.WholeClusterPolicySkip)
+			ctx := context.Background()
+			if mode == "streaming" {
+				batches := make(chan *cautils.ResourceBatch, 2)
+				batches <- cautils.NewResourceBatch(cautils.ClusterScope)
+				batch := cautils.NewResourceBatch(pod.GetNamespace())
+				batch.K8SResources["/v1/pods"] = []string{pod.GetID()}
+				batch.AllResources[pod.GetID()] = pod
+				batches <- batch
+				close(batches)
+				errs := make(chan error)
+				close(errs)
+				require.NoError(t, processor.ProcessWithStreaming(ctx, batches, errs, nil, 1))
+			} else {
+				session.K8SResources["/v1/pods"] = []string{pod.GetID()}
+				session.AllResources[pod.GetID()] = pod
+				require.NoError(t, processor.ProcessRulesListener(ctx, nil))
+			}
+			require.Contains(t, processor.skippedWholeClusterControls, skippedID)
+
+			coverage := session.ScanCoverage
+			reportJSON, err := json.Marshal(coverage)
+			require.NoError(t, err)
+			t.Logf("scanCoverage=%s", reportJSON)
+
+			require.Contains(t, session.Report.SummaryDetails.Controls, goodControlID)
+			good := session.Report.SummaryDetails.Controls[goodControlID]
+			assert.True(t, good.GetStatus().IsFailed(), "the pod control must have evaluated")
+			require.Contains(t, session.Report.SummaryDetails.Controls, skippedID)
+			skipped := session.Report.SummaryDetails.Controls[skippedID]
+			status := skipped.GetStatus()
+			assert.True(t, status.IsSkipped())
+			assert.Equal(t, apis.SubStatusNotEvaluated, status.GetSubStatus())
+			assert.Equal(t, "missing: "+gvr, status.Info())
+
+			assert.Equal(t, 2, coverage.TotalControls)
+			assert.Equal(t, 1, coverage.EvaluatedControls)
+			assert.Equal(t, float32(50), coverage.CoverageScore)
+			assert.True(t, coverage.Degraded)
+			assert.Equal(t, []cautils.FailedGVRPull{{GVR: gvr, Error: pullError, Controls: []string{skippedID}}}, coverage.FailedGVRPulls)
+			assert.Equal(t, []cautils.NotEvaluatedControl{{ControlID: skippedID, MissingGVRs: []string{gvr}}}, coverage.NotEvaluatedControls)
+		})
+	}
+}
+
+func TestAppendSkippedWholeClusterControlsToCoverage_PreservesExistingEntry(t *testing.T) {
+	existing := cautils.NotEvaluatedControl{
+		ControlID:   "C-0266",
+		MissingGVRs: []string{"apps/v1/deployments"},
+		Reason:      "original evaluation diagnostic",
+	}
+	opap := &OPAProcessor{
+		OPASessionObj: cautils.NewOPASessionObjMock(),
+		skippedWholeClusterControls: map[string]string{
+			"C-0261": "skipped 261",
+			"C-0266": "skipped 266",
+			"C-0267": "out of scope",
+			"C-0272": "skipped 272",
+		},
+	}
+	opap.AllPolicies = &cautils.Policies{Controls: map[string]reporthandling.Control{
+		"C-0261": {},
+		"C-0266": {},
+		"C-0272": {},
+	}}
+	opap.ScanCoverage.NotEvaluatedControls = []cautils.NotEvaluatedControl{existing}
+	want := []cautils.NotEvaluatedControl{
+		{ControlID: "C-0261", Reason: "skipped 261"},
+		existing,
+		{ControlID: "C-0272", Reason: "skipped 272"},
+	}
+
+	opap.appendSkippedWholeClusterControlsToCoverage()
+	assert.Equal(t, want, opap.ScanCoverage.NotEvaluatedControls)
+	opap.appendSkippedWholeClusterControlsToCoverage()
+	assert.Equal(t, want, opap.ScanCoverage.NotEvaluatedControls, "repeating the append must leave coverage unchanged")
+}
+
 func TestAppendSkippedWholeClusterControlsToCoverage_DeterministicOrder(t *testing.T) {
 	opap := &OPAProcessor{
 		OPASessionObj: cautils.NewOPASessionObjMock(),
