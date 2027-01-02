@@ -411,6 +411,95 @@ func TestPodTemplate_RuleReturnsAPartOfTheWorkload(t *testing.T) {
 	}
 }
 
+func TestPodTemplate_FileResponseAttribution(t *testing.T) {
+	const partial = `[{"apiVersion": wl.apiVersion, "kind": wl.kind, "metadata": wl.metadata}]`
+	projected := strings.Replace(privilegedRule, "[wl]", partial, 1)
+	for name, enumerator := range map[string]string{
+		"rule":                 "",
+		"full enumerator":      workloadEnumerator,
+		"projected enumerator": strings.Replace(workloadEnumerator, "[wl]", partial, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			deployment := workloadManifest(t, "apps/v1", "Deployment")
+			rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout")
+			opap := scanPodTemplates(t, podTemplateControl(projected, enumerator), reporthandlingv2.Directory, deployment, rollout)
+			require.Len(t, opap.ResourcesResult, 2)
+			for _, obj := range []workloadinterface.IMetadata{deployment, rollout} {
+				id := obj.GetID()
+				require.Equal(t, apis.StatusFailed, podTemplateStatus(opap, id), id)
+				paths := opap.ResourcesResult[id].AssociatedControls[0].ResourceAssociatedRules[0].Paths
+				require.NotEmpty(t, paths)
+				for _, path := range paths {
+					assert.Equal(t, id, path.ResourceID)
+				}
+			}
+		})
+	}
+
+	nameOnly := strings.Replace(projected, "wl.metadata}", `{"name": wl.metadata.name}}`, 1)
+	for _, tc := range []struct {
+		name, rule                            string
+		labeled, inMemory, omitOtherNamespace bool
+		first, second                         apis.ScanningStatus
+	}{
+		{name: "ambiguous metadata", rule: projected, first: apis.StatusSkipped, second: apis.StatusSkipped},
+		{name: "omitted namespace", rule: nameOnly, omitOtherNamespace: true, first: apis.StatusSkipped, second: apis.StatusSkipped},
+		{name: "explicit namespace", rule: projected, omitOtherNamespace: true, first: apis.StatusFailed, second: apis.StatusPassed},
+		{name: "distinct labels", rule: projected, labeled: true, first: apis.StatusFailed, second: apis.StatusPassed},
+		{name: "exact path", rule: privilegedRule, first: apis.StatusFailed, second: apis.StatusPassed},
+		{name: "exact pathless ID", rule: projected, inMemory: true, first: apis.StatusFailed, second: apis.StatusPassed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := workloadManifest(t, "apps/v1", "Deployment")
+			if tc.labeled {
+				first.GetObject()["metadata"].(map[string]any)["labels"] = map[string]any{"app": "frontend"}
+			}
+			if tc.inMemory {
+				object := first.GetObject()
+				delete(object, localworkload.PathKey)
+				first = workloadinterface.NewWorkloadObj(object)
+			}
+			other := workloadManifest(t, "apps/v1", "Deployment").GetObject()
+			other[localworkload.PathKey] = "other.yaml:0"
+			delete(other, "spec")
+			if tc.omitOtherNamespace {
+				delete(other["metadata"].(map[string]any), "namespace")
+			}
+			second := objectsenvelopes.NewObject(other)
+			opap := scanPodTemplates(t, podTemplateControl(tc.rule, ""), reporthandlingv2.Directory, first, second)
+			require.Len(t, opap.ResourcesResult, 2)
+			assert.Equal(t, tc.first, podTemplateStatus(opap, first.GetID()))
+			assert.Equal(t, tc.second, podTemplateStatus(opap, second.GetID()))
+		})
+	}
+}
+
+func TestPodTemplate_FileResponseWithoutNamespace(t *testing.T) {
+	const partial = `[{"apiVersion": wl.apiVersion, "kind": wl.kind, "metadata": {"name": wl.metadata.name}}]`
+	projected := strings.Replace(privilegedRule, "[wl]", partial, 1)
+	for _, tc := range []struct {
+		name, deploymentName string
+		rollout, deployment  apis.ScanningStatus
+	}{
+		{"ambiguous", "web", apis.StatusSkipped, apis.StatusSkipped},
+		{"unique", "other", apis.StatusFailed, apis.StatusPassed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout")
+			var obj map[string]any
+			require.NoError(t, yaml.Unmarshal([]byte(strings.Replace(privilegedTemplate, "privileged: true", "privileged: false", 1)), &obj))
+			obj["apiVersion"], obj["kind"] = "apps/v1", "Deployment"
+			obj["metadata"] = map[string]any{"namespace": "stage", "name": tc.deploymentName}
+			obj[localworkload.PathKey] = "deployment.yaml:0"
+			deployment := objectsenvelopes.NewObject(obj)
+			opap := scanPodTemplates(t, podTemplateControl(projected, ""), reporthandlingv2.Directory, rollout, deployment)
+			assert.Equal(t, tc.rollout, podTemplateStatus(opap, rollout.GetID()))
+			assert.Equal(t, tc.deployment, podTemplateStatus(opap, deployment.GetID()))
+			assert.Len(t, opap.ResourcesResult, 2)
+		})
+	}
+}
+
 func TestAsDeployments_RestoresAWorkloadInsideAnother(t *testing.T) {
 	rule := &podTemplateControl(privilegedRule, "").Rules[0]
 	rollout := workloadManifest(t, "argoproj.io/v1alpha1", "Rollout").GetObject()
