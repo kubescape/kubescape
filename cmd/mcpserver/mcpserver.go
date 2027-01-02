@@ -213,6 +213,7 @@ type KubescapeMcpserver struct {
 	imageScanInitState   *imageScanInitState
 	imageScans           imageScanStore
 	imageScanSyncGrace   time.Duration
+	imageScanTimeout     time.Duration
 	imageScanInitTimeout time.Duration
 
 	// storageToolList holds storage's read tools; see storageTools.

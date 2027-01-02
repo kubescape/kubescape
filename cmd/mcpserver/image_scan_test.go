@@ -1081,3 +1081,160 @@ func TestImageScanStore_FailedJobRefreshesTTLOnCompletion(t *testing.T) {
 		assert.True(t, toolErr.IsError)
 	})
 }
+
+type vexBlockingImageScanner struct {
+	matchesReady chan string
+	releaseVEX   chan struct{}
+}
+
+func (s *vexBlockingImageScanner) ScanWithOptions(ctx context.Context, userInput string, _ imagescan.RegistryCredentials, _, _ []string, options imagescan.ScanOptions) (*cautils.ImageScanData, error) {
+	if options.OnMatchesReady != nil {
+		options.OnMatchesReady()
+	}
+	if userInput != "fast:v1" {
+		s.matchesReady <- userInput
+		select {
+		case <-s.releaseVEX:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return &cautils.ImageScanData{Image: userInput}, nil
+}
+
+func (s *vexBlockingImageScanner) VulnDBStatus() *vulnerability.ProviderStatus {
+	return nil
+}
+
+func TestRunImageScan_ReleasesScanSlotBeforeVEXEnrichment(t *testing.T) {
+	scanner := &vexBlockingImageScanner{
+		matchesReady: make(chan string, 2),
+		releaseVEX:   make(chan struct{}),
+	}
+	ks := &KubescapeMcpserver{imageScanSvc: scanner}
+
+	// Fill both shared scan slots with scans that complete matching and then
+	// block in optional VEX enrichment.
+	doneSlow := make(chan error, 2)
+	for _, img := range []string{"slow-1:v1", "slow-2:v1"} {
+		go func(imageRef string) {
+			_, err := ks.runImageScan(context.Background(), scanImageArgs{image: imageRef})
+			doneSlow <- err
+		}(img)
+	}
+	for range 2 {
+		select {
+		case <-scanner.matchesReady:
+		case <-time.After(2 * time.Second):
+			t.Fatal("slow scans did not reach post-match VEX enrichment")
+		}
+	}
+
+	// A third concurrent scan must acquire a scan slot immediately instead of
+	// blocking behind the two in-flight VEX lookups.
+	fastCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, err := ks.runImageScan(fastCtx, scanImageArgs{image: "fast:v1"})
+	require.NoError(t, err, "VEX enrichment must not hold shared scan semaphore slots")
+	require.NotNil(t, resp)
+	assert.Equal(t, "fast:v1", resp.Image)
+
+	close(scanner.releaseVEX)
+	for range 2 {
+		require.NoError(t, <-doneSlow)
+	}
+}
+
+type delayedSlotVEXImageScanner struct {
+	matchingUntil time.Time
+	sawDeadline   chan time.Time
+}
+
+func (s *delayedSlotVEXImageScanner) ScanWithOptions(ctx context.Context, userInput string, _ imagescan.RegistryCredentials, _, _ []string, options imagescan.ScanOptions) (*cautils.ImageScanData, error) {
+	if wait := time.Until(s.matchingUntil); wait > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if options.OnMatchesReady != nil {
+		options.OnMatchesReady()
+	}
+	select {
+	case s.sawDeadline <- options.VEXDeadline:
+	default:
+	}
+	// Honor the aligned VEXDeadline budget the real imagescan service uses to
+	// bound optional VEX lookups: if remaining headroom before VEXDeadline is
+	// exhausted, skip VEX immediately and preserve the completed findings;
+	// otherwise wait until VEXDeadline headroom expires rather than outliving
+	// the caller's outer waitCtx.
+	if !options.VEXDeadline.IsZero() {
+		const headroom = 50 * time.Millisecond
+		budget := time.Until(options.VEXDeadline) - headroom
+		if budget > 0 {
+			timer := time.NewTimer(budget)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return &cautils.ImageScanData{Image: userInput}, nil
+}
+
+func (s *delayedSlotVEXImageScanner) VulnDBStatus() *vulnerability.ProviderStatus {
+	return nil
+}
+
+func TestScanImage_AlignsVEXBudgetWithOuterWaitAfterDelayedSemaphore(t *testing.T) {
+	const outerWait = 450 * time.Millisecond
+	start := time.Now()
+	scanner := &delayedSlotVEXImageScanner{
+		// Matching completes 30ms before the outer wait deadline, after a
+		// 250ms semaphore acquisition delay.
+		matchingUntil: start.Add(outerWait - 30*time.Millisecond),
+		sawDeadline:   make(chan time.Time, 1),
+	}
+	ks := &KubescapeMcpserver{
+		imageScanSvc:       scanner,
+		imageScanTimeout:   outerWait,
+		imageScanSyncGrace: time.Second,
+	}
+
+	// Occupy both shared scan slots for 250ms before releasing one so
+	// runImageScan experiences a real queueing delay after waitCtx starts.
+	sem := ks.getScanSem()
+	require.NoError(t, sem.Acquire(context.Background(), 2))
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+		sem.Release(2)
+	}()
+
+	res, err := ks.callScanImage(context.Background(), map[string]any{"image": "docker.io/library/nginx:1.27"})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.False(t, res.IsError, "completed findings must not be lost to outer wait deadline: %+v", res.Content)
+
+	var body imageScanResponse
+	text, ok := res.Content[0].(mcp.TextContent)
+	require.True(t, ok)
+	require.NoError(t, json.Unmarshal([]byte(text.Text), &body))
+	assert.Equal(t, "completed", body.Status)
+	assert.Equal(t, "docker.io/library/nginx:1.27", body.Image)
+
+	select {
+	case vexDeadline := <-scanner.sawDeadline:
+		require.False(t, vexDeadline.IsZero())
+		// VEXDeadline must align with the outer wait started at admission, not a
+		// fresh outerWait timer started 250ms later after semaphore acquisition.
+		assert.WithinDuration(t, start.Add(outerWait), vexDeadline, 120*time.Millisecond)
+	default:
+		t.Fatal("expected ScanWithOptions to receive aligned VEXDeadline")
+	}
+}
