@@ -441,9 +441,28 @@ func loadReplacements(meta kustomizationMeta, overlayDir string, sourceRoot *os.
 // fix would be lost, or select another container if a container list is set.
 func replacementOverwrites(replacements []interface{}, resource *replacementTarget, fixPath string) bool {
 	fixParts, err := parseYAMLPath(fixPath)
-	if err != nil {
-		return false
-	}
+	return err == nil && anyReplacementPath(replacements, resource, func(fieldPath string, _ bool) bool {
+		return fieldPathCovers(fieldPath, fixParts, resource)
+	})
+}
+
+// replacementChangesLength reports whether a replacement may change the length of the list
+// at listParts. It can set the list or an object around it. With the create option, it can
+// also append an element that it selects by a field, such as [name=app], or by the index
+// behind the last one. The rendered list does not show whether the element was there before.
+func replacementChangesLength(resource *replacementTarget, listParts []yamlPathPart) bool {
+	return anyReplacementPath(resource.replacements, resource, func(fieldPath string, create bool) bool {
+		if !fieldPathCovers(fieldPath, listParts, resource) {
+			return false
+		}
+		parts := utils.SmarterPathSplitter(fieldPath, ".")
+		return len(parts) <= len(listParts) || create && parts[len(listParts)] != "*"
+	})
+}
+
+// anyReplacementPath reports whether matches returns true for any field path that a
+// replacement may write in the resource. It also gets the create option of the target.
+func anyReplacementPath(replacements []interface{}, resource *replacementTarget, matches func(fieldPath string, create bool) bool) bool {
 	for _, raw := range replacements {
 		r, _ := raw.(map[string]interface{})
 		targets, _ := r["targets"].([]interface{})
@@ -456,8 +475,10 @@ func replacementOverwrites(replacements []interface{}, resource *replacementTarg
 			if len(fieldPaths) == 0 {
 				fieldPaths = []interface{}{"metadata.name"} // the default of Kustomize
 			}
+			options, _ := target["options"].(map[string]interface{})
+			create, _ := options["create"].(bool)
 			for _, rawPath := range fieldPaths {
-				if fieldPath, ok := rawPath.(string); ok && fieldPathCovers(fieldPath, fixParts, resource) {
+				if fieldPath, ok := rawPath.(string); ok && matches(fieldPath, create) {
 					return true
 				}
 			}
@@ -1011,10 +1032,100 @@ func remapContainerFixPath(renderedObj, originObj map[string]interface{}, fp arm
 	return fp, nil
 }
 
+// entrySelector returns a function that reports whether a selector field of a
+// patch entry, such as its name, can match value.
+func entrySelector(entry map[string]interface{}) func(key, value string) bool {
+	selector, _ := entry["target"].(map[string]interface{})
+	return func(key, value string) bool {
+		pattern, _ := selector[key].(string)
+		return pattern == "" || selectorPatternMatches("^(?:"+pattern+")$", value)
+	}
+}
+
+// entryMatch is what is known about whether a patchesJson6902 entry selects a resource.
+type entryMatch struct {
+	byCurrentName bool // the name that namePrefix, nameSuffix or an earlier entry gave it
+	anyNamespace  bool // an earlier entry may have changed the namespace
+	uncertain     bool // the name or the namespace is not known for sure
+}
+
+// followNames returns an entryMatch for each patchesJson6902 entry. Kustomize also matches
+// the original name and namespace, which the caller checks. With selectorsMatch, all label
+// and annotation selectors of these entries are known to match.
+func followNames(meta kustomizationMeta, target kustomizeTarget, renderedNamespace string, knownOrigin, selectorsMatch bool, dir string, root *os.Root) []entryMatch {
+	result := make([]entryMatch, len(meta.PatchesJson6902))
+	names := []string{meta.NamePrefix + target.Name + meta.NameSuffix}
+	anyName, moved := false, false
+	for i, raw := range meta.PatchesJson6902 {
+		entry, _ := raw.(map[string]interface{})
+		matches := entrySelector(entry)
+		result[i].anyNamespace = moved
+		if !matches("kind", target.Kind) || !matches("group", target.Group) || !matches("version", target.Version) ||
+			(!moved && target.Namespace != "" && !matches("namespace", target.Namespace) && !matches("namespace", renderedNamespace)) {
+			continue
+		}
+		matching := 0
+		for _, name := range names {
+			if matches("name", name) {
+				matching++
+			}
+		}
+		byCurrentName := anyName || matching > 0
+		original := matches("name", target.Name)
+		selector, _ := entry["target"].(map[string]interface{})
+		namespace, _ := selector["namespace"].(string)
+		byNamespace := namespace == "" || target.Namespace != "" && matches("namespace", target.Namespace)
+		result[i].byCurrentName = byCurrentName
+		result[i].uncertain = moved && !byNamespace || !original && (anyName || matching < len(names))
+		if !byCurrentName && !original {
+			continue
+		}
+		ops, ok := jsonPatchOps(entry, dir, root)
+		if !ok {
+			anyName, moved = true, true
+			continue
+		}
+		newName, sets, unknown := "", false, false
+		for _, op := range ops {
+			moved = moved || op.Op == "move" && op.From == "/metadata/namespace" ||
+				op.Op != "test" && slices.Contains([]string{"", "/metadata", "/metadata/namespace"}, op.Path)
+			switch {
+			case op.Op == "test" || op.Op == "remove":
+			case op.Path == "/metadata/name":
+				name, isString := op.Value.(string)
+				newName, sets, unknown = name, true, !isString
+			case op.Path == "" || op.Path == "/metadata":
+				sets, unknown = true, true
+			}
+		}
+		if !sets {
+			continue
+		}
+		labels, _ := selector["labelSelector"].(string)
+		annotations, _ := selector["annotationSelector"].(string)
+		certain := (selectorsMatch || labels == "" && annotations == "") && (namespace == "" || knownOrigin && byNamespace) &&
+			(knownOrigin && original || !anyName && matching == len(names))
+		if certain {
+			// The resource no longer has any of its earlier names.
+			names, anyName = nil, false
+		}
+		if unknown {
+			anyName = true
+		} else {
+			names = append(names, newName)
+		}
+	}
+	return result
+}
+
 // laterPatchOps also filters the per-fix metadata so container remapping
 // and conflict detection see the same operations. Kustomize can
 // select a resource by its original or transformed name and namespace.
 func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix ResourceFixInfo, knownOrigin bool, dir string, root *os.Root) ([]kustomizePatchOp, error) {
+	return matchingPatchOps(meta, target, fix, knownOrigin, false, dir, root)
+}
+
+func matchingPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix ResourceFixInfo, knownOrigin, selectorsMatch bool, dir string, root *os.Root) ([]kustomizePatchOp, error) {
 	if len(meta.PatchesJson6902) == 0 {
 		return nil, nil
 	}
@@ -1048,23 +1159,21 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 			markWrite("/metadata/" + escapeJSONPointerToken(parts[1].key))
 		}
 	}
+	matched := followNames(*meta, target, rendered.GetNamespace(), knownOrigin, selectorsMatch, dir, root)
 	var groups [][]kustomizePatchOp
 	var retained []interface{}
 	for i := len(meta.PatchesJson6902) - 1; i >= 0; i-- {
 		raw := meta.PatchesJson6902[i]
 		entry, _ := raw.(map[string]interface{})
 		selector, _ := entry["target"].(map[string]interface{})
-		matches := func(key, value string) bool {
-			pattern, _ := selector[key].(string)
-			return pattern == "" || selectorPatternMatches("^(?:"+pattern+")$", value)
-		}
+		matches := entrySelector(entry)
 		// An unresolved origin may have a prefix or suffix from a base.
 		// A shorter selector can still match the original resource name.
 		name, _ := selector["name"].(string)
 		possibleOriginal := !knownOrigin && (strings.ContainsAny(name, `^$\`) || selectorPatternMatches(name, target.Name))
 		if !matches("kind", target.Kind) || !matches("group", target.Group) || !matches("version", target.Version) ||
-			(!possibleOriginal && !matches("name", target.Name) && !matches("name", rendered.GetName())) ||
-			(target.Namespace != "" && !matches("namespace", target.Namespace) && !matches("namespace", rendered.GetNamespace())) {
+			(!possibleOriginal && !matched[i].byCurrentName && !matches("name", target.Name) && (knownOrigin || !matches("name", rendered.GetName()))) ||
+			(!matched[i].anyNamespace && target.Namespace != "" && !matches("namespace", target.Namespace) && !matches("namespace", rendered.GetNamespace())) {
 			// Other planning checks also consider historical identities after
 			// renames. Only exclude proven label or annotation mismatches there.
 			retained = append(retained, raw)
@@ -1111,19 +1220,107 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 				return nil, errors.New("unsupported: cannot determine selector applicability after the remediation")
 			}
 		}
+		if selectorsMatch && matched[i].uncertain && slices.ContainsFunc(ops, movesListElements) {
+			// Following an element through a change that may not happen gives a wrong index.
+			return nil, errors.New("unsupported: cannot determine whether list elements move after the remediation")
+		}
 		retained = append(retained, raw)
 		groups = append(groups, ops)
 	}
 	slices.Reverse(retained)
+	excluded := len(retained) < len(meta.PatchesJson6902)
 	meta.PatchesJson6902 = retained
+	if (excluded || !selectorsMatch) && slices.ContainsFunc(matched, func(m entryMatch) bool { return m.byCurrentName || m.anyNamespace }) {
+		// The names above allow for renames that may not apply. Every entry that can
+		// select the resource and is left now has matching selectors, because the others
+		// are dropped and uncertain ones are refused. So the names can be followed exactly.
+		return matchingPatchOps(meta, target, fix, knownOrigin, true, dir, root)
+	}
 	slices.Reverse(groups)
 	return slices.Concat(groups...), nil
 }
 
+// isListIndex reports whether a JSON pointer token can be a list index in Kustomize.
+func isListIndex(token string) bool {
+	_, err := strconv.Atoi(token)
+	return token == "-" || err == nil
+}
+
+// movesListElements reports whether an operation can add or remove a list element.
+func movesListElements(op kustomizePatchOp) bool {
+	switch op.Op {
+	case "add", "copy", "remove":
+		return isListIndex(path.Base(op.Path))
+	case "move":
+		return isListIndex(path.Base(op.Path)) || isListIndex(path.Base(op.From))
+	}
+	return false
+}
+
+// changesListLength reports whether any operation can add or remove an element of the list
+// that holds parts[depth], or of a list around it. Any index in an operation counts as the
+// one in parts, because earlier operations may have shifted it.
+func changesListLength(ops []kustomizePatchOp, parts []yamlPathPart, depth int) bool {
+	changes := func(pointer string) bool {
+		tokens := strings.Split(pointer, "/")[1:]
+		if len(tokens) == 0 || len(tokens) > depth+1 || !parts[len(tokens)-1].sequence {
+			return false
+		}
+		for i, token := range tokens {
+			if parts[i].sequence && !isListIndex(token) || !parts[i].sequence && token != escapeJSONPointerToken(parts[i].key) {
+				return false
+			}
+		}
+		return true
+	}
+	return slices.ContainsFunc(ops, func(op kustomizePatchOp) bool {
+		switch op.Op {
+		case "add", "copy", "remove":
+			return changes(op.Path)
+		case "move":
+			return changes(op.Path) || changes(op.From)
+		}
+		return false
+	})
+}
+
+// canonicalListIndexes spells the list indexes of opPath the way pointer, the JSON pointer
+// of parts, does. Kustomize also accepts 00 and +0 for 0, and counts a negative index from
+// the end of the list. Map keys stay as they are, because "00" and "0" are different keys.
+//
+// listLength returns the length of the list that holds parts[depth]. Without it, a negative
+// index may be any element. It is then replaced with the one in pointer, and the result is
+// reported as uncertain.
+func canonicalListIndexes(opPath, pointer string, parts []yamlPathPart, inserts bool, listLength func(depth int) (int, bool)) (string, bool) {
+	tokens, tracked := strings.Split(opPath, "/"), strings.Split(pointer, "/")
+	uncertain := false
+	for i := 1; i < len(tokens) && i <= len(parts); i++ {
+		if index, err := strconv.Atoi(tokens[i]); err == nil && parts[i-1].sequence {
+			length, known := 0, true
+			if index < 0 {
+				length, known = listLength(i - 1)
+			}
+			switch {
+			case index == -1 && inserts && i == len(tokens)-1:
+				tokens[i] = "-" // json-patch appends here
+			case !known:
+				tokens[i], uncertain = tracked[i], true
+			default:
+				tokens[i] = strconv.Itoa(index + length)
+			}
+		}
+		if tokens[i] != tracked[i] {
+			break
+		}
+	}
+	return strings.Join(tokens, "/"), uncertain
+}
+
 // laterPatchConflict follows a fix from the generated patch through each
 // subsequent operation. An array insertion shifts the existing element,
-// whereas an object member with the same key is overwritten.
-func laterPatchConflict(fix armotypes.FixPath, ops []kustomizePatchOp) (string, error) {
+// whereas an object member with the same key is overwritten. The rendered
+// resource gives the list lengths, and is nil if anything may change them.
+func laterPatchConflict(fix armotypes.FixPath, ops []kustomizePatchOp, rendered *replacementTarget) (string, error) {
 	if len(ops) == 0 {
 		return "", nil
 	}
@@ -1154,6 +1351,18 @@ func laterPatchConflict(fix armotypes.FixPath, ops []kustomizePatchOp) (string, 
 		pointer = strings.Join(tokens, "/")
 		return true
 	}
+	listLength := func(depth int) (int, bool) {
+		if rendered == nil || changesListLength(ops, parts, depth) || replacementChangesLength(rendered, parts[:depth]) {
+			return 0, false
+		}
+		var value interface{} = rendered.object
+		for _, part := range parts[:depth] {
+			value = childAt(value, part)
+		}
+		list, ok := value.([]interface{})
+		// The fix itself can append the element.
+		return len(list), ok && parts[depth].index < len(list)
+	}
 	for _, op := range ops {
 		switch op.Op {
 		case "test":
@@ -1166,18 +1375,24 @@ func laterPatchConflict(fix armotypes.FixPath, ops []kustomizePatchOp) (string, 
 				}
 				removed = op.From
 			}
-			if touches(removed) {
+			canonical, uncertain := canonicalListIndexes(removed, pointer, parts, false, listLength)
+			if touches(canonical) || uncertain && shiftsListElement(canonical, pointer) {
 				return removed, nil
 			}
-			shift(removed, -1)
+			shift(canonical, -1)
 			if op.Op == "remove" {
 				continue
 			}
 		}
-		if op.Op != "replace" && shift(op.Path, 1) {
+		inserts := op.Op != "replace"
+		canonical, uncertain := canonicalListIndexes(op.Path, pointer, parts, inserts, listLength)
+		if uncertain && inserts && shiftsListElement(canonical, pointer) {
+			return op.Path, nil
+		}
+		if inserts && shift(canonical, 1) {
 			continue
 		}
-		if touches(op.Path) {
+		if touches(canonical) {
 			return op.Path, nil
 		}
 	}
@@ -1271,6 +1486,10 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		}
 	}
 
+	rendered := resource
+	if len(meta.Transformers) > 0 {
+		rendered = nil // their configuration can hold any change
+	}
 	var concreteFixPaths []armotypes.FixPath
 	for _, efp := range expandedFixPaths {
 		if replacementOverwrites(replacements, resource, efp.Path) {
@@ -1305,7 +1524,7 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 			!remediationAddsParent(remapped.Path, selfPatchName, overlayDir, sourceRoot) {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the origin manifest does not have the parent field, and the overlay modifies the resource after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
-		if conflict, err := laterPatchConflict(remapped, later); err != nil {
+		if conflict, err := laterPatchConflict(remapped, later, rendered); err != nil {
 			return nil, err
 		} else if conflict != "" {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: patchesJson6902 changes %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), conflict)
