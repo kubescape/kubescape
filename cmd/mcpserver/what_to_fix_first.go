@@ -550,10 +550,10 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 			result["controls_pending_scan"] = len(r.staleControls)
 		}
 	}
-	if r.c != nil && r.c.externalIncomplete {
+	if r.c != nil && r.c.exposureReadFailed() {
 		// An exposure filter may then keep or drop a workload on an
-		// external exposure that was not seen.
-		result["external_exposure_incomplete"] = true
+		// exposure that was not seen.
+		result["exposure_incomplete"] = true
 	}
 	if r.c == nil {
 		result["counts"] = map[string]any{"workloads": 0, "by_exposure": map[string]int{}, "by_blast_radius": map[string]int{}}

@@ -368,15 +368,15 @@ func TestSARIFCategoryAddsTheGivenName(t *testing.T) {
 // exposure unknown, so the report is written.
 func TestSARIFRefusesAnExposureFilterWithoutExternalExposure(t *testing.T) {
 	answer := strings.Replace(sampleAnswer, `"scope": {"namespace": "all namespaces", "min_severity": "High"}`,
-		`"external_exposure_incomplete": true, "scope": {"namespace": "all namespaces", "min_severity": "High", "exposure": ["external"]}`, 1)
+		`"exposure_incomplete": true, "scope": {"namespace": "all namespaces", "min_severity": "High", "exposure": ["external"]}`, 1)
 	path := filepath.Join(t.TempDir(), "report.sarif")
 	stdout, _, _, err := runCommand(t, answer, nil, "--format", "sarif", "--exposure", "external", "-o", path)
-	require.ErrorContains(t, err, "--format sarif with --exposure needs the external exposure of every workload")
+	require.ErrorContains(t, err, "--format sarif with --exposure needs the exposure of every workload")
 	require.Empty(t, stdout)
 	_, statErr := os.Stat(path)
 	require.True(t, os.IsNotExist(statErr), "no report file is left: %v", statErr)
 
-	unfiltered := strings.Replace(sampleAnswer, `"scope": {`, `"external_exposure_incomplete": true, "scope": {`, 1)
+	unfiltered := strings.Replace(sampleAnswer, `"scope": {`, `"exposure_incomplete": true, "scope": {`, 1)
 	run, _, _ := sarifRun(t, unfiltered)
 	require.NotEmpty(t, run.Results)
 }

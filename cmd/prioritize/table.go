@@ -14,11 +14,13 @@ import (
 // JSON format prints the whole answer.
 type ranking struct {
 	Incomplete bool `json:"incomplete"`
-	// ExternalExposureIncomplete is set when a Service, Ingress or Gateway
-	// API list failed, and ControlsPendingScan counts the workloads whose
+	// ExposureIncomplete is set when a failed read (a Service, Ingress,
+	// Gateway API route, ReferenceGrant or network policy source) left some
+	// workload's exposure unknown, and ControlsPendingScan counts the
+	// workloads whose
 	// controls wait for a new configuration scan.
-	ExternalExposureIncomplete bool `json:"external_exposure_incomplete"`
-	ControlsPendingScan        int  `json:"controls_pending_scan"`
+	ExposureIncomplete  bool `json:"exposure_incomplete"`
+	ControlsPendingScan int  `json:"controls_pending_scan"`
 	// sarifName is the --sarif-category name, added to the SARIF category.
 	sarifName string
 	Scope     struct {

@@ -44,10 +44,10 @@ func (r ranking) writeSARIF(out io.Writer) error {
 		// as fixed, as would a finding that moved down it.
 		return fmt.Errorf("--format sarif needs a complete ranking, because Code Scanning closes the alerts of every finding an upload leaves out, and this ranking is incomplete (see the warnings above); narrow it with --namespace to a scope without the gaps, or run again once they are fixed")
 	}
-	if len(r.Scope.Exposure) > 0 && r.ExternalExposureIncomplete {
+	if len(r.Scope.Exposure) > 0 && r.ExposureIncomplete {
 		// A workload whose external path was not seen can be kept or left
 		// out by the filter, and then its alerts closed.
-		return fmt.Errorf("--format sarif with --exposure needs the external exposure of every workload, and some Services, Ingresses or Gateway API routes could not be listed (see the warnings above); run it without --exposure, or again once they can be listed")
+		return fmt.Errorf("--format sarif with --exposure needs the exposure of every workload, and some of what decides it (Services, Ingresses, Gateway API routes, ReferenceGrants or network policies) could not be read (see the warnings above); run it without --exposure, or again once they can be read")
 	}
 	if r.ControlsPendingScan > 0 {
 		// Their controls are left out of the ranking, so an upload would
