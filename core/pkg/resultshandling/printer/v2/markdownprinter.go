@@ -366,11 +366,11 @@ func mdWriteImagePackageSummary(w io.Writer, packages map[string]*imageprinter.P
 		return ew.err
 	}
 
-	ew.printf("| Package | Version | Score | Critical | High | Medium | Low | Unknown |\n")
-	ew.printf("|---|---|---:|---:|---:|---:|---:|---:|\n")
+	ew.printf("| Package | Version | Score | Critical | High | Medium | Low | Negligible | Unknown |\n")
+	ew.printf("|---|---|---:|---:|---:|---:|---:|---:|---:|\n")
 	for _, pkg := range mdSortedImagePackages(packages) {
-		critical, high, medium, low, unknown := mdPackageSeverityCounts(pkg.MapSeverityToCVEsNumber)
-		ew.printf("| %s | %s | %d | %d | %d | %d | %d | %d |\n",
+		critical, high, medium, low, negligible, unknown := mdPackageSeverityCounts(pkg.MapSeverityToCVEsNumber)
+		ew.printf("| %s | %s | %d | %d | %d | %d | %d | %d | %d |\n",
 			mdEscapeCell(pkg.Name),
 			mdEscapeCell(pkg.Version),
 			pkg.Score,
@@ -378,6 +378,7 @@ func mdWriteImagePackageSummary(w io.Writer, packages map[string]*imageprinter.P
 			high,
 			medium,
 			low,
+			negligible,
 			unknown,
 		)
 	}
@@ -449,7 +450,7 @@ func mdSortedImagePackages(packages map[string]*imageprinter.PackageScore) []*im
 	return out
 }
 
-func mdPackageSeverityCounts(counts map[string]int) (critical, high, medium, low, unknown int) {
+func mdPackageSeverityCounts(counts map[string]int) (critical, high, medium, low, negligible, unknown int) {
 	for severity, count := range counts {
 		switch strings.ToLower(strings.TrimSpace(severity)) {
 		case "critical":
@@ -460,15 +461,17 @@ func mdPackageSeverityCounts(counts map[string]int) (critical, high, medium, low
 			medium += count
 		case "low":
 			low += count
+		case "negligible":
+			negligible += count
 		default:
 			unknown += count
 		}
 	}
-	return critical, high, medium, low, unknown
+	return critical, high, medium, low, negligible, unknown
 }
 
 func mdUnknownSeverityCount(counts map[string]int) int {
-	_, _, _, _, unknown := mdPackageSeverityCounts(counts)
+	_, _, _, _, _, unknown := mdPackageSeverityCounts(counts)
 	return unknown
 }
 
