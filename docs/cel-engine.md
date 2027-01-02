@@ -297,6 +297,13 @@ Several pieces hold this up:
   same rules using the field types from the client-go scheme. Custom resources are
   left as written, since their schema may declare a field nullable, and so are
   fields the Go type does not declare
+- empty and left-out fields of built-in kinds read the same way. The apiserver drops
+  an optional field that is written out but empty (`limits: {}`, `labels: {}`,
+  `hostNetwork: false`), so `has()` is false for it, and a direct read such as
+  `object.spec.hostNetwork == false` is an error. A struct that is left out is there
+  but empty: a container without `resources` has `resources: {}`. Values behind a
+  pointer (`privileged: false`, `emptyDir: {}`) stay. Custom resources are left as
+  written
 - resource quantities in built-in kinds have the text the apiserver gives them. It
   rewrites `"1000m"` to `"1"`, `"1024Mi"` to `"1Gi"` and the number `0.5` to
   `"500m"` before a policy runs, so a direct comparison such as

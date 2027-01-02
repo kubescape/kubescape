@@ -57,7 +57,7 @@ func TestEvaluateOnObjectPassingValidation(t *testing.T) {
 		"spec":       map[string]any{"hostNetwork": false},
 	}
 
-	validations := []Validation{{Expression: "object.spec.hostNetwork == false"}}
+	validations := []Validation{{Expression: "!has(object.spec.hostNetwork) || object.spec.hostNetwork == false"}}
 
 	results, err := e.EvaluateOnObject(context.Background(), obj, nil, nil, nil, validations)
 	require.NoError(t, err)
@@ -78,14 +78,15 @@ func TestEvaluateOnObjectVariables(t *testing.T) {
 		{Name: "containers", Expression: "object.spec.containers"},
 	}
 	validations := []Validation{
-		{Expression: "variables.containers.all(c, c.image != '')", Message: "every container needs an image"},
+		{Expression: "variables.containers.all(c, has(c.image))", Message: "every container needs an image"},
 	}
 
 	results, err := e.EvaluateOnObject(context.Background(), hostNetworkPod(), nil, nil, variables, validations)
 	require.NoError(t, err)
 	require.Len(t, results, 1)
 
-	// The sidecar has an empty image, so the all() is false: a violation.
+	// The sidecar has an empty image, which admission reads as unset, so the
+	// all() is false: a violation.
 	assert.False(t, results[0].Passed)
 	assert.NoError(t, results[0].Err)
 	assert.Equal(t, "every container needs an image", results[0].Message)

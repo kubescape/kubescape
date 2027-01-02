@@ -209,6 +209,7 @@ func (e *Evaluator) EvaluateOnObject(
 	validations []Validation,
 	failurePolicy ...*admissionregistrationv1.FailurePolicyType,
 ) ([]ValidationResult, error) {
+	obj = normalizeNullFields(obj)
 	budget := newCostBudget(e.budgetLimit())
 	activation := e.activationFor(ctx, obj, namespaceObject, params, variables, budget)
 
@@ -252,11 +253,15 @@ func (e *Evaluator) EvaluateOnObject(
 // the object they were built for, so a modified object needs its own bindings
 // rather than a reused map.
 //
+// obj is bound as it is, so callers pass it through normalizeNullFields first.
+// Path derivation empties lists of an object that is already normalized, and
+// normalizing it again would drop the emptied ones.
+//
 // budget is the cost budget the variables bound here charge against, and may be
 // nil for an unmetered activation (path derivation, see violationPaths).
 func (e *Evaluator) activationFor(ctx context.Context, obj, namespaceObject map[string]any, params any, variables []Variable, budget *costBudget) map[string]any {
 	activation := stubBindings(obj, namespaceObject)
-	activation["object"] = normalizeNullFields(obj)
+	activation["object"] = obj
 	activation["params"] = params
 	// CEL aggregate equality can hide nested errors. Validate each binding once;
 	// rechecking on every list or map access makes comprehensions quadratic.
