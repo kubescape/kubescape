@@ -17,9 +17,9 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 )
 
-// normalizeNullFields returns obj with each null replaced by what the
-// apiserver's typed decoding leaves in its place, so a policy offline sees the
-// object admission would.
+// normalizeNullFields returns obj with each null, empty value and left-out struct
+// replaced by what the apiserver's typed decoding leaves in its place, so a
+// policy offline sees the object admission would.
 //
 // A manifest key with nothing after it (`env:`, `annotations:`, an empty Helm
 // block) is null in the file. The apiserver decodes a built-in kind into its Go
@@ -31,6 +31,16 @@ import (
 // null}` is `{k: ""}` for a map of strings). Left raw, the null makes has()
 // true and the next list or map step errors, which a Fail policy reports as a
 // violation admission would never make.
+//
+// The same decoding drops an omitempty field that is written out but empty
+// (`limits: {}`, `hostNetwork: false`), so has() is false for it, and writes a
+// left-out struct as an empty one: a container without `resources` has
+// `resources: {}`. An empty entry of a map or list stays, and so does an empty
+// value behind a pointer (`emptyDir: {}`, `privileged: false`).
+//
+// A left-out field of any other type stays left out, although decoding gives a
+// required one its zero value. The apiserver rejects such an object (a Service
+// port without `port`), so a policy must not read a made-up 0 and pass it.
 //
 // Only kinds the client-go scheme knows are touched. A custom resource is left
 // exactly as written, because its schema may declare a field nullable, and then
@@ -57,8 +67,8 @@ func normalizeNullFields(obj map[string]any) map[string]any {
 	return m
 }
 
-// normalizeNulls rewrites the nulls under v, a value decoded into type t, and
-// reports whether it changed anything.
+// normalizeNulls rewrites the nulls, empty values and left-out structs under v, a
+// value decoded into type t, and reports whether it changed anything.
 func normalizeNulls(v any, t reflect.Type) (any, bool) {
 	t = indirect(t)
 	if t == quantityType {
@@ -91,9 +101,20 @@ func normalizeNulls(v any, t reflect.Type) (any, bool) {
 				}
 				continue
 			}
+			if f.omitempty && isEmptyValue(val, f.typ) {
+				out = cloneOnce(out, m)
+				delete(out, k)
+				continue
+			}
 			if n, changed := normalizeNulls(val, f.typ); changed {
 				out = cloneOnce(out, m)
 				out[k] = n
+			}
+		}
+		for _, k := range structFieldsOf(t) {
+			if _, present := m[k]; !present {
+				out = cloneOnce(out, m)
+				out[k], _ = normalizeNulls(map[string]any{}, fields[k].typ)
 			}
 		}
 		if out == nil {
@@ -184,6 +205,46 @@ func (f jsonField) nullDecoding() nullOutcome {
 		return nullKept
 	}
 	return nullZero
+}
+
+// isEmptyValue reports whether v, decoded into a field of type t, is a value
+// omitempty drops: an empty map, list or string, false or 0. A pointer that is
+// set is never empty, whatever it points to, and neither is a struct.
+func isEmptyValue(v any, t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Map:
+		m, ok := v.(map[string]any)
+		return ok && len(m) == 0
+	case reflect.Slice:
+		if l, ok := v.([]any); ok {
+			return len(l) == 0
+		}
+		// A []byte is written as a base64 string.
+		return t.Elem().Kind() == reflect.Uint8 && v == ""
+	case reflect.String:
+		return v == ""
+	case reflect.Bool:
+		return v == false
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return isZeroNumber(v)
+	}
+	return false
+}
+
+func isZeroNumber(v any) bool {
+	if n, ok := v.(json.Number); ok {
+		f, err := n.Float64()
+		return err == nil && f == 0
+	}
+	switch n := reflect.ValueOf(v); n.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Float32, reflect.Float64:
+		return n.IsZero()
+	}
+	return false
 }
 
 func nullable(kind reflect.Kind) bool {
@@ -415,6 +476,25 @@ func jsonFieldsOf(t reflect.Type) map[string]jsonField {
 	}
 	fieldsByType.Store(t, fields)
 	return fields
+}
+
+var structFieldsByType sync.Map // reflect.Type -> []string
+
+// structFieldsOf lists the JSON names of t's struct fields. Such a field is in
+// the decoded object even when the manifest leaves it out. Types that decode
+// their own JSON (Time, IntOrString) are structs only in Go and are not listed.
+func structFieldsOf(t reflect.Type) []string {
+	if cached, ok := structFieldsByType.Load(t); ok {
+		return cached.([]string)
+	}
+	var names []string
+	for name, f := range jsonFieldsOf(t) {
+		if f.typ.Kind() == reflect.Struct && !f.omitzero && !decodesItsOwnJSON(f.typ) {
+			names = append(names, name)
+		}
+	}
+	structFieldsByType.Store(t, names)
+	return names
 }
 
 var zeroValues sync.Map // reflect.Type -> any

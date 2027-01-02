@@ -123,9 +123,9 @@ func TestNormalizeNullFieldsLeavesInputAlone(t *testing.T) {
 }
 
 func TestNormalizeNullFieldsReturnsTheSameMapWithoutNulls(t *testing.T) {
-	in := map[string]any{"apiVersion": "v1", "kind": "Pod", "spec": map[string]any{"containers": []any{map[string]any{"name": "c"}}}}
+	in := typedDecode(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"c"}]}}`)
 	out := normalizeNullFields(in)
-	assert.Equal(t, reflect.ValueOf(in).Pointer(), reflect.ValueOf(out).Pointer(), "no nulls means no copy")
+	assert.Equal(t, reflect.ValueOf(in).Pointer(), reflect.ValueOf(out).Pointer(), "nothing to change means no copy")
 }
 
 // A custom resource keeps its nulls: the CRD may declare the field nullable,
@@ -279,13 +279,13 @@ func quantityValues(v any) map[string]any {
 
 func TestNormalizeNullFieldsQuantityEdgeCases(t *testing.T) {
 	t.Run("a quantity already in its canonical form is left as written", func(t *testing.T) {
-		in := rawManifest(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"c","image":"i","resources":{"limits":{"cpu":"500m","memory":"1Gi"}}}]}}`)
+		in := typedDecode(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"c","image":"i","resources":{"limits":{"cpu":"500m","memory":"1Gi"}}}]}}`)
 		out := normalizeNullFields(in)
 		assert.Equal(t, reflect.ValueOf(in).Pointer(), reflect.ValueOf(out).Pointer(), "nothing to change means no copy")
 	})
 
 	t.Run("numbers outside a quantity field are left alone", func(t *testing.T) {
-		in := rawManifest(t, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d"},"spec":{"replicas":3,"selector":{"matchLabels":{"a":"b"}},"template":{"spec":{"containers":[{"name":"c","image":"i","ports":[{"containerPort":80}]}]}}}}`)
+		in := typedDecode(t, `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d"},"spec":{"replicas":3,"selector":{"matchLabels":{"a":"b"}},"template":{"spec":{"containers":[{"name":"c","image":"i","ports":[{"containerPort":80}]}]}}}}`)
 		out := normalizeNullFields(in)
 		assert.Equal(t, reflect.ValueOf(in).Pointer(), reflect.ValueOf(out).Pointer(), "replicas and ports are not quantities")
 		assert.Equal(t, in, out)

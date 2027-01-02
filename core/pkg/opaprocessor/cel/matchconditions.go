@@ -78,7 +78,7 @@ func (e *Evaluator) matchConditionsHold(ctx context.Context, conditions []MatchC
 	}
 
 	budget := newCostBudget(e.matchConditionsBudgetLimit())
-	activation := e.activationFor(ctx, obj, nil, params, variables, budget)
+	activation := e.activationFor(ctx, normalizeNullFields(obj), nil, params, variables, budget)
 
 	// The first error we can still recover from, held until the loop ends
 	// (whereupon a false condition seen anywhere outranks it).

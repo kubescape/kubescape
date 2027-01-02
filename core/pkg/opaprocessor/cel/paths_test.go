@@ -378,7 +378,7 @@ func TestViolationPathsBlameNoElementWhenAConjunctiveSiblingFails(t *testing.T) 
 func TestViolationPathsStillPinElementsWhenTheSiblingPasses(t *testing.T) {
 	// Same shape, but the sibling (hostNetwork) is compliant, so the container is
 	// the genuine cause and the empty-list guard must not suppress it.
-	expr := "object.spec.hostNetwork == false && object.spec.containers.all(c, has(c.securityContext) && c.securityContext.readOnlyRootFilesystem == true)"
+	expr := "(!has(object.spec.hostNetwork) || object.spec.hostNetwork == false) && object.spec.containers.all(c, has(c.securityContext) && c.securityContext.readOnlyRootFilesystem == true)"
 	obj := map[string]any{
 		"apiVersion": "v1", "kind": "Pod",
 		"metadata": map[string]any{"name": "p"},

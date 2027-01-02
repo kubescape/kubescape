@@ -310,7 +310,7 @@ func TestVariableCycleDoesNotBreakPathsOrMessages(t *testing.T) {
 		// re-evaluation reads the cyclic variable again on a fresh activation.
 		self := []Variable{{"a", "variables.a + 1"}}
 		res, err := e.EvaluateOnObject(context.Background(), hostNetworkPod(), nil, nil, self,
-			[]Validation{{Expression: "(variables.a == 1 && false) || object.spec.containers.all(c, c.image != '')"}})
+			[]Validation{{Expression: "(variables.a == 1 && false) || object.spec.containers.all(c, has(c.image))"}})
 		require.NoError(t, err)
 		require.NoError(t, res[0].Err)
 		assert.False(t, res[0].Passed)
