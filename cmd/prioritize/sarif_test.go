@@ -47,7 +47,7 @@ func TestSARIFListsEachTopFindingWithItsWorkload(t *testing.T) {
 	run, _, stderr := sarifRun(t, sampleAnswer)
 	require.True(t, lastRankedEvery, "the report asks for every finding in scope")
 	require.Equal(t, "kubescape", run.Tool.Driver.Name)
-	require.Equal(t, "kubescape-prioritize/namespace=all/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/", *run.AutomationDetails.ID)
+	require.Equal(t, "kubescape-prioritize/namespace=all/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/include-controls=false/", *run.AutomationDetails.ID)
 	require.Len(t, run.Results, 1)
 	r := run.Results[0]
 	require.Equal(t, "CVE-2024-1", *r.RuleID)
@@ -216,7 +216,7 @@ func TestSARIFCategoryNamesTheScope(t *testing.T) {
 	require.Equal(t, map[string]any{"namespace": "shop", "min_severity": "Critical", "exposure": "open,external", "loaded_only": true, "fixable_only": true}, got)
 	var report sarif.Report
 	require.NoError(t, json.Unmarshal([]byte(stdout), &report))
-	require.Equal(t, "kubescape-prioritize/namespace=shop/min-severity=Critical/exposure=external,open/loaded-only=true/fixable-only=true/", *report.Runs[0].AutomationDetails.ID)
+	require.Equal(t, "kubescape-prioritize/namespace=shop/min-severity=Critical/exposure=external,open/loaded-only=true/fixable-only=true/include-controls=false/", *report.Runs[0].AutomationDetails.ID)
 }
 
 // Two successive uploads of the same findings, ranked differently (scores
@@ -282,4 +282,46 @@ func TestSARIFTooManyResultsIsAnError(t *testing.T) {
 	stdout, _, _, err = runCommand(t, answer, nil, "--format", "sarif")
 	require.NoError(t, err)
 	require.Contains(t, stdout, `"results": 25000`)
+}
+
+// A run with --include-controls ranks more findings than one without, so it
+// is another category: a run without it would close every control alert.
+func TestSARIFCategoryNamesIncludeControls(t *testing.T) {
+	answer := strings.Replace(sampleAnswer, `"scope": {"namespace": "all namespaces", "min_severity": "High"}`,
+		`"scope": {"namespace": "all namespaces", "min_severity": "High", "include_controls": true}`, 1)
+	stdout, _, got, err := runCommand(t, answer, nil, "--format", "sarif", "--include-controls")
+	require.NoError(t, err)
+	require.Equal(t, true, got["include_controls"])
+	var report sarif.Report
+	require.NoError(t, json.Unmarshal([]byte(stdout), &report))
+	require.Equal(t, "kubescape-prioritize/namespace=all/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/include-controls=true/", *report.Runs[0].AutomationDetails.ID)
+}
+
+// An incomplete ranking leaves findings out, and an upload without them
+// would close their alerts: no report is written, and the error says how to
+// get one.
+func TestSARIFRefusesAnIncompleteRanking(t *testing.T) {
+	answer := strings.Replace(sampleAnswer, `"scope": {`, `"incomplete": true, "scope": {`, 1)
+	stdout, stderr, _, err := runCommand(t, answer, nil, "--format", "sarif")
+	require.ErrorContains(t, err, "--format sarif needs a complete ranking")
+	require.ErrorContains(t, err, "narrow it with --namespace")
+	require.Empty(t, stdout)
+	// The warnings that say what is missing are still written.
+	require.Contains(t, stderr, "Services could not all be listed")
+
+	// The JSON format still shows the incomplete answer.
+	stdout, _, _, err = runCommand(t, answer, nil, "--format", "json")
+	require.NoError(t, err)
+	require.Contains(t, stdout, `"incomplete": true`)
+}
+
+// -o writes nothing either: a file left from the refused run would be
+// uploaded by the next step of a pipeline.
+func TestSARIFIncompleteRankingWritesNoFile(t *testing.T) {
+	answer := strings.Replace(sampleAnswer, `"scope": {`, `"incomplete": true, "scope": {`, 1)
+	path := filepath.Join(t.TempDir(), "report.sarif")
+	_, _, _, err := runCommand(t, answer, nil, "--format", "sarif", "-o", path)
+	require.ErrorContains(t, err, "--format sarif needs a complete ranking")
+	_, statErr := os.Stat(path)
+	require.True(t, os.IsNotExist(statErr), "no report file is left: %v", statErr)
 }

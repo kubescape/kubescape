@@ -38,6 +38,11 @@ const (
 // missing from the next upload of the category as fixed: a finding that only
 // moved down the ranking would be closed.
 func (r ranking) writeSARIF(out io.Writer) error {
+	if r.Incomplete {
+		// A workload left out of the ranking would have its alerts closed
+		// as fixed, as would a finding that moved down it.
+		return fmt.Errorf("--format sarif needs a complete ranking, because Code Scanning closes the alerts of every finding an upload leaves out, and this ranking is incomplete (see the warnings above); narrow it with --namespace to a scope without the gaps, or run again once they are fixed")
+	}
 	results := 0
 	for _, item := range r.Items {
 		results += len(item.TopFindings)
@@ -103,6 +108,7 @@ func (r ranking) sarifCategoryFor() string {
 		"exposure=" + exposure,
 		fmt.Sprintf("loaded-only=%t", sc.LoadedOnly),
 		fmt.Sprintf("fixable-only=%t", sc.FixableOnly),
+		fmt.Sprintf("include-controls=%t", sc.IncludeControls),
 	}
 	// GitHub reads the category as everything before the last slash.
 	return strings.Join(parts, "/") + "/"
