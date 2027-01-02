@@ -39,7 +39,8 @@ const fixPlanNote = "Each action upgrades the packages of one image to versions 
 	"Each workload also gives its score now and after the action, which is that of its most urgent finding the action does not clear. fix_version is the lowest version known to fix every listed CVE: for each CVE, one of its fixed versions above the installed one, a version at or above all of them, or a version on the release line of its nearest fix below it (it shares more leading numbers with that fix than with the nearest fix above it); a version on a line whose fix is still above it is not counted. A workload that runs the image but has nothing cleared is still listed, with score_after equal to score_before; the installed version is the one grype matched the CVE on, which matched_as gives when it is another package, such as a Debian source package. " +
 	"An action is a suggestion for a person to review: nothing is applied, and the image tag that contains the fixed packages is for the image's maintainer to provide. " +
 	"Findings without a fixed version are not in the plan; not_fixable counts them. " +
-	"A finding whose fixed versions are all at or below the installed one, or cannot be compared, has no known upgrade: it is not cleared, stays in score_after, and is listed under the action's unresolved; counts.unresolved counts them."
+	"A finding whose fixed versions are all at or below the installed one, or cannot be compared, has no known upgrade: it is not cleared, stays in score_after, and is listed under the action's unresolved; counts.unresolved counts them. " +
+	"Each finding belongs to the image whose report lists it. After a rollout, a container can have reports for two images until storage removes the old one; a finding in both is listed under each image's action but cleared by neither alone, counts.in_several_images counts them, and warnings names the containers."
 
 func createFixPlanTool(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool("fix_plan",
@@ -219,6 +220,9 @@ type fixPlanFinding struct {
 	fixes    []*version.Version
 	reason   string
 	matched  *matchedPackage
+	// several is set when another image of the container has the finding
+	// too: upgrading this image alone does not clear it.
+	several bool
 }
 
 // fixPlanClears counts the findings an action clears over every workload it
@@ -245,11 +249,12 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 	result := rankingPreamble(namespace, minSeverity, filters)
 	result["note"] = fixPlanNote
 
-	reportImage, reportScopes := reportImages(r, namespace)
+	reports := reportImages(r, namespace)
+	inReport := reportMatches(r.manifests)
 	searched := searchedPackages(r.manifests)
 	actions := map[string]*fixPlanAction{}
-	notFixable := 0
-	var noImage, conflicting, changed, unverified []string
+	notFixable, inSeveral := 0, 0
+	var noImage, conflicting, changed, unverified, severalImages []string
 	for i := range r.ranked {
 		rw := &r.ranked[i]
 		var obj map[string]any
@@ -263,33 +268,54 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 			if obj != nil {
 				live, _ = profileTarget(obj, rw.Workload.Kind, f.Container)
 			}
-			target := resolveFixPlanImage(reportImage[fixPlanContainer{rw.Workload, f.Container}], live)
+			all := reports[fixPlanContainer{rw.Workload, f.Container}]
+			// The finding belongs to the images whose report has it. After a
+			// rollout, a container can have a report for the old image and
+			// one for the new one until storage removes the old one, and the
+			// ranking counts the findings of both.
+			from := inReport.of(all, f.Finding)
+			several := len(from) > 1
+			if len(all) > 1 {
+				names := make([]string, 0, len(all))
+				for _, rep := range all {
+					names = append(names, rep.String())
+				}
+				severalImages = append(severalImages, fmt.Sprintf("%s: %s", where, strings.Join(names, ", ")))
+			}
 			if !f.Fixable {
 				// No upgrade is known for it, but the container still runs
 				// the image: the workload is listed in the image's action,
 				// with the score the finding keeps. The warnings are for
 				// fixable findings only.
 				notFixable++
-				if target.image != "" && !target.conflict {
-					actionFor(actions, target).member(rw.Workload, f.Container, target)
+				for _, rep := range from {
+					if target := resolveFixPlanImage(rep.img, live); target.image != "" && !target.conflict {
+						actionFor(actions, target).member(rw.Workload, f.Container, target)
+					}
 				}
 				continue
 			}
-			switch {
-			case target.image == "":
-				noImage = append(noImage, where)
-				continue
-			case target.conflict:
-				conflicting = append(conflicting, fmt.Sprintf("%s runs %s, its report is for %s", where, fixPlanImage(live), target.id))
-				continue
-			case target.runsNow != "":
-				changed = append(changed, fmt.Sprintf("%s runs %s, its report is for %s", where, target.runsNow, target.image))
-			case target.unverified:
-				unverified = append(unverified, where)
+			if several {
+				inSeveral++
 			}
-			a := actionFor(actions, target)
-			a.add(rw.Workload, f, searched.lookup(reportScopes[fixPlanContainer{rw.Workload, f.Container}], f.Finding))
-			a.member(rw.Workload, f.Container, target)
+			for _, rep := range from {
+				target := resolveFixPlanImage(rep.img, live)
+				switch {
+				case target.image == "":
+					noImage = append(noImage, where)
+					continue
+				case target.conflict:
+					conflicting = append(conflicting, fmt.Sprintf("%s runs %s, its report is for %s", where, fixPlanImage(live), target.id))
+					continue
+				case target.runsNow != "":
+					changed = append(changed, fmt.Sprintf("%s runs %s, its report is for %s", where, target.runsNow, target.image))
+				case target.unverified:
+					unverified = append(unverified, where)
+				}
+				a := actionFor(actions, target)
+				a.add(rw.Workload, f, searched.lookup([]string{rep.scope}, f.Finding), several)
+				a.member(rw.Workload, f.Container, target)
+			}
 		}
 	}
 
@@ -304,7 +330,7 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 	for _, a := range actions {
 		a.finish(byWorkload, topPackages)
 		unresolved += a.unresolved
-		if a.Clears.Findings == 0 {
+		if a.PackagesTot == 0 {
 			// No package of the image has a known upgrade: it is not an
 			// action, but it is not hidden either. An image with no fixed
 			// version at all is counted in not_fixable instead.
@@ -332,7 +358,7 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 			}
 		}
 	}
-	result["counts"] = map[string]any{"actions": len(list), "workloads": len(r.ranked), "fixable_findings": fixable, "unresolved": unresolved, "not_fixable": notFixable}
+	result["counts"] = map[string]any{"actions": len(list), "workloads": len(r.ranked), "fixable_findings": fixable, "unresolved": unresolved, "not_fixable": notFixable, "in_several_images": inSeveral}
 	result["total"] = len(list)
 	shown := list
 	if len(shown) > limit {
@@ -353,6 +379,7 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 		{conflicting, "%d container(s) run another image than the digest their report was made for, and the report names no tag, so their findings are not in the plan; a new scan of the workload will update the report: %s"},
 		{changed, "%d container(s) run another image than the one their report was made for, so the report may be out of date; a new scan of the workload will update it: %s"},
 		{unverified, "the report of %d container(s) names no image tag, so the image is the one the live workload names and could not be checked against the report's digest (image_unverified): %s"},
+		{severalImages, "%d container(s) have reports for more than one image, as a rollout leaves the old image's report until storage removes it; the ranking counts the findings of each, so a finding in more than one is listed under each image's action and is cleared only when all of them are upgraded (counts.in_several_images): %s"},
 		{noUpgrade, "%d image(s) have fixed versions, but none that is an upgrade known to fix them, so they are not actions (counts.unresolved includes their findings): %s"},
 	} {
 		if len(w.items) > 0 {
@@ -426,14 +453,46 @@ type fixPlanContainer struct {
 // reportedImage is the image a report was made for: its tag and digest.
 type reportedImage struct{ tag, id string }
 
-// reportImages gives, for each workload container, the image its report was
-// made for: from the container's own report, or from the image report its
-// VulnerabilityManifestSummary names, the same reports the ranking read.
-// A report without a tag still gives its digest; the tag then comes from the
-// live workload.
-func reportImages(r *storedRanking, namespace string) (map[fixPlanContainer]reportedImage, map[fixPlanContainer][]string) {
-	out := map[fixPlanContainer]reportedImage{}
-	scopes := map[fixPlanContainer][]string{}
+// containerReport is one image report of a container: the image it was made
+// for and its scope (see reportScope).
+type containerReport struct {
+	img   reportedImage
+	scope string
+}
+
+// String names the report's image: its tag and digest, as far as it gives them.
+func (c containerReport) String() string {
+	switch {
+	case c.img.tag != "" && c.img.id != "":
+		return c.img.tag + " (" + c.img.id + ")"
+	case c.img.tag != "":
+		return c.img.tag
+	case c.img.id != "":
+		return c.img.id
+	}
+	return "a report that names no image"
+}
+
+// reportImages gives, for each workload container, the image reports the
+// ranking read for it: its own reports, or the image report its
+// VulnerabilityManifestSummary names. A container has more than one after a
+// rollout, until storage removes the old image's report. Reports of the same
+// image are one entry, with the tag any of them gives; a report without a
+// tag still gives its digest, and the tag then comes from the live workload.
+func reportImages(r *storedRanking, namespace string) map[fixPlanContainer][]containerReport {
+	out := map[fixPlanContainer][]containerReport{}
+	add := func(key fixPlanContainer, m *storagev1beta1.VulnerabilityManifest) {
+		rep := containerReport{reportedImage{m.Annotations[manifestImageTagAnnotation], m.Annotations[manifestImageIDAnnotation]}, reportScope(m)}
+		for i := range out[key] {
+			if out[key][i].scope == rep.scope {
+				if out[key][i].img.tag == "" {
+					out[key][i].img.tag = rep.img.tag
+				}
+				return
+			}
+		}
+		out[key] = append(out[key], rep)
+	}
 	own := map[fixPlanContainer]bool{}
 	for i := range r.manifests {
 		m := &r.manifests[i]
@@ -443,22 +502,60 @@ func reportImages(r *storedRanking, namespace string) (map[fixPlanContainer]repo
 		}
 		key := fixPlanContainer{w, m.Annotations[manifestContainerAnnotation]}
 		own[key] = true
-		scopes[key] = append(scopes[key], reportScope(m))
-		if img := (reportedImage{m.Annotations[manifestImageTagAnnotation], m.Annotations[manifestImageIDAnnotation]}); img != (reportedImage{}) {
-			out[key] = img
-		}
+		add(key, m)
 	}
 	found, _ := imageReportsFromSummaries(r.manifests, r.summaries, namespace, func(w vulnexposure.Workload, container string) bool {
 		return own[fixPlanContainer{w, container}]
 	})
 	for _, f := range found {
-		key := fixPlanContainer{f.workload, f.container}
-		scopes[key] = append(scopes[key], reportScope(f.report))
-		if img := (reportedImage{f.report.Annotations[manifestImageTagAnnotation], f.report.Annotations[manifestImageIDAnnotation]}); img != (reportedImage{}) {
-			out[key] = img
+		add(fixPlanContainer{f.workload, f.container}, f.report)
+	}
+	for key := range out {
+		// The order of the reports in storage does not change the answer.
+		slices.SortFunc(out[key], func(x, y containerReport) int { return cmp.Compare(x.scope, y.scope) })
+	}
+	return out
+}
+
+// matchesByScope holds, per image (reportScope), the CVEs and packages its
+// reports list.
+type matchesByScope map[string]map[[5]string]bool
+
+// reportMatches reads the matches of every report, per image. A filtered
+// report and the full report of the same image share a scope, as the ranking
+// pairs them by digest.
+func reportMatches(manifests []storagev1beta1.VulnerabilityManifest) matchesByScope {
+	out := matchesByScope{}
+	for i := range manifests {
+		scope := reportScope(&manifests[i])
+		if out[scope] == nil {
+			out[scope] = map[[5]string]bool{}
+		}
+		for _, m := range manifests[i].Spec.Payload.Matches {
+			out[scope][[5]string{m.Vulnerability.ID, m.Artifact.Name, m.Artifact.Version, string(m.Artifact.Type), m.Artifact.PURL}] = true
 		}
 	}
-	return out, scopes
+	return out
+}
+
+// of gives the reports of a container that list the finding. A container
+// without a report (none is stored, or the finding is in none of them) gives
+// one empty report, so the image comes from the live workload alone.
+func (s matchesByScope) of(reports []containerReport, f prioritize.Finding) []containerReport {
+	key := findingMatchKey(f)
+	var out []containerReport
+	for _, rep := range reports {
+		if s[rep.scope][key] {
+			out = append(out, rep)
+		}
+	}
+	if len(out) == 0 && len(reports) == 1 {
+		return reports
+	}
+	if len(out) == 0 {
+		return []containerReport{{}}
+	}
+	return out
 }
 
 // reportScope names the image a report was made for: its digest, which the
@@ -593,7 +690,7 @@ func sortFixPlanActions(list []*fixPlanAction) {
 // binary's epoch or rebuild suffix (bsdutils 1:2.38.1-5+b1 is matched as
 // util-linux 2.38.1-5). matched holds those packages, if the reports name
 // any; without them the package's own version is used.
-func (a *fixPlanAction) add(w vulnexposure.Workload, f *prioritize.ScoredFinding, matched []matchedPackage) {
+func (a *fixPlanAction) add(w vulnexposure.Workload, f *prioritize.ScoredFinding, matched []matchedPackage, several bool) {
 	key := [4]string{f.Package, f.Version, f.Type, f.PURL}
 	installed := []string{f.Version}
 	var as *matchedPackage
@@ -607,7 +704,7 @@ func (a *fixPlanAction) add(w vulnexposure.Workload, f *prioritize.ScoredFinding
 		}
 	}
 	fixes, reason := fixesAbove(installed, f.FixedIn, f.Type)
-	a.findings[key] = append(a.findings[key], fixPlanFinding{workload: w, finding: f, fixes: fixes, reason: reason, matched: as})
+	a.findings[key] = append(a.findings[key], fixPlanFinding{workload: w, finding: f, fixes: fixes, reason: reason, matched: as, several: several})
 }
 
 // findingMatchKey identifies a match within a report: its CVE and package.
@@ -828,6 +925,9 @@ func (a *fixPlanAction) finish(byWorkload map[vulnexposure.Workload]*prioritize.
 					p.cves[pf.finding.ID] = max(p.cves[pf.finding.ID], sev)
 					p.worst = max(p.worst, sev)
 					a.worst = max(a.worst, sev)
+					if pf.several {
+						continue
+					}
 					if a.cleared[pf.workload] == nil {
 						a.cleared[pf.workload] = map[*prioritize.ScoredFinding]bool{}
 					}

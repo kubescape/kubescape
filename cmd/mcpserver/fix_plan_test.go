@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ type fixPlanOutput struct {
 		FixableFindings int `json:"fixable_findings"`
 		Unresolved      int `json:"unresolved"`
 		NotFixable      int `json:"not_fixable"`
+		InSeveralImages int `json:"in_several_images"`
 	} `json:"counts"`
 	Total      int             `json:"total"`
 	Returned   int             `json:"returned"`
@@ -691,4 +693,90 @@ func TestPickFixWithManyWorkloads(t *testing.T) {
 	t.Logf("pickFix over %d findings: %s", len(fs), time.Since(start))
 	require.True(t, ok)
 	require.Equal(t, "1.3.0", v.Raw)
+}
+
+// rolloutReports are two reports of one container after a rollout: the same
+// tag, two digests (kubevuln names them by ReplicaSet, and the old one stays
+// until storage removes it). Each has its own CVE, and they share CVE-S.
+func rolloutReports() []*storagev1.VulnerabilityManifest {
+	shared := debMatch("CVE-S", "Critical", "libxml2", "2.9.14-2", "2.9.14-3")
+	a := workloadReport("prod", "api", "sha-a", false, "", debMatch("CVE-A", "High", "openssl", "3.0.11-1", "3.0.13-1"), shared)
+	a.Name = "replicaset-api-6d4f-app"
+	a.Annotations[manifestImageTagAnnotation] = "docker.io/library/app:1"
+	b := workloadReport("prod", "api", "sha-b", false, "", debMatch("CVE-B", "High", "zlib", "1:1.2.13", "1:1.3"), shared)
+	b.Name = "replicaset-api-7f9c-app"
+	b.Annotations[manifestImageTagAnnotation] = "docker.io/library/app:1"
+	return []*storagev1.VulnerabilityManifest{a, b}
+}
+
+// Each finding is planned for the image whose report has it, whatever the
+// order of the reports. A CVE in both is an upgrade of each, but neither
+// clears it alone.
+func TestFixPlanKeepsEachFindingWithItsReport(t *testing.T) {
+	objects := []runtime.Object{deploymentRunning("prod", "api", "app:1")}
+	reports := rolloutReports()
+	var answers []string
+	for _, order := range [][]*storagev1.VulnerabilityManifest{reports, {reports[1], reports[0]}} {
+		result := callFixPlan(t, order, objects, map[string]any{})
+		require.False(t, result.IsError, toolResultText(t, result))
+		answers = append(answers, toolResultText(t, result))
+		var out fixPlanOutput
+		require.NoError(t, json.Unmarshal([]byte(answers[len(answers)-1]), &out))
+
+		require.Equal(t, 2, out.Total)
+		byImage := map[string]fixPlanAction{}
+		for _, a := range out.Items {
+			byImage[a.ImageID] = a
+		}
+		require.Len(t, byImage, 2)
+		for id, want := range map[string]struct {
+			packages []string
+			cleared  string
+		}{
+			"sha-a": {[]string{"libxml2 2.9.14-3", "openssl 3.0.13-1"}, "CVE-A"},
+			"sha-b": {[]string{"libxml2 2.9.14-3", "zlib 1:1.3"}, "CVE-B"},
+		} {
+			a := byImage[id]
+			require.Equal(t, "docker.io/library/app:1", a.Image, id)
+			var got []string
+			for _, p := range a.Packages {
+				got = append(got, p.Name+" "+p.FixVersion)
+			}
+			slices.Sort(got)
+			require.Equal(t, want.packages, got, id)
+			// Only its own High CVE is cleared: CVE-S stays in the other
+			// report, so the workload keeps its Critical score.
+			require.Equal(t, 1, a.Clears.Findings, id)
+			require.Equal(t, map[string]int{"High": 1}, a.Clears.BySeverity, id)
+			require.Len(t, a.Workloads, 1, id)
+			require.Equal(t, a.Workloads[0].ScoreBefore, a.Workloads[0].ScoreAfter, id)
+		}
+		require.Equal(t, 2, out.Counts.FixableFindings)
+		require.Equal(t, 1, out.Counts.InSeveralImages)
+		require.Contains(t, strings.Join(out.Warnings, "\n"), "1 container(s) have reports for more than one image")
+		require.Contains(t, strings.Join(out.Warnings, "\n"), "prod/api/app (Deployment): docker.io/library/app:1 (sha-a), docker.io/library/app:1 (sha-b)")
+	}
+	require.Equal(t, answers[0], answers[1], "the order of the reports does not change the answer")
+}
+
+// The packages grype searched with are read from the finding's own report:
+// the same CVE matched on another source version in the other image does
+// not move this image's fix.
+func TestFixPlanReadsSearchedByFromTheFindingsReport(t *testing.T) {
+	reports := rolloutReports()
+	reports[0].Spec.Payload.Matches[0].MatchDetails = []storagev1.MatchDetails{{SearchedBy: json.RawMessage(`{"package":{"name":"openssl","version":"3.0.11-1"}}`)}}
+	reports[1].Spec.Payload.Matches = append(reports[1].Spec.Payload.Matches, debMatch("CVE-A", "High", "openssl", "3.0.11-1", "3.0.13-1"))
+	reports[1].Spec.Payload.Matches[2].MatchDetails = []storagev1.MatchDetails{{SearchedBy: json.RawMessage(`{"package":{"name":"openssl-src","version":"3.0.20"}}`)}}
+	out := fixPlan(t, reports, []runtime.Object{deploymentRunning("prod", "api", "app:1")}, map[string]any{})
+	fixes := map[string]string{}
+	for _, a := range out.Items {
+		for _, p := range a.Packages {
+			if p.Name == "openssl" {
+				fixes[a.ImageID] = p.FixVersion
+			}
+		}
+	}
+	// sha-b's openssl was searched as openssl-src 3.0.20, above the fix, so
+	// it has no known upgrade there; sha-a's was searched as itself.
+	require.Equal(t, map[string]string{"sha-a": "3.0.13-1"}, fixes)
 }
