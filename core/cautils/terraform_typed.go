@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -324,6 +325,31 @@ func attributeKeyFor(path, name string) string {
 	return attributeNameFor(name)
 }
 
+// integralNumericString reports whether s is a valid numeric string whose value
+// is an integral number, and returns that value. It accepts decimal and
+// exponent forms such as "80.0" and "8e1", which Terraform treats as numbers.
+var terraformNumberPattern = regexp.MustCompile(`^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
+
+func integralNumericString(s string) (int64, bool) {
+	s = strings.TrimSpace(s)
+	// Terraform's cty number parser accepts only base-10 numeric syntax, so
+	// reject forms such as hexadecimal floats or underscores that Go accepts.
+	if !terraformNumberPattern.MatchString(s) {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false
+	}
+	if f != math.Trunc(f) {
+		return 0, false
+	}
+	if f < math.MinInt64 || f > math.MaxInt64 {
+		return 0, false
+	}
+	return int64(f), true
+}
+
 func isDigitOnly(s string) bool {
 	if len(s) == 0 {
 		return false
@@ -417,7 +443,16 @@ func isEndpointSlicePortField(path, name string) bool {
 }
 
 func isConvertiblePortField(path, name string) bool {
-	return isNetworkPolicyPortField(path, name) || isLegacyIngressBackendPortField(path, name) || isIngressBackendServicePortNumberField(path, name)
+	return isNetworkPolicyPortField(path, name) || isLegacyIngressBackendPortField(path, name) || isIngressBackendServicePortNumberField(path, name) || isPodContainerPortField(path, name)
+}
+
+// isPodContainerPortField covers the Kubernetes provider's container and host
+// ports, which are numeric even when the configuration quotes them.
+func isPodContainerPortField(path, name string) bool {
+	if name != "container_port" && name != "host_port" {
+		return false
+	}
+	return strings.HasSuffix(path, ".container.port") || strings.HasSuffix(path, ".containers.port") || strings.HasSuffix(path, ".init_container.port")
 }
 
 // isSecretResource reports whether path is the top level of a Secret
@@ -799,8 +834,15 @@ func attributeValueFor(path, name string, val interface{}) interface{} {
 			return val
 		}
 	}
-	if s, ok := val.(string); ok && (isConvertiblePortField(path, name) || isStringTypedNumberField(path, name) || isPDBIntOrStringField(path, name) || isEndpointSlicePortField(path, name)) && isDigitOnly(s) {
-		return json.Number(canonicalizeNumericString(s))
+	if s, ok := val.(string); ok && (isConvertiblePortField(path, name) || isStringTypedNumberField(path, name) || isPDBIntOrStringField(path, name) || isEndpointSlicePortField(path, name)) {
+		if isDigitOnly(s) {
+			return json.Number(canonicalizeNumericString(s))
+		}
+		if isPodContainerPortField(path, name) {
+			if n, ok := integralNumericString(s); ok {
+				return json.Number(strconv.FormatInt(n, 10))
+			}
+		}
 	}
 	if s, ok := val.(string); ok && providerBoolFields[name] {
 		if b, ok := terraformBoolString(s); ok {
