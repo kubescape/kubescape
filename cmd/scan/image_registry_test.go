@@ -66,7 +66,7 @@ func TestValidateImageCmdInputs_Harbor(t *testing.T) {
 		{name: "registry url with ghcr", registry: "ghcr", org: "acme", regURL: "harbor.example.com", wantErr: "--registry-url is not supported for --registry ghcr"},
 		{name: "registry url with quay", registry: "quay", org: "acme", regURL: "harbor.example.com", wantErr: "--registry-url is not supported for --registry quay"},
 		{name: "registry url without registry", regURL: "harbor.example.com", wantErr: "--registry-url requires --registry"},
-		{name: "unsupported provider lists harbor", registry: "docker", org: "acme", wantErr: "(supported: ghcr, quay, harbor)"},
+		{name: "unsupported provider lists harbor", registry: "docker", org: "acme", wantErr: "(supported: ghcr, quay, harbor, docker-v2)"},
 		{name: "http public hostname rejected", registry: "harbor", org: "proj", regURL: "http://harbor.example.com:8080", wantErr: "image scans of harbor.example.com:8080 use HTTPS, so use https:// in --registry-url"},
 		{name: "uppercase http public hostname rejected", registry: "harbor", org: "proj", regURL: "HTTP://harbor.example.com:8080/", wantErr: "image scans of harbor.example.com:8080 use HTTPS"},
 		{name: "https single label rejected", registry: "harbor", org: "proj", regURL: "https://harbor", wantErr: `--registry-url "https://harbor" has no dot or port, so image names built from it would point to Docker Hub; add the port, for example harbor:443`},
