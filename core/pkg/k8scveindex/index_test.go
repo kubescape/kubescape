@@ -305,6 +305,86 @@ func TestLookupInlineBoldFixedHeader(t *testing.T) {
 	}
 }
 
+func TestLookupRepeatedSections(t *testing.T) {
+	type check struct {
+		component string
+		version   string
+		want      Applicability
+	}
+	tests := []struct {
+		name    string
+		content string
+		checks  []check
+	}{
+		{
+			name:    "repeated inline bold affected and fixed sections parse all components",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions:** kubelet v1.30.1\n**Affected Versions (kube-apiserver):** kube-apiserver >= v1.30.0\n- kube-proxy >= v1.30.0\n**Fixed Versions (kube-apiserver):** kube-apiserver v1.30.2\n- kube-proxy v1.30.3\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+				{"kube-apiserver", "1.30.1", Applicable},
+				{"kube-apiserver", "1.30.2", NotApplicable},
+				{"kube-proxy", "1.30.2", Applicable},
+				{"kube-proxy", "1.30.3", NotApplicable},
+			},
+		},
+		{
+			name:    "repeated affected sections with bare inline fixed version stay unattributed",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Affected Versions:**\n- kube-apiserver >= v1.30.0\n**Fixed Versions:** v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+				{"kube-apiserver", "1.30.0", Unattributed},
+			},
+		},
+		{
+			name:    "repeated affected section with unparseable inline text stays unattributed",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Affected Versions:** see advisory\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+				{"kube-apiserver", "1.30.0", Unattributed},
+			},
+		},
+		{
+			name:    "repeated empty affected section stays unattributed",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Affected Versions:**\n**Fixed Versions:**\n- kubelet v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+			},
+		},
+		{
+			name:    "repeated fixed section with unparseable inline text stays unattributed",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions:** kubelet v1.30.1\n**Fixed Versions:** TBD\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+				{"kubelet", "1.30.1", Unattributed},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			feedJSON := `{
+			  "_kubernetes_io": {"updated_at": "2026-10-01T00:00:00Z"},
+			  "items": [
+			    {
+			      "id": "CVE-2026-9997",
+			      "summary": "Repeated sections test",
+			      "content_text": ` + `"` + strings.ReplaceAll(tt.content, "\n", `\n`) + `"` + `
+			    }
+			  ]
+			}`
+			ix, err := Parse(strings.NewReader(feedJSON))
+			require.NoError(t, err)
+
+			for _, c := range tt.checks {
+				got := ix.Lookup("CVE-2026-9997", c.component, c.version, "linux")
+				t.Logf("%s %s=%s", c.component, c.version, got)
+				assert.Equal(t, c.want, got, "%s %s", c.component, c.version)
+			}
+		})
+	}
+}
+
 func TestParseRejectsInvalidFeeds(t *testing.T) {
 	for name, body := range map[string]string{
 		"invalid json":   `{`,

@@ -74,29 +74,52 @@ func Parse(r io.Reader) (*Index, error) {
 	ix := &Index{Updated: f.Meta.UpdatedAt, entries: make(map[string]*entry, len(f.Items))}
 	for _, item := range f.Items {
 		e := &entry{windowsOnly: windowsPlatform.MatchString(item.Summary)}
-		if lines, ok := section(item.ContentText, affectedHeader); ok {
-			e.affected, _ = parseAffected(lines)
+		if affectedSections := sectionsWithHeading(item.ContentText, affectedHeader); len(affectedSections) > 0 {
+			var allLines []string
+			valid := true
+			for _, sec := range affectedSections {
+				rest, hasInline := boldInlineRest(sec.heading, boldAffectedLabel)
+				if len(sec.lines) == 0 && !hasInline {
+					valid = false
+					break
+				}
+				if hasInline {
+					allLines = append(allLines, rest)
+				}
+				allLines = append(allLines, sec.lines...)
+			}
+			if valid {
+				e.affected, _ = parseAffected(allLines)
+			}
 		}
-		if heading, lines, ok := sectionWithHeading(item.ContentText, fixedHeader); ok {
-			if rest, hasInline := boldInlineRest(heading); hasInline {
-				// Require the entire inline value to parse into component-qualified
-				// releases (allowing a bare full release only when the affected
-				// section names a single component); otherwise leave the entry
-				// unattributed rather than dropping unconsumed release text.
-				var soleComponent string
-				if len(e.affected) == 1 {
-					for c := range e.affected {
-						soleComponent = c
+		if fixedSections := sectionsWithHeading(item.ContentText, fixedHeader); len(fixedSections) > 0 {
+			var soleComponent string
+			if len(e.affected) == 1 {
+				for c := range e.affected {
+					soleComponent = c
+				}
+			}
+			var allFixed []string
+			valid := true
+			for _, sec := range fixedSections {
+				if rest, hasInline := boldInlineRest(sec.heading, boldFixedLabel); hasInline {
+					// Require the entire inline value to parse into component-qualified
+					// releases (allowing a bare full release only when the affected
+					// sections name a single component); otherwise leave the entry
+					// unattributed rather than dropping unconsumed release text.
+					parts, ok := inlineFixedParts(rest, soleComponent)
+					if !ok {
+						valid = false
+						break
 					}
+					allFixed = append(allFixed, parts...)
 				}
-				parts, ok := inlineFixedParts(rest, soleComponent)
-				if !ok {
-					e.affected = nil
-				} else {
-					e.fixed = parseFixed(append(parts, lines...))
-				}
+				allFixed = append(allFixed, sec.lines...)
+			}
+			if !valid {
+				e.affected = nil
 			} else {
-				e.fixed = parseFixed(lines)
+				e.fixed = parseFixed(allFixed)
 			}
 		}
 		ix.entries[strings.ToUpper(item.ID)] = e

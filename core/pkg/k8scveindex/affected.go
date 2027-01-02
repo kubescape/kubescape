@@ -51,6 +51,7 @@ var (
 	affectedHeader    = regexp.MustCompile(`(?i)^(?:#+\s*affected versions\b|\*\*affected versions` + boldLabelSuffix + `(?:[ \t]*:\*\*|\*\*(?:[ \t]*:|[ \t]*$)|[ \t]*:.*\*\*[ \t]*$))`)
 	fixedHeader       = regexp.MustCompile(`(?i)^(?:#+\s*fixed versions?\b|\*\*fixed versions?` + boldLabelSuffix + `(?:[ \t]*:\*\*|\*\*(?:[ \t]*:|[ \t]*$|[ \t]+` + inlineReleaseStarter + `)|[ \t]*:.*\*\*[ \t]*$))`)
 	boldVersionPrefix = regexp.MustCompile(`(?i)^\*\*(?:affected versions|fixed versions?)\b`)
+	boldAffectedLabel = regexp.MustCompile(`(?i)^\*\*affected versions` + boldLabelSuffix + `(?:([ \t]*:?\*\*)[ \t]*:?|[ \t]*:[ \t]*)`)
 	boldFixedLabel    = regexp.MustCompile(`(?i)^\*\*fixed versions?` + boldLabelSuffix + `(?:([ \t]*:?\*\*)[ \t]*:?|[ \t]*:[ \t]*)`)
 	anyHeader         = regexp.MustCompile(`^(?:#+\s|\*\*[^*]+\*\*\s*:?\s*$)`)
 	affectedLine      = regexp.MustCompile(`(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(.+?)\s*(?:\([^)]*\))?$`)
@@ -149,32 +150,46 @@ func exact(v semver, full bool) versionRange {
 	return versionRange{From: &v, To: &v, ToInclusive: true}
 }
 
+type parsedSection struct {
+	heading string
+	lines   []string
+}
+
 // section returns the non-empty lines under the first heading matching
 // header, or false when the entry has no such heading.
 func section(content string, header *regexp.Regexp) ([]string, bool) {
-	_, body, ok := sectionWithHeading(content, header)
-	return body, ok
+	sections := sectionsWithHeading(content, header)
+	if len(sections) == 0 {
+		return nil, false
+	}
+	return sections[0].lines, true
 }
 
-// sectionWithHeading returns the trimmed heading line and the non-empty lines
-// under the first heading matching header, or false when absent.
-func sectionWithHeading(content string, header *regexp.Regexp) (string, []string, bool) {
+// sectionsWithHeading returns the trimmed heading line and non-empty body
+// lines for every section whose heading matches header, in document order.
+func sectionsWithHeading(content string, header *regexp.Regexp) []parsedSection {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
-	start := slices.IndexFunc(lines, func(l string) bool { return header.MatchString(strings.TrimSpace(l)) })
-	if start < 0 {
-		return "", nil, false
-	}
-	var section []string
-	for _, l := range lines[start+1:] {
-		l = strings.TrimSpace(l)
-		if isSectionBoundary(l) {
-			break
+	var out []parsedSection
+	for i := 0; i < len(lines); i++ {
+		heading := strings.TrimSpace(lines[i])
+		if !header.MatchString(heading) {
+			continue
 		}
-		if l != "" {
-			section = append(section, l)
+		var body []string
+		j := i + 1
+		for ; j < len(lines); j++ {
+			l := strings.TrimSpace(lines[j])
+			if isSectionBoundary(l) {
+				break
+			}
+			if l != "" {
+				body = append(body, l)
+			}
 		}
+		out = append(out, parsedSection{heading: heading, lines: body})
+		i = j - 1
 	}
-	return strings.TrimSpace(lines[start]), section, true
+	return out
 }
 
 func isSectionBoundary(l string) bool {
@@ -184,12 +199,12 @@ func isSectionBoundary(l string) bool {
 	return anyHeader.MatchString(l)
 }
 
-// boldInlineRest returns any inline text following a bold fixed-version
-// heading label, stripping trailing "**" when the inline text sits inside the
-// bold markers (for example, "**Fixed Versions: kubelet v1.30.1**").
-func boldInlineRest(heading string) (string, bool) {
+// boldInlineRest returns any inline text following a bold version-header label,
+// stripping trailing "**" when the inline text sits inside the bold markers
+// (for example, "**Fixed Versions: kubelet v1.30.1**").
+func boldInlineRest(heading string, label *regexp.Regexp) (string, bool) {
 	trimmed := strings.TrimSpace(heading)
-	m := boldFixedLabel.FindStringSubmatchIndex(trimmed)
+	m := label.FindStringSubmatchIndex(trimmed)
 	if m == nil {
 		return "", false
 	}
