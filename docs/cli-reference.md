@@ -2807,12 +2807,32 @@ kubescape download <type> [name] [flags]
 | `-o, --output <path>` | Output path | `~/.kubescape` |
 | `--account <id>` | Account ID | - |
 | `--access-key <key>` | Access key | - |
+| `--controls-version <tag>` | Select a [regolibrary release](https://github.com/kubescape/regolibrary/releases) for release-backed artifacts | latest release |
+
+Without a version, downloads retain the usual latest-release and cache behavior.
+With a version, release-backed frameworks, controls, default control inputs,
+exceptions, and attack tracks use the selected release. An unavailable release
+returns a download error. Pinned downloads default to
+`~/.kubescape/releases/<tag>` and require an output location outside the shared
+cache directory itself.
+
+When a configured account supplies frameworks, control inputs, exceptions, or
+attack tracks through Kubescape Cloud, those downloads still use the account
+and report that they ignore the tag. Standalone control downloads use the
+regolibrary release. A local file passed to `download controls-inputs` cannot be
+combined with a release tag.
 
 ### Examples
 
 ```bash
 # Download all artifacts
 kubescape download artifacts --output /path/to/offline
+
+# Set RELEASE_TAG to an available regolibrary release tag
+kubescape download artifacts --controls-version "${RELEASE_TAG}" --output ./artifacts
+kubescape list frameworks --use-artifacts-from ./artifacts
+kubescape list controls --use-artifacts-from ./artifacts
+kubescape scan --use-artifacts-from ./artifacts
 
 # Download specific framework
 kubescape download framework nsa --output /path/to/nsa.json

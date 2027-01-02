@@ -116,7 +116,11 @@ func GetDownloadCmd(ks meta.IKubescape) *cobra.Command {
 					return fmt.Errorf("accepts at most 1 arg(s) for %s, received %d", args[0], len(args))
 				}
 			}
-			return nil
+			var identifier string
+			if len(args) == 2 {
+				identifier = strings.TrimSpace(args[1])
+			}
+			return core.ValidateDownloadControlsVersion(downloadInfo.ControlsVersion, target, identifier)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 
@@ -136,6 +140,7 @@ func GetDownloadCmd(ks meta.IKubescape) *cobra.Command {
 				}
 				downloadInfo.Identifier = identifier
 			}
+			downloadInfo.ControlsVersion = strings.TrimSpace(downloadInfo.ControlsVersion)
 			if ks == nil {
 				return errors.New("uninitialized kubescape interface")
 			}
@@ -149,7 +154,8 @@ func GetDownloadCmd(ks meta.IKubescape) *cobra.Command {
 
 	downloadCmd.PersistentFlags().StringVarP(&downloadInfo.AccountID, "account", "", "", "Kubescape SaaS account ID. Default will load account ID from cache")
 	downloadCmd.PersistentFlags().StringVarP(&downloadInfo.AccessKey, "access-key", "", "", "Kubescape SaaS access key. Default will load access key from cache")
-	downloadCmd.Flags().StringVarP(&downloadInfo.Path, "output", "o", "", "Output file. If not specified, will save in ~/.kubescape/<policy name>.json")
+	downloadCmd.Flags().StringVarP(&downloadInfo.Path, "output", "o", "", "Output path. Defaults to the cache directory, or its releases/<tag> subdirectory for pinned downloads")
+	downloadCmd.Flags().StringVar(&downloadInfo.ControlsVersion, "controls-version", "", "Pin the regolibrary release tag for release-backed artifacts (default: latest release). Cloud-backed downloads use the configured account")
 
 	return downloadCmd
 }

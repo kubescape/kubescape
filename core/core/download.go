@@ -80,14 +80,55 @@ func DownloadSupportCommands() []string {
 	return commands
 }
 
+// ValidateDownloadControlsVersion checks release selection before any download.
+func ValidateDownloadControlsVersion(version, target, identifier string) error {
+	if version == "" {
+		return nil
+	}
+	if err := getter.ValidateReleaseTag(strings.TrimSpace(version)); err != nil {
+		return fmt.Errorf("invalid --controls-version %q: %w", version, err)
+	}
+	if target == TargetControlsInputs && identifier != "" {
+		return errors.New("--controls-version cannot be used with a local controls-inputs file")
+	}
+	return nil
+}
+
+type downloadReleaseKey string
+
+// downloadRelease retrieves the operation's shared pinned release. A nil
+// store leaves the existing rolling-release and cache selection to each getter.
+func downloadRelease(ctx context.Context, info *metav1.DownloadInfo) *getter.DownloadReleasedPolicy {
+	store, _ := ctx.Value(downloadReleaseKey(info.ControlsVersion)).(*getter.DownloadReleasedPolicy)
+	return store
+}
+
 func (ks *Kubescape) Download(downloadInfo *metav1.DownloadInfo) (*metav1.DownloadResult, error) {
 	if downloadInfo == nil {
 		return nil, errors.New("uninitialized download parameters")
 	}
 
-	setPathAndFilename(downloadInfo)
+	if err := ValidateDownloadControlsVersion(downloadInfo.ControlsVersion, downloadInfo.Target, downloadInfo.Identifier); err != nil {
+		return nil, err
+	}
+	ctx := ks.Context()
+	version := strings.TrimSpace(downloadInfo.ControlsVersion)
+	if version != "" && downloadInfo.Path == "" && downloadInfo.FileName == "" {
+		downloadInfo.Path = getter.GetDefaultPath(filepath.Join("releases", version))
+	} else {
+		setPathAndFilename(downloadInfo)
+	}
 	if err := os.MkdirAll(downloadInfo.Path, downloadDirPerm); err != nil {
 		return nil, fmt.Errorf("failed to create download directory %q: %w", downloadInfo.Path, err)
+	}
+	if version != "" {
+		cacheDir := getter.GetDefaultPath("")
+		cache, cacheErr := os.Stat(cacheDir)
+		output, outputErr := os.Stat(downloadInfo.Path)
+		if cacheErr == nil && outputErr == nil && os.SameFile(cache, output) {
+			return nil, fmt.Errorf("pinned downloads cannot write to the shared artifact cache %q; choose a different --output path", cacheDir)
+		}
+		ctx = context.WithValue(ctx, downloadReleaseKey(downloadInfo.ControlsVersion), getter.NewDownloadReleasedPolicyWithVersion(version))
 	}
 	// setPathAndFilename also keeps names such as frameworks.json.bak as a
 	// file name, and a bulk download ignores any of them, so warn whenever one
@@ -99,7 +140,7 @@ func (ks *Kubescape) Download(downloadInfo *metav1.DownloadInfo) (*metav1.Downlo
 			helpers.String("filename", downloadInfo.FileName),
 			helpers.String("directory", downloadInfo.Path))
 	}
-	files, err := downloadArtifact(ks.Context(), downloadInfo, downloadFunc)
+	files, err := downloadArtifact(ctx, downloadInfo, downloadFunc)
 	if err != nil {
 		return nil, err
 	}
@@ -192,11 +233,12 @@ func downloadArtifacts(ctx context.Context, downloadInfo *metav1.DownloadInfo) (
 	var errs []error
 	for _, artifact := range artifactOrder {
 		artifactFiles, err := downloadArtifact(ctx, &metav1.DownloadInfo{
-			Target:    artifact,
-			Path:      downloadInfo.Path,
-			FileName:  fmt.Sprintf("%s.json", artifact),
-			AccountID: downloadInfo.AccountID,
-			AccessKey: downloadInfo.AccessKey,
+			Target:          artifact,
+			Path:            downloadInfo.Path,
+			FileName:        fmt.Sprintf("%s.json", artifact),
+			AccountID:       downloadInfo.AccountID,
+			AccessKey:       downloadInfo.AccessKey,
+			ControlsVersion: downloadInfo.ControlsVersion,
 		}, artifacts)
 		if err != nil {
 			logger.L().Ctx(ctx).Warning("error downloading", helpers.String("artifact", artifact), helpers.Error(err))
@@ -211,7 +253,7 @@ func downloadArtifacts(ctx context.Context, downloadInfo *metav1.DownloadInfo) (
 func downloadConfigInputs(ctx context.Context, downloadInfo *metav1.DownloadInfo) ([]string, error) {
 	tenant := tenantConfigFunc(ctx, downloadInfo.AccountID, downloadInfo.AccessKey, "", "", kubernetesAPIFunc())
 
-	controlsInputsGetter, _, err := configInputsGetterFunc(ctx, downloadInfo.Identifier, tenant.GetAccountID(), nil, false, false)
+	controlsInputsGetter, _, err := configInputsGetterFunc(ctx, downloadInfo.Identifier, tenant.GetAccountID(), downloadRelease(ctx, downloadInfo), false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +281,7 @@ func downloadExceptions(ctx context.Context, downloadInfo *metav1.DownloadInfo) 
 	tenant := tenantConfigFunc(ctx, downloadInfo.AccountID, downloadInfo.AccessKey, "", "", kubernetesAPIFunc())
 	// The downloaded file serves any later scan, so it must not carry the
 	// SecurityException CRDs of the cluster the kube-context points at today.
-	exceptionsGetter, _, err := exceptionsGetterFunc(ctx, "", tenant.GetAccountID(), nil, false, false)
+	exceptionsGetter, _, err := exceptionsGetterFunc(ctx, "", tenant.GetAccountID(), downloadRelease(ctx, downloadInfo), false, false)
 	if err != nil {
 		return nil, err
 	}
@@ -266,7 +308,7 @@ func downloadAttackTracks(ctx context.Context, downloadInfo *metav1.DownloadInfo
 	var err error
 	tenant := tenantConfigFunc(ctx, downloadInfo.AccountID, downloadInfo.AccessKey, "", "", kubernetesAPIFunc())
 
-	attackTracksGetter, err := attackTracksGetterFunc(ctx, "", tenant.GetAccountID(), nil, false)
+	attackTracksGetter, err := attackTracksGetterFunc(ctx, "", tenant.GetAccountID(), downloadRelease(ctx, downloadInfo), false)
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +336,7 @@ func downloadFramework(ctx context.Context, downloadInfo *metav1.DownloadInfo) (
 
 	tenant := tenantConfigFunc(ctx, downloadInfo.AccountID, downloadInfo.AccessKey, "", "", kubernetesAPIFunc())
 
-	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), true, nil, false, nil)
+	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), true, downloadRelease(ctx, downloadInfo), false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -396,7 +438,7 @@ func downloadControl(ctx context.Context, downloadInfo *metav1.DownloadInfo) ([]
 
 	tenant := tenantConfigFunc(ctx, downloadInfo.AccountID, downloadInfo.AccessKey, "", "", kubernetesAPIFunc())
 
-	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), false, nil, false, nil)
+	g, err := policyGetterFunc(ctx, nil, tenant.GetAccountID(), false, downloadRelease(ctx, downloadInfo), false, nil)
 	if err != nil {
 		return nil, err
 	}

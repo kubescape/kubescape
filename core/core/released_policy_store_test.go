@@ -91,7 +91,9 @@ func newRegolibraryReleases(t *testing.T) *regolibraryReleases {
 			fmt.Fprint(w, "frameworkName,ControlID,ControlName\n")
 		case "ControlID_RuleName":
 			fmt.Fprint(w, "ControlID,RuleName\n")
-		case "rules", "attack_tracks", "exceptions", "security_frameworks":
+		case "security_frameworks":
+			fmt.Fprint(w, `[{"name":"workloadscan"},{"name":"clusterscan"}]`)
+		case "rules", "attack_tracks", "exceptions":
 			fmt.Fprint(w, "[]")
 		default: // checksums.txt, checksums.sigstore.json: an unsigned release
 			http.NotFound(w, req)

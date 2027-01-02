@@ -1353,3 +1353,64 @@ func TestDownload_NilDownloadInfoReturnsError(t *testing.T) {
 	assert.EqualError(t, err, "uninitialized download parameters")
 	assert.Nil(t, res)
 }
+
+func TestDownloadPinnedRelease(t *testing.T) {
+	releases := newRegolibraryReleases(t)
+	withTenantConfig(t, &fakeTenantConfig{})
+	ks := NewKubescape(context.Background())
+	const tag = "v2.0.301"
+
+	dir := t.TempDir()
+	result, err := ks.Download(&metav1.DownloadInfo{Target: TargetArtifacts, Path: dir, ControlsVersion: tag})
+	require.NoError(t, err)
+	require.Len(t, result.Files, 6)
+	require.Equal(t, 1, releases.downloads(tag))
+	require.Zero(t, releases.downloads("v2"))
+	var nsa reporthandling.Framework
+	readJSONFile(t, filepath.Join(dir, "nsa.json"), &nsa)
+	require.Len(t, nsa.Controls, 3)
+	t.Logf("bundle: requested %s once, latest zero times, NSA has %d controls", tag, len(nsa.Controls))
+
+	id := nsa.Controls[0].ControlID
+	result, err = ks.Download(&metav1.DownloadInfo{Target: TargetControl, Identifier: id, Path: dir, ControlsVersion: tag})
+	require.NoError(t, err)
+	require.Equal(t, []string{filepath.Join(dir, strings.ToLower(id)+".json")}, result.Files)
+	require.Equal(t, 2, releases.downloads(tag))
+	require.Zero(t, releases.downloads("v2"))
+
+	const missing = "v0.0.0-does-not-exist"
+	emptyDir := t.TempDir()
+	_, err = ks.Download(&metav1.DownloadInfo{Target: TargetArtifacts, Path: emptyDir, ControlsVersion: missing})
+	require.ErrorContains(t, err, missing)
+	require.Positive(t, releases.downloads(missing))
+	require.Zero(t, releases.downloads("v2"))
+	entries, err := os.ReadDir(emptyDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	t.Logf("unavailable: requested %s, latest zero times, output directory empty", missing)
+
+	_, err = ks.Download(&metav1.DownloadInfo{Target: TargetFramework, Identifier: "nsa", Path: dir})
+	require.NoError(t, err)
+	require.Equal(t, 1, releases.downloads("v2"))
+	readJSONFile(t, filepath.Join(dir, "nsa.json"), &nsa)
+	require.Greater(t, len(nsa.Controls), 3)
+	t.Logf("default: requested latest once, NSA has %d controls", len(nsa.Controls))
+}
+
+func TestDownloadPinnedReleaseKeepsSharedCache(t *testing.T) {
+	dir := t.TempDir()
+	previous := getter.DefaultLocalStore
+	t.Cleanup(func() { getter.DefaultLocalStore = previous })
+	getter.DefaultLocalStore = dir
+	withTenantConfig(t, &fakeTenantConfig{})
+	withPolicyGetter(t, &fakePolicyGetter{framework: &reporthandling.Framework{PortalBase: armotypes.PortalBase{Name: "nsa"}}}, nil)
+	ks := NewKubescape(context.Background())
+
+	_, err := ks.Download(&metav1.DownloadInfo{Target: TargetFramework, Identifier: "nsa", Path: dir, ControlsVersion: "v2.0.36"})
+	require.ErrorContains(t, err, "shared artifact cache")
+
+	result, err := ks.Download(&metav1.DownloadInfo{Target: TargetFramework, Identifier: "nsa", ControlsVersion: "v2.0.36"})
+	require.NoError(t, err)
+	require.Equal(t, []string{filepath.Join(dir, "releases", "v2.0.36", "nsa.json")}, result.Files)
+	require.NoFileExists(t, filepath.Join(dir, "nsa.json"))
+}
