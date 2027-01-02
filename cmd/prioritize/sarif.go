@@ -27,9 +27,10 @@ const (
 	// can be computed from source; the finding's fingerprint is given
 	// instead, in the "<hash>:<occurrence>" form the upload action writes.
 	sarifLineHashKey = "primaryLocationLineHash"
-	// sarifMaxResults is the most results GitHub Code Scanning accepts in
-	// one run: it rejects a larger file.
-	sarifMaxResults = 25000
+	// sarifMaxResults is the most results GitHub Code Scanning keeps from one
+	// run: it accepts up to 25,000, but stores only the top 5,000 by severity
+	// and drops the rest without an error, which closes their alerts.
+	sarifMaxResults = 5000
 )
 
 // writeSARIF writes the ranking as a SARIF 2.1.0 report: one result per
@@ -48,7 +49,7 @@ func (r ranking) writeSARIF(out io.Writer) error {
 		results += len(item.TopFindings)
 	}
 	if results > sarifMaxResults {
-		return fmt.Errorf("the SARIF report would have %d results, more than the %d GitHub Code Scanning accepts in one run; narrow it with --namespace, --min-severity, --exposure, --loaded-only or --fixable-only", results, sarifMaxResults)
+		return fmt.Errorf("the SARIF report would have %d results, more than the %d GitHub Code Scanning keeps from one run (it drops the rest); narrow it with --namespace, --min-severity, --exposure, --loaded-only or --fixable-only", results, sarifMaxResults)
 	}
 	report, err := sarif.New(sarif.Version210)
 	if err != nil {

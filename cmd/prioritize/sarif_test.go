@@ -265,7 +265,7 @@ func TestSARIFSuccessiveRunsKeepEveryAlert(t *testing.T) {
 	require.Equal(t, 2, webCVE, "CVE-1 in the app and sidecar containers of web is two alerts")
 }
 
-// GitHub Code Scanning rejects a run with more than 25,000 results, so such a
+// GitHub Code Scanning keeps only the top 5,000 results of a run, so such a
 // report is an error, not a file that fails to upload.
 func TestSARIFTooManyResultsIsAnError(t *testing.T) {
 	findings := make([]string, 0, sarifMaxResults+1)
@@ -274,14 +274,14 @@ func TestSARIFTooManyResultsIsAnError(t *testing.T) {
 	}
 	answer := `{"total":1,"items":[{"rank":1,"score":70,"workload":{"namespace":"shop","kind":"Deployment","name":"web"},"exposure":{"value":"open"},"blast_radius":{"value":"none"},"top_findings":[` + strings.Join(findings, ",") + `]}]}`
 	stdout, _, _, err := runCommand(t, answer, nil, "--format", "sarif")
-	require.ErrorContains(t, err, "the SARIF report would have 25001 results, more than the 25000 GitHub Code Scanning accepts in one run; narrow it with --namespace")
+	require.ErrorContains(t, err, "the SARIF report would have 5001 results, more than the 5000 GitHub Code Scanning keeps from one run (it drops the rest); narrow it with --namespace")
 	require.Empty(t, stdout)
 
 	// At the limit it is written.
 	answer = strings.Replace(answer, ","+findings[sarifMaxResults], "", 1)
 	stdout, _, _, err = runCommand(t, answer, nil, "--format", "sarif")
 	require.NoError(t, err)
-	require.Contains(t, stdout, `"results": 25000`)
+	require.Contains(t, stdout, `"results": 5000`)
 }
 
 // A run with --include-controls ranks more findings than one without, so it
