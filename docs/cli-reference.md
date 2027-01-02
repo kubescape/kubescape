@@ -1838,6 +1838,18 @@ control, so nothing attributes them to a selected one — applying them anyway
 would edit the manifest for controls you excluded. Drop the selection flags to
 get profile drift remediation back; behaviour without them is unchanged.
 
+The profile is also skipped for a resource whose container runs another image
+than the one the profile was recorded for, with a warning that names both
+images. A profile that does not record its image is skipped with a warning too.
+An image pinned by digest is compared by its digest, any other by its name; a
+manifest does not say which image is running, so a tag that was pushed again is
+not detected.
+
+The image is also checked in the manifest itself, or in what the Kustomize
+overlay renders. If it changed after the scan, the profile is skipped with a
+warning; if it changes before the fixes are written, that file or overlay is
+not changed. Scan again and use the new report.
+
 A selection that matches nothing warns rather than fails, since a targeted
 control can legitimately have passed in that report:
 

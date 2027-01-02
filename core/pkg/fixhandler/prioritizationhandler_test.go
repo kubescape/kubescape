@@ -26,6 +26,7 @@ func driftProfile(annotations map[string]string, caps, syscalls []string) *stora
 	return &storagev1beta1.ContainerProfile{
 		ObjectMeta: metav1.ObjectMeta{Name: "profile", Annotations: annotations},
 		Spec: storagev1beta1.ContainerProfileSpec{
+			ImageTag:     "docker.io/library/nginx:latest",
 			Capabilities: caps,
 			Syscalls:     syscalls,
 		},
@@ -265,7 +266,7 @@ spec:
 						"kubescape.io/workload-container-name": "app",
 					},
 				},
-				"spec": map[string]any{},
+				"spec": map[string]any{"imageTag": "docker.io/library/nginx:latest"},
 			}
 			raw, err := json.Marshal(profile)
 			require.NoError(t, err)
@@ -354,7 +355,7 @@ resources:
 				"kubescape.io/workload-container-name": "app",
 			},
 		},
-		"spec": map[string]any{},
+		"spec": map[string]any{"imageTag": "docker.io/library/nginx:latest"},
 	}
 	raw, err := json.Marshal(profile)
 	require.NoError(t, err)
@@ -442,6 +443,7 @@ resources:
 			},
 		},
 		"spec": map[string]any{
+			"imageTag":     "docker.io/library/nginx:latest",
 			"capabilities": []string{"NET_ADMIN"},
 		},
 	}

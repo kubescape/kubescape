@@ -1209,6 +1209,24 @@ func (ksServer *KubescapeMcpserver) CallTool(ctx context.Context, name string, a
 				return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("profile workload name mismatch: expected %s, got %s", workloadNameStr, profileName), map[string]any{"expected_name": workloadNameStr, "got_name": profileName}), nil
 			}
 		}
+		var workloadMap map[string]any
+		if err := json.Unmarshal(rawManifest, &workloadMap); err != nil {
+			return mcpToolError(ErrCodeMarshalError, fmt.Sprintf("failed to read workload manifest: %v", err), nil), nil
+		}
+		// Without a container to compare, DetectProfileDrift returns nothing.
+		if liveImage, note := fixhandler.ProfileTarget(workloadMap, workloadKindStr, containerName); note == "" {
+			note = fixhandler.ProfileImageNote(profile, liveImage, func() []string {
+				ids, err := runningImageIDs(workloadMap, workloadKindStr, containerName, liveImage, typedPodLister(ctx, k8sClient.KubernetesClient, namespaceStr))
+				if err != nil {
+					logger.L().Ctx(ctx).Warning("could not read the running image of the workload; its container profile is compared by image name only",
+						helpers.String("namespace", namespaceStr), helpers.String("kind", workloadKindStr), helpers.String("name", workloadNameStr), helpers.Error(err))
+				}
+				return ids
+			})
+			if note != "" {
+				return mcpToolError(ErrCodeInvalidArgument, "profile image mismatch: "+note, map[string]any{"profile_image": profile.Spec.ImageTag, "profile_image_id": profile.Spec.ImageID, "live_image": liveImage}), nil
+			}
+		}
 		fixes := fixhandler.DetectProfileDrift(rawManifest, profile, workloadKindStr, containerName, 0)
 		fixesJson, err := json.MarshalIndent(fixes, "", "  ")
 		if err != nil {

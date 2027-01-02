@@ -37,7 +37,8 @@ func manifestIdentityOf(obj map[string]any) manifestIdentity {
 
 // verifyFixTargets checks the document indices used by the editor, before
 // applying any changes to the file. A moved resource requires a fresh scan, and
-// so does a field to remove that is no longer the scanned one.
+// so does a field to remove, or an image a profile was checked against, that is
+// no longer the scanned one.
 func verifyFixTargets(fixes []ResourceFixInfo, documents []manifestDocument) error {
 	counts := make(map[manifestIdentity]int, len(documents))
 	for _, doc := range documents {
@@ -68,6 +69,9 @@ func verifyFixTargets(fixes []ResourceFixInfo, documents []manifestDocument) err
 			return fmt.Errorf("resource %q at document index %d has a duplicate identity in the manifest; remove the duplicate, then re-scan and use the new report", expected.name, index)
 		}
 		if err := verifyRemovals(fix, documents[index].object); err != nil {
+			return err
+		}
+		if err := verifyProfileImage(fix, documents[index].object); err != nil {
 			return err
 		}
 	}

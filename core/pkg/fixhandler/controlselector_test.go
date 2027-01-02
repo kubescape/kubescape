@@ -241,7 +241,7 @@ func writeContainerProfile(t *testing.T, dir, kind, name, namespace, container s
 				"kubescape.io/workload-container-name": container,
 			},
 		},
-		"spec": map[string]any{},
+		"spec": map[string]any{"imageTag": "docker.io/library/nginx:latest"},
 	}
 	raw, err := json.Marshal(profile)
 	require.NoError(t, err)

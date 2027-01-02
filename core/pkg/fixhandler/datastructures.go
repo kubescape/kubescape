@@ -66,6 +66,11 @@ type ResourceFixInfo struct {
 	// rather than written back by ApplyChanges, and FilePath is empty.
 	inMemory bool
 
+	// profileImagePath is the path of the container image a container profile was
+	// checked against. It is set only when fixes come from the profile, and is
+	// checked again in the file before they are applied.
+	profileImagePath string
+
 	// isKustomizeOverlay marks a resource that originates from a Kustomize overlay.
 	// Its fix is written as a surgical patch under <overlay>/patches/ and registered
 	// in <overlay>/kustomization.yaml, preserving the shared base manifest untouched.

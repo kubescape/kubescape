@@ -279,11 +279,7 @@ func (h *FixHandler) tryRemoval(ctx context.Context, rfi *ResourceFixInfo, path,
 	if _, found := valueAtPath(rfi.Resource.GetObject(), parts); !found {
 		return errFieldNotScanned
 	}
-	manifest, read := manifests[rfi.FilePath]
-	if !read {
-		manifest = h.readRemovalManifest(rfi.FilePath)
-		manifests[rfi.FilePath] = manifest
-	}
+	manifest := h.currentManifest(rfi.FilePath, manifests)
 	if manifest.err != nil {
 		return manifest.err
 	}
@@ -311,6 +307,17 @@ type removalManifest struct {
 	// json is set instead of yaml for a JSON file the YAML editor cannot read.
 	// Fixes re-encode such a file, which has no limits on what can be removed.
 	json any
+}
+
+// currentManifest returns the manifest file at path as it is now, and reads it
+// once for all callers that share manifests.
+func (h *FixHandler) currentManifest(path string, manifests map[string]*removalManifest) *removalManifest {
+	manifest, read := manifests[path]
+	if !read {
+		manifest = h.readRemovalManifest(path)
+		manifests[path] = manifest
+	}
+	return manifest
 }
 
 func (h *FixHandler) readRemovalManifest(path string) *removalManifest {

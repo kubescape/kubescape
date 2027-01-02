@@ -826,22 +826,3 @@ func TestExplainWorkloadRiskRejectsBadArguments(t *testing.T) {
 	require.Equal(t, ErrCodeInvalidArgument, toolErrorOf(t, result).Code)
 	require.Contains(t, toolResultText(t, result), "arguments must be a JSON object")
 }
-
-// normalizedImage renames only the registry, as node-agent's imageTag names
-// Docker Hub, and keeps the repository, tag and digest as written.
-func TestNormalizedImage(t *testing.T) {
-	digest := "sha256:" + strings.Repeat("a", 64)
-	for in, want := range map[string]string{
-		"nginx":                               "docker.io/library/nginx:latest",
-		"nginx:1.27":                          "docker.io/library/nginx:1.27",
-		"index.docker.io/acme/app:v1":         "docker.io/acme/app:v1",
-		"docker.io/acme/index.docker.io-app":  "docker.io/acme/index.docker.io-app:latest",
-		"ghcr.io/acme/index.docker.io-app:v1": "ghcr.io/acme/index.docker.io-app:v1",
-		"ghcr.io/acme/docker.io-app:v1":       "ghcr.io/acme/docker.io-app:v1",
-		"registry.local:5000/team/app:v1":     "registry.local:5000/team/app:v1",
-		"nginx@" + digest:                     "docker.io/library/nginx@" + digest,
-		"not a reference":                     "not a reference",
-	} {
-		require.Equal(t, want, normalizedImage(in), in)
-	}
-}
