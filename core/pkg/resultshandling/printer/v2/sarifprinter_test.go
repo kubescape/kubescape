@@ -574,6 +574,30 @@ func TestSARIFCreateResult_PrioritizedResourceProperties(t *testing.T) {
 	})
 }
 
+// Consumers comparing with older reports rely on the original key and
+// the distinctions it makes between positions and review paths.
+func TestSARIFLegacyFingerprintCompatibility(t *testing.T) {
+	const first = "spec.template.spec.containers[0].securityContext.privileged"
+	const second = "spec.template.spec.containers[1].securityContext.privileged"
+	control := &reportsummary.ControlSummary{ControlID: "C-0057"}
+	sp := NewSARIFPrinter(false)
+	fingerprint := func(line, column int, reviewPath string) string {
+		t.Helper()
+		ac := fingerprintControlWithRules(fingerprintRule("rule-a", "", reviewPath))
+		result := sp.createResult(control, "deploy.yaml", "deploy.yaml",
+			locationresolver.Location{Line: line, Column: column}, &ac,
+			"apps/v1/Deployment/default/demo", nil, nil, nil)
+		return fingerprintOf(t, result)
+	}
+
+	// Captured from the location-sensitive writer before adding any new key.
+	original := fingerprint(12, 9, first)
+	require.Equal(t, "50b24f302fea8766a5a57fdb06960b3a33c04495447e6137be232a9d51186b7a", original)
+	assert.NotEqual(t, original, fingerprint(13, 9, first), "line shift")
+	assert.NotEqual(t, original, fingerprint(12, 12, first), "more precise column")
+	assert.NotEqual(t, original, fingerprint(12, 9, second), "different container at the same primary location")
+}
+
 func TestSARIFFindingFingerprintStableAcrossEvidenceOrdering(t *testing.T) {
 	left := fingerprintControlWithRules(
 		fingerprintRule("rule-b", "spec.template.spec.containers[1].image", "spec.template.spec.containers[1].securityContext.privileged"),
@@ -2546,6 +2570,55 @@ func BenchmarkSARIFFingerprintSort(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestSARIFSnapshotFindingCorrelation(t *testing.T) {
+	const id = "apps/v1/Deployment/default/demo"
+	const locationKey = "kubescapeFindingFingerprint"
+	const logicalKey = "kubescapeLogicalFindingFingerprint"
+	render := func(snapshot, shifted bool, container int) *sarif.Result {
+		t.Helper()
+		session := gitLabSessionFixture(t, "C-0057", 8.0)
+		source := session.ResourceSource[id]
+		path := filepath.Join(source.Path, source.RelativePath)
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		data = append(data, []byte("      - name: sidecar\n        image: nginx:1.23\n        securityContext: {privileged: true}\n")...)
+		if shifted {
+			data = append([]byte("# comment\n"), data...)
+		}
+		require.NoError(t, os.WriteFile(path, data, 0600)) // #nosec G703 -- temporary fixture
+		if snapshot {
+			session.ManifestDigests = cautils.ManifestDigests{path: sha256.Sum256(data)}
+		}
+		paths := session.ResourcesResult[id].AssociatedControls[0].ResourceAssociatedRules[0].Paths
+		paths[0].ReviewPath = fmt.Sprintf("spec.template.spec.containers[%d].securityContext.privileged", container)
+		paths[0].FixPath.Path = paths[0].ReviewPath
+
+		var output bytes.Buffer
+		require.NoError(t, NewSARIFPrinter(false).writeConfigurationSARIF(context.Background(), &output, session))
+		var report sarif.Report
+		require.NoError(t, json.Unmarshal(output.Bytes(), &report))
+		require.Len(t, report.Runs, 1)
+		require.Len(t, report.Runs[0].Results, 1)
+		return report.Runs[0].Results[0]
+	}
+
+	legacy := render(false, false, 0)
+	before := render(true, false, 0)
+	after := render(true, true, 0)
+	other := render(true, true, 1)
+	require.NotContains(t, legacy.PartialFingerprints, logicalKey)
+	require.NotEmpty(t, legacy.PartialFingerprints[locationKey])
+	require.Equal(t, legacy.PartialFingerprints[locationKey], before.PartialFingerprints[locationKey])
+	require.Equal(t, 13, *before.Locations[0].PhysicalLocation.Region.StartLine)
+	require.Equal(t, 14, *after.Locations[0].PhysicalLocation.Region.StartLine)
+	require.NotEmpty(t, after.PartialFingerprints[locationKey])
+	require.NotEqual(t, before.PartialFingerprints[locationKey], after.PartialFingerprints[locationKey])
+	require.NotEmpty(t, before.PartialFingerprints[logicalKey])
+	require.Equal(t, before.PartialFingerprints[logicalKey], after.PartialFingerprints[logicalKey])
+	require.NotEmpty(t, other.PartialFingerprints[logicalKey])
+	require.NotEqual(t, after.PartialFingerprints[logicalKey], other.PartialFingerprints[logicalKey])
 }
 
 func TestSARIFSnapshotFingerprintRequiresResolvedField(t *testing.T) {
