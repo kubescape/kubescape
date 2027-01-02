@@ -502,6 +502,9 @@ var clientPasswordFlags = map[string]passwordFlag{
 	"mongostat":    {"-p", true, ""},
 	"mongotop":     {"-p", true, ""},
 	"mongofiles":   {"-p", true, ""},
+	// openssl enc takes the legacy password flag -k as a separate word.
+	// Attached must stay false so -kfile and -key are not treated as passwords.
+	"openssl": {"-k", false, ""},
 }
 
 // getoptValue reads word as a group of short options of a getopt option
@@ -674,6 +677,21 @@ type argState struct {
 	// pendingConfigureSet is set when only aws configure set asks to mask the
 	// next word, so an AWS option there is not the value.
 	pendingConfigureSet bool
+	// npmConfigSet tracks npm [config] set KEY VALUE so registry credentials
+	// such as //registry.npmjs.org/:_authToken are masked.
+	npmConfigSet npmConfigSetWord
+	// htpasswd tracks htpasswd -b [-n] [-D|-i] [file] user password.
+	htpasswd        bool
+	htpasswdBatch   bool
+	htpasswdNoFile  bool
+	htpasswdDelete  bool
+	htpasswdOptsEnd bool
+	htpasswdValue   bool
+	htpasswdPos     int
+	// mount is set when mount (or mount.*) is the command, and
+	// pendingMountOptions when the next word is the value of -o / --options.
+	mount               bool
+	pendingMountOptions bool
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
@@ -870,6 +888,103 @@ func (s *argState) nextConfigureSet(word string) bool {
 		s.configureSet = configureSetNone
 	}
 	return s.configureSet == configureSetValue || s.configureSet == configureSetSecret && !s.awsOptionValue
+}
+
+type npmConfigSetWord int
+
+const (
+	npmConfigSetNone npmConfigSetWord = iota
+	npmConfigSetConfig
+	npmConfigSetSet
+	npmConfigSetKey
+	npmConfigSetValue
+)
+
+// nextNPMConfigSet tracks npm [config] set KEY VALUE and reports whether the
+// next word is the value of a secret key such as //registry.npmjs.org/:_authToken
+// or :_password.
+func (s *argState) nextNPMConfigSet(word string, started bool) bool {
+	switch {
+	case s.npmConfigSet == npmConfigSetValue:
+		s.npmConfigSet = npmConfigSetNone
+	case s.npmConfigSet != npmConfigSetNone && strings.HasPrefix(word, "-"):
+		// Skip npm flags between subcommands and the key.
+	case word == "config" && (s.npmConfigSet == npmConfigSetConfig || s.noCommand && !started):
+		s.npmConfigSet = npmConfigSetSet
+	case word == "set" && (s.npmConfigSet == npmConfigSetSet || s.npmConfigSet == npmConfigSetConfig):
+		s.npmConfigSet = npmConfigSetKey
+	case s.npmConfigSet == npmConfigSetKey && isSecretName(word) && !strings.Contains(word, "="):
+		s.npmConfigSet = npmConfigSetValue
+	default:
+		if s.npmConfigSet != npmConfigSetConfig {
+			s.npmConfigSet = npmConfigSetNone
+		}
+	}
+	return s.npmConfigSet == npmConfigSetValue
+}
+
+// nextHtpasswd reads an argument of htpasswd and reports whether the next
+// positional argument is the batch-mode password (-b).
+func (s *argState) nextHtpasswd(word string) bool {
+	if s.htpasswdValue {
+		s.htpasswdValue = false
+		return false
+	}
+	if !s.htpasswdOptsEnd {
+		if word == "--" {
+			s.htpasswdOptsEnd = true
+			return false
+		}
+		if len(word) > 1 && word[0] == '-' && word[1] != '-' {
+			for i := 1; i < len(word); i++ {
+				switch word[i] {
+				case 'b':
+					s.htpasswdBatch = true
+				case 'n':
+					s.htpasswdNoFile = true
+				case 'D', 'i':
+					s.htpasswdDelete = true
+				case 'C', 'r':
+					if i == len(word)-1 {
+						s.htpasswdValue = true
+					}
+					return false
+				}
+			}
+			return false
+		}
+	}
+	s.htpasswdPos++
+	if !s.htpasswdBatch || s.htpasswdDelete {
+		return false
+	}
+	passwordAfter := 2
+	if s.htpasswdNoFile {
+		passwordAfter = 1
+	}
+	return s.htpasswdPos == passwordAfter
+}
+
+// redactMountOptions masks secret-named key=value entries in a comma-separated
+// mount option string such as username=app,password=SECRET,vers=3.0.
+func redactMountOptions(value string, depth int) string {
+	parts := strings.Split(value, ",")
+	changed := false
+	for i, part := range parts {
+		if name, val, ok := strings.Cut(part, "="); ok && val != "" && assignmentNamePattern.MatchString(name) {
+			if (!isBool(val) || isPasswordName(name)) && isSecretName(name) {
+				parts[i] = name + "=" + redactedValue
+				changed = true
+			} else if next := redactArgAt(val, depth+1); next != val {
+				parts[i] = name + "=" + next
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return redactArgAt(value, depth)
+	}
+	return strings.Join(parts, ",")
 }
 
 // Commands that run the command given after them.
@@ -1128,6 +1243,8 @@ func redactEnvSplitPayload(payload string, depth int, declared bool) string {
 			masked = state.redactUserValue(word)
 		case state.pendingCookie:
 			masked = state.redactCookie(word)
+		case state.pendingMountOptions:
+			masked = redactMountOptions(word, state.depth)
 		case state.pendingProxy:
 			masked = redactProxy(state.redactToolArg(word))
 		default:
@@ -1395,6 +1512,15 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 		if (name == "keytool" || name == "jarsigner") && !s.noCommand && (!s.started || afterWrapper) {
 			s.keytool = true
 		}
+		if name == "npm" && (!s.started || afterWrapper) {
+			s.npmConfigSet = npmConfigSetConfig
+		}
+		if (name == "mount" || strings.HasPrefix(name, "mount.")) && (!s.started || afterWrapper) {
+			s.mount = true
+		}
+		if name == "htpasswd" && !s.noCommand && (!s.started || afterWrapper) {
+			s.htpasswd = true
+		}
 		// Only a wrapper at the command position runs the next word.
 		_, wrapper := wrapperCommands[name]
 		s.afterWrapper = wrapper && (!s.started || afterWrapper)
@@ -1420,6 +1546,7 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	if !assignment && base == "sshpass" {
 		s.sshpassOptions = true
 	}
+	wasStarted := s.started
 	s.started = !shellGroup && (s.started || strings.HasPrefix(word, "-") || !assignment)
 	_, clientPassword := s.passwordFlags[word]
 	for _, pf := range s.groupedFlags {
@@ -1443,6 +1570,10 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	configureSecret := s.nextConfigureSet(word)
 	s.pendingConfigureSet = configureSecret && !s.pendingSecret
 	s.pendingSecret = s.pendingSecret || configureSecret
+	npmSecret := s.nextNPMConfigSet(word, wasStarted)
+	htpasswdSecret := s.htpasswd && (wasStarted || word != "htpasswd" && word[strings.LastIndex(word, "/")+1:] != "htpasswd") && s.nextHtpasswd(word)
+	s.pendingSecret = s.pendingSecret || npmSecret || htpasswdSecret
+	s.pendingMountOptions = s.mount && (word == "-o" || word == "--options")
 	// An lftp option group ending in c, e or u, such as -du, takes the next
 	// word as its value.
 	var lftpOpt byte
@@ -1467,7 +1598,7 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 			s.pendingUser = seps
 		}
 	}
-	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired || s.configureSet == configureSetValue
+	s.pendingClientValue = clientPassword || s.pendingUser != "" || valueRequired || s.configureSet == configureSetValue || npmSecret || htpasswdSecret
 	// After --password, true or false is the password. A word starting with
 	// '-' may still be the next flag, as in --password --port 80.
 	// The value of aws configure set is never a switch either.
@@ -1479,13 +1610,13 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	// The value of an sshpass option is not a flag of its own, so it gives the
 	// next word no meaning: in sshpass -P -c -pSECRET, -c is the prompt.
 	if wasSSHPassValue {
-		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
+		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy, s.pendingMountOptions = false, false, false, false, false, false, false, false
 		s.pendingUser, s.pendingRef = "", ""
 	}
 	// A file name is not read as flags, as -sEreport:v2 in curl -o
 	// -sEreport:v2, so it gives the next word no meaning either.
 	if fileName {
-		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy = false, false, false, false, false, false, false
+		s.pendingSecret, s.pendingScript, s.pendingLftpScript, s.pendingClientValue, s.pendingPassword, s.pendingCookie, s.pendingProxy, s.pendingMountOptions = false, false, false, false, false, false, false, false
 		s.pendingUser = ""
 	}
 	// When another client is named too, as in curl -h mysql -E -pSECRET with
@@ -1869,6 +2000,19 @@ func (s *argState) redactClientFlag(word string) (string, bool) {
 			}
 		}
 	}
+	if s.mount {
+		if value, ok := strings.CutPrefix(word, "--options="); ok {
+			return "--options=" + redactMountOptions(value, s.depth), true
+		}
+		if len(word) > 2 && strings.HasPrefix(word, "-o") {
+			return "-o" + redactMountOptions(word[2:], s.depth), true
+		}
+	}
+	if s.npmConfigSet == npmConfigSetKey {
+		if key, value, ok := strings.Cut(word, "="); ok && value != "" && isSecretName(key) {
+			return key + "=" + redactedValue, true
+		}
+	}
 	return "", false
 }
 
@@ -2175,6 +2319,8 @@ func redactShellWords(script string, state argState) []lftpEdit {
 			masked = state.redactUserValue(word)
 		case state.pendingCookie:
 			masked = state.redactCookie(word)
+		case state.pendingMountOptions:
+			masked = redactMountOptions(word, state.depth)
 		case state.pendingProxy:
 			masked = redactProxy(state.redactToolArg(word))
 		default:
@@ -4320,6 +4466,8 @@ func redactCommandLine(parts ...[]string) {
 				argv[i] = state.redactUserValue(arg)
 			case state.pendingCookie:
 				argv[i] = state.redactCookie(arg)
+			case state.pendingMountOptions:
+				argv[i] = redactMountOptions(arg, state.depth)
 			case state.pendingProxy:
 				argv[i] = redactProxy(state.redactToolArg(arg))
 			default:

@@ -2893,3 +2893,192 @@ func TestRedactCommandLine_KeytoolNeedsACommand(t *testing.T) {
 	redactCommandLine(command, args)
 	assert.Equal(t, []string{"-keypass:file", "token=store"}, args)
 }
+
+func TestRedact_HtpasswdOpensslNpmMount(t *testing.T) {
+	t.Run("argv", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			command  []string
+			args     []string
+			wantCmd  []string
+			wantArgs []string
+		}{
+			{
+				name:    "htpasswd -b -c",
+				command: []string{"htpasswd", "-b", "-c", "/auth/htpasswd", "admin", "FAKEHTPASSWD5"},
+				wantCmd: []string{"htpasswd", "-b", "-c", "/auth/htpasswd", "admin", "XXXXXX"},
+			},
+			{
+				name:    "htpasswd -bc grouped",
+				command: []string{"htpasswd", "-bc", "/auth/htpasswd", "admin", "FAKEHTPASSWD5"},
+				wantCmd: []string{"htpasswd", "-bc", "/auth/htpasswd", "admin", "XXXXXX"},
+			},
+			{
+				name:    "htpasswd -nb stdout no file",
+				command: []string{"htpasswd", "-nb", "admin", "FAKEHTPASSWD5"},
+				wantCmd: []string{"htpasswd", "-nb", "admin", "XXXXXX"},
+			},
+			{
+				name:    "htpasswd -bC cost option",
+				command: []string{"htpasswd", "-bC", "10", "/auth/htpasswd", "admin", "FAKEHTPASSWD5"},
+				wantCmd: []string{"htpasswd", "-bC", "10", "/auth/htpasswd", "admin", "XXXXXX"},
+			},
+			{
+				name:    "htpasswd -b password starting with dash",
+				command: []string{"htpasswd", "-b", "/auth/htpasswd", "admin", "-s3cret"},
+				wantCmd: []string{"htpasswd", "-b", "/auth/htpasswd", "admin", "XXXXXX"},
+			},
+			{
+				name:    "htpasswd -b -- before positionals",
+				command: []string{"htpasswd", "-b", "--", "/auth/htpasswd", "admin", "FAKEHTPASSWD5"},
+				wantCmd: []string{"htpasswd", "-b", "--", "/auth/htpasswd", "admin", "XXXXXX"},
+			},
+			{
+				name:    "htpasswd without -b unchanged",
+				command: []string{"htpasswd", "-c", "/auth/htpasswd", "admin"},
+				wantCmd: []string{"htpasswd", "-c", "/auth/htpasswd", "admin"},
+			},
+			{
+				name:    "htpasswd -bD delete unchanged",
+				command: []string{"htpasswd", "-bD", "/auth/htpasswd", "admin"},
+				wantCmd: []string{"htpasswd", "-bD", "/auth/htpasswd", "admin"},
+			},
+			{
+				name:     "htpasswd split across command and args",
+				command:  []string{"htpasswd", "-b"},
+				args:     []string{"/auth/htpasswd", "admin", "FAKEHTPASSWD5"},
+				wantCmd:  []string{"htpasswd", "-b"},
+				wantArgs: []string{"/auth/htpasswd", "admin", "XXXXXX"},
+			},
+			{
+				name:    "openssl enc -k",
+				command: []string{"openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-k", "FAKEOPENSSL6", "-in", "/d/a", "-out", "/d/a.enc"},
+				wantCmd: []string{"openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-k", "XXXXXX", "-in", "/d/a", "-out", "/d/a.enc"},
+			},
+			{
+				name:    "openssl enc -k value starting with dash",
+				command: []string{"openssl", "enc", "-aes-256-cbc", "-k", "-FAKEOPENSSL6"},
+				wantCmd: []string{"openssl", "enc", "-aes-256-cbc", "-k", "XXXXXX"},
+			},
+			{
+				name:    "openssl enc -kfile unchanged",
+				command: []string{"openssl", "enc", "-aes-256-cbc", "-kfile", "/etc/key", "-in", "/d/a"},
+				wantCmd: []string{"openssl", "enc", "-aes-256-cbc", "-kfile", "/etc/key", "-in", "/d/a"},
+			},
+			{
+				name:    "curl -k unchanged",
+				command: []string{"curl", "-k", "https://example.com"},
+				wantCmd: []string{"curl", "-k", "https://example.com"},
+			},
+			{
+				name:    "npm config set _authToken",
+				command: []string{"npm", "config", "set", "//registry.npmjs.org/:_authToken", "FAKENPM7"},
+				wantCmd: []string{"npm", "config", "set", "//registry.npmjs.org/:_authToken", "XXXXXX"},
+			},
+			{
+				name:    "npm config set _password",
+				command: []string{"npm", "config", "set", "//registry.example.com/:_password", "FAKENPM7"},
+				wantCmd: []string{"npm", "config", "set", "//registry.example.com/:_password", "XXXXXX"},
+			},
+			{
+				name:    "npm set _authToken",
+				command: []string{"npm", "set", "//registry.npmjs.org/:_authToken", "FAKENPM7"},
+				wantCmd: []string{"npm", "set", "//registry.npmjs.org/:_authToken", "XXXXXX"},
+			},
+			{
+				name:    "npm config set _authToken=value",
+				command: []string{"npm", "config", "set", "//registry.npmjs.org/:_authToken=FAKENPM7"},
+				wantCmd: []string{"npm", "config", "set", "//registry.npmjs.org/:_authToken=XXXXXX"},
+			},
+			{
+				name:    "npm config set non-secret unchanged",
+				command: []string{"npm", "config", "set", "//registry.npmjs.org/:username", "alice"},
+				wantCmd: []string{"npm", "config", "set", "//registry.npmjs.org/:username", "alice"},
+			},
+			{
+				name:    "npm config set via entrypoint args",
+				args:    []string{"config", "set", "//registry.npmjs.org/:_authToken", "FAKENPM7"},
+				wantArgs: []string{"config", "set", "//registry.npmjs.org/:_authToken", "XXXXXX"},
+			},
+			{
+				name:    "mount -o password=",
+				command: []string{"mount", "-t", "cifs", "//files/share", "/mnt", "-o", "username=app,password=FAKECIFS8"},
+				wantCmd: []string{"mount", "-t", "cifs", "//files/share", "/mnt", "-o", "username=app,password=XXXXXX"},
+			},
+			{
+				name:    "mount.cifs -o pass=",
+				command: []string{"/sbin/mount.cifs", "//files/share", "/mnt", "-o", "user=app,pass=FAKECIFS8,vers=3.0"},
+				wantCmd: []string{"/sbin/mount.cifs", "//files/share", "/mnt", "-o", "user=app,pass=XXXXXX,vers=3.0"},
+			},
+			{
+				name:    "mount -o attached",
+				command: []string{"mount", "-t", "cifs", "-ousername=app,password=FAKECIFS8", "//files/share", "/mnt"},
+				wantCmd: []string{"mount", "-t", "cifs", "-ousername=app,password=XXXXXX", "//files/share", "/mnt"},
+			},
+			{
+				name:    "mount --options=",
+				command: []string{"mount", "-t", "cifs", "--options=username=app,password=FAKECIFS8", "//files/share", "/mnt"},
+				wantCmd: []string{"mount", "-t", "cifs", "--options=username=app,password=XXXXXX", "//files/share", "/mnt"},
+			},
+			{
+				name:    "mount --options next arg",
+				command: []string{"mount", "-t", "cifs", "--options", "username=app,password=FAKECIFS8", "//files/share", "/mnt"},
+				wantCmd: []string{"mount", "-t", "cifs", "--options", "username=app,password=XXXXXX", "//files/share", "/mnt"},
+			},
+			{
+				name:    "mount non-secret options unchanged",
+				command: []string{"mount", "-t", "cifs", "//files/share", "/mnt", "-o", "username=app,domain=CORP,ro"},
+				wantCmd: []string{"mount", "-t", "cifs", "//files/share", "/mnt", "-o", "username=app,domain=CORP,ro"},
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				cmd := slices.Clone(tc.command)
+				args := slices.Clone(tc.args)
+				if tc.args != nil {
+					redactCommandLine(cmd, args)
+				} else {
+					redactCommandLine(cmd)
+				}
+				assert.Equal(t, tc.wantCmd, cmd)
+				assert.Equal(t, tc.wantArgs, args)
+			})
+		}
+	})
+
+	t.Run("shell", func(t *testing.T) {
+		tests := []struct {
+			in, want string
+		}{
+			{
+				`htpasswd -b -c /auth/htpasswd admin FAKEHTPASSWD5`,
+				`htpasswd -b -c /auth/htpasswd admin XXXXXX`,
+			},
+			{
+				`openssl enc -aes-256-cbc -pbkdf2 -k FAKEOPENSSL6 -in /d/a -out /d/a.enc`,
+				`openssl enc -aes-256-cbc -pbkdf2 -k XXXXXX -in /d/a -out /d/a.enc`,
+			},
+			{
+				`npm config set //registry.npmjs.org/:_authToken FAKENPM7 && npm publish`,
+				`npm config set //registry.npmjs.org/:_authToken XXXXXX && npm publish`,
+			},
+			{
+				`npm config set //registry.npmjs.org/:_authToken=FAKENPM7 && npm publish`,
+				`npm config set //registry.npmjs.org/:_authToken=XXXXXX && npm publish`,
+			},
+			{
+				`mount -t cifs //files/share /mnt -o username=app,password=FAKECIFS8`,
+				`mount -t cifs //files/share /mnt -o username=app,password=XXXXXX`,
+			},
+			{
+				`mount -t cifs //files/share /mnt -o "username=app,password=FAKECIFS8,vers=3.0"`,
+				`mount -t cifs //files/share /mnt -o "username=app,password=XXXXXX,vers=3.0"`,
+			},
+		}
+		for _, tc := range tests {
+			t.Run(tc.in, func(t *testing.T) {
+				assert.Equal(t, tc.want, redactArg(tc.in))
+			})
+		}
+	})
+}
