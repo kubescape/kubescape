@@ -2145,6 +2145,47 @@ different finding. Findings are pooled across all images of a multi-image
 report. Both reports must be of the same
 kind.
 
+The `sarif`, `gitlab-sast`, `gitlab-codequality` and `github-actions` formats
+place a new finding on the line its head scan resolved, which the head report
+carries in its `findingLocations` field. The diff opens no manifest: a line
+comes from the bytes the head scan read, so editing a file after the scan
+doesn't move it. A finding without a line there is reported on line 1, and its
+GitHub Actions annotation has no `line=`.
+
+#### The `findingLocations` field
+
+`kubescape scan --format json` writes this optional field. It maps the
+`resourceID` of a resource to the lines of its findings:
+
+```json
+"findingLocations": {
+  "path=2282957127/api=/v1//Pod/web": {
+    "line": 4,
+    "evidence": [
+      {"controlID": "C-0057", "path": "spec.containers[0].securityContext.privileged", "line": 14},
+      {"controlID": "C-0041", "path": "metadata.name", "evidenceResourceID": "path=2282957127/api=/v1//ServiceAccount/sa", "line": 19}
+    ]
+  }
+}
+```
+
+| Key | Meaning |
+|-----|---------|
+| `line` | The line of the resource's own document, its `kind` key, for a finding with no field path, such as one about a whole control or a fix command. Left out when unknown |
+| `evidence` | One entry per evidence path of the resource's controls (`failedPath`, `reviewPath`, `deletePath` or `fixPath.path`): the `controlID`, the `path` without a leading `$.`, the `evidenceResourceID` when the path belongs to another resource, and its `line` |
+
+The scan writes a line only for a plain YAML or JSON manifest whose bytes still
+match the digest it took of them while scanning, so a line is never one of a
+changed file. Resources rendered from Helm, Kustomize or Terraform, RBAC
+subjects, and evidence in another file get no line, and neither does a key
+that two different lines were found for. The field is left out when it is empty, and from
+`--hide` and `--encrypt` reports, whose source paths can't be read. It is not
+in YAML output.
+
+A report without the field, such as one written before it existed, is compared
+as before. So is one whose field is malformed: an entry whose `line` is not a
+whole number from 1 to 2147483647 is ignored.
+
 ### Flags
 
 | Flag | Description | Default |

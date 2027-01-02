@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/findinglocations"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	"github.com/kubescape/opa-utils/exceptions"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
@@ -126,6 +127,11 @@ type scanReport struct {
 	SummaryDetails               summaryDetails    `json:"summaryDetails"`
 	Metadata                     reportMetadata    `json:"metadata,omitempty"`
 	ScanCoverage                 scanCoverage      `json:"scanCoverage,omitempty"`
+	// FindingLocations is the findingLocations field as written. It is parsed
+	// leniently into locations: a report without it, or with a malformed one,
+	// is compared and located as before.
+	FindingLocations json.RawMessage `json:"findingLocations,omitempty"`
+	locations        *findinglocations.Table
 }
 
 type resourceEntry struct {
@@ -505,6 +511,7 @@ func parseReport(data []byte) (*scanReport, error) {
 			return nil, fmt.Errorf("invalid report scanCoverage: %w", err)
 		}
 	}
+	report.locations = findinglocations.Parse(topLevel[findinglocations.FieldName])
 	if err := validateReport(&report); err != nil {
 		return nil, err
 	}

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/findinglocations"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 )
@@ -58,6 +59,10 @@ type ChangeSet struct {
 	Unchanged    []ControlChange `json:"unchanged"`
 	Incomparable []ControlChange `json:"incomparable,omitempty"`
 	Warnings     []string        `json:"warnings,omitempty"`
+
+	// headLocations is the head report's findingLocations field, for the CI
+	// formats to find the line of a finding.
+	headLocations *findinglocations.Table
 }
 
 type key struct {
@@ -616,6 +621,7 @@ func localManifestIdentity(resource resourceEntry) (string, bool) {
 }
 
 func populateSourcePaths(cs *ChangeSet, base, head *scanReport) {
+	cs.headLocations = head.locations
 	basePaths := buildSourcePathMap(base)
 	headPaths := buildSourcePathMap(head)
 	if len(basePaths) == 0 && len(headPaths) == 0 {

@@ -305,7 +305,7 @@ func PrintSARIF(w io.Writer, cs *ChangeSet, threshold string) error {
 				InformationURI: diffToolURI,
 				Rules:          sarifRules(regressions.all()),
 			}},
-			Results: sarifResults(regressions.all()),
+			Results: sarifResults(regressions.all(), newHeadLines(cs)),
 		}},
 	}
 	return encodeJSON(w, report)
@@ -408,13 +408,14 @@ func sarifRules(findings []ciFinding) []diffSARIFRule {
 	return rules
 }
 
-func sarifResults(findings []ciFinding) []diffSARIFResult {
+func sarifResults(findings []ciFinding, lines *headLines) []diffSARIFResult {
 	results := make([]diffSARIFResult, 0, len(findings))
 	for _, finding := range findings {
 		change := finding.Change
-		artifactURI := change.ResourceID
+		artifactURI, line := change.ResourceID, 1
 		if sourcePath, ok := normalizeRepoRelativePath(change.SourcePath); ok {
 			artifactURI = (&url.URL{Path: sourcePath}).String()
+			line = lines.lineOrFirst(change)
 		}
 		results = append(results, diffSARIFResult{
 			RuleID:  change.ControlID,
@@ -423,7 +424,7 @@ func sarifResults(findings []ciFinding) []diffSARIFResult {
 			Locations: []diffSARIFLocation{{
 				PhysicalLocation: diffSARIFPhysicalLocation{
 					ArtifactLocation: diffSARIFArtifactLocation{URI: artifactURI},
-					Region:           diffSARIFRegion{StartLine: 1},
+					Region:           diffSARIFRegion{StartLine: line},
 				},
 			}},
 			Properties: map[string]string{
@@ -469,7 +470,7 @@ func PrintGitLabSAST(w io.Writer, cs *ChangeSet, threshold string) error {
 			EndTime:   diffGitLabTime,
 			Status:    "success",
 		},
-		Vulnerabilities: gitLabVulnerabilities(regressions.all()),
+		Vulnerabilities: gitLabVulnerabilities(regressions.all(), newHeadLines(cs)),
 	}
 	return encodeJSON(w, report)
 }
@@ -531,7 +532,7 @@ type diffGitLabIdentifier struct {
 	URL   string `json:"url,omitempty"`
 }
 
-func gitLabVulnerabilities(findings []ciFinding) []diffGitLabVuln {
+func gitLabVulnerabilities(findings []ciFinding, lines *headLines) []diffGitLabVuln {
 	vulns := make([]diffGitLabVuln, 0, len(findings))
 	for _, finding := range findings {
 		change := finding.Change
@@ -545,6 +546,7 @@ func gitLabVulnerabilities(findings []ciFinding) []diffGitLabVuln {
 		}}
 		if sourcePath, ok := normalizeRepoRelativePath(change.SourcePath); ok {
 			location.File = sourcePath
+			location.StartLine = lines.lineOrFirst(change)
 			// GitLab SAST derives its vulnerability signature from report type,
 			// primary identifier (identifiers[0]), and location (file + lines).
 			// Prepend a resource-scoped primary identifier so distinct resources

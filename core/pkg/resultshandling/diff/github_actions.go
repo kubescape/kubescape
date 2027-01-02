@@ -25,6 +25,7 @@ const (
 // summary to GITHUB_STEP_SUMMARY when configured.
 func PrintGitHubActions(w io.Writer, cs *ChangeSet, threshold string) error {
 	findings := Regressions(cs, threshold).all()
+	lines := newHeadLines(cs)
 	ew := errWriter{w: w}
 
 	limit := len(findings)
@@ -42,6 +43,15 @@ func PrintGitHubActions(w io.Writer, cs *ChangeSet, threshold string) error {
 		// in the message. Emit file= when SourcePath carries a repository
 		// manifest path.
 		if sourcePath, ok := normalizeRepoRelativePath(f.Change.SourcePath); ok {
+			if line := lines.line(f.Change); line > 0 {
+				ew.printf("::error file=%s,line=%d,title=%s::%s\n",
+					printer.EscapeWorkflowProperty(sourcePath),
+					line,
+					printer.EscapeWorkflowProperty(title),
+					printer.EscapeWorkflowData(buildPostureAnnotationMessage(f)),
+				)
+				continue
+			}
 			ew.printf("::error file=%s,title=%s::%s\n",
 				printer.EscapeWorkflowProperty(sourcePath),
 				printer.EscapeWorkflowProperty(title),
