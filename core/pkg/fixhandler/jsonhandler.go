@@ -46,7 +46,7 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 	allDocuments := list.New()
 	allDocuments.PushBackList(documents)
 
-	fixedNodes, err := yqlib.NewAllAtOnceEvaluator().EvaluateCandidateNodes(yamlExpression, allDocuments)
+	fixedNodes, err := evaluateJSONFixOperations(yamlExpression, allDocuments)
 	if err != nil {
 		return "", fmt.Errorf("error fixing JSON, %w", err)
 	}
@@ -69,6 +69,146 @@ func applyFixToJSONContent(ctx context.Context, jsonAsString, yamlExpression str
 
 	encoded := preserveJSONIntegerLiterals(fixed.String(), fixedNodes, integerLiterals)
 	return layout.apply(encoded), nil
+}
+
+// evaluateJSONFixOperations validates each path against the current JSON
+// document before yq evaluates it. In particular, a mapping key must not
+// be reinterpreted as an index into a sequence by the fallback evaluator.
+func evaluateJSONFixOperations(expression string, documents *list.List) (*list.List, error) {
+	if strings.TrimSpace(expression) == "" {
+		return yqlib.NewAllAtOnceEvaluator().EvaluateCandidateNodes(expression, documents)
+	}
+
+	parts, err := splitYAMLPipeline(expression)
+	if err != nil {
+		return nil, err
+	}
+
+	for i := 0; i < len(parts); i++ {
+		part := strings.TrimSpace(parts[i])
+
+		if separateDocumentSelector.MatchString(part) && i+1 < len(parts) &&
+			strings.HasPrefix(strings.TrimSpace(parts[i+1]), ".") {
+			i++
+			part += " | " + strings.TrimSpace(parts[i])
+		}
+
+		operations, err := parseYAMLOperations(part)
+		if err != nil {
+			return nil, err
+		}
+
+		for _, operation := range operations {
+			for element := documents.Front(); element != nil; element = element.Next() {
+				node := element.Value.(*yqlib.CandidateNode)
+				if operation.document >= 0 && node.GetDocument() != uint(operation.document) {
+					continue
+				}
+				if err := validateJSONMappingPath(node, operation.path); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		documents, err = yqlib.NewAllAtOnceEvaluator().EvaluateCandidateNodes(part, documents)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return documents, nil
+}
+
+// validateJSONMappingPath rejects mapping-key operations on existing
+// sequences, including sequences reached through wildcard paths.
+func validateJSONMappingPath(node *yqlib.CandidateNode, path []yamlPathPart) error {
+	if node == nil || len(path) == 0 {
+		return nil
+	}
+
+	part := path[0]
+
+	if !part.sequence {
+		if node.Kind == yqlib.SequenceNode {
+			return fmt.Errorf("cannot apply mapping key %q to a JSON sequence; re-scan and use the new report", part.key)
+		}
+
+		if node.Kind != yqlib.MappingNode {
+			return nil
+		}
+
+		// yq treats '*' and '?' in mapping keys as patterns, even when
+		// quoted. Fix paths identify literal keys, not mapping patterns.
+		// Reject expanded matches rather than editing unintended keys.
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := node.Content[i].Value
+			if !matchesJSONMappingKey(key, part.key) {
+				continue
+			}
+			if key != part.key {
+				return fmt.Errorf("mapping key %q would match nonliteral key %q; re-scan and use the new report", part.key, key)
+			}
+			if err := validateJSONMappingPath(node.Content[i+1], path[1:]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if node.Kind == yqlib.MappingNode {
+		return fmt.Errorf("cannot apply sequence index to a JSON mapping; re-scan and use the new report")
+	}
+
+	if node.Kind != yqlib.SequenceNode {
+		return nil
+	}
+
+	if part.wildcard {
+		for _, child := range node.Content {
+			if err := validateJSONMappingPath(child, path[1:]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if part.index < 0 || part.index >= len(node.Content) {
+		return nil
+	}
+
+	return validateJSONMappingPath(node.Content[part.index], path[1:])
+}
+
+// matchesJSONMappingKey follows yq's byte-based mapping-key pattern semantics:
+// '*' matches zero or more bytes and '?' matches one byte.
+func matchesJSONMappingKey(name, pattern string) bool {
+	ni, pi := 0, 0
+	star, retry := -1, 0
+
+	for ni < len(name) {
+		switch {
+		case pi < len(pattern) && pattern[pi] == '*':
+			star = pi
+			retry = ni
+			pi++
+		case pi < len(pattern) &&
+			(pattern[pi] == '?' || pattern[pi] == name[ni]):
+			ni++
+			pi++
+		case star >= 0:
+			retry++
+			ni = retry
+			pi = star + 1
+		default:
+			return false
+		}
+	}
+
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+
+	return pi == len(pattern)
 }
 
 // jsonLayout is the whitespace a JSON manifest was written with: the indent

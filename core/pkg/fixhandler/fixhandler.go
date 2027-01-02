@@ -2915,7 +2915,34 @@ func normalizeFixPath(fixPath string) (string, bool) {
 	if !safeFixPath.MatchString(fixPath) {
 		fixPath = bracketedMetadataKey.ReplaceAllString(fixPath, `${1}${2}."${3}${4}${5}"`)
 	}
+	fixPath = normalizeNumericFixKeys(fixPath)
 	return fixPath, safeFixPath.MatchString(fixPath)
+}
+
+// numericFixKeyToken matches numeric brackets and quoted path tokens.
+// Matching quoted tokens separately prevents rewriting bracket-like text
+// inside an already quoted key.
+var numericFixKeyToken = regexp.MustCompile(`\[(?:[0-9]+|'[0-9]+'|"[0-9]+")\]|"[^"\\]*"|'[^'\\]*'`)
+
+// normalizeNumericFixKeys converts explicitly quoted numeric map keys,
+// and legacy unquoted digit brackets that cannot fit in int, to quoted
+// path keys. In-range unquoted indices retain their list semantics.
+func normalizeNumericFixKeys(path string) string {
+	return numericFixKeyToken.ReplaceAllStringFunc(path, func(token string) string {
+		if token[0] != '[' {
+			return token
+		}
+
+		key := token[1 : len(token)-1]
+
+		if key[0] == '\'' || key[0] == '"' {
+			key = key[1 : len(key)-1]
+		} else if _, err := strconv.Atoi(key); err == nil {
+			return token
+		}
+
+		return `."` + key + `"`
+	})
 }
 
 // needlesslyQuotedKey matches a quoted key that the path grammar also takes
