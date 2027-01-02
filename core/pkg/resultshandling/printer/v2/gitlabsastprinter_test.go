@@ -568,8 +568,10 @@ func TestGitLabImageScan_MergesPackageFoundAtSeveralLocations(t *testing.T) {
 	const app, helper = "app-binary", "helper-binary"
 
 	for name, matches := range map[string]match.Matches{
-		"high first": match.NewMatches(at(app, "go1.22.0", "High", "1.22.5"), at(helper, "go1.22.0", "Low", "1.22.5", "1.23.1")),
-		"low first":  match.NewMatches(at(app, "go1.22.0", "Low", "1.22.5"), at(helper, "go1.22.0", "High", "1.22.5", "1.23.1")),
+		"high first":         match.NewMatches(at(app, "go1.22.0", "High", "1.22.5"), at(helper, "go1.22.0", "Low", "1.22.5", "1.23.1")),
+		"low first":          match.NewMatches(at(app, "go1.22.0", "Low", "1.22.5"), at(helper, "go1.22.0", "High", "1.22.5", "1.23.1")),
+		"padded high first":  match.NewMatches(at(app, "go1.22.0", " High ", "1.22.5"), at(helper, "go1.22.0", "Low", "1.22.5", "1.23.1")),
+		"padded high second": match.NewMatches(at(app, "go1.22.0", "Low", "1.22.5"), at(helper, "go1.22.0", " High ", "1.22.5", "1.23.1")),
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Equal(t, 2, matches.Count())
@@ -588,7 +590,7 @@ func TestGitLabImageScan_MergesPackageFoundAtSeveralLocations(t *testing.T) {
 		assert.Contains(t, report.Vulnerabilities[0].Description, "Fix available in version(s): 1.22.4, 1.22.5.")
 	})
 
-	for _, severities := range [][2]string{{"Unknown", "Negligible"}, {"Negligible", "Unknown"}} {
+	for _, severities := range [][2]string{{"Unknown", "Negligible"}, {"Negligible", "Unknown"}, {" Unknown ", "Negligible"}, {"Negligible", " Unknown "}} {
 		t.Run(severities[0]+" then "+severities[1], func(t *testing.T) {
 			matches := match.NewMatches(at(app, "go1.22.0", severities[0], "1.22.4"), at(helper, "go1.22.0", severities[1], "1.22.5"))
 			report := gitLabImageReportFor(t, []cautils.ImageScanData{{Image: "app:1.0", Matches: matches}})

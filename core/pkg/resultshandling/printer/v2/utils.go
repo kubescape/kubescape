@@ -211,7 +211,7 @@ func enrichResultWithSeverity(result resourcesresults.Result, summary *reportsum
 
 // severityRank returns a comparable rank for a severity string; unknown values rank lowest.
 func severityRank(severity string) int {
-	switch strings.ToLower(severity) {
+	switch strings.ToLower(strings.TrimSpace(severity)) {
 	case "critical":
 		return 4
 	case "high":

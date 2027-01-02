@@ -140,7 +140,8 @@ func collectImageFindings(imageScanData []cautils.ImageScanData) ([]ghImageFindi
 
 func mergeDuplicateCVE(dst *imageprinter.CVE, src imageprinter.CVE) {
 	// Negligible and Unknown share the lowest rank, but only Negligible says something.
-	unknown := dst.Severity == "" || strings.EqualFold(dst.Severity, "Unknown")
+	dstSeverity := strings.TrimSpace(dst.Severity)
+	unknown := dstSeverity == "" || strings.EqualFold(dstSeverity, "Unknown")
 	if unknown || severityRank(src.Severity) > severityRank(dst.Severity) {
 		dst.Severity = src.Severity
 	}
