@@ -2947,3 +2947,183 @@ func TestRedactCommandLine_KeytoolNeedsACommand(t *testing.T) {
 	redactCommandLine(command, args)
 	assert.Equal(t, []string{"-keypass:file", "token=store"}, args)
 }
+
+// Secret-named URL query parameters are masked in the query component only;
+// paths, fragments and shell boundaries stay intact.
+func TestRedactURLQuerySecrets(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"https://api.example.com/data?token=" + fake + "&page=2", "https://api.example.com/data?token=XXXXXX&page=2"},
+		{"curl https://api.example.com/data?api_key=" + fake + "&page=2", "curl https://api.example.com/data?api_key=XXXXXX&page=2"},
+		{"https://api.example.com/data?token=" + fake + "#section", "https://api.example.com/data?token=XXXXXX#section"},
+		{"https://api.example.com/data?api%5Fkey=" + fake, "https://api.example.com/data?api%5Fkey=XXXXXX"},
+		{`curl "https://api.example.com/a&b?token=` + fake + `"`, `curl "https://api.example.com/a&b?token=XXXXXX"`},
+		{"https://api.example.com/data?x=1&y=2", "https://api.example.com/data?x=1&y=2"},
+		{"https://api.example.com/data#frag?token=" + fake, "https://api.example.com/data#frag?token=" + fake},
+		{`curl "https://api.example.com/data?token=` + fake + `&page=2"`, `curl "https://api.example.com/data?token=XXXXXX&page=2"`},
+		{"curl https://api.example.com/data?token=" + fake + " && echo done", "curl https://api.example.com/data?token=XXXXXX && echo done"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.in, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestRedactURLQuerySecrets_Regressions(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{
+			name: "script with quoted header and secret URL",
+			in:   `echo "hi" https://h/[REDACTED]?token=` + fake + `; rm -rf /`,
+			want: `echo "hi" https://h/[REDACTED]?token=XXXXXX; rm -rf /`,
+		},
+		{
+			name: "second URL after fragment URL is still masked",
+			in:   `curl -H "Accept: [REDACTED]" https://h/r#f; curl https://h/r2?token=` + fake,
+			want: `curl -H "Accept: [REDACTED]" https://h/r#f; curl https://h/r2?token=XXXXXX`,
+		},
+		{
+			name: "URL after leading space inside quotes keeps quoted boundary",
+			in:   `echo " https://h/[REDACTED]?token=a b"`,
+			want: `echo " https://h/[REDACTED]?token=XXXXXX"`,
+		},
+		{
+			name: "URL inside command substitution does not consume closing paren",
+			in:   `echo "$(curl https://h/?token=` + fake + `)"; mysql -p` + fake,
+			want: `echo "$(curl https://h/?token=XXXXXX)"; mysql -pXXXXXX`,
+		},
+		{
+			name: "quoted query value inside URL word keeps quote and masks whole value",
+			in:   `curl https://h/?token='ONE;TWO' -uuser:` + fake,
+			want: `curl https://h/?token='XXXXXX' -uuser:XXXXXX`,
+		},
+		{
+			name: "shell-escaped query separator is preserved",
+			in:   `curl https://h/?token=ONE\&ref=main -uuser:` + fake,
+			want: `curl https://h/?token=XXXXXX\&ref=main -uuser:XXXXXX`,
+		},
+		{
+			name: "quoted URL with shell-escaped query separator is preserved",
+			in:   `curl "https://h/?token=ONE\&ref=main" -uuser:` + fake,
+			want: `curl "https://h/?token=XXXXXX\&ref=main" -uuser:XXXXXX`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactArg(tc.in))
+		})
+	}
+}
+
+func TestRedactCommandLine_URLQuerySecrets(t *testing.T) {
+	tests := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{
+			name: "direct URL argument keeps non-secret query parameters",
+			in:   []string{"curl", "https://h/r?ref=main&token=" + fake},
+			want: []string{"curl", "https://h/r?ref=main&token=XXXXXX"},
+		},
+		{
+			name: "direct URL argument masks semicolon inside token",
+			in:   []string{"curl", "https://h/r?token=ab;c"},
+			want: []string{"curl", "https://h/r?token=XXXXXX"},
+		},
+		{
+			name: "script argument is parsed as shell and masks both secrets",
+			in:   []string{"ssh", "host", "curl https://h/?token=ONE;mysql -p" + fake},
+			want: []string{"ssh", "host", "curl https://h/?token=XXXXXX;mysql -pXXXXXX"},
+		},
+		{
+			name: "postgres URL query password in command argument",
+			in:   []string{"curl", "postgres://h/db?user=u&password=" + fake},
+			want: []string{"curl", "postgres://h/db?user=u&password=XXXXXX"},
+		},
+		{
+			name: "jdbc postgres URL query password in command argument",
+			in:   []string{"curl", "jdbc:postgresql://h/db?user=u&password=" + fake},
+			want: []string{"curl", "jdbc:postgresql://h/db?user=u&password=XXXXXX"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := append([]string(nil), tc.in...)
+			redactCommandLine(got)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestRedactRawURLQuerySecrets(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{
+			name: "apostrophe in prose is not an opening quote",
+			in:   `don't use https://h/?token=` + fake + ` and keep this text`,
+			want: `don't use https://h/?token=XXXXXX and keep this text`,
+		},
+		{
+			name: "apostrophe in prose does not hide later URL",
+			in:   `don't use https://a/#f or https://b/?token=` + fake,
+			want: `don't use https://a/#f or https://b/?token=XXXXXX`,
+		},
+		{
+			name: "single-quoted raw URL keeps both quotes",
+			in:   `'https://h/?token=` + fake + `'`,
+			want: `'https://h/?token=XXXXXX'`,
+		},
+		{
+			name: "apostrophe inside raw query value is masked",
+			in:   `https://h/repo?token=pa'ssword`,
+			want: `https://h/repo?token=XXXXXX`,
+		},
+		{
+			name: "escaped JSON quote does not open a URL boundary",
+			in:   `{"note":"say \"hi\"","url":"https://h/?token=` + fake + `"}`,
+			want: `{"note":"say \"hi\"","url":"https://h/?token=XXXXXX"}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactURLPasswordsRaw(tc.in))
+		})
+	}
+}
+
+func TestRedactURLQuerySecrets_ManyURLs(t *testing.T) {
+	input := strings.Repeat("http://a ", 28000)
+	start := time.Now()
+	assert.Equal(t, input, redactURLPasswordsRaw(input))
+	assert.Less(t, time.Since(start), 2*time.Second)
+
+	start = time.Now()
+	assert.Equal(t, input, redactURLPasswords(input))
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+func TestRedactAnnotations_NonHTTPURLQuerySecrets(t *testing.T) {
+	obj := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name": "app",
+			"annotations": map[string]any{
+				"example.com/postgres": "postgres://h/db?user=u&password=" + fake,
+				"example.com/jdbc":     "jdbc:postgresql://h/db?user=u&password=" + fake,
+				"example.com/note":     "don't use https://h/?token=" + fake + " and keep this text",
+			},
+		},
+	}
+	w := workloadinterface.NewWorkloadObj(obj)
+	redactAnnotations(w)
+	annotations := w.GetAnnotations()
+	assert.Equal(t, "postgres://h/db?user=u&password=XXXXXX", annotations["example.com/postgres"])
+	assert.Equal(t, "jdbc:postgresql://h/db?user=u&password=XXXXXX", annotations["example.com/jdbc"])
+	assert.Equal(t, "don't use https://h/?token=XXXXXX and keep this text", annotations["example.com/note"])
+}

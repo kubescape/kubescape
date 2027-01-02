@@ -3,6 +3,7 @@ package opaprocessor
 import (
 	"encoding/json"
 	"maps"
+	"net/url"
 	"reflect"
 	"regexp"
 	"slices"
@@ -308,13 +309,6 @@ func isFlagValue(word string) bool {
 	return !flagPattern.MatchString(word) && !isBool(word)
 }
 
-// redactWord masks the secret part of a single argument: the value of a
-// secret NAME=value or --name=value, the value of an "Authorization: ..."
-// style header, and the password of a URL.
-func redactWord(word string) string {
-	return redactWordAt(word, 0)
-}
-
 func redactWordAt(word string, depth int) string {
 	if !redactionWithinLimits(word, depth) {
 		return redactedValue
@@ -330,20 +324,330 @@ func redactWordAt(word string, depth int) string {
 			return name + "=" + redactedValue
 		}
 		if value != "" {
-			return name + "=" + redactArgAt(value, depth+1)
+			return name + "=" + redactArgAtMode(value, depth+1, false)
 		}
 	}
-	return redactSubstitutionsAt(redactURLPasswords(word), depth)
+	if strings.Contains(word, "$(") || strings.ContainsRune(word, '`') ||
+		strings.Contains(word, "<(") || strings.Contains(word, ">(") {
+		return redactSubstitutionsAt(redactURLPasswords(word), depth)
+	}
+	return redactSubstitutionsAt(redactURLPasswordsRaw(word), depth)
+}
+
+func startsURLScheme(s string) bool {
+	i := 0
+	if i < len(s) && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z')) {
+		i++
+	} else {
+		return false
+	}
+	for i < len(s) {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-' {
+			i++
+			continue
+		}
+		break
+	}
+	return strings.HasPrefix(s[i:], "://")
 }
 
 // redactURLPasswords masks URL passwords before any shell splitting, since a
 // password may contain ;, & or | that would otherwise break the URL apart.
 func redactURLPasswords(s string) string {
+	return redactURLPasswordsMode(s, false, 0)
+}
+
+func redactURLPasswordsRaw(s string) string {
+	return redactURLPasswordsMode(s, true, 0)
+}
+
+func isWordByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+// quoteFrame is one quoting scope: the top level, a command substitution, or a
+// backtick substitution. Inside "$(...)" quotes and parentheses belong to the
+// substitution, not to the enclosing double quote.
+type quoteFrame struct {
+	quote      byte
+	parenDepth int
+	backtick   bool
+}
+
+// shellQuoteContexts returns the active quote at each byte of s using POSIX
+// shell quoting rules, including nested command substitutions. Computing it
+// once keeps URL redaction linear in the input size.
+func shellQuoteContexts(s string) []byte {
+	ctx := make([]byte, len(s)+1)
+	stack := []quoteFrame{{}}
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		top := &stack[len(stack)-1]
+		ctx[i] = top.quote
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if top.backtick {
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '`' {
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		if top.quote == '\'' {
+			if c == '\'' {
+				top.quote = 0
+			}
+			continue
+		}
+		if c == '\\' {
+			escaped = true
+			continue
+		}
+		if top.quote == '"' {
+			if c == '"' {
+				top.quote = 0
+				continue
+			}
+			if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+				stack = append(stack, quoteFrame{parenDepth: 1})
+				i++
+				continue
+			}
+			if c == '`' {
+				stack = append(stack, quoteFrame{backtick: true})
+			}
+			continue
+		}
+		switch {
+		case c == '\'' || c == '"':
+			top.quote = c
+		case c == '`':
+			stack = append(stack, quoteFrame{backtick: true})
+		case c == '$' && i+1 < len(s) && s[i+1] == '(':
+			stack = append(stack, quoteFrame{parenDepth: 1})
+			i++
+		case top.parenDepth > 0 && c == '(':
+			top.parenDepth++
+		case top.parenDepth > 0 && c == ')':
+			top.parenDepth--
+			if top.parenDepth == 0 {
+				stack = stack[:len(stack)-1]
+			}
+		}
+	}
+	ctx[len(s)] = stack[len(stack)-1].quote
+	return ctx
+}
+
+// rawQuoteContexts returns the quote that encloses each byte of a raw value,
+// such as an annotation, a direct argument or a reference. An apostrophe
+// inside a word, as in "don't", is plain text, not an opening quote.
+func rawQuoteContexts(s string) []byte {
+	ctx := make([]byte, len(s)+1)
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ctx[i] = quote
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch quote {
+		case '"':
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				quote = 0
+			}
+		case '\'':
+			if c == '\'' {
+				quote = 0
+			}
+		default:
+			switch {
+			case c == '"':
+				quote = '"'
+			case c == '\'' && (i == 0 || !isWordByte(s[i-1])):
+				quote = '\''
+			}
+		}
+	}
+	ctx[len(s)] = quote
+	return ctx
+}
+
+// urlSpanEnd returns the end of the URL that starts at start, given the quote
+// state at that position. It preserves shell boundaries: quoted URLs may
+// contain metacharacters, while unquoted URLs end at them. A quote that opens
+// inside an unquoted URL word extends the span to its closing quote.
+func urlSpanEnd(s string, start int, quote byte, raw bool) int {
+	if quote != 0 {
+		for k := start; k < len(s); k++ {
+			if quote == '"' && s[k] == '\\' && k+1 < len(s) {
+				k++
+				continue
+			}
+			if s[k] == quote {
+				return k
+			}
+		}
+		return len(s)
+	}
+	if raw {
+		for k := start; k < len(s); k++ {
+			if s[k] == '\\' && k+1 < len(s) {
+				k++
+				continue
+			}
+			c := s[k]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' {
+				return k
+			}
+		}
+		return len(s)
+	}
+	var local byte
+	for k := start; k < len(s); k++ {
+		c := s[k]
+		if local == '\'' {
+			if c == '\'' {
+				local = 0
+			}
+			continue
+		}
+		if local == '"' {
+			if c == '\\' && k+1 < len(s) {
+				k++
+				continue
+			}
+			if c == '"' {
+				local = 0
+			}
+			continue
+		}
+		if c == '\\' && k+1 < len(s) {
+			k++
+			continue
+		}
+		if c == '\'' || c == '"' {
+			local = c
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' || c == '&' || c == '|' || c == '(' || c == ')' || c == '<' || c == '>' || c == '`' {
+			return k
+		}
+	}
+	return len(s)
+}
+
+func redactURLPasswordsMode(s string, raw bool, depth int) string {
 	if !strings.Contains(s, "://") {
 		return s
 	}
 	s = urlPasswordPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
-	return urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+	s = urlTokenPattern.ReplaceAllString(s, "${1}"+redactedValue+"@")
+
+	// Mask the values of query parameters whose names look like secrets. Only
+	// the query component of each URL is touched, so path and fragment text
+	// (including an "&" that is part of a path) is preserved.
+	var quoteAt []byte
+	if raw {
+		quoteAt = rawQuoteContexts(s)
+	} else {
+		quoteAt = shellQuoteContexts(s)
+	}
+	var b strings.Builder
+	i := 0
+	schemeRe := regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://`)
+	for {
+		loc := schemeRe.FindStringIndex(s[i:])
+		if loc == nil {
+			b.WriteString(s[i:])
+			break
+		}
+		startIdx := i + loc[0]
+		b.WriteString(s[i:startIdx])
+		endIdx := urlSpanEnd(s, startIdx, quoteAt[startIdx], raw)
+		b.WriteString(maskURLQueryMode(s[startIdx:endIdx], raw, depth))
+		i = endIdx
+	}
+	return b.String()
+}
+
+func maskURLQueryMode(rawURL string, raw bool, depth int) string {
+	fragStart := len(rawURL)
+	if i := strings.Index(rawURL, "#"); i >= 0 {
+		fragStart = i
+	}
+	q := strings.Index(rawURL[:fragStart], "?")
+	if q < 0 {
+		return rawURL
+	}
+	rest := rawURL[q+1 : fragStart]
+	frag := ""
+	if fragStart < len(rawURL) {
+		frag = rawURL[fragStart:]
+	}
+	return rawURL[:q+1] + maskURLQueryParams(rest, raw, depth) + frag
+}
+
+// maskURLQueryParams masks secret-named query parameter values in one query
+// string. A shell-escaped separator such as \& keeps its backslash so the
+// surrounding command still reads the ampersand as literal text.
+func maskURLQueryParams(query string, raw bool, depth int) string {
+	var b strings.Builder
+	start := 0
+	for i := 0; i < len(query); i++ {
+		if query[i] != '&' {
+			continue
+		}
+		backslashes := 0
+		for j := i - 1; j >= start && query[j] == '\\'; j-- {
+			backslashes++
+		}
+		sepStart := i
+		if backslashes%2 == 1 {
+			sepStart = i - 1
+		}
+		b.WriteString(maskURLQueryParam(query[start:sepStart], raw, depth))
+		b.WriteString(query[sepStart : i+1])
+		start = i + 1
+	}
+	b.WriteString(maskURLQueryParam(query[start:], raw, depth))
+	return b.String()
+}
+
+func maskURLQueryParam(param string, raw bool, depth int) string {
+	eq := strings.IndexByte(param, '=')
+	if eq <= 0 {
+		return param
+	}
+	name := param[:eq]
+	value := param[eq+1:]
+	decoded := name
+	if d, err := url.QueryUnescape(name); err == nil {
+		decoded = d
+	}
+	if isSecretName(decoded) {
+		if len(value) >= 2 && (value[0] == '\'' || value[0] == '"') && value[len(value)-1] == value[0] {
+			return name + "=" + value[:1] + redactedValue + value[len(value)-1:]
+		}
+		return name + "=" + redactedValue
+	}
+	if depth+1 > maxRedactionDepth {
+		return name + "=" + redactedValue
+	}
+	return name + "=" + redactURLPasswordsMode(value, raw, depth+1)
 }
 
 // redactJSONSecrets masks the string value of each inline JSON pair whose key
@@ -1889,7 +2193,10 @@ func (s *argState) redactToolArg(word string) string {
 	if masked, ok := s.redactClientFlag(word); ok {
 		return masked
 	}
-	return redactArgAt(word, s.depth)
+	// Direct URL values use raw mode, but script-like arguments keep shell
+	// mode so command names and separators survive.
+	raw := startsURLScheme(word) && !strings.ContainsAny(word, " \t\n")
+	return redactArgAtMode(word, s.depth, raw)
 }
 
 func (s *argState) redactClientFlag(word string) (string, bool) {
@@ -1979,7 +2286,7 @@ func redactCookieValueAt(value string, depth int) string {
 	if _, cookieVal, ok := strings.Cut(value, "="); ok && cookieVal != "" {
 		return redactedValue
 	}
-	return redactArgAt(value, depth)
+	return redactArgAtMode(value, depth, false)
 }
 
 // redactProxy masks the password of a proxy given without a scheme, as in
@@ -2023,9 +2330,9 @@ func redactUserPasswordAt(value, seps string, depth int) string {
 	}
 	i := strings.IndexAny(value, seps)
 	if i < 0 || i == len(value)-1 {
-		return redactArgAt(value, depth)
+		return redactArgAtMode(value, depth, false)
 	}
-	masked := redactArgAt(value[:i], depth) + value[i:i+1] + redactedValue
+	masked := redactArgAtMode(value[:i], depth, false) + value[i:i+1] + redactedValue
 	// The ) of a process substitution, as in <(printf user:password), stays.
 	if isProcessSubstitutionStart(value, 0) && i > 1 && scanCommandSubstitution(value, 0) == len(value)-1 {
 		masked += ")"
@@ -2047,10 +2354,20 @@ func redactArg(arg string) string {
 }
 
 func redactArgAt(arg string, depth int) string {
+	return redactArgAtMode(arg, depth, false)
+}
+
+func redactArgAtMode(arg string, depth int, raw bool) string {
 	if !redactionWithinLimits(arg, depth) {
 		return redactedValue
 	}
-	arg = redactURLPasswords(arg)
+	if raw {
+		arg = redactURLPasswordsRaw(arg)
+	} else if strings.ContainsAny(arg, shellSeparators) {
+		arg = redactURLPasswords(arg)
+	} else {
+		arg = redactURLPasswordsRaw(arg)
+	}
 	// A JSON arg, as in {"api_key": "x"}, is data, not a script, even with spaces.
 	if trimmed := strings.TrimLeft(arg, " \t\n"); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		arg = redactJSONSecrets(arg)
@@ -2259,7 +2576,7 @@ func redactShellWords(script string, state argState) []lftpEdit {
 		case state.pendingSecret && !state.pendingConfigureSet && (state.pendingClientValue || isFlagValue(word+closing) || state.pendingPassword && isBool(word) || isQuoted(raw) && !isBool(word)):
 			masked = redactedValue
 		case state.pendingFile:
-			masked = redactArgAt(word, state.depth)
+			masked = redactArgAtMode(word, state.depth, false)
 		case state.pendingScript:
 			masked = state.redactScriptArg(word)
 		case state.pendingUser != "":
@@ -4398,13 +4715,13 @@ func redactCommandLine(parts ...[]string) {
 			}
 			switch {
 			case isReferenceValue(state.pendingRef, arg):
-				argv[i] = redactURLPasswords(arg)
+				argv[i] = redactURLPasswordsRaw(arg)
 			case state.isConfigureSetValue(arg, false):
 				argv[i] = redactedValue
 			case state.pendingSecret && !state.pendingConfigureSet && (state.pendingClientValue || isFlagValue(arg) || state.pendingPassword && isBool(arg)):
 				argv[i] = redactedValue
 			case state.pendingFile:
-				argv[i] = redactArgAt(arg, state.depth)
+				argv[i] = redactArgAtMode(arg, state.depth, true)
 			case state.pendingScript:
 				argv[i] = state.redactScriptArg(arg)
 			case state.pendingUser != "":
@@ -4504,7 +4821,7 @@ func redactAnnotations(workload workloadinterface.IWorkload) {
 			if v, ok := value.(string); ok && !isBool(v) && isSecretName(name) {
 				annotations[key] = redactedValue
 			} else if ok {
-				annotations[key] = redactURLPasswords(v)
+				annotations[key] = redactURLPasswordsRaw(v)
 			}
 		}
 	}
@@ -4789,7 +5106,7 @@ func redactVolumes(workload workloadinterface.IWorkload) {
 		volume, _ := v.(map[string]any)
 		if gitRepo, ok := volume["gitRepo"].(map[string]any); ok {
 			if repository, ok := gitRepo["repository"].(string); ok {
-				gitRepo["repository"] = redactURLPasswords(repository)
+				gitRepo["repository"] = redactURLPasswordsRaw(repository)
 			}
 		}
 		if flexVolume, ok := volume["flexVolume"].(map[string]any); ok {
