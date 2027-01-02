@@ -550,3 +550,100 @@ func TestGetPolicyCmd_FlagCompletions(t *testing.T) {
 		})
 	}
 }
+
+func TestPolicyTest_RegoPackageValidationWithRunUpdateAndJUnit(t *testing.T) {
+	root := t.TempDir()
+
+	validDir := filepath.Join(root, "valid-rule")
+	_, err := runCmd(t, "policy", "init", validDir)
+	require.NoError(t, err)
+
+	wrongDir := filepath.Join(root, "wrong-pkg")
+	wrongCase := filepath.Join(wrongDir, "test", "empty-expected")
+	require.NoError(t, os.MkdirAll(filepath.Join(wrongCase, "input"), 0o750))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(wrongDir, "rule.metadata.json"),
+		[]byte(`{"name":"wrong-pkg","ruleLanguage":"rego","match":[{"apiGroups":[""],"apiVersions":["v1"],"resources":["pods"]}]}`+"\n"),
+		0o600,
+	))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(wrongDir, "raw.rego"),
+		[]byte("package mycompany.rules\n\ndeny[{\"alertMessage\": msg}] {\n\tmsg := \"finding\"\n}\n"),
+		0o600,
+	))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(wrongCase, "input", "pod.yaml"),
+		[]byte("apiVersion: v1\nkind: Pod\nmetadata:\n  name: demo\nspec:\n  containers:\n    - name: app\n      image: nginx:latest\n"),
+		0o600,
+	))
+	require.NoError(t, os.WriteFile(filepath.Join(wrongCase, "expected.json"), []byte("[]\n"), 0o600))
+
+	t.Run("unselected wrong-package sibling does not block --run", func(t *testing.T) {
+		out, err := runCmd(t, "policy", "test", root, "--run", "^valid-rule/")
+		require.NoError(t, err, out)
+		assert.Contains(t, out, "PASS valid-rule/clean")
+		assert.Contains(t, out, "PASS valid-rule/flagged")
+		assert.Contains(t, out, "2/2 cases passed")
+		assert.NotContains(t, out, "wrong-pkg")
+	})
+
+	t.Run("unselected wrong-package sibling does not block --update --run and still guards shared baselines", func(t *testing.T) {
+		validFlaggedExpected := filepath.Join(validDir, "test", "flagged", "expected.json")
+		require.NoError(t, os.WriteFile(validFlaggedExpected, []byte("[]\n"), 0o600))
+
+		out, err := runCmd(t, "policy", "test", root, "--update", "--run", "^valid-rule/flagged$")
+		require.NoError(t, err, out)
+		assert.Contains(t, out, "UPDATED valid-rule/flagged")
+		assert.Contains(t, out, "1 case(s) updated")
+
+		aliasDir := filepath.Join(validDir, "test", "alias")
+		symlinkOrSkip(t, wrongCase, aliasDir)
+		t.Cleanup(func() { _ = os.Remove(aliasDir) })
+
+		out, err = runCmd(t, "policy", "test", root, "--update", "--run", "^valid-rule/alias$")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot update case valid-rule/alias")
+		assert.Contains(t, err.Error(), "wrong-pkg/empty-expected")
+		assert.NotContains(t, out, "UPDATED")
+	})
+
+	t.Run("selected wrong-package rule fails case and writes fresh JUnit error report", func(t *testing.T) {
+		reportPath := filepath.Join(t.TempDir(), "policy.xml")
+		require.NoError(t, os.WriteFile(reportPath, []byte("stale"), 0o600))
+
+		out, err := runCmd(t, "policy", "test", root, "--run", "^wrong-pkg/", "--junit-report", reportPath)
+		require.ErrorContains(t, err, "1 test case(s) failed")
+		assert.Contains(t, out, "FAIL wrong-pkg/empty-expected:")
+		assert.Contains(t, out, `package "mycompany.rules" is never evaluated`)
+		assert.Contains(t, out, "0/1 cases passed")
+
+		report := readJUnitReport(t, reportPath)
+		assert.Equal(t, 1, report.Tests)
+		assert.Equal(t, 0, report.Failures)
+		assert.Equal(t, 1, report.Errors)
+		require.Len(t, report.Suites, 1)
+		assert.Equal(t, "wrong-pkg", report.Suites[0].Name)
+		require.Len(t, report.Suites[0].Cases, 1)
+		c := report.Suites[0].Cases[0]
+		assert.Equal(t, "empty-expected", c.Name)
+		assert.Equal(t, "wrong-pkg", c.ClassName)
+		assert.Nil(t, c.Failure)
+		require.NotNil(t, c.Error)
+		assert.Contains(t, c.Error.Message, `package "mycompany.rules" is never evaluated`)
+	})
+
+	t.Run("selected wrong-package rule fails --update without rewriting expected.json", func(t *testing.T) {
+		expectedPath := filepath.Join(wrongCase, "expected.json")
+		require.NoError(t, os.WriteFile(expectedPath, []byte(`[{"alertMessage":"keep"}]`+"\n"), 0o600))
+
+		out, err := runCmd(t, "policy", "test", wrongDir, "--update")
+		require.ErrorContains(t, err, "1 test case(s) could not be evaluated")
+		assert.Contains(t, out, "ERROR wrong-pkg/empty-expected:")
+		assert.Contains(t, out, `package "mycompany.rules" is never evaluated`)
+		assert.Contains(t, out, "0 case(s) updated")
+
+		got, err := os.ReadFile(expectedPath)
+		require.NoError(t, err)
+		assert.Equal(t, `[{"alertMessage":"keep"}]`+"\n", string(got))
+	})
+}

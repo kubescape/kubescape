@@ -11,7 +11,9 @@ import (
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/cautils/getter"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor"
+	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"github.com/kubescape/opa-utils/resources"
 )
@@ -33,6 +35,12 @@ type UpdateResult struct {
 // evaluator produced. It does not read expected.json, so it works for a case
 // that does not have one yet.
 func EvaluateCase(ctx context.Context, rule RuleUnderTest, c Case) ([]reporthandling.RuleResponse, error) {
+	if err := getter.ValidateCustomRulePackage(rule.Rule); err != nil {
+		if rule.Dir != "" {
+			return nil, fmt.Errorf("rule %q: %w", filepath.Join(rule.Dir, ruledir.RegoFileName), err)
+		}
+		return nil, fmt.Errorf("validate rule package: %w", err)
+	}
 	resourcesToScan, err := LoadCaseInput(c.Dir)
 	if err != nil {
 		return nil, fmt.Errorf("load input: %w", err)
