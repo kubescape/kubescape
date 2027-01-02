@@ -136,6 +136,20 @@ func TestPolicyTestCmd_ContextCanceledReturnsError(t *testing.T) {
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
+func TestPolicyInitCmd_ContextCanceledDoesNotCreateRule(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "canceled-rule")
+	cmd := getPolicyInitCmd()
+	cmd.SetArgs([]string{dir})
+	cmd.SilenceErrors = true
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := cmd.ExecuteContext(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = os.Stat(dir)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestPolicyUpdateCmd_ContextCanceledReturnsError(t *testing.T) {
 	dir, err := filepath.Abs("../../rules")
 	require.NoError(t, err)
