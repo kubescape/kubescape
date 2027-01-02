@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -15,31 +16,37 @@ import (
 
 var operatorDeploymentGVR = schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
 
+var (
+	// ErrOperatorNotFound indicates that no Kubescape Operator deployment was found in the target namespace.
+	ErrOperatorNotFound = errors.New("kubescape operator deployment not found")
+	// ErrOperatorVersionUnknown indicates that the operator deployment has no version tag/label or uses a non-semver tag.
+	ErrOperatorVersionUnknown = errors.New("kubescape operator version unknown")
+	// ErrOperatorTooOld indicates that the running Kubescape Operator version is below the minimum required version.
+	ErrOperatorTooOld = errors.New("kubescape operator version too old")
+	// ErrOperatorClusterUnavailable indicates that no Kubernetes cluster connection is available to check the operator version.
+	ErrOperatorClusterUnavailable = errors.New("kubernetes cluster connection unavailable for operator version check")
+)
+
 // CheckOperatorVersion queries the operator deployment in namespace and verifies that its
-// version satisfies minVersionStr.
+// version satisfies minVersionStr. Returns ErrOperatorClusterUnavailable when no cluster
+// connection is available.
 func CheckOperatorVersion(ctx context.Context, namespace string, minVersionStr string) error {
 	k8sClient := getKubernetesApi()
 	if k8sClient == nil || k8sClient.KubernetesClient == nil {
-		return nil
+		return fmt.Errorf("checking operator version in namespace %q: %w", namespace, ErrOperatorClusterUnavailable)
 	}
 	dyn := k8sClient.GetDynamicClient()
 	if dyn == nil {
-		return nil
+		return fmt.Errorf("checking operator version in namespace %q: %w", namespace, ErrOperatorClusterUnavailable)
 	}
 	return CheckOperatorVersionWithClient(ctx, dyn, namespace, minVersionStr)
 }
 
 // CheckOperatorVersionWithClient verifies the operator deployment version against minVersionStr using dyn.
-func CheckOperatorVersionWithClient(ctx context.Context, dyn dynamic.Interface, namespace string, minVersionStr string) (err error) {
+func CheckOperatorVersionWithClient(ctx context.Context, dyn dynamic.Interface, namespace string, minVersionStr string) error {
 	if dyn == nil {
-		return nil
+		return fmt.Errorf("checking operator version in namespace %q: %w", namespace, ErrOperatorClusterUnavailable)
 	}
-
-	defer func() {
-		if r := recover(); r != nil {
-			err = nil
-		}
-	}()
 
 	minVer, err := version.NewVersion(minVersionStr)
 	if err != nil {
@@ -59,7 +66,7 @@ func CheckOperatorVersionWithClient(ctx context.Context, dyn dynamic.Interface, 
 		if listErr != nil && !apierrors.IsNotFound(listErr) {
 			return fmt.Errorf("listing operator deployments in namespace %q: %w", namespace, listErr)
 		}
-		if len(list.Items) > 0 {
+		if list != nil && len(list.Items) > 0 {
 			deploy = &list.Items[0]
 		} else {
 			list2, list2Err := dyn.Resource(operatorDeploymentGVR).Namespace(namespace).List(ctx, metav1.ListOptions{
@@ -68,29 +75,28 @@ func CheckOperatorVersionWithClient(ctx context.Context, dyn dynamic.Interface, 
 			if list2Err != nil && !apierrors.IsNotFound(list2Err) {
 				return fmt.Errorf("listing operator deployments in namespace %q: %w", namespace, list2Err)
 			}
-			if len(list2.Items) > 0 {
+			if list2 != nil && len(list2.Items) > 0 {
 				deploy = &list2.Items[0]
 			}
 		}
 	}
 
 	if deploy == nil {
-		return nil
+		return fmt.Errorf("%w in namespace %q", ErrOperatorNotFound, namespace)
 	}
 
 	foundVer := extractOperatorVersion(deploy)
 	if foundVer == "" {
-		return nil
+		return fmt.Errorf("%w in namespace %q (no container image tag or version label)", ErrOperatorVersionUnknown, namespace)
 	}
 
 	curVer, err := version.NewVersion(foundVer)
 	if err != nil {
-		// Non-semver tags (e.g. "latest", dev branches, git commits) are allowed to avoid blocking development.
-		return nil
+		return fmt.Errorf("%w in namespace %q (non-semver version %q): %w", ErrOperatorVersionUnknown, namespace, foundVer, err)
 	}
 
 	if curVer.LessThan(minVer) {
-		return fmt.Errorf("operator remediate patch requires Kubescape Operator >= %s (found %s in namespace %q)", minVersionStr, foundVer, namespace)
+		return fmt.Errorf("%w: operator remediate patch requires Kubescape Operator >= %s (found %s in namespace %q)", ErrOperatorTooOld, minVersionStr, foundVer, namespace)
 	}
 
 	return nil

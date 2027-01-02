@@ -83,6 +83,7 @@ var operatorRemediateExamples = fmt.Sprintf(`
 // the latter resolved in-cluster by the operator from stored scan results.
 func getOperatorRemediateCmd(ks meta.IKubescape, operatorInfo cautils.OperatorInfo) *cobra.Command {
 	remediationInfo := &cautils.RemediationInfo{}
+	strictOperatorVersion := false
 
 	remediateCmd := &cobra.Command{
 		Use:     "remediate <action>",
@@ -128,7 +129,22 @@ func getOperatorRemediateCmd(ks meta.IKubescape, operatorInfo cautils.OperatorIn
 			// Enforce minimum operator version for the patch action.
 			if remediationInfo.Action == patchSubCommand {
 				if err := checkOperatorVersion(cmd.Context(), operatorInfo.Namespace, minOperatorVersionForPatch); err != nil {
-					return err
+					switch {
+					case errors.Is(err, core.ErrOperatorVersionUnknown):
+						logger.L().Warning(fmt.Sprintf("Kubescape Operator version in namespace %q could not be verified; continuing (%v)", operatorInfo.Namespace, err))
+					case errors.Is(err, core.ErrOperatorNotFound):
+						if strictOperatorVersion {
+							return err
+						}
+						logger.L().Warning(fmt.Sprintf("Kubescape Operator deployment not found in namespace %q; continuing (pass --strict-operator-version to fail)", operatorInfo.Namespace), helpers.Error(err))
+					case errors.Is(err, core.ErrOperatorClusterUnavailable):
+						if strictOperatorVersion {
+							return err
+						}
+						logger.L().Warning(fmt.Sprintf("Kubernetes cluster connection unavailable to check Kubescape Operator version in namespace %q; continuing (pass --strict-operator-version to fail)", operatorInfo.Namespace), helpers.Error(err))
+					default:
+						return err
+					}
 				}
 			}
 
@@ -202,6 +218,7 @@ func getOperatorRemediateCmd(ks meta.IKubescape, operatorInfo cautils.OperatorIn
 	remediateCmd.PersistentFlags().StringVar(&remediationInfo.Patch, "patch", "", "patch body to apply (JSON object; required for the patch action; requires Kubescape Operator >= v0.2.240)")
 	remediateCmd.PersistentFlags().StringVar(&remediationInfo.PatchType, "patch-type", "", "patch type for the patch action: strategic (default) or merge (requires Kubescape Operator >= v0.2.240)")
 	remediateCmd.PersistentFlags().BoolVar(&remediationInfo.Confirm, "confirm", false, "perform the real cluster write; without it the action is a dry-run preview")
+	remediateCmd.PersistentFlags().BoolVar(&strictOperatorVersion, "strict-operator-version", false, "fail patch when the Kubescape Operator deployment is missing or cluster version check is unavailable")
 
 	registerOperatorRemediateFlagCompletions(remediateCmd)
 
