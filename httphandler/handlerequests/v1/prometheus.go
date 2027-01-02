@@ -68,6 +68,9 @@ func (handler *HTTPHandler) Metrics(w http.ResponseWriter, r *http.Request) {
 
 	resultsFile := filepath.Join(OutputDir, scanID)
 	scanInfo, policyIdentifiers := getPrometheusDefaultScanCommand(scanID, resultsFile, metricsQueryParams.Frameworks)
+	if handler.offline {
+		scanInfo.ArtifactsFromCache = false
+	}
 
 	scanCtx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
 	// A scrape never persists its results. /v1/metrics is registered without

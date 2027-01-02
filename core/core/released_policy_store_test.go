@@ -36,7 +36,7 @@ type regolibraryReleases struct {
 
 const releaseDownloadPath = "/kubescape/regolibrary/releases/download/"
 
-func newRegolibraryReleases(t *testing.T) *regolibraryReleases {
+func newRegolibraryReleases(t *testing.T, extraFrameworks ...string) *regolibraryReleases {
 	t.Helper()
 	read := func(parts ...string) []byte {
 		data, err := os.ReadFile(filepath.Join(parts...))
@@ -55,7 +55,11 @@ func newRegolibraryReleases(t *testing.T) *regolibraryReleases {
 		}
 		framework["controls"] = controls
 		delete(framework, "controlsIDs")
-		data, err := json.Marshal([]any{framework})
+		frameworks := []any{framework}
+		for _, name := range extraFrameworks {
+			frameworks = append(frameworks, map[string]any{"name": name, "typeTags": nsa["typeTags"], "controls": controls})
+		}
+		data, err := json.Marshal(frameworks)
 		require.NoError(t, err)
 		return data
 	}

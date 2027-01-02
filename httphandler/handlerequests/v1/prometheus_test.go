@@ -130,6 +130,21 @@ func TestMetrics_AllFrameworksKeyword(t *testing.T) {
 	}
 }
 
+func TestMetricsOfflineUsesLocalArtifactsOnly(t *testing.T) {
+	withTempOutputDirs(t)
+	defer func(o scanner) { scanImpl = o }(scanImpl)
+	scanImpl = func(_ context.Context, info *cautils.ScanInfo, _ []cautils.PolicyIdentifier, _ string, _ bool) (*reporthandlingv2.PostureReport, error) {
+		assert.Equal(t, getter.DefaultLocalStore, info.UseArtifactsFrom)
+		assert.False(t, info.ArtifactsFromCache)
+		path, _ := printer.ResolveOutputFile(info.Format, info.Output, "")
+		return nil, os.WriteFile(path, []byte("# metrics\n"), 0o600)
+	}
+
+	w := httptest.NewRecorder()
+	NewHTTPHandler(true).Metrics(w, httptest.NewRequest(http.MethodGet, "/v1/metrics", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+}
+
 // TestMetrics_ClientDisconnectCancelsScan ensures the metrics scan is aborted
 // when the scrape request context is cancelled (e.g. a Prometheus scrape timeout)
 // so abandoned scrapes do not continue consuming scan worker resources.
