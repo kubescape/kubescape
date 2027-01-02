@@ -3,6 +3,7 @@ package predict
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -35,16 +36,20 @@ func TestPSSReportReplacementAtCommit(t *testing.T) {
 func TestPSSStagingUsesOpenedParent(t *testing.T) {
 	parent := t.TempDir()
 	path := filepath.Join(parent, "reports")
-	require.NoError(t, os.Mkdir(path, 0o700))
+	if runtime.GOOS == "windows" {
+		// Windows locks the open directory. Swap a junction to it instead.
+		require.NoError(t, os.Mkdir(filepath.Join(parent, "original"), 0o700))
+		cmd := exec.Command("cmd", "/c", "mklink", "/J", "reports", "original")
+		cmd.Dir = parent
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	} else {
+		require.NoError(t, os.Mkdir(path, 0o700))
+	}
 	root, err := os.OpenRoot(path)
 	require.NoError(t, err)
 	defer func() { _ = root.Close() }()
-	if err := os.Rename(path, path+"-original"); err != nil {
-		if runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission) {
-			t.Skip("Windows prevents moving the open directory")
-		}
-		require.NoError(t, err)
-	}
+	require.NoError(t, os.Rename(path, path+"-original"))
 	require.NoError(t, os.Mkdir(path, 0o700))
 	f, err := openStagedPredictOutput(root, "staged")
 	require.NoError(t, err)
@@ -55,4 +60,42 @@ func TestPSSStagingUsesOpenedParent(t *testing.T) {
 	entries, err := os.ReadDir(path)
 	require.NoError(t, err)
 	require.Empty(t, entries)
+}
+
+func TestPSSRecoveryAfterRenameError(t *testing.T) {
+	for name, completed := range map[string]bool{"not moved": false, "moved": true} {
+		t.Run(name, func(t *testing.T) {
+			root, err := os.OpenRoot(t.TempDir())
+			require.NoError(t, err)
+			defer func() { _ = root.Close() }()
+			require.NoError(t, root.WriteFile("report", []byte("prior"), 0o600))
+			require.NoError(t, root.WriteFile("staged", []byte("complete"), 0o600))
+			prior, err := root.Lstat("report")
+			require.NoError(t, err)
+			created, err := root.Lstat("staged")
+			require.NoError(t, err)
+			failure := errors.New("rename failed")
+			err = commitPSSRefreshWithLinks(root, "staged", "report", prior, created, func(from, to string) error {
+				if completed {
+					require.NoError(t, root.Rename(from, to))
+				}
+				return failure
+			})
+			require.ErrorIs(t, err, failure)
+			require.NoError(t, root.Remove("staged")) // refreshPSSReport cleans up on return
+			path := "report"
+			if completed {
+				path = "staged.prior"
+			} else {
+				_, statErr := root.Lstat("staged.prior")
+				require.ErrorIs(t, statErr, os.ErrNotExist)
+			}
+			data, readErr := root.ReadFile(path)
+			require.NoError(t, readErr)
+			require.Equal(t, "prior", string(data))
+			if completed {
+				require.ErrorContains(t, err, filepath.Join(root.Name(), path))
+			}
+		})
+	}
 }

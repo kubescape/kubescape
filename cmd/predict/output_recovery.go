@@ -9,12 +9,18 @@ import (
 // Reserve a recovery name and verify hard-link support before moving anything.
 // During the move the destination can be absent, so both publication and
 // restoration must use Link: neither may overwrite a concurrent arrival.
-func commitPSSRefreshWithLinks(root *os.Root, staged, name string, prior os.FileInfo) error {
+func commitPSSRefreshWithLinks(root *os.Root, staged, name string, prior, created os.FileInfo, rename func(string, string) error) error {
 	backup := staged + ".prior"
 	if err := root.Link(staged, backup); err != nil {
 		return fmt.Errorf("cannot reserve PSS recovery file: %w", err)
 	}
-	if err := root.Rename(name, backup); err != nil {
+	recovery := filepath.Join(root.Name(), backup)
+	if err := rename(name, backup); err != nil {
+		// NFS can report an error after moving the prior report. Only
+		// remove the reservation if it still links to the staged file.
+		if info, statErr := root.Lstat(backup); statErr != nil || !os.SameFile(created, info) {
+			return fmt.Errorf("cannot confirm rename of PSS report %q: %w; check recovery file %q", name, err, recovery)
+		}
 		_ = root.Remove(backup)
 		return fmt.Errorf("cannot preserve PSS report %q: %w", name, err)
 	}
@@ -26,7 +32,6 @@ func commitPSSRefreshWithLinks(root *os.Root, staged, name string, prior os.File
 			err = root.Link(staged, name)
 		}
 	}
-	recovery := filepath.Join(root.Name(), backup)
 	if err != nil {
 		if restoreErr := root.Link(backup, name); restoreErr != nil {
 			return fmt.Errorf("cannot publish %q: %w; prior entry retained at %q: %v", name, err, recovery, restoreErr)

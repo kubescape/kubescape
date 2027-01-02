@@ -40,9 +40,9 @@ func TestWindowsPredictLongPath_ResolvesSymlinkedParentBeforeDotDot(t *testing.T
 	require.NoError(t, err)
 
 	expectedTarget := filepath.Join(baseDir, "physical", "report.json")
-	expectedAbs, err := filepath.Abs(expectedTarget)
+	expectedParent, err := filepath.EvalSymlinks(filepath.Dir(expectedTarget))
 	require.NoError(t, err)
-	assert.Equal(t, strings.ToLower(expectedAbs), strings.ToLower(normalizePredictWinPathForVolume(longPath)))
+	assert.Equal(t, strings.ToLower(filepath.Join(expectedParent, "report.json")), strings.ToLower(normalizePredictWinPathForVolume(longPath)))
 
 	err = writeOutput(sampleResult(), "json", outputPath, false)
 	require.NoError(t, err)

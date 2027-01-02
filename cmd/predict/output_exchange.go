@@ -28,7 +28,7 @@ func commitPSSRefreshWithExchange(root *os.Root, staged, name string, prior, cre
 		// Linux also returns EINVAL when the filesystem lacks RENAME_EXCHANGE.
 		// Only fall back before publication, never during restoration.
 		if err == unix.ENOSYS || err == unix.ENOTSUP || err == unix.EOPNOTSUPP || (runtime.GOOS == "linux" && err == unix.EINVAL) {
-			return commitPSSRefreshWithLinks(root, staged, name, prior)
+			return commitPSSRefreshWithLinks(root, staged, name, prior, created, root.Rename)
 		}
 		return fmt.Errorf("cannot exchange PSS report %q: %w", name, err)
 	}

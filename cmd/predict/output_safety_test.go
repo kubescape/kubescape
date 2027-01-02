@@ -237,16 +237,14 @@ func TestPSSNonFileStdinCanWriteExistingOutput(t *testing.T) {
 func TestPSSExplicitInputIsProtectedRegardlessOfExtension(t *testing.T) {
 	for _, extension := range []string{".txt", ".manifest", ""} {
 		t.Run("extension="+extension, func(t *testing.T) {
-			input := filepath.Join(t.TempDir(), "pod"+extension)
+			dir := t.TempDir()
+			input := filepath.Join(dir, "pod"+extension)
 			require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
-			cwd, err := os.Getwd()
-			require.NoError(t, err)
-			// Resolve symlinks: the kernel walks ".." from the real directory,
-			// so a path relative to a symlinked working directory would point
-			// elsewhere.
-			cwd, err = filepath.EvalSymlinks(cwd)
-			require.NoError(t, err)
-			relative, err := filepath.Rel(cwd, input)
+			// Keep the relative output and input on the same Windows volume.
+			work := filepath.Join(dir, "work")
+			require.NoError(t, os.Mkdir(work, 0o700))
+			t.Chdir(work)
+			relative, err := filepath.Rel(work, input)
 			require.NoError(t, err)
 			// The extension filter only applies to directory entries. An
 			// explicitly supplied file is always parsed, even without a suffix.
