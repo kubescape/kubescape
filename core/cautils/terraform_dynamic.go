@@ -22,6 +22,8 @@ type terraformBodyConverter struct {
 	// unset are the arguments of the current resource that are left out because
 	// a sensitive value in them is null.
 	unset []terraformUnsetField
+	// warned holds the warnings already logged for this resource.
+	warned map[string]bool
 }
 
 // terraformUnsetField is the field key of object, a part of a manifest, that is unset as the
