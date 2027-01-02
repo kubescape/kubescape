@@ -2900,8 +2900,9 @@ func sortedYamlExpressions(resource *ResourceFixInfo) []string {
 var safeFixPath = regexp.MustCompile(`^(?:[A-Za-z0-9_/-]+|"[^"\\]*")(?:\[(?:\d+|\*)\])*(?:\.(?:[A-Za-z0-9_/-]+|"[^"\\]*")(?:\[(?:\d+|\*)\])*)*$`)
 
 // bracketedMetadataKey matches a label or annotation key written in brackets.
-// Unquoted digits are left alone: they are an index.
-var bracketedMetadataKey = regexp.MustCompile(`(^|\.)(labels|annotations)\[(?:([0-9]*[A-Za-z_./-][A-Za-z0-9_./-]*)|'([^'"\\]+)'|"([^"\\]+)")\]`)
+// Unquoted digits are left alone: they are an index. Quoted path tokens match
+// separately, so that text inside a quoted key is not taken for such a key.
+var bracketedMetadataKey = regexp.MustCompile(`"[^"\\]*"|(^|\.)(labels|annotations)\[(?:([0-9]*[A-Za-z_./-][A-Za-z0-9_./-]*)|'([^'"\\]+)'|"([^"\\]+)")\]`)
 
 // normalizeFixPath returns fixPath in the grammar of safeFixPath, or false when
 // it is not a plain yaml path.
@@ -2913,10 +2914,21 @@ var bracketedMetadataKey = regexp.MustCompile(`(^|\.)(labels|annotations)\[(?:([
 // checked, so nothing else in a crafted path can pass along with the key.
 func normalizeFixPath(fixPath string) (string, bool) {
 	if !safeFixPath.MatchString(fixPath) {
-		fixPath = bracketedMetadataKey.ReplaceAllString(fixPath, `${1}${2}."${3}${4}${5}"`)
+		fixPath = quoteBracketedMetadataKeys(fixPath)
 	}
 	fixPath = normalizeNumericFixKeys(fixPath)
 	return fixPath, safeFixPath.MatchString(fixPath)
+}
+
+// quoteBracketedMetadataKeys rewrites labels[key] and annotations[key] to
+// labels."key" and annotations."key", except inside an already quoted key.
+func quoteBracketedMetadataKeys(path string) string {
+	return bracketedMetadataKey.ReplaceAllStringFunc(path, func(token string) string {
+		if token[0] == '"' {
+			return token
+		}
+		return bracketedMetadataKey.ReplaceAllString(token, `${1}${2}."${3}${4}${5}"`)
+	})
 }
 
 // numericFixKeyToken matches numeric brackets and quoted path tokens.
