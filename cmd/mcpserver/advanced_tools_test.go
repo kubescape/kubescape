@@ -498,6 +498,47 @@ func TestEvaluateCelRule_ValidationAndEvaluation(t *testing.T) {
 		require.False(t, result.IsError)
 		require.Equal(t, "false", toolResultText(t, result))
 	})
+
+	t.Run("answers as a scan does", func(t *testing.T) {
+		// Distinct values keep the nested loop from stopping at its first element.
+		distinct := make([]int, 400)
+		for i := range distinct {
+			distinct[i] = i
+		}
+		list, err := json.Marshal(distinct)
+		require.NoError(t, err)
+		for _, tt := range []struct{ expr, resource string }{
+			{`object.spec.replicas % 2 == 1`, `{"spec":{"replicas":3}}`},
+			{`type(object.spec.replicas) == int`, `{"spec":{"replicas":3}}`},
+			{`quantity(object.spec.memory).isGreaterThan(quantity('512Mi'))`, `{"spec":{"memory":"1Gi"}}`},
+			{`object.spec.image.split(':')[1] == '1'`, `{"spec":{"image":"nginx:1"}}`},
+			{`object.?metadata.orValue({}).size() == 0`, `{}`},
+			{`!has(object.metadata.annotations)`, `{"apiVersion":"v1","kind":"Pod","metadata":{"annotations":null}}`},
+			{`object.spec.containers.all(c, !has(c.env) || c.env.all(e, e.name != 'X'))`, `{"apiVersion":"v1","kind":"Pod","spec":{"containers":[{"name":"a","env":null}]}}`},
+			{`object.l.all(a, object.l.exists(b, a == b))`, `{"l":` + string(list) + `}`},
+			{`request.operation == 'CREATE'`, `{}`},
+		} {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "evaluate_cel_rule", map[string]any{
+				"cel_expression": tt.expr, "resource_json": tt.resource,
+			}))
+			require.False(t, result.IsError, "%s: %s", tt.expr, toolResultText(t, result))
+			require.Equal(t, "true", toolResultText(t, result), tt.expr)
+		}
+	})
+
+	t.Run("unrepresentable number is an error", func(t *testing.T) {
+		for _, expr := range []string{`object == object`, `true`} {
+			result := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "evaluate_cel_rule", map[string]any{
+				"cel_expression": expr,
+				"resource_json":  `{"n":1e309}`,
+			}))
+			require.True(t, result.IsError)
+			var toolErr ToolError
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &toolErr))
+			require.Equal(t, ErrCodeInvalidArgument, toolErr.Code)
+			require.Equal(t, "resource_json", toolErr.Details["argument"])
+		}
+	})
 }
 
 func TestDryRunRemediation_ArgumentValidation(t *testing.T) {

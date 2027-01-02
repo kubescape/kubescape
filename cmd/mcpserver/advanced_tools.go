@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/cel-go/cel"
+	vapcel "github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/mark3labs/mcp-go/mcp"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,7 +18,6 @@ import (
 
 var supportedAdvancedWorkloadKinds = []string{"pods", "deployments", "daemonsets", "statefulsets", "replicasets", "jobs", "cronjobs"}
 var supportedPatchTypes = []string{"strategic-merge-patch", "merge-patch", "json-patch"}
-
 
 // classifyK8sAPIError classifies an error from a direct Kubernetes API call.
 // Forbidden, NotFound, and timeout/cancellation get their specific codes via
@@ -227,30 +226,26 @@ func createAdvancedTools(ksServer *KubescapeMcpserver) {
 		}
 
 		var resourceObj map[string]any
-		if err := json.Unmarshal([]byte(resourceJSON), &resourceObj); err != nil {
+		// UseNumber keeps integers as integers; it also accepts trailing data, so check first.
+		decoder := json.NewDecoder(strings.NewReader(resourceJSON))
+		decoder.UseNumber()
+		err := json.Unmarshal([]byte(resourceJSON), &json.RawMessage{})
+		if err == nil {
+			err = decoder.Decode(&resourceObj)
+		}
+		if err == nil {
+			err = vapcel.ValidateNumbers(resourceObj)
+		}
+		if err != nil {
 			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("failed to parse resource_json: %v", err), map[string]any{"argument": "resource_json"}), nil
 		}
 
-		env, err := cel.NewEnv(
-			cel.Variable("object", cel.DynType),
-		)
+		rule, err := vapcel.CompileRule(celExpr)
 		if err != nil {
-			return mcpToolError(ErrCodeScanFailed, fmt.Sprintf("failed to create CEL env: %v", err), nil), nil
+			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("failed to compile CEL expression: %v", err), map[string]any{"argument": "cel_expression"}), nil
 		}
 
-		ast, issues := env.Compile(celExpr)
-		if issues != nil && issues.Err() != nil {
-			return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("failed to compile CEL expression: %v", issues.Err()), map[string]any{"argument": "cel_expression"}), nil
-		}
-
-		prg, err := env.Program(ast, cel.CostLimit(100000))
-		if err != nil {
-			return mcpToolError(ErrCodeScanFailed, fmt.Sprintf("failed to create CEL program: %v", err), nil), nil
-		}
-
-		out, _, err := prg.Eval(map[string]any{
-			"object": resourceObj,
-		})
+		out, err := rule(ctx, resourceObj)
 		if err != nil {
 			return mcpToolError(ErrCodeScanFailed, fmt.Sprintf("failed to evaluate CEL rule: %v", err), nil), nil
 		}

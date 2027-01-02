@@ -43,6 +43,15 @@ func jsonNumberValue(v json.Number) ref.Val {
 	return types.Double(f)
 }
 
+// ValidateNumbers returns an error if obj holds a JSON number CEL cannot
+// represent, such as 1e309.
+func ValidateNumbers(obj map[string]any) error {
+	if err := jsonNumberError(obj); err != nil {
+		return err
+	}
+	return nil
+}
+
 // jsonNumberError finds unrepresentable number tokens in one raw binding.
 func jsonNumberError(value any) *types.Err {
 	switch v := value.(type) {
