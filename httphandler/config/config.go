@@ -121,6 +121,11 @@ func LoadConfig(path string) (Config, error) {
 	v := viper.New()
 	v.SetConfigType("json")
 	v.AutomaticEnv()
+	for _, key := range []string{"namespace", "clusterName", "continuousPostureScan"} {
+		if err := v.BindEnv(key); err != nil {
+			return Config{}, err
+		}
+	}
 	if err := v.ReadConfig(bytes.NewReader(data)); err != nil {
 		return Config{}, err
 	}
