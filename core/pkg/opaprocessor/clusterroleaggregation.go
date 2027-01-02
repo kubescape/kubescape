@@ -133,6 +133,9 @@ func aggregatedClusterRoles(ctx context.Context, objects []map[string]any) (map[
 	var aggregated []int
 	hasBinding := false
 	for i, object := range objects {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		switch rbacKind(object) {
 		case "RoleBinding", "ClusterRoleBinding":
 			hasBinding = true
@@ -146,12 +149,15 @@ func aggregatedClusterRoles(ctx context.Context, objects []map[string]any) (map[
 		return nil, nil
 	}
 
-	graph := newClusterRoleGraph(objects)
+	graph, err := newClusterRoleGraph(ctx, objects)
+	if err != nil {
+		return nil, err
+	}
 	resolved := make(map[int]map[string]any, len(aggregated))
 	for _, i := range aggregated {
 		own, _ := objects[i]["rules"].([]any)
-		rules := graph.effectiveRules(ctx, i)
-		if err := ctx.Err(); err != nil {
+		rules, err := graph.effectiveRules(ctx, i)
+		if err != nil {
 			return nil, err
 		}
 		if len(rules) == len(own) {
@@ -211,9 +217,12 @@ type clusterRoleNode struct {
 // which the controller adds their rules.
 type clusterRoleGraph []*clusterRoleNode
 
-func newClusterRoleGraph(objects []map[string]any) clusterRoleGraph {
+func newClusterRoleGraph(ctx context.Context, objects []map[string]any) (clusterRoleGraph, error) {
 	var graph clusterRoleGraph
 	for i, object := range objects {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if rbacKind(object) != "ClusterRole" {
 			continue
 		}
@@ -228,8 +237,14 @@ func newClusterRoleGraph(objects []map[string]any) clusterRoleGraph {
 			selectors: aggregationSelectors(object["aggregationRule"]),
 		})
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	slices.SortStableFunc(graph, func(a, b *clusterRoleNode) int { return strings.Compare(a.name, b.name) })
-	return graph
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return graph, nil
 }
 
 func stringLabels(value any) labels.Set {
@@ -280,19 +295,22 @@ func aggregationSelectors(aggregationRule any) []labels.Selector {
 // ones, may not be among the scanned files, and a finding on them keeps its
 // path.
 //
-// The result is incomplete if ctx is done.
-func (graph clusterRoleGraph) effectiveRules(ctx context.Context, index int) []any {
+// It returns ctx's error if ctx is done.
+func (graph clusterRoleGraph) effectiveRules(ctx context.Context, index int) ([]any, error) {
 	var rules []any
 	seen := map[string]struct{}{}
 	visited := map[*clusterRoleNode]struct{}{}
 
-	var visit func(node, root *clusterRoleNode)
-	visit = func(node, root *clusterRoleNode) {
-		if ctx.Err() != nil {
-			return
+	var visit func(node, root *clusterRoleNode) error
+	visit = func(node, root *clusterRoleNode) error {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		visited[node] = struct{}{}
 		for _, rule := range node.rules {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			key, err := json.Marshal(rule)
 			if _, duplicate := seen[string(key)]; err == nil && duplicate && node != root {
 				continue
@@ -301,20 +319,34 @@ func (graph clusterRoleGraph) effectiveRules(ctx context.Context, index int) []a
 			rules = append(rules, rule)
 		}
 		for _, selector := range node.selectors {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			for _, selected := range graph {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if selected.name == node.name || selected.name == root.name || !selector.Matches(selected.labels) {
 					continue
 				}
 				if _, ok := visited[selected]; !ok {
-					visit(selected, root)
+					if err := visit(selected, root); err != nil {
+						return err
+					}
 				}
 			}
 		}
+		return nil
 	}
 	for _, node := range graph {
 		if node.index == index {
-			visit(node, node)
+			if err := visit(node, node); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return rules
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return rules, nil
 }
