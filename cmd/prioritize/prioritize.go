@@ -25,6 +25,7 @@ import (
 const (
 	formatTable = "table"
 	formatJSON  = "json"
+	formatSARIF = "sarif"
 )
 
 var prioritizeExample = fmt.Sprintf(`
@@ -42,6 +43,9 @@ var prioritizeExample = fmt.Sprintf(`
 
   # In a CI pipeline: exit with code 1 if any workload scores 100 or more
   %[1]s prioritize --fail-on-score 100
+
+  # For GitHub Code Scanning or another SARIF reader
+  %[1]s prioritize --format sarif --output prioritize.sarif
 `, cautils.ExecName())
 
 // options are the command's flags.
@@ -62,11 +66,17 @@ type options struct {
 	// unset flag leaves the tool's default and a value of 0 is still passed.
 	limitSet, topFindingsSet bool
 	includeControls          bool
+	// sarifCategory is a name added to the SARIF report's category.
+	sarifCategory string
 }
 
 // ranker produces the JSON answer for the given what_to_fix_first arguments.
 // It is a variable so tests can run the command without a cluster.
 var ranker = mcpserver.WhatToFixFirst
+
+// everyFindingRanker is ranker with every workload and finding in the answer,
+// for the SARIF report.
+var everyFindingRanker = mcpserver.WhatToFixFirstEveryFinding
 
 // GetPrioritizeCmd returns the prioritize command.
 func GetPrioritizeCmd() *cobra.Command {
@@ -89,8 +99,8 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 		Annotations: map[string]string{lsp.StdoutAnnotation: "true"},
 		PreRunE: func(cmd *cobra.Command, _ []string) error {
 			opts.format = strings.ToLower(strings.TrimSpace(opts.format))
-			if opts.format != formatTable && opts.format != formatJSON {
-				err := fmt.Errorf("unsupported format %q: use %s or %s", opts.format, formatTable, formatJSON)
+			if opts.format != formatTable && opts.format != formatJSON && opts.format != formatSARIF {
+				err := fmt.Errorf("unsupported format %q: use %s, %s or %s", opts.format, formatTable, formatJSON, formatSARIF)
 				return cmd.FlagErrorFunc()(cmd, err)
 			}
 			if cmd.Flags().Changed("output") && strings.TrimSpace(opts.output) == "" {
@@ -102,6 +112,21 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 			}
 			opts.limitSet = cmd.Flags().Changed("limit")
 			opts.topFindingsSet = cmd.Flags().Changed("top-findings")
+			if opts.format == formatSARIF && (opts.limitSet || opts.topFindingsSet) {
+				// Code Scanning closes an alert that is missing from the next
+				// upload, so the report always holds the whole scope.
+				err := errors.New("--format sarif reports every finding in scope, so --limit and --top-findings do not apply; narrow it with --namespace, --min-severity, --exposure, --loaded-only or --fixable-only")
+				return cmd.FlagErrorFunc()(cmd, err)
+			}
+			if cmd.Flags().Changed("sarif-category") {
+				opts.sarifCategory = strings.TrimSpace(opts.sarifCategory)
+				switch {
+				case opts.format != formatSARIF:
+					return cmd.FlagErrorFunc()(cmd, errors.New("--sarif-category only applies to --format sarif"))
+				case opts.sarifCategory == "" || strings.Contains(opts.sarifCategory, "/"):
+					return cmd.FlagErrorFunc()(cmd, fmt.Errorf("--sarif-category must be a name without a slash, such as the cluster's (got %q)", opts.sarifCategory))
+				}
+			}
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -150,8 +175,9 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 	cmd.Flags().BoolVar(&opts.includeControls, "include-controls", false, "Also rank failing configuration controls, scored as loaded and fixable")
 	cmd.Flags().IntVar(&opts.limit, "limit", 0, "How many workloads to show, 1 to 50 (default 10)")
 	cmd.Flags().IntVar(&opts.topFindings, "top-findings", 0, "How many findings to list per workload, 0 to 20 (default 3)")
-	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table or json")
+	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table, json or sarif")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output file (default: stdout)")
+	cmd.Flags().StringVar(&opts.sarifCategory, "sarif-category", "", "With --format sarif: a name added to the report's category, such as the cluster's, so that reports of several clusters uploaded to one repository keep their own alerts")
 	cmd.Flags().IntVar(&opts.failOnScore, "fail-on-score", 0, fmt.Sprintf("Exit with code 1 if the ranking is incomplete or a workload scores at least this much (1 to %d, 0 disables the check)", maxScore(prioritize.DefaultWeights())))
 	return cmd
 }
@@ -283,18 +309,22 @@ func (o options) arguments() map[string]any {
 }
 
 func run(ctx context.Context, out, errOut io.Writer, opts options) error {
-	answer, err := ranker(ctx, opts.arguments())
+	rank := ranker
+	if opts.format == formatSARIF {
+		rank = everyFindingRanker
+	}
+	answer, err := rank(ctx, opts.arguments())
 	if err != nil {
 		return err
 	}
-	if err := write(answer, out, errOut, opts.format); err != nil {
+	if err := write(answer, out, errOut, opts.format, opts.sarifCategory); err != nil {
 		return err
 	}
 	return checkScore(answer, opts.failOnScore)
 }
 
 // write prints the answer in the chosen format.
-func write(answer []byte, out, errOut io.Writer, format string) error {
+func write(answer []byte, out, errOut io.Writer, format, sarifName string) error {
 	if format == formatJSON {
 		var indented json.RawMessage
 		if err := json.Unmarshal(answer, &indented); err != nil {
@@ -318,6 +348,12 @@ func write(answer []byte, out, errOut io.Writer, format string) error {
 	var result ranking
 	if err := json.Unmarshal(answer, &result); err != nil {
 		return fmt.Errorf("could not read the ranking: %w", err)
+	}
+	if format == formatSARIF {
+		// As with JSON, the warnings are in the report and on errOut.
+		writeWarnings(errOut, result.Warnings)
+		result.sarifName = sarifName
+		return result.writeSARIF(out)
 	}
 	return result.writeTable(out, errOut)
 }

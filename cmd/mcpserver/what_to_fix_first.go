@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"sort"
@@ -85,6 +86,20 @@ func createWhatToFixFirstTool(ksServer *KubescapeMcpserver) {
 // The MCP tool and the CLI's prioritize command both go through it, so they
 // accept the same arguments and give the same answer.
 func (ksServer *KubescapeMcpserver) callWhatToFixFirst(ctx context.Context, args map[string]any) *mcp.CallToolResult {
+	return ksServer.callWhatToFixFirstScoped(ctx, args, false)
+}
+
+// callWhatToFixFirstScoped answers what_to_fix_first. With every, the answer
+// lists every ranked workload and every one of its findings, for a caller that
+// needs the whole scope (a SARIF report): limit and top_findings are refused.
+func (ksServer *KubescapeMcpserver) callWhatToFixFirstScoped(ctx context.Context, args map[string]any, every bool) *mcp.CallToolResult {
+	if every {
+		for _, name := range []string{"limit", "top_findings"} {
+			if _, ok := args[name]; ok {
+				return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("%s does not apply: the answer lists every workload and finding in scope", name), map[string]any{"argument": name})
+			}
+		}
+	}
 	namespace, toolErr := mcpStringArg(args, "namespace")
 	if toolErr != nil {
 		return toolErr
@@ -107,6 +122,9 @@ func (ksServer *KubescapeMcpserver) callWhatToFixFirst(ctx context.Context, args
 	topFindings, toolErr := boundedIntArg(args, "top_findings", whatToFixFirstDefaultTopFindings, 0, whatToFixFirstMaxTopFindings)
 	if toolErr != nil {
 		return toolErr
+	}
+	if every {
+		limit, topFindings = math.MaxInt, math.MaxInt
 	}
 	exposureFilter, toolErr := exposureFilterArg(args)
 	if toolErr != nil {
@@ -526,6 +544,16 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	}
 	if filters.includeControls {
 		result["accepted_controls"] = r.controls.totalAccepted()
+		if len(r.staleControls) > 0 {
+			// Their controls are left out until a new configuration scan,
+			// although they may still fail.
+			result["controls_pending_scan"] = len(r.staleControls)
+		}
+	}
+	if r.c != nil && r.c.exposureReadFailed() {
+		// An exposure filter may then keep or drop a workload on an
+		// exposure that was not seen.
+		result["exposure_incomplete"] = true
 	}
 	if r.c == nil {
 		result["counts"] = map[string]any{"workloads": 0, "by_exposure": map[string]int{}, "by_blast_radius": map[string]int{}}

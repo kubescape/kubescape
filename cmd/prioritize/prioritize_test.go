@@ -32,17 +32,24 @@ const sampleAnswer = `{
   "warnings": ["Services could not all be listed"]
 }`
 
+// lastRankedEvery says whether the last runCommand asked for every finding.
+var lastRankedEvery bool
+
 func runCommand(t *testing.T, answer string, rankErr error, args ...string) (stdout, stderr string, got map[string]any, err error) {
 	t.Helper()
-	original := ranker
-	t.Cleanup(func() { ranker = original })
-	ranker = func(_ context.Context, a map[string]any) ([]byte, error) {
-		got = a
-		if rankErr != nil {
-			return nil, rankErr
+	original, originalEvery := ranker, everyFindingRanker
+	t.Cleanup(func() { ranker, everyFindingRanker = original, originalEvery })
+	fake := func(every bool) func(context.Context, map[string]any) ([]byte, error) {
+		return func(_ context.Context, a map[string]any) ([]byte, error) {
+			got, lastRankedEvery = a, every
+			if rankErr != nil {
+				return nil, rankErr
+			}
+			return []byte(answer), nil
 		}
-		return []byte(answer), nil
 	}
+	// Both are replaced, so no test reads a cluster.
+	ranker, everyFindingRanker = fake(false), fake(true)
 	cmd := GetPrioritizeCmd()
 	var out, errOut bytes.Buffer
 	cmd.SetOut(&out)
@@ -343,7 +350,7 @@ func TestOutputSymlinkDepthBoundary(t *testing.T) {
 
 func TestUnsupportedFormatIsRefused(t *testing.T) {
 	stdout, _, got, err := runCommand(t, sampleAnswer, nil, "--format", "yaml")
-	require.ErrorContains(t, err, `unsupported format "yaml"`)
+	require.ErrorContains(t, err, `unsupported format "yaml": use table, json or sarif`)
 	require.Contains(t, stdout, "Usage:")
 	require.Nil(t, got, "the cluster is not read for a bad flag")
 }

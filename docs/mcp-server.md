@@ -466,6 +466,7 @@ kubescape prioritize --exposure external,open --format json
 kubescape prioritize --format json -o report.json
 kubescape prioritize --output report.txt
 kubescape prioritize --fail-on-score 100
+kubescape prioritize --format sarif -o prioritize.sarif
 ```
 
 | Flag | Tool parameter |
@@ -478,8 +479,9 @@ kubescape prioritize --fail-on-score 100
 | `--include-controls` | `include_controls` |
 | `--limit` | `limit` |
 | `--top-findings` | `top_findings` |
-| `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
+| `--format`, `-f` | `table` (default), `json`, which prints the whole answer shown below, or `sarif` |
 | `--fail-on-score` | none: the command's own check, described below |
+| `--sarif-category` | none: with `--format sarif`, a name added to the category, described below |
 
 With `--include-controls`, the findings total includes failing configuration controls. The table shows their count alongside the total and prints `control` in the package column for each control ID.
 
@@ -487,7 +489,17 @@ The table lists one row per workload and then its top findings, and says why a s
 
 `--fail-on-score <n>` is for CI pipelines. The command prints (or saves) the report as usual, then exits with code 1 if a ranked workload scores `n` or more, and says how many workloads do and which one scores highest. Workloads are ranked by score, so the check covers the workloads that `--limit` leaves out too, and the other flags (`--namespace`, `--min-severity`, `--loaded-only` and so on) decide which findings count. `n` is 1 to 130, the highest score a finding can get. The default, 0, turns the check off. An error in reading the reports exits with code 1 too, so the message tells the two cases apart.
 
-The JSON report and `what_to_fix_first` answer include `"incomplete": true` when a requested summary list could not be read, a referenced image report was missing, or a workload's live pod template could not be resolved. The warnings describe the gaps. With the gate enabled, a known threshold breach still takes precedence. Otherwise an incomplete ranking exits with code 1 and an inconclusive message after writing the report. With the gate disabled, these gaps remain warnings. Truncation by `--limit` and warnings about unknown exposure alone do not make the ranking incomplete.
+The JSON report and `what_to_fix_first` answer include `"incomplete": true` when a requested summary list could not be read, a referenced image report was missing, or a workload's live pod template could not be resolved. The warnings describe the gaps. With the gate enabled, a known threshold breach still takes precedence. Otherwise an incomplete ranking exits with code 1 and an inconclusive message after writing the report. With the gate disabled, these gaps remain warnings. Truncation by `--limit` and warnings about unknown exposure alone do not make the ranking incomplete. Two more fields are set only when they apply: `"exposure_incomplete": true` when a failed read (a Service, Ingress or Gateway API route list, the ReferenceGrants a cross-namespace route needs, or a network policy source) left some workload's exposure `unknown`; a route hostname that is not valid, or a policy kind that is not modelled, also gives `unknown` but does not set it, as the next run gives the same answer, and, with `include_controls`, `"controls_pending_scan"`, the number of workloads whose controls are not ranked because they were created after their last configuration scan.
+
+`--format sarif` writes a SARIF 2.1.0 report, for GitHub Code Scanning and other SARIF readers. Code Scanning treats an alert that is missing from the next upload of the same category as fixed, so the report always holds every finding in scope: every ranked workload and all of its findings, not the top of the ranking. `--limit` and `--top-findings` are refused with this format; narrow the scope with `--namespace`, `--min-severity`, `--exposure`, `--loaded-only` or `--fixable-only` instead. For the same reason an incomplete ranking (`"incomplete": true` in the JSON format) is an error with this format and writes no report: its warnings say what is missing, and `--namespace` can leave the gaps out. Two other gaps are errors too, as they would leave findings out: `--exposure` when a failed read left some workload's exposure unknown (`"exposure_incomplete": true`), as the filter could then keep or drop a workload by mistake, and `--include-controls` when a workload's controls wait for a new configuration scan (`"controls_pending_scan"`). GitHub accepts up to 25,000 results in a run but keeps only the top 5,000 by severity and drops the rest without an error, so a report with more than 5,000 results is an error that says how many it would have. On a kind cluster with 28 ranked workloads, the default scope (High and above) is 17,326 results, so it is narrowed: the `bench` namespace at Critical is 2,116 results.
+
+In each result:
+- the rule is the CVE or control ID, with GitHub's `security-severity` and default level set from its highest severity as in grype's SARIF output (Critical 9.0, High 7.0, Medium 4.0, Low 1.0; error for Critical and High, warning for Medium, note otherwise); the result's own level is set from its finding's severity;
+- the location is `cluster/<namespace>/<kind>/<name>.yaml`, as in the SARIF of a cluster scan, because a workload is not a file and GitHub drops results without a location;
+- the message and the properties give the score, the workload's rank, and the signals;
+- the partial fingerprints identify the finding by its workload, container, ID, package, version, type and PURL, not its score or rank. GitHub matches alerts across uploads on `primaryLocationLineHash` and computes it from the source file when it is missing; a workload is not a file, so the report gives the finding's fingerprint there (as `<hash>:1`) and also as `kubescapePrioritizeFinding/v1` for other readers. The same CVE in two containers of one workload has two fingerprints, so it is two alerts.
+
+The warnings are the run's tool notifications. The category is `kubescape-prioritize/` followed by the scope, one part per filter with the defaults written out, for example `kubescape-prioritize/namespace=*/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/include-controls=false/` for the whole cluster (`*`, which no namespace can be named). So an upload does not replace the alerts of `kubescape scan`, and reports of different scopes keep their own alerts. The report sets the category itself, so the `category` input of `github/codeql-action/upload-sarif` does not change it. When one repository gets reports from more than one cluster, give each cluster a name with `--sarif-category`, such as `--sarif-category prod-eu`, which gives `kubescape-prioritize/prod-eu/namespace=*/...`: without it, the report of one cluster closes the alerts of the other. The name cannot contain a slash.
 
 **Example response (shortened):**
 ```json

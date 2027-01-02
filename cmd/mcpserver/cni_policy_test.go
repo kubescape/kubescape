@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -54,4 +55,22 @@ func TestExposureWithForbiddenCNIPolicies(t *testing.T) {
 		require.Equal(t, "open", response.Findings[0]["network_policy_"+key])
 		require.Equal(t, "unsupported-policy-source-not-verified", response.Findings[0][key+"_uncertainty"].(map[string]any)["code"])
 	}
+}
+
+// A network policy source that could not be read leaves the exposure unknown
+// for this run only, so what_to_fix_first says so: prioritize --format sarif
+// refuses an exposure-filtered report then. A source that was read is not a
+// gap.
+func TestWhatToFixFirstForbiddenCNIPoliciesAreAnExposureGap(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{workloadReport("team", "app", "sha-1", false, "", wtffMatch("CVE-1", "Critical", "openssl", ""))}
+	objects := []runtime.Object{unstructuredDeployment("team", "app", nil)}
+	out := callWhatToFixFirst(t, reports, objects, map[string]any{}, func(d *dynamicfake.FakeDynamicClient) {
+		d.PrependReactor("list", cniTestGVR.Resource, forbidden(cniTestGVR))
+	})
+	require.Len(t, out.Items, 1)
+	require.Equal(t, "unknown", out.Items[0].Exposure.Value)
+	require.True(t, out.ExposureIncomplete)
+
+	out = callWhatToFixFirst(t, reports, objects, map[string]any{})
+	require.False(t, out.ExposureIncomplete)
 }
