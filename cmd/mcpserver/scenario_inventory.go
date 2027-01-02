@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 )
 
@@ -46,7 +50,7 @@ func scenarioInventory(defs []attackscenario.Definition) map[string]bool {
 			controllers()
 			add("pods", "jobs")
 			if expr["mechanism"] == "native-policy" {
-				add("mutatingadmissionpolicies", "namespaces", "configmaps")
+				add("mutatingadmissionpolicies", "namespaces")
 			} else {
 				add("mutatingwebhookconfigurations")
 			}
@@ -119,11 +123,48 @@ func scenarioInventory(defs []attackscenario.Definition) map[string]bool {
 	return needs
 }
 
+// Only policies with a named parameter binding need a parameter inventory.
+// The collection loops still restrict requests to the supported GVRs.
+func addNativeParameterNeeds(needs map[string]bool, resources map[string]workloadinterface.IMetadata) {
+	bound := map[string]bool{}
+	params := map[string]schema.GroupVersionResource{}
+	for _, obj := range resources {
+		data := obj.GetObject()
+		switch obj.GetKind() {
+		case "MutatingAdmissionPolicyBinding":
+			name, _, _ := unstructured.NestedString(data, "spec", "policyName")
+			ref, _, _ := unstructured.NestedString(data, "spec", "paramRef", "name")
+			if name != "" && ref != "" {
+				bound[name] = true
+			}
+		case "MutatingAdmissionPolicy":
+			version, _, _ := unstructured.NestedString(data, "spec", "paramKind", "apiVersion")
+			kind, _, _ := unstructured.NestedString(data, "spec", "paramKind", "kind")
+			gv, err := schema.ParseGroupVersion(version)
+			if err == nil && gv.Version != "" && kind != "" {
+				params[obj.GetName()], _ = meta.UnsafeGuessKindToResource(gv.WithKind(kind))
+			}
+		}
+	}
+	supported := slices.Concat(attackScenarioCoreGVRs, attackScenarioOptionalGVRs)
+	for name, gvr := range params {
+		if !bound[name] {
+			continue
+		}
+		for _, candidate := range supported {
+			if candidate.GroupResource() == gvr.GroupResource() {
+				needs[candidate.Resource] = true
+				break
+			}
+		}
+	}
+}
+
 // Reference checks need target identities only. Do not negotiate a fallback
 // to full Secret objects if the API cannot serve partial metadata.
 func collectScenarioSecretNames(ctx context.Context, client rest.Interface, resources map[string]workloadinterface.IMetadata) error {
 	if client == nil {
-		return fmt.Errorf("Secret metadata client unavailable")
+		return fmt.Errorf("secret metadata client unavailable")
 	}
 	raw, err := client.Get().AbsPath("/api/v1/secrets").SetHeader("Accept", "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1").DoRaw(ctx)
 	if err != nil {

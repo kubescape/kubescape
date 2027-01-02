@@ -3,8 +3,6 @@ package mcpserver
 import (
 	"encoding/json"
 	"errors"
-	"k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/rest"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -22,6 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -498,6 +498,50 @@ func TestScenarioReferenceMetadata(t *testing.T) {
 			} else {
 				require.Empty(t, session.ListedGVRs)
 				require.Len(t, session.InfoMap, 1)
+			}
+		})
+	}
+}
+
+func TestScenarioNativePolicyParameter(t *testing.T) {
+	const version = "admissionregistration.k8s.io/v1"
+	const scenario = "native-mutation-policy-to-workload-change"
+	for _, kind := range []string{"ServiceAccount", "Service"} {
+		t.Run(kind, func(t *testing.T) {
+			ref := map[string]any{"name": "settings", "namespace": "prod"}
+			policy := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": version, "kind": "MutatingAdmissionPolicy",
+				"metadata": map[string]any{"name": "policy"},
+				"spec": map[string]any{
+					"paramKind": map[string]any{"apiVersion": "v1", "kind": kind},
+					"mutations": []any{map[string]any{"patchType": "ApplyConfiguration"}},
+					"matchConstraints": map[string]any{"resourceRules": []any{map[string]any{
+						"operations": []any{"CREATE"}, "apiGroups": []any{""},
+						"apiVersions": []any{"v1"}, "resources": []any{"pods"},
+					}}},
+				},
+			}}
+			binding := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": version, "kind": "MutatingAdmissionPolicyBinding",
+				"metadata": map[string]any{"name": "binding"},
+				"spec":     map[string]any{"policyName": "policy", "paramRef": ref},
+			}}
+			param := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": kind, "metadata": ref}}
+			s, dyn := newAttackScenarioTestServerWithFakeClient(t, policy, binding, param)
+			out, failed := decodeToolJSON(t, s, "analyze_attack_scenarios", map[string]any{"scenario": scenario})
+			require.False(t, failed)
+			results := out["results"].([]any)
+			require.Len(t, results, 1, "summary: %v", out["summary"])
+			require.Equal(t, attackscenario.True.String(), results[0].(map[string]any)["verdict"])
+			for _, a := range dyn.Actions() {
+				resource := a.GetResource().Resource
+				require.NotEqual(t, "secrets", resource)
+				require.NotEqual(t, "configmaps", resource)
+				if kind == "Service" {
+					require.NotEqual(t, "serviceaccounts", resource)
+				} else {
+					require.NotEqual(t, "services", resource)
+				}
 			}
 		})
 	}

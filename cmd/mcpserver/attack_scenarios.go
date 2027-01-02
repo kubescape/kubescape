@@ -252,7 +252,7 @@ func registerScenarioTools(ksServer *KubescapeMcpserver, opts attackscenario.Opt
 
 			needs := scenarioInventory(selectedDefs)
 			var metadataClient rest.Interface
-			if needs["secrets"] && ksServer.k8sClient.KubernetesClient != nil {
+			if (needs["secrets"] || needs["mutatingadmissionpolicies"]) && ksServer.k8sClient.KubernetesClient != nil {
 				metadataClient = ksServer.k8sClient.KubernetesClient.CoreV1().RESTClient()
 			}
 			session, err := collectAttackScenarioSession(ctx, dynClient, discClient, needs, metadataClient)
@@ -368,6 +368,19 @@ func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interfa
 	listedGVRs := map[string]bool{}
 	infoMap := map[string]apis.StatusInfo{}
 
+	var discLists []*metav1.APIResourceList
+	var discErr error
+	if needs["mutatingadmissionpolicies"] || needs["networkpolicies"] {
+		if discClient == nil {
+			discErr = fmt.Errorf("kubernetes discovery client unavailable")
+		} else {
+			_, discLists, discErr = discovery.ToDiscoveryInterfaceWithContext(discClient).ServerGroupsAndResourcesWithContext(ctx)
+		}
+	}
+	if needs["mutatingadmissionpolicies"] {
+		collectMutatingAdmissionPolicies(ctx, dynClient, discClient != nil, discLists, discErr, resources, listedGVRs, infoMap)
+		addNativeParameterNeeds(needs, resources)
+	}
 	for _, gvr := range attackScenarioCoreGVRs {
 		if !needs[gvr.Resource] {
 			continue
@@ -399,20 +412,6 @@ func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interfa
 	}
 
 	session := &cautils.OPASessionObj{AllResources: resources, ListedGVRs: listedGVRs, InfoMap: infoMap}
-	if !needs["mutatingadmissionpolicies"] && !needs["networkpolicies"] {
-		return session, nil
-	}
-	var discLists []*metav1.APIResourceList
-	var discErr error
-	if discClient == nil {
-		discErr = fmt.Errorf("kubernetes discovery client unavailable")
-	} else {
-		_, discLists, discErr = discovery.ToDiscoveryInterfaceWithContext(discClient).ServerGroupsAndResourcesWithContext(ctx)
-	}
-
-	if needs["mutatingadmissionpolicies"] {
-		collectMutatingAdmissionPolicies(ctx, dynClient, discClient != nil, discLists, discErr, resources, listedGVRs, infoMap)
-	}
 	if needs["networkpolicies"] {
 		session.UnsupportedPolicies = networkpolicy.CollectUnsupportedPolicies(ctx, dynClient, discLists, discErr, "")
 	}
