@@ -43,8 +43,8 @@ func (r versionRange) contains(v semver) bool {
 const versionPattern = `(?i:v)?\d+\.\d+(?:\.\d+)?`
 
 var (
-	affectedHeader = regexp.MustCompile(`(?i)^(?:#+\s*affected versions\b|\*\*affected versions\s*(?::|\*\*\s*(?::|$|\s+(?:` + versionPattern + `|[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*:?\s+(?:<=|>=|<|>|=)?\s*` + versionPattern + `))))`)
-	fixedHeader    = regexp.MustCompile(`(?i)^(?:#+\s*fixed versions?\b|\*\*fixed versions?\s*(?::|\*\*\s*(?::|$|\s+(?:` + versionPattern + `|[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*:?\s+(?:>=\s*)?` + versionPattern + `))))`)
+	affectedHeader = regexp.MustCompile(`(?i)^(#+\s*affected versions\b(?:\s*\([^)]*\))?|\*\*affected versions(?:\s*\([^)]*\))?\s*(?::|\*\*))(?:\s*:|\*\*|\s*#+\s*$|\s*$|\s+(?:` + versionPattern + `|[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*:?\s+(?:<=|>=|<|>|=)?\s*` + versionPattern + `))`)
+	fixedHeader    = regexp.MustCompile(`(?i)^(#+\s*fixed versions?\b(?:\s*\([^)]*\))?|\*\*fixed versions?(?:\s*\([^)]*\))?\s*(?::|\*\*))(?:\s*:|\*\*|\s*#+\s*$|\s*$|\s+(?:` + versionPattern + `|[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*:?\s+(?:>=\s*)?` + versionPattern + `))`)
 	anyHeader      = regexp.MustCompile(`^(?:#+\s|\*\*[^*]+\*\*\s*:?\s*$)`)
 	affectedLine   = regexp.MustCompile(`(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(.+?)\s*(?:\([^)]*\))?$`)
 	fixedLine      = regexp.MustCompile(`(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(?:>=\s*)?v?(\d+\.\d+\.\d+)\+?(?:\s|$)`)
@@ -149,8 +149,8 @@ func section(content string, header *regexp.Regexp) ([]string, bool) {
 	}
 	var section []string
 	startLine := strings.TrimSpace(lines[start])
-	if loc := header.FindStringIndex(startLine); loc != nil {
-		rest := strings.TrimSpace(startLine[loc[1]:])
+	if m := header.FindStringSubmatchIndex(startLine); m != nil {
+		rest := strings.TrimSpace(startLine[m[3]:])
 		if strings.HasPrefix(startLine, "**") {
 			rest = strings.TrimSpace(strings.TrimPrefix(rest, "**"))
 			rest = strings.TrimSpace(strings.TrimSuffix(rest, "**"))
@@ -160,9 +160,6 @@ func section(content string, header *regexp.Regexp) ([]string, bool) {
 		rest = strings.TrimSpace(strings.TrimPrefix(rest, ":"))
 		if strings.HasPrefix(startLine, "**") {
 			rest = strings.TrimSpace(strings.TrimSuffix(rest, "**"))
-		}
-		if strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
-			rest = ""
 		}
 		if rest != "" {
 			if header == fixedHeader {

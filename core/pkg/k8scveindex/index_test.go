@@ -284,6 +284,14 @@ func TestLookup_InlineBoldFixedHeader(t *testing.T) {
 			{
 				"id": "CVE-2026-9999",
 				"content_text": "**Affected Versions:**\n- kubelet >= v1.30.0\n- kube-apiserver >= v1.30.0\n**Fixed Versions**: kubelet v1.30.1, kube-apiserver v1.30.2\n"
+			},
+			{
+				"id": "CVE-2026-9997",
+				"content_text": "**Affected Versions** kubelet >= v1.30.0\n**Fixed Versions** kubelet v1.30.1\n"
+			},
+			{
+				"id": "CVE-2026-9996",
+				"content_text": "**Affected Versions (kubelet):**\n- kubelet >= v1.30.0\n**Fixed Versions (kubelet):** kubelet v1.30.1\n"
 			}
 		]
 	}`
@@ -295,4 +303,8 @@ func TestLookup_InlineBoldFixedHeader(t *testing.T) {
 	assert.Equal(t, NotApplicable, ix.Lookup("CVE-2026-9999", "kubelet", "1.30.1", "linux"))
 	assert.Equal(t, Applicable, ix.Lookup("CVE-2026-9999", "kube-apiserver", "1.30.1", "linux"))
 	assert.Equal(t, NotApplicable, ix.Lookup("CVE-2026-9999", "kube-apiserver", "1.30.2", "linux"))
+	assert.Equal(t, Applicable, ix.Lookup("CVE-2026-9997", "kubelet", "1.30.0", "linux"))
+	assert.Equal(t, NotApplicable, ix.Lookup("CVE-2026-9997", "kubelet", "1.30.1", "linux"))
+	assert.Equal(t, Applicable, ix.Lookup("CVE-2026-9996", "kubelet", "1.30.0", "linux"))
+	assert.Equal(t, NotApplicable, ix.Lookup("CVE-2026-9996", "kubelet", "1.30.1", "linux"))
 }
