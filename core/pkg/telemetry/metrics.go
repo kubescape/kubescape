@@ -41,10 +41,10 @@ const (
 	attrTarget     = "kubescape.scan.target"
 	attrIncomplete = "kubescape.scan.incomplete"
 	attrKind       = "k8s.resource.kind"
-	attrStatus   = "kubescape.control.status"
-	attrSeverity = "kubescape.severity"
-	attrImage    = "kubescape.image"
-	attrFixable  = "kubescape.vulnerability.fixable"
+	attrStatus     = "kubescape.control.status"
+	attrSeverity   = "kubescape.severity"
+	attrImage      = "kubescape.image"
+	attrFixable    = "kubescape.vulnerability.fixable"
 
 	unknownValue = "unknown"
 )
@@ -195,6 +195,23 @@ type scanCompleteness struct {
 // scan reported Incomplete=true without double-counting incompleteScans.
 func WithScanCompleteness(ctx context.Context) context.Context {
 	return context.WithValue(ctx, scanCompletenessContextKey{}, &scanCompleteness{})
+}
+
+// WithIncompleteCounted marks the scan on ctx as already counted as
+// incomplete so a later RecordScan keeps the incomplete labels on its metrics
+// without incrementing incompleteScans again.
+func WithIncompleteCounted(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tracker, _ := ctx.Value(scanCompletenessContextKey{}).(*scanCompleteness)
+	if tracker == nil {
+		tracker = &scanCompleteness{}
+		ctx = context.WithValue(ctx, scanCompletenessContextKey{}, tracker)
+	}
+	tracker.incomplete.Store(true)
+	tracker.counted.Store(true)
+	return ctx
 }
 
 // ScanIncomplete reports whether any RecordScan call on ctx recorded Incomplete=true.

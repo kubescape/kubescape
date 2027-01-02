@@ -1,6 +1,7 @@
 package resultshandling
 
 import (
+	"context"
 	"time"
 
 	"github.com/anchore/grype/grype/vulnerability"
@@ -10,6 +11,38 @@ import (
 	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 )
+
+// RecordIncompleteScan exports an incomplete scan outcome before result
+// handling runs, including any image results that were already collected on
+// handler. When handler is non-nil it is marked as having recorded the
+// outcome so a later HandleResults call does not export the image results or
+// count the scan incomplete a second time.
+func RecordIncompleteScan(ctx context.Context, scanInfo *cautils.ScanInfo, handler *ResultsHandler) {
+	if !telemetry.Active() {
+		return
+	}
+	var imageScanData []cautils.ImageScanData
+	if handler != nil {
+		imageScanData = handler.ImageScanData
+		handler.outcomeRecorded = true
+	}
+	recordImageScanOutcome(ctx, scanInfo, imageScanData, true)
+}
+
+// RecordImageScanOutcome exports the metrics of an image scan that cannot reach
+// HandleResults, such as one whose output printers could not be constructed.
+// Available per-image results are exported either way; incomplete controls
+// whether the outcome is labeled as incomplete coverage.
+func RecordImageScanOutcome(ctx context.Context, scanInfo *cautils.ScanInfo, imageScanData []cautils.ImageScanData, incomplete bool) {
+	recordImageScanOutcome(ctx, scanInfo, imageScanData, incomplete)
+}
+
+func recordImageScanOutcome(ctx context.Context, scanInfo *cautils.ScanInfo, imageScanData []cautils.ImageScanData, incomplete bool) {
+	if !telemetry.Active() {
+		return
+	}
+	telemetry.RecordScan(ctx, buildScanOutcome(nil, imageScanData, scanInfo, incomplete))
+}
 
 // buildScanOutcome reduces a finished scan to the measurements the OTLP
 // exporter records. It reads the report after severity filters have been

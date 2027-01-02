@@ -41,6 +41,7 @@ type ResultsHandler struct {
 	webhookPrepared      bool
 	scanError            error
 	partial              bool
+	outcomeRecorded      bool
 }
 
 type attackScenarioReportReceiver interface {
@@ -373,7 +374,16 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		if !telemetry.Active() {
 			return
 		}
-		telemetry.RecordScan(ctx, buildScanOutcome(rh.ScanData, rh.ImageScanData, scanInfo, rh.partial || rh.scanError != nil))
+		imageScanData := rh.ImageScanData
+		if rh.outcomeRecorded {
+			imageScanData = nil
+		}
+		outcome := buildScanOutcome(rh.ScanData, imageScanData, scanInfo, rh.partial || rh.scanError != nil)
+		recordCtx := ctx
+		if rh.outcomeRecorded && outcome.Incomplete {
+			recordCtx = telemetry.WithIncompleteCounted(ctx)
+		}
+		telemetry.RecordScan(recordCtx, outcome)
 	}()
 
 	rh.PrepareVAPReport()

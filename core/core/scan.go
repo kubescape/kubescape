@@ -1088,11 +1088,6 @@ func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 	if scanInfo == nil {
 		return nil, outcomeStage, false, errors.New("uninitialized scan parameters")
 	}
-	if scanInfo.ScanImages {
-		if err := registryCredentialsFromScanInfo(scanInfo).ValidateWorkloadAuthority(); err != nil {
-			return nil, outcomeStage, false, err
-		}
-	}
 
 	var (
 		interfaces             componentInterfaces
@@ -1100,7 +1095,24 @@ func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		controlInputsFromCache bool
 		exceptionsFromCache    bool
 		resultsHandling        *resultshandling.ResultsHandler
+		scanStagesCompleted    bool
 	)
+
+	// A scan that fails before returning a handler never reaches HandleResults,
+	// so record its missing coverage here. Reporting and threshold failures
+	// happen after the scan stages finish and are not marked incomplete.
+	defer func() {
+		if scanErr == nil || scanInfo.DryRun || scanStagesCompleted {
+			return
+		}
+		resultshandling.RecordIncompleteScan(ctx, scanInfo, resultsHandling)
+	}()
+
+	if scanInfo.ScanImages {
+		if err := registryCredentialsFromScanInfo(scanInfo).ValidateWorkloadAuthority(); err != nil {
+			return nil, outcomeStage, false, err
+		}
+	}
 
 	// Output printers open their writers during interface setup. Scan owns
 	// those writers until a successful return hands them to ResultsHandler.
@@ -1425,10 +1437,17 @@ func (ks *Kubescape) scanContext(ctx context.Context, scanInfo *cautils.ScanInfo
 		}
 	}
 
-	resultsHandling, err = protectResults(scanInfo, resultsHandling)
-	if err != nil {
-		return nil, outcomeStage, false, err
+	scanStagesCompleted = true
+	storedScanError := resultsHandling.GetScanError()
+	protected, protectErr := protectResults(scanInfo, resultsHandling)
+	if protectErr != nil {
+		if storedScanError != nil {
+			scanStagesCompleted = false
+			return nil, outcomeStage, false, errors.Join(storedScanError, protectErr)
+		}
+		return nil, outcomeStage, false, protectErr
 	}
+	resultsHandling = protected
 
 	resultsFinalized = true
 	printersOwnedByScan = false
