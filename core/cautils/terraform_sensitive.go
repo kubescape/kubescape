@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/hcl/v2/ext/customdecode"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
+	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 )
@@ -575,21 +576,77 @@ func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
 	if olmbundle.Is(object) {
 		return append(slices.Clone(fields), olmbundle.Fields(fields)...)
 	}
-	if _, isList, _ := listEnvelopeKind(object); !isList {
+	if _, isList, _ := listEnvelopeKind(object); !isList || len(fields) == 0 {
 		return fields
+	}
+	if openshifttemplate.Is(object) {
+		return terraformTemplateFields(object, fields)
 	}
 	items, _ := object["items"].([]any)
 	itemFields := make([][][]any, len(items))
-	for _, field := range fields {
+	for _, field := range fieldsInEntries(items, "items", fields) {
 		if len(field) > 2 && field[0] == "items" {
-			i := field[1].(int)
-			itemFields[i] = append(itemFields[i], field[2:])
+			// The items of a List in a Template can be anything. If they aren't
+			// a list, it isn't read.
+			if i, ok := field[1].(int); ok && i < len(items) {
+				itemFields[i] = append(itemFields[i], field[2:])
+			}
 		}
 	}
 	var all [][]any
 	for i, item := range items {
 		if itemObject, ok := item.(map[string]any); ok {
 			all = append(all, terraformWorkloadFields(listItemWithTypeMeta(object, itemObject), itemFields[i])...)
+		}
+	}
+	return all
+}
+
+// fieldsInEntries returns fields with each path that leads to the whole list at
+// key, or to a whole entry of it, replaced by paths in the entries. An entry is
+// an object, which keeps its identity, so these are its fields and the fields of
+// its metadata.
+func fieldsInEntries(entries []any, key string, fields [][]any) [][]any {
+	var expanded [][]any
+	for _, field := range fields {
+		if len(field) == 0 || len(field) > 2 || field[0] != key {
+			expanded = append(expanded, field)
+			continue
+		}
+		for i, entry := range entries {
+			if len(field) == 2 && field[1] != i {
+				continue
+			}
+			object, _ := entry.(map[string]any)
+			for name, value := range object {
+				metadata, ok := value.(map[string]any)
+				if name != "metadata" || !ok {
+					expanded = append(expanded, []any{key, i, name})
+					continue
+				}
+				for nested := range metadata {
+					expanded = append(expanded, []any{key, i, name, nested})
+				}
+			}
+		}
+	}
+	return expanded
+}
+
+// terraformTemplateFields is terraformWorkloadFields for an OpenShift Template.
+// Its objects also get the sensitive values of its parameters and labels, and
+// can be Lists or Templates themselves.
+func terraformTemplateFields(template map[string]any, fields [][]any) [][]any {
+	objects, err := openshifttemplate.Objects(template)
+	if err != nil {
+		return nil
+	}
+	entries, _ := template[openshifttemplate.ObjectsField].([]any)
+	fields = fieldsInEntries(entries, openshifttemplate.ObjectsField, fields)
+	var all [][]any
+	for i, objectFields := range openshifttemplate.Fields(template, fields) {
+		if objects[i].Object != nil {
+			all = append(all, terraformWorkloadFields(objects[i].Object, objectFields)...)
 		}
 	}
 	return all

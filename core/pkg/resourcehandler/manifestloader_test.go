@@ -108,6 +108,40 @@ func TestManifestResourceHandler_NonKubernetesYAML(t *testing.T) {
 	require.ErrorIs(t, err, ErrNoScannableResources)
 }
 
+// A value of a Template that isn't known doesn't keep the objects from a scan.
+func TestManifestResourceHandler_OpenShiftTemplateUnknownValue(t *testing.T) {
+	handler := NewManifestResourceHandler([]byte(`apiVersion: template.openshift.io/v1
+kind: Template
+parameters: [{name: COUNT, required: true}]
+objects:
+- {apiVersion: apps/v1, kind: Deployment, metadata: {name: web}, spec: {replicas: "${{COUNT}}"}}
+`))
+	_, resources, _, _, err := handler.GetResources(context.Background(), &cautils.OPASessionObj{}, &cautils.ScanInfo{})
+	require.NoError(t, err)
+	require.Len(t, resources, 1)
+}
+
+// An object of a Template that can't be read doesn't keep the other objects from
+// being scanned, and is recorded.
+func TestManifestResourceHandler_TemplateSkippedEntry(t *testing.T) {
+	session := cautils.NewOPASessionObjMock()
+	_, resources, _, _, err := NewManifestResourceHandler([]byte(samplePodYAML+`---
+apiVersion: template.openshift.io/v1
+kind: Template
+objects:
+- {metadata: {name: none}}
+- {apiVersion: v1, kind: Service, metadata: {name: shop}}
+`)).GetResources(context.Background(), session, &cautils.ScanInfo{})
+	require.NoError(t, err)
+	require.Len(t, resources, 2)
+	require.Len(t, session.SkippedManifests, 1)
+	require.Equal(t, "manifest.yaml", session.SkippedManifests[0].Path)
+	require.Contains(t, session.SkippedManifests[0].Reason, "Template.objects[0]: not a Kubernetes object")
+
+	_, _, _, _, err = NewManifestResourceHandler([]byte(samplePodYAML+"---\n{apiVersion: v1, kind: Template, objects: none}\n")).GetResources(context.Background(), session, &cautils.ScanInfo{})
+	require.Error(t, err)
+}
+
 // An entry of a ClusterServiceVersion that can't be read doesn't keep the other
 // objects from being scanned, and is recorded.
 func TestManifestResourceHandler_SkippedEntry(t *testing.T) {

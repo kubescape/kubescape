@@ -32,6 +32,26 @@ kubescape scan [target] [flags]
 - Path: Scans local YAML files, Helm charts, Kustomize directories, or Terraform modules
 - URL: Scans a Git repository or a folder or file in it
 
+#### OpenShift Templates
+
+The objects of an OpenShift `Template` are scanned like those of a `List`, as
+`oc process` instantiates them with the default values of the parameters:
+
+- `${NAME}` and `${{NAME}}` are replaced by the value of the parameter, and the
+  `labels` of the Template are added to each object.
+- A namespace that is written out in an object is left out, as OpenShift creates
+  the object in the project the Template is instantiated in. One that comes from a
+  parameter is kept.
+- A parameter whose value is generated, or that is required and has no default
+  value, has no value during a scan, so its references stay in the object as text.
+  If such a parameter stands for a whole value that isn't a string, as in
+  `privileged: ${{PRIVILEGED}}`, the object is scanned, and a warning says which
+  value isn't known.
+
+An object that can't be read is not scanned, and the manifest is listed among the
+skipped ones. The other objects of the Template are scanned, as is the rest of
+the Helm chart, Kustomize build or Terraform configuration it is in.
+
 #### Operator bundles
 
 Operators for the Operator Lifecycle Manager (OLM) are packaged with a
@@ -1471,12 +1491,12 @@ file's own syntax. A JSON manifest that the editor cannot edit in place, such
 as one containing `\/`, is re-encoded instead, at the indentation it already
 used, so the formatting of lines no fix touches can change.
 
-A manifest that wraps several resources in one document, such as a `kind: List`,
-is left alone in either format: the fix paths would resolve against the wrapper
-rather than the resources they belong to. The same goes for fixes of the objects
-that a `ClusterServiceVersion` installs, while fixes of the
-`ClusterServiceVersion` itself are applied. Multi-document YAML is fixed
-normally, each document there being a resource in its own right.
+A manifest that wraps several resources in one document, such as a `kind: List`
+or an OpenShift `Template`, is left alone in either format: the fix paths would
+resolve against the wrapper rather than the resources they belong to. The same
+goes for fixes of the objects that a `ClusterServiceVersion` installs, while
+fixes of the `ClusterServiceVersion` itself are applied. Multi-document YAML is
+fixed normally, each document there being a resource in its own right.
 
 Before writing a file or a fixed copy, Kubescape checks that the scanned
 resource still has the same API version, kind, namespace and name at the

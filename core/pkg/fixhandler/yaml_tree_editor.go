@@ -9,7 +9,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
+	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	"gopkg.in/yaml.v3"
 )
@@ -377,7 +379,7 @@ func sequenceHoldsManifest(items []any) bool {
 
 func isListWrapperMap(obj map[string]any) bool {
 	kind, _ := obj["kind"].(string)
-	if kind == "List" {
+	if kind == "List" || openshifttemplate.Is(obj) {
 		return true
 	}
 	if !strings.HasSuffix(kind, "List") {
@@ -390,6 +392,14 @@ func isListWrapperMap(obj map[string]any) bool {
 }
 
 func collectListIdentities(obj map[string]any) []manifestIdentity {
+	if openshifttemplate.Is(obj) {
+		// Those the scanner reads, with the parameters replaced.
+		var identities []manifestIdentity
+		for _, object := range cautils.OpenShiftTemplateObjects(obj) {
+			identities = append(identities, manifestIdentityOf(object))
+		}
+		return identities
+	}
 	items, _ := obj["items"].([]any)
 	listKind, _ := obj["kind"].(string)
 	listAPIVersion, _ := obj["apiVersion"].(string)

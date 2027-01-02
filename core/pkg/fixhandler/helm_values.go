@@ -350,27 +350,42 @@ func renderChartWithOverrides(s HelmFixSuggestion, overrides map[string]string) 
 	if err != nil {
 		return nil, err
 	}
-	values, err := s.HelmValueOptions.MergeValues()
-	if err != nil {
-		return nil, err
-	}
-	paths := make([]string, 0, len(overrides))
-	for k := range overrides {
-		paths = append(paths, k)
-	}
-	sort.Strings(paths)
-	for _, p := range paths {
-		scopedPath := scopeValuesPath(s.ValuesScope, p)
-		setValuesPath(values, strings.Split(scopedPath, "."), parseFixValue(overrides[p]))
+	render := func(overrides map[string]string) (map[string][]workloadinterface.IMetadata, []error) {
+		values, err := s.HelmValueOptions.MergeValues()
+		if err != nil {
+			return nil, []error{err}
+		}
+		paths := make([]string, 0, len(overrides))
+		for k := range overrides {
+			paths = append(paths, k)
+		}
+		sort.Strings(paths)
+		for _, p := range paths {
+			scopedPath := scopeValuesPath(s.ValuesScope, p)
+			setValuesPath(values, strings.Split(scopedPath, "."), parseFixValue(overrides[p]))
+		}
+		return chart.GetWorkloadsWithCapabilities(
+			values,
+			s.HelmValueOptions.ReleaseOptions(),
+			s.HelmValueOptions.CapabilityOptions(),
+		)
 	}
 
-	sourceToWorkloads, errs := chart.GetWorkloadsWithCapabilities(
-		values,
-		s.HelmValueOptions.ReleaseOptions(),
-		s.HelmValueOptions.CapabilityOptions(),
-	)
+	sourceToWorkloads, errs := render(overrides)
 	// As in a scan, an entry that can't be read doesn't fail the chart.
 	if i := slices.IndexFunc(errs, func(err error) bool { return !cautils.OnlySkippedEntries(err) }); i >= 0 {
+		return nil, errs[i]
+	}
+	if len(errs) == 0 || len(overrides) == 0 {
+		return sourceToWorkloads, nil
+	}
+	// But the overrides must not be what breaks it.
+	known := map[string]bool{}
+	_, before := render(nil)
+	for _, err := range before {
+		known[err.Error()] = true
+	}
+	if i := slices.IndexFunc(errs, func(err error) bool { return !known[err.Error()] }); i >= 0 {
 		return nil, errs[i]
 	}
 	return sourceToWorkloads, nil

@@ -19,6 +19,7 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/kubescape/v4/core/pkg/pathcontainment"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
+	"github.com/valyala/fastjson"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 	"sigs.k8s.io/kustomize/kyaml/resid"
@@ -334,6 +335,14 @@ func decodeTerraformManifests(src string, manifests []terraformManifest) ([]terr
 		data, err := json.Marshal(manifests[i].object)
 		if err == nil {
 			manifests[i].workloads, err = ReadFile(data, JSON_FILE_FORMAT)
+		}
+		if _, list, _ := listEnvelopeKind(manifests[i].object); list && len(manifests[i].sensitiveFields) > 0 {
+			// A parameter of a Template can be written as a number or a date,
+			// which has another text in JSON. It can name a field, and the
+			// sensitive ones are found by their name.
+			if read, err := fastjson.ParseBytes(data); err == nil {
+				manifests[i].object = convertFastjsonToMap(read)
+			}
 		}
 		resource := manifests[i].resource
 		switch {

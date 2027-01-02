@@ -18,6 +18,7 @@ import (
 
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
 	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
+	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
@@ -393,6 +394,7 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 // ClusterServiceVersion, it also returns the section it is in, otherwise -1.
 func listItem(node *yqlib.CandidateNode, items []int) (*yqlib.CandidateNode, int) {
 	section := -1
+	kind := "" // of node, which an item of a typed list can leave out
 	for len(items) > 0 {
 		node = unalias(node)
 		if keys := installedListPath(node, items); keys != nil {
@@ -403,7 +405,13 @@ func listItem(node *yqlib.CandidateNode, items []int) (*yqlib.CandidateNode, int
 			}
 			section, items = items[0], items[1:]
 		} else if node.Kind == yqlib.MappingNode {
-			if node = unalias(mappingValue(node, "items")); node == nil {
+			field := "items"
+			kind = typeField(node, "kind", kind)
+			if kind == openshifttemplate.Kind {
+				field, kind = openshifttemplate.ObjectsField, ""
+			}
+			kind = strings.TrimSuffix(kind, "List")
+			if node = unalias(mappingValue(node, field)); node == nil {
 				return nil, -1
 			}
 		}
@@ -427,6 +435,15 @@ func installedListPath(node *yqlib.CandidateNode, items []int) []string {
 		return nil
 	}
 	return olmbundle.SectionPath(items[0])
+}
+
+// typeField returns the kind or apiVersion of a mapping, or inherited if it has
+// none.
+func typeField(mapping *yqlib.CandidateNode, key, inherited string) string {
+	if value := unalias(mappingValue(mapping, key)); value != nil && value.Tag != "!!null" && value.Value != "" {
+		return value.Value
+	}
+	return inherited
 }
 
 // mappingValue returns the value of key in a mapping, or nil. As in YAML 1.1
@@ -838,7 +855,11 @@ func itemOf(value any, items []int) (map[string]any, error) {
 			if olmbundle.Is(mapping) {
 				return nil, errors.New("the object is not in the document as it is installed")
 			}
-			value = mapping["items"]
+			if mapping["kind"] == openshifttemplate.Kind {
+				value = mapping[openshifttemplate.ObjectsField]
+			} else {
+				value = mapping["items"]
+			}
 		}
 		sequence, ok := value.([]any)
 		if !ok || i < 0 || i >= len(sequence) {

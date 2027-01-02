@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
+	"github.com/kubescape/kubescape/v4/core/pkg/openshifttemplate"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 
@@ -978,13 +979,20 @@ func lineBreakLen(text []byte) int {
 }
 
 // listItemNodes returns the node of each item of a List whose mapping node is
-// list, when the nodes are certain to be those items: the List writes
-// "items" once, as a sequence of count objects that are not aliases, and has
-// no alias key, "<<" merge key or "!!binary" key. An alias's position is that of the anchored
-// object, which is another item or not an item at all. Otherwise it returns
-// nil, or a nil entry for an item that cannot be located.
+// list, as sequenceNodes does.
 func listItemNodes(list *yaml.Node, count int) []*yaml.Node {
-	items := fieldNode(list, "items")
+	return sequenceNodes(list, "items", count)
+}
+
+// sequenceNodes returns the node of each item in the sequence field, such as
+// "items", of the List whose mapping node is list, when the nodes are certain
+// to be those items: the List writes the field once, as a sequence of count
+// objects that are not aliases, and has no alias key, "<<" merge key or
+// "!!binary" key. An alias's position is that of the anchored object, which is
+// another item or not an item at all. Otherwise it returns nil, or a nil entry
+// for an item that cannot be located.
+func sequenceNodes(list *yaml.Node, field string, count int) []*yaml.Node {
+	items := fieldNode(list, field)
 	if items == nil || items.Kind != yaml.SequenceNode || len(items.Content) != count {
 		return nil
 	}
@@ -1083,7 +1091,7 @@ func listEnvelopeKind(obj map[string]any) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if kind == "List" {
+	if kind == "List" || openshifttemplate.Is(obj) {
 		return kind, true
 	}
 	if strings.HasSuffix(kind, "List") && !manifestHasIdentity(obj) {
@@ -1138,6 +1146,9 @@ type listMember struct {
 // restoring item type metadata if omitted, and recursively unwrapping any nested lists.
 // node is the List's mapping node, or nil when the List is not to be located.
 func expandListEnvelope(u *unstructured.Unstructured, listKind string, node *yaml.Node) ([]listMember, error) {
+	if openshifttemplate.Is(u.Object) {
+		return expandOpenShiftTemplate(u, node)
+	}
 	if olmbundle.Is(u.Object) {
 		return expandClusterServiceVersion(u, node)
 	}
@@ -1203,6 +1214,45 @@ func expandListEnvelope(u *unstructured.Unstructured, listKind string, node *yam
 				}
 			}
 			results = append(results, nestedMembers...)
+		} else if isSupportedWorkload(&item) || embedsPodSpec(&item) {
+			results = append(results, listMember{object: item, node: itemNode})
+		}
+	}
+	return results, nil
+}
+
+// expandOpenShiftTemplate is expandListEnvelope for an OpenShift Template, whose
+// objects are read with the default values of its parameters.
+func expandOpenShiftTemplate(u *unstructured.Unstructured, node *yaml.Node) ([]listMember, error) {
+	objects, err := openshifttemplate.Objects(u.Object)
+	if err != nil {
+		return nil, err
+	}
+	nodes := sequenceNodes(node, openshifttemplate.ObjectsField, len(objects))
+	var results []listMember
+	for i, object := range objects {
+		if object.Err != nil {
+			return nil, object.Err
+		}
+		item := unstructured.Unstructured{Object: object.Object}
+		if item.GetKind() == "" {
+			return nil, fmt.Errorf("%s.%s[%d]: kind is required", openshifttemplate.Kind, openshifttemplate.ObjectsField, i)
+		}
+		var itemNode *yaml.Node
+		if nodes != nil {
+			itemNode = nodes[i]
+		}
+		if nestedKind, isList := listEnvelopeKind(item.Object); isList || olmbundle.Is(item.Object) {
+			nested, err := expandListEnvelope(&item, nestedKind, itemNode)
+			if err != nil {
+				return nil, fmt.Errorf("%s.%s[%d]: %w", openshifttemplate.Kind, openshifttemplate.ObjectsField, i, err)
+			}
+			for j := range nested {
+				if nested[j].node == nil {
+					nested[j].node = itemNode
+				}
+			}
+			results = append(results, nested...)
 		} else if isSupportedWorkload(&item) || embedsPodSpec(&item) {
 			results = append(results, listMember{object: item, node: itemNode})
 		}
