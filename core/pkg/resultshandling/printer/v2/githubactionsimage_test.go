@@ -10,6 +10,7 @@ import (
 
 	"github.com/anchore/grype/grype/match"
 	"github.com/anchore/grype/grype/vulnerability"
+	"github.com/anchore/syft/syft/file"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -97,6 +98,100 @@ func TestGitHubActionsPrinter_ImageScanMergesDuplicateMatches(t *testing.T) {
 	require.Len(t, lines, 1)
 	assert.Contains(t, lines[0], "Fixed in 3.3.2, 3.4.1.")
 	assert.Contains(t, summary, "| app:1.0 | 0 | 1 | 0 | 0 | 0 | 0 |")
+}
+
+func TestGitHubActionsPrinter_ImageScanDuplicateFixStatePrecedence(t *testing.T) {
+	tests := []struct {
+		name            string
+		firstState      vulnerability.FixState
+		secondState     vulnerability.FixState
+		wantState       vulnerability.FixState
+		wantAnnotation  string
+		wantFixedInCell string
+	}{
+		{
+			name:            "not-fixed then fixed",
+			firstState:      vulnerability.FixStateNotFixed,
+			secondState:     vulnerability.FixStateFixed,
+			wantState:       vulnerability.FixStateFixed,
+			wantAnnotation:  "Fix state: fixed; version not specified.",
+			wantFixedInCell: "fixed",
+		},
+		{
+			name:            "fixed then not-fixed",
+			firstState:      vulnerability.FixStateFixed,
+			secondState:     vulnerability.FixStateNotFixed,
+			wantState:       vulnerability.FixStateFixed,
+			wantAnnotation:  "Fix state: fixed; version not specified.",
+			wantFixedInCell: "fixed",
+		},
+		{
+			name:            "wont-fix then fixed",
+			firstState:      vulnerability.FixStateWontFix,
+			secondState:     vulnerability.FixStateFixed,
+			wantState:       vulnerability.FixStateFixed,
+			wantAnnotation:  "Fix state: fixed; version not specified.",
+			wantFixedInCell: "fixed",
+		},
+		{
+			name:            "fixed then wont-fix",
+			firstState:      vulnerability.FixStateFixed,
+			secondState:     vulnerability.FixStateWontFix,
+			wantState:       vulnerability.FixStateFixed,
+			wantAnnotation:  "Fix state: fixed; version not specified.",
+			wantFixedInCell: "fixed",
+		},
+		{
+			name:            "not-fixed then wont-fix",
+			firstState:      vulnerability.FixStateNotFixed,
+			secondState:     vulnerability.FixStateWontFix,
+			wantState:       vulnerability.FixStateWontFix,
+			wantAnnotation:  "Fix state: wont-fix.",
+			wantFixedInCell: "wont-fix",
+		},
+		{
+			name:            "wont-fix then not-fixed",
+			firstState:      vulnerability.FixStateWontFix,
+			secondState:     vulnerability.FixStateNotFixed,
+			wantState:       vulnerability.FixStateWontFix,
+			wantAnnotation:  "Fix state: wont-fix.",
+			wantFixedInCell: "wont-fix",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first := containerScanningMatch("CVE-2026-5678", "High", "openssl", "a")
+			first.Vulnerability.Namespace = "namespace:first"
+			first.Vulnerability.Fix.State = tt.firstState
+			first.Package.Locations = file.NewLocationSet(file.NewLocation("/a"))
+
+			second := containerScanningMatch("CVE-2026-5678", "High", "openssl", "a")
+			second.Vulnerability.Namespace = "namespace:second"
+			second.Vulnerability.Fix.State = tt.secondState
+			second.Package.Locations = file.NewLocationSet(file.NewLocation("/b"))
+
+			matches := match.NewMatches(first, second)
+			require.Equal(t, 2, matches.Count(), "duplicate fixtures must both survive match deduplication")
+			sortedMatches := matches.Sorted()
+			require.Len(t, sortedMatches, 2)
+			assert.Equal(t, tt.firstState, sortedMatches[0].Vulnerability.Fix.State)
+			assert.Equal(t, tt.secondState, sortedMatches[1].Vulnerability.Fix.State)
+			assert.Empty(t, sortedMatches[0].Vulnerability.Fix.Versions)
+			assert.Empty(t, sortedMatches[1].Vulnerability.Fix.Versions)
+
+			annotations, summary := printGitHubActionsImageScan(t, []cautils.ImageScanData{{
+				Image:   "app:1.0",
+				Matches: matches,
+			}})
+
+			lines := errorLines(annotations)
+			require.Len(t, lines, 1)
+			assert.Contains(t, lines[0], "Fix state: "+string(tt.wantState))
+			assert.Contains(t, lines[0], tt.wantAnnotation)
+			assert.Contains(t, summary, "| High | CVE-2026-5678 | openssl | 1.0.0 | "+tt.wantFixedInCell+" | - | app:1.0 |")
+		})
+	}
 }
 
 func TestGitHubActionsPrinter_ImageScanKeepsHighestRiskAcrossDuplicates(t *testing.T) {
@@ -219,4 +314,85 @@ func TestGitHubActionsPrinter_CombinedScanPreservesExistingOutputFile(t *testing
 	raw, err := os.ReadFile(outPath)
 	require.NoError(t, err)
 	assert.Equal(t, originalContent, string(raw))
+}
+
+func TestGitHubActionsPrinter_ImageScanPreservesFixState(t *testing.T) {
+	tests := []struct {
+		name           string
+		state          vulnerability.FixState
+		versions       []string
+		wantAnnotation string
+		wantSummary    string
+	}{
+		{
+			name:           "fixed with version",
+			state:          vulnerability.FixStateFixed,
+			versions:       []string{"3.0.1"},
+			wantAnnotation: "Fixed in 3.0.1.",
+			wantSummary:    "3.0.1",
+		},
+		{
+			name:           "fixed without version",
+			state:          vulnerability.FixStateFixed,
+			wantAnnotation: "Fix state: fixed; version not specified.",
+			wantSummary:    "fixed",
+		},
+		{
+			name:           "wont fix",
+			state:          vulnerability.FixStateWontFix,
+			wantAnnotation: "Fix state: wont-fix.",
+			wantSummary:    "wont-fix",
+		},
+		{
+			name:           "not fixed",
+			state:          vulnerability.FixStateNotFixed,
+			wantAnnotation: "No fix is available.",
+			wantSummary:    "-",
+		},
+		{
+			name:           "fixed with whitespace-only versions",
+			state:          vulnerability.FixStateFixed,
+			versions:       []string{" ", ""},
+			wantAnnotation: "Fix state: fixed; version not specified.",
+			wantSummary:    "fixed",
+		},
+		{
+			name:           "wont fix with whitespace-only versions",
+			state:          vulnerability.FixStateWontFix,
+			versions:       []string{" ", ""},
+			wantAnnotation: "Fix state: wont-fix.",
+			wantSummary:    "wont-fix",
+		},
+		{
+			name:           "fixed with mixed blank and valid versions",
+			state:          vulnerability.FixStateFixed,
+			versions:       []string{" ", " 3.0.1 ", ""},
+			wantAnnotation: "Fixed in 3.0.1.",
+			wantSummary:    "3.0.1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			vuln := containerScanningMatch(
+				"CVE-2026-1234",
+				"High",
+				"openssl",
+				"a",
+				tt.versions...,
+			)
+			vuln.Vulnerability.Fix.State = tt.state
+
+			annotations, summary := printGitHubActionsImageScan(
+				t,
+				[]cautils.ImageScanData{{
+					Image:   "app:1.0",
+					Matches: match.NewMatches(vuln),
+				}},
+			)
+
+			assert.Contains(t, annotations, tt.wantAnnotation)
+			assert.Contains(t, summary, "| High | CVE-2026-1234 | openssl | 1.0.0 | "+tt.wantSummary+" | - | app:1.0 |")
+		})
+	}
 }

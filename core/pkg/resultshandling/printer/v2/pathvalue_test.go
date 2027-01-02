@@ -366,7 +366,7 @@ func TestIsSensitivePath(t *testing.T) {
 		{name: "container env value", kind: "Deployment", path: "spec.template.spec.containers[0].env[1].value", want: true},
 		{name: "initContainer env value", kind: "Pod", path: "spec.initContainers[0].env[0].value", want: true},
 		{name: "container env name is not sensitive", kind: "Deployment", path: "spec.template.spec.containers[0].env[1].name", want: false},
-		{name: "container env valueFrom is not a literal", kind: "Deployment", path: "spec.containers[0].env[0].valueFrom.secretKeyRef.name", want: false},
+		{name: "container env valueFrom is not a literal", kind: "Deployment", path: "spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name", want: false},
 		{name: "ConfigMap field literally named apiKey is caught", kind: "ConfigMap", path: "data.apiKey", want: true},
 		{name: "Deployment field named password is caught regardless of kind", kind: "Deployment", path: "spec.auth.password", want: true},
 		{name: "custom resource token field is caught", kind: "MyCustomResource", path: "spec.auth.token", want: true},
@@ -1118,5 +1118,59 @@ func BenchmarkAssistedRemediationPathsFiltered_NoReviewPaths(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = AssistedRemediationPathsWithCurrentValuesFiltered(ctrl, resource, false)
+	}
+}
+
+func TestRelatedCommandLineFixes(t *testing.T) {
+	const args = "spec.containers[0].args"
+	const command = "spec.containers[0].command"
+	const other = "spec.containers[1].args"
+	pod := &mockResource{kind: "Pod", obj: map[string]any{"spec": map[string]any{"containers": []any{
+		map[string]any{"args": []any{"--verbose", "old"}, "command": []any{"--password", "old"}},
+		map[string]any{"args": []any{"--verbose", "old"}},
+	}}}}
+	fix := func(path, value string) armotypes.PosturePaths {
+		return armotypes.PosturePaths{FixPath: armotypes.FixPath{Path: path, Value: value}}
+	}
+	flag := fix(args+"[0]", "--password")
+	ordinary := fix(args+"[0]", "--format")
+	t.Run("flag and value in one rule", func(t *testing.T) {
+		control := &resourcesresults.ResourceAssociatedControl{ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+			{Paths: []armotypes.PosturePaths{flag, fix(args+"[1]", "synthetic-secret")}},
+		}}
+		got := AssistedRemediationPathsWithCurrentValues(control, pod)
+		t.Logf("rendered fixes: %q", got)
+		assert.Equal(t, []string{args + "[0]=--password", args + "[1]=" + redactedValue}, got)
+	})
+
+	for _, tc := range []struct {
+		name, path string
+		related    []armotypes.PosturePaths
+		hide       bool
+	}{
+		{"new credential flag", args + "[1]", []armotypes.PosturePaths{flag}, true},
+		{"ordinary flag", args + "[1]", []armotypes.PosturePaths{ordinary}, false},
+		{"conflicting proposals", args + "[1]", []armotypes.PosturePaths{flag, ordinary}, true},
+		{"original flag still applies", command + "[1]", []armotypes.PosturePaths{fix(command+"[0]", "--format")}, true},
+		{"different container", other + "[1]", []armotypes.PosturePaths{flag}, false},
+		{"equivalent path", args + "[1]", []armotypes.PosturePaths{fix("spec.containers[0]['args'][0]", "--token")}, true},
+		{"whole list replacement", args + "[1]", []armotypes.PosturePaths{fix(args, `["--token"]`)}, true},
+		{"missing predecessor", args + "[4]", nil, true},
+		{"appended command pair", command + "[3]", []armotypes.PosturePaths{fix(command+"[2]", "--token")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			control := &resourcesresults.ResourceAssociatedControl{ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+				{Paths: []armotypes.PosturePaths{fix(tc.path, "synthetic-value")}},
+				{Paths: tc.related},
+			}}
+			want := "synthetic-value"
+			if tc.hide {
+				want = redactedValue
+			}
+			got := AssistedRemediationPathsWithCurrentValues(control, pod)
+			assert.Equal(t, tc.path+"="+want, got[0])
+			shown := AssistedRemediationPathsWithCurrentValuesFiltered(control, pod, true)
+			assert.Equal(t, tc.path+"=synthetic-value", shown[0])
+		})
 	}
 }

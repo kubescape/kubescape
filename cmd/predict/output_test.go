@@ -23,6 +23,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func writeOutput(result pss.NamespaceResult, format, path string, verbose bool, out ...io.Writer) error {
+	previous, err := validatePSSOutput(path, nil, nil)
+	if err != nil {
+		return err
+	}
+	return previous.writeOutput(result, format, path, verbose, out...)
+}
+
 func sampleResult() pss.NamespaceResult {
 	return pss.NamespaceResult{
 		Namespace:             "test-ns",

@@ -12,6 +12,10 @@ type predictOutputTarget struct {
 	info os.FileInfo
 }
 
+func statPredictOutput(path string) (os.FileInfo, error) {
+	return os.Stat(path)
+}
+
 func capturePredictOutputTarget(path string) (predictOutputTarget, bool, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -44,7 +48,15 @@ func verifyOpenedPredictOutputTarget(f *os.File, path string, expected predictOu
 }
 
 func openNewPredictOutputFile(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, outputFilePerm)
+	return createPredictFile(os.OpenFile, path)
+}
+
+func openStagedPredictOutput(root *os.Root, name string) (*os.File, error) {
+	return createPredictFile(root.OpenFile, name)
+}
+
+func createPredictFile(open func(string, int, os.FileMode) (*os.File, error), path string) (*os.File, error) {
+	f, err := open(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, outputFilePerm)
 	if err != nil {
 		return nil, err
 	}
@@ -57,10 +69,6 @@ func openNewPredictOutputFile(path string) (*os.File, error) {
 
 func openExistingPredictOutputNoFollow(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, outputFilePerm)
-}
-
-func restrictPredictOutputFile(f *os.File) error {
-	return f.Chmod(outputFilePerm)
 }
 
 func isPredictSymlinkPrivilegeError(_ error) bool {

@@ -336,6 +336,15 @@ func restoreReport(sessionObj *cautils.OPASessionObj, snap reportSnapshot) {
 	sessionObj.NamespaceSummaries = snap.namespaceSummaries
 }
 
+// MarkIncomplete records a failure that makes coverage incomplete without
+// suppressing output for the results that were collected.
+func (rh *ResultsHandler) MarkIncomplete(err error) {
+	if rh == nil || err == nil {
+		return
+	}
+	rh.scanError = errors.Join(rh.scanError, err)
+}
+
 // HandleResults handles all necessary actions for the scan results
 func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.ScanInfo) (err error) {
 	if rh == nil {
@@ -364,7 +373,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 		if !telemetry.Active() {
 			return
 		}
-		telemetry.RecordScan(ctx, buildScanOutcome(rh.ScanData, rh.ImageScanData, scanInfo))
+		telemetry.RecordScan(ctx, buildScanOutcome(rh.ScanData, rh.ImageScanData, scanInfo, rh.partial || rh.scanError != nil))
 	}()
 
 	rh.PrepareVAPReport()
@@ -377,7 +386,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	// evaluator work.
 	if err := rh.attachAttackScenarioReport(scanInfo); err != nil {
 		closeErr := rh.closeConfiguredPrinters()
-		return errors.Join(err, closeErr)
+		return errors.Join(err, rh.scanError, closeErr)
 	}
 
 	if scanInfo.MinSeverity != "" || scanInfo.MaxSeverity != "" {
@@ -418,8 +427,7 @@ func (rh *ResultsHandler) HandleResults(ctx context.Context, scanInfo *cautils.S
 	for _, p := range rh.PrinterObjs {
 		if err := p.ActionPrint(ctx, rh.ScanData, filteredImageData); err != nil {
 			printErr = errors.Join(printErr, fmt.Errorf("output printer %T: %w", p, err))
-		}
-		if rh.ScanData != nil {
+		} else if rh.ScanData != nil {
 			p.Score(rh.GetComplianceScore())
 		}
 		if err := ClosePrinter(p); err != nil {

@@ -120,6 +120,7 @@ func TestResolveConfigEndpointForms(t *testing.T) {
 }
 
 func TestResolveConfigRejectsMalformedEndpoints(t *testing.T) {
+	marker := "s3cr3t"
 	tests := []struct {
 		name     string
 		endpoint string
@@ -143,6 +144,18 @@ func TestResolveConfigRejectsMalformedEndpoints(t *testing.T) {
 		{name: "empty port in https url", endpoint: "https://localhost:"},
 		{name: "empty port in url with a path", endpoint: "http://localhost:/v1"},
 		{name: "empty port in ipv6 url", endpoint: "http://[::1]:"},
+		{name: "port only in http url", endpoint: "http://:4317"},
+		{name: "port only in https url", endpoint: "https://:4318"},
+		{name: "empty ipv6 brackets in url", endpoint: "http://[]"},
+		{name: "empty ipv6 brackets with port in url", endpoint: "http://[]:4317"},
+		{name: "credentials in http url", endpoint: "http://user:" + marker + "@localhost:4317"},
+		{name: "credentials in bare host port", endpoint: "user:" + marker + "@localhost:4317"},
+		{name: "hostless url with query secret", endpoint: "http://:4318/?api_key=" + marker},
+		{name: "hostless url with credential-like path", endpoint: "http:///user:" + marker + "@localhost:4317"},
+		{name: "unparseable url with query secret", endpoint: "https://collector:4318/%zz?token=" + marker},
+		{name: "bare endpoint with query secret", endpoint: "localhost:4317/v1/traces?token=" + marker},
+		{name: "bare endpoint with secret in port", endpoint: "localhost:" + marker},
+		{name: "unsupported scheme with query secret", endpoint: "grpc://collector:4317/?token=" + marker},
 	}
 
 	for _, tt := range tests {
@@ -151,6 +164,7 @@ func TestResolveConfigRejectsMalformedEndpoints(t *testing.T) {
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "--otel-endpoint")
+			assert.NotContains(t, err.Error(), marker)
 		})
 	}
 }

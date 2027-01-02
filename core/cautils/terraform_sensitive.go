@@ -4,10 +4,12 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/ext/customdecode"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
 )
@@ -33,8 +35,14 @@ type terraformSensitivity struct {
 	// module is the context of the module that was bound last. contexts holds
 	// the context with marked values for it, and for each context of an element
 	// of the current block.
-	module   *hcl.EvalContext
-	contexts map[*hcl.EvalContext]*hcl.EvalContext
+	module    *hcl.EvalContext
+	contexts  map[*hcl.EvalContext]*hcl.EvalContext
+	functions map[string]function.Function // of the marked contexts
+	// refersToMarked caches terraformMarkWalker.refersToMarked for the references
+	// to variables and locals of the module.
+	refersToMarked map[*hclsyntax.ScopeTraversalExpr]bool
+	// origins knows which values are hidden also if they are null.
+	origins *terraformOrigins
 }
 
 // newTerraformSensitivity marks the values in vars of the variables that are
@@ -54,17 +62,21 @@ func newTerraformSensitivity(declared map[string]terraformVariable, vars map[str
 		}
 		if input, ok := inputs.sensitive[name]; ok {
 			converted, err := variable.convert(input)
-			if err != nil {
+			unknown, errUnknown := variable.convert(terraformSensitiveAsUnknown(input))
+			if err != nil || errUnknown != nil {
 				converted = cty.NilVal
 			}
-			marked[name] = terraformWithMarksOf(val, converted)
+			marked[name] = terraformMarkDefaults(terraformWithMarksOf(val, converted), unknown)
 			found = true
 		}
 	}
-	if !found {
+	origins := newTerraformOrigins(declared, inputs)
+	if !found && len(origins.vars) == 0 {
 		return nil
 	}
-	return &terraformSensitivity{vars: marked, locals: map[string]cty.Value{}}
+	s := &terraformSensitivity{vars: marked, locals: map[string]cty.Value{}, origins: origins}
+	s.functions = s.newFunctions()
+	return s
 }
 
 // terraformWithMarksOf returns val with the marks of marked, the same value
@@ -79,15 +91,66 @@ func terraformWithMarksOf(val, marked cty.Value) cty.Value {
 	return val.Mark(terraformSensitive)
 }
 
+// terraformSensitiveAsUnknown returns val with an unknown value in the place of every
+// sensitive one. A conversion keeps the marks of these, and no default takes their place.
+func terraformSensitiveAsUnknown(val cty.Value) cty.Value {
+	val, _ = cty.Transform(val, func(_ cty.Path, part cty.Value) (cty.Value, error) {
+		if part.IsMarked() {
+			return cty.UnknownVal(part.Type()).WithSameMarks(part), nil
+		}
+		return part, nil
+	})
+	return val
+}
+
+// terraformMarkDefaults marks the parts of val that are marked in unknown, the same value
+// converted with terraformSensitiveAsUnknown. The ones without a mark yet are defaults in
+// the type of a variable that took the place of a sensitive null, and would tell that it
+// is null.
+func terraformMarkDefaults(val, unknown cty.Value) cty.Value {
+	if val.IsMarked() || !unknown.ContainsMarked() {
+		return val
+	}
+	switch ty := val.Type(); {
+	case unknown.IsMarked():
+		return val.Mark(terraformSensitive)
+	case ty.IsObjectType() || ty.IsMapType():
+		elems, others := val.AsValueMap(), unknown.AsValueMap()
+		for key, elem := range elems {
+			elems[key] = terraformMarkDefaults(elem, others[key])
+		}
+		if ty.IsMapType() {
+			return cty.MapVal(elems)
+		}
+		return cty.ObjectVal(elems)
+	case ty.IsTupleType() || ty.IsListType():
+		elems, others := val.AsValueSlice(), unknown.AsValueSlice()
+		for i, elem := range elems {
+			elems[i] = terraformMarkDefaults(elem, others[i])
+		}
+		if ty.IsListType() {
+			return cty.ListVal(elems)
+		}
+		return cty.TupleVal(elems)
+	}
+	return val
+}
+
 // bind prepares ctx, a context with the module's variables and the locals
 // resolved so far. It takes the place of the one bound before: each holds all
 // locals, and a chain of locals needs a new one for every link.
 func (s *terraformSensitivity) bind(ctx *hcl.EvalContext) {
 	if s != nil {
 		marked := newTerraformEvalContext(s.vars, s.locals)
-		marked.Functions = terraformMarkedFunctions
+		if path, ok := ctx.Variables["path"]; ok {
+			marked.Variables["path"] = path
+		}
+		marked.Functions = maps.Clone(ctx.Functions)
+		maps.Copy(marked.Functions, s.functions)
+		s.refersToMarked = map[*hclsyntax.ScopeTraversalExpr]bool{}
 		s.module = ctx
 		s.contexts = map[*hcl.EvalContext]*hcl.EvalContext{ctx: marked}
+		s.origins.bind(ctx)
 	}
 }
 
@@ -95,6 +158,7 @@ func (s *terraformSensitivity) bind(ctx *hcl.EvalContext) {
 func (s *terraformSensitivity) startBlock() {
 	if s != nil && len(s.contexts) > 1 {
 		s.contexts = map[*hcl.EvalContext]*hcl.EvalContext{s.module: s.contexts[s.module]}
+		s.origins.startBlock()
 	}
 }
 
@@ -118,6 +182,7 @@ func (s *terraformSensitivity) bindElements(forEach hcl.Expression, ctx *hcl.Eva
 	if s == nil {
 		return
 	}
+	s.origins.bindElements(forEach, ctx, collection, children)
 	collection, marks := s.value(forEach, ctx, collection).Unmark()
 	for it, i := collection.ElementIterator(), 0; it.Next(); i++ {
 		key, value := it.Element()
@@ -136,11 +201,106 @@ func (s *terraformSensitivity) value(expr hcl.Expression, ctx *hcl.EvalContext, 
 	if s == nil {
 		return val
 	}
+	if native, ok := expr.(hclsyntax.Expression); ok {
+		expr = terraformWithKeyMarks(native)
+	}
 	marked, diags := expr.Value(s.contexts[ctx])
 	if diags.HasErrors() {
 		marked = cty.NilVal
 	}
 	return terraformWithMarksOf(val, marked)
+}
+
+// terraformIndexExpr is an index expression that marks what a marked key selects.
+// HCL's own doesn't if the collection is an object, only for maps and lists.
+type terraformIndexExpr struct{ *hclsyntax.IndexExpr }
+
+func (e terraformIndexExpr) Value(ctx *hcl.EvalContext) (cty.Value, hcl.Diagnostics) {
+	collection, diags := e.Collection.Value(ctx)
+	key, keyDiags := e.Key.Value(ctx)
+	val, indexDiags := hcl.Index(collection, key, &e.BracketRange)
+	return val.WithSameMarks(key), slices.Concat(diags, keyDiags, indexDiags)
+}
+
+// terraformWithKeyMarks returns expr with a terraformIndexExpr in the place of every
+// index expression. It copies the expressions around them, as the ones that the
+// resources are made of must stay as they are.
+func terraformWithKeyMarks(expr hclsyntax.Expression) hclsyntax.Expression {
+	all := func(exprs []hclsyntax.Expression) []hclsyntax.Expression {
+		exprs = slices.Clone(exprs)
+		for i, expr := range exprs {
+			exprs[i] = terraformWithKeyMarks(expr)
+		}
+		return exprs
+	}
+	switch e := expr.(type) {
+	case *hclsyntax.IndexExpr:
+		c := *e
+		c.Collection, c.Key = terraformWithKeyMarks(e.Collection), terraformWithKeyMarks(e.Key)
+		return terraformIndexExpr{&c}
+	case *hclsyntax.RelativeTraversalExpr:
+		c := *e
+		c.Source = terraformWithKeyMarks(e.Source)
+		return &c
+	case *hclsyntax.SplatExpr:
+		c := *e
+		c.Source, c.Each = terraformWithKeyMarks(e.Source), terraformWithKeyMarks(e.Each)
+		return &c
+	case *hclsyntax.ObjectConsExpr:
+		c := *e
+		c.Items = slices.Clone(e.Items)
+		for i, item := range c.Items {
+			c.Items[i].KeyExpr, c.Items[i].ValueExpr = terraformWithKeyMarks(item.KeyExpr), terraformWithKeyMarks(item.ValueExpr)
+		}
+		return &c
+	case *hclsyntax.ObjectConsKeyExpr:
+		c := *e
+		c.Wrapped = terraformWithKeyMarks(e.Wrapped)
+		return &c
+	case *hclsyntax.TupleConsExpr:
+		c := *e
+		c.Exprs = all(e.Exprs)
+		return &c
+	case *hclsyntax.FunctionCallExpr:
+		c := *e
+		c.Args = all(e.Args)
+		return &c
+	case *hclsyntax.ForExpr:
+		c := *e
+		c.CollExpr, c.CondExpr = terraformWithKeyMarks(e.CollExpr), terraformWithKeyMarks(e.CondExpr)
+		c.KeyExpr, c.ValExpr = terraformWithKeyMarks(e.KeyExpr), terraformWithKeyMarks(e.ValExpr)
+		return &c
+	case *hclsyntax.ConditionalExpr:
+		c := *e
+		c.Condition = terraformWithKeyMarks(e.Condition)
+		c.TrueResult, c.FalseResult = terraformWithKeyMarks(e.TrueResult), terraformWithKeyMarks(e.FalseResult)
+		return &c
+	case *hclsyntax.BinaryOpExpr:
+		c := *e
+		c.LHS, c.RHS = terraformWithKeyMarks(e.LHS), terraformWithKeyMarks(e.RHS)
+		return &c
+	case *hclsyntax.UnaryOpExpr:
+		c := *e
+		c.Val = terraformWithKeyMarks(e.Val)
+		return &c
+	case *hclsyntax.ParenthesesExpr:
+		c := *e
+		c.Expression = terraformWithKeyMarks(e.Expression)
+		return &c
+	case *hclsyntax.TemplateExpr:
+		c := *e
+		c.Parts = all(e.Parts)
+		return &c
+	case *hclsyntax.TemplateJoinExpr:
+		c := *e
+		c.Tuple = terraformWithKeyMarks(e.Tuple)
+		return &c
+	case *hclsyntax.TemplateWrapExpr:
+		c := *e
+		c.Wrapped = terraformWithKeyMarks(e.Wrapped)
+		return &c
+	}
+	return expr // without other expressions in it
 }
 
 // setLocal records val, the value of the local name in ctx.
@@ -150,11 +310,12 @@ func (s *terraformSensitivity) setLocal(name string, expr hcl.Expression, ctx *h
 	}
 }
 
-// terraformMarkedFunctions are the functions for contexts with marked values. The
+// newFunctions returns the functions that contexts with marked values have in
+// the place of the usual ones. The
 // results of try and can tell whether an expression fails, which can depend on
 // the content of a sensitive value, but HCL's versions don't mark them for it.
-var terraformMarkedFunctions = func() map[string]function.Function {
-	functions := maps.Clone(terraformFunctions)
+func (s *terraformSensitivity) newFunctions() map[string]function.Function {
+	functions := map[string]function.Function{}
 	functions["try"] = function.New(&function.Spec{
 		VarParam: &function.Parameter{Name: "expressions", Type: customdecode.ExpressionClosureType},
 		Type:     function.StaticReturnType(cty.DynamicPseudoType),
@@ -162,8 +323,11 @@ var terraformMarkedFunctions = func() map[string]function.Function {
 			var marks []cty.ValueMarks
 			for _, arg := range args {
 				closure := customdecode.ExpressionClosureFromVal(arg)
-				marks = append(marks, terraformClosureMarks(closure))
-				if val, diags := closure.Value(); !diags.HasErrors() {
+				val, diags := closure.Value()
+				if diags.HasErrors() || !s.partsKeepMarks(closure.Expression, closure.EvalContext) {
+					marks = append(marks, s.closureMarks(closure))
+				}
+				if !diags.HasErrors() {
 					return val.WithMarks(marks...), nil
 				}
 			}
@@ -176,26 +340,100 @@ var terraformMarkedFunctions = func() map[string]function.Function {
 		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
 			closure := customdecode.ExpressionClosureFromVal(args[0])
 			_, diags := closure.Value()
-			return cty.BoolVal(!diags.HasErrors()).WithMarks(terraformClosureMarks(closure)), nil
+			return cty.BoolVal(!diags.HasErrors()).WithMarks(s.closureMarks(closure)), nil
 		},
 	})
 	return functions
-}()
+}
 
-// terraformClosureMarks returns the mark of a sensitive value if the expression
-// uses one, other than in a call of nonsensitive.
-func terraformClosureMarks(closure *customdecode.ExpressionClosure) cty.ValueMarks {
-	walker := terraformMarkWalker{ctx: closure.EvalContext}
-	if node, ok := closure.Expression.(hclsyntax.Node); ok {
-		_ = hclsyntax.Walk(node, &walker)
-		if !walker.found {
-			return nil
+// partsKeepMarks reports whether the marks in the result of expr say everything
+// about its sensitive parts. They do if a sensitive value can only become a part of
+// the result. As an index, a condition, a function argument or in text, which fails
+// for a null, it can decide whether expr fails or what it selects, and HCL doesn't
+// mark the other parts for that. The answer must not depend on the content of a
+// sensitive value, not even on whether it is null, as reports show the answer.
+func (s *terraformSensitivity) partsKeepMarks(expr hcl.Expression, ctx *hcl.EvalContext) bool {
+	keepMarks := func(expr hclsyntax.Expression) bool { return s.partsKeepMarks(expr, ctx) }
+	switch e := expr.(type) {
+	case *hclsyntax.ObjectConsExpr:
+		return !slices.ContainsFunc(e.Items, func(item hclsyntax.ObjectConsItem) bool {
+			return s.usesMarked(item.KeyExpr, ctx) || !keepMarks(item.ValueExpr)
+		})
+	case *hclsyntax.TupleConsExpr:
+		return !slices.ContainsFunc(e.Exprs, func(expr hclsyntax.Expression) bool { return !keepMarks(expr) })
+	case *hclsyntax.TemplateWrapExpr:
+		return keepMarks(e.Wrapped)
+	case *hclsyntax.ParenthesesExpr:
+		return keepMarks(e.Expression)
+	case *hclsyntax.ScopeTraversalExpr:
+		// The way to the value must not lead through a sensitive one.
+		val, _ := terraformScopeValue(ctx, e.Traversal.RootName())
+		for _, step := range e.Traversal[1:] {
+			if val.IsMarked() {
+				return false
+			}
+			val, _ = step.TraversalStep(val)
 		}
+		return true
+	case *hclsyntax.FunctionCallExpr:
+		// merge skips a null argument and its mark, so no argument may be sensitive
+		// itself. In a list of arguments, that isn't checked.
+		if e.Name == "merge" && !e.ExpandFinal {
+			return !slices.ContainsFunc(e.Args, func(expr hclsyntax.Expression) bool {
+				return !keepMarks(expr) || terraformRefersToSensitive(expr, ctx)
+			})
+		}
+	}
+	return !s.usesMarked(expr, ctx)
+}
+
+// terraformRefersToSensitive reports whether expr is a reference to a value that is
+// marked itself. Of the expressions that keep their marks, no other one can be. It
+// evaluates nothing else, as that would take twice as long for each level of nested calls.
+func terraformRefersToSensitive(expr hclsyntax.Expression, ctx *hcl.EvalContext) bool {
+	switch e := expr.(type) {
+	case *hclsyntax.TemplateWrapExpr:
+		return terraformRefersToSensitive(e.Wrapped, ctx)
+	case *hclsyntax.ParenthesesExpr:
+		return terraformRefersToSensitive(e.Expression, ctx)
+	case *hclsyntax.ScopeTraversalExpr:
+		val, _ := e.Value(ctx)
+		return val.IsMarked()
+	}
+	return false
+}
+
+// closureMarks returns the mark of a sensitive value if the expression uses one,
+// other than in a call of nonsensitive.
+func (s *terraformSensitivity) closureMarks(closure *customdecode.ExpressionClosure) cty.ValueMarks {
+	if !s.usesMarked(closure.Expression, closure.EvalContext) {
+		return nil
 	}
 	return cty.NewValueMarks(terraformSensitive)
 }
 
+func (s *terraformSensitivity) usesMarked(expr hcl.Expression, ctx *hcl.EvalContext) bool {
+	node, ok := expr.(hclsyntax.Node)
+	if !ok {
+		return true
+	}
+	walker := terraformMarkWalker{sensitivity: s, ctx: ctx}
+	_ = hclsyntax.Walk(node, &walker)
+	return walker.found
+}
+
+// terraformScopeValue returns the variable name and the context that defines it.
+func terraformScopeValue(ctx *hcl.EvalContext, name string) (cty.Value, *hcl.EvalContext) {
+	for ; ctx != nil; ctx = ctx.Parent() {
+		if val := ctx.Variables[name]; val != cty.NilVal {
+			return val, ctx
+		}
+	}
+	return cty.NilVal, nil
+}
+
 type terraformMarkWalker struct {
+	sensitivity  *terraformSensitivity
 	ctx          *hcl.EvalContext
 	nonsensitive int // how many calls of nonsensitive the current node is in
 	found        bool
@@ -208,7 +446,7 @@ func (w *terraformMarkWalker) Enter(node hclsyntax.Node) hcl.Diagnostics {
 			w.nonsensitive++
 		}
 	case *hclsyntax.ScopeTraversalExpr:
-		w.found = w.found || w.nonsensitive == 0 && terraformRefersToMarked(n.Traversal, w.ctx)
+		w.found = w.found || w.nonsensitive == 0 && w.refersToMarked(n)
 	}
 	return nil
 }
@@ -220,18 +458,29 @@ func (w *terraformMarkWalker) Exit(node hclsyntax.Node) hcl.Diagnostics {
 	return nil
 }
 
-// terraformRefersToMarked reports whether traversal leads to or through a
-// marked value. If it leads nowhere without passing one, that says nothing
-// about a sensitive value.
-func terraformRefersToMarked(traversal hcl.Traversal, ctx *hcl.EvalContext) bool {
-	for ctx != nil && ctx.Variables[traversal.RootName()] == cty.NilVal {
-		ctx = ctx.Parent()
-	}
+// refersToMarked reports whether expr leads to or through a marked value.
+func (w *terraformMarkWalker) refersToMarked(expr *hclsyntax.ScopeTraversalExpr) bool {
+	val, ctx := terraformScopeValue(w.ctx, expr.Traversal.RootName())
 	if ctx == nil {
 		return false
 	}
-	val := ctx.Variables[traversal.RootName()]
-	for _, step := range traversal[1:] {
+	if ctx != w.sensitivity.contexts[w.sensitivity.module] {
+		return terraformLeadsToMarked(val, expr.Traversal[1:])
+	}
+	// The value can be large, and a for expression can ask for each of its elements.
+	marked, ok := w.sensitivity.refersToMarked[expr]
+	if !ok {
+		marked = terraformLeadsToMarked(val, expr.Traversal[1:])
+		w.sensitivity.refersToMarked[expr] = marked
+	}
+	return marked
+}
+
+// terraformLeadsToMarked reports whether steps lead from val to or through a
+// marked value. If they lead nowhere without passing one, that says nothing
+// about a sensitive value.
+func terraformLeadsToMarked(val cty.Value, steps hcl.Traversal) bool {
+	for _, step := range steps {
 		if val.IsMarked() {
 			return true
 		}
@@ -245,56 +494,106 @@ func terraformRefersToMarked(traversal hcl.Traversal, ctx *hcl.EvalContext) bool
 }
 
 // terraformSensitiveValue stands for a sensitive value in a manifest that is
-// being converted, until takeFields replaces it by the value.
-type terraformSensitiveValue struct{ value any }
+// being converted, until takeFields replaces it by the value, or removes the
+// field if it is unset.
+type terraformSensitiveValue struct {
+	value                       any
+	text, null, nullOnly, unset bool
+}
+
+// newTerraformSensitiveValue returns the terraformSensitiveValue for converted, which is
+// made from a value with this origin. sensitive is set if terraformSensitivity marks it.
+func newTerraformSensitiveValue(converted any, origin terraformOrigin, sensitive bool) terraformSensitiveValue {
+	_, text := converted.(string)
+	return terraformSensitiveValue{
+		value:    converted,
+		text:     text || converted == nil && origin.ty == cty.String,
+		null:     origin.kind == terraformCertain,
+		nullOnly: converted == nil || !sensitive,
+	}
+}
 
 // markFields puts a terraformSensitiveValue in the place of every sensitive
-// value in converted, which is made from val, the value of expr in ctx.
+// value in converted, which is made from val, the value of expr in ctx, and in the place
+// of every null that is certainly sensitive.
 func (s *terraformSensitivity) markFields(converted any, expr hcl.Expression, ctx *hcl.EvalContext, val cty.Value) any {
 	if s == nil {
 		return converted
 	}
-	return markTerraformFields(converted, s.value(expr, ctx, val), false)
+	return markTerraformFields(converted, s.value(expr, ctx, val), s.origins.of(expr, ctx))
 }
 
-func markTerraformFields(converted any, val cty.Value, sensitive bool) any {
-	sensitive = sensitive || val.IsMarked()
-	if !sensitive && !val.ContainsMarked() {
+// origin returns the origin of the value of expr in ctx, and whether the value is open.
+func (s *terraformSensitivity) origin(expr hcl.Expression, ctx *hcl.EvalContext) (origin terraformOrigin, isOpen bool) {
+	if s == nil {
+		return terraformOrigin{}, true
+	}
+	return s.origins.of(expr, ctx), s.origins.isOpen(expr, ctx)
+}
+
+func markTerraformFields(converted any, val cty.Value, origin terraformOrigin) any {
+	if !val.ContainsMarked() && origin.kind == terraformNotCertain {
 		return converted
 	}
-	val, _ = val.Unmark()
+	elems, marks := val.Unmark()
 	switch c := converted.(type) {
-	case nil:
 	case map[string]any:
-		for key, elem := range val.AsValueMap() {
-			c[key] = markTerraformFields(c[key], elem, sensitive)
+		for key, elem := range elems.AsValueMap() {
+			c[key] = markTerraformFields(c[key], elem.WithMarks(marks), origin.part(key))
 		}
 	case []any:
-		for i, elem := range val.AsValueSlice() {
-			c[i] = markTerraformFields(c[i], elem, sensitive)
+		for i, elem := range elems.AsValueSlice() {
+			c[i] = markTerraformFields(c[i], elem.WithMarks(marks), origin.part(strconv.Itoa(i)))
 		}
 	default:
-		return terraformSensitiveValue{converted}
+		if origin.kind == terraformCertain || converted != nil && val.IsMarked() {
+			return newTerraformSensitiveValue(converted, origin, val.IsMarked())
+		}
+	}
+	return converted
+}
+
+// markAllTerraformFields is markTerraformFields for an object made from a sensitive text,
+// in which every value is sensitive. origin is the one of the text, and sensitive is set if
+// terraformSensitivity marks it.
+func markAllTerraformFields(converted any, origin terraformOrigin, sensitive bool) any {
+	switch c := converted.(type) {
+	case map[string]any:
+		for key := range c {
+			c[key] = markAllTerraformFields(c[key], origin, sensitive)
+		}
+	case []any:
+		for i := range c {
+			c[i] = markAllTerraformFields(c[i], origin, sensitive)
+		}
+	default:
+		if converted != nil || origin.kind == terraformCertain {
+			return newTerraformSensitiveValue(converted, terraformOrigin{kind: origin.kind}, sensitive)
+		}
 	}
 	return converted
 }
 
 // takeFields replaces every terraformSensitiveValue in object by its value and
-// returns their paths, made of the keys of maps and the indexes of lists.
-func (s *terraformSensitivity) takeFields(object map[string]any) [][]any {
+// returns their fields.
+func (s *terraformSensitivity) takeFields(object map[string]any) []SensitiveField {
 	if s == nil {
 		return nil
 	}
-	var fields [][]any
+	var fields []SensitiveField
 	var take func(value any, path []any) any
 	take = func(value any, path []any) any {
 		switch v := value.(type) {
 		case terraformSensitiveValue:
-			fields = append(fields, slices.Clone(path))
+			fields = append(fields, SensitiveField{Path: slices.Clone(path), Text: v.text, Null: v.null, NullOnly: v.nullOnly, Unset: v.unset})
 			return v.value
 		case map[string]any:
 			for _, key := range slices.Sorted(maps.Keys(v)) {
+				field, _ := v[key].(terraformSensitiveValue)
 				v[key] = take(v[key], append(path, key))
+				if field.unset {
+					delete(v, key)
+				}
 			}
 		case []any:
 			for i := range v {
@@ -307,26 +606,51 @@ func (s *terraformSensitivity) takeFields(object map[string]any) [][]any {
 	return fields
 }
 
-// terraformWorkloadFields returns fields, paths in object, as paths in the
-// workloads that are read from it. The items of a List share one location, so a
+// terraformWorkloadFields returns fields, the sensitive ones of object, as fields of
+// the workloads that are read from it. The items of a List share one location, so a
 // field that is sensitive in one of them counts as sensitive in all.
-func terraformWorkloadFields(object map[string]any, fields [][]any) [][]any {
-	if _, isList, _ := listEnvelopeKind(object); !isList {
+func terraformWorkloadFields(object map[string]any, fields []SensitiveField) []SensitiveField {
+	_, isList, _ := listEnvelopeKind(object)
+	if !isList && !olmbundle.Is(object) {
 		return fields
 	}
+	// The workloads share their fields, so what hides a null of one would hide an open value
+	// of another one.
+	fields = slices.DeleteFunc(slices.Clone(fields), func(field SensitiveField) bool { return field.NullOnly })
+	for i := range fields {
+		fields[i].Null = false
+	}
+	if !isList {
+		all := slices.Clone(fields)
+		for _, field := range fields {
+			for _, path := range olmbundle.Fields([][]any{field.Path}) {
+				field.Path = path
+				all = append(all, field)
+			}
+		}
+		return all
+	}
 	items, _ := object["items"].([]any)
-	itemFields := make([][][]any, len(items))
+	itemFields := make([][]SensitiveField, len(items))
 	for _, field := range fields {
-		if len(field) > 2 && field[0] == "items" {
-			i := field[1].(int)
-			itemFields[i] = append(itemFields[i], field[2:])
+		if len(field.Path) > 2 && field.Path[0] == "items" {
+			i := field.Path[1].(int)
+			field.Path = field.Path[2:]
+			itemFields[i] = append(itemFields[i], field)
 		}
 	}
-	var all [][]any
+	var all []SensitiveField
 	for i, item := range items {
 		if itemObject, ok := item.(map[string]any); ok {
-			all = append(all, terraformWorkloadFields(itemObject, itemFields[i])...)
+			all = append(all, terraformWorkloadFields(listItemWithTypeMeta(object, itemObject), itemFields[i])...)
 		}
 	}
 	return all
+}
+
+// setLocals tells s the expressions of the locals.
+func (s *terraformSensitivity) setLocals(expressions map[string]hcl.Expression) {
+	if s != nil {
+		s.origins.locals = expressions
+	}
 }

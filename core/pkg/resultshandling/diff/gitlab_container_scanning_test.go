@@ -129,3 +129,25 @@ func TestPrintVulnerabilityGitLabContainerScanning_BackfillsDuplicateImage(t *te
 	require.Len(t, report.Vulnerabilities, 1)
 	assert.Equal(t, "redis:7.2", report.Vulnerabilities[0].Location.Image)
 }
+
+func TestPrintVulnerabilityGitLabContainerScanning_UnknownImageInMixedScan(t *testing.T) {
+	base := writeJSONReport(t, imageDocument("clean:1"))
+	unnamed := imageDocument("", testMatch{"CVE-TEST", "High", "busybox", "1.0", "apk", nil})
+	render := func(documents any) diffGitLabContainerVuln {
+		t.Helper()
+		cs, err := ComputeVulnerabilities(base, writeJSONReport(t, documents))
+		require.NoError(t, err)
+		var out bytes.Buffer
+		require.NoError(t, PrintVulnerabilityGitLabContainerScanning(&out, cs, ""))
+		var report diffGitLabContainerScanningReport
+		require.NoError(t, json.Unmarshal(out.Bytes(), &report))
+		require.Len(t, report.Vulnerabilities, 1)
+		return report.Vulnerabilities[0]
+	}
+
+	alone := render(unnamed)
+	require.Equal(t, "unknown:latest", alone.Location.Image)
+	mixed := render([]any{imageDocument("clean:1"), unnamed})
+	assert.Equal(t, alone.Location.Image, mixed.Location.Image)
+	assert.Equal(t, alone.ID, mixed.ID)
+}

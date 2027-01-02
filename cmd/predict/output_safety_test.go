@@ -3,12 +3,17 @@ package predict
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 )
 
 const outputSafetyManifest = `apiVersion: v1
@@ -278,6 +283,86 @@ func rawJoinPath(parts ...string) string {
 	return strings.Join(parts, string(filepath.Separator))
 }
 
+func TestPSSOutputRejectsFinalSymlinkThroughMissingParentBeforeCreatingDirectories(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+	alias := filepath.Join(dir, "alias.yaml")
+	if err := os.Symlink(rawJoinPath("new", "..", "pod.yaml"), alias); err != nil {
+		if isPredictSymlinkPrivilegeError(err) {
+			t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+		}
+		require.NoError(t, err)
+	}
+	missing := filepath.Join(dir, "new")
+	output := rawJoinPath(missing, "..", "alias.yaml")
+
+	err := runPSS(context.Background(), &pssFlags{
+		level: "Privileged", format: "json", output: output,
+	}, []string{input})
+	require.ErrorContains(t, err, "would overwrite input manifest")
+	require.NotContains(t, err.Error(), "refusing to write output")
+
+	data, err := os.ReadFile(input)
+	require.NoError(t, err)
+	require.Equal(t, outputSafetyManifest, string(data))
+	_, err = os.Stat(missing)
+	require.True(t, os.IsNotExist(err), "rejected output must not create directories")
+}
+
+func TestPSSOutputAllowsAliasThroughMissingDirectoryThatWillBeCreated(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "pod.yaml")
+	require.NoError(t, os.WriteFile(input, []byte(outputSafetyManifest), 0o600))
+	realDir := filepath.Join(dir, "real")
+	require.NoError(t, os.Mkdir(realDir, 0o750))
+	alias := filepath.Join(dir, "alias")
+	if err := os.Symlink(rawJoinPath("new", "..", "real"), alias); err != nil {
+		if isPredictSymlinkPrivilegeError(err) {
+			t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+		}
+		require.NoError(t, err)
+	}
+	missing := filepath.Join(dir, "new")
+	output := rawJoinPath(missing, "..", "alias", "report.json")
+
+	err := runPSS(context.Background(), &pssFlags{
+		level: "Privileged", format: "json", output: output,
+	}, []string{input})
+	require.NoError(t, err)
+
+	data, err := os.ReadFile(input)
+	require.NoError(t, err)
+	require.Equal(t, outputSafetyManifest, string(data))
+	require.Equal(t, 1, readJSONReport(t, filepath.Join(realDir, "report.json")).Summary.TotalWorkloads)
+	if runtime.GOOS != "windows" {
+		_, err = os.Stat(missing)
+		require.NoError(t, err, "successful write should leave the directory MkdirAll created")
+	}
+}
+
+func TestResolvePSSOutputPathBoundsSymlinkExpansions(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 19 {
+		link := filepath.Join(dir, fmt.Sprintf("l%d", i))
+		target := "new"
+		if i > 0 {
+			prev := fmt.Sprintf("l%d", i-1)
+			target = rawJoinPath(prev, "..", prev)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			if isPredictSymlinkPrivilegeError(err) {
+				t.Skipf("symlink creation requires elevated privilege on this host: %v", err)
+			}
+			require.NoError(t, err)
+		}
+	}
+	output := rawJoinPath(dir, "new", "..", "l18", "report.json")
+
+	_, err := resolvePSSOutputPath(output, false)
+	require.ErrorContains(t, err, "too many symbolic link expansions")
+}
+
 func TestPSSOutputRejectsAliasThroughMissingParent(t *testing.T) {
 	t.Run("file input", func(t *testing.T) {
 		dir := t.TempDir()
@@ -479,4 +564,102 @@ func TestPSSDoesNotOverwriteAmbiguousSARIF(t *testing.T) {
 	got, err := os.ReadFile(output)
 	require.NoError(t, err)
 	require.Equal(t, ambiguous, got)
+}
+
+type preflightReader func([]byte) (int, error)
+
+func (read preflightReader) Read(p []byte) (int, error) { return read(p) }
+
+func TestPSSReportChangedDuringScan(t *testing.T) {
+	for _, existing := range []bool{true, false} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "report.json")
+			if existing {
+				require.NoError(t, writeOutput(sampleResult(), "json", path, false))
+			}
+			replacement := filepath.Join(dir, "replacement")
+			require.NoError(t, os.WriteFile(replacement, []byte(outputSafetyManifest), 0o600))
+			input := strings.NewReader(outputSafetyManifest)
+			stdin := preflightReader(func(p []byte) (int, error) {
+				if input.Len() == len(outputSafetyManifest) {
+					require.NoError(t, os.Rename(replacement, path))
+				}
+				return input.Read(p)
+			})
+			err := runPSS(context.Background(), &pssFlags{level: "Baseline", format: "json", output: path, stdin: stdin}, []string{"-"})
+			data, readErr := os.ReadFile(path)
+			require.NoError(t, readErr)
+			require.Equal(t, outputSafetyManifest, string(data))
+			require.ErrorContains(t, err, "changed path")
+		})
+	}
+}
+
+func TestPSSReportFailedRefresh(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report.json")
+	require.NoError(t, writeOutput(sampleResult(), "json", path, false))
+	prior, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.ErrorContains(t, writeOutput(sampleResult(), "unsupported", path, false), "unsupported format")
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, string(prior), string(data))
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+}
+
+func TestPSSReportPartialWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "report.json")
+	require.NoError(t, writeOutput(sampleResult(), "json", path, false))
+	prior, err := os.ReadFile(path)
+	require.NoError(t, err)
+	previous, err := validatePSSOutput(path, []string{dir}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, previous)
+	err = refreshPSSReport(path, previous, func(w io.Writer) error {
+		_, err := io.WriteString(w, `{"summary":`)
+		require.NoError(t, err)
+		return io.ErrShortWrite
+	})
+	require.ErrorIs(t, err, io.ErrShortWrite)
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, prior, data)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+}
+
+func TestPSSReportReplacedInScannedDirectory(t *testing.T) {
+	for _, format := range []string{"json", "gitlab-codequality", "sarif"} {
+		t.Run(format, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			path := filepath.Join(dir, "report.json")
+			pod := filepath.Join(dir, "pod.yaml")
+			require.NoError(t, os.WriteFile(pod, []byte(outputSafetyManifest), 0o600))
+			flags := &pssFlags{format: format, level: "Privileged", output: path}
+			require.NoError(t, runPSS(context.Background(), flags, []string{dir}))
+			previous, err := validatePSSOutput(path, []string{dir}, nil)
+			require.NoError(t, err)
+			require.NotNil(t, previous)
+			// Replace the validated report before the directory parser reads it.
+			const manifest = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"replacement"},"spec":{"containers":[{"name":"app","image":"nginx"}]}}`
+			tmp := filepath.Join(dir, "new")
+			require.NoError(t, os.WriteFile(tmp, []byte(manifest), 0o600))
+			require.NoError(t, os.Rename(tmp, path))
+			workloads, _, err := parseLocalInputs(nil, []string{dir})
+			require.NoError(t, err)
+			require.Len(t, workloads, 2)
+			result := pss.AggregateLocal("", workloads, pss.Baseline)
+			require.ErrorContains(t, previous.writeOutput(result, format, path, false), "changed path")
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, manifest, string(got))
+		})
+	}
 }

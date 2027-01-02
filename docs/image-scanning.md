@@ -135,8 +135,13 @@ The machine-readable outputs carry the same data:
   to 1.
 - **JUnit:** each vulnerability's failure or skipped text has a `KEV: yes|no` line and an
   `EPSS:` line in the table's format.
-- **Prometheus:** `kubescape_image_count_cve_kev` counts the KEV vulnerabilities
-  per image and severity, alongside `kubescape_image_count_cve`.
+- **Prometheus:** Image vulnerability gauges group findings by image and
+  severity, with a `platform` label when available. `kubescape_image_count_cve`
+  counts all findings in the report. `kubescape_image_count_cve_fixable` counts
+  findings for which the scanner reports an available fix, and
+  `kubescape_image_count_cve_kev` counts findings listed in CISA KEV. Both
+  image-only and combined posture and image reports include findings with VEX
+  status `not_affected` or `fixed` in these counts.
 
 Where a vulnerability maps to several CVEs, as a GHSA can, the highest of their
 EPSS scores is reported.

@@ -824,6 +824,11 @@ func hclBodyToMap(body *hclsyntax.Body, evalCtx *hcl.EvalContext, errs *[]error,
 
 func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.EvalContext, path string, resource, generated bool, parent *terraformSourceNode) map[string]interface{} {
 	out := map[string]interface{}{}
+	if generated && parent != nil {
+		// The content block of a dynamic block is the source of every block it
+		// generates, so its position isn't this block's alone.
+		parent.partial = true
+	}
 
 	for name, attr := range body.Attributes {
 		if c.exhausted {
@@ -847,16 +852,24 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			*c.errs = append(*c.errs, fmt.Errorf("%s: attribute %q contains unresolved references", path, name))
 			continue
 		}
+		key := attributeKeyFor(path, name)
 		value := attributeValueFor(path, name, ctyToGo(val))
 		if value == nil {
 			// Terraform treats an argument set to null as if it were not there,
 			// and so does the provider; leaving it in the manifest as null makes
 			// a rule read the field as set.
+			if origin, _ := c.references.sensitivity.origin(attr.Expr, evalCtx); origin.kind == terraformCertain {
+				c.unset = append(c.unset, terraformUnsetField{out, key, origin})
+			}
 			continue
 		}
-		key := attributeKeyFor(path, name)
 		out[key] = c.references.sensitivity.markFields(value, attr.Expr, evalCtx, val)
-		parent.field(key, attr.NameRange).expression(attr.Expr, evalCtx)
+		field := parent.field(key, attr.NameRange)
+		field.expression(attr.Expr, evalCtx)
+		if generated {
+			// Nor are the positions inside an attribute's literal objects.
+			field.setPartial()
+		}
 	}
 	if c.exhausted {
 		return out
@@ -1019,6 +1032,7 @@ func extractTypedResourceManifests(body hcl.Body, evalCtx *hcl.EvalContext, refe
 		var converted []terraformManifest
 		for _, instanceCtx := range instances {
 			source := newTerraformLocation(block.DefRange())
+			source.Instance = terraformInstanceKey(instanceCtx)
 			object := typedResourceManifest(&converter, block, gvk.apiVersion, gvk.kind, instanceCtx, path, source)
 			converted = append(converted, terraformManifest{
 				resource:        path,
@@ -1048,7 +1062,10 @@ type terraformResourceError struct {
 	// invalid is set when the resource could be resolved, but isn't a
 	// Kubernetes object.
 	invalid bool
-	err     error
+	// entriesOnly is set when the resource is scanned, without entries of its
+	// object that can't be read.
+	entriesOnly bool
+	err         error
 }
 
 func (e *terraformResourceError) Error() string {
@@ -1059,7 +1076,7 @@ func (e *terraformResourceError) Unwrap() error {
 	return e.err
 }
 
-// onlyTerraformResourceErrors returns the resources errs left out, in order
+// onlyTerraformResourceErrors returns the resources errs are about, in order
 // and without repeats, when every error in errs is a *terraformResourceError,
 // so the rest of the configuration can still be scanned. ok is false when errs
 // is empty or holds any other error.
@@ -1072,8 +1089,8 @@ func onlyTerraformResourceErrors(errs []error) (resources []string, ok bool) {
 }
 
 // splitTerraformResourceErrors splits errs into the resources that were left
-// out, in order and without repeats, with the *terraformResourceError values
-// that name them, and every other error.
+// out as a whole or in part, in order and without repeats, with the
+// *terraformResourceError values that name them, and every other error.
 func splitTerraformResourceErrors(errs []error) (resources []string, resourceErrs, others []error) {
 	seen := map[string]bool{}
 	for _, err := range errs {
@@ -1114,6 +1131,16 @@ func terraformInvalidResourcesSkip(dir string, resources []string) SkippedManife
 	}
 }
 
+// terraformSkippedEntriesSkip is terraformUnresolvedResourcesSkip for resources
+// that are scanned without some entries of their object.
+func terraformSkippedEntriesSkip(dir string, resources []string) SkippedManifest {
+	return SkippedManifest{
+		Path:      dir,
+		Reason:    fmt.Sprintf("%d%s", len(resources), terraformSkippedEntriesReasonSuffix),
+		Resources: resources,
+	}
+}
+
 // syntaxAttribute returns the named attribute of body, or nil when it isn't set.
 func syntaxAttribute(body *hclsyntax.Body, name string) *hcl.Attribute {
 	if attr, ok := body.Attributes[name]; ok {
@@ -1144,6 +1171,19 @@ func typedResourceManifest(converter *terraformBodyConverter, block *hclsyntax.B
 		}
 	}
 	obj["metadata"] = meta
+	// A report without these fields, or with the provider's default in them, would
+	// tell that the sensitive value is null.
+	for _, field := range converter.unset {
+		switch value, set := field.object[field.key]; value.(type) {
+		case map[string]any, []any, terraformSensitiveValue:
+			// Another argument sets the same field, and has its own marks.
+		default:
+			sensitive := newTerraformSensitiveValue(value, field.origin, false)
+			sensitive.unset = !set
+			field.object[field.key] = sensitive
+		}
+	}
+	converter.unset = nil
 	return obj
 }
 
@@ -1958,7 +1998,7 @@ func (c *terraformReferenceChecker) hasUnresolvableSelection(expr hcl.Expression
 		depth := 1
 		root := traversal.RootName()
 		scope := terraformVariableScope(root, evalCtx)
-		if (root == "var" || root == "local") && (scope == c.moduleCtx || (c.moduleCtx == nil && scope != nil && scope.Parent() == nil)) {
+		if (root == "var" || root == "local" || root == "path") && (scope == c.moduleCtx || (c.moduleCtx == nil && scope != nil && scope.Parent() == nil)) {
 			depth = 2
 		}
 		if len(reference) > depth {

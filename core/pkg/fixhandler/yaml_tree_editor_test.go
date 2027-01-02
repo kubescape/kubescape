@@ -117,6 +117,21 @@ func TestYAMLTreeEditor_CollectionsAndPaths(t *testing.T) {
 		{"delete single block element", "args:\n- one\n", `del(select(di==0).args[0])`, "args: []\n"},
 		{"delete with quoted key", "\"args\":\n- one\n", `del(select(di==0).args[0])`, "\"args\":\n  []\n"},
 		{"delete with key comment", "args: # note\n- one\n", `del(select(di==0).args[0])`, "args: # note\n  []\n"},
+		{"delete item below its dash", "items:\n- name: a\n-\n  name: b\n- name: c\n", `del(select(di==0).items[1])`, "items:\n- name: a\n- name: c\n"},
+		{"delete last item below its dash", "items:\n  - name: a\n  - # second\n    name: b\nafter: 1\n", `del(select(di==0).items[1])`, "items:\n  - name: a\nafter: 1\n"},
+		{"delete first item of nested sequence", "items:\n- - a\n  # keep\n  - b\n- c\n", `del(select(di==0).items[0][0])`, "items:\n  # keep\n- - b\n- c\n"},
+		{"delete first key in nested sequence", "items:\n- - name: a\n    value: 1\n", `del(select(di==0).items[0][0].name)`, "items:\n- - value: 1\n"},
+		{"delete only flow element with trailing comma", "args: [one,]\n", `del(select(di==0).args[0])`, "args: []\n"},
+		{"delete only flow key with trailing comma", "labels: {a: b,}\n", `del(select(di==0).labels.a)`, "labels: {}\n"},
+		{"delete entry between kept scalar and blank lines", "a: |+\n  text\nb: 1\n\nc: 2\n", `del(select(di==0).b)`, "a: |+\n  text\nc: 2\n"},
+		{"delete item before indented comment after kept scalar", "items:\n- |+\n  text\n-\n  remove: 1\n  # keep comment\n- keep\n", `del(select(di==0).items[1])`, "items:\n- |+\n  text\n# keep comment\n- keep\n"},
+		{"delete last item before indented comment after block scalar", "items:\n  - |\n    text\n  - remove: 1\n    # keep comment\n", `del(select(di==0).items[1])`, "items:\n  - |\n    text\n  # keep comment\n"},
+		{"delete key before indented comment after folded scalar", "a: >\n  text\nb:\n  c: 1\n  # keep comment\nd: 1\n", `del(select(di==0).b)`, "a: >\n  text\n# keep comment\nd: 1\n"},
+		{"delete first key of item after kept scalar", "items:\n- |+\n  text\n- a: 1\n\n  # keep comment\n\n  b: 2\n", `del(select(di==0).items[1].a)`, "items:\n- |+\n  text\n# keep comment\n\n- b: 2\n"},
+		{"delete key of flow pair", "args: [a: b, c: d]\n", `del(select(di==0).args[0].a)`, "args: [{}, c: d]\n"},
+		{"delete key of last flow pair", "args: [x, c: d]\n", `del(select(di==0).args[1].c)`, "args: [x, {}]\n"},
+		{"delete key of flow pair with explicit key", "args: [? a : b, c]\n", `del(select(di==0).args[0].a)`, "args: [{}, c]\n"},
+		{"delete key of flow pair with empty value", "args: [a: , c: d]\n", `del(select(di==0).args[0].a)`, "args: [{}, c: d]\n"},
 		{"insert after multiline plain", "spec:\n  message: this\n    continues\nafter: unchanged\n", `select(di==0).spec.new |= false`, "spec:\n  message: this\n    continues\n  new: false\nafter: unchanged\n"},
 		{"insert after block scalar", "spec:\n  message: |\n    this\n    continues\nafter: unchanged\n", `select(di==0).spec.new |= false`, "spec:\n  message: |\n    this\n    continues\n  new: false\nafter: unchanged\n"},
 		{"insert after anchored quoted scalar", "spec:\n  text: &v \"hello\"\n", `select(di==0).spec.new |= false`, "spec:\n  text: &v \"hello\"\n  new: false\n"},
@@ -539,4 +554,130 @@ func TestYAMLTreeEditor_ReportApplicationUsesScannerIndex(t *testing.T) {
 	second, err := os.ReadFile(file)
 	require.NoError(t, err)
 	require.Equal(t, got, second)
+}
+
+func TestYAMLTreeEditor_CompactNestedSequences(t *testing.T) {
+	t.Run("append targets inner sequence", func(t *testing.T) {
+		input := "items:\n- -\n    a\n  - b\n- c\n"
+		got, err := ApplyFixToContent(context.Background(), input, `select(di==0).items[0] += ["new"]`)
+		require.NoError(t, err)
+		var parsed map[string]any
+		require.NoError(t, yaml.Unmarshal([]byte(got), &parsed), "got:\n%s", got)
+		require.Equal(t, map[string]any{
+			"items": []any{
+				[]any{"a", "b", "new"},
+				"c",
+			},
+		}, parsed, "got:\n%s", got)
+	})
+
+	t.Run("append targets innermost sequence in 3-level nesting", func(t *testing.T) {
+		input := "items:\n- - -\n      a\n    - b\n  - c\n- d\n"
+		got, err := ApplyFixToContent(context.Background(), input, `select(di==0).items[0][0] += ["new"]`)
+		require.NoError(t, err)
+		var parsed map[string]any
+		require.NoError(t, yaml.Unmarshal([]byte(got), &parsed), "got:\n%s", got)
+		require.Equal(t, map[string]any{
+			"items": []any{
+				[]any{
+					[]any{"a", "b", "new"},
+					"c",
+				},
+				"d",
+			},
+		}, parsed, "got:\n%s", got)
+	})
+
+	t.Run("remove first inner item preserves outer indicator", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			input string
+			expr  string
+			want  map[string]any
+		}{
+			{
+				name:  "standalone compact nested dashes",
+				input: "items:\n- -\n    path: a\n  - path: b\n",
+				expr:  `del(select(di==0).items[0][0])`,
+				want: map[string]any{
+					"items": []any{
+						[]any{map[string]any{"path": "b"}},
+					},
+				},
+			},
+			{
+				name:  "inline compact nested dashes",
+				input: "items:\n- - path: a\n  - path: b\n",
+				expr:  `del(select(di==0).items[0][0])`,
+				want: map[string]any{
+					"items": []any{
+						[]any{map[string]any{"path": "b"}},
+					},
+				},
+			},
+			{
+				name:  "standalone dash on next inner item",
+				input: "items:\n- -\n    path: a\n  -\n    path: b\n",
+				expr:  `del(select(di==0).items[0][0])`,
+				want: map[string]any{
+					"items": []any{
+						[]any{map[string]any{"path": "b"}},
+					},
+				},
+			},
+			{
+				name:  "3-level compact nested dashes",
+				input: "items:\n- - -\n      path: a\n    - path: b\n",
+				expr:  `del(select(di==0).items[0][0][0])`,
+				want: map[string]any{
+					"items": []any{
+						[]any{
+							[]any{map[string]any{"path": "b"}},
+						},
+					},
+				},
+			},
+			{
+				name:  "compact nested dashes with outer comment preserved",
+				input: "items:\n- - # first\n    path: a\n  - path: b\n",
+				expr:  `del(select(di==0).items[0][0])`,
+				want: map[string]any{
+					"items": []any{
+						[]any{map[string]any{"path": "b"}},
+					},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := ApplyFixToContent(context.Background(), tc.input, tc.expr)
+				require.NoError(t, err)
+				var parsed map[string]any
+				require.NoError(t, yaml.Unmarshal([]byte(got), &parsed), "got:\n%s", got)
+				require.Equal(t, tc.want, parsed, "got:\n%s", got)
+			})
+		}
+	})
+
+	t.Run("remove standalone dash with unicode line breaks", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			lb   string
+		}{
+			{name: "NEL", lb: "\u0085"},
+			{name: "LS", lb: "\u2028"},
+			{name: "PS", lb: "\u2029"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				input := "items:" + tc.lb + "- a" + tc.lb + "-" + tc.lb + "  b" + tc.lb + "- c" + tc.lb
+				got, err := ApplyFixToContent(context.Background(), input, `del(select(di==0).items[1])`)
+				require.NoError(t, err)
+				var parsed map[string]any
+				require.NoError(t, yaml.Unmarshal([]byte(got), &parsed), "got:%q", got)
+				require.Equal(t, map[string]any{
+					"items": []any{"a", "c"},
+				}, parsed, "got:%q", got)
+			})
+		}
+	})
 }

@@ -266,12 +266,18 @@ func mdWriteFailedSection(ctx context.Context, w io.Writer, controls []reportsum
 				ew.printf("| %s | — | — |\n", mdEscapeCell(id))
 				continue
 			}
-			namespace := `\<cluster-scoped\>`
+			// A manifest often leaves the namespace of a namespaced resource
+			// out. Only a kind known to be cluster-scoped is labeled so; any
+			// other resource without a namespace gets an empty cell, as in the
+			// CSV and HTML reports.
+			namespace := ""
 			if ns := res.GetNamespace(); ns != "" {
 				namespace = mdEscapeCell(ns)
+			} else if namespaced, found := isNamespaceScopedKind(res.GetApiVersion(), res.GetKind()); found && !namespaced {
+				namespace = `\<cluster-scoped\>`
 			}
 			ew.printf("| %s | %s | %s |\n",
-				mdEscapeCell(res.GetName()),
+				mdEscapeCell(resourceDisplayName(res)),
 				mdEscapeCell(res.GetKind()),
 				namespace,
 			)
@@ -582,7 +588,7 @@ func mdWriteCoverageSection(w io.Writer, opaSessionObj *cautils.OPASessionObj) e
 	ew := &mdErrWriter{w: w}
 	ew.printf("## Scan Coverage\n\n")
 
-	score := cautils.ComplianceScoreToInt(coverage.CoverageScore)
+	score := coverageScoreToInt(coverage.CoverageScore)
 	degradedBadge := ""
 	if coverage.Degraded {
 		degradedBadge = " ⚠️ Degraded"

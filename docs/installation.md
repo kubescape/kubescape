@@ -18,8 +18,12 @@ This guide covers all the ways to install Kubescape on your system.
 ### Linux / macOS (Recommended)
 
 ```bash
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
+
+The command runs the script only after it has arrived. A shell that reads it from a pipe still reports success when the download is empty or fails. In a CI job, add `|| exit 1` at the end so that a failed installation stops the job. The command is written for bash, zsh and other POSIX shells; in fish, start `bash` first.
+
+The bootstrap trusts the script served directly by `raw.githubusercontent.com` over HTTPS. Keep `-L` with `--max-redirs 0` so curl rejects a redirect before Bash can run either the redirect body or a script from another location. If the URL moves, verify the new location before updating the command. [curl supports `--max-redirs` since 7.5](https://curl.se/docs/optionsall.html).
 
 This script:
 - Detects your OS and architecture (x86_64, ARM64/M1/M2)
@@ -43,7 +47,7 @@ Set-ExecutionPolicy RemoteSigned -Scope CurrentUser
 ### Install a Specific Version
 
 ```bash
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash -s -- -v v3.0.0
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script" install.sh -v v3.0.0
 ```
 
 ---
@@ -185,7 +189,7 @@ Kubescape version: vX.X.X
 Re-run the install script to get the latest version:
 
 ```bash
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 ### Package Managers

@@ -10,9 +10,12 @@ import (
 // ScanOptions controls how an image source is resolved before its packages are
 // matched against the vulnerability database. An empty Platform preserves the
 // provider's default behavior for callers that do not have target-platform
-// information.
+// information. When LiteralImageRef is true, userInput is treated as a literal
+// OCI registry image reference so Syft/Grype source selectors and local
+// file/SBOM/PURL providers are bypassed.
 type ScanOptions struct {
-	Platform string
+	Platform        string
+	LiteralImageRef bool
 }
 
 // NormalizePlatform validates an OCI platform and returns the canonical

@@ -127,7 +127,7 @@ func (ksServer *KubescapeMcpserver) runIaCScanControlsReport(ctx context.Context
 		}
 	}
 	fileHandler := resourcehandler.NewFileResourceHandler()
-	scanData, processErr, err := executeScan(ctx, ksServer, scanRequest{
+	scanData, _, processErr, err := executeScan(ctx, ksServer, scanRequest{
 		policyIdentifiers: policyIdentifiers,
 		label:             "Local IaC Remediation",
 		rsrcHandler:       fileHandler,

@@ -151,6 +151,8 @@ func TestExposureToolsNameTheRejectedHostname(t *testing.T) {
 		require.Len(t, out.Items, 1)
 		require.Equal(t, "unknown", out.Items[0].Exposure.Value)
 		assertNamesHostname(t, out.Items[0].Exposure.Reason)
+		// The next run gives the same answer: no read failed.
+		require.False(t, out.ExposureIncomplete)
 	})
 
 	// A rejected hostname next to an unchecked grant must report both causes.
@@ -164,6 +166,8 @@ func TestExposureToolsNameTheRejectedHostname(t *testing.T) {
 		require.Len(t, out.Items, 1)
 		reason := out.Items[0].Exposure.Reason
 		require.True(t, strings.Contains(reason, "hostname") && strings.Contains(reason, "ReferenceGrant"), reason)
+		// The ReferenceGrant list failed.
+		require.True(t, out.ExposureIncomplete)
 	})
 
 	t.Run("analyze_vulnerability_exposure", func(t *testing.T) {

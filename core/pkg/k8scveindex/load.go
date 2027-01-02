@@ -96,8 +96,8 @@ func openFeedFile(path string) (*os.File, error) {
 }
 
 // Load returns the applicability index. A failed refresh falls back to the
-// embedded copy; a LocalPath that cannot be read is an error, since the user
-// asked for that file explicitly.
+// embedded copy unless ctx has ended; a LocalPath that cannot be read is an
+// error, since the user asked for that file explicitly.
 func Load(ctx context.Context, opts Options) (*Index, Source, error) {
 	if opts.LocalPath != "" {
 		file, err := openFeedFile(opts.LocalPath)
@@ -130,6 +130,11 @@ func Load(ctx context.Context, opts Options) (*Index, Source, error) {
 		ix, err := fetch(ctx, opts)
 		if err == nil {
 			return ix, SourceRemote, nil
+		}
+		if ctx != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, "", ctxErr
+			}
 		}
 		logger.L().Ctx(ctx).Warning("Failed to refresh the Kubernetes CVE feed, using the embedded copy", helpers.Error(err))
 	}

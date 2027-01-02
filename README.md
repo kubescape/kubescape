@@ -73,7 +73,7 @@ _Please [star ⭐](https://github.com/kubescape/kubescape/stargazers) the repo i
 ### 1. Install Kubescape
 
 ```sh
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 > 💡 See [Installation](#-installation) for more options (Homebrew, Krew, Windows, etc.)
@@ -107,7 +107,7 @@ Kubescape provides a detailed security posture overview including:
 ### One-Line Install (Linux/macOS)
 
 ```bash
-curl -s https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | /bin/bash
+script=$(curl -fsSL --max-redirs 0 https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh) && test -n "$script" && bash -c "$script"
 ```
 
 ### Package Managers
@@ -349,18 +349,22 @@ kubescape list controls --format json
 
 ### Offline Support
 
-Download artifacts for air-gapped environments:
+Download an artifact bundle on a connected machine:
 
 ```bash
-# Download all artifacts
-kubescape download artifacts --output /path/to/offline/dir
-
-# Download a specific framework
-kubescape download framework nsa --output /path/to/nsa.json
-
-# Scan using downloaded artifacts
-kubescape scan --use-artifacts-from /path/to/offline/dir
+kubescape download artifacts --output ./artifacts
 ```
+
+Copy the directory to the offline machine, then inspect it and use it for scanning:
+
+```bash
+kubescape list frameworks --use-artifacts-from ./artifacts
+kubescape list controls --use-artifacts-from ./artifacts --framework NSA --search container
+kubescape scan --use-artifacts-from ./artifacts
+```
+
+See [offline policy listing](docs/cli-reference.md#offline-policy-listing) for flag combinations and error behavior.
+To download a single framework, use `kubescape download framework nsa --output /path/to/nsa.json`.
 
 ### Configuration
 

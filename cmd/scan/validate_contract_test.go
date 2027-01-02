@@ -1171,6 +1171,7 @@ spec:
 	}{
 		{"duplicate key", contract + "    ci: {policy: {frameworks: [mitre]}}\n", "line 9: mapping key", 9},
 		{"unknown fields", contract + "\n  typo: true\n  another: true\n", "line 10: field typo", 10},
+		{"malformed YAML", "apiVersion: config.kubescape.io/v1alpha1\nkind: ScanContract\nmetadata: {name: demo}\nspec:\n  minimumKubescapeVersion: v4.0.0\n  defaultContract: ci\n  contracts:\n    ci:\n      policy:\n        frameworks: [nsa\n", "yaml: line 9:", 9},
 		{"unsupported version", "apiVersion: line 42\nkind: ScanContract\n", "line 42", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

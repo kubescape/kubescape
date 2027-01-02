@@ -93,7 +93,7 @@ func newCoverageCmd() *cobra.Command {
 			if flags.stdout == nil {
 				flags.stdout = cmd.OutOrStdout()
 			}
-			return runCoverage(cmd.Context(), flags, args)
+			return runCoverage(cmd.Context(), flags, args, cmd.Flags().Changed("output"))
 		},
 	}
 
@@ -130,7 +130,7 @@ func completePrefix(options []string, prefix string) []string {
 	return out
 }
 
-func runCoverage(ctx context.Context, flags *coverageFlags, args []string) error {
+func runCoverage(ctx context.Context, flags *coverageFlags, args []string, outputSet bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -139,7 +139,7 @@ func runCoverage(ctx context.Context, flags *coverageFlags, args []string) error
 	if !slices.Contains(webhookFormats, formatLower) {
 		return fmt.Errorf("unsupported format %q; supported: %s", flags.format, strings.Join(webhookFormats, ", "))
 	}
-	if flags.output != "" {
+	if outputSet || flags.output != "" {
 		trimmed := strings.TrimSpace(flags.output)
 		if trimmed == "" {
 			return errors.New("--output requires a file path")
@@ -149,11 +149,14 @@ func runCoverage(ctx context.Context, flags *coverageFlags, args []string) error
 	if flags.cluster && len(flags.webhooks) > 0 {
 		return errors.New("cannot combine --cluster with --webhooks")
 	}
+	_, hasVerdict, err := normalizeVerdictFilter(flags.verdict)
+	if err != nil {
+		return err
+	}
 
 	var (
 		report     *analysisReport
 		inputFiles []string
-		err        error
 	)
 	if flags.cluster {
 		report, err = clusterAnalyzeFn(ctx, strings.TrimSpace(flags.namespace))
@@ -176,7 +179,7 @@ func runCoverage(ctx context.Context, flags *coverageFlags, args []string) error
 	}
 
 	displayed := scoped
-	if strings.TrimSpace(flags.verdict) != "" {
+	if hasVerdict {
 		displayed, err = filterAnalysis(scoped, filterOptions{
 			verdict: flags.verdict,
 		})

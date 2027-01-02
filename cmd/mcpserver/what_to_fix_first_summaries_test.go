@@ -138,6 +138,7 @@ func TestWhatToFixFirstWarnsWhenASummarysImageReportIsMissing(t *testing.T) {
 	require.Equal(t, 0, out.Total)
 	require.Len(t, out.Warnings, 1)
 	require.Contains(t, out.Warnings[0], "prod/web/app")
+	require.True(t, out.Incomplete)
 }
 
 // If summaries cannot be listed, workloads with their own report are still
@@ -149,6 +150,7 @@ func TestWhatToFixFirstUnlistableSummariesOnlyWarn(t *testing.T) {
 	require.Equal(t, 1, out.Total)
 	require.Len(t, out.Warnings, 1)
 	require.Contains(t, out.Warnings[0], "VulnerabilityManifestSummary")
+	require.True(t, out.Incomplete)
 }
 
 // When a container's first summary names a report that is gone and a later
@@ -163,4 +165,25 @@ func TestWhatToFixFirstUsesTheFirstSummaryWithAStoredReport(t *testing.T) {
 		[]runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}, map[string]any{})
 	require.Equal(t, 1, out.Total)
 	require.Empty(t, out.Warnings)
+}
+
+func TestWhatToFixFirstIncomplete(t *testing.T) {
+	report := workloadReport("prod", "web", "sha-web", false, "complete", wtffMatch("CVE-1", "Critical", "openssl", ""))
+	for _, tc := range []struct {
+		name       string
+		reports    []*storagev1.VulnerabilityManifest
+		summaries  *storagev1.VulnerabilityManifestSummaryList
+		incomplete bool
+	}{
+		{"summary list fails without direct reports", nil, nil, true},
+		{"unresolved pod template", []*storagev1.VulnerabilityManifest{report}, summaryList(), true},
+		{"empty inventory", nil, summaryList(), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := whatToFixFirstWithSummaries(t, tc.reports, tc.summaries, nil, map[string]any{})
+			t.Logf("total=%d incomplete=%t warnings=%v", out.Total, out.Incomplete, out.Warnings)
+			require.Zero(t, out.Total)
+			require.Equal(t, tc.incomplete, out.Incomplete)
+		})
+	}
 }

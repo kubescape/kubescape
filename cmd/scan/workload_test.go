@@ -686,6 +686,7 @@ type scoredWorkloadKubescape struct {
 	mocks.MockIKubescape
 	complianceScore  float32
 	criticalFailures int
+	coverage         cautils.ScanCoverage
 	imageScanData    []cautils.ImageScanData
 }
 
@@ -694,6 +695,7 @@ func (m *scoredWorkloadKubescape) Scan(scanInfo *cautils.ScanInfo, _ []cautils.P
 	sessionObj := cautils.NewOPASessionObjMock()
 	sessionObj.Report.SummaryDetails.ComplianceScore = m.complianceScore
 	sessionObj.Report.SummaryDetails.ResourcesSeverityCounters.CriticalSeverityCounter = m.criticalFailures
+	sessionObj.ScanCoverage = m.coverage
 	rh.SetData(sessionObj)
 	rh.ImageScanData = m.imageScanData
 	return rh, nil

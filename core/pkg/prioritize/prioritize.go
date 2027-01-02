@@ -98,10 +98,18 @@ func DefaultWeights() Weights {
 	}
 }
 
-// Finding is one vulnerability in one container of a workload.
+// FindingKindControl marks a finding that is a failing configuration control
+// (proposal section 7.12) rather than a vulnerability.
+const FindingKindControl = "control"
+
+// Finding is one vulnerability in one container of a workload, or one failing
+// configuration control of a workload (Kind FindingKindControl).
 type Finding struct {
 	Upstreams []string `json:"-"`
-	ID        string   `json:"id"`
+	// Kind is FindingKindControl for a failing control, and empty for a
+	// vulnerability.
+	Kind string `json:"kind,omitempty"`
+	ID   string `json:"id"`
 	// Aliases are the other IDs the scanner lists for the same
 	// vulnerability, such as the CVE behind a GHSA advisory.
 	Aliases []string `json:"aliases,omitempty"`
@@ -149,11 +157,15 @@ type ScoredFinding struct {
 }
 
 // Counts summarise every finding of a workload, not only the ones shown.
+// Loaded and LoadedFixable count vulnerabilities only: a failing control is
+// part of the running workload but is not a loaded package.
 type Counts struct {
 	Total         int `json:"total"`
 	CriticalHigh  int `json:"critical_high"`
 	Loaded        int `json:"loaded"`
 	LoadedFixable int `json:"loaded_fixable"`
+	// Controls is how many of Total are failing controls.
+	Controls int `json:"controls,omitempty"`
 }
 
 // RankedWorkload is one entry of the ranked answer.
@@ -233,7 +245,9 @@ func Rank(inputs []WorkloadInput, w Weights, topFindings int) []RankedWorkload {
 			if sev := vulnexposure.ParseSeverity(f.Severity); sev >= vulnexposure.SeverityHigh {
 				counts.CriticalHigh++
 			}
-			if f.Loaded == LoadedYes {
+			if f.Kind == FindingKindControl {
+				counts.Controls++
+			} else if f.Loaded == LoadedYes {
 				counts.Loaded++
 				if f.Fixable {
 					counts.LoadedFixable++
@@ -317,6 +331,9 @@ func findingRanksBefore(a, b ScoredFinding) bool {
 	if a.ID != b.ID {
 		return a.ID < b.ID
 	}
+	if a.Kind != b.Kind {
+		return a.Kind < b.Kind
+	}
 	if a.Package != b.Package {
 		return a.Package < b.Package
 	}
@@ -337,11 +354,11 @@ func findingRanksBefore(a, b ScoredFinding) bool {
 // sources. A repeat that is loaded, fixable or more severe wins, so the
 // strongest evidence is kept.
 func dedupe(in []Finding) []Finding {
-	type key struct{ id, pkg, version, pkgType, purl, container string }
+	type key struct{ kind, id, pkg, version, pkgType, purl, container string }
 	index := make(map[key]int, len(in))
 	out := make([]Finding, 0, len(in))
 	for _, f := range in {
-		k := key{f.ID, f.Package, f.Version, f.Type, f.PURL, f.Container}
+		k := key{f.Kind, f.ID, f.Package, f.Version, f.Type, f.PURL, f.Container}
 		i, seen := index[k]
 		if !seen {
 			index[k] = len(out)

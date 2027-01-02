@@ -8,6 +8,7 @@ import (
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"github.com/kubescape/opa-utils/reporthandling"
 	"k8s.io/apimachinery/pkg/version"
 )
@@ -38,22 +39,39 @@ func (h *ManifestResourceHandler) GetResources(ctx context.Context, sessionObj *
 
 	// Read workloads from in-memory YAML/JSON bytes
 	workloads, err := cautils.ReadFile(h.manifestContent, cautils.YAML_FILE_FORMAT)
-	if err != nil {
+	if cautils.OnlySkippedEntries(err) {
+		sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.ReportSkippedEntries("manifest.yaml", err)...)
+	} else if err != nil {
 		return nil, allResources, nil, nil, err
 	}
 	if len(workloads) == 0 {
 		return nil, allResources, nil, nil, ErrNoScannableResources
 	}
 
+	// The last object previously won an ID collision. Keep its existing ID
+	// and give earlier generated objects the same path identity as file scans.
+	for i := len(workloads) - 1; i >= 0; i-- {
+		wl := workloads[i]
+		if _, exists := allResources[wl.GetID()]; exists {
+			metadata, _ := wl.GetObject()["metadata"].(map[string]any)
+			prefix, _ := metadata["generateName"].(string)
+			if wl.GetName() != "" || prefix == "" {
+				continue
+			}
+			local := localworkload.NewLocalWorkload(wl.GetObject())
+			local.SetPath(fmt.Sprintf("manifest.yaml:%d", i))
+			workloads[i] = local
+		}
+		allResources[workloads[i].GetID()] = workloads[i]
+	}
 	mappedResources := map[string][]workloadinterface.IMetadata{}
 	addWorkloadsToResourcesMap(mappedResources, workloads)
 
 	if sessionObj.ResourceSource == nil {
 		sessionObj.ResourceSource = make(map[string]reporthandling.Source)
 	}
-	for _, wl := range workloads {
-		allResources[wl.GetID()] = wl
-		sessionObj.ResourceSource[wl.GetID()] = reporthandling.Source{
+	for id := range allResources {
+		sessionObj.ResourceSource[id] = reporthandling.Source{
 			RelativePath: "manifest.yaml",
 			Path:         "manifest.yaml",
 		}
@@ -90,6 +108,7 @@ func (h *ManifestResourceHandler) GetResources(ctx context.Context, sessionObj *
 			k8sResources[i] = append(k8sResources[i], ids...)
 		}
 	}
+	addPodTemplateWorkloads(sessionObj.Policies, excludedRulesMap, scanningScope, selected, mappedResources, k8sResources, allResources)
 
 	logger.L().StopSuccess("Done accessing in-memory manifest objects")
 	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)

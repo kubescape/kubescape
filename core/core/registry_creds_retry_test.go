@@ -397,3 +397,110 @@ func TestImageScanOrchestratorMutableTagChangeBetweenRetries(t *testing.T) {
 		})
 	}
 }
+
+// Once a login has read the mirror and the platform is missing there, the
+// explicit login cannot help and must not use up the time left for the scan.
+func TestExplicitCredentialsAreNotTriedWhenMirrorLacksPlatform(t *testing.T) {
+	const (
+		host   = "registry.example.com"
+		mirror = "mirror.example.com"
+	)
+	unreachable := &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	mismatch := &stereoscopeimage.ErrPlatformMismatch{ExpectedPlatform: "linux/arm64", Err: errors.New("mismatch")}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc := cancellingImageScanService{
+		refusingImageScanService: refusingImageScanService{
+			pullSecretTestImage + " encoded":   unreachable,
+			mirror + "/team-a/app:1.0 encoded": mismatch,
+		},
+		cancelOn: mirror + "/team-a/app:1.0 explicit",
+		cancel:   cancel,
+	}
+	credentials := []imagescan.RegistryCredentials{
+		{Authority: host, Username: "encoded", Password: containerTypesPlaceholderPassword},
+		{Authority: mirror, Username: "encoded", Password: containerTypesPlaceholderPassword},
+		{Authority: mirror, Username: "explicit", Password: conflictingExplicitPassword, Fallback: true},
+	}
+
+	_, err := scanWithRegistryMapping(ctx, svc, pullSecretTestImage, credentials, map[string]string{host: mirror}, nil, nil, "")
+
+	assert.True(t, isUnavailablePlatformError(err), "got: %v", err)
+}
+
+// expiringContext expires right after the check that follows the attempt which
+// armed it, so before the next login is considered.
+type expiringContext struct {
+	context.Context
+	cancel context.CancelFunc
+	armed  bool
+}
+
+func (c *expiringContext) Err() error {
+	err := c.Context.Err()
+	if c.armed {
+		c.cancel()
+	}
+	return err
+}
+
+type expiringImageScanService struct {
+	refusingImageScanService
+	expireAfter string
+	ctx         *expiringContext
+}
+
+func (s expiringImageScanService) Scan(ctx context.Context, image string, credentials imagescan.RegistryCredentials, vulnExceptions, sevExceptions []string) (*cautils.ImageScanData, error) {
+	s.ctx.armed = image+" "+credentials.Username == s.expireAfter
+	return s.refusingImageScanService.Scan(ctx, image, credentials, vulnExceptions, sevExceptions)
+}
+
+// Without the explicit login, no further cancellation check follows the attempt
+// that found the platform missing. Having one queued must not add it.
+func TestQueuedExplicitCredentialsKeepPlatformMismatch(t *testing.T) {
+	const (
+		host        = "registry.example.com"
+		mirror      = "mirror.example.com"
+		mirrorImage = mirror + "/team-a/app:1.0"
+	)
+	unreachable := &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	mismatch := &stereoscopeimage.ErrPlatformMismatch{ExpectedPlatform: "linux/arm64", Err: errors.New("mismatch")}
+	tests := []struct {
+		name        string
+		refusals    refusingImageScanService
+		expireAfter string
+	}{
+		{
+			name:        "original image",
+			refusals:    refusingImageScanService{pullSecretTestImage + " encoded": mismatch},
+			expireAfter: pullSecretTestImage + " encoded",
+		},
+		{
+			name: "mapped image",
+			refusals: refusingImageScanService{
+				pullSecretTestImage + " encoded": unreachable,
+				mirrorImage + " encoded":         mismatch,
+			},
+			expireAfter: mirrorImage + " encoded",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx := &expiringContext{Context: parent, cancel: cancel}
+			svc := expiringImageScanService{refusingImageScanService: tt.refusals, expireAfter: tt.expireAfter, ctx: ctx}
+			var credentials []imagescan.RegistryCredentials
+			for _, authority := range []string{host, mirror} {
+				credentials = append(credentials,
+					imagescan.RegistryCredentials{Authority: authority, Username: "encoded", Password: containerTypesPlaceholderPassword},
+					imagescan.RegistryCredentials{Authority: authority, Username: "explicit", Password: conflictingExplicitPassword, Fallback: true})
+			}
+
+			_, err := scanWithRegistryMapping(ctx, svc, pullSecretTestImage, credentials, map[string]string{host: mirror}, nil, nil, "")
+
+			require.Error(t, parent.Err(), "the scan expired")
+			assert.True(t, isUnavailablePlatformError(err), "got: %v", err)
+		})
+	}
+}

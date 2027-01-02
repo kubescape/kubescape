@@ -76,6 +76,18 @@ A 100% Coverage Score reflects the computed coverage of controls in scope and th
 
 For example, unsupported typed Kubernetes Terraform resources may be omitted without a recorded skipped-manifest entry or a corresponding coverage penalty.
 
+### Workloads in manifest files
+
+When you scan files, controls that check Pods also check every workload with a Pod template at `spec.template`, whatever its kind. This includes `ReplicationController`, `Deployment`, `DaemonSet` and `StatefulSet` in API versions that Kubernetes no longer serves, and custom resources such as an Argo `Rollout`, a Knative `Service`, an OpenShift `DeploymentConfig` or an OpenKruise `CloneSet`.
+
+Three groups are not checked this way:
+
+- Workloads with their Pod template in another place, such as a KEDA `ScaledJob` or a `JobSet`. A workload with its Pod at `spec.jobTemplate` or `spec.jobTargetRef`, such as a `ScaledJob`, is listed as a skipped manifest if no control names its kind. A `JobSet` is not listed.
+- Controls for Deployments alone, for example on the update strategy, and CEL controls. They check only the kinds they name.
+- An Argo `Rollout` with a `workloadRef`. It has no Pod template of its own, but the Deployment it refers to is checked.
+
+In a cluster scan, the Pods or ReplicaSets that these workloads create are checked instead.
+
 ---
 
 ## Degraded Scan Coverage
@@ -93,6 +105,8 @@ When a scan is degraded, Kubescape surfaces a prominent warning indicator across
 ---
 
 ## Format-by-Format Behavior
+
+HTML, Markdown, Pretty Printer, Prometheus, and the terminal fleet summary display coverage as a whole percentage. They round down with a small tolerance for floating-point error near whole numbers. A score below 100% displays at most 99%. Coverage thresholds use the full calculated score.
 
 ### Summary Matrix
 
@@ -334,7 +348,7 @@ Kubescape provides the following guarantees across all scanning modes and output
 
 1. **Reason Preservation**: Whenever a control is skipped or not evaluated, the underlying diagnostic reason (missing GVR, configuration rule, exception, manual-review necessity) is never discarded. It is preserved and propagated to human-readable summaries and machine-readable outputs. For SARIF, individual skipped-control notifications in `toolExecutionNotifications` are emitted when the scan is degraded (`degraded == true`).
 2. **Transparent Coverage**: The coverage score accounts for unevaluated controls and recorded coverage penalties. A 100% score does not guarantee that every input was discovered or successfully rendered.
-3. **Cross-Format Consistency**: Document-style reports (Markdown, HTML, PDF) consistently surface incomplete evaluations. PDF and terminal output also explicitly report unexamined resource kinds.
+3. **Cross-Format Consistency**: Document-style reports (Markdown, HTML, PDF) consistently surface incomplete evaluations. PDF also explicitly reports unexamined resource kinds, and JSON and YAML list them under `scanCoverage.unexaminedKinds`.
 4. **Structured CI/CD Gating vs. Tabular Exports**: Machine-readable formats with aggregate metadata structures (JSON, JUnit XML, SARIF) provide explicit `coverageScore` and `degraded` indicators to support automated CI/CD gating and threshold enforcement. Tabular exports (CSV) provide row-level visibility into skipped controls and remediation reasons, but intentionally omit aggregate score and degradation flags and should not be used for aggregate coverage gating.
 
 ---
@@ -369,6 +383,10 @@ Assuming full control evaluation and no other coverage penalties:
 Coverage is an aggregate measure of scan completeness, not the
 percentage of Terraform resources successfully scanned. A lower
 threshold may therefore allow scans with skipped resources.
+
+`kubectl_manifest` resources count in the same way. Before Kubescape read them,
+they were left out without a skipped-manifest entry, so a module that uses them
+with values Kubescape can't resolve can now have a lower coverage score.
 
 This migration applies to both Terraform file and directory scans.
 The coverage gate evaluates recorded coverage limitations; it does

@@ -223,7 +223,7 @@ func Test_enforceSeverityThresholds(t *testing.T) {
 				scanInfo := tc.ScanInfo
 				want := tc.Want
 
-				err := enforceSeverityThresholds(summaryDetails, scanInfo)
+				err := enforceSeverityThresholds(summaryDetails, cautils.ScanCoverage{}, scanInfo)
 
 				if (err != nil) != want {
 					t.Errorf("got error: %v, want error: %v", err, want)

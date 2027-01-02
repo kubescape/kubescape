@@ -52,6 +52,29 @@ type exposureCorrelation struct {
 	exposureWarnings            []string
 }
 
+// exposureReadFailed reports whether a failed read, rather than what the
+// cluster holds, left the exposure of some workload unsettled: a Service,
+// Ingress or Gateway API list, the ReferenceGrants a cross-namespace route
+// needs, or a network policy source. A route hostname that is not valid, or a
+// policy kind that is not modelled, also makes exposure unknown, but the next
+// run gives the same answer, so it is not counted.
+func (c *exposureCorrelation) exposureReadFailed() bool {
+	if c.externalIncomplete {
+		return true
+	}
+	for _, u := range c.externalUnclear {
+		if u.Unavailable || u.ReferenceGrant || u.MirrorBackendGrant {
+			return true
+		}
+	}
+	for _, f := range c.findings {
+		if f.Exposure.Uncertainty.Code == networkpolicy.UncertaintySourceNotVerified {
+			return true
+		}
+	}
+	return false
+}
+
 // correlateExposure resolves each vulnerable workload's pod template live,
 // classifies its NetworkPolicy ingress and egress exposure and its external
 // exposure through Services, Ingresses and Gateway routes, and joins them

@@ -56,7 +56,7 @@ func TestPrinters_KeepOldFileUntilActionPrintThenReplaceIt(t *testing.T) {
 				got, err = os.ReadFile(path)
 				require.NoError(t, err)
 				switch format {
-				case printer.GitHubActionsFormat, printer.GitLabContainerScanningFormat, printer.PolicyReportFormat, printer.GitLabSASTFormat, printer.GitLabCodeQualityFormat, printer.CycloneDXFormat, printer.SPDXFormat:
+				case printer.YamlFormat, printer.GitHubActionsFormat, printer.GitLabContainerScanningFormat, printer.PolicyReportFormat, printer.GitLabSASTFormat, printer.GitLabCodeQualityFormat, printer.CycloneDXFormat, printer.SPDXFormat:
 					assert.Equal(t, old, string(got), "no-data ActionPrint must keep the old report")
 				default:
 					assert.NotContains(t, string(got), old, "ActionPrint must replace the old report")
@@ -64,6 +64,30 @@ func TestPrinters_KeepOldFileUntilActionPrintThenReplaceIt(t *testing.T) {
 				_ = ClosePrinter(p)
 			})
 		}
+	}
+}
+
+func TestYamlPrinter_NoDataPreservesExistingReport(t *testing.T) {
+	for name, session := range map[string]*cautils.OPASessionObj{
+		"nil session": nil,
+		"nil report":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "report.yaml")
+			const previous = "clusterName: previous\n"
+			require.NoError(t, os.WriteFile(path, []byte(previous), 0o600))
+
+			p := NewPrinter(ctx, printer.YamlFormat, &cautils.ScanInfo{}, "cluster")
+			require.NoError(t, p.SetWriter(ctx, path))
+			err := p.ActionPrint(ctx, session, nil)
+			require.NoError(t, ClosePrinter(p))
+			require.ErrorContains(t, err, "no data provided")
+
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, previous, string(got))
+		})
 	}
 }
 

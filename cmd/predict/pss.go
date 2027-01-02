@@ -210,6 +210,11 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 		}
 	}
 
+	previous, err := validatePSSOutput(flags.output, args, flags.stdin)
+	if err != nil {
+		return err
+	}
+
 	var result pss.NamespaceResult
 
 	if isClusterMode {
@@ -248,9 +253,6 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 			}
 		}
 	} else {
-		if err := validatePSSOutput(flags.output, args, flags.stdin); err != nil {
-			return err
-		}
 		workloads, skipped, err := parseLocalInputs(flags.stdin, args)
 		if err != nil {
 			return err
@@ -292,7 +294,7 @@ func runPSS(ctx context.Context, flags *pssFlags, args []string) error {
 	}
 
 	// Write output
-	if err := writeOutput(result, formatLower, flags.output, flags.verbose, flags.stdout); err != nil {
+	if err := previous.writeOutput(result, formatLower, flags.output, flags.verbose, flags.stdout); err != nil {
 		return err
 	}
 

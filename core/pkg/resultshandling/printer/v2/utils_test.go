@@ -1355,6 +1355,39 @@ func TestConvertToPostureReport_VacuousFrameworksOnlyCoverageAttached(t *testing
 	assert.Equal(t, []string{"istio-security"}, decoded.ScanCoverage.VacuousFrameworks)
 }
 
+// TestConvertToPostureReport_UnexaminedKindsOnlyCoverageAttached verifies that
+// a ScanCoverage whose only gap is UnexaminedKinds is still attached to the
+// serialized report. Every selected control evaluated cleanly here, which is
+// the case UnexaminedKinds exists to qualify.
+func TestConvertToPostureReport_UnexaminedKindsOnlyCoverageAttached(t *testing.T) {
+	unexamined := []cautils.UnexaminedKind{
+		{GroupVersionResource: "gateway.networking.k8s.io/v1/httproutes", Kind: "HTTPRoute"},
+	}
+	coverage := &cautils.ScanCoverage{
+		CoverageScore:     100,
+		EvaluatedControls: 1,
+		TotalControls:     1,
+		UnexaminedKinds:   unexamined,
+	}
+
+	result := ConvertToPostureReportWithSeverityLabelsAndCoverage(
+		minimalPostureReport(),
+		nil, nil, coverage,
+	)
+	require.NotNil(t, result)
+	require.NotNil(t, result.ScanCoverage, "ScanCoverage must be attached when UnexaminedKinds is non-empty")
+
+	raw, err := json.Marshal(result)
+	require.NoError(t, err)
+	var decoded struct {
+		ScanCoverage struct {
+			UnexaminedKinds []cautils.UnexaminedKind `json:"unexaminedKinds"`
+		} `json:"scanCoverage"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	assert.Equal(t, unexamined, decoded.ScanCoverage.UnexaminedKinds)
+}
+
 // TestFinalizeResults_SetsGenerationTimeWhenZero is the regression test for
 // kubescape/kubescape#2325: JSON reports were emitting
 // "generationTime":"0001-01-01T00:00:00Z" because nothing on the scan path

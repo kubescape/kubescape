@@ -8,26 +8,51 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 )
 
+// A nil snapshot means the destination was absent. Creation must stay exclusive.
+type pssOutputSnapshot struct {
+	info   os.FileInfo
+	target predictOutputTarget
+}
+
 // validatePSSOutput protects every local manifest, not just workloads retained
 // after namespace/kind filtering. The parser has finished reading by the time
-// writeOutput truncates its destination, so an alias otherwise destroys input
+// the writer replaces its destination, so an alias otherwise destroys input
 // without making the prediction fail.
-func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
+func validatePSSOutput(output string, paths []string, stdin io.Reader) (*pssOutputSnapshot, error) {
 	output = strings.TrimSpace(output)
 	if output == "" {
-		return nil
+		return nil, nil
 	}
 	destination, err := statPSSOutputDestination(output)
 	if isNotExistError(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
+		return nil, fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
 	}
+	if err := checkPSSInputs(output, destination, paths, stdin); err != nil {
+		return nil, err
+	}
+	resolved, err := resolvePSSOutputPath(output, false)
+	if err != nil {
+		return nil, err
+	}
+	target, exists, err := capturePredictOutputTarget(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("refusing to write output to changed path %q", output)
+	}
+	return &pssOutputSnapshot{info: destination, target: target}, nil
+}
+
+func checkPSSInputs(output string, destination os.FileInfo, paths []string, stdin io.Reader) error {
 	check := func(source string, info os.FileInfo) error {
 		if os.SameFile(destination, info) {
 			return fmt.Errorf("PSS output %q would overwrite input manifest %q; choose a different output file", output, source)
@@ -93,7 +118,7 @@ func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
 // direct os.Stat fails with ENOENT even though MkdirAll + open will resolve the
 // traversal onto an existing file (such as an input manifest).
 func statPSSOutputDestination(output string) (os.FileInfo, error) {
-	info, err := os.Stat(output)
+	info, err := statPredictOutput(output)
 	if !isNotExistError(err) {
 		return info, err
 	}
@@ -105,6 +130,33 @@ func statPSSOutputDestination(output string) (os.FileInfo, error) {
 }
 
 func resolveEffectivePSSOutputPath(output string) (string, error) {
+	return resolvePSSOutputPath(output, true)
+}
+
+// rejectPredictOutputSymlinksBeforeCreate rejects a symlink at the final output
+// path, even when a missing parent hides it until writeOutput creates
+// directories, before any directory is created.
+func rejectPredictOutputSymlinksBeforeCreate(output string) error {
+	_, err := resolvePSSOutputPath(output, false)
+	return err
+}
+
+const (
+	maxPSSSymlinkDepth      = 64
+	maxPSSSymlinkExpansions = 64
+)
+
+var errPSSSymlinkLimit = errors.New("pss output symlink resolution limit exceeded")
+
+func resolvePSSOutputPath(output string, followFinalSymlink bool) (string, error) {
+	expansions := 0
+	return resolvePSSOutputPathInternal(output, followFinalSymlink, make(map[string]struct{}), &expansions, 0)
+}
+
+func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, futureDirs map[string]struct{}, expansions *int, depth int) (string, error) {
+	if depth > maxPSSSymlinkDepth {
+		return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %q", errPSSSymlinkLimit, output)
+	}
 	real, rest, err := resolvePSSBaseAnchor(output)
 	if err != nil {
 		return "", err
@@ -136,31 +188,187 @@ func resolveEffectivePSSOutputPath(output string) (string, error) {
 			}
 			continue
 		}
+		isLast := i == len(segments)-1
 		if len(virtual) > 0 {
 			virtual = append(virtual, seg)
+			if !isLast {
+				// MkdirAll creates missing raw parent components, even when a
+				// later ".." removes them from the cleaned path.
+				futureDirs[filepath.Join(append([]string{real}, virtual...)...)] = struct{}{}
+			}
 			continue
 		}
 		candidate := filepath.Join(real, seg)
-		if _, err := os.Lstat(candidate); err != nil {
+		info, err := os.Lstat(candidate)
+		if err != nil {
 			if isNotExistError(err) {
 				virtual = append(virtual, seg)
+				if !isLast {
+					futureDirs[candidate] = struct{}{}
+				}
 				continue
 			}
 			return "", err
 		}
+		isSymlink := info.Mode()&os.ModeSymlink != 0
+		if isSymlink && isLast && !followFinalSymlink {
+			return "", fmt.Errorf("refusing to write output to symlink %q", candidate)
+		}
 		resolved, err := filepath.EvalSymlinks(candidate)
 		if err == nil {
+			if !isLast {
+				if err := requirePSSOutputDir(resolved, futureDirs); err != nil {
+					return "", err
+				}
+			}
 			real = resolved
 			continue
 		}
 		if isNotExistError(err) {
-			// Candidate is a dangling symlink; keep remaining segments uncollapsed so
-			// os.Stat evaluates the unresolved target as the OS will.
-			return filepath.Join(append([]string{candidate}, segments[i+1:]...)...), nil
+			if isSymlink {
+				if resolved, resolveErr := resolveSymlinkWithFutureDirs(candidate, futureDirs, expansions, depth+1); resolveErr == nil {
+					if !isLast {
+						if err := requirePSSOutputDir(resolved, futureDirs); err != nil {
+							return "", err
+						}
+					}
+					real = resolved
+					continue
+				} else if errors.Is(resolveErr, errPSSSymlinkLimit) {
+					return "", resolveErr
+				}
+			}
+			// A dangling symlink cannot be resolved. Do not wrap ENOENT: callers
+			// treat ENOENT as a safe path that does not exist yet.
+			return "", fmt.Errorf("cannot resolve output symlink %q", candidate)
 		}
 		return "", err
 	}
 	return filepath.Join(append([]string{real}, virtual...)...), nil
+}
+
+// requirePSSOutputDir rejects a path that is neither a directory nor one that
+// writeOutput will create.
+func requirePSSOutputDir(path string, futureDirs map[string]struct{}) error {
+	if _, ok := futureDirs[path]; ok {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("path component %q is not a directory", path)
+	}
+	return nil
+}
+
+// createPSSOutputDir creates dir and its missing parents, like os.MkdirAll, but
+// also accepts a parent that is a symlink to a directory. os.MkdirAll rejects
+// one that follows a directory it has just created (new/../alias/../), after
+// resolvePSSOutputPath has accepted the path, and leaves that directory behind.
+func createPSSOutputDir(dir string) error {
+	if info, err := os.Stat(dir); err == nil {
+		if info.IsDir() {
+			return nil
+		}
+		return &os.PathError{Op: "mkdir", Path: dir, Err: syscall.ENOTDIR}
+	}
+	trimmed := strings.TrimRightFunc(dir, isPathSeparatorRune)
+	if i := strings.LastIndexFunc(trimmed, isPathSeparatorRune); i > len(filepath.VolumeName(dir)) {
+		if err := createPSSOutputDir(trimmed[:i]); err != nil {
+			return err
+		}
+	}
+	err := os.Mkdir(dir, outputDirPerm)
+	if err == nil {
+		return nil
+	}
+	if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+		return nil
+	}
+	return err
+}
+
+// resolveSymlinkWithFutureDirs resolves a symlink whose target depends on
+// directories MkdirAll will create before writeOutput opens the output.
+func resolveSymlinkWithFutureDirs(link string, futureDirs map[string]struct{}, expansions *int, depth int) (string, error) {
+	if depth > maxPSSSymlinkDepth {
+		return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %q", errPSSSymlinkLimit, link)
+	}
+	if *expansions >= maxPSSSymlinkExpansions {
+		return "", fmt.Errorf("%w: too many symbolic link expansions while resolving %q", errPSSSymlinkLimit, link)
+	}
+	*expansions++
+	target, err := os.Readlink(link)
+	if err != nil {
+		return "", err
+	}
+	targetPath := target
+	switch {
+	case filepath.IsAbs(target):
+	case len(target) > 0 && os.IsPathSeparator(target[0]):
+		targetPath = filepath.VolumeName(link) + target
+	default:
+		targetPath = filepath.Dir(link) + string(filepath.Separator) + target
+	}
+	return resolveExistingOrFuturePath(targetPath, futureDirs, expansions, depth)
+}
+
+// resolveExistingOrFuturePath resolves an absolute path for a symlink target.
+// Missing components are allowed only when they are scheduled to be created by
+// MkdirAll; ordinary missing components cannot be traversed, even through "..".
+func resolveExistingOrFuturePath(path string, futureDirs map[string]struct{}, expansions *int, depth int) (string, error) {
+	if depth > maxPSSSymlinkDepth {
+		return "", fmt.Errorf("%w: too many levels of symbolic links while resolving %q", errPSSSymlinkLimit, path)
+	}
+	real, rest, err := resolvePSSBaseAnchor(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(real); err == nil {
+		real = resolved
+	} else if !isNotExistError(err) {
+		return "", err
+	}
+
+	segments := strings.FieldsFunc(rest, isPathSeparatorRune)
+	for i, seg := range segments {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			real = filepath.Dir(real)
+			continue
+		}
+		candidate := filepath.Join(real, seg)
+		if _, ok := futureDirs[candidate]; ok {
+			real = candidate
+			continue
+		}
+		info, err := os.Lstat(candidate)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolved, err := resolveSymlinkWithFutureDirs(candidate, futureDirs, expansions, depth+1)
+			if err != nil {
+				return "", err
+			}
+			if i != len(segments)-1 {
+				if err := requirePSSOutputDir(resolved, futureDirs); err != nil {
+					return "", err
+				}
+			}
+			real = resolved
+			continue
+		}
+		if !info.IsDir() && i != len(segments)-1 {
+			return "", fmt.Errorf("path component %q is not a directory", candidate)
+		}
+		real = candidate
+	}
+	return real, nil
 }
 
 func resolvePSSBaseAnchor(output string) (string, string, error) {

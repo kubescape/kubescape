@@ -106,6 +106,7 @@ type webhookCoverageResponse struct {
 	Workloads           []webhookWorkloadJSON `json:"workloads"`
 	Skipped             []webhookSkippedJSON  `json:"skipped"`
 	Limitations         []string              `json:"limitations"`
+	ControlInputs       *usedControlInputs    `json:"control_inputs,omitempty"`
 }
 
 func webhookSourceResponse(s webhookcoverage.Source, configurations int) webhookSourceJSON {
@@ -131,7 +132,7 @@ func webhookSourceResponse(s webhookcoverage.Source, configurations int) webhook
 // the tool's JSON. It maps fields one to one: no verdict, reason, count or
 // completeness flag is computed here. Only the per-workload detail is capped
 // at limit, and the per-webhook summaries always cover every workload.
-func buildWebhookCoverageResponse(a *webhookcoverage.Analysis, limit int) ([]byte, error) {
+func buildWebhookCoverageResponse(a *webhookcoverage.Analysis, used *usedControlInputs, limit int) ([]byte, error) {
 	if a == nil {
 		return nil, errWebhookAnalysisUnavailable
 	}
@@ -152,6 +153,7 @@ func buildWebhookCoverageResponse(a *webhookcoverage.Analysis, limit int) ([]byt
 		Workloads:           []webhookWorkloadJSON{},
 		Skipped:             make([]webhookSkippedJSON, 0, len(a.Skipped)),
 		Limitations:         webhookCoverageLimitations,
+		ControlInputs:       used,
 	}
 	for _, w := range a.Webhooks {
 		resp.Webhooks = append(resp.Webhooks, webhookSummaryJSON{
@@ -201,14 +203,14 @@ func webhookCoverageScanRequest() scanRequest {
 // webhookCoverageFromScan turns a finished scan into the tool's response. The
 // analysis is built by the same function a CLI scan uses, so the workload
 // selection and the completeness decision are not repeated here.
-func webhookCoverageFromScan(ctx context.Context, scanData *cautils.OPASessionObj, req scanRequest, limit int) ([]byte, error) {
+func webhookCoverageFromScan(ctx context.Context, scanData *cautils.OPASessionObj, used *usedControlInputs, req scanRequest, limit int) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if scanData == nil {
 		return nil, errWebhookAnalysisUnavailable
 	}
-	return buildWebhookCoverageResponse(resultshandling.BuildWebhookCoverage(scanData, buildScanInfo(req)), limit)
+	return buildWebhookCoverageResponse(resultshandling.BuildWebhookCoverage(scanData, buildScanInfo(req)), used, limit)
 }
 
 // RunWebhookCoverageScan runs the standard on-demand live scan, scoped to one
@@ -216,11 +218,11 @@ func webhookCoverageFromScan(ctx context.Context, scanData *cautils.OPASessionOb
 // collected.
 func (ksServer *KubescapeMcpserver) RunWebhookCoverageScan(ctx context.Context, limit int) ([]byte, error) {
 	req := webhookCoverageScanRequest()
-	scanData, _, err := executeScan(ctx, ksServer, req)
+	scanData, used, _, err := executeScan(ctx, ksServer, req)
 	if err != nil {
 		return nil, err
 	}
-	return webhookCoverageFromScan(ctx, scanData, req, limit)
+	return webhookCoverageFromScan(ctx, scanData, used, req, limit)
 }
 
 func createWebhookCoverageTools(ksServer *KubescapeMcpserver) {

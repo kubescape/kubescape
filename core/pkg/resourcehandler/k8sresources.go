@@ -298,6 +298,10 @@ func (k8sHandler *K8sResourceHandler) GetResources(ctx context.Context, sessionO
 	if err != nil {
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
 	}
+	// After the last list of bindings: a namespace created in between is not missing.
+	if needsClusterNamespaces(scanInfo, sessionObj) {
+		sessionObj.ClusterNamespaces = k8sHandler.collectClusterNamespaces(ctx)
+	}
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
 
 	setMapNamespaceToNumOfResources(ctx, allResources, sessionObj)
@@ -767,6 +771,10 @@ func (k8sHandler *K8sResourceHandler) collectAndStreamBatches(ctx context.Contex
 		logger.L().Ctx(ctx).Warning("failed to collect rbac resources", helpers.Error(err))
 	}
 	resident.KindFilterContext = residentContext
+	// After the last list of bindings: a namespace created in between is not missing.
+	if needsClusterNamespaces(scanInfo, sessionObj) {
+		sessionObj.ClusterNamespaces = k8sHandler.collectClusterNamespaces(ctx)
+	}
 
 	cloudResources := cautils.MapCloudResources(ksResourceMap)
 
@@ -1080,18 +1088,26 @@ func (k8sHandler *K8sResourceHandler) collectCloudResources(ctx context.Context,
 		logger.L().Debug("Collecting cloud data ", helpers.String("resourceKind", resourceKind))
 		wl, err := resourceGetter(k8sHandler.clusterName, k8sHandler.cloudProvider)
 		if err != nil {
+			var reason string
 			switch {
 			case strings.Contains(err.Error(), cloudv1.NotSupportedMsg):
 				// silently skip unsupported providers
+				continue
 			case errors.Is(err, cloudsupport.ErrCloudDescribeUnavailable):
 				logger.L().Debug("cloud describe unavailable, continuing scan", helpers.String("resourceKind", resourceKind), helpers.Error(err))
-				cautils.SetInfoMapForResources("cloud-describe-unavailable", cloudResources, sessionObj.InfoMap)
+				reason = "cloud-describe-unavailable"
 			default:
 				logger.L().Debug("failed to get cloud data", helpers.String("resourceKind", resourceKind), helpers.Error(err))
-				err = fmt.Errorf("failed to get %s descriptive information. Read more: https://kubescape.io/docs/integrations/kubescape-integration-with-cloud-providers/", strings.ToUpper(k8sHandler.cloudProvider))
-				cautils.SetInfoMapForResources(err.Error(), cloudResources, sessionObj.InfoMap)
+				reason = fmt.Sprintf("failed to get %s descriptive information. Read more: https://kubescape.io/docs/integrations/kubescape-integration-with-cloud-providers/", strings.ToUpper(k8sHandler.cloudProvider))
 			}
 
+			var failedResources []string
+			for _, resource := range cloudResources {
+				if strings.Contains(resource, resourceKind) {
+					failedResources = append(failedResources, resource)
+				}
+			}
+			cautils.SetInfoMapForResources(reason, failedResources, sessionObj.InfoMap)
 			continue
 		}
 

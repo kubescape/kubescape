@@ -66,7 +66,7 @@ func (yp *YamlPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.O
 		err = printImageScanningYaml(imageScanData, yp)
 	} else if opaSessionObj != nil {
 		err = printConfigurationsScanningYaml(opaSessionObj, imageScanData, yp)
-	} else if err = printer.PrepareOutput(yp.writer); err == nil {
+	} else {
 		err = fmt.Errorf("no data provided")
 	}
 

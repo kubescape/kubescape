@@ -86,11 +86,15 @@ func (t *Template) GenerateHeader(scoreOfScannedFrameworks, reportDate string) *
 
 // GenerateTable is responsible for adding data in table format to the pdf
 func (t *Template) GenerateTable(tableRows *[]TableObject, totalFailed, total int, score float32) error {
-	rows, err := list.Build[TableObject](*tableRows)
-	if err != nil {
-		return err
+	if len(*tableRows) == 0 {
+		t.GenerateSectionTitle("No matching posture controls")
+	} else {
+		rows, err := list.Build[TableObject](*tableRows)
+		if err != nil {
+			return err
+		}
+		t.maroto.AddRows(rows...)
 	}
-	t.maroto.AddRows(rows...)
 	t.maroto.AddRows(
 		line.NewAutoRow(props.Line{Thickness: 0.3, SizePercent: 100}),
 		row.New(2),

@@ -117,6 +117,19 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 	if err != nil {
 		return cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier), err
 	}
+	if controlInputs == nil {
+		controlInputs = map[string][]string{}
+	}
+	// An operator policy error must stop the scan, not trigger the normal
+	// control-input fallback to bundled defaults.
+	controlInputs, digest, err := getter.ApplyCosignPolicyWithDigest(controlInputs)
+	if err != nil {
+		return cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier), err
+	}
+	// Session creation finalizes the run digest. Never record the operator's path.
+	cautils.RecordCachedScanContractRunnerInput(scanInfo, reporthandlingv2.ScanContractRunnerInput{
+		Role: "cosignPolicy", Digest: digest,
+	})
 	opaSessionObj := cautils.NewOPASessionObj(ctx, nil, nil, scanInfo, policyIdentifier)
 
 	// load user-authored custom rules, if any; defer Rego package validation
@@ -156,9 +169,6 @@ func (policyHandler *PolicyHandler) CollectPolicies(ctx context.Context, policyI
 
 	opaSessionObj.Policies = policies
 	opaSessionObj.Exceptions = exceptions
-	if controlInputs == nil {
-		controlInputs = map[string][]string{}
-	}
 	opaSessionObj.RegoInputData.PostureControlInputs = controlInputs
 	opaSessionObj.PolicyDegradations = degradations
 
@@ -237,11 +247,15 @@ func (policyHandler *PolicyHandler) getScanPolicies(ctx context.Context, policyI
 	}
 
 	policies, err := policyHandler.downloadScanPolicies(ctx, policyIdentifier, getters)
-	if err == nil && !isLocalPolicy {
-		policyHandler.cachedPolicies.Set(cachedPoliciesEntry{
-			identifiers: policyIdentifiersSlice,
-			frameworks:  policies,
-		})
+	if err == nil && !isLocalPolicy && policyHandler.cachedPolicies.enabled() {
+		if copied, copyErr := deepCopyPolicies(policies); copyErr == nil {
+			policyHandler.cachedPolicies.Set(cachedPoliciesEntry{
+				identifiers: policyIdentifiersSlice,
+				frameworks:  copied,
+			})
+		} else {
+			logger.L().Ctx(ctx).Warning("failed to clone policies for cache", helpers.Error(copyErr))
+		}
 	}
 
 	return policies, err

@@ -113,7 +113,7 @@ func NewPolicyReportPrinter() *PolicyReportPrinter {
 }
 
 // SetLabelFiltered records that --label-selector narrowed the scan. The selector
-// also applies to Namespaces, so the scan does not know all of them.
+// also applies to the Namespaces that the scan collects as resources.
 func (pp *PolicyReportPrinter) SetLabelFiltered(labelFiltered bool) {
 	pp.labelFiltered = labelFiltered
 }
@@ -157,11 +157,7 @@ func (pp *PolicyReportPrinter) ActionPrint(ctx context.Context, opaSessionObj *c
 	var clusterName string
 	timestamp := time.Now().UTC()
 	if hasPosture {
-		var existing map[string]struct{}
-		if !pp.labelFiltered {
-			existing = clusterNamespaces(opaSessionObj)
-		}
-		reports = buildPolicyReports(opaSessionObj, existing)
+		reports = buildPolicyReports(opaSessionObj, clusterNamespaces(opaSessionObj, pp.labelFiltered))
 		clusterName = scanContextName(opaSessionObj)
 		if generated := opaSessionObj.Report.ReportGenerationTime; !generated.IsZero() {
 			timestamp = generated
@@ -196,8 +192,9 @@ func (pp *PolicyReportPrinter) ActionPrint(ctx context.Context, opaSessionObj *c
 
 // buildPolicyReports constructs PolicyReport and ClusterPolicyReport objects from an OPA session,
 // including cluster-wide skipped controls and diagnostics (#3989). existing holds the names of
-// all namespaces in the cluster, or is nil when they are not known (see clusterNamespaces).
-func buildPolicyReports(opaSessionObj *cautils.OPASessionObj, existing map[string]struct{}) []policyReport {
+// all namespaces in the cluster, and whether each accepts new objects. It is nil when they are
+// not known (see clusterNamespaces).
+func buildPolicyReports(opaSessionObj *cautils.OPASessionObj, existing map[string]bool) []policyReport {
 	if opaSessionObj == nil {
 		return nil
 	}
@@ -240,6 +237,13 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj, existing map[strin
 			Namespace:  resourceData.GetNamespace(),
 			Name:       resourceData.GetName(),
 		}
+		// A generated manifest has no assigned Kubernetes name. Keep the
+		// prefix and scan ID in properties so repeated prefixes remain distinct.
+		var prefix string
+		if manifestScan && ref.Name == "" {
+			metadata, _ := resourceData.GetObject()["metadata"].(map[string]any)
+			prefix, _ = metadata["generateName"].(string)
+		}
 		if manifestScan && ref.Namespace == "" {
 			// A manifest can omit its namespace without changing the kind's scope.
 			if namespaced, _ := isNamespaceScopedKind(ref.APIVersion, ref.Kind); namespaced {
@@ -247,12 +251,17 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj, existing map[strin
 			}
 		}
 		namespace := ref.Namespace
-		if _, exists := existing[namespace]; existing != nil && namespace != "" && !exists {
-			// A binding can name a ServiceAccount in a namespace that was deleted. The API
-			// server rejects a PolicyReport there, so report the subject where its binding is.
+		if active := existing[namespace]; existing != nil && namespace != "" && !active {
+			// A binding can name a ServiceAccount in a namespace that was deleted or is
+			// terminating. The API server rejects a new PolicyReport there, so report the
+			// subject where its binding is.
 			if binding, _, isSubject := cautils.RBACSubjectBinding(resourceData); isSubject {
 				namespace = binding.GetNamespace()
 			}
+		}
+		if active, exists := existing[namespace]; exists && !active {
+			// Nothing can be created in a terminating namespace, whatever the finding is about.
+			namespace = ""
 		}
 
 		for _, assocCtrl := range result.AssociatedControls {
@@ -280,18 +289,21 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj, existing map[strin
 				}
 			}
 
+			properties := map[string]string{"controlURL": cautils.GetControlLink(ac.GetID())}
+			if prefix != "" {
+				properties["generateName"] = prefix
+				properties["resourceID"] = resourceID
+			}
 			byNamespace[namespace] = append(byNamespace[namespace], policyReportResult{
-				Source:    policyReportSource,
-				Policy:    ac.GetID(),
-				Rule:      ac.GetName(),
-				Severity:  mapPolicyReportSeverity(severity),
-				Result:    policyResult,
-				Message:   message,
-				Timestamp: resultTimestamp,
-				Resources: []policyReportResourceRef{ref},
-				Properties: map[string]string{
-					"controlURL": cautils.GetControlLink(ac.GetID()),
-				},
+				Source:     policyReportSource,
+				Policy:     ac.GetID(),
+				Rule:       ac.GetName(),
+				Severity:   mapPolicyReportSeverity(severity),
+				Result:     policyResult,
+				Message:    message,
+				Timestamp:  resultTimestamp,
+				Resources:  []policyReportResourceRef{ref},
+				Properties: properties,
 			})
 
 			if namespace == "" {
@@ -417,17 +429,28 @@ func buildPolicyReports(opaSessionObj *cautils.OPASessionObj, existing map[strin
 	return reports
 }
 
-// clusterNamespaces returns the names of all namespaces in the scanned cluster, or nil when the
-// scan cannot tell. A scan lists only the kinds its controls read, and a list can fail, so a
-// namespace that is not in the catalog can still exist. --exclude-namespaces and
-// --include-namespaces need no check: they leave out the subjects of the same namespaces.
-func clusterNamespaces(opaSessionObj *cautils.OPASessionObj) map[string]struct{} {
+// clusterNamespaces returns the names of all namespaces in the scanned cluster, and whether each
+// accepts new objects, or nil when the scan cannot tell. A scan lists only the kinds its controls
+// read, and a list can fail, so a namespace that is not in the catalog can still exist. The
+// collector lists the names separately if the catalog cannot have all of them.
+// --exclude-namespaces and --include-namespaces need no check: they leave out the subjects of
+// the same namespaces.
+func clusterNamespaces(opaSessionObj *cautils.OPASessionObj, labelFiltered bool) map[string]bool {
 	if opaSessionObj.Metadata == nil || opaSessionObj.Metadata.ScanMetadata.ScanningTarget != reporthandlingv2.Cluster ||
-		opaSessionObj.SingleResourceScan != nil || !opaSessionObj.ListedGVRs[namespacesGVR] {
+		opaSessionObj.SingleResourceScan != nil {
 		return nil
 	}
 	// --hide and --encrypt give a Namespace and the objects in it different names.
 	if opaSessionObj.SourcePathsAnonymized {
+		return nil
+	}
+	if names := opaSessionObj.ClusterNamespaces; names != nil {
+		if len(names) == 0 { // the list failed, and the catalog cannot have all of them
+			return nil
+		}
+		return names
+	}
+	if labelFiltered || !opaSessionObj.ListedGVRs[namespacesGVR] {
 		return nil
 	}
 	if _, failed := opaSessionObj.InfoMap[namespacesGVR]; failed {
@@ -439,10 +462,10 @@ func clusterNamespaces(opaSessionObj *cautils.OPASessionObj) map[string]struct{}
 		}
 	}
 
-	namespaces := make(map[string]struct{})
+	namespaces := make(map[string]bool)
 	opaSessionObj.GetCatalog().ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
 		if resource != nil && resource.GetApiVersion() == "v1" && resource.GetKind() == "Namespace" {
-			namespaces[resource.GetName()] = struct{}{}
+			namespaces[resource.GetName()] = cautils.NamespaceAcceptsObjects(resource.GetObject())
 		}
 		return true
 	})

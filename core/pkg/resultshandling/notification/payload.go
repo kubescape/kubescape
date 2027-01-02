@@ -76,11 +76,19 @@ func MarshalPayload(endpoint string, summary *reportsummary.SummaryDetails) ([]b
 	}
 }
 
+func formatComplianceScore(score float32) string {
+	if score < 0 {
+		return "N/A"
+	}
+	return cautils.ComplianceScoreToString(score, 1) + "%"
+}
+
 func newSlackPayload(summary *reportsummary.SummaryDetails) slackPayload {
 	controls := summarizeControls(summary.Controls)
+	score := formatComplianceScore(summary.ComplianceScore)
 	fallback := fmt.Sprintf(
-		"Kubescape scan completed: %s%% compliance; %d of %d controls failed.",
-		cautils.ComplianceScoreToString(summary.ComplianceScore, 1),
+		"Kubescape scan completed: %s compliance; %d of %d controls failed.",
+		score,
 		controls.failed,
 		controls.total,
 	)
@@ -96,7 +104,7 @@ func newSlackPayload(summary *reportsummary.SummaryDetails) slackPayload {
 				Type: "section",
 				Fields: []slackText{
 					{Type: "mrkdwn", Text: fmt.Sprintf("*Controls*\n%d failed / %d total\n%d passed · %d skipped", controls.failed, controls.total, controls.passed, controls.skipped), Verbatim: true},
-					{Type: "mrkdwn", Text: fmt.Sprintf("*Compliance score*\n%s%%", cautils.ComplianceScoreToString(summary.ComplianceScore, 1)), Verbatim: true},
+					{Type: "mrkdwn", Text: "*Compliance score*\n" + score, Verbatim: true},
 				},
 			},
 		},

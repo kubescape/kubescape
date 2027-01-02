@@ -59,6 +59,10 @@ func (ks *Kubescape) List(listPolicies *metav1.ListPolicies) (*metav1.ListResult
 		return nil, errors.New("uninitialized list parameters")
 	}
 
+	if listPolicies.UseArtifactsFrom != "" {
+		return listFromArtifacts(ks.Context(), listPolicies)
+	}
+
 	if listPolicies.Target == "controls" {
 		entries, err := listControls(ks.Context(), listPolicies)
 		if err != nil {
@@ -85,6 +89,64 @@ func (ks *Kubescape) List(listPolicies *metav1.ListPolicies) (*metav1.ListResult
 		return &metav1.ListResult{Names: policies}, nil
 	}
 	return nil, fmt.Errorf("unknown command to list")
+}
+
+func listFromArtifacts(ctx context.Context, listPolicies *metav1.ListPolicies) (*metav1.ListResult, error) {
+	if listPolicies.Target != "frameworks" && listPolicies.Target != "controls" {
+		return nil, errors.New("--use-artifacts-from can only be used with 'list frameworks' or 'list controls'")
+	}
+	if listPolicies.AccountID != "" || listPolicies.AccessKey != "" {
+		return nil, errors.New("--use-artifacts-from cannot be used with account credentials")
+	}
+	dir := listPolicies.UseArtifactsFrom
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("--use-artifacts-from needs a directory path")
+	}
+	frameworkPaths, policyPaths, err := cautils.ArtifactPolicyPaths(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	// Use the local getter directly: its empty catalog is meaningful and must
+	// never cause source selection or the native framework fallback.
+	names, err := getter.NewLoadPolicy(frameworkPaths).ListFrameworks()
+	if err != nil {
+		return nil, err
+	}
+	if listPolicies.Target == "frameworks" {
+		if len(names) == 0 {
+			return nil, noArtifactPoliciesError(dir, "framework")
+		}
+		return &metav1.ListResult{Names: naturalSortPolicies(names)}, nil
+	}
+
+	controls, err := getter.NewLoadPolicy(policyPaths).ListControlInfos()
+	if err != nil {
+		return nil, err
+	}
+	if len(names) == 0 && len(controls) == 0 {
+		return nil, noArtifactPoliciesError(dir, "framework or control")
+	}
+	entries := make([]metav1.ControlListEntry, 0, len(controls))
+	for _, ctrl := range controls {
+		frameworks := ctrl.Frameworks
+		if frameworks == nil {
+			frameworks = []string{}
+		}
+		entries = append(entries, metav1.ControlListEntry{
+			ID:         ctrl.ID,
+			Name:       ctrl.Name,
+			Frameworks: frameworks,
+		})
+	}
+	entries, err = validateAndFilterControlEntries(entries, listPolicies.ControlFilters, func() []string { return names })
+	if err != nil {
+		return nil, err
+	}
+	return &metav1.ListResult{Controls: naturalSortControls(entries)}, nil
+}
+
+func noArtifactPoliciesError(dir, kind string) error {
+	return fmt.Errorf("no usable %s in artifacts directory %q: run 'kubescape download artifacts --output <dir>' to get one", kind, dir)
 }
 
 // PrintListResult writes a ListResult to the configured output using the
@@ -188,16 +250,26 @@ func listControls(ctx context.Context, listPolicies *metav1.ListPolicies) ([]met
 	if err != nil {
 		return nil, err
 	}
+	return listControlEntries(pipes, listPolicies.ControlFilters, func() []string {
+		return listFrameworksNames(policyGetter)
+	})
+}
+
+func listControlEntries(pipes []string, filters metav1.ControlListFilters, frameworkNames func() []string) ([]metav1.ControlListEntry, error) {
 	entries := make([]metav1.ControlListEntry, 0, len(pipes))
 	for _, pipe := range pipes {
 		entries = append(entries, parseControlEntry(pipe))
 	}
-	if framework := strings.TrimSpace(listPolicies.ControlFilters.Framework); framework != "" {
-		if err := checkFrameworkKnown(framework, listFrameworksNames(policyGetter), entries); err != nil {
+	return validateAndFilterControlEntries(entries, filters, frameworkNames)
+}
+
+func validateAndFilterControlEntries(entries []metav1.ControlListEntry, filters metav1.ControlListFilters, frameworkNames func() []string) ([]metav1.ControlListEntry, error) {
+	if framework := strings.TrimSpace(filters.Framework); framework != "" {
+		if err := checkFrameworkKnown(framework, frameworkNames(), entries); err != nil {
 			return nil, err
 		}
 	}
-	return filterControlEntries(entries, listPolicies.ControlFilters), nil
+	return filterControlEntries(entries, filters), nil
 }
 
 // checkFrameworkKnown returns an error listing the known frameworks when
@@ -594,6 +666,11 @@ func controlsConfigEntries(ctx context.Context, configGetter getter.IControlsInp
 		if values, err = getter.DefaultControlInputs(); err != nil {
 			return nil, fmt.Errorf("failed to load bundled default control inputs: %w", err)
 		}
+	}
+
+	values, err = getter.ApplyCosignPolicy(values)
+	if err != nil {
+		return nil, err
 	}
 
 	frameworks, err := policyGetter.GetFrameworks()

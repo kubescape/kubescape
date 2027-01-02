@@ -303,19 +303,25 @@ variable "config" {
   default   = "value"
   sensitive = true
 }
+variable "labels" {
+  default   = null
+  sensitive = true
+}
 module "web" {
   source = "./web"
   config = var.config
+  labels = var.labels
 }
 `,
 		"infra/web/main.tf": `
 variable "config" { default = "value" }
+variable "labels" { default = null }
 
 resource "kubernetes_manifest" "web" {
   manifest = {
     apiVersion = "v1"
     kind       = "Pod"
-    metadata   = { name = "web", annotations = { config = var.config } }
+    metadata   = { name = "web", annotations = { config = var.config }, labels = merge({ team = "payments" }, var.labels) }
     spec       = { containers = [{ name = "web", image = "web" }] }
   }
 }
@@ -324,11 +330,22 @@ resource "kubernetes_manifest" "web" {
 		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o750))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
 	}
-	for _, inputs := range [][]string{{"infra", "infra/web"}, {"infra/web", "infra"}} {
-		session := loadTerraformPods(t, dir, inputs...)
-		require.Len(t, session.AllResources, 1, "%v", inputs)
+	config := cautils.SensitiveField{Path: []any{"metadata", "annotations", "config"}, Text: true, Null: true}
+	// What is next to a null in merge is open in the other input, and stays visible then.
+	team := cautils.SensitiveField{Path: []any{"metadata", "labels", "team"}, Text: true, Null: true, NullOnly: true}
+	for _, tt := range []struct {
+		inputs []string
+		want   []cautils.SensitiveField
+	}{
+		{[]string{"infra"}, []cautils.SensitiveField{config, team}},
+		{[]string{"infra", "infra/web"}, []cautils.SensitiveField{config}},
+		{[]string{"infra/web", "infra"}, []cautils.SensitiveField{config}},
+		{[]string{"infra", "infra/main.tf"}, []cautils.SensitiveField{config, team, config, team}},
+	} {
+		session := loadTerraformPods(t, dir, tt.inputs...)
+		require.Len(t, session.AllResources, 1, "%v", tt.inputs)
 		for id := range session.AllResources {
-			assert.Equal(t, [][]any{{"metadata", "annotations", "config"}}, session.TerraformSourceLocations[id].SensitiveFields(), "%v", inputs)
+			assert.Equal(t, tt.want, session.TerraformSourceLocations[id].SensitiveFields(), "%v", tt.inputs)
 		}
 	}
 }

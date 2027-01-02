@@ -517,3 +517,106 @@ spec:
 	})
 	assert.Equal(t, 0, withFile.TotalFailed)
 }
+
+func TestManifestScan_GenerateNameCollisions(t *testing.T) {
+	const job = `apiVersion: batch/v1
+kind: Job
+metadata:
+  namespace: dev
+  generateName: migrate-
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: c
+        image: busybox
+        securityContext: {privileged: true}
+`
+	rule := reporthandling.PolicyRule{
+		PortalBase:   armotypes.PortalBase{Name: "privileged-job"},
+		RuleLanguage: reporthandling.RegoLanguage,
+		Match:        []reporthandling.RuleMatchObjects{{APIGroups: []string{"batch"}, APIVersions: []string{"v1"}, Resources: []string{"Job"}}},
+		Rule: `package armo_builtins
+deny contains alert if {
+    job := input[_]
+    job.spec.template.spec.containers[_].securityContext.privileged
+    alert := {"alertMessage": job.metadata.generateName, "alertObject": {"k8sApiObjects": [job]}}
+}`,
+	}
+	newScan := func(metadataOnly bool, enumerator string) func(string) []string {
+		t.Helper()
+		policy := rule
+		policy.ResourceEnumerator = enumerator
+		if metadataOnly {
+			policy.Rule = strings.Replace(rule.Rule, "[job]", `[{"apiVersion": job.apiVersion, "kind": job.kind, "metadata": {"namespace": job.metadata.namespace, "generateName": job.metadata.generateName}}]`, 1)
+		}
+		framework := reporthandling.Framework{
+			PortalBase: armotypes.PortalBase{Name: "generated-jobs"},
+			Controls:   []reporthandling.Control{{ControlID: "C-0001", BaseScore: 7, Rules: []reporthandling.PolicyRule{policy}}},
+		}
+		dir := t.TempDir()
+		path := filepath.Join(dir, "framework.json")
+		require.NoError(t, getter.SaveInFile(framework, path))
+		source := policySource{LoadPolicy: getter.NewLoadPolicy([]string{path}), inputs: map[string][]string{"insecureCapabilities": {"SYS_ADMIN"}}}
+		ks := &KubescapeMcpserver{policyGetter: source, workspaceDir: dir}
+		return func(manifest string) []string {
+			t.Helper()
+			result, err := ks.CallTool(context.Background(), "scan_manifest", map[string]any{"manifest": manifest, "framework": framework.Name})
+			require.NoError(t, err)
+			text := toolResultText(t, result)
+			t.Log(text)
+			require.False(t, result.IsError)
+			var response struct {
+				Degraded bool `json:"degraded"`
+				Failed   []struct {
+					ID string `json:"resourceID"`
+				} `json:"failed_resources"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(text), &response))
+			require.False(t, response.Degraded)
+			var ids []string
+			for _, failure := range response.Failed {
+				ids = append(ids, failure.ID)
+			}
+			return ids
+		}
+	}
+	scan := newScan(false, "")
+	const original = "batch/v1/dev/Job/"
+	seed := strings.Replace(job, "migrate-", "seed-", 1)
+	assert.Equal(t, []string{original}, scan(seed))
+	both := scan(job + "---\n" + seed)
+	assert.Len(t, both, 2)
+	assert.Contains(t, both, original)
+	// A passing second Job must not hide the first, even with the same prefix.
+	passing := strings.Replace(job, "privileged: true", "privileged: false", 1)
+	first := scan(job + "---\n" + passing)
+	if assert.Len(t, first, 1) {
+		assert.NotEqual(t, original, first[0])
+		assert.Contains(t, both, first[0])
+	}
+
+	partial := newScan(true, "")
+	passingSeed := strings.Replace(seed, "privileged: true", "privileged: false", 1)
+	assert.Equal(t, first, partial(job+"---\n"+passingSeed))
+	assert.ElementsMatch(t, both, partial(job+"---\n"+seed))
+	// The MCP failure list must not guess which Job failed. The processor
+	// test checks that both verdicts are skipped.
+	assert.Empty(t, partial(job+"---\n"+passing))
+
+	// A label omitted from the projection does not make the seed Job ambiguous.
+	labeled := strings.Replace(seed, "namespace: dev", "namespace: dev\n  labels: {app: backend}", 1)
+	assert.Equal(t, []string{original}, partial(passing+"---\n"+labeled))
+
+	const selectFirst = `package armo_builtins
+deny contains alert if {
+    job := input[_]
+    job.metadata.generateName == "migrate-"
+    alert := {"alertMessage": "selected", "alertObject": {"k8sApiObjects": [job]}}
+}`
+	projected := strings.Replace(selectFirst, "[job]", `[{"apiVersion": job.apiVersion, "kind": job.kind, "metadata": job.metadata}]`, 1)
+	selected := newScan(true, selectFirst)
+	assert.Equal(t, first, selected(job+"---\n"+passingSeed))
+	assert.Equal(t, first, newScan(true, projected)(job+"---\n"+passingSeed))
+}
