@@ -88,7 +88,7 @@ Use "kubescape verify" to check an attestation against the public key.`,
 			if err != nil {
 				return err
 			}
-			keyPEM, err := readLimitedFile(keyPath, defaultMaxKeySize, "key", "")
+			keyPEM, err := ReadKeyFile(keyPath)
 			if err != nil {
 				return err
 			}
@@ -97,27 +97,14 @@ Use "kubescape verify" to check an attestation against the public key.`,
 				return fmt.Errorf("failed to load private key %q: %w", keyPath, err)
 			}
 
-			statement, err := attestation.NewStatement(filepath.Base(reportPath), report, attestation.StatementOptions{
-				ScannerVersion: scannerVersion(ksVersion),
+			encoded, err := attestation.SignReport(filepath.Base(reportPath), report, signer, attestation.StatementOptions{
+				ScannerVersion: ScannerVersion(ksVersion),
 				PolicyVersion:  policyVersion,
 				Cluster:        cluster,
 			})
 			if err != nil {
 				return err
 			}
-			payload, err := statement.Marshal()
-			if err != nil {
-				return fmt.Errorf("failed to encode attestation statement: %w", err)
-			}
-			envelope, err := signer.Sign(payload)
-			if err != nil {
-				return fmt.Errorf("failed to sign attestation: %w", err)
-			}
-			encoded, err := json.MarshalIndent(envelope, "", "  ")
-			if err != nil {
-				return fmt.Errorf("failed to encode attestation envelope: %w", err)
-			}
-			encoded = append(encoded, '\n')
 
 			target := outPath
 			if strings.TrimSpace(target) == "" {
@@ -126,7 +113,7 @@ Use "kubescape verify" to check an attestation against the public key.`,
 			if err := ensureDistinctTargets(reportPath, keyPath, target); err != nil {
 				return err
 			}
-			if err := writeAttestation(target, encoded); err != nil {
+			if err := WriteAttestation(target, encoded); err != nil {
 				return fmt.Errorf("failed to write attestation %q: %w", target, err)
 			}
 
@@ -136,7 +123,7 @@ Use "kubescape verify" to check an attestation against the public key.`,
 		},
 	}
 
-	cmd.Flags().StringVar(&keyPath, "key", "", "Path to a PEM private key (Ed25519, ECDSA or RSA; regular file, max 1 MiB)")
+	cmd.Flags().StringVar(&keyPath, "key", os.Getenv("KUBESCAPE_ATTEST_KEY"), "Path to a PEM private key (Ed25519, ECDSA or RSA; regular file, max 1 MiB); falls back to KUBESCAPE_ATTEST_KEY")
 	cmd.Flags().StringVarP(&outPath, "out", "o", "", "Write the attestation here instead of <report>.att.json")
 	cmd.Flags().StringVar(&cluster, "cluster", "", "Cluster name the report describes (optional)")
 	cmd.Flags().StringVar(&policyVersion, "policy-version", "", "Policy release the report was evaluated against (optional)")
@@ -195,7 +182,7 @@ rejected. Keys are limited to 1 MiB.`,
 			if err := json.Unmarshal(envelopeJSON, &envelope); err != nil {
 				return fmt.Errorf("failed to decode attestation %q: %w", attPath, err)
 			}
-			keyPEM, err := readLimitedFile(keyPath, defaultMaxKeySize, "key", "")
+			keyPEM, err := ReadKeyFile(keyPath)
 			if err != nil {
 				return err
 			}
@@ -234,6 +221,12 @@ rejected. Keys are limited to 1 MiB.`,
 // example, report a size of zero and return more.
 func readReport(path string, limit int64) ([]byte, error) {
 	return readLimitedFile(path, limit, "report", "--max-report-size")
+}
+
+// ReadKeyFile reads a PEM key or certificate file, rejecting non-regular files
+// (directories, FIFOs, devices) and files above the 1 MiB key limit.
+func ReadKeyFile(path string) ([]byte, error) {
+	return readLimitedFile(path, defaultMaxKeySize, "key", "")
 }
 
 // readLimitedFile returns the bytes of a file, reading at most limit of them.
@@ -324,9 +317,11 @@ func sameFile(a, b string) bool {
 	return os.SameFile(infoA, infoB)
 }
 
-// writeAttestation writes the envelope beside its destination and renames it
-// into place, so a link at the destination is replaced instead of followed.
-func writeAttestation(target string, data []byte) error {
+// WriteAttestation writes the envelope beside its destination and renames it
+// into place, so a link at the destination is replaced instead of followed:
+// os.WriteFile would write through a symbolic link and overwrite whatever it
+// names.
+func WriteAttestation(target string, data []byte) error {
 	dir := filepath.Dir(target)
 	temp, err := os.CreateTemp(dir, "."+filepath.Base(target)+".tmp-*")
 	if err != nil {
@@ -348,9 +343,10 @@ func writeAttestation(target string, data []byte) error {
 	return os.Rename(tempName, target)
 }
 
-// scannerVersion prefers the version the release build injects through linker
-// flags; debug.ReadBuildInfo keeps "(devel)" for such builds.
-func scannerVersion(injected string) string {
+// ScannerVersion returns the version a statement records: the release version
+// the build injected through linker flags when there is one, because
+// debug.ReadBuildInfo keeps "(devel)" for such builds.
+func ScannerVersion(injected string) string {
 	if version := strings.TrimSpace(injected); version != "" {
 		return version
 	}
