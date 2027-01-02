@@ -108,17 +108,17 @@ func (cp *CsvPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OP
 	if cp == nil {
 		return fmt.Errorf("failed to write csv results: printer is nil")
 	}
-	if err := printer.PrepareOutput(cp.writer); err != nil {
-		return err
+	if cp.writer == nil {
+		return fmt.Errorf("failed to write CSV results: output writer is nil")
 	}
 	hasReport := opaSessionObj != nil && opaSessionObj.Report != nil
 	if !hasReport && len(imageScanData) == 0 {
 		return fmt.Errorf("no data provided for CSV output")
 	}
-	if cp.writer == nil {
-		return fmt.Errorf("failed to write CSV results: output writer is nil")
-	}
 	if !hasReport && len(imageScanData) > 0 {
+		if err := printer.PrepareOutput(cp.writer); err != nil {
+			return err
+		}
 		if err := writeImageScanCSV(cp.writer, imageScanData); err != nil {
 			return err
 		}
@@ -129,6 +129,9 @@ func (cp *CsvPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OP
 	finalizedReport := FinalizeResults(opaSessionObj)
 	if finalizedReport == nil {
 		return fmt.Errorf("no data provided for CSV output")
+	}
+	if err := printer.PrepareOutput(cp.writer); err != nil {
+		return err
 	}
 	reportWithSeverity := ConvertToPostureReportWithSeverityLabelsAndCoverageFromCatalog(finalizedReport, opaSessionObj.LabelsToCopy, opaSessionObj.GetCatalog(), &opaSessionObj.ScanCoverage)
 

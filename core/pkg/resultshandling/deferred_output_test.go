@@ -56,7 +56,7 @@ func TestPrinters_KeepOldFileUntilActionPrintThenReplaceIt(t *testing.T) {
 				got, err = os.ReadFile(path)
 				require.NoError(t, err)
 				switch format {
-				case printer.YamlFormat, printer.GitHubActionsFormat, printer.GitLabContainerScanningFormat, printer.PolicyReportFormat, printer.GitLabSASTFormat, printer.GitLabCodeQualityFormat, printer.CycloneDXFormat, printer.SPDXFormat:
+				case printer.YamlFormat, printer.GitHubActionsFormat, printer.GitLabContainerScanningFormat, printer.PolicyReportFormat, printer.GitLabSASTFormat, printer.GitLabCodeQualityFormat, printer.CycloneDXFormat, printer.SPDXFormat, printer.PrometheusFormat, printer.CsvFormat, printer.MarkdownFormat, printer.ExceptionsFormat:
 					assert.Equal(t, old, string(got), "no-data ActionPrint must keep the old report")
 				default:
 					assert.NotContains(t, string(got), old, "ActionPrint must replace the old report")
@@ -89,6 +89,25 @@ func TestYamlPrinter_NoDataPreservesExistingReport(t *testing.T) {
 			assert.Equal(t, previous, string(got))
 		})
 	}
+}
+
+func TestMarkdownPrinter_HandleResultsNoDataPreservesExistingReportAndReturnsError(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "report.md")
+	const previous = "# Previous Security Report\n"
+	require.NoError(t, os.WriteFile(path, []byte(previous), 0o600))
+
+	p := NewPrinter(ctx, printer.MarkdownFormat, &cautils.ScanInfo{}, "cluster")
+	require.NoError(t, p.SetWriter(ctx, path))
+
+	rh := NewResultsHandler(nil, []printer.IPrinter{p}, &SpyPrinter{})
+	err := rh.HandleResults(ctx, &cautils.ScanInfo{Format: printer.MarkdownFormat, Output: path})
+	_ = ClosePrinter(p)
+	require.ErrorContains(t, err, "no data provided")
+
+	got, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Equal(t, previous, string(got))
 }
 
 // Every printer without a writer must return an error from ActionPrint and must not panic.

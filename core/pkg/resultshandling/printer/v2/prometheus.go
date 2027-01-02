@@ -24,6 +24,9 @@ var _ printer.IPrinter = &PrometheusPrinter{}
 type PrometheusPrinter struct {
 	writer      *os.File
 	verboseMode bool
+	// skipScore is set when ActionPrint returns before PrepareOutput so a
+	// follow-up Score call cannot overwrite an un-prepared existing file.
+	skipScore bool
 }
 
 func NewPrometheusPrinter(verboseMode bool) *PrometheusPrinter {
@@ -40,6 +43,7 @@ func (pp *PrometheusPrinter) SetWriter(ctx context.Context, outputFile string) e
 	if pp == nil {
 		return fmt.Errorf("failed to set writer: printer is nil")
 	}
+	pp.skipScore = false
 	outputFile, explicitOutput := printer.ResolveOutputFile(printer.PrometheusFormat, outputFile, prometheusOutputFile)
 	if explicitOutput {
 		var err error
@@ -51,7 +55,7 @@ func (pp *PrometheusPrinter) SetWriter(ctx context.Context, outputFile string) e
 }
 
 func (pp *PrometheusPrinter) Score(score float32) {
-	if pp == nil || pp.writer == nil {
+	if pp == nil || pp.writer == nil || pp.skipScore {
 		return
 	}
 	// Handle invalid scores
@@ -104,9 +108,7 @@ func (pp *PrometheusPrinter) ActionPrint(ctx context.Context, opaSessionObj *cau
 	if pp.writer == nil {
 		return fmt.Errorf("failed to write prometheus results: output writer is nil")
 	}
-	if err := printer.PrepareOutput(pp.writer); err != nil {
-		return err
-	}
+	pp.skipScore = false
 	var metrics *Metrics
 
 	hasPosture := opaSessionObj != nil && (opaSessionObj.Report != nil || len(opaSessionObj.ResourcesResult) > 0)
@@ -123,9 +125,13 @@ func (pp *PrometheusPrinter) ActionPrint(ctx context.Context, opaSessionObj *cau
 	} else if len(imageScanData) > 0 {
 		metrics = pp.generateImagePrometheusFormat(imageScanData)
 	} else {
+		pp.skipScore = true
 		return fmt.Errorf("failed to print results, missing data")
 	}
 
+	if err := printer.PrepareOutput(pp.writer); err != nil {
+		return err
+	}
 	if _, err := pp.writer.Write([]byte(metrics.String())); err != nil {
 		logger.L().Ctx(ctx).Error("failed to write results", helpers.Error(err))
 		return fmt.Errorf("failed to write results: %w", err)
