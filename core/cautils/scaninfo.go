@@ -140,7 +140,7 @@ type ScanInfo struct {
 	UseFrom                   []string                               // Load framework from local file (instead of download). Use when running offline
 	UseDefault                bool                                   // Load framework from cached file (instead of download). Use when running offline
 	UseArtifactsFrom          string                                 // Load artifacts from local path. Use when running offline
-	ArtifactsFromCache        bool                                   // UseArtifactsFrom is a cache of downloaded artifacts, so the policies may be downloaded when it has no framework
+	ArtifactsFromCache        bool                                   // UseArtifactsFrom is a cache, so missing policies may be downloaded
 	ControlsVersion           string                                 // Pin the regolibrary release used to download policies (e.g. "v2.0.301"). Empty uses the latest release
 	ReleasedPolicyStore       *getter.DownloadReleasedPolicy         // Optional. A store of the released policies that the caller keeps across a series of scans, so that they, the control configuration, the exceptions and the attack tracks are downloaded once for the series and not once per scan. Used only by a scan of the release ControlsVersion names; any other scan makes its own
 	ScanContract              *reporthandlingv2.ScanContractMetadata // Selected repository scan contract provenance, populated only when --scan-contract is used
@@ -347,8 +347,15 @@ type Getters struct {
 
 func (scanInfo *ScanInfo) Init(ctx context.Context, policyIdentifiers []PolicyIdentifier) error {
 	scanInfo.setUseFrom(policyIdentifiers)
+	useServerCache := scanInfo.ArtifactsFromCache && !scanInfo.UseDefault && len(scanInfo.UseFrom) == 0
 	if err := scanInfo.setUseArtifactsFrom(ctx); err != nil {
 		return err
+	}
+	// Any UseFrom path disables downloads. Only let the server cache select
+	// local-only loading when it covers the entire request. A directory of
+	// previous scans cannot tell us which policies exist for ScanAll.
+	if useServerCache && (scanInfo.ScanAll || !cacheHasPolicies(scanInfo.UseFrom, policyIdentifiers)) {
+		scanInfo.UseFrom = nil
 	}
 	// setUseFrom and setUseArtifactsFrom can resolve to the same file - --use-default and
 	// --use-artifacts-from both point at the local store on the offline HTTP handler path -
@@ -395,6 +402,24 @@ func (scanInfo *ScanInfo) AddCleanup(cleanup func()) {
 		return
 	}
 	scanInfo.cleanups = append(scanInfo.cleanups, cleanup)
+}
+
+func cacheHasPolicies(paths []string, policies []PolicyIdentifier) bool {
+	local := getter.NewLoadPolicy(paths)
+	for _, policy := range policies {
+		switch policy.Kind {
+		case apisv1.KindFramework:
+			if _, err := local.GetFramework(policy.Identifier); err != nil {
+				return false
+			}
+		case apisv1.KindControl:
+			_, err := getter.ResolveControl(local, policy.Identifier)
+			if errors.Is(err, getter.ErrControlNotFound) || errors.Is(err, getter.ErrCatalogUnavailable) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {

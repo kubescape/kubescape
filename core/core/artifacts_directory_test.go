@@ -126,3 +126,57 @@ func TestScanTakesTheFrameworkFromUseFromWhenTheArtifactsDirectoryHasNone(t *tes
 	assert.NotEmpty(t, results.GetData().Report.SummaryDetails.Controls)
 	assert.Zero(t, releases.totalRequests())
 }
+
+func TestScanWithPartialArtifactCache(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, next string
+		kind              apisv1.NotificationPolicyKind
+	}{
+		{"controls", "C-0012", "C-0016", apisv1.KindControl},
+		{"frameworks", "nsa", "mitre", apisv1.KindFramework},
+		{"metrics", "nsa", "", apisv1.KindFramework},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keepScansOffTheCluster(t)
+			releases := newRegolibraryReleases(t, "MITRE")
+			previous := getter.DefaultLocalStore
+			getter.DefaultLocalStore = writeArtifactsDirectory(t, nil)
+			t.Cleanup(func() { getter.DefaultLocalStore = previous })
+			pod := writePodManifest(t)
+			scan := func(name string) *resultshandling.ResultsHandler {
+				t.Helper()
+				info := &cautils.ScanInfo{
+					InputPatterns: []string{pod}, Local: true,
+					UseArtifactsFrom: getter.DefaultLocalStore, ArtifactsFromCache: true,
+					FrameworkScan: tc.kind == apisv1.KindFramework,
+					ScanAll:       name == "", // /v1/metrics without a frameworks parameter
+				}
+				if info.FrameworkScan {
+					info.SetScanType(cautils.ScanTypeFramework)
+				} else {
+					info.SetScanType(cautils.ScanTypeControl)
+				}
+				info.Submit.SetBool(false)
+				results, err := NewKubescape(context.Background()).Scan(info, cautils.BuildPolicyIdentifiers([]string{name}, tc.kind))
+				require.NoError(t, err)
+				return results
+			}
+			scan(tc.first)
+			scan(tc.first)
+			require.Equal(t, 1, releases.downloads("v2"), "reuse the cached policy")
+			summary := scan(tc.next).GetData().Report.SummaryDetails
+			if tc.kind == apisv1.KindControl {
+				assert.Contains(t, summary.Controls, tc.next)
+			} else {
+				var names []string
+				for _, framework := range summary.Frameworks {
+					names = append(names, strings.ToLower(framework.Name))
+				}
+				assert.Contains(t, names, "mitre")
+				if tc.next == "" {
+					assert.Contains(t, names, "nsa")
+				}
+			}
+		})
+	}
+}
