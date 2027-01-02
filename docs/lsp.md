@@ -11,7 +11,7 @@ All scanning runs locally against your workspace files (or unsaved editor buffer
 - **Inline diagnostics**: Failed Kubescape controls appear directly on the offending YAML lines with severity mapped from Kubescape control scores (Critical/High → Error, Medium → Warning, Low → Info).
 - **Hover documentation**: Hovering over a finding displays a Markdown card with the control ID and documentation link, severity, workload, failed/fix paths, and remediation guidance. For an RBAC subject, the paths are relative to its binding, and paths in the role start with the role's kind and name (for example `ClusterRole/admin: rules[0].verbs[0]`).
 - **Quick Fixes & Fix All**: Supports `quickfix` (and `quickfix.kubescape`) for individual controls as well as `source.fixAll` (and `source.fixAll.kubescape`) to apply all auto-fixable remediations in memory without silently mutating files on disk.
-- **Scoped Security Exceptions (`--exceptions`)**: Loads a standard Kubescape `PostureExceptionPolicy` JSON file (staying in sync with `kubescape scan --exceptions`), automatically rescans open manifests when the file changes on disk, and offers a per-workload **`Kubescape: Exclude <controlID> for <Kind>/<name>`** quick fix that creates or appends a scoped exception entry via standard LSP `WorkspaceEdit`. For an **existing** policy file, the action is offered only when **both** conditions hold: the policy file is open in the **same** `kubescape lsp` server (so the server has its document version—your editor must attach both the manifest and the JSON exceptions buffer to that same server instance) **and** the client advertises `workspace.workspaceEdit.documentChanges`. If the policy file does not exist yet, the server requires `workspace.workspaceEdit.documentChanges` and `workspace.workspaceEdit.resourceOperations` including `create`.
+- **Scoped Security Exceptions (`--exceptions`)**: Loads a standard Kubescape `PostureExceptionPolicy` JSON file (staying in sync with `kubescape scan --exceptions`), automatically rescans open manifests when the file changes on disk, and offers a per-workload **`Kubescape: Exclude <controlID> for <Kind>/<name>`** quick fix that creates or appends a scoped exception entry via standard LSP `WorkspaceEdit`. When the policy file is open in the **same** `kubescape lsp` server, saved or not and even if it isn't on disk yet, the action needs only `workspace.workspaceEdit.documentChanges`, because the server has the open document's version (your editor must attach both the manifest and the JSON exceptions buffer to that same server instance; see [Using `--exceptions` with Neovim](#using---exceptions-with-neovim)). Only a policy file that is neither open in the server nor on disk also needs `create` in `workspace.workspaceEdit.resourceOperations`, and a file that is on disk but not open gets no action until you open it. See [When the Exclude quick fix is offered](#when-the-exclude-quick-fix-is-offered) for the details.
 - **Live scanning while typing (`--scan-on-change`)**: Stages unsaved edits into a temporary overlay and scans on a debounce timer without writing to your workspace.
 - **Dynamic multi-root workspaces**: Supports `workspaceFolders`, `rootUri`, `rootPath`, and `workspace/didChangeWorkspaceFolders` notifications.
 
@@ -118,7 +118,31 @@ vim.api.nvim_create_autocmd('FileType', {
 
 #### Using `--exceptions` with Neovim
 
-The YAML-only examples above do not attach `kubescape` to JSON buffers, so opening an existing exceptions file alone will not send `textDocument/didOpen` to the same server instance. When using `--exceptions <path>`, include `'json'` in `filetypes` (0.11+) / `pattern` (0.10) — or attach only that buffer with `vim.lsp.buf_attach_client(bufnr, client_id)` using the same `kubescape` client and `root_dir` as your manifests — and pass `'--exceptions', '<path>'` in `cmd`.
+The YAML-only examples above do not attach `kubescape` to JSON buffers, so opening the exceptions file alone does not send `textDocument/didOpen` to any server. When using `--exceptions <path>`, pass `'--exceptions', '<path>'` in `cmd`, and make sure the exceptions buffer attaches to the **same** `kubescape` client as your manifests. Neovim reuses a running client only when the buffer resolves to the same root directory, so where the file lives matters:
+
+- **Exceptions file inside the manifests' root** (the directory `root_markers` or `vim.fs.root` finds for them, such as the repository holding `.git`): include `'json'` in `filetypes` (0.11+) / `pattern` (0.10). The JSON buffer resolves to the same root and joins the manifests' client.
+- **Exceptions file outside that root** (for example `~/kubescape/exceptions.json`): adding `'json'` is not enough. The JSON buffer resolves to a different root, or to none, so Neovim starts a separate `kubescape` server for it, which never sees your manifests and so never offers the quick fix. Attach the buffer to the manifests' existing client instead:
+
+```lua
+-- Attach the exceptions file to the kubescape client that serves your manifests.
+-- FileType runs after Neovim chooses the clients for a buffer, so the attachment
+-- is not undone, and it also fires for a policy that is not saved to disk yet.
+local exceptions = vim.fs.normalize(vim.fn.expand('~/kubescape/exceptions.json'))
+vim.api.nvim_create_autocmd('FileType', {
+  pattern = 'json',
+  callback = function(args)
+    if vim.fs.normalize(vim.api.nvim_buf_get_name(args.buf)) ~= exceptions then
+      return
+    end
+    local client = vim.lsp.get_clients({ name = 'kubescape' })[1]
+    if client then
+      vim.lsp.buf_attach_client(args.buf, client.id)
+    end
+  end,
+})
+```
+
+Use the same path as in `--exceptions`, and open a manifest first so that its client is running. This works with both the 0.11+ and the 0.10 setups above; in 0.11+, attach on `FileType` as shown rather than on `BufReadPost`, because `vim.lsp.enable` detaches clients whose `filetypes` don't include the buffer's when its filetype is set. With manifests in several roots, Neovim runs one `kubescape` client per root: attach the exceptions buffer to the client of the root you are working in. The server recognizes the exceptions file by its path, not by a workspace root, so a buffer attached this way is used for the quick fix wherever it lives.
 
 #### Useful Neovim keymaps
 
