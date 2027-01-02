@@ -279,6 +279,33 @@ func TestLookupInlineBoldFixedHeader(t *testing.T) {
 				{"kubelet", "1.30.1", Unattributed},
 			},
 		},
+		{
+			name:    "inline affected range with bare fixed body line attributes to sole component",
+			content: "**Affected Versions:** kubelet >= v1.30.0\n**Fixed Versions:**\n- v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+				{"kubelet", "1.30.2", NotApplicable},
+				{"kubelet", "1.31.0", Unattributed},
+			},
+		},
+		{
+			name:    "multi-component affected section with bare fixed body line stays unattributed",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n- kube-apiserver >= v1.30.0\n**Fixed Versions:**\n- v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+				{"kubelet", "1.30.1", Unattributed},
+				{"kube-apiserver", "1.30.0", Unattributed},
+			},
+		},
+		{
+			name:    "bare fixed body line with unconsumed trailing text stays unattributed",
+			content: "**Affected Versions:** kubelet >= v1.30.0\n**Fixed Versions:**\n- v1.30.1 - fixed by #12345\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+				{"kubelet", "1.30.1", Unattributed},
+			},
+		},
 	}
 
 	for _, tt := range tests {

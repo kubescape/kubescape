@@ -58,6 +58,7 @@ var (
 	fixedLine         = regexp.MustCompile(fixedLinePattern + `(?:\s|$)`)
 	inlineFixedLine   = regexp.MustCompile(fixedLinePattern + `$`)
 	inlineBareFixed   = regexp.MustCompile(`^(?:>=\s*)?(?i:v)?(\d+\.\d+\.\d+)\+?$`)
+	bareFixedPrefix   = regexp.MustCompile(`^(?:[-*]\s*)?(?:>=\s*)?(?i:v)?\d+\.\d+\.\d+`)
 	inlineFixedSep    = regexp.MustCompile(`(?i)\s*(?:,\s*and\b|,|;|\band\b)\s*`)
 	boundRange        = regexp.MustCompile(`^(<=|>=|<|>|=)\s*(` + versionPattern + `)$`)
 	spanRange         = regexp.MustCompile(`(?i)^(` + versionPattern + `)\s*(?:\\?-|to)\s*(` + versionPattern + `)$`)

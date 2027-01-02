@@ -114,7 +114,25 @@ func Parse(r io.Reader) (*Index, error) {
 					}
 					allFixed = append(allFixed, parts...)
 				}
-				allFixed = append(allFixed, sec.lines...)
+				for _, line := range sec.lines {
+					if bareFixedPrefix.MatchString(line) {
+						trimmed := line
+						if trimmed[0] == '-' || trimmed[0] == '*' {
+							trimmed = strings.TrimSpace(trimmed[1:])
+						}
+						parts, ok := inlineFixedParts(trimmed, soleComponent)
+						if !ok {
+							valid = false
+							break
+						}
+						allFixed = append(allFixed, parts...)
+						continue
+					}
+					allFixed = append(allFixed, line)
+				}
+				if !valid {
+					break
+				}
 			}
 			if !valid {
 				e.affected = nil
