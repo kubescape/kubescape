@@ -126,6 +126,22 @@ func TestWindowsNewOutputFileSetsOwnerToCurrentUser(t *testing.T) {
 	assert.True(t, owner.Equals(tokenUser.User.Sid), "new output file owner must match current user SID")
 }
 
+func TestWindowsStagedPredictOutputCollision(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	require.NoError(t, err)
+	defer func() { _ = root.Close() }()
+	require.NoError(t, root.WriteFile("staged", []byte("existing"), 0o600))
+
+	f, err := openStagedPredictOutput(root, "staged")
+	if f != nil {
+		_ = f.Close()
+	}
+	require.ErrorIs(t, err, os.ErrExist)
+	data, err := root.ReadFile("staged")
+	require.NoError(t, err)
+	require.Equal(t, "existing", string(data))
+}
+
 func TestWindowsRefreshExistingPSSReport(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "report.json")
 	result := sampleResult()
