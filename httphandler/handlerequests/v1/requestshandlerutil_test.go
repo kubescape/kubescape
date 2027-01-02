@@ -323,7 +323,8 @@ func TestReadResultsFile_OversizedRejected(t *testing.T) {
 	require.NoError(t, os.WriteFile(targetFile, bytes.Repeat([]byte("x"), 2048), 0600))
 
 	_, err := readResultsFile(validUUID)
-	assert.ErrorContains(t, err, "file 123e4567-e89b-12d3-a456-426614174000 not found")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, errResultFileTooLarge)
 }
 
 func TestReadResultsFile_OversizedFailedArtifactPreservesPrecedence(t *testing.T) {
@@ -356,4 +357,26 @@ func TestReadResultsFile_OversizedFailedArtifactPreservesPrecedence(t *testing.T
 	require.True(t, isScanFailed, "expected *ScanFailedError, got: %T (%v)", err, err)
 	assert.Contains(t, scanFailed.Message, "fatal error:")
 	assert.LessOrEqual(t, len(scanFailed.Message), 1024, "returned error message must be bounded to the limit")
+}
+
+func TestReadResultsFile_UnreadableFailedArtifactDoesNotFallThrough(t *testing.T) {
+	outDir := t.TempDir()
+	failedDir := t.TempDir()
+
+	oldOutputDir, oldFailedDir := OutputDir, FailedOutputDir
+	OutputDir, FailedOutputDir = outDir, failedDir
+	defer func() {
+		OutputDir, FailedOutputDir = oldOutputDir, oldFailedDir
+	}()
+
+	const validUUID = "123e4567-e89b-12d3-a456-426614174002"
+	// Directory in FailedOutputDir triggers a non-os.ErrNotExist ("is not a regular file") error.
+	require.NoError(t, os.Mkdir(filepath.Join(failedDir, validUUID+".json"), 0o750))
+	// Stale success report in OutputDir must NOT be returned.
+	require.NoError(t, os.WriteFile(filepath.Join(outDir, validUUID+".json"), []byte(`{"customerGUID":"stale"}`), 0o600))
+
+	_, err := readResultsFile(validUUID)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, os.ErrNotExist)
+	assert.ErrorContains(t, err, "is not a regular file")
 }

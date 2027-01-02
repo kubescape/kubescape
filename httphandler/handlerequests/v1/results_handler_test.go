@@ -1,15 +1,20 @@
 package v1
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/kubescape/kubescape/v4/core/cautils"
 	utilsapisv1 "github.com/kubescape/opa-utils/httpserver/apis/v1"
 	utilsmetav1 "github.com/kubescape/opa-utils/httpserver/meta/v1"
+	reporthandlingv2 "github.com/kubescape/opa-utils/reporthandling/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -480,4 +485,103 @@ func TestResults_DeleteEmptyID_OfflineRejected(t *testing.T) {
 			"(callers detect the rejection via error type)",
 			resp.Type, utilsapisv1.ErrorScanResponseType)
 	}
+}
+
+func TestResults_GetOversizedReturns500(t *testing.T) {
+	const oversizedUUID = "33333333-4444-5555-6666-777777777777"
+	const missingUUID = "44444444-5555-6666-7777-888888888888"
+	out := withTempOutputDirs(t)
+
+	t.Setenv("KUBESCAPE_MAX_FILE_SIZE", "1024")
+	require.NoError(t, os.WriteFile(filepath.Join(out, oversizedUUID+".json"), bytes.Repeat([]byte("x"), 2048), 0o600))
+
+	h := newResultsHandler(false)
+
+	// Oversized result file in OutputDir must surface 500 Internal Server Error, not 204 No Content.
+	rq := httptest.NewRequest(http.MethodGet, "/v1/results?id="+oversizedUUID, nil)
+	w := httptest.NewRecorder()
+	h.GetResults(w, rq)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	resp := decodeResultsResponse(t, w)
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
+	assert.Contains(t, resp.Response, errResultFileTooLarge.Error())
+
+	// Genuinely missing result file must still return 204 No Content.
+	rqMissing := httptest.NewRequest(http.MethodGet, "/v1/results?id="+missingUUID, nil)
+	wMissing := httptest.NewRecorder()
+	h.GetResults(wMissing, rqMissing)
+
+	assert.Equal(t, http.StatusNoContent, wMissing.Code)
+}
+
+func TestResults_GetUnreadableFailedArtifactReturns500(t *testing.T) {
+	const scanID = "55555555-6666-7777-8888-999999999999"
+	out := withTempOutputDirs(t)
+
+	// Non-regular entry in FailedOutputDir + stale success file in OutputDir.
+	require.NoError(t, os.Mkdir(filepath.Join(FailedOutputDir, scanID+".json"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(out, scanID+".json"), []byte(`{"customerGUID":"stale"}`), 0o600))
+
+	h := newResultsHandler(false)
+	rq := httptest.NewRequest(http.MethodGet, "/v1/results?id="+scanID, nil)
+	w := httptest.NewRecorder()
+	h.GetResults(w, rq)
+
+	assert.Equal(t, http.StatusInternalServerError, w.Code)
+	resp := decodeResultsResponse(t, w)
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
+	assert.Contains(t, resp.Response, "is not a regular file")
+}
+
+func TestResults_GetInvalidUUIDReturns400(t *testing.T) {
+	_ = withTempOutputDirs(t)
+	h := newResultsHandler(false)
+
+	rq := httptest.NewRequest(http.MethodGet, "/v1/results?id=not-a-uuid", nil)
+	w := httptest.NewRecorder()
+	h.GetResults(w, rq)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	resp := decodeResultsResponse(t, w)
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
+	assert.Equal(t, errInvalidScanID.Error(), resp.Response)
+}
+
+func TestScan_SyncPreservesReportWhenFailedOutputDirUnreadable(t *testing.T) {
+	out := withTempOutputDirs(t)
+
+	originalScanImpl := scanImpl
+	t.Cleanup(func() { scanImpl = originalScanImpl })
+
+	var generatedID string
+	const reportJSON = `{"customerGUID":"valid-report"}`
+	scanImpl = func(_ context.Context, _ *cautils.ScanInfo, _ []cautils.PolicyIdentifier, scanID string, _ bool) (*reporthandlingv2.PostureReport, error) {
+		generatedID = scanID
+		if err := os.WriteFile(filepath.Join(out, scanID+".json"), []byte(reportJSON), 0o600); err != nil {
+			return nil, err
+		}
+		// Non-regular entry in FailedOutputDir triggers a non-os.ErrNotExist read error
+		// while OutputDir remains writable and holds the valid report.
+		if err := os.Mkdir(filepath.Join(FailedOutputDir, scanID+".json"), 0o750); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+
+	h := NewHTTPHandler(false)
+	w := httptest.NewRecorder()
+	// Default keep=false: cleanup must NOT delete the valid report after an indeterminate read error.
+	h.Scan(w, httptest.NewRequest(http.MethodPost, "/scan?wait=true", strings.NewReader("{}")))
+
+	require.Equal(t, http.StatusInternalServerError, w.Code, "body=%s", w.Body.String())
+	resp := decodeResultsResponse(t, w)
+	assert.Equal(t, utilsapisv1.ErrorScanResponseType, resp.Type)
+	assert.Contains(t, resp.Response, "is not a regular file")
+
+	// The success report in OutputDir must still exist on disk for recovery/retry.
+	require.NotEmpty(t, generatedID)
+	data, err := os.ReadFile(filepath.Join(out, generatedID+".json"))
+	require.NoError(t, err, "valid report in OutputDir must be preserved when readResultsFile returns an indeterminate error")
+	assert.JSONEq(t, reportJSON, string(data))
 }

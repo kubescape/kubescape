@@ -417,7 +417,10 @@ func (e *ScanFailedError) Error() string {
 	return e.Message
 }
 
-var errResultFileTooLarge = errors.New("file exceeds maximum allowed size")
+var (
+	errResultFileTooLarge = errors.New("file exceeds maximum allowed size")
+	errInvalidScanID      = errors.New("invalid scan ID format")
+)
 
 // openBoundedResultFile opens path for reading, verifies it is a regular file, and
 // reads up to limit bytes. O_NONBLOCK prevents opening a FIFO from waiting for a
@@ -467,7 +470,7 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 	parsedUUID, err := uuid.Parse(fileID)
 	if err != nil {
 		logger.L().Warning("invalid scan ID requested", helpers.String("ID", fileID), helpers.Error(err))
-		return nil, fmt.Errorf("invalid scan ID format")
+		return nil, errInvalidScanID
 	}
 	cleanID := parsedUUID.String()
 
@@ -491,6 +494,9 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 			}
 			return nil, &ScanFailedError{Message: msg}
 		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 	}
 
 	for _, ext := range extensions {
@@ -505,9 +511,12 @@ func readResultsFile(fileID string) (json.RawMessage, error) {
 			}
 			return json.RawMessage(f), nil
 		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
 	}
 
-	return nil, fmt.Errorf("file %s not found", cleanID)
+	return nil, fmt.Errorf("file %s not found: %w", cleanID, os.ErrNotExist)
 }
 
 func removeResultDirs() error {

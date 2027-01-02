@@ -332,6 +332,7 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		retainResults := false
 		if response.Type == utilsapisv1.ResultsV1ScanResponseType {
 			// populate the response with the report before it is deleted below
 			if res, err := readResultsFile(scanID); err != nil {
@@ -340,13 +341,14 @@ func (handler *HTTPHandler) Scan(w http.ResponseWriter, r *http.Request) {
 					response.Response = scanFailed.Message
 				} else {
 					response.Response = err.Error()
+					retainResults = true
 				}
 			} else {
 				response.Response = res
 			}
 		}
 
-		if !scanRequestParams.scanQueryParams.KeepResults {
+		if !scanRequestParams.scanQueryParams.KeepResults && !retainResults {
 			// delete results after returning
 			logger.L().Debug("deleting results", helpers.String("ID", scanID))
 			_ = handler.state.clearBlockedResult(scanID, func() error {
@@ -540,9 +542,19 @@ func (handler *HTTPHandler) GetResults(w http.ResponseWriter, r *http.Request) {
 			if !resultsQueryParams.KeepResults && !isLatestFallback {
 				defer removeResultsFile(resultsQueryParams.ScanID)
 			}
-		} else {
+		} else if errors.Is(err, errInvalidScanID) {
+			logger.L().Info("invalid scan ID requested", helpers.String("ID", resultsQueryParams.ScanID))
+			w.WriteHeader(http.StatusBadRequest)
+			response.Type = utilsapisv1.ErrorScanResponseType
+			response.Response = err.Error()
+		} else if errors.Is(err, os.ErrNotExist) {
 			logger.L().Info("scan result not found", helpers.String("ID", resultsQueryParams.ScanID))
 			w.WriteHeader(http.StatusNoContent)
+			response.Response = err.Error()
+		} else {
+			logger.L().Error("failed to read scan results", helpers.String("ID", resultsQueryParams.ScanID), helpers.Error(err))
+			w.WriteHeader(http.StatusInternalServerError)
+			response.Type = utilsapisv1.ErrorScanResponseType
 			response.Response = err.Error()
 		}
 	} else {
