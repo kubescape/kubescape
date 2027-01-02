@@ -40,7 +40,7 @@ const fixPlanNote = "Each action upgrades the packages of one image to versions 
 	"An action is a suggestion for a person to review: nothing is applied, and the image tag that contains the fixed packages is for the image's maintainer to provide. " +
 	"Findings without a fixed version are not in the plan; not_fixable counts them. " +
 	"A finding whose fixed versions are all at or below the installed one, or cannot be compared, has no known upgrade: it is not cleared, stays in score_after, and is listed under the action's unresolved; counts.unresolved counts them. " +
-	"Each finding belongs to the image whose report lists it. After a rollout, a container can have reports for two images until storage removes the old one; a finding in both is listed under each image's action but cleared by neither alone, counts.in_several_images counts them, and warnings names the containers."
+	"Each finding belongs to the image whose report lists it, with the fixed versions that report gives. After a rollout, a container can have reports for two images until storage removes the old one; a finding in both is listed under each image's action but cleared by neither alone, counts.in_several_images counts them, and warnings names the containers."
 
 func createFixPlanTool(ksServer *KubescapeMcpserver) {
 	tool := mcp.NewTool("fix_plan",
@@ -223,6 +223,9 @@ type fixPlanFinding struct {
 	// several is set when another image of the container has the finding
 	// too: upgrading this image alone does not clear it.
 	several bool
+	// fixedIn is the finding's fixed versions in this image's report, which
+	// can differ from another image's (see reportFix).
+	fixedIn string
 }
 
 // fixPlanClears counts the findings an action clears over every workload it
@@ -282,23 +285,31 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 				}
 				severalImages = append(severalImages, fmt.Sprintf("%s: %s", where, strings.Join(names, ", ")))
 			}
-			if !f.Fixable {
-				// No upgrade is known for it, but the container still runs
-				// the image: the workload is listed in the image's action,
-				// with the score the finding keeps. The warnings are for
-				// fixable findings only.
-				notFixable++
-				for _, rep := range from {
-					if target := resolveFixPlanImage(rep.img, live); target.image != "" && !target.conflict {
-						actionFor(actions, target).member(rw.Workload, f.Container, target)
-					}
+			// Each image's report says whether it has a fix, and which.
+			fixable := false
+			for _, rep := range from {
+				if inReport.fixIn(rep, *f).Fixable {
+					fixable = true
 				}
-				continue
 			}
-			if several {
+			if !fixable {
+				notFixable++
+			} else if several {
 				inSeveral++
 			}
 			for _, rep := range from {
+				rf := inReport.fixIn(rep, *f)
+				if !rf.Fixable {
+					// No upgrade is known for it in this image, but the
+					// container still runs the image: the workload is
+					// listed in the image's action, with the score the
+					// finding keeps. The warnings are for fixable findings
+					// only.
+					if target := resolveFixPlanImage(rep.img, live); target.image != "" && !target.conflict {
+						actionFor(actions, target).member(rw.Workload, f.Container, target)
+					}
+					continue
+				}
 				target := resolveFixPlanImage(rep.img, live)
 				switch {
 				case target.image == "":
@@ -313,7 +324,7 @@ func (ksServer *KubescapeMcpserver) fixPlan(ctx context.Context, namespace strin
 					unverified = append(unverified, where)
 				}
 				a := actionFor(actions, target)
-				a.add(rw.Workload, f, searched.lookup([]string{rep.scope}, f.Finding), several)
+				a.add(rw.Workload, f, rf.FixedIn, searched.lookup([]string{rep.scope}, f.Finding), several)
 				a.member(rw.Workload, f.Container, target)
 			}
 		}
@@ -518,8 +529,16 @@ func reportImages(r *storedRanking, namespace string) map[fixPlanContainer][]con
 }
 
 // matchesByScope holds, per image (reportScope), the CVEs and packages its
-// reports list.
-type matchesByScope map[string]map[[5]string]bool
+// reports list, with the fix each image's reports give for them.
+type matchesByScope map[string]map[[5]string]*reportFix
+
+// reportFix is what the reports of one image say about a finding's fix. Two
+// images can list the same CVE and package with different fixes, or with a
+// fix in one of them only (their grype databases differ).
+type reportFix struct {
+	fixable bool
+	fixedIn []string
+}
 
 // reportMatches reads the matches of every report, per image. A filtered
 // report and the full report of the same image share a scope, as the ranking
@@ -529,13 +548,42 @@ func reportMatches(manifests []storagev1beta1.VulnerabilityManifest) matchesBySc
 	for i := range manifests {
 		scope := reportScope(&manifests[i])
 		if out[scope] == nil {
-			out[scope] = map[[5]string]bool{}
+			out[scope] = map[[5]string]*reportFix{}
 		}
 		for _, m := range manifests[i].Spec.Payload.Matches {
-			out[scope][[5]string{m.Vulnerability.ID, m.Artifact.Name, m.Artifact.Version, string(m.Artifact.Type), m.Artifact.PURL}] = true
+			key := [5]string{m.Vulnerability.ID, m.Artifact.Name, m.Artifact.Version, string(m.Artifact.Type), m.Artifact.PURL}
+			fix := out[scope][key]
+			if fix == nil {
+				fix = &reportFix{}
+				out[scope][key] = fix
+			}
+			if !vulnexposure.FixAvailable(m.Vulnerability) {
+				continue
+			}
+			fix.fixable = true
+			for _, v := range m.Vulnerability.Fix.Versions {
+				if !slices.Contains(fix.fixedIn, v) {
+					fix.fixedIn = append(fix.fixedIn, v)
+				}
+			}
+			// The order of the reports in storage does not change the answer.
+			slices.Sort(fix.fixedIn)
 		}
 	}
 	return out
+}
+
+// fixIn gives the finding as the report of one image has it: whether that
+// image's report has a fix for it, and which versions. A report that does not
+// list the finding (see of) leaves the finding as the ranking has it.
+func (s matchesByScope) fixIn(rep containerReport, f prioritize.ScoredFinding) prioritize.ScoredFinding {
+	fix := s[rep.scope][findingMatchKey(f.Finding)]
+	if fix == nil {
+		return f
+	}
+	f.Fixable = fix.fixable
+	f.FixedIn = strings.Join(fix.fixedIn, ", ")
+	return f
 }
 
 // of gives the reports of a container that list the finding. A container
@@ -545,7 +593,7 @@ func (s matchesByScope) of(reports []containerReport, f prioritize.Finding) []co
 	key := findingMatchKey(f)
 	var out []containerReport
 	for _, rep := range reports {
-		if s[rep.scope][key] {
+		if s[rep.scope][key] != nil {
 			out = append(out, rep)
 		}
 	}
@@ -690,7 +738,7 @@ func sortFixPlanActions(list []*fixPlanAction) {
 // binary's epoch or rebuild suffix (bsdutils 1:2.38.1-5+b1 is matched as
 // util-linux 2.38.1-5). matched holds those packages, if the reports name
 // any; without them the package's own version is used.
-func (a *fixPlanAction) add(w vulnexposure.Workload, f *prioritize.ScoredFinding, matched []matchedPackage, several bool) {
+func (a *fixPlanAction) add(w vulnexposure.Workload, f *prioritize.ScoredFinding, fixedIn string, matched []matchedPackage, several bool) {
 	key := [4]string{f.Package, f.Version, f.Type, f.PURL}
 	installed := []string{f.Version}
 	var as *matchedPackage
@@ -703,8 +751,8 @@ func (a *fixPlanAction) add(w vulnexposure.Workload, f *prioritize.ScoredFinding
 			as = &matched[0]
 		}
 	}
-	fixes, reason := fixesAbove(installed, f.FixedIn, f.Type)
-	a.findings[key] = append(a.findings[key], fixPlanFinding{workload: w, finding: f, fixes: fixes, reason: reason, matched: as, several: several})
+	fixes, reason := fixesAbove(installed, fixedIn, f.Type)
+	a.findings[key] = append(a.findings[key], fixPlanFinding{workload: w, finding: f, fixes: fixes, reason: reason, matched: as, several: several, fixedIn: fixedIn})
 }
 
 // findingMatchKey identifies a match within a report: its CVE and package.
@@ -955,7 +1003,7 @@ func (a *fixPlanAction) finish(byWorkload map[vulnexposure.Workload]*prioritize.
 			sev := vulnexposure.ParseSeverity(pf.finding.Severity)
 			u.cves[pf.finding.ID] = max(u.cves[pf.finding.ID], sev)
 			u.worst = max(u.worst, sev)
-			for _, v := range strings.Split(pf.finding.FixedIn, ", ") {
+			for _, v := range strings.Split(pf.fixedIn, ", ") {
 				if v != "" && !slices.Contains(u.FixedIn, v) {
 					u.FixedIn = append(u.FixedIn, v)
 				}

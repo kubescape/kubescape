@@ -759,6 +759,53 @@ func TestFixPlanKeepsEachFindingWithItsReport(t *testing.T) {
 	require.Equal(t, answers[0], answers[1], "the order of the reports does not change the answer")
 }
 
+// fixVersionsByImage runs fix_plan over both orders of the reports and gives,
+// per image, the fix version of each package in its action.
+func fixVersionsByImage(t *testing.T, reports []*storagev1.VulnerabilityManifest) map[string]map[string]string {
+	t.Helper()
+	objects := []runtime.Object{deploymentRunning("prod", "api", "app:1")}
+	var answers []string
+	var fixes map[string]map[string]string
+	for _, order := range [][]*storagev1.VulnerabilityManifest{reports, {reports[1], reports[0]}} {
+		result := callFixPlan(t, order, objects, map[string]any{})
+		require.False(t, result.IsError, toolResultText(t, result))
+		answers = append(answers, toolResultText(t, result))
+		var out fixPlanOutput
+		require.NoError(t, json.Unmarshal([]byte(answers[len(answers)-1]), &out))
+		fixes = map[string]map[string]string{}
+		for _, a := range out.Items {
+			fixes[a.ImageID] = map[string]string{}
+			for _, p := range a.Packages {
+				fixes[a.ImageID][p.Name] = p.FixVersion
+			}
+		}
+	}
+	require.Equal(t, answers[0], answers[1], "the order of the reports does not change the answer")
+	return fixes
+}
+
+// A CVE in both images is fixed in each by the version its own report gives:
+// the two grype databases can list different fixes.
+func TestFixPlanTakesEachImagesOwnFixVersion(t *testing.T) {
+	reports := rolloutReports()
+	reports[1].Spec.Payload.Matches[1] = debMatch("CVE-S", "Critical", "libxml2", "2.9.14-2", "2.9.14-4")
+	require.Equal(t, map[string]map[string]string{
+		"sha-a": {"openssl": "3.0.13-1", "libxml2": "2.9.14-3"},
+		"sha-b": {"zlib": "1:1.3", "libxml2": "2.9.14-4"},
+	}, fixVersionsByImage(t, reports))
+}
+
+// A CVE that only one image's report has a fix for is an upgrade of that
+// image only: the other image's action does not get the fix.
+func TestFixPlanDoesNotLendAFixToTheOtherImage(t *testing.T) {
+	reports := rolloutReports()
+	reports[1].Spec.Payload.Matches[1] = debMatch("CVE-S", "Critical", "libxml2", "2.9.14-2")
+	require.Equal(t, map[string]map[string]string{
+		"sha-a": {"openssl": "3.0.13-1", "libxml2": "2.9.14-3"},
+		"sha-b": {"zlib": "1:1.3"},
+	}, fixVersionsByImage(t, reports))
+}
+
 // The packages grype searched with are read from the finding's own report:
 // the same CVE matched on another source version in the other image does
 // not move this image's fix.
