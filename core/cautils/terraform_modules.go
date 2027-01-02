@@ -54,6 +54,8 @@ type terraformModuleInputs struct {
 	// sensitive holds the values with sensitive parts once more, with those
 	// parts marked.
 	sensitive map[string]cty.Value
+	// origins holds the origins of the inputs that aren't open, also of unresolved ones.
+	origins map[string]terraformOrigin
 	// usesFiles is set when the caller read files, whose content can be in
 	// the values.
 	usesFiles bool
@@ -151,10 +153,13 @@ func collectTerraformModuleCalls(files []*hcl.File, dir string, evalCtx *hcl.Eva
 				continue
 			}
 			for _, instanceCtx := range instances {
-				inputs := terraformModuleInputs{values: map[string]cty.Value{}, unresolved: map[string]bool{}, sensitive: map[string]cty.Value{}}
+				inputs := terraformModuleInputs{values: map[string]cty.Value{}, unresolved: map[string]bool{}, sensitive: map[string]cty.Value{}, origins: map[string]terraformOrigin{}}
 				for argName, attr := range body.Attributes {
 					if terraformModuleMetaArguments[argName] {
 						continue
+					}
+					if origin, isOpen := references.sensitivity.origin(attr.Expr, instanceCtx); !isOpen {
+						inputs.origins[argName] = origin
 					}
 					if references.hasUnresolvableVariables(attr.Expr, instanceCtx) {
 						inputs.unresolved[argName] = true

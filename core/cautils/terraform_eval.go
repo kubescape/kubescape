@@ -545,6 +545,7 @@ func resolveLocals(files []*hcl.File, vars map[string]cty.Value, sensitivity *te
 	}
 
 	localExpressions := maps.Clone(pending)
+	sensitivity.setLocals(localExpressions)
 	resolved := map[string]cty.Value{}
 	budget := maxTerraformLocalsTotalSize
 	for len(pending) > 0 {

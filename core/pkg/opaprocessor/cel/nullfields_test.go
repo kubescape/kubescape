@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -626,6 +627,35 @@ func BenchmarkBuiltinType(b *testing.B) {
 			for b.Loop() {
 				builtinType(obj)
 			}
+		})
+	}
+}
+
+func TestFieldType(t *testing.T) {
+	object := func(apiVersion, kind string) map[string]any {
+		return map[string]any{"apiVersion": apiVersion, "kind": kind}
+	}
+	pod := object("v1", "Pod")
+	tests := []struct {
+		name   string
+		object map[string]any
+		path   []any
+		want   reflect.Type
+	}{
+		{"field of an embedded struct", pod, []any{"kind"}, reflect.TypeFor[string]()},
+		{"value of a map", pod, []any{"metadata", "annotations", "a"}, reflect.TypeFor[string]()},
+		{"pointer in a list", pod, []any{"spec", "containers", 0, "securityContext", "runAsUser"}, reflect.TypeFor[int64]()},
+		{"quantity", pod, []any{"spec", "containers", 0, "resources", "limits", "memory"}, quantityType},
+		{"object", pod, []any{"spec", "securityContext"}, reflect.TypeFor[corev1.PodSecurityContext]()},
+		{"the object itself", pod, nil, reflect.TypeFor[corev1.Pod]()},
+		{"unknown field", pod, []any{"spec", "nosuchfield"}, nil},
+		{"field of a text", pod, []any{"spec", "nodeName", "a"}, nil},
+		{"index of an object", pod, []any{"spec", 0}, nil},
+		{"custom resource", object("example.com/v1", "Widget"), []any{"spec"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, FieldType(tt.object, tt.path))
 		})
 	}
 }

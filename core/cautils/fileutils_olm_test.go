@@ -130,8 +130,8 @@ func TestTerraformWorkloadFields_ClusterServiceVersion(t *testing.T) {
 	var object map[string]any
 	require.NoError(t, yaml.Unmarshal([]byte(clusterServiceVersion), &object))
 	field := []any{"spec", "install", "spec", "deployments", 0, "spec", "template", "spec", "containers", 0, "image"}
-	want := [][]any{field, {"spec", "template", "spec", "containers", 0, "image"}}
-	assert.Equal(t, want, terraformWorkloadFields(object, [][]any{field}))
+	want := []SensitiveField{{Path: field, Text: true}, {Path: []any{"spec", "template", "spec", "containers", 0, "image"}, Text: true}}
+	assert.Equal(t, want, terraformWorkloadFields(object, []SensitiveField{{Path: field, Text: true, Null: true}, {Path: []any{"spec", "install", "spec", "deployments", 0, "spec", "paused"}, Null: true, NullOnly: true}}))
 
 	// The items of a typed list can leave out what the list says.
 	for _, missing := range [][]string{nil, {"kind"}, {"apiVersion"}, {"kind", "apiVersion"}} {
@@ -140,7 +140,7 @@ func TestTerraformWorkloadFields_ClusterServiceVersion(t *testing.T) {
 			delete(item, key)
 		}
 		list := map[string]any{"apiVersion": object["apiVersion"], "kind": "ClusterServiceVersionList", "items": []any{item}}
-		assert.Equal(t, want, terraformWorkloadFields(list, [][]any{append([]any{"items", 0}, field...)}), missing)
+		assert.Equal(t, want, terraformWorkloadFields(list, []SensitiveField{{Path: append([]any{"items", 0}, field...), Text: true}}), missing)
 		assert.Len(t, item, len(object)-len(missing), "the item is not changed")
 	}
 }

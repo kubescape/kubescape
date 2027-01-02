@@ -122,23 +122,48 @@ include its rules.
 
 #### Sensitive Terraform variables
 
-Controls see the real value of a variable declared `sensitive = true`, but scan
-results do not carry it. Every field whose value comes from such a variable is
-overwritten, also when the value passes through locals, expressions, `for_each`,
-`dynamic` blocks or the inputs of a local module. Text becomes `XXXXXX`; a
-number, a boolean or a value under `resources` becomes `null`. As in Terraform,
-`nonsensitive()` declares that a value may be shown, and a value computed from a
-sensitive one, such as its hash, is sensitive too.
+Controls see the real value of a variable declared `sensitive = true`, but scan results
+do not carry it. Every field whose value comes from such a variable is overwritten, also
+when the value passes through locals, expressions, `for_each`, `dynamic` blocks or the
+inputs of a local module. A field that can hold text becomes `XXXXXX`; a number, a
+boolean, a time or a quantity such as a memory limit becomes `null`. A field that is set
+to the variable itself or a part of it looks the same if the value is `null`: also an
+argument with a single value, which Terraform leaves out then, is shown as if it had
+one. As in Terraform, `nonsensitive()` declares that a value may be shown, and a value
+computed from a sensitive one, such as its hash, is sensitive too.
 
 What this does not cover:
 
 - The `apiVersion`, `kind`, name and namespace of a resource and the names of its
   containers and environment variables, which the results use to say what a
-  finding is about, and the keys of maps.
+  finding is about.
+- The keys of maps and the number of elements in lists. A map or a list that is `null`
+  is shown as `null` or left out.
+- A `null` in any other expression than the variable itself, a part of it such as
+  `var.x[count.index]`, an object or a list of these, and `merge()` with a sensitive map
+  as an argument. For example, `tostring(var.x)`, `var.on ? var.x : null` and
+  `merge({ a = var.x }, {})` show a `null`. So does a module variable with a set or a
+  tuple type, an object with an empty key, and a key or an index from a variable or a
+  local with a sensitive part.
+  What such an expression shows depends on the value: text becomes `XXXXXX`, or `null`
+  under `resources`, and everything else `null`. Open text in it or next to it can be
+  shown, or overwritten, for `null` only.
+- Whether a value is text, in a field without a known type, such as the fields of a
+  custom resource outside of its metadata and its pod template. Text becomes `XXXXXX`
+  there, or `null` under `resources`, and everything else `null`. A `null` looks like
+  text only if its type is known to be a string, for example from `type = map(string)`,
+  and not after `merge()`.
+- Whether a resource is in the results at all. One with an expression that fails for
+  `null`, such as `"https://${var.x}"`, is listed among the skipped manifests then.
+- A `null` in a `List`, in an operator bundle, in the rules that an aggregated
+  ClusterRole has from others, in a field of a built-in kind that Kubernetes doesn't
+  know, and in a resource that another input of the scan has too, where it isn't
+  sensitive. It is shown there, and what the other fields show depends on the value.
 - The names of the scanned images in the results of `--scan-images`.
 - What a finding says by itself. A failed control for privileged containers tells
-  that `privileged` is `true`.
-- Evidence shown with `--show-secrets`.
+  that `privileged` is `true`. The line of an argument is only known if it isn't `null`.
+- Evidence shown with `--show-secrets`. With this flag, a sensitive `null` isn't hidden
+  in the results either, and what a field shows depends on the value.
 - Warnings in the scan log, which can quote a value if an expression fails.
 
 A manifest decoded from text that contains a sensitive value, for example with
@@ -232,7 +257,7 @@ function is not scanned, and is listed among the skipped manifests.
 | `--values <path>` | Helm values file or URL to use when scanning a chart. Repeat, or separate with commas, for more than one | - |
 | `-v, --verbose` | Display all resources, not just failed ones | `false` |
 | `-E, --show-evidence` | Show evidence paths with current field values for each failed control (`pretty-printer` only) | `false` |
-| `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
+| `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence`, but it also changes how [sensitive Terraform variables](#sensitive-terraform-variables) are masked in the results | `false` |
 | `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. In every view, `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it. The view can also change the frameworks a scan runs, and so its results: `security` scans files with `workloadscan` and `allcontrols`, and the other views with `allcontrols`, `nsa` and `mitre` | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
 | `--watch` | Scan the given local files or directories, then scan again whenever they change, saying which findings are new, resolved or unchanged, until the command is interrupted — see [watch mode](#watch-mode). Local manifests only: not for a cluster, an image scan, a remote repository or standard input. The command refuses flags a watch cannot honour: `--format`, `--output`, `--notify`, `--submit`, `--baseline` and the other `--baseline-*` flags, `--scan-images`, `--dry-run`, `--encrypt`, `--kube-context`, `--kube-contexts`, `--fleet-config`, `--fleet-report`, `--omit-raw-resources`, the `--min-severity`/`--max-severity` pair, `--severity-threshold`, `--compliance-threshold`, `--fail-coverage-below`, `--fail-on-degraded-config`, and any `--view` other than the default `security` | `false` |

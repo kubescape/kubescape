@@ -306,7 +306,7 @@ resource "kubernetes_config_map_v1" "web" {
 		assert.Equal(t, map[string]any{"message": "message=hello", "plain": "plain"}, workloads[0].GetObject()["data"])
 	}
 	for _, location := range locations {
-		assert.Equal(t, [][]any{{"data", "message"}}, location.SensitiveFields())
+		assert.Equal(t, []SensitiveField{{Path: []any{"data", "message"}, Text: true}}, location.SensitiveFields())
 		assert.True(t, location.UsesFiles)
 	}
 }

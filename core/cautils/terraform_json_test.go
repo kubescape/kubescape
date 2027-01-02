@@ -402,7 +402,23 @@ func TestTerraformJSON_SensitiveVariable(t *testing.T) {
 }`}
 	objects, _, locations := scanTerraformFiles(t, files)
 	assert.Equal(t, "x-hunter2", objects["ConfigMap/shop/web"]["data"].(map[string]any)["token"])
-	assert.Equal(t, [][]any{{"data", "token"}}, locations["ConfigMap/shop/web"].SensitiveFields())
+	assert.Equal(t, []SensitiveField{{Path: []any{"data", "token"}, Text: true}}, locations["ConfigMap/shop/web"].SensitiveFields())
+}
+
+// As in the native syntax, a sensitive field doesn't tell whether its value is null.
+func TestTerraformJSON_SensitiveNull(t *testing.T) {
+	for _, value := range []string{`{"team": "hunter2"}`, `null`} {
+		t.Run(value, func(t *testing.T) {
+			fields, _ := terraformSensitiveFields(t, map[string]string{"main.tf.json": `{
+  "variable": {"token": {"type": "map(string)", "default": ` + value + `, "sensitive": true}},
+  "resource": {"kubernetes_config_map_v1": {"web": {"metadata": {
+    "name": "web",
+    "labels": "${merge({ team = \"payments\" }, var.token)}"
+  }}}}
+}`})
+			assert.Equal(t, []string{"metadata.labels.team"}, fields["web"])
+		})
+	}
 }
 
 // A default and a module source are text, not templates.
