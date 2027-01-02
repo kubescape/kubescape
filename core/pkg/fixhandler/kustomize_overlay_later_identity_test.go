@@ -109,6 +109,9 @@ func TestLaterOverlayIntermediateName(t *testing.T) {
 	remove := func(name string) string {
 		return patch(name, "{op: remove, path: /spec/template/spec/containers/0/securityContext}")
 	}
+	insert := func(name string) string {
+		return patch(name, "{op: add, path: /spec/template/spec/containers/0, value: {name: first, image: busybox}}")
+	}
 	unlabeled := func(entry string) string {
 		return strings.Replace(entry, "kind: Deployment,", "kind: Deployment, labelSelector: missing=yes,", 1)
 	}
@@ -130,6 +133,11 @@ func TestLaterOverlayIntermediateName(t *testing.T) {
 		{name: "removal after the name is gone", entries: rename("my-app", "temp") + rename("temp", "my-app") + remove("temp")},
 		{name: "removal between two renames that the labels select", entries: labeled(rename("my-app", "temp")) + remove("temp") + labeled(rename("temp", "my-app")), refuse: true},
 
+		{name: "prefixed name before the prefix is removed", fields: "namePrefix: dev-\n", entries: remove("dev-my-app") + rename("dev-my-app", "my-app"), refuse: true},
+		{name: "insertion before the final name is given", entries: rename("my-app", "one") + insert("my-app-two") + patch("my-app",
+			"{op: remove, path: /spec/template/spec/containers/0/securityContext}", "{op: replace, path: /metadata/name, value: my-app-two}"), fields: "nameSuffix: -two\n", refuse: true},
+		{name: "insertion in a namespace that may not apply", entries: patch("my-app", "{op: replace, path: /metadata/namespace, value: staging}", "{op: replace, path: /metadata/namespace, value: prod}") +
+			inNamespace("staging", insert("my-app")) + remove("my-app"), refuse: true},
 		{name: "rename selected by an intermediate namespace", entries: patch("my-app", "{op: replace, path: /metadata/namespace, value: staging}") + inNamespace("staging", rename("my-app", "temp")) + remove("temp") +
 			patch("temp", "{op: replace, path: /metadata/name, value: my-app}", "{op: replace, path: /metadata/namespace, value: prod}"), refuse: true},
 		{name: "removal selected by an intermediate namespace", entries: patch("my-app", "{op: replace, path: /metadata/namespace, value: staging}") + inNamespace("staging", remove("my-app")) +
@@ -137,6 +145,8 @@ func TestLaterOverlayIntermediateName(t *testing.T) {
 
 		{name: "removal after the name is gone with matching labels", entries: labeled(rename("my-app", "temp")) + labeled(rename("temp", "my-app")) + remove("temp")},
 		{name: "removal after the name is gone with a matching namespace", entries: inNamespace("prod", rename("my-app", "temp")) + inNamespace("prod", rename("temp", "my-app")) + remove("temp")},
+		{name: "prefixed name after the prefix is removed", fields: "namePrefix: dev-\n", entries: rename("dev-my-app", "my-app") + remove("dev-my-app")},
+		{name: "copy of the namespace", entries: patch("my-app", "{op: copy, from: /metadata/namespace, path: /metadata/labels/copied}") + inNamespace("other", remove("my-app"))},
 		{name: "rename in another namespace", entries: inNamespace("other", rename("my-app", "temp")) + remove("temp")},
 		{name: "rename that the labels exclude", entries: unlabeled(rename("my-app", "temp")) + remove("temp")},
 		{name: "rename that the labels exclude in a chain", entries: unlabeled(rename("my-app", "one")) + rename("one", "two") + remove("two")},
