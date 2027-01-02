@@ -97,6 +97,42 @@ func (t *recordingTransformer) replaceKnownIdentities(value string) string {
 	return result.String()
 }
 
+// replaceKnownIdentitiesWithProtectedSpans rewrites known resource and
+// namespace identities in value while copying the caller-provided byte spans
+// verbatim. Those spans are the exact positions actually transformed into
+// label pseudonyms during the pull-diagnostic pass, so:
+//   - generated label pseudonyms are never overwritten by a colliding resource
+//     name, and
+//   - untransformed text (selector keys, non-numeric comparison operands even
+//     when spelled like an existing label pseudonym, trailing text after ')')
+//     is still masked as normal.
+func (t *recordingTransformer) replaceKnownIdentitiesWithProtectedSpans(value string, protected []diagnosticSegment) string {
+	if len(protected) == 0 {
+		return t.replaceKnownIdentities(value)
+	}
+	spans := append([]diagnosticSegment(nil), protected...)
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].valueStart != spans[j].valueStart {
+			return spans[i].valueStart < spans[j].valueStart
+		}
+		return spans[i].valueEnd < spans[j].valueEnd
+	})
+
+	var out strings.Builder
+	out.Grow(len(value))
+	last := 0
+	for _, seg := range spans {
+		if seg.valueStart < last || seg.valueEnd > len(value) || seg.valueStart >= seg.valueEnd {
+			continue
+		}
+		out.WriteString(t.replaceKnownIdentities(value[last:seg.valueStart]))
+		out.WriteString(value[seg.valueStart:seg.valueEnd])
+		last = seg.valueEnd
+	}
+	out.WriteString(t.replaceKnownIdentities(value[last:]))
+	return out.String()
+}
+
 func (t *recordingTransformer) replaceKnownIdentitiesInPlaintext(value string) string {
 	if value == "" {
 		return value
@@ -181,40 +217,69 @@ func (t *recordingTransformer) replaceKnownIdentitiesInPlaintext(value string) s
 // operators. Capture just the operand to preserve key spelling and whitespace.
 var numericLabelOperand = regexp.MustCompile(`[<>]\s*([0-9]+)`)
 
-func (t *recordingTransformer) replacePullDiagnostic(diagnostic string) (string, error) {
-	diagnostic, err := t.replaceDiagnosticIdentities(diagnostic)
+func (t *recordingTransformer) replacePullDiagnostic(diagnostic string) (string, []diagnosticSegment, error) {
+	diagnostic, protected, err := t.replaceDiagnosticIdentitiesWithSpans(diagnostic)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	const labelMarker = "labelSelector: "
 	const fieldMarker = ", fieldSelector: "
 	before, rest, ok := strings.Cut(diagnostic, labelMarker)
 	if !ok {
-		return diagnostic, nil
+		return diagnostic, protected, nil
 	}
 	selector, after, ok := strings.Cut(rest, fieldMarker)
 	if !ok {
-		return diagnostic, nil
+		return diagnostic, protected, nil
+	}
+
+	selectorBase := len(before) + len(labelMarker)
+	inProtected := func(pos int) bool {
+		abs := selectorBase + pos
+		for _, seg := range protected {
+			if abs >= seg.valueStart && abs < seg.valueEnd {
+				return true
+			}
+		}
+		return false
 	}
 
 	var out strings.Builder
+	var added []diagnosticSegment
 	last := 0
 	for _, match := range numericLabelOperand.FindAllStringSubmatchIndex(selector, -1) {
 		start, end := match[2], match[3]
+		if inProtected(start) {
+			continue
+		}
 		value, err := t.Transform("lbl", selector[start:end])
 		if err != nil {
-			return "", fmt.Errorf("failed to transform numeric label operand: %w", err)
+			return "", nil, fmt.Errorf("failed to transform numeric label operand: %w", err)
 		}
 		out.WriteString(selector[last:start])
+		newStart := selectorBase + out.Len()
 		out.WriteString(value)
+		newEnd := selectorBase + out.Len()
+		added = append(added, diagnosticSegment{valueStart: newStart, valueEnd: newEnd})
 		last = end
+		// Shift existing protected spans that lie after this splice.
+		delta := len(value) - (end - start)
+		if delta != 0 {
+			for i := range protected {
+				if protected[i].valueStart >= selectorBase+end {
+					protected[i].valueStart += delta
+					protected[i].valueEnd += delta
+				}
+			}
+		}
 	}
 	if last == 0 {
-		return diagnostic, nil
+		return diagnostic, protected, nil
 	}
 	out.WriteString(selector[last:])
-	return before + labelMarker + out.String() + fieldMarker + after, nil
+	protected = append(protected, added...)
+	return before + labelMarker + out.String() + fieldMarker + after, protected, nil
 }
 
 // replaceSelectorIdentities uses the selector field to select the appropriate
@@ -345,39 +410,52 @@ func spliceDiagnosticSegment(diagnostic string, seg diagnosticSegment, transform
 func (t *recordingTransformer) replaceDiagnosticIdentities(
 	diagnostic string,
 ) (string, error) {
+	transformed, _, err := t.replaceDiagnosticIdentitiesWithSpans(diagnostic)
+	return transformed, err
+}
+
+func (t *recordingTransformer) replaceDiagnosticIdentitiesWithSpans(
+	diagnostic string,
+) (string, []diagnosticSegment, error) {
+	var protected []diagnosticSegment
 	if seg, ok := findDiagnosticSegment(diagnostic, "labelSelector: ", ", fieldSelector: "); ok {
 		selector := diagnostic[seg.valueStart:seg.valueEnd]
 		if strings.TrimSpace(selector) != "" {
-			transformed, err := t.replaceLabelSelectorValues(selector)
+			transformed, spans, err := t.replaceLabelSelectorValues(selector)
 			if err != nil {
-				return "", fmt.Errorf(
+				return "", nil, fmt.Errorf(
 					"failed to transform diagnostic labelSelector: %w",
 					err,
 				)
 			}
+			for i := range spans {
+				spans[i].valueStart += seg.valueStart
+				spans[i].valueEnd += seg.valueStart
+			}
+			protected = spans
 			diagnostic = spliceDiagnosticSegment(diagnostic, seg, transformed)
 		}
 	}
 
 	seg, ok := findDiagnosticSegment(diagnostic, "fieldSelector: ", ", reason: ")
 	if !ok {
-		return diagnostic, nil
+		return diagnostic, protected, nil
 	}
 
 	selector := diagnostic[seg.valueStart:seg.valueEnd]
 	if strings.TrimSpace(selector) == "" {
-		return diagnostic, nil
+		return diagnostic, protected, nil
 	}
 
 	transformed, err := t.replaceSelectorIdentities(selector)
 	if err != nil {
-		return "", fmt.Errorf(
+		return "", nil, fmt.Errorf(
 			"failed to transform diagnostic fieldSelector: %w",
 			err,
 		)
 	}
 
-	return spliceDiagnosticSegment(diagnostic, seg, transformed), nil
+	return spliceDiagnosticSegment(diagnostic, seg, transformed), protected, nil
 }
 
 // replaceLabelSelectorValues transforms the values in a label selector with
@@ -385,25 +463,50 @@ func (t *recordingTransformer) replaceDiagnosticIdentities(
 // key==value, key!=value) and set requirements (key in (...), key notin (...));
 // existence requirements carry no value and are left as written. The selector
 // is rebuilt from the original text so spacing and key spelling stay intact.
-func (t *recordingTransformer) replaceLabelSelectorValues(selector string) (string, error) {
+func (t *recordingTransformer) replaceLabelSelectorValues(selector string) (string, []diagnosticSegment, error) {
 	parts := splitLabelSelectorRequirements(selector)
+	var protected []diagnosticSegment
+	offset := 0
 	for i, part := range parts {
-		transformed, err := t.replaceLabelSelectorRequirement(part)
+		if i > 0 {
+			offset++ // comma separator
+		}
+		transformed, spans, err := t.replaceLabelSelectorRequirement(part)
 		if err != nil {
-			return "", err
+			return "", nil, err
+		}
+		for _, span := range spans {
+			protected = append(protected, diagnosticSegment{
+				valueStart: offset + span.valueStart,
+				valueEnd:   offset + span.valueEnd,
+			})
 		}
 		parts[i] = transformed
+		offset += len(transformed)
 	}
-	return strings.Join(parts, ","), nil
+	return strings.Join(parts, ","), protected, nil
 }
 
 // splitLabelSelectorRequirements splits on commas that are not inside a set
-// value's parentheses, so `env in (prod,staging)` stays one requirement.
+// value's parentheses or an ENC[AES256_GCM,...] envelope, so
+// `env in (prod,staging)` and encrypted selector values stay intact.
 func splitLabelSelectorRequirements(selector string) []string {
+	const envelopePrefix = "ENC[AES256_GCM,"
+	const envelopeSuffix = "]"
+
 	var parts []string
 	depth := 0
 	start := 0
 	for i := 0; i < len(selector); i++ {
+		if strings.HasPrefix(selector[i:], envelopePrefix) {
+			endOffset := strings.Index(selector[i+len(envelopePrefix):], envelopeSuffix)
+			if endOffset < 0 {
+				// Unclosed envelope: leave the remainder intact as one part.
+				break
+			}
+			i += len(envelopePrefix) + endOffset
+			continue
+		}
 		switch selector[i] {
 		case '(':
 			depth++
@@ -421,25 +524,56 @@ func splitLabelSelectorRequirements(selector string) []string {
 	return append(parts, selector[start:])
 }
 
-func (t *recordingTransformer) replaceLabelSelectorRequirement(requirement string) (string, error) {
+func (t *recordingTransformer) replaceLabelSelectorRequirement(requirement string) (string, []diagnosticSegment, error) {
 	if open := strings.IndexByte(requirement, '('); open >= 0 {
 		closeIdx := strings.LastIndexByte(requirement, ')')
 		if closeIdx > open {
+			var protected []diagnosticSegment
+			// Preserve a standalone set operator token ("in"/"notin") directly
+			// before '(' so a registered identity named "in" or "notin" only
+			// masks the key position, never the operator keyword.
+			prefixTrimmed := strings.TrimRight(requirement[:open], " \t\r\n")
+			for _, op := range []string{"notin", "in"} {
+				if strings.HasSuffix(prefixTrimmed, op) {
+					opStart := len(prefixTrimmed) - len(op)
+					if opStart > 0 {
+						prev := prefixTrimmed[opStart-1]
+						if prev == ' ' || prev == '\t' || prev == '\r' || prev == '\n' {
+							protected = append(protected, diagnosticSegment{
+								valueStart: opStart,
+								valueEnd:   len(prefixTrimmed),
+							})
+							break
+						}
+					}
+				}
+			}
 			values := strings.Split(requirement[open+1:closeIdx], ",")
+			offset := open + 1
 			for i, value := range values {
+				if i > 0 {
+					offset++ // comma separator
+				}
 				trimmed := strings.TrimSpace(value)
 				if trimmed == "" {
+					offset += len(value)
 					continue
 				}
 				transformed, err := t.transformLabelValue(trimmed)
 				if err != nil {
-					return "", err
+					return "", nil, err
 				}
 				leading := value[:len(value)-len(strings.TrimLeft(value, " \t"))]
 				trailing := value[len(strings.TrimRight(value, " \t")):]
+				start := offset + len(leading)
+				protected = append(protected, diagnosticSegment{
+					valueStart: start,
+					valueEnd:   start + len(transformed),
+				})
 				values[i] = leading + transformed + trailing
+				offset += len(values[i])
 			}
-			return requirement[:open+1] + strings.Join(values, ",") + requirement[closeIdx:], nil
+			return requirement[:open+1] + strings.Join(values, ",") + requirement[closeIdx:], protected, nil
 		}
 	}
 
@@ -461,21 +595,26 @@ func (t *recordingTransformer) replaceLabelSelectorRequirement(requirement strin
 		}
 	}
 	if operatorIndex < 0 {
-		return requirement, nil
+		return requirement, nil, nil
 	}
 
 	rawValue := requirement[operatorIndex+len(operator):]
 	trimmed := strings.TrimSpace(rawValue)
 	if trimmed == "" {
-		return requirement, nil
+		return requirement, nil, nil
 	}
 	transformed, err := t.transformLabelValue(trimmed)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	leading := rawValue[:len(rawValue)-len(strings.TrimLeft(rawValue, " \t"))]
 	trailing := rawValue[len(strings.TrimRight(rawValue, " \t")):]
-	return requirement[:operatorIndex] + operator + leading + transformed + trailing, nil
+	prefix := requirement[:operatorIndex] + operator + leading
+	protected := []diagnosticSegment{{
+		valueStart: len(prefix),
+		valueEnd:   len(prefix) + len(transformed),
+	}}
+	return prefix + transformed + trailing, protected, nil
 }
 
 func (t *recordingTransformer) transformLabelValue(value string) (string, error) {
@@ -512,9 +651,11 @@ func transformScanCoverage(
 		coverage.PartialGVRPulls[i].Selector = selector
 	}
 
-	// Transform pull diagnostics before the general identity replacement pass.
+	// Transform pull diagnostics before the general identity replacement pass,
+	// tracking the exact byte spans replaced with label pseudonyms.
+	failedProtected := make([][]diagnosticSegment, len(coverage.FailedGVRPulls))
 	for i := range coverage.FailedGVRPulls {
-		diagnostic, err := transformer.replacePullDiagnostic(
+		diagnostic, protected, err := transformer.replacePullDiagnostic(
 			coverage.FailedGVRPulls[i].Error,
 		)
 		if err != nil {
@@ -525,10 +666,12 @@ func transformScanCoverage(
 			)
 		}
 		coverage.FailedGVRPulls[i].Error = diagnostic
+		failedProtected[i] = protected
 	}
 
+	partialProtected := make([][]diagnosticSegment, len(coverage.PartialGVRPulls))
 	for i := range coverage.PartialGVRPulls {
-		diagnostic, err := transformer.replacePullDiagnostic(
+		diagnostic, protected, err := transformer.replacePullDiagnostic(
 			coverage.PartialGVRPulls[i].Error,
 		)
 		if err != nil {
@@ -539,17 +682,19 @@ func transformScanCoverage(
 			)
 		}
 		coverage.PartialGVRPulls[i].Error = diagnostic
+		partialProtected[i] = protected
 	}
 
-	// Finally rewrite diagnostics using the complete mapping.
+	// Finally rewrite diagnostics using the complete mapping while keeping only
+	// the exact spans transformed into label pseudonyms intact.
 	for i := range coverage.FailedGVRPulls {
 		coverage.FailedGVRPulls[i].Error =
-			transformer.replaceKnownIdentities(coverage.FailedGVRPulls[i].Error)
+			transformer.replaceKnownIdentitiesWithProtectedSpans(coverage.FailedGVRPulls[i].Error, failedProtected[i])
 	}
 
 	for i := range coverage.PartialGVRPulls {
 		coverage.PartialGVRPulls[i].Error =
-			transformer.replaceKnownIdentities(coverage.PartialGVRPulls[i].Error)
+			transformer.replaceKnownIdentitiesWithProtectedSpans(coverage.PartialGVRPulls[i].Error, partialProtected[i])
 	}
 
 	for i := range coverage.NotEvaluatedControls {

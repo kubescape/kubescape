@@ -299,3 +299,204 @@ func TestNumericLabelMappingPrecedence(t *testing.T) {
 	require.Equal(t, "labelSelector: size > masked-lbl, fieldSelector: , reason: retry",
 		coverage.FailedGVRPulls[0].Error)
 }
+
+// A generated label pseudonym can itself be the name of a resource elsewhere
+// in the report. The final identity pass must preserve the generated label
+// pseudonym inside labelSelector while still masking real resource references
+// with the same spelling in reason fields.
+func TestNumericLabelPseudonymSurvivesFinalIdentityPass(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	labelPseudonym, err := transformer.Transform("lbl", "2")
+	require.NoError(t, err)
+	// The numeric operand is also a resource name: label precedence still wins.
+	_, err = transformer.Transform("res", "2")
+	require.NoError(t, err)
+	// A resource named exactly like the generated label pseudonym must not
+	// overwrite the labelSelector pseudonym, but its real occurrence in reason
+	// text and other coverage reason fields must still be masked.
+	resourcePseudonym, err := transformer.Transform("res", labelPseudonym)
+	require.NoError(t, err)
+	require.NotEqual(t, labelPseudonym, resourcePseudonym)
+
+	diagnostic := `labelSelector: size > 2, fieldSelector: , reason: resource "` + labelPseudonym + `" forbidden`
+	reason := `resource "` + labelPseudonym + `" forbidden`
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls:       []cautils.FailedGVRPull{{Error: diagnostic}},
+		PartialGVRPulls:      []cautils.PartialGVRPull{{Error: diagnostic}},
+		NotEvaluatedControls: []cautils.NotEvaluatedControl{{Reason: reason}},
+		PolicyDegradations:   []cautils.PolicyDegradation{{Reason: reason}},
+		SkippedManifests:     []cautils.SkippedManifest{{Reason: reason}},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+
+	wantDiag := `labelSelector: size > ` + labelPseudonym + `, fieldSelector: , reason: resource "` + resourcePseudonym + `" forbidden`
+	wantReason := `resource "` + resourcePseudonym + `" forbidden`
+	require.Equal(t, wantDiag, coverage.FailedGVRPulls[0].Error)
+	require.Equal(t, wantDiag, coverage.PartialGVRPulls[0].Error)
+	require.Equal(t, wantReason, coverage.NotEvaluatedControls[0].Reason)
+	require.Equal(t, wantReason, coverage.PolicyDegradations[0].Reason)
+	require.Equal(t, wantReason, coverage.SkippedManifests[0].Reason)
+}
+
+func TestLabelSelectorKeysStillMaskedWhileValuesPreserved(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	resPseudonym, err := transformer.Transform("res", "secret-app")
+	require.NoError(t, err)
+	nsPseudonym, err := transformer.Transform("ns", "secret-ns")
+	require.NoError(t, err)
+	valPseudonym, err := transformer.Transform("lbl", "2")
+	require.NoError(t, err)
+	// Resource named like the generated label value pseudonym must not overwrite the value.
+	resClashPseudonym, err := transformer.Transform("res", valPseudonym)
+	require.NoError(t, err)
+	require.NotEqual(t, valPseudonym, resClashPseudonym)
+	setValA, err := transformer.Transform("lbl", "alpha")
+	require.NoError(t, err)
+	setValB, err := transformer.Transform("lbl", "beta")
+	require.NoError(t, err)
+	eqVal, err := transformer.Transform("lbl", "prod")
+	require.NoError(t, err)
+	// Resource name containing "in" as substring must not split as set operator.
+	domainPseudonym, err := transformer.Transform("res", "domain")
+	require.NoError(t, err)
+
+	diagnostic := "labelSelector: secret-app, !secret-ns, secret-app=prod, secret-ns in (alpha,beta), domain=prod, size > 2, fieldSelector: , reason: resource \"" + valPseudonym + "\" forbidden"
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls:  []cautils.FailedGVRPull{{Error: diagnostic}},
+		PartialGVRPulls: []cautils.PartialGVRPull{{Error: diagnostic}},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+
+	want := "labelSelector: " + resPseudonym +
+		", !" + nsPseudonym +
+		", " + resPseudonym + "=" + eqVal +
+		", " + nsPseudonym + " in (" + setValA + "," + setValB + ")" +
+		", " + domainPseudonym + "=" + eqVal +
+		", size > " + valPseudonym +
+		", fieldSelector: , reason: resource \"" + resClashPseudonym + "\" forbidden"
+	require.Equal(t, want, coverage.FailedGVRPulls[0].Error)
+	require.Equal(t, want, coverage.PartialGVRPulls[0].Error)
+}
+
+func TestLabelSelectorSetOperatorKeysAndWhitespace(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	inPseudonym, err := transformer.Transform("res", "in")
+	require.NoError(t, err)
+	notinPseudonym, err := transformer.Transform("ns", "notin")
+	require.NoError(t, err)
+	appPseudonym, err := transformer.Transform("res", "secret-app")
+	require.NoError(t, err)
+	valPseudonym, err := transformer.Transform("lbl", "2")
+	require.NoError(t, err)
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "leading-space in key",
+			in:   "labelSelector:  in in (2), fieldSelector: , reason: retry",
+			want: "labelSelector:  " + inPseudonym + " in (" + valPseudonym + "), fieldSelector: , reason: retry",
+		},
+		{
+			name: "leading-space notin key",
+			in:   "labelSelector:  notin in (2), fieldSelector: , reason: retry",
+			want: "labelSelector:  " + notinPseudonym + " in (" + valPseudonym + "), fieldSelector: , reason: retry",
+		},
+		{
+			name: "LF before set operator",
+			in:   "labelSelector: secret-app\nin (2), fieldSelector: , reason: retry",
+			want: "labelSelector: " + appPseudonym + "\nin (" + valPseudonym + "), fieldSelector: , reason: retry",
+		},
+		{
+			name: "CR before set operator",
+			in:   "labelSelector: secret-app\rin (2), fieldSelector: , reason: retry",
+			want: "labelSelector: " + appPseudonym + "\rin (" + valPseudonym + "), fieldSelector: , reason: retry",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			coverage := &cautils.ScanCoverage{
+				FailedGVRPulls:  []cautils.FailedGVRPull{{Error: tc.in}},
+				PartialGVRPulls: []cautils.PartialGVRPull{{Error: tc.in}},
+			}
+			require.NoError(t, transformScanCoverage(coverage, transformer))
+			require.Equal(t, tc.want, coverage.FailedGVRPulls[0].Error)
+			require.Equal(t, tc.want, coverage.PartialGVRPulls[0].Error)
+		})
+	}
+}
+
+func TestLabelSelectorEncryptedEnvelopeNotSplitOnCommas(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	// Register a resource whose name appears inside the encrypted envelope's
+	// comma-separated segments to prove the envelope is never split or rewritten.
+	nonceClashPseudonym, err := transformer.Transform("res", "noncefrag")
+	require.NoError(t, err)
+	appPseudonym, err := transformer.Transform("res", "secret-app")
+	require.NoError(t, err)
+
+	envelope := "ENC[AES256_GCM,noncefrag,ciphertext==]"
+	diagnostic := "labelSelector: secret-app=" + envelope + ", size > " + envelope + ", fieldSelector: , reason: noncefrag"
+	got := transformer.replaceKnownIdentitiesWithProtectedSpans(diagnostic, nil)
+
+	want := "labelSelector: " + appPseudonym + "=" + envelope + ", size > " + envelope + ", fieldSelector: , reason: " + nonceClashPseudonym
+	require.Equal(t, want, got)
+}
+
+func TestLabelSelectorNonNumericComparisonOperandMasked(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	appPseudonym, err := transformer.Transform("res", "secret-app")
+	require.NoError(t, err)
+	nsPseudonym, err := transformer.Transform("ns", "secret-ns")
+	require.NoError(t, err)
+	numPseudonym, err := transformer.Transform("lbl", "2")
+	require.NoError(t, err)
+	// A resource matching the numeric label pseudonym must not overwrite the numeric operand.
+	_, err = transformer.Transform("res", numPseudonym)
+	require.NoError(t, err)
+
+	diagnostic := "labelSelector: size > secret-app, tier < secret-ns, count > 2, fieldSelector: , reason: retry"
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls:  []cautils.FailedGVRPull{{Error: diagnostic}},
+		PartialGVRPulls: []cautils.PartialGVRPull{{Error: diagnostic}},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+
+	want := "labelSelector: size > " + appPseudonym + ", tier < " + nsPseudonym + ", count > " + numPseudonym + ", fieldSelector: , reason: retry"
+	require.Equal(t, want, coverage.FailedGVRPulls[0].Error)
+	require.Equal(t, want, coverage.PartialGVRPulls[0].Error)
+}
+
+func TestLabelSelectorUntransformedPseudonymAndTrailingTextMasked(t *testing.T) {
+	transformer := newRecordingTransformer(NewMappingTransformer())
+
+	// Existing label pseudonym `p` for "2", plus a real resource whose name is literally `p`.
+	labelPseudonym, err := transformer.Transform("lbl", "2")
+	require.NoError(t, err)
+	resForLabelPseudonym, err := transformer.Transform("res", labelPseudonym)
+	require.NoError(t, err)
+	require.NotEqual(t, labelPseudonym, resForLabelPseudonym)
+	appPseudonym, err := transformer.Transform("res", "secret-app")
+	require.NoError(t, err)
+
+	// In `size > p`, `p` was never transformed as a numeric operand so it must
+	// be masked as the real resource name. In `app in (2) secret-app`, only
+	// the transformed `(2)` span is protected, so trailing `secret-app` must be masked.
+	diagnostic := "labelSelector: size > " + labelPseudonym + ", app in (2) secret-app, fieldSelector: , reason: retry"
+	coverage := &cautils.ScanCoverage{
+		FailedGVRPulls:  []cautils.FailedGVRPull{{Error: diagnostic}},
+		PartialGVRPulls: []cautils.PartialGVRPull{{Error: diagnostic}},
+	}
+	require.NoError(t, transformScanCoverage(coverage, transformer))
+
+	want := "labelSelector: size > " + resForLabelPseudonym + ", app in (" + labelPseudonym + ") " + appPseudonym + ", fieldSelector: , reason: retry"
+	require.Equal(t, want, coverage.FailedGVRPulls[0].Error)
+	require.Equal(t, want, coverage.PartialGVRPulls[0].Error)
+}
