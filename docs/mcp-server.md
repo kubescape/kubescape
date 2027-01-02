@@ -659,6 +659,35 @@ On truncated pages, `narrow_with` gives the number of rows per namespace, so a c
 }
 ```
 
+#### `fix_plan`
+
+Answer "which few changes remove the most risk?" from the vulnerability reports Kubescape has already stored. `what_to_fix_first` ranks workloads; `fix_plan` turns the same findings into actions, as described in section 7.10 of the [Fix What Matters proposal](https://github.com/kubescape/designs-and-proposals/blob/main/proposals/fix-what-matters.md). It is read-only, never starts a scan and never applies anything.
+
+Each action upgrades the packages of one image: the image the container's report was made for (its `kubescape.io/image-tag` annotation, or that of the image report the workload's `VulnerabilityManifestSummary` names). Images are written with their registry, in lower case (also when the reference names the registry in upper case, such as `INDEX.DOCKER.IO`), so `docker.io/library/nginx:1.25` and `nginx:1.25` are one action, and one action clears its findings in every workload that runs the image. Reports with the same tag but different digests (`image_id`, from the report's `kubescape.io/image-id`) are different actions, because a tag such as `latest` can name images with different packages over time.
+
+- A workload whose pod template now names another image stays in the action, gives that image per container in `runs_now`, and is named in `warnings`, because its report may be out of date. A pod template that pins the report's digest (`nginx:1.25@sha256:...`) names the same image.
+- A report without a tag falls back to the image in the live pod template. If the report gives a digest and the pod template pins another one, the container's findings are left out of the plan and `warnings` names it. If the pod template names a tag, which cannot be checked against the report's digest, the container is listed in `image_unverified` and in `warnings`.
+
+A CVE can be fixed in several release lines, so it can list several fixed versions above the installed one. For the package, `fix_version` is the lowest version known to fix every CVE it lists. A version fixes a CVE when it is one of the CVE's fixed versions, when it is at or above all of them, or when it is on the release line of the nearest fix below it, that is, it shares more leading numbers with that fix than with the nearest fix above it. With fixes 1.26.10 and 1.27.3, 1.26.11 fixes the CVE; with fixes 20.20.2, 22.22.2 and 24.14.1, 22.23.5 does (node's release lines are its major versions). A version on a line whose fix is still above it does not: with the package at 1.2.3, CVE-A fixed in 1.2.5 and 1.3.1, and CVE-B fixed in 1.3.0, `fix_version` is 1.3.1, since 1.3.0 is on the 1.3 line that CVE-A still affects. A version as close to the fix below as to the fix above is not counted. Versions are compared the way grype compares them for the package's type (Debian, RPM, Alpine, Go, Maven, Python, and so on). The fixed version is compared with the version grype matched the CVE on (the match's `searchedBy`), which for a Debian binary package is often its source package: `bsdutils 1:2.38.1-5+b1` is matched as `util-linux 2.38.1-5`, and its fix `2.38.1-5+deb12u1` is for that version. The package then gives `matched_as` (name and version), and its `fix_version` can look lower than its own `version`. Without `searchedBy`, the package's own version is used. A version at or below the compared one is not an upgrade. A CVE whose fixed versions are all at or below it, or cannot be compared, is not cleared by the action: it stays in `score_after`, is listed under the action's `unresolved` with the fixed versions and the reason, and is counted in `counts.unresolved`. An image with no package that has a known upgrade is not an action, and `warnings` names it.
+
+Each finding belongs to the image whose report lists it, by digest, and gets the fixed versions that report gives. After a rollout, one container can have reports for two images (kubevuln names reports by ReplicaSet, and the old report stays until storage removes it), and `what_to_fix_first` counts the findings of both. A finding only one of them lists is planned for that image. A finding both list is an upgrade of each, so it is listed under both actions, but neither action clears it alone: the other report still has it. `counts.in_several_images` counts these findings, and `warnings` names each container with its images. The `searchedBy` version is read from the finding's own report.
+
+Actions are ranked by `score_cleared`: over the workloads that run the image, the sum of the score (as in `what_to_fix_first`) of the most urgent finding the action clears in each. Ties are broken by the loaded Critical and High findings the action clears, then by all the findings it clears, then by the highest severity it clears, then by image name and digest. Each workload also gives `score_before` (its score in `what_to_fix_first`) and `score_after` (the score of its most urgent finding the action does not clear), so a client can see when a workload stays urgent because of findings with no fix or no known upgrade. A workload that runs the image is listed even when the action clears none of its findings, with `score_after` equal to `score_before`.
+
+The image tag that contains the fixed packages is not known to Kubescape: the action says which packages to upgrade, and the image's maintainer provides the tag.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | string | No | Only plan for workloads in this namespace (default: cluster-wide) |
+| `min_severity` | string | No | Lowest severity to consider: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `exposure` | string | No | Only plan for workloads with these exposure values, comma-separated: `external`, `open`, `unknown`, `isolated` |
+| `loaded_only` | boolean | No | Only count findings whose package is loaded; `unknown` is kept because it is not proof the package is unused |
+| `limit` | number | No | Actions to return, 1 to 50 (default 10) |
+| `top_packages` | number | No | Packages to list per action, 1 to 50 (default 5), and as many `unresolved` entries. `packages_total` and `unresolved_total` count all of them. Each lists up to 5 CVEs, most severe first; `cves_total` counts all of them. |
+
+When there are more actions than `limit`, `truncated` is `true` and `narrow_with` gives the number of actions per namespace. If neither the report nor the live workload gives the image of a container, its findings are left out of the plan and `warnings` names the container.
+
 ### Configuration Tools
 
 #### `list_configuration_security_scan_manifests`
