@@ -1011,11 +1011,41 @@ and the JSON report lists the affected IDs in
 `scanCoverage.missingNamespaceControls`.
 
 This applies to errors that stop a whole control. An expression in a CEL policy
-that does not compile or exceeds its cost budget is recorded for each resource
-instead: the scan logs a warning and skips the resource for that control. By
-itself, such an error fails neither `--severity-threshold` nor
-`--fail-coverage-below 100`. Check the scan log for `CEL evaluation error` when
-you add a CEL policy with `--custom-rules`.
+that does not compile, or that exhausts the policy's shared cost budget, is
+handled for each resource instead, and the outcome depends on the rest of the
+policy:
+
+- Such an error in a validation or match condition logs a warning and skips the
+  resource for that control. By itself, the skip fails neither
+  `--severity-threshold` nor `--fail-coverage-below 100`.
+- If another validation in the same policy is still evaluated and is violated,
+  the resource is reported as failed rather than skipped, and that failure
+  counts for `--severity-threshold`. A broken match condition stops the
+  validations from running, so it does not lead to this.
+- A match condition that does not compile is ignored, without a warning, when
+  another match condition is false, unless a later condition runs out of
+  budget: the policy does not apply to the resource.
+- A `messageExpression` with such an error does not change the verdict. The
+  violation is reported with the static `message`, or a default one, and the
+  `messageExpression` error is not logged.
+
+A runtime error in a validation or match condition, including exceeding the
+per-expression cost limit, follows the policy's `failurePolicy` instead. Under
+`Fail`, the default, the resource is reported as failed. Under `Ignore`, the
+error is ignored without a warning: the validation passes, or, for a match
+condition, the policy does not apply. A false match condition still excludes the
+resource in either case, unless a later condition exhausts the shared budget, in
+which case the scan logs a warning and skips it. A runtime error in a
+`messageExpression` does not follow `failurePolicy`: the violation stands, with
+the fallback message.
+
+When several match conditions have errors and none is false, the first error
+decides the outcome, unless the shared budget runs out. For example, a compile
+error listed before a runtime error skips the resource with a warning, even
+under `Fail`.
+
+Check the scan log for `CEL evaluation error` when you add a CEL policy with
+`--custom-rules`, but do not rely on it to catch every broken expression.
 
 ### Scan coverage reporting across output formats
 
