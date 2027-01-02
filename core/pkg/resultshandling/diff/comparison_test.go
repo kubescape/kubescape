@@ -373,6 +373,9 @@ func TestComputeEvidence_StatusTransitions(t *testing.T) {
 		{name: "failed to error is incomparable", baseStatus: "failed", headStatus: "error", wantIncomparable: 1},
 		{name: "failed to passed not evaluated is incomparable", baseStatus: "failed", headStatus: "passed", headSubStatus: "notEvaluated", wantIncomparable: 1},
 		{name: "not evaluated passed to failed is incomparable", baseStatus: "passed", baseSubStatus: "notEvaluated", headStatus: "failed", wantIncomparable: 1},
+		{name: "failed to passed with incomplete coverage is incomparable", baseStatus: "failed", headStatus: "passed", headSubStatus: "incompleteCoverage", wantIncomparable: 1},
+		{name: "incomplete coverage passed to failed is incomparable", baseStatus: "passed", baseSubStatus: "incompleteCoverage", headStatus: "failed", wantIncomparable: 1},
+		{name: "failed to passed with exceptions is resolved", baseStatus: "failed", headStatus: "passed", headSubStatus: "w/exceptions", wantResolved: 1},
 	}
 
 	for _, test := range tests {
@@ -397,6 +400,27 @@ func TestComputeEvidence_StatusTransitions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The sub-status of an accepted exception replaces incompleteCoverage on the
+// control, so only the rule still tells that the pass is not conclusive.
+func TestComputeEvidence_ExceptionDoesNotHideIncompleteCoverage(t *testing.T) {
+	failed := failedControlWithRules(testControl, "Control", failedRule(testRule, evidencePath{}))
+	passed := makeControl(testControl, "Control", "passed")
+	passed.Status.SubStatus = "w/exceptions"
+	incomplete := passedRule(testRule)
+	incomplete.SubStatus = "incompleteCoverage"
+	excepted := passedRule("excepted-rule")
+	excepted.SubStatus = "w/exceptions"
+	passed.Rules = []ruleEntry{excepted, incomplete}
+
+	resolved := computeReports(t, evidenceReport(testResource, failed), evidenceReport(testResource, passed))
+	assert.Empty(t, resolved.Resolved)
+	assert.Len(t, resolved.Incomparable, 1)
+
+	added := computeReports(t, evidenceReport(testResource, passed), evidenceReport(testResource, failed))
+	assert.Empty(t, added.New)
+	assert.Len(t, added.Incomparable, 1)
 }
 
 func TestComputeEvidence_AbsentFailureResolutionSafety(t *testing.T) {
