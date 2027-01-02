@@ -1536,10 +1536,15 @@ func closesFixRegion(delta []string, index int) bool {
 // FixPath. This is a second, independent place FixPath.Value gets
 // serialized into the report -- separate from the Message.Text path
 // addResult builds via AssistedRemediationPathsWithCurrentValuesFiltered --
-// so it applies the same isSensitivePath redaction itself rather than
-// relying on that filtering having already happened. kind == "" (the
-// resource lookup that would have supplied it missed) is treated as
-// sensitive: fail closed rather than guess a value is safe to reveal.
+// so it applies the same isSensitivePath check itself rather than relying on
+// that filtering having already happened. kind == "" (the resource lookup
+// that would have supplied it missed) is treated as sensitive: fail closed
+// rather than guess a value is safe to reveal.
+//
+// A fix is an edit a viewer can apply, so a withheld value cannot be replaced
+// by a placeholder: applying it would write the placeholder into the manifest.
+// Without --show-secrets such a fix is left out; the message's affected fields
+// still name it, redacted.
 func collectFixes(ctx context.Context, cache *fixReportCache, result *sarif.Result, ac resourcesresults.ResourceAssociatedControl, opaSessionObj *cautils.OPASessionObj, resourceID string, filepath string, rsrcAbsPath string, kind string, showSecrets bool) {
 	// the index is the resource's, not a fix path's, so without one there is
 	// nothing to report
@@ -1559,10 +1564,11 @@ func collectFixes(ctx context.Context, cache *fixReportCache, result *sarif.Resu
 				continue
 			}
 
-			value := rulePaths.FixPath.Value
 			if !showSecrets && (kind == "" || isSensitivePath(kind, fixPath)) {
-				value = redactedValue
+				// The value is withheld, so there is no correct edit to offer.
+				continue
 			}
+			value := rulePaths.FixPath.Value
 
 			// Empty means the path is not a plain yaml path and must not be
 			// evaluated as a yq expression.

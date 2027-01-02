@@ -184,7 +184,7 @@ func TestBracketedKeyRedaction(t *testing.T) {
 			// valueFrom is a reference; the Secret it names is redacted by kind.
 			name: "env valueFrom is a reference, not a literal",
 			kind: "Deployment",
-			path: "spec.containers[0]['env'][0].valueFrom.secretKeyRef.name",
+			path: "spec.template.spec.containers[0]['env'][0].valueFrom.secretKeyRef.name",
 			want: false,
 		},
 		{
