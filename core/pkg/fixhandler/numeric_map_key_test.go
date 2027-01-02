@@ -208,3 +208,95 @@ func TestJSONNumericMapKeyPreservesValidFixes(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONFallbackRejectsMappingSequenceBypasses(t *testing.T) {
+	cases := []struct {
+		name      string
+		path      string
+		values    string
+		wantError string
+	}{
+		{
+			"numeric_index_on_mapping",
+			"spec.values[0]['0']",
+			`{"0":["old","keep"]}`,
+			"cannot apply sequence index",
+		},
+		{
+			"star_pattern",
+			`spec.values."foo*"['0']`,
+			`{"fooA":["old","keep"]}`,
+			"nonliteral key",
+		},
+		{
+			"question_pattern",
+			`spec.values."foo?"['0']`,
+			`{"fooA":["old","keep"]}`,
+			"nonliteral key",
+		},
+		{
+			"literal_and_pattern_match",
+			`spec.values."foo*"['0']`,
+			`{"foo*":{"0":"old"},"fooA":["old","keep"]}`,
+			"nonliteral key",
+		},
+	}
+
+	inputs := []struct {
+		name     string
+		metadata string
+	}{
+		{"ordinary_JSON", `{"name":"first"}`},
+		{"escape_fallback", `{"name":"first","annotations":{"path":"a\/b"}}`},
+	}
+
+	for _, tc := range cases {
+		for _, input := range inputs {
+			t.Run(tc.name+"/"+input.name, func(t *testing.T) {
+				content := `{"apiVersion":"v1","kind":"Pod","metadata":` +
+					input.metadata +
+					`,"spec":{"values":` + tc.values + `}}`
+
+				expression := FixPathToValidYamlExpression(tc.path, "updated", 0)
+				require.NotEmpty(t, expression)
+
+				got, err := applyFixToJSONContent(
+					context.Background(), content, expression, fixesFor(expression),
+				)
+
+				t.Logf("Expression: %s", expression)
+				t.Logf("Result: %q", got)
+				t.Logf("Error: %v", err)
+
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tc.wantError)
+				assert.Empty(t, got)
+
+				if input.name == "escape_fallback" || tc.name == "numeric_index_on_mapping" {
+					got, err = applyFixToFileContent(
+						context.Background(), "pod.json", content, fixesFor(expression),
+					)
+					require.Error(t, err)
+					require.Contains(t, err.Error(), tc.wantError)
+					assert.Empty(t, got)
+				}
+			})
+		}
+	}
+}
+
+func TestJSONFallbackPreservesLiteralPatternKey(t *testing.T) {
+	const input = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first","annotations":{"path":"a\/b"}},"spec":{"values":{"foo*":{"0":"old"},"keep":"untouched"}}}`
+	const want = `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"first","annotations":{"path":"a\/b"}},"spec":{"values":{"foo*":{"0":"updated"},"keep":"untouched"}}}`
+
+	expression := FixPathToValidYamlExpression(
+		`spec.values."foo*"['0']`, "updated", 0,
+	)
+	require.NotEmpty(t, expression)
+
+	got, err := applyFixToJSONContent(
+		context.Background(), input, expression, fixesFor(expression),
+	)
+	require.NoError(t, err)
+	assert.JSONEq(t, want, got)
+}

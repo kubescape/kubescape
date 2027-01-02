@@ -132,7 +132,31 @@ func validateJSONMappingPath(node *yqlib.CandidateNode, path []yamlPathPart) err
 		if node.Kind == yqlib.SequenceNode {
 			return fmt.Errorf("cannot apply mapping key %q to a JSON sequence; re-scan and use the new report", part.key)
 		}
-		return validateJSONMappingPath(mappingValue(node, part.key), path[1:])
+
+		if node.Kind != yqlib.MappingNode {
+			return nil
+		}
+
+		// yq treats '*' and '?' in mapping keys as patterns, even when
+		// quoted. Fix paths identify literal keys, not mapping patterns.
+		// Reject expanded matches rather than editing unintended keys.
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := node.Content[i].Value
+			if !matchesJSONMappingKey(key, part.key) {
+				continue
+			}
+			if key != part.key {
+				return fmt.Errorf("mapping key %q would match nonliteral key %q; re-scan and use the new report", part.key, key)
+			}
+			if err := validateJSONMappingPath(node.Content[i+1], path[1:]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if node.Kind == yqlib.MappingNode {
+		return fmt.Errorf("cannot apply sequence index to a JSON mapping; re-scan and use the new report")
 	}
 
 	if node.Kind != yqlib.SequenceNode {
@@ -153,6 +177,38 @@ func validateJSONMappingPath(node *yqlib.CandidateNode, path []yamlPathPart) err
 	}
 
 	return validateJSONMappingPath(node.Content[part.index], path[1:])
+}
+
+// matchesJSONMappingKey follows yq's byte-based mapping-key pattern semantics:
+// '*' matches zero or more bytes and '?' matches one byte.
+func matchesJSONMappingKey(name, pattern string) bool {
+	ni, pi := 0, 0
+	star, retry := -1, 0
+
+	for ni < len(name) {
+		switch {
+		case pi < len(pattern) && pattern[pi] == '*':
+			star = pi
+			retry = ni
+			pi++
+		case pi < len(pattern) &&
+			(pattern[pi] == '?' || pattern[pi] == name[ni]):
+			ni++
+			pi++
+		case star >= 0:
+			retry++
+			ni = retry
+			pi = star + 1
+		default:
+			return false
+		}
+	}
+
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+
+	return pi == len(pattern)
 }
 
 // jsonLayout is the whitespace a JSON manifest was written with: the indent
