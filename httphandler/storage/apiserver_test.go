@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
 	"github.com/kubescape/k8s-interface/names"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/opa-utils/objectsenvelopes"
@@ -22,6 +25,7 @@ import (
 	"github.com/kubescape/storage/pkg/generated/clientset/versioned/fake"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
@@ -439,7 +443,7 @@ func TestGetWorkloadScanK8sResourceName(t *testing.T) {
 					Namespace: "namespace-2",
 				},
 			},
-			expected: "serviceaccount-sa-2-role-myrole-rolebinding-myrolebinding",
+			expected: "serviceaccount-sa-2-role-myrole-rolebinding-myrolebinding-5585-797e",
 		},
 		{
 			name: "with related objects (cluster role, cluster rolebinding)",
@@ -458,7 +462,25 @@ func TestGetWorkloadScanK8sResourceName(t *testing.T) {
 					Name: "myrolebinding",
 				},
 			},
-			expected: "serviceaccount-sa-1-clusterrole-myrole-clusterrolebinding-myrolebinding",
+			expected: "serviceaccount-sa-1-clusterrole-myrole-clusterrolebinding-myrolebinding-e3e3-ca02",
+		},
+		{
+			name: "with related objects (group, cluster role, cluster rolebinding)",
+			resource: &FakeMetadata{
+				Kind: "Group",
+				Name: "system:authenticated",
+			},
+			relatedObjects: []workloadinterface.IMetadata{
+				&FakeMetadata{
+					Kind: "ClusterRole",
+					Name: "secret-reader",
+				},
+				&FakeMetadata{
+					Kind: "ClusterRoleBinding",
+					Name: "authenticated-secret-reader",
+				},
+			},
+			expected: "group-system-authenticated-clusterrole-secret-reader-clusterrolebinding-authenticated-secret-reader",
 		},
 	}
 
@@ -1153,6 +1175,226 @@ func TestStorePostureReportResults_SkipsSameCategoryRBACObjects(t *testing.T) {
 	assert.NoError(t, listErr)
 	assert.Len(t, summaries.Items, 1)
 	assert.Equal(t, "pod-test-pod", summaries.Items[0].Name)
+}
+
+func rbacObject(kind, namespace, name string) map[string]any {
+	metadata := map[string]any{"name": name}
+	if namespace != "" {
+		metadata["namespace"] = namespace
+	}
+	return map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       kind,
+		"metadata":   metadata,
+	}
+}
+
+func rbacFinding(subjectKind, subjectNamespace, subjectName string, role, binding map[string]any) map[string]any {
+	finding := map[string]any{
+		"kind":           subjectKind,
+		"name":           subjectName,
+		"relatedObjects": []any{role, binding},
+	}
+	if subjectNamespace != "" {
+		finding["namespace"] = subjectNamespace
+	}
+	return finding
+}
+
+type rbacReportEntry struct {
+	resourceID string
+	finding    map[string]any
+	failed     []string
+}
+
+// rbacReport builds a timestamped report in which each finding fails its controls.
+func rbacReport(generatedAt time.Time, entries ...rbacReportEntry) *v2.PostureReport {
+	pr := &v2.PostureReport{ReportGenerationTime: generatedAt}
+	pr.SummaryDetails.Controls = reportsummary.ControlSummaries{}
+	for _, entry := range entries {
+		var associated []resourcesresults.ResourceAssociatedControl
+		for _, id := range entry.failed {
+			pr.SummaryDetails.Controls[id] = reportsummary.ControlSummary{
+				ControlID:  id,
+				StatusInfo: apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			}
+			associated = append(associated, resourcesresults.ResourceAssociatedControl{
+				ControlID: id,
+				Status:    apis.StatusInfo{InnerStatus: apis.StatusFailed},
+			})
+		}
+		pr.Resources = append(pr.Resources, reporthandling.Resource{ResourceID: entry.resourceID, Object: entry.finding})
+		pr.Results = append(pr.Results, resourcesresults.Result{ResourceID: entry.resourceID, AssociatedControls: associated})
+	}
+	return pr
+}
+
+var rbacReportTime = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+
+// teamRBACReport reports the same ServiceAccount, Role and RoleBinding names in
+// team-a and team-b: team-a fails C-0015 and C-0041, team-b only C-0015.
+func teamRBACReport(generatedAt time.Time) *v2.PostureReport {
+	teamFinding := func(namespace string) map[string]any {
+		return rbacFinding("ServiceAccount", namespace, "app",
+			rbacObject("Role", namespace, "app-secrets-reader"),
+			rbacObject("RoleBinding", namespace, "app-secrets-reader"))
+	}
+	return rbacReport(generatedAt,
+		rbacReportEntry{resourceID: "team-a/ServiceAccount/app", finding: teamFinding("team-a"), failed: []string{"C-0015", "C-0041"}},
+		rbacReportEntry{resourceID: "team-b/ServiceAccount/app", finding: teamFinding("team-b"), failed: []string{"C-0015"}},
+	)
+}
+
+func newRBACStore() *APIServerStore {
+	//nolint:staticcheck // The pinned storage client lacks the summary apply schema required by NewClientset.
+	client := fake.NewSimpleClientset()
+	return &APIServerStore{
+		StorageClient:         client.SpdxV1beta1(),
+		namespace:             "kubescape",
+		continuousPostureScan: true,
+	}
+}
+
+func TestStorePostureReportResults_KeepsRBACRecordsOfDifferentNamespacesApart(t *testing.T) {
+	ctx := context.Background()
+	store := newRBACStore()
+
+	require.NoError(t, store.StorePostureReportResults(ctx, teamRBACReport(rbacReportTime)))
+
+	wantControls := map[string][]string{
+		"team-a": {"C-0015", "C-0041"},
+		"team-b": {"C-0015"},
+	}
+
+	summaries, err := store.StorageClient.WorkloadConfigurationScanSummaries("kubescape").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, summaries.Items, 2)
+	var summaryNamespaces []string
+	for _, item := range summaries.Items {
+		namespace := item.Labels[helpersv1.RelatedNamespaceMetadataKey]
+		summaryNamespaces = append(summaryNamespaces, namespace)
+		assert.ElementsMatch(t, wantControls[namespace], slices.Collect(maps.Keys(item.Spec.Controls)), item.Name)
+		assert.Equal(t, namespace, item.Labels[helpersv1.RoleNamespaceMetadataKey], item.Name)
+		assert.Contains(t, item.Annotations[helpersv1.WlidMetadataKey], "/namespace-"+namespace+"/rolebinding-app-secrets-reader", item.Name)
+	}
+	assert.ElementsMatch(t, []string{"team-a", "team-b"}, summaryNamespaces)
+
+	scans, err := store.StorageClient.WorkloadConfigurationScans("kubescape").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, scans.Items, 2)
+	var scanNamespaces []string
+	for _, item := range scans.Items {
+		namespace := item.Labels[helpersv1.RelatedNamespaceMetadataKey]
+		scanNamespaces = append(scanNamespaces, namespace)
+		assert.ElementsMatch(t, wantControls[namespace], slices.Collect(maps.Keys(item.Spec.Controls)), item.Name)
+		assert.Equal(t, namespace, item.Labels[helpersv1.RoleNamespaceMetadataKey], item.Name)
+		assert.Contains(t, item.Annotations[helpersv1.WlidMetadataKey], "/namespace-"+namespace+"/rolebinding-app-secrets-reader", item.Name)
+		require.Len(t, item.Spec.RelatedObjects, 2, item.Name)
+		for _, related := range item.Spec.RelatedObjects {
+			assert.Equal(t, namespace, related.Namespace, item.Name)
+		}
+	}
+	assert.ElementsMatch(t, []string{"team-a", "team-b"}, scanNamespaces)
+}
+
+func TestStorePostureReportResults_KeepsClusterRoleBindingSubjectsApart(t *testing.T) {
+	ctx := context.Background()
+	store := newRBACStore()
+	role := rbacObject("ClusterRole", "", "secret-reader")
+	binding := rbacObject("ClusterRoleBinding", "", "ci-secret-reader")
+	pr := rbacReport(rbacReportTime,
+		rbacReportEntry{resourceID: "ci-a/ServiceAccount/default", finding: rbacFinding("ServiceAccount", "ci-a", "default", role, binding), failed: []string{"C-0015"}},
+		rbacReportEntry{resourceID: "ci-b/ServiceAccount/default", finding: rbacFinding("ServiceAccount", "ci-b", "default", role, binding), failed: []string{"C-0015"}},
+	)
+
+	require.NoError(t, store.StorePostureReportResults(ctx, pr))
+
+	summaries, err := store.StorageClient.WorkloadConfigurationScanSummaries("kubescape").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, summaries.Items, 2)
+	var namespaces []string
+	for _, item := range summaries.Items {
+		namespaces = append(namespaces, item.Labels[helpersv1.RelatedNamespaceMetadataKey])
+	}
+	assert.ElementsMatch(t, []string{"ci-a", "ci-b"}, namespaces)
+}
+
+const legacyTeamRBACRecordName = "serviceaccount-app-role-app-secrets-reader-rolebinding-app-secrets-reader"
+
+// createLegacyTeamRBACRecord stores a summary and a scan under the name an
+// older scanner gave the team-a and team-b findings.
+func createLegacyTeamRBACRecord(t *testing.T, store *APIServerStore, labels map[string]string, reportTime time.Time) (*v1beta1.WorkloadConfigurationScanSummary, *v1beta1.WorkloadConfigurationScan) {
+	t.Helper()
+	ctx := context.Background()
+	meta := metav1.ObjectMeta{
+		Name:        legacyTeamRBACRecordName,
+		Namespace:   "kubescape",
+		Labels:      labels,
+		Annotations: map[string]string{reportCreatedAtAnnotation: reportTime.Format(time.RFC3339Nano)},
+	}
+	summary, err := store.StorageClient.WorkloadConfigurationScanSummaries("kubescape").Create(ctx, &v1beta1.WorkloadConfigurationScanSummary{ObjectMeta: meta}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	scan, err := store.StorageClient.WorkloadConfigurationScans("kubescape").Create(ctx, &v1beta1.WorkloadConfigurationScan{ObjectMeta: meta}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	return summary, scan
+}
+
+func assertLegacyTeamRBACRecordKept(t *testing.T, store *APIServerStore, summary *v1beta1.WorkloadConfigurationScanSummary, scan *v1beta1.WorkloadConfigurationScan) {
+	t.Helper()
+	ctx := context.Background()
+	gotSummary, err := store.StorageClient.WorkloadConfigurationScanSummaries("kubescape").Get(ctx, legacyTeamRBACRecordName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, summary, gotSummary)
+	gotScan, err := store.StorageClient.WorkloadConfigurationScans("kubescape").Get(ctx, legacyTeamRBACRecordName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, scan, gotScan)
+}
+
+func TestStorePostureReportResults_RemovesLegacySharedRBACRecord(t *testing.T) {
+	ctx := context.Background()
+	store := newRBACStore()
+	createLegacyTeamRBACRecord(t, store, map[string]string{helpersv1.RbacResourceMetadataKey: "true"}, rbacReportTime.Add(-time.Hour))
+
+	require.NoError(t, store.StorePostureReportResults(ctx, teamRBACReport(rbacReportTime)))
+
+	_, err := store.StorageClient.WorkloadConfigurationScanSummaries("kubescape").Get(ctx, legacyTeamRBACRecordName, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "legacy summary still exists: %v", err)
+	_, err = store.StorageClient.WorkloadConfigurationScans("kubescape").Get(ctx, legacyTeamRBACRecordName, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "legacy scan still exists: %v", err)
+
+	summaries, err := store.StorageClient.WorkloadConfigurationScanSummaries("kubescape").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Len(t, summaries.Items, 2)
+	scans, err := store.StorageClient.WorkloadConfigurationScans("kubescape").List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	assert.Len(t, scans.Items, 2)
+}
+
+func TestStorePostureReportResults_KeepsLegacyNamedRecordWrittenByANewerReport(t *testing.T) {
+	store := newRBACStore()
+	summary, scan := createLegacyTeamRBACRecord(t, store, map[string]string{helpersv1.RbacResourceMetadataKey: "true"}, rbacReportTime.Add(time.Hour))
+
+	require.NoError(t, store.StorePostureReportResults(context.Background(), teamRBACReport(rbacReportTime)))
+
+	assertLegacyTeamRBACRecordKept(t, store, summary, scan)
+}
+
+func TestStorePostureReportResults_KeepsLegacyNamedRecordWithoutRBACLabel(t *testing.T) {
+	store := newRBACStore()
+	summary, scan := createLegacyTeamRBACRecord(t, store, nil, rbacReportTime.Add(-time.Hour))
+
+	require.NoError(t, store.StorePostureReportResults(context.Background(), teamRBACReport(rbacReportTime)))
+
+	assertLegacyTeamRBACRecordKept(t, store, summary, scan)
+}
+
+func TestStorePostureReportResults_KeepsLegacyRBACRecordWithoutReportTime(t *testing.T) {
+	store := newRBACStore()
+	summary, scan := createLegacyTeamRBACRecord(t, store, map[string]string{helpersv1.RbacResourceMetadataKey: "true"}, rbacReportTime.Add(-time.Hour))
+
+	require.NoError(t, store.StorePostureReportResults(context.Background(), teamRBACReport(time.Time{})))
+
+	assertLegacyTeamRBACRecordKept(t, store, summary, scan)
 }
 
 func TestMergeWorkloadConfigurationScanSpec(t *testing.T) {

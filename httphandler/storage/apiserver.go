@@ -2,10 +2,13 @@ package storage
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/armosec/utils-k8s-go/wlid"
@@ -163,7 +166,9 @@ func (a *APIServerStore) StorePostureReportResults(ctx context.Context, pr *v2.P
 			if firstStoreErr == nil {
 				firstStoreErr = fmt.Errorf("%s: %w", workloadScan.Name, storeErr)
 			}
+			continue
 		}
+		a.removeLegacyRBACRecord(ctx, pr, &pr.Results[i], workloadScan)
 	}
 	if recoveredResources > 0 {
 		logger.L().Ctx(ctx).Warning("recovered missing per-resource controls from aggregate posture summary",
@@ -174,6 +179,64 @@ func (a *APIServerStore) StorePostureReportResults(ctx context.Context, pr *v2.P
 			failedResults, len(pr.Results), firstStoreErr)
 	}
 	return nil
+}
+
+// removeLegacyRBACRecord deletes the record that scanners before namespaced
+// RBAC record names wrote for this subject, role and binding. That record can
+// hold the merged findings of several namespaces. A record written by this
+// report or a later one is left alone.
+func (a *APIServerStore) removeLegacyRBACRecord(ctx context.Context, pr *v2.PostureReport, result *resourcesresults.Result, workloadScan *v1beta1.WorkloadConfigurationScan) {
+	if pr.ReportGenerationTime.IsZero() || workloadScan.Labels[helpersv1.RbacResourceMetadataKey] != "true" {
+		return
+	}
+	resource, err := findResourceInReport(result.ResourceID, pr)
+	if err != nil {
+		return
+	}
+	role, roleBinding, err := getRoleAndRoleBindingFromRelatedObjects(getRelatedObjects(resource))
+	if err != nil {
+		return
+	}
+	legacyName, err := names.RoleBindingResourceToSlug(resource, role, roleBinding)
+	if err != nil || legacyName == workloadScan.Name {
+		return
+	}
+	if err := a.deleteLegacyRBACRecord(ctx, pr.ReportGenerationTime, workloadScan.Namespace, legacyName); err != nil {
+		logger.L().Ctx(ctx).Warning("failed to delete legacy RBAC posture record", helpers.Error(err),
+			helpers.String("namespace", workloadScan.Namespace), helpers.String("name", legacyName))
+	}
+}
+
+func (a *APIServerStore) deleteLegacyRBACRecord(ctx context.Context, reportTime time.Time, namespace, name string) error {
+	scans := a.StorageClient.WorkloadConfigurationScans(namespace)
+	scan, err := scans.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case errors.IsNotFound(err):
+	case err != nil:
+		return err
+	case isLegacyRBACRecord(scan.ObjectMeta, workloadScanReportTime(scan), reportTime):
+		if err := scans.Delete(ctx, name, deleteUnchanged(scan.ObjectMeta)); err != nil && !errors.IsNotFound(err) && !errors.IsConflict(err) {
+			return err
+		}
+	}
+
+	summaries := a.StorageClient.WorkloadConfigurationScanSummaries(namespace)
+	summary, err := summaries.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case errors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return err
+	case isLegacyRBACRecord(summary.ObjectMeta, summaryReportTime(summary.Annotations), reportTime):
+		if err := summaries.Delete(ctx, name, deleteUnchanged(summary.ObjectMeta)); err != nil && !errors.IsNotFound(err) && !errors.IsConflict(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+func isLegacyRBACRecord(meta metav1.ObjectMeta, recordTime, reportTime time.Time) bool {
+	return meta.Labels[helpersv1.RbacResourceMetadataKey] == "true" && compareReportTimes(recordTime, reportTime) == 1
 }
 
 func getControlsMapFromResult(ctx context.Context, result *resourcesresults.Result, summary *reportsummary.SummaryDetails) map[string]v1beta1.ScannedControl {
@@ -654,7 +717,29 @@ func GetWorkloadScanK8sResourceName(ctx context.Context, resource workloadinterf
 		return "", err
 	}
 
-	return names.RoleBindingResourceToSlug(resource, role, roleBinding)
+	return rbacRecordName(resource, role, roleBinding)
+}
+
+// rbacRecordName names the posture record of a subject bound to a role.
+// Every RBAC record is stored in the Kubescape namespace, so when the subject,
+// role or binding is namespaced the name carries a digest of the namespaces:
+// without it, same-named objects in different namespaces share one record.
+func rbacRecordName(subject, role, roleBinding workloadinterface.IMetadata) (string, error) {
+	legacyName, err := names.RoleBindingResourceToSlug(subject, role, roleBinding)
+	if err != nil {
+		return "", err
+	}
+	if subject.GetNamespace() == "" && role.GetNamespace() == "" && roleBinding.GetNamespace() == "" {
+		return legacyName, nil
+	}
+	identity := strings.Join([]string{
+		subject.GetKind(), subject.GetNamespace(), subject.GetName(),
+		role.GetKind(), role.GetNamespace(), role.GetName(),
+		roleBinding.GetKind(), roleBinding.GetNamespace(), roleBinding.GetName(),
+	}, "/")
+	digest := sha256.Sum256([]byte(identity))
+	hash := hex.EncodeToString(digest[:])
+	return names.StringToSlug(fmt.Sprintf("%s-%s-%s", legacyName, hash[:4], hash[len(hash)-4:]))
 }
 
 func calculateSeveritiesSummaryFromControls(controls map[string]v1beta1.ScannedControlSummary) v1beta1.WorkloadConfigurationScanSeveritiesSummary {

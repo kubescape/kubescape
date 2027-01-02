@@ -202,6 +202,8 @@ Kubescape uses Custom Resources to store scan results:
 | `ContainerProfile` | Observed container runtime behavior (processes, files, network) |
 | `GeneratedNetworkPolicy` | Network policies generated from observed traffic |
 
+`WorkloadConfigurationScan` and `WorkloadConfigurationScanSummary` objects are named `<kind>-<name>` after the scanned object and stored in its namespace; objects of cluster-scoped resources go to the Kubescape namespace. A record of an RBAC finding describes a subject together with the role and binding that grant it access. All such records are stored in the Kubescape namespace as `<subject kind>-<name>-<role kind>-<name>-<binding kind>-<name>`, followed by a `-xxxx-xxxx` digest of their namespaces when any of the three is namespaced, so same-named objects in different namespaces keep separate records.
+
 #### 5. Node Agent (Runtime Security)
 
 For runtime security, the Node Agent uses eBPF via [Inspektor Gadget](https://github.com/inspektor-gadget/inspektor-gadget):
