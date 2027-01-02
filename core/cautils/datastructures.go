@@ -3,7 +3,9 @@ package cautils
 import (
 	"context"
 	"reflect"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,6 +37,22 @@ type ExternalResources map[string][]string
 type VexStatus struct {
 	Status        string
 	Justification string
+}
+
+var vexCVEID = regexp.MustCompile(`(?i)^cve-[0-9]{4}-[0-9]+$`)
+
+// VEXStatusKey normalizes CVE references for storage and lookup only.
+// Other identifiers can be case-sensitive URIs, so preserve them verbatim.
+func VEXStatusKey(id string) string {
+	trimmed := strings.TrimSpace(id)
+	// Most scanner IDs already have the canonical prefix.
+	if len(trimmed) == len(id) && strings.HasPrefix(id, "CVE-") {
+		return id
+	}
+	if vexCVEID.MatchString(trimmed) {
+		return strings.ToUpper(trimmed)
+	}
+	return id
 }
 
 type ImageScanData struct {
@@ -122,9 +140,10 @@ type OPASessionObj struct {
 	// request is made to populate it.
 	ImageScanPlatforms  map[string][]string                    `json:"-"`
 	CELNamespaceContext map[string]workloadinterface.IMetadata // supplemental Namespaces for CEL; not scanned resources
-	// ClusterNamespaces holds the names of all namespaces in the cluster. It is nil
-	// if they are not needed or the scan lists them as resources, empty if the list failed.
-	ClusterNamespaces map[string]struct{} `json:"-"`
+	// ClusterNamespaces holds the names of all namespaces in the cluster, and whether
+	// each accepts new objects (see NamespaceAcceptsObjects). It is nil if they are not
+	// needed or the scan lists them as resources, empty if the list failed.
+	ClusterNamespaces map[string]bool `json:"-"`
 	// KindFilterContext holds the IDs of resources kept only so kind-filtered
 	// scans can still evaluate the objects a control joins on (ServiceAccounts,
 	// roles and bindings). They are never reported or counted.

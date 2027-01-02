@@ -133,7 +133,11 @@ func GetUpdateCmd(ks meta.IKubescape) *cobra.Command {
 // or a release candidate.
 func isDevelopmentBuild(buildNumber string) bool {
 	version := normalizeVersion(buildNumber)
-	return !semver.IsValid(version) || strings.Contains(semver.Prerelease(version), "rc")
+	if !semver.IsValid(version) {
+		return true
+	}
+	prerelease := strings.TrimPrefix(semver.Prerelease(version), "-")
+	return prerelease == "rc" || strings.HasPrefix(prerelease, "rc.")
 }
 
 // isLatestVersion reports whether a successful version check found no newer
@@ -146,7 +150,8 @@ func isLatestVersion(buildNumber, latest string) bool {
 	}
 
 	current := semver.Canonical(normalizeVersion(buildNumber))
-	return current != "" && current == semver.Canonical(normalizeVersion(latest))
+	latestCanonical := semver.Canonical(normalizeVersion(latest))
+	return current != "" && latestCanonical != "" && semver.Compare(current, latestCanonical) >= 0
 }
 
 func normalizeVersion(version string) string {

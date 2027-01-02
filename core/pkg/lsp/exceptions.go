@@ -1350,8 +1350,26 @@ func watchExceptionsFileWithHooks(
 		return false
 	}
 
+	notify := func(path string) {
+		onChange()
+		if onMatchedEvent != nil {
+			onMatchedEvent(path, targetPath)
+		}
+	}
+
+	var linkCheck <-chan time.Time
 	for {
+		// On macOS, kqueue can miss a symlink replaced by a rename at
+		// the same path. Recheck only paths with symlink components.
+		if runtime.GOOS == "darwin" && len(symlinkAncestors) > 0 && linkCheck == nil {
+			linkCheck = time.After(time.Second)
+		}
 		select {
+		case <-linkCheck:
+			linkCheck = nil
+			if syncWatches() {
+				notify(cleanLink)
+			}
 		case <-ctx.Done():
 			return
 		case ev, ok := <-watcher.Events:
@@ -1365,10 +1383,7 @@ func watchExceptionsFileWithHooks(
 			matched := matchesFile(ev.Name) || matchesWatchedParentRemoval(ev)
 			newlyReady := syncWatches()
 			if matched || newlyReady {
-				onChange()
-				if onMatchedEvent != nil {
-					onMatchedEvent(ev.Name, targetPath)
-				}
+				notify(ev.Name)
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {

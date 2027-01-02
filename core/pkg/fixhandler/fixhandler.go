@@ -1073,6 +1073,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 	h.unfixedControls = h.unfixedControls[:0]
 	h.fixedControlsCount = 0
 	h.fixedControls = h.fixedControls[:0]
+	removalManifests := make(map[string]*removalManifest)
 
 	// The profile was loaded, or refused with an error, when the handler was
 	// built (see loadContainerProfile). Profile drift fixes are derived from
@@ -1164,6 +1165,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 			ac    *resourcesresults.ResourceAssociatedControl
 		}
 		var tentativeUnfixed []pendingUnfixed
+		var selected []*resourcesresults.ResourceAssociatedControl
 
 		for i := range result.AssociatedControls {
 			ac := &result.AssociatedControls[i]
@@ -1171,6 +1173,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 				continue
 			}
 
+			selected = append(selected, ac)
 			added, skipped := rfi.addYamlExpressionsFromResourceAssociatedControl(src.documentIndex, h.failingRules(ac), h.fixInfo.SkipUserValues)
 
 			rfi.failedControls = append(rfi.failedControls, UnfixedControl{
@@ -1279,6 +1282,10 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 		planned := dropWeakerPodSecurityLevels(resourceObj.GetKind(), slices.Collect(maps.Values(rfi.YamlExpressions)))
 		maps.DeleteFunc(rfi.YamlExpressions, func(_ string, fp armotypes.FixPath) bool { return !slices.Contains(planned, fp) })
 
+		// Last, so that a field another fix writes, such as privileged = false,
+		// is not removed as well.
+		removals := h.planRemovals(ctx, &rfi, resourceID, selected, removalManifests)
+
 		// Reconcile tentative-unfixed entries against the final set of planned
 		// YamlExpressions for this resource: a control's failed paths may be
 		// covered by another control's FixPath (e.g. C-0016's
@@ -1293,6 +1300,7 @@ func (h *FixHandler) PrepareResourcesToFix(ctx context.Context) []ResourceFixInf
 				continue
 			}
 			entry := pu.entry
+			entry.Reason = removals[pu.ac].reason(entry.Reason)
 			if !strings.HasPrefix(entry.Reason, partialReasonPrefix) && controlIsPartlyCoveredByPlannedPaths(h.failingRules(pu.ac), plannedPaths) {
 				entry.Reason = partlyCoveredReason(entry.Reason)
 			}
@@ -1838,9 +1846,9 @@ func formatExpectedChangesWithBuilder(resourcesToFix []ResourceFixInfo, chalk *g
 			chalk.BrightWhite(resKind))
 		sb.WriteString(chalk.Bold("Changes:") + "\n")
 
-		paths := make([]armotypes.FixPath, 0, len(resourceFixInfo.YamlExpressions))
-		for _, fixPath := range resourceFixInfo.YamlExpressions {
-			paths = append(paths, fixPath)
+		paths := make([]plannedFix, 0, len(resourceFixInfo.YamlExpressions))
+		for expression, fixPath := range resourceFixInfo.YamlExpressions {
+			paths = append(paths, plannedFix{Path: fixPath.Path, Value: fixPath.Value, Remove: isRemoval(expression)})
 		}
 		sort.Slice(paths, func(i, j int) bool {
 			return paths[i].Path < paths[j].Path
@@ -1848,9 +1856,13 @@ func formatExpectedChangesWithBuilder(resourcesToFix []ResourceFixInfo, chalk *g
 
 		i := 1
 		for _, fixPath := range paths {
-			fmt.Fprintf(&sb, "\t%d) %s = %s\n", i,
-				chalk.BrightYellow(fixPath.Path),
-				chalk.BrightGreen(fixPath.Value))
+			if fixPath.Remove {
+				fmt.Fprintf(&sb, "\t%d) remove %s\n", i, chalk.BrightYellow(fixPath.Path))
+			} else {
+				fmt.Fprintf(&sb, "\t%d) %s = %s\n", i,
+					chalk.BrightYellow(fixPath.Path),
+					chalk.BrightGreen(fixPath.Value))
+			}
 			i++
 		}
 		sb.WriteString("\n------\n")
@@ -2358,22 +2370,73 @@ func cutUTF8BOM(content string) (bom, rest string) {
 // ApplyFixesInPlace patches content, read from filePath, in memory and returns
 // it with the expressions in apply order. The source is edited in place, so
 // untouched text stays byte for byte. A JSON manifest stays JSON: a field an
-// edit adds is written as JSON, and when the edit still isn't JSON the
-// document is re-encoded as JSON instead.
+// edit adds is written as JSON, and the document is re-encoded when the edit
+// still isn't JSON or the editor cannot read it, as with the \/ escape that YAML
+// rejects. An edit the editor refuses, or a canceled one, is an error.
 func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []ResourceFixInfo) (string, []string, error) {
 	if !isJSONSource(filePath) {
 		return (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
 	}
 	bom, content := cutUTF8BOM(content)
 	patched, expressions, err := (YAMLTreeEditor{}).ApplyFixes(ctx, content, fixes)
-	if err == nil && !json.Valid([]byte(patched)) {
-		patched, err = applyFixToJSONContent(ctx, content, strings.Join(expressions, " | "), fixes)
+	unreadable := errors.Is(err, errUnreadableYAML)
+	if unreadable {
+		// The evaluator pads a list up to an index that is not there, so the
+		// editor's refusals are asked for first, on a copy it can read.
+		err = checkJSONFixes(ctx, content, fixes)
+	}
+	if (unreadable && err == nil) || (err == nil && !json.Valid([]byte(patched))) {
+		// The JSON evaluator does not watch the context.
+		if err = ctx.Err(); err == nil {
+			patched, err = evaluateJSONFix(ctx, content, strings.Join(expressions, " | "), fixes)
+		}
+		// It may have been canceled while the evaluator ran.
+		if err == nil {
+			err = ctx.Err()
+		}
 	}
 	if err != nil {
-		return patched, expressions, err
+		return "", expressions, err
 	}
 	return bom + patched, expressions, nil
 }
+
+// checkJSONFixes reports whether the in-place editor refuses fixes on the
+// manifest content describes. It edits a copy written without the escapes YAML
+// rejects, and discards the result.
+func checkJSONFixes(ctx context.Context, content string, fixes []ResourceFixInfo) error {
+	decoder := json.NewDecoder(strings.NewReader(content))
+	decoder.UseNumber()
+	var manifest any
+	if err := decoder.Decode(&manifest); err != nil {
+		return fmt.Errorf("cannot decode file as JSON: %w", err)
+	}
+	var readable strings.Builder
+	encoder := json.NewEncoder(&readable)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(manifest); err != nil {
+		return fmt.Errorf("cannot encode file as JSON: %w", err)
+	}
+	_, _, err := (YAMLTreeEditor{}).ApplyFixes(ctx, escapeForYAML(readable.String()), fixes)
+	return err
+}
+
+// escapeForYAML escapes the characters JSON allows raw in a string and the YAML
+// decoder does not. JSON text has them nowhere else.
+func escapeForYAML(jsonText string) string {
+	var escaped strings.Builder
+	for _, r := range jsonText {
+		if (r >= 0x7f && r <= 0x9f) || r == 0xfffe || r == 0xffff {
+			fmt.Fprintf(&escaped, `\u%04x`, r)
+			continue
+		}
+		escaped.WriteRune(r)
+	}
+	return escaped.String()
+}
+
+// evaluateJSONFix is replaced by a test to cancel while it runs.
+var evaluateJSONFix = applyFixToJSONContent
 
 // plannedFix is one planned YAML edit's location and the value it writes
 // there, kept together so a caller can tell not just that a planned edit
@@ -2382,6 +2445,8 @@ func ApplyFixesInPlace(ctx context.Context, filePath, content string, fixes []Re
 type plannedFix struct {
 	Path  string
 	Value string
+	// Remove marks an edit that removes the field at Path and writes nothing.
+	Remove bool
 }
 
 // plannedPathsFromExpressions returns every non-empty (Path, Value) pair
@@ -2403,11 +2468,11 @@ func plannedPathsFromExpressions(exprs map[string]armotypes.FixPath) []plannedFi
 		return nil
 	}
 	out := make([]plannedFix, 0, len(exprs))
-	for _, fp := range exprs {
+	for expr, fp := range exprs {
 		if fp.Path == "" {
 			continue
 		}
-		out = append(out, plannedFix{Path: fp.Path, Value: fp.Value})
+		out = append(out, plannedFix{Path: fp.Path, Value: fp.Value, Remove: isRemoval(expr)})
 	}
 	return out
 }
@@ -2681,7 +2746,7 @@ func controlIsCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociatedContr
 			ruleHasLocation = true
 			covered := false
 			for _, planned := range plannedPaths {
-				if plannedFixCoversPath(planned, loc, raw) {
+				if plannedFixCoversPath(planned, p, loc, raw) {
 					covered = true
 					break
 				}
@@ -2713,7 +2778,7 @@ func controlIsPartlyCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociate
 				continue
 			}
 			for _, planned := range plannedPaths {
-				if plannedFixCoversPath(planned, loc, raw) {
+				if plannedFixCoversPath(planned, p, loc, raw) {
 					return true
 				}
 			}
@@ -2726,8 +2791,13 @@ func controlIsPartlyCoveredByPlannedPaths(ac *resourcesresults.ResourceAssociate
 // location loc (raw is the same entry before its "=<expected>" suffix was
 // stripped): the edit is at loc or above it, and an edit at loc itself writes
 // the value the failed check expected, when it recorded one. Same field with a
-// different value is overlap, not proof that the check would now pass.
-func plannedFixCoversPath(planned plannedFix, loc, raw string) bool {
+// different value is overlap, not proof that the check would now pass. A removal
+// only satisfies a check that asked for the field to be deleted: one that wants
+// a value there, or a review of it, would not pass without the field.
+func plannedFixCoversPath(planned plannedFix, entry armotypes.PosturePaths, loc, raw string) bool {
+	if planned.Remove {
+		return entry.DeletePath == planned.Path
+	}
 	if !yamlPathCovers(planned.Path, loc) {
 		return false
 	}
@@ -2749,7 +2819,7 @@ func plannedFixWritesFailedPath(planned plannedFix, ac *resourcesresults.Resourc
 		}
 		for _, p := range rule.Paths {
 			loc, raw := actionableLocation(p)
-			if loc != "" && planned.Path == loc && plannedFixCoversPath(planned, loc, raw) {
+			if loc != "" && planned.Path == loc && plannedFixCoversPath(planned, p, loc, raw) {
 				return true
 			}
 		}
@@ -2806,7 +2876,7 @@ func fileFixExpressions(fixes []ResourceFixInfo) []string {
 	for i := range fixes {
 		expressions = append(expressions, sortedYamlExpressions(&fixes[i])...)
 	}
-	return expressions
+	return orderExpressions(expressions)
 }
 
 func reduceYamlExpressions(resource *ResourceFixInfo) string {
@@ -2819,7 +2889,7 @@ func sortedYamlExpressions(resource *ResourceFixInfo) []string {
 		expressions = append(expressions, expr)
 	}
 	sort.Strings(expressions)
-	return expressions
+	return orderExpressions(expressions)
 }
 
 // safeFixPath matches the subset of yq's expression grammar that a fix path is
@@ -2845,7 +2915,34 @@ func normalizeFixPath(fixPath string) (string, bool) {
 	if !safeFixPath.MatchString(fixPath) {
 		fixPath = bracketedMetadataKey.ReplaceAllString(fixPath, `${1}${2}."${3}${4}${5}"`)
 	}
+	fixPath = normalizeNumericFixKeys(fixPath)
 	return fixPath, safeFixPath.MatchString(fixPath)
+}
+
+// numericFixKeyToken matches numeric brackets and quoted path tokens.
+// Matching quoted tokens separately prevents rewriting bracket-like text
+// inside an already quoted key.
+var numericFixKeyToken = regexp.MustCompile(`\[(?:[0-9]+|'[0-9]+'|"[0-9]+")\]|"[^"\\]*"|'[^'\\]*'`)
+
+// normalizeNumericFixKeys converts explicitly quoted numeric map keys,
+// and legacy unquoted digit brackets that cannot fit in int, to quoted
+// path keys. In-range unquoted indices retain their list semantics.
+func normalizeNumericFixKeys(path string) string {
+	return numericFixKeyToken.ReplaceAllStringFunc(path, func(token string) string {
+		if token[0] != '[' {
+			return token
+		}
+
+		key := token[1 : len(token)-1]
+
+		if key[0] == '\'' || key[0] == '"' {
+			key = key[1 : len(key)-1]
+		} else if _, err := strconv.Atoi(key); err == nil {
+			return token
+		}
+
+		return `."` + key + `"`
+	})
 }
 
 // needlesslyQuotedKey matches a quoted key that the path grammar also takes

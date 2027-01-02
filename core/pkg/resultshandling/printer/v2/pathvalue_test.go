@@ -366,7 +366,7 @@ func TestIsSensitivePath(t *testing.T) {
 		{name: "container env value", kind: "Deployment", path: "spec.template.spec.containers[0].env[1].value", want: true},
 		{name: "initContainer env value", kind: "Pod", path: "spec.initContainers[0].env[0].value", want: true},
 		{name: "container env name is not sensitive", kind: "Deployment", path: "spec.template.spec.containers[0].env[1].name", want: false},
-		{name: "container env valueFrom is not a literal", kind: "Deployment", path: "spec.containers[0].env[0].valueFrom.secretKeyRef.name", want: false},
+		{name: "container env valueFrom is not a literal", kind: "Deployment", path: "spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name", want: false},
 		{name: "ConfigMap field literally named apiKey is caught", kind: "ConfigMap", path: "data.apiKey", want: true},
 		{name: "Deployment field named password is caught regardless of kind", kind: "Deployment", path: "spec.auth.password", want: true},
 		{name: "custom resource token field is caught", kind: "MyCustomResource", path: "spec.auth.token", want: true},

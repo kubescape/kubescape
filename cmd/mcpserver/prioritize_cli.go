@@ -14,12 +14,24 @@ import (
 // returns the tool's JSON answer, so both read the same stored reports, accept
 // the same arguments and rank the same way.
 func WhatToFixFirst(ctx context.Context, args map[string]any) ([]byte, error) {
+	return whatToFixFirstCLI(ctx, args, false)
+}
+
+// WhatToFixFirstEveryFinding is WhatToFixFirst with every ranked workload and
+// every one of its findings in the answer, for a report that must cover the
+// whole scope, such as SARIF for GitHub Code Scanning, which treats a missing
+// result as fixed. limit and top_findings are refused.
+func WhatToFixFirstEveryFinding(ctx context.Context, args map[string]any) ([]byte, error) {
+	return whatToFixFirstCLI(ctx, args, true)
+}
+
+func whatToFixFirstCLI(ctx context.Context, args map[string]any, every bool) ([]byte, error) {
 	if args == nil {
 		args = map[string]any{}
 	}
 	// The ranking reads the cluster through lazily made clients and uses no
 	// server state, so a bare server is enough.
-	res := (&KubescapeMcpserver{}).callWhatToFixFirst(ctx, args)
+	res := (&KubescapeMcpserver{}).callWhatToFixFirstScoped(ctx, args, every)
 	text, err := singleTextResult(res)
 	if err != nil {
 		return nil, err

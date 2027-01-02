@@ -87,7 +87,7 @@ resource "kubernetes_deployment_v1" "web" {
 		}}}
 	assert.Equal(t, locationresolver.Location{Line: 25, Column: 9}, resolveFixLocation(session, nil, ac, ids["Deployment"]))
 	assert.Equal(t, 25, codeQualityLine(session, nil, ac, ids["Deployment"]))
-	assert.Equal(t, locationresolver.Location{Line: 32, Column: 11}, resolveReviewPathLocations(session, nil, ac, ids["Deployment"])["spec.template.spec.containers[1].image"])
+	assert.Equal(t, locationresolver.Location{Line: 32, Column: 11}, resolveRelatedLocations(session, nil, ac, ids["Deployment"], locationresolver.Location{})["spec.template.spec.containers[1].image"])
 	ac.ResourceAssociatedRules[0].Paths = []armotypes.PosturePaths{{ReviewPath: "spec.template.spec.containers[2].image"}}
 	assert.Equal(t, locationresolver.Location{Line: 11, Column: 1}, resolveFixLocation(session, nil, ac, ids["Deployment"]))
 }

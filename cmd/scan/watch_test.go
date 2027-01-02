@@ -1487,3 +1487,74 @@ func TestReloadingFilterRetainsRulesOnReadErrorAndRecovers(t *testing.T) {
 	require.NoError(t, os.Remove(ignoreFile))
 	assert.False(t, filter.Excluded(filepath.Join(dir, "other"), true))
 }
+
+func TestInTerraformModuleBelow(t *testing.T) {
+	root := t.TempDir()
+	module := filepath.Join(root, "deploy")
+	require.NoError(t, os.MkdirAll(filepath.Join(module, "files"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(module, "main.tf"), nil, 0o600))
+
+	assert.True(t, inTerraformModuleBelow(root, filepath.Join(module, "pod.tmpl")), "next to the module")
+	assert.True(t, inTerraformModuleBelow(root, filepath.Join(module, "files", "app.conf")), "in a folder of the module")
+	assert.False(t, inTerraformModuleBelow(root, filepath.Join(root, "app.conf")), "above the module")
+}
+
+func TestIsFileBehind(t *testing.T) {
+	dir := t.TempDir()
+	log, err := os.Create(filepath.Join(dir, "watch.log"))
+	require.NoError(t, err)
+	defer log.Close()
+	input := filepath.Join(dir, "app.log")
+	require.NoError(t, os.WriteFile(input, nil, 0o600))
+
+	assert.True(t, isFileBehind(log.Name(), &bytes.Buffer{}, log))
+	assert.False(t, isFileBehind(input, &bytes.Buffer{}, log), "another file")
+	assert.False(t, isFileBehind(filepath.Join(dir, "removed.log"), log), "a file that is gone")
+
+	t.Run("a link is not followed", func(t *testing.T) {
+		link := filepath.Join(dir, "latest.log")
+		if err := os.Symlink(log.Name(), link); err != nil {
+			t.Skipf("no symlinks here: %v", err)
+		}
+		assert.False(t, isFileBehind(link, log))
+	})
+}
+
+// The output of a watch can be a file in the watched directory. What a scan
+// writes to it must not start the next scan.
+func TestWatchOutputInTheWatchedDirectory(t *testing.T) {
+	for _, name := range []string{"watch.tftpl", "watch.yaml", "watch.log"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, "main.tf"), "")
+			log, err := os.Create(filepath.Join(dir, name))
+			require.NoError(t, err)
+			defer log.Close()
+			var scans atomic.Int32
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- runWatch(ctx, watchConfig{
+					Roots:              []string{dir},
+					AcceptDependencies: inTerraformModuleBelow,
+					Debounce:           10 * time.Millisecond,
+					Out:                log,
+					ErrOut:             log,
+					Scan: func(context.Context) (*watchScan, error) {
+						fmt.Fprintf(log, "scan %d\n", scans.Add(1))
+						return &watchScan{}, log.Sync()
+					},
+				})
+			}()
+			for want := int32(1); want <= 2; want++ {
+				require.Eventually(t, func() bool { return scans.Load() >= want }, waitLimit, 5*time.Millisecond)
+				time.Sleep(500 * time.Millisecond) // the time for many more scans
+				require.Equal(t, want, scans.Load(), "only an input starts a scan")
+				writeFile(t, filepath.Join(dir, "app.conf"), fmt.Sprint(want))
+			}
+			cancel()
+			require.NoError(t, <-done)
+		})
+	}
+}

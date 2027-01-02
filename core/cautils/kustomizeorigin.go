@@ -539,12 +539,18 @@ func isPatchDocumentProvablySafe(doc []byte) bool {
 				}
 			}
 			opName, _ := op["op"].(string)
+			from, _ := op["from"].(string)
 			switch opName {
 			case "add", "replace", "remove":
+				if from != "" {
+					return false
+				}
+			case "move":
+				// Both ends must stay under spec to preserve resource identity.
+				if !strings.HasPrefix(from, "/spec/") {
+					return false
+				}
 			default:
-				return false
-			}
-			if from, _ := op["from"].(string); from != "" {
 				return false
 			}
 			opPath, _ := op["path"].(string)
@@ -688,7 +694,7 @@ func wrapperOriginFiles(newKustomizer func() *krusty.Kustomizer, directory strin
 		return nil
 	}
 	annotated, err := ReadFile(rendered, YAML_FILE_FORMAT)
-	if err != nil || len(annotated) != len(plain) {
+	if (err != nil && !OnlySkippedEntries(err)) || len(annotated) != len(plain) {
 		return nil
 	}
 	files := make([]string, len(annotated))

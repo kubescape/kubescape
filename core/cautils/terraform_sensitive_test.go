@@ -41,7 +41,7 @@ func terraformSensitiveFields(t *testing.T, files map[string]string) (map[string
 			lw := w.(*localworkload.LocalWorkload)
 			byName[lw.GetName()] = lw
 			for _, field := range locations[lw.GetPath()].SensitiveFields() {
-				fields[lw.GetName()] = append(fields[lw.GetName()], strings.Trim(strings.ReplaceAll(fmt.Sprint(field), " ", "."), "[]"))
+				fields[lw.GetName()] = append(fields[lw.GetName()], strings.Trim(strings.ReplaceAll(fmt.Sprint(field.Path), " ", "."), "[]"))
 			}
 		}
 	}
@@ -308,8 +308,9 @@ resource "kubernetes_pod_v1" "web%d" {
 	require.Empty(t, errs)
 	require.Len(t, manifests, 6)
 	assert.Len(t, sensitivity.contexts, 1+2+2*20, "the module, and the elements of the last resource")
+	assert.Len(t, sensitivity.origins.elements, 2+2*20, "the elements of the last resource")
 	for _, manifest := range manifests {
-		want := [][]any{{"metadata", "annotations", "config"}}
+		want := []SensitiveField{{Path: []any{"metadata", "annotations", "config"}, Text: true, Null: true}}
 		if manifest.object["metadata"].(map[string]any)["name"] == "b" {
 			want = nil
 		}
@@ -425,7 +426,7 @@ func TestTerraformSensitivity_Performance(t *testing.T) {
 	for i := range 10_000 {
 		big[fmt.Sprintf("k%d", i)] = cty.ObjectVal(map[string]cty.Value{"x": cty.StringVal("a"), "y": cty.StringVal("b")})
 	}
-	vars := map[string]cty.Value{"open": cty.ObjectVal(big), "hidden": cty.ObjectVal(big), "secret": cty.StringVal("value")}
+	vars := map[string]cty.Value{"open": cty.ObjectVal(big), "hidden": cty.ObjectVal(big), "secret": cty.StringVal("value"), "key": cty.StringVal("k1")}
 	sensitivity := newTerraformSensitivity(map[string]terraformVariable{
 		"hidden": {ty: cty.DynamicPseudoType, sensitive: true},
 		"secret": {ty: cty.String, sensitive: true},
@@ -454,12 +455,51 @@ func TestTerraformSensitivity_Performance(t *testing.T) {
 			}
 		})
 	}
+	t.Run("origins", func(t *testing.T) {
+		start := time.Now()
+		sources := append(slices.Repeat([]string{`var.open[var.key].x`}, 10_000), strings.Repeat(`(`, 30_000)+`var.secret`+strings.Repeat(`)`, 30_000),
+			`[var.secret][1e100000000]`, `[var.secret][1e-100000000]`)
+		for _, source := range sources {
+			expr, diags := hclsyntax.ParseExpression([]byte(source), "main.tf", hcl.InitialPos)
+			require.False(t, diags.HasErrors())
+			sensitivity.origins.of(expr, ctx)
+			require.Less(t, time.Since(start), 20*time.Second, "too slow")
+		}
+	})
+	// Each level would take twice the memory, and no size limit applies to an input without a value.
+	t.Run("nested input without a value", func(t *testing.T) {
+		origin, ty := terraformOrigin{kind: terraformCertain, ty: cty.String}, cty.String
+		for range 14 {
+			origin = terraformOrigin{kind: terraformInParts, parts: map[string]terraformOrigin{"0": origin, "1": origin}}
+			ty = cty.List(ty)
+		}
+		allocs := testing.AllocsPerRun(1, func() {
+			newTerraformSensitivity(map[string]terraformVariable{"input": {ty: ty}}, nil,
+				&terraformModuleInputs{origins: map[string]terraformOrigin{"input": origin}})
+		})
+		assert.Less(t, allocs, 5_000.0)
+	})
+}
+
+// A module between two others can have a type that leaves an attribute out.
+func TestTerraformOrigin_ConvertTwice(t *testing.T) {
+	certain := terraformOrigin{kind: terraformCertain}
+	origin := terraformOrigin{kind: terraformInParts, parts: map[string]terraformOrigin{"a": certain, "b": certain}}
+	converted := origin.convert(cty.Object(map[string]cty.Type{"b": cty.Number})).convert(cty.Map(cty.String))
+	assert.Equal(t, terraformOrigin{}, converted.part("a"))
+	assert.Equal(t, terraformOrigin{kind: terraformCertain, ty: cty.String}, converted.part("b"))
 }
 
 // Which fields are sensitive must not tell whether a sensitive value is null.
 func TestTerraformSensitiveFields_NullOrNot(t *testing.T) {
 	const all = "metadata.annotations.a metadata.annotations.b"
 	tests := []struct{ name, annotations, want string }{
+		{"field", `{ a = var.hidden, b = "b" }`, "metadata.annotations.a"},
+		{"field next to another expression", `{ a = var.hidden, b = jsonencode({ c = null }) }`, "metadata.annotations.a"},
+		{"the last one of two values for a key", `{ a = upper("x"), a = var.hidden, b = "b" }`, "metadata.annotations.a"},
+		{"elements with a computed index", `{ a = local.list[1 - 1].v, b = local.list[0 + 1].v }`, "metadata.annotations.a"},
+		{"merged with a sensitive map outside of try", `merge({ a = "a", b = "b" }, var.labels)`, all},
+		{"merged with a sensitive map as only text in parentheses", `merge({ a = "a", b = "b" }, ("${var.labels}"))`, all},
 		{"text", `try({ a = "x-${var.hidden}", b = "visible" }, { a = "fallback", b = "fallback" })`, all},
 		{"part of an object", `{ b = try({ a = var.hidden, b = "b" }, {}).b }`, ""},
 		{"part of a local", `{ b = local.object.b }`, ""},
@@ -516,6 +556,7 @@ variable "labels" {
 }
 locals {
   object = try({ a = var.hidden, b = "b", labels = var.labels }, {})
+  list   = [{ v = var.hidden }, { v = "b" }]
 }
 `}
 				if input, ok := inputs[tt.annotations]; ok {
@@ -531,6 +572,265 @@ locals {
 			})
 		}
 	}
+}
+
+// What is known about a sensitive value is the same for each content, also after two modules
+// and a for_each. A null in any other expression isn't hidden, as it can depend on the
+// content whether that is known to be sensitive. var.null is always null.
+func TestTerraformSensitiveFields_ForEachContent(t *testing.T) {
+	const notHidden, hidden, text = "", "hidden", "hidden as text"
+	for _, tt := range []struct{ variable, input, inputVariable, field, want string }{
+		{``, `var.x`, ``, `var.in`, hidden},
+		{``, `var.x`, `type = string`, `var.in`, text},
+		{`type = string`, `var.x`, ``, `var.in`, text},
+		{`type = number`, `var.x`, ``, `var.in`, hidden},
+		{`type = object({ a = optional(string) })`, `var.x`, ``, `var.in.a`, text},
+		{`type = map(string)`, `var.x`, ``, `var.in["a"]`, text},
+		{``, `local["parts"]["a"]`, ``, `var.in`, hidden},
+		{``, `local.parts.b`, ``, `var.in`, notHidden},
+		{``, `local.loop`, ``, `var.null`, text},
+		{``, `{ a = var.x, b = "b" }`, `type = object({ a = string, b = string })`, `var.in.a`, text},
+		{``, `{ a = var.x, b = "b" }`, `type = object({ a = string, b = string })`, `var.in.b`, notHidden},
+		{``, `{ a = var.x, b = "b" }`, `type = object({ b = string })`, `var.in.b`, notHidden},
+		{``, `{ a = var.x }`, `type = object({ a = optional(string, "default") })`, `var.in.a`, text},
+		{``, `{ a = [var.x] }`, `type = map(list(string))`, `var.in.a[1 - 1]`, text},
+		{``, `[{ v = "b" }, { v = var.x }]`, `type = list(object({ v = string }))`, `var.in[0 + 1].v`, text},
+		{``, `[{ v = "b" }, { v = var.x }]`, `type = list(object({ v = string }))`, `var.in[0].v`, notHidden},
+		{``, `[var.x, "b"]`, `type = set(string)`, `tolist(var.in)[0]`, notHidden},
+		{`type = map(string)`, `merge({ a = "a" }, var.x)`, `type = map(string)`, `var.in.a`, text},
+		{`type = map(string)`, `merge({ a = null }, var.x)`, ``, `var.in.a`, hidden},
+		{``, `"b"`, ``, `{ (var.in) = var.null }.b`, text},
+		{``, `"b"`, ``, `{ (local.key) = var.null }.b`, text},
+		// Any other expression.
+		{``, `true ? var.x : "none"`, ``, `var.in`, notHidden},
+		{``, `try(var.x, null)`, ``, `var.in`, notHidden},
+		{``, `"-${var.x}"`, ``, `var.in`, notHidden},
+		{``, `merge({ a = var.x }, { b = "b" })`, ``, `var.in.a`, notHidden},
+		{`type = map(string)`, `merge({ a = "a" }, var.x, []...)`, ``, `var.in.a`, notHidden},
+		{``, `merge({ on = true }, try(var.x, null))`, ``, `var.in.on ? var.null : null`, notHidden},
+		{``, `upper(var.x)`, ``, `{ (coalesce("a", var.in)) = var.null }.a`, notHidden},
+		{``, `upper(var.x)`, ``, `{ a = var.null, (coalesce("a", var.in)) = "b" }.a`, notHidden},
+		{``, `local.parts`, ``, `{ (coalesce("a", var.in.a)) = var.null }.a`, notHidden},
+		{``, `"b"`, ``, `{ (keys(local)[0]) = var.null }.key`, notHidden},
+	} {
+		scanned := 0
+		for _, content := range []string{`null`, `"value"`, `3`, `{}`, `{ on = true, a = "b" }`, `{ a = null }`} {
+			t.Run(tt.input+" "+tt.field+" "+content, func(t *testing.T) {
+				dir := resolvedTempDir(t)
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "mid", "leaf"), 0o755))
+				writeTerraformFiles(t, dir, map[string]string{"main.tf": `
+variable "x" {
+  ` + tt.variable + `
+  default   = ` + content + `
+  sensitive = true
+}
+locals {
+  parts = { a = var.x, b = "b" }
+  loop  = local.again
+  again = local.loop
+}
+module "mid" {
+  source = "./mid"
+  in     = ` + tt.input + `
+}
+`, "mid/main.tf": `
+variable "in" {}
+module "leaf" {
+  source = "./leaf"
+  in     = var.in
+}
+`, "mid/leaf/main.tf": `
+variable "in" {
+  ` + tt.inputVariable + `
+}
+variable "null" {
+  type      = string
+  default   = null
+  sensitive = true
+}
+locals {
+  key = "b"
+}
+resource "kubernetes_manifest" "web" {
+  for_each = { k = { v = ` + tt.field + ` } }
+  manifest = { apiVersion = "example.com/v1", kind = "Widget", metadata = { name = "web" }, spec = { a = { k = each.value.v }[each.key] } }
+}
+`})
+				_, _, locations, err := LoadResourcesFromTerraformWithLocations(context.Background(), dir, nil)
+				require.NoError(t, err)
+				for _, location := range locations {
+					if !strings.Contains(location.Instance, "module.mid") {
+						continue // the call fails, and the folder is scanned as a module of its own
+					}
+					scanned++
+					fields := location.SensitiveFields()
+					for _, field := range fields {
+						assert.Equal(t, tt.want != notHidden, field.Null)
+						if field.NullOnly {
+							assert.Equal(t, tt.want == text, field.Text)
+						}
+					}
+					if tt.want != notHidden && !strings.HasPrefix(content, "{") {
+						assert.Len(t, fields, 1)
+					}
+				}
+			})
+		}
+		assert.GreaterOrEqual(t, scanned, 2, tt.input)
+	}
+}
+
+// NullOnly and Unset say which fields aren't sensitive because of their value.
+func TestTerraformSensitiveFields_NullOnly(t *testing.T) {
+	dir := resolvedTempDir(t)
+	writeTerraformFiles(t, dir, map[string]string{"main.tf": `
+variable "null" {
+  default   = null
+  sensitive = true
+}
+variable "value" {
+  type      = map(string)
+  default   = { a = "a", n = null, yaml = "{apiVersion: v1, kind: Service, spec: null}" }
+  sensitive = true
+}
+resource "kubernetes_pod_v1" "web" {
+  metadata {
+    name        = "web"
+    annotations = merge({ m = "m" }, var.null)
+    labels      = { a = var.value.a, n = var.value.n }
+  }
+  spec {
+    node_name                       = var.value.n
+    automount_service_account_token = var.value.n
+    container {
+      name = "c"
+      args = ["open", var.value.a]
+    }
+  }
+}
+resource "kubectl_manifest" "web" {
+  yaml_body = var.value.yaml
+}
+resource "kubectl_manifest" "merged" {
+  yaml_body = merge({ doc = "{apiVersion: v1, kind: Service}" }, var.null).doc
+}
+resource "kubernetes_config_map_v1" "merged" {
+  for_each = merge({ k = "v" }, var.null)
+  metadata { name = each.key }
+  data = { v = each.value }
+}
+resource "kubernetes_config_map_v1" "sensitive_key" {
+  for_each = var.value
+  metadata { name = "web" }
+  data = { (each.key) = var.null }
+}
+resource "kubernetes_config_map_v1" "sensitive_value" {
+  for_each = { k = var.value.a }
+  metadata { name = "web" }
+  data = { (each.value) = var.null }
+}
+`})
+	_, _, locations, err := LoadResourcesFromTerraformWithLocations(context.Background(), dir, nil)
+	require.NoError(t, err)
+	var fields []SensitiveField
+	for _, location := range locations {
+		fields = append(fields, location.SensitiveFields()...)
+	}
+	assert.ElementsMatch(t, []SensitiveField{
+		{Path: []any{"metadata", "annotations", "m"}, Text: true, Null: true, NullOnly: true},
+		{Path: []any{"metadata", "labels", "a"}, Text: true, Null: true},
+		{Path: []any{"metadata", "labels", "n"}, Text: true, Null: true, NullOnly: true},
+		{Path: []any{"spec", "nodeName"}, Text: true, Null: true, NullOnly: true, Unset: true},
+		{Path: []any{"spec", "automountServiceAccountToken"}, Null: true, NullOnly: true},
+		{Path: []any{"spec", "containers", 0, "args", 1}, Text: true, Null: true},
+		{Path: []any{"apiVersion"}, Text: true, Null: true},
+		{Path: []any{"kind"}, Text: true, Null: true},
+		{Path: []any{"spec"}, Null: true, NullOnly: true},
+		{Path: []any{"apiVersion"}, Text: true, Null: true, NullOnly: true},
+		{Path: []any{"kind"}, Text: true, Null: true, NullOnly: true},
+		{Path: []any{"metadata", "name"}, Text: true, Null: true, NullOnly: true},
+		{Path: []any{"data", "v"}, Text: true, Null: true, NullOnly: true},
+	}, fields)
+}
+
+// An argument that is null is left out of the object that controls see, and so is an
+// ID that is "". Its field is sensitive all the same, unless it isn't certain, as for
+// image_pull_policy.
+func TestTerraformSensitiveFields_UnsetArguments(t *testing.T) {
+	for _, value := range []string{`"1000"`, `""`, `null`} {
+		t.Run(value, func(t *testing.T) {
+			objects := map[string]map[string]any{}
+			for _, sensitive := range []bool{true, false} {
+				fields, workloads := terraformSensitiveFields(t, map[string]string{"main.tf": fmt.Sprintf(`
+variable "id" {
+  type      = string
+  default   = %s
+  sensitive = %t
+}
+variable "off" {
+  type      = bool
+  default   = null
+  sensitive = %[2]t
+}
+resource "kubernetes_pod_v1" "web" {
+  count = 2
+  metadata { name = "web-${count.index}" }
+  spec {
+    automount_service_account_token = var.off
+    container {
+      name              = "c"
+      image             = null
+      image_pull_policy = one([var.off == true ? "Always" : null])
+      security_context { run_as_user = var.id }
+    }
+  }
+}
+`, value, sensitive)})
+				want := map[string][]string{}
+				if sensitive {
+					want["web-0"] = []string{"spec.automountServiceAccountToken", "spec.containers.0.securityContext.runAsUser"}
+					want["web-1"] = want["web-0"]
+				}
+				assert.Equal(t, want, fields)
+				for name, workload := range workloads {
+					object := workload.GetObject()
+					delete(object, "sourcePath")
+					podSpec := object["spec"].(map[string]any)
+					assert.Equal(t, true, podSpec["automountServiceAccountToken"], "the default of the provider")
+					if value != `"1000"` {
+						assert.Empty(t, podSpec["containers"].([]any)[0].(map[string]any)["securityContext"])
+					}
+					if sensitive {
+						objects[name] = object
+						continue
+					}
+					assert.Equal(t, object, objects[name], "controls must see the same object")
+				}
+				assert.Len(t, objects, 2)
+			}
+		})
+	}
+}
+
+// If two arguments set the same field, the one that is null must not hide the other.
+func TestTerraformSensitiveFields_UnsetArgumentOfAFieldThatIsSet(t *testing.T) {
+	fields, workloads := terraformSensitiveFields(t, map[string]string{"main.tf": `
+variable "hidden" {
+  default   = null
+  sensitive = true
+}
+variable "password" {
+  default   = "value"
+  sensitive = true
+}
+resource "kubernetes_secret_v1" "web" {
+  metadata { name = "web" }
+  data    = var.hidden
+  data_wo = { password = var.password, open = "open" }
+}
+`})
+	assert.Equal(t, map[string][]string{"web": {"stringData.password"}}, fields)
+	assert.Equal(t, map[string]any{"password": "value", "open": "open"}, workloads["web"].GetObject()["stringData"])
 }
 
 // Values keep their classification when they get into a resource through a

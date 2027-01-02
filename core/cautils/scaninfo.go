@@ -413,32 +413,12 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 			scanInfo.UseArtifactsFrom = filepath.Dir(scanInfo.UseArtifactsFrom)
 		}
 	}
-	// set frameworks files
-	files, err := os.ReadDir(scanInfo.UseArtifactsFrom)
-	if err != nil {
-		return fmt.Errorf("failed to read files from directory %q: %w", scanInfo.UseArtifactsFrom, err)
-	}
-	for _, f := range files {
-		if f.IsDir() {
-			continue
+	if err := visitArtifactFiles(ctx, scanInfo.UseArtifactsFrom, func(path string, data []byte) {
+		if isFrameworkFile(data, false) {
+			scanInfo.UseFrom = append(scanInfo.UseFrom, path)
 		}
-		switch f.Name() {
-		case LocalControlInputsFilename, LocalExceptionsFilename, LocalAttackTracksFilename:
-			continue
-		}
-		filePath := filepath.Join(scanInfo.UseArtifactsFrom, f.Name())
-		file, err := readArtifactFile(filePath)
-		if err != nil {
-			// A mounted ConfigMap or Secret has a link to a directory next to its
-			// files, so only a regular file that cannot be read is worth a warning.
-			if !errors.Is(err, ErrArtifactFileNotRegular) {
-				logger.L().Ctx(ctx).Warning("skipping artifact file", helpers.String("path", filePath), helpers.Error(err))
-			}
-			continue
-		}
-		if isFrameworkFile(file) {
-			scanInfo.UseFrom = append(scanInfo.UseFrom, filePath)
-		}
+	}); err != nil {
+		return err
 	}
 	// set config-inputs file
 	if scanInfo.ControlsInputs == "" {
@@ -456,16 +436,69 @@ func (scanInfo *ScanInfo) setUseArtifactsFrom(ctx context.Context) error {
 	return nil
 }
 
-// isFrameworkFile reports whether data is a framework definition. A byte order
-// mark is accepted, as it is when the policy is loaded: skipping such a file
-// here would leave the user's framework out of the scan.
-func isFrameworkFile(data []byte) bool {
+// ArtifactPolicyPaths returns the local framework files and the full list of policy
+// files (frameworks and standalone controls), in directory order.
+func ArtifactPolicyPaths(ctx context.Context, dir string) (frameworks, policies []string, err error) {
+	err = visitArtifactFiles(ctx, dir, func(path string, data []byte) {
+		switch {
+		case getter.IsControlPolicy(data):
+			policies = append(policies, path)
+		case isFrameworkFile(data, true):
+			frameworks = append(frameworks, path)
+			policies = append(policies, path)
+		}
+	})
+	return frameworks, policies, err
+}
+
+func visitArtifactFiles(ctx context.Context, dir string, visit func(path string, data []byte)) error {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("failed to read files from directory %q: %w", dir, err)
+	}
+	for _, f := range files {
+		if f.IsDir() {
+			continue
+		}
+		switch f.Name() {
+		case LocalControlInputsFilename, LocalExceptionsFilename, LocalAttackTracksFilename:
+			continue
+		}
+		filePath := filepath.Join(dir, f.Name())
+		file, err := readArtifactFile(filePath)
+		if err != nil {
+			// A mounted ConfigMap or Secret has a link to a directory next to its
+			// files, so only a regular file that cannot be read is worth a warning.
+			if !errors.Is(err, ErrArtifactFileNotRegular) {
+				logger.L().Ctx(ctx).Warning("skipping artifact file", helpers.String("path", filePath), helpers.Error(err))
+			}
+			continue
+		}
+		visit(filePath, file)
+	}
+	return nil
+}
+
+// isFrameworkFile accepts byte order marks, as the local policy loader does.
+// Inventory requires a controls field so named non-policy JSON is skipped.
+// Scans retain their existing name-based recognition.
+func isFrameworkFile(data []byte, requireControlsField bool) bool {
 	text, err := textencoding.DecodeBOM(data)
 	if err != nil {
 		return false
 	}
 	var framework reporthandling.Framework
-	return json.Unmarshal(text, &framework) == nil && framework.Name != ""
+	if json.Unmarshal(text, &framework) != nil || framework.Name == "" {
+		return false
+	}
+	if !requireControlsField || framework.Controls != nil || framework.ControlsIDs != nil {
+		return true
+	}
+	// A framework with no controls can be serialized with "controls": null.
+	var fields struct {
+		Controls json.RawMessage `json:"controls"`
+	}
+	return json.Unmarshal(text, &fields) == nil && fields.Controls != nil
 }
 
 var (

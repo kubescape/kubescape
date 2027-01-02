@@ -77,7 +77,7 @@ func filterQueryableResourcesByKind(queryableResources QueryableResources, scanI
 		// List the RBAC and network policy context that workload controls need.
 		// applyKindFilter marks the excluded objects after collection.
 		group, _, _ := k8sinterface.StringToResourceGroup(query.GroupVersionResourceTriplet)
-		if isKindFilterContextKind(group, kind) {
+		if isEvaluationContextKind(group, kind) {
 			continue
 		}
 		skipped[query.GroupVersionResourceTriplet] = struct{}{}
@@ -135,25 +135,6 @@ func kindAllowed(kind string, include, exclude map[string]struct{}) bool {
 	return true
 }
 
-// kindFilterRBACContextKinds lists the kinds a control may join on to decide a
-// verdict about another resource: the ServiceAccount, role and binding objects
-// behind a workload's effective permissions. The kind filters narrow what is
-// scanned and reported, but dropping these objects makes controls such as
-// C-0272 pass a workload that can act as cluster admin. They are kept for
-// evaluation only; their own results are dropped before the report is built.
-var kindFilterRBACContextKinds = map[string]struct{}{
-	"serviceaccount":     {},
-	"role":               {},
-	"clusterrole":        {},
-	"rolebinding":        {},
-	"clusterrolebinding": {},
-}
-
-func isKindFilterContextKind(group, kind string) bool {
-	_, rbacContext := kindFilterRBACContextKinds[strings.ToLower(kind)]
-	return rbacContext || isLabelSelectorContextKind(group, kind)
-}
-
 // applyKindFilter removes resources that do not satisfy the kind filters
 // expressed by scanInfo.IncludeKinds and scanInfo.ExcludeKinds unless a
 // control may need them as evaluation context. It updates both the full
@@ -197,7 +178,7 @@ func applyKindFilter(
 			continue
 		}
 		group, _ := k8sinterface.SplitApiVersion(res.GetApiVersion())
-		if isKindFilterContextKind(group, res.GetKind()) {
+		if isEvaluationContextKind(group, res.GetKind()) {
 			if context == nil {
 				context = make(map[string]struct{})
 			}

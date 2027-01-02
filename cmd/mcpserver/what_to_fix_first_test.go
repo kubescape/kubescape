@@ -48,12 +48,17 @@ type wtffItem struct {
 }
 
 type wtffOutput struct {
-	Total      int            `json:"total"`
-	Returned   int            `json:"returned"`
-	Truncated  bool           `json:"truncated"`
-	NarrowWith map[string]any `json:"narrow_with"`
-	Items      []wtffItem     `json:"items"`
-	Warnings   []string       `json:"warnings"`
+	Incomplete bool `json:"incomplete"`
+	// ExposureIncomplete and ControlsPendingScan are what
+	// prioritize --format sarif refuses on.
+	ExposureIncomplete  bool           `json:"exposure_incomplete"`
+	ControlsPendingScan int            `json:"controls_pending_scan"`
+	Total               int            `json:"total"`
+	Returned            int            `json:"returned"`
+	Truncated           bool           `json:"truncated"`
+	NarrowWith          map[string]any `json:"narrow_with"`
+	Items               []wtffItem     `json:"items"`
+	Warnings            []string       `json:"warnings"`
 }
 
 // wtffMatch is one grype match on package pkg, with a fix when fixedIn is set.
@@ -204,6 +209,7 @@ func TestWhatToFixFirstWarnsWhenTheFullReportIsMissing(t *testing.T) {
 	require.Len(t, out.Warnings, 1)
 	require.Contains(t, out.Warnings[0], "full image report is missing for 1 container(s)")
 	require.Contains(t, out.Warnings[0], "prod/web/app")
+	require.True(t, out.Incomplete)
 }
 
 // A workload report without relevancy (not filtered) says nothing about
@@ -258,6 +264,7 @@ func TestWhatToFixFirstScopeAndLimit(t *testing.T) {
 	require.Equal(t, 3, out.Total)
 	require.Equal(t, 1, out.Returned)
 	require.True(t, out.Truncated)
+	require.False(t, out.Incomplete)
 	require.Equal(t, "a", out.Items[0].Workload.Name)
 	require.Equal(t, map[string]any{"namespace": map[string]any{"prod": float64(2), "dev": float64(1)}}, out.NarrowWith)
 
@@ -329,6 +336,8 @@ func TestWhatToFixFirstUnreadableExposureSourceGivesUnknown(t *testing.T) {
 		out := callWhatToFixFirst(t, reports, objects, map[string]any{}, func(d *dynamicfake.FakeDynamicClient) {
 			d.PrependReactor("list", serviceGVR.Resource, forbidden(serviceGVR))
 		})
+		require.False(t, out.Incomplete)
+		require.True(t, out.ExposureIncomplete)
 		require.Len(t, out.Items, 2)
 		for _, it := range out.Items {
 			require.Equal(t, "unknown", it.Exposure.Value, it.Workload.Name)
@@ -339,10 +348,16 @@ func TestWhatToFixFirstUnreadableExposureSourceGivesUnknown(t *testing.T) {
 		out := callWhatToFixFirst(t, reports, objects, map[string]any{}, func(d *dynamicfake.FakeDynamicClient) {
 			d.PrependReactor("list", ingressGVR.Resource, forbidden(ingressGVR))
 		})
+		require.True(t, out.ExposureIncomplete)
 		require.Len(t, out.Items, 2)
 		require.Equal(t, "public", out.Items[0].Workload.Name)
 		require.Equal(t, "external", out.Items[0].Exposure.Value)
 		require.Equal(t, "unknown", out.Items[1].Exposure.Value)
+	})
+	t.Run("every source listed", func(t *testing.T) {
+		out := callWhatToFixFirst(t, reports, objects, map[string]any{})
+		require.False(t, out.ExposureIncomplete)
+		require.Contains(t, []string{out.Items[0].Exposure.Value, out.Items[1].Exposure.Value}, "external")
 	})
 }
 
@@ -618,11 +633,12 @@ func TestFindingsFullImageIndexConstructionAndClassification(t *testing.T) {
 	}
 	check := func(items []storagev1.VulnerabilityManifest) (map[string]map[string]classification, map[string]int) {
 		builds := make(map[string]int)
-		findings, notes := findingsWithFullReportIndexer(items, nil, "prod", vulnexposure.SeverityHigh, func(report *storagev1.VulnerabilityManifest) fullReportIndex {
+		findings, notes, missingReports := findingsWithFullReportIndexer(items, nil, "prod", vulnexposure.SeverityHigh, func(report *storagev1.VulnerabilityManifest) fullReportIndex {
 			builds[report.Name]++
 			return indexFullReport(report)
 		})
 		require.Empty(t, notes)
+		require.False(t, missingReports)
 		got := make(map[string]map[string]classification, len(findings))
 		for workload, values := range findings {
 			got[workload.Name] = make(map[string]classification, len(values))

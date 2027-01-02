@@ -175,18 +175,19 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	opap.Exceptions = filterExpiredExceptions(opap.Exceptions)
 
 	// set exceptions
+	index := newExceptionIndex(opap.Exceptions)
 	summarized := make([]*resourcesresults.Result, 0, len(opap.ResourcesResult))
 	for i := range opap.ResourcesResult {
 		t := opap.ResourcesResult[i]
 
 		// first set exceptions (reuse the same exceptions processor)
 		if resource, ok := opap.GetResource(i); ok {
-			// Pass opap.Exceptions directly: opa-utils natively treats empty Resources
+			// Scope-less exceptions need no rewriting: opa-utils natively treats empty Resources
 			// as scope-less across both regular workloads and RegoResponseVector objects
 			// (without compiling unescaped resourceID regexes or breaking ObjectSelector).
 			t.SetExceptions(
 				resource,
-				opap.Exceptions,
+				narrowExceptions(processor, index.candidates(resource), resource, t.AssociatedControls, opap.clusterName),
 				opap.clusterName,
 				opap.AllPolicies.Controls, // update status depending on action required
 				resourcesresults.WithExceptionsProcessor(processor),
@@ -257,6 +258,50 @@ func (opap *OPAProcessor) updateResults(ctx context.Context) {
 	if len(dropped) > 0 {
 		opap.dropResourceIDs(dropped)
 	}
+}
+
+// narrowExceptions drops the policies whose resources cannot match resource.
+// SetExceptions compares every policy it is given with the resource again for
+// each failed control, and most policies, such as the published ones for system
+// components, name other resources.
+func narrowExceptions(processor *exceptions.Processor, policies []armotypes.PostureExceptionPolicy, resource workloadinterface.IMetadata, controls []resourcesresults.ResourceAssociatedControl, clusterName string) []armotypes.PostureExceptionPolicy {
+	// SetExceptions leaves passed controls alone, so it needs no policies here.
+	if !slices.ContainsFunc(controls, func(control resourcesresults.ResourceAssociatedControl) bool {
+		return !control.GetStatus(nil).IsPassed()
+	}) {
+		return nil
+	}
+
+	// A containerName exception on an RBAC subject depends on the containers a
+	// finding's paths point at in any related object, which are not known here.
+	if len(policies) == 0 || objectsenvelopes.GetObjectType(resource.GetObject()) == objectsenvelopes.TypeRegoResponseVectorObject {
+		return policies
+	}
+
+	// Without a finding's paths, containerName is not compared with a container
+	// list that fails to decode, although a path can still resolve to a container
+	// in it. Leave such a resource to the check that knows the paths.
+	workload := workloadinterface.NewWorkloadObj(resource.GetObject())
+	if _, err := workload.GetContainers(); err != nil {
+		return policies
+	}
+	if _, err := workload.GetInitContainers(); err != nil {
+		return policies
+	}
+
+	var narrowed []armotypes.PostureExceptionPolicy
+	for i := range policies {
+		// One at a time: a policy is returned once per matching designator.
+		if len(processor.GetResourceExceptions(policies[i:i+1], resource, clusterName)) > 0 {
+			narrowed = append(narrowed, policies[i])
+		}
+	}
+	if len(narrowed) == 0 {
+		// SetExceptions also refreshes the control statuses, but does nothing
+		// for an empty list. Keep one policy, which is known not to match.
+		return policies[:1]
+	}
+	return narrowed
 }
 
 // untagExceptionAuditSources restores the original attributes on the active
@@ -552,14 +597,79 @@ func inlineExceptionFromResource(obj workloadinterface.IMetadata, clusterName st
 // gatherInlineExceptions scans all collected resources and returns exception
 // policies synthesised from their kubescape.io/skip-* annotations.
 func (opap *OPAProcessor) gatherInlineExceptions() []armotypes.PostureExceptionPolicy {
-	var exceptions []armotypes.PostureExceptionPolicy
+	serviceAccounts := map[string]int{}
 	opap.GetCatalog().ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
-		if resource != nil {
-			exceptions = append(exceptions, inlineExceptionFromResource(resource, opap.clusterName)...)
+		if resource != nil && isCoreServiceAccount(resource) {
+			serviceAccounts[serviceAccountIdentity(resource)]++
 		}
 		return true
 	})
+
+	var exceptions []armotypes.PostureExceptionPolicy
+	opap.GetCatalog().ForEach(func(_ string, resource workloadinterface.IMetadata) bool {
+		if resource == nil {
+			return true
+		}
+		policies := inlineExceptionFromResource(resource, opap.clusterName)
+		if len(policies) > 0 && isCoreServiceAccount(resource) {
+			policies = withSubjectScope(policies, resource, serviceAccounts[serviceAccountIdentity(resource)])
+		}
+		exceptions = append(exceptions, policies...)
+		return true
+	})
 	return exceptions
+}
+
+func isCoreServiceAccount(obj workloadinterface.IMetadata) bool {
+	return obj.GetKind() == "ServiceAccount" && obj.GetApiVersion() == "v1"
+}
+
+func serviceAccountIdentity(obj workloadinterface.IMetadata) string {
+	return obj.GetNamespace() + "/" + obj.GetName()
+}
+
+// withSubjectScope lets the exception of an annotated ServiceAccount cover the
+// RBAC findings reported against it.
+//
+// The RBAC controls report a ServiceAccount subject under a composite ID made
+// from the binding and the role, not the ServiceAccount's own ID, so the
+// resourceID pin of the exception never matches those findings. The subject
+// carries only a kind, a name, a namespace and an API group, and no source
+// file, so it can be matched by identity only. That is safe when exactly one
+// scanned ServiceAccount has that identity: the annotation cannot be mistaken
+// for one on another file, so that identity selects the annotated object itself
+// as well as its subject findings, and the findings on any other object stay
+// pinned to their own resource. When the same ServiceAccount is declared more than once
+// (alternative configurations scanned together), or when it has no name or
+// namespace to match by, the exception keeps covering only the annotated
+// object itself.
+func withSubjectScope(policies []armotypes.PostureExceptionPolicy, obj workloadinterface.IMetadata, declarations int) []armotypes.PostureExceptionPolicy {
+	if obj.GetName() == "" || obj.GetNamespace() == "" {
+		return policies
+	}
+	if declarations != 1 {
+		logger.L().Warning("a kubescape.io/skip-controls annotation on a ServiceAccount covers only that object, because the same ServiceAccount is declared more than once",
+			helpers.String("namespace", obj.GetNamespace()),
+			helpers.String("name", obj.GetName()))
+		return policies
+	}
+	subject := identifiers.PortalDesignator{
+		DesignatorType: identifiers.DesignatorAttributes,
+		Attributes: map[string]string{
+			"kind":                        "ServiceAccount",
+			"name":                        regexp.QuoteMeta(obj.GetName()),
+			"namespace":                   regexp.QuoteMeta(obj.GetNamespace()),
+			identifiers.AttributeApiGroup: "",
+		},
+	}
+	// The subject designator replaces the resourceID pin instead of joining it:
+	// with a single declaration it identifies the annotated object just as
+	// exactly, and two designators matching the same finding would be counted
+	// twice by the exception audit.
+	for i := range policies {
+		policies[i].Resources = []identifiers.PortalDesignator{subject}
+	}
+	return policies
 }
 
 // matchingControlExceptions returns the exception policies that explicitly target
@@ -649,6 +759,9 @@ type resourceGroupIndex struct {
 	groups []resourceGroup
 	// objectCount is the number of distinct objects, sizing the emitted bitset.
 	objectCount int
+	// podTemplates holds the objects with a Pod template of a kind that policies
+	// don't name, in index order (see cautils.HasPodTemplate).
+	podTemplates []workloadinterface.IMetadata
 }
 
 // newResourceGroupIndex parses and sorts a scope's GVR keys and resolves the IDs
@@ -686,6 +799,9 @@ func newResourceGroupIndex(k8sResources cautils.K8SResources, allResources map[s
 				ordinal = index.objectCount
 				ordinals[id] = ordinal
 				index.objectCount++
+				if cautils.HasPodTemplate(object.GetObject()) {
+					index.podTemplates = append(index.podTemplates, object)
+				}
 			}
 			objects = append(objects, indexedObject{
 				object:  object,
@@ -854,7 +970,8 @@ func filterProjectedBatch(sourceK8s cautils.K8SResources, sourceExternal cautils
 }
 
 // appendProjectedResources filters resources from sourceK8s and sourceExternal against matchers
-// and appends matching entries to target batch.
+// and appends matching entries to target batch. Workloads with a Pod template are always
+// kept, because rules can check them without naming their kind.
 func appendProjectedResources(sourceK8s cautils.K8SResources, sourceExternal cautils.ExternalResources, sourceAll map[string]workloadinterface.IMetadata, matchers []reporthandling.RuleMatchObjects, target *cautils.ResourceBatch) {
 	if target == nil || len(matchers) == 0 {
 		return
@@ -866,7 +983,7 @@ func appendProjectedResources(sourceK8s cautils.K8SResources, sourceExternal cau
 			if !ok || obj == nil {
 				continue
 			}
-			if matchesRuleObjects(group, version, resource, obj.GetKind(), matchers) {
+			if matchesRuleObjects(group, version, resource, obj.GetKind(), matchers) || cautils.HasPodTemplate(obj.GetObject()) {
 				target.K8SResources[key] = append(target.K8SResources[key], id)
 				target.AllResources[id] = obj
 			}

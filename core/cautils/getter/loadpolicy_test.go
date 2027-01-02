@@ -272,6 +272,32 @@ func TestLoadPolicy(t *testing.T) {
 	})
 
 	t.Run("with ListControls", func(t *testing.T) {
+		t.Run("skips controls with blank IDs", func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			write := func(name, data string) string {
+				path := filepath.Join(dir, name)
+				require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+				return path
+			}
+			empty := write("empty.json", `{"name":"test","controls":[{}]}`)
+			standalone := write("standalone.json", `{"controlID":"  ","name":"Invalid"}`)
+			got, err := NewLoadPolicy([]string{empty, standalone}).ListControls()
+			require.NoError(t, err)
+			assert.Empty(t, got)
+
+			mixed := write("mixed.json", `{"name":"NSA","controls":[
+				{"controlID":"C-0002","name":"Second"},
+				{}, {"controlID":"","name":"Empty"}, {"controlID":" \t "},
+				{"controlID":"C-0001","name":"First"}
+			]}`)
+			other := write("other.json", `{"name":"MITRE","controls":[{"controlID":"C-0002","name":"Second"}]}`)
+			got, err = NewLoadPolicy([]string{mixed, other}).ListControls()
+			require.NoError(t, err)
+			require.Equal(t, []string{"C-0002|Second|MITRE, NSA", "C-0001|First|NSA"}, got)
+		})
+
 		t.Run("should return controls", func(t *testing.T) {
 			t.Parallel()
 
@@ -280,6 +306,25 @@ func TestLoadPolicy(t *testing.T) {
 			require.NoError(t, err)
 			require.Greater(t, len(controlIDs), 0)
 			require.Equal(t, fmt.Sprintf("%s|Access container service account|%s", testControl, testFramework), controlIDs[0])
+		})
+
+		t.Run("ListControlInfos should preserve delimiters in names", func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			fwPath := filepath.Join(dir, "team-prod.json")
+			pipeFwPath := filepath.Join(dir, "pipe.json")
+			ctrlPath := filepath.Join(dir, "standalone.json")
+			require.NoError(t, os.WriteFile(fwPath, []byte(`{"name":"Team,Prod","controls":[{"controlID":"C-9102","name":"Check | verify"}]}`), 0o600))
+			require.NoError(t, os.WriteFile(pipeFwPath, []byte(`{"name":"Ops|Blue","controls":[{"controlID":"C-9102","name":"Check | verify"}]}`), 0o600))
+			require.NoError(t, os.WriteFile(ctrlPath, []byte(`{"controlID":"C-9104","name":"Standalone | check"}`), 0o600))
+
+			infos, err := NewLoadPolicy([]string{fwPath, pipeFwPath, ctrlPath}).ListControlInfos()
+			require.NoError(t, err)
+			require.Equal(t, []ControlInfo{
+				{ID: "C-9102", Name: "Check | verify", Frameworks: []string{"Ops|Blue", "Team,Prod"}},
+				{ID: "C-9104", Name: "Standalone | check", Frameworks: []string{}},
+			}, infos)
 		})
 	})
 

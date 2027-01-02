@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/kubescape/k8s-interface/workloadinterface"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -241,4 +242,53 @@ func TestHelmChartOwnsUnpackedDependency_UsesLoadedGraph(t *testing.T) {
 	require.True(t, parentChart.ownsUnpackedDependency(grandchildRoot),
 		"ownership must follow more than one loaded dependency edge")
 	require.False(t, parentChart.ownsUnpackedDependency(filepath.Join(childRoot, "examples", "chart")))
+}
+
+// Helm reads a null in the values it is given as "delete this key", but keeps a
+// null that is the chart's own default.
+func TestLoadResourcesFromHelmCharts_KeepsNullDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeManifestFixture(t, dir, "Chart.yaml", "apiVersion: v2\nname: demo\nversion: 0.1.0\n")
+	writeManifestFixture(t, dir, "values.yaml", "zone: null\nname: demo\n")
+	writeManifestFixture(t, dir, "values.schema.json", `{"type": "object", "required": ["name"]}`)
+	templates := filepath.Join(dir, "templates")
+	require.NoError(t, os.Mkdir(templates, 0o700))
+	writeManifestFixture(t, templates, "sa.yaml", `{{ if hasKey .Values "zone" }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.name }}
+{{ end }}
+`)
+
+	names := func(t *testing.T, opts HelmValueOptions) []string {
+		workloads, _, _, err := LoadResourcesFromHelmCharts(context.Background(), dir, opts)
+		require.NoError(t, err)
+		var names []string
+		for _, wls := range workloads {
+			for _, wl := range wls {
+				names = append(names, wl.GetName())
+			}
+		}
+		return names
+	}
+
+	t.Run("no overrides", func(t *testing.T) {
+		assert.Equal(t, []string{"demo"}, names(t, HelmValueOptions{}))
+	})
+	t.Run("override of another key", func(t *testing.T) {
+		assert.Equal(t, []string{"other"}, names(t, HelmValueOptions{Values: []string{"name=other"}}))
+	})
+	t.Run("null override deletes the key", func(t *testing.T) {
+		_, _, _, err := LoadResourcesFromHelmCharts(context.Background(), dir, HelmValueOptions{Values: []string{"name=null"}})
+		require.ErrorIs(t, err, ErrHelmRenderFailed)
+		assert.Contains(t, err.Error(), "missing property 'name'")
+	})
+	t.Run("default values", func(t *testing.T) {
+		chart, err := NewHelmChart(dir)
+		require.NoError(t, err)
+		workloads, errs := chart.GetWorkloadsWithDefaultValues()
+		require.Empty(t, errs)
+		assert.Len(t, workloads, 1)
+	})
 }

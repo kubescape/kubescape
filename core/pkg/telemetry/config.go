@@ -92,30 +92,39 @@ func ResolveConfig(flagEndpoint, version string) (Config, error) {
 // or pass an https:// URL to require TLS.
 func parseEndpoint(raw string) (string, bool, error) {
 	if !strings.Contains(raw, "://") {
+		if strings.Contains(raw, "@") {
+			return "", false, fmt.Errorf("invalid --otel-endpoint: credentials are not supported")
+		}
 		if strings.ContainsAny(raw, "/?#") {
-			return "", false, fmt.Errorf("invalid --otel-endpoint %q: expected host:port or a http(s):// URL", raw)
+			return "", false, fmt.Errorf("invalid --otel-endpoint: expected host:port or a http(s):// URL")
 		}
 		if err := validateHostPort(raw); err != nil {
-			return "", false, fmt.Errorf("invalid --otel-endpoint %q: %w", raw, err)
+			return "", false, fmt.Errorf("invalid --otel-endpoint: %w", err)
 		}
 		return raw, insecureFromEnv(true), nil
 	}
 
 	parsed, err := url.Parse(raw)
 	if err != nil {
-		return "", false, fmt.Errorf("invalid --otel-endpoint %q: %w", raw, err)
+		if strings.Contains(raw, "@") {
+			return "", false, fmt.Errorf("invalid --otel-endpoint: credentials in URL are not supported")
+		}
+		return "", false, fmt.Errorf("invalid --otel-endpoint: malformed URL")
 	}
-	if parsed.Host == "" {
-		return "", false, fmt.Errorf("invalid --otel-endpoint %q: missing host", raw)
+	if parsed.User != nil {
+		return "", false, fmt.Errorf("invalid --otel-endpoint: credentials in URL are not supported")
+	}
+	if parsed.Hostname() == "" {
+		return "", false, fmt.Errorf("invalid --otel-endpoint: missing host")
 	}
 	// A URL may leave the port out, but one it names has to be usable. Port is
 	// empty for a colon with nothing after it too.
 	if strings.HasSuffix(parsed.Host, ":") {
-		return "", false, fmt.Errorf("invalid --otel-endpoint %q: missing port", raw)
+		return "", false, fmt.Errorf("invalid --otel-endpoint: missing port")
 	}
 	if port := parsed.Port(); port != "" {
 		if err := validatePort(port); err != nil {
-			return "", false, fmt.Errorf("invalid --otel-endpoint %q: %w", raw, err)
+			return "", false, fmt.Errorf("invalid --otel-endpoint: %w", err)
 		}
 	}
 
@@ -125,7 +134,7 @@ func parseEndpoint(raw string) (string, bool, error) {
 	case "https":
 		return parsed.Host, insecureFromEnv(false), nil
 	default:
-		return "", false, fmt.Errorf("invalid --otel-endpoint %q: unsupported scheme %q, use http:// or https://", raw, parsed.Scheme)
+		return "", false, fmt.Errorf("invalid --otel-endpoint: unsupported scheme %q, use http:// or https://", parsed.Scheme)
 	}
 }
 
@@ -148,12 +157,12 @@ func validateHostPort(raw string) error {
 func validatePort(port string) error {
 	for i := 0; i < len(port); i++ {
 		if port[i] < '0' || port[i] > '9' {
-			return fmt.Errorf("port %q is not a valid port number", port)
+			return fmt.Errorf("invalid port number")
 		}
 	}
 	portNum, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || portNum == 0 {
-		return fmt.Errorf("port %q must be between 1 and 65535", port)
+		return fmt.Errorf("port must be between 1 and 65535")
 	}
 	return nil
 }

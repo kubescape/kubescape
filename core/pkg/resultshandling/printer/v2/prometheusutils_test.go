@@ -9,6 +9,7 @@ import (
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/opa-utils/reporthandling/apis"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/reportsummary"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/prometheus/common/expfmt"
@@ -1092,4 +1093,74 @@ func TestSetImageVulnerabilities_CanonicalSeverityAndTrimmedLabels(t *testing.T)
 	assert.Equal(t, "Critical", m.listImages[0].severity)
 	assert.Equal(t, 2, m.listImages[0].cveCount)
 	assert.Equal(t, 1, m.listImages[0].fixableCVECount)
+}
+
+// Workloads with only a generateName have no name, so without the generateName
+// in the label they share a series and the passing one disappears into the
+// failing one.
+func TestSetResourcesCountersFromCatalog_GenerateNameOnly(t *testing.T) {
+	job := func(metadata map[string]any) workloadinterface.IMetadata {
+		metadata["namespace"] = "dev"
+		return workloadinterface.NewWorkloadObj(map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": metadata})
+	}
+	type counts struct{ failed, passed int }
+	tests := []struct {
+		name           string
+		failed, passed map[string]any // metadata of a Job that fails and one that passes
+		want           map[string]counts
+	}{
+		{
+			name:   "different generateNames are separate series",
+			failed: map[string]any{"generateName": "migrate-"},
+			passed: map[string]any{"generateName": "seed-"},
+			want:   map[string]counts{"migrate-*": {failed: 1}, "seed-*": {passed: 1}},
+		},
+		{
+			name:   "a name is used over a generateName",
+			failed: map[string]any{"name": "migrate", "generateName": "job-"},
+			passed: map[string]any{"name": "seed", "generateName": "job-"},
+			want:   map[string]counts{"migrate": {failed: 1}, "seed": {passed: 1}},
+		},
+		{
+			name:   "null name",
+			failed: map[string]any{"name": nil, "generateName": "migrate-"},
+			passed: map[string]any{"name": "migrate-"},
+			want:   map[string]counts{"migrate-*": {failed: 1}, "migrate-": {passed: 1}},
+		},
+		{
+			// Equal labels must stay one series, or Prometheus rejects the scrape.
+			name:   "the same generateName is one series",
+			failed: map[string]any{"generateName": "job-"},
+			passed: map[string]any{"generateName": "job-"},
+			want:   map[string]counts{"job-*": {failed: 1}},
+		},
+		{
+			name:   "neither name nor generateName",
+			failed: map[string]any{"generateName": nil},
+			passed: map[string]any{},
+			want:   map[string]counts{"": {failed: 1}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := func(id string, status apis.ScanningStatus) resourcesresults.Result {
+				return resourcesresults.Result{ResourceID: id, AssociatedControls: []resourcesresults.ResourceAssociatedControl{{
+					ControlID:               "C-0057",
+					ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{{Name: "rule", Status: status}},
+				}}}
+			}
+			m := &Metrics{}
+			m.setResourcesCountersFromCatalog(
+				cautils.NewMapResourceCatalog(map[string]workloadinterface.IMetadata{"1": job(tt.failed), "2": job(tt.passed)}),
+				map[string]resourcesresults.Result{"1": result("1", apis.StatusFailed), "2": result("2", apis.StatusPassed)},
+				nil, nil)
+
+			got := map[string]counts{}
+			for _, r := range m.listResources {
+				got[r.name] = counts{failed: r.controlsCountFailed, passed: r.controlsCountPassed}
+			}
+			assert.Len(t, m.listResources, len(tt.want))
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }

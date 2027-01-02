@@ -8,26 +8,51 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 )
 
+// A nil snapshot means the destination was absent. Creation must stay exclusive.
+type pssOutputSnapshot struct {
+	info   os.FileInfo
+	target predictOutputTarget
+}
+
 // validatePSSOutput protects every local manifest, not just workloads retained
 // after namespace/kind filtering. The parser has finished reading by the time
-// writeOutput truncates its destination, so an alias otherwise destroys input
+// the writer replaces its destination, so an alias otherwise destroys input
 // without making the prediction fail.
-func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
+func validatePSSOutput(output string, paths []string, stdin io.Reader) (*pssOutputSnapshot, error) {
 	output = strings.TrimSpace(output)
 	if output == "" {
-		return nil
+		return nil, nil
 	}
 	destination, err := statPSSOutputDestination(output)
 	if isNotExistError(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
+		return nil, fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
 	}
+	if err := checkPSSInputs(output, destination, paths, stdin); err != nil {
+		return nil, err
+	}
+	resolved, err := resolvePSSOutputPath(output, false)
+	if err != nil {
+		return nil, err
+	}
+	target, exists, err := capturePredictOutputTarget(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("refusing to write output to changed path %q", output)
+	}
+	return &pssOutputSnapshot{info: destination, target: target}, nil
+}
+
+func checkPSSInputs(output string, destination os.FileInfo, paths []string, stdin io.Reader) error {
 	check := func(source string, info os.FileInfo) error {
 		if os.SameFile(destination, info) {
 			return fmt.Errorf("PSS output %q would overwrite input manifest %q; choose a different output file", output, source)
@@ -93,7 +118,7 @@ func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
 // direct os.Stat fails with ENOENT even though MkdirAll + open will resolve the
 // traversal onto an existing file (such as an input manifest).
 func statPSSOutputDestination(output string) (os.FileInfo, error) {
-	info, err := os.Stat(output)
+	info, err := statPredictOutput(output)
 	if !isNotExistError(err) {
 		return info, err
 	}
@@ -191,12 +216,22 @@ func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, future
 		}
 		resolved, err := filepath.EvalSymlinks(candidate)
 		if err == nil {
+			if !isLast {
+				if err := requirePSSOutputDir(resolved, futureDirs); err != nil {
+					return "", err
+				}
+			}
 			real = resolved
 			continue
 		}
 		if isNotExistError(err) {
 			if isSymlink {
 				if resolved, resolveErr := resolveSymlinkWithFutureDirs(candidate, futureDirs, expansions, depth+1); resolveErr == nil {
+					if !isLast {
+						if err := requirePSSOutputDir(resolved, futureDirs); err != nil {
+							return "", err
+						}
+					}
 					real = resolved
 					continue
 				} else if errors.Is(resolveErr, errPSSSymlinkLimit) {
@@ -210,6 +245,49 @@ func resolvePSSOutputPathInternal(output string, followFinalSymlink bool, future
 		return "", err
 	}
 	return filepath.Join(append([]string{real}, virtual...)...), nil
+}
+
+// requirePSSOutputDir rejects a path that is neither a directory nor one that
+// writeOutput will create.
+func requirePSSOutputDir(path string, futureDirs map[string]struct{}) error {
+	if _, ok := futureDirs[path]; ok {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("path component %q is not a directory", path)
+	}
+	return nil
+}
+
+// createPSSOutputDir creates dir and its missing parents, like os.MkdirAll, but
+// also accepts a parent that is a symlink to a directory. os.MkdirAll rejects
+// one that follows a directory it has just created (new/../alias/../), after
+// resolvePSSOutputPath has accepted the path, and leaves that directory behind.
+func createPSSOutputDir(dir string) error {
+	if info, err := os.Stat(dir); err == nil {
+		if info.IsDir() {
+			return nil
+		}
+		return &os.PathError{Op: "mkdir", Path: dir, Err: syscall.ENOTDIR}
+	}
+	trimmed := strings.TrimRightFunc(dir, isPathSeparatorRune)
+	if i := strings.LastIndexFunc(trimmed, isPathSeparatorRune); i > len(filepath.VolumeName(dir)) {
+		if err := createPSSOutputDir(trimmed[:i]); err != nil {
+			return err
+		}
+	}
+	err := os.Mkdir(dir, outputDirPerm)
+	if err == nil {
+		return nil
+	}
+	if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+		return nil
+	}
+	return err
 }
 
 // resolveSymlinkWithFutureDirs resolves a symlink whose target depends on
@@ -278,14 +356,8 @@ func resolveExistingOrFuturePath(path string, futureDirs map[string]struct{}, ex
 				return "", err
 			}
 			if i != len(segments)-1 {
-				if _, isFuture := futureDirs[resolved]; !isFuture {
-					resolvedInfo, statErr := os.Stat(resolved)
-					if statErr != nil {
-						return "", statErr
-					}
-					if !resolvedInfo.IsDir() {
-						return "", fmt.Errorf("path component %q is not a directory", resolved)
-					}
+				if err := requirePSSOutputDir(resolved, futureDirs); err != nil {
+					return "", err
 				}
 			}
 			real = resolved

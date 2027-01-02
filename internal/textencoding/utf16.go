@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"unicode/utf16"
 
 	"golang.org/x/text/encoding/unicode"
@@ -13,6 +14,11 @@ import (
 // ErrInvalidUTF16 is returned for input that starts with a UTF-16 byte order mark
 // but isn't valid UTF-16.
 var ErrInvalidUTF16 = errors.New("invalid UTF-16 text")
+
+// ErrUTF32LEPrefix is returned for input that starts with FF FE 00 00. That is
+// the UTF-32LE byte order mark, and also a UTF-16LE mark followed by a NUL
+// character, and the bytes can't tell the two apart. It wraps ErrInvalidUTF16.
+var ErrUTF32LEPrefix = fmt.Errorf("%w: starts with FF FE 00 00, a UTF-32LE byte order mark or UTF-16LE text whose first character is NUL", ErrInvalidUTF16)
 
 var (
 	utf16LEBOM = []byte{0xFF, 0xFE}
@@ -33,7 +39,7 @@ func DecodeUTF16(data []byte) ([]byte, error) {
 	case bytes.HasPrefix(data, utf32LEBOM):
 		// UTF-32LE shares the 0xFF 0xFE prefix with UTF-16LE; reject it rather
 		// than silently decoding it into NUL-padded UTF-16LE text.
-		return nil, ErrInvalidUTF16
+		return nil, ErrUTF32LEPrefix
 	case bytes.HasPrefix(data, utf16LEBOM):
 		order = binary.LittleEndian
 	case bytes.HasPrefix(data, utf16BEBOM):

@@ -17,17 +17,16 @@ import (
 )
 
 // isTerraformOverrideFile reports whether path names a Terraform override
-// file: override.tf or *_override.tf, matched as Terraform does on the file
+// file: override.tf or *_override.tf, or one of these names with another
+// extension of a configuration file, matched as Terraform does on the file
 // name without its extension. Terraform ignores hidden files before it looks
-// for override files, so a name starting with a dot is never one. Terraform
-// also accepts .tf.json override files, which, like other .tf.json files, are
-// not read here.
+// for override files, so a name starting with a dot is never one.
 func isTerraformOverrideFile(path string) bool {
 	name := filepath.Base(path)
-	if strings.HasPrefix(name, ".") || filepath.Ext(name) != ".tf" {
+	if strings.HasPrefix(name, ".") || !IsTerraformFile(name) {
 		return false
 	}
-	base := strings.TrimSuffix(name, ".tf")
+	base := strings.TrimSuffix(name, terraformFileExtension(name))
 	return base == "override" || strings.HasSuffix(base, "_override")
 }
 

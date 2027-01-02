@@ -186,6 +186,14 @@ func readPredictHandleIdentity(h windows.Handle, path string) (predictOutputTarg
 	}, nil
 }
 
+func statPredictOutput(path string) (os.FileInfo, error) {
+	resolved, err := windowsPredictLongPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return os.Stat(resolved)
+}
+
 func capturePredictOutputTarget(path string) (predictOutputTarget, bool, error) {
 	if err := rejectWindowsNamedStream(path); err != nil {
 		return predictOutputTarget{}, false, err
@@ -307,14 +315,6 @@ func predictOwnerOnlyDACLForSID(sid *windows.SID) (*windows.ACL, error) {
 	return dacl, nil
 }
 
-func predictOwnerOnlyDACL() (*windows.ACL, error) {
-	tokenUser, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil {
-		return nil, fmt.Errorf("resolve current Windows user SID: %w", err)
-	}
-	return predictOwnerOnlyDACLForSID(tokenUser.User.Sid)
-}
-
 func predictOwnerOnlySecurityDescriptor(pinner *runtime.Pinner) (*windows.SECURITY_DESCRIPTOR, *windows.ACL, *windows.Tokenuser, error) {
 	tokenUser, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -362,6 +362,58 @@ func openNewPredictOutputFile(path string) (*os.File, error) {
 	if err := ensurePredictWindowsACLSupported(longPath); err != nil {
 		return nil, err
 	}
+	return createPredictFile(path, func(sd *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
+		p16, err := windows.UTF16PtrFromString(longPath)
+		if err != nil {
+			return 0, err
+		}
+		sa := windows.SecurityAttributes{
+			Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+			SecurityDescriptor: sd,
+		}
+		return windows.CreateFile(
+			p16,
+			windows.GENERIC_WRITE|windows.WRITE_DAC|windows.DELETE,
+			0,
+			&sa,
+			windows.CREATE_NEW,
+			windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+			0,
+		)
+	})
+}
+
+// Create relative to the opened directory with an owner-only DACL from the
+// first instant, even if the original directory path has been replaced.
+func openStagedPredictOutput(root *os.Root, name string) (*os.File, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	objectName, err := windows.NewNTUnicodeString(name)
+	if err != nil {
+		return nil, err
+	}
+	return createPredictFile(name, func(sd *windows.SECURITY_DESCRIPTOR) (windows.Handle, error) {
+		attrs := windows.OBJECT_ATTRIBUTES{
+			RootDirectory:      windows.Handle(dir.Fd()),
+			ObjectName:         objectName,
+			SecurityDescriptor: sd,
+		}
+		attrs.Length = uint32(unsafe.Sizeof(attrs))
+		var h windows.Handle
+		err := windows.NtCreateFile(
+			&h, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES|windows.DELETE|windows.SYNCHRONIZE,
+			&attrs, &windows.IO_STATUS_BLOCK{}, nil, windows.FILE_ATTRIBUTE_NORMAL,
+			0, windows.FILE_CREATE, windows.FILE_NON_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT,
+			0, 0,
+		)
+		return h, err
+	})
+}
+
+func createPredictFile(path string, create func(*windows.SECURITY_DESCRIPTOR) (windows.Handle, error)) (*os.File, error) {
 	var pinner runtime.Pinner
 	defer pinner.Unpin()
 	sd, dacl, tokenUser, err := predictOwnerOnlySecurityDescriptor(&pinner)
@@ -369,23 +421,7 @@ func openNewPredictOutputFile(path string) (*os.File, error) {
 		return nil, err
 	}
 
-	p16, err := windows.UTF16PtrFromString(longPath)
-	if err != nil {
-		return nil, err
-	}
-	sa := windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: sd,
-	}
-	h, err := windows.CreateFile(
-		p16,
-		windows.GENERIC_WRITE|windows.WRITE_DAC|windows.DELETE,
-		0,
-		&sa,
-		windows.CREATE_NEW,
-		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
-		0,
-	)
+	h, err := create(sd)
 	runtime.KeepAlive(sd)
 	runtime.KeepAlive(dacl)
 	runtime.KeepAlive(tokenUser)
@@ -444,28 +480,6 @@ func openExistingPredictOutputNoFollow(path string) (*os.File, error) {
 		return nil, err
 	}
 	return os.NewFile(uintptr(h), path), nil
-}
-
-func restrictPredictOutputFile(f *os.File) error {
-	dacl, err := predictOwnerOnlyDACL()
-	if err != nil {
-		return err
-	}
-	err = windows.SetSecurityInfo(
-		windows.Handle(f.Fd()),
-		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
-		nil,
-		dacl,
-		nil,
-	)
-	runtime.KeepAlive(f)
-	runtime.KeepAlive(dacl)
-	if err != nil {
-		return fmt.Errorf("set owner-only Windows DACL: %w", err)
-	}
-	return nil
 }
 
 func isPredictSymlinkPrivilegeError(err error) bool {

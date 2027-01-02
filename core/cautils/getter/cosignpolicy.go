@@ -35,31 +35,42 @@ func CosignPolicyInputs() []string {
 // filter their declared inputs. A configured policy owns the entire group:
 // inheriting even an omitted setting could change who or what is trusted.
 func ApplyCosignPolicy(inputs map[string][]string) (map[string][]string, error) {
+	effective, _, err := ApplyCosignPolicyWithDigest(inputs)
+	return effective, err
+}
+
+// ApplyCosignPolicyWithDigest hashes the same bytes it decodes. The digest
+// is empty when no operator policy is configured.
+func ApplyCosignPolicyWithDigest(inputs map[string][]string) (map[string][]string, string, error) {
 	path, set := os.LookupEnv(cosignPolicyFile)
 	if !set {
-		return inputs, nil
+		return inputs, "", nil
 	}
 	if !filepath.IsAbs(path) {
-		return nil, errors.New(cosignPolicyFile + " requires an absolute path")
+		return nil, "", errors.New(cosignPolicyFile + " requires an absolute path")
 	}
-	policy, err := ReadControlsInputsFile(path)
+	raw, err := readPolicyFile(path)
+	if err != nil {
+		return nil, "", errors.New(cosignPolicyFile + ": cannot read or decode signature policy")
+	}
+	policy, err := decodeControlsInputs(raw)
 	if err != nil {
 		// Don't expose a server-local path or file contents to MCP callers.
-		return nil, errors.New(cosignPolicyFile + ": cannot read or decode signature policy")
+		return nil, "", errors.New(cosignPolicyFile + ": cannot read or decode signature policy")
 	}
 	if err := validateCosignPolicy(policy); err != nil {
-		return nil, fmt.Errorf("%s: %w", cosignPolicyFile, err)
+		return nil, "", fmt.Errorf("%s: %w", cosignPolicyFile, err)
 	}
 	// Inputs may be shared across requests. Never edit the getter's map.
 	effective := maps.Clone(inputs)
 	if effective == nil {
-		return policy, nil
+		return policy, contentDigest(raw), nil
 	}
 	for _, name := range cosignPolicyInputs {
 		delete(effective, name)
 	}
 	maps.Copy(effective, policy)
-	return effective, nil
+	return effective, contentDigest(raw), nil
 }
 
 func validateCosignPolicy(policy map[string][]string) error {

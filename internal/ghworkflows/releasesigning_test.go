@@ -96,6 +96,14 @@ var guardedFiles = append([]string{
 	// the build it removes nor the guard that would have caught the removal.
 	filepath.Join(".github", "workflows", prScannerWorkflowName),
 	filepath.Join("internal", "ghworkflows", "masterbuild_test.go"),
+
+	// goreleasere2e_test.go guards the post-build E2E hook script, its
+	// GoReleaser configuration and its documentation. The script matches
+	// "**.sh" and the document matches "**.md" in 00-pr-scanner.yaml's
+	// deny-list, so both need this workflow's allow-list.
+	goreleaserE2EScriptPath,
+	goreleaserE2EDocPath,
+	filepath.Join("internal", "ghworkflows", "goreleasere2e_test.go"),
 }, installScripts...)
 
 // goreleaserSign is the subset of a `signs` / `docker_signs` entry these tests

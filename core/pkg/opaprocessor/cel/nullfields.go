@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -37,11 +38,12 @@ import (
 // as written as well, and so is the value of a type that decodes its own JSON
 // (Quantity, IntOrString, Time) unless it is null.
 //
-// A quantity written as a plain number (`cpu: 1`, `cpu: 0.5`, `memory:
-// 536870912`) is valid input, and the apiserver hands a policy its canonical
-// string ("1", "500m", "536870912") because a Quantity serializes that way. Left
-// as a number it reaches CEL as an int or a double, and quantity() has no
-// overload for it. Quantities already written as strings are left as written.
+// A quantity can be written in several ways, as a number (`cpu: 0.5`) or as a
+// string (`cpu: "1000m"`, `memory: 1024Mi`), and the apiserver hands a policy
+// its canonical string ("500m", "1", "1Gi") because a Quantity serializes that
+// way. Left as a number it reaches CEL as an int or a double, and quantity() has
+// no overload for it. Left as another string, a policy that compares the text
+// (`limits.cpu == '1'`) gives a different verdict than admission.
 //
 // The input is never mutated. An object with nothing to change is returned as
 // is, and only the maps and lists on the way to a change are copied.
@@ -58,11 +60,9 @@ func normalizeNullFields(obj map[string]any) map[string]any {
 // normalizeNulls rewrites the nulls under v, a value decoded into type t, and
 // reports whether it changed anything.
 func normalizeNulls(v any, t reflect.Type) (any, bool) {
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
+	t = indirect(t)
 	if t == quantityType {
-		return numericQuantityToString(v)
+		return canonicalQuantity(v)
 	}
 	if decodesItsOwnJSON(t) {
 		return v, false
@@ -205,8 +205,8 @@ var jsonUnmarshaler = reflect.TypeFor[json.Unmarshaler]()
 
 var quantityType = reflect.TypeFor[resource.Quantity]()
 
-// A number that is not plausibly a quantity is left as written, so quantity()
-// reports an error instead of the scanner spending time on it:
+// A literal that is not plausibly a quantity is left as written instead of
+// spending time on it here (for a number, quantity() then reports an error):
 // resource.ParseQuantity takes minutes on "1e-1000000000" and wraps the
 // exponent of "1e99999999999" around to a different value.
 const (
@@ -214,18 +214,22 @@ const (
 	maxQuantityExponent      = 100
 )
 
-// numericQuantityToString turns a quantity written as a number into the string
-// the apiserver serializes it to. Any other value, including a string, is
-// returned unchanged.
+// canonicalQuantity turns a quantity written as a number or a string into the
+// string the apiserver serializes it to. Any other value, including a string
+// that is not a quantity, is returned unchanged.
 //
 // Quantity renders a value beyond its largest suffix (1e21 written out in
 // digits) without the exponent, as "1". The apiserver hands a policy that
 // string, but it is a different and much smaller value, so when the canonical
 // form does not parse back to the same quantity the literal is kept: it parses
 // to the right value in quantity().
-func numericQuantityToString(v any) (any, bool) {
+func canonicalQuantity(v any) (any, bool) {
 	var text string
 	switch n := v.(type) {
+	case string:
+		// Quantity trims the JSON text, where a tab or newline is still an
+		// escape sequence. It accepts spaces around a value and rejects those.
+		text = strings.TrimFunc(n, func(r rune) bool { return unicode.IsSpace(r) && r >= ' ' })
 	case json.Number:
 		text = n.String()
 	case int, int8, int16, int32, int64:
@@ -248,9 +252,9 @@ func numericQuantityToString(v any) (any, bool) {
 	}
 	canonical := q.String()
 	if back, err := resource.ParseQuantity(canonical); err != nil || back.Cmp(q) != 0 {
-		return text, true
+		canonical = text
 	}
-	return canonical, true
+	return canonical, canonical != v
 }
 
 // floatQuantityLiteral writes f the way its JSON form would be read: in plain
@@ -266,10 +270,14 @@ func floatQuantityLiteral(f float64, bitSize int) string {
 }
 
 // plausibleQuantityLiteral reports whether text is short and its exponent
-// small enough to hand to resource.ParseQuantity.
+// small enough to hand to resource.ParseQuantity. The E of the suffixes E and Ei
+// does not start an exponent.
 func plausibleQuantityLiteral(text string) bool {
 	if len(text) > maxQuantityLiteralLength {
 		return false
+	}
+	if strings.HasSuffix(text, "E") || strings.HasSuffix(text, "Ei") {
+		return true
 	}
 	if i := strings.IndexAny(text, "eE"); i >= 0 {
 		exponent, err := strconv.Atoi(strings.TrimPrefix(text[i+1:], "+"))
@@ -286,7 +294,20 @@ func decodesItsOwnJSON(t reflect.Type) bool {
 	return reflect.PointerTo(t).Implements(jsonUnmarshaler)
 }
 
-var builtinTypes sync.Map // schema.GroupVersionKind -> reflect.Type, or nil when unknown
+var builtinTypes sync.Map // schema.GroupVersionKind -> reflect.Type for registered kinds
+
+// Scheme.New also accepts unversioned kinds under arbitrary API groups.
+// Index those by kind once so misses do not allocate a registration error.
+var unversionedTypes = sync.OnceValue(func() map[string]reflect.Type {
+	types := make(map[string]reflect.Type)
+	for _, t := range scheme.Scheme.AllKnownTypes() {
+		obj := reflect.New(t).Interface().(runtime.Object)
+		if unversioned, _ := scheme.Scheme.IsUnversioned(obj); unversioned {
+			types[t.Name()] = reflect.TypeOf(obj)
+		}
+	}
+	return types
+})
 
 // builtinType returns the Go struct the apiserver decodes obj into, for a kind
 // the client-go scheme registers.
@@ -299,15 +320,49 @@ func builtinType(obj map[string]any) (reflect.Type, bool) {
 	}
 	gvk := gv.WithKind(kind)
 	if cached, ok := builtinTypes.Load(gvk); ok {
-		t, _ := cached.(reflect.Type)
-		return t, t != nil
+		return cached.(reflect.Type), true
 	}
-	var t reflect.Type
-	if typed, err := scheme.Scheme.New(gvk); err == nil {
-		t = reflect.TypeOf(typed)
+	t, ok := scheme.Scheme.AllKnownTypes()[gvk]
+	if !ok {
+		t, ok = unversionedTypes()[kind]
+		return t, ok
 	}
+	t = reflect.PointerTo(t)
 	builtinTypes.Store(gvk, t)
-	return t, t != nil
+	return t, true
+}
+
+// FieldType returns the Go type that the field at path in obj is decoded into, or
+// nil if obj is no built-in kind or its type doesn't declare the field. A path
+// consists of the keys of maps (string) and the indexes of lists (int).
+func FieldType(obj map[string]any, path []any) reflect.Type {
+	t, ok := builtinType(obj)
+	if !ok {
+		return nil
+	}
+	for _, step := range path {
+		switch t = indirect(t); t.Kind() {
+		case reflect.Struct:
+			key, _ := step.(string)
+			field, known := jsonFieldsOf(t)[key]
+			if !known {
+				return nil
+			}
+			t = field.typ
+		case reflect.Map, reflect.Slice:
+			t = t.Elem()
+		default:
+			return nil
+		}
+	}
+	return indirect(t)
+}
+
+func indirect(t reflect.Type) reflect.Type {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t
 }
 
 var fieldsByType sync.Map // reflect.Type -> map[string]jsonField

@@ -19,12 +19,12 @@ import (
 //
 // processRuleOnScope grows opap.AllResources mid-scan with aggregator-produced
 // resources (rule.go, guarded by opap.mu), while a different rule's CEL
-// evaluation concurrently calls celParamObjectFinder, which iterates
-// opap.AllResources to build its lookup index. celParamObjectFinder does not
-// take opap.mu, so the two goroutines access the map unsynchronized.
+// evaluation concurrently looks up a param object, which iterates
+// opap.AllResources to build the index of celParamObjectFinder. Without the
+// catalog's lock the two goroutines would access the map unsynchronized.
 //
 // This test drives exactly that pattern: one goroutine repeatedly calls
-// celParamObjectFinder (the unguarded reader) while the main goroutine writes
+// looks up a param object (the reader) while the main goroutine writes
 // to AllResources through the same opap.mu the real write-back path uses. Run
 // with `-race` to see it flagged as a data race; a plain run can also trip
 // Go's runtime map-corruption check, matching the CI panic.
@@ -42,7 +42,9 @@ func TestCelParamObjectFinderRacesAggregatorWriteback(t *testing.T) {
 			case <-done:
 				return
 			default:
-				opap.celParamObjectFinder()
+				// The index is built by the first lookup.
+				find := opap.celParamObjectFinder()
+				find("v1", "ConfigMap", "default", "cm-0")
 			}
 		}
 	}()

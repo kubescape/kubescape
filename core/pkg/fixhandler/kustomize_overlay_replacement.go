@@ -3,6 +3,7 @@ package fixhandler
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,6 +39,28 @@ func (t *replacementTarget) mayChange(path ...yamlPathPart) bool {
 		n := min(len(fix), len(path))
 		return slices.Equal(fix[:n], path[:n])
 	}) || replacementOverwrites(t.replacements, &replacementTarget{kind: t.kind, name: t.name}, formatYAMLPath(path))
+}
+
+// mayHaveHadName reports whether the resource has the name, or may have had it before a
+// rename. Kustomize applies replicas by any of these names. Only if all sources are read and
+// none of them patches the name, the earlier names are known: Kustomize then has only added
+// prefixes and suffixes to them.
+func (t *replacementTarget) mayHaveHadName(name string) bool {
+	if t.name == "" || t.mayChange(yamlPathPart{key: "metadata"}, yamlPathPart{key: "name"}) {
+		return true
+	}
+	if t.sources == nil {
+		return strings.Contains(t.name, name)
+	}
+	anyOf := func(texts []string) string {
+		quoted := make([]string, len(texts))
+		for i, text := range texts {
+			quoted[i] = regexp.QuoteMeta(text)
+		}
+		return "(?:" + strings.Join(quoted, "|") + ")*"
+	}
+	matched, err := regexp.MatchString("^"+anyOf(t.sources.prefixes)+regexp.QuoteMeta(name)+anyOf(t.sources.suffixes)+"$", t.name)
+	return err != nil || matched
 }
 
 // isExcluded reports whether a replacement target surely leaves the resource out.
@@ -114,6 +137,7 @@ type overlaySources struct {
 	kind, name, namespace string // of the rendered resource
 	renames               bool   // replacements can still select an old name or kind
 	movesNamespace        bool   // the same for the namespace
+	prefixes, suffixes    []string
 	comments              string
 	visited               []string
 }
@@ -141,7 +165,11 @@ func (s *overlaySources) readDir(dir string) bool {
 	for field, value := range fields {
 		entries, _ := value.([]interface{})
 		switch field {
-		case "apiVersion", "kind", "metadata", "namePrefix", "nameSuffix", "labels", "commonLabels", "commonAnnotations",
+		case "namePrefix":
+			s.prefixes = append(s.prefixes, meta.NamePrefix) // typed: a date is a string here
+		case "nameSuffix":
+			s.suffixes = append(s.suffixes, meta.NameSuffix)
+		case "apiVersion", "kind", "metadata", "labels", "commonLabels", "commonAnnotations",
 			"images", "replicas", "replacements", "configMapGenerator", "secretGenerator", "generatorOptions":
 		case "namespace":
 			s.movesNamespace = true
@@ -177,7 +205,53 @@ func (s *overlaySources) readFile(dir, path string) ([]byte, bool) {
 	data, err := readOverlayFile(path, dir, s.root)
 	s.addComments(string(data))
 	// Comments in UTF-16 are not found, and a manifest can bring old names itself.
-	return data, err == nil && !bytes.Contains(data, []byte{0}) && !bytes.Contains(data, []byte("internal.config.kubernetes.io"))
+	return data, err == nil && !bytes.Contains(data, []byte{0}) && !containsInternalConfigKey(data)
+}
+
+// containsInternalConfigKey reports whether data mentions the annotation
+// domain, either literally or through YAML escapes. It reports true when an
+// escaped document cannot be decoded, so callers stay conservative.
+func containsInternalConfigKey(data []byte) bool {
+	const domain = "internal.config.kubernetes.io"
+	if bytes.Contains(data, []byte(domain)) {
+		return true
+	}
+	if !bytes.ContainsRune(data, '\\') {
+		return false
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	for {
+		var doc yaml.Node
+		err := dec.Decode(&doc)
+		if err == io.EOF {
+			return false
+		}
+		if err != nil {
+			return true
+		}
+		if nodeContainsString(&doc, domain, map[*yaml.Node]bool{}) {
+			return true
+		}
+	}
+}
+
+func nodeContainsString(node *yaml.Node, needle string, seen map[*yaml.Node]bool) bool {
+	if node == nil || seen[node] {
+		return false
+	}
+	seen[node] = true
+	if strings.Contains(node.Value, needle) {
+		return true
+	}
+	if nodeContainsString(node.Alias, needle, seen) {
+		return true
+	}
+	for _, child := range node.Content {
+		if nodeContainsString(child, needle, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *overlaySources) addComments(content string) {

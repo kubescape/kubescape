@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"sort"
@@ -85,6 +86,20 @@ func createWhatToFixFirstTool(ksServer *KubescapeMcpserver) {
 // The MCP tool and the CLI's prioritize command both go through it, so they
 // accept the same arguments and give the same answer.
 func (ksServer *KubescapeMcpserver) callWhatToFixFirst(ctx context.Context, args map[string]any) *mcp.CallToolResult {
+	return ksServer.callWhatToFixFirstScoped(ctx, args, false)
+}
+
+// callWhatToFixFirstScoped answers what_to_fix_first. With every, the answer
+// lists every ranked workload and every one of its findings, for a caller that
+// needs the whole scope (a SARIF report): limit and top_findings are refused.
+func (ksServer *KubescapeMcpserver) callWhatToFixFirstScoped(ctx context.Context, args map[string]any, every bool) *mcp.CallToolResult {
+	if every {
+		for _, name := range []string{"limit", "top_findings"} {
+			if _, ok := args[name]; ok {
+				return mcpToolError(ErrCodeInvalidArgument, fmt.Sprintf("%s does not apply: the answer lists every workload and finding in scope", name), map[string]any{"argument": name})
+			}
+		}
+	}
 	namespace, toolErr := mcpStringArg(args, "namespace")
 	if toolErr != nil {
 		return toolErr
@@ -107,6 +122,9 @@ func (ksServer *KubescapeMcpserver) callWhatToFixFirst(ctx context.Context, args
 	topFindings, toolErr := boundedIntArg(args, "top_findings", whatToFixFirstDefaultTopFindings, 0, whatToFixFirstMaxTopFindings)
 	if toolErr != nil {
 		return toolErr
+	}
+	if every {
+		limit, topFindings = math.MaxInt, math.MaxInt
 	}
 	exposureFilter, toolErr := exposureFilterArg(args)
 	if toolErr != nil {
@@ -271,7 +289,8 @@ type storedRanking struct {
 	// summaryErr is why the VulnerabilityManifestSummaries could not be
 	// listed, if they could not: a workload known only through its summary
 	// is then missing from summaries.
-	summaryErr error
+	summaryErr     error
+	missingReports bool
 	// controls is what the configuration scan summaries say
 	// (include_controls only), and configSummaryErr why they could not be
 	// listed, if they could not.
@@ -315,7 +334,7 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 		summaries = nil
 		summaryNotes = append(summaryNotes, fmt.Sprintf("could not list VulnerabilityManifestSummary objects (%v), so workloads that have only their image's report are not ranked", summaryErr))
 	}
-	findingsByWorkload, notes := findingsFromManifests(manifests.Items, summaries, namespace, minSeverity)
+	findingsByWorkload, notes, missingReports := findingsWithFullReportIndexer(manifests.Items, summaries, namespace, minSeverity, indexFullReport)
 	controls := &controlEvidence{known: map[vulnexposure.Workload]bool{}, accepted: map[vulnexposure.Workload]int{}}
 	var configSummaryErr error
 	if filters.includeControls {
@@ -332,7 +351,7 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 			}
 		}
 	}
-	out := &storedRanking{manifests: manifests.Items, summaries: summaries, filteredOut: map[vulnexposure.Workload]string{}, summaryErr: summaryErr, controls: controls, configSummaryErr: configSummaryErr, staleControls: map[vulnexposure.Workload]string{}, notes: append(summaryNotes, notes...)}
+	out := &storedRanking{manifests: manifests.Items, summaries: summaries, filteredOut: map[vulnexposure.Workload]string{}, summaryErr: summaryErr, missingReports: missingReports, controls: controls, configSummaryErr: configSummaryErr, staleControls: map[vulnexposure.Workload]string{}, notes: append(summaryNotes, notes...)}
 
 	// Filter findings before ranking, so counts, total and top_findings all
 	// describe what the caller asked to see. A workload left without findings
@@ -409,6 +428,19 @@ func (ksServer *KubescapeMcpserver) rankStoredVulnerabilities(ctx context.Contex
 	}
 	out.ranked = prioritize.Rank(list, prioritize.DefaultWeights(), topFindings)
 
+	// Only warn for failing controls that survived correlation and filtering.
+	var unverified []string
+	for _, item := range out.ranked {
+		w := item.Workload
+		if item.Counts.Controls > 0 && controls.scannedAt[w].IsZero() {
+			unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
+		}
+	}
+	if len(unverified) > 0 {
+		sort.Strings(unverified)
+		out.notes = append(out.notes, "could not verify configuration scan freshness for failing controls: "+strings.Join(unverified, ", "))
+	}
+
 	for _, w := range c.unresolvedWorkloads {
 		out.warnings = append(out.warnings, fmt.Sprintf("workload %s/%s (%s): could not resolve its pod template live, so it is not ranked", w.Namespace, w.Kind, w.Name))
 	}
@@ -443,6 +475,8 @@ func (r *storedRanking) dropStaleControls(ctx context.Context, client dynamic.In
 		}
 		created, err := time.Parse(time.RFC3339, stringAt(obj, "metadata", "creationTimestamp"))
 		if err != nil {
+			// Keep only comparable timestamps for the post-ranking freshness check.
+			delete(r.controls.scannedAt, w)
 			if r.controls.accepted[w] > 0 {
 				unverified = append(unverified, fmt.Sprintf("%s/%s (%s)", w.Namespace, w.Name, w.Kind))
 			}
@@ -502,8 +536,24 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	warnings := append([]string(nil), r.notes...)
 
 	result := rankingPreamble(namespace, minSeverity, filters)
+	// Set this before the empty-result return. A failed summary list can
+	// leave no workloads to correlate. Other warnings may only qualify a score.
+	if r.summaryErr != nil || r.configSummaryErr != nil || r.missingReports ||
+		(r.c != nil && len(r.c.unresolvedWorkloads) > 0) {
+		result["incomplete"] = true
+	}
 	if filters.includeControls {
 		result["accepted_controls"] = r.controls.totalAccepted()
+		if len(r.staleControls) > 0 {
+			// Their controls are left out until a new configuration scan,
+			// although they may still fail.
+			result["controls_pending_scan"] = len(r.staleControls)
+		}
+	}
+	if r.c != nil && r.c.exposureReadFailed() {
+		// An exposure filter may then keep or drop a workload on an
+		// exposure that was not seen.
+		result["exposure_incomplete"] = true
 	}
 	if r.c == nil {
 		result["counts"] = map[string]any{"workloads": 0, "by_exposure": map[string]int{}, "by_blast_radius": map[string]int{}}
@@ -594,10 +644,12 @@ func rankingPreamble(namespace string, minSeverity vulnexposure.Severity, filter
 // workload container with a summary and no report of its own is ranked from
 // its image's report, with "unknown" for every finding.
 func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
-	return findingsWithFullReportIndexer(items, summaries, namespace, minSeverity, indexFullReport)
+	findings, notes, _ := findingsWithFullReportIndexer(items, summaries, namespace, minSeverity, indexFullReport)
+	return findings, notes
 }
 
-func findingsWithFullReportIndexer(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity, buildIndex func(*storagev1beta1.VulnerabilityManifest) fullReportIndex) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
+// The final result reports missing image data independently of warning text.
+func findingsWithFullReportIndexer(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, namespace string, minSeverity vulnexposure.Severity, buildIndex func(*storagev1beta1.VulnerabilityManifest) fullReportIndex) (map[vulnexposure.Workload][]prioritize.Finding, []string, bool) {
 	fullByImage := map[string]*storagev1beta1.VulnerabilityManifest{}
 	filteredByImage := map[string]int{}
 	for i := range items {
@@ -742,7 +794,7 @@ func findingsWithFullReportIndexer(items []storagev1beta1.VulnerabilityManifest,
 		sort.Strings(missingFull)
 		notes = append(notes, fmt.Sprintf("the full image report is missing for %d container(s), so only their loaded vulnerabilities are ranked: %s", len(missingFull), strings.Join(missingFull, ", ")))
 	}
-	return out, notes
+	return out, notes, len(missingImage) > 0 || len(missingFull) > 0
 }
 
 // loadedKey identifies the package across findings when the PURL is present.

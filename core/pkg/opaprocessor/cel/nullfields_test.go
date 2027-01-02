@@ -13,8 +13,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utiljson "k8s.io/apimachinery/pkg/util/json"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 )
@@ -276,8 +278,8 @@ func quantityValues(v any) map[string]any {
 }
 
 func TestNormalizeNullFieldsQuantityEdgeCases(t *testing.T) {
-	t.Run("a quantity written as a string is left as written", func(t *testing.T) {
-		in := rawManifest(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"c","image":"i","resources":{"limits":{"cpu":"0.5","memory":"1Gi"}}}]}}`)
+	t.Run("a quantity already in its canonical form is left as written", func(t *testing.T) {
+		in := rawManifest(t, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p"},"spec":{"containers":[{"name":"c","image":"i","resources":{"limits":{"cpu":"500m","memory":"1Gi"}}}]}}`)
 		out := normalizeNullFields(in)
 		assert.Equal(t, reflect.ValueOf(in).Pointer(), reflect.ValueOf(out).Pointer(), "nothing to change means no copy")
 	})
@@ -454,9 +456,9 @@ func TestNormalizeNullFieldsQuantityLiteralsMatchTypedDecoding(t *testing.T) {
 	assert.Equal(t, quantityValues(want), quantityValues(got))
 }
 
-func TestNumericQuantityToStringLeavesWhatItCannotParse(t *testing.T) {
-	for _, v := range []any{json.Number("not-a-number"), "1", nil, true, map[string]any{"a": 1}} {
-		out, changed := numericQuantityToString(v)
+func TestCanonicalQuantityLeavesWhatItCannotParse(t *testing.T) {
+	for _, v := range []any{json.Number("not-a-number"), "not-a-quantity", "1", nil, true, map[string]any{"a": 1}} {
+		out, changed := canonicalQuantity(v)
 		assert.False(t, changed, "%v", v)
 		assert.Equal(t, v, out)
 	}
@@ -558,5 +560,102 @@ func TestNormalizeNullFieldsQuantityWithAnAbsurdExponentIsLeftAlone(t *testing.T
 		case <-time.After(5 * time.Second):
 			t.Fatalf("normalizing %s did not finish", literal)
 		}
+	}
+}
+
+func TestBuiltinTypeDoesNotRetainUnknownKinds(t *testing.T) {
+	// Exercise CEL activation on null-free custom resources across evaluators.
+	validations := []Validation{{Expression: "object.spec.enabled == true"}}
+	obj := map[string]any{"spec": map[string]any{"enabled": true}}
+	for range 2 {
+		e, err := NewEvaluator()
+		require.NoError(t, err)
+		var retained int
+		for i := range 256 {
+			apiVersion := fmt.Sprintf("group%d.example.com/v%d", i%4, 1+i%3)
+			kind := "Widget" + strconv.Itoa(i)
+			obj["apiVersion"], obj["kind"] = apiVersion, kind
+			results, err := e.EvaluateOnObject(t.Context(), obj, nil, nil, nil, validations)
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			require.NoError(t, results[0].Err)
+			require.True(t, results[0].Passed)
+			if _, ok := builtinTypes.Load(schema.FromAPIVersionAndKind(apiVersion, kind)); ok {
+				retained++
+			}
+		}
+		assert.Zero(t, retained, "unknown kinds retained by builtinTypes")
+	}
+	// A custom resource can share its kind name with a built-in.
+	obj["kind"] = "Pod"
+	_, ok := builtinType(obj)
+	assert.False(t, ok)
+}
+
+func TestBuiltinTypeCachesRegisteredKinds(t *testing.T) {
+	obj := map[string]any{"apiVersion": "v1", "kind": "Pod"}
+	typ, ok := builtinType(obj)
+	require.True(t, ok)
+	cached, ok := builtinTypes.Load(schema.FromAPIVersionAndKind("v1", "Pod"))
+	require.True(t, ok)
+	assert.Equal(t, typ, cached)
+}
+
+func TestBuiltinTypeUnversionedFallback(t *testing.T) {
+	const apiVersion = "cache-test.example.com/v1"
+	gvk := schema.FromAPIVersionAndKind(apiVersion, "Status")
+	obj, err := clientgoscheme.Scheme.New(gvk)
+	require.NoError(t, err)
+	typ, ok := builtinType(map[string]any{"apiVersion": apiVersion, "kind": "Status"})
+	require.True(t, ok)
+	assert.Equal(t, reflect.TypeOf(obj), typ)
+	_, cached := builtinTypes.Load(gvk)
+	assert.False(t, cached)
+}
+
+func BenchmarkBuiltinType(b *testing.B) {
+	for _, tc := range []struct{ apiVersion, kind string }{
+		{"v1", "Pod"},
+		{"cert-manager.io/v1", "Certificate"},
+		{"example.com/v1", "Deployment"},
+		{"argoproj.io/v1alpha1", "Rollout"},
+	} {
+		b.Run(tc.kind, func(b *testing.B) {
+			obj := map[string]any{"apiVersion": tc.apiVersion, "kind": tc.kind}
+			builtinType(obj)
+			b.ReportAllocs()
+			for b.Loop() {
+				builtinType(obj)
+			}
+		})
+	}
+}
+
+func TestFieldType(t *testing.T) {
+	object := func(apiVersion, kind string) map[string]any {
+		return map[string]any{"apiVersion": apiVersion, "kind": kind}
+	}
+	pod := object("v1", "Pod")
+	tests := []struct {
+		name   string
+		object map[string]any
+		path   []any
+		want   reflect.Type
+	}{
+		{"field of an embedded struct", pod, []any{"kind"}, reflect.TypeFor[string]()},
+		{"value of a map", pod, []any{"metadata", "annotations", "a"}, reflect.TypeFor[string]()},
+		{"pointer in a list", pod, []any{"spec", "containers", 0, "securityContext", "runAsUser"}, reflect.TypeFor[int64]()},
+		{"quantity", pod, []any{"spec", "containers", 0, "resources", "limits", "memory"}, quantityType},
+		{"object", pod, []any{"spec", "securityContext"}, reflect.TypeFor[corev1.PodSecurityContext]()},
+		{"the object itself", pod, nil, reflect.TypeFor[corev1.Pod]()},
+		{"unknown field", pod, []any{"spec", "nosuchfield"}, nil},
+		{"field of a text", pod, []any{"spec", "nodeName", "a"}, nil},
+		{"index of an object", pod, []any{"spec", 0}, nil},
+		{"custom resource", object("example.com/v1", "Widget"), []any{"spec"}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, FieldType(tt.object, tt.path))
+		})
 	}
 }

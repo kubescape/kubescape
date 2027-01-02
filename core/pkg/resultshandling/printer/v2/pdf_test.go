@@ -206,25 +206,44 @@ func TestGetImageTableObjects_PreservesFixedState(t *testing.T) {
 			FixedState:  "not-fixed",
 			FixVersions: nil,
 		},
+		{
+			ID:          "CVE-2026-0005",
+			Severity:    "Low",
+			Package:     "busybox",
+			Version:     "1.36.0",
+			FixedState:  "not-fixed",
+			FixVersions: []string{"  ", "\t"},
+		},
 	})
 
 	require.NotNil(t, rows)
-	require.Len(t, *rows, 4)
+	require.Len(t, *rows, 5)
 	assert.Equal(t, 1, fixableCVEs)
 
-	rendered := make([]string, 0, len(*rows))
-	for _, r := range *rows {
-		rendered = append(rendered, fmt.Sprintf("%+v", r))
+	cellText := func(rowIndex, colIndex int) string {
+		t.Helper()
+		cols := (*rows)[rowIndex].GetContent(rowIndex).GetColumns()
+		require.Greater(t, len(cols), colIndex)
+		children := cols[colIndex].GetStructure().GetNexts()
+		require.NotEmpty(t, children)
+		value, ok := children[0].GetData().Value.(string)
+		require.True(t, ok, "expected string cell value at row %d col %d, got %T", rowIndex, colIndex, children[0].GetData().Value)
+		return value
 	}
-	joined := strings.Join(rendered, "\n")
-	assert.Contains(t, joined, "CVE-2026-0001")
-	assert.Contains(t, joined, "wont-fix")
-	assert.Contains(t, joined, "CVE-2026-0002")
-	assert.Contains(t, joined, "fixed")
-	assert.Contains(t, joined, "CVE-2026-0003")
-	assert.Contains(t, joined, "1.2.12")
-	assert.Contains(t, joined, "CVE-2026-0004")
-	assert.Contains(t, joined, "no fix available")
+
+	gotFixByCVE := make(map[string]string, len(*rows))
+	for i := range *rows {
+		gotFixByCVE[cellText(i, 1)] = cellText(i, 6)
+	}
+
+	expectedFixByCVE := map[string]string{
+		"CVE-2026-0001": "wont-fix",
+		"CVE-2026-0002": "fixed",
+		"CVE-2026-0003": "1.2.12",
+		"CVE-2026-0004": "no fix available",
+		"CVE-2026-0005": "no fix available",
+	}
+	assert.Equal(t, expectedFixByCVE, gotFixByCVE)
 }
 
 func TestGenerateImagePdf_NoVulnerabilities(t *testing.T) {

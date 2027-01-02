@@ -93,7 +93,7 @@ A path is resolved against the object it is attached to. For a finding that name
 ### Choosing the kind of path
 
 - The field is present and is what caused the failure, and the person should look at its value: `reviewPaths`.
-- The field is present and removing it is the remedy: `deletePaths`, as `host-network-access` does.
+- The field is present and removing it is the remedy: `deletePaths`, as `host-network-access` does. `kubescape fix` [removes some of these fields](cli-reference.md#removing-fields) from manifest files.
 - The field is missing and has to be added: `fixPaths` with the value the policy requires. The path will not exist in the manifest, and that is expected (see [absent fields](#absent-fields)).
 
 Do not rely on `failedPaths`. Many rules still emit it next to the paths above, which is harmless, but a path that appears only there produces no evidence.
@@ -211,7 +211,7 @@ Evidence is meant to be shared, so values are redacted by default. `--show-secre
 |--------|----------------------------|
 | Terminal | Reveals redacted values wherever paths are printed: with `--show-evidence`, and in the control view (`--view control`) also with `--verbose`. On its own it changes nothing |
 | SARIF, HTML, CSV and GitLab SAST | Reveals them on its own. `--show-evidence` is not needed |
-| JSON | None. The `evidence` array always omits credential-shaped values, and fix values are never redacted (see [Values](#values)) |
+| JSON | None, except how [sensitive Terraform variables](cli-reference.md#sensitive-terraform-variables) are masked in the resources. The `evidence` array always omits credential-shaped values, and fix values are never redacted (see [Values](#values)) |
 
 A report made with `--show-secrets` contains real values, so check it before sharing it.
 
@@ -231,7 +231,7 @@ A redacted value is printed as `[redacted]`. The JSON `evidence` array leaves su
 
 Redaction goes mainly by field name and by a few known locations. A rule that points at a free-form field should not assume a credential inside it will be hidden.
 
-Separately, before results are printed, Kubescape overwrites the contents of some fields with the text `XXXXXX`, so that scan results do not carry them: `data` and `stringData` of a `Secret`, `data` and `binaryData` of a `ConfigMap`, and the `value` of every environment variable in a container, init container or ephemeral container. When `--show-secrets` is enabled, evidence path values from those locations are captured before scrubbing so supported evidence outputs can display them instead of `[redacted]`, while the scanned resources themselves remain scrubbed. In resources from Terraform, any field whose value comes from a variable declared `sensitive = true` is overwritten as well, with `XXXXXX` or `null` (see [sensitive Terraform variables](cli-reference.md#sensitive-terraform-variables)). Evidence for such a field shows that text, or `[redacted]` if its name matches the list above, unless `--show-secrets` is set. Only these locations are treated this way: a genuine value that happens to read `XXXXXX` elsewhere, in a label or an image for example, is shown as it is.
+Separately, before results are printed, Kubescape overwrites the contents of some fields with the text `XXXXXX`, so that scan results do not carry them: `data` and `stringData` of a `Secret`, `data` and `binaryData` of a `ConfigMap`, and the `value` of every environment variable in a container, init container or ephemeral container. When `--show-secrets` is enabled, evidence path values from those locations are captured before scrubbing so supported evidence outputs can display them instead of `[redacted]`, while the scanned resources themselves remain scrubbed. In resources from Terraform, any field whose value comes from a variable declared `sensitive = true` is overwritten as well, with `XXXXXX` or `null` (see [sensitive Terraform variables](cli-reference.md#sensitive-terraform-variables)). Evidence for such a field shows that text, or `[redacted]` if its name matches the list above, unless `--show-secrets` is set. If an argument isn't set because the variable is `null`, evidence can show that text too, and not `<unresolved>`. Only these locations are treated this way: a genuine value that happens to read `XXXXXX` elsewhere, in a label or an image for example, is shown as it is.
 
 This has a consequence for rules. C-0012 emits two paths for a hardcoded variable: the variable's `name` and its `value`. The name path is the one that tells the user which variable to look at. When a rule's finding is a credential, emit a path to the field that names it.
 

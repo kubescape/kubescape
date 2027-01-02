@@ -1,6 +1,7 @@
 package resourcehandler
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/big"
 	"os"
 	"path"
 	"path/filepath"
@@ -70,6 +72,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 	helmRendered := false
 	var standaloneCharts []string
 	var kustomizeOwnedCharts []string
+	helmValueOpts := helmValueOptionsFromScanInfo(scanInfo).WithValuesMergedOnce()
 	for path := range scanInfo.InputPatterns {
 		var input loadedInput
 		digests := make(cautils.ManifestDigests)
@@ -80,7 +83,6 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		var inputKustomizeOwnedCharts []string
 
 		cloneDepth := scanInfo.EffectiveGitCloneDepth()
-		helmValueOpts := helmValueOptionsFromScanInfo(scanInfo)
 		err := cautils.CheckInputURL(scanInfo.InputPatterns[path])
 		if err == nil && scanInfo.ChartPath != "" && scanInfo.FilePath != "" {
 			// A chart-and-file input names one workload, leaving nothing to narrow.
@@ -108,6 +110,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 					if gitURL, parseErr := giturl.NewGitAPI(scanInfo.InputPatterns[path]); parseErr == nil {
 						input.remote = gitRemoteName(gitURL)
 						sessionObj.CloneIdentities[input.cloneRoot] = logicalRemoteName(gitURL)
+						nameTerraformRepository(input.terraformLocations, gitURL)
 					}
 				}
 			}
@@ -214,6 +217,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 			k8sResources[i] = append(k8sResources[i], ids...)
 		}
 	}
+	addPodTemplateWorkloads(sessionObj.Policies, excludedRulesMap, scanningScope, selected, mappedResources, k8sResources, allResources)
 
 	logger.L().StopSuccess("Done accessing local objects")
 	skipControls, includeControls := sessionObj.SkipControls, sessionObj.IncludeControls
@@ -237,11 +241,14 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 		effectiveK8sResources = effectiveResourceToQuery.ToK8sResourceMap()
 	}
 
+	podTemplatesChecked := checksPodTemplates(effectivePolicies, excludedRulesMap, scanningScope)
+
 	// Determine policy applicability for the selected target from the effective control set
 	// before addSingleResourceToResourceMaps inserts its resolved key into k8sResources.
 	selectedMatched := false
 	if selected != nil {
 		id := selected.GetID()
+		selectedMatched = podTemplatesChecked && cautils.HasPodTemplate(selected.GetObject())
 		for i := range mappedResources {
 			if _, ok := effectiveK8sResources[i]; !ok {
 				continue
@@ -291,7 +298,7 @@ func (fileHandler *FileResourceHandler) GetResources(ctx context.Context, sessio
 				if _, dup := seenSkipped[id]; dup {
 					continue
 				}
-				if !hasEmbeddedPodSpec(wl.GetObject()) {
+				if !hasEmbeddedPodSpec(wl.GetObject()) || podTemplatesChecked && cautils.HasPodTemplate(wl.GetObject()) {
 					continue
 				}
 				if !isKindInScopeForSkip(wl.GetKind(), scanInfo) || !isNamespaceInScopeForSkip(wl.GetNamespace(), scanInfo) {
@@ -545,6 +552,29 @@ func rekeyPlainManifests(input *loadedInput, prefix string, prefixes map[remoteM
 	input.sources = rebased
 }
 
+// nameTerraformRepository records the repository that the resources were cloned
+// from. It leaves out the branch or commit, so that a finding can be followed
+// from one commit to the next.
+func nameTerraformRepository(locations map[string]cautils.SourceLocation, gitURL giturl.IGitAPI) {
+	repository := gitRemoteName(gitURL).repository
+	for id, location := range locations {
+		location.Repository = repository
+		locations[id] = location
+	}
+}
+
+// longerInstance returns the longer address, or the first in order of two that are
+// equally long.
+func longerInstance(a, b string) string {
+	if len(a) != len(b) {
+		if len(a) > len(b) {
+			return a
+		}
+		return b
+	}
+	return min(a, b)
+}
+
 // separateTerraformRenders keeps the resources apart that several inputs render
 // from the same Terraform file with different values.
 //
@@ -604,11 +634,12 @@ func separateTerraformRenders(inputs []loadedInput) {
 			taken[id] = true
 			sources[id] = input.sources[render.id]
 			if hasLocation {
-				// Coalesced renders share one SARIF identity. Pick the smallest
-				// instance across inputs (the standalone root sorts first), while
-				// retaining sensitive fields from every render.
+				// Coalesced renders share one SARIF identity, whatever the order of
+				// the inputs. A module that is an input of its own too keeps the
+				// address with the call, the longer one, which it has without that
+				// input. Sensitive fields are retained from every render.
 				if previous, ok := earlierLocations[id]; ok {
-					location.Instance = min(previous.Instance, location.Instance)
+					location.Instance = longerInstance(previous.Instance, location.Instance)
 					location = location.WithSensitiveFieldsOf(previous)
 				}
 				locations[id] = location
@@ -757,7 +788,7 @@ func gitRemoteName(gitURL giturl.IGitAPI) remoteAnchor {
 		}
 	}
 	name := path.Join(host, owner, repo) + refMarker + ref
-	return remoteAnchor{legacy: name, qualified: name}
+	return remoteAnchor{legacy: name, qualified: name, repository: path.Join(host, owner, repo)}
 }
 
 // isPlainManifest reports whether source is a YAML or JSON file read as is,
@@ -1147,6 +1178,86 @@ func getResourcesFromInput(ctx context.Context, path string, helmValueOpts cauti
 	return getResourcesFromInputWithChartAccounting(ctx, path, helmValueOpts, pathFilter, cloneDepth, terraformLocations, helmRendered, nil, nil, digests, workspaceOpt...)
 }
 
+// dropScannedManifests leaves out the Terraform workloads that are the object of
+// a manifest file the scan reads itself, as in yaml_body = file("app.yaml").
+// The one in the manifest file stays: it has the exact lines and can be fixed.
+func dropScannedManifests(terraform map[string][]workloadinterface.IMetadata, locations map[string]cautils.SourceLocation, manifests map[string][]workloadinterface.IMetadata, rendered func(string) bool) {
+	usesFiles := func(workload workloadinterface.IMetadata) bool {
+		local, ok := workload.(*localworkload.LocalWorkload)
+		return ok && locations[local.GetPath()].UsesFiles
+	}
+	var scanned map[string]bool
+	for source, workloads := range terraform {
+		if !slices.ContainsFunc(workloads, usesFiles) {
+			continue
+		}
+		if scanned == nil {
+			scanned = map[string]bool{}
+			for file, objects := range manifests {
+				if rendered(file) {
+					continue
+				}
+				for _, object := range objects {
+					scanned[objectContent(object)] = true
+				}
+			}
+			delete(scanned, "")
+		}
+		terraform[source] = slices.DeleteFunc(workloads, func(workload workloadinterface.IMetadata) bool {
+			return usesFiles(workload) && scanned[objectContent(workload)]
+		})
+		if len(terraform[source]) == 0 {
+			delete(terraform, source)
+		}
+	}
+}
+
+// objectContent returns the content of a workload without its place in a file,
+// and an empty string if it can't be encoded.
+func objectContent(workload workloadinterface.IMetadata) string {
+	object := maps.Clone(workload.GetObject())
+	delete(object, "sourcePath")
+	content, err := json.Marshal(object)
+	if err != nil {
+		return ""
+	}
+	// Numbers can be written in different ways, such as 80 and 80.0.
+	decoder := json.NewDecoder(bytes.NewReader(content))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil {
+		return ""
+	}
+	if content, err = json.Marshal(comparableValue(value)); err != nil {
+		return ""
+	}
+	return string(content)
+}
+
+// comparableValue replaces each number in a decoded JSON value with its exact
+// binary form, which is short for any exponent. Text gets a prefix, so that it
+// is never the same as a number.
+func comparableValue(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		for key, item := range value {
+			value[key] = comparableValue(item)
+		}
+	case []any:
+		for i, item := range value {
+			value[i] = comparableValue(item)
+		}
+	case json.Number:
+		// The precision that Terraform's numbers have.
+		if number, _, err := big.ParseFloat(value.String(), 10, 512, big.ToNearestEven); err == nil {
+			return "number:" + number.Text('p', 0)
+		}
+	case string:
+		return "text:" + value
+	}
+	return value
+}
+
 // getResourcesFromInputWithChartAccounting loads one scan input. It also returns the local root the
 // input's paths are reported against, or "" for a cloned remote repository, whose
 // temporary checkout must not leak into resource IDs. When terraformLocations
@@ -1249,7 +1360,7 @@ func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, 
 	if clonedRepo != "" {
 		manifestRoot = clonedRepo
 	}
-	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, manifestRoot, coveredChartDirectories, pathFilter, filesDir)
+	sourceToWorkloads, fileSkips, filesErr := digests.LoadResourcesFromFilesFiltered(ctx, path, manifestRoot, coveredChartDirectories, pathFilter, kustomizeResult.ReadsFile, filesDir)
 	allSkips = append(allSkips, fileSkips...)
 	allSkips = append(allSkips, kustomizeResult.NotInBuildSkips(path, coveredChartDirectories, pathFilter, filesDir)...)
 	allSkips = cautils.DeduplicateSkippedManifests(allSkips)
@@ -1278,6 +1389,7 @@ func getResourcesFromInputWithChartAccounting(ctx context.Context, path string, 
 	if err != nil {
 		return "", nil, nil, allSkips, err
 	}
+	dropScannedManifests(terraformSourceToWorkloads, terraformPathLocations, sourceToWorkloads, kustomizeResult.OwnsPlainFile)
 	// merge Terraform-derived workloads, same pattern as the Kustomize block below
 	for source, ws := range terraformSourceToWorkloads {
 		workloads = append(workloads, ws...)

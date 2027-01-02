@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/jedib0t/go-pretty/v6/table"
@@ -277,7 +278,7 @@ func exclusionText(excluded *fleet.ExcludedCluster, minCoverage float32) string 
 	case fleet.ExcludedLowCoverage:
 		coverage := notMeasured
 		if excluded.Coverage != nil {
-			coverage = fmt.Sprintf("%d%%", coverageScoreToInt(*excluded.Coverage))
+			coverage = exclusionCoverageText(*excluded.Coverage, minCoverage)
 		}
 		if minCoverage <= 0 {
 			// Zero means no floor was set, so there is none to name and the
@@ -285,11 +286,30 @@ func exclusionText(excluded *fleet.ExcludedCluster, minCoverage float32) string 
 			return fmt.Sprintf("coverage was %s, and it scored %s",
 				coverage, percentOrDash(excluded.ComplianceScore))
 		}
-		return fmt.Sprintf("coverage was %s, below the %.0f%% floor, and it scored %s",
-			coverage, minCoverage, percentOrDash(excluded.ComplianceScore))
+		return fmt.Sprintf("coverage was %s, below the %s floor, and it scored %s",
+			coverage, formatCoverageThreshold(minCoverage), percentOrDash(excluded.ComplianceScore))
 	default:
 		return string(excluded.Reason)
 	}
+}
+
+// formatCoverageThreshold keeps a coverage floor's fractional precision so the
+// comparison that excluded a cluster is not rounded into a contradiction.
+func formatCoverageThreshold(value float32) string {
+	return strconv.FormatFloat(float64(value), 'f', -1, 32) + "%"
+}
+
+// exclusionCoverageText renders the measured coverage in an exclusion
+// explanation. The ordinary integer display is kept whenever it is visibly
+// below the floor; when flooring and tolerance snapping would make it equal to
+// or exceed the displayed floor, the score's exact decimal value is used
+// instead. Raw threshold comparison stays in the caller and is unchanged.
+func exclusionCoverageText(coverage, minCoverage float32) string {
+	displayed := coverageScoreToInt(coverage)
+	if minCoverage <= 0 || float32(displayed) < minCoverage {
+		return fmt.Sprintf("%d%%", displayed)
+	}
+	return strconv.FormatFloat(float64(coverage), 'f', -1, 32) + "%"
 }
 
 // fleetStatusText colours a cluster's outcome the way the rest of Kubescape

@@ -547,7 +547,9 @@ func (m *Metrics) setResourcesCountersFromCatalog(
 		mrc.apiVersion = r.GetApiVersion()
 		mrc.namespace = r.GetNamespace()
 		mrc.kind = r.GetKind()
-		mrc.name = r.GetName()
+		// The labels are all that tells series apart, so a resource with only a
+		// generateName needs that here, or it is merged with unrelated ones.
+		mrc.name = resourceDisplayName(r)
 		mrc.path = BestSourcePath(sources[resourceID])
 
 		key := seriesKey{

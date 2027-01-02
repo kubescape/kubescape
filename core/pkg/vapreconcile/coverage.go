@@ -321,7 +321,10 @@ func parseSelector(raw any) (labels.Selector, error) {
 		return labels.Everything(), nil
 	}
 	m, ok := raw.(map[string]any)
-	if !ok || len(m) == 0 {
+	if !ok {
+		return nil, fmt.Errorf("expected selector object, got %T", raw)
+	}
+	if len(m) == 0 {
 		return labels.Everything(), nil
 	}
 

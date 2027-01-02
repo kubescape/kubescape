@@ -208,6 +208,80 @@ resource "kubernetes_pod_v1" "web" {
 	}
 }
 
+// The report of a scan must not tell whether a sensitive value is null: it is the
+// same as the one for a value.
+func TestScanContext_TerraformSensitiveNullIsMasked(t *testing.T) {
+	const masked = "XXXXXX"
+	tests := []struct {
+		name, variables, resource string
+		values                    []string // of var.x, the last one is null
+		want                      map[string]any
+	}{
+		{"field", `type = string`, `annotations = { a = var.x, team = "payments" }`, []string{`"value"`, `null`},
+			map[string]any{"annotations": map[string]any{"a": masked, "team": "payments"}}},
+		{"field of a variable without a type", ``, `annotations = { a = var.x, team = "payments" }`, []string{`"value"`, `8080`, `true`, `null`},
+			map[string]any{"annotations": map[string]any{"a": masked, "team": "payments"}}},
+		{"merge", `type = map(string)`, `labels = merge({ team = "payments" }, var.x)`, []string{`{ team = "value" }`, `{}`, `null`},
+			map[string]any{"labels": map[string]any{"team": masked}}},
+		{"merge with the sensitive map first", `type = map(string)`, `labels = merge(var.x, { team = "payments" })`, []string{`{ team = "value" }`, `{}`, `null`},
+			map[string]any{"labels": map[string]any{"team": masked}}},
+		// Other expressions are masked as before, or a null would differ from what it was the same as.
+		{"or with a side that only fails for text", ``, `annotations = { a = tostring(element(["a", lookup(merge({ b = "b" }, true ? null : var.x), "b", null)], 1) == "b" || true), team = "payments" }`,
+			[]string{`"value"`, `{ b = "value" }`, `null`}, map[string]any{"annotations": map[string]any{"a": "true", "team": "payments"}}},
+		{"number from a function", ``, `annotations = { a = one([var.x]), team = "payments" }`, []string{`8080`, `true`, `null`},
+			map[string]any{"annotations": map[string]any{"a": nil, "team": "payments"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, value := range tt.values {
+				report := scanTerraform(t, `
+variable "x" {
+  `+tt.variables+`
+  sensitive = true
+  default   = `+value+`
+}
+resource "kubernetes_pod_v1" "typed" {
+  metadata {
+    name = "typed"
+    `+tt.resource+`
+  }
+  spec {
+    container {
+      name  = "c"
+      image = "nginx:1.27"
+    }
+  }
+}
+resource "kubernetes_manifest" "manifest" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "Pod"
+    metadata   = { name = "manifest", `+tt.resource+` }
+    spec       = { containers = [{ name = "c", image = "nginx:1.27" }] }
+  }
+}
+`, "[]", false)
+				var raw struct {
+					Resources []struct {
+						Object struct {
+							Metadata map[string]any `json:"metadata"`
+						} `json:"object"`
+					} `json:"resources"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(report.raw), &raw))
+				require.Len(t, raw.Resources, 2)
+				for _, resource := range raw.Resources {
+					metadata := resource.Object.Metadata
+					name := metadata["name"]
+					delete(metadata, "name")
+					delete(metadata, "namespace")
+					assert.Equal(t, tt.want, metadata, "%s with %s", name, value)
+				}
+			}
+		})
+	}
+}
+
 // Exceptions match on labels and scores count replicas after the controls ran.
 // Both must still see the values.
 func TestScanContext_TerraformSensitiveVariableKeepsResults(t *testing.T) {

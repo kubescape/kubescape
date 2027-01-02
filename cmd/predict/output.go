@@ -1,6 +1,7 @@
 package predict
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -27,57 +28,75 @@ const (
 
 var beforeExistingPredictOutputOpen func(string)
 
-func openExistingPredictOutputForWrite(outputFile string, target predictOutputTarget) (*os.File, error) {
+// Write and close the complete replacement before touching the prior report.
+// Keep the parent open so a directory swap cannot redirect the final rename.
+func refreshPSSReport(path string, previous *pssOutputSnapshot, render func(io.Writer) error) error {
+	resolved, err := resolvePSSOutputPath(path, false)
+	if err != nil {
+		return err
+	}
+	dir, name := filepath.Split(resolved)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	staged := ".kubescape-" + rand.Text() + ".tmp"
+	temp, err := openStagedPredictOutput(root, staged)
+	if err != nil {
+		return fmt.Errorf("cannot stage output file %q: %w", path, err)
+	}
+	created, err := temp.Stat()
+	if err != nil {
+		_ = temp.Close()
+		_ = root.Remove(staged)
+		return err
+	}
+	sameStage := func() bool {
+		current, err := root.Lstat(staged)
+		return err == nil && os.SameFile(created, current)
+	}
+	defer func() {
+		if sameStage() {
+			_ = root.Remove(staged)
+		}
+	}()
+	err = render(temp)
+	if err == nil {
+		err = temp.Sync()
+	}
+	if closeErr := temp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("cannot write output file %q: %w", path, err)
+	}
 	if beforeExistingPredictOutputOpen != nil {
-		beforeExistingPredictOutputOpen(outputFile)
+		beforeExistingPredictOutputOpen(path)
 	}
-	f, err := openExistingPredictOutputNoFollow(outputFile)
+	f, err := openExistingPredictOutputNoFollow(path)
 	if err != nil {
-		return nil, fmt.Errorf("cannot open output file %q: %w", outputFile, err)
+		return fmt.Errorf("cannot open output file %q: %w", path, err)
 	}
-	if err := verifyOpenedPredictOutputTarget(f, outputFile, target); err != nil {
-		_ = f.Close()
-		return nil, err
+	defer func() { _ = f.Close() }()
+	if err := verifyOpenedPredictOutputTarget(f, path, previous.target); err != nil {
+		return err
 	}
-	if err := restrictPredictOutputFile(f); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("cannot set permissions on output file %q: %w", outputFile, err)
+	if !sameStage() {
+		return fmt.Errorf("staged output for %q changed before publication", path)
 	}
-	if err := f.Truncate(0); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("cannot truncate output file %q: %w", outputFile, err)
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
 	}
-	return f, nil
+	prior := previous.info
+	if !os.SameFile(prior, info) || prior.Size() != info.Size() || !prior.ModTime().Equal(info.ModTime()) {
+		return fmt.Errorf("refusing to write output to changed path %q", path)
+	}
+	return commitPSSRefresh(root, staged, name, prior, created)
 }
 
-// openPredictOutputFile opens outputFile for writing without following a symlink
-// at the final path component and ensures owner-only 0600 permissions before writing.
-func openPredictOutputFile(outputFile string) (*os.File, error) {
-	target, existed, err := capturePredictOutputTarget(outputFile)
-	if err != nil {
-		return nil, err
-	}
-	if !existed {
-		f, createErr := openNewPredictOutputFile(outputFile)
-		if createErr == nil {
-			return f, nil
-		}
-		if !errors.Is(createErr, os.ErrExist) {
-			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, createErr)
-		}
-		target, existed, err = capturePredictOutputTarget(outputFile)
-		if err != nil {
-			return nil, err
-		}
-		if !existed {
-			return nil, fmt.Errorf("cannot create output file %q: %w", outputFile, createErr)
-		}
-	}
-	return openExistingPredictOutputForWrite(outputFile, target)
-}
-
-// writeOutput dispatches to the appropriate formatter based on format string.
-func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose bool, out ...io.Writer) (retErr error) {
+func (previous *pssOutputSnapshot) writeOutput(result pss.NamespaceResult, format, outputFile string, verbose bool, out ...io.Writer) error {
 	var codeQualityIssues []pssCodeQualityIssue
 	if format == "gitlab-codequality" {
 		var err error
@@ -87,70 +106,64 @@ func writeOutput(result pss.NamespaceResult, format, outputFile string, verbose 
 		}
 	}
 
-	var w io.Writer
-	var f *os.File
+	render := func(w io.Writer) error {
+		switch format {
+		case "json":
+			return writeJSON(w, result)
+		case "table":
+			return writeTable(w, result, verbose)
+		case "sarif":
+			return writeSARIF(w, result)
+		case "junit":
+			return writeJUnit(w, result)
+		case "markdown":
+			return writeMarkdown(w, result, verbose)
+		case "github-actions":
+			return writeGitHubActions(w, result)
+		case "gitlab-codequality":
+			return encodeGitLabCodeQualityIssues(w, codeQualityIssues)
+		case "pretty-printer":
+			return writePretty(w, result, verbose)
+		default:
+			return fmt.Errorf("unsupported format %q", format)
+		}
+	}
 	outputFile = strings.TrimSpace(outputFile)
-	if outputFile != "" {
-		if err := rejectPredictOutputSymlinksBeforeCreate(outputFile); err != nil {
+	if outputFile == "" {
+		if len(out) > 0 && out[0] != nil {
+			return render(out[0])
+		}
+		return render(os.Stdout)
+	}
+	if err := rejectPredictOutputSymlinksBeforeCreate(outputFile); err != nil {
+		return err
+	}
+	if dir, _ := filepath.Split(outputFile); dir != "" {
+		if err := createPSSOutputDir(dir); err != nil {
+			return fmt.Errorf("cannot create output directory %q: %w", dir, err)
+		}
+	}
+	if previous != nil {
+		if err := refreshPSSReport(outputFile, previous, render); err != nil {
 			return err
 		}
-		if dir, _ := filepath.Split(outputFile); dir != "" {
-			if err := os.MkdirAll(dir, outputDirPerm); err != nil {
-				return fmt.Errorf("cannot create output directory %q: %w", dir, err)
-			}
+	} else {
+		f, err := openNewPredictOutputFile(outputFile)
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("refusing to write output to changed path %q", outputFile)
 		}
-
-		var err error
-		f, err = openPredictOutputFile(outputFile)
+		if err != nil {
+			return fmt.Errorf("cannot create output file %q: %w", outputFile, err)
+		}
+		err = render(f)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
 		if err != nil {
 			return err
 		}
-		defer func() {
-			if f != nil {
-				if cerr := f.Close(); cerr != nil && retErr == nil {
-					retErr = cerr
-				}
-			}
-		}()
-		w = f
-	} else if len(out) > 0 && out[0] != nil {
-		w = out[0]
-	} else {
-		w = os.Stdout
 	}
-
-	var err error
-	switch format {
-	case "json":
-		err = writeJSON(w, result)
-	case "table":
-		err = writeTable(w, result, verbose)
-	case "sarif":
-		err = writeSARIF(w, result)
-	case "junit":
-		err = writeJUnit(w, result)
-	case "markdown":
-		err = writeMarkdown(w, result, verbose)
-	case "github-actions":
-		err = writeGitHubActions(w, result)
-	case "gitlab-codequality":
-		err = encodeGitLabCodeQualityIssues(w, codeQualityIssues)
-	case "pretty-printer":
-		err = writePretty(w, result, verbose)
-	default:
-		return fmt.Errorf("unsupported format %q", format)
-	}
-	if err != nil {
-		return err
-	}
-	if f != nil {
-		fileToClose := f
-		f = nil
-		if cerr := fileToClose.Close(); cerr != nil {
-			return cerr
-		}
-		printer.LogOutputFile(outputFile)
-	}
+	printer.LogOutputFile(outputFile)
 	return nil
 }
 

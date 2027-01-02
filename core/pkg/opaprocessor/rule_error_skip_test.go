@@ -176,6 +176,7 @@ func requireNotEvaluated(t *testing.T, session *cautils.OPASessionObj, controlID
 	for _, notEvaluated := range session.ScanCoverage.NotEvaluatedControls {
 		if notEvaluated.ControlID == controlID {
 			listed = true
+			assert.True(t, notEvaluated.EvaluationFailed, "the severity gate must see that %s failed to evaluate", controlID)
 			assert.Contains(t, notEvaluated.Reason, reasonContains)
 		}
 	}

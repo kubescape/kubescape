@@ -2,6 +2,7 @@ package policyhandler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1184,6 +1185,156 @@ func TestPolicyCache_ClonesExceptionsAndControlInputs(t *testing.T) {
 	assert.Equal(t, map[string][]string{"k": {"v"}}, finalInputs)
 }
 
+type countingPolicyGetter struct {
+	nonPersistentPolicyGetterMock
+	mu        sync.Mutex
+	downloads int
+	build     func() *reporthandling.Framework
+}
+
+func (g *countingPolicyGetter) GetFramework(string) (*reporthandling.Framework, error) {
+	g.mu.Lock()
+	g.downloads++
+	g.mu.Unlock()
+	return g.build(), nil
+}
+
+func (g *countingPolicyGetter) count() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.downloads
+}
+
+func TestPolicyCache_ClonesCachedPolicies(t *testing.T) {
+	policyIdent := []cautils.PolicyIdentifier{{Identifier: FrameworkName, Kind: apisv1.KindFramework}}
+	newGetters := func(pg getter.IPolicyGetter) *cautils.Getters {
+		return &cautils.Getters{
+			PolicyGetter:         pg,
+			ExceptionsGetter:     &ExceptionsGetterMock{},
+			ControlsInputsGetter: &ControlsInputsGetterMock{},
+		}
+	}
+	newFramework := func() *reporthandling.Framework {
+		return &reporthandling.Framework{
+			PortalBase: armotypes.PortalBase{Name: FrameworkName},
+			Controls: []reporthandling.Control{{
+				PortalBase: armotypes.PortalBase{
+					Name: "initial-control",
+					Attributes: map[string]any{
+						"origin": "cached",
+						"nested": map[string]any{"owner": "original"},
+					},
+				},
+				ControlID: "C-0001",
+			}},
+		}
+	}
+
+	t.Run("cache-miss mutation does not corrupt cached policy", func(t *testing.T) {
+		t.Setenv(PoliciesCacheTtlEnvVar, "5m")
+		handler := NewRequestScopedPolicyHandler("test-cluster-policy-clone")
+		defer handler.Close()
+
+		pg := &countingPolicyGetter{build: newFramework}
+		getters := newGetters(pg)
+
+		first, err := handler.CollectPolicies(context.Background(), policyIdent, nil, getters)
+		require.NoError(t, err)
+		require.Len(t, first.Policies, 1)
+		require.Len(t, first.Policies[0].Controls, 1)
+
+		// Mutate the cache-miss result in place across top-level, nested, and slice fields.
+		first.Policies[0].Name = "mutated-framework"
+		first.Policies[0].Controls[0].Name = "mutated-control"
+		first.Policies[0].Controls[0].Attributes["origin"] = "mutated"
+		first.Policies[0].Controls[0].Attributes["nested"].(map[string]any)["owner"] = "mutated"
+		first.Policies[0].Controls = nil
+
+		second, err := handler.CollectPolicies(context.Background(), policyIdent, nil, getters)
+		require.NoError(t, err)
+		require.Len(t, second.Policies, 1)
+
+		fw := second.Policies[0]
+		ctrlName := ""
+		origin := any(nil)
+		owner := any(nil)
+		if len(fw.Controls) > 0 {
+			ctrlName = fw.Controls[0].Name
+			origin = fw.Controls[0].Attributes["origin"]
+			if nested, ok := fw.Controls[0].Attributes["nested"].(map[string]any); ok {
+				owner = nested["owner"]
+			}
+		}
+		t.Logf("downloads=%d framework=%q controls=%d control_name=%q origin=%v owner=%v",
+			pg.count(), fw.Name, len(fw.Controls), ctrlName, origin, owner)
+
+		assert.Equal(t, 1, pg.count())
+		assert.Equal(t, FrameworkName, fw.Name)
+		require.Len(t, fw.Controls, 1)
+		assert.Equal(t, "initial-control", fw.Controls[0].Name)
+		assert.Equal(t, "cached", fw.Controls[0].Attributes["origin"])
+		assert.Equal(t, "original", fw.Controls[0].Attributes["nested"].(map[string]any)["owner"])
+	})
+
+	t.Run("concurrent mutations do not contaminate cached policy", func(t *testing.T) {
+		t.Setenv(PoliciesCacheTtlEnvVar, "5m")
+		handler := NewRequestScopedPolicyHandler("test-cluster-policy-clone-concurrent")
+		defer handler.Close()
+
+		pg := &countingPolicyGetter{build: newFramework}
+		getters := newGetters(pg)
+
+		var wg sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				session, err := handler.CollectPolicies(context.Background(), policyIdent, nil, getters)
+				require.NoError(t, err)
+				require.Len(t, session.Policies, 1)
+				require.Len(t, session.Policies[0].Controls, 1)
+				session.Policies[0].Name = fmt.Sprintf("mutated-%d", idx)
+				session.Policies[0].Controls[0].Attributes["origin"] = "mutated"
+				session.Policies[0].Controls[0].Attributes["nested"].(map[string]any)["owner"] = "mutated"
+			}(i)
+		}
+		wg.Wait()
+
+		final, err := handler.CollectPolicies(context.Background(), policyIdent, nil, getters)
+		require.NoError(t, err)
+		require.Len(t, final.Policies, 1)
+		require.Len(t, final.Policies[0].Controls, 1)
+		assert.Equal(t, FrameworkName, final.Policies[0].Name)
+		assert.Equal(t, "cached", final.Policies[0].Controls[0].Attributes["origin"])
+		assert.Equal(t, "original", final.Policies[0].Controls[0].Attributes["nested"].(map[string]any)["owner"])
+	})
+
+	t.Run("unmarshalable policy skips cache without failing scan", func(t *testing.T) {
+		t.Setenv(PoliciesCacheTtlEnvVar, "5m")
+		handler := NewRequestScopedPolicyHandler("test-cluster-policy-unmarshalable")
+		defer handler.Close()
+
+		pg := &countingPolicyGetter{build: func() *reporthandling.Framework {
+			fw := newFramework()
+			fw.Controls[0].Attributes["bad"] = func() {}
+			return fw
+		}}
+		getters := newGetters(pg)
+
+		first, err := handler.CollectPolicies(context.Background(), policyIdent, nil, getters)
+		require.NoError(t, err)
+		require.Len(t, first.Policies, 1)
+
+		_, cached := handler.cachedPolicies.Get()
+		assert.False(t, cached)
+
+		second, err := handler.CollectPolicies(context.Background(), policyIdent, nil, getters)
+		require.NoError(t, err)
+		require.Len(t, second.Policies, 1)
+		assert.Equal(t, 2, pg.count())
+	})
+}
+
 func TestCollectPolicies_ExcludeCustomControlBeforePackageValidation(t *testing.T) {
 	const denyBody = `deny[{"alertMessage": msg}] { msg := "finding" }`
 
@@ -1315,4 +1466,39 @@ func TestCollectPolicies_ExcludeCustomControlBeforePackageValidation(t *testing.
 			}
 		}
 	})
+}
+
+func TestCollectPoliciesCosignPolicyProvenance(t *testing.T) {
+	t.Setenv(PoliciesCacheTtlEnvVar, "1m")
+	handler := NewRequestScopedPolicyHandler("test-cluster")
+	defer handler.Close()
+	path := filepath.Join(t.TempDir(), "private-operator.json")
+	t.Setenv("KUBESCAPE_COSIGN_POLICY_FILE", path)
+	ordinary := &versionedGetter{version: "shared"}
+	scan := func(key string) *reporthandlingv2.ScanContractMetadata {
+		t.Helper()
+		raw := []byte(fmt.Sprintf(`{"trustedCosignPublicKeys":[%q]}`, key) + "\n")
+		require.NoError(t, os.WriteFile(path, raw, 0o600))
+		info := &cautils.ScanInfo{ScanContract: &reporthandlingv2.ScanContractMetadata{Contract: "ci"}}
+		getters := &cautils.Getters{
+			PolicyGetter:         &nonPersistentPolicyGetterMock{},
+			ControlsInputsGetter: ordinary,
+			ExceptionsGetter:     &versionedGetter{version: "exceptions"},
+		}
+		session, err := handler.CollectPolicies(context.Background(), []cautils.PolicyIdentifier{{Identifier: FrameworkName, Kind: apisv1.KindFramework}}, info, getters)
+		require.NoError(t, err)
+		require.Equal(t, []string{key}, session.RegoInputData.PostureControlInputs["trustedCosignPublicKeys"])
+		contract := session.Metadata.ScanMetadata.ScanContract
+		t.Logf("key=%s run=%s", key, contract.EffectiveRunDigest)
+		assert.Contains(t, contract.RunnerInputs, reporthandlingv2.ScanContractRunnerInput{
+			Role:   "cosignPolicy",
+			Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(raw)),
+		})
+		return contract
+	}
+	first := scan("first")
+	second := scan("second")
+	require.Equal(t, 1, ordinary.reads)
+	require.NotEqual(t, first.EffectiveRunDigest, second.EffectiveRunDigest)
+	require.Equal(t, first.EffectiveRunDigest, scan("first").EffectiveRunDigest)
 }

@@ -492,6 +492,42 @@ func TestGitLabImageScan_PlatformVariantsGetDistinctIDs(t *testing.T) {
 		"two platform variants of one image must not share an id within a single report")
 }
 
+func TestGitLabSASTImageScan_SuppressesVEXNotAffectedAndFixed(t *testing.T) {
+	mkMatch := func(id, sev, pkg string) match.Match {
+		return match.Match{
+			Package: grypepkg.Package{ID: grypepkg.ID(pkg + "-1"), Name: pkg, Version: "1.0.0"},
+			Vulnerability: vulnerability.Vulnerability{
+				Metadata: &vulnerability.Metadata{ID: id, Severity: sev},
+			},
+		}
+	}
+
+	report := gitLabImageReportFor(t, []cautils.ImageScanData{{
+		Image:    "nginx:1.25",
+		Platform: "linux/amd64",
+		Matches: match.NewMatches(
+			mkMatch("CVE-2026-0001", "Critical", "openssl"),
+			mkMatch("CVE-2026-0002", "High", "zlib1g"),
+			mkMatch("CVE-2026-0003", "Medium", "curl"),
+			mkMatch("CVE-2026-0004", "Low", "bash"),
+		),
+		VexStatuses: map[string]cautils.VexStatus{
+			"CVE-2026-0001": {Status: "not_affected", Justification: "component_not_present"},
+			"CVE-2026-0002": {Status: "fixed"},
+			"CVE-2026-0003": {Status: "under_investigation"},
+		},
+	}})
+
+	require.Len(t, report.Vulnerabilities, 2)
+	assert.ElementsMatch(t, []string{
+		"CVE-2026-0003 in curl 1.0.0",
+		"CVE-2026-0004 in bash 1.0.0",
+	}, []string{
+		report.Vulnerabilities[0].Name,
+		report.Vulnerabilities[1].Name,
+	})
+}
+
 // gitLabImageReportFor runs the printer against image scan data and returns the decoded report
 func gitLabImageReportFor(t *testing.T, imageScanData []cautils.ImageScanData) gitLabSASTReport {
 	t.Helper()

@@ -1291,7 +1291,7 @@ func (kd *KustomizeDirectory) GetWorkloads(kustomizeDirectoryPath string) (map[s
 	wls, e := ReadFile(yml, YAML_FILE_FORMAT)
 
 	if e != nil {
-		errs = append(errs, e)
+		errs = append(errs, &renderedManifestError{path: kustomizeDirectoryPath, err: e})
 	}
 
 	// Learn which file each resource came from, so a finding can name it. This
@@ -1305,7 +1305,7 @@ func (kd *KustomizeDirectory) GetWorkloads(kustomizeDirectoryPath string) (map[s
 	// what the first saw or what the second saw. Changes that undo each other
 	// between the two inspections are not caught.
 	var originFiles []string
-	if e == nil {
+	if e == nil || OnlySkippedEntries(e) {
 		originFiles = originFilesFor(newKustomizer, kustomizeDirectoryPath, plan, wls, kd.allowRemote)
 		if originFiles != nil && !plan.sameAs(originModeFor(kustomizeDirectoryPath)) {
 			originFiles = nil

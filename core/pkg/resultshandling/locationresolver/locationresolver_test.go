@@ -370,6 +370,11 @@ func TestResolveLocationInAList(t *testing.T) {
 		{name: "the second item of a List", content: "# comment\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n- " + pod("y", "  ") + "\n", workload: 1, wantLine: 24},
 		{name: "a List after another document", content: pod("a", "") + "\n---\napiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n", workload: 1, wantLine: 24},
 		{name: "a List in a List", content: "apiVersion: v1\nkind: List\nitems:\n- apiVersion: v1\n  kind: List\n  items:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 16},
+		{name: "a Deployment of a ClusterServiceVersion", content: "apiVersion: operators.coreos.com/v1alpha1\nkind: ClusterServiceVersion\nmetadata:\n  name: x\nspec:\n  install:\n    spec:\n      deployments:\n      - name: a\n        spec: {}\n      - name: b\n        " + strings.ReplaceAll(pod("x", "        "), "apiVersion: v1", "other: v1") + "\n", workload: 2, wantLine: 21},
+		{name: "a ClusterServiceVersion without a type in a typed list", content: "apiVersion: operators.coreos.com/v1alpha1\nkind: ClusterServiceVersionList\nitems:\n- spec:\n" + "    install:\n      spec:\n        deployments:\n        - name: b\n          " + strings.ReplaceAll(pod("x", "          "), "apiVersion: v1", "other: v1") + "\n", workload: 1, wantLine: 18},
+		{name: "a ClusterServiceVersion without a kind in a typed list", content: "apiVersion: operators.coreos.com/v1alpha1\nkind: ClusterServiceVersionList\nitems:\n- apiVersion: operators.coreos.com/v1alpha1\n  spec:\n" + "    install:\n      spec:\n        deployments:\n        - name: b\n          " + strings.ReplaceAll(pod("x", "          "), "apiVersion: v1", "other: v1") + "\n", workload: 1, wantLine: 19},
+		{name: "a ClusterServiceVersion without an apiVersion in a typed list", content: "apiVersion: operators.coreos.com/v1alpha1\nkind: ClusterServiceVersionList\nitems:\n- kind: ClusterServiceVersion\n  spec:\n" + "    install:\n      spec:\n        deployments:\n        - name: b\n          " + strings.ReplaceAll(pod("x", "          "), "apiVersion: v1", "other: v1") + "\n", workload: 1, wantLine: 19},
+		{name: "a ClusterServiceVersion in a List", content: "apiVersion: v1\nkind: List\nitems:\n- apiVersion: operators.coreos.com/v1alpha1\n  kind: ClusterServiceVersion\n  spec:\n    install:\n      spec:\n        deployments:\n        - name: b\n          " + strings.ReplaceAll(pod("x", "          "), "apiVersion: v1", "other: v1") + "\n", workload: 1, wantLine: 20},
 		{name: "a YAML list", content: "- replicaCount: 1\n- " + pod("x", "  ") + "\n", workload: 0, wantLine: 11},
 		{name: "items merged in after a List's own", content: "apiVersion: v1\nkind: List\nitems:\n- " + pod("x", "  ") + "\n<<:\n  items:\n  - " + pod("y", "    ") + "\n", workload: 0, wantLine: 13},
 		{name: "a List merged from several mappings", content: "apiVersion: v1\nkind: List\n<<:\n- {}\n- items:\n  - " + pod("x", "    ") + "\n", workload: 0, wantLine: 15},
@@ -1180,4 +1185,40 @@ func TestResolveLocationInAMappingThatMergesItself(t *testing.T) {
 	location, err := resolver.ResolveDocumentLocation("spec.k", 0)
 	require.NoError(t, err)
 	assert.Equal(t, 6, location.Line)
+}
+
+// The name and labels of an object from a ClusterServiceVersion are written
+// under other keys there.
+func TestResolveLocation_ClusterServiceVersionFields(t *testing.T) {
+	resolver := newWorkloadResolverFor(t, `apiVersion: operators.coreos.com/v1alpha1
+kind: ClusterServiceVersion
+metadata:
+  name: shop
+spec:
+  install:
+    spec:
+      deployments:
+      - spec: {}
+        name: web
+        label:
+          app: web
+      clusterPermissions:
+      - rules:
+        - verbs: ["*"]
+        serviceAccountName: web
+`)
+	for _, tt := range []struct {
+		workload, wantLine int
+		path               string
+	}{
+		{1, 10, "metadata.name"},
+		{1, 12, "metadata.labels.app"},
+		{2, 15, "rules[0].verbs"},
+		{3, 16, "subjects[0].name"},
+	} {
+		location, precise, err := resolver.ResolveLocationWithPrecision(tt.path, tt.workload)
+		require.NoError(t, err)
+		assert.Equal(t, tt.wantLine, location.Line, tt.path)
+		assert.True(t, precise, tt.path)
+	}
 }

@@ -15,12 +15,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/kubescape/go-logger"
 	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils/helmprovenance"
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/opa-utils/objectsenvelopes/localworkload"
 	"gopkg.in/yaml.v3"
 	helmchart "helm.sh/helm/v3/pkg/chart"
@@ -253,10 +255,10 @@ func (hc *HelmChart) Provenance() map[string]helmprovenance.Provenance {
 
 // GetWorkloadsWithDefaultValues renders chart template using the default values and returns a map of source file to its workloads
 func (hc *HelmChart) GetWorkloadsWithDefaultValues() (map[string][]workloadinterface.IMetadata, []error) {
-	return hc.GetWorkloads(hc.GetDefaultValues())
+	return hc.GetWorkloads(nil)
 }
 
-// GetWorkloads renders chart template using the provided values and returns a map of source (absolute) file path to its workloads.
+// GetWorkloads renders chart template using the provided values over the chart's defaults and returns a map of source (absolute) file path to its workloads.
 // Equivalent to GetWorkloadsWithOptions(values, ReleaseOptions{}).
 func (hc *HelmChart) GetWorkloads(values map[string]any) (map[string][]workloadinterface.IMetadata, []error) {
 	return hc.GetWorkloadsWithOptions(values, helmchartutil.ReleaseOptions{})
@@ -431,7 +433,7 @@ func (hc *HelmChart) GetWorkloadsWithCapabilities(values map[string]any, release
 			wls, e = ReadFile(separateHelmDocuments([]byte(renderedYaml)), YAML_FILE_FORMAT)
 			if e != nil {
 				logger.L().Debug("failed to read rendered yaml file", helpers.String("file", path), helpers.Error(e))
-				errs = append(errs, fmt.Errorf("failed to parse rendered Helm template %q: %w", path, e))
+				errs = append(errs, &renderedManifestError{path: absPath, message: fmt.Sprintf("failed to parse rendered Helm template %q: ", path), err: e})
 			}
 		}
 		if len(wls) == 0 {
@@ -536,8 +538,8 @@ func renderedDocuments(renderedYaml []byte) ([]renderedDocument, error) {
 	return docs, nil
 }
 
-// isListEnvelope reports whether a single rendered document is a List or
-// typed-list wrapper, using the same classification readYamlFile applies when
+// isListEnvelope reports whether a single rendered document is a List, a
+// ClusterServiceVersion, which installs other objects, or a typed-list wrapper, using the same classification readYamlFile applies when
 // it decides to expand one. It is asked structurally rather than inferred
 // from how many workloads came out, because a one-item list produces exactly
 // one workload while still keeping that workload under items[0] instead of at
@@ -561,7 +563,7 @@ func isListEnvelope(doc []byte) bool {
 		return isSequence
 	}
 	_, isList, err := listEnvelopeKind(obj)
-	return isList || err != nil
+	return isList || err != nil || olmbundle.Is(obj)
 }
 
 var (
@@ -1104,6 +1106,9 @@ type HelmValueOptions struct {
 	ReleaseNamespace string
 	KubeVersion      string   // --kube-version
 	APIVersions      []string // --api-versions
+
+	// mergedValues, set by WithValuesMergedOnce, replaces the merge in MergeValues.
+	mergedValues func() (map[string]any, error)
 }
 
 // IsEmpty reports whether no Helm value overrides, release identity or capabilities have been set.
@@ -1142,7 +1147,19 @@ func protectHelmFileValues(values []string) []string {
 // merger (the same code path used by `helm install -f ... --set ...`). The resulting
 // map is the final user-supplied values that should be merged over the chart defaults.
 func (o HelmValueOptions) MergeValues() (map[string]any, error) {
+	if o.mergedValues != nil {
+		return o.mergedValues()
+	}
 	return mergeBoundedHelmValues(o, os.Stdin)
+}
+
+// WithValuesMergedOnce returns options whose MergeValues reads the value sources
+// on the first call and gives the same result on later ones. A scan of several
+// inputs needs it for values piped in with "-": stdin can be read only once, so
+// every input after the first would be rendered without them.
+func (o HelmValueOptions) WithValuesMergedOnce() HelmValueOptions {
+	o.mergedValues = sync.OnceValues(o.MergeValues)
+	return o
 }
 
 // ReleaseOptions returns the Helm ReleaseOptions for use with chartutil.ToRenderValues.

@@ -229,6 +229,9 @@ func TestReadVEX(t *testing.T) {
 	got, err := parse(vex.TypeURI, open)
 	require.NoError(t, err)
 	require.Equal(t, map[string]cautils.VexStatus{"CVE-1": {Status: "fixed"}}, got)
+	got, err = parse(vex.TypeURI, strings.Replace(open, "CVE-1", " cve-2024-1 ", 1))
+	require.NoError(t, err)
+	require.Equal(t, "fixed", got["CVE-2024-1"].Status)
 	got, err = parse("https://example.com/unrelated", open)
 	require.NoError(t, err)
 	require.Empty(t, got)
@@ -243,6 +246,9 @@ func TestReadVEX(t *testing.T) {
 	got, err = parse("https://docs.oasis-open.org/csaf/csaf/v2.0", csaf)
 	require.NoError(t, err)
 	require.Equal(t, map[string]cautils.VexStatus{"CVE-1": {Status: "affected"}, "CVE-2": {Status: "under_investigation"}}, got)
+	got, err = parse("https://docs.oasis-open.org/csaf/csaf/v2.0", strings.Replace(csaf, "CVE-1", "cve-2024-1234", 1))
+	require.NoError(t, err)
+	require.Equal(t, "affected", got["CVE-2024-1234"].Status)
 	_, err = parse("https://docs.oasis-open.org/csaf/csaf/v2.0", strings.ReplaceAll(csaf, "other", "app"))
 	require.ErrorContains(t, err, "conflicting")
 }
@@ -251,6 +257,30 @@ func TestVEXConflictCoverage(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("b", 64)
 	ref, err := name.NewDigest("example.com/team/app@" + digest)
 	require.NoError(t, err)
+	t.Run("equivalent CVEs cannot override conflicting statuses", func(t *testing.T) {
+		for _, ids := range [][2]string{{"CVE-2024-1", " cVe-2024-1 "}, {" cVe-2024-1 ", "CVE-2024-1"}} {
+			statuses := map[string]cautils.VexStatus{}
+			require.NoError(t, addVEXStatus(statuses, ids[0], vex.StatusFixed, ""))
+			require.ErrorContains(t, addVEXStatus(statuses, ids[1], vex.StatusAffected, ""), "conflicting")
+			require.Equal(t, "fixed", statuses["CVE-2024-1"].Status)
+			require.NoError(t, addVEXStatus(statuses, ids[1], vex.StatusFixed, ""))
+			require.Len(t, statuses, 1)
+		}
+	})
+	t.Run("opaque IDs remain case sensitive", func(t *testing.T) {
+		statuses := map[string]cautils.VexStatus{}
+		require.NoError(t, addVEXStatus(statuses, "https://example.org/Advisory", vex.StatusFixed, ""))
+		require.NoError(t, addVEXStatus(statuses, "https://example.org/advisory", vex.StatusAffected, ""))
+		require.Len(t, statuses, 2)
+	})
+	t.Run("Grype related IDs use the same CVE keys", func(t *testing.T) {
+		statuses := map[string]cautils.VexStatus{"CVE-2024-1": {Status: "fixed"}, "CVE-2024-2": {Status: "affected"}}
+		m := testIgnoreMatch("cve-2024-1", "cve-2024-2")
+		require.ErrorContains(t, checkVEXMatches(match.NewMatches(m), statuses), "conflicting")
+		m = testIgnoreMatch("CVE-2024-1")
+		m.Vulnerability.Metadata = &vulnerability.Metadata{ID: "cve-2024-2"}
+		require.ErrorContains(t, checkVEXMatches(match.NewMatches(m), statuses), "conflicting")
+	})
 	t.Run("keep the first nonempty justification", func(t *testing.T) {
 		statuses := map[string]cautils.VexStatus{}
 		for _, reason := range []string{"", "component_not_present", "vulnerable_code_not_present"} {

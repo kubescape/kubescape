@@ -155,6 +155,10 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 				return err
 			}
 			fleetInvocation = fleetCommandLine{cmd: cmd, args: args}
+			// An empty list otherwise means "flag not given" and scans the current context.
+			if len(scanInfo.KubeContexts) == 0 && commandFlagChanged(cmd, "kube-contexts") {
+				return errors.New("--kube-contexts needs at least one kube context")
+			}
 			if err := applyFleetConfig(cmd, &scanInfo, fleetConfigPath); err != nil {
 				return err
 			}
@@ -423,13 +427,13 @@ func GetScanCommand(ks meta.IKubescape) *cobra.Command {
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.EnableKustomizeRemote, "enable-kustomize-remote-resources", false, "Allow a Kustomize build during a scan to fetch the remote resources, bases, components and Helm chart repositories that the scanned configuration declares. Off by default because scanned input is untrusted. A Kustomization's Helm configHome is rejected even with this flag, since it can make Helm run a plugin from the scanned repository")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.LabelSelector, "label-selector", "", "Filter collected Kubernetes resources by label selector. Accepts any selector that kubectl -l supports, e.g: --label-selector app=nginx,env!=dev")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.Local, "keep-local", "", false, "If you do not want your Kubescape results reported to configured backend.")
-	scanCmd.PersistentFlags().StringVarP(&scanInfo.Output, "output", "o", "", "Output file. Print output to file and not stdout")
+	scanCmd.PersistentFlags().StringVarP(&scanInfo.Output, "output", "o", "", "Output file. Use /dev/null (Unix) or NUL (Windows) to discard both the report and scan UI. Diagnostic logging remains unchanged.")
 	scanCmd.PersistentFlags().BoolVar(&scanAttest.enabled, "attest", false, "Sign the JSON report written to --output with an in-toto DSSE attestation at <output>.att.json. Requires --output, --format json and --attest-key")
 	scanCmd.PersistentFlags().StringVar(&scanAttest.keyPath, "attest-key", os.Getenv("KUBESCAPE_ATTEST_KEY"), "Path to a PEM private key (Ed25519, ECDSA or RSA) used with --attest; falls back to KUBESCAPE_ATTEST_KEY")
 	scanCmd.PersistentFlags().StringArrayVar(&scanInfo.NotifyURLs, "notify", nil, "POST the scan summary to this webhook URL; Slack incoming webhooks use Block Kit and Microsoft Teams webhooks an Adaptive Card; repeat for multiple destinations")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.VerboseMode, "verbose", "v", false, "Display detailed results (all input resources in posture views; scenario bindings and steps in attack-scenario view)")
 	scanCmd.PersistentFlags().BoolVarP(&scanInfo.ShowEvidence, "show-evidence", "E", false, "Show evidence paths with current field values for each failed control (pretty-printer only)")
-	scanCmd.PersistentFlags().BoolVar(&scanInfo.ShowSecrets, "show-secrets", false, "Show secret field values in evidence output. By default secret values are redacted. Only effective with --show-evidence")
+	scanCmd.PersistentFlags().BoolVar(&scanInfo.ShowSecrets, "show-secrets", false, "Show secret field values in evidence output. By default secret values are redacted. Only effective with --show-evidence, but it also changes how sensitive Terraform variables are masked in the results")
 	scanCmd.PersistentFlags().StringVar(&scanInfo.View, "view", string(cautils.SecurityViewType), fmt.Sprintf("View results as %s. default is --view=%s", strings.Join(shared.SupportedViews, "/"), cautils.SecurityViewType))
 	scanCmd.PersistentFlags().BoolVar(&scanInfo.UseDefault, "use-default", false, "Load local policy object from default path. If not used will download latest")
 	scanCmd.PersistentFlags().StringSliceVar(&scanInfo.UseFrom, "use-from", nil, "Load local policy object from specified path. If not used will download latest")
@@ -670,7 +674,7 @@ func runSecurityScanGates(ctx context.Context, scanInfo *cautils.ScanInfo, ks me
 	}
 	if err := joinGateErrors(
 		complianceErr,
-		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, scanInfo),
+		enforceSeverityThresholds(&results.GetData().Report.SummaryDetails, results.GetData().ScanCoverage, scanInfo),
 		enforceCombinedImageGates(results, scanInfo),
 	); err != nil {
 		return results, err
