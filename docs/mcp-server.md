@@ -478,7 +478,7 @@ kubescape prioritize --fail-on-score 100
 | `--include-controls` | `include_controls` |
 | `--limit` | `limit` |
 | `--top-findings` | `top_findings` |
-| `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
+| `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below. `sarif` is not yet accepted; see "In CI" below |
 | `--fail-on-score` | none: the command's own check, described below |
 
 With `--include-controls`, the findings total includes failing configuration controls. The table shows their count alongside the total and prints `control` in the package column for each control ID.
@@ -488,6 +488,50 @@ The table lists one row per workload and then its top findings, and says why a s
 `--fail-on-score <n>` is for CI pipelines. The command prints (or saves) the report as usual, then exits with code 1 if a ranked workload scores `n` or more, and says how many workloads do and which one scores highest. Workloads are ranked by score, so the check covers the workloads that `--limit` leaves out too, and the other flags (`--namespace`, `--min-severity`, `--loaded-only` and so on) decide which findings count. `n` is 1 to 130, the highest score a finding can get. The default, 0, turns the check off. An error in reading the reports exits with code 1 too, so the message tells the two cases apart.
 
 The JSON report and `what_to_fix_first` answer include `"incomplete": true` when a requested summary list could not be read, a referenced image report was missing, or a workload's live pod template could not be resolved. The warnings describe the gaps. With the gate enabled, a known threshold breach still takes precedence. Otherwise an incomplete ranking exits with code 1 and an inconclusive message after writing the report. With the gate disabled, these gaps remain warnings. Truncation by `--limit` and warnings about unknown exposure alone do not make the ranking incomplete.
+
+**In CI:** `--fail-on-score` fits a GitHub Actions gate - the job fails when a workload scores at or above the value. `prioritize` reads the stored scan reports, so the job needs a kubeconfig for the cluster, for example from a secret:
+
+```yaml
+name: Kubescape prioritize
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"  # weekly, or on: workflow_dispatch to run it by hand
+
+jobs:
+  prioritize:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Install Kubescape
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/kubescape/kubescape/master/install.sh | bash -s
+          echo "$HOME/.kubescape/bin" >> "$GITHUB_PATH"
+
+      - name: Write kubeconfig from secret
+        run: |
+          mkdir -p "$HOME/.kube"
+          printf '%s' "$KUBECONFIG_CONTENT" > "$HOME/.kube/config"
+        env:
+          KUBECONFIG_CONTENT: ${{ secrets.KUBECONFIG }}
+
+      - name: Rank stored vulnerabilities
+        run: kubescape prioritize --fail-on-score 100
+```
+
+Once `--format sarif` lands (#7855), the same job can also upload the ranking to code scanning. Run the command with `-o prioritize.sarif` instead, and add an upload step after it. `if: always()` on the upload step is what makes the report land even when the score check fails the run - the failure is the point of the gate, and the alerts are what explain it. Give the upload step its own `category` so its alerts do not replace the ones from `kubescape scan` in the same repository. The upload also needs `security-events: write` in the job permissions - add it to the block at the top of the job when you add the step:
+
+```yaml
+      - name: Upload SARIF to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: prioritize.sarif
+          category: kubescape-prioritize
+```
+
+Put the most urgent score your team tolerates in `--fail-on-score`; `100` above is an example. A scheduled run also catches new stored reports from scans that happen outside the workflow.
 
 **Example response (shortened):**
 ```json
