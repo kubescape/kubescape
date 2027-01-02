@@ -401,6 +401,7 @@ func parseIgnoreRule(line string) (ignoreRule, bool, error) {
 	if pattern == "" {
 		return ignoreRule{}, false, fmt.Errorf("%w: %q", ErrEmptyIgnorePattern, line)
 	}
+	pattern = escapeBraces(pattern)
 	if !doublestar.ValidatePattern(pattern) {
 		return ignoreRule{}, false, fmt.Errorf("%w: %q", ErrInvalidIgnorePattern, line)
 	}
@@ -408,6 +409,22 @@ func parseIgnoreRule(line string) (ignoreRule, bool, error) {
 	rule.pattern = pattern
 	rule.descendantPrefix = descendantPrefix(rule)
 	return rule, true, nil
+}
+
+// escapeBraces escapes the braces in pattern that are not escaped yet. They are literal
+// in gitignore syntax, but doublestar reads "{a,b}" as alternation.
+func escapeBraces(pattern string) string {
+	var builder strings.Builder
+	escaped := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if (c == '{' || c == '}') && !escaped {
+			builder.WriteByte('\\')
+		}
+		builder.WriteByte(c)
+		escaped = c == '\\' && !escaped
+	}
+	return builder.String()
 }
 
 // descendantPrefix returns what a "dir/**" pattern sits below, so the directory itself can

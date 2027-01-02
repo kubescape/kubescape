@@ -216,6 +216,39 @@ func TestPathFilterExcluded(t *testing.T) {
 	}
 }
 
+// TestPathFilterTreatsBracesLiterally checks that braces carry no special meaning, as in
+// gitignore syntax, rather than being expanded as alternation.
+func TestPathFilterTreatsBracesLiterally(t *testing.T) {
+	tests := []struct {
+		name    string
+		pattern string
+		path    string
+		want    bool
+	}{
+		{name: "braces match themselves", pattern: "{a,b}.yaml", path: "{a,b}.yaml", want: true},
+		{name: "braces are not alternation", pattern: "{a,b}.yaml", path: "a.yaml", want: false},
+		{name: "template directory matches itself", pattern: "{{name}}/", path: "{{name}}/pod.yaml", want: true},
+		{name: "template directory does not match its bare name", pattern: "{{name}}/", path: "name/pod.yaml", want: false},
+		{name: "descendant pattern", pattern: "{env}/**", path: "{env}/pod.yaml", want: true},
+		{name: "wildcard between braces", pattern: "{*}.yaml", path: "{abc}.yaml", want: true},
+		{name: "unbalanced opening brace", pattern: "a{b.yaml", path: "a{b.yaml", want: true},
+		{name: "unbalanced closing brace", pattern: "a}b.yaml", path: "a}b.yaml", want: true},
+		{name: "escaped braces stay literal", pattern: `\{a\}.yaml`, path: "{a}.yaml", want: true},
+		{name: "braces in a character class", pattern: "[{}]a.yaml", path: "}a.yaml", want: true},
+	}
+
+	root := t.TempDir()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			filter, err := NewPathFilter(root, []string{tt.pattern})
+			require.NoError(t, err)
+			require.NotNil(t, filter)
+
+			assert.Equal(t, tt.want, filter.Excluded(filepath.Join(root, filepath.FromSlash(tt.path)), false))
+		})
+	}
+}
+
 func TestPathFilterIgnoresPathsOutsideRoot(t *testing.T) {
 	root := t.TempDir()
 	filter, err := NewPathFilter(root, []string{"pod.yaml"})
