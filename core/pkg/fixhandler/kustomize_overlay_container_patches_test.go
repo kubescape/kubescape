@@ -1470,3 +1470,39 @@ func TestLaterOverlayWildcardWithUnrelatedPatch(t *testing.T) {
 		require.Equal(t, true, ctx["readOnlyRootFilesystem"], name)
 	}
 }
+
+func TestLaterOverlaySkippedMetadataWrite(t *testing.T) {
+	for _, tc := range []struct {
+		first, second, field string
+	}{
+		{"annotationSelector: owner=web", "labelSelector: tier=db", "annotations"},
+		{"labelSelector: tier=web", "annotationSelector: owner=db", "labels"},
+		{"annotationSelector: owner=web", "labelSelector: tier=db, annotationSelector: owner=web", "annotations"},
+	} {
+		t.Run(tc.second, func(t *testing.T) {
+			root, dir := writeOverlay(t, fmt.Sprintf(`patchesJson6902:
+- target: {kind: Deployment, name: my-app, %s}
+  patch: |-
+    - op: remove
+      path: /spec/template/spec/containers/0/securityContext/runAsUser
+- target: {kind: Deployment, name: my-app, %s}
+  patch: |-
+    - op: add
+      path: /metadata/%s/patched
+      value: "yes"
+`, tc.first, tc.second, tc.field), nil)
+			base := strings.Replace(overlayContainersBase, "  name: my-app", "  name: my-app\n  labels: {tier: web}\n  annotations: {owner: web}", 1)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+			count, errs := fixOverlayPathFrom(t, root, dir, "base/deployment.yaml", "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem")
+			require.Empty(t, errs)
+			require.Equal(t, 1, count)
+			rendered := renderOverlay(t, dir)
+			metadata := rendered["metadata"].(map[string]interface{})
+			require.NotContains(t, metadata[tc.field], "patched")
+			app := overlayContainersByName(t, rendered)["app"]
+			ctx, _ := app["securityContext"].(map[string]interface{})
+			require.NotContains(t, ctx, "runAsUser")
+			require.Equal(t, true, ctx["readOnlyRootFilesystem"])
+		})
+	}
+}

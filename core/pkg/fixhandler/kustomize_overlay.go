@@ -1075,6 +1075,7 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 		if !ok {
 			return nil, errors.New("unsupported: cannot inspect patchesJson6902 after the remediation")
 		}
+		priorLabels, priorAnnotations := labelsUnknown, annotationsUnknown
 		for _, op := range ops {
 			if op.Op != "test" {
 				markWrite(op.Path)
@@ -1086,10 +1087,9 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 		labels, _ := selector["labelSelector"].(string)
 		annotations, _ := selector["annotationSelector"].(string)
 		if labels != "" || annotations != "" {
-			if (labels != "" && labelsUnknown) || (annotations != "" && annotationsUnknown) ||
-				strings.Contains(annotations, "kubernetes.io") || strings.Contains(annotations, "k8s.io") {
-				return nil, errors.New("unsupported: cannot determine selector applicability after the remediation")
-			}
+			unknownLabel := labels != "" && labelsUnknown
+			unknownAnnotation := annotations != "" && (annotationsUnknown ||
+				strings.Contains(annotations, "kubernetes.io") || strings.Contains(annotations, "k8s.io"))
 			obj, err := kyaml.FromMap(rendered.GetObject())
 			if err != nil {
 				return nil, err
@@ -1102,8 +1102,14 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 			if err != nil {
 				return nil, err
 			}
-			if !labelMatch || !annotationMatch {
+			// One reliable mismatch rules out the whole patch. Its writes
+			// cannot affect selector inputs for earlier entries.
+			if (!unknownLabel && !labelMatch) || (!unknownAnnotation && !annotationMatch) {
+				labelsUnknown, annotationsUnknown = priorLabels, priorAnnotations
 				continue
+			}
+			if unknownLabel || unknownAnnotation {
+				return nil, errors.New("unsupported: cannot determine selector applicability after the remediation")
 			}
 		}
 		retained = append(retained, raw)
