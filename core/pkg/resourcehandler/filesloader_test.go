@@ -1258,6 +1258,42 @@ func TestGetResourcesFromPathTerraformFileInputMustExist(t *testing.T) {
 	})
 }
 
+// Only the directory of a Terraform glob is rendered, so a match in a
+// subdirectory or an excluded match doesn't select it.
+func TestGetResourcesFromPathTerraformGlobMustMatchInItsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	writeTerraformFixture(t, dir, terraformPodFixture)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "secret.tf"), []byte("locals {}\n"), 0o600))
+	nested := filepath.Join(dir, "nested")
+	require.NoError(t, os.Mkdir(nested, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(nested, "web.tf"), []byte(terraformPodFixture), 0o600))
+	excludeSecret, err := cautils.NewPathFilter(dir, []string{"secret.tf"})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name   string
+		input  string
+		filter *cautils.PathFilter
+		want   int
+	}{
+		{name: "match in a subdirectory only", input: "web*.tf"},
+		{name: "excluded match only", input: "sec*.tf", filter: excludeSecret},
+		{name: "no match for a glob in the directory part", input: "zzz*/main.tf"},
+		{name: "match next to an excluded one", input: "*.tf", filter: excludeSecret, want: 1},
+		{name: "match in the directory", input: "sec*.tf", want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, workloads, _, err := getResourcesFromPath(context.Background(), filepath.Join(dir, tc.input), cautils.HelmValueOptions{}, tc.filter)
+			if tc.want == 0 {
+				require.ErrorIs(t, err, cautils.ErrNoManifestFiles)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Len(t, workloads, tc.want)
+		})
+	}
+}
+
 // Regression for issue-3348: the Terraform loader used to only inspect the
 // single directory it was pointed at, unlike the Helm/Kustomize loaders which
 // both discover their configs recursively. A module living below the scan

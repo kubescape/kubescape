@@ -1546,16 +1546,29 @@ func terraformScanInput(basePath string) (string, error) {
 }
 
 // terraformFileInputExists reports whether a Terraform file input is on disk,
-// or for a glob whether it matches anything.
-func terraformFileInputExists(input string) bool {
+// or for a glob whether it matches a file that filter keeps. Only the glob's own
+// directory is checked, because it is the only one rendered.
+func terraformFileInputExists(input string, filter *PathFilter) bool {
 	if _, err := os.Stat(input); err == nil {
 		return true
 	}
 	if !hasGlobMeta(input) {
 		return false
 	}
-	matches, _ := ScanGlobCollisionPaths(input, nil)
-	return len(matches) > 0
+	dir, pattern := filepath.Split(input)
+	entries, err := os.ReadDir(filepath.Clean(dir))
+	if err != nil {
+		// The directory part can be a glob too, which names no directory to read.
+		matches, _ := ScanGlobCollisionPaths(input, filter)
+		return len(matches) > 0
+	}
+	for _, entry := range entries {
+		file := filepath.Join(dir, entry.Name())
+		if matched, _ := filepath.Match(pattern, entry.Name()); matched && isFile(file) && !filter.Excluded(file, false) {
+			return true
+		}
+	}
+	return false
 }
 
 // LoadResourcesFromTerraformWithLocations behaves like
@@ -1578,7 +1591,7 @@ func LoadResourcesFromTerraformWithLocations(ctx context.Context, basePath strin
 		}
 		// Rendering the directory of an input that selects no file would pass off
 		// its other files as the scan of a mistyped or deleted one.
-		if !terraformFileInputExists(basePath) {
+		if !terraformFileInputExists(basePath, filter) {
 			return nil, nil, nil, nil
 		}
 		// The file is rendered with the rest of its directory, and the local
