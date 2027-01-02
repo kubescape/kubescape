@@ -40,7 +40,9 @@ import (
 //
 // A left-out field of any other type stays left out, although decoding gives a
 // required one its zero value. The apiserver rejects such an object (a Service
-// port without `port`), so a policy must not read a made-up 0 and pass it.
+// port without `port`), so a policy must not read a made-up 0 and pass it. The
+// status is the exception: a manifest is valid without one, and a policy then
+// reads its required counters as 0 (`numberReady` of a DaemonSet).
 //
 // Only kinds the client-go scheme knows are touched. A custom resource is left
 // exactly as written, because its schema may declare a field nullable, and then
@@ -114,6 +116,10 @@ func normalizeNulls(v any, t reflect.Type) (any, bool) {
 		for _, k := range structFieldsOf(t) {
 			if _, present := m[k]; !present {
 				out = cloneOnce(out, m)
+				if k == "status" {
+					out[k] = zeroValueOf(fields[k].typ)
+					continue
+				}
 				out[k], _ = normalizeNulls(map[string]any{}, fields[k].typ)
 			}
 		}
