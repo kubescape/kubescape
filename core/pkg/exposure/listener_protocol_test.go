@@ -26,7 +26,13 @@ func protocolIndex(t *testing.T, listeners []any, parents []any, routeKind, rout
 		"apiVersion": "v1",
 		"kind":       "Service",
 		"metadata":   map[string]any{"name": "app", "namespace": backendNS},
-		"spec":       map[string]any{"type": "ClusterIP"},
+		"spec": map[string]any{
+			"type": "ClusterIP",
+			"ports": []any{
+				map[string]any{"port": 8080, "protocol": "TCP"},
+				map[string]any{"port": 8080, "protocol": "UDP"},
+			},
+		},
 	})
 	resources := map[string]workloadinterface.IMetadata{
 		"service": service,
@@ -109,6 +115,43 @@ func TestServiceExposure_ListenerProtocolCompatibility(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestServiceExposure_TCPAndUDPRouteListenerCompatibilityIsConfirmed(t *testing.T) {
+	for _, tc := range []struct {
+		kind     string
+		protocol string
+		wrong    []string
+	}{
+		{kind: "TCPRoute", protocol: "TCP", wrong: []string{"UDP", "HTTP", "HTTPS", "TLS"}},
+		{kind: "UDPRoute", protocol: "UDP", wrong: []string{"TCP", "HTTP", "HTTPS", "TLS"}},
+	} {
+		t.Run(tc.kind+"/matching", func(t *testing.T) {
+			idx := protocolIndex(t,
+				[]any{protocolListener("selected", tc.protocol, 8080, []any{map[string]any{"kind": tc.kind}})},
+				[]any{map[string]any{"name": "edge", "namespace": "ingress", "sectionName": "selected"}},
+				tc.kind, "apps", "apps",
+			)
+			paths, unclear := idx.ServiceExposure(exposure.ServiceRef{Namespace: "apps", Name: "app"})
+			require.False(t, unclear)
+			require.Len(t, paths, 1)
+			require.Equal(t, tc.kind, paths[0].Kind.String())
+			require.False(t, paths[0].Possible, "a protocol-compatible, admitted listener must confirm the route")
+			require.Equal(t, "", paths[0].Host, "L4 routes must not inherit listener hostnames")
+		})
+		for _, protocol := range tc.wrong {
+			t.Run(tc.kind+"/rejects-"+protocol, func(t *testing.T) {
+				idx := protocolIndex(t,
+					[]any{protocolListener("selected", protocol, 8080, nil)},
+					[]any{map[string]any{"name": "edge", "namespace": "ingress", "sectionName": "selected"}},
+					tc.kind, "apps", "apps",
+				)
+				paths, unclear := idx.ServiceExposure(exposure.ServiceRef{Namespace: "apps", Name: "app"})
+				require.False(t, unclear)
+				require.Empty(t, paths, "an incompatible listener cannot admit an L4 route")
+			})
 		}
 	}
 }

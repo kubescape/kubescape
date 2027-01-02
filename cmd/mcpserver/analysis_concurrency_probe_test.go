@@ -167,7 +167,7 @@ func newProbeServer(t *testing.T, counter *apiCounter) *KubescapeMcpserver {
 		serviceAccountGVR: "ServiceAccountList",
 		serviceGVR:        "ServiceList", ingressGVR: "IngressList", namespaceGVR: "NamespaceList",
 		networkPolicyGVR: "NetworkPolicyList", podGVR: "PodList",
-		httpRouteGVR: "HTTPRouteList", grpcRouteGVR: "GRPCRouteList", gatewayGVR: "GatewayList",
+		httpRouteGVR: "HTTPRouteList", grpcRouteGVR: "GRPCRouteList", tcpRouteGVR: "TCPRouteList", udpRouteGVR: "UDPRouteList", gatewayGVR: "GatewayList",
 		httpRouteGVRv1beta1: "HTTPRouteList", grpcRouteGVRv1alpha2: "GRPCRouteList", gatewayGVRv1beta1: "GatewayList",
 		referenceGrantGVR: "ReferenceGrantList", referenceGrantGVRv1beta1: "ReferenceGrantList",
 		deploymentGVR: "DeploymentList", daemonSetGVR: "DaemonSetList", statefulSetGVR: "StatefulSetList",

@@ -47,6 +47,8 @@ func TestReferenceGrantPermitsService(t *testing.T) {
 		{"multiple from entries are alternatives", grantFor("prod", []referenceGrantFrom{fromRoute("HTTPRoute", "x"), fromRoute("HTTPRoute", "edge")}, []referenceGrantTo{toService(nil)}), httpFrom, true},
 		{"multiple to entries are alternatives", grantFor("prod", []referenceGrantFrom{fromRoute("HTTPRoute", "edge")}, []referenceGrantTo{toService(strp("x")), toService(strp("app"))}), httpFrom, true},
 		{"GRPCRoute source", grantFor("prod", []referenceGrantFrom{fromRoute("GRPCRoute", "edge")}, []referenceGrantTo{toService(nil)}), routeReferrer{Kind: "GRPCRoute", Namespace: "edge"}, true},
+		{"TCPRoute source", grantFor("prod", []referenceGrantFrom{fromRoute("TCPRoute", "edge")}, []referenceGrantTo{toService(nil)}), routeReferrer{Kind: "TCPRoute", Namespace: "edge"}, true},
+		{"UDPRoute source", grantFor("prod", []referenceGrantFrom{fromRoute("UDPRoute", "edge")}, []referenceGrantTo{toService(nil)}), routeReferrer{Kind: "UDPRoute", Namespace: "edge"}, true},
 		{"no entries", grantFor("prod", nil, nil), httpFrom, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
