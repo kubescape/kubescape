@@ -66,3 +66,55 @@ func TestWhatToFixFirstPairedReportsKeepHighestSeverity(t *testing.T) {
 		})
 	}
 }
+
+func TestWhatToFixFirstDuplicateFilteredMatchesKeepHighestSeverityAndFix(t *testing.T) {
+	cases := []struct {
+		name     string
+		filtered []storagev1.Match
+	}{
+		{
+			name: "higher severity and fix first",
+			filtered: []storagev1.Match{
+				wtffMatch("CVE-2024-1", "Critical", "openssl", "3.0.1"),
+				wtffMatch("CVE-2024-1", "High", "openssl", ""),
+			},
+		},
+		{
+			name: "higher severity and fix last",
+			filtered: []storagev1.Match{
+				wtffMatch("CVE-2024-1", "High", "openssl", ""),
+				wtffMatch("CVE-2024-1", "Critical", "openssl", "3.0.1"),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			full := imageReport("sha-web", wtffMatch("CVE-2024-1", "Low", "openssl", ""))
+			filtered := workloadReport("prod", "web", "sha-web", true, "complete", tc.filtered...)
+			objects := []runtime.Object{unstructuredDeployment("prod", "web", map[string]any{"app": "web"})}
+			result := callWhatToFixFirstRaw(t, []*storagev1.VulnerabilityManifest{full, filtered}, objects, map[string]any{"top_findings": 5})
+			require.False(t, result.IsError, toolResultText(t, result))
+
+			var out struct {
+				Items []struct {
+					Findings    prioritize.Counts `json:"findings"`
+					TopFindings []struct {
+						ID       string `json:"id"`
+						Severity string `json:"severity"`
+						Fixable  bool   `json:"fixable"`
+						FixedIn  string `json:"fixed_in"`
+					} `json:"top_findings"`
+				} `json:"items"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &out))
+			require.Len(t, out.Items, 1)
+			require.Equal(t, prioritize.Counts{Total: 1, CriticalHigh: 1, Loaded: 1, LoadedFixable: 1}, out.Items[0].Findings)
+			require.Len(t, out.Items[0].TopFindings, 1)
+			f := out.Items[0].TopFindings[0]
+			require.Equal(t, "CVE-2024-1", f.ID)
+			require.Equal(t, "Critical", f.Severity)
+			require.True(t, f.Fixable)
+			require.Equal(t, "3.0.1", f.FixedIn)
+		})
+	}
+}

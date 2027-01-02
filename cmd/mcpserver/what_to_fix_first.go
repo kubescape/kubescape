@@ -689,6 +689,15 @@ func findingsWithFullReportIndexer(items []storagev1beta1.VulnerabilityManifest,
 		filteredByKey := make(map[[5]string]storagev1beta1.Match, len(m.Spec.Payload.Matches))
 		for _, match := range m.Spec.Payload.Matches {
 			key := findingKey(match)
+			// Grype can emit multiple matches per findingKey (e.g. different package locations or namespaces); keep the strongest severity and fix.
+			if prev, ok := filteredByKey[key]; ok {
+				if vulnexposure.ParseSeverity(prev.Vulnerability.Severity) > vulnexposure.ParseSeverity(match.Vulnerability.Severity) {
+					match.Vulnerability.Severity = prev.Vulnerability.Severity
+				}
+				if !vulnexposure.FixAvailable(match.Vulnerability) && vulnexposure.FixAvailable(prev.Vulnerability) {
+					match.Vulnerability.Fix = prev.Vulnerability.Fix
+				}
+			}
 			filteredByKey[key] = match
 			for _, upstream := range match.Artifact.Upstreams {
 				filteredUpstreams[key] = append(filteredUpstreams[key], upstream.Name)
