@@ -36,8 +36,14 @@ func checkLaterPatch(t *testing.T, root, dir string, index int, refuse bool) {
 
 func TestLaterOverlayIndexSpelling(t *testing.T) {
 	const containers = "/spec/template/spec/containers/"
+	const removeLast = "- {op: remove, path: " + containers + "-1/securityContext}"
+	replaceWithName := func(fieldPath string) string {
+		return "replacements:\n- source: {kind: Deployment, fieldPath: metadata.name}\n  targets:\n" +
+			"  - {select: {kind: Deployment}, fieldPaths: [\"" + fieldPath + "\"], options: {create: true}}\n"
+	}
 	for _, tc := range []struct {
 		name, patch     string
+		replacement     string
 		index           int
 		sidecar, refuse bool
 	}{
@@ -49,6 +55,10 @@ func TestLaterOverlayIndexSpelling(t *testing.T) {
 		{name: "replace at a leading zero", patch: "- {op: replace, path: " + containers + "00/securityContext, value: {runAsUser: 1}}", refuse: true},
 		{name: "insertion before a negative index", patch: "- {op: add, path: " + containers + "-2, value: {name: first, image: busybox}}\n- {op: remove, path: " + containers + "1/securityContext}", index: 1, refuse: true},
 
+		{name: "negative index before a replacement adds a container", patch: removeLast, replacement: "spec.template.spec.containers.[name=extra].image", refuse: true},
+
+		{name: "negative index before a replacement of an annotation", patch: removeLast, replacement: "spec.template.metadata.annotations.note", sidecar: true},
+		{name: "negative index before a replacement in the other container", patch: removeLast, replacement: "spec.template.spec.containers.1.image", sidecar: true},
 		{name: "negative index of another container", patch: "- {op: remove, path: " + containers + "-1/securityContext}", sidecar: true},
 		{name: "negative index after a numeric map key is removed", patch: "- {op: add, path: /spec/template/metadata, value: {annotations: {\"0\": old}}}\n- {op: remove, path: /spec/template/metadata/annotations/0}\n- {op: remove, path: " + containers + "-1/securityContext}", sidecar: true},
 		{name: "negative index after another list changes", patch: "- {op: add, path: /spec/template/spec/tolerations, value: []}\n- {op: add, path: /spec/template/spec/tolerations/-, value: {operator: Exists}}\n- {op: remove, path: " + containers + "-1/securityContext}", sidecar: true},
@@ -57,8 +67,12 @@ func TestLaterOverlayIndexSpelling(t *testing.T) {
 		{name: "append at a negative index", patch: "- {op: add, path: " + containers + "-1, value: {name: last, image: busybox}}"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root, dir := writeOverlay(t, "patchesJson6902:\n- target: {group: apps, version: v1, kind: Deployment, name: my-app}\n  patch: |-\n    "+
-				strings.ReplaceAll(tc.patch, "\n", "\n    ")+"\n", nil)
+			fields := "patchesJson6902:\n- target: {group: apps, version: v1, kind: Deployment, name: my-app}\n  patch: |-\n    " +
+				strings.ReplaceAll(tc.patch, "\n", "\n    ") + "\n"
+			if tc.replacement != "" {
+				fields += replaceWithName(tc.replacement)
+			}
+			root, dir := writeOverlay(t, fields, nil)
 			base := overlayContainersBase
 			if tc.sidecar {
 				base += "        - name: sidecar\n          image: busybox\n          securityContext: {runAsUser: 1}\n"

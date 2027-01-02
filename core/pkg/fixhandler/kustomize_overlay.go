@@ -441,9 +441,27 @@ func loadReplacements(meta kustomizationMeta, overlayDir string, sourceRoot *os.
 // fix would be lost, or select another container if a container list is set.
 func replacementOverwrites(replacements []interface{}, resource *replacementTarget, fixPath string) bool {
 	fixParts, err := parseYAMLPath(fixPath)
-	if err != nil {
-		return false
-	}
+	return err == nil && anyReplacementPath(replacements, resource, func(fieldPath string, _ bool) bool {
+		return fieldPathCovers(fieldPath, fixParts, resource)
+	})
+}
+
+// replacementChangesLength reports whether a replacement may change the length of the list
+// at listParts. It can set the list or an object around it, or create an element that it
+// selects by a field, such as [name=app]. Kustomize creates no element for an index.
+func replacementChangesLength(resource *replacementTarget, listParts []yamlPathPart) bool {
+	return anyReplacementPath(resource.replacements, resource, func(fieldPath string, create bool) bool {
+		if !fieldPathCovers(fieldPath, listParts, resource) {
+			return false
+		}
+		parts := utils.SmarterPathSplitter(fieldPath, ".")
+		return len(parts) <= len(listParts) || create && strings.HasPrefix(parts[len(listParts)], "[")
+	})
+}
+
+// anyReplacementPath reports whether matches returns true for any field path that a
+// replacement may write in the resource. It also gets the create option of the target.
+func anyReplacementPath(replacements []interface{}, resource *replacementTarget, matches func(fieldPath string, create bool) bool) bool {
 	for _, raw := range replacements {
 		r, _ := raw.(map[string]interface{})
 		targets, _ := r["targets"].([]interface{})
@@ -456,8 +474,10 @@ func replacementOverwrites(replacements []interface{}, resource *replacementTarg
 			if len(fieldPaths) == 0 {
 				fieldPaths = []interface{}{"metadata.name"} // the default of Kustomize
 			}
+			options, _ := target["options"].(map[string]interface{})
+			create, _ := options["create"].(bool)
 			for _, rawPath := range fieldPaths {
-				if fieldPath, ok := rawPath.(string); ok && fieldPathCovers(fieldPath, fixParts, resource) {
+				if fieldPath, ok := rawPath.(string); ok && matches(fieldPath, create) {
 					return true
 				}
 			}
@@ -1263,8 +1283,8 @@ func canonicalListIndexes(opPath, pointer string, parts []yamlPathPart, inserts 
 // laterPatchConflict follows a fix from the generated patch through each
 // subsequent operation. An array insertion shifts the existing element,
 // whereas an object member with the same key is overwritten. The rendered
-// object gives the list lengths, and is nil if they can still change.
-func laterPatchConflict(fix armotypes.FixPath, ops []kustomizePatchOp, rendered map[string]interface{}) (string, error) {
+// resource gives the list lengths, and is nil if anything may change them.
+func laterPatchConflict(fix armotypes.FixPath, ops []kustomizePatchOp, rendered *replacementTarget) (string, error) {
 	if len(ops) == 0 {
 		return "", nil
 	}
@@ -1296,10 +1316,10 @@ func laterPatchConflict(fix armotypes.FixPath, ops []kustomizePatchOp, rendered 
 		return true
 	}
 	listLength := func(depth int) (int, bool) {
-		if rendered == nil || changesListLength(ops, parts, depth) {
+		if rendered == nil || changesListLength(ops, parts, depth) || replacementChangesLength(rendered, parts[:depth]) {
 			return 0, false
 		}
-		var value interface{} = rendered
+		var value interface{} = rendered.object
 		for _, part := range parts[:depth] {
 			value = childAt(value, part)
 		}
@@ -1430,9 +1450,9 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		}
 	}
 
-	finalObj := workingObj
-	if len(meta.Transformers) > 0 || len(replacements) > 0 {
-		finalObj = nil // they run last and can change the lists
+	rendered := resource
+	if len(meta.Transformers) > 0 {
+		rendered = nil // their configuration can hold any change
 	}
 	var concreteFixPaths []armotypes.FixPath
 	for _, efp := range expandedFixPaths {
@@ -1468,7 +1488,7 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 			!remediationAddsParent(remapped.Path, selfPatchName, overlayDir, sourceRoot) {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the origin manifest does not have the parent field, and the overlay modifies the resource after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
-		if conflict, err := laterPatchConflict(remapped, later, finalObj); err != nil {
+		if conflict, err := laterPatchConflict(remapped, later, rendered); err != nil {
 			return nil, err
 		} else if conflict != "" {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: patchesJson6902 changes %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), conflict)
