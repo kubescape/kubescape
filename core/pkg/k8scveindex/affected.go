@@ -43,8 +43,8 @@ func (r versionRange) contains(v semver) bool {
 const versionPattern = `(?i:v)?\d+\.\d+(?:\.\d+)?`
 
 var (
-	affectedHeader = regexp.MustCompile(`(?i)^(?:#+\s*affected versions\b|\*\*affected versions\s*(?::|\*\*\s*:?\s*$))`)
-	fixedHeader    = regexp.MustCompile(`(?i)^(?:#+\s*fixed versions?\b|\*\*fixed versions?\s*(?::|\*\*\s*:?\s*$))`)
+	affectedHeader = regexp.MustCompile(`(?i)^(?:#+\s*affected versions\b|\*\*affected versions\s*(?::|\*\*\s*(?::|$|\s+(?:` + versionPattern + `|[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*:?\s+(?:<=|>=|<|>|=)?\s*` + versionPattern + `))))`)
+	fixedHeader    = regexp.MustCompile(`(?i)^(?:#+\s*fixed versions?\b|\*\*fixed versions?\s*(?::|\*\*\s*(?::|$|\s+(?:` + versionPattern + `|[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*:?\s+(?:>=\s*)?` + versionPattern + `))))`)
 	anyHeader      = regexp.MustCompile(`^(?:#+\s|\*\*[^*]+\*\*\s*:?\s*$)`)
 	affectedLine   = regexp.MustCompile(`(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(.+?)\s*(?:\([^)]*\))?$`)
 	fixedLine      = regexp.MustCompile(`(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(?:>=\s*)?v?(\d+\.\d+\.\d+)\+?(?:\s|$)`)
@@ -154,13 +154,26 @@ func section(content string, header *regexp.Regexp) ([]string, bool) {
 		if strings.HasPrefix(startLine, "**") {
 			rest = strings.TrimSpace(strings.TrimPrefix(rest, "**"))
 			rest = strings.TrimSpace(strings.TrimSuffix(rest, "**"))
+		} else if strings.HasPrefix(startLine, "#") {
+			rest = strings.TrimSpace(strings.TrimRight(rest, "#"))
 		}
 		rest = strings.TrimSpace(strings.TrimPrefix(rest, ":"))
 		if strings.HasPrefix(startLine, "**") {
 			rest = strings.TrimSpace(strings.TrimSuffix(rest, "**"))
 		}
+		if strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
+			rest = ""
+		}
 		if rest != "" {
-			section = append(section, rest)
+			if header == fixedHeader {
+				for _, part := range strings.FieldsFunc(rest, func(r rune) bool { return r == ',' || r == ';' }) {
+					if part = strings.TrimSpace(part); part != "" {
+						section = append(section, part)
+					}
+				}
+			} else {
+				section = append(section, rest)
+			}
 		}
 	}
 	for _, l := range lines[start+1:] {

@@ -253,6 +253,19 @@ func TestSection_InlineBoldHeaders(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, []string{"kubelet v1.30.1"}, fixedWrapped)
 
+	fixedColonOutside, ok := section("**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions**: kubelet v1.30.1, kube-apiserver v1.30.2\n", fixedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"kubelet v1.30.1", "kube-apiserver v1.30.2"}, fixedColonOutside)
+
+	noColonContent := "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Version** v1.30.1\n"
+	noColonLines, ok := section(noColonContent, affectedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"- kubelet <= v1.30.0"}, noColonLines)
+
+	closingHash, ok := section("### Affected Versions (kubelet) ###\n- kubelet <= v1.30.0\n", affectedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"- kubelet <= v1.30.0"}, closingHash)
+
 	withNote := "**Affected Versions:**\n- kubelet <= v1.30.0\n**Note:** some inline bold text\n**Fixed versions** are listed below\n- kubelet <= v1.31.0\n**Fixed Version:** v1.31.1\n"
 	lines, ok = section(withNote, affectedHeader)
 	require.True(t, ok)
