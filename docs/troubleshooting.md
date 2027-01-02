@@ -279,13 +279,19 @@ The selected platform is shown next to the image in scan summaries. See [multi-a
 
 **Solution:**
 
-The vulnerability database is updated automatically. To force an update:
+The vulnerability database is updated automatically. To force an update, delete the `grypedb` directory and run a new scan. By default it is here:
+
+| OS | Directory |
+|----|-----------|
+| Linux | `~/.cache/grypedb` |
+| macOS | `~/Library/Caches/grypedb` |
+| Windows | `%LOCALAPPDATA%\cache\grypedb` |
+
+If `XDG_CACHE_HOME` is set to an absolute path, delete `grypedb` inside that directory instead. A value that starts with `~/` (Linux and macOS) or `%USERPROFILE%` (Windows) is expanded to your home directory first.
+
+On Windows, `%LOCALAPPDATA%` here means the Local AppData known folder. It differs from the environment variable only if one of them was changed.
 
 ```bash
-# Clear the cache
-rm -rf ~/.kubescape/grype-db
-
-# Run a new scan
 kubescape scan image nginx:latest
 ```
 
