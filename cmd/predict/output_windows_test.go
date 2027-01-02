@@ -126,6 +126,16 @@ func TestWindowsNewOutputFileSetsOwnerToCurrentUser(t *testing.T) {
 	assert.True(t, owner.Equals(tokenUser.User.Sid), "new output file owner must match current user SID")
 }
 
+func TestWindowsRefreshExistingPSSReport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "report.json")
+	result := sampleResult()
+	require.NoError(t, writeOutput(result, "json", path, false))
+
+	result.Namespace = "updated"
+	require.NoError(t, writeOutput(result, "json", path, false))
+	require.Equal(t, result.Namespace, readJSONReport(t, path).Namespace)
+}
+
 func TestWindowsPredictLongPath_DanglingSymlinkParentDoesNotFallbackLexically(t *testing.T) {
 	baseDir := t.TempDir()
 	sentinel := filepath.Join(baseDir, "report.json")
@@ -145,7 +155,7 @@ func TestWindowsPredictLongPath_DanglingSymlinkParentDoesNotFallbackLexically(t 
 	require.Error(t, err)
 	assert.True(t, os.IsNotExist(err), "dangling symlink parent must fail instead of falling back lexically, got: %v", err)
 
-	_, err = openPredictOutputFile(outputPath)
+	_, err = openNewPredictOutputFile(outputPath)
 	require.Error(t, err)
 
 	err = writeOutput(sampleResult(), "json", outputPath, false)

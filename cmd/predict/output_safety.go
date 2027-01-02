@@ -13,22 +13,46 @@ import (
 	"github.com/kubescape/kubescape/v4/core/pkg/pss"
 )
 
+// A nil snapshot means the destination was absent. Creation must stay exclusive.
+type pssOutputSnapshot struct {
+	info   os.FileInfo
+	target predictOutputTarget
+}
+
 // validatePSSOutput protects every local manifest, not just workloads retained
 // after namespace/kind filtering. The parser has finished reading by the time
-// writeOutput truncates its destination, so an alias otherwise destroys input
+// the writer replaces its destination, so an alias otherwise destroys input
 // without making the prediction fail.
-func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
+func validatePSSOutput(output string, paths []string, stdin io.Reader) (*pssOutputSnapshot, error) {
 	output = strings.TrimSpace(output)
 	if output == "" {
-		return nil
+		return nil, nil
 	}
 	destination, err := statPSSOutputDestination(output)
 	if isNotExistError(err) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
+		return nil, fmt.Errorf("cannot inspect PSS output %q: %w", output, err)
 	}
+	if err := checkPSSInputs(output, destination, paths, stdin); err != nil {
+		return nil, err
+	}
+	resolved, err := resolvePSSOutputPath(output, false)
+	if err != nil {
+		return nil, err
+	}
+	target, exists, err := capturePredictOutputTarget(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("refusing to write output to changed path %q", output)
+	}
+	return &pssOutputSnapshot{info: destination, target: target}, nil
+}
+
+func checkPSSInputs(output string, destination os.FileInfo, paths []string, stdin io.Reader) error {
 	check := func(source string, info os.FileInfo) error {
 		if os.SameFile(destination, info) {
 			return fmt.Errorf("PSS output %q would overwrite input manifest %q; choose a different output file", output, source)
@@ -94,7 +118,7 @@ func validatePSSOutput(output string, paths []string, stdin io.Reader) error {
 // direct os.Stat fails with ENOENT even though MkdirAll + open will resolve the
 // traversal onto an existing file (such as an input manifest).
 func statPSSOutputDestination(output string) (os.FileInfo, error) {
-	info, err := os.Stat(output)
+	info, err := statPredictOutput(output)
 	if !isNotExistError(err) {
 		return info, err
 	}
