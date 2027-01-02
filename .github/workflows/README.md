@@ -18,6 +18,31 @@ A PR that touches `core/pkg/rbacgraph/`, `go.mod` or `go.sum` also triggers `rba
 
 A weekly run of `k8scveindex-feed.yaml` (and manual `workflow_dispatch`) checks that the embedded Kubernetes CVE feed's `updated_at` timestamp is not in the future or more than 30 days old, and automatically opens or updates a PR to refresh `core/pkg/k8scveindex/data/official-cve-feed.json` when the regenerated feed differs from `master` and either CVE entries changed, the embedded feed is at least 14 days old, or the workflow is manually dispatched. The freshness check also runs on PRs that touch `core/pkg/k8scveindex/data/official-cve-feed.json` or `.github/workflows/k8scveindex-feed.yaml` (so unrelated code changes in `core/pkg/k8scveindex` are not blocked by a stale snapshot on `master`), and reports the `go generate ./core/pkg/k8scveindex` command when it fails. If the upstream timestamp is also more than 30 days old, regenerating will not make the check pass. This time-sensitive check is opt-in and does not fail the regular package tests.
 
+### Issue triage and assignment
+
+`CONTRIBUTION_POLICY_START` enables the default policy. The assignment pilot
+requires a separate opt-in. After governance approval, pin the same reviewed
+`kubescape/workflows` commit validated in kubevuln and set
+`assignment-pilot: 'true'` on the action. Review the pin and inputs together
+in `TestContributionPolicyTrustBoundary`, including on Dependabot updates.
+
+Before enabling the pilot, add `status: needs-triage` to older issues still
+awaiting review. The pilot treats unlabelled issues opened before the start
+date as ready for assignment.
+
+With the pilot enabled, anyone can use `/assign-me` or `/assign @user` after
+triage. Triagers and maintainers can assign themselves or others earlier.
+A successful assignment clears `status: needs-triage` unless triage has reopened.
+
+The pilot allows five active issue assignments and five open PRs per contributor
+in this repository. Drafts count. A sixth PR fails the **Contribution policy**
+check until a slot opens. This blocks merging only if the check is required.
+The limit alone never closes a PR or cancels its CI.
+
+`contribution-policy.yaml` queues events in one repository-wide group so that
+assignment commands run in order. It calls a commit-pinned action without
+checking out contributor code. See the [shared policy and activation instructions](https://github.com/kubescape/workflows/blob/main/docs/contribution-policy.md).
+
 ### Reviewing a PR
 
 The E2E system tests do not live in this repository. `00-pr-scanner.yaml` dispatches them to a private repository and polls for the result.
@@ -38,8 +63,12 @@ The E2E system tests do **not** run on merge — `run-system-tests` is gated on 
 
 ### Managing concurrent PR runs
 
-Every workflow that runs on a pull request uses the same concurrency grouping: a PR's runs share one group keyed on its ref, so a new push cancels the run it made obsolete (`cancel-in-progress` on pull request events only), while runs from any other trigger — a push to `master`, a schedule, a manual dispatch — each get a group of their own and are never cancelled or replaced by a pending run (`github.run_id`). That is the whole of the CI-load control this repository applies, and it is applied per pull request by choice, not per contributor: grouping by PR author is expressible (`github.event.pull_request.user.login` is available in a concurrency group), but it would only serialize or cancel one contributor's PRs against each other — it does not cap how many PRs a contributor may hold open, and cancelling a legitimate second PR because a first is still running is worse than running both. Capping open PRs per contributor, or gating first-time contributors behind an approval label, remains an organization-level policy outside these workflow files; the tradeoff is recorded in issue #3020 and deliberately not implemented here, because a hard cap blocks legitimate parallel work (a fix, its test, and its docs change are often three PRs) while the per-ref grouping already removes the wasteful kind of run — superseded ones.
-
+The CI workflows group PR runs by ref. A new push cancels superseded runs
+for the same PR. Pushes to `master`, schedules and manual runs use
+`github.run_id` so each run keeps its own result. As discussed in #3020,
+CI runs for different PRs by the same author stay independent. The
+[assignment pilot](#issue-triage-and-assignment) checks open PR counts
+separately.
 
 ## Release process
 

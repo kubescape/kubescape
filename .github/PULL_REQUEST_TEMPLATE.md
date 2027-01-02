@@ -17,7 +17,8 @@
 ## Related issues/PRs (required if applicable)
 
 <!-- 
-Here you add related issues and PRs.
+After contribution policy activation, link a triaged issue assigned to you.
+Use Fixes #number for a complete fix or Refs #number for partial work.
 If this resolves an issue, write "Resolves #<issue number>".
 
 e.g. If this PR resolves issues 1 and 2, it should look as follows:
