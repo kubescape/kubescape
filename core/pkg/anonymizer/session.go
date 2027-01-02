@@ -1558,7 +1558,9 @@ func transformResourceMetadata(
 		}
 	}
 
-	return nil
+	return reportcrypto.RewriteTemplateNames(resource, func(prefix, value string) (string, error) {
+		return transformValue(transformer, prefix, value)
+	})
 }
 
 // transformGenerateName transforms metadata.generateName with the prefix
