@@ -60,6 +60,21 @@ func TestGetListCmd(t *testing.T) {
 	assert.ErrorContains(t, err, "invalid target")
 }
 
+func TestGetListCmd_UseArtifactsFrom(t *testing.T) {
+	recorder := &recordingListKubescape{}
+	listCmd := GetListCmd(recorder)
+	flag := listCmd.PersistentFlags().Lookup("use-artifacts-from")
+	require.NotNil(t, flag)
+	assert.Empty(t, flag.DefValue)
+
+	listCmd.SetOut(io.Discard)
+	listCmd.SetArgs([]string{"control", "--use-artifacts-from", " ./artifacts ", "--format", "json"})
+	require.NoError(t, listCmd.Execute())
+	require.NotNil(t, recorder.received)
+	assert.Equal(t, "controls", recorder.received.Target)
+	assert.Equal(t, " ./artifacts ", recorder.received.UseArtifactsFrom)
+}
+
 func TestGetListCmd_ControlFilterFlags(t *testing.T) {
 	recorder := &recordingListKubescape{}
 	listCmd := GetListCmd(recorder)

@@ -99,18 +99,20 @@ High-level TODOs
      - `RUN_E2E=true goreleaser release --snapshot --clean`
    - Validate the script works both when `RUN_E2E` is unset and when set.
    - Add unit/integration tests for the discovery logic if possible (small shell script unit tests).
+   - [DONE] Configuration validation: `repo-hygiene.yaml` runs `goreleaser check`, and `TestGoreleaserPostE2EHook` in `internal/ghworkflows/goreleasere2e_test.go` checks the hook wiring, `sh -n` syntax, and documentation link.
 
-14. Documentation
+14. [DONE] Documentation
    - Add a short how-to in `CONTRIBUTING.md` or `docs/` describing:
      - How to enable e2e tests in CI (env vars).
      - What prerequisites the runner must provide.
      - The meaning of `RUN_E2E`, `E2E_FAIL_ON_ERROR`, and `GORELEASER_E2E_MODE`.
+   - Implemented in `docs/goreleaser-e2e.md`, linked from `docs/README.md`. `GORELEASER_E2E_MODE` is documented as a proposal that is not implemented yet.
 
 Concrete next steps (priority order)
 -----------------------------------
 1. Replace the current split-line hook with a single-script hook (already implemented locally). Verify the script runs end-to-end in CI.
 2. Implement artifact discovery (glob) in the script and add `E2E_FAIL_ON_ERROR` support.
-3. Add a short README entry (this TODO) into `docs/` explaining how to enable the tests and what runner prerequisites exist.
+3. [DONE] Add a short README entry (this TODO) into `docs/` explaining how to enable the tests and what runner prerequisites exist. See `docs/goreleaser-e2e.md`.
 4. If required, implement an optional containerized test-runner image to reduce host dependencies.
 5. If full system-tests are desired in goreleaser, implement a gated flow using `GORELEASER_E2E_MODE=system` that clones `armosec/system-tests` and runs the test runner (requires careful gating, secrets and runner capability checks).
 6. Add a CI job (GitHub Actions) that runs goreleaser with `RUN_E2E=true` on a runner that has all required tools, captures test artifacts and test reports, and properly tears down resources.

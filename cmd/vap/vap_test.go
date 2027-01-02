@@ -2,6 +2,7 @@ package vap
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -116,7 +117,7 @@ func TestDownloadFileToString(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result, err := downloadFileToString(server.URL, 0)
+		result, err := downloadFileToString(context.Background(), server.URL, 0)
 		require.NoError(t, err)
 		assert.Equal(t, "hello world", result)
 	})
@@ -127,7 +128,7 @@ func TestDownloadFileToString(t *testing.T) {
 		}))
 		defer server.Close()
 
-		_, err := downloadFileToString(server.URL, 0)
+		_, err := downloadFileToString(context.Background(), server.URL, 0)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to download file")
 	})
@@ -138,14 +139,14 @@ func TestDownloadFileToString(t *testing.T) {
 		}))
 		defer server.Close()
 
-		_, err := downloadFileToString(server.URL, 0)
+		_, err := downloadFileToString(context.Background(), server.URL, 0)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to download file")
 		assert.Contains(t, err.Error(), "500")
 	})
 
 	t.Run("connection refused", func(t *testing.T) {
-		_, err := downloadFileToString("http://127.0.0.1:1/nonexistent", 0)
+		_, err := downloadFileToString(context.Background(), "http://127.0.0.1:1/nonexistent", 0)
 		require.Error(t, err)
 	})
 
@@ -155,7 +156,7 @@ func TestDownloadFileToString(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result, err := downloadFileToString(server.URL, 0)
+		result, err := downloadFileToString(context.Background(), server.URL, 0)
 		require.NoError(t, err)
 		assert.Empty(t, result)
 	})
@@ -170,7 +171,7 @@ func TestDownloadFileToString(t *testing.T) {
 		}))
 		defer server.Close()
 
-		_, err := downloadFileToString(server.URL, 0)
+		_, err := downloadFileToString(context.Background(), server.URL, 0)
 		require.Error(t, err)
 		assert.ErrorIs(t, err, errDownloadBodyTooLarge)
 		assert.Contains(t, err.Error(), server.URL)
@@ -213,7 +214,7 @@ func TestDeployLibraryServesEmbeddedBundleByDefault(t *testing.T) {
 	}
 	defer func() { http.DefaultTransport = origTransport }()
 
-	content, err := deployLibrary("", 0)
+	content, err := deployLibrary(context.Background(), "", 0)
 	require.NoError(t, err)
 	assert.Zero(t, requests, "the embedded default must not touch the network")
 
@@ -249,7 +250,7 @@ func TestDeployLibraryFromRelease(t *testing.T) {
 		}
 		defer func() { http.DefaultTransport = origTransport }()
 
-		content, err := deployLibrary("v0.11", 0)
+		content, err := deployLibrary(context.Background(), "v0.11", 0)
 		require.NoError(t, err)
 
 		parts := strings.Split(content, "\n---\n")
@@ -283,7 +284,7 @@ func TestDeployLibraryFromRelease(t *testing.T) {
 		}
 		defer func() { http.DefaultTransport = origTransport }()
 
-		_, err := deployLibrary("v0.11", 0)
+		_, err := deployLibrary(context.Background(), "v0.11", 0)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to download file")
 		assert.Contains(t, err.Error(), "policy-configuration-definition.yaml")
@@ -306,7 +307,7 @@ func TestDeployLibraryFromRelease(t *testing.T) {
 		}
 		defer func() { http.DefaultTransport = origTransport }()
 
-		_, err := deployLibrary("v0.11", 0)
+		_, err := deployLibrary(context.Background(), "v0.11", 0)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to download file")
 	})
@@ -328,7 +329,7 @@ func TestDeployLibraryFromRelease(t *testing.T) {
 		}
 		defer func() { http.DefaultTransport = origTransport }()
 
-		_, err := deployLibrary("v0.11", 0)
+		_, err := deployLibrary(context.Background(), "v0.11", 0)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to download file")
 	})
@@ -375,7 +376,7 @@ func TestDeployLibraryRejectsTagsThatEscapeTheReleaseURL(t *testing.T) {
 			}
 			defer func() { http.DefaultTransport = origTransport }()
 
-			_, err := deployLibrary(tc.tag, 0)
+			_, err := deployLibrary(context.Background(), tc.tag, 0)
 
 			// The request must never be built at all: rejecting the tag up front
 			// is what keeps the download pinned to the kubescape release.
@@ -446,7 +447,7 @@ func TestDeployLibraryAcceptsRealReleaseTags(t *testing.T) {
 			}
 			defer func() { http.DefaultTransport = origTransport }()
 
-			_, err := deployLibrary(tag, 0)
+			_, err := deployLibrary(context.Background(), tag, 0)
 			require.NoError(t, err)
 			require.Len(t, paths, len(libraryReleaseFiles))
 			for _, path := range paths {
@@ -1290,7 +1291,7 @@ func TestDownloadFileToStringTimeout(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result, err := downloadFileToString(server.URL, 0)
+		result, err := downloadFileToString(context.Background(), server.URL, 0)
 		require.NoError(t, err)
 		assert.Equal(t, "ok", result)
 	})
@@ -1306,7 +1307,7 @@ func TestDownloadFileToStringTimeout(t *testing.T) {
 		}))
 		defer server.Close()
 
-		_, err := downloadFileToString(server.URL, 10*time.Millisecond)
+		_, err := downloadFileToString(context.Background(), server.URL, 10*time.Millisecond)
 		require.Error(t, err)
 	})
 
@@ -1317,7 +1318,7 @@ func TestDownloadFileToStringTimeout(t *testing.T) {
 		}))
 		defer server.Close()
 
-		result, err := downloadFileToString(server.URL, 5*time.Second)
+		result, err := downloadFileToString(context.Background(), server.URL, 5*time.Second)
 		require.NoError(t, err)
 		assert.Equal(t, "fast", result)
 	})

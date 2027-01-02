@@ -759,6 +759,9 @@ type resourceGroupIndex struct {
 	groups []resourceGroup
 	// objectCount is the number of distinct objects, sizing the emitted bitset.
 	objectCount int
+	// podTemplates holds the objects with a Pod template of a kind that policies
+	// don't name, in index order (see cautils.HasPodTemplate).
+	podTemplates []workloadinterface.IMetadata
 }
 
 // newResourceGroupIndex parses and sorts a scope's GVR keys and resolves the IDs
@@ -796,6 +799,9 @@ func newResourceGroupIndex(k8sResources cautils.K8SResources, allResources map[s
 				ordinal = index.objectCount
 				ordinals[id] = ordinal
 				index.objectCount++
+				if cautils.HasPodTemplate(object.GetObject()) {
+					index.podTemplates = append(index.podTemplates, object)
+				}
 			}
 			objects = append(objects, indexedObject{
 				object:  object,
@@ -964,7 +970,8 @@ func filterProjectedBatch(sourceK8s cautils.K8SResources, sourceExternal cautils
 }
 
 // appendProjectedResources filters resources from sourceK8s and sourceExternal against matchers
-// and appends matching entries to target batch.
+// and appends matching entries to target batch. Workloads with a Pod template are always
+// kept, because rules can check them without naming their kind.
 func appendProjectedResources(sourceK8s cautils.K8SResources, sourceExternal cautils.ExternalResources, sourceAll map[string]workloadinterface.IMetadata, matchers []reporthandling.RuleMatchObjects, target *cautils.ResourceBatch) {
 	if target == nil || len(matchers) == 0 {
 		return
@@ -976,7 +983,7 @@ func appendProjectedResources(sourceK8s cautils.K8SResources, sourceExternal cau
 			if !ok || obj == nil {
 				continue
 			}
-			if matchesRuleObjects(group, version, resource, obj.GetKind(), matchers) {
+			if matchesRuleObjects(group, version, resource, obj.GetKind(), matchers) || cautils.HasPodTemplate(obj.GetObject()) {
 				target.K8SResources[key] = append(target.K8SResources[key], id)
 				target.AllResources[id] = obj
 			}

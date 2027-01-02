@@ -16,7 +16,9 @@ import (
 
 	"github.com/kubescape/kubescape/v4/cmd/lsp"
 	"github.com/kubescape/kubescape/v4/cmd/mcpserver"
+	"github.com/kubescape/kubescape/v4/cmd/shared"
 	"github.com/kubescape/kubescape/v4/core/cautils"
+	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
 	"github.com/spf13/cobra"
 )
 
@@ -37,6 +39,9 @@ var prioritizeExample = fmt.Sprintf(`
 
   # Save workloads reachable from outside the cluster as JSON
   %[1]s prioritize --exposure external --format json --output report.json
+
+  # In a CI pipeline: exit with code 1 if any workload scores 100 or more
+  %[1]s prioritize --fail-on-score 100
 `, cautils.ExecName())
 
 // options are the command's flags.
@@ -50,9 +55,13 @@ type options struct {
 	topFindings int
 	format      string
 	output      string
+	// failOnScore makes the command fail when a workload scores this much
+	// or more; 0 turns it off.
+	failOnScore int
 	// limitSet and topFindingsSet say whether the flag was given, so that an
 	// unset flag leaves the tool's default and a value of 0 is still passed.
 	limitSet, topFindingsSet bool
+	includeControls          bool
 }
 
 // ranker produces the JSON answer for the given what_to_fix_first arguments.
@@ -65,7 +74,7 @@ func GetPrioritizeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "prioritize",
 		Short: "Rank the stored vulnerabilities by what makes them urgent",
-		Long: `Rank the workloads of the cluster by their most urgent vulnerability, using the vulnerability reports Kubescape has already stored. It is read-only and never starts a scan.
+		Long: `Rank workloads by their most urgent vulnerability or, with --include-controls, failing configuration control, using reports Kubescape has already stored. It is read-only and never starts a scan.
 
 Each finding is scored on severity, whether its package is loaded at runtime, how exposed the workload is, how much its ServiceAccount can do, and whether a fix exists. A signal that cannot be determined is reported as unknown, never as safe. The ranking is a prioritisation aid, not proof that a vulnerability is exploitable.
 
@@ -87,6 +96,10 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 			if cmd.Flags().Changed("output") && strings.TrimSpace(opts.output) == "" {
 				return cmd.FlagErrorFunc()(cmd, errors.New("output file path cannot be empty"))
 			}
+			if max := maxScore(prioritize.DefaultWeights()); opts.failOnScore < 0 || opts.failOnScore > max {
+				err := fmt.Errorf("--fail-on-score must be between 1 and %d, the highest score a finding can get, or 0 to turn it off (got %d)", max, opts.failOnScore)
+				return cmd.FlagErrorFunc()(cmd, err)
+			}
 			opts.limitSet = cmd.Flags().Changed("limit")
 			opts.topFindingsSet = cmd.Flags().Changed("top-findings")
 			return nil
@@ -99,9 +112,13 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 			errOut := cmd.ErrOrStderr()
 			if opts.output != "" {
 				// Render first so a ranking or formatting error leaves the file untouched.
+				// A --fail-on-score failure still writes the report, so a
+				// pipeline that fails has the ranking that made it fail.
 				var report bytes.Buffer
-				if err := run(ctx, &report, errOut, opts); err != nil {
-					return err
+				runErr := run(ctx, &report, errOut, opts)
+				var scoreErr *shared.ExitError
+				if runErr != nil && !errors.As(runErr, &scoreErr) {
+					return runErr
 				}
 				target, err := validateOutputDestination(opts.output)
 				if err != nil {
@@ -110,7 +127,7 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 				if err := cautils.WriteFileAtomically(target, report.Bytes(), 0o600); err != nil {
 					return fmt.Errorf("write ranking report %q: %w", opts.output, err)
 				}
-				return nil
+				return runErr
 			}
 			out := cmd.OutOrStdout()
 			if out == os.Stdout {
@@ -126,14 +143,16 @@ It gives the same answer as the what_to_fix_first tool of the Kubescape MCP serv
 		return err
 	})
 	cmd.Flags().StringVarP(&opts.namespace, "namespace", "n", "", "Only rank workloads in this namespace (default: the whole cluster)")
-	cmd.Flags().StringVar(&opts.minSeverity, "min-severity", "", "Lowest vulnerability severity to consider: Critical, High, Medium, Low, Negligible (default High)")
+	cmd.Flags().StringVar(&opts.minSeverity, "min-severity", "", "Lowest finding severity to consider: Critical, High, Medium, Low, Negligible (default High)")
 	cmd.Flags().StringSliceVar(&opts.exposure, "exposure", nil, "Only rank workloads with these exposure values: external, open, unknown, isolated (comma-separated)")
 	cmd.Flags().BoolVar(&opts.loadedOnly, "loaded-only", false, "Only count findings whose package is loaded at runtime (a package whose state is unknown is kept)")
 	cmd.Flags().BoolVar(&opts.fixableOnly, "fixable-only", false, "Only count findings with a fixed version")
+	cmd.Flags().BoolVar(&opts.includeControls, "include-controls", false, "Also rank failing configuration controls, scored as loaded and fixable")
 	cmd.Flags().IntVar(&opts.limit, "limit", 0, "How many workloads to show, 1 to 50 (default 10)")
 	cmd.Flags().IntVar(&opts.topFindings, "top-findings", 0, "How many findings to list per workload, 0 to 20 (default 3)")
 	cmd.Flags().StringVarP(&opts.format, "format", "f", formatTable, "Output format: table or json")
 	cmd.Flags().StringVarP(&opts.output, "output", "o", "", "Output file (default: stdout)")
+	cmd.Flags().IntVar(&opts.failOnScore, "fail-on-score", 0, fmt.Sprintf("Exit with code 1 if the ranking is incomplete or a workload scores at least this much (1 to %d, 0 disables the check)", maxScore(prioritize.DefaultWeights())))
 	return cmd
 }
 
@@ -251,6 +270,9 @@ func (o options) arguments() map[string]any {
 	if o.fixableOnly {
 		args["fixable_only"] = true
 	}
+	if o.includeControls {
+		args["include_controls"] = true
+	}
 	if o.limitSet {
 		args["limit"] = o.limit
 	}
@@ -265,7 +287,15 @@ func run(ctx context.Context, out, errOut io.Writer, opts options) error {
 	if err != nil {
 		return err
 	}
-	if opts.format == formatJSON {
+	if err := write(answer, out, errOut, opts.format); err != nil {
+		return err
+	}
+	return checkScore(answer, opts.failOnScore)
+}
+
+// write prints the answer in the chosen format.
+func write(answer []byte, out, errOut io.Writer, format string) error {
+	if format == formatJSON {
 		var indented json.RawMessage
 		if err := json.Unmarshal(answer, &indented); err != nil {
 			return fmt.Errorf("could not read the ranking: %w", err)
@@ -290,6 +320,54 @@ func run(ctx context.Context, out, errOut io.Writer, opts options) error {
 		return fmt.Errorf("could not read the ranking: %w", err)
 	}
 	return result.writeTable(out, errOut)
+}
+
+// checkScore fails when the ranking's top workload scores failOnScore or
+// more. Workloads are ranked by score, so the first item has the highest
+// score of every ranked workload, also those --limit leaves out.
+func checkScore(answer []byte, failOnScore int) error {
+	if failOnScore == 0 {
+		return nil
+	}
+	var result ranking
+	if err := json.Unmarshal(answer, &result); err != nil {
+		return fmt.Errorf("could not read the ranking: %w", err)
+	}
+	// A known breach is conclusive even if other workloads are missing.
+	if len(result.Items) == 0 || result.Items[0].Score < failOnScore {
+		if result.Incomplete {
+			return &shared.ExitError{Code: 1, Err: fmt.Errorf("--fail-on-score %d is inconclusive because the ranking is incomplete", failOnScore)}
+		}
+		return nil
+	}
+	over := 0
+	for _, item := range result.Items {
+		if item.Score >= failOnScore {
+			over++
+		}
+	}
+	count := fmt.Sprintf("%d workload(s)", over)
+	if over == len(result.Items) && result.Total > len(result.Items) {
+		// Every workload shown is over; some not shown may be too.
+		count = fmt.Sprintf("at least %d of %d workloads", over, result.Total)
+	}
+	top := result.Items[0]
+	return &shared.ExitError{Code: 1, Err: fmt.Errorf("%s score %d or more (--fail-on-score); the highest is %s/%s/%s with %d",
+		count, failOnScore, top.Workload.Namespace, top.Workload.Kind, top.Workload.Name, top.Score)}
+}
+
+// maxScore is the highest score a finding can get with the given points.
+func maxScore(w prioritize.Weights) int {
+	return highest(w.Severity) + highest(w.Loaded) + highest(w.Exposure) + highest(w.BlastRadius) + w.Fixable
+}
+
+// highest is the largest number of points in a signal's table.
+func highest[K comparable](points map[K]int) int {
+	m := 0
+	for _, p := range points {
+		m = max(m, p)
+	}
+	return m
 }
 
 // usageOnError prints the usage when the arguments are refused, which

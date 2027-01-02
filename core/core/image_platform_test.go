@@ -331,6 +331,76 @@ func TestPlatformsFromSchedulingConstraints(t *testing.T) {
 			},
 		},
 		{
+			name: "node selector rules out one required affinity OR term",
+			spec: &corev1.PodSpec{
+				NodeSelector: map[string]string{stableOSLabel: "linux"},
+				Affinity: requiredNodeAffinity(
+					nodeTerm(inRequirement(stableOSLabel, "windows"), inRequirement(stableArchLabel, "amd64")),
+					nodeTerm(inRequirement(stableOSLabel, "linux"), inRequirement(stableArchLabel, "arm64")),
+				),
+			},
+			want: []string{"linux/arm64"},
+		},
+		{
+			name: "self-contradicting OR term does not hide the other term",
+			spec: &corev1.PodSpec{Affinity: requiredNodeAffinity(
+				nodeTerm(inRequirement(stableOSLabel, "linux"), inRequirement(stableArchLabel, "arm64")),
+				nodeTerm(
+					inRequirement(stableOSLabel, "linux"),
+					inRequirement(stableArchLabel, "amd64"),
+					inRequirement(stableArchLabel, "s390x"),
+				),
+			)},
+			want: []string{"linux/arm64"},
+		},
+		{
+			name: "conflicting OR term does not hide an ambiguous term",
+			spec: &corev1.PodSpec{
+				NodeSelector: map[string]string{stableOSLabel: "linux"},
+				Affinity: requiredNodeAffinity(
+					nodeTerm(inRequirement(stableOSLabel, "windows"), inRequirement(stableArchLabel, "amd64")),
+					nodeTerm(inRequirement(stableArchLabel, "arm64")),
+					nodeTerm(inRequirement("topology.kubernetes.io/zone", "east")),
+				),
+			},
+		},
+		{
+			name: "conflicting expression after an ambiguous one still rules out the term",
+			spec: &corev1.PodSpec{
+				NodeSelector: map[string]string{stableOSLabel: "linux"},
+				Affinity: requiredNodeAffinity(
+					nodeTerm(
+						corev1.NodeSelectorRequirement{Key: stableArchLabel, Operator: corev1.NodeSelectorOpNotIn, Values: []string{"arm64"}},
+						inRequirement(stableOSLabel, "windows"),
+					),
+					nodeTerm(inRequirement(stableArchLabel, "arm64")),
+				),
+			},
+			want: []string{"linux/arm64"},
+		},
+		{
+			// A Node can carry the label with an empty value.
+			name: "OR term with an empty architecture value is ambiguous",
+			spec: &corev1.PodSpec{
+				NodeSelector: map[string]string{stableOSLabel: "linux"},
+				Affinity: requiredNodeAffinity(
+					nodeTerm(inRequirement(stableArchLabel, "")),
+					nodeTerm(inRequirement(stableArchLabel, "s390x")),
+				),
+			},
+		},
+		{
+			// A Node can carry different stable and beta label values.
+			name: "OR term with different stable and beta architectures is ambiguous",
+			spec: &corev1.PodSpec{
+				NodeSelector: map[string]string{stableOSLabel: "linux"},
+				Affinity: requiredNodeAffinity(
+					nodeTerm(inRequirement(stableArchLabel, "arm64"), inRequirement(betaArchLabel, "amd64")),
+					nodeTerm(inRequirement(stableArchLabel, "s390x")),
+				),
+			},
+		},
+		{
 			name: "ambiguous OR branch invalidates partial answer",
 			spec: &corev1.PodSpec{Affinity: requiredNodeAffinity(
 				nodeTerm(
@@ -741,6 +811,37 @@ func TestCollectImageScanTargetsInfersPlatformFromPodOS(t *testing.T) {
 	assert.Equal(t, targetSet(ImageScanTarget{
 		Image: "example/app:latest", Platform: "linux/arm64",
 	}), collectedTargetSet(targets))
+}
+
+func TestCollectImageScanTargetsSkipsUnsatisfiableAffinityTerm(t *testing.T) {
+	// The nodeSelector rules out the windows term, so the Pod can only run on
+	// linux/arm64 and its image is scanned for that platform.
+	pod := platformTestPod("app", "example/app:latest", map[string]any{
+		"nodeSelector": map[string]any{stableOSLabel: "linux"},
+		"affinity": map[string]any{"nodeAffinity": map[string]any{
+			"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{"nodeSelectorTerms": []any{
+				map[string]any{"matchExpressions": []any{
+					map[string]any{"key": stableOSLabel, "operator": "In", "values": []any{"windows"}},
+					map[string]any{"key": stableArchLabel, "operator": "In", "values": []any{"amd64"}},
+				}},
+				map[string]any{"matchExpressions": []any{
+					map[string]any{"key": stableArchLabel, "operator": "In", "values": []any{"arm64"}},
+				}},
+			}},
+		}},
+	})
+	scanData := cautils.NewOPASessionObjMock()
+	scanData.AllResources[pod.GetID()] = pod
+
+	targets, _, errs := collectImageScanTargets(
+		cautils.ScanTypeFramework, scanData, context.Background(), cautils.ContextFile, nil, "",
+	)
+
+	require.Empty(t, errs)
+	assert.Equal(t, targetSet(ImageScanTarget{
+		Image: "example/app:latest", Platform: "linux/arm64",
+	}), collectedTargetSet(targets))
+	assert.Equal(t, []string{"linux/arm64"}, scanData.ImageScanPlatforms[pod.GetID()])
 }
 
 func TestCollectImageScanTargetsFiltersNodesByPodOS(t *testing.T) {

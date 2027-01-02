@@ -465,6 +465,7 @@ kubescape prioritize --namespace shop --min-severity Critical --loaded-only --fi
 kubescape prioritize --exposure external,open --format json
 kubescape prioritize --format json -o report.json
 kubescape prioritize --output report.txt
+kubescape prioritize --fail-on-score 100
 ```
 
 | Flag | Tool parameter |
@@ -474,11 +475,19 @@ kubescape prioritize --output report.txt
 | `--exposure` | `exposure` (comma-separated) |
 | `--loaded-only` | `loaded_only` |
 | `--fixable-only` | `fixable_only` |
+| `--include-controls` | `include_controls` |
 | `--limit` | `limit` |
 | `--top-findings` | `top_findings` |
 | `--format`, `-f` | `table` (default) or `json`, which prints the whole answer shown below |
+| `--fail-on-score` | none: the command's own check, described below |
+
+With `--include-controls`, the findings total includes failing configuration controls. The table shows their count alongside the total and prints `control` in the package column for each control ID.
 
 The table lists one row per workload and then its top findings, and says why a signal is `unknown`. Both formats go to standard output by default. Use `--output <path>` (`-o`) to save the report to a file. Warnings go to standard error, and JSON also includes them in its `warnings` field.
+
+`--fail-on-score <n>` is for CI pipelines. The command prints (or saves) the report as usual, then exits with code 1 if a ranked workload scores `n` or more, and says how many workloads do and which one scores highest. Workloads are ranked by score, so the check covers the workloads that `--limit` leaves out too, and the other flags (`--namespace`, `--min-severity`, `--loaded-only` and so on) decide which findings count. `n` is 1 to 130, the highest score a finding can get. The default, 0, turns the check off. An error in reading the reports exits with code 1 too, so the message tells the two cases apart.
+
+The JSON report and `what_to_fix_first` answer include `"incomplete": true` when a requested summary list could not be read, a referenced image report was missing, or a workload's live pod template could not be resolved. The warnings describe the gaps. With the gate enabled, a known threshold breach still takes precedence. Otherwise an incomplete ranking exits with code 1 and an inconclusive message after writing the report. With the gate disabled, these gaps remain warnings. Truncation by `--limit` and warnings about unknown exposure alone do not make the ranking incomplete.
 
 **Example response (shortened):**
 ```json
@@ -1443,6 +1452,75 @@ Fetch one page of workloads of one kind, simplified to `apiVersion`, `kind`, `me
       }
     }
   ]
+}
+```
+
+#### `list_attack_scenarios`
+
+List Kubescape's built-in multi-step Kubernetes attack scenarios from the embedded catalog. Read-only and requires no cluster access.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `impact` | string | No | Filter scenarios by impact category: `cluster-control`, `node-control`, `code-execution`, `service-availability`, `restricted-read-modify`, `audit-tampering`, or `recon` |
+| `search` | string | No | Case-insensitive substring matched against scenario name and description |
+
+**Example Response:**
+
+```json
+{
+  "returned": 2,
+  "scenarios": [
+    {
+      "description": "A subject can directly bind a Role or ClusterRole that grants Secret read permission it does not already hold.",
+      "impact": "restricted-read-modify",
+      "name": "high-privilege-binding-to-secret-read",
+      "reviewed": true,
+      "source": "embedded",
+      "steps": ["role-binding-grants-secret-read"]
+    }
+  ],
+  "total": 29
+}
+```
+
+#### `analyze_attack_scenarios`
+
+Evaluate live cluster Kubernetes resources against Kubescape's built-in multi-step attack scenario catalog (RBAC escalation, admission/webhook abuse, workload and node breakouts, service exposure, and identity pivots) using Strong Kleene truth semantics (`TRUE`, `FALSE`, `UNKNOWN`). Optional CRDs (Gateway API, `MutatingAdmissionPolicy`) that are not installed are treated as empty, while `Forbidden` responses on optional resources are surfaced as `coverage_gaps` (`"complete": false`) rather than false negatives.
+
+**Parameters:**
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `scenario` | string | No | Evaluate only a single scenario by exact name (use `list_attack_scenarios` to discover valid names) |
+| `impact` | string | No | Filter evaluated scenarios by impact category: `cluster-control`, `node-control`, `code-execution`, `service-availability`, `restricted-read-modify`, `audit-tampering`, or `recon` |
+| `include_negative` | boolean | No | When `true`, include `FALSE` and `UNKNOWN` results in addition to confirmed `TRUE` findings (default: `false`) |
+| `limit` | number | No | Maximum number of result items to return, `1` to `500` (default: `50`). `summary` counts always cover all evaluated bindings |
+
+**Example Response:**
+
+```json
+{
+  "complete": true,
+  "coverage_gaps": [],
+  "execution_verified": false,
+  "format": "kubescape.attackscenario-report.v1alpha1",
+  "provider_readiness": [],
+  "results": [
+    {
+      "bindings": { "actor": "ServiceAccount prod/binder", "scope": "prod" },
+      "impact": "restricted-read-modify",
+      "reason": "...",
+      "scenario": "high-privilege-binding-to-secret-read",
+      "status": "vulnerable",
+      "verdict": "TRUE"
+    }
+  ],
+  "returned": 1,
+  "summary": { "false": 0, "true": 1, "unknown": 0 },
+  "total_matching": 1,
+  "truncated": false
 }
 ```
 

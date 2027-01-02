@@ -411,11 +411,16 @@ It is possible to run Kubescape offline!  Check out our [video tutorial](https:/
 
 2. Copy the downloaded artifacts to the offline system.
 
-3. Scan using the downloaded artifacts:
+3. Inspect the local frameworks and controls, then scan with the same artifacts:
 
    ```bash
+   kubescape list frameworks --use-artifacts-from path/to/local/dir
+   kubescape list controls --use-artifacts-from path/to/local/dir
+   kubescape list controls --use-artifacts-from path/to/local/dir --framework NSA --search container
    kubescape scan --use-artifacts-from path/to/local/dir
    ```
+
+   See [offline policy listing](cli-reference.md#offline-policy-listing) for the supported flags.
 
 ### Download a single artifact
 
@@ -532,7 +537,9 @@ values — each is listed with its reason. See the
 
 > **Warning**  
 > When fixing manifest files, the fix command modifies them in-place. Always
-> review changes or use `--dry-run` first. Fixing a cluster scan never writes to
+> review changes or use `--dry-run` first. This includes
+> [fields that are removed](cli-reference.md#removing-fields), such as
+> `hostNetwork`. Fixing a cluster scan never writes to
 > your files or your cluster — it only prints the manifests.
 
 ## Image Patching

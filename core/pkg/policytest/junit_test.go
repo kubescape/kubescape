@@ -146,6 +146,33 @@ func TestJUnitReport_SanitizesIllegalXMLChars(t *testing.T) {
 	assert.Equal(t, "baderror", got.Suites[0].Cases[1].Error.Text)
 }
 
+func TestJUnitReport_PreservesInvalidUTF8AndWhitespaceFixtureIdentities(t *testing.T) {
+	names := []string{
+		"a\xff", "a\xfe", "a\ufffd",
+		"a\tb", "a\nb", "a\rb", "a b",
+	}
+	want := []string{
+		"a%FF", "a%FE", "a\ufffd",
+		"a\tb", "a\nb", "a\rb", "a b",
+	}
+	results := make([]CaseResult, 0, len(names))
+	for _, name := range names {
+		results = append(results, CaseResult{RuleName: name, CaseName: name, Passed: true})
+	}
+
+	report, err := JUnitReport(results)
+	require.NoError(t, err)
+	got := decodeJUnit(t, report)
+
+	require.Len(t, got.Suites, len(names))
+	for i, name := range want {
+		assert.Equal(t, name, got.Suites[i].Name)
+		require.Len(t, got.Suites[i].Cases, 1)
+		assert.Equal(t, name, got.Suites[i].Cases[0].Name)
+		assert.Equal(t, name, got.Suites[i].Cases[0].ClassName)
+	}
+}
+
 func TestJUnitReport_PreservesDistinctFixtureIdentities(t *testing.T) {
 	results := []CaseResult{
 		{RuleName: "rule", CaseName: "case", Passed: true},

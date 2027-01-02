@@ -1,9 +1,13 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kubescape/go-logger"
@@ -66,6 +70,65 @@ func TestListKeepsWarningsOffStdout(t *testing.T) {
 				require.NoError(t, err)
 				assert.Contains(t, string(logged), "a warning about the result")
 			}
+		})
+	}
+}
+
+type listNetworkRecorder struct {
+	requests atomic.Int32
+}
+
+func (r *listNetworkRecorder) RoundTrip(*http.Request) (*http.Response, error) {
+	r.requests.Add(1)
+	return nil, errors.New("network access is disabled in this test")
+}
+
+func TestRootListFromArtifactsSkipsNetwork(t *testing.T) {
+	originalInfo, originalStore := rootInfo, getter.DefaultLocalStore
+	originalLogger, originalTransport := logger.L().LoggerName(), http.DefaultTransport
+	t.Cleanup(func() {
+		rootInfo, getter.DefaultLocalStore = originalInfo, originalStore
+		http.DefaultTransport = originalTransport
+		logger.InitLogger(originalLogger)
+	})
+	recorder := &listNetworkRecorder{}
+	http.DefaultTransport = recorder
+
+	dir, cache := t.TempDir(), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "local.json"), []byte(
+		`{"name":"OfflineOnly","controls":[{"controlID":"C-9999","name":"Offline-only control"}]}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(cache, "nsa.json"), []byte(
+		`{"name":"CachedOnly","controls":[{"controlID":"C-8888","name":"Cached-only control"}]}`), 0o600))
+	t.Setenv("KUBECONFIG", filepath.Join(cache, "missing-kubeconfig"))
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+		err  string
+	}{
+		{"local catalog", []string{"list", "controls", "--use-artifacts-from", dir},
+			`[{"id":"C-9999","name":"Offline-only control","frameworks":["OfflineOnly"]}]`, ""},
+		{"no cache fallback", []string{"list", "frameworks", "--use-artifacts-from", filepath.Join(dir, "missing")},
+			"", "failed to read files from directory"},
+		{"reject server", []string{"--server=https://example.invalid", "list", "controls", "--use-artifacts-from", dir},
+			"", "--use-artifacts-from cannot be used with --server"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			root := NewDefaultKubescapeCommand(context.Background(), "test", "none", "unknown")
+			root.SilenceErrors, root.SilenceUsage = true, true
+			root.SetOut(&out)
+			root.SetArgs(append(tc.args, "--cache-dir", cache, "--format", "json"))
+			err := root.Execute()
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+				assert.Empty(t, out.String())
+			} else {
+				require.NoError(t, err)
+				assert.JSONEq(t, tc.want, out.String())
+			}
+			assert.Zero(t, recorder.requests.Load())
 		})
 	}
 }

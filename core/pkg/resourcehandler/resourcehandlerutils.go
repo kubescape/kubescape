@@ -79,7 +79,7 @@ func getQueryableResourceMapFromPoliciesWithWarned(frameworks []reporthandling.F
 				var resourcesFilterMap map[string]bool = nil
 				// for single resource scan, we need to filter the rules and which resources to query according to the given resource
 				if resource != nil {
-					if resourcesFilterMap = filterRuleMatchesForResource(resource.GetKind(), rule.Match); resourcesFilterMap == nil {
+					if resourcesFilterMap = filterRuleMatchesForResource(kindForRule(resource, &rule, scanningScope), rule.Match); resourcesFilterMap == nil {
 						// rule does not apply to this resource
 						excludedRulesMap[rule.Name] = false
 						continue

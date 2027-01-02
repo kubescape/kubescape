@@ -32,9 +32,33 @@ kubescape scan [target] [flags]
 - Path: Scans local YAML files, Helm charts, Kustomize directories, or Terraform modules
 - URL: Scans a Git repository or a folder or file in it
 
+#### Operator bundles
+
+Operators for the Operator Lifecycle Manager (OLM) are packaged with a
+`ClusterServiceVersion`, which holds the Deployments and the permissions of the
+operator. Kubescape scans the objects that OLM creates from its
+`spec.install.spec`:
+
+- A Deployment for each entry of `deployments`.
+- A Role and RoleBinding for each entry of `permissions`, and a ClusterRole and
+  ClusterRoleBinding for each entry of `clusterPermissions`. OLM adds a hash to
+  their names. In the report they are named after the operator and the service
+  account.
+
+The objects that have a namespace, and the service accounts in the bindings, are
+in the namespace of the `ClusterServiceVersion`. If it has none, they get
+`placeholder`, which bundles use by convention, because the operator is installed
+in the namespace of its subscription. The webhooks in
+`spec.webhookdefinitions` and the examples in annotations are not scanned.
+
+An entry that can't be read, such as a permission without `serviceAccountName`,
+is not scanned, and its manifest is listed among the skipped ones. The rest of
+the bundle is scanned, as is the rest of the Helm chart, Kustomize build or
+Terraform configuration it is in.
+
 #### Terraform file scope
 
-A local `.tf` path and a Git link to that file both select its enclosing
+A local `.tf` or `.tf.json` path and a Git link to that file both select its enclosing
 Terraform module. Kubescape renders the other `.tf` files in the same directory
 and follows local module calls within the scan scope. For example, if
 `deploy/main.tf` calls `./web`, scanning `deploy/main.tf` can report resources
@@ -45,6 +69,10 @@ Terraform modules recursively, including `other/`.
 The `.tofu` files of OpenTofu are read like `.tf` files. When a directory has both
 `main.tf` and `main.tofu`, only `main.tofu` is scanned, since OpenTofu ignores
 `main.tf` then. The scan log has a warning for each `.tf` file left out this way.
+
+Files in the [JSON syntax](https://developer.hashicorp.com/terraform/language/syntax/json),
+`.tf.json` and `.tofu.json`, are read as well. A module can mix both syntaxes. This
+includes the `cdk.tf.json` files that `cdktf synth` writes to `cdktf.out/stacks/`.
 
 When comparing scans, keep the same target and check the source of each
 reported resource (`resources[].source.relativePath` in JSON v2) and any
@@ -62,8 +90,20 @@ Kubescape scans these resources of a Terraform module:
   with one object as YAML text in `yaml_body`. An `override_namespace` replaces
   the namespace in the text.
 
-A resource that needs a value Kubescape can't resolve, such as a data source or a
-file read with `file()`, is not scanned and is listed among the skipped manifests.
+A resource that needs a value Kubescape can't resolve, such as a data source, is not
+scanned and is listed among the skipped manifests.
+
+Expressions can use `path.module` and `path.root`, and read files with `file()`,
+`fileexists()`, `filebase64()`, `templatefile()` and the hash functions such as
+`filesha256()`. A relative path starts at the folder of the root module, where
+Terraform is usually run. Only regular files up to 1 MiB that are in the scanned
+folder and not excluded are read, also through symlinks. A resource that needs
+another file is not scanned, as above. To include files next to a module, scan a
+folder that contains both.
+
+If a module reads files, and the object of one of its resources is the same as in a
+manifest file of the scanned folder, it is only reported for that file. An example
+is a `kubectl_manifest` with `yaml_body = file("app.yaml")`.
 
 #### Aggregated ClusterRoles in files
 
@@ -241,6 +281,12 @@ findings before saying how many more there are.
   instead of the files that match it now: unquoted, a file added later is
   neither watched nor scanned. A kustomization or a Terraform file is watched
   through its directory, since it is rendered with the files around it.
+  Any file in the folder of a Terraform module counts, because expressions can
+  read it. From outside a module, `file()` and `templatefile()` inputs count if
+  they are named `.tftpl` or like a manifest.
+- The file that the output is redirected to, as in `--watch > watch.log`, never
+  starts a scan. A file that another program writes, such as `tee`, counts like
+  any other, so keep that one out of the watched directory.
 - A failed scan keeps the baseline and prints no comparison, including when
   every manifest is invalid. A successful but incomplete scan compares with an
   existing baseline without replacing it. An initial incomplete scan has no
@@ -1008,6 +1054,14 @@ jq -r '
   supply a missing key. Keep previously tracked findings open for review
   when their location key disappears. Its absence does not prove a fix.
 
+### PolicyReport results for generated names
+
+When a manifest has `metadata.generateName` but no `metadata.name`,
+`--format policyreport` records the prefix in `properties.generateName`
+and the scan resource ID in `properties.resourceID` on each result.
+Use the ID to distinguish manifests with the same prefix within a scan.
+The resource reference omits `name` because Kubernetes assigns it at creation.
+
 ### PolicyReport namespaces
 
 For manifest scans, `--format policyreport` uses the manifest's
@@ -1063,6 +1117,10 @@ discard findings from controls outside the partial scan's scope. Until
 automated report reconciliation is implemented (tracked in `#7607`), generate
 and apply the full scan's `--format policyreport` YAML, then prune obsolete
 reports explicitly after namespace or binding changes.
+
+For publishers, the [offline reconciliation example](../examples/policyreport/README.md)
+previews changes to owned reports for a declared set of controls. It requires
+complete cluster-wide coverage of those controls and does not modify the cluster.
 
 ### OpenTelemetry export
 
@@ -1413,10 +1471,12 @@ file's own syntax. A JSON manifest that the editor cannot edit in place, such
 as one containing `\/`, is re-encoded instead, at the indentation it already
 used, so the formatting of lines no fix touches can change.
 
-A manifest that wraps several resources in one document, `kind: List` being the
-usual case, is left alone in either format: the fix paths would resolve against
-the wrapper rather than the resources they belong to. Multi-document YAML is
-fixed normally, each document there being a resource in its own right.
+A manifest that wraps several resources in one document, such as a `kind: List`,
+is left alone in either format: the fix paths would resolve against the wrapper
+rather than the resources they belong to. The same goes for fixes of the objects
+that a `ClusterServiceVersion` installs, while fixes of the
+`ClusterServiceVersion` itself are applied. Multi-document YAML is fixed
+normally, each document there being a resource in its own right.
 
 Before writing a file or a fixed copy, Kubescape checks that the scanned
 resource still has the same API version, kind, namespace and name at the
@@ -1430,6 +1490,34 @@ Helm charts are reported as suggestions rather than edited, because a rendered
 resource's fix path does not map reliably back to a template line. Resources
 from any other source are listed as unfixed with the reason. To generate machine-applicable
 Kustomize JSON 6902 patches for Helm-rendered resources, use `--output-kustomize`.
+
+### Removing fields
+
+Some findings are fixed by removing a field instead of setting one. `fix` removes
+these fields from a manifest file when a failed control asks for it:
+
+- `hostPID`, `hostIPC` and `hostNetwork`
+- `hostPort` of a container port
+- `privileged` of a container, if no other fix sets it to `false`
+- The flagged items of `capabilities.add`
+
+The preview lists them as `remove <path>`. A workload that needs one of them, such
+as a network plugin that runs with `hostNetwork`, stops working without it. Leave
+its control out with `--skip-controls`, for example `--skip-controls C-0041`.
+
+A field stays in place, and its control is listed as unfixed, when:
+
+- Removing it needs a decision. For example, a `hostPath` volume can't be removed
+  without the `volumeMounts` that use it.
+- The manifest changed since the scan, so that the field, its value or its container
+  is no longer the scanned one. Re-scan it first.
+- It is part of a YAML anchor or alias.
+- Another setting needs it. A Windows HostProcess Pod is only valid with `hostNetwork`,
+  and a volume mount with `mountPropagation: Bidirectional` only in a `privileged`
+  container.
+- The resource comes from a cluster scan, a Kustomize overlay or a Helm chart.
+- The resource is not a built-in workload, such as a `Pod`, `Deployment` or
+  `CronJob`. The schema of a custom resource can require the field.
 
 ### Helm values export
 
@@ -2455,6 +2543,30 @@ kubescape list <type> [flags]
 | `--format <format>` | Output format: `pretty-print`, `json`, `yaml`, `csv` | `pretty-print` |
 | `--framework <name>` | Only applies to `controls`. List the controls that belong to this framework (case-insensitive) | - |
 | `--search <text>` | Only applies to `controls`. Case-insensitive match against control ID, name or framework | - |
+| `--use-artifacts-from <dir>` | Read the local policy inventory. Applies to `frameworks` and `controls` | - |
+
+### Offline policy listing
+
+Download the bundle on a connected machine with `kubescape download artifacts --output ./artifacts`.
+Copy the directory to the offline machine and run:
+
+```bash
+kubescape list frameworks --use-artifacts-from ./artifacts
+kubescape list controls --use-artifacts-from ./artifacts
+kubescape list controls --use-artifacts-from ./artifacts --framework NSA
+kubescape list controls --use-artifacts-from ./artifacts --search container --format json
+kubescape scan --use-artifacts-from ./artifacts
+```
+
+Listing reads the selected directory only. Use `--format` as usual and combine
+`--framework` and `--search` for controls. The framework filter uses the local
+catalog. `--account`, `--access-key`, and `--server` are incompatible with offline listing.
+
+An unreadable directory, a file passed as the directory, or a directory with no
+usable policies for the target returns an error. Listing skips unrelated and
+invalid files in a mixed directory. A valid catalog with no matches returns an
+empty result. Standalone control files are included in `list controls`, and
+the synthetic `AllControls` descriptor does not add a framework association.
 
 ### Control configuration
 
@@ -2627,6 +2739,16 @@ root:
   "cosignRekorURL": ["https://rekor.example.com"]
 }
 ```
+
+When transparency is required, `SIGSTORE_REKOR_PUBLIC_KEY` replaces all Rekor
+logs from the Sigstore trusted root for bundle verification. While the variable
+is set, a bundle whose only log entry is in a Rekor v2 log fails to verify
+unless the PEM contains that log's key (only the first PEM block is read) and
+the Sigstore trusted root includes that log with that log ID, that ECDSA
+public key, and a base URL. Kubescape verifies the bundle's embedded log entry
+offline. `cosignRekorURL` applies to legacy online lookups. Fulcio and
+certificate transparency trust for bundles comes from the configured Sigstore
+trusted root.
 
 Keyless image signed by a GitHub Actions workflow. Keyless verification
 requires a loaded C-0236 rule that both declares `trustedCosignIdentities` and

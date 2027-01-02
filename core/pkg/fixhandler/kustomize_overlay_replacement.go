@@ -3,6 +3,7 @@ package fixhandler
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,7 +20,6 @@ import (
 var (
 	containerNameSelector = regexp.MustCompile(`^\[name=(\^?([A-Za-z0-9-]+)\$?)\]$`)
 	yamlComment           = regexp.MustCompile(`#.*`)
-	yamlEscape            = regexp.MustCompile(`\\+(\r?\n[ \t]*|x[[:xdigit:]]{2}|u[[:xdigit:]]{4}|U[[:xdigit:]]{8})`)
 )
 
 // replacementTarget is a resource to fix, as replacements can select it. An
@@ -205,19 +205,53 @@ func (s *overlaySources) readFile(dir, path string) ([]byte, bool) {
 	data, err := readOverlayFile(path, dir, s.root)
 	s.addComments(string(data))
 	// Comments in UTF-16 are not found, and a manifest can bring old names itself.
-	return data, err == nil && !bytes.Contains(data, []byte{0}) && !bytes.Contains(unescapeYAML(data), []byte("internal.config.kubernetes.io"))
+	return data, err == nil && !bytes.Contains(data, []byte{0}) && !containsInternalConfigKey(data)
 }
 
-// unescapeYAML replaces the escapes that can hide a part of a name, also where the text
-// only looks like one: the result is good for a search, not for parsing.
-func unescapeYAML(data []byte) []byte {
-	return yamlEscape.ReplaceAllFunc(data, func(escape []byte) []byte {
-		code := bytes.TrimLeft(escape, `\`)
-		if char, err := strconv.ParseInt(string(code[1:]), 16, 32); err == nil {
-			return []byte(string(rune(char)))
+// containsInternalConfigKey reports whether data mentions the annotation
+// domain, either literally or through YAML escapes. It reports true when an
+// escaped document cannot be decoded, so callers stay conservative.
+func containsInternalConfigKey(data []byte) bool {
+	const domain = "internal.config.kubernetes.io"
+	if bytes.Contains(data, []byte(domain)) {
+		return true
+	}
+	if !bytes.ContainsRune(data, '\\') {
+		return false
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	for {
+		var doc yaml.Node
+		err := dec.Decode(&doc)
+		if err == io.EOF {
+			return false
 		}
-		return nil // a line break
-	})
+		if err != nil {
+			return true
+		}
+		if nodeContainsString(&doc, domain, map[*yaml.Node]bool{}) {
+			return true
+		}
+	}
+}
+
+func nodeContainsString(node *yaml.Node, needle string, seen map[*yaml.Node]bool) bool {
+	if node == nil || seen[node] {
+		return false
+	}
+	seen[node] = true
+	if strings.Contains(node.Value, needle) {
+		return true
+	}
+	if nodeContainsString(node.Alias, needle, seen) {
+		return true
+	}
+	for _, child := range node.Content {
+		if nodeContainsString(child, needle, seen) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *overlaySources) addComments(content string) {

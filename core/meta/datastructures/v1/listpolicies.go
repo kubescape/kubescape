@@ -1,12 +1,13 @@
 package v1
 
 type ListPolicies struct {
-	Target         string
-	Format         string
-	AccountID      string
-	AccessKey      string
-	ControlsInputs string
-	ControlFilters ControlListFilters
+	Target           string
+	Format           string
+	AccountID        string
+	AccessKey        string
+	ControlsInputs   string
+	UseArtifactsFrom string
+	ControlFilters   ControlListFilters
 }
 
 type ControlListFilters struct {

@@ -932,3 +932,164 @@ func TestDeleteCachedConfigKeysDoesNotMutateOnUnknownKey(t *testing.T) {
 	require.False(t, persistCalled)
 	require.Equal(t, original, *configObj)
 }
+
+func TestValidateCachedConfig(t *testing.T) {
+	const (
+		validConfig     = `{"accountID":"11111111-2222-3333-4444-555555555555","accessKey":"synthetic-key","cloudAPIURL":"https://api.example.com","cloudReportURL":"https://report.example.com"}`
+		malformedConfig = `{"accountID":"11111111-2222-3333-4444-555555555555","accessKey":"keep-me",}`
+		invalidIDConfig = `{"accountID":"not-a-uuid"}`
+		validAccountID  = "11111111-2222-3333-4444-555555555555"
+		validAccessKey  = "synthetic-key"
+		validAPIURL     = "https://api.example.com"
+		validReportURL  = "https://report.example.com"
+	)
+
+	newDisconnectedKS := func(t *testing.T) *Kubescape {
+		t.Helper()
+		isolateCachedConfigTest(t)
+		t.Setenv("NO_COLOR", "1")
+
+		originalConnected := k8sinterface.IsConnectedToCluster()
+		k8sinterface.SetConnectedToCluster(false)
+		t.Cleanup(func() { k8sinterface.SetConnectedToCluster(originalConnected) })
+
+		return NewKubescape(context.Background())
+	}
+
+	t.Run("valid config passes across formats and preserves file", func(t *testing.T) {
+		for _, tc := range []struct {
+			format string
+			want   string
+		}{
+			{format: "text", want: "valid: true\nprofile: cloud\n"},
+			{format: "json", want: "{\n  \"valid\": true,\n  \"profile\": \"cloud\",\n  \"checks\": []\n}"},
+			{format: "yaml", want: "valid: true\nprofile: cloud\nchecks: []\n"},
+		} {
+			t.Run(tc.format, func(t *testing.T) {
+				ks := newDisconnectedKS(t)
+				path := cautils.ConfigFileFullPath()
+				require.NoError(t, os.WriteFile(path, []byte(validConfig), 0o600))
+
+				var output bytes.Buffer
+				err := ks.ValidateCachedConfig(&metav1.ValidateConfig{
+					Writer:  &output,
+					Format:  tc.format,
+					Profile: string(cautils.ConfigValidationProfileCloud),
+				})
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, output.String())
+				assert.NotContains(t, output.String(), validAccessKey)
+
+				got, readErr := os.ReadFile(path)
+				require.NoError(t, readErr)
+				assert.Equal(t, validConfig, string(got))
+			})
+		}
+	})
+
+	t.Run("missing config retains profile behavior and env precedence", func(t *testing.T) {
+		t.Run("offline succeeds", func(t *testing.T) {
+			ks := newDisconnectedKS(t)
+			var output bytes.Buffer
+			err := ks.ValidateCachedConfig(&metav1.ValidateConfig{
+				Writer:  &output,
+				Format:  "text",
+				Profile: string(cautils.ConfigValidationProfileOffline),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "valid: true\nprofile: offline\n", output.String())
+		})
+
+		t.Run("cloud reports missing required fields", func(t *testing.T) {
+			ks := newDisconnectedKS(t)
+			var output bytes.Buffer
+			err := ks.ValidateCachedConfig(&metav1.ValidateConfig{
+				Writer:  &output,
+				Format:  "text",
+				Profile: string(cautils.ConfigValidationProfileCloud),
+			})
+			require.ErrorIs(t, err, ErrInvalidCachedConfig)
+			assert.Contains(t, output.String(), "valid: false\nprofile: cloud\n")
+			assert.Contains(t, output.String(), "accountID: missing")
+		})
+
+		t.Run("cloud still honors env vars when file is absent", func(t *testing.T) {
+			ks := newDisconnectedKS(t)
+			t.Setenv(cautils.AccountIdEnvVar, validAccountID)
+			t.Setenv(cautils.AccessKeyEnvVar, validAccessKey)
+			t.Setenv(cautils.CloudApiUrlEnvVar, validAPIURL)
+			t.Setenv(cautils.CloudReportUrlEnvVar, validReportURL)
+
+			var output bytes.Buffer
+			err := ks.ValidateCachedConfig(&metav1.ValidateConfig{
+				Writer:  &output,
+				Format:  "text",
+				Profile: string(cautils.ConfigValidationProfileCloud),
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "valid: true\nprofile: cloud\n", output.String())
+		})
+	})
+
+	t.Run("readable invalid config reports ErrInvalidCachedConfig", func(t *testing.T) {
+		ks := newDisconnectedKS(t)
+		path := cautils.ConfigFileFullPath()
+		require.NoError(t, os.WriteFile(path, []byte(invalidIDConfig), 0o600))
+
+		var output bytes.Buffer
+		err := ks.ValidateCachedConfig(&metav1.ValidateConfig{
+			Writer:  &output,
+			Format:  "text",
+			Profile: string(cautils.ConfigValidationProfileOffline),
+		})
+		require.ErrorIs(t, err, ErrInvalidCachedConfig)
+		assert.Contains(t, output.String(), "valid: false\nprofile: offline\n")
+		assert.Contains(t, output.String(), "accountID: invalid")
+
+		got, readErr := os.ReadFile(path)
+		require.NoError(t, readErr)
+		assert.Equal(t, invalidIDConfig, string(got))
+	})
+
+	t.Run("malformed config returns ErrCachedConfigUnreadable and leaves file unchanged", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			profile cautils.ConfigValidationProfile
+			format  string
+			withEnv bool
+		}{
+			{name: "offline text", profile: cautils.ConfigValidationProfileOffline, format: "text"},
+			{name: "offline json", profile: cautils.ConfigValidationProfileOffline, format: "json"},
+			{name: "cloud text", profile: cautils.ConfigValidationProfileCloud, format: "text"},
+			{name: "cloud text with valid env vars", profile: cautils.ConfigValidationProfileCloud, format: "text", withEnv: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ks := newDisconnectedKS(t)
+				if tc.withEnv {
+					t.Setenv(cautils.AccountIdEnvVar, validAccountID)
+					t.Setenv(cautils.AccessKeyEnvVar, validAccessKey)
+					t.Setenv(cautils.CloudApiUrlEnvVar, validAPIURL)
+					t.Setenv(cautils.CloudReportUrlEnvVar, validReportURL)
+				}
+				path := cautils.ConfigFileFullPath()
+				require.NoError(t, os.WriteFile(path, []byte(malformedConfig), 0o600))
+
+				var output bytes.Buffer
+				err := ks.ValidateCachedConfig(&metav1.ValidateConfig{
+					Writer:  &output,
+					Format:  tc.format,
+					Profile: string(tc.profile),
+				})
+				t.Logf("err=%v output=%q", err, output.String())
+				require.ErrorIs(t, err, cautils.ErrCachedConfigUnreadable)
+				assert.Contains(t, err.Error(), path)
+				assert.Empty(t, output.String())
+				assert.NotContains(t, err.Error(), "keep-me")
+
+				got, readErr := os.ReadFile(path)
+				require.NoError(t, readErr)
+				assert.Equal(t, malformedConfig, string(got))
+			})
+		}
+	})
+}

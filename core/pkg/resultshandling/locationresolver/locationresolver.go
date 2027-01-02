@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kubescape/kubescape/v4/core/pkg/filesizelimit"
+	"github.com/kubescape/kubescape/v4/core/pkg/olmbundle"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/pathparse"
 	"github.com/kubescape/kubescape/v4/internal/jsonstream"
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
@@ -104,6 +105,9 @@ type PathLocationResolver struct {
 	// yamlNodes; RawDocument reads the copy to return the document as read.
 	asReadMu sync.Mutex
 	asRead   map[int]*yqlib.CandidateNode
+	// decoded holds, by document index, what decodeDocument returned, so that
+	// a List is not decoded again for each of its items. asReadMu guards it.
+	decoded map[int]decodedDocument
 }
 
 // Option configures a PathLocationResolver.
@@ -118,7 +122,9 @@ type WorkloadDocument = struct {
 	Document int
 	// Items leads from the document to a workload that is an item of a List
 	// or a YAML list: at each level, its index in the List's items or in the
-	// sequence. It is empty for a workload that is a whole document.
+	// sequence. For an object that a ClusterServiceVersion installs, the
+	// olmbundle.Object.Position of its entry follows. It is empty for a workload
+	// that is a whole document.
 	Items []int
 }
 
@@ -366,9 +372,12 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 			return Location{}, false, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
 		}
 		l.keepAsRead(workload.Document)
-		item := listItem(l.yamlNodes[workload.Document], workload.Items)
+		item, section := listItem(l.yamlNodes[workload.Document], workload.Items)
 		if item == nil {
 			return Location{}, false, fmt.Errorf("workload [%d] can't be placed in the file", nodeIndex)
+		}
+		if section >= 0 {
+			path = olmbundle.SourcePath(section, path)
 		}
 		return l.resolveIn(path, item)
 	}
@@ -380,21 +389,44 @@ func (l *PathLocationResolver) ResolveLocationWithPrecision(path string, nodeInd
 }
 
 // listItem follows items from a document to the item of a List or YAML list
-// it names, or returns nil if the document has no such item.
-func listItem(node *yqlib.CandidateNode, items []int) *yqlib.CandidateNode {
-	for _, i := range items {
+// it names, or returns nil if the document has no such item. For an entry of a
+// ClusterServiceVersion, it also returns the section it is in, otherwise -1.
+func listItem(node *yqlib.CandidateNode, items []int) (*yqlib.CandidateNode, int) {
+	section := -1
+	for len(items) > 0 {
 		node = unalias(node)
-		if node.Kind == yqlib.MappingNode {
+		if keys := installedListPath(node, items); keys != nil {
+			for _, key := range keys {
+				if node = unalias(mappingValue(node, key)); node == nil || (node.Kind != yqlib.MappingNode && node.Kind != yqlib.SequenceNode) {
+					return nil, -1
+				}
+			}
+			section, items = items[0], items[1:]
+		} else if node.Kind == yqlib.MappingNode {
 			if node = unalias(mappingValue(node, "items")); node == nil {
-				return nil
+				return nil, -1
 			}
 		}
+		i := items[0]
 		if node.Kind != yqlib.SequenceNode || i < 0 || i >= len(node.Content) {
-			return nil
+			return nil, -1
 		}
-		node = node.Content[i]
+		node, items = node.Content[i], items[1:]
 	}
-	return node
+	return node, section
+}
+
+// installedListPath returns the keys that lead from a ClusterServiceVersion to
+// the list that items starts with the number of, or nil for any other node.
+func installedListPath(node *yqlib.CandidateNode, items []int) []string {
+	if node.Kind != yqlib.MappingNode || len(items) < 2 {
+		return nil
+	}
+	kind, apiVersion := unalias(mappingValue(node, "kind")), unalias(mappingValue(node, "apiVersion"))
+	if kind == nil || apiVersion == nil || !olmbundle.Is(map[string]any{"kind": kind.Value, "apiVersion": apiVersion.Value}) {
+		return nil
+	}
+	return olmbundle.SectionPath(items[0])
 }
 
 // mappingValue returns the value of key in a mapping, or nil. As in YAML 1.1
@@ -670,6 +702,9 @@ func (l *PathLocationResolver) FindDocumentIndex(kind, name, namespace string) (
 	l.identityOnce.Do(l.indexDocumentIdentities)
 	matched := -1
 	for _, candidate := range l.identities[[2]string{kind, name}] {
+		if len(candidate.items) > 0 {
+			continue
+		}
 		if namespace == "" || candidate.namespace == "" || candidate.namespace == namespace {
 			if matched != -1 {
 				return 0, false
@@ -683,17 +718,184 @@ func (l *PathLocationResolver) FindDocumentIndex(kind, name, namespace string) (
 	return matched, true
 }
 
+// FindWorkload is FindDocumentIndex for a workload that may also be an item of
+// a List or a YAML list: it returns where the one workload of the file
+// matching apiVersion, kind, name and optional namespace is. Items are known
+// only to a resolver made with IndexedByWorkload; without it, only whole
+// documents are.
+//
+// Of several workloads of that kind and name, the one that has the apiVersion
+// and the namespace itself is the match. A namespace transformer cannot have
+// moved another one there, as Kustomize refuses to build two resources with one
+// ID; an ID includes the apiVersion, so one of another apiVersion could have
+// been. A templated apiVersion could render to any, so it is not compared. When
+// none has the namespace, the transformer that set it could have moved any of
+// them, so only a sole workload without a namespace matches. A workload the file
+// holds twice is not found.
+func (l *PathLocationResolver) FindWorkload(apiVersion, kind, name, namespace string) (WorkloadDocument, bool) {
+	if len(l.yamlNodes) == 0 || kind == "" || name == "" {
+		return WorkloadDocument{}, false
+	}
+	l.identityOnce.Do(l.indexDocumentIdentities)
+	candidates := l.identities[[2]string{kind, name}]
+	if len(candidates) == 1 {
+		only := candidates[0]
+		if namespace != "" && only.namespace != "" && only.namespace != namespace {
+			return WorkloadDocument{}, false
+		}
+		return WorkloadDocument{Document: only.index, Items: only.items}, true
+	}
+	var match WorkloadDocument
+	found := false
+	for _, candidate := range candidates {
+		if candidate.namespace != namespace || (!candidate.templatedVersion && candidate.apiVersion != apiVersion) {
+			continue
+		}
+		if found {
+			return WorkloadDocument{}, false
+		}
+		match, found = WorkloadDocument{Document: candidate.index, Items: candidate.items}, true
+	}
+	return match, found
+}
+
+// RawWorkload is RawDocument for a workload FindWorkload returned.
+func (l *PathLocationResolver) RawWorkload(workload WorkloadDocument) (map[string]any, error) {
+	if len(workload.Items) == 0 {
+		return l.RawDocument(workload.Document)
+	}
+	if workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
+		return nil, fmt.Errorf("document index [%d] out of range [%d]", workload.Document, len(l.yamlNodes))
+	}
+	document, err := l.decodeDocument(workload.Document)
+	if err != nil {
+		return nil, err
+	}
+	item, err := itemOf(document, workload.Items)
+	if err != nil {
+		return nil, err
+	}
+	return copyDecoded(item).(map[string]any), nil
+}
+
+type decodedDocument struct {
+	value any
+	err   error
+}
+
+// decodeDocument returns the document at docIndex decoded as it was read, as
+// RawDocument does, but decodes it only once. The whole document is decoded,
+// so that an item can use an anchor another item defines. Callers share the
+// result and must not change it.
+func (l *PathLocationResolver) decodeDocument(docIndex int) (any, error) {
+	l.asReadMu.Lock()
+	defer l.asReadMu.Unlock()
+	document, ok := l.decoded[docIndex]
+	if !ok {
+		node := l.yamlNodes[docIndex]
+		if asRead, ok := l.asRead[docIndex]; ok {
+			node = asRead
+		}
+		document.err = decodeCandidateNode(node, &document.value)
+		if l.decoded == nil {
+			l.decoded = make(map[int]decodedDocument)
+		}
+		l.decoded[docIndex] = document
+	}
+	return document.value, document.err
+}
+
+// copyDecoded returns a deep copy of a value decoded from YAML.
+func copyDecoded(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		copied := make(map[string]any, len(value))
+		for k, v := range value {
+			copied[k] = copyDecoded(v)
+		}
+		return copied
+	case map[any]any:
+		copied := make(map[any]any, len(value))
+		for k, v := range value {
+			copied[k] = copyDecoded(v)
+		}
+		return copied
+	case []any:
+		copied := make([]any, len(value))
+		for i, v := range value {
+			copied[i] = copyDecoded(v)
+		}
+		return copied
+	}
+	return value
+}
+
+// itemOf follows items in a decoded document, as listItem follows them in its
+// nodes.
+func itemOf(value any, items []int) (map[string]any, error) {
+	for _, i := range items {
+		if mapping, ok := value.(map[string]any); ok {
+			if olmbundle.Is(mapping) {
+				return nil, errors.New("the object is not in the document as it is installed")
+			}
+			value = mapping["items"]
+		}
+		sequence, ok := value.([]any)
+		if !ok || i < 0 || i >= len(sequence) {
+			return nil, fmt.Errorf("the document has no item %v", items)
+		}
+		value = sequence[i]
+	}
+	item, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("item %v is not a mapping", items)
+	}
+	return item, nil
+}
+
+// ResolveWorkloadLocation is ResolveDocumentLocation for a workload FindWorkload
+// returned.
+func (l *PathLocationResolver) ResolveWorkloadLocation(path string, workload WorkloadDocument) (Location, error) {
+	if len(workload.Items) == 0 {
+		return l.ResolveDocumentLocation(path, workload.Document)
+	}
+	if workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
+		return Location{}, fmt.Errorf("document index [%d] out of range [%d]", workload.Document, len(l.yamlNodes))
+	}
+	l.keepAsRead(workload.Document)
+	item, section := listItem(l.yamlNodes[workload.Document], workload.Items)
+	if item == nil {
+		return Location{}, fmt.Errorf("document [%d] has no item %v", workload.Document, workload.Items)
+	}
+	if section >= 0 {
+		path = olmbundle.SourcePath(section, path)
+	}
+	location, _, err := l.resolveIn(path, item)
+	return location, err
+}
+
 type documentIdentity struct {
-	namespace string
-	index     int
+	apiVersion string
+	// templatedVersion is set when the apiVersion is a template action, and so
+	// unknown before it is rendered.
+	templatedVersion bool
+	namespace        string
+	index            int
+	// items leads from the document to the workload when it is an item of a
+	// List, as WorkloadDocument.Items does. FindDocumentIndex skips such
+	// identities.
+	items []int
 }
 
 func (l *PathLocationResolver) indexDocumentIdentities() {
 	l.identities = make(map[[2]string][]documentIdentity)
 	for i, node := range l.yamlNodes {
 		var doc struct {
-			Kind     string `yaml:"kind"`
-			Metadata struct {
+			// A node, so that a value that is not a string, as an unrendered
+			// template action is, does not hide the document.
+			APIVersion yaml.Node `yaml:"apiVersion"`
+			Kind       string    `yaml:"kind"`
+			Metadata   struct {
 				Name      string `yaml:"name"`
 				Namespace string `yaml:"namespace"`
 			} `yaml:"metadata"`
@@ -701,8 +903,35 @@ func (l *PathLocationResolver) indexDocumentIdentities() {
 		if err := decodeCandidateNode(node, &doc); err != nil {
 			continue
 		}
+		apiVersion, templated := "", false
+		if !doc.APIVersion.IsZero() {
+			// An action without quotes reads as a mapping, not a string.
+			err := doc.APIVersion.Decode(&apiVersion)
+			templated = err != nil || strings.Contains(apiVersion, "{{")
+		}
 		key := [2]string{doc.Kind, doc.Metadata.Name}
-		l.identities[key] = append(l.identities[key], documentIdentity{namespace: doc.Metadata.Namespace, index: i})
+		l.identities[key] = append(l.identities[key], documentIdentity{apiVersion: apiVersion, templatedVersion: templated, namespace: doc.Metadata.Namespace, index: i})
+	}
+	// The items of a List are found where the scanner read its workloads.
+	for _, workload := range l.workloadDocuments {
+		if len(workload.Items) == 0 || workload.Document < 0 || workload.Document >= len(l.yamlNodes) {
+			continue
+		}
+		document, err := l.decodeDocument(workload.Document)
+		if err != nil {
+			continue
+		}
+		item, err := itemOf(document, workload.Items)
+		if err != nil {
+			continue
+		}
+		apiVersion, _ := item["apiVersion"].(string)
+		kind, _ := item["kind"].(string)
+		metadata, _ := item["metadata"].(map[string]any)
+		name, _ := metadata["name"].(string)
+		namespace, _ := metadata["namespace"].(string)
+		key := [2]string{kind, name}
+		l.identities[key] = append(l.identities[key], documentIdentity{apiVersion: apiVersion, templatedVersion: strings.Contains(apiVersion, "{{"), namespace: namespace, index: workload.Document, items: workload.Items})
 	}
 }
 

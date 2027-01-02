@@ -39,7 +39,9 @@ func (h *ManifestResourceHandler) GetResources(ctx context.Context, sessionObj *
 
 	// Read workloads from in-memory YAML/JSON bytes
 	workloads, err := cautils.ReadFile(h.manifestContent, cautils.YAML_FILE_FORMAT)
-	if err != nil {
+	if cautils.OnlySkippedEntries(err) {
+		sessionObj.SkippedManifests = append(sessionObj.SkippedManifests, cautils.ReportSkippedEntries("manifest.yaml", err)...)
+	} else if err != nil {
 		return nil, allResources, nil, nil, err
 	}
 	if len(workloads) == 0 {
@@ -106,6 +108,7 @@ func (h *ManifestResourceHandler) GetResources(ctx context.Context, sessionObj *
 			k8sResources[i] = append(k8sResources[i], ids...)
 		}
 	}
+	addPodTemplateWorkloads(sessionObj.Policies, excludedRulesMap, scanningScope, selected, mappedResources, k8sResources, allResources)
 
 	logger.L().StopSuccess("Done accessing in-memory manifest objects")
 	addSingleResourceToResourceMaps(k8sResources, allResources, selected, offlineResolver)
