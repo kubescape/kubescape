@@ -713,14 +713,14 @@ func containerFieldParent(path string) string {
 
 // writtenAfterPatches reports whether Kustomize may write the field at path, or a field
 // inside it, in a step behind patches: with a replacement or a field of the overlay.
-func writtenAfterPatches(meta kustomizationMeta, replacements []interface{}, resource *replacementTarget, targetKind, targetName, renderedName, path string) bool {
+func writtenAfterPatches(meta kustomizationMeta, replacements []interface{}, resource *replacementTarget, targetKind, path string) bool {
 	return replacementOverwrites(replacements, resource, path) ||
-		overlayFieldWrites(meta, targetKind, targetName, renderedName, path)
+		overlayFieldWrites(meta, resource, targetKind, path)
 }
 
 // overlayFieldWrites reports whether namespace, replicas, or the labels and annotations of
 // the overlay write the field at path or a field inside it. All of them run after patches.
-func overlayFieldWrites(meta kustomizationMeta, targetKind, targetName, renderedName, path string) bool {
+func overlayFieldWrites(meta kustomizationMeta, resource *replacementTarget, targetKind, path string) bool {
 	parts, err := parseYAMLPath(path)
 	if err != nil {
 		return false
@@ -729,10 +729,9 @@ func overlayFieldWrites(meta kustomizationMeta, targetKind, targetName, rendered
 		return true
 	}
 	if fieldPathCovers("spec.replicas", parts, &replacementTarget{}) && slices.ContainsFunc(meta.Replicas, func(raw interface{}) bool {
-		// Kustomize also accepts a name from before a prefix or suffix was added.
 		replica, _ := raw.(map[string]interface{})
 		name, _ := replica["name"].(string)
-		return targetName == "" || strings.Contains(renderedName, name)
+		return resource.mayHaveHadName(name)
 	}) {
 		return true
 	}
@@ -1059,7 +1058,7 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		return nil, err
 	}
 	resource := &replacementTarget{object: workingObj, replacements: replacements}
-	if len(replacements) > 0 {
+	if len(replacements) > 0 || len(meta.Replicas) > 0 {
 		sources := &overlaySources{root: sourceRoot, kind: fix.Resource.GetKind(), name: fix.Resource.GetName(), namespace: fix.Resource.GetNamespace()}
 		if sources.readDir(overlayDir) {
 			resource.sources = sources
@@ -1086,7 +1085,7 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 		if replacementOverwrites(replacements, resource, efp.Path) {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: a replacement overwrites it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
-		if overlayFieldWrites(meta, selectKind, selectName, fix.Resource.GetName(), efp.Path) || overlayImagesChange(meta.Images, efp) {
+		if overlayFieldWrites(meta, resource, selectKind, efp.Path) || overlayImagesChange(meta.Images, efp) {
 			return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay writes it after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName())
 		}
 		remapped, err := remapContainerFixPath(workingObj, originObj, efp, meta, selfPatchName, overlayDir, sourceRoot)
@@ -1107,7 +1106,7 @@ func buildOverlayPatchForResource(fix ResourceFixInfo, opts ...interface{}) ([]k
 					return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), field)
 				}
 			}
-			if parent != "" && writtenAfterPatches(meta, replacements, resource, selectKind, selectName, fix.Resource.GetName(), parent) {
+			if parent != "" && writtenAfterPatches(meta, replacements, resource, selectKind, parent) {
 				return nil, fmt.Errorf("unsupported: cannot fix %s in %s/%s: the overlay may create %s after the remediation", efp.Path, fix.Resource.GetKind(), fix.Resource.GetName(), parent)
 			}
 		}
