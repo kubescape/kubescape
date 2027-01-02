@@ -105,6 +105,7 @@ type OPAProcessor struct {
 	compiledMu             sync.RWMutex
 	preparedQueries        map[string]rego.PreparedEvalQuery
 	preparedMu             sync.RWMutex
+	signatures             signatureCache // see withSignatureCache
 	mu                     sync.Mutex
 	evaluated              bool // set once evaluation/finalization begins
 	// ControlTimeout, when non-zero, bounds the evaluation time of a single
@@ -3250,6 +3251,7 @@ func (opap *OPAProcessor) runRegoOnK8s(ctx context.Context, rule *reporthandling
 	}
 
 	ctx = withCosignPolicy(ctx, ruleRegoDependenciesData.PostureControlInputs)
+	ctx = withSignatureCache(ctx, &opap.signatures)
 	results, err := opap.regoEval(ctx, k8sObjects, pq)
 	if err != nil {
 		return nil, fmt.Errorf("rule '%s': rego eval failed: %w", rule.Name, err)
