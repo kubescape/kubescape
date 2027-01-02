@@ -552,10 +552,16 @@ var safeFieldRules = map[string][]safeFieldRule{
 // referenceBlockRule places a block that names a Secret, rather than holding
 // its content, at one documented Kubernetes location. list is the shape of the
 // block's own segment: a reference list (imagePullSecrets) is reached through
-// an element, a reference object (a secret volume source) is not.
+// an element, a reference object (a secret volume source) is not. key, when
+// set, is the block's name in the schema: it and its parents then have to be
+// spelled exactly like there, since another spelling is not a Kubernetes field.
+// fields, when set, are the only fields directly inside the block that the rule
+// shows; anything else in it, or below them, stays hidden.
 type referenceBlockRule struct {
 	safeFieldRule
-	list bool
+	list   bool
+	key    string
+	fields []string
 }
 
 // referenceBlockRules lists Kubernetes blocks whose names match a
@@ -568,12 +574,9 @@ type referenceBlockRule struct {
 //
 // Like safeFieldRules, each block is pinned to its full canonical location on
 // a built-in kind: a custom resource's spec.envFrom[0].secretRef is not a
-// Kubernetes reference, so a credential nested under it stays hidden. Other
-// references are not listed, so the names
-// inside them stay hidden: a CSI volume's nodePublishSecretRef, a
-// PersistentVolume's csi.*SecretRef, and the secretRef of volume sources such
-// as cephfs, rbd or iscsi. That fails closed, at the cost of hiding a
-// Secret's name there.
+// Kubernetes reference, so a credential nested under it stays hidden. A
+// reference that is not listed fails closed, at the cost of hiding a Secret's
+// name there.
 var referenceBlockRules = map[string][]referenceBlockRule{
 	// SecretVolumeSource, and a projected volume's SecretProjection.
 	"secret": {
@@ -591,11 +594,25 @@ var referenceBlockRules = map[string][]referenceBlockRule{
 	"secrets": {
 		{safeFieldRule: safeFieldRule{kinds: []string{"ServiceAccount"}}, list: true},
 	},
-	// A container's EnvVarSource.secretKeyRef and EnvFromSource.secretRef.
+	// A container's EnvVarSource.secretKeyRef.
 	"secretkeyref": containerReferenceRules(
 		parentSegment{key: "env", list: true}, parentSegment{key: "valueFrom"},
 	),
-	"secretref": containerReferenceRules(parentSegment{key: "envFrom", list: true}),
+	// The secretRef of EnvFromSource, and of the volume sources that have one.
+	"secretref": append(
+		containerReferenceRules(parentSegment{key: "envFrom", list: true}),
+		append(
+			podVolumeReferenceRules("secretRef", "cephfs", "cinder", "flexVolume", "iscsi", "rbd", "scaleIO", "storageos"),
+			persistentVolumeReferenceRules("secretRef", "cephfs", "cinder", "flexVolume", "iscsi", "rbd", "scaleIO", "storageos")...,
+		)...,
+	),
+	// The references of a CSI volume. Only nodePublishSecretRef also exists on
+	// a PodSpec's volume.
+	"nodepublishsecretref":       append(podVolumeReferenceRules("nodePublishSecretRef", "csi"), persistentVolumeReferenceRules("nodePublishSecretRef", "csi")...),
+	"nodestagesecretref":         persistentVolumeReferenceRules("nodeStageSecretRef", "csi"),
+	"nodeexpandsecretref":        persistentVolumeReferenceRules("nodeExpandSecretRef", "csi"),
+	"controllerpublishsecretref": persistentVolumeReferenceRules("controllerPublishSecretRef", "csi"),
+	"controllerexpandsecretref":  persistentVolumeReferenceRules("controllerExpandSecretRef", "csi"),
 }
 
 // containerReferenceRules places a reference block at parents inside each
@@ -610,20 +627,72 @@ func containerReferenceRules(parents ...parentSegment) []referenceBlockRule {
 	return rules
 }
 
-// isReferenceBlock reports whether the last of segments is one of
-// referenceBlockRules' blocks, in its documented shape and location.
-func isReferenceBlock(kind string, segments []pathSegment) bool {
-	block := segments[len(segments)-1]
+// podVolumeReferenceRules places the reference block key in the given volume
+// sources of a PodSpec. It is a LocalObjectReference there, which has only a name.
+func podVolumeReferenceRules(key string, sources ...string) []referenceBlockRule {
+	var rules []referenceBlockRule
+	for _, source := range sources {
+		rules = append(rules, referenceBlockRule{
+			safeFieldRule: safeFieldRule{onPodSpec: true, podSpecParents: []parentSegment{{key: "volumes", list: true}, {key: source}}},
+			key:           key,
+			fields:        []string{"name"},
+		})
+	}
+	return rules
+}
+
+// persistentVolumeReferenceRules places the reference block key in the given volume
+// sources of a PersistentVolume, where it also names the Secret's namespace.
+func persistentVolumeReferenceRules(key string, sources ...string) []referenceBlockRule {
+	var rules []referenceBlockRule
+	for _, source := range sources {
+		rules = append(rules, referenceBlockRule{
+			safeFieldRule: safeFieldRule{kinds: []string{"PersistentVolume"}, parents: mapPath("spec", source)},
+			key:           key,
+			fields:        []string{"name", "namespace"},
+		})
+	}
+	return rules
+}
+
+// isReferenceBlock reports whether segments[i] is one of referenceBlockRules'
+// blocks, in its documented shape and location, and the segments below it are
+// ones that the rule shows.
+func isReferenceBlock(kind string, segments []pathSegment, i int) bool {
+	block := segments[i]
 	name := normalizeFieldName(block.Key)
 	for _, rule := range referenceBlockRules[name] {
-		if rule.list != (block.Index >= 0) {
+		if rule.list != (block.Index >= 0) || !rule.shows(segments[i+1:]) {
 			continue
 		}
-		if matchesSafeFieldRule(rule.safeFieldRule, kind, segments[:len(segments)-1]) {
+		want, ok := rule.location(kind)
+		if ok && equalParentPath(segments[:i], want) && rule.spells(segments[:i+1], want) {
 			return true
 		}
 	}
 	return false
+}
+
+// spells reports whether path, a block below the parents that want already
+// matched, is spelled the way the rule asks for.
+func (r referenceBlockRule) spells(path []pathSegment, want []parentSegment) bool {
+	if r.key == "" {
+		return true
+	}
+	for i := range want {
+		if path[i].Key != want[i].key {
+			return false
+		}
+	}
+	return path[len(want)].Key == r.key
+}
+
+// shows reports whether the rule covers the segments below its block.
+func (r referenceBlockRule) shows(below []pathSegment) bool {
+	if len(r.fields) == 0 {
+		return true
+	}
+	return len(below) == 1 && below[0].Index < 0 && slices.Contains(r.fields, below[0].Key)
 }
 
 // normalizeFieldName lowercases a path segment's key and strips separators, so
@@ -678,17 +747,21 @@ func matchesSafeField(kind, name string, parents []pathSegment) bool {
 // matchesSafeFieldRule reports whether kind and parents place a field at
 // rule's documented location.
 func matchesSafeFieldRule(rule safeFieldRule, kind string, parents []pathSegment) bool {
-	if rule.onPodSpec {
-		prefix, ok := podSpecPrefixes[kind]
-		if !ok {
-			return false
-		}
-		canonical := make([]parentSegment, 0, len(prefix)+len(rule.podSpecParents))
-		canonical = append(canonical, prefix...)
-		canonical = append(canonical, rule.podSpecParents...)
-		return equalParentPath(parents, canonical)
+	want, ok := rule.location(kind)
+	return ok && equalParentPath(parents, want)
+}
+
+// location returns the parents that the rule documents on kind, or false if it
+// has none there.
+func (r safeFieldRule) location(kind string) ([]parentSegment, bool) {
+	if !r.onPodSpec {
+		return r.parents, slices.Contains(r.kinds, kind)
 	}
-	return slices.Contains(rule.kinds, kind) && equalParentPath(parents, rule.parents)
+	prefix, ok := podSpecPrefixes[kind]
+	if !ok {
+		return nil, false
+	}
+	return slices.Concat(prefix, r.podSpecParents), true
 }
 
 // hasSecretShapedFieldName reports whether path's final segment, or any
@@ -717,11 +790,10 @@ func hasSecretShapedFieldName(kind string, segments []pathSegment) bool {
 		return true
 	}
 	for i := range last {
-		ancestor := segments[:i+1]
-		if isReferenceBlock(kind, ancestor) {
+		if isReferenceBlock(kind, segments, i) {
 			continue
 		}
-		if isSecretShapedSegment(kind, ancestor) {
+		if isSecretShapedSegment(kind, segments[:i+1]) {
 			return true
 		}
 	}
