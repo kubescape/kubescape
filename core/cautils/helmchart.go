@@ -255,10 +255,10 @@ func (hc *HelmChart) Provenance() map[string]helmprovenance.Provenance {
 
 // GetWorkloadsWithDefaultValues renders chart template using the default values and returns a map of source file to its workloads
 func (hc *HelmChart) GetWorkloadsWithDefaultValues() (map[string][]workloadinterface.IMetadata, []error) {
-	return hc.GetWorkloads(hc.GetDefaultValues())
+	return hc.GetWorkloads(nil)
 }
 
-// GetWorkloads renders chart template using the provided values and returns a map of source (absolute) file path to its workloads.
+// GetWorkloads renders chart template using the provided values over the chart's defaults and returns a map of source (absolute) file path to its workloads.
 // Equivalent to GetWorkloadsWithOptions(values, ReleaseOptions{}).
 func (hc *HelmChart) GetWorkloads(values map[string]any) (map[string][]workloadinterface.IMetadata, []error) {
 	return hc.GetWorkloadsWithOptions(values, helmchartutil.ReleaseOptions{})
