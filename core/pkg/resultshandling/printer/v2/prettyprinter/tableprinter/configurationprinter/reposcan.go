@@ -55,7 +55,9 @@ func (rp *RepoPrinter) PrintCategoriesTables(writer io.Writer, summaryDetails *r
 		}
 	}
 
-	if !tableRendered {
+	if len(summaryDetails.Controls) == 0 {
+		fmt.Fprintln(writer, "No controls were evaluated")
+	} else if !tableRendered {
 		fmt.Fprintln(writer, gchalk.WithGreen().Bold("All controls passed. No issues found"))
 	}
 
