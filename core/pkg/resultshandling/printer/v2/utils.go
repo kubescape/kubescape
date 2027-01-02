@@ -582,6 +582,22 @@ func setPkgNameToScoreMap(cves []imageprinter.CVE, pkgScores map[string]*imagepr
 	}
 }
 
+// applyVEXStatus attaches the verified status for a match. A report shows the
+// metadata ID, but a VEX statement can name either that ID or the match's own
+// ID, and the status belongs to the same match either way.
+func applyVEXStatus(cve *imageprinter.CVE, matchID string, vexStatuses map[string]cautils.VexStatus) {
+	for _, id := range []string{cve.ID, matchID} {
+		if id == "" {
+			continue
+		}
+		if vexStatus, ok := vexStatuses[cautils.VEXStatusKey(id)]; ok {
+			cve.VexStatus = vexStatus.Status
+			cve.VexJustification = vexStatus.Justification
+			return
+		}
+	}
+}
+
 func extractCVEs(matches match.Matches, image string, vexStatuses map[string]cautils.VexStatus) []imageprinter.CVE {
 	var CVEs []imageprinter.CVE
 	if n := matches.Count(); n > 0 {
@@ -605,10 +621,7 @@ func extractCVEs(matches match.Matches, image string, vexStatuses map[string]cau
 			cve.KEVKnown = true
 			cve.EPSS = highestEPSS(m.Vulnerability.Metadata.EPSS)
 		}
-		if vexStatus, ok := vexStatuses[cautils.VEXStatusKey(cve.ID)]; ok {
-			cve.VexStatus = vexStatus.Status
-			cve.VexJustification = vexStatus.Justification
-		}
+		applyVEXStatus(&cve, m.Vulnerability.ID, vexStatuses)
 		CVEs = append(CVEs, cve)
 	}
 	return CVEs

@@ -2030,3 +2030,43 @@ func TestSetPkgNameToScoreMap_CanonicalizesSeverityKeys(t *testing.T) {
 		assert.Equal(t, 2*utils.ImageSeverityToInt("High")+utils.ImageSeverityToInt("Unknown"), pkgSummary.Score)
 	})
 }
+
+// TestExtractCVEsPreservesVEXStatusKeyedByMatchID pins that a verified VEX
+// statement that names the match ID still applies when the report shows the
+// metadata ID. The status must not leak to an unrelated match.
+func TestExtractCVEsPreservesVEXStatusKeyedByMatchID(t *testing.T) {
+	newMatch := func(matchID, metadataID, pkgName string) match.Match {
+		return match.Match{
+			Package: pkg.Package{ID: pkg.ID(pkgName), Name: pkgName, Version: "1.0.0"},
+			Vulnerability: vulnerability.Vulnerability{
+				Reference: vulnerability.Reference{ID: matchID},
+				Metadata: &vulnerability.Metadata{
+					ID:       metadataID,
+					Severity: "High",
+				},
+			},
+		}
+	}
+	matches := match.NewMatches(
+		newMatch("GHSA-aaaa-bbbb-cccc", "CVE-2026-1111", "openssl"),
+		newMatch("GHSA-dddd-eeee-ffff", "CVE-2026-2222", "zlib"),
+	)
+
+	got := extractCVEs(matches, "registry.example.com/app:v1", map[string]cautils.VexStatus{
+		"GHSA-aaaa-bbbb-cccc": {
+			Status:        "not_affected",
+			Justification: "component_not_present",
+		},
+	})
+
+	byID := make(map[string]imageprinter.CVE, len(got))
+	for _, cve := range got {
+		byID[cve.ID] = cve
+	}
+
+	assert.Equal(t, "not_affected", byID["CVE-2026-1111"].VexStatus,
+		"a status keyed by the match ID must survive the metadata ID substitution")
+	assert.Equal(t, "component_not_present", byID["CVE-2026-1111"].VexJustification)
+	assert.Empty(t, byID["CVE-2026-2222"].VexStatus,
+		"the status must not apply to an unrelated match")
+}
