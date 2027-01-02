@@ -450,6 +450,9 @@ func (lp *LoadPolicy) ListControlInfos() ([]ControlInfo, error) {
 
 	results := make([]ControlInfo, 0, len(orderedIDs))
 	for _, id := range orderedIDs {
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
 		info := controlsMap[id]
 		sort.Strings(info.Frameworks)
 		results = append(results, *info)
