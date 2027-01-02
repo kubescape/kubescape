@@ -192,6 +192,13 @@ func convertCRDObjectToPosturePoliciesWithNamespaceResolver(
 	if !expiresAtFound {
 		expiresAt = ""
 	}
+	// Validate CRD-level expiresAt once before iterating posture entries so an
+	// invalid timestamp logs a single warning per CRD via GetExceptions.
+	if expiresAt != "" {
+		if _, err := time.Parse(time.RFC3339, expiresAt); err != nil {
+			return nil, fmt.Errorf("invalid expiresAt %q: %w", expiresAt, err)
+		}
+	}
 	postureItems, postureFound, err := unstructured.NestedSlice(obj.Object, "spec", "posture")
 	if err != nil {
 		return nil, fmt.Errorf("read posture: %w", err)
@@ -230,6 +237,11 @@ func convertCRDObjectToPosturePoliciesWithNamespaceResolver(
 		frameworkName, _ := item["frameworkName"].(string)
 		policy, err := convertSecurityExceptionToPosturePolicy(name, controlID, frameworkName, action, expiresAt, reason, resources, objectSelector)
 		if err != nil {
+			logger.L().Warning(fmt.Sprintf("skipping %s posture entry that failed to convert to posture exception", kind),
+				helpers.String("name", name),
+				helpers.String("namespace", obj.GetNamespace()),
+				helpers.String("controlID", controlID),
+				helpers.Error(err))
 			continue
 		}
 		attrs := securityexception.CRDReferenceAttributes(securityexception.CRDReference{

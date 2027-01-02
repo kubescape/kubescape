@@ -3,10 +3,16 @@ package getter
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/armosec/armoapi-go/armotypes"
 	"github.com/armosec/armoapi-go/identifiers"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
+	"github.com/kubescape/go-logger/prettylogger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -1060,5 +1066,190 @@ func TestCRDExceptionsGetter_NilListPage(t *testing.T) {
 		policies, err := getter.GetExceptions(context.Background(), "cluster-a")
 		require.NoError(t, err)
 		assert.Empty(t, policies)
+	})
+}
+
+func captureGetterWarnings(t *testing.T, fn func()) string {
+	t.Helper()
+	origLogger := logger.L().LoggerName()
+	origLevel := logger.L().GetLevel()
+	origWriter := logger.L().GetWriter()
+
+	logFile, err := os.CreateTemp(t.TempDir(), "getter-warning-*")
+	require.NoError(t, err)
+
+	logger.InitLogger(prettylogger.LoggerName)
+	require.NoError(t, logger.L().SetLevel(helpers.WarningLevel.String()))
+	logger.L().SetWriter(logFile)
+	t.Cleanup(func() {
+		logger.InitLogger(origLogger)
+		_ = logger.L().SetLevel(origLevel)
+		logger.L().SetWriter(origWriter)
+		_ = logFile.Close()
+	})
+
+	fn()
+
+	require.NoError(t, logFile.Sync())
+	b, err := os.ReadFile(logFile.Name())
+	require.NoError(t, err)
+	return string(b)
+}
+
+func TestCRDExceptionsGetter_InvalidActionAndExpiresAt(t *testing.T) {
+	listKinds := map[schema.GroupVersionResource]string{
+		securityExceptionGVR:        "SecurityExceptionList",
+		clusterSecurityExceptionGVR: "ClusterSecurityExceptionList",
+	}
+
+	t.Run("invalid action skips only bad entry and warns", func(t *testing.T) {
+		dynamicClient := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds,
+			&unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "kubescape.io/v1beta1",
+				"kind":       "SecurityException",
+				"metadata":   map[string]any{"name": "se-bad-action", "namespace": "team-a"},
+				"spec": map[string]any{
+					"posture": []any{
+						map[string]any{"controlID": "C-0001", "action": "ignre"},
+						map[string]any{"controlID": "C-0002", "action": "ignore"},
+					},
+				},
+			}},
+		)
+
+		getter := NewCRDExceptionsGetterWithClients(dynamicClient, nil)
+		var policies []armotypes.PostureExceptionPolicy
+		var err error
+		logOutput := captureGetterWarnings(t, func() {
+			policies, err = getter.GetExceptions(context.Background(), "cluster-a")
+		})
+
+		require.NoError(t, err)
+		require.Len(t, policies, 1)
+		assert.Equal(t, "C-0002", policies[0].PosturePolicies[0].ControlID)
+		assert.True(t, policies[0].IsDisable())
+		assert.Contains(t, logOutput, "SecurityException")
+		assert.Contains(t, logOutput, "se-bad-action")
+		assert.Contains(t, logOutput, "team-a")
+		assert.Contains(t, logOutput, "C-0001")
+		assert.Contains(t, logOutput, "unknown action")
+		assert.Contains(t, logOutput, "ignre")
+	})
+
+	t.Run("invalid expiresAt skips SecurityException once and warns", func(t *testing.T) {
+		dynamicClient := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds,
+			&unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "kubescape.io/v1beta1",
+				"kind":       "SecurityException",
+				"metadata":   map[string]any{"name": "se-bad-expiry", "namespace": "team-a"},
+				"spec": map[string]any{
+					"expiresAt": "not-a-timestamp",
+					"posture": []any{
+						map[string]any{"controlID": "C-0001", "action": "ignore"},
+						map[string]any{"controlID": "C-0002", "action": "alert_only"},
+					},
+				},
+			}},
+			&unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "kubescape.io/v1beta1",
+				"kind":       "SecurityException",
+				"metadata":   map[string]any{"name": "se-valid", "namespace": "team-a"},
+				"spec": map[string]any{
+					"posture": []any{
+						map[string]any{"controlID": "C-0003", "action": "ignore"},
+					},
+				},
+			}},
+		)
+
+		getter := NewCRDExceptionsGetterWithClients(dynamicClient, nil)
+		var policies []armotypes.PostureExceptionPolicy
+		var err error
+		logOutput := captureGetterWarnings(t, func() {
+			policies, err = getter.GetExceptions(context.Background(), "cluster-a")
+		})
+
+		require.NoError(t, err)
+		require.Len(t, policies, 1)
+		assert.Equal(t, "C-0003", policies[0].PosturePolicies[0].ControlID)
+		assert.Equal(t, 1, strings.Count(logOutput, "invalid expiresAt"), "expected one warning per CRD, got:\n%s", logOutput)
+		assert.Contains(t, logOutput, "SecurityException")
+		assert.Contains(t, logOutput, "se-bad-expiry")
+		assert.Contains(t, logOutput, "team-a")
+		assert.Contains(t, logOutput, "not-a-timestamp")
+	})
+
+	t.Run("invalid expiresAt skips ClusterSecurityException once and warns", func(t *testing.T) {
+		dynamicClient := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds,
+			&unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "kubescape.io/v1beta1",
+				"kind":       "ClusterSecurityException",
+				"metadata":   map[string]any{"name": "cse-bad-expiry"},
+				"spec": map[string]any{
+					"expiresAt": "not-a-timestamp",
+					"posture": []any{
+						map[string]any{"controlID": "C-0004", "action": "ignore"},
+						map[string]any{"controlID": "C-0005", "action": "alert_only"},
+					},
+				},
+			}},
+		)
+
+		getter := NewCRDExceptionsGetterWithClients(dynamicClient, nil)
+		var policies []armotypes.PostureExceptionPolicy
+		var err error
+		logOutput := captureGetterWarnings(t, func() {
+			policies, err = getter.GetExceptions(context.Background(), "cluster-a")
+		})
+
+		require.NoError(t, err)
+		assert.Empty(t, policies)
+		assert.Equal(t, 1, strings.Count(logOutput, "invalid expiresAt"), "expected one warning per CRD, got:\n%s", logOutput)
+		assert.Contains(t, logOutput, "ClusterSecurityException")
+		assert.Contains(t, logOutput, "cse-bad-expiry")
+		assert.Contains(t, logOutput, "not-a-timestamp")
+	})
+
+	t.Run("valid actions and RFC3339 expiresAt convert without warning", func(t *testing.T) {
+		const validExpiry = "2030-01-02T03:04:05Z"
+		wantExpiry, err := time.Parse(time.RFC3339, validExpiry)
+		require.NoError(t, err)
+
+		dynamicClient := fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds,
+			&unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "kubescape.io/v1beta1",
+				"kind":       "SecurityException",
+				"metadata":   map[string]any{"name": "se-valid-all", "namespace": "team-a"},
+				"spec": map[string]any{
+					"expiresAt": validExpiry,
+					"posture": []any{
+						map[string]any{"controlID": "C-0010", "action": "ignore"},
+						map[string]any{"controlID": "C-0011", "action": "alert_only"},
+						map[string]any{"controlID": "C-0012", "action": ""},
+					},
+				},
+			}},
+		)
+
+		getter := NewCRDExceptionsGetterWithClients(dynamicClient, nil)
+		var policies []armotypes.PostureExceptionPolicy
+		logOutput := captureGetterWarnings(t, func() {
+			policies, err = getter.GetExceptions(context.Background(), "cluster-a")
+		})
+
+		require.NoError(t, err)
+		require.Len(t, policies, 3)
+		assert.Empty(t, logOutput)
+
+		assert.Equal(t, "C-0010", policies[0].PosturePolicies[0].ControlID)
+		assert.True(t, policies[0].IsDisable())
+		assert.Equal(t, "C-0011", policies[1].PosturePolicies[0].ControlID)
+		assert.True(t, policies[1].IsAlertOnly())
+		assert.Equal(t, "C-0012", policies[2].PosturePolicies[0].ControlID)
+		assert.True(t, policies[2].IsAlertOnly())
+		for _, p := range policies {
+			require.NotNil(t, p.ExpirationDate)
+			assert.True(t, p.ExpirationDate.Equal(wantExpiry))
+		}
 	})
 }
