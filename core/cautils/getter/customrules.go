@@ -4,11 +4,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/armosec/armoapi-go/armotypes"
+	"github.com/kubescape/go-logger"
+	"github.com/kubescape/go-logger/helpers"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/kubescape/v4/core/pkg/ruledir"
 	"github.com/kubescape/opa-utils/reporthandling"
@@ -113,6 +116,9 @@ func LoadCustomRulesDeferred(path string) (*LoadedCustomRules, error) {
 			controls, err := controlsFromYAMLFile(path)
 			if err != nil {
 				return nil, err
+			}
+			if len(controls) == 0 {
+				return nil, fmt.Errorf("no ValidatingAdmissionPolicy found in custom rules file %q", path)
 			}
 			if err := rejectDuplicateControls(controls); err != nil {
 				return nil, err
@@ -363,15 +369,24 @@ func controlFromRegoFile(file string) (reporthandling.Control, error) {
 // but a bundle separated by `---` is accepted too, so a user can keep the
 // manifest they already apply to a cluster. Each rule keeps only its own
 // document, which the CEL evaluator parses independently at scan time.
+//
+// That manifest often holds the policy's binding or params as well. They are not
+// rules, so they are skipped with a warning. A file without any policy gives no
+// controls.
 func controlsFromYAMLFile(file string) ([]reporthandling.Control, error) {
 	raw, err := ruledir.ReadFile(file)
 	if err != nil {
 		return nil, fmt.Errorf("read custom rule %q: %w", file, err)
 	}
 
-	documents, err := cel.ParseVAPDocuments(raw)
+	documents, skipped, err := cel.ParseVAPManifest(raw)
 	if err != nil {
 		return nil, fmt.Errorf("custom rule %q: %w", file, err)
+	}
+	if len(skipped) > 0 {
+		slices.Sort(skipped)
+		logger.L().Warning("custom rules file holds objects that are not policies, skipping them",
+			helpers.String("file", file), helpers.String("kinds", strings.Join(slices.Compact(skipped), ", ")))
 	}
 
 	controls := make([]reporthandling.Control, 0, len(documents))

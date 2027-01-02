@@ -657,7 +657,7 @@ metadata:
 	fw, err := LoadCustomRules(f)
 	require.Error(t, err)
 	assert.Nil(t, fw)
-	assert.Contains(t, err.Error(), "expected admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy")
+	assert.Contains(t, err.Error(), "no ValidatingAdmissionPolicy found")
 }
 
 func TestLoadCustomRules_VAPWithNoValidations_Rejected(t *testing.T) {
@@ -826,9 +826,9 @@ spec:
     - expression: "true"
 ---
 apiVersion: v1
-kind: Pod
+kind: ValidatingAdmissionPolicy
 metadata:
-  name: not-a-policy
+  name: wrong-api-version
 `
 	require.NoError(t, os.WriteFile(f, []byte(content), 0o600))
 

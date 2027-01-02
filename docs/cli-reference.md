@@ -743,7 +743,11 @@ target. Every policy document must declare a `metadata.name` (nameless policies
 are rejected with an error; Kubescape does not derive control IDs from file names).
 A file may hold more than one policy separated by `---`, as in a
 manifest passed to `kubectl apply`; each document becomes its own
-`custom-<metadata.name>` control. Policies that narrow with
+`custom-<metadata.name>` control. Other objects in the file, such as a
+`ValidatingAdmissionPolicyBinding` or the params of a policy, are skipped with a
+warning, so the output of `kubescape vap deploy-library` can be used as it is. A
+binding in a custom rules file does not limit its policy: the policy runs on every
+resource its `matchConstraints` target. Policies that narrow with
 `namespaceSelector` are refused because the offline scan cannot guarantee the
 namespace labels admission uses.
 

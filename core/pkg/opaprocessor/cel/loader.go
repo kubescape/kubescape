@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/kubescape/kubescape/v4/internal/textencoding"
@@ -273,6 +274,46 @@ type VAPDocument struct {
 // An empty stream is still an error, because a custom rule file that declares
 // no policy would otherwise disappear silently.
 func ParseVAPDocuments(data []byte) ([]VAPDocument, error) {
+	documents, err := splitVAPStream(data)
+	if err != nil {
+		return nil, err
+	}
+	parsed, _, err := parseVAPStream(documents, func([]byte) string { return "" })
+	return parsed, err
+}
+
+// ParseVAPManifest is ParseVAPDocuments for a manifest a user applies to a
+// cluster, which usually holds more than the policies: their bindings, or the
+// params they read. Those objects are skipped, and skipped names their kinds in
+// order, so the caller can say what was not evaluated. A manifest may hold no
+// policy at all; parsed is empty then.
+func ParseVAPManifest(data []byte) (parsed []VAPDocument, skipped []string, err error) {
+	documents, err := splitVAPStream(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	return parseVAPStream(documents, otherKind)
+}
+
+// otherKind returns the kind of a document that declares an object other than a
+// ValidatingAdmissionPolicy, or "" for one that has to parse as a policy. A
+// document without an apiVersion or a kind is not skipped, and neither is a
+// list, since it may hold policies: both are errors instead of a policy that
+// disappears.
+func otherKind(document []byte) string {
+	var object metav1.TypeMeta
+	if err := k8syaml.Unmarshal(document, &object); err != nil {
+		return ""
+	}
+	if object.APIVersion == "" || object.Kind == vapKind || strings.HasSuffix(object.Kind, "List") {
+		return ""
+	}
+	return object.Kind
+}
+
+// splitVAPStream returns the YAML and JSON documents in data. An empty stream is
+// an error.
+func splitVAPStream(data []byte) ([][]byte, error) {
 	chunks, err := splitYAMLDocuments(data)
 	if err != nil {
 		return nil, err
@@ -288,21 +329,30 @@ func ParseVAPDocuments(data []byte) ([]VAPDocument, error) {
 		}
 		documents = append(documents, values...)
 	}
+	return documents, nil
+}
 
-	parsed := make([]VAPDocument, 0, len(documents))
+// parseVAPStream parses each document as a policy, except those skip returns a
+// kind for.
+func parseVAPStream(documents [][]byte, skip func([]byte) string) (parsed []VAPDocument, skipped []string, err error) {
+	parsed = make([]VAPDocument, 0, len(documents))
 	for i, document := range documents {
+		if kind := skip(document); kind != "" {
+			skipped = append(skipped, kind)
+			continue
+		}
 		vap, err := parseVAPDocument(document)
 		if err != nil {
 			// A bundle with one bad policy reports which document failed;
 			// a single-document error keeps its existing shape.
 			if len(documents) > 1 {
-				return nil, fmt.Errorf("document %d: %w", i+1, err)
+				return nil, nil, fmt.Errorf("document %d: %w", i+1, err)
 			}
-			return nil, err
+			return nil, nil, err
 		}
 		parsed = append(parsed, VAPDocument{VAP: vap, Raw: document})
 	}
-	return parsed, nil
+	return parsed, skipped, nil
 }
 
 // ParseVAP parses a standalone ValidatingAdmissionPolicy from raw YAML/JSON data,
