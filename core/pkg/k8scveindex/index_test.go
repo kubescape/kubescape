@@ -144,8 +144,35 @@ func TestLookupInlineBoldFixedHeader(t *testing.T) {
 			},
 		},
 		{
-			name:    "open-ended range with unparseable inline fixed version stays unattributed",
+			name:    "issue 7919 exact input attributes bare inline fixed version to sole component",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Versions:** v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+			},
+		},
+		{
+			name:    "open-ended range with bare inline fixed version attributes to sole component",
 			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions:** v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+				{"kubelet", "1.30.2", NotApplicable},
+				{"kubelet", "1.31.0", Unattributed},
+			},
+		},
+		{
+			name:    "multi-component affected section with bare inline fixed version stays unattributed",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n- kube-apiserver >= v1.30.0\n**Fixed Versions:** v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+				{"kubelet", "1.30.1", Unattributed},
+				{"kube-apiserver", "1.30.0", Unattributed},
+			},
+		},
+		{
+			name:    "single-component affected section with non-full bare inline fixed version stays unattributed",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions:** v1.30\n",
 			checks: []check{
 				{"kubelet", "1.30.0", Unattributed},
 				{"kubelet", "1.30.1", Unattributed},
@@ -218,6 +245,38 @@ func TestLookupInlineBoldFixedHeader(t *testing.T) {
 			checks: []check{
 				{"kubelet", "1.30.0", Applicable},
 				{"kubelet", "1.30.1", NotApplicable},
+			},
+		},
+		{
+			name:    "annotated bold affected header terminates fixed section",
+			content: "**Fixed Versions:**\n- kubelet v1.30.1\n**Affected Versions (kubelet):**\n- kubelet v1.30.0\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+			},
+		},
+		{
+			name:    "horizontal whitespace around colon and annotation in bold headers",
+			content: "**Affected Versions (kubelet) :**\n- kubelet >= v1.30.0\n**Fixed Versions (kubelet) :** kubelet v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+			},
+		},
+		{
+			name:    "bold fixed versions prose before valid sections is ignored",
+			content: "**Fixed versions** are listed below after triage.\n\n**Affected Versions:**\n- kubelet <= v1.30.0\n\n**Fixed Versions:**\n- kubelet v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+			},
+		},
+		{
+			name:    "unparseable text after genuine colon fixed label stays unattributed",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions:** TBD after triage\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+				{"kubelet", "1.30.1", Unattributed},
 			},
 		},
 	}

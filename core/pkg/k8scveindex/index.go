@@ -80,9 +80,16 @@ func Parse(r io.Reader) (*Index, error) {
 		if heading, lines, ok := sectionWithHeading(item.ContentText, fixedHeader); ok {
 			if rest, hasInline := boldInlineRest(heading); hasInline {
 				// Require the entire inline value to parse into component-qualified
-				// releases; otherwise leave the entry unattributed rather than
-				// dropping unconsumed release text.
-				parts, ok := inlineFixedParts(rest)
+				// releases (allowing a bare full release only when the affected
+				// section names a single component); otherwise leave the entry
+				// unattributed rather than dropping unconsumed release text.
+				var soleComponent string
+				if len(e.affected) == 1 {
+					for c := range e.affected {
+						soleComponent = c
+					}
+				}
+				parts, ok := inlineFixedParts(rest, soleComponent)
 				if !ok {
 					e.affected = nil
 				} else {

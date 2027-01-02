@@ -112,6 +112,12 @@ func TestAffectedSection(t *testing.T) {
 			found:   true,
 		},
 		{
+			name:    "annotated bold fixed versions header ends affected section",
+			content: "**Affected Versions (kubelet) :**\n- kubelet <= v1.30.0\n**Fixed Versions (kubelet) :**\n- kubelet v1.30.1",
+			want:    []string{"- kubelet <= v1.30.0"},
+			found:   true,
+		},
+		{
 			name:    "bold affected prose does not end affected section",
 			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Affected versions are under investigation.**",
 			want:    []string{"- kubelet <= v1.30.0", "**Affected versions are under investigation.**"},
@@ -157,6 +163,13 @@ func TestAffectedSection(t *testing.T) {
 
 func TestFixedSectionTerminatesOnInlineAffectedHeader(t *testing.T) {
 	content := "**Fixed Versions:**\n- kubelet v1.30.1\n**Affected Versions:** kubelet <= v1.30.0\n- kubelet <= v1.30.0"
+	got, found := section(content, fixedHeader)
+	assert.True(t, found)
+	assert.Equal(t, []string{"- kubelet v1.30.1"}, got)
+}
+
+func TestFixedSectionTerminatesOnAnnotatedAffectedHeader(t *testing.T) {
+	content := "**Fixed Versions:**\n- kubelet v1.30.1\n**Affected Versions (kubelet):**\n- kubelet v1.30.0"
 	got, found := section(content, fixedHeader)
 	assert.True(t, found)
 	assert.Equal(t, []string{"- kubelet v1.30.1"}, got)

@@ -41,19 +41,22 @@ func (r versionRange) contains(v semver) bool {
 }
 
 const (
-	versionPattern   = `(?i:v)?\d+\.\d+(?:\.\d+)?`
-	fixedLinePattern = `(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(?:>=\s*)?v?(\d+\.\d+\.\d+)\+?`
+	versionPattern       = `(?i:v)?\d+\.\d+(?:\.\d+)?`
+	fixedLinePattern     = `(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(?:>=\s*)?v?(\d+\.\d+\.\d+)\+?`
+	boldLabelSuffix      = `(?:[ \t]*\([^)*\n]+\))?`
+	inlineReleaseStarter = `(?:[-*][ \t]+)?(?:kubernetes[ \t]+)?(?:[a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*:?[ \t]+)?(?:>=[ \t]*)?(?i:v)?\d+\.\d+`
 )
 
 var (
-	affectedHeader    = regexp.MustCompile(`(?i)^(?:#+\s*affected versions\b|\*\*affected versions(?::\*\*(?:\s|$)|\*\*(?:\s*:|\s*$)|:.*\*\*\s*$))`)
-	fixedHeader       = regexp.MustCompile(`(?i)^(?:#+\s*fixed versions?\b|\*\*fixed versions?(?::?\*\*(?:\s*:|\s*$|\s)|:.*\*\*\s*$))`)
+	affectedHeader    = regexp.MustCompile(`(?i)^(?:#+\s*affected versions\b|\*\*affected versions` + boldLabelSuffix + `(?:[ \t]*:\*\*|\*\*(?:[ \t]*:|[ \t]*$)|[ \t]*:.*\*\*[ \t]*$))`)
+	fixedHeader       = regexp.MustCompile(`(?i)^(?:#+\s*fixed versions?\b|\*\*fixed versions?` + boldLabelSuffix + `(?:[ \t]*:\*\*|\*\*(?:[ \t]*:|[ \t]*$|[ \t]+` + inlineReleaseStarter + `)|[ \t]*:.*\*\*[ \t]*$))`)
 	boldVersionPrefix = regexp.MustCompile(`(?i)^\*\*(?:affected versions|fixed versions?)\b`)
-	boldFixedLabel    = regexp.MustCompile(`(?i)^\*\*fixed versions?(?:(:?\*\*)[ \t]*:?|:[ \t]*)`)
+	boldFixedLabel    = regexp.MustCompile(`(?i)^\*\*fixed versions?` + boldLabelSuffix + `(?:([ \t]*:?\*\*)[ \t]*:?|[ \t]*:[ \t]*)`)
 	anyHeader         = regexp.MustCompile(`^(?:#+\s|\*\*[^*]+\*\*\s*:?\s*$)`)
 	affectedLine      = regexp.MustCompile(`(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(.+?)\s*(?:\([^)]*\))?$`)
 	fixedLine         = regexp.MustCompile(fixedLinePattern + `(?:\s|$)`)
 	inlineFixedLine   = regexp.MustCompile(fixedLinePattern + `$`)
+	inlineBareFixed   = regexp.MustCompile(`^(?:>=\s*)?(?i:v)?(\d+\.\d+\.\d+)\+?$`)
 	inlineFixedSep    = regexp.MustCompile(`(?i)\s*(?:,\s*and\b|,|;|\band\b)\s*`)
 	boundRange        = regexp.MustCompile(`^(<=|>=|<|>|=)\s*(` + versionPattern + `)$`)
 	spanRange         = regexp.MustCompile(`(?i)^(` + versionPattern + `)\s*(?:\\?-|to)\s*(` + versionPattern + `)$`)
@@ -198,19 +201,32 @@ func boldInlineRest(heading string) (string, bool) {
 }
 
 // inlineFixedParts splits inline fixed-version text into complete,
-// component-qualified release entries. It returns false if any segment cannot
-// be parsed cleanly, so callers do not silently drop trailing releases.
-func inlineFixedParts(inline string) ([]string, bool) {
+// component-qualified release entries. A bare full release (such as "v1.30.1")
+// is attributed to soleComponent when the affected section names exactly one
+// component. It returns false if any segment cannot be attributed cleanly, so
+// callers do not silently drop unconsumed release text.
+func inlineFixedParts(inline, soleComponent string) ([]string, bool) {
 	parts := inlineFixedSep.Split(strings.TrimSpace(inline), -1)
 	if len(parts) == 0 {
 		return nil, false
 	}
+	out := make([]string, 0, len(parts))
 	for _, p := range parts {
-		if !inlineFixedLine.MatchString(p) || len(parseFixed([]string{p})) == 0 {
-			return nil, false
+		if inlineFixedLine.MatchString(p) && len(parseFixed([]string{p})) > 0 {
+			out = append(out, p)
+			continue
 		}
+		if soleComponent != "" {
+			if m := inlineBareFixed.FindStringSubmatch(p); m != nil {
+				if _, full, err := parseVersion(m[1]); err == nil && full {
+					out = append(out, soleComponent+" v"+m[1])
+					continue
+				}
+			}
+		}
+		return nil, false
 	}
-	return parts, true
+	return out, true
 }
 
 // parseAffected maps each component to its affected ranges. Any line it
