@@ -2363,6 +2363,13 @@ normalization. In particular, an all-letter nonce in a single case, or a
 camelCase-shaped nonce with up to four lower-to-upper case changes, can still
 read as a word when the value is truncated or unclosed. Ciphertext directly
 after the marker still fails decryption.
+These checks apply to JSON object keys as well as string values.
+Recognizable whitespace-prefixed padded base64 fragments are also rejected
+when the padded token is at least eight characters long, its length is a
+multiple of four, and its unpadded portion contains non-letter characters
+and more than one random-like character transition.
+Ordinary assignment-like text such as `key1= bar` remains plaintext.
+This is a heuristic for damaged ciphertext, not the format of a valid nonce.
 These rules apply to fields the command does not restore. In a field it does
 restore, such as an error or reason in `scanCoverage`, text with the marker can
 still make decryption fail.

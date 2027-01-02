@@ -1301,6 +1301,10 @@ var (
 	// separators without touching spaces between ordinary words.
 	commaSpaces   = regexp.MustCompile(`[ \t]*,[ \t]*`)
 	bracketSpaces = regexp.MustCompile(`[ \t]+\]`)
+
+	// paddedFragmentShape recognizes a padded base64-like token, optionally
+	// followed by a comma and a short body.
+	paddedFragmentShape = regexp.MustCompile(`^([A-Za-z0-9+/]+)(={1,2})(?:,[A-Za-z0-9+/]+={0,2}\]?)?$`)
 )
 
 // looksRandom tells base64 of random bytes from words that are as long. Inside
@@ -1350,6 +1354,21 @@ func compactReportEnvelope(text string) string {
 	return bracketSpaces.ReplaceAllString(compact, "]")
 }
 
+// isPaddedFragment distinguishes recognizable damaged base64 fragments
+// from ordinary assignment-like text.
+func isPaddedFragment(word string) bool {
+	match := paddedFragmentShape.FindStringSubmatch(word)
+	if match == nil || lettersOnly.MatchString(match[1]) {
+		return false
+	}
+
+	length := len(match[1]) + len(match[2])
+
+	return length >= 8 &&
+		length%4 == 0 &&
+		randomTransitions(match[1]) > 1
+}
+
 // isBareMarker reports whether the prefix is followed by nothing or by plain
 // text, which may have commas and brackets of its own.
 //
@@ -1375,13 +1394,21 @@ func isBareMarker(tail string) bool {
 	if !plainTextStart.MatchString(tail) {
 		return false
 	}
+
 	text := strings.TrimLeft(tail, " \t\r\n\f\"'`).")
+
+	if fields := strings.Fields(text); len(fields) > 0 && isPaddedFragment(fields[0]) {
+		return false
+	}
+
 	if matched := envelopeShape.FindString(compactReportEnvelope(text)); matched != "" && looksLikeCiphertextEnvelope(matched) {
 		return false
 	}
+
 	if compact := strings.Join(strings.Fields(text), ""); envelopeShape.MatchString(compact) && looksLikeCiphertextEnvelope(envelopeShape.FindString(compact)) {
 		return false
 	}
+
 	splitNonce := splitNonceCutOffShape.FindStringSubmatch(strings.TrimSpace(tail))
 	if splitNonce != nil && len(strings.Join(strings.Fields(splitNonce[1]), "")) == 16 {
 		return false
@@ -1391,6 +1418,7 @@ func isBareMarker(tail string) bool {
 	if cutOff == nil {
 		return true
 	}
+
 	beforeClose, _, _ := strings.Cut(text, "]")
 	return lettersOnly.MatchString(cutOff[1]) &&
 		spacedComma.MatchString(beforeClose) &&
@@ -1624,7 +1652,7 @@ func findEncryptedValue(value any, path []any) (string, bool) {
 			childPath := append(append([]any(nil), path...), key)
 			// A map keyed by encrypted values (namespace counts, for one)
 			// keeps its ciphertext in the key.
-			if strings.Contains(key, prefix) {
+			if hasReportCiphertext(key) {
 				return formatReportPath(childPath), true
 			}
 			if encryptedPath, found := findEncryptedValue(child, childPath); found {
