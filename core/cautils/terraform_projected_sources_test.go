@@ -254,6 +254,7 @@ func TestExtractTypedResourcesProjectedSourcesAttribute(t *testing.T) {
 
 	manifests, errs := extractTypedResources(parseTypedHCL(t, `
 resource "kubernetes_pod_v1" "web" {
+  count = 2
   spec {
     volume {
       name = "all"
@@ -271,7 +272,7 @@ resource "kubernetes_pod_v1" "web" {
 }
 `), &hcl.EvalContext{})
 	require.Empty(t, errs)
-	require.Len(t, manifests, 1)
+	require.Len(t, manifests, 2)
 
 	data, err := json.Marshal(manifests[0])
 	require.NoError(t, err)
@@ -280,6 +281,10 @@ resource "kubernetes_pod_v1" "web" {
 	logged, err := os.ReadFile(out.Name())
 	require.NoError(t, err)
 	for _, name := range []string{"optional", "secret_name"} {
-		assert.Contains(t, string(logged), fmt.Sprintf("kubernetes_pod_v1.web.spec.volume.projected.sources: attribute %q is not supported", name))
+		warning := fmt.Sprintf("kubernetes_pod_v1.web.spec.volume.projected.sources: attribute %q is not supported", name)
+		assert.Equal(t, 1, strings.Count(string(logged), warning), "both instances come from one line")
+	}
+	for _, line := range []string{":9)", ":10)"} {
+		assert.Contains(t, string(logged), line)
 	}
 }

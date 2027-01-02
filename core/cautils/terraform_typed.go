@@ -508,7 +508,16 @@ func (c *terraformBodyConverter) projectedSources(blocks []terraformBlock, path 
 		byType := map[string][]terraformBlock{}
 		var otherTypes []string
 		for _, name := range slices.Sorted(maps.Keys(b.Body.Attributes)) {
-			logger.L().Warning(fmt.Sprintf("%s: attribute %q is not supported in a sources block and was not scanned", path, name))
+			at := b.Body.Attributes[name].SrcRange
+			warning := fmt.Sprintf("%s: attribute %q is not supported in a sources block and was not scanned (%s:%d)", path, name, at.Filename, at.Start.Line)
+			// count, for_each and dynamic blocks convert the same line again.
+			if !c.warned[warning] {
+				if c.warned == nil {
+					c.warned = map[string]bool{}
+				}
+				c.warned[warning] = true
+				logger.L().Warning(warning)
+			}
 		}
 		for _, source := range c.blocks(b.Body, b.evalCtx, path, b.generated) {
 			if _, seen := byType[source.Type]; !seen && !slices.Contains(projectedSourceBlocks, source.Type) {
