@@ -626,3 +626,39 @@ func TestGetDownloadCmd_IdentifierCompletion(t *testing.T) {
 	assert.Empty(t, suggestions)
 	assert.Equal(t, cobra.ShellCompDirectiveDefault, directive)
 }
+
+func TestDownloadControlsVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		want    string
+		wantErr string
+	}{
+		{name: "default", args: []string{"artifacts"}},
+		{name: "pinned", args: []string{"artifact", "--controls-version", " v2.0.36 ", "-o", "bundle"}, want: "v2.0.36"},
+		{name: "empty", args: []string{"artifacts", "--controls-version="}},
+		{name: "invalid", args: []string{"artifacts", "--controls-version", "v2/invalid"}, wantErr: "invalid --controls-version"},
+		{name: "whitespace", args: []string{"artifacts", "--controls-version", " "}, wantErr: "invalid --controls-version"},
+		{name: "local inputs", args: []string{"controls-config", "inputs.json", "--controls-version", "v2.0.36"}, wantErr: "cannot be used with a local controls-inputs file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ks := &recordingDownloadKS{}
+			cmd := GetDownloadCmd(ks)
+			cmd.SetArgs(tc.args)
+			err := cmd.Execute()
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, ks.captured)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, ks.captured)
+			require.Equal(t, tc.want, cmd.Flags().Lookup("controls-version").Value.String())
+			require.Equal(t, tc.want, ks.captured.ControlsVersion)
+			require.Equal(t, core.TargetArtifacts, ks.captured.Target)
+			if tc.want != "" {
+				require.Equal(t, "bundle", ks.captured.Path)
+			}
+		})
+	}
+}
