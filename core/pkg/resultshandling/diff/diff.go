@@ -792,8 +792,19 @@ func classifyBaseFailure(cs *ChangeSet, head *scanReport, controlKey key, baseCo
 	appendFindings(&cs.Resolved, findings, string(apis.StatusFailed), statusAbsent, "")
 }
 
+// isConclusiveNonFailure reports whether a control really passed. A pass that was
+// not evaluated, or that the scan reached without reading every resource the
+// control needs, may hide a failure. The rules are checked too, because the
+// sub-status of an exception replaces incompleteCoverage on the control.
 func isConclusiveNonFailure(control controlEntry) bool {
-	return control.Status.InnerStatus == string(apis.StatusPassed) && control.Status.SubStatus != string(apis.SubStatusNotEvaluated)
+	for _, rule := range control.Rules {
+		if rule.SubStatus == string(apis.SubStatusIncompleteCoverage) {
+			return false
+		}
+	}
+	return control.Status.InnerStatus == string(apis.StatusPassed) &&
+		control.Status.SubStatus != string(apis.SubStatusNotEvaluated) &&
+		control.Status.SubStatus != string(apis.SubStatusIncompleteCoverage)
 }
 
 func existingFailureNewRisk(report *scanReport, control controlEntry, controlID, ruleName string) string {
