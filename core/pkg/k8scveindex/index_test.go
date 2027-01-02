@@ -113,24 +113,84 @@ func TestLookupOpenEndedAcrossMajorVersions(t *testing.T) {
 }
 
 func TestLookupInlineBoldFixedHeader(t *testing.T) {
-	const feedJSON = `{
-	  "_kubernetes_io": {"updated_at": "2026-10-01T00:00:00Z"},
-	  "items": [
-	    {
-	      "id": "CVE-2026-9998",
-	      "summary": "Inline bold fixed header test",
-	      "content_text": "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Versions:** v1.30.1\n"
-	    }
-	  ]
-	}`
-	ix, err := Parse(strings.NewReader(feedJSON))
-	require.NoError(t, err)
+	type check struct {
+		component string
+		version   string
+		want      Applicability
+	}
+	tests := []struct {
+		name    string
+		content string
+		checks  []check
+	}{
+		{
+			name:    "open-ended range with component-qualified inline fixed version",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions:** kubelet v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+				{"kubelet", "1.30.2", NotApplicable},
+				{"kubelet", "1.31.0", Unattributed},
+			},
+		},
+		{
+			name:    "open-ended range with inline singular fixed version and multiline list",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n- kube-apiserver >= v1.30.0\n**Fixed Version** kubelet v1.30.1\n- kube-apiserver v1.30.2\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+				{"kube-apiserver", "1.30.1", Applicable},
+				{"kube-apiserver", "1.30.2", NotApplicable},
+			},
+		},
+		{
+			name:    "open-ended range with unparseable inline fixed version stays unattributed",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions:** v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+				{"kubelet", "1.30.1", Unattributed},
+			},
+		},
+		{
+			name:    "bounded range with component-qualified inline fixed version",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Versions:** kubelet v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+			},
+		},
+		{
+			name:    "colon after closing bold markers preserves inline fixed version",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions**: kubelet v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+			},
+		},
+	}
 
-	gotAffected := ix.Lookup("CVE-2026-9998", "kubelet", "1.30.0", "linux")
-	gotFixed := ix.Lookup("CVE-2026-9998", "kubelet", "1.30.1", "linux")
-	t.Logf("1.30.0=%s 1.30.1=%s", gotAffected, gotFixed)
-	assert.Equal(t, Applicable, gotAffected)
-	assert.Equal(t, NotApplicable, gotFixed)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			feedJSON := `{
+			  "_kubernetes_io": {"updated_at": "2026-10-01T00:00:00Z"},
+			  "items": [
+			    {
+			      "id": "CVE-2026-9998",
+			      "summary": "Inline bold fixed header test",
+			      "content_text": ` + `"` + strings.ReplaceAll(tt.content, "\n", `\n`) + `"` + `
+			    }
+			  ]
+			}`
+			ix, err := Parse(strings.NewReader(feedJSON))
+			require.NoError(t, err)
+
+			for _, c := range tt.checks {
+				got := ix.Lookup("CVE-2026-9998", c.component, c.version, "linux")
+				t.Logf("%s %s=%s", c.component, c.version, got)
+				assert.Equal(t, c.want, got, "%s %s", c.component, c.version)
+			}
+		})
+	}
 }
 
 func TestParseRejectsInvalidFeeds(t *testing.T) {

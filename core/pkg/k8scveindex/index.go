@@ -77,8 +77,19 @@ func Parse(r io.Reader) (*Index, error) {
 		if lines, ok := section(item.ContentText, affectedHeader); ok {
 			e.affected, _ = parseAffected(lines)
 		}
-		if lines, ok := section(item.ContentText, fixedHeader); ok {
-			e.fixed = parseFixed(lines)
+		if heading, lines, ok := sectionWithHeading(item.ContentText, fixedHeader); ok {
+			if rest, hasInline := boldInlineRest(heading, fixedHeader); hasInline {
+				// Keep the entry unattributed rather than discarding an inline
+				// fixed release that parseFixed cannot tie to a component.
+				if len(parseFixed([]string{rest})) == 0 {
+					e.affected = nil
+				} else {
+					lines = append([]string{rest}, lines...)
+					e.fixed = parseFixed(lines)
+				}
+			} else {
+				e.fixed = parseFixed(lines)
+			}
 		}
 		ix.entries[strings.ToUpper(item.ID)] = e
 	}

@@ -142,10 +142,17 @@ func exact(v semver, full bool) versionRange {
 // section returns the non-empty lines under the first heading matching
 // header, or false when the entry has no such heading.
 func section(content string, header *regexp.Regexp) ([]string, bool) {
+	_, body, ok := sectionWithHeading(content, header)
+	return body, ok
+}
+
+// sectionWithHeading returns the trimmed heading line and the non-empty lines
+// under the first heading matching header, or false when absent.
+func sectionWithHeading(content string, header *regexp.Regexp) (string, []string, bool) {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	start := slices.IndexFunc(lines, func(l string) bool { return header.MatchString(strings.TrimSpace(l)) })
 	if start < 0 {
-		return nil, false
+		return "", nil, false
 	}
 	var section []string
 	for _, l := range lines[start+1:] {
@@ -157,7 +164,25 @@ func section(content string, header *regexp.Regexp) ([]string, bool) {
 			section = append(section, l)
 		}
 	}
-	return section, true
+	return strings.TrimSpace(lines[start]), section, true
+}
+
+// boldInlineRest returns any inline text following a bold heading matching
+// header (for example, "**Fixed Versions:** kubelet v1.30.1" -> "kubelet v1.30.1").
+func boldInlineRest(heading string, header *regexp.Regexp) (string, bool) {
+	trimmed := strings.TrimSpace(heading)
+	if !strings.HasPrefix(trimmed, "**") {
+		return "", false
+	}
+	loc := header.FindStringIndex(trimmed)
+	if loc == nil {
+		return "", false
+	}
+	rest := trimmed[loc[1]:]
+	rest = strings.TrimLeft(rest, " \t:")
+	rest = strings.TrimPrefix(rest, "**")
+	rest = strings.TrimLeft(rest, " \t:")
+	return rest, rest != ""
 }
 
 // parseAffected maps each component to its affected ranges. Any line it
