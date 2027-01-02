@@ -303,6 +303,19 @@ func TestContainerProfileImageChangedInOverlay(t *testing.T) {
 		require.ErrorIs(t, errs[0], errImageChanged)
 		require.NoDirExists(t, filepath.Join(overlay, "patches"))
 	})
+	t.Run("after planning a patch export", func(t *testing.T) {
+		h, overlay := setup(t)
+		fixes := h.PrepareResourcesToFix(context.Background())
+		require.True(t, plansProfileDrift(fixes))
+		patch, err := h.BuildPatch(context.Background(), fixes)
+		require.NoError(t, err)
+		require.NotEmpty(t, patch.Patch, "the same image is exported")
+
+		require.NoError(t, os.WriteFile(filepath.Join(overlay, "kustomization.yaml"), newImage, 0o600))
+		patch, err = h.BuildPatch(context.Background(), fixes)
+		require.ErrorIs(t, err, errImageChanged)
+		require.Nil(t, patch)
+	})
 	t.Run("not at all", func(t *testing.T) {
 		h, overlay := setup(t)
 		fixes := h.PrepareResourcesToFix(context.Background())

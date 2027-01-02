@@ -219,7 +219,8 @@ func checkProfileImageInOverlay(ctx context.Context, rfi *ResourceFixInfo) error
 }
 
 // checkOverlayProfileImages repeats the check right before an overlay is
-// written. verifyFixTargets does the same for a manifest file.
+// written or exported as a patch. verifyFixTargets does the same for a
+// manifest file.
 func (h *FixHandler) checkOverlayProfileImages(ctx context.Context, fixes []ResourceFixInfo) error {
 	for i := range fixes {
 		if err := h.checkProfileImageInFile(ctx, &fixes[i], nil); err != nil {
