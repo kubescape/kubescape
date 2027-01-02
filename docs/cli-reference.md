@@ -972,6 +972,11 @@ which case the scan logs a warning and skips it. A runtime error in a
 `messageExpression` does not follow `failurePolicy`: the violation stands, with
 the fallback message.
 
+When several match conditions have errors and none is false, the first error
+decides the outcome, unless the shared budget runs out. For example, a compile
+error listed before a runtime error skips the resource with a warning, even
+under `Fail`.
+
 Check the scan log for `CEL evaluation error` when you add a CEL policy with
 `--custom-rules`, but do not rely on it to catch every broken expression.
 
