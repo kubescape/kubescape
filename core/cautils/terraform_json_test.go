@@ -344,6 +344,7 @@ func TestTerraformJSON_MixedWithNativeSyntax(t *testing.T) {
 		"JSON resource override": {"pod.tf": nativePod, "vars.tf": `variable "host" { default = false }`, "override.tf.json": `{"resource": {"kubernetes_pod_v1": {"web": {"spec": {"host_network": true, "container": {"name": "app", "image": "nginx"}}}}}}`},
 		"JSON variable override": {"pod.tf": nativePod, "vars.tf": `variable "host" { default = false }`, "vars_override.tf.json": jsonVariable},
 		"override of JSON":       {"pod.tf.json": jsonPod, "vars.tf.json": `{"variable": {"host": {"default": false}}}`, "override.tf": nativeVariable},
+		"byte order mark":        {"pod.tf.json": "\ufeff" + jsonPod, "vars.tf.json": `{"variable": {"host": {}}}`, "terraform.tfvars.json": "\ufeff" + `{"host": true}`},
 		"variable file":          {"pod.tf.json": jsonPod, "vars.tf.json": `{"variable": {"host": {}}}`, "terraform.tfvars": "host = true"},
 	} {
 		t.Run(name, func(t *testing.T) {

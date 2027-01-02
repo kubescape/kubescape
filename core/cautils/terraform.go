@@ -1,6 +1,7 @@
 package cautils
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,7 +41,9 @@ var (
 // getMaxFileSize() bytes (configurable via KUBESCAPE_MAX_FILE_SIZE, defaulting to
 // DefaultMaxFileSize) so that reading remains bounded.
 func readTerraformFile(path string) ([]byte, error) {
-	return filesizelimit.ReadBoundedFile(path, ErrTerraformFileNotRegular, ErrTerraformFileTooLarge)
+	content, err := filesizelimit.ReadBoundedFile(path, ErrTerraformFileNotRegular, ErrTerraformFileTooLarge)
+	// The JSON parser does not accept a byte order mark, which some editors write.
+	return bytes.TrimPrefix(content, []byte("\xef\xbb\xbf")), err
 }
 
 // IsTerraformDirectory reports whether path is a directory with configuration
