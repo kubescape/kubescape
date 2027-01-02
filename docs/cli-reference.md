@@ -2212,7 +2212,8 @@ kubescape scan /path/to/manifests \
 ```
 `--hide` and `--encrypt` also cover node names, hostnames and IP addresses in
 resource objects: `nodeName`, `hostname`, `subdomain`, `hostAliases` and
-`dnsConfig` in pod specs, Service addresses and `externalName`, Ingress hosts,
+`dnsConfig` in pod specs, probe and lifecycle hook hosts, NFS and iSCSI servers
+of pod volumes and PersistentVolumes, Service addresses and `externalName`, Ingress hosts,
 and NetworkPolicy `ipBlock` ranges. Values that name no particular machine, such
 as `0.0.0.0/0`, `127.0.0.1` and `None`, are kept. A pod's `nodeName` gets the same
 pseudonym as the `metadata.name` of its Node. Under `--hide` an address or range
@@ -2369,6 +2370,9 @@ still make decryption fail.
 
 Only fields encrypted by `kubescape scan --encrypt` are restored.
 Metadata pseudonymized with `--hide` cannot be recovered by `kubescape decrypt`.
+Use the Kubescape version that wrote the report, or a newer one. An older version
+cannot restore fields that `--encrypt` covers only since a later version, and
+reports an error.
 Older encrypted reports may contain `ref-<hash>` resource IDs that were written
 with a one-way mapping. Those IDs cannot be recovered, so the command reports
 an error rather than silently treating the report as fully decrypted.
