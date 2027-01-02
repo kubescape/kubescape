@@ -1530,6 +1530,10 @@ List Kubescape's built-in multi-step Kubernetes attack scenarios from the embedd
 
 Evaluate live cluster Kubernetes resources against Kubescape's built-in multi-step attack scenario catalog (RBAC escalation, admission/webhook abuse, workload and node breakouts, service exposure, and identity pivots) using Strong Kleene truth semantics (`TRUE`, `FALSE`, `UNKNOWN`). Optional CRDs (Gateway API, `MutatingAdmissionPolicy`) that are not installed are treated as empty, while `Forbidden` responses on optional resources are surfaced as `coverage_gaps` (`"complete": false`) rather than false negatives.
 
+The server collects evidence for the selected scenarios. RBAC-only checks do not list Secrets. When a cross-namespace reference needs Secret identities, the server requests metadata only. If metadata is unavailable, the response reports a coverage gap.
+
+At most two distinct analyses run concurrently per server. Retry a busy response after an analysis completes. The `limit` parameter only limits returned results. `truncated` indicates response truncation, while `omitted_scenarios` lists scenarios the evaluator did not run because it reached its result budget.
+
 **Parameters:**
 
 | Parameter | Type | Required | Description |
@@ -1544,6 +1548,7 @@ Evaluate live cluster Kubernetes resources against Kubescape's built-in multi-st
 ```json
 {
   "complete": true,
+  "omitted_scenarios": [],
   "coverage_gaps": [],
   "execution_verified": false,
   "format": "kubescape.attackscenario-report.v1alpha1",

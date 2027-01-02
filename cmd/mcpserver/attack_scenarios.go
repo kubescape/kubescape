@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
 )
 
 const (
@@ -77,6 +78,10 @@ var (
 // createAttackScenarioTools registers list_attack_scenarios and analyze_attack_scenarios,
 // exposing Kubescape's declarative multi-step Kubernetes attack scenario engine over MCP.
 func createAttackScenarioTools(ksServer *KubescapeMcpserver) {
+	registerScenarioTools(ksServer, attackscenario.Options{}, make(chan struct{}, 2))
+}
+
+func registerScenarioTools(ksServer *KubescapeMcpserver, opts attackscenario.Options, slots chan struct{}) {
 	listTool := mcp.NewTool(
 		"list_attack_scenarios",
 		mcp.WithDescription("List Kubescape's built-in multi-step Kubernetes attack scenarios from the embedded catalog. Read-only: requires no cluster access. Supports optional filtering by impact category or keyword search."),
@@ -229,6 +234,13 @@ func createAttackScenarioTools(ksServer *KubescapeMcpserver) {
 		}
 
 		return ksServer.doAnalysis(ctx, "analyze_attack_scenarios", params, func(ctx context.Context) *mcp.CallToolResult {
+			// Charge one slot per shared execution, regardless of response limit.
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			default:
+				return mcpToolError(ErrCodeAnalysisUnavailable, "scenario inventory busy; retry later", nil)
+			}
 			dynClient, err := ksServer.getDynamicClient()
 			if err != nil {
 				return mcpToolError(ErrCodeK8sClientError, fmt.Sprintf("failed to get k8s client: %v", err), nil)
@@ -238,7 +250,12 @@ func createAttackScenarioTools(ksServer *KubescapeMcpserver) {
 				discClient = ksServer.k8sClient.DiscoveryClient
 			}
 
-			session, err := collectAttackScenarioSession(ctx, dynClient, discClient)
+			needs := scenarioInventory(selectedDefs)
+			var metadataClient rest.Interface
+			if (needs["secrets"] || needs["mutatingadmissionpolicies"]) && ksServer.k8sClient.KubernetesClient != nil {
+				metadataClient = ksServer.k8sClient.KubernetesClient.CoreV1().RESTClient()
+			}
+			session, err := collectAttackScenarioSession(ctx, dynClient, discClient, needs, metadataClient)
 			if err != nil {
 				code := classifyScanError(err)
 				return mcpToolError(code, classifyScanErrorMessage(code, "attack scenario analysis", err), nil)
@@ -247,9 +264,9 @@ func createAttackScenarioTools(ksServer *KubescapeMcpserver) {
 			scanInfo := &cautils.ScanInfo{}
 			runtime := attackscenario.NewKubescapeRuntimeWithInputs(session, attackscenario.RuntimeInputs{
 				ScanInfo:             scanInfo,
-				PodInventoryComplete: true,
+				PodInventoryComplete: needs["pods"],
 			})
-			report := attackscenario.Evaluate(selectedDefs, runtime, runtime, attackscenario.Options{}, "", "")
+			report := attackscenario.Evaluate(selectedDefs, runtime, runtime, opts, "", "")
 
 			complete := report.Complete
 			coverageGaps := append([]attackscenario.CoverageGap(nil), report.CoverageGaps...)
@@ -312,6 +329,7 @@ func createAttackScenarioTools(ksServer *KubescapeMcpserver) {
 				"truncated":          truncated,
 				"results":            filtered,
 				"coverage_gaps":      coverageGaps,
+				"omitted_scenarios":  append([]string{}, report.OmittedScenarios...),
 				"provider_readiness": runtime.Readiness(),
 			}
 
@@ -345,12 +363,36 @@ func selectAttackScenarioDefinitions(defs []attackscenario.Definition, scenarioN
 	return selected, nil
 }
 
-func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interface, discClient discovery.DiscoveryInterface) (*cautils.OPASessionObj, error) {
+func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interface, discClient discovery.DiscoveryInterface, needs map[string]bool, metadataClient rest.Interface) (*cautils.OPASessionObj, error) {
 	resources := map[string]workloadinterface.IMetadata{}
 	listedGVRs := map[string]bool{}
 	infoMap := map[string]apis.StatusInfo{}
 
+	var discLists []*metav1.APIResourceList
+	var discErr error
+	if needs["mutatingadmissionpolicies"] || needs["networkpolicies"] {
+		if discClient == nil {
+			discErr = fmt.Errorf("kubernetes discovery client unavailable")
+		} else {
+			_, discLists, discErr = discovery.ToDiscoveryInterfaceWithContext(discClient).ServerGroupsAndResourcesWithContext(ctx)
+		}
+	}
+	if needs["mutatingadmissionpolicies"] {
+		collectMutatingAdmissionPolicies(ctx, dynClient, discClient != nil, discLists, discErr, resources, listedGVRs, infoMap)
+		addNativeParameterNeeds(needs, resources)
+	}
 	for _, gvr := range attackScenarioCoreGVRs {
+		if !needs[gvr.Resource] {
+			continue
+		}
+		if gvr.Resource == "secrets" {
+			if err := collectScenarioSecretNames(ctx, metadataClient, resources); err != nil {
+				infoMap[gvrKey(gvr)] = apis.StatusInfo{InnerStatus: apis.StatusSkipped, InnerInfo: err.Error()}
+			} else {
+				listedGVRs[gvrKey(gvr)] = true
+			}
+			continue
+		}
 		list, err := dynClient.Resource(gvr).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("failed to list %s objects: %w", gvr.Resource, err)
@@ -363,27 +405,17 @@ func collectAttackScenarioSession(ctx context.Context, dynClient dynamic.Interfa
 	}
 
 	for _, gvr := range attackScenarioOptionalGVRs {
+		if !needs[gvr.Resource] {
+			continue
+		}
 		collectOptionalGVR(ctx, dynClient, gvr, resources, listedGVRs, infoMap)
 	}
 
-	var discLists []*metav1.APIResourceList
-	var discErr error
-	if discClient == nil {
-		discErr = fmt.Errorf("kubernetes discovery client unavailable")
-	} else {
-		_, discLists, discErr = discovery.ToDiscoveryInterfaceWithContext(discClient).ServerGroupsAndResourcesWithContext(ctx)
+	session := &cautils.OPASessionObj{AllResources: resources, ListedGVRs: listedGVRs, InfoMap: infoMap}
+	if needs["networkpolicies"] {
+		session.UnsupportedPolicies = networkpolicy.CollectUnsupportedPolicies(ctx, dynClient, discLists, discErr, "")
 	}
-
-	collectMutatingAdmissionPolicies(ctx, dynClient, discClient != nil, discLists, discErr, resources, listedGVRs, infoMap)
-
-	unsupportedPolicies := networkpolicy.CollectUnsupportedPolicies(ctx, dynClient, discLists, discErr, "")
-
-	return &cautils.OPASessionObj{
-		AllResources:        resources,
-		ListedGVRs:          listedGVRs,
-		InfoMap:             infoMap,
-		UnsupportedPolicies: unsupportedPolicies,
-	}, nil
+	return session, nil
 }
 
 func collectOptionalGVR(ctx context.Context, dynClient dynamic.Interface, gvr schema.GroupVersionResource, resources map[string]workloadinterface.IMetadata, listedGVRs map[string]bool, infoMap map[string]apis.StatusInfo) {

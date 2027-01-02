@@ -3,7 +3,10 @@ package mcpserver
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/pkg/attackscenario"
@@ -17,6 +20,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	fakediscovery "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -207,6 +212,7 @@ func TestAnalyzeAttackScenarios_IncludeNegativeAndLimit(t *testing.T) {
 	totalMatching := int(out["total_matching"].(float64))
 	require.Greater(t, totalMatching, 2)
 	require.Equal(t, true, out["truncated"])
+	require.Equal(t, []any{}, out["omitted_scenarios"])
 	require.Equal(t, float64(len(results)), out["returned"])
 
 	resLow := registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "analyze_attack_scenarios", map[string]any{
@@ -257,7 +263,7 @@ func TestAnalyzeAttackScenarios_OptionalGVRNotFoundVsForbidden(t *testing.T) {
 	dynNotFound.PrependReactor("list", "gateways", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "gateways"}, "")
 	})
-	sessionNotFound, err := collectAttackScenarioSession(t.Context(), dynNotFound, nil)
+	sessionNotFound, err := collectAttackScenarioSession(t.Context(), dynNotFound, nil, scenarioInventory(mustScenarioDefs(t)), nil)
 	require.NoError(t, err)
 	require.True(t, sessionNotFound.ListedGVRs[gvrKey(gwGVR)])
 	_, skippedNotFound := sessionNotFound.InfoMap[gvrKey(gwGVR)]
@@ -269,7 +275,7 @@ func TestAnalyzeAttackScenarios_OptionalGVRNotFoundVsForbidden(t *testing.T) {
 	dynForbidden.PrependReactor("list", "gateways", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "gateways"}, "", errors.New("forbidden"))
 	})
-	sessionForbidden, err := collectAttackScenarioSession(t.Context(), dynForbidden, nil)
+	sessionForbidden, err := collectAttackScenarioSession(t.Context(), dynForbidden, nil, scenarioInventory(mustScenarioDefs(t)), nil)
 	require.NoError(t, err)
 	require.False(t, sessionForbidden.ListedGVRs[gvrKey(gwGVR)])
 	infoForbidden, skippedForbidden := sessionForbidden.InfoMap[gvrKey(gwGVR)]
@@ -315,7 +321,7 @@ func TestAnalyzeAttackScenarios_DiscoversV1MutatingAdmissionPolicy(t *testing.T)
 		return false, nil, nil
 	})
 
-	session, err := collectAttackScenarioSession(t.Context(), dyn, nil)
+	session, err := collectAttackScenarioSession(t.Context(), dyn, nil, scenarioInventory(mustScenarioDefs(t)), nil)
 	require.NoError(t, err)
 	require.True(t, session.ListedGVRs["admissionregistration.k8s.io/v1/mutatingadmissionpolicies"])
 }
@@ -329,9 +335,7 @@ func TestAnalyzeAttackScenarios_SimultaneousSkippedGVRs(t *testing.T) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "gateways"}, "", errors.New("gateway forbidden"))
 	})
 
-	out, isErr := decodeToolJSON(t, ksServer, "analyze_attack_scenarios", map[string]any{
-		"scenario": "native-mutation-policy-to-workload-change",
-	})
+	out, isErr := decodeToolJSON(t, ksServer, "analyze_attack_scenarios", map[string]any{})
 	require.False(t, isErr)
 	require.Equal(t, false, out["complete"])
 
@@ -380,9 +384,165 @@ func TestAnalyzeAttackScenarios_DiscoversV1ViaDiscoveryClient(t *testing.T) {
 		return false, nil, nil
 	})
 
-	session, err := collectAttackScenarioSession(t.Context(), dyn, disc)
+	session, err := collectAttackScenarioSession(t.Context(), dyn, disc, scenarioInventory(mustScenarioDefs(t)), nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"v1"}, listedVersions)
 	require.True(t, session.ListedGVRs["admissionregistration.k8s.io/v1/mutatingadmissionpolicies"])
 	require.True(t, session.ListedGVRs["admissionregistration.k8s.io/v1/mutatingadmissionpolicybindings"])
+}
+
+func TestScenarioInventoryScope(t *testing.T) {
+	s, dyn := newAttackScenarioTestServerWithFakeClient(t)
+	dyn.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("fixture: Secret list denied")
+	})
+	args := map[string]any{"scenario": "high-privilege-binding-to-secret-read"}
+	resp := dispatchRegisteredTool(t, s, "analyze_attack_scenarios", args)
+	raw, err := json.Marshal(resp)
+	require.NoError(t, err)
+	t.Log(string(raw))
+	require.False(t, registeredToolResult(t, resp).IsError)
+	require.NotEmpty(t, dyn.Actions())
+	for _, a := range dyn.Actions() {
+		require.Contains(t, []string{"roles", "clusterroles", "rolebindings", "clusterrolebindings", "serviceaccounts", "namespaces"}, a.GetResource().Resource)
+	}
+}
+
+func TestScenarioInventoryBounds(t *testing.T) {
+	s, dyn := newAttackScenarioTestServerWithFakeClient(t)
+	slots := make(chan struct{}, 1)
+	registerScenarioTools(s, attackscenario.Options{}, slots)
+	started, release := make(chan struct{}), make(chan struct{})
+	dyn.PrependReactor("list", "roles", func(k8stesting.Action) (bool, runtime.Object, error) {
+		close(started)
+		select {
+		case <-release:
+		case <-time.After(10 * time.Second):
+		}
+		return true, nil, errors.New("fixture: unavailable")
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.s.HandleMessage(t.Context(), []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"analyze_attack_scenarios","arguments":{"scenario":"high-privilege-binding-to-secret-read"}}}`))
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("inventory did not start")
+	}
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	out := registeredToolResult(t, dispatchRegisteredTool(t, s, "analyze_attack_scenarios", map[string]any{"limit": 1}))
+	raw, err := json.Marshal(out)
+	require.NoError(t, err)
+	require.True(t, out.IsError)
+	require.Contains(t, string(raw), "inventory busy")
+	close(release)
+	<-done
+	require.Len(t, dyn.Actions(), 1)
+	require.Empty(t, slots)
+}
+
+func TestScenarioEvaluatorOmissions(t *testing.T) {
+	s := newAttackScenarioTestServer(t)
+	registerScenarioTools(s, attackscenario.Options{MaxResults: 1}, make(chan struct{}, 1))
+	out, failed := decodeToolJSON(t, s, "analyze_attack_scenarios", map[string]any{"include_negative": true, "limit": 1})
+	require.False(t, failed)
+	require.Equal(t, false, out["truncated"])
+	require.Equal(t, false, out["complete"])
+	defs := mustScenarioDefs(t)
+	require.Contains(t, out["omitted_scenarios"], defs[len(defs)-1].Name)
+}
+
+func mustScenarioDefs(t *testing.T) []attackscenario.Definition {
+	t.Helper()
+	defs, err := attackscenario.Load()
+	require.NoError(t, err)
+	return defs
+}
+
+func TestScenarioReferenceMetadata(t *testing.T) {
+	for _, code := range []int{http.StatusOK, http.StatusNotAcceptable} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			requests := make(chan *http.Request, 2)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- r
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(code)
+				if code == http.StatusOK {
+					_, _ = w.Write([]byte(`{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[{"metadata":{"name":"ref","namespace":"test"}}]}`))
+				}
+			}))
+			defer api.Close()
+			client, err := kubernetes.NewForConfig(&rest.Config{Host: api.URL})
+			require.NoError(t, err)
+			_, dyn := newAttackScenarioTestServerWithFakeClient(t)
+			needs := map[string]bool{"secrets": true}
+			session, err := collectAttackScenarioSession(t.Context(), dyn, nil, needs, client.CoreV1().RESTClient())
+			require.NoError(t, err)
+			require.Empty(t, dyn.Actions())
+			require.Len(t, requests, 1)
+			req := <-requests
+			require.Equal(t, "/api/v1/secrets", req.URL.Path)
+			require.Equal(t, "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1", req.Header.Get("Accept"))
+			if code == http.StatusOK {
+				require.Len(t, session.AllResources, 1)
+				require.Empty(t, session.InfoMap)
+			} else {
+				require.Empty(t, session.ListedGVRs)
+				require.Len(t, session.InfoMap, 1)
+			}
+		})
+	}
+}
+
+func TestScenarioNativePolicyParameter(t *testing.T) {
+	const version = "admissionregistration.k8s.io/v1"
+	const scenario = "native-mutation-policy-to-workload-change"
+	for _, kind := range []string{"ServiceAccount", "Service"} {
+		t.Run(kind, func(t *testing.T) {
+			ref := map[string]any{"name": "settings", "namespace": "prod"}
+			policy := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": version, "kind": "MutatingAdmissionPolicy",
+				"metadata": map[string]any{"name": "policy"},
+				"spec": map[string]any{
+					"paramKind": map[string]any{"apiVersion": "v1", "kind": kind},
+					"mutations": []any{map[string]any{"patchType": "ApplyConfiguration"}},
+					"matchConstraints": map[string]any{"resourceRules": []any{map[string]any{
+						"operations": []any{"CREATE"}, "apiGroups": []any{""},
+						"apiVersions": []any{"v1"}, "resources": []any{"pods"},
+					}}},
+				},
+			}}
+			binding := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": version, "kind": "MutatingAdmissionPolicyBinding",
+				"metadata": map[string]any{"name": "binding"},
+				"spec":     map[string]any{"policyName": "policy", "paramRef": ref},
+			}}
+			param := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "v1", "kind": kind, "metadata": ref}}
+			s, dyn := newAttackScenarioTestServerWithFakeClient(t, policy, binding, param)
+			out, failed := decodeToolJSON(t, s, "analyze_attack_scenarios", map[string]any{"scenario": scenario})
+			require.False(t, failed)
+			results := out["results"].([]any)
+			require.Len(t, results, 1, "summary: %v", out["summary"])
+			require.Equal(t, attackscenario.True.String(), results[0].(map[string]any)["verdict"])
+			for _, a := range dyn.Actions() {
+				resource := a.GetResource().Resource
+				require.NotEqual(t, "secrets", resource)
+				require.NotEqual(t, "configmaps", resource)
+				if kind == "Service" {
+					require.NotEqual(t, "serviceaccounts", resource)
+				} else {
+					require.NotEqual(t, "services", resource)
+				}
+			}
+		})
+	}
 }
