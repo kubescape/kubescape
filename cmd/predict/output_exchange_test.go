@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -94,7 +95,7 @@ func TestPSSRecoveryAfterRenameError(t *testing.T) {
 			require.NoError(t, readErr)
 			require.Equal(t, "prior", string(data))
 			if completed {
-				require.ErrorContains(t, err, filepath.Join(root.Name(), path))
+				require.ErrorContains(t, err, strconv.Quote(filepath.Join(root.Name(), path)))
 			}
 		})
 	}
