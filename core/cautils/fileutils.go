@@ -449,14 +449,12 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 			logger.L().Ctx(ctx).Warning("Skipping Helm chart that failed to load", helpers.Error(loadErr))
 			continue
 		}
-		values := chart.GetDefaultValues()
-		if userValues != nil {
-			values = mergeMaps(values, userValues)
-		}
 		if capOpts.KubeVersion == "" {
 			logHelmKubeVersion(ctx, chart)
 		}
-		wls, errs := chart.GetWorkloadsWithCapabilities(values, releaseOpts, capOpts)
+		// Helm adds the chart's defaults itself. Given as overrides, their null
+		// values would delete the keys.
+		wls, errs := chart.GetWorkloadsWithCapabilities(userValues, releaseOpts, capOpts)
 		entrySkips, errs := takeSkippedEntries(errs)
 		if len(errs) > 0 {
 			renderErr := fmt.Errorf("%w %q at %q: %w", ErrHelmRenderFailed, chart.GetName(), helmDir, errors.Join(errs...))
@@ -961,7 +959,7 @@ func canonicalPath(path string) (string, error) {
 
 // mergeMaps performs a deep merge of override into a copy of base, with override winning on conflicts.
 // This mirrors helm.sh/helm/v3 internal `chartutil.CoalesceTables` semantics for values overlay
-// and is used to layer user --set/-f values over a chart's defaults before rendering.
+// and is used to layer one values file over another.
 func mergeMaps(base, override map[string]any) map[string]any {
 	out := make(map[string]any, len(base))
 	maps.Copy(out, base)
