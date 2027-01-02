@@ -430,6 +430,21 @@ func TestGetResourcesFromPath_FailsWhenScannedChartFailsToLoad(t *testing.T) {
 	assert.Contains(t, err.Error(), "values.yaml", "the cause is in the error, not only in a warning")
 }
 
+// A chart whose Chart.yaml is invalid cannot be rendered either. Its templates
+// must not be scanned as plain manifests, which would report a result without
+// the chart's values.
+func TestGetResourcesFromPath_FailsWhenScannedChartHasInvalidChartFile(t *testing.T) {
+	chartDir := filepath.Join(t.TempDir(), "chart")
+	require.NoError(t, os.MkdirAll(filepath.Join(chartDir, "templates"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "Chart.yaml"), []byte("apiVersion: v2\nname: [unterminated\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(chartDir, "templates", "pod.yaml"), []byte(singlePodManifest), 0o600))
+
+	_, workloads, _, err := getResourcesFromPath(context.TODO(), chartDir, cautils.HelmValueOptions{}, nil)
+
+	require.ErrorIs(t, err, cautils.ErrHelmLoadFailed)
+	assert.Empty(t, workloads)
+}
+
 func TestGetResourcesFromPath_SkipsTemplatesOfNestedChartThatFailedToLoad(t *testing.T) {
 	dir := t.TempDir()
 	chartDir := filepath.Join(dir, "chart")
