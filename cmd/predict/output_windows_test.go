@@ -40,9 +40,9 @@ func TestWindowsPredictLongPath_ResolvesSymlinkedParentBeforeDotDot(t *testing.T
 	require.NoError(t, err)
 
 	expectedTarget := filepath.Join(baseDir, "physical", "report.json")
-	expectedAbs, err := filepath.Abs(expectedTarget)
+	expectedParent, err := filepath.EvalSymlinks(filepath.Dir(expectedTarget))
 	require.NoError(t, err)
-	assert.Equal(t, strings.ToLower(expectedAbs), strings.ToLower(normalizePredictWinPathForVolume(longPath)))
+	assert.Equal(t, strings.ToLower(filepath.Join(expectedParent, "report.json")), strings.ToLower(normalizePredictWinPathForVolume(longPath)))
 
 	err = writeOutput(sampleResult(), "json", outputPath, false)
 	require.NoError(t, err)
@@ -124,6 +124,22 @@ func TestWindowsNewOutputFileSetsOwnerToCurrentUser(t *testing.T) {
 	owner, _, err := sd.Owner()
 	require.NoError(t, err)
 	assert.True(t, owner.Equals(tokenUser.User.Sid), "new output file owner must match current user SID")
+}
+
+func TestWindowsStagedPredictOutputCollision(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	require.NoError(t, err)
+	defer func() { _ = root.Close() }()
+	require.NoError(t, root.WriteFile("staged", []byte("existing"), 0o600))
+
+	f, err := openStagedPredictOutput(root, "staged")
+	if f != nil {
+		_ = f.Close()
+	}
+	require.ErrorIs(t, err, os.ErrExist)
+	data, err := root.ReadFile("staged")
+	require.NoError(t, err)
+	require.Equal(t, "existing", string(data))
 }
 
 func TestWindowsRefreshExistingPSSReport(t *testing.T) {

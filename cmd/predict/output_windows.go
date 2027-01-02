@@ -426,7 +426,7 @@ func createPredictFile(path string, create func(*windows.SECURITY_DESCRIPTOR) (w
 	runtime.KeepAlive(dacl)
 	runtime.KeepAlive(tokenUser)
 	if err != nil {
-		if errors.Is(err, windows.ERROR_FILE_EXISTS) || errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		if errors.Is(err, windows.ERROR_FILE_EXISTS) || errors.Is(err, windows.ERROR_ALREADY_EXISTS) || errors.Is(err, windows.STATUS_OBJECT_NAME_COLLISION) {
 			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrExist}
 		}
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
