@@ -100,11 +100,14 @@ func TestLaterOverlayNumericMapKey(t *testing.T) {
 }
 
 func TestLaterOverlayIntermediateName(t *testing.T) {
+	patch := func(name string, ops ...string) string {
+		return "- target: {kind: Deployment, name: " + name + "}\n  patch: |-\n    - " + strings.Join(ops, "\n    - ") + "\n"
+	}
 	rename := func(from, to string) string {
-		return "- target: {kind: Deployment, name: " + from + "}\n  patch: |-\n    - {op: replace, path: /metadata/name, value: " + to + "}\n"
+		return patch(from, "{op: replace, path: /metadata/name, value: "+to+"}")
 	}
 	remove := func(name string) string {
-		return "- target: {kind: Deployment, name: " + name + "}\n  patch: |-\n    - {op: remove, path: /spec/template/spec/containers/0/securityContext}\n"
+		return patch(name, "{op: remove, path: /spec/template/spec/containers/0/securityContext}")
 	}
 	unlabeled := func(entry string) string {
 		return strings.Replace(entry, "kind: Deployment,", "kind: Deployment, labelSelector: missing=yes,", 1)
@@ -126,6 +129,11 @@ func TestLaterOverlayIntermediateName(t *testing.T) {
 		{name: "removal before the name is given", entries: remove("temp") + rename("my-app", "temp") + rename("temp", "my-app")},
 		{name: "removal after the name is gone", entries: rename("my-app", "temp") + rename("temp", "my-app") + remove("temp")},
 		{name: "removal between two renames that the labels select", entries: labeled(rename("my-app", "temp")) + remove("temp") + labeled(rename("temp", "my-app")), refuse: true},
+
+		{name: "rename selected by an intermediate namespace", entries: patch("my-app", "{op: replace, path: /metadata/namespace, value: staging}") + inNamespace("staging", rename("my-app", "temp")) + remove("temp") +
+			patch("temp", "{op: replace, path: /metadata/name, value: my-app}", "{op: replace, path: /metadata/namespace, value: prod}"), refuse: true},
+		{name: "removal selected by an intermediate namespace", entries: patch("my-app", "{op: replace, path: /metadata/namespace, value: staging}") + inNamespace("staging", remove("my-app")) +
+			patch("my-app", "{op: replace, path: /metadata/namespace, value: prod}"), refuse: true},
 
 		{name: "removal after the name is gone with matching labels", entries: labeled(rename("my-app", "temp")) + labeled(rename("temp", "my-app")) + remove("temp")},
 		{name: "removal after the name is gone with a matching namespace", entries: inNamespace("prod", rename("my-app", "temp")) + inNamespace("prod", rename("temp", "my-app")) + remove("temp")},
