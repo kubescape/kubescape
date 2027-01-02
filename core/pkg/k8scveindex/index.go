@@ -78,14 +78,15 @@ func Parse(r io.Reader) (*Index, error) {
 			e.affected, _ = parseAffected(lines)
 		}
 		if heading, lines, ok := sectionWithHeading(item.ContentText, fixedHeader); ok {
-			if rest, hasInline := boldInlineRest(heading, fixedHeader); hasInline {
-				// Keep the entry unattributed rather than discarding an inline
-				// fixed release that parseFixed cannot tie to a component.
-				if len(parseFixed([]string{rest})) == 0 {
+			if rest, hasInline := boldInlineRest(heading); hasInline {
+				// Require the entire inline value to parse into component-qualified
+				// releases; otherwise leave the entry unattributed rather than
+				// dropping unconsumed release text.
+				parts, ok := inlineFixedParts(rest)
+				if !ok {
 					e.affected = nil
 				} else {
-					lines = append([]string{rest}, lines...)
-					e.fixed = parseFixed(lines)
+					e.fixed = parseFixed(append(parts, lines...))
 				}
 			} else {
 				e.fixed = parseFixed(lines)

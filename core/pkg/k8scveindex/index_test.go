@@ -167,6 +167,59 @@ func TestLookupInlineBoldFixedHeader(t *testing.T) {
 				{"kubelet", "1.30.1", NotApplicable},
 			},
 		},
+		{
+			name:    "inline fixed release inside bold markers",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions: kubelet v1.30.1**\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+				{"kubelet", "1.31.0", Unattributed},
+			},
+		},
+		{
+			name:    "inline fixed versions with multiple components parsed in full",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n- kube-apiserver >= v1.30.0\n**Fixed Versions:** kubelet v1.30.1 and kube-apiserver v1.30.2\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+				{"kube-apiserver", "1.30.1", Applicable},
+				{"kube-apiserver", "1.30.2", NotApplicable},
+			},
+		},
+		{
+			name:    "inline fixed versions with comma-separated components parsed in full",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n- kube-apiserver >= v1.30.0\n**Fixed Versions:** kubelet v1.30.1, kube-apiserver v1.30.2\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+				{"kube-apiserver", "1.30.1", Applicable},
+				{"kube-apiserver", "1.30.2", NotApplicable},
+			},
+		},
+		{
+			name:    "inline fixed versions with unconsumed trailing text stays unattributed",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions:** kubelet v1.30.1 and later\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+				{"kubelet", "1.30.1", Unattributed},
+			},
+		},
+		{
+			name:    "bold fixed prose inside affected section stays unattributed",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed versions are not yet available.**\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Unattributed},
+				{"kubelet", "1.30.1", Unattributed},
+			},
+		},
+		{
+			name:    "empty inline bold fixed heading inside markers parses bullet list",
+			content: "**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions: **\n- kubelet v1.30.1\n",
+			checks: []check{
+				{"kubelet", "1.30.0", Applicable},
+				{"kubelet", "1.30.1", NotApplicable},
+			},
+		},
 	}
 
 	for _, tt := range tests {

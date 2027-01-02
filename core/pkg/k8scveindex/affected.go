@@ -40,17 +40,24 @@ func (r versionRange) contains(v semver) bool {
 	return true
 }
 
-const versionPattern = `(?i:v)?\d+\.\d+(?:\.\d+)?`
+const (
+	versionPattern   = `(?i:v)?\d+\.\d+(?:\.\d+)?`
+	fixedLinePattern = `(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(?:>=\s*)?v?(\d+\.\d+\.\d+)\+?`
+)
 
 var (
-	affectedHeader = regexp.MustCompile(`(?i)^(?:#+\s*|\*\*)affected versions\b`)
-	fixedHeader    = regexp.MustCompile(`(?i)^(?:#+\s*|\*\*)fixed versions?\b`)
-	anyHeader      = regexp.MustCompile(`^(?:#+\s|\*\*[^*]+\*\*\s*:?\s*$)`)
-	affectedLine   = regexp.MustCompile(`(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(.+?)\s*(?:\([^)]*\))?$`)
-	fixedLine      = regexp.MustCompile(`(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(?:>=\s*)?v?(\d+\.\d+\.\d+)\+?(?:\s|$)`)
-	boundRange     = regexp.MustCompile(`^(<=|>=|<|>|=)\s*(` + versionPattern + `)$`)
-	spanRange      = regexp.MustCompile(`(?i)^(` + versionPattern + `)\s*(?:\\?-|to)\s*(` + versionPattern + `)$`)
-	exactRange     = regexp.MustCompile(`^(` + versionPattern + `)$`)
+	affectedHeader    = regexp.MustCompile(`(?i)^(?:#+\s*affected versions\b|\*\*affected versions(?::\*\*(?:\s|$)|\*\*(?:\s*:|\s*$)|:.*\*\*\s*$))`)
+	fixedHeader       = regexp.MustCompile(`(?i)^(?:#+\s*fixed versions?\b|\*\*fixed versions?(?::?\*\*(?:\s*:|\s*$|\s)|:.*\*\*\s*$))`)
+	boldVersionPrefix = regexp.MustCompile(`(?i)^\*\*(?:affected versions|fixed versions?)\b`)
+	boldFixedLabel    = regexp.MustCompile(`(?i)^\*\*fixed versions?(?:(:?\*\*)[ \t]*:?|:[ \t]*)`)
+	anyHeader         = regexp.MustCompile(`^(?:#+\s|\*\*[^*]+\*\*\s*:?\s*$)`)
+	affectedLine      = regexp.MustCompile(`(?i)^(?:[-*]\s*)?(?:kubernetes\s+)?([a-z][a-z0-9-]*(?:/[a-z][a-z0-9-]*)*):?\s+(.+?)\s*(?:\([^)]*\))?$`)
+	fixedLine         = regexp.MustCompile(fixedLinePattern + `(?:\s|$)`)
+	inlineFixedLine   = regexp.MustCompile(fixedLinePattern + `$`)
+	inlineFixedSep    = regexp.MustCompile(`(?i)\s*(?:,\s*and\b|,|;|\band\b)\s*`)
+	boundRange        = regexp.MustCompile(`^(<=|>=|<|>|=)\s*(` + versionPattern + `)$`)
+	spanRange         = regexp.MustCompile(`(?i)^(` + versionPattern + `)\s*(?:\\?-|to)\s*(` + versionPattern + `)$`)
+	exactRange        = regexp.MustCompile(`^(` + versionPattern + `)$`)
 )
 
 // parseVersion parses a feed version. Minor-only versions such as "v1.30"
@@ -157,7 +164,7 @@ func sectionWithHeading(content string, header *regexp.Regexp) (string, []string
 	var section []string
 	for _, l := range lines[start+1:] {
 		l = strings.TrimSpace(l)
-		if anyHeader.MatchString(l) || affectedHeader.MatchString(l) || fixedHeader.MatchString(l) {
+		if isSectionBoundary(l) {
 			break
 		}
 		if l != "" {
@@ -167,22 +174,43 @@ func sectionWithHeading(content string, header *regexp.Regexp) (string, []string
 	return strings.TrimSpace(lines[start]), section, true
 }
 
-// boldInlineRest returns any inline text following a bold heading matching
-// header (for example, "**Fixed Versions:** kubelet v1.30.1" -> "kubelet v1.30.1").
-func boldInlineRest(heading string, header *regexp.Regexp) (string, bool) {
+func isSectionBoundary(l string) bool {
+	if boldVersionPrefix.MatchString(l) {
+		return affectedHeader.MatchString(l) || fixedHeader.MatchString(l)
+	}
+	return anyHeader.MatchString(l)
+}
+
+// boldInlineRest returns any inline text following a bold fixed-version
+// heading label, stripping trailing "**" when the inline text sits inside the
+// bold markers (for example, "**Fixed Versions: kubelet v1.30.1**").
+func boldInlineRest(heading string) (string, bool) {
 	trimmed := strings.TrimSpace(heading)
-	if !strings.HasPrefix(trimmed, "**") {
+	m := boldFixedLabel.FindStringSubmatchIndex(trimmed)
+	if m == nil {
 		return "", false
 	}
-	loc := header.FindStringIndex(trimmed)
-	if loc == nil {
-		return "", false
+	rest := strings.TrimSpace(trimmed[m[1]:])
+	if m[2] < 0 {
+		rest = strings.TrimSpace(strings.TrimSuffix(rest, "**"))
 	}
-	rest := trimmed[loc[1]:]
-	rest = strings.TrimLeft(rest, " \t:")
-	rest = strings.TrimPrefix(rest, "**")
-	rest = strings.TrimLeft(rest, " \t:")
 	return rest, rest != ""
+}
+
+// inlineFixedParts splits inline fixed-version text into complete,
+// component-qualified release entries. It returns false if any segment cannot
+// be parsed cleanly, so callers do not silently drop trailing releases.
+func inlineFixedParts(inline string) ([]string, bool) {
+	parts := inlineFixedSep.Split(strings.TrimSpace(inline), -1)
+	if len(parts) == 0 {
+		return nil, false
+	}
+	for _, p := range parts {
+		if !inlineFixedLine.MatchString(p) || len(parseFixed([]string{p})) == 0 {
+			return nil, false
+		}
+	}
+	return parts, true
 }
 
 // parseAffected maps each component to its affected ranges. Any line it
