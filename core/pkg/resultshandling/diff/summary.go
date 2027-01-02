@@ -462,10 +462,10 @@ func (a *summaryAccumulator) topRegressionControls() []ControlCounter {
 				regressions[controlID] = item
 			}
 			item.count += control.count
-			if item.controlName == "" {
+			if strings.TrimSpace(item.controlName) == "" && strings.TrimSpace(control.controlName) != "" {
 				item.controlName = control.controlName
 			}
-			if item.severity == "" {
+			if strings.TrimSpace(item.severity) == "" && strings.TrimSpace(control.severity) != "" {
 				item.severity = control.severity
 			}
 		}
