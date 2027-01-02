@@ -1186,24 +1186,43 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 		groups = append(groups, ops)
 	}
 	slices.Reverse(retained)
+	excluded := len(retained) < len(meta.PatchesJson6902)
 	meta.PatchesJson6902 = retained
+	if excluded && slices.Contains(intermediate, true) {
+		// An excluded entry does not rename the resource, so entries that select
+		// the name it would have given must be checked again without it.
+		return laterPatchOps(meta, target, fix, knownOrigin, dir, root)
+	}
 	slices.Reverse(groups)
 	return slices.Concat(groups...), nil
 }
 
-// changesListLength reports whether any operation can add or remove a list element.
-func changesListLength(ops []kustomizePatchOp) bool {
-	isElement := func(pointer string) bool {
-		token := path.Base(pointer)
+// changesListLength reports whether any operation can add or remove an element of the list
+// that holds parts[depth], or of a list around it. Any index in an operation counts as the
+// one in parts, because earlier operations may have shifted it.
+func changesListLength(ops []kustomizePatchOp, parts []yamlPathPart, depth int) bool {
+	isIndex := func(token string) bool {
 		_, err := strconv.Atoi(token)
 		return token == "-" || err == nil
+	}
+	changes := func(pointer string) bool {
+		tokens := strings.Split(pointer, "/")[1:]
+		if len(tokens) == 0 || len(tokens) > depth+1 || !parts[len(tokens)-1].sequence {
+			return false
+		}
+		for i, token := range tokens {
+			if parts[i].sequence && !isIndex(token) || !parts[i].sequence && token != escapeJSONPointerToken(parts[i].key) {
+				return false
+			}
+		}
+		return true
 	}
 	return slices.ContainsFunc(ops, func(op kustomizePatchOp) bool {
 		switch op.Op {
 		case "add", "copy", "remove":
-			return isElement(op.Path)
+			return changes(op.Path)
 		case "move":
-			return isElement(op.Path) || isElement(op.From)
+			return changes(op.Path) || changes(op.From)
 		}
 		return false
 	})
@@ -1276,9 +1295,8 @@ func laterPatchConflict(fix armotypes.FixPath, ops []kustomizePatchOp, rendered 
 		pointer = strings.Join(tokens, "/")
 		return true
 	}
-	fixedLengths := rendered != nil && !changesListLength(ops)
 	listLength := func(depth int) (int, bool) {
-		if !fixedLengths {
+		if rendered == nil || changesListLength(ops, parts, depth) {
 			return 0, false
 		}
 		var value interface{} = rendered

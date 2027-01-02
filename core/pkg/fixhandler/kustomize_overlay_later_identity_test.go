@@ -50,6 +50,8 @@ func TestLaterOverlayIndexSpelling(t *testing.T) {
 		{name: "insertion before a negative index", patch: "- {op: add, path: " + containers + "-2, value: {name: first, image: busybox}}\n- {op: remove, path: " + containers + "1/securityContext}", index: 1, refuse: true},
 
 		{name: "negative index of another container", patch: "- {op: remove, path: " + containers + "-1/securityContext}", sidecar: true},
+		{name: "negative index after a numeric map key is removed", patch: "- {op: add, path: /spec/template/metadata, value: {annotations: {\"0\": old}}}\n- {op: remove, path: /spec/template/metadata/annotations/0}\n- {op: remove, path: " + containers + "-1/securityContext}", sidecar: true},
+		{name: "negative index after another list changes", patch: "- {op: add, path: /spec/template/spec/tolerations, value: []}\n- {op: add, path: /spec/template/spec/tolerations/-, value: {operator: Exists}}\n- {op: remove, path: " + containers + "-1/securityContext}", sidecar: true},
 		{name: "leading zero of another container", patch: "- {op: remove, path: " + containers + "01/securityContext}", sidecar: true},
 		{name: "another field at a negative index", patch: "- {op: remove, path: " + containers + "-1/image}"},
 		{name: "append at a negative index", patch: "- {op: add, path: " + containers + "-1, value: {name: last, image: busybox}}"},
@@ -89,6 +91,9 @@ func TestLaterOverlayIntermediateName(t *testing.T) {
 	remove := func(name string) string {
 		return "- target: {kind: Deployment, name: " + name + "}\n  patch: |-\n    - {op: remove, path: /spec/template/spec/containers/0/securityContext}\n"
 	}
+	unlabeled := func(entry string) string {
+		return strings.Replace(entry, "kind: Deployment,", "kind: Deployment, labelSelector: missing=yes,", 1)
+	}
 	for _, tc := range []struct {
 		name, fields, entries string
 		refuse                bool
@@ -99,6 +104,8 @@ func TestLaterOverlayIntermediateName(t *testing.T) {
 
 		{name: "removal before the name is given", entries: remove("temp") + rename("my-app", "temp") + rename("temp", "my-app")},
 		{name: "removal after the name is gone", entries: rename("my-app", "temp") + rename("temp", "my-app") + remove("temp")},
+		{name: "rename that the labels exclude", entries: unlabeled(rename("my-app", "temp")) + remove("temp")},
+		{name: "rename that the labels exclude in a chain", entries: unlabeled(rename("my-app", "one")) + rename("one", "two") + remove("two")},
 		{name: "rename of another resource", entries: rename("other", "temp") + remove("temp")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
