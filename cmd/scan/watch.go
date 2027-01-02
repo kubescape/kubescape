@@ -31,7 +31,7 @@ const maxListedFindings = 20
 // those: it reads what changed between scans from memory and prints it, so a flag
 // that would be silently ignored is refused instead.
 var watchIncompatibleFlags = []string{
-	"format", "output", "notify", "submit",
+	"format", "output", "notify", "submit", "labels-to-copy",
 	"min-severity", "max-severity",
 	"baseline", "baseline-fail-on-new", "baseline-severity-threshold", "baseline-granularity",
 	"compliance-threshold", "severity-threshold", "fail-coverage-below", "fail-on-degraded-config",

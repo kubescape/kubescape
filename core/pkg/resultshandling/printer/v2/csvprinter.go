@@ -5,7 +5,9 @@ import (
 	"encoding/csv"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -163,6 +165,11 @@ func (cp *CsvPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OP
 		"Control URL",
 		"Source Path",
 	}
+	// Only with --labels-to-copy, so the default columns stay as they are.
+	withLabels := len(opaSessionObj.LabelsToCopy) > 0
+	if withLabels {
+		header = append(header, "Resource Labels")
+	}
 	if err := csvWriter.Write(header); err != nil {
 		logger.L().Ctx(ctx).Error("failed to write CSV header", helpers.Error(err))
 		return fmt.Errorf("failed to write CSV header: %w", err)
@@ -254,6 +261,9 @@ func (cp *CsvPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OP
 				cautils.GetControlLink(ctrlID),
 				sourcePath,
 			}
+			if withLabels {
+				row = append(row, csvLabels(reportWithSeverity.ResourceLabels[resID]))
+			}
 			if err := csvWriter.Write(csvSafeRow(row)); err != nil {
 				logger.L().Ctx(ctx).Error("failed to write CSV row", helpers.Error(err))
 				return fmt.Errorf("failed to write CSV row: %w", err)
@@ -315,6 +325,9 @@ func (cp *CsvPrinter) ActionPrint(ctx context.Context, opaSessionObj *cautils.OP
 			reason,
 			cautils.GetControlLink(sc.controlID),
 			"",
+		}
+		if withLabels {
+			row = append(row, "")
 		}
 		if err := csvWriter.Write(csvSafeRow(row)); err != nil {
 			logger.L().Ctx(ctx).Error("failed to write CSV row for skipped control", helpers.Error(err))
@@ -487,4 +500,13 @@ func appendCSVFailedPath(failed []string, seen map[string]struct{}, path string)
 // RelativePath is preferred because it is repo-relative and more portable.
 func csvSourcePath(src reporthandling.Source) string {
 	return BestSourcePath(src)
+}
+
+// csvLabels renders the copied labels of one resource as "k=v;k=v", sorted by key.
+func csvLabels(labels map[string]string) string {
+	pairs := make([]string, 0, len(labels))
+	for _, key := range slices.Sorted(maps.Keys(labels)) {
+		pairs = append(pairs, key+"="+labels[key])
+	}
+	return strings.Join(pairs, ";")
 }

@@ -59,6 +59,7 @@ func TestValidateWatchFlags(t *testing.T) {
 		{name: "standard input", args: []string{"-"}, wantErr: "standard input"},
 		{name: "a format", args: []string{"."}, flags: []string{"--format", "json"}, wantErr: "--format cannot be used with --watch"},
 		{name: "an output file", args: []string{"."}, flags: []string{"--output", "out.json"}, wantErr: "--output cannot be used with --watch"},
+		{name: "labels to copy", args: []string{"."}, flags: []string{"--labels-to-copy", "app"}, wantErr: "--labels-to-copy cannot be used with --watch"},
 		{name: "a baseline", args: []string{"."}, flags: []string{"--baseline", "base.json"}, wantErr: "--baseline cannot be used with --watch"},
 		{name: "a threshold", args: []string{"."}, flags: []string{"--severity-threshold", "high"}, wantErr: "--severity-threshold cannot be used with --watch"},
 		{name: "image scanning", args: []string{"."}, flags: []string{"--scan-images"}, wantErr: "--scan-images cannot be used with --watch"},
