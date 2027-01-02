@@ -27,10 +27,11 @@ var (
 )
 
 type ignoreRule struct {
-	pattern  string
-	negate   bool
-	dirOnly  bool
-	anchored bool
+	pattern       string
+	negate        bool
+	dirOnly       bool
+	anchored      bool
+	literalBraces bool
 	// descendantPrefix is set for a "dir/**" pattern, which covers everything below
 	// dir without covering dir itself, so a later "!dir/keep.yaml" can re-include.
 	descendantPrefix string
@@ -63,7 +64,7 @@ func NewPathFilter(root string, patterns []string) (*PathFilter, error) {
 
 	rules := make([]ignoreRule, 0, len(patterns))
 	for _, pattern := range patterns {
-		rule, ok, err := parseIgnoreRule(pattern)
+		rule, ok, err := parseIgnoreRule(pattern, false)
 		if err != nil {
 			return nil, err
 		}
@@ -83,8 +84,12 @@ func NewPathFilter(root string, patterns []string) (*PathFilter, error) {
 // applied last so they can re-include what the ignore file excluded.
 func NewScanPathFilter(input string, patterns []string, useIgnoreFile bool, depthOpt ...int) (*PathFilter, error) {
 	root := ignoreRoot(input, depthOpt...)
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
 
-	var combined []string
+	var rules []ignoreRule
 	if useIgnoreFile {
 		ignoreFile := filepath.Join(root, IgnoreFileName)
 		filePatterns, err := loadIgnoreFilePatterns(root, GetClonedPath(input, depthOpt...))
@@ -94,20 +99,36 @@ func NewScanPathFilter(input string, patterns []string, useIgnoreFile bool, dept
 		if err := ValidateIgnorePatterns(filePatterns); err != nil {
 			return nil, &IgnoreFileError{Path: ignoreFile, Err: fmt.Errorf("%s: %w", ignoreFile, err)}
 		}
-		combined = append(combined, filePatterns...)
+		for _, pattern := range filePatterns {
+			rule, ok, err := parseIgnoreRule(pattern, true)
+			if err != nil {
+				return nil, &IgnoreFileError{Path: ignoreFile, Err: fmt.Errorf("%s: %w", ignoreFile, err)}
+			}
+			if ok {
+				rules = append(rules, rule)
+			}
+		}
 	}
-	combined = append(combined, patterns...)
-	if len(combined) == 0 {
+	for _, pattern := range patterns {
+		rule, ok, err := parseIgnoreRule(pattern, false)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			rules = append(rules, rule)
+		}
+	}
+	if len(rules) == 0 {
 		return nil, nil
 	}
 
-	return NewPathFilter(root, combined)
+	return &PathFilter{root: filepath.Clean(absRoot), rules: rules}, nil
 }
 
 // ValidateIgnorePatterns returns the first pattern that does not compile.
 func ValidateIgnorePatterns(patterns []string) error {
 	for _, pattern := range patterns {
-		if _, _, err := parseIgnoreRule(pattern); err != nil {
+		if _, _, err := parseIgnoreRule(pattern, true); err != nil {
 			return err
 		}
 	}
@@ -119,7 +140,7 @@ func ValidateIgnorePatterns(patterns []string) error {
 // file, but on the command line it is a mistake that would silently exclude nothing.
 func ValidateCommandLinePatterns(patterns []string) error {
 	for _, pattern := range patterns {
-		_, ok, err := parseIgnoreRule(pattern)
+		_, ok, err := parseIgnoreRule(pattern, false)
 		if err != nil {
 			return err
 		}
@@ -342,15 +363,42 @@ func (r ignoreRule) matches(target, segment string, isDir bool) bool {
 	}
 	// "dir/**" covers what is below dir, not dir itself. The prefix can carry its own
 	// glob metadata, so it has to be matched against the subject, not compared to it.
-	if r.descendantPrefix != "" && globMatch(r.descendantPrefix, subject) {
+	if r.descendantPrefix != "" && globMatch(r.descendantPrefix, subject, r.literalBraces) {
 		return false
 	}
-	return globMatch(r.pattern, subject)
+	return globMatch(r.pattern, subject, r.literalBraces)
 }
 
-func globMatch(pattern, subject string) bool {
+func globMatch(pattern, subject string, literalBraces bool) bool {
+	if literalBraces {
+		pattern = escapeGlobBraces(pattern)
+	}
 	matched, err := doublestar.Match(pattern, subject)
 	return err == nil && matched
+}
+
+// escapeGlobBraces escapes unescaped '{' and '}' so .kubescapeignore patterns
+// treat braces as literal characters instead of doublestar brace alternation.
+func escapeGlobBraces(pattern string) string {
+	if !strings.ContainsAny(pattern, "{}") {
+		return pattern
+	}
+	var b strings.Builder
+	b.Grow(len(pattern) + 4)
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		if ch == '\\' && i+1 < len(pattern) {
+			b.WriteByte(ch)
+			b.WriteByte(pattern[i+1])
+			i++
+			continue
+		}
+		if ch == '{' || ch == '}' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
 }
 
 func (r ignoreRule) String() string {
@@ -370,13 +418,13 @@ func (r ignoreRule) String() string {
 
 // parseIgnoreRule compiles a single line. The second return value is false for a blank
 // line or a comment, which carry no rule.
-func parseIgnoreRule(line string) (ignoreRule, bool, error) {
+func parseIgnoreRule(line string, literalBraces bool) (ignoreRule, bool, error) {
 	pattern := strings.TrimSpace(line)
 	if pattern == "" || strings.HasPrefix(pattern, "#") {
 		return ignoreRule{}, false, nil
 	}
 
-	var rule ignoreRule
+	rule := ignoreRule{literalBraces: literalBraces}
 	if strings.HasPrefix(pattern, "!") {
 		rule.negate = true
 		pattern = strings.TrimSpace(pattern[1:])
@@ -401,7 +449,11 @@ func parseIgnoreRule(line string) (ignoreRule, bool, error) {
 	if pattern == "" {
 		return ignoreRule{}, false, fmt.Errorf("%w: %q", ErrEmptyIgnorePattern, line)
 	}
-	if !doublestar.ValidatePattern(pattern) {
+	validationPattern := pattern
+	if literalBraces {
+		validationPattern = escapeGlobBraces(pattern)
+	}
+	if !doublestar.ValidatePattern(validationPattern) {
 		return ignoreRule{}, false, fmt.Errorf("%w: %q", ErrInvalidIgnorePattern, line)
 	}
 

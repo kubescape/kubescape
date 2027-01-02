@@ -868,3 +868,39 @@ func TestLoadIgnoreFilePatterns_MaxFileSizeEnvVar(t *testing.T) {
 		assert.Len(t, patterns, 50)
 	})
 }
+
+func TestIgnoreRules_LiteralBraces(t *testing.T) {
+	root := t.TempDir()
+	ignoreContent := "{a,b}.yaml\ndir/{}/file.yaml\n{unclosed\n"
+	require.NoError(t, os.WriteFile(filepath.Join(root, IgnoreFileName), []byte(ignoreContent), 0o600))
+
+	// .kubescapeignore rules treat braces literally.
+	fileOnlyFilter, err := NewScanPathFilter(root, nil, true)
+	require.NoError(t, err)
+
+	assert.True(t, fileOnlyFilter.Excluded(filepath.Join(root, "{a,b}.yaml"), false))
+	assert.False(t, fileOnlyFilter.Excluded(filepath.Join(root, "a.yaml"), false))
+	assert.False(t, fileOnlyFilter.Excluded(filepath.Join(root, "b.yaml"), false))
+
+	assert.True(t, fileOnlyFilter.Excluded(filepath.Join(root, "dir/{}/file.yaml"), false))
+	assert.False(t, fileOnlyFilter.Excluded(filepath.Join(root, "dir/file.yaml"), false))
+
+	assert.True(t, fileOnlyFilter.Excluded(filepath.Join(root, "sub/{unclosed"), false))
+
+	// CLI --exclude-path rules preserve doublestar brace alternation.
+	cliOnlyFilter, err := NewScanPathFilter(root, []string{"*.{yaml,json}"}, false)
+	require.NoError(t, err)
+
+	assert.True(t, cliOnlyFilter.Excluded(filepath.Join(root, "a.yaml"), false))
+	assert.True(t, cliOnlyFilter.Excluded(filepath.Join(root, "b.json"), false))
+	assert.False(t, cliOnlyFilter.Excluded(filepath.Join(root, "c.txt"), false))
+
+	// Combined filter applies literal braces to .kubescapeignore and alternation to CLI rules.
+	combinedFilter, err := NewScanPathFilter(root, []string{"*.{json,yml}"}, true)
+	require.NoError(t, err)
+
+	assert.True(t, combinedFilter.Excluded(filepath.Join(root, "{a,b}.yaml"), false))
+	assert.False(t, combinedFilter.Excluded(filepath.Join(root, "a.yaml"), false))
+	assert.True(t, combinedFilter.Excluded(filepath.Join(root, "b.json"), false))
+	assert.True(t, combinedFilter.Excluded(filepath.Join(root, "c.yml"), false))
+}
