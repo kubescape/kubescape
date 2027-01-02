@@ -723,3 +723,18 @@ type helmValuesRoundTripperFunc func(*http.Request) (*http.Response, error)
 func (f helmValuesRoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
+
+func TestHelmStdinCache(t *testing.T) {
+	cache := &HelmStdinCache{}
+	opts := HelmValueOptions{Stdin: cache, ValueFiles: []string{"-"}, FileValues: []string{"second=-"}}
+	for _, input := range []string{"color: blue", ""} {
+		got, err := mergeBoundedHelmValues(opts, strings.NewReader(input))
+		require.NoError(t, err)
+		require.Equal(t, map[string]any{"color": "blue", "second": ""}, got)
+	}
+	data := cache.data
+	require.NotEmpty(t, data)
+	cache.Clear()
+	require.Nil(t, cache.data)
+	require.Equal(t, make([]byte, len(data)), data)
+}

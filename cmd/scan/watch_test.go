@@ -1558,3 +1558,38 @@ func TestWatchOutputInTheWatchedDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestWatchRetainsPipedHelmValues(t *testing.T) {
+	dir := t.TempDir()
+	chart := filepath.Join(dir, "app")
+	template := filepath.Join(chart, "templates", "pod.yaml")
+	writeFile(t, filepath.Join(chart, "Chart.yaml"), "apiVersion: v2\nname: app\nversion: 0.1.0\n")
+	writeFile(t, filepath.Join(chart, "values.yaml"), "readonly: false\n")
+	const pod = "apiVersion: v1\nkind: Pod\nmetadata:\n  name: web\n  namespace: default\nspec:\n  containers:\n  - name: c\n    image: nginx\n    securityContext:\n      readOnlyRootFilesystem: {{ .Values.readonly }}\n"
+	writeFile(t, template, pod)
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	old := os.Stdin
+	os.Stdin = r
+	defer func() { os.Stdin = old; r.Close() }()
+	_, err = w.WriteString("readonly: true\n")
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	info := localWatchScanInfo(t, dir)
+	override := filepath.Join(t.TempDir(), "override.yaml")
+	writeFile(t, override, "{}\n")
+	info.HelmValueFiles = []string{"-", override}
+	out, stop := startSecurityWatch(t, info)
+	defer func() { require.NoError(t, stop()) }()
+	out.waitFor(t, "Initial scan complete: 0 failing control(s) on 0 resource(s)")
+	writeFile(t, template, pod+"# comment only\n")
+	out.waitFor(t, "Change detected, scanning again...")
+	out.waitFor(t, "existing")
+	require.Contains(t, out.String(), "No change in findings (0 existing)")
+
+	// A later values file must still be read on each scan.
+	writeFile(t, override, "readonly: false\n")
+	writeFile(t, template, pod+"# another edit\n")
+	out.waitFor(t, "1 new, 0 resolved")
+	t.Log(out.String())
+}

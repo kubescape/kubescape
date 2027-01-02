@@ -207,7 +207,11 @@ func watchSecurityScan(cmd *cobra.Command, ks interface{ Context() context.Conte
 		return errors.New("invalid arguments: --watch needs local files or directories to watch")
 	}
 	roots := watchRoots(scanInfo.InputPatterns)
-	scanner, err := factory.NewLocalScanner(scanInfo, ids)
+	// Keep piped input on the watch's copy, never on the caller's settings.
+	watchInfo := *scanInfo
+	watchInfo.HelmStdin = &cautils.HelmStdinCache{}
+	defer watchInfo.HelmStdin.Clear()
+	scanner, err := factory.NewLocalScanner(&watchInfo, ids)
 	if err != nil {
 		return err
 	}

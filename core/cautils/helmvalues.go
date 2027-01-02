@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -32,15 +33,41 @@ var helmURLSchemePrefixPattern = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://
 // the parser detail after it repeats parts of it.
 var helmLocationParseErrorPattern = regexp.MustCompile(`failed to parse Location header ("(?:[^"\\]|\\.)*").*`)
 
+// HelmStdinCache retains only the bounded stdin input for one watch.
+// Read lazily so a watch that never renders a chart never waits on stdin.
+type HelmStdinCache struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+// Clear wipes the potentially sensitive input after the last scan has stopped.
+func (c *HelmStdinCache) Clear() {
+	clear(c.data)
+	c.data = nil
+}
+
 func mergeBoundedHelmValues(o HelmValueOptions, stdin io.Reader) (map[string]any, error) {
 	return mergeBoundedHelmValuesWithClient(o, stdin, helmValuesHTTPClient(nil))
 }
 
 func mergeBoundedHelmValuesWithClient(o HelmValueOptions, stdin io.Reader, client *http.Client) (map[string]any, error) {
 	base := map[string]any{}
+	cache := o.Stdin
+	readSource := func(source string) ([]byte, error) {
+		if c := cache; c != nil && strings.TrimSpace(source) == "-" {
+			c.once.Do(func() {
+				c.data, c.err = readBoundedHelmValueSource(source, stdin, client)
+			})
+			// Preserve one-shot stdin semantics within each individual merge.
+			cache, stdin = nil, strings.NewReader("")
+			return c.data, c.err
+		}
+		return readBoundedHelmValueSource(source, stdin, client)
+	}
 
 	for _, filePath := range o.ValueFiles {
-		raw, err := readBoundedHelmValueSource(filePath, stdin, client)
+		raw, err := readSource(filePath)
 		if err != nil {
 			return nil, err
 		}
@@ -65,7 +92,7 @@ func mergeBoundedHelmValuesWithClient(o HelmValueOptions, stdin io.Reader, clien
 
 	for _, value := range protectHelmFileValues(o.FileValues) {
 		reader := func(rs []rune) (any, error) {
-			raw, err := readBoundedHelmValueSource(string(rs), stdin, client)
+			raw, err := readSource(string(rs))
 			if err != nil {
 				return nil, err
 			}

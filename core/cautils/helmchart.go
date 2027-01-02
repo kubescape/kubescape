@@ -1109,6 +1109,9 @@ type HelmValueOptions struct {
 
 	// mergedValues, set by WithValuesMergedOnce, replaces the merge in MergeValues.
 	mergedValues func() (map[string]any, error)
+
+	// Stdin is shared only by scans in one watch session.
+	Stdin *HelmStdinCache `json:"-" yaml:"-"`
 }
 
 // IsEmpty reports whether no Helm value overrides, release identity or capabilities have been set.
