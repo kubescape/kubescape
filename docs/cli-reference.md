@@ -143,7 +143,8 @@ What this does not cover:
   `var.x[count.index]`, an object or a list of these, and `merge()` with a sensitive map
   as an argument. For example, `tostring(var.x)`, `var.on ? var.x : null` and
   `merge({ a = var.x }, {})` show a `null`. So does a module variable with a set or a
-  tuple type, and a key or an index from a variable or a local with a sensitive part.
+  tuple type, an object with an empty key, and a key or an index from a variable or a
+  local with a sensitive part.
   What such an expression shows depends on the value: text becomes `XXXXXX`, or `null`
   under `resources`, and everything else `null`. Open text in it or next to it can be
   shown, or overwritten, for `null` only.

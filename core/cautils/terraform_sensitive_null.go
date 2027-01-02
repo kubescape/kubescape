@@ -18,10 +18,14 @@ import (
 // a mark, and a report that hides it only then tells more than one that shows it.
 type terraformOrigin struct {
 	kind terraformOriginKind
-	// parts are the parts of a terraformInParts by their key or index.
+	// parts are the parts of a terraformInParts by their key or index, if from is nil.
 	parts map[string]terraformOrigin
-	// ty is the type of a terraformCertain, or cty.NilType if it isn't known.
+	// ty is the type of a terraformCertain, or cty.NilType if it isn't known. With from, it is
+	// the type of the converted value.
 	ty cty.Type
+	// from is the origin of a value before its conversion to ty. It takes the place of parts,
+	// as a copy of all parts could be much bigger than the original.
+	from *terraformOrigin
 }
 
 type terraformOriginKind int
@@ -37,15 +41,22 @@ const (
 
 // part returns the origin of the part of o with this key or index.
 func (o terraformOrigin) part(name string) terraformOrigin {
+	ty := o.ty
 	switch {
-	case o.kind != terraformCertain:
-		return o.parts[name]
 	case o.ty.IsCollectionType():
-		o.ty = o.ty.ElementType()
+		ty = o.ty.ElementType()
 	case o.ty.IsObjectType() && o.ty.HasAttribute(name):
-		o.ty = o.ty.AttributeType(name)
+		ty = o.ty.AttributeType(name)
+	case o.from != nil:
+		return terraformOrigin{}
 	}
-	return o
+	switch {
+	case o.from != nil:
+		return o.from.part(name).convert(ty)
+	case o.kind == terraformCertain:
+		return terraformOrigin{kind: terraformCertain, ty: ty}
+	}
+	return o.parts[name]
 }
 
 // follow returns the origin of the part of o that steps lead to.
@@ -64,15 +75,7 @@ func (o terraformOrigin) convert(ty cty.Type) terraformOrigin {
 	case o.kind == terraformCertain:
 		return terraformOrigin{kind: terraformCertain, ty: ty}
 	case ty.IsObjectType(), ty.IsMapType(), ty.IsListType():
-		parts := make(map[string]terraformOrigin, len(o.parts))
-		for name, part := range o.parts {
-			if !ty.IsObjectType() {
-				parts[name] = part.convert(ty.ElementType())
-			} else if ty.HasAttribute(name) {
-				parts[name] = part.convert(ty.AttributeType(name))
-			}
-		}
-		return terraformOrigin{kind: o.kind, parts: parts}
+		return terraformOrigin{kind: o.kind, ty: ty, from: &o}
 	}
 	return terraformOrigin{}
 }

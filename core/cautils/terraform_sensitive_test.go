@@ -466,6 +466,28 @@ func TestTerraformSensitivity_Performance(t *testing.T) {
 			require.Less(t, time.Since(start), 20*time.Second, "too slow")
 		}
 	})
+	// Each level would take twice the memory, and no size limit applies to an input without a value.
+	t.Run("nested input without a value", func(t *testing.T) {
+		origin, ty := terraformOrigin{kind: terraformCertain, ty: cty.String}, cty.String
+		for range 14 {
+			origin = terraformOrigin{kind: terraformInParts, parts: map[string]terraformOrigin{"0": origin, "1": origin}}
+			ty = cty.List(ty)
+		}
+		allocs := testing.AllocsPerRun(1, func() {
+			newTerraformSensitivity(map[string]terraformVariable{"input": {ty: ty}}, nil,
+				&terraformModuleInputs{origins: map[string]terraformOrigin{"input": origin}})
+		})
+		assert.Less(t, allocs, 5_000.0)
+	})
+}
+
+// A module between two others can have a type that leaves an attribute out.
+func TestTerraformOrigin_ConvertTwice(t *testing.T) {
+	certain := terraformOrigin{kind: terraformCertain}
+	origin := terraformOrigin{kind: terraformInParts, parts: map[string]terraformOrigin{"a": certain, "b": certain}}
+	converted := origin.convert(cty.Object(map[string]cty.Type{"b": cty.Number})).convert(cty.Map(cty.String))
+	assert.Equal(t, terraformOrigin{}, converted.part("a"))
+	assert.Equal(t, terraformOrigin{kind: terraformCertain, ty: cty.String}, converted.part("b"))
 }
 
 // Which fields are sensitive must not tell whether a sensitive value is null.
