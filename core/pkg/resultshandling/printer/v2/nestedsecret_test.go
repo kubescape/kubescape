@@ -1,6 +1,7 @@
 package printer
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -8,6 +9,8 @@ import (
 	"github.com/kubescape/k8s-interface/workloadinterface"
 	"github.com/kubescape/opa-utils/reporthandling/results/v1/resourcesresults"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 )
 
 // TestIsSensitivePathNestedUnderCredential checks the ancestor check in
@@ -46,6 +49,23 @@ func TestIsSensitivePathNestedUnderCredential(t *testing.T) {
 		{name: "ServiceAccount secrets name", kind: "ServiceAccount", path: "secrets[0].name", want: false},
 		{name: "projected serviceAccountToken audience", kind: "Pod", path: "spec.volumes[0].projected.sources[0].serviceAccountToken.audience", want: false},
 
+		// Only the name and namespace inside a volume's reference are shown, and
+		// only at the field's own place on a built-in kind.
+		{name: "CSI nodePublishSecretRef name", kind: "Pod", path: "spec.volumes[0].csi.nodePublishSecretRef.name", want: false},
+		{name: "cephfs secretRef name of a Deployment", kind: "Deployment", path: "spec.template.spec.volumes[1].cephfs.secretRef.name", want: false},
+		{name: "PersistentVolume secretRef namespace", kind: "PersistentVolume", path: "spec.csi.nodeStageSecretRef.namespace", want: false},
+		{name: "other field inside a volume secretRef", kind: "Pod", path: "spec.volumes[0].csi.nodePublishSecretRef.raw", want: true},
+		{name: "value below a volume secretRef's name", kind: "Pod", path: "spec.volumes[0].csi.nodePublishSecretRef.name.raw", want: true},
+		{name: "volume secretRef name written as a list", kind: "Pod", path: "spec.volumes[0].csi.nodePublishSecretRef.name[0]", want: true},
+		{name: "namespace is not part of a Pod's reference", kind: "Pod", path: "spec.volumes[0].csi.nodePublishSecretRef.namespace", want: true},
+		{name: "volume secretRef written as a list", kind: "Pod", path: "spec.volumes[0].rbd.secretRef[0].name", want: true},
+		{name: "volumes written as an object", kind: "Pod", path: "spec.volumes.rbd.secretRef.name", want: true},
+		{name: "secretRef of a volume type without one", kind: "Pod", path: "spec.volumes[0].nfs.secretRef.name", want: true},
+		{name: "PersistentVolume reference on a Pod volume", kind: "Pod", path: "spec.volumes[0].csi.nodeStageSecretRef.name", want: true},
+		{name: "Pod path of a Deployment", kind: "Deployment", path: "spec.volumes[0].csi.nodePublishSecretRef.name", want: true},
+		{name: "volume secretRef on a custom resource", kind: "MyCustomResource", path: "spec.volumes[0].csi.nodePublishSecretRef.name", want: true},
+		{name: "PersistentVolume path on a custom resource", kind: "MyCustomResource", path: "spec.csi.nodeStageSecretRef.name", want: true},
+
 		// A reference block selected as the field itself is classified as
 		// before this change: its own name is credential-shaped, so a
 		// look-alike field holding a credential is not shown.
@@ -56,7 +76,8 @@ func TestIsSensitivePathNestedUnderCredential(t *testing.T) {
 		{name: "field under a list-shaped secret", kind: "Pod", path: "spec.volumes[0].secret[0].name", want: true},
 		{name: "imagePullSecrets entry itself", kind: "Pod", path: "spec.imagePullSecrets[0]", want: true},
 		{name: "imagePullSecrets written as an object", kind: "Pod", path: "spec.imagePullSecrets.name", want: true},
-		{name: "CSI nodePublishSecretRef name stays hidden", kind: "Pod", path: "spec.volumes[0].csi.nodePublishSecretRef.name", want: true},
+		{name: "volume secretRef itself", kind: "Pod", path: "spec.volumes[0].cephfs.secretRef", want: true},
+		{name: "PersistentVolume secretRef itself", kind: "PersistentVolume", path: "spec.csi.nodeStageSecretRef", want: true},
 
 		// Leaves inside a reference block are still checked on their own name.
 		{name: "credential-named leaf inside a reference", kind: "Pod", path: "spec.containers[0].env[0].valueFrom.secretKeyRef.password", want: true},
@@ -66,6 +87,52 @@ func TestIsSensitivePathNestedUnderCredential(t *testing.T) {
 			assert.Equal(t, tc.want, isSensitivePath(tc.kind, tc.path))
 		})
 	}
+}
+
+// secretReferences returns the JSON path of every Secret reference in the
+// volume sources of t, with its type: "csi.nodePublishSecretRef".
+func secretReferences(t reflect.Type) map[string]reflect.Type {
+	refs := map[string]reflect.Type{}
+	jsonName := func(f reflect.StructField) string {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		return name
+	}
+	for _, source := range reflect.VisibleFields(t) {
+		if source.Type.Kind() != reflect.Pointer || source.Type.Elem().Kind() != reflect.Struct {
+			continue
+		}
+		for _, field := range reflect.VisibleFields(source.Type.Elem()) {
+			if strings.HasSuffix(field.Name, "SecretRef") {
+				refs[jsonName(source)+"."+jsonName(field)] = field.Type.Elem()
+			}
+		}
+	}
+	return refs
+}
+
+// TestVolumeSecretReferencesAreShown reads the references from the Kubernetes
+// API types, so that one added by a later version cannot be forgotten.
+func TestVolumeSecretReferencesAreShown(t *testing.T) {
+	check := func(kind, prefix string, source reflect.Type, want int) {
+		refs := secretReferences(source)
+		require.Len(t, refs, want, "the Secret references of %s changed: update referenceBlockRules", source)
+		for ref, refType := range refs {
+			path := prefix + "." + ref
+			assert.False(t, isSensitivePath(kind, path+".name"), "%s %s.name", kind, path)
+			_, hasNamespace := refType.FieldByName("Namespace")
+			assert.Equal(t, !hasNamespace, isSensitivePath(kind, path+".namespace"), "%s %s.namespace", kind, path)
+			assert.True(t, isSensitivePath(kind, path+".raw"), "%s %s.raw", kind, path)
+		}
+	}
+	podSpecs := map[string]string{
+		"Pod": "spec", "Deployment": "spec.template.spec", "StatefulSet": "spec.template.spec",
+		"DaemonSet": "spec.template.spec", "ReplicaSet": "spec.template.spec", "ReplicationController": "spec.template.spec",
+		"Job": "spec.template.spec", "CronJob": "spec.jobTemplate.spec.template.spec",
+	}
+	for kind, prefix := range podSpecs {
+		check(kind, prefix+".volumes[0]", reflect.TypeOf(corev1.VolumeSource{}), 8)
+	}
+	check("PersistentVolume", "spec", reflect.TypeOf(corev1.PersistentVolumeSource{}), 12)
 }
 
 func TestAssistedRemediationRedactsNestedSecret(t *testing.T) {

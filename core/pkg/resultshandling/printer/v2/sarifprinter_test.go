@@ -1639,7 +1639,8 @@ spec:
 // value is withheld, so there is no correct edit to offer: writing the
 // redaction placeholder into the manifest would leave it noncompliant or
 // broken. The fix must be left out entirely, while --show-secrets still
-// offers the rule's value. This drives a full serialized-SARIF report through
+// offers the rule's value. A fix that only names a Secret, in a volume's
+// reference, is offered either way. This drives a full serialized-SARIF report through
 // printConfigurationScan and unmarshals it back, the same way
 // TestPrintConfigurationScan_FileScanResolvesLineNumbers does, so it checks
 // the fixes array specifically, not just the message.
@@ -1648,7 +1649,31 @@ func TestPrintConfigurationScan_FixSuggestionWithheldUnlessShowSecrets(t *testin
 	cases := []struct {
 		name, kind, fileName, manifest, fixPath string
 		obj                                     map[string]interface{}
+		offered                                 bool // without --show-secrets
 	}{
+		{
+			name:     "name inside a CSI volume's Secret reference",
+			kind:     "Pod",
+			fileName: "pod.yaml",
+			manifest: `apiVersion: v1
+kind: Pod
+metadata: {name: demo, namespace: default}
+spec:
+  volumes:
+  - name: data
+    csi:
+      driver: csi.example.com
+      nodePublishSecretRef:
+        name: "0000000000000000"
+`,
+			fixPath: "spec.volumes[0].csi.nodePublishSecretRef.name",
+			obj: map[string]interface{}{
+				"apiVersion": "v1", "kind": "Pod",
+				"metadata": map[string]interface{}{"name": "demo", "namespace": "default"},
+				"spec":     map[string]interface{}{"volumes": []interface{}{map[string]interface{}{"name": "data"}}},
+			},
+			offered: true,
+		},
 		{
 			name:     "Secret data",
 			kind:     "Secret",
@@ -1780,8 +1805,13 @@ spec:
 				return string(raw), texts
 			}
 
-			t.Run("withheld by default", func(t *testing.T) {
+			t.Run("default", func(t *testing.T) {
 				raw, texts := printReport(t, false)
+				if tc.offered {
+					assert.Contains(t, strings.Join(texts, " "), secretValue)
+					assert.NotContains(t, raw, redactedValue)
+					return
+				}
 				assert.Empty(t, texts, "a fix whose value is withheld must not be offered as an edit")
 				assert.NotContains(t, raw, secretValue)
 				assert.Contains(t, raw, tc.fixPath+"="+redactedValue, "the affected fields still name the redacted fix")

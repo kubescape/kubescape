@@ -552,10 +552,13 @@ var safeFieldRules = map[string][]safeFieldRule{
 // referenceBlockRule places a block that names a Secret, rather than holding
 // its content, at one documented Kubernetes location. list is the shape of the
 // block's own segment: a reference list (imagePullSecrets) is reached through
-// an element, a reference object (a secret volume source) is not.
+// an element, a reference object (a secret volume source) is not. fields, when
+// set, are the only fields directly inside the block that the rule shows;
+// anything else in it, or below them, stays hidden.
 type referenceBlockRule struct {
 	safeFieldRule
-	list bool
+	list   bool
+	fields []string
 }
 
 // referenceBlockRules lists Kubernetes blocks whose names match a
@@ -568,12 +571,9 @@ type referenceBlockRule struct {
 //
 // Like safeFieldRules, each block is pinned to its full canonical location on
 // a built-in kind: a custom resource's spec.envFrom[0].secretRef is not a
-// Kubernetes reference, so a credential nested under it stays hidden. Other
-// references are not listed, so the names
-// inside them stay hidden: a CSI volume's nodePublishSecretRef, a
-// PersistentVolume's csi.*SecretRef, and the secretRef of volume sources such
-// as cephfs, rbd or iscsi. That fails closed, at the cost of hiding a
-// Secret's name there.
+// Kubernetes reference, so a credential nested under it stays hidden. A
+// reference that is not listed fails closed, at the cost of hiding a Secret's
+// name there.
 var referenceBlockRules = map[string][]referenceBlockRule{
 	// SecretVolumeSource, and a projected volume's SecretProjection.
 	"secret": {
@@ -591,11 +591,25 @@ var referenceBlockRules = map[string][]referenceBlockRule{
 	"secrets": {
 		{safeFieldRule: safeFieldRule{kinds: []string{"ServiceAccount"}}, list: true},
 	},
-	// A container's EnvVarSource.secretKeyRef and EnvFromSource.secretRef.
+	// A container's EnvVarSource.secretKeyRef.
 	"secretkeyref": containerReferenceRules(
 		parentSegment{key: "env", list: true}, parentSegment{key: "valueFrom"},
 	),
-	"secretref": containerReferenceRules(parentSegment{key: "envFrom", list: true}),
+	// The secretRef of EnvFromSource, and of the volume sources that have one.
+	"secretref": append(
+		containerReferenceRules(parentSegment{key: "envFrom", list: true}),
+		append(
+			podVolumeReferenceRules("cephfs", "cinder", "flexVolume", "iscsi", "rbd", "scaleIO", "storageos"),
+			persistentVolumeReferenceRules("cephfs", "cinder", "flexVolume", "iscsi", "rbd", "scaleIO", "storageos")...,
+		)...,
+	),
+	// The references of a CSI volume. Only nodePublishSecretRef also exists on
+	// a PodSpec's volume.
+	"nodepublishsecretref":       append(podVolumeReferenceRules("csi"), persistentVolumeReferenceRules("csi")...),
+	"nodestagesecretref":         persistentVolumeReferenceRules("csi"),
+	"nodeexpandsecretref":        persistentVolumeReferenceRules("csi"),
+	"controllerpublishsecretref": persistentVolumeReferenceRules("csi"),
+	"controllerexpandsecretref":  persistentVolumeReferenceRules("csi"),
 }
 
 // containerReferenceRules places a reference block at parents inside each
@@ -610,20 +624,55 @@ func containerReferenceRules(parents ...parentSegment) []referenceBlockRule {
 	return rules
 }
 
-// isReferenceBlock reports whether the last of segments is one of
-// referenceBlockRules' blocks, in its documented shape and location.
-func isReferenceBlock(kind string, segments []pathSegment) bool {
-	block := segments[len(segments)-1]
+// podVolumeReferenceRules places a reference block in the given volume sources
+// of a PodSpec. It is a LocalObjectReference there, which has only a name.
+func podVolumeReferenceRules(sources ...string) []referenceBlockRule {
+	var rules []referenceBlockRule
+	for _, source := range sources {
+		rules = append(rules, referenceBlockRule{
+			safeFieldRule: safeFieldRule{onPodSpec: true, podSpecParents: []parentSegment{{key: "volumes", list: true}, {key: source}}},
+			fields:        []string{"name"},
+		})
+	}
+	return rules
+}
+
+// persistentVolumeReferenceRules places a reference block in the given volume
+// sources of a PersistentVolume, where it also names the Secret's namespace.
+func persistentVolumeReferenceRules(sources ...string) []referenceBlockRule {
+	var rules []referenceBlockRule
+	for _, source := range sources {
+		rules = append(rules, referenceBlockRule{
+			safeFieldRule: safeFieldRule{kinds: []string{"PersistentVolume"}, parents: mapPath("spec", source)},
+			fields:        []string{"name", "namespace"},
+		})
+	}
+	return rules
+}
+
+// isReferenceBlock reports whether segments[i] is one of referenceBlockRules'
+// blocks, in its documented shape and location, and the segments below it are
+// ones that the rule shows.
+func isReferenceBlock(kind string, segments []pathSegment, i int) bool {
+	block := segments[i]
 	name := normalizeFieldName(block.Key)
 	for _, rule := range referenceBlockRules[name] {
-		if rule.list != (block.Index >= 0) {
+		if rule.list != (block.Index >= 0) || !rule.shows(segments[i+1:]) {
 			continue
 		}
-		if matchesSafeFieldRule(rule.safeFieldRule, kind, segments[:len(segments)-1]) {
+		if matchesSafeFieldRule(rule.safeFieldRule, kind, segments[:i]) {
 			return true
 		}
 	}
 	return false
+}
+
+// shows reports whether the rule covers the segments below its block.
+func (r referenceBlockRule) shows(below []pathSegment) bool {
+	if len(r.fields) == 0 {
+		return true
+	}
+	return len(below) == 1 && below[0].Index < 0 && slices.Contains(r.fields, below[0].Key)
 }
 
 // normalizeFieldName lowercases a path segment's key and strips separators, so
@@ -717,11 +766,10 @@ func hasSecretShapedFieldName(kind string, segments []pathSegment) bool {
 		return true
 	}
 	for i := range last {
-		ancestor := segments[:i+1]
-		if isReferenceBlock(kind, ancestor) {
+		if isReferenceBlock(kind, segments, i) {
 			continue
 		}
-		if isSecretShapedSegment(kind, ancestor) {
+		if isSecretShapedSegment(kind, segments[:i+1]) {
 			return true
 		}
 	}
