@@ -1,0 +1,109 @@
+package fixhandler
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// checkLaterPatch applies a readOnlyRootFilesystem fix to the app container, which
+// has this index in the rendered resource, and compares the outcome with what Kustomize renders afterwards.
+func checkLaterPatch(t *testing.T, root, dir string, index int, refuse bool) {
+	t.Helper()
+	apply := func() (int, []error) {
+		count, errs := fixOverlayPathFrom(t, root, dir, "base/deployment.yaml",
+			fmt.Sprintf("spec.template.spec.containers[%d].securityContext.readOnlyRootFilesystem", index))
+		app := overlayContainersByName(t, renderOverlay(t, dir))["app"]
+		ctx, _ := app["securityContext"].(map[string]interface{})
+		t.Logf("applied=%d errors=%v rendered readOnlyRootFilesystem=%v", count, errs, ctx["readOnlyRootFilesystem"])
+		if count > 0 {
+			require.Equal(t, true, ctx["readOnlyRootFilesystem"], "the fix is reported as applied, but the rendered field is not set")
+		}
+		return count, errs
+	}
+	if refuse {
+		requireRefused(t, dir, apply)
+		return
+	}
+	count, errs := apply()
+	require.Empty(t, errs)
+	require.Equal(t, 1, count)
+}
+
+func TestLaterOverlayIndexSpelling(t *testing.T) {
+	const containers = "/spec/template/spec/containers/"
+	for _, tc := range []struct {
+		name, patch     string
+		index           int
+		sidecar, refuse bool
+	}{
+		{name: "leading zero", patch: "- {op: remove, path: " + containers + "00/securityContext}", refuse: true},
+		{name: "plus sign", patch: "- {op: remove, path: " + containers + "+0/securityContext}", refuse: true},
+		{name: "negative index", patch: "- {op: remove, path: " + containers + "-1/securityContext}", refuse: true},
+		{name: "negative index of the first of two", patch: "- {op: remove, path: " + containers + "-2/securityContext}", sidecar: true, refuse: true},
+		{name: "move from a negative index", patch: "- {op: move, from: " + containers + "-1/securityContext, path: " + containers + "-1/previous}", refuse: true},
+		{name: "replace at a leading zero", patch: "- {op: replace, path: " + containers + "00/securityContext, value: {runAsUser: 1}}", refuse: true},
+		{name: "insertion before a negative index", patch: "- {op: add, path: " + containers + "-2, value: {name: first, image: busybox}}\n- {op: remove, path: " + containers + "1/securityContext}", index: 1, refuse: true},
+
+		{name: "negative index of another container", patch: "- {op: remove, path: " + containers + "-1/securityContext}", sidecar: true},
+		{name: "leading zero of another container", patch: "- {op: remove, path: " + containers + "01/securityContext}", sidecar: true},
+		{name: "another field at a negative index", patch: "- {op: remove, path: " + containers + "-1/image}"},
+		{name: "append at a negative index", patch: "- {op: add, path: " + containers + "-1, value: {name: last, image: busybox}}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, dir := writeOverlay(t, "patchesJson6902:\n- target: {group: apps, version: v1, kind: Deployment, name: my-app}\n  patch: |-\n    "+
+				strings.ReplaceAll(tc.patch, "\n", "\n    ")+"\n", nil)
+			base := overlayContainersBase
+			if tc.sidecar {
+				base += "        - name: sidecar\n          image: busybox\n          securityContext: {runAsUser: 1}\n"
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+			checkLaterPatch(t, root, dir, tc.index, tc.refuse)
+		})
+	}
+}
+
+func TestLaterOverlayNumericMapKey(t *testing.T) {
+	root, dir := writeOverlay(t, `patchesJson6902:
+- target: {group: apps, version: v1, kind: Deployment, name: my-app}
+  patch: |-
+    - {op: remove, path: /spec/template/metadata/annotations/00}
+`, nil)
+	base := strings.Replace(overlayContainersBase, "  template:\n", "  template:\n    metadata:\n      annotations: {\"0\": old, \"00\": old}\n", 1)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
+
+	count, errs := fixOverlayValueFrom(t, root, dir, "base/deployment.yaml", `spec.template.metadata.annotations."0"`, "updated")
+	require.Empty(t, errs)
+	require.Equal(t, 1, count)
+	require.Equal(t, map[string]interface{}{"0": "updated"}, valueAt(renderOverlay(t, dir), "spec.template.metadata.annotations"))
+}
+
+func TestLaterOverlayIntermediateName(t *testing.T) {
+	rename := func(from, to string) string {
+		return "- target: {kind: Deployment, name: " + from + "}\n  patch: |-\n    - {op: replace, path: /metadata/name, value: " + to + "}\n"
+	}
+	remove := func(name string) string {
+		return "- target: {kind: Deployment, name: " + name + "}\n  patch: |-\n    - {op: remove, path: /spec/template/spec/containers/0/securityContext}\n"
+	}
+	for _, tc := range []struct {
+		name, fields, entries string
+		refuse                bool
+	}{
+		{name: "removal between two renames", entries: rename("my-app", "temp") + remove("temp") + rename("temp", "my-app"), refuse: true},
+		{name: "removal after a chain of renames", entries: rename("my-app", "one") + rename("one", "two") + remove("two") + rename("two", "my-app"), refuse: true},
+		{name: "prefixed name before a rename", fields: "namePrefix: dev-\n", entries: remove("dev-my-app") + rename("dev-my-app", "renamed"), refuse: true},
+
+		{name: "removal before the name is given", entries: remove("temp") + rename("my-app", "temp") + rename("temp", "my-app")},
+		{name: "removal after the name is gone", entries: rename("my-app", "temp") + rename("temp", "my-app") + remove("temp")},
+		{name: "rename of another resource", entries: rename("other", "temp") + remove("temp")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, dir := writeOverlay(t, tc.fields+"patchesJson6902:\n"+tc.entries, nil)
+			checkLaterPatch(t, root, dir, 0, tc.refuse)
+		})
+	}
+}
