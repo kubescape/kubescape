@@ -711,8 +711,19 @@ func repositoryIdentity(repo *repoContext) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(repo.RemoteURL)), ".git")
 }
 
+// controlDefinitelyOutOfScope treats a report with no controls as one with an
+// unknown scope, unless a severity filter emptied it, which is a known scope.
 func controlDefinitelyOutOfScope(report *scanReport, controlID string) bool {
-	return len(report.SummaryDetails.Controls) > 0 && !summaryContainsControl(report, controlID)
+	return (len(report.SummaryDetails.Controls) > 0 || scopeEmptiedByFilter(report)) && !summaryContainsControl(report, controlID)
+}
+
+// scopeEmptiedByFilter reports whether a report without controls still shows
+// that some were scanned: it names a framework, or it has a result whose
+// controls were all dropped (a scan of single controls names no framework).
+func scopeEmptiedByFilter(report *scanReport) bool {
+	return len(report.SummaryDetails.Frameworks) > 0 || slices.ContainsFunc(report.Results, func(result resultEntry) bool {
+		return len(result.AssociatedControls) == 0
+	})
 }
 
 // ReasonBaseCoverageDegraded and ReasonHeadCoverageDegraded are the reasons a

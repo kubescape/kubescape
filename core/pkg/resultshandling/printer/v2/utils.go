@@ -111,7 +111,7 @@ type ResultWithSeverity struct {
 
 // SummaryDetailsWithSeverity wraps SummaryDetails to include enriched controls
 type SummaryDetailsWithSeverity struct {
-	Controls                  map[string]ControlSummaryWithSeverity `json:"controls,omitempty"`
+	Controls                  map[string]ControlSummaryWithSeverity `json:"controls"`
 	Status                    apis.ScanningStatus                   `json:"status"`
 	Frameworks                []reportsummary.FrameworkSummary      `json:"frameworks"`
 	ResourcesSeverityCounters reportsummary.SeverityCounters        `json:"resourcesSeverityCounters"`
