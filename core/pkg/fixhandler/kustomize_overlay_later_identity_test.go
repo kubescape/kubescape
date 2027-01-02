@@ -37,15 +37,15 @@ func checkLaterPatch(t *testing.T, root, dir string, index int, refuse bool) {
 func TestLaterOverlayIndexSpelling(t *testing.T) {
 	const containers = "/spec/template/spec/containers/"
 	const removeLast = "- {op: remove, path: " + containers + "-1/securityContext}"
-	replaceWithName := func(fieldPath string) string {
+	replaceWithName := func(fieldPath string, create bool) string {
 		return "replacements:\n- source: {kind: Deployment, fieldPath: metadata.name}\n  targets:\n" +
-			"  - {select: {kind: Deployment}, fieldPaths: [\"" + fieldPath + "\"], options: {create: true}}\n"
+			fmt.Sprintf("  - {select: {kind: Deployment}, fieldPaths: [%q], options: {create: %t}}\n", fieldPath, create)
 	}
 	for _, tc := range []struct {
-		name, patch     string
-		replacement     string
-		index           int
-		sidecar, refuse bool
+		name, patch               string
+		replacement               string
+		index                     int
+		sidecar, refuse, existing bool
 	}{
 		{name: "leading zero", patch: "- {op: remove, path: " + containers + "00/securityContext}", refuse: true},
 		{name: "plus sign", patch: "- {op: remove, path: " + containers + "+0/securityContext}", refuse: true},
@@ -56,9 +56,10 @@ func TestLaterOverlayIndexSpelling(t *testing.T) {
 		{name: "insertion before a negative index", patch: "- {op: add, path: " + containers + "-2, value: {name: first, image: busybox}}\n- {op: remove, path: " + containers + "1/securityContext}", index: 1, refuse: true},
 
 		{name: "negative index before a replacement adds a container", patch: removeLast, replacement: "spec.template.spec.containers.[name=extra].image", refuse: true},
+		{name: "negative index before a replacement adds a container by index", patch: removeLast, replacement: "spec.template.spec.containers.1.name", refuse: true},
 
 		{name: "negative index before a replacement of an annotation", patch: removeLast, replacement: "spec.template.metadata.annotations.note", sidecar: true},
-		{name: "negative index before a replacement in the other container", patch: removeLast, replacement: "spec.template.spec.containers.1.image", sidecar: true},
+		{name: "negative index before a replacement in the other container", patch: removeLast, replacement: "spec.template.spec.containers.1.image", existing: true, sidecar: true},
 		{name: "negative index of another container", patch: "- {op: remove, path: " + containers + "-1/securityContext}", sidecar: true},
 		{name: "negative index after a numeric map key is removed", patch: "- {op: add, path: /spec/template/metadata, value: {annotations: {\"0\": old}}}\n- {op: remove, path: /spec/template/metadata/annotations/0}\n- {op: remove, path: " + containers + "-1/securityContext}", sidecar: true},
 		{name: "negative index after another list changes", patch: "- {op: add, path: /spec/template/spec/tolerations, value: []}\n- {op: add, path: /spec/template/spec/tolerations/-, value: {operator: Exists}}\n- {op: remove, path: " + containers + "-1/securityContext}", sidecar: true},
@@ -70,7 +71,7 @@ func TestLaterOverlayIndexSpelling(t *testing.T) {
 			fields := "patchesJson6902:\n- target: {group: apps, version: v1, kind: Deployment, name: my-app}\n  patch: |-\n    " +
 				strings.ReplaceAll(tc.patch, "\n", "\n    ") + "\n"
 			if tc.replacement != "" {
-				fields += replaceWithName(tc.replacement)
+				fields += replaceWithName(tc.replacement, !tc.existing)
 			}
 			root, dir := writeOverlay(t, fields, nil)
 			base := overlayContainersBase
@@ -108,6 +109,12 @@ func TestLaterOverlayIntermediateName(t *testing.T) {
 	unlabeled := func(entry string) string {
 		return strings.Replace(entry, "kind: Deployment,", "kind: Deployment, labelSelector: missing=yes,", 1)
 	}
+	inNamespace := func(namespace, entry string) string {
+		return strings.Replace(entry, "kind: Deployment,", "kind: Deployment, namespace: "+namespace+",", 1)
+	}
+	labeled := func(entry string) string {
+		return strings.Replace(entry, "kind: Deployment,", "kind: Deployment, labelSelector: tier=web,", 1)
+	}
 	for _, tc := range []struct {
 		name, fields, entries string
 		refuse                bool
@@ -118,12 +125,19 @@ func TestLaterOverlayIntermediateName(t *testing.T) {
 
 		{name: "removal before the name is given", entries: remove("temp") + rename("my-app", "temp") + rename("temp", "my-app")},
 		{name: "removal after the name is gone", entries: rename("my-app", "temp") + rename("temp", "my-app") + remove("temp")},
+		{name: "removal between two renames that the labels select", entries: labeled(rename("my-app", "temp")) + remove("temp") + labeled(rename("temp", "my-app")), refuse: true},
+
+		{name: "removal after the name is gone with matching labels", entries: labeled(rename("my-app", "temp")) + labeled(rename("temp", "my-app")) + remove("temp")},
+		{name: "removal after the name is gone with a matching namespace", entries: inNamespace("prod", rename("my-app", "temp")) + inNamespace("prod", rename("temp", "my-app")) + remove("temp")},
+		{name: "rename in another namespace", entries: inNamespace("other", rename("my-app", "temp")) + remove("temp")},
 		{name: "rename that the labels exclude", entries: unlabeled(rename("my-app", "temp")) + remove("temp")},
 		{name: "rename that the labels exclude in a chain", entries: unlabeled(rename("my-app", "one")) + rename("one", "two") + remove("two")},
 		{name: "rename of another resource", entries: rename("other", "temp") + remove("temp")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, dir := writeOverlay(t, tc.fields+"patchesJson6902:\n"+tc.entries, nil)
+			base := strings.Replace(overlayContainersBase, "  name: my-app", "  name: my-app\n  namespace: prod\n  labels: {tier: web}", 1)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "base", "deployment.yaml"), []byte(base), 0600))
 			checkLaterPatch(t, root, dir, 0, tc.refuse)
 		})
 	}

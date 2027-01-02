@@ -447,15 +447,16 @@ func replacementOverwrites(replacements []interface{}, resource *replacementTarg
 }
 
 // replacementChangesLength reports whether a replacement may change the length of the list
-// at listParts. It can set the list or an object around it, or create an element that it
-// selects by a field, such as [name=app]. Kustomize creates no element for an index.
+// at listParts. It can set the list or an object around it. With the create option, it can
+// also append an element that it selects by a field, such as [name=app], or by the index
+// behind the last one. The rendered list does not show whether the element was there before.
 func replacementChangesLength(resource *replacementTarget, listParts []yamlPathPart) bool {
 	return anyReplacementPath(resource.replacements, resource, func(fieldPath string, create bool) bool {
 		if !fieldPathCovers(fieldPath, listParts, resource) {
 			return false
 		}
 		parts := utils.SmarterPathSplitter(fieldPath, ".")
-		return len(parts) <= len(listParts) || create && strings.HasPrefix(parts[len(listParts)], "[")
+		return len(parts) <= len(listParts) || create && parts[len(listParts)] != "*"
 	})
 }
 
@@ -1043,15 +1044,17 @@ func entrySelector(entry map[string]interface{}) func(key, value string) bool {
 
 // intermediateNames returns, for each patchesJson6902 entry, whether it can select the
 // resource by a name that an earlier entry gave it. Kustomize also matches the original
-// name, which the caller checks.
-func intermediateNames(meta kustomizationMeta, target kustomizeTarget, knownOrigin bool, dir string, root *os.Root) []bool {
+// name, which the caller checks. With selectorsMatch, all label and annotation selectors of
+// these entries are known to match.
+func intermediateNames(meta kustomizationMeta, target kustomizeTarget, renderedNamespace string, knownOrigin, selectorsMatch bool, dir string, root *os.Root) []bool {
 	selected := make([]bool, len(meta.PatchesJson6902))
 	names := []string{meta.NamePrefix + target.Name + meta.NameSuffix}
 	renamed, anyName := false, false
 	for i, raw := range meta.PatchesJson6902 {
 		entry, _ := raw.(map[string]interface{})
 		matches := entrySelector(entry)
-		if !matches("kind", target.Kind) || !matches("group", target.Group) || !matches("version", target.Version) {
+		if !matches("kind", target.Kind) || !matches("group", target.Group) || !matches("version", target.Version) ||
+			(target.Namespace != "" && !matches("namespace", target.Namespace) && !matches("namespace", renderedNamespace)) {
 			continue
 		}
 		matching := 0
@@ -1089,7 +1092,8 @@ func intermediateNames(meta kustomizationMeta, target kustomizeTarget, knownOrig
 		labels, _ := selector["labelSelector"].(string)
 		annotations, _ := selector["annotationSelector"].(string)
 		namespace, _ := selector["namespace"].(string)
-		certain := labels == "" && annotations == "" && namespace == "" &&
+		inNamespace := namespace == "" || knownOrigin && target.Namespace != "" && matches("namespace", target.Namespace)
+		certain := (selectorsMatch || labels == "" && annotations == "") && inNamespace &&
 			(knownOrigin && original || !anyName && matching == len(names))
 		if certain {
 			// The resource no longer has any of its earlier names.
@@ -1108,6 +1112,10 @@ func intermediateNames(meta kustomizationMeta, target kustomizeTarget, knownOrig
 // and conflict detection see the same operations. Kustomize can
 // select a resource by its original or transformed name and namespace.
 func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix ResourceFixInfo, knownOrigin bool, dir string, root *os.Root) ([]kustomizePatchOp, error) {
+	return matchingPatchOps(meta, target, fix, knownOrigin, false, dir, root)
+}
+
+func matchingPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix ResourceFixInfo, knownOrigin, selectorsMatch bool, dir string, root *os.Root) ([]kustomizePatchOp, error) {
 	if len(meta.PatchesJson6902) == 0 {
 		return nil, nil
 	}
@@ -1141,7 +1149,7 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 			markWrite("/metadata/" + escapeJSONPointerToken(parts[1].key))
 		}
 	}
-	intermediate := intermediateNames(*meta, target, knownOrigin, dir, root)
+	intermediate := intermediateNames(*meta, target, rendered.GetNamespace(), knownOrigin, selectorsMatch, dir, root)
 	var groups [][]kustomizePatchOp
 	var retained []interface{}
 	for i := len(meta.PatchesJson6902) - 1; i >= 0; i-- {
@@ -1208,10 +1216,11 @@ func laterPatchOps(meta *kustomizationMeta, target kustomizeTarget, fix Resource
 	slices.Reverse(retained)
 	excluded := len(retained) < len(meta.PatchesJson6902)
 	meta.PatchesJson6902 = retained
-	if excluded && slices.Contains(intermediate, true) {
-		// An excluded entry does not rename the resource, so entries that select
-		// the name it would have given must be checked again without it.
-		return laterPatchOps(meta, target, fix, knownOrigin, dir, root)
+	if (excluded || !selectorsMatch) && slices.Contains(intermediate, true) {
+		// The names above allow for renames that may not apply. Every entry that can
+		// select the resource and is left now has matching selectors, because the others
+		// are dropped and uncertain ones are refused. So the names can be followed exactly.
+		return matchingPatchOps(meta, target, fix, knownOrigin, true, dir, root)
 	}
 	slices.Reverse(groups)
 	return slices.Concat(groups...), nil
