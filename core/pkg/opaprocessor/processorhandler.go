@@ -2534,6 +2534,7 @@ type manifestCandidates struct {
 	inputs    []workloadinterface.IMetadata
 	generated map[string][]workloadinterface.IMetadata
 	named     map[string][]workloadinterface.IMetadata
+	byName    map[[3]string][]workloadinterface.IMetadata
 }
 
 // A metadata-only Rego response has the Kubernetes ID without the file path.
@@ -2565,14 +2566,33 @@ func (c *manifestCandidates) forResult(result workloadinterface.IMetadata) []wor
 				c.named[id] = append(c.named[id], local)
 			}
 		}
-		// An exact pathless input takes precedence over an inferred match.
+		// A nil group reserves an exact pathless ID over any inferred match.
 		for _, input := range c.inputs {
 			if _, local := input.(*localworkload.LocalWorkload); !local {
-				delete(c.named, input.GetID())
+				c.named[input.GetID()] = nil
 			}
 		}
 	}
-	return c.named[result.GetID()]
+	group, exact := c.named[result.GetID()]
+	metadata, _ := obj["metadata"].(map[string]any)
+	if _, present := metadata["namespace"]; present || (exact && group == nil) {
+		return group
+	}
+
+	// An omitted namespace leaves every namespace eligible for projected-field matching.
+	key := func(r workloadinterface.IMetadata) [3]string {
+		return [3]string{r.GetApiVersion(), r.GetKind(), r.GetName()}
+	}
+	if c.byName == nil {
+		c.byName = make(map[[3]string][]workloadinterface.IMetadata)
+		for _, input := range c.inputs {
+			if local, ok := input.(*localworkload.LocalWorkload); ok {
+				k := key(local)
+				c.byName[k] = append(c.byName[k], local)
+			}
+		}
+	}
+	return c.byName[key(result)]
 }
 
 // A bulk manifest scan keeps the last generated object's bare ID and

@@ -436,12 +436,15 @@ func TestPodTemplate_FileResponseAttribution(t *testing.T) {
 		})
 	}
 
+	nameOnly := strings.Replace(projected, "wl.metadata}", `{"name": wl.metadata.name}}`, 1)
 	for _, tc := range []struct {
-		name, rule        string
-		labeled, inMemory bool
-		first, second     apis.ScanningStatus
+		name, rule                            string
+		labeled, inMemory, omitOtherNamespace bool
+		first, second                         apis.ScanningStatus
 	}{
 		{name: "ambiguous metadata", rule: projected, first: apis.StatusSkipped, second: apis.StatusSkipped},
+		{name: "omitted namespace", rule: nameOnly, omitOtherNamespace: true, first: apis.StatusSkipped, second: apis.StatusSkipped},
+		{name: "explicit namespace", rule: projected, omitOtherNamespace: true, first: apis.StatusFailed, second: apis.StatusPassed},
 		{name: "distinct labels", rule: projected, labeled: true, first: apis.StatusFailed, second: apis.StatusPassed},
 		{name: "exact path", rule: privilegedRule, first: apis.StatusFailed, second: apis.StatusPassed},
 		{name: "exact pathless ID", rule: projected, inMemory: true, first: apis.StatusFailed, second: apis.StatusPassed},
@@ -459,6 +462,9 @@ func TestPodTemplate_FileResponseAttribution(t *testing.T) {
 			other := workloadManifest(t, "apps/v1", "Deployment").GetObject()
 			other[localworkload.PathKey] = "other.yaml:0"
 			delete(other, "spec")
+			if tc.omitOtherNamespace {
+				delete(other["metadata"].(map[string]any), "namespace")
+			}
 			second := objectsenvelopes.NewObject(other)
 			opap := scanPodTemplates(t, podTemplateControl(tc.rule, ""), reporthandlingv2.Directory, first, second)
 			require.Len(t, opap.ResourcesResult, 2)
