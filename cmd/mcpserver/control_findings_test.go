@@ -448,6 +448,7 @@ func TestIncludeControlsSummaryOlderThanTheWorkload(t *testing.T) {
 	require.Equal(t, "web", out.Items[0].Workload.Name)
 	require.Contains(t, strings.Join(out.Warnings, "\n"), "written before the workload was created, so their controls are not ranked until a new scan: prod/api (Deployment)")
 	require.Contains(t, toolResultText(t, result), `"accepted_controls":0`, "the old summary's exception is not counted either")
+	require.Equal(t, 1, out.ControlsPendingScan)
 
 	result = f.call(t, "explain_workload_risk", objects, map[string]any{"namespace": "prod", "kind": "Deployment", "name": "api", "include_controls": true})
 	require.False(t, result.IsError, toolResultText(t, result))
@@ -456,8 +457,10 @@ func TestIncludeControlsSummaryOlderThanTheWorkload(t *testing.T) {
 
 	f.configs[0].Annotations[reportCreatedAtAnnotation] = "2026-06-01T00:00:01Z"
 	result = f.call(t, "what_to_fix_first", objects, map[string]any{"include_controls": true})
+	out = wtffOutput{}
 	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &out))
 	require.Len(t, out.Items, 2, "a summary from a scan after the workload was created is used")
+	require.Zero(t, out.ControlsPendingScan)
 }
 
 // A control an exception covers in one framework while another still fails

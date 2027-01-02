@@ -544,6 +544,16 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 	}
 	if filters.includeControls {
 		result["accepted_controls"] = r.controls.totalAccepted()
+		if len(r.staleControls) > 0 {
+			// Their controls are left out until a new configuration scan,
+			// although they may still fail.
+			result["controls_pending_scan"] = len(r.staleControls)
+		}
+	}
+	if r.c != nil && r.c.externalIncomplete {
+		// An exposure filter may then keep or drop a workload on an
+		// external exposure that was not seen.
+		result["external_exposure_incomplete"] = true
 	}
 	if r.c == nil {
 		result["counts"] = map[string]any{"workloads": 0, "by_exposure": map[string]int{}, "by_blast_radius": map[string]int{}}

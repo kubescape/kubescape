@@ -47,7 +47,7 @@ func TestSARIFListsEachTopFindingWithItsWorkload(t *testing.T) {
 	run, _, stderr := sarifRun(t, sampleAnswer)
 	require.True(t, lastRankedEvery, "the report asks for every finding in scope")
 	require.Equal(t, "kubescape", run.Tool.Driver.Name)
-	require.Equal(t, "kubescape-prioritize/namespace=all/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/include-controls=false/", *run.AutomationDetails.ID)
+	require.Equal(t, "kubescape-prioritize/namespace=*/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/include-controls=false/", *run.AutomationDetails.ID)
 	require.Len(t, run.Results, 1)
 	r := run.Results[0]
 	require.Equal(t, "CVE-2024-1", *r.RuleID)
@@ -294,7 +294,7 @@ func TestSARIFCategoryNamesIncludeControls(t *testing.T) {
 	require.Equal(t, true, got["include_controls"])
 	var report sarif.Report
 	require.NoError(t, json.Unmarshal([]byte(stdout), &report))
-	require.Equal(t, "kubescape-prioritize/namespace=all/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/include-controls=true/", *report.Runs[0].AutomationDetails.ID)
+	require.Equal(t, "kubescape-prioritize/namespace=*/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/include-controls=true/", *report.Runs[0].AutomationDetails.ID)
 }
 
 // An incomplete ranking leaves findings out, and an upload without them
@@ -322,6 +322,75 @@ func TestSARIFIncompleteRankingWritesNoFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "report.sarif")
 	_, _, _, err := runCommand(t, answer, nil, "--format", "sarif", "-o", path)
 	require.ErrorContains(t, err, "--format sarif needs a complete ranking")
+	_, statErr := os.Stat(path)
+	require.True(t, os.IsNotExist(statErr), "no report file is left: %v", statErr)
+}
+
+// A cluster-wide report and a report of a namespace named "all" cover
+// different findings, so they do not share a category: uploading one would
+// close the other's alerts.
+func TestSARIFClusterWideCategoryIsNotANamespace(t *testing.T) {
+	category := func(namespace string, args ...string) string {
+		answer := strings.Replace(sampleAnswer, `"scope": {"namespace": "all namespaces"`, `"scope": {"namespace": "`+namespace+`"`, 1)
+		run, _, _ := sarifRun(t, answer, args...)
+		return *run.AutomationDetails.ID
+	}
+	require.Equal(t, "kubescape-prioritize/namespace=*/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/include-controls=false/", category("all namespaces"))
+	require.Equal(t, "kubescape-prioritize/namespace=all/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/include-controls=false/", category("all", "-n", "all"))
+}
+
+// --sarif-category adds a name, such as the cluster's, so that the reports
+// of two clusters uploaded to one repository keep their own alerts.
+func TestSARIFCategoryAddsTheGivenName(t *testing.T) {
+	run, _, _ := sarifRun(t, sampleAnswer, "--sarif-category", " prod-eu ")
+	require.Equal(t, "kubescape-prioritize/prod-eu/namespace=*/min-severity=High/exposure=any/loaded-only=false/fixable-only=false/include-controls=false/", *run.AutomationDetails.ID)
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--format", "json", "--sarif-category", "prod"}, "--sarif-category only applies to --format sarif"},
+		{[]string{"--sarif-category", "prod"}, "--sarif-category only applies to --format sarif"},
+		{[]string{"--format", "sarif", "--sarif-category", ""}, `--sarif-category must be a name without a slash, such as the cluster's (got "")`},
+		{[]string{"--format", "sarif", "--sarif-category", "  "}, `--sarif-category must be a name without a slash, such as the cluster's (got "")`},
+		{[]string{"--format", "sarif", "--sarif-category", "eu/prod"}, `--sarif-category must be a name without a slash, such as the cluster's (got "eu/prod")`},
+	} {
+		stdout, _, got, err := runCommand(t, sampleAnswer, nil, tc.args...)
+		require.ErrorContains(t, err, tc.want, tc.args)
+		require.Contains(t, stdout, "Usage:", tc.args)
+		require.Nil(t, got, "the cluster is not read for a bad flag")
+	}
+}
+
+// With --exposure, a failed Service, Ingress or Gateway API list can keep a
+// workload out of the ranking whose exposure was not seen; an upload would
+// close its alerts. Without --exposure every workload is kept, with its
+// exposure unknown, so the report is written.
+func TestSARIFRefusesAnExposureFilterWithoutExternalExposure(t *testing.T) {
+	answer := strings.Replace(sampleAnswer, `"scope": {"namespace": "all namespaces", "min_severity": "High"}`,
+		`"external_exposure_incomplete": true, "scope": {"namespace": "all namespaces", "min_severity": "High", "exposure": ["external"]}`, 1)
+	path := filepath.Join(t.TempDir(), "report.sarif")
+	stdout, _, _, err := runCommand(t, answer, nil, "--format", "sarif", "--exposure", "external", "-o", path)
+	require.ErrorContains(t, err, "--format sarif with --exposure needs the external exposure of every workload")
+	require.Empty(t, stdout)
+	_, statErr := os.Stat(path)
+	require.True(t, os.IsNotExist(statErr), "no report file is left: %v", statErr)
+
+	unfiltered := strings.Replace(sampleAnswer, `"scope": {`, `"external_exposure_incomplete": true, "scope": {`, 1)
+	run, _, _ := sarifRun(t, unfiltered)
+	require.NotEmpty(t, run.Results)
+}
+
+// With --include-controls, the controls of a workload created after its last
+// configuration scan are left out until the next scan; an upload would close
+// their alerts, so no report is written.
+func TestSARIFRefusesControlsPendingAScan(t *testing.T) {
+	answer := strings.Replace(sampleAnswer, `"scope": {"namespace": "all namespaces", "min_severity": "High"}`,
+		`"controls_pending_scan": 2, "scope": {"namespace": "all namespaces", "min_severity": "High", "include_controls": true}`, 1)
+	path := filepath.Join(t.TempDir(), "report.sarif")
+	stdout, _, _, err := runCommand(t, answer, nil, "--format", "sarif", "--include-controls", "-o", path)
+	require.ErrorContains(t, err, "--format sarif with --include-controls needs a configuration scan of every workload, and 2 workload(s) were created after their last one")
+	require.Empty(t, stdout)
 	_, statErr := os.Stat(path)
 	require.True(t, os.IsNotExist(statErr), "no report file is left: %v", statErr)
 }

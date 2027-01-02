@@ -49,6 +49,10 @@ type wtffItem struct {
 
 type wtffOutput struct {
 	Incomplete bool           `json:"incomplete"`
+	// ExternalExposureIncomplete and ControlsPendingScan are what
+	// prioritize --format sarif refuses on.
+	ExternalExposureIncomplete bool `json:"external_exposure_incomplete"`
+	ControlsPendingScan        int  `json:"controls_pending_scan"`
 	Total      int            `json:"total"`
 	Returned   int            `json:"returned"`
 	Truncated  bool           `json:"truncated"`
@@ -333,6 +337,7 @@ func TestWhatToFixFirstUnreadableExposureSourceGivesUnknown(t *testing.T) {
 			d.PrependReactor("list", serviceGVR.Resource, forbidden(serviceGVR))
 		})
 		require.False(t, out.Incomplete)
+		require.True(t, out.ExternalExposureIncomplete)
 		require.Len(t, out.Items, 2)
 		for _, it := range out.Items {
 			require.Equal(t, "unknown", it.Exposure.Value, it.Workload.Name)
@@ -343,10 +348,16 @@ func TestWhatToFixFirstUnreadableExposureSourceGivesUnknown(t *testing.T) {
 		out := callWhatToFixFirst(t, reports, objects, map[string]any{}, func(d *dynamicfake.FakeDynamicClient) {
 			d.PrependReactor("list", ingressGVR.Resource, forbidden(ingressGVR))
 		})
+		require.True(t, out.ExternalExposureIncomplete)
 		require.Len(t, out.Items, 2)
 		require.Equal(t, "public", out.Items[0].Workload.Name)
 		require.Equal(t, "external", out.Items[0].Exposure.Value)
 		require.Equal(t, "unknown", out.Items[1].Exposure.Value)
+	})
+	t.Run("every source listed", func(t *testing.T) {
+		out := callWhatToFixFirst(t, reports, objects, map[string]any{})
+		require.False(t, out.ExternalExposureIncomplete)
+		require.Contains(t, []string{out.Items[0].Exposure.Value, out.Items[1].Exposure.Value}, "external")
 	})
 }
 
