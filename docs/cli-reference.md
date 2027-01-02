@@ -962,10 +962,15 @@ policy:
   violation is reported with the static `message`, or a default one, and the
   `messageExpression` error is not logged.
 
-A runtime error, including exceeding the per-expression cost limit, follows the
-policy's `failurePolicy` instead. Under `Fail`, the default, the resource is
-reported as failed. Under `Ignore`, the error is ignored without a warning. A
-false match condition still excludes the resource in either case.
+A runtime error in a validation or match condition, including exceeding the
+per-expression cost limit, follows the policy's `failurePolicy` instead. Under
+`Fail`, the default, the resource is reported as failed. Under `Ignore`, the
+error is ignored without a warning: the validation passes, or, for a match
+condition, the policy does not apply. A false match condition still excludes the
+resource in either case, unless a later condition exhausts the shared budget, in
+which case the scan logs a warning and skips it. A runtime error in a
+`messageExpression` does not follow `failurePolicy`: the violation stands, with
+the fallback message.
 
 Check the scan log for `CEL evaluation error` when you add a CEL policy with
 `--custom-rules`, but do not rely on it to catch every broken expression.
