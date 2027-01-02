@@ -196,7 +196,7 @@ func (policyHandler *PolicyHandler) getPolicies(ctx context.Context, policyIdent
 	// get exceptions
 	if exceptions, err = policyHandler.getExceptions(ctx, scanInfo, getters); err != nil {
 		logger.L().Ctx(ctx).StopError("Failed to load exceptions", helpers.Error(err))
-		degradations = append(degradations, cautils.PolicyDegradation{Component: "exceptions", Reason: err.Error()})
+		degradations = append(degradations, cautils.PolicyDegradation{Component: "exceptions", Reason: err.Error(), Fallback: "no exceptions were applied"})
 		exceptions = []armotypes.PostureExceptionPolicy{}
 	} else {
 		logger.L().StopSuccess("Loaded exceptions")
@@ -211,13 +211,13 @@ func (policyHandler *PolicyHandler) getPolicies(ctx context.Context, policyIdent
 	// get account configuration
 	if controlInputs, err = policyHandler.getControlInputs(ctx, scanInfo, getters); err != nil {
 		logger.L().Ctx(ctx).StopError("Failed to load account configurations", helpers.Error(err))
-		degradations = append(degradations, cautils.PolicyDegradation{Component: "controlInputs", Reason: err.Error()})
+		degradations = append(degradations, cautils.PolicyDegradation{Component: "controlInputs", Reason: err.Error(), Fallback: "bundled default configuration"})
 
 		if defaultInputs, defaultErr := getter.DefaultControlInputs(); defaultErr == nil {
 			controlInputs = defaultInputs
 		} else {
 			logger.L().Ctx(ctx).Warning("failed to load bundled default control inputs", helpers.Error(defaultErr))
-			degradations = append(degradations, cautils.PolicyDegradation{Component: "controlInputs", Reason: defaultErr.Error()})
+			degradations = append(degradations, cautils.PolicyDegradation{Component: "controlInputs", Reason: defaultErr.Error(), Fallback: "no control inputs were applied"})
 		}
 	} else {
 		logger.L().StopSuccess("Loaded account configurations")
