@@ -565,6 +565,11 @@ var userPasswordClients = map[string]userPasswordFlags{
 	"smbtree":    {[]string{"-U", "--user"}, "%"},
 	"rpcclient":  {[]string{"-U", "--user"}, "%"},
 	"net":        {[]string{"-U", "--user"}, "%"},
+	"etcdctl":    {[]string{"--user"}, ":"},
+	// skopeo copy and sync also take --screds and --dcreds as short names.
+	"skopeo":  {[]string{"--creds", "--src-creds", "--screds", "--dest-creds", "--dcreds"}, ":"},
+	"podman":  {[]string{"--creds"}, ":"},
+	"buildah": {[]string{"--creds"}, ":"},
 	// lftp splits user and password at the first ',', or failing that the
 	// first space, or failing that the first ':'. Masking from the first of
 	// any of them still hides the whole password.
@@ -677,6 +682,15 @@ type argState struct {
 	// userSeps maps each user flag of the clients seen so far, such as
 	// curl's -u, to the characters that may end the user in its value.
 	userSeps map[string]string
+	// runOptions is set between docker run or create and the image.
+	// valueClients are the clients named by an option value there, as in
+	// --name etcdctl. They wait for the image, since a -u or --user before it
+	// is the run's own.
+	runOptions   bool
+	valueClients []string
+	// outerSeps is userSeps without those clients. A run after the image starts
+	// a runtime of its own, where they do not apply.
+	outerSeps map[string]string
 	// pendingUser holds those characters when the next word is the value
 	// of a user flag.
 	pendingUser string
@@ -744,6 +758,37 @@ var runValueOptions = map[string]struct{}{
 	"--mount": {}, "--add-host": {}, "--dns": {}, "--device": {}, "--expose": {},
 	"--cap-add": {}, "--cap-drop": {}, "--label-file": {}, "--annotation": {},
 	"--tmpfs": {}, "--restart": {}, "--pull": {}, "--memory": {}, "-m": {}, "--cpus": {},
+	// The other value options of docker run and podman run.
+	"-a": {}, "--arch": {}, "--attach": {}, "--authfile": {}, "--blkio-weight": {},
+	"--blkio-weight-device": {}, "--cert-dir": {}, "--cgroup-conf": {}, "--cgroup-parent": {},
+	"--cgroupns": {}, "--cgroups": {}, "--chrootdirs": {}, "--cidfile": {},
+	"--conmon-pidfile": {}, "--cpu-count": {}, "--cpu-percent": {}, "--cpu-period": {},
+	"--cpu-quota": {}, "--cpu-rt-period": {}, "--cpu-rt-runtime": {}, "--cpu-shares": {},
+	"--cpuset-cpus": {}, "--cpuset-mems": {}, "--creds": {}, "--decryption-key": {},
+	"--detach-keys": {}, "--device-cgroup-rule": {}, "--device-read-bps": {},
+	"--device-read-iops": {}, "--device-write-bps": {}, "--device-write-iops": {},
+	"--dns-opt": {}, "--dns-option": {}, "--dns-search": {}, "--domainname": {},
+	"--env-merge": {}, "--gidmap": {}, "--gpus": {}, "--group-add": {}, "--health-cmd": {},
+	"--health-interval": {}, "--health-log-destination": {}, "--health-max-log-count": {},
+	"--health-max-log-size": {}, "--health-on-failure": {}, "--health-retries": {},
+	"--health-start-interval": {}, "--health-start-period": {}, "--health-startup-cmd": {},
+	"--health-startup-interval": {}, "--health-startup-retries": {},
+	"--health-startup-success": {}, "--health-startup-timeout": {}, "--health-timeout": {},
+	"--hosts-file": {}, "--hostuser": {}, "--image-volume": {}, "--init-ctr": {},
+	"--init-path": {}, "--io-maxbandwidth": {}, "--io-maxiops": {}, "--ip": {}, "--ip6": {},
+	"--ipc": {}, "--isolation": {}, "--kernel-memory": {}, "--link": {}, "--link-local-ip": {},
+	"--log-driver": {}, "--log-opt": {}, "--mac-address": {}, "--memory-reservation": {},
+	"--memory-swap": {}, "--memory-swappiness": {}, "--net-alias": {}, "--network-alias": {},
+	"--oom-score-adj": {}, "--os": {}, "--personality": {}, "--pid": {}, "--pidfile": {},
+	"--pids-limit": {}, "--passwd-entry": {}, "--group-entry": {},
+	"--retry": {}, "--uidmap": {}, "--pod": {}, "--pod-id-file": {}, "--preserve-fd": {},
+	"--preserve-fds": {}, "--rdt-class": {}, "--requires": {}, "--retry-delay": {},
+	"--sched-policy": {}, "--sdnotify": {}, "--seccomp-policy": {}, "--secret": {},
+	"--security-opt": {}, "--shm-size": {}, "--shm-size-systemd": {}, "--stop-signal": {},
+	"--stop-timeout": {}, "--subgidname": {}, "--subuidname": {}, "--sysctl": {},
+	"--systemd": {}, "--timeout": {}, "--tz": {}, "--ulimit": {}, "--umask": {},
+	"--unsetenv": {}, "--userns": {}, "--uts": {}, "--variant": {}, "--volume-driver": {},
+	"--volumes-from": {},
 }
 
 // takesRunValue reports whether word is a run option that takes the next
@@ -1333,6 +1378,27 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 			// open is text.
 			name, lftpCommandName = lftpCommand(strings.TrimLeft(name, "("))
 		}
+		optionValue := registryValue || runValue
+		if s.runOptions && !optionValue && !strings.HasPrefix(word, "-") {
+			// This word is the image.
+			var outer map[string]string
+			if len(s.valueClients) > 0 {
+				outer = map[string]string{}
+				maps.Copy(outer, s.userSeps)
+			}
+			for _, client := range s.valueClients {
+				s.addUserClient(client)
+			}
+			s.outerSeps = outer
+			s.runOptions, s.valueClients = false, nil
+		} else if (name == "run" || name == "create" || name == "exec") && s.registry && !s.registryOther && !optionValue {
+			// exec enters a running container, so no image follows it.
+			s.runOptions = name != "exec"
+			if s.outerSeps != nil {
+				s.userSeps, s.outerSeps = s.outerSeps, nil
+			}
+		}
+
 		switch name {
 		case "open", "connect":
 			// open in an lftp script, or its alias connect, is lftp's: it
@@ -1353,8 +1419,10 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 				s.kubectl = kubectlSubcommand
 			}
 			s.lftp = s.lftp || name == "lftp"
-			if client, ok := userPasswordClients[name]; ok {
-				s.addUserFlags(client)
+			if _, ok := userPasswordClients[name]; ok && s.runOptions && optionValue {
+				s.valueClients = append(s.valueClients, name)
+			} else if ok {
+				s.addUserClient(name)
 			}
 			if pf, ok := clientPasswordFlags[name]; ok {
 				if s.passwordFlags == nil {
@@ -1387,8 +1455,9 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 				s.passwordFlags = map[string]bool{}
 			}
 			s.passwordFlags["-p"] = true
-		case name == "registry" || name == "auth":
-			// The group of helm registry login and crane auth login.
+		case name == "registry" || name == "auth" || name == "container":
+			// The group of helm registry login, crane auth login and docker
+			// container run.
 		default:
 			s.registryOther = !s.entrypoint
 		}
@@ -1401,7 +1470,13 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 	}
 	// --entrypoint=docker is an assignment, so it is read apart from names.
 	if value, ok := strings.CutPrefix(word, "--entrypoint="); ok && s.registry {
-		if _, client := registryClients[value[strings.LastIndex(value, "/")+1:]]; client {
+		name := value[strings.LastIndex(value, "/")+1:]
+		if _, ok := userPasswordClients[name]; ok && s.runOptions {
+			s.valueClients = append(s.valueClients, name)
+		} else if ok {
+			s.addUserClient(name)
+		}
+		if _, client := registryClients[name]; client {
 			s.registryOther, s.valueClient, s.entrypoint = false, true, true
 		}
 	}
@@ -1681,6 +1756,13 @@ func lftpCommand(name string) (command string, ok bool) {
 	return command, true
 }
 
+// addUserClient reads the options of the named client from here on.
+func (s *argState) addUserClient(name string) {
+	s.curl = s.curl || name == "curl"
+	s.lftp = s.lftp || name == "lftp"
+	s.addUserFlags(userPasswordClients[name])
+}
+
 // addUserFlags records the user flags of a client named in the command.
 func (s *argState) addUserFlags(client userPasswordFlags) {
 	if s.userSeps == nil {
@@ -1689,6 +1771,10 @@ func (s *argState) addUserFlags(client userPasswordFlags) {
 	for _, flag := range client.flags {
 		if !strings.Contains(s.userSeps[flag], client.sep) {
 			s.userSeps[flag] += client.sep
+		}
+		// A client named after the image stays known in a nested run.
+		if s.outerSeps != nil && !strings.Contains(s.outerSeps[flag], client.sep) {
+			s.outerSeps[flag] += client.sep
 		}
 	}
 }
