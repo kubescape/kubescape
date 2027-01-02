@@ -1864,3 +1864,100 @@ func TestExtractFailingResources_SourcePathDocumentIndex(t *testing.T) {
 		})
 	}
 }
+
+// A report written on another OS records that OS's path separators. Use the
+// slash form only when the path as written does not exist under the recorded
+// root and the slash form does, so POSIX file names containing literal
+// backslashes keep resolving.
+func TestExtractFailingResources_CrossOSPathSeparators(t *testing.T) {
+	reportWith := func(source *reporthandling.Source, sourcePath string) *reporthandlingv2.PostureReport {
+		return &reporthandlingv2.PostureReport{
+			Results: []resourcesresults.Result{
+				{
+					ResourceID: "res-1",
+					RawResource: &reporthandling.Resource{
+						ResourceID: "res-1",
+						Object: map[string]interface{}{
+							"kind":       "Deployment",
+							"metadata":   map[string]interface{}{"name": "app", "namespace": "default"},
+							"sourcePath": sourcePath,
+						},
+						Source: source,
+					},
+					AssociatedControls: []resourcesresults.ResourceAssociatedControl{
+						{
+							ControlID: "C-0001",
+							ResourceAssociatedRules: []resourcesresults.ResourceAssociatedRule{
+								{Name: "rule-1", Status: apis.StatusFailed},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("RelativePath", func(t *testing.T) {
+		report := reportWith(&reporthandling.Source{FileType: reporthandling.SourceTypeYaml, RelativePath: `apps\web\deploy.yaml`}, "")
+		got, _, _ := extractFailingResources(report, "C-0001", "")
+		require.Len(t, got, 1)
+		assert.Equal(t, "apps/web/deploy.yaml", got[0].FilePath)
+	})
+
+	t.Run("sourcePath", func(t *testing.T) {
+		report := reportWith(nil, `apps\web\deploy.yaml:0`)
+		got, _, _ := extractFailingResources(report, "C-0001", "")
+		require.Len(t, got, 1)
+		assert.Equal(t, "apps/web/deploy.yaml", got[0].FilePath)
+	})
+
+	t.Run("source root", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "apps", "web"), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "apps", "web", "deploy.yaml"), []byte("kind: Deployment\n"), 0o600))
+		report := reportWith(&reporthandling.Source{
+			FileType:     reporthandling.SourceTypeYaml,
+			Path:         dir,
+			RelativePath: `apps\web\deploy.yaml`,
+		}, "")
+		for _, tc := range []struct {
+			name     string
+			basePath string
+		}{
+			{name: "without base_path"},
+			{name: "with base_path", basePath: dir},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, _, _ := extractFailingResources(report, "C-0001", tc.basePath)
+				require.Len(t, got, 1)
+				assert.Equal(t, "apps/web/deploy.yaml", got[0].FilePath)
+			})
+		}
+	})
+
+	t.Run("keeps POSIX file name with literal backslash", func(t *testing.T) {
+		if filepath.Separator == '\\' {
+			t.Skip("backslash is a path separator on Windows")
+		}
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, `a\b.yaml`), []byte("kind: Deployment\n"), 0o600))
+		report := reportWith(&reporthandling.Source{
+			FileType:     reporthandling.SourceTypeYaml,
+			Path:         dir,
+			RelativePath: `a\b.yaml`,
+		}, "")
+		for _, tc := range []struct {
+			name     string
+			basePath string
+		}{
+			{name: "without base_path"},
+			{name: "with base_path", basePath: dir},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, _, _ := extractFailingResources(report, "C-0001", tc.basePath)
+				require.Len(t, got, 1)
+				assert.Equal(t, `a\b.yaml`, got[0].FilePath)
+			})
+		}
+	})
+}

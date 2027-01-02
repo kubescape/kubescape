@@ -520,43 +520,13 @@ func extractFailingResourcesWithMatcher(report *reporthandlingv2.PostureReport, 
 					} else if src != nil && src.Path != "" {
 						entry.FilePath = src.Path
 					}
-				}
-
-				// If basePath is specified, resolve the file against the recorded source root
-				// or scan root before checking containment. Use basePath as fallback when no root is recorded.
-				if basePath != "" {
-					var checkPath string
-					var src *reporthandling.Source
-					if rawRes != nil {
-						src = rawRes.GetSource()
-					}
 
 					if entry.FilePath != "" {
-						if filepath.IsAbs(entry.FilePath) {
-							checkPath = entry.FilePath
-						} else {
-							var root string
-							if src != nil && src.Path != "" && src.Path != entry.FilePath {
-								root = src.Path
-							} else if scanRoot := reportScanRoot(report); scanRoot != "" {
-								root = scanRoot
-							}
-							if root != "" {
-								checkPath = joinPathNoClean(root, entry.FilePath)
-							} else {
-								checkPath = entry.FilePath
-							}
-						}
-					}
-
-					if checkPath != "" {
-						resolved, err := pathcontainment.ResolveContainedPath(basePath, checkPath)
-						if err != nil {
+						var rejected bool
+						entry.FilePath, rejected = selectExtractedFilePath(entry.FilePath, src, report, basePath)
+						if rejected {
 							rejectedResourceIDs[resResult.ResourceID] = true
 							break
-						}
-						if rel, err := filepath.Rel(basePath, resolved); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-							entry.FilePath = rel
 						}
 					}
 				}
@@ -713,6 +683,115 @@ func joinPathNoClean(base, rel string) string {
 		return base
 	}
 	return strings.TrimSuffix(base, string(filepath.Separator)) + string(filepath.Separator) + strings.TrimPrefix(rel, string(filepath.Separator))
+}
+
+func normalizeReportPath(p string) string {
+	return filepath.ToSlash(strings.ReplaceAll(p, `\`, "/"))
+}
+
+func reportPathRoot(src *reporthandling.Source, report *reporthandlingv2.PostureReport, entryPath string) string {
+	if src != nil && src.Path != "" && normalizeReportPath(src.Path) != normalizeReportPath(entryPath) {
+		return src.Path
+	}
+	return reportScanRoot(report)
+}
+
+func reportPathCandidate(entryPath, root string) string {
+	if entryPath == "" {
+		return ""
+	}
+	if filepath.IsAbs(entryPath) || root == "" {
+		return entryPath
+	}
+	return joinPathNoClean(root, entryPath)
+}
+
+func extractedPathExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func reportRootAvailable(root string) bool {
+	if root == "" {
+		return false
+	}
+	info, err := os.Stat(root)
+	return err == nil && info.IsDir()
+}
+
+func resolveExtractedPathCandidate(basePath, entryPath, root string) (string, string, bool) {
+	checkPath := reportPathCandidate(entryPath, root)
+	if checkPath == "" {
+		return "", "", false
+	}
+	resolved, err := pathcontainment.ResolveContainedPath(basePath, checkPath)
+	if err != nil {
+		return "", "", false
+	}
+	rel, err := filepath.Rel(basePath, resolved)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return resolved, "", true
+	}
+	return resolved, rel, true
+}
+
+// selectExtractedFilePath keeps a path as written when it exists under the
+// recorded root (for example a POSIX file name containing a literal backslash),
+// and uses the slash-normalized form only when the raw path does not exist and
+// the normalized path does.
+func selectExtractedFilePath(entryPath string, src *reporthandling.Source, report *reporthandlingv2.PostureReport, basePath string) (string, bool) {
+	root := reportPathRoot(src, report, entryPath)
+	if basePath == "" {
+		return selectExtractedFilePathWithoutBase(entryPath, root), false
+	}
+
+	resolved, rel, ok := resolveExtractedPathCandidate(basePath, entryPath, root)
+	if !ok {
+		return "", true
+	}
+	if extractedPathExists(resolved) {
+		if rel != "" {
+			return rel, false
+		}
+		return entryPath, false
+	}
+
+	normalizedPath := normalizeReportPath(entryPath)
+	normalizedRoot := normalizeReportPath(root)
+	if normalizedPath != entryPath || normalizedRoot != root {
+		normResolved, normRel, normOK := resolveExtractedPathCandidate(basePath, normalizedPath, normalizedRoot)
+		if normOK && extractedPathExists(normResolved) {
+			if normRel != "" {
+				return normRel, false
+			}
+			return normalizedPath, false
+		}
+	}
+
+	if rel != "" {
+		return rel, false
+	}
+	return entryPath, false
+}
+
+func selectExtractedFilePathWithoutBase(entryPath, root string) string {
+	if extractedPathExists(reportPathCandidate(entryPath, root)) {
+		return entryPath
+	}
+	normalizedPath := normalizeReportPath(entryPath)
+	normalizedRoot := normalizeReportPath(root)
+	if normalizedPath != entryPath || normalizedRoot != root {
+		if extractedPathExists(reportPathCandidate(normalizedPath, normalizedRoot)) {
+			return normalizedPath
+		}
+	}
+	if reportRootAvailable(root) {
+		return entryPath
+	}
+	return normalizedPath
 }
 
 // normalizeFailedPath strips an "=<expected>" suffix that some FailedPath
