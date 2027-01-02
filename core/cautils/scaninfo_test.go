@@ -1073,6 +1073,36 @@ func TestSetUseArtifactsFrom(t *testing.T) {
 	})
 }
 
+// A control scan reads the control from its file, a framework scan has no use for it.
+func TestSetUseArtifactsFrom_ControlFile(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, contents string) string {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, []byte(contents), 0600))
+		return path
+	}
+	control := write("c-0057.json", `{"name":"Privileged container","controlID":"C-0057","rules":[]}`)
+	custom := write("custom.json", `{"name":"custom","controlID":"C-0057","controls":[{"controlID":"C-0057"}]}`)
+	empty := write("empty.json", `{"name":"empty","controls":[]}`)
+	other := write("other.json", `{"name":"not a policy"}`)
+
+	for _, tc := range []struct {
+		name          string
+		frameworkScan bool
+		want          []string
+	}{
+		{name: "framework scan", frameworkScan: true, want: []string{custom, empty}},
+		{name: "control scan", want: []string{control, custom, empty, other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scanInfo := &ScanInfo{UseArtifactsFrom: dir, FrameworkScan: tc.frameworkScan}
+			require.NoError(t, scanInfo.setUseArtifactsFrom(context.Background()))
+
+			assert.Equal(t, tc.want, scanInfo.UseFrom)
+		})
+	}
+}
+
 // TestInitDeduplicatesUseFrom covers the offline HTTP handler configuration, where UseDefault
 // and UseArtifactsFrom both point at the local store: setUseFrom resolves a cache path per
 // identifier and setUseArtifactsFrom then discovers the very same file by reading the directory.
