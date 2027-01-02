@@ -402,7 +402,7 @@ func TestTerraformJSON_SensitiveVariable(t *testing.T) {
 }`}
 	objects, _, locations := scanTerraformFiles(t, files)
 	assert.Equal(t, "x-hunter2", objects["ConfigMap/shop/web"]["data"].(map[string]any)["token"])
-	assert.Equal(t, []SensitiveField{{Path: []any{"data", "token"}, Text: true, Null: true}}, locations["ConfigMap/shop/web"].SensitiveFields())
+	assert.Equal(t, []SensitiveField{{Path: []any{"data", "token"}, Text: true}}, locations["ConfigMap/shop/web"].SensitiveFields())
 }
 
 // As in the native syntax, a sensitive field doesn't tell whether its value is null.
@@ -411,10 +411,8 @@ func TestTerraformJSON_SensitiveNull(t *testing.T) {
 		t.Run(value, func(t *testing.T) {
 			fields, _ := terraformSensitiveFields(t, map[string]string{"main.tf.json": `{
   "variable": {"token": {"type": "map(string)", "default": ` + value + `, "sensitive": true}},
-  "locals": {"open": "${true ? null : var.token}"},
   "resource": {"kubernetes_config_map_v1": {"web": {"metadata": {
     "name": "web",
-    "annotations": {"open": "a", "null": "${local.open}"},
     "labels": "${merge({ team = \"payments\" }, var.token)}"
   }}}}
 }`})

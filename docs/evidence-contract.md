@@ -211,7 +211,7 @@ Evidence is meant to be shared, so values are redacted by default. `--show-secre
 |--------|----------------------------|
 | Terminal | Reveals redacted values wherever paths are printed: with `--show-evidence`, and in the control view (`--view control`) also with `--verbose`. On its own it changes nothing |
 | SARIF, HTML, CSV and GitLab SAST | Reveals them on its own. `--show-evidence` is not needed |
-| JSON | None. The `evidence` array always omits credential-shaped values, and fix values are never redacted (see [Values](#values)) |
+| JSON | None, except how [sensitive Terraform variables](cli-reference.md#sensitive-terraform-variables) are masked in the resources. The `evidence` array always omits credential-shaped values, and fix values are never redacted (see [Values](#values)) |
 
 A report made with `--show-secrets` contains real values, so check it before sharing it.
 

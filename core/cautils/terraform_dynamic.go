@@ -24,12 +24,12 @@ type terraformBodyConverter struct {
 	unset []terraformUnsetField
 }
 
-// terraformUnsetField is the field key of object, a part of a manifest, that val, which is
-// certainly sensitive, leaves unset.
+// terraformUnsetField is the field key of object, a part of a manifest, that is unset as the
+// value with this origin, which is certainly sensitive, is null.
 type terraformUnsetField struct {
 	object map[string]any
 	key    string
-	val    cty.Value
+	origin terraformOrigin
 }
 
 // reserve bounds the combined generated blocks and values, including nested

@@ -510,8 +510,8 @@ func kubectlManifestFields(attr *hcl.Attribute, evalCtx *hcl.EvalContext, val ct
 	if err != nil {
 		return nil, fmt.Errorf("%s: %s: %w", attr.Range, attr.Name, err)
 	}
-	if certain := sensitivity.certainValue(attr.Expr, evalCtx, val); sensitive || terraformIsCertain(certain) {
-		markAllTerraformFields(object, certain, sensitive)
+	if origin, _ := sensitivity.origin(attr.Expr, evalCtx); sensitive || origin.kind == terraformCertain {
+		markAllTerraformFields(object, origin, sensitive)
 	}
 	return object, nil
 }

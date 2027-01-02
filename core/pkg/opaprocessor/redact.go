@@ -4581,7 +4581,7 @@ func redactTerraformField(object map[string]any, field cautils.SensitiveField) {
 		return key == "containers" || key == "initContainers" || key == "ephemeralContainers"
 	})
 	setField(object, field.Path, func(value any) any {
-		if scalar || value == nil {
+		if scalar {
 			return mask
 		}
 		return redactField(value, nil, slices.Contains(field.Path, "resources"))

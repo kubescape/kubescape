@@ -197,7 +197,7 @@ variable "hidden" {
 }
 
 resource "kubectl_manifest" "hidden" {
-  yaml_body = "{apiVersion: v1, kind: ConfigMap, metadata: {name: hidden, annotations: {a: ${var.hidden}, b: b, c: null}}}"
+  yaml_body = "{apiVersion: v1, kind: ConfigMap, metadata: {name: hidden, annotations: {a: ${var.hidden}, b: b}}}"
 }
 
 resource "kubectl_manifest" "no_metadata" {
@@ -210,7 +210,7 @@ resource "kubectl_manifest" "open" {
 }
 `})
 	assert.Equal(t, "value", terraformAnnotation(byName["hidden"], "a"))
-	assert.Equal(t, []string{"apiVersion", "kind", "metadata.annotations.a", "metadata.annotations.b", "metadata.annotations.c", "metadata.name"}, fields["hidden"])
+	assert.Equal(t, []string{"apiVersion", "kind", "metadata.annotations.a", "metadata.annotations.b", "metadata.name"}, fields["hidden"])
 	assert.Empty(t, fields["open"])
 }
 

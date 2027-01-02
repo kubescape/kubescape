@@ -137,45 +137,27 @@ What this does not cover:
 - The `apiVersion`, `kind`, name and namespace of a resource and the names of its
   containers and environment variables, which the results use to say what a
   finding is about.
-- The keys of maps and the number of elements in lists. A map or a list that is `null` is
-  shown as `null` or left out.
-- A `null` in an expression that has something else in it than variables, objects,
-  lists, text, conditions, `merge()` with its arguments written out, and parts of these
-  such as `var.x.name` or `var.x[count.index]`, or in which a condition, an index or the
-  key of an object is sensitive. It is shown: `tostring(var.x)` and `try(var.x, null)`
-  are overwritten if `var.x` has a value, and show `null` if not. An argument of a typed
-  resource is left out then, or shows the default of the provider. Each field of an
-  object counts for itself, except in an argument of `merge()`, in a result of a
-  condition, or if only a part of the object is used. What these expressions show
-  depends on the value and not on the field: text becomes `XXXXXX`, or `null` under
-  `resources`, and everything else `null`.
-- What a condition shows if its other result fails for `null` or is a `merge()` with a
-  sensitive map. For example, `var.on ? "none" : var.x.name` is overwritten if `var.x`
-  has a value, and shows `none` if it is `null`.
-- A `null` that depends on a module variable with `any` in its type, such as
-  `list(any)` or `object({ on = bool, name = any })`. It can be shown.
-- Open fields next to a `null` without a type that comes from a condition. They can be
-  overwritten too, and only for `null`.
+- The keys of maps and the number of elements in lists. A map or a list that is `null`
+  is shown as `null` or left out.
+- A `null` in any other expression than the variable itself, a part of it such as
+  `var.x[count.index]`, an object or a list of these, and `merge()` with a sensitive map
+  as an argument. For example, `tostring(var.x)`, `var.on ? var.x : null` and
+  `merge({ a = var.x }, {})` show a `null`. So does a module variable with a set or a
+  tuple type, and a key or an index from a variable or a local with a sensitive part.
+  What such an expression shows depends on the value: text becomes `XXXXXX`, or `null`
+  under `resources`, and everything else `null`. Open text in it or next to it can be
+  shown, or overwritten, for `null` only.
 - Whether a value is text, in a field without a known type, such as the fields of a
-  custom resource outside of its metadata and its pod template, or where Kubernetes has
-  an object or a list and not a single value. Text becomes `XXXXXX` there, or `null`
-  under `resources`, and everything else `null`. A `null` looks like text only if its
-  type is known to be a string, for example from `type = map(string)`. It isn't known if
-  the `type` of the variable is missing or has `any` in it, or if the `null` comes from
-  `merge()` with a sensitive map, or from a condition whose other result has a sensitive
-  value in it too.
-- Whether a value is text, in a condition. Terraform gives both results the same type,
-  so the port in `var.on ? 8080 : var.x` or `var.on ? { port = 8080 } : { port = var.x
-  }` is text if `var.x` is text.
+  custom resource outside of its metadata and its pod template. Text becomes `XXXXXX`
+  there, or `null` under `resources`, and everything else `null`. A `null` looks like
+  text only if its type is known to be a string, for example from `type = map(string)`,
+  and not after `merge()`.
 - Whether a resource is in the results at all. One with an expression that fails for
   `null`, such as `"https://${var.x}"`, is listed among the skipped manifests then.
 - A `null` in a `List`, in an operator bundle, in the rules that an aggregated
   ClusterRole has from others, in a field of a built-in kind that Kubernetes doesn't
   know, and in a resource that another input of the scan has too, where it isn't
-  sensitive. It is shown there, and what the other fields show depends on the value as
-  well.
-- The rest of a container that has text in the place of a number or a boolean. It is
-  shown as it is written, as Kubernetes can't read it.
+  sensitive. It is shown there, and what the other fields show depends on the value.
 - The names of the scanned images in the results of `--scan-images`.
 - What a finding says by itself. A failed control for privileged containers tells
   that `privileged` is `true`. The line of an argument is only known if it isn't `null`.
@@ -274,7 +256,7 @@ function is not scanned, and is listed among the skipped manifests.
 | `--values <path>` | Helm values file or URL to use when scanning a chart. Repeat, or separate with commas, for more than one | - |
 | `-v, --verbose` | Display all resources, not just failed ones | `false` |
 | `-E, --show-evidence` | Show evidence paths with current field values for each failed control (`pretty-printer` only) | `false` |
-| `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence` | `false` |
+| `--show-secrets` | Show secret field values in evidence output instead of redacting them. Only effective with `--show-evidence`, but it also changes how [sensitive Terraform variables](#sensitive-terraform-variables) are masked in the results | `false` |
 | `--view <type>` | View type: `security`, `control`, `resource`, `namespace`. `namespace` prints the per-namespace compliance rollup as a table, ranked worst-first, in `pretty-printer` output. In every view, `json` and `yaml` reports carry the rollup in their `namespaceSummaries` field (the field is left out when the rollup is empty, and from the deprecated `--format-version v1` JSON), and formats such as `junit`, `sarif` and `html` do not include it. The view can also change the frameworks a scan runs, and so its results: `security` scans files with `workloadscan` and `allcontrols`, and the other views with `allcontrols`, `nsa` and `mitre` | `security` |
 | `--dry-run` | Check whether the current credentials can list every resource type the requested policies need, without collecting resources or evaluating controls. Cluster scans only | `false` |
 | `--watch` | Scan the given local files or directories, then scan again whenever they change, saying which findings are new, resolved or unchanged, until the command is interrupted — see [watch mode](#watch-mode). Local manifests only: not for a cluster, an image scan, a remote repository or standard input. The command refuses flags a watch cannot honour: `--format`, `--output`, `--notify`, `--submit`, `--baseline` and the other `--baseline-*` flags, `--scan-images`, `--dry-run`, `--encrypt`, `--kube-context`, `--kube-contexts`, `--fleet-config`, `--fleet-report`, `--omit-raw-resources`, the `--min-severity`/`--max-severity` pair, `--severity-threshold`, `--compliance-threshold`, `--fail-coverage-below`, `--fail-on-degraded-config`, and any `--view` other than the default `security` | `false` |
