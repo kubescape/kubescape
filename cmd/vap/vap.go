@@ -15,6 +15,7 @@ import (
 	"github.com/kubescape/k8s-interface/k8sinterface"
 	"github.com/kubescape/kubescape/v4/core/cautils"
 	"github.com/kubescape/kubescape/v4/core/cautils/getter"
+	"github.com/kubescape/kubescape/v4/core/pkg/fixhandler"
 	"github.com/kubescape/kubescape/v4/core/pkg/opaprocessor/cel"
 	"github.com/kubescape/kubescape/v4/core/pkg/resultshandling/printer"
 	"github.com/spf13/cobra"
@@ -223,7 +224,7 @@ type GeneratePolicyOptions struct {
 // It reads only the embedded policy library: no cluster, file or network access.
 func GeneratePolicy(opts GeneratePolicyOptions) (*GeneratePolicyResult, error) {
 	policyName := strings.TrimSpace(opts.PolicyName)
-	controlID := strings.ToUpper(strings.TrimSpace(opts.ControlID))
+	controlID := fixhandler.NormalizeControlID(opts.ControlID)
 
 	switch {
 	case policyName == "" && controlID == "":
@@ -351,7 +352,7 @@ func BuildPolicyBinding(opts BindingOptions) (BindingResult, error) {
 	if err != nil {
 		return result, err
 	}
-	normalizedControlID := strings.ToUpper(strings.TrimSpace(opts.ControlID))
+	normalizedControlID := fixhandler.NormalizeControlID(opts.ControlID)
 	result.PolicyName = resolvedPolicyName
 	result.ControlID = normalizedControlID
 	if err := checkParameterReference(opts.ParameterReference, normalizedControlID, resolvedPolicyName); err != nil {
@@ -399,7 +400,7 @@ func BuildPolicyBinding(opts BindingOptions) (BindingResult, error) {
 // accept any casing of their canonical form.
 func resolvePolicyName(policyName, controlID string) (string, error) {
 	policyName = strings.ToLower(strings.TrimSpace(policyName))
-	controlID = strings.ToUpper(strings.TrimSpace(controlID))
+	controlID = fixhandler.NormalizeControlID(controlID)
 
 	if policyName == "" && controlID == "" {
 		return "", fmt.Errorf("either --policy or --control must be specified")
