@@ -239,6 +239,56 @@ func TestParseFixed(t *testing.T) {
 	}, fixed)
 }
 
+func TestSection_InlineBoldHeaders(t *testing.T) {
+	content := "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Versions:** v1.30.1\n"
+	lines, ok := section(content, affectedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"- kubelet <= v1.30.0"}, lines)
+
+	fixedLines, ok := section("**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions:** kubelet v1.30.1\n", fixedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"kubelet v1.30.1"}, fixedLines)
+
+	fixedWrapped, ok := section("**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions: kubelet v1.30.1**\n", fixedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"kubelet v1.30.1"}, fixedWrapped)
+
+	fixedColonOutside, ok := section("**Affected Versions:**\n- kubelet >= v1.30.0\n**Fixed Versions**: kubelet v1.30.1, kube-apiserver v1.30.2\n", fixedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"kubelet v1.30.1", "kube-apiserver v1.30.2"}, fixedColonOutside)
+
+	noColonContent := "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Version** v1.30.1\n"
+	noColonLines, ok := section(noColonContent, affectedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"- kubelet <= v1.30.0"}, noColonLines)
+
+	noColonFixed, ok := section(noColonContent, fixedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"v1.30.1"}, noColonFixed)
+
+	noColonCompFixed, ok := section("**Affected Versions** kubelet >= v1.30.0\n**Fixed Versions** kubelet v1.30.1\n", fixedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"kubelet v1.30.1"}, noColonCompFixed)
+
+	qualifiedBold, ok := section("**Affected Versions (kubelet):**\n- kubelet >= v1.30.0\n**Fixed Versions (kubelet):** kubelet v1.30.1\n", affectedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"- kubelet >= v1.30.0"}, qualifiedBold)
+
+	closingHash, ok := section("### Affected Versions (kubelet) ###\n- kubelet <= v1.30.0\n", affectedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{"- kubelet <= v1.30.0"}, closingHash)
+
+	withNote := "**Affected Versions:**\n- kubelet <= v1.30.0\n**Note:** some inline bold text\n**Fixed versions** are listed below\n- kubelet <= v1.31.0\n**Fixed Version:** v1.31.1\n"
+	lines, ok = section(withNote, affectedHeader)
+	require.True(t, ok)
+	assert.Equal(t, []string{
+		"- kubelet <= v1.30.0",
+		"**Note:** some inline bold text",
+		"**Fixed versions** are listed below",
+		"- kubelet <= v1.31.0",
+	}, lines)
+}
+
 func mustVersion(t *testing.T, s string) semver {
 	t.Helper()
 	v, full, err := parseVersion(s)
