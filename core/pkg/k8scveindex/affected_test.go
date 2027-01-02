@@ -94,6 +94,54 @@ func TestAffectedSection(t *testing.T) {
 			found:   true,
 		},
 		{
+			name:    "inline bold fixed versions header ends affected section",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Versions:** v1.30.1\n- kubelet v1.30.1",
+			want:    []string{"- kubelet <= v1.30.0"},
+			found:   true,
+		},
+		{
+			name:    "inline bold singular fixed version header ends affected section",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Version** v1.30.1",
+			want:    []string{"- kubelet <= v1.30.0"},
+			found:   true,
+		},
+		{
+			name:    "inline bold fixed versions inside bold markers ends affected section",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed Versions: kubelet v1.30.1**",
+			want:    []string{"- kubelet <= v1.30.0"},
+			found:   true,
+		},
+		{
+			name:    "annotated bold fixed versions header ends affected section",
+			content: "**Affected Versions (kubelet) :**\n- kubelet <= v1.30.0\n**Fixed Versions (kubelet) :**\n- kubelet v1.30.1",
+			want:    []string{"- kubelet <= v1.30.0"},
+			found:   true,
+		},
+		{
+			name:    "bold affected prose does not end affected section",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Affected versions are under investigation.**",
+			want:    []string{"- kubelet <= v1.30.0", "**Affected versions are under investigation.**"},
+			found:   true,
+		},
+		{
+			name:    "bold fixed prose does not end affected section",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Fixed versions are not yet available.**",
+			want:    []string{"- kubelet <= v1.30.0", "**Fixed versions are not yet available.**"},
+			found:   true,
+		},
+		{
+			name:    "bold affected label followed by prose does not end affected section",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Affected versions** are under investigation.",
+			want:    []string{"- kubelet <= v1.30.0", "**Affected versions** are under investigation."},
+			found:   true,
+		},
+		{
+			name:    "unrelated inline bold line does not end affected section",
+			content: "**Affected Versions:**\n- kubelet <= v1.30.0\n**Note:** applies to default configs\n- kube-apiserver <= v1.30.0",
+			want:    []string{"- kubelet <= v1.30.0", "**Note:** applies to default configs", "- kube-apiserver <= v1.30.0"},
+			found:   true,
+		},
+		{
 			name:    "empty section",
 			content: "### Affected Versions\n\n### Fixed Versions\n- kubelet v1.28.1",
 			found:   true,
@@ -111,6 +159,20 @@ func TestAffectedSection(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestFixedSectionTerminatesOnInlineAffectedHeader(t *testing.T) {
+	content := "**Fixed Versions:**\n- kubelet v1.30.1\n**Affected Versions:** kubelet <= v1.30.0\n- kubelet <= v1.30.0"
+	got, found := section(content, fixedHeader)
+	assert.True(t, found)
+	assert.Equal(t, []string{"- kubelet v1.30.1"}, got)
+}
+
+func TestFixedSectionTerminatesOnAnnotatedAffectedHeader(t *testing.T) {
+	content := "**Fixed Versions:**\n- kubelet v1.30.1\n**Affected Versions (kubelet):**\n- kubelet v1.30.0"
+	got, found := section(content, fixedHeader)
+	assert.True(t, found)
+	assert.Equal(t, []string{"- kubelet v1.30.1"}, got)
 }
 
 func TestParseAffected(t *testing.T) {
