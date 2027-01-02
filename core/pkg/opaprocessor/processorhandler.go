@@ -2036,6 +2036,7 @@ func (opap *OPAProcessor) evaluateRuleOnScope(ctx context.Context, rule *reporth
 	var candidates manifestCandidates
 	if opap.scansManifests() && opap.SingleResourceScan == nil && rule.RuleLanguage != reporthandling.CELLanguage {
 		candidates.inputs = inputResources
+		candidates.rule = rule
 	}
 	if len(opap.ResourceSource) > 0 && opap.SingleResourceScan == nil {
 		candidates.generated = generatedManifestCandidates(inputResources, opap.ResourceSource)
@@ -2531,6 +2532,7 @@ func enumeratedScope(rule *reporthandling.PolicyRule, resources []workloadinterf
 }
 
 type manifestCandidates struct {
+	rule      *reporthandling.PolicyRule
 	inputs    []workloadinterface.IMetadata
 	generated map[string][]workloadinterface.IMetadata
 	named     map[string][]workloadinterface.IMetadata
@@ -2585,10 +2587,17 @@ func (c *manifestCandidates) forResult(result workloadinterface.IMetadata) []wor
 	}
 	if c.byName == nil {
 		c.byName = make(map[[3]string][]workloadinterface.IMetadata)
+		templates := cautils.ChecksPodTemplates(c.rule)
 		for _, input := range c.inputs {
 			if local, ok := input.(*localworkload.LocalWorkload); ok {
 				k := key(local)
 				c.byName[k] = append(c.byName[k], local)
+				// Without a namespace, restoreObject may not recover the original
+				// kind. Also index the identity the rule saw in asDeployments.
+				if templates && cautils.HasPodTemplate(local.GetObject()) && !cautils.RuleNamesObject(c.rule, local.GetObject()) {
+					alias := [3]string{"apps/v1", "Deployment", local.GetName()}
+					c.byName[alias] = append(c.byName[alias], local)
+				}
 			}
 		}
 	}
@@ -2626,8 +2635,15 @@ func generatedManifestCandidates(inputs []workloadinterface.IMetadata, sources m
 // two Jobs that have the same metadata.
 func matchingManifests(result workloadinterface.IMetadata, group []workloadinterface.IMetadata) []workloadinterface.IMetadata {
 	var matches []workloadinterface.IMetadata
+	deployment := result.GetApiVersion() == "apps/v1" && result.GetKind() == "Deployment" && result.GetName() != ""
 	for _, candidate := range group {
-		if matchesProjectedFields(result.GetObject(), candidate.GetObject()) {
+		actual := candidate.GetObject()
+		if deployment && cautils.HasPodTemplate(actual) {
+			// Compare the alias as evaluated, but return the original file.
+			actual = maps.Clone(actual)
+			actual["apiVersion"], actual["kind"] = "apps/v1", "Deployment"
+		}
+		if matchesProjectedFields(result.GetObject(), actual) {
 			matches = append(matches, candidate)
 		}
 	}
