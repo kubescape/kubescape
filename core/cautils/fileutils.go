@@ -376,6 +376,18 @@ func loadResourcesFromHelmCharts(ctx context.Context, basePath string, valueOpts
 	// Parse user-supplied value overrides once; reuse for every chart we render.
 	var userValues map[string]any
 	if !valueOpts.IsEmpty() {
+		// Record local overrides before merging so an edit can also repair a
+		// failed rescan. Stdin and URLs are not filesystem dependencies.
+		if observe, ok := ctx.Value(kustomizeDependencyObserverKey{}).(func(string, bool)); ok && len(helmDirectories) > 0 {
+			for _, source := range valueOpts.ValueFiles {
+				if strings.TrimSpace(source) == "-" || !isLocalHelmValuePath(source) {
+					continue
+				}
+				if path, err := filepath.Abs(source); err == nil {
+					observe(path, false)
+				}
+			}
+		}
 		var err error
 		userValues, err = valueOpts.MergeValues()
 		if err != nil {

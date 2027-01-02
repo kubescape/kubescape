@@ -1558,3 +1558,34 @@ func TestWatchOutputInTheWatchedDirectory(t *testing.T) {
 		})
 	}
 }
+
+func TestWatchExternalHelmValues(t *testing.T) {
+	dir := t.TempDir()
+	chart := filepath.Join(dir, "app")
+	writeFile(t, filepath.Join(chart, "Chart.yaml"), "apiVersion: v2\nname: app\nversion: 0.1.0\n")
+	writeFile(t, filepath.Join(chart, "templates", "pod.yaml"), `apiVersion: v1
+kind: Pod
+metadata:
+  name: web
+  namespace: default
+spec:
+  containers:
+  - name: c
+    image: nginx
+    securityContext:
+      readOnlyRootFilesystem: {{ .Values.readonly }}
+`)
+	values := filepath.Join(t.TempDir(), "override.yaml")
+	writeFile(t, values, "readonly: true\n")
+	info := localWatchScanInfo(t, dir)
+	info.HelmValueFiles = []string{values}
+	out, stop := startSecurityWatch(t, info)
+	defer func() { require.NoError(t, stop()) }()
+	out.waitFor(t, "Initial scan complete: 0 failing control(s) on 0 resource(s)")
+	// Newly installed render watches trigger a verification scan.
+	out.waitFor(t, "No change in findings")
+	writeFile(t, values, "readonly: false\n")
+	out.waitFor(t, "1 new, 0 resolved")
+	writeFile(t, values, "readonly: true\n")
+	out.waitFor(t, "0 new, 1 resolved")
+}
