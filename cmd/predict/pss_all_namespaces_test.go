@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -50,7 +51,7 @@ func stubAllNamespacesCluster(t *testing.T, levels map[string]pss.Level, levelsE
 	})
 
 	requested := "unset"
-	fetchClusterWorkloadsFn = func(_ context.Context, namespace, _ string) ([]unstructured.Unstructured, error) {
+	fetchClusterWorkloadsFn = func(_ context.Context, namespace, _ string, _ io.Writer) ([]unstructured.Unstructured, error) {
 		requested = namespace
 		return []unstructured.Unstructured{
 			allNamespacesPod("api", "payments", false),

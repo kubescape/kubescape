@@ -497,10 +497,9 @@ func TestRunPSS_ClusterModeWithMock(t *testing.T) {
 		},
 	}
 
-	fetchClusterWorkloadsFn = func(ctx context.Context, namespace, filter string) ([]unstructured.Unstructured, error) {
+	fetchClusterWorkloadsFn = func(ctx context.Context, namespace, filter string, _ io.Writer) ([]unstructured.Unstructured, error) {
 		return []unstructured.Unstructured{mockWorkload}, nil
 	}
-
 	flags := &pssFlags{
 		namespace: "production",
 		level:     "Restricted",
