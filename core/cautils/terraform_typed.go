@@ -858,8 +858,8 @@ func (c *terraformBodyConverter) bodyToMap(body *hclsyntax.Body, evalCtx *hcl.Ev
 			// Terraform treats an argument set to null as if it were not there,
 			// and so does the provider; leaving it in the manifest as null makes
 			// a rule read the field as set.
-			if marked := c.references.sensitivity.value(attr.Expr, evalCtx, val); marked.ContainsMarked() {
-				c.unset = append(c.unset, terraformUnsetField{out, key, marked})
+			if certain := c.references.sensitivity.certainValue(attr.Expr, evalCtx, val); terraformIsCertain(certain) {
+				c.unset = append(c.unset, terraformUnsetField{out, key, certain})
 			}
 			continue
 		}
@@ -1178,7 +1178,7 @@ func typedResourceManifest(converter *terraformBodyConverter, block *hclsyntax.B
 		case map[string]any, []any, terraformSensitiveValue:
 			// Another argument sets the same field, and has its own marks.
 		default:
-			sensitive := newTerraformSensitiveValue(value, field.val)
+			sensitive := newTerraformSensitiveValue(value, field.val, false)
 			sensitive.unset = !set
 			field.object[field.key] = sensitive
 		}

@@ -52,8 +52,8 @@ type terraformModuleInputs struct {
 	values     map[string]cty.Value
 	unresolved map[string]bool
 	// sensitive holds the values with sensitive parts once more, with those
-	// parts marked.
-	sensitive map[string]cty.Value
+	// parts marked. certain holds them with the marks of terraformCertainty.
+	sensitive, certain map[string]cty.Value
 	// usesFiles is set when the caller read files, whose content can be in
 	// the values.
 	usesFiles bool
@@ -151,7 +151,7 @@ func collectTerraformModuleCalls(files []*hcl.File, dir string, evalCtx *hcl.Eva
 				continue
 			}
 			for _, instanceCtx := range instances {
-				inputs := terraformModuleInputs{values: map[string]cty.Value{}, unresolved: map[string]bool{}, sensitive: map[string]cty.Value{}}
+				inputs := terraformModuleInputs{values: map[string]cty.Value{}, unresolved: map[string]bool{}, sensitive: map[string]cty.Value{}, certain: map[string]cty.Value{}}
 				for argName, attr := range body.Attributes {
 					if terraformModuleMetaArguments[argName] {
 						continue
@@ -168,6 +168,9 @@ func collectTerraformModuleCalls(files []*hcl.File, dir string, evalCtx *hcl.Eva
 					inputs.values[argName] = val
 					if marked := references.sensitivity.value(attr.Expr, instanceCtx, val); marked.ContainsMarked() {
 						inputs.sensitive[argName] = marked
+					}
+					if marked := references.sensitivity.certainValue(attr.Expr, instanceCtx, val); marked.ContainsMarked() {
+						inputs.certain[argName] = marked
 					}
 				}
 				calls = append(calls, terraformModuleCall{name: name, key: terraformInstanceKey(instanceCtx), dir: moduleDir, inputs: inputs})

@@ -15,6 +15,7 @@ import (
 	"github.com/kubescape/opa-utils/objectsenvelopes"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
@@ -4469,25 +4470,24 @@ func redactRulesInFindings(session *cautils.OPASessionObj) {
 // scanned ClusterRoles, by the JSON of the rule. A finding on an aggregated
 // ClusterRole has a copy of the rules it collects, and the source location of
 // that role does not know their fields.
-func sensitiveClusterRoleRules(session *cautils.OPASessionObj) map[string][]cautils.SensitiveField {
-	collected := map[string][]cautils.SensitiveField{}
+func sensitiveClusterRoleRules(session *cautils.OPASessionObj) map[string][][]any {
+	collected := map[string][][]any{}
 	session.GetCatalog().ForEach(func(_ string, res workloadinterface.IMetadata) bool {
 		if res == nil || rbacKind(res.GetObject()) != "ClusterRole" {
 			return true
 		}
 		rules, _ := res.GetObject()["rules"].([]any)
-		for _, field := range session.TerraformSourceLocations[res.GetID()].SensitiveFields() {
-			path := field.Path
-			if len(path) == 0 || path[0] != "rules" {
+		for _, sensitive := range session.TerraformSourceLocations[res.GetID()].SensitiveFields() {
+			field := sensitive.Path
+			if sensitive.NullOnly || len(field) == 0 || field[0] != "rules" {
 				continue
 			}
 			for i, rule := range rules {
-				if len(path) > 1 && path[1] != i {
+				if len(field) > 1 && field[1] != i {
 					continue
 				}
 				if key, err := json.Marshal(rule); err == nil {
-					field.Path = path[min(2, len(path)):]
-					collected[string(key)] = append(collected[string(key)], field)
+					collected[string(key)] = append(collected[string(key)], field[min(2, len(field)):])
 				}
 			}
 		}
@@ -4498,7 +4498,7 @@ func sensitiveClusterRoleRules(session *cautils.OPASessionObj) map[string][]caut
 
 // redactCollectedRules masks the rules that an aggregated ClusterRole has from
 // the ones in collected.
-func redactCollectedRules(object map[string]any, collected map[string][]cautils.SensitiveField) {
+func redactCollectedRules(object map[string]any, collected map[string][][]any) {
 	if rbacKind(object) != "ClusterRole" || object["aggregationRule"] == nil {
 		return
 	}
@@ -4509,14 +4509,13 @@ func redactCollectedRules(object map[string]any, collected map[string][]cautils.
 			continue
 		}
 		for _, field := range collected[string(key)] {
-			field.Path = append([]any{"rules", i}, field.Path...)
-			redactTerraformField(object, field, false, true)
+			rules[i] = redactField(rules[i], field, false)
 		}
 	}
 }
 
 // redactTerraformResource masks the sensitive fields of res. With showSecrets, evidence
-// has the values, and the ones that are null or missing stay as they are.
+// has the values, so a null isn't hidden.
 func redactTerraformResource(res workloadinterface.IMetadata, locations map[string]cautils.SourceLocation, showSecrets bool) {
 	if res == nil {
 		return
@@ -4529,17 +4528,19 @@ func redactTerraformResource(res workloadinterface.IMetadata, locations map[stri
 		})
 		return
 	}
-	location := locations[res.GetID()]
-	fields := location.SensitiveFields()
+	fields := locations[res.GetID()].SensitiveFields()
 	if len(fields) == 0 {
 		return
 	}
 	// The containers are Kubernetes types here, see removePodData.
 	normalized := pathparse.NormalizeForPathExtraction(object)
 	for _, field := range fields {
-		if !isNameField(field.Path) {
-			// In a List, another item than this one can be the one with the field.
-			redactTerraformField(normalized, field, !showSecrets && !location.InList(), !showSecrets)
+		switch {
+		case isNameField(field.Path):
+		case field.Null && !showSecrets:
+			redactTerraformField(normalized, field)
+		case !field.NullOnly:
+			redactField(normalized, field.Path, slices.Contains(field.Path, "resources"))
 		}
 	}
 	maps.Copy(object, normalized)
@@ -4559,31 +4560,70 @@ func isNameField(field []any) bool {
 	return false
 }
 
-// redactTerraformField masks field in object. If addMissing is set, a missing field is
-// added: Terraform and the Kubernetes types leave a field out if it is null, false, 0 or
-// empty. A null is masked if maskNull is set.
-func redactTerraformField(object map[string]any, field cautils.SensitiveField, addMissing, maskNull bool) {
-	mask, scalar := terraformMask(object, field)
-	setField(object, field.Path, mask, addMissing && scalar, maskNull)
-}
-
-// terraformMask returns what a report shows for field in object, and whether the field
-// holds a single value. It is XXXXXX if the field can hold text and null if not, as
-// printers can't decode containers with a value of the wrong type. It must not depend on
-// the value, or it tells whether that is null. Only if the type of the field isn't known,
-// the type of the value has to do.
-func terraformMask(object map[string]any, field cautils.SensitiveField) (mask any, scalar bool) {
+// redactTerraformField masks field, which is hidden also if it is null, in object.
+func redactTerraformField(object map[string]any, field cautils.SensitiveField) {
 	t := cel.FieldType(object, field.Path)
 	if t == nil {
+		if cel.FieldType(object, []any{"kind"}) != nil {
+			// Kubernetes doesn't know this field of a built-in kind, or writes it in another
+			// case, so it isn't known either what can be read there.
+			if !field.NullOnly {
+				redactField(object, field.Path, slices.Contains(field.Path, "resources"))
+			}
+			return
+		}
 		t = customResourceFieldType(object, field.Path)
 	}
+	mask, scalar := terraformMask(t, field)
+	// The Kubernetes types leave out a field of a container that is null, false, 0 or empty,
+	// but also one that they don't know.
+	inContainer := slices.ContainsFunc(field.Path, func(key any) bool {
+		return key == "containers" || key == "initContainers" || key == "ephemeralContainers"
+	})
+	setField(object, field.Path, func(value any) any {
+		if scalar || value == nil {
+			return mask
+		}
+		return redactField(value, nil, slices.Contains(field.Path, "resources"))
+	}, scalar && (field.Unset || inContainer && t != nil))
+}
+
+// redactField masks the field at path in value, if it has one. Only text can hold the
+// mask. A number, a boolean or a resource quantity becomes null, as printers can't
+// decode containers with a value of the wrong type.
+func redactField(value any, path []any, quantity bool) any {
+	if len(path) == 0 {
+		if _, ok := value.(string); ok && !quantity {
+			return redactedValue
+		}
+		return nil
+	}
+	switch v := value.(type) {
+	case map[string]any:
+		if key, ok := path[0].(string); ok && v[key] != nil {
+			v[key] = redactField(v[key], path[1:], quantity)
+		}
+	case []any:
+		if i, ok := path[0].(int); ok && i < len(v) {
+			v[i] = redactField(v[i], path[1:], quantity)
+		}
+	}
+	return value
+}
+
+// terraformMask returns what a report shows for field, whose type is t or not known: XXXXXX
+// if the field can hold text and null if not, as printers can't decode containers with a
+// value of the wrong type. It must not depend on the value, or it tells whether that is
+// null. Only if the type isn't known, the type of the value has to do. scalar isn't set if
+// the field holds an object or a list.
+func terraformMask(t reflect.Type, field cautils.SensitiveField) (mask any, scalar bool) {
 	switch {
 	case t == nil:
 		if field.Text && !slices.Contains(field.Path, "resources") {
 			return redactedValue, true
 		}
 		return nil, true
-	case t == reflect.TypeFor[resource.Quantity]():
+	case t == reflect.TypeFor[resource.Quantity](), t == reflect.TypeFor[metav1.Time](), t == reflect.TypeFor[metav1.MicroTime]():
 		return nil, true
 	case t == reflect.TypeFor[intstr.IntOrString](), t == reflect.TypeFor[[]byte]():
 		return redactedValue, true
@@ -4611,7 +4651,7 @@ func customResourceFieldType(object map[string]any, path []any) reflect.Type {
 		like = map[string]any{"apiVersion": "batch/v1", "kind": "CronJob"}
 	}
 	podSpec := workloadinterface.PodSpec(kind)
-	inTemplate := true
+	inTemplate := kind != "Namespace" // has no pod template, but PodSpec takes it for a pod
 	for i, key := range podSpec[:len(podSpec)-1] {
 		inTemplate = inTemplate && len(path) > i && path[i] == key
 	}
@@ -4621,28 +4661,29 @@ func customResourceFieldType(object map[string]any, path []any) reflect.Type {
 	return cel.FieldType(like, path)
 }
 
-// setField replaces the single value at path in value by mask, and returns value. An
-// object or a list at path stays, as its sensitive fields have paths of their own.
-func setField(value any, path []any, mask any, addMissing, maskNull bool) any {
+// setField replaces the single value at path in value by what mask returns for it, and
+// returns value. An object or a list at path stays, as its sensitive fields have paths of
+// their own. If addMissing is set, the object at the end of path gets a missing field.
+func setField(value any, path []any, mask func(any) any, addMissing bool) any {
 	switch v := value.(type) {
 	case map[string]any:
 		if len(path) == 0 {
 			return v
 		}
-		key, _ := path[0].(string)
-		if old, ok := v[key]; ok || addMissing && len(path) == 1 {
-			v[key] = setField(old, path[1:], mask, addMissing, maskNull)
+		key, isKey := path[0].(string)
+		if old, ok := v[key]; isKey && (ok || addMissing && len(path) == 1) {
+			v[key] = setField(old, path[1:], mask, addMissing)
 		}
 	case []any:
 		if len(path) == 0 {
 			return v
 		}
 		if i, ok := path[0].(int); ok && i < len(v) {
-			v[i] = setField(v[i], path[1:], mask, addMissing, maskNull)
+			v[i] = setField(v[i], path[1:], mask, addMissing)
 		}
 	default:
-		if len(path) == 0 && (v != nil || maskNull) {
-			return mask
+		if len(path) == 0 {
+			return mask(v)
 		}
 	}
 	return value

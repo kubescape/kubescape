@@ -120,6 +120,15 @@ type SensitiveField struct {
 	Path []any
 	// Text is set if the value is text, or a null in the place of text.
 	Text bool
+	// Null is set if the field is hidden in the same way if it is null. If it isn't set,
+	// it can depend on the value whether the field is known to be sensitive.
+	Null bool
+	// NullOnly is set if only a null makes the field sensitive: it is null, or its value is
+	// next to a null in merge, or a default is in the place of a null. Where workloads share
+	// their fields, and with --show-secrets, it isn't hidden.
+	NullOnly bool
+	// Unset is set if Terraform leaves the field out, as it is null.
+	Unset bool
 }
 
 // SensitiveFields returns the sensitive fields, also the ones that are null or
@@ -128,16 +137,20 @@ func (loc SourceLocation) SensitiveFields() []SensitiveField {
 	return loc.sensitiveFields
 }
 
-// InList reports whether loc is the location of a List or an operator bundle. Its
-// items share it, and so the sensitive fields.
-func (loc SourceLocation) InList() bool {
-	return loc.tree == nil
-}
-
 // WithSensitiveFieldsOf returns loc with the sensitive fields of other as well,
-// for a resource that was found twice.
+// for a resource that was found twice. What only a null makes sensitive in one of
+// them can be open in the other, and isn't hidden then.
 func (loc SourceLocation) WithSensitiveFieldsOf(other SourceLocation) SourceLocation {
-	loc.sensitiveFields = slices.Concat(loc.sensitiveFields, other.sensitiveFields)
+	fieldsOf := func(loc, other SourceLocation) []SensitiveField {
+		inOther := map[string]bool{}
+		for _, field := range other.sensitiveFields {
+			inOther[fmt.Sprintf("%#v", field.Path)] = true
+		}
+		return slices.DeleteFunc(slices.Clone(loc.sensitiveFields), func(field SensitiveField) bool {
+			return field.NullOnly && !inOther[fmt.Sprintf("%#v", field.Path)]
+		})
+	}
+	loc.sensitiveFields = slices.Concat(fieldsOf(loc, other), fieldsOf(other, loc))
 	return loc
 }
 

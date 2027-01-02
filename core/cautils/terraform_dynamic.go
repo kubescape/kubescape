@@ -24,8 +24,8 @@ type terraformBodyConverter struct {
 	unset []terraformUnsetField
 }
 
-// terraformUnsetField is the field key of object, a part of a manifest, that the
-// marked value val leaves unset.
+// terraformUnsetField is the field key of object, a part of a manifest, that val, which is
+// certainly sensitive, leaves unset.
 type terraformUnsetField struct {
 	object map[string]any
 	key    string

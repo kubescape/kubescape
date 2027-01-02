@@ -2,6 +2,7 @@ package resourcehandler
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -328,7 +329,52 @@ resource "kubernetes_manifest" "web" {
 		session := loadTerraformPods(t, dir, inputs...)
 		require.Len(t, session.AllResources, 1, "%v", inputs)
 		for id := range session.AllResources {
-			assert.Equal(t, []cautils.SensitiveField{{Path: []any{"metadata", "annotations", "config"}, Text: true}}, session.TerraformSourceLocations[id].SensitiveFields(), "%v", inputs)
+			assert.Equal(t, []cautils.SensitiveField{{Path: []any{"metadata", "annotations", "config"}, Text: true, Null: true}}, session.TerraformSourceLocations[id].SensitiveFields(), "%v", inputs)
+		}
+	}
+}
+
+// What is next to a null in merge is open where the map isn't sensitive.
+func TestGetResources_TerraformResourceNextToANullInOneInput(t *testing.T) {
+	dir := t.TempDir()
+	for name, content := range map[string]string{
+		"infra/main.tf": `
+variable "labels" {
+  default   = null
+  sensitive = true
+}
+module "web" {
+  source = "./web"
+  labels = var.labels
+}
+`,
+		"infra/web/main.tf": `
+variable "labels" { default = null }
+
+resource "kubernetes_manifest" "web" {
+  manifest = {
+    apiVersion = "v1"
+    kind       = "Pod"
+    metadata   = { name = "web", labels = merge({ team = "payments" }, var.labels) }
+    spec       = { containers = [{ name = "web", image = "web" }] }
+  }
+}
+`,
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
+	}
+	for want, lists := range map[int][][]string{1: {{"infra"}, {"infra", "infra"}}, 0: {{"infra", "infra/web"}, {"infra/web", "infra"}}} {
+		for _, inputs := range lists {
+			session := loadTerraformPods(t, dir, inputs...)
+			require.Len(t, session.AllResources, 1, "%v", inputs)
+			for id := range session.AllResources {
+				fields := map[string]bool{}
+				for _, field := range session.TerraformSourceLocations[id].SensitiveFields() {
+					fields[fmt.Sprint(field.Path)] = true
+				}
+				assert.Len(t, fields, want, "%v", inputs)
+			}
 		}
 	}
 }

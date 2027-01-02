@@ -131,7 +131,7 @@ func TestTerraformWorkloadFields_ClusterServiceVersion(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal([]byte(clusterServiceVersion), &object))
 	field := []any{"spec", "install", "spec", "deployments", 0, "spec", "template", "spec", "containers", 0, "image"}
 	want := []SensitiveField{{Path: field, Text: true}, {Path: []any{"spec", "template", "spec", "containers", 0, "image"}, Text: true}}
-	assert.Equal(t, want, terraformWorkloadFields(object, []SensitiveField{{Path: field, Text: true}}))
+	assert.Equal(t, want, terraformWorkloadFields(object, []SensitiveField{{Path: field, Text: true, Null: true}, {Path: []any{"spec", "install", "spec", "deployments", 0, "spec", "paused"}, Null: true, NullOnly: true}}))
 
 	// The items of a typed list can leave out what the list says.
 	for _, missing := range [][]string{nil, {"kind"}, {"apiVersion"}, {"kind", "apiVersion"}} {

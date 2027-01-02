@@ -227,6 +227,11 @@ func TestScanContext_TerraformSensitiveNullIsMasked(t *testing.T) {
 			map[string]any{"labels": map[string]any{"team": masked}}},
 		{"merge of a sensitive part", `type = string`, `labels = merge({ team = "payments" }, { a = var.x })`, []string{`"value"`, `null`},
 			map[string]any{"labels": map[string]any{"a": masked, "team": "payments"}}},
+		// Other expressions are masked as before, or a null would differ from what it was the same as.
+		{"or with a side that only fails for text", ``, `annotations = { a = tostring(element(["a", lookup(merge({ b = "b" }, true ? null : var.x), "b", null)], 1) == "b" || true), team = "payments" }`,
+			[]string{`"value"`, `{ b = "value" }`, `null`}, map[string]any{"annotations": map[string]any{"a": "true", "team": "payments"}}},
+		{"number from a function", ``, `annotations = { a = one([var.x]), team = "payments" }`, []string{`8080`, `true`, `null`},
+			map[string]any{"annotations": map[string]any{"a": nil, "team": "payments"}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
