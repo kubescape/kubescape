@@ -2571,6 +2571,8 @@ func TestRedactArg_RegistryAndEtcdUserPassword(t *testing.T) {
 		// A client named after the image keeps its flags past its own run.
 		{"docker run --name etcdctl alpine podman run --creds bob:" + fake + " img", "docker run --name etcdctl alpine podman run --creds bob:XXXXXX img"},
 		{"podman run --entrypoint etcdctl --user 1000:1000 etcd:v3 --user root:" + fake, "podman run --entrypoint etcdctl --user 1000:1000 etcd:v3 --user root:XXXXXX"},
+		{"docker run --name etcdctl --entrypoint docker docker:cli exec --user 1000:1000 c sh", "docker run --name etcdctl --entrypoint docker docker:cli exec --user 1000:1000 c sh"},
+		{"docker run --name etcdctl --entrypoint docker docker:cli exec c etcdctl --user root:" + fake, "docker run --name etcdctl --entrypoint docker docker:cli exec c etcdctl --user root:XXXXXX"},
 		{"podman run --entrypoint=etcdctl --user 1000:1000 etcd:v3 --user root:" + fake, "podman run --entrypoint=etcdctl --user 1000:1000 etcd:v3 --user root:XXXXXX"},
 		{"docker run --entrypoint=/usr/bin/curl -u 1000:1000 img:8 -u ci:" + fake, "docker run --entrypoint=/usr/bin/curl -u 1000:1000 img:8 -u ci:XXXXXX"},
 		{"docker compose run --entrypoint=curl web -u ci:" + fake, "docker compose run --entrypoint=curl web -u ci:XXXXXX"},

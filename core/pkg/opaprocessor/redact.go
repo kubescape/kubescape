@@ -1292,8 +1292,9 @@ func (s *argState) nextWithSplit(word string, splitDepth int) {
 			}
 			s.outerSeps = outer
 			s.runOptions, s.valueClients = false, nil
-		} else if (name == "run" || name == "create") && s.registry && !s.registryOther && !optionValue {
-			s.runOptions = true
+		} else if (name == "run" || name == "create" || name == "exec") && s.registry && !s.registryOther && !optionValue {
+			// exec enters a running container, so no image follows it.
+			s.runOptions = name != "exec"
 			if s.outerSeps != nil {
 				s.userSeps, s.outerSeps = s.outerSeps, nil
 			}
